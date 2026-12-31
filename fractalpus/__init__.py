@@ -141,6 +141,78 @@ def _resolve_version() -> str:
 __version__: str = _resolve_version()
 
 
+def _maybe_install_pythonw_silent_popen_guard(
+    *,
+    executable: str | None = None,
+    platform_name: str | None = None,
+) -> bool:
+    """Install a process-wide silent Popen guard when running under pythonw.exe on Windows."""
+    eff_os = os.name if platform_name is None else platform_name
+    if eff_os != "nt":
+        return False
+    exe = sys.executable if executable is None else executable
+    if os.path.basename(str(exe or "")).lower() != "pythonw.exe":
+        return False
+    if os.environ.get(
+        "FRACTALPUS_DISABLE_DAEMON_SILENT_SUBPROCESS", ""
+    ).strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+
+    import subprocess as _sp
+
+    if getattr(_sp.Popen, "_fractalpus_silent_guard", False):
+        return True
+
+    _create_no_window = 0x08000000
+    _detached_process = 0x00000008
+    _create_new_console = 0x00000010
+    _startf_useshowwindow = int(getattr(_sp, "STARTF_USESHOWWINDOW", 0x00000001))
+    _sw_hide = int(getattr(_sp, "SW_HIDE", 0))
+
+    def _apply(kwargs: dict[str, Any]) -> None:
+        allow_console_window = bool(kwargs.pop("allow_console_window", False))
+        if allow_console_window or os.environ.get(
+            "FRACTALPUS_DISABLE_DAEMON_SILENT_SUBPROCESS", ""
+        ).strip().lower() in {"1", "true", "yes", "on"}:
+            return
+        kwargs["creationflags"] = (
+            int(kwargs.get("creationflags", 0) or 0)
+            & ~(_detached_process | _create_new_console)
+        ) | _create_no_window
+        si = kwargs.get("startupinfo")
+        if si is None and hasattr(_sp, "STARTUPINFO"):
+            si = _sp.STARTUPINFO()
+        if si is not None:
+            si.dwFlags = int(getattr(si, "dwFlags", 0) or 0) | _startf_useshowwindow
+            si.wShowWindow = _sw_hide
+            kwargs["startupinfo"] = si
+
+    current_popen = _sp.Popen
+    if isinstance(current_popen, type):
+
+        class _SilentPythonwPopen(current_popen):  # type: ignore[valid-type, misc]
+            _fractalpus_silent_guard = True
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                _apply(kwargs)
+                super().__init__(*args, **kwargs)
+
+        _sp.Popen = _SilentPythonwPopen  # type: ignore[misc]
+    else:
+
+        def _silent_popen_wrapper(*args: Any, **kwargs: Any) -> Any:
+            _apply(kwargs)
+            return current_popen(*args, **kwargs)
+
+        _silent_popen_wrapper._fractalpus_silent_guard = True  # type: ignore[attr-defined]
+        _sp.Popen = _silent_popen_wrapper  # type: ignore[misc]
+
+    return True
+
+
+_maybe_install_pythonw_silent_popen_guard()
+
+
 def __getattr__(name: str) -> Any:
     if name in _PATHS_EXPORTS:
         paths_mod = importlib.import_module(f"{__name__}._paths")

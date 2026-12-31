@@ -35,6 +35,7 @@ from fractalpus.ghost_hands.binary_installer import (
     verify_installed_binaries,
     verify_release_binary_manifest,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.train_autopilot import CommandResult, CommandRunner, _default_runner
 
 SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$")
@@ -685,6 +686,7 @@ def run_organ_wiring_preflight(
                 errors="replace",
                 timeout=timeout,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
         except subprocess.TimeoutExpired:
             return {
@@ -818,6 +820,7 @@ class ReleaseTrainController:
                     errors="replace",
                     timeout=effective_timeout,
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
             except subprocess.TimeoutExpired as exc:
                 return CommandResult(
@@ -2031,6 +2034,7 @@ def _run_git(
             errors="replace",
             timeout=timeout,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired as exc:
         return subprocess.CompletedProcess(

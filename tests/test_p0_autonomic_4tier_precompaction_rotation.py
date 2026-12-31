@@ -550,11 +550,9 @@ def test_heartbeat_4tier_yellow_alerts_and_idempotent_autonomic_red_rotation(
     l0_rot = rot_by_cid[l0_cid]
     l3_rot = rot_by_cid[l3_cid]
 
-    # Verify L0 handoff has char-0 [goal](slashCommand;goal) and launched on canonical L0 model + updated @l0 in bus_directory.json
-    from scripts.config_loader import MODEL_SLUG_GEMINI_4_NEON_XHIGH
-
+    # Verify L0 handoff has char-0 /goal and launched on gemini-4-neon-xhigh + updated @l0 in bus_directory.json
     l0_handoff_md = Path(l0_rot["handoff_md"]).read_text(encoding="utf-8")
-    assert l0_handoff_md.startswith("[goal](slashCommand;goal) ")
+    assert l0_handoff_md.startswith("/goal ")
     assert load_directory(ops_dir)["entries"]["@l0"]["conversation_id"] == l0_rot["new_cid"]
 
     l0_launch_cmd = next(
@@ -562,11 +560,11 @@ def test_heartbeat_4tier_yellow_alerts_and_idempotent_autonomic_red_rotation(
     )
     assert "--allow-l0-model" in l0_launch_cmd
     assert "--goal" in l0_launch_cmd
-    assert l0_launch_cmd[l0_launch_cmd.index("--model") + 1] == MODEL_SLUG_GEMINI_4_NEON_XHIGH
+    assert l0_launch_cmd[l0_launch_cmd.index("--model") + 1] == "gemini-4-neon-xhigh"
 
-    # Verify L3 handoff has char-0 [swarm](slashCommand;swarm) and preserved epic/issue/parent/owned_globs
+    # Verify L3 handoff has char-0 /swarm and preserved epic/issue/parent/owned_globs
     l3_handoff_md = Path(l3_rot["handoff_md"]).read_text(encoding="utf-8")
-    assert l3_handoff_md.startswith("[swarm](slashCommand;swarm)\n")
+    assert l3_handoff_md.startswith("/swarm\n")
     l3_launch_cmd = next(
         c for c in recorded_cmds if len(c) >= 3 and c[2] == "launch-one" and "--level" in c and c[c.index("--level") + 1] == "L3"
     )

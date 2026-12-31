@@ -1,4 +1,4 @@
-﻿Package {
+Package {
     name: "sniper_scope_s0"
     version: "0.1.0"
     entry: "sniper_scope_s0.main"

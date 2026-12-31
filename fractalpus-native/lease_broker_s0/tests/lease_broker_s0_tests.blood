@@ -266,12 +266,16 @@ test "release removes only target holder leases" {
     }
 }
 
+priv fn test_cli_live_entrypoint() needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let rc_ver = run_cli_args(["--version"])
+    assert(rc_ver == 0u8)
+
+    let rc_missing = run_cli_args(["--input", "does_not_exist_lease_broker_s0.json"])
+    assert(rc_missing == 1u8)
+}
+
 test "cli version flag and invalid json fail closed" {
     provide { std.sys.Host } {
-        let rc_ver = run_cli_args(["--version"])
-        assert(rc_ver == 0u8)
-
-        let rc_missing = run_cli_args(["--input", "does_not_exist_lease_broker_s0.json"])
-        assert(rc_missing == 1u8)
+        test_cli_live_entrypoint()
     }
 }

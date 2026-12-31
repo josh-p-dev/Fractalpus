@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.31] - 2026-12-31
+
+Patch release shipping 18 merged PRs since `v5.21.30`, including the P0 `DiscussionCloseReason!` GraphQL fix (`#6964`), full Epics `VA` (`#6925`, 3/3) and `VB` (`#6934`, 3/3), `UZ-1`/`UZ-2`, `VC-2` (`#6963`), and `VE` (`#6976`).
+
+### Fixed — P0 Discussion Close-Loop Mutation
+- **`DiscussionCloseReason!` Enum Fix (`#6960`, `#6964`):** Fixed `fractalpus/feedback/discussion_sync.py` to use GitHub's GraphQL enum `DiscussionCloseReason!` (was `DiscussionClosedReason!`), resolving the live `graphql_error` inside `board close-discussion`.
+
+### Added — Pure-Blood S0 Parity & Backpressure (`VA`, `VC-2`)
+- **Pure-Blood S0 Expansion (`#6909`, `#6910`, `#6930`–`#6932`, `#6940`, `#6945`, `#6949`, `#6952`, `#6963`, `#6965`):** Expanded parity, contention, fairness, and latency coverage for `seat_fabric_s0`, `memory_cone_s0`, `uia_cache_s0`, `world_state_delta_s0`, `world_delta_index_s0`, `smartscript_match_s0`, `seat_pressure_s0`, and `lease_reap_s0`.
+
+### Added — SmartScripts, World-Fabric & Ghost Hands Canon Law 1 (`VB`, `UZ-1`/`UZ-2`, `VE`)
+- **Canon Law 1, DAG Checks & Replay (`#6906`, `#6907`, `#6927`, `#6933`, `#6937`, `#6938`, `#6946`, `#6947`, `#6961`, `#6962`):** Enforced Canon Law 1 hollowing guards & Tier B pauses on motor nodes and SmartScripts, added timeout/retry backpressure, structured receipts, and cross-app handoff/replay hardening.
+- **World-Fabric & Multi-Seat E2E (`#6882`, `#6905`, `#6908`, `#6923`, `#6926`, `#6936`, `#6943`, `#6944`, `#6948`, `#6956`, `#6959`, `#6976`):** Added `browser_farm` & `seat_runtime` isolation E2E suite, superlinear read-share E2E suite (`N=10/50/100`), surface ID / share-hit / tile-cohere / freshness-decay bridge hardening, `focus_guard_s0` & `yield_gate_s0` preemption parity, and batched `DecisionEffectV1` emissions in `exorcist`.
+
 ## [5.21.30] - 2026-12-31
 
 Patch release shipping 13 merged PRs since `v5.21.29`, completing P0 Discussion Close-Loop Epics `UV` (`#6894`) and `UW` (`#6895`) alongside Pure-Blood S0 World-Fabric/Seat-Scheduler organs (`UL`, `UN`, `UR`, `UT`).

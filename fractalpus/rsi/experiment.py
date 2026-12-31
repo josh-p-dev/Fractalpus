@@ -892,12 +892,12 @@ def _default_score(item: Any) -> float:
             score += 100.0
         if str(item.get("status", "")).lower() in {"completed", "success", "passed", "ok"}:
             score += 20.0
-        score += float(item.get("ci_passed", 0)) * 10.0
-        score -= float(item.get("ci_failed", 0)) * 10.0
-        score -= float(item.get("retry_count", 0)) * 2.0
-        score -= float(item.get("compactions", 0)) * 1.0
-        score -= float(item.get("stall_seconds", 0.0)) * 0.1
-        return score
+        score += _require_finite_float(item.get("ci_passed", 0), field_name="ci_passed") * 10.0
+        score -= _require_finite_float(item.get("ci_failed", 0), field_name="ci_failed") * 10.0
+        score -= _require_finite_float(item.get("retry_count", 0), field_name="retry_count") * 2.0
+        score -= _require_finite_float(item.get("compactions", 0), field_name="compactions") * 1.0
+        score -= _require_finite_float(item.get("stall_seconds", 0.0), field_name="stall_seconds") * 0.1
+        return _require_finite_float(score, field_name="score")
     raise TypeError(f"Unsupported benchmark item type for default scorer: {type(item).__name__}")
 
 
@@ -1287,7 +1287,10 @@ class ExperimentScientist:
         """Write a sanitized ExperimentReceipt to JSON."""
         path = Path(output_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(receipt.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        path.write_text(
+            json.dumps(receipt.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
         return path
 
     def step_evaluate(

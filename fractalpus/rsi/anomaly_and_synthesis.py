@@ -131,18 +131,18 @@ class AdaptiveAnomalyDetector:
         clock: Callable[[], float] | None = None,
         ops_dir: str | Path | None = None,
     ) -> None:
-        if warmup_min_samples < 0:
-            raise ValueError("warmup_min_samples must be >= 0")
+        if isinstance(warmup_min_samples, bool) or not isinstance(warmup_min_samples, int) or warmup_min_samples < 0:
+            raise ValueError("warmup_min_samples must be an int >= 0")
         if not math.isfinite(warmup_min_seconds) or warmup_min_seconds < 0:
             raise ValueError("warmup_min_seconds must be finite and >= 0")
-        if min_count_floor < 1:
-            raise ValueError("min_count_floor must be >= 1")
+        if isinstance(min_count_floor, bool) or not isinstance(min_count_floor, int) or min_count_floor < 1:
+            raise ValueError("min_count_floor must be an int >= 1")
         if not math.isfinite(window_seconds) or window_seconds <= 0:
             raise ValueError("window_seconds must be finite and > 0")
         if not math.isfinite(cooldown_seconds) or cooldown_seconds < 0:
             raise ValueError("cooldown_seconds must be finite and >= 0")
-        if fallback_rate_threshold < 1:
-            raise ValueError("fallback_rate_threshold must be >= 1")
+        if isinstance(fallback_rate_threshold, bool) or not isinstance(fallback_rate_threshold, int) or fallback_rate_threshold < 1:
+            raise ValueError("fallback_rate_threshold must be an int >= 1")
         if not math.isfinite(adaptive_z_threshold) or adaptive_z_threshold <= 0:
             raise ValueError("adaptive_z_threshold must be finite and > 0")
 
@@ -182,6 +182,8 @@ class AdaptiveAnomalyDetector:
         *,
         timestamp: float | None = None,
     ) -> None:
+        if isinstance(window_count, bool) or not isinstance(window_count, (int, float)):
+            raise ValueError("window_count must be a finite number >= 0")
         wc = float(window_count)
         if not math.isfinite(wc) or wc < 0:
             raise ValueError("window_count must be finite and >= 0")
@@ -210,7 +212,10 @@ class AdaptiveAnomalyDetector:
             self._sample_count += 1
             self._bucket_count[event_type] = 0.0
         self._last_bucket[event_type] = bucket
-        self._bucket_count[event_type] = self._bucket_count.get(event_type, 0.0) + val
+        next_bucket_total = self._bucket_count.get(event_type, 0.0) + val
+        if not math.isfinite(next_bucket_total):
+            raise ValueError("bucket total must remain finite")
+        self._bucket_count[event_type] = next_bucket_total
 
         dq = self._windows.setdefault(event_type, deque())
         dq.append(now)
@@ -494,13 +499,16 @@ class ProposalSynthesizer:
         ):
             raise ValueError(f"Refusing to write proposal outside {proposals_root}")
 
+        expires_at = now + effective_ttl
+        if not math.isfinite(expires_at):
+            raise ValueError("expires_at must be finite")
         payload: dict[str, Any] = {
             "advisory_only": True,
             "auto_commit": False,
             "symbol": symbol,
             "created_at": now,
             "ttl_seconds": effective_ttl,
-            "expires_at": now + effective_ttl,
+            "expires_at": expires_at,
             "dedup_key": effective_dedup_key,
             "anomaly": anomaly_data,
             "recommendation": str(recommendation),
@@ -595,6 +603,8 @@ class ProposalSynthesizer:
             return 0
 
         cutoff = time.time() if now is None else float(now)
+        if not math.isfinite(cutoff):
+            raise ValueError("now must be finite")
         removed = 0
         for entry in list(proposals_root.iterdir()):
             if entry.name.startswith(".") or not entry.name.endswith(".json"):

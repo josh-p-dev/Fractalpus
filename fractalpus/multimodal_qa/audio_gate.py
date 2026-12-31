@@ -63,6 +63,13 @@ _ASTATS_CLIPPED_RE = re.compile(r"Clipped samples:\s*(\d+)", re.IGNORECASE)
 _ASTATS_OVERALL_RE = re.compile(r"\[Parsed_astats[^\]]*\]\s*Overall\s*(.*)", re.DOTALL | re.IGNORECASE)
 
 
+def _is_finite_number(value: Any) -> bool:
+    """Return True iff ``value`` is a finite int/float (excluding bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
 def _safe_float(
     value: Any,
     default: float = 0.0,
@@ -755,6 +762,69 @@ def evaluate_audio_qa(
     asset_ref = scrub_local_path(str(path))
     audio_path = Path(path)
 
+    thresholds: tuple[tuple[str, Any], ...] = (
+        ("min_duration_s", min_duration_s),
+        ("max_duration_s", max_duration_s),
+        ("max_peak_dbfs", max_peak_dbfs),
+        ("max_clipped_ratio", max_clipped_ratio),
+        ("silence_threshold_dbfs", silence_threshold_dbfs),
+        ("max_silence_gap_s", max_silence_gap_s),
+        ("min_lufs", min_lufs),
+        ("max_lufs", max_lufs),
+    )
+    for name, value in thresholds:
+        if name == "max_duration_s" and value is None:
+            continue
+        if not _is_finite_number(value):
+            return _hold_result(
+                asset_ref=asset_ref,
+                audio_format=audio_path.suffix.lower().lstrip(".") or "unknown",
+                issue=f"invalid_threshold:{name}",
+                summary=f"HOLD: threshold '{name}' must be a finite number.",
+                t0=t0,
+            )
+
+    if min_duration_s < 0:
+        return _hold_result(
+            asset_ref=asset_ref,
+            audio_format=audio_path.suffix.lower().lstrip(".") or "unknown",
+            issue="invalid_threshold:min_duration_s",
+            summary="HOLD: threshold 'min_duration_s' must be >= 0.",
+            t0=t0,
+        )
+    if max_silence_gap_s < 0:
+        return _hold_result(
+            asset_ref=asset_ref,
+            audio_format=audio_path.suffix.lower().lstrip(".") or "unknown",
+            issue="invalid_threshold:max_silence_gap_s",
+            summary="HOLD: threshold 'max_silence_gap_s' must be >= 0.",
+            t0=t0,
+        )
+    if max_clipped_ratio < 0 or max_clipped_ratio > 1:
+        return _hold_result(
+            asset_ref=asset_ref,
+            audio_format=audio_path.suffix.lower().lstrip(".") or "unknown",
+            issue="invalid_threshold:max_clipped_ratio",
+            summary="HOLD: threshold 'max_clipped_ratio' must be within [0, 1].",
+            t0=t0,
+        )
+    if max_duration_s is not None and max_duration_s < min_duration_s:
+        return _hold_result(
+            asset_ref=asset_ref,
+            audio_format=audio_path.suffix.lower().lstrip(".") or "unknown",
+            issue="invalid_threshold:max_duration_s",
+            summary="HOLD: threshold 'max_duration_s' must be >= 'min_duration_s'.",
+            t0=t0,
+        )
+    if min_lufs > max_lufs:
+        return _hold_result(
+            asset_ref=asset_ref,
+            audio_format=audio_path.suffix.lower().lstrip(".") or "unknown",
+            issue="invalid_threshold:min_lufs",
+            summary="HOLD: threshold 'min_lufs' must be <= 'max_lufs'.",
+            t0=t0,
+        )
+
     if not audio_path.exists():
         return _hold_result(
             asset_ref=asset_ref,
@@ -769,6 +839,14 @@ def evaluate_audio_qa(
             audio_format="unknown",
             issue="not_a_file",
             summary=f"HOLD: audio path is not a regular file ({asset_ref}).",
+            t0=t0,
+        )
+    if audio_path.stat().st_size == 0:
+        return _hold_result(
+            asset_ref=asset_ref,
+            audio_format=audio_path.suffix.lower().lstrip(".") or "unknown",
+            issue="empty_audio_file",
+            summary=f"HOLD: audio file is empty ({asset_ref}).",
             t0=t0,
         )
 

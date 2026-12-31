@@ -122,9 +122,56 @@ def validate_done_payload(payload: Mapping[str, Any]) -> list[str]:
     return errors
 
 
+def normalize_done_payload(
+    payload: Mapping[str, Any],
+    *,
+    output_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Normalize DONE.json payload and auto-populate missing required metadata keys."""
+    data = dict(payload)
+
+    completed_at = str(data.get("completed_at_utc") or "").strip()
+    completed_u = str(data.get("completed_utc") or "").strip()
+    if completed_at and not completed_u:
+        completed_u = completed_at
+    elif completed_u and not completed_at:
+        completed_at = completed_u
+    elif not completed_at and not completed_u:
+        now_iso = _utc_now_iso()
+        completed_at = now_iso
+        completed_u = now_iso
+    data["completed_at_utc"] = completed_at
+    data["completed_utc"] = completed_u
+
+    slot = str(data.get("slot") or "").strip()
+    if not slot:
+        env_slot = str(os.environ.get("FRACTALPUS_SLOT", "") or "").strip()
+        issue = data.get("issue")
+        slot = env_slot or (f"issue-{issue}" if _is_positive_int(issue) else "default")
+    data["slot"] = slot
+
+    conversation_id = str(data.get("conversation_id") or "").strip()
+    if not conversation_id:
+        env_cid = str(os.environ.get("FRACTALPUS_CONVERSATION_ID", "") or "").strip()
+        conversation_id = env_cid or f"local-{slot}"
+    data["conversation_id"] = conversation_id
+
+    deliverable_path = str(data.get("deliverable_path") or "").strip()
+    if not deliverable_path:
+        deliverable_path = (
+            str(Path(output_path).with_name("deliverable.md"))
+            if output_path is not None and str(output_path).strip()
+            else "deliverable.md"
+        )
+    data["deliverable_path"] = deliverable_path
+
+    return data
+
+
 def atomic_write_done_json(path: Path | str, payload: Mapping[str, Any]) -> Path:
     """Atomically write BOM-less UTF-8 LF JSON to *path* via temp file + os.replace."""
     target = Path(path)
+    normalized = normalize_done_payload(payload, output_path=target)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -138,7 +185,7 @@ def atomic_write_done_json(path: Path | str, payload: Mapping[str, Any]) -> Path
             delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
-            json.dump(dict(payload), handle, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
+            json.dump(normalized, handle, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
             handle.write("\n")
             handle.flush()
             try:
@@ -277,7 +324,8 @@ def _parse_receipts(raw: str | None) -> Any:
 
 def build_done_payload(args: argparse.Namespace) -> dict[str, Any]:
     """Assemble a DONE.json payload dictionary from CLI arguments."""
-    completed_at = str(getattr(args, "completed_at_utc", "") or "").strip() or _utc_now_iso()
+    completed_at = str(getattr(args, "completed_at_utc", "") or "").strip()
+    completed_u = str(getattr(args, "completed_utc", "") or "").strip()
     payload: dict[str, Any] = {
         "status": str(getattr(args, "status", "") or "").strip(),
         "issue": getattr(args, "issue", None),
@@ -285,8 +333,20 @@ def build_done_payload(args: argparse.Namespace) -> dict[str, Any]:
         "pr_url": str(getattr(args, "pr_url", "") or "").strip(),
         "commit_sha": str(getattr(args, "commit_sha", "") or "").strip(),
         "gh_issue_updated": bool(getattr(args, "gh_issue_updated", False)),
-        "completed_at_utc": completed_at,
     }
+    if completed_at:
+        payload["completed_at_utc"] = completed_at
+    if completed_u:
+        payload["completed_utc"] = completed_u
+    slot = str(getattr(args, "slot", "") or "").strip()
+    if slot:
+        payload["slot"] = slot
+    conversation_id = str(getattr(args, "conversation_id", "") or "").strip()
+    if conversation_id:
+        payload["conversation_id"] = conversation_id
+    deliverable_path = str(getattr(args, "deliverable_path", "") or "").strip()
+    if deliverable_path:
+        payload["deliverable_path"] = deliverable_path
     epic = getattr(args, "epic", None)
     if epic is not None:
         payload["epic"] = epic
@@ -302,7 +362,8 @@ def build_done_payload(args: argparse.Namespace) -> dict[str, Any]:
     l3_count = getattr(args, "l3_subagents_count", None)
     if l3_count is not None:
         payload["l3_subagents_count"] = l3_count
-    return payload
+    output_arg = getattr(args, "output", None)
+    return normalize_done_payload(payload, output_path=output_arg)
 
 
 def cmd_finish(
@@ -464,6 +525,25 @@ def register_finish_commands(subparsers: Any, org_bus_mod: Any = None) -> None:
         dest="completed_at_utc",
         default="",
         help="ISO-8601 UTC timestamp (auto-populated if omitted)",
+    )
+    p.add_argument(
+        "--completed-utc",
+        dest="completed_utc",
+        default="",
+        help="ISO-8601 UTC timestamp alias (mirrored with completed_at_utc)",
+    )
+    p.add_argument("--slot", default="", help="Optional shift/slot name (auto-populated if omitted)")
+    p.add_argument(
+        "--conversation-id",
+        dest="conversation_id",
+        default="",
+        help="Optional conversation ID (auto-populated if omitted)",
+    )
+    p.add_argument(
+        "--deliverable-path",
+        dest="deliverable_path",
+        default="",
+        help="Optional deliverable path (auto-populated if omitted)",
     )
     p.add_argument("--epic", type=int, default=None, help="Optional parent Epic issue number")
     p.add_argument("--branch", default="", help="Optional git branch name")

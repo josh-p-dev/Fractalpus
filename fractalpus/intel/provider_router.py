@@ -345,11 +345,25 @@ class ProviderHealthTracker:
         min_aimd_factor: float = 0.1,
     ) -> None:
         self._clock = clock
-        self._base_backoff_s = max(0.01, float(base_backoff_s))
-        self._max_backoff_s = max(self._base_backoff_s, float(max_backoff_s))
-        self._aimd_inc = max(0.01, float(aimd_additive_increase))
-        self._aimd_dec = min(0.95, max(0.1, float(aimd_multiplicative_decrease)))
-        self._min_aimd = min(1.0, max(0.05, float(min_aimd_factor)))
+        base = float(base_backoff_s)
+        max_b = float(max_backoff_s)
+        inc = float(aimd_additive_increase)
+        dec = float(aimd_multiplicative_decrease)
+        min_f = float(min_aimd_factor)
+        for name, val in (
+            ("base_backoff_s", base),
+            ("max_backoff_s", max_b),
+            ("aimd_additive_increase", inc),
+            ("aimd_multiplicative_decrease", dec),
+            ("min_aimd_factor", min_f),
+        ):
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{name} must be a non-negative finite number, got {val!r}.")
+        self._base_backoff_s = max(0.01, base)
+        self._max_backoff_s = max(self._base_backoff_s, max_b)
+        self._aimd_inc = max(0.01, inc)
+        self._aimd_dec = min(0.95, max(0.1, dec))
+        self._min_aimd = min(1.0, max(0.05, min_f))
         self._lock = threading.Lock()
         self._providers: dict[str, _ProviderState] = {}
 
@@ -363,10 +377,17 @@ class ProviderHealthTracker:
 
     def record_success(self, provider: str, *, quality_gain: float = 0.05) -> dict[str, Any]:
         """Record a healthy response: recover quality score & AIMD additive increase."""
+        if isinstance(quality_gain, bool):
+            raise ValueError(  # noqa: TRY004
+                f"quality_gain must be a finite number, not bool: {quality_gain!r}."
+            )
+        gain = float(quality_gain)
+        if not math.isfinite(gain) or gain < 0.0:
+            raise ValueError(f"quality_gain must be a non-negative finite number, got {quality_gain!r}.")
         with self._lock:
             st = self._get_locked(provider)
             st.quality_successes += 1
-            st.quality_score = min(1.0, round(st.quality_score + max(0.0, float(quality_gain)), 6))
+            st.quality_score = min(1.0, round(st.quality_score + gain, 6))
             st.rate_limit_streak = 0
             st.cooldown_until = 0.0
             st.aimd_factor = min(1.0, round(st.aimd_factor + self._aimd_inc, 6))
@@ -423,10 +444,17 @@ class ProviderHealthTracker:
         penalty: float = 0.2,
     ) -> dict[str, Any]:
         """Penalize provider quality score ONLY on true content/schema quality failures."""
+        if isinstance(penalty, bool):
+            raise ValueError(  # noqa: TRY004
+                f"penalty must be a finite number, not bool: {penalty!r}."
+            )
+        pen = float(penalty)
+        if not math.isfinite(pen) or pen < 0.0:
+            raise ValueError(f"penalty must be a non-negative finite number, got {penalty!r}.")
         with self._lock:
             st = self._get_locked(provider)
             st.quality_failures += 1
-            st.quality_score = max(0.0, round(st.quality_score - max(0.0, float(penalty)), 6))
+            st.quality_score = max(0.0, round(st.quality_score - pen, 6))
             return self._snapshot_state_locked(provider, st)
 
     def is_provider_available(self, provider: str) -> bool:
@@ -452,10 +480,14 @@ class ProviderHealthTracker:
 
     def healthy_providers(self, candidates: Sequence[str]) -> list[str]:
         """Filter ``candidates`` to available providers ordered by quality_score descending."""
+        if not candidates:
+            return []
         now = float(self._clock())
         with self._lock:
             scored: list[tuple[float, int, str]] = []
             for idx, name in enumerate(candidates):
+                if not isinstance(name, str) or not name.strip():
+                    continue
                 st = self._providers.get(name)
                 if st is not None:
                     if st.credit_exhausted or (st.cooldown_until > 0.0 and now < st.cooldown_until):
@@ -598,6 +630,29 @@ def select_provider_route(
       ``require_parameters=True`` is attached only when requested via
       ``require_parameters=True``.
     """
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError(f"model must be a non-empty string, got {model!r}.")
+    if isinstance(token_estimate, bool) or not isinstance(token_estimate, (int, float)):
+        raise ValueError(  # noqa: TRY004
+            f"token_estimate must be a non-negative finite number, got {token_estimate!r}."
+        )
+    tok_est_f = float(token_estimate)
+    if not math.isfinite(tok_est_f) or tok_est_f < 0.0:
+        raise ValueError(f"token_estimate must be a non-negative finite number, got {token_estimate!r}.")
+    norm_tok_est = int(tok_est_f)
+    norm_latency_ms: int | None = None
+    if latency_budget_ms is not None:
+        if isinstance(latency_budget_ms, bool) or not isinstance(latency_budget_ms, (int, float)):
+            raise ValueError(
+                f"latency_budget_ms must be a non-negative finite number, got {latency_budget_ms!r}."
+            )
+        lat_f = float(latency_budget_ms)
+        if not math.isfinite(lat_f) or lat_f < 0.0:
+            raise ValueError(
+                f"latency_budget_ms must be a non-negative finite number, got {latency_budget_ms!r}."
+            )
+        norm_latency_ms = int(lat_f)
+
     budget_policy = normalize_budget_policy(daily_budget_usd)
     auto_routing = bool(auto_provider_routing)
     req_params = bool(require_parameters)
@@ -651,7 +706,7 @@ def select_provider_route(
         norm_task in _FLOOR_TASKS
         or norm_task in _HYPER_SQUAD_TASKS
         or norm_task in _NITRO_TASKS
-        or (latency_budget_ms is not None and int(latency_budget_ms) <= 600)
+        or (norm_latency_ms is not None and norm_latency_ms <= 600)
     ):
         mode = "floor"
         provider = {
@@ -686,10 +741,10 @@ def select_provider_route(
 
     return {
         "mode": mode,
-        "model": model,
+        "model": model.strip(),
         "task_kind": norm_task,
-        "token_estimate": max(0, int(token_estimate)),
-        "latency_budget_ms": latency_budget_ms,
+        "token_estimate": norm_tok_est,
+        "latency_budget_ms": norm_latency_ms,
         "privacy_mode": norm_privacy,
         "base_url": base_url,
         "provider": provider,
@@ -764,11 +819,36 @@ def fetch_endpoints_snapshot(
     when constructing the ``/models/{base_model}/endpoints`` URL while
     preserving ``model`` in the returned dict.
     """
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError(f"model must be a non-empty string, got {model!r}.")
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        raise ValueError(  # noqa: TRY004
+            f"timeout_s must be a positive finite number, got {timeout_s!r}."
+        )
+    t_val = float(timeout_s)
+    if not math.isfinite(t_val) or t_val <= 0.0:
+        raise ValueError(f"timeout_s must be a positive finite number, got {timeout_s!r}.")
+    if isinstance(cache_ttl_s, bool) or not isinstance(cache_ttl_s, (int, float)):
+        raise ValueError(  # noqa: TRY004
+            f"cache_ttl_s must be a non-negative finite number, got {cache_ttl_s!r}."
+        )
+    ttl_val = float(cache_ttl_s)
+    if not math.isfinite(ttl_val) or ttl_val < 0.0:
+        raise ValueError(f"cache_ttl_s must be a non-negative finite number, got {cache_ttl_s!r}.")
+    if not isinstance(base_url, str) or not base_url.strip().startswith(("http://", "https://")):
+        return {
+            "ok": False,
+            "offline_fallback": True,
+            "model": model,
+            "endpoint_count": 0,
+            "endpoints": [],
+            "error": f"ValueError: invalid base_url {base_url!r}",
+        }
     base_model = _ROUTING_SUFFIX_RE.sub("", model.strip())
     cache_key = f"{base_url.rstrip('/')}|{base_model}"
     now = time.monotonic()
     cached = _ENDPOINTS_CACHE.get(cache_key)
-    if cached is not None and (now - cached[0]) < cache_ttl_s:
+    if cached is not None and (now - cached[0]) < ttl_val:
         out = dict(cached[1])
         out["model"] = model
         return out

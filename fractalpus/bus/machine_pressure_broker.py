@@ -450,15 +450,42 @@ def inspect_machine_pressure(
             raise
 
     pressure = dict(sampler())
-    total_ram_mb = max(0.0, float(pressure.get("total_ram_mb", 0.0)))
-    avail_ram_mb = max(0.0, float(pressure.get("avail_ram_mb", 0.0)))
-    reserved_ram_mb = sum(float(r["estimated_ram_mb"]) for r in active_rows)
+    try:
+        raw_total = float(pressure.get("total_ram_mb", 0.0))
+    except (TypeError, ValueError):
+        raw_total = 0.0
+    try:
+        raw_avail = float(pressure.get("avail_ram_mb", 0.0))
+    except (TypeError, ValueError):
+        raw_avail = 0.0
+    try:
+        raw_cpu = float(pressure.get("cpu_busy_ratio", 0.0))
+    except (TypeError, ValueError):
+        raw_cpu = 1.0
+    total_ram_mb = max(0.0, raw_total) if math.isfinite(raw_total) else 0.0
+    if not math.isfinite(raw_avail):
+        avail_ram_mb = 0.0
+    else:
+        avail_ram_mb = (
+            max(0.0, min(total_ram_mb, raw_avail))
+            if total_ram_mb > 0.0
+            else max(0.0, raw_avail)
+        )
+    cpu_busy_ratio = _clamp_ratio(raw_cpu)
+    reserved_ram_mb = sum(
+        float(r["estimated_ram_mb"])
+        for r in active_rows
+        if math.isfinite(float(r["estimated_ram_mb"])) and float(r["estimated_ram_mb"]) >= 0.0
+    )
     effective_avail_ram_mb = max(0.0, avail_ram_mb - reserved_ram_mb)
     effective_free_ram_ratio = (
         _clamp_ratio(effective_avail_ram_mb / total_ram_mb) if total_ram_mb > 0.0 else 0.0
     )
 
     result = dict(pressure)
+    result["total_ram_mb"] = total_ram_mb
+    result["avail_ram_mb"] = avail_ram_mb
+    result["cpu_busy_ratio"] = cpu_busy_ratio
     result.update(
         {
             "active_leases": active_rows,
@@ -493,7 +520,12 @@ def acquire_machine_lease(
     _, db_path = _resolve_db_path(lease_dir, env)
     sampler = sample_machine_pressure if pressure_sampler is None else pressure_sampler
     alive_check = _is_pid_alive if pid_alive_fn is None else pid_alive_fn
-    owner_pid = os.getpid() if pid is None else int(pid)
+    if pid is None:
+        owner_pid = os.getpid()
+    else:
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise ValueError(f"pid must be a positive integer, got {pid!r}")
+        owner_pid = pid
     owner_token = (
         f"{owner_pid}:{uuid.uuid4().hex}" if process_token is None else str(process_token)
     )
@@ -529,16 +561,28 @@ def acquire_machine_lease(
                 )
                 reserved_ram_mb = sum(float(r["estimated_ram_mb"]) for r in active_rows)
                 pressure = dict(sampler())
-                raw_total_ram = float(pressure.get("total_ram_mb", 0.0))
-                raw_avail_ram = float(pressure.get("avail_ram_mb", 0.0))
-                raw_cpu_busy = float(pressure.get("cpu_busy_ratio", 0.0))
+                try:
+                    raw_total_ram = float(pressure.get("total_ram_mb", 0.0))
+                    raw_avail_ram = float(pressure.get("avail_ram_mb", 0.0))
+                    raw_cpu_busy = float(pressure.get("cpu_busy_ratio", 0.0))
+                except (TypeError, ValueError):
+                    raw_total_ram = float("nan")
+                    raw_avail_ram = float("nan")
+                    raw_cpu_busy = float("nan")
                 sample_finite = (
                     math.isfinite(raw_total_ram)
                     and math.isfinite(raw_avail_ram)
                     and math.isfinite(raw_cpu_busy)
                 )
                 total_ram_mb = max(0.0, raw_total_ram) if math.isfinite(raw_total_ram) else 0.0
-                avail_ram_mb = max(0.0, raw_avail_ram) if math.isfinite(raw_avail_ram) else 0.0
+                if not math.isfinite(raw_avail_ram):
+                    avail_ram_mb = 0.0
+                else:
+                    avail_ram_mb = (
+                        max(0.0, min(total_ram_mb, raw_avail_ram))
+                        if total_ram_mb > 0.0
+                        else max(0.0, raw_avail_ram)
+                    )
                 cpu_busy_ratio = _clamp_ratio(raw_cpu_busy)
 
                 effective_avail_ram_mb = max(0.0, avail_ram_mb - reserved_ram_mb)

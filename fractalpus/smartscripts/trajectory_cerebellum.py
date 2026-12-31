@@ -116,7 +116,20 @@ def validate_trajectory_metrics(
             raise _CerebellumError(
                 f"{field_name} must be numeric, not bool ({val!r})"
             )
-        validated[key] = _validate_metric_value(val, field_name)
+        checked_val = _validate_metric_value(val, field_name)
+        if (
+            not isinstance(checked_val, bool)
+            and isinstance(checked_val, (int, float))
+            and (
+                key.endswith(("_ms", "_sec", "_count"))
+                or key in {"duration", "duration_ms"}
+            )
+            and checked_val < 0
+        ):
+            raise _CerebellumError(
+                f"{field_name} must be non-negative, got {checked_val!r}"
+            )
+        validated[key] = checked_val
     return validated
 
 

@@ -18,13 +18,17 @@ Unifies into a single self-contained module:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import os
 import re
+import secrets
 import stat
+import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from enum import Enum
@@ -862,10 +866,62 @@ class SeatPauseState:
     reason: str = ""
     decision: dict[str, Any] | None = None
     updated_at: float = 0.0
+    action_fingerprint: str = ""
+    consent_token: str = ""
+    human_decision: str = ""
+    stage_b_paused: bool = False
+    receipt_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
         return asdict(self)
+
+
+_VALID_HUMAN_RESUME_DECISIONS: frozenset[str] = frozenset({"approve", "approved", "resume"})
+
+
+def compute_action_fingerprint(
+    seat_id: str,
+    action: str,
+    target: str = "",
+    surface: str = "browser",
+    rule_id: str = "",
+    hard_wall_id: str = "",
+) -> str:
+    """Return a deterministic SHA-256 fingerprint for a normalized Tier B action."""
+    payload = json.dumps(
+        {
+            "seat_id": str(seat_id or "").strip(),
+            "action": str(action or "").strip().lower(),
+            "target": str(target or "").strip().lower(),
+            "surface": str(surface or "browser").strip().lower(),
+            "rule_id": str(rule_id or "").strip().upper(),
+            "hard_wall_id": str(hard_wall_id or "").strip().lower(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write JSON to ``path`` via same-dir temp file + flush + fsync + replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(dict(payload), sort_keys=True, indent=2).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".consent-", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 @dataclass(frozen=True)
@@ -980,6 +1036,7 @@ class TierPolicy:
         *,
         repo_root: Path | str = ".",
         kill_switch_path: Path | str | None = None,
+        consent_state_path: Path | str | None = None,
         allowlisted_origins: Iterable[str] = (),
         extra_local_hosts: Iterable[str] = (),
     ) -> None:
@@ -990,6 +1047,12 @@ class TierPolicy:
             ks_path = Path(kill_switch_path)
             self.kill_switch_path = ks_path if ks_path.is_absolute() else self.repo_root / ks_path
 
+        if consent_state_path is None:
+            self.consent_state_path: Path | None = None
+        else:
+            cs_path = Path(consent_state_path)
+            self.consent_state_path = cs_path if cs_path.is_absolute() else self.repo_root / cs_path
+
         self._lock = threading.Lock()
         self._counts: dict[str, int] = {
             "tier_a_allowed": 0,
@@ -998,6 +1061,9 @@ class TierPolicy:
         }
         self._seat_states: dict[str, SeatPauseState] = {}
         self._seat_counts: dict[str, dict[str, int]] = {}
+
+        if self.consent_state_path is not None and self.consent_state_path.exists():
+            self.load_seat_states()
 
         self._extra_local_exact: set[str] = set()
         self._extra_local_suffixes: set[str] = set()
@@ -1061,6 +1127,52 @@ class TierPolicy:
         with self._lock:
             return dict(self._seat_states)
 
+    def persist_seat_states(self) -> Path | None:
+        """Atomically persist all tracked seat pause/resume states to disk if configured."""
+        if self.consent_state_path is None:
+            return None
+        with self._lock:
+            snapshot = {sid: st.to_dict() for sid, st in self._seat_states.items()}
+        _atomic_write_json(
+            self.consent_state_path,
+            {"schema_version": "1.0", "seats": snapshot},
+        )
+        return self.consent_state_path
+
+    def load_seat_states(self) -> dict[str, SeatPauseState]:
+        """Load persisted seat pause/resume states from disk if configured."""
+        if self.consent_state_path is None or not self.consent_state_path.exists():
+            return self.list_seat_states()
+        try:
+            raw = json.loads(self.consent_state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return self.list_seat_states()
+        seats_raw = raw.get("seats") if isinstance(raw, Mapping) else None
+        if not isinstance(seats_raw, Mapping):
+            return self.list_seat_states()
+        loaded: dict[str, SeatPauseState] = {}
+        for sid, entry in seats_raw.items():
+            if not isinstance(entry, Mapping):
+                continue
+            loaded[str(sid)] = SeatPauseState(
+                seat_id=str(entry.get("seat_id") or sid),
+                status=str(entry.get("status") or "paused"),
+                hard_wall_id=str(entry.get("hard_wall_id") or ""),
+                tier=str(entry.get("tier") or ""),
+                rule_id=str(entry.get("rule_id") or ""),
+                reason=str(entry.get("reason") or ""),
+                decision=dict(entry["decision"]) if isinstance(entry.get("decision"), Mapping) else None,
+                updated_at=float(entry.get("updated_at") or 0.0),
+                action_fingerprint=str(entry.get("action_fingerprint") or ""),
+                consent_token=str(entry.get("consent_token") or ""),
+                human_decision=str(entry.get("human_decision") or ""),
+                stage_b_paused=bool(entry.get("stage_b_paused", False)),
+                receipt_id=str(entry.get("receipt_id") or ""),
+            )
+        with self._lock:
+            self._seat_states.update(loaded)
+        return self.list_seat_states()
+
     def pause_seat(
         self,
         seat_id: str,
@@ -1070,9 +1182,24 @@ class TierPolicy:
         tier: str = ActionTier.TIER_B_HUMAN_CONFIRM.value,
         rule_id: str = "MANUAL_SEAT_PAUSE",
         decision: dict[str, Any] | None = None,
+        action_fingerprint: str = "",
+        consent_token: str = "",
+        human_decision: str = "",
+        stage_b_paused: bool = False,
+        receipt_id: str = "",
     ) -> SeatPauseState:
         """Pause a single seat without affecting any sibling seat."""
         sid = str(seat_id)
+        fp = action_fingerprint or compute_action_fingerprint(
+            sid,
+            str((decision or {}).get("action") or rule_id),
+            str((decision or {}).get("target") or ""),
+            str((decision or {}).get("surface") or "desktop"),
+            rule_id,
+            hard_wall_id,
+        )
+        token = consent_token or secrets.token_urlsafe(16)
+        rid = receipt_id or f"receipt-{uuid.uuid4().hex[:12]}"
         state = SeatPauseState(
             seat_id=sid,
             status="paused",
@@ -1082,21 +1209,73 @@ class TierPolicy:
             reason=reason,
             decision=dict(decision) if isinstance(decision, Mapping) else None,
             updated_at=time.time(),
+            action_fingerprint=fp,
+            consent_token=token,
+            human_decision=human_decision,
+            stage_b_paused=bool(stage_b_paused),
+            receipt_id=rid,
         )
         with self._lock:
             self._seat_states[sid] = state
+        self.persist_seat_states()
         return state
 
-    def resume_seat(self, seat_id: str) -> SeatPauseState:
-        """Resume a single paused seat without affecting any sibling seat."""
+    def resume_seat(
+        self,
+        seat_id: str,
+        *,
+        human_decision: str = "",
+        action_fingerprint: str = "",
+        consent_token: str = "",
+        receipt_id: str = "",
+    ) -> SeatPauseState:
+        """Resume a single paused seat with fail-closed consent validation."""
         sid = str(seat_id)
-        state = SeatPauseState(
-            seat_id=sid,
-            status="resumed",
-            updated_at=time.time(),
-        )
+        norm_decision = str(human_decision or "").strip().lower()
         with self._lock:
+            current = self._seat_states.get(sid)
+            if current is not None and current.stage_b_paused:
+                raise PermissionDeniedError(
+                    f"Seat '{sid}' is gated by Stage B (#5610) pause; auto-unpause or bypass is forbidden."
+                )
+            if current is not None and current.status == "paused":
+                if norm_decision not in _VALID_HUMAN_RESUME_DECISIONS:
+                    raise PermissionDeniedError(
+                        f"Seat '{sid}' resume rejected: explicit human decision (approve/approved/resume) required."
+                    )
+                if current.action_fingerprint and action_fingerprint != current.action_fingerprint:
+                    raise PermissionDeniedError(
+                        f"Seat '{sid}' resume rejected: action_fingerprint mismatch."
+                    )
+                if current.consent_token and (
+                    not consent_token
+                    or not hmac.compare_digest(str(consent_token), current.consent_token)
+                ):
+                    raise PermissionDeniedError(
+                        f"Seat '{sid}' resume rejected: missing or mismatched consent_token."
+                    )
+            elif current is not None and current.status == "resumed":
+                if current.action_fingerprint and action_fingerprint and action_fingerprint != current.action_fingerprint:
+                    raise PermissionDeniedError(
+                        f"Seat '{sid}' resume replay rejected: action_fingerprint mismatch."
+                    )
+                if current.consent_token and consent_token and not hmac.compare_digest(str(consent_token), current.consent_token):
+                    raise PermissionDeniedError(
+                        f"Seat '{sid}' resume replay rejected: consent_token mismatch."
+                    )
+                return current
+            state = SeatPauseState(
+                seat_id=sid,
+                status="resumed",
+                updated_at=time.time(),
+                action_fingerprint=action_fingerprint or (current.action_fingerprint if current else ""),
+                consent_token=consent_token or (current.consent_token if current else ""),
+                human_decision=norm_decision or "approved",
+                stage_b_paused=False,
+                receipt_id=receipt_id or (current.receipt_id if current else f"receipt-{uuid.uuid4().hex[:12]}"),
+            )
             self._seat_states[sid] = state
+        self.persist_seat_states()
         return state
 
     def abort_seat(self, seat_id: str, *, reason: str = "aborted") -> SeatPauseState:
@@ -1112,6 +1291,7 @@ class TierPolicy:
         )
         with self._lock:
             self._seat_states[sid] = state
+        self.persist_seat_states()
         return state
 
     def clear_seat_state(self, seat_id: str) -> None:
@@ -1120,6 +1300,7 @@ class TierPolicy:
         with self._lock:
             self._seat_states.pop(sid, None)
             self._seat_counts.pop(sid, None)
+        self.persist_seat_states()
 
     def _record(
         self,
@@ -1244,7 +1425,26 @@ class TierPolicy:
                         reason=decision.reason,
                         decision=decision.to_dict(),
                         updated_at=time.time(),
+                        action_fingerprint=compute_action_fingerprint(
+                            sid,
+                            decision.action,
+                            decision.target,
+                            decision.surface,
+                            decision.rule_id,
+                            decision.hard_wall_id,
+                        ),
+                        consent_token=secrets.token_urlsafe(16),
+                        stage_b_paused=bool(
+                            decision.rule_id == "STAGE_B_PAUSED"
+                            or (isinstance(context, Mapping) and context.get("stage_b_paused") is True)
+                        ),
+                        receipt_id=f"receipt-{uuid.uuid4().hex[:12]}",
                     )
+                    should_persist = True
+                else:
+                    should_persist = False
+            if should_persist:
+                self.persist_seat_states()
         return decision
 
     def _evaluate_core(
@@ -1597,12 +1797,14 @@ class SafetyWallGate:
         *,
         repo_root: Path | str = ".",
         kill_switch_path: Path | str | None = None,
+        consent_state_path: Path | str | None = None,
         allowlisted_origins: Iterable[str] = (),
         extra_local_hosts: Iterable[str] = (),
     ) -> None:
         self.policy = TierPolicy(
             repo_root=repo_root,
             kill_switch_path=kill_switch_path,
+            consent_state_path=consent_state_path,
             allowlisted_origins=allowlisted_origins,
             extra_local_hosts=extra_local_hosts,
         )
@@ -1644,6 +1846,11 @@ class SafetyWallGate:
         tier: str = ActionTier.TIER_B_HUMAN_CONFIRM.value,
         rule_id: str = "MANUAL_SEAT_PAUSE",
         decision: dict[str, Any] | None = None,
+        action_fingerprint: str = "",
+        consent_token: str = "",
+        human_decision: str = "",
+        stage_b_paused: bool = False,
+        receipt_id: str = "",
     ) -> SeatPauseState:
         return self.policy.pause_seat(
             seat_id,
@@ -1652,10 +1859,35 @@ class SafetyWallGate:
             tier=tier,
             rule_id=rule_id,
             decision=decision,
+            action_fingerprint=action_fingerprint,
+            consent_token=consent_token,
+            human_decision=human_decision,
+            stage_b_paused=stage_b_paused,
+            receipt_id=receipt_id,
         )
 
-    def resume_seat(self, seat_id: str) -> SeatPauseState:
-        return self.policy.resume_seat(seat_id)
+    def resume_seat(
+        self,
+        seat_id: str,
+        *,
+        human_decision: str = "",
+        action_fingerprint: str = "",
+        consent_token: str = "",
+        receipt_id: str = "",
+    ) -> SeatPauseState:
+        return self.policy.resume_seat(
+            seat_id,
+            human_decision=human_decision,
+            action_fingerprint=action_fingerprint,
+            consent_token=consent_token,
+            receipt_id=receipt_id,
+        )
+
+    def persist_seat_states(self) -> Path | None:
+        return self.policy.persist_seat_states()
+
+    def load_seat_states(self) -> dict[str, SeatPauseState]:
+        return self.policy.load_seat_states()
 
     def abort_seat(self, seat_id: str, *, reason: str = "aborted") -> SeatPauseState:
         return self.policy.abort_seat(seat_id, reason=reason)
@@ -2328,12 +2560,14 @@ __all__ = [
     "PrivatePathViolationError",
     "RetryableUIError",
     "SafetyWallGate",
+    "SeatPauseState",
     "StaleLocatorError",
     "TerminalUIError",
     "TierPolicy",
     "TransientUIError",
     "assert_hardware_input_only",
     "check_five_immutable_hard_walls",
+    "compute_action_fingerprint",
     "fence_untrusted_web_content",
     "is_budget_error",
     "is_fenced_web_content",

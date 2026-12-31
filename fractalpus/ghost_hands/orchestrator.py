@@ -68,6 +68,7 @@ class OrchestratorConfig:
     surface_kind: str = "native_windows_virtual_desktop"
     world_state_storage_dir: str | None = None
     world_state_db_path: str | None = None
+    consent_state_path: str | None = None
     allowlisted_origins: tuple[str, ...] = ()
     extra_local_hosts: tuple[str, ...] = ()
     capture_output_dir: str | None = None
@@ -152,6 +153,7 @@ class GhostHandsOrchestrator:
         self.repo_root = Path(self.config.repo_root)
         self.safety_gate = safety_walls.SafetyWallGate(
             repo_root=self.repo_root,
+            consent_state_path=self.config.consent_state_path,
             allowlisted_origins=self.config.allowlisted_origins,
             extra_local_hosts=self.config.extra_local_hosts,
         )
@@ -195,9 +197,23 @@ class GhostHandsOrchestrator:
         """Return the isolated Tier B / lifecycle state for ``seat_id``."""
         return self.safety_gate.get_seat_state(seat_id)
 
-    def resume_seat(self, seat_id: str) -> safety_walls.SeatPauseState:
+    def resume_seat(
+        self,
+        seat_id: str,
+        *,
+        human_decision: str = "",
+        action_fingerprint: str = "",
+        consent_token: str = "",
+        receipt_id: str = "",
+    ) -> safety_walls.SeatPauseState:
         """Resume a single paused seat without affecting sibling seats."""
-        return self.safety_gate.resume_seat(seat_id)
+        return self.safety_gate.resume_seat(
+            seat_id,
+            human_decision=human_decision,
+            action_fingerprint=action_fingerprint,
+            consent_token=consent_token,
+            receipt_id=receipt_id,
+        )
 
     def abort_seat(self, seat_id: str, *, reason: str = "aborted") -> safety_walls.SeatPauseState:
         """Abort a single seat without affecting sibling seats."""
@@ -341,8 +357,17 @@ class GhostHandsOrchestrator:
                 self.safety_gate.pause_seat(
                     seat_id,
                     reason=halt_reason,
+                    hard_wall_id=step_res.wall_triggered or "",
                     tier=halt_tier,
                     rule_id=halt_rule_id,
+                    action_fingerprint=safety_walls.compute_action_fingerprint(
+                        seat_id,
+                        spec.intent,
+                        target,
+                        surface,
+                        halt_rule_id,
+                        step_res.wall_triggered or "",
+                    ),
                 )
             elif step_res.success:
                 succeeded += 1

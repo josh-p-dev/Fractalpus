@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from fractalpus.world_fabric.dirty_tile_index import DirtyTileIndex
 from fractalpus.world_fabric.native_dirty_hash_bridge import (
     BACKEND_PYTHON,
     ENGINE_NAME,
@@ -87,3 +88,17 @@ def test_find_dirty_hash_binary_env_override(tmp_path: Path, monkeypatch) -> Non
     fake_bin.write_text("stub", encoding="utf-8")
     monkeypatch.setenv("FRACTALPUS_DIRTY_HASH_S0_BIN", str(fake_bin))
     assert find_dirty_hash_binary() == fake_bin
+
+
+def test_dirty_tile_index_diff_tile_digests_live_caller() -> None:
+    index = DirtyTileIndex()
+    prev = [{"tile_id": "0:0", "x": 0, "y": 0, "digest": "aaa"}]
+    curr = [
+        {"tile_id": "0:0", "x": 0, "y": 0, "digest": "bbb"},
+        {"tile_id": "1:0", "x": 1, "y": 0, "digest": "ccc"},
+    ]
+    resp = index.diff_tile_digests(prev, curr)
+    assert resp["ok"] is True
+    assert resp["engine"] == ENGINE_NAME
+    assert resp["changed_count"] == 2
+    assert resp["unchanged_count"] == 0

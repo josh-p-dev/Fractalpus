@@ -291,9 +291,11 @@ class DirtyTileIndex:
 
         self._tile_digests: dict[tuple[int, int], str] = {}
         self._frame_dims: tuple[int, int, int] | None = None
+        self._last_frame_digest: str | None = None
 
         self._frame_version = 0
         self._frames_processed = 0
+        self._duplicate_frames_skipped = 0
         self._dirty_tiles_total = 0
         self._clean_tiles_preserved = 0
         self._boxes_invalidated = 0
@@ -350,7 +352,7 @@ class DirtyTileIndex:
             )
 
         raw = bytes(frame_bytes)
-        new_digests = _hash_frame_tiles(raw, width, height, channels, self._tile_size)
+        frame_digest = hashlib.blake2b(raw, digest_size=16).hexdigest()
         new_dims = (width, height, channels)
 
         with self._lock:
@@ -366,6 +368,25 @@ class DirtyTileIndex:
             self._frames_processed += 1
             version = self._frame_version
             resolved_frame_id = frame_id if frame_id is not None else f"frame-{version}"
+
+            if self._frame_dims == new_dims and self._last_frame_digest == frame_digest:
+                self._duplicate_frames_skipped += 1
+                total_tiles = len(self._tile_digests)
+                self._clean_tiles_preserved += total_tiles
+                return FrameDiffResult(
+                    frame_id=resolved_frame_id,
+                    frame_version=version,
+                    width=width,
+                    height=height,
+                    tile_size=self._tile_size,
+                    total_tiles=total_tiles,
+                    dirty_tiles=(),
+                    clean_tiles_count=total_tiles,
+                    invalidated_box_ids=(),
+                    preserved_box_count=len(self._boxes),
+                )
+
+            new_digests = _hash_frame_tiles(raw, width, height, channels, self._tile_size)
 
             if self._frame_dims != new_dims:
                 dirty_list = sorted(new_digests.keys())
@@ -387,6 +408,7 @@ class DirtyTileIndex:
 
             self._tile_digests = new_digests
             self._frame_dims = new_dims
+            self._last_frame_digest = frame_digest
 
             total_tiles = len(new_digests)
             dirty_count = len(dirty_list)
@@ -634,6 +656,18 @@ class DirtyTileIndex:
                         raw_tile, digest_size=16
                     ).hexdigest()
             else:
+                if self._frame_dims == new_dims and self._last_frame_digest is not None:
+                    frame_digest = hashlib.blake2b(view, digest_size=16).hexdigest()
+                    if frame_digest == self._last_frame_digest:
+                        return FrameDelta(
+                            frame_version=self._frame_version,
+                            width=width,
+                            height=height,
+                            channels=channels,
+                            tile_size=self._tile_size,
+                            total_tiles=total_tiles,
+                            changed_tiles=(),
+                        )
                 digests = _hash_frame_tiles(
                     bytes(frame_bytes), width, height, channels, self._tile_size
                 )
@@ -798,6 +832,7 @@ class DirtyTileIndex:
         with self._lock:
             return {
                 "frames_processed": self._frames_processed,
+                "duplicate_frames_skipped": self._duplicate_frames_skipped,
                 "dirty_tiles_total": self._dirty_tiles_total,
                 "clean_tiles_preserved": self._clean_tiles_preserved,
                 "boxes_cached": len(self._boxes),

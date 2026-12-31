@@ -1,9 +1,21 @@
 namespace wal_dedup_s0
 
-pub fn test_wal_dedup_s0_version() -> bool {
-    smoke_check()
+test "wal_dedup_s0 smoke check" {
+    assert(smoke_check())
 }
 
-pub fn test_cli_live_entrypoint_dispatch() -> bool {
-    smoke_check()
+test "wal_dedup_s0 live entrypoint dispatch version" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let code = run_cli_args(["--version"])
+                assert(code == 0u8)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert(std.text.contains(out, "wal_dedup_s0 0.1.0"))
+            } catch {
+                std.sys.IoError { .. } => assert(false)
+                std.Malformed { .. } => assert(false)
+            }
+        }
+    }
 }

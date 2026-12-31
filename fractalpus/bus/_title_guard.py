@@ -9,6 +9,75 @@ from typing import Any
 _HEADING_RE = re.compile(r"^#{1,6}\s+")
 _RAW_MARKDOWN_RE = re.compile(r"^(?:#{1,6}\s+|[-*+]\s+|>\s+)")
 _WHITESPACE_RE = re.compile(r"\s+")
+_LEADING_TAGS_RE = re.compile(r"^((?:\[L[0-3]\](?:\[[^\]]+\])?\s*)+)", re.IGNORECASE)
+_DUP_PREFIX_RE = re.compile(
+    r"^(\[L[0-3]\](?:\[[^\]]+\])?)\s+\1(?=\s|$)",
+    re.IGNORECASE,
+)
+_SLOT_PREFIX_LEAK_RE = re.compile(
+    r"^(?:slot=[a-z0-9_-]+|(?:v\d+_)?l[0-3]_[a-z0-9_]+)\s*(?::|\u2014|\u2013|\||-)\s+(.+)$",
+    re.IGNORECASE,
+)
+_RAW_SLOT_SLUG_RE = re.compile(r"^(?:v\d+_)?l[0-3]_[a-z0-9_]+$")
+_ACRONYM_TOKEN_RE = re.compile(r"^(?:ux|ui|cli|api|pr|ci|gh|l[0-3])(?:\d+)?$", re.IGNORECASE)
+
+
+def _collapse_duplicate_prefixes(text: str) -> str:
+    """Collapse repeated leading [L#] or [L#][role] prefixes."""
+    out = text
+    while True:
+        updated = _DUP_PREFIX_RE.sub(r"\1", out)
+        if updated == out:
+            break
+        out = updated
+    return out
+
+
+def _humanize_slot_slug(slug: str) -> str:
+    """Convert an internal slot slug like v570_l1_ux_onboarding_5573 into a readable title."""
+    core = re.sub(r"^v\d+_", "", slug)
+    core = re.sub(r"^l[0-3]_", "", core)
+    issue_num = ""
+    m_issue = re.search(r"_(\d{3,5})$", core)
+    if m_issue:
+        issue_num = m_issue.group(1)
+        core = core[: m_issue.start()]
+    words: list[str] = []
+    for tok in core.split("_"):
+        if not tok:
+            continue
+        if _ACRONYM_TOKEN_RE.match(tok):
+            words.append(tok.upper())
+        else:
+            words.append(tok.capitalize())
+    human = " ".join(words).strip()
+    if issue_num:
+        return f"{human} (#{issue_num})" if human else f"(#{issue_num})"
+    return human or slug
+
+
+def _clean_slot_noise(text: str) -> str:
+    """Collapse duplicate [L#] prefixes and strip or humanize leaked internal slot slugs."""
+    if not text:
+        return text
+    out = _collapse_duplicate_prefixes(text)
+    prefix = ""
+    body = out
+    m_tags = _LEADING_TAGS_RE.match(out)
+    if m_tags:
+        prefix = m_tags.group(1).strip()
+        body = out[m_tags.end() :].strip()
+
+    if body:
+        m_leak = _SLOT_PREFIX_LEAK_RE.match(body)
+        if m_leak:
+            body = m_leak.group(1).strip()
+        elif _RAW_SLOT_SLUG_RE.match(body):
+            body = _humanize_slot_slug(body)
+
+    if prefix and body:
+        return f"{prefix} {body}"
+    return prefix or body
 
 
 def _emit_bus_decision_effect(
@@ -90,6 +159,8 @@ def sanitize_conversation_title(title: str, *, allow_empty: bool = False) -> str
         elif len(cleaned) >= 2 and cleaned.startswith("`") and cleaned.endswith("`"):
             cleaned = cleaned[1:-1].strip()
             changed = True
+
+    cleaned = _clean_slot_noise(cleaned)
 
     if not cleaned and not allow_empty:
         _emit_bus_decision_effect(

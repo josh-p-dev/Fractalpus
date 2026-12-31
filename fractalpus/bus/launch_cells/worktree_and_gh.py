@@ -334,6 +334,92 @@ def allocate_ghost_hands_lane_lease(
     }
 
 
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_EXCLUSION_CLAUSE_RE = re.compile(
+    r"\b(?:do\s+not\s+touch|hard\s+boundaries|strict\s+owned\s+files"
+    r"|non[-\s]?browser|no\s+browser|without\s+browser"
+    r"|no\s+gui|non[-\s]?gui|headless\s+only|cli[-\s]?only"
+    r"|no\s+desktop|not\s+a\s+gui)\b",
+    re.IGNORECASE,
+)
+_URL_OR_REPO_PATH_RE = re.compile(
+    r"(https?://\S+)|(?<![:/\w])(?:[\w.-]+/)+[\w.*?-]+"
+)
+_CLI_FLAG_RE = re.compile(r"(?<!\w)--[a-zA-Z0-9][a-zA-Z0-9_-]*")
+
+_EXPLICIT_GHOST_HANDS_RE = re.compile(r"\bghost[\s_-]+hands\b", re.IGNORECASE)
+_DESKTOP_APP_RE = re.compile(
+    r"\b(?:blender|reaper|photoshop|figma|obs|audacity|ableton|excel|powerpoint"
+    r"|keynote|premiere|after\s+effects|davinci|illustrator|gimp|inkscape"
+    r"|logic\s+pro|fl\s+studio|pro\s+tools|vscode|cursor|slack|discord"
+    r"|spotify|finder|explorer)\b",
+    re.IGNORECASE,
+)
+_DESKTOP_VERB_RE = re.compile(
+    r"\b(?:open(?:s|ed|ing)?|launch(?:es|ed|ing)?|click(?:s|ed|ing)?"
+    r"|drag(?:s|ged|ging)?|driv(?:e|es|ing)|automat(?:e|es|ed|ing)"
+    r"|render(?:s|ed|ing)?|record(?:s|ed|ing)?|captur(?:e|es|ed|ing)"
+    r"|typ(?:e|es|ed|ing)|press(?:es|ed|ing)?|hover(?:s|ed|ing)?"
+    r"|scroll(?:s|ed|ing)?)\b",
+    re.IGNORECASE,
+)
+_DESKTOP_TARGET_RE = re.compile(
+    r"\b(?:window|dialog|viewport|timeline|canvas|desktop|screen|gui|app"
+    r"|menu|button|toolbar)s?\b",
+    re.IGNORECASE,
+)
+_BROWSER_VERB_RE = re.compile(
+    r"\b(?:open(?:s|ed|ing)?|launch(?:es|ed|ing)?|navigat(?:e|es|ed|ing)"
+    r"|brows(?:e|es|ed|ing)|click(?:s|ed|ing)?|fill(?:s|ed|ing)?"
+    r"|submit(?:s|ted|ting)?|automat(?:e|es|ed|ing)|driv(?:e|es|ing)"
+    r"|inspect(?:s|ed|ing)?|verif(?:y|ies|ied|ying)|test(?:s|ed|ing)?"
+    r"|smoke[-\s]?test(?:s|ed|ing)?|captur(?:e|es|ed|ing)"
+    r"|screenshot(?:s|ted|ting)?|record(?:s|ed|ing)?|hover(?:s|ed|ing)?"
+    r"|scroll(?:s|ed|ing)?|render(?:s|ed|ing)?|check(?:s|ed|ing)?)\b",
+    re.IGNORECASE,
+)
+_BROWSER_TARGET_RE = re.compile(
+    r"(?:https?://|\b(?:chrome|chromium|edge|firefox|safari|browser"
+    r"|web\s+app|webapp|website|webpage|checkout|sign-?up|log-?in"
+    r"|form|ui|viewport|localhost|visual\s+qa|playwright|tab)s?\b)",
+    re.IGNORECASE,
+)
+
+
+def _strip_non_intent_text(text: str) -> str:
+    """Strip code blocks, exclusion clauses, repo paths/globs, and CLI flags before GUI intent classification."""
+    cleaned = _FENCED_CODE_RE.sub(" ", str(text or ""))
+    cleaned = _INLINE_CODE_RE.sub(" ", cleaned)
+
+    kept_lines: list[str] = []
+    for line in cleaned.splitlines():
+        clauses = re.split(r"(?<=[.!?])\s+|;\s+", line)
+        kept_clauses = [c for c in clauses if c.strip() and not _EXCLUSION_CLAUSE_RE.search(c)]
+        if kept_clauses:
+            kept_lines.append(" ".join(kept_clauses))
+    cleaned = "\n".join(kept_lines)
+
+    cleaned = _URL_OR_REPO_PATH_RE.sub(lambda m: m.group(1) or " ", cleaned)
+    cleaned = _CLI_FLAG_RE.sub(" ", cleaned)
+    return re.sub(r"[ \t]+", " ", cleaned).strip()
+
+
+def _has_genuine_gui_intent(sanitized_text: str, reflex: dict[str, Any]) -> bool:
+    """Require explicit Ghost Hands opt-in, a recognized desktop app, or an interactive verb+target pair."""
+    del reflex
+    text = str(sanitized_text or "").strip()
+    if not text:
+        return False
+    if _EXPLICIT_GHOST_HANDS_RE.search(text):
+        return True
+    if _DESKTOP_APP_RE.search(text):
+        return True
+    if _DESKTOP_VERB_RE.search(text) and _DESKTOP_TARGET_RE.search(text):
+        return True
+    return bool(_BROWSER_VERB_RE.search(text) and _BROWSER_TARGET_RE.search(text))
+
+
 def enrich_lane_with_ghost_hands_context(
     *,
     prompt_text: str,
@@ -352,10 +438,13 @@ def enrich_lane_with_ghost_hands_context(
             for part in (str(title or "").strip(), tag_text, str(prompt_text or "")[:800])
             if part
         )
-        if not combined.strip():
+        sanitized = _strip_non_intent_text(combined)
+        if not sanitized:
             return "", {}
-        reflex = classify_ghost_hands_intent(combined, use_s1=False)
+        reflex = classify_ghost_hands_intent(sanitized, use_s1=False)
         if not isinstance(reflex, dict) or not reflex.get("matched"):
+            return "", {}
+        if not _has_genuine_gui_intent(sanitized, reflex):
             return "", {}
         surface = str(reflex.get("surface") or "hybrid")
         reason = str(reflex.get("reason") or "")

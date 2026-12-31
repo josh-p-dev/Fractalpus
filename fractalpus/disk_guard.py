@@ -256,7 +256,43 @@ def check_disk_space(
     effective_block_gb = _parse_threshold(block_gb, env_map, _BLOCK_GB_ENV, DEFAULT_BLOCK_GB)
 
     target_path = Path(path)
-    checked_dir, usage = _probe_disk_usage(target_path)
+    recommended = resolve_shared_cargo_target_dir(env=env_map)
+    ops_hint = str(target_path)
+    remediation = [
+        f'Set CARGO_TARGET_DIR (PowerShell): {recommended["shell_exports"]["powershell"]}',
+        f'Set CARGO_TARGET_DIR (bash): {recommended["shell_exports"]["bash"]}',
+        f"python -B -m fractalpus.disk_guard reap --ops-root {ops_hint}",
+        "python -B -m fractalpus.worktree_ops",
+    ]
+    try:
+        checked_dir, usage = _probe_disk_usage(target_path)
+    except OSError as exc:
+        warning = (
+            f"Disk space probe failed ({type(exc).__name__}: {exc}) at {target_path}; "
+            "failing closed."
+        )
+        logger.warning("%s", warning)
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "status": "block",
+            "ok": False,
+            "blocked": True,
+            "bypassed": False,
+            "probe_error": f"{type(exc).__name__}: {exc}",
+            "warning": warning,
+            "path": str(target_path),
+            "checked_path": str(target_path),
+            "free_bytes": None,
+            "total_bytes": None,
+            "used_bytes": None,
+            "free_gb": None,
+            "warn_gb": effective_warn_gb,
+            "block_gb": effective_block_gb,
+            "recommended_cargo_target_dir": recommended,
+            "remediation": remediation,
+            "timestamp_utc": _utc_now_iso(),
+        }
+
     total_bytes = int(usage.total)
     used_bytes = int(usage.used)
     free_bytes = int(usage.free)
@@ -299,15 +335,6 @@ def check_disk_space(
         status = "ok"
         ok = True
 
-    recommended = resolve_shared_cargo_target_dir(env=env_map)
-    ops_hint = str(target_path)
-    remediation = [
-        f'Set CARGO_TARGET_DIR (PowerShell): {recommended["shell_exports"]["powershell"]}',
-        f'Set CARGO_TARGET_DIR (bash): {recommended["shell_exports"]["bash"]}',
-        f"python -B -m fractalpus.disk_guard reap --ops-root {ops_hint}",
-        "python -B -m fractalpus.worktree_ops",
-    ]
-
     return {
         "schema_version": SCHEMA_VERSION,
         "status": status,
@@ -337,8 +364,10 @@ def _is_link_or_reparse(path: Path) -> bool:
         return True
     try:
         st = os.lstat(path)
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        return True
     if stat.S_ISLNK(st.st_mode):
         return True
     attrs = getattr(st, "st_file_attributes", 0)
@@ -1359,9 +1388,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.json:
             print(json.dumps(result, indent=2))
         else:
+            free_gb = result["free_gb"]
+            free_str = "unknown" if free_gb is None else f"{free_gb:.2f}GB"
             print(
                 f"disk_guard check: status={result['status']} "
-                f"free={result['free_gb']:.2f}GB "
+                f"free={free_str} "
                 f"(warn={result['warn_gb']:.2f}GB block={result['block_gb']:.2f}GB) "
                 f"path={result['checked_path']}"
             )

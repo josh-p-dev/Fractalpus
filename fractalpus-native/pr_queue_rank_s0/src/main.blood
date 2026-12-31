@@ -1,0 +1,354 @@
+namespace pr_queue_rank_s0
+
+@derive(std.Json)
+pub struct RankPrInput {
+    pub pr_number: i64
+    pub priority: i64
+    pub age_seconds: i64
+    pub ci_green: bool
+    pub risk_score: i64
+    pub files: Vec<str>
+}
+
+@derive(std.Json)
+pub struct RankRequest {
+    pub prs: Vec<RankPrInput>
+}
+
+@derive(std.Json)
+pub struct DeferredRankPr {
+    pub pr_number: i64
+    pub overlap: Vec<str>
+}
+
+@derive(std.Json)
+pub struct RankResponse {
+    pub ok: bool
+    pub backend: str
+    pub ranked_order: Vec<i64>
+    pub selected: Vec<i64>
+    pub deferred: Vec<DeferredRankPr>
+    pub waves: Vec<Vec<i64>>
+    pub error: str
+    pub error_code: str
+}
+
+priv fn normalize_glob_bytes(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw {
+        if (b == 92u8) {
+            out.push(47u8)
+        } else {
+            out.push(b)
+        }
+    }
+    out
+}
+
+/// Returns true iff there exists a string matched by both glob patterns `a` and `b`.
+/// Supports exact paths as well as `*`, `**`, and `?` wildcards.
+pub fn globs_overlap(a: str, b: str) -> bool {
+    if (a == b) {
+        return true
+    }
+    let ab = normalize_glob_bytes(a)
+    let bb = normalize_glob_bytes(b)
+    let m = ab.len()
+    let n = bb.len()
+    let cols = n + 1
+    let dp: Vec<bool> = Vec.filled((m + 1) * cols, false)
+    dp[m * cols + n] = true
+
+    let i: u64 = m
+    loop {
+        let j: u64 = n
+        loop {
+            if (!(i == m && j == n)) {
+                let matched = false
+                if (i < m && ab[i] == 42u8) {
+                    if (dp[(i + 1) * cols + j]) {
+                        matched = true
+                    } else if (j < n && dp[i * cols + (j + 1)]) {
+                        matched = true
+                    }
+                }
+                if (!matched && j < n && bb[j] == 42u8) {
+                    if (dp[i * cols + (j + 1)]) {
+                        matched = true
+                    } else if (i < m && dp[(i + 1) * cols + j]) {
+                        matched = true
+                    }
+                }
+                if (!matched && i < m && j < n) {
+                    if (ab[i] == 63u8 || bb[j] == 63u8 || ab[i] == bb[j]) {
+                        matched = dp[(i + 1) * cols + (j + 1)]
+                    }
+                }
+                dp[i * cols + j] = matched
+            }
+            if (j == 0) {
+                break
+            }
+            j -= 1
+        }
+        if (i == 0) {
+            break
+        }
+        i -= 1
+    }
+
+    dp[0]
+}
+
+priv fn sort_unique_strings(items: Vec<str>) -> Vec<str> {
+    let n = items.len()
+    let work: Vec<str> = Vec.with_capacity(n)
+    for s in items {
+        work.push(s.clone())
+    }
+    let i: u64 = 1
+    while (i < work.len()) {
+        let key = work[i].clone()
+        let j = i
+        while (j > 0 && work[j - 1] > key) {
+            work[j] = work[j - 1].clone()
+            j -= 1
+        }
+        work[j] = key
+        i += 1
+    }
+    let out: Vec<str> = Vec.with_capacity(work.len())
+    for s in work {
+        if (out.len() == 0 || out[out.len() - 1] != s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn pr_comes_before(a: RankPrInput, b: RankPrInput) -> bool {
+    if (a.ci_green != b.ci_green) {
+        return a.ci_green
+    }
+    if (a.priority != b.priority) {
+        return a.priority > b.priority
+    }
+    if (a.risk_score != b.risk_score) {
+        return a.risk_score < b.risk_score
+    }
+    if (a.age_seconds != b.age_seconds) {
+        return a.age_seconds > b.age_seconds
+    }
+    a.pr_number < b.pr_number
+}
+
+priv fn files_conflict(a_files: Vec<str>, b_files: Vec<str>) -> bool {
+    for af in a_files {
+        for bf in b_files {
+            if (globs_overlap(af, bf)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn rank_pr_queue(req: RankRequest) -> RankResponse {
+    let n = req.prs.len()
+    let sorted_idx: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        sorted_idx.push(i)
+    }
+
+    let i: u64 = 1
+    while (i < n) {
+        let key_idx = sorted_idx[i]
+        let j = i
+        while (j > 0 && pr_comes_before(req.prs[key_idx], req.prs[sorted_idx[j - 1]])) {
+            sorted_idx[j] = sorted_idx[j - 1]
+            j -= 1
+        }
+        sorted_idx[j] = key_idx
+        i += 1
+    }
+
+    let ranked_order: Vec<i64> = Vec.with_capacity(n)
+    let waves: Vec<Vec<i64>> = []
+    let wave_files: Vec<Vec<str>> = []
+    let deferred_indices: Vec<u64> = []
+
+    for idx in sorted_idx {
+        let pr = req.prs[idx]
+        ranked_order.push(pr.pr_number)
+        let placed_wave: i64 = -1
+        let w: u64 = 0
+        while (w < waves.len()) {
+            if (!files_conflict(pr.files, wave_files[w])) {
+                placed_wave = w.to_i64()
+                break
+            }
+            w += 1
+        }
+        if (placed_wave >= 0) {
+            let pw = placed_wave.to_u64()
+            waves[pw].push(pr.pr_number)
+            for f in pr.files {
+                wave_files[pw].push(f.clone())
+            }
+            if (pw > 0) {
+                deferred_indices.push(idx)
+            }
+        } else {
+            let new_wave: Vec<i64> = [pr.pr_number]
+            waves.push(new_wave)
+            let new_files: Vec<str> = Vec.with_capacity(pr.files.len())
+            for f in pr.files {
+                new_files.push(f.clone())
+            }
+            wave_files.push(new_files)
+            if (waves.len() > 1) {
+                deferred_indices.push(idx)
+            }
+        }
+    }
+
+    let selected: Vec<i64> = []
+    if (waves.len() > 0) {
+        for pr_num in waves[0] {
+            selected.push(pr_num)
+        }
+    }
+
+    let deferred: Vec<DeferredRankPr> = []
+    if (wave_files.len() > 0) {
+        let wave0_files = wave_files[0]
+        for idx in deferred_indices {
+            let pr = req.prs[idx]
+            let raw_overlaps: Vec<str> = []
+            for f in pr.files {
+                let hit = for wf in wave0_files {
+                    if (globs_overlap(f, wf)) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if (hit) {
+                    raw_overlaps.push(f.clone())
+                }
+            }
+            deferred.push(DeferredRankPr {
+                pr_number: pr.pr_number
+                overlap: sort_unique_strings(raw_overlaps)
+            })
+        }
+    }
+
+    RankResponse {
+        ok: true
+        backend: "blood_s0"
+        ranked_order: ranked_order
+        selected: selected
+        deferred: deferred
+        waves: waves
+        error: ""
+        error_code: ""
+    }
+}
+
+priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (!input_path.is_empty()) {
+        let text = std.sys.Fs.read_text(input_path) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    } else {
+        let buf = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut buf)?
+        let text = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = if (args.len() > 0) { args[0].clone() } else { "--version" }
+    if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+        std.sys.Stdio.write_out("pr_queue_rank_s0 0.1.0\n")?
+        return 0
+    }
+
+    let input_path = ""
+    let i: u64 = 1
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--input" && i + 1 < args.len()) {
+            input_path = args[i + 1].clone()
+            i += 1
+        }
+        i += 1
+    }
+
+    if (cmd == "rank") {
+        let raw_opt = read_input_json(input_path)?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<RankRequest>(raw_json) catch {
+                std.json.Bad { .. } => {
+                    let err_out = std.json.encode(RankResponse {
+                        ok: false
+                        backend: "blood_s0"
+                        ranked_order: []
+                        selected: []
+                        deferred: []
+                        waves: []
+                        error: "failed to decode RankRequest JSON"
+                        error_code: "INVALID_JSON"
+                    })
+                    std.sys.Stdio.write_out(err_out)?
+                    std.sys.Stdio.write_out("\n")?
+                    return 1
+                }
+            }
+            let resp = rank_pr_queue(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.ok) { 0 } else { 1 }
+        } else {
+            let err_out = std.json.encode(RankResponse {
+                ok: false
+                backend: "blood_s0"
+                ranked_order: []
+                selected: []
+                deferred: []
+                waves: []
+                error: "failed to read input"
+                error_code: "IO_ERROR"
+            })
+            std.sys.Stdio.write_out(err_out)?
+            std.sys.Stdio.write_out("\n")?
+            1
+        }
+    } else {
+        std.sys.Stdio.write_out("unknown subcommand\n")?
+        1
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

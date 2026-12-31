@@ -1,0 +1,189 @@
+namespace yield_gate_s0
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub ok: bool
+    pub crate: str
+    pub version: str
+    pub capabilities: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct YieldGateInput {
+    pub human_input_age_ms: i64
+    pub yield_threshold_ms: i64
+    pub emergency_stop: bool
+    pub tier_b_wall: bool
+    pub auth_wall: bool
+    pub payment_wall: bool
+    pub mfa_wall: bool
+    pub lease_active: bool
+    pub action_class: str
+}
+
+@derive(std.Json)
+priv struct YieldGateVerdict {
+    pub ok: bool
+    pub backend: str
+    pub verdict: str
+    pub reason_codes: Vec<str>
+    pub allow: bool
+    pub human_input_age_ms: i64
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn evaluate_yield_gate(inp: YieldGateInput) -> YieldGateVerdict {
+    let reasons: Vec<str> = Vec.new()
+    let verdict = "allow"
+    let threshold = if inp.yield_threshold_ms > 0 { inp.yield_threshold_ms } else { 2000i64 }
+
+    if inp.emergency_stop {
+        verdict = "pause"
+        reasons.push("EMERGENCY_STOP")
+    }
+    if inp.payment_wall {
+        verdict = "pause"
+        reasons.push("PAYMENT_WALL")
+    }
+    if inp.mfa_wall {
+        verdict = "pause"
+        reasons.push("MFA_WALL")
+    }
+    if inp.auth_wall {
+        verdict = "pause"
+        reasons.push("AUTH_WALL")
+    }
+    if inp.tier_b_wall || inp.action_class == "tier_b" {
+        verdict = "pause"
+        reasons.push("TIER_B_WALL")
+    }
+    if inp.human_input_age_ms >= 0i64 && inp.human_input_age_ms < threshold {
+        if verdict != "pause" {
+            verdict = "yield"
+        }
+        reasons.push("RECENT_HUMAN_INPUT")
+    }
+    if !inp.lease_active && (inp.action_class == "input" || inp.action_class == "hardware" || inp.action_class == "write") {
+        if verdict == "allow" {
+            verdict = "yield"
+        }
+        reasons.push("LEASE_INACTIVE")
+    }
+    if reasons.is_empty() {
+        reasons.push("CLEAR")
+    }
+
+    let is_allow = verdict == "allow"
+    YieldGateVerdict {
+        ok: true,
+        backend: "native_blood_s0",
+        verdict: verdict,
+        reason_codes: reasons,
+        allow: is_allow,
+        human_input_age_ms: inp.human_input_age_ms,
+    }
+}
+
+priv fn fail_safe_yield_json(code: str) -> str {
+    let reasons: Vec<str> = Vec.new()
+    reasons.push(code.clone())
+    std.json.encode(YieldGateVerdict {
+        ok: false,
+        backend: "native_blood_s0",
+        verdict: "yield",
+        reason_codes: reasons,
+        allow: false,
+        human_input_age_ms: -1i64,
+    })
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.write_out("usage: yield_gate_s0 <--version|health|--health|eval>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("yield_gate_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if cmd == "health" || cmd == "--health" {
+        let out = std.json.encode(HealthResponse {
+            ok: true,
+            crate: "yield_gate_s0",
+            version: "0.1.0",
+            capabilities: ["yield_gate_eval"],
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if cmd == "eval" {
+        let raw_opt = read_stdin_text()?
+        if raw_opt is .Some(raw_json) {
+            if raw_json.trim().is_empty() {
+                let out = fail_safe_yield_json("EMPTY_INPUT")
+                std.sys.Stdio.write_out("$out\n")?
+                return 1u8
+            }
+            let parsed = std.json.decode<YieldGateInput>(raw_json) catch {
+                _ => {
+                    let out = fail_safe_yield_json("MALFORMED_INPUT")
+                    std.sys.Stdio.write_out("$out\n")?
+                    return 1u8
+                }
+            }
+            let out = std.json.encode(evaluate_yield_gate(parsed))
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            let out = fail_safe_yield_json("STDIN_READ_ERROR")
+            std.sys.Stdio.write_out("$out\n")?
+            1u8
+        }
+    } else {
+        let out = std.json.encode(ErrorResponse {
+            ok: false,
+            error: "unknown_command",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        2u8
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn test_cli_live_entrypoint() -> u8 needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.new()
+    args.push("--version")
+    run_cli_args(args.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

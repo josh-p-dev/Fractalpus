@@ -164,17 +164,31 @@ def test_github_human_docs_have_zero_canonical_slash_links_and_use_clean_cmds() 
     for path in _github_human_doc_paths():
         rel = path.relative_to(REPO_ROOT).as_posix()
         text = path.read_text(encoding="utf-8")
-        for lineno, line in enumerate(text.splitlines(), start=1):
+        lines = text.splitlines()
+
+        prompt_line_nums: set[int] = set()
+        if path.suffix.lower() == ".md":
+            for start_line, body in _iter_prompt_blocks(text):
+                for offset in range(1, len(body.splitlines()) + 1):
+                    prompt_line_nums.add(start_line + offset)
+
+        for lineno, line in enumerate(lines, start=1):
+            if lineno in prompt_line_nums:
+                continue
             for match in CANONICAL_LINK_RE.finditer(line):
                 violations.append(
-                    f"{rel}:{lineno}: broken GitHub link {match.group(0)!r} (use /{match.group(1)})"
+                    f"{rel}:{lineno}: broken GitHub link {match.group(0)!r} outside prompt fence (use /{match.group(1)})"
                 )
-        if BARE_PROMPT_CMD_RE.search(text):
+        outside_text = "\n".join(
+            line for lineno, line in enumerate(lines, start=1) if lineno not in prompt_line_nums
+        )
+        if BARE_PROMPT_CMD_RE.search(outside_text):
             clean_cmd_hits += 1
 
     assert clean_cmd_hits >= 1, "Expected clean /cmd references in GitHub human docs"
     assert not violations, (
-        "Found [cmd](slashCommand;cmd) links in GitHub human docs:\n" + "\n".join(violations)
+        "Found [cmd](slashCommand;cmd) links outside prompt fences in GitHub human docs:\n"
+        + "\n".join(violations)
     )
 
 
@@ -231,27 +245,25 @@ def test_readme_text_prompt_blocks_are_wrapped_to_86_chars_and_step1_has_no_prei
 
 def test_readme_start_here_prompts_use_clean_cmds_and_zero_broken_slash_links() -> None:
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    start_here_match = re.search(
-        r"^##\s+.*Start Here.*$", readme_text, flags=re.MULTILINE | re.IGNORECASE
-    )
-    assert start_here_match is not None, "README.md must contain a Start Here section"
+    blocks = _iter_prompt_blocks(readme_text)
+    assert blocks, "Expected copy-paste prompt blocks in README.md"
 
-    rest = readme_text[start_here_match.start() :]
-    next_h2 = re.search(r"^##\s+", rest[len(start_here_match.group(0)) :], flags=re.MULTILINE)
-    section_text = (
-        rest[: len(start_here_match.group(0)) + next_h2.start()] if next_h2 is not None else rest
-    )
-
-    blocks = _iter_prompt_blocks(section_text)
-    assert blocks, "Expected copy-paste prompt blocks in README.md Start Here section"
-
-    broken_links: list[str] = []
+    bare_violations: list[str] = []
+    canonical_count = 0
     for start_line, body in blocks:
-        for match in CANONICAL_LINK_RE.finditer(body):
-            broken_links.append(
-                f"README.md Start Here (block +{start_line}): {match.group(0)!r}"
-            )
-    assert not broken_links, (
-        "Found broken [cmd](slashCommand;cmd) links in README.md Start Here prompts:\n"
-        + "\n".join(broken_links)
+        canonical_count += len(CANONICAL_LINK_RE.findall(body))
+        masked = CANONICAL_LINK_RE.sub(lambda m: " " * len(m.group(0)), body)
+        masked = re.sub(r"https?://\S+", lambda m: " " * len(m.group(0)), masked)
+        for offset, line in enumerate(masked.splitlines(), start=1):
+            for match in BARE_PROMPT_CMD_RE.finditer(line):
+                bare_violations.append(
+                    f"README.md:{start_line + offset}: bare {match.group(0)!r} inside copy-paste prompt block"
+                )
+
+    assert not bare_violations, (
+        "Found bare /cmd references inside README.md copy-paste prompt blocks:\n"
+        + "\n".join(bare_violations)
+    )
+    assert canonical_count >= 15, (
+        f"Expected >= 15 canonical [cmd](slashCommand;cmd) links across README.md prompt blocks, got {canonical_count}"
     )

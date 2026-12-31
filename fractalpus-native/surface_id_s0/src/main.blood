@@ -206,7 +206,7 @@ priv fn u64_to_hex16(val: u64) -> str {
     let shift: u64 = 60u64
     let i: u64 = 0u64
     while i < 16u64 {
-        let nibble = ((val >> shift) & 15u64) as u8
+        let nibble = ((val >> shift) & 15u64).to_u8()
         out.push(hex_digit(nibble))
         if shift >= 4u64 {
             shift -= 4u64
@@ -227,7 +227,7 @@ pub fn fnv1a_64_hex(data: str) -> str {
     let prime: u64 = 1099511628211u64
     let i: u64 = 0u64
     while i < n {
-        hash = hash ^ (bytes[i] as u64)
+        hash = hash ^ bytes[i].to_u64()
         hash = hash * prime
         i += 1u64
     }

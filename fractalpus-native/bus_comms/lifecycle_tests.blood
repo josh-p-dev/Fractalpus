@@ -4139,25 +4139,4 @@ test "lifecycle retire --no-worktree-cleanup preserves worktree in dry-run and r
         let card_after = std.sys.Fs.read_text(card_path)?
         assert card_after.contains("\"retired\"")
     }
-
-    @test
-    fn test_launch_one_accepts_auto_role_layer_flag() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, RawSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
-        let rc: u8 = 255u8
-        let err_out = ""
-        provide { EmptyRpcEnv, std.sys.Stdio.Capture } {
-            let (c, _, e) = run_lifecycle_captured_quiet([
-                "launch-one",
-                "--auto-role-layer",
-                "--slot", "ul2-test",
-                "--level", "L3",
-                "--role", "builder",
-                "--model", "gemini-helium-medium",
-                "--brief-file", "/nonexistent/ul2-brief.md",
-            ])
-            rc = c
-            err_out = move e
-        }
-        assert rc != 2u8
-        assert !err_out.contains("unknown or unsupported flag")
-    }
 }

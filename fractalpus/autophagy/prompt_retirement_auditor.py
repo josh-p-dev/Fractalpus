@@ -18,6 +18,7 @@ import json
 import math
 import posixpath
 import re
+import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -93,6 +94,7 @@ __all__ = [
     "classify_pillar4_retirement",
     "detect_canonical_version",
     "estimate_tokens",
+    "get_last_s0_receipts",
     "scan_duplicate_prose_rules",
     "scan_expired_reason_expiry_rules",
     "scan_gate_backed_prose_reminders",
@@ -528,6 +530,27 @@ def estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 3) // 4)
 
 
+_LAST_S0_RECEIPTS: dict[str, dict[str, Any]] = {}
+
+
+def get_last_s0_receipts() -> dict[str, dict[str, Any]]:
+    """Return a copy of the latest native S0 / fallback receipt metadata."""
+    return {k: dict(v) for k, v in _LAST_S0_RECEIPTS.items()}
+
+
+def _read_text_cached(path: Path, file_cache: dict[Path, str] | None) -> str | None:
+    """Read UTF-8 text from *path*, reusing *file_cache* when provided."""
+    if file_cache is not None and path in file_cache:
+        return file_cache[path]
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if file_cache is not None:
+        file_cache[path] = text
+    return text
+
+
 def sha256_canonical(payload: Any) -> str:
     """Compute SHA-256 hex digest of canonically serialized JSON payload."""
     canonical = json.dumps(
@@ -537,7 +560,32 @@ def sha256_canonical(payload: Any) -> str:
         ensure_ascii=False,
         default=str,
     )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    t0 = time.perf_counter()
+    backend = "python_fallback"
+    used_native = False
+    fallback_reason = ""
+    try:
+        from fractalpus.merkle_provenance.native_digest_bridge import digest_text
+
+        resp = digest_text(canonical)
+        digest = str(resp["sha256"])
+        backend = str(resp.get("backend") or "python_fallback")
+        used_native = bool(resp.get("used_native", False))
+        if not used_native:
+            fallback_reason = str(resp.get("fallback_reason") or "native_unavailable")
+    except (ImportError, KeyError, OSError, TypeError, ValueError, RuntimeError) as exc:
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        backend = "python_fallback"
+        used_native = False
+        fallback_reason = f"{type(exc).__name__}: {exc}"
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+    _LAST_S0_RECEIPTS["sha256_canonical"] = {
+        "backend": backend,
+        "used_native": used_native,
+        "fallback_reason": fallback_reason,
+        "elapsed_ms": elapsed_ms,
+    }
+    return digest
 
 
 def detect_canonical_version(repo_root: Path | str) -> str:
@@ -1144,6 +1192,7 @@ def scan_duplicate_prose_rules(
     *,
     scan_dirs: Sequence[str] = PROMPT_SCAN_DIRS,
     min_rule_chars: int = 40,
+    _file_cache: dict[Path, str] | None = None,
 ) -> list[PromptAuditFinding]:
     """Scan markdown prompt surfaces for cross-file exact or normalized duplicate rules."""
     root = _validate_repo_root(repo_root)
@@ -1152,9 +1201,8 @@ def scan_duplicate_prose_rules(
 
     for md_path in _iter_markdown_files(root, scan_dirs):
         rel = _rel_posix(md_path, root)
-        try:
-            text = md_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        text = _read_text_cached(md_path, _file_cache)
+        if text is None:
             continue
         for line_no, raw_line in _iter_prose_lines(text):
             stripped = raw_line.strip()
@@ -1252,6 +1300,7 @@ def scan_stale_version_references(
     *,
     canonical_version: str | None = None,
     scan_dirs: Sequence[str] = PROMPT_SCAN_DIRS,
+    _file_cache: dict[Path, str] | None = None,
 ) -> list[PromptAuditFinding]:
     """Scan prompt surfaces for stale version references older than canonical major."""
     root = _validate_repo_root(repo_root)
@@ -1264,9 +1313,8 @@ def scan_stale_version_references(
     findings: list[PromptAuditFinding] = []
     for md_path in _iter_markdown_files(root, scan_dirs):
         rel = _rel_posix(md_path, root)
-        try:
-            text = md_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        text = _read_text_cached(md_path, _file_cache)
+        if text is None:
             continue
         protected, _ = _is_path_immutable_safe(rel, root)
         for line_no, raw_line in _iter_prose_lines(text):
@@ -1447,6 +1495,7 @@ def scan_gate_backed_prose_reminders(
     repo_root: Path | str,
     *,
     scan_dirs: Sequence[str] = PROMPT_SCAN_DIRS,
+    _file_cache: dict[Path, str] | None = None,
 ) -> list[PromptAuditFinding]:
     """Identify prose reminders backed by an actually present deterministic hook/guard."""
     root = _validate_repo_root(repo_root)
@@ -1457,9 +1506,8 @@ def scan_gate_backed_prose_reminders(
     findings: list[PromptAuditFinding] = []
     for md_path in _iter_markdown_files(root, scan_dirs):
         rel = _rel_posix(md_path, root)
-        try:
-            text = md_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        text = _read_text_cached(md_path, _file_cache)
+        if text is None:
             continue
         protected, _ = _is_path_immutable_safe(rel, root)
         for line_no, raw_line in _iter_prose_lines(text):
@@ -1574,6 +1622,7 @@ def scan_expired_reason_expiry_rules(
     *,
     scan_dirs: Sequence[str] = PROMPT_SCAN_DIRS,
     now_utc: datetime | None = None,
+    _file_cache: dict[Path, str] | None = None,
 ) -> list[PromptAuditFinding]:
     """Scan markdown prompt/rule surfaces for expired Reason+Expiry annotations."""
     root = _validate_repo_root(repo_root)
@@ -1587,9 +1636,8 @@ def scan_expired_reason_expiry_rules(
     findings: list[PromptAuditFinding] = []
     for md_path in _iter_markdown_files(root, scan_dirs):
         rel = _rel_posix(md_path, root)
-        try:
-            text = md_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        text = _read_text_cached(md_path, _file_cache)
+        if text is None:
             continue
         protected, _ = _is_path_immutable_safe(rel, root)
         lines = text.splitlines()
@@ -1895,13 +1943,23 @@ def audit_prompt_retirement(
     canon = (canonical_version or detect_canonical_version(root)).strip().lstrip("vV")
     files_scanned = len(_iter_markdown_files(root, scan_dirs))
 
-    dup_findings = scan_duplicate_prose_rules(root, scan_dirs=scan_dirs)
+    file_cache: dict[Path, str] = {}
+    dup_findings = scan_duplicate_prose_rules(
+        root,
+        scan_dirs=scan_dirs,
+        _file_cache=file_cache,
+    )
     ver_findings = scan_stale_version_references(
         root,
         canonical_version=canon,
         scan_dirs=scan_dirs,
+        _file_cache=file_cache,
     )
-    gate_findings = scan_gate_backed_prose_reminders(root, scan_dirs=scan_dirs)
+    gate_findings = scan_gate_backed_prose_reminders(
+        root,
+        scan_dirs=scan_dirs,
+        _file_cache=file_cache,
+    )
 
     findings = sorted(
         [*dup_findings, *ver_findings, *gate_findings],

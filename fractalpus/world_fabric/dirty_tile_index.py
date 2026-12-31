@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from fractalpus.world_fabric.native_dirty_hash_bridge import compute_dirty_hash_delta
+from fractalpus.world_fabric.native_hwnd_bounds_bridge import canonicalize_hwnd_bounds
 from fractalpus.world_fabric.native_tile_cohere_bridge import check_tile_coherence
 
 VALID_SOURCES: frozenset[str] = frozenset({"uia", "som", "jev"})
@@ -781,3 +782,7 @@ class DirtyTileIndex:
     ) -> dict[str, Any]:
         """Compute a dirty-tile delta digest via the native S0 bridge (with Python fallback)."""
         return compute_dirty_hash_delta(previous, current)
+
+def canonicalize_window_rect(rect: dict[str, Any]) -> dict[str, Any]:
+    """Canonicalize a raw HWND rectangle via ``hwnd_bounds_s0`` (read-only)."""
+    return canonicalize_hwnd_bounds(rect)

@@ -24,6 +24,7 @@ import json
 import os
 import struct
 import sys
+import time
 import urllib.error
 import urllib.request
 import zlib
@@ -32,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
+from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT, HOSTED_JEV_MODEL_ID
 from fractalpus.ghost_hands.seat_runtime import (
     CanonLawViolationError,
     CapturedFrame,
@@ -72,7 +73,10 @@ _FORBIDDEN_AX_FLAGS: frozenset[str] = frozenset(
         "set_text",
     }
 )
-_DEFAULT_JEV_ENDPOINT = "https://api.jev.ai/v1/ground"
+_DEFAULT_JEV_ENDPOINT = HOSTED_JEV_ENDPOINT
+_JEV_MIN_SIDE = 280
+_JEV_MAX_SIDE = 1568
+_JEV_INPUT_USD_PER_1M = 0.021
 
 __all__ = [
     "AxElement",
@@ -89,7 +93,9 @@ __all__ = [
     "extract_readonly_ax_elements",
     "ground_with_hosted_jev",
     "main",
+    "prepare_png_for_jev_vision",
     "redact_sensitive_regions",
+    "unmap_jev_box_to_px",
 ]
 
 
@@ -540,6 +546,146 @@ def compute_pixel_delta(before_png: bytes, after_png: bytes) -> PixelDeltaResult
     )
 
 
+def _resize_pixels_pillow(
+    pixels: bytearray,
+    orig_w: int,
+    orig_h: int,
+    new_w: int,
+    new_h: int,
+    channels: int,
+) -> bytearray | None:
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    mode = "RGBA" if channels == 4 else "RGB"
+    try:
+        with Image.frombytes(mode, (orig_w, orig_h), bytes(pixels)) as img:
+            resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            return bytearray(resized.tobytes())
+    except (OSError, ValueError):
+        return None
+
+
+def _resize_pixels_nearest(
+    pixels: bytearray,
+    orig_w: int,
+    orig_h: int,
+    new_w: int,
+    new_h: int,
+    channels: int,
+) -> bytearray:
+    out = bytearray(new_w * new_h * channels)
+    src_stride = orig_w * channels
+    dst_stride = new_w * channels
+    for y in range(new_h):
+        src_y = min(orig_h - 1, int(y * orig_h / new_h))
+        src_row = src_y * src_stride
+        dst_row = y * dst_stride
+        for x in range(new_w):
+            src_x = min(orig_w - 1, int(x * orig_w / new_w))
+            si = src_row + src_x * channels
+            di = dst_row + x * channels
+            out[di : di + channels] = pixels[si : si + channels]
+    return out
+
+
+def prepare_png_for_jev_vision(
+    png_bytes: bytes,
+) -> tuple[bytes, tuple[float, float, float, float], tuple[int, int]]:
+    """Resize/pad a PNG to satisfy Jev Vision's inclusive ``[280, 1568]`` px bounds.
+
+    Returns ``(prepared_png_bytes, content_frame, orig_size)`` where
+    ``content_frame = (fx, fy, fw, fh)`` is the normalized rectangle in
+    ``[0.0, 1.0]`` occupied by the original content inside the prepared image.
+    """
+    orig_w, orig_h, channels, pixels = decode_png(png_bytes)
+    cur_w, cur_h = orig_w, orig_h
+    cur_pixels = pixels
+    modified = False
+
+    if max(orig_w, orig_h) > _JEV_MAX_SIDE:
+        scale = _JEV_MAX_SIDE / float(max(orig_w, orig_h))
+        cur_w = max(1, min(_JEV_MAX_SIDE, round(orig_w * scale)))
+        cur_h = max(1, min(_JEV_MAX_SIDE, round(orig_h * scale)))
+        resized = _resize_pixels_pillow(pixels, orig_w, orig_h, cur_w, cur_h, channels)
+        if resized is None:
+            resized = _resize_pixels_nearest(pixels, orig_w, orig_h, cur_w, cur_h, channels)
+        cur_pixels = resized
+        modified = True
+
+    pad_left = 0
+    pad_top = 0
+    canvas_w = cur_w
+    canvas_h = cur_h
+
+    if min(cur_w, cur_h) < _JEV_MIN_SIDE:
+        canvas_w = max(cur_w, _JEV_MIN_SIDE)
+        canvas_h = max(cur_h, _JEV_MIN_SIDE)
+        pad_left = (canvas_w - cur_w) // 2
+        pad_top = (canvas_h - cur_h) // 2
+        if channels == 4:
+            canvas = bytearray(b"\x00\x00\x00\xff" * (canvas_w * canvas_h))
+        else:
+            canvas = bytearray(canvas_w * canvas_h * channels)
+        src_stride = cur_w * channels
+        dst_stride = canvas_w * channels
+        left_offset = pad_left * channels
+        for y in range(cur_h):
+            src_start = y * src_stride
+            dst_start = (pad_top + y) * dst_stride + left_offset
+            canvas[dst_start : dst_start + src_stride] = cur_pixels[
+                src_start : src_start + src_stride
+            ]
+        cur_pixels = canvas
+        modified = True
+
+    content_frame = (
+        pad_left / canvas_w,
+        pad_top / canvas_h,
+        cur_w / canvas_w,
+        cur_h / canvas_h,
+    )
+    prepared_png = (
+        encode_png(canvas_w, canvas_h, bytes(cur_pixels), channels=channels)
+        if modified
+        else bytes(png_bytes)
+    )
+    return prepared_png, content_frame, (orig_w, orig_h)
+
+
+def _clamp01(value: float) -> float:
+    return max(0.0, min(1.0, value))
+
+
+def unmap_jev_box_to_px(
+    box: dict[str, Any],
+    content_frame: tuple[float, float, float, float],
+    orig_size: tuple[int, int],
+) -> tuple[int, int, int, int]:
+    """Unmap a normalized TypeSafe ``{top, bottom, left, right}`` box to ``(x, y, w, h)`` px."""
+    fx, fy, fw, fh = content_frame
+    orig_w, orig_h = orig_size
+    if fw <= 0.0 or fh <= 0.0 or orig_w <= 0 or orig_h <= 0:
+        return (0, 0, 0, 0)
+
+    norm_left = _clamp01((_clamp01(float(box["left"])) - fx) / fw)
+    norm_right = _clamp01((_clamp01(float(box["right"])) - fx) / fw)
+    norm_top = _clamp01((_clamp01(float(box["top"])) - fy) / fh)
+    norm_bottom = _clamp01((_clamp01(float(box["bottom"])) - fy) / fh)
+
+    if norm_right < norm_left:
+        norm_left, norm_right = norm_right, norm_left
+    if norm_bottom < norm_top:
+        norm_top, norm_bottom = norm_bottom, norm_top
+
+    x1 = max(0, min(orig_w, round(norm_left * orig_w)))
+    y1 = max(0, min(orig_h, round(norm_top * orig_h)))
+    x2 = max(0, min(orig_w, round(norm_right * orig_w)))
+    y2 = max(0, min(orig_h, round(norm_bottom * orig_h)))
+    return (x1, y1, max(0, x2 - x1), max(0, y2 - y1))
+
+
 @dataclass(frozen=True)
 class JevGroundingReceipt:
     """Honest receipt for a hosted Jev Vision grounding call."""
@@ -553,6 +699,13 @@ class JevGroundingReceipt:
     target_mark_id: int | None
     confidence: float
     raw_response: dict[str, Any] = field(default_factory=dict)
+    call_id: str = ""
+    latency_ms: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    noul_probability: float = 0.0
+    target_bbox_px: tuple[int, int, int, int] | None = None
 
 
 def _default_jev_transport(
@@ -561,22 +714,38 @@ def _default_jev_transport(
     api_key: str,
     endpoint: str = _DEFAULT_JEV_ENDPOINT,
 ) -> dict[str, Any]:
-    body = json.dumps(payload).encode("utf-8")
+    if "assets" in payload and "questions" in payload:
+        wire_payload = {
+            k: payload[k] for k in ("model", "state", "assets", "questions") if k in payload
+        }
+    else:
+        wire_payload = payload
+
+    body = json.dumps(wire_payload).encode("utf-8")
     req = urllib.request.Request(
         endpoint,
         data=body,
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
+            "TypeSafe-Danger-Zone-Images": "true",
         },
         method="POST",
     )
+    t0 = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw_text = resp.read().decode("utf-8")
+            request_id = resp.headers.get("x-typesafe-request-id", "")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(f"Hosted Jev API HTTP {exc.code}: {detail}") from exc
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    parsed = json.loads(raw_text)
+    if isinstance(parsed, dict):
+        parsed["_call_id"] = request_id
+        parsed["_latency_ms"] = latency_ms
+    return parsed
 
 
 def ground_with_hosted_jev(
@@ -596,10 +765,43 @@ def ground_with_hosted_jev(
     """
     redacted_png = redact_sensitive_regions(frame.png_bytes, sensitive_regions)
     redacted_sha = hashlib.sha256(redacted_png).hexdigest()
+    prepared_png, content_frame, orig_size = prepare_png_for_jev_vision(redacted_png)
+    prepared_b64 = base64.b64encode(prepared_png).decode("ascii")
     som = build_som_index(frame, ax_elements) if ax_elements else None
 
-    payload: dict[str, Any] = {
+    typesafe_body: dict[str, Any] = {
         "model": MODEL_SLUG_JEV_1_16_0,
+        "state": {
+            "screenshot": "<img:screen>",
+            "prompt": prompt,
+            "width": frame.width,
+            "height": frame.height,
+        },
+        "assets": {
+            "<img:screen>": {
+                "type": "image",
+                "format": "png",
+                "data_base64": prepared_b64,
+            }
+        },
+        "questions": {
+            "present": {
+                "type": "noul",
+                "instructions": f"Is the UI target '{prompt}' visible in `screenshot`?",
+                "criteria": {
+                    "true": f"The UI target '{prompt}' is visible in the screenshot",
+                    "false": f"The UI target '{prompt}' is not visible in the screenshot",
+                },
+            },
+            "locate": {
+                "type": "box",
+                "instructions": f"Locate the UI target '{prompt}' in `screenshot`.",
+            },
+        },
+    }
+
+    payload: dict[str, Any] = {
+        **typesafe_body,
         "prompt": prompt,
         "image_png_b64": base64.b64encode(redacted_png).decode("ascii"),
         "frame_sha256": frame.frame_sha256,
@@ -619,6 +821,7 @@ def ground_with_hosted_jev(
         ],
     }
 
+    t0 = time.perf_counter()
     if transport is not None:
         raw_response = transport(payload)
     else:
@@ -633,11 +836,51 @@ def ground_with_hosted_jev(
             api_key=resolved_key,
             endpoint=resolved_endpoint,
         )
+    measured_latency_ms = (time.perf_counter() - t0) * 1000.0
 
     target_mark_id = raw_response.get("target_mark_id")
     if target_mark_id is not None:
         target_mark_id = int(target_mark_id)
+
+    noul_probability = 0.0
+    target_bbox_px: tuple[int, int, int, int] | None = None
+    has_explicit_confidence = "confidence" in raw_response
     confidence = float(raw_response.get("confidence", 0.0))
+
+    answers = raw_response.get("answers")
+    if isinstance(answers, dict):
+        present_ans = answers.get("present")
+        if isinstance(present_ans, dict):
+            raw_noul = present_ans.get("noul")
+            if raw_noul is None:
+                raw_noul = present_ans.get("probability")
+            if raw_noul is not None:
+                noul_probability = float(raw_noul)
+        if not has_explicit_confidence:
+            confidence = noul_probability
+
+        locate_ans = answers.get("locate")
+        if isinstance(locate_ans, dict):
+            box = locate_ans.get("box")
+            if isinstance(box, dict) and all(
+                k in box for k in ("top", "bottom", "left", "right")
+            ):
+                target_bbox_px = unmap_jev_box_to_px(box, content_frame, orig_size)
+
+    usage = raw_response.get("usage")
+    input_tokens = 0
+    output_tokens = 0
+    cost_usd = 0.0
+    if isinstance(usage, dict):
+        input_tokens = int(usage.get("input_tokens", 0) or 0)
+        output_tokens = int(usage.get("output_tokens", 0) or 0)
+        cost_usd = input_tokens * _JEV_INPUT_USD_PER_1M / 1_000_000
+
+    call_id = str(raw_response.get("call_id") or raw_response.get("_call_id") or "")
+    raw_latency = raw_response.get("latency_ms")
+    if raw_latency is None:
+        raw_latency = raw_response.get("_latency_ms")
+    latency_ms = float(raw_latency) if raw_latency is not None else measured_latency_ms
 
     return JevGroundingReceipt(
         model=MODEL_SLUG_JEV_1_16_0,
@@ -649,6 +892,13 @@ def ground_with_hosted_jev(
         target_mark_id=target_mark_id,
         confidence=confidence,
         raw_response=dict(raw_response),
+        call_id=call_id,
+        latency_ms=latency_ms,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cost_usd=cost_usd,
+        noul_probability=noul_probability,
+        target_bbox_px=target_bbox_px,
     )
 
 

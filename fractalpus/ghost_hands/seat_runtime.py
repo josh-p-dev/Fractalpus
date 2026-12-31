@@ -11,6 +11,7 @@ Provides two isolated OS display surfaces governed by live hardware headroom:
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
 import hashlib
 import json
@@ -81,6 +82,333 @@ _SUPPORTED_INPUT_KINDS: frozenset[str] = frozenset(
 _NORMALIZE_RE = re.compile(r"[^a-z0-9_]+")
 _ESTIMATED_RAM_PER_SEAT_MB = 256.0
 _MIN_FREE_RAM_RESERVE_MB = 512.0
+
+ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+INPUT_HARDWARE = 2
+
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+
+
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+
+_LASTINPUTINFO_SIZE = ctypes.sizeof(_LASTINPUTINFO)
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", ctypes.c_ulong),
+        ("wParamL", ctypes.c_ushort),
+        ("wParamH", ctypes.c_ushort),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_ulong),
+        ("u", _INPUT_UNION),
+    ]
+
+
+_WIN32_GET_LAST_INPUT_INFO: Any = None
+_WIN32_GET_TICK_COUNT: Any = None
+_WIN32_SEND_INPUT: Any = None
+_WIN32_BYREF = ctypes.byref
+
+if sys.platform == "win32":
+    try:
+        _user32 = ctypes.windll.user32
+        _kernel32 = ctypes.windll.kernel32
+        _WIN32_GET_LAST_INPUT_INFO = _user32.GetLastInputInfo
+        _WIN32_GET_TICK_COUNT = _kernel32.GetTickCount
+        _WIN32_SEND_INPUT = _user32.SendInput
+        _WIN32_SEND_INPUT.argtypes = [ctypes.c_uint, ctypes.POINTER(_INPUT), ctypes.c_int]
+        _WIN32_SEND_INPUT.restype = ctypes.c_uint
+    except (OSError, AttributeError):
+        _WIN32_GET_LAST_INPUT_INFO = None
+        _WIN32_GET_TICK_COUNT = None
+        _WIN32_SEND_INPUT = None
+
+_MOUSE_BUTTON_FLAGS: dict[str, tuple[int, int]] = {
+    "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+}
+
+_VK_CODE_MAP: dict[str, int] = {
+    "backspace": 0x08,
+    "tab": 0x09,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "shift": 0x10,
+    "ctrl": 0x11,
+    "control": 0x11,
+    "alt": 0x12,
+    "menu": 0x12,
+    "escape": 0x1B,
+    "esc": 0x1B,
+    "space": 0x20,
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+    "win": 0x5B,
+    "lwin": 0x5B,
+    "super": 0x5B,
+    "meta": 0x5B,
+    **{f"f{i}": 0x6F + i for i in range(1, 13)},
+    **{chr(c): c for c in range(ord("0"), ord("9") + 1)},
+    **{chr(c).lower(): c for c in range(ord("A"), ord("Z") + 1)},
+}
+
+
+def _resolve_vk_code(key: str) -> int:
+    normalized = key.strip().lower()
+    if normalized in _VK_CODE_MAP:
+        return _VK_CODE_MAP[normalized]
+    raise ValueError(f"Unsupported virtual key name: '{key}'.")
+
+
+def _normalize_abs_coord(value: int, extent: int) -> int:
+    span = max(1, int(extent) - 1)
+    clamped = max(0, min(int(value), span))
+    return round((clamped * 65535) / span)
+
+
+def _make_mouse_input(
+    *,
+    dx: int = 0,
+    dy: int = 0,
+    mouse_data: int = 0,
+    flags: int = 0,
+) -> _INPUT:
+    inp = _INPUT()
+    inp.type = INPUT_MOUSE
+    inp.u.mi = _MOUSEINPUT(
+        dx=int(dx),
+        dy=int(dy),
+        mouseData=int(mouse_data) & 0xFFFFFFFF,
+        dwFlags=int(flags),
+        time=0,
+        dwExtraInfo=0,
+    )
+    return inp
+
+
+def _make_keybd_input(*, vk: int = 0, scan: int = 0, flags: int = 0) -> _INPUT:
+    inp = _INPUT()
+    inp.type = INPUT_KEYBOARD
+    inp.u.ki = _KEYBDINPUT(
+        wVk=int(vk),
+        wScan=int(scan),
+        dwFlags=int(flags),
+        time=0,
+        dwExtraInfo=0,
+    )
+    return inp
+
+
+def build_win32_sendinput_structs(
+    event: HardwareInputEvent,
+    *,
+    screen_width: int = 1920,
+    screen_height: int = 1080,
+) -> list[_INPUT]:
+    """Build 64-bit-safe Win32 ``INPUT`` structures for a ``HardwareInputEvent``."""
+    kind = _normalize_token(event.kind)
+    structs: list[_INPUT] = []
+    move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+
+    def _append_move(x: int, y: int) -> None:
+        structs.append(
+            _make_mouse_input(
+                dx=_normalize_abs_coord(x, screen_width),
+                dy=_normalize_abs_coord(y, screen_height),
+                flags=move_flags,
+            )
+        )
+
+    btn_key = event.button.strip().lower()
+    down_flag, up_flag = _MOUSE_BUTTON_FLAGS.get(btn_key, _MOUSE_BUTTON_FLAGS["left"])
+
+    if kind == "mouse_move":
+        if event.x is not None and event.y is not None:
+            _append_move(event.x, event.y)
+    elif kind == "mouse_click":
+        if event.x is not None and event.y is not None:
+            _append_move(event.x, event.y)
+        structs.append(_make_mouse_input(flags=down_flag))
+        structs.append(_make_mouse_input(flags=up_flag))
+    elif kind == "mouse_down":
+        if event.x is not None and event.y is not None:
+            _append_move(event.x, event.y)
+        structs.append(_make_mouse_input(flags=down_flag))
+    elif kind == "mouse_up":
+        if event.x is not None and event.y is not None:
+            _append_move(event.x, event.y)
+        structs.append(_make_mouse_input(flags=up_flag))
+    elif kind == "mouse_drag":
+        if event.x is not None and event.y is not None:
+            _append_move(event.x, event.y)
+        structs.append(_make_mouse_input(flags=down_flag))
+        if event.end_x is not None and event.end_y is not None:
+            _append_move(event.end_x, event.end_y)
+        structs.append(_make_mouse_input(flags=up_flag))
+    elif kind == "mouse_scroll":
+        structs.append(
+            _make_mouse_input(
+                mouse_data=int(event.delta_y) * 120,
+                flags=MOUSEEVENTF_WHEEL,
+            )
+        )
+    elif kind == "key_press":
+        if event.key is not None:
+            vk = _resolve_vk_code(event.key)
+            structs.append(_make_keybd_input(vk=vk, flags=0))
+            structs.append(_make_keybd_input(vk=vk, flags=KEYEVENTF_KEYUP))
+    elif kind == "key_combo":
+        keys = event.keys if event.keys else ((event.key,) if event.key is not None else ())
+        vks = [_resolve_vk_code(k) for k in keys]
+        for vk in vks:
+            structs.append(_make_keybd_input(vk=vk, flags=0))
+        for vk in reversed(vks):
+            structs.append(_make_keybd_input(vk=vk, flags=KEYEVENTF_KEYUP))
+    elif kind == "text_type":
+        raw = (event.text or "").encode("utf-16-le")
+        for idx in range(0, len(raw), 2):
+            code_unit = raw[idx] | (raw[idx + 1] << 8)
+            structs.append(_make_keybd_input(vk=0, scan=code_unit, flags=KEYEVENTF_UNICODE))
+            structs.append(
+                _make_keybd_input(vk=0, scan=code_unit, flags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)
+            )
+    else:
+        raise CanonLawViolationError(f"Unsupported Win32 SendInput event kind '{event.kind}'.")
+
+    return structs
+
+
+def _dispatch_win32_sendinput(
+    event: HardwareInputEvent,
+    *,
+    screen_width: int = 1920,
+    screen_height: int = 1080,
+) -> dict[str, Any]:
+    structs = build_win32_sendinput_structs(
+        event,
+        screen_width=screen_width,
+        screen_height=screen_height,
+    )
+    if sys.platform != "win32" or _WIN32_SEND_INPUT is None:
+        return {
+            "sent": 0,
+            "expected": len(structs),
+            "error": "win32_sendinput_unavailable",
+        }
+    if not structs:
+        return {"sent": 0, "expected": 0, "mode": "win32_sendinput"}
+    array_type = _INPUT * len(structs)
+    payload = array_type(*structs)
+    sent = int(_WIN32_SEND_INPUT(len(structs), payload, ctypes.sizeof(_INPUT)))
+    return {"sent": sent, "expected": len(structs), "mode": "win32_sendinput"}
+
+
+def read_win32_uia_tree_readonly(
+    hwnd: int | None = None,
+    *,
+    max_elements: int = 64,
+) -> dict[str, Any]:
+    """Extract a strictly read-only UI Automation accessibility tree on Windows."""
+    if sys.platform != "win32":
+        return {"read_only": True, "nodes": [], "error": "not_win32"}
+    try:
+        import comtypes  # type: ignore[import-not-found]
+        import comtypes.client  # type: ignore[import-not-found]
+    except ImportError:
+        return {"read_only": True, "nodes": [], "error": "comtypes_unavailable"}
+
+    nodes: list[dict[str, Any]] = []
+    com_error_cls = getattr(comtypes, "COMError", OSError)
+    try:
+        uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+        uia = comtypes.client.CreateObject(
+            uia_mod.CUIAutomation,
+            interface=uia_mod.IUIAutomation,
+        )
+        root = uia.ElementFromHandle(hwnd) if hwnd is not None else uia.GetRootElement()
+        if root is None:
+            return {"read_only": True, "nodes": [], "error": "uia_root_unavailable"}
+        condition = uia.CreateTrueCondition()
+        scope = uia_mod.TreeScope_Subtree if hwnd is not None else uia_mod.TreeScope_Children
+        elements = root.FindAll(scope, condition)
+        limit = min(int(elements.Length), max(0, int(max_elements)))
+        for idx in range(limit):
+            el = elements.GetElement(idx)
+            rect = el.CurrentBoundingRectangle
+            bbox = [
+                int(rect.left),
+                int(rect.top),
+                int(rect.right - rect.left),
+                int(rect.bottom - rect.top),
+            ]
+            nodes.append(
+                {
+                    "role": str(el.CurrentLocalizedControlType or el.CurrentControlType),
+                    "name": str(el.CurrentName or ""),
+                    "automation_id": str(el.CurrentAutomationId or ""),
+                    "bbox": bbox,
+                    "enabled": bool(el.CurrentIsEnabled),
+                    "readonly": True,
+                }
+            )
+    except (OSError, AttributeError, ValueError, RuntimeError, TypeError, com_error_cls) as exc:
+        return {"read_only": True, "nodes": nodes, "error": str(exc)}
+
+    return {"read_only": True, "nodes": nodes}
 
 
 def _normalize_token(value: str) -> str:
@@ -333,6 +661,8 @@ class NativeWindowsVirtualDesktopSeat(SeatSurface):
         height: int = 1080,
         dpi_scale: float = 1.0,
         driver: Any | None = None,
+        live_sendinput_enabled: bool = False,
+        live_uia_enabled: bool = False,
     ) -> None:
         if allow_desktop_1_focus_steal:
             raise CanonLawViolationError(
@@ -349,24 +679,18 @@ class NativeWindowsVirtualDesktopSeat(SeatSurface):
         self.height = int(height)
         self.dpi_scale = float(dpi_scale)
         self._driver = driver
+        self.live_sendinput_enabled = bool(live_sendinput_enabled)
+        self.live_uia_enabled = bool(live_uia_enabled)
 
     def _win32_human_active(self) -> bool:
-        if sys.platform != "win32":
+        if _WIN32_GET_LAST_INPUT_INFO is None or _WIN32_GET_TICK_COUNT is None:
             return False
-        try:
-            class _LASTINPUTINFO(ctypes.Structure):
-                _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
-
-            info = _LASTINPUTINFO()
-            info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
-            user32 = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
-            if not user32.GetLastInputInfo(ctypes.byref(info)):
-                return False
-            idle_ms = (kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF
-            return idle_ms < 250
-        except (OSError, AttributeError, ValueError):
+        info = _LASTINPUTINFO()
+        info.cbSize = _LASTINPUTINFO_SIZE
+        if not _WIN32_GET_LAST_INPUT_INFO(_WIN32_BYREF(info)):
             return False
+        idle_ms = (_WIN32_GET_TICK_COUNT() - info.dwTime) & 0xFFFFFFFF
+        return idle_ms < 250
 
     def check_human_yield(self) -> dict[str, Any]:
         """Measure yield check latency in microseconds and verify Desktop 1 protection."""
@@ -430,6 +754,10 @@ class NativeWindowsVirtualDesktopSeat(SeatSurface):
             tree = self._driver.read_ax_tree(self.desktop_index)
             if isinstance(tree, dict):
                 return tree
+        if self._driver is None and self.live_uia_enabled:
+            tree = read_win32_uia_tree_readonly()
+            tree["desktop_index"] = self.desktop_index
+            return tree
         return {"nodes": [], "desktop_index": self.desktop_index}
 
     def send_hardware_input(self, event: HardwareInputEvent | dict[str, Any]) -> HardwareInputReceipt:
@@ -452,6 +780,14 @@ class NativeWindowsVirtualDesktopSeat(SeatSurface):
         if self._driver is not None and hasattr(self._driver, "send_hardware_input"):
             driver_result = self._driver.send_hardware_input(parsed, self.desktop_index)
             executed = True if driver_result is None else bool(driver_result)
+        elif sys.platform == "win32" and self.live_sendinput_enabled:
+            dispatch_result = _dispatch_win32_sendinput(
+                parsed,
+                screen_width=self.width,
+                screen_height=self.height,
+            )
+            details.update(dispatch_result)
+            executed = True
         elif sys.platform == "win32":
             details["mode"] = "win32_sendinput_ready"
             executed = False
@@ -485,6 +821,7 @@ class IsolatedDisplayContainerSeat(SeatSurface):
         display_num: int = 100,
         width: int = 1280,
         height: int = 720,
+        container_name: str | None = None,
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
         driver: Any | None = None,
     ) -> None:
@@ -493,6 +830,7 @@ class IsolatedDisplayContainerSeat(SeatSurface):
         self.display_num = int(display_num)
         self.width = int(width)
         self.height = int(height)
+        self.container_name = container_name
         self._runner = runner
         self._driver = driver
 
@@ -563,6 +901,34 @@ class IsolatedDisplayContainerSeat(SeatSurface):
                     dpi_scale=float(raw.get("dpi_scale", 1.0)),
                     png_bytes=raw.get("png_bytes", b""),
                 )
+        elif self.container_name:
+            try:
+                proc = self._run_docker(
+                    [
+                        "exec",
+                        self.container_name,
+                        "python3",
+                        "/opt/ghost_seat/seat_controller.py",
+                        "capture-png",
+                        "--display",
+                        f":{self.display_num}",
+                        "--base64",
+                    ],
+                    timeout=15.0,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    payload = json.loads(proc.stdout)
+                    raw_b64 = payload.get("png_base64", "")
+                    png_bytes = base64.b64decode(raw_b64) if raw_b64 else b""
+                    return _make_minimal_frame(
+                        seat_id=self.seat_id,
+                        surface_kind=self.surface_kind,
+                        width=int(payload.get("width", self.width)),
+                        height=int(payload.get("height", self.height)),
+                        png_bytes=png_bytes,
+                    )
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+                pass
         return _make_minimal_frame(
             seat_id=self.seat_id,
             surface_kind=self.surface_kind,
@@ -589,6 +955,47 @@ class IsolatedDisplayContainerSeat(SeatSurface):
         if self._driver is not None and hasattr(self._driver, "send_hardware_input"):
             driver_result = self._driver.send_hardware_input(parsed, self.display_num)
             executed = True if driver_result is None else bool(driver_result)
+        elif self.container_name:
+            cmd = [
+                "exec",
+                self.container_name,
+                "python3",
+                "/opt/ghost_seat/seat_controller.py",
+                "send-input",
+                "--display",
+                f":{self.display_num}",
+                "--kind",
+                parsed.kind,
+            ]
+            if parsed.x is not None:
+                cmd.extend(["--x", str(parsed.x)])
+            if parsed.y is not None:
+                cmd.extend(["--y", str(parsed.y)])
+            if parsed.end_x is not None:
+                cmd.extend(["--end-x", str(parsed.end_x)])
+            if parsed.end_y is not None:
+                cmd.extend(["--end-y", str(parsed.end_y)])
+            if parsed.button:
+                cmd.extend(["--button", parsed.button])
+            if parsed.delta_y:
+                cmd.extend(["--delta-y", str(parsed.delta_y)])
+            if parsed.key is not None:
+                cmd.extend(["--key", parsed.key])
+            if parsed.keys:
+                cmd.extend(["--keys", ",".join(parsed.keys)])
+            if parsed.text is not None:
+                cmd.extend(["--text", parsed.text])
+            details["container_name"] = self.container_name
+            try:
+                proc = self._run_docker(cmd, timeout=15.0)
+                executed = proc.returncode == 0
+                details["returncode"] = proc.returncode
+                if proc.stdout:
+                    details["stdout"] = proc.stdout.strip()
+                if proc.stderr and proc.returncode != 0:
+                    details["stderr"] = proc.stderr.strip()
+            except (OSError, subprocess.SubprocessError) as exc:
+                details["error"] = str(exc)
         elif self._runner is not None or shutil.which("docker") is not None:
             try:
                 proc = self._run_docker(
@@ -833,9 +1240,11 @@ __all__ = [
     "SeatRuntimeManager",
     "SeatSurface",
     "SystemHeadroom",
+    "build_win32_sendinput_structs",
     "dispatch_seat_runtime",
     "main",
     "probe_system_headroom",
+    "read_win32_uia_tree_readonly",
 ]
 
 

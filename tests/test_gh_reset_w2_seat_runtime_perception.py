@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
+import io
 import json
+import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
+from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT
 from fractalpus.ghost_hands import perception, seat_runtime
 from fractalpus.ghost_hands.perception import (
     AxElement,
@@ -20,9 +24,21 @@ from fractalpus.ghost_hands.perception import (
     encode_png,
     extract_readonly_ax_elements,
     ground_with_hosted_jev,
+    prepare_png_for_jev_vision,
     redact_sensitive_regions,
+    unmap_jev_box_to_px,
 )
 from fractalpus.ghost_hands.seat_runtime import (
+    INPUT_KEYBOARD,
+    INPUT_MOUSE,
+    KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE,
+    MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL,
     CanonLawViolationError,
     CapturedFrame,
     HardwareInputEvent,
@@ -30,6 +46,7 @@ from fractalpus.ghost_hands.seat_runtime import (
     NativeWindowsVirtualDesktopSeat,
     SeatRuntimeManager,
     SeatSurface,
+    build_win32_sendinput_structs,
     probe_system_headroom,
 )
 from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
@@ -319,9 +336,19 @@ def test_generic_ghost_seat_dockerfile() -> None:
     for app in forbidden_apps:
         assert app not in lower
     assert 'ENTRYPOINT ["python3", "/opt/ghost_seat/seat_controller.py"]' in dockerfile
-    assert "xvfb" in lower
-    assert "xdotool" in lower
-    assert "libvulkan1" in lower
+    for pkg in (
+        "xvfb",
+        "xdotool",
+        "libvulkan1",
+        "scrot",
+        "chromium",
+        "x11-apps",
+        "xterm",
+        "x11-utils",
+        "python3-pil",
+        "fonts-dejavu-core",
+    ):
+        assert pkg in lower
 
 
 def test_cli_entrypoints(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
@@ -403,3 +430,369 @@ def test_ground_with_hosted_jev_endpoint_resolution(monkeypatch: pytest.MonkeyPa
         ("k1", "https://env.jev.example/v1"),
         ("k2", "https://explicit.jev.example/v1"),
     ]
+
+
+def _load_seat_controller_module() -> Any:
+    path = REPO_ROOT / "docker" / "ghost_seat" / "seat_controller.py"
+    spec = importlib.util.spec_from_file_location("ghost_seat_controller_test", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_jev_default_endpoint_matches_ledger_constant() -> None:
+    assert perception._DEFAULT_JEV_ENDPOINT == HOSTED_JEV_ENDPOINT
+    assert HOSTED_JEV_ENDPOINT.startswith("https://")
+    assert HOSTED_JEV_ENDPOINT.endswith("/v1/systemone")
+
+
+def test_prepare_png_for_jev_vision_pad_downscale_and_unmap_roundtrip() -> None:
+    small_png = _make_solid_png(100, 120, (255, 64, 32, 255))
+    prep_small, frame_small, orig_small = prepare_png_for_jev_vision(small_png)
+    assert orig_small == (100, 120)
+    sw, sh, sch, spx = decode_png(prep_small)
+    assert (sw, sh) == (280, 280)
+    assert frame_small == pytest.approx((90 / 280, 80 / 280, 100 / 280, 120 / 280))
+    # Corner must be padded #000000, center must retain source color.
+    assert (spx[0], spx[1], spx[2]) == (0, 0, 0)
+    ci = (140 * sw + 140) * sch
+    assert (spx[ci], spx[ci + 1], spx[ci + 2]) == (255, 64, 32)
+
+    # Exact round-trip unmap for padded image.
+    fx, fy, fw, fh = frame_small
+    orig_box = (12, 24, 50, 40)
+    tx = fx + (orig_box[0] / orig_small[0]) * fw
+    ty = fy + (orig_box[1] / orig_small[1]) * fh
+    tr = fx + ((orig_box[0] + orig_box[2]) / orig_small[0]) * fw
+    tb = fy + ((orig_box[1] + orig_box[3]) / orig_small[1]) * fh
+    assert unmap_jev_box_to_px(
+        {"left": tx, "top": ty, "right": tr, "bottom": tb},
+        frame_small,
+        orig_small,
+    ) == orig_box
+
+    large_png = _make_solid_png(2000, 1000, (10, 200, 30, 255))
+    prep_large, frame_large, orig_large = prepare_png_for_jev_vision(large_png)
+    assert orig_large == (2000, 1000)
+    lw, lh, _lch, _lpx = decode_png(prep_large)
+    assert (lw, lh) == (1568, 784)
+    assert frame_large == pytest.approx((0.0, 0.0, 1.0, 1.0))
+
+    # Exact round-trip unmap for downscaled image.
+    large_box = (200, 100, 400, 300)
+    assert unmap_jev_box_to_px(
+        {
+            "left": large_box[0] / 2000,
+            "top": large_box[1] / 1000,
+            "right": (large_box[0] + large_box[2]) / 2000,
+            "bottom": (large_box[1] + large_box[3]) / 1000,
+        },
+        frame_large,
+        orig_large,
+    ) == large_box
+
+
+def test_ground_with_hosted_jev_typesafe_http_and_receipt_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = _make_solid_png(280, 280, (40, 80, 120, 255))
+    frame = _make_captured_frame(src, 280, 280)
+    captured_requests: list[urllib.request.Request] = []
+
+    fake_api_response = {
+        "answers": {
+            "present": {"noul": 0.92},
+            "locate": {
+                "box": {"left": 0.1, "top": 0.2, "right": 0.5, "bottom": 0.6},
+            },
+        },
+        "usage": {"input_tokens": 1200, "output_tokens": 45},
+    }
+
+    class _FakeResp(io.BytesIO):
+        def __init__(self, payload: dict[str, Any]) -> None:
+            super().__init__(json.dumps(payload).encode("utf-8"))
+            self.headers = {"x-typesafe-request-id": "req-jev-001"}
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: int = 30) -> _FakeResp:
+        captured_requests.append(req)
+        return _FakeResp(fake_api_response)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    receipt = ground_with_hosted_jev(frame, "Click Submit", api_key="test-jev-key")
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    assert req.full_url == HOSTED_JEV_ENDPOINT
+    headers_lower = {k.lower(): v for k, v in req.header_items()}
+    assert headers_lower["typesafe-danger-zone-images"] == "true"
+    assert headers_lower["authorization"] == "Bearer test-jev-key"
+    assert headers_lower["content-type"] == "application/json"
+
+    sent_body = json.loads((req.data or b"{}").decode("utf-8"))
+    for required_key in ("model", "state", "assets", "questions"):
+        assert required_key in sent_body
+    assert "image_png_b64" not in sent_body
+    assert sent_body["model"] == MODEL_SLUG_JEV_1_16_0
+
+    assert receipt.call_id == "req-jev-001"
+    assert receipt.latency_ms >= 0.0
+    assert receipt.input_tokens == 1200
+    assert receipt.output_tokens == 45
+    assert receipt.cost_usd == pytest.approx(1200 * 0.021 / 1_000_000)
+    assert receipt.noul_probability == pytest.approx(0.92)
+    assert receipt.confidence == pytest.approx(0.92)
+    assert receipt.target_bbox_px == (28, 56, 112, 112)
+
+
+def test_native_seat_warm_yield_budget_and_win32_sendinput_structs() -> None:
+    png = _make_solid_png(8, 8, (10, 20, 30, 255))
+    seat = NativeWindowsVirtualDesktopSeat(
+        seat_id="win-structs",
+        desktop_index=2,
+        driver=_StubSeatDriver(png),
+    )
+    # Warm up before sampling sub-14us yield latency.
+    for _ in range(5):
+        seat.check_human_yield()
+    samples = [seat.check_human_yield() for _ in range(20)]
+    assert all(s["budget_us"] == 14.0 for s in samples)
+    assert all(s["desktop_1_protected"] is True for s in samples)
+    assert min(s["yield_latency_us"] for s in samples) < 14.0
+    assert any(s["within_budget"] is True for s in samples)
+
+    click_structs = build_win32_sendinput_structs(
+        HardwareInputEvent(kind="mouse_click", x=960, y=540, button="left"),
+        screen_width=1920,
+        screen_height=1080,
+    )
+    assert len(click_structs) == 3
+    assert click_structs[0].type == INPUT_MOUSE
+    assert click_structs[0].u.mi.dwFlags == (
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+    )
+    assert click_structs[1].u.mi.dwFlags == MOUSEEVENTF_LEFTDOWN
+    assert click_structs[2].u.mi.dwFlags == MOUSEEVENTF_LEFTUP
+
+    drag_structs = build_win32_sendinput_structs(
+        HardwareInputEvent(kind="mouse_drag", x=100, y=200, end_x=500, end_y=600, button="left"),
+        screen_width=1920,
+        screen_height=1080,
+    )
+    assert len(drag_structs) == 4
+    assert drag_structs[1].u.mi.dwFlags == MOUSEEVENTF_LEFTDOWN
+    assert drag_structs[3].u.mi.dwFlags == MOUSEEVENTF_LEFTUP
+
+    scroll_structs = build_win32_sendinput_structs(
+        HardwareInputEvent(kind="mouse_scroll", delta_y=2),
+    )
+    assert len(scroll_structs) == 1
+    assert scroll_structs[0].u.mi.dwFlags == MOUSEEVENTF_WHEEL
+    assert scroll_structs[0].u.mi.mouseData == 240
+
+    combo_structs = build_win32_sendinput_structs(
+        HardwareInputEvent(kind="key_combo", keys=("ctrl", "shift", "s")),
+    )
+    assert len(combo_structs) == 6
+    assert all(s.type == INPUT_KEYBOARD for s in combo_structs)
+    assert [s.u.ki.wVk for s in combo_structs[:3]] == [0x11, 0x10, 0x53]
+    assert [s.u.ki.wVk for s in combo_structs[3:]] == [0x53, 0x10, 0x11]
+    assert all(s.u.ki.dwFlags == 0 for s in combo_structs[:3])
+    assert all(s.u.ki.dwFlags == KEYEVENTF_KEYUP for s in combo_structs[3:])
+
+    text_structs = build_win32_sendinput_structs(
+        HardwareInputEvent(kind="text_type", text="Hi"),
+    )
+    assert len(text_structs) == 4
+    assert text_structs[0].u.ki.wScan == ord("H")
+    assert text_structs[0].u.ki.dwFlags == KEYEVENTF_UNICODE
+    assert text_structs[1].u.ki.dwFlags == (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)
+    assert text_structs[2].u.ki.wScan == ord("i")
+    assert text_structs[3].u.ki.dwFlags == (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)
+
+
+def test_isolated_container_seat_docker_exec_commands() -> None:
+    import subprocess
+
+    png = _make_solid_png(6, 6, (10, 20, 30, 255))
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        if "capture-png" in cmd:
+            stdout = json.dumps(
+                {
+                    "ok": True,
+                    "width": 6,
+                    "height": 6,
+                    "png_base64": base64.b64encode(png).decode("ascii"),
+                }
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+    seat = IsolatedDisplayContainerSeat(
+        seat_id="docker-seat-1",
+        container_name="ghost-seat-0",
+        display_num=101,
+        width=6,
+        height=6,
+        runner=_fake_runner,
+    )
+
+    frame = seat.capture_frame()
+    assert frame.png_bytes == png
+    assert frame.width == 6
+    assert frame.height == 6
+    assert recorded_cmds[0] == [
+        "docker",
+        "exec",
+        "ghost-seat-0",
+        "python3",
+        "/opt/ghost_seat/seat_controller.py",
+        "capture-png",
+        "--display",
+        ":101",
+        "--base64",
+    ]
+
+    receipt = seat.send_hardware_input(
+        HardwareInputEvent(kind="mouse_click", x=3, y=4, button="right")
+    )
+    assert receipt.executed is True
+    assert receipt.hardware_path == "x11_xtest_xdotool"
+    assert recorded_cmds[1] == [
+        "docker",
+        "exec",
+        "ghost-seat-0",
+        "python3",
+        "/opt/ghost_seat/seat_controller.py",
+        "send-input",
+        "--display",
+        ":101",
+        "--kind",
+        "mouse_click",
+        "--x",
+        "3",
+        "--y",
+        "4",
+        "--button",
+        "right",
+    ]
+
+
+def test_seat_controller_cli_and_xdotool_command_construction(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sc = _load_seat_controller_module()
+
+    assert sc.build_capture_png_command("/tmp/frame.png") == ["scrot", "-o", "/tmp/frame.png"]
+    assert sc.build_xdotool_command("mouse_move", x=10, y=20) == [
+        "xdotool",
+        "mousemove",
+        "--sync",
+        "10",
+        "20",
+    ]
+    assert sc.build_xdotool_command("mouse_click", x=10, y=20, button="left") == [
+        "xdotool",
+        "mousemove",
+        "--sync",
+        "10",
+        "20",
+        "click",
+        "1",
+    ]
+    assert sc.build_xdotool_command("mouse_drag", x=1, y=2, end_x=30, end_y=40) == [
+        "xdotool",
+        "mousemove",
+        "--sync",
+        "1",
+        "2",
+        "mousedown",
+        "1",
+        "mousemove",
+        "--sync",
+        "30",
+        "40",
+        "mouseup",
+        "1",
+    ]
+    assert sc.build_xdotool_command("scroll", x=5, y=5, delta_y=-240) == [
+        "xdotool",
+        "mousemove",
+        "--sync",
+        "5",
+        "5",
+        "click",
+        "--repeat",
+        "2",
+        "5",
+    ]
+    assert sc.build_xdotool_command("hotkey", keys="ctrl,c") == ["xdotool", "key", "ctrl+c"]
+    assert sc.build_xdotool_command("type", text="hello") == [
+        "xdotool",
+        "type",
+        "--delay",
+        "12",
+        "--",
+        "hello",
+    ]
+
+    captured_calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _stub_capture(display: str, out_path: str | None = None, include_base64: bool = False) -> dict[str, Any]:
+        captured_calls.append(("capture-png", {"display": display, "out": out_path, "base64": include_base64}))
+        return {"ok": True, "display": display, "bytes": 42}
+
+    def _stub_send_input(display: str, kind: str, **kwargs: Any) -> dict[str, Any]:
+        captured_calls.append(("send-input", {"display": display, "kind": kind, **kwargs}))
+        return {"ok": True, "display": display, "kind": kind}
+
+    monkeypatch.setattr(sc, "capture_png", _stub_capture)
+    monkeypatch.setattr(sc, "send_input", _stub_send_input)
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["seat_controller.py", "capture-png", "--display", ":100", "--base64"],
+    )
+    sc.main()
+    cap_out = json.loads(capsys.readouterr().out)
+    assert cap_out["ok"] is True
+
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "seat_controller.py",
+            "send-input",
+            "--display",
+            ":100",
+            "--kind",
+            "mouse_click",
+            "--x",
+            "15",
+            "--y",
+            "25",
+            "--button",
+            "right",
+        ],
+    )
+    sc.main()
+    in_out = json.loads(capsys.readouterr().out)
+    assert in_out["ok"] is True
+
+    assert captured_calls[0] == ("capture-png", {"display": ":100", "out": None, "base64": True})
+    assert captured_calls[1][0] == "send-input"
+    assert captured_calls[1][1]["display"] == ":100"
+    assert captured_calls[1][1]["kind"] == "mouse_click"
+    assert captured_calls[1][1]["x"] == 15
+    assert captured_calls[1][1]["y"] == 25
+    assert captured_calls[1][1]["button"] == "right"

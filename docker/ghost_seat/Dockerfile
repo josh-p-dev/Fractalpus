@@ -5,7 +5,14 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     xvfb \
     xdotool \
+    x11-apps \
+    xterm \
+    x11-utils \
+    scrot \
+    chromium \
     python3-tk \
+    python3-pil \
+    fonts-dejavu-core \
     procps \
     libgl1-mesa-dri \
     libegl1 \

@@ -139,3 +139,202 @@ test "run_cli_args --version exits 0" {
         test_run_cli_args_version()
     }
 }
+
+test "contention arbitration across all 6 resource kinds and precedence" {
+    let arb = new_arbiter()
+    let g1 = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"agent-1\",\"seat_id\":\"s-1\",\"hwnd\":\"0xA\",\"profile_dir\":\"/p1\",\"desktop_id\":\"d-1\",\"input_channel\":\"ic-1\",\"clipboard_slot\":\"cb-1\",\"ttl_ms\":1000,\"now_ms\":100}",
+    )
+    let g1_resp = std.json.decode<AcquireGrantedResponse>(g1) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(g1_resp.ok && g1_resp.lease.generation == 1i64)
+
+    // profile conflict
+    let cp = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"agent-2\",\"profile_dir\":\"/p1\",\"ttl_ms\":1000,\"now_ms\":110}",
+    )
+    let cp_resp = std.json.decode<AcquireConflictResponse>(cp) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(!cp_resp.ok && cp_resp.status == "LEASE_CONFLICT" && cp_resp.conflict_resource_kind == "profile")
+
+    // desktop conflict
+    let cd = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"agent-2\",\"desktop_id\":\"d-1\",\"ttl_ms\":1000,\"now_ms\":120}",
+    )
+    let cd_resp = std.json.decode<AcquireConflictResponse>(cd) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(!cd_resp.ok && cd_resp.conflict_resource_kind == "desktop")
+
+    // input_channel conflict
+    let ci = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"agent-2\",\"input_channel\":\"ic-1\",\"ttl_ms\":1000,\"now_ms\":130}",
+    )
+    let ci_resp = std.json.decode<AcquireConflictResponse>(ci) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(!ci_resp.ok && ci_resp.conflict_resource_kind == "input_channel")
+
+    // clipboard_slot conflict
+    let cc = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"agent-2\",\"clipboard_slot\":\"cb-1\",\"ttl_ms\":1000,\"now_ms\":140}",
+    )
+    let cc_resp = std.json.decode<AcquireConflictResponse>(cc) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(!cc_resp.ok && cc_resp.conflict_resource_kind == "clipboard_slot")
+
+    // Precedence: seat beats hwnd and clipboard_slot
+    let cprec = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"agent-2\",\"seat_id\":\"s-1\",\"hwnd\":\"0xA\",\"clipboard_slot\":\"cb-1\",\"ttl_ms\":1000,\"now_ms\":150}",
+    )
+    let cprec_resp = std.json.decode<AcquireConflictResponse>(cprec) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(!cprec_resp.ok && cprec_resp.conflict_resource_kind == "seat")
+
+    // Atomic non-mutation: still 1 active lease, next_generation still 2
+    assert(arb.leases.len() == 1u64)
+    assert(arb.next_generation == 2i64)
+    assert(arb.total_conflicts == 5i64)
+}
+
+test "fair multi-seat lease ordering and monotonic generations" {
+    let arb = new_arbiter()
+    let _ = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"a1\",\"seat_id\":\"s1\",\"ttl_ms\":500,\"now_ms\":100}",
+    )
+    // Conflict in the middle must not consume a generation number
+    let _ = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"a-dup\",\"seat_id\":\"s1\",\"ttl_ms\":500,\"now_ms\":150}",
+    )
+    let _ = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"a2\",\"seat_id\":\"s2\",\"ttl_ms\":2000,\"now_ms\":160}",
+    )
+    let _ = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"a3\",\"seat_id\":\"s3\",\"ttl_ms\":2000,\"now_ms\":170}",
+    )
+
+    let list1 = dispatch_json_line(mut arb, "{\"op\":\"list_leases\",\"now_ms\":200}")
+    let l1_resp = std.json.decode<ListLeasesResponse>(list1) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(l1_resp.ok && l1_resp.active_count == 3i64)
+    assert(l1_resp.leases[0u64].generation == 1i64)
+    assert(l1_resp.leases[1u64].generation == 2i64)
+    assert(l1_resp.leases[2u64].generation == 3i64)
+
+    // After s1 expires at 600ms, surviving leases preserve FIFO order
+    let list2 = dispatch_json_line(mut arb, "{\"op\":\"list_leases\",\"now_ms\":600}")
+    let l2_resp = std.json.decode<ListLeasesResponse>(list2) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(l2_resp.ok && l2_resp.active_count == 2i64)
+    assert(l2_resp.leases[0u64].seat_id == "s2")
+    assert(l2_resp.leases[1u64].seat_id == "s3")
+
+    // Reclaim s1 after expiry gets generation 4
+    let reclaim = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"a4\",\"seat_id\":\"s1\",\"ttl_ms\":1000,\"now_ms\":650}",
+    )
+    let rec_resp = std.json.decode<AcquireGrantedResponse>(reclaim) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(rec_resp.ok && rec_resp.lease.generation == 4i64 && rec_resp.lease.agent_id == "a4")
+}
+
+test "order_events tie-breaking on all 4 keys" {
+    let events: Vec<RingEvent> = [
+        RingEvent { event_id: "b", timestamp_us: 100i64, seq: 1i64, seat_id: "s1", kind: "k", payload_hash: "h" }
+        RingEvent { event_id: "a", timestamp_us: 100i64, seq: 1i64, seat_id: "s2", kind: "k", payload_hash: "h" }
+        RingEvent { event_id: "a", timestamp_us: 100i64, seq: 1i64, seat_id: "s1", kind: "k", payload_hash: "h" }
+        RingEvent { event_id: "z", timestamp_us: 100i64, seq: 0i64, seat_id: "s9", kind: "k", payload_hash: "h" }
+    ]
+    let resp = order_events(events.view_of(), .None)
+    assert(resp.ok && resp.pruned_count == 0i64)
+    assert(resp.ordered_events.len() == 4u64)
+    assert(resp.ordered_events[0u64].event_id == "z")
+    assert(resp.ordered_events[1u64].seat_id == "s1" && resp.ordered_events[1u64].event_id == "a")
+    assert(resp.ordered_events[2u64].seat_id == "s1" && resp.ordered_events[2u64].event_id == "b")
+    assert(resp.ordered_events[3u64].seat_id == "s2" && resp.ordered_events[3u64].event_id == "a")
+}
+
+test "fail-closed error paths and status counters" {
+    let arb = new_arbiter()
+
+    // Empty resources
+    let e_empty = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"a1\",\"ttl_ms\":1000,\"now_ms\":100}",
+    )
+    let empty_resp = std.json.decode<ErrorResponse>(e_empty) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(!empty_resp.ok && empty_resp.error_code == "EMPTY_RESOURCES")
+
+    // Invalid JSON
+    let e_bad = dispatch_json_line(mut arb, "{not-json")
+    let bad_resp = std.json.decode<ErrorResponse>(e_bad) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(!bad_resp.ok && bad_resp.error_code == "INVALID_JSON")
+
+    // Unknown op
+    let e_unk = dispatch_json_line(mut arb, "{\"op\":\"no_such_op\"}")
+    let unk_resp = std.json.decode<ErrorResponse>(e_unk) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(!unk_resp.ok && unk_resp.error_code == "UNKNOWN_OP")
+
+    // Release / renew unknown token -> NOT_FOUND
+    let rel_nf = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"release_lease\",\"lease_token\":\"missing\",\"agent_id\":\"a1\"}",
+    )
+    let rel_nf_resp = std.json.decode<RenewStatusResponse>(rel_nf) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(!rel_nf_resp.ok && rel_nf_resp.status == "NOT_FOUND")
+
+    // Acquire then try expired renew -> EXPIRED & evicted
+    let g = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"acquire_lease\",\"agent_id\":\"a1\",\"seat_id\":\"s1\",\"ttl_ms\":100,\"now_ms\":1000}",
+    )
+    let g_resp = std.json.decode<AcquireGrantedResponse>(g) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    let tok = g_resp.lease.lease_token.clone()
+
+    let r_exp = dispatch_json_line(
+        mut arb,
+        "{\"op\":\"renew_lease\",\"lease_token\":\"${tok}\",\"agent_id\":\"a1\",\"ttl_ms\":500,\"now_ms\":1100}",
+    )
+    let r_exp_resp = std.json.decode<RenewStatusResponse>(r_exp) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(!r_exp_resp.ok && r_exp_resp.status == "EXPIRED")
+
+    // Status reflects exact counters
+    let st = dispatch_json_line(mut arb, "{\"op\":\"status\",\"now_ms\":1200}")
+    let st_resp = std.json.decode<StatusResponse>(st) catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(st_resp.ok)
+    assert(st_resp.active_count == 0i64)
+    assert(st_resp.total_granted == 1i64)
+    assert(st_resp.total_expired == 1i64)
+}

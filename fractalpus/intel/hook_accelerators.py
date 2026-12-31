@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -265,6 +266,17 @@ def _live_tier_receipts_path(resolved_ops: Path) -> Path:
     return resolved_ops / "cost" / "live_tier_receipts.jsonl"
 
 
+def _require_non_negative_finite(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(  # noqa: TRY004
+            f"{field} must be a non-negative finite number, got {value!r}."
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(f"{field} must be a non-negative finite number, got {value!r}.")
+    return fval
+
+
 def record_live_tier_receipt(
     *,
     tier: str,
@@ -285,6 +297,13 @@ def record_live_tier_receipt(
     Fail-open: only writes when ``_resolve_existing_ops_dir(ops_dir)`` finds an existing
     ``.ops`` directory; never creates ``.ops`` from scratch.
     """
+    norm_latency_ms = _require_non_negative_finite(latency_ms, "latency_ms")
+    norm_cost_usd: float | None = (
+        _require_non_negative_finite(cost_usd, "cost_usd")
+        if cost_usd is not None
+        else None
+    )
+
     norm_tier = str(tier or "s0").strip().lower()
     if norm_tier not in ("s0", "s1", "s2"):
         norm_tier = "s0"
@@ -295,23 +314,21 @@ def record_live_tier_receipt(
         resolved_endpoint = (endpoint or "").strip() or HOSTED_JEV_ENDPOINT
         resolved_provenance = (provenance or "").strip() or "hosted_jev_live"
         resolved_hosted_jev = True if hosted_jev is None else bool(hosted_jev)
-        resolved_cost: float | None = (
-            float(cost_usd) if cost_usd is not None else None
-        )
+        resolved_cost: float | None = norm_cost_usd
     elif norm_tier == "s2":
         resolved_model = resolve_floor_model(model)
         resolved_provider = (provider or "").strip() or "openrouter_floor"
         resolved_endpoint = (endpoint or "").strip() or DEFAULT_OPENROUTER_URL
         resolved_provenance = (provenance or "").strip() or "openrouter_floor_live"
         resolved_hosted_jev = False if hosted_jev is None else bool(hosted_jev)
-        resolved_cost = float(cost_usd) if cost_usd is not None else None
+        resolved_cost = norm_cost_usd
     else:
         resolved_model = (model or "").strip() or "deterministic_s0"
         resolved_provider = (provider or "").strip() or "local_s0"
         resolved_endpoint = (endpoint or "").strip() or "local"
         resolved_provenance = (provenance or "").strip() or "local_s0_deterministic"
         resolved_hosted_jev = False if hosted_jev is None else bool(hosted_jev)
-        resolved_cost = 0.0 if cost_usd is None else float(cost_usd)
+        resolved_cost = 0.0 if norm_cost_usd is None else norm_cost_usd
 
     receipt: dict[str, Any] = {
         "schema_version": "live_tier_receipt.v1",
@@ -321,7 +338,7 @@ def record_live_tier_receipt(
         "model": resolved_model,
         "provider": resolved_provider,
         "endpoint": resolved_endpoint,
-        "latency_ms": round(max(0.0, float(latency_ms)), 3),
+        "latency_ms": round(norm_latency_ms, 3),
         "cost_usd": round(resolved_cost, 9) if resolved_cost is not None else None,
         "cache_hit": bool(cache_hit),
         "success": bool(success),
@@ -389,6 +406,8 @@ def compute_compounding_routing_weights(
     )
     by_tier: dict[str, list[Mapping[str, Any]]] = {"s0": [], "s1": [], "s2": []}
     for rec in loaded:
+        if not isinstance(rec, Mapping):
+            continue
         t = str(rec.get("tier") or "").strip().lower()
         if t in by_tier:
             by_tier[t].append(rec)
@@ -405,17 +424,23 @@ def compute_compounding_routing_weights(
         cache_hit_rate = round(cache_hits / count, 6) if count > 0 else 0.0
 
         latencies = [
-            max(0.0, float(r["latency_ms"]))
+            float(r["latency_ms"])
             for r in items
             if isinstance(r.get("latency_ms"), (int, float))
+            and not isinstance(r.get("latency_ms"), bool)
+            and math.isfinite(float(r["latency_ms"]))
+            and float(r["latency_ms"]) >= 0.0
         ]
         avg_latency_ms = round(sum(latencies) / len(latencies), 3) if latencies else 0.0
         before_lat, after_lat, delta_lat = _before_after_delta(latencies)
 
         costs = [
-            max(0.0, float(r["cost_usd"]))
+            float(r["cost_usd"])
             for r in items
             if isinstance(r.get("cost_usd"), (int, float))
+            and not isinstance(r.get("cost_usd"), bool)
+            and math.isfinite(float(r["cost_usd"]))
+            and float(r["cost_usd"]) >= 0.0
         ]
         total_cost_usd = round(sum(costs), 9)
         cost_per_task_usd: float | None = (
@@ -850,6 +875,11 @@ def summarize_spooled_output(
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Capability 1: Semantic Log Spooler for >8KB tool outputs (fail-open, SHA-256 cached)."""
+    if isinstance(threshold_bytes, bool) or not isinstance(threshold_bytes, int) or threshold_bytes < 0:
+        raise ValueError(f"threshold_bytes must be a non-negative int, got {threshold_bytes!r}.")
+    t_val = _require_non_negative_finite(timeout_seconds, "timeout_seconds")
+    if t_val <= 0.0:
+        raise ValueError(f"timeout_seconds must be positive, got {timeout_seconds!r}.")
     t0 = time.perf_counter()
     raw_bytes = raw_text.encode("utf-8", errors="replace")
     sha256 = hashlib.sha256(raw_bytes).hexdigest()
@@ -1023,6 +1053,15 @@ def synthesize_lane_briefing(
     ops_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Capability 2: L0-L4 Pre-Dispatch Context Synthesizer (<=150 words, fail-open)."""
+    if isinstance(max_words, bool) or not isinstance(max_words, int) or max_words <= 0:
+        raise ValueError(f"max_words must be a positive int, got {max_words!r}.")
+    if isinstance(compact_threshold_words, bool) or not isinstance(compact_threshold_words, int) or compact_threshold_words < 0:
+        raise ValueError(
+            f"compact_threshold_words must be a non-negative int, got {compact_threshold_words!r}."
+        )
+    t_val = _require_non_negative_finite(timeout_seconds, "timeout_seconds")
+    if t_val <= 0.0:
+        raise ValueError(f"timeout_seconds must be positive, got {timeout_seconds!r}.")
     t0 = time.perf_counter()
     cleaned = str(raw_context or "").strip()
     words = cleaned.split()
@@ -1113,7 +1152,8 @@ def distill_trace_candidates(
     """
     t0 = time.perf_counter()
     sanitized_items: list[str] = []
-    for item in traces:
+    trace_seq: Sequence[Any] = () if isinstance(traces, (str, bytes)) else (traces or ())
+    for item in trace_seq:
         if isinstance(item, Mapping):
             raw = json.dumps(dict(item), sort_keys=True, ensure_ascii=False, default=str)
         else:
@@ -1154,8 +1194,8 @@ def distill_trace_candidates(
                             "schema_version": "trace_distill.v1",
                             "engine": ENGINE_EMBEDDED_S2,
                             "read_only": True,
-                            "arrival_tablets": tablets,
-                            "smartscripts": scripts,
+                            "arrival_tablets": [t for t in tablets if isinstance(t, Mapping)],
+                            "smartscripts": [s for s in scripts if isinstance(s, Mapping)],
                         }
             except (json.JSONDecodeError, ValueError):
                 pass

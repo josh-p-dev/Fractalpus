@@ -16,9 +16,12 @@ Designed as a pure-stdlib, callable entrypoint for ``wave closeout`` and
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +35,139 @@ from fractalpus.reopen_radar.registry import ReopenRadarRegistry
 from fractalpus.reopen_radar.telemetry import collect_telemetry_snapshot
 
 _SCALAR_TYPES = (int, float, bool, str)
+DEFAULT_STALENESS_DECAY_SECONDS = 86400.0
+_TIMESTAMP_KEYS = (
+    "telemetry_timestamp_utc",
+    "timestamp_utc",
+    "observed_at_utc",
+    "captured_at_utc",
+    "recorded_at_utc",
+)
+_AGE_KEYS = (
+    "telemetry_age_seconds",
+    "age_seconds",
+    "signal_age_seconds",
+)
+_FINGERPRINT_KEYS = (
+    "root_cause_fingerprint",
+    "commit_fingerprint",
+    "root_cause",
+    "commit_sha",
+    "candidate_sha",
+    "head_sha",
+    "sha",
+    "failure_reason",
+    "scar_id",
+)
+
+
+def _collapse_ws_lower(value: Any) -> str:
+    return " ".join(str(value or "").strip().lower().split())
+
+
+def normalize_trigger_fingerprint(
+    source: Mapping[str, Any] | str,
+    *,
+    commit_sha: str = "",
+    hypothesis_id: str = "",
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint for trigger deduplication."""
+    parts: list[str] = []
+    hid = _collapse_ws_lower(hypothesis_id)
+    if hid:
+        parts.append(f"hid={hid}")
+
+    if isinstance(source, Mapping):
+        for key in _FINGERPRINT_KEYS:
+            val = source.get(key)
+            if val is not None and str(val).strip():
+                norm = _collapse_ws_lower(val)
+                if key in {"commit_sha", "candidate_sha", "head_sha", "sha"} and len(norm) > 12:
+                    norm = norm[:12]
+                parts.append(f"{key}={norm}")
+        if not parts and source:
+            for key in sorted(str(k) for k in source):
+                val = source[key]
+                if _is_scalar(val):
+                    parts.append(f"{_collapse_ws_lower(key)}={_collapse_ws_lower(val)}")
+    else:
+        norm = _collapse_ws_lower(source)
+        if norm:
+            parts.append(f"cause={norm}")
+
+    sha = _collapse_ws_lower(commit_sha)
+    if sha:
+        parts.append(f"commit={sha[:12]}")
+
+    digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+    return digest[:16]
+
+
+def parse_telemetry_timestamp_utc(value: Any) -> datetime | None:
+    """Parse an ISO-8601 UTC timestamp string; return ``None`` if malformed."""
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def is_telemetry_stale(
+    telemetry: Mapping[str, Any] | None,
+    *,
+    now_utc: str,
+    max_age_seconds: float | None = None,
+    require_timestamp: bool = False,
+) -> tuple[bool, str]:
+    """Fail-closed staleness decay check for wave telemetry payloads.
+
+    Returns ``(is_stale, reason)``. Malformed timestamps/ages or values beyond
+    ``max_age_seconds`` fail closed as stale.
+    """
+    if max_age_seconds is not None and (
+        not math.isfinite(max_age_seconds) or max_age_seconds <= 0
+    ):
+        return True, "invalid_decay_window"
+
+    data = telemetry if isinstance(telemetry, Mapping) else {}
+    now_dt = parse_telemetry_timestamp_utc(now_utc) or datetime.now(timezone.utc)
+
+    has_signal = False
+    for age_key in _AGE_KEYS:
+        if age_key in data and data[age_key] is not None:
+            has_signal = True
+            try:
+                age = float(data[age_key])
+            except (TypeError, ValueError):
+                return True, f"malformed_age:{age_key}"
+            if not math.isfinite(age) or age < 0:
+                return True, f"invalid_age:{age_key}"
+            if max_age_seconds is not None and age > max_age_seconds:
+                return True, f"stale_age:{age_key}"
+
+    for ts_key in _TIMESTAMP_KEYS:
+        if ts_key in data and data[ts_key] is not None:
+            has_signal = True
+            ts_dt = parse_telemetry_timestamp_utc(data[ts_key])
+            if ts_dt is None:
+                return True, f"malformed_timestamp:{ts_key}"
+            age = (now_dt - ts_dt).total_seconds()
+            if max_age_seconds is not None and age > max_age_seconds:
+                return True, f"stale_timestamp:{ts_key}"
+
+    if require_timestamp and not has_signal:
+        return True, "missing_timestamp"
+
+    return False, ""
 
 
 def _is_scalar(value: Any) -> bool:
@@ -307,6 +443,9 @@ class WaveTelemetryEvaluation:
     quarantined_lines: int
     telemetry_sources: tuple[str, ...]
     wave_id: str | None = None
+    dedup_suppressed_count: int = 0
+    stale_suppressed: bool = False
+    suppression_reason: str = ""
 
     @property
     def reopened_count(self) -> int:
@@ -328,6 +467,9 @@ class WaveTelemetryEvaluation:
                 "quarantined_lines": self.quarantined_lines,
                 "telemetry_sources": list(self.telemetry_sources),
                 "wave_id": self.wave_id,
+                "dedup_suppressed_count": self.dedup_suppressed_count,
+                "stale_suppressed": self.stale_suppressed,
+                "suppression_reason": self.suppression_reason,
             }
         )
         return payload
@@ -341,9 +483,12 @@ class TriggerEvaluator:
         repo_root: Path,
         *,
         store_path: str | Path | None = None,
+        staleness_decay_seconds: float | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.store_path = store_path or DEFAULT_STORE_REL
+        self.staleness_decay_seconds = staleness_decay_seconds
+        self._seen_fingerprints: set[str] = set()
 
     def evaluate(
         self,
@@ -354,15 +499,60 @@ class TriggerEvaluator:
         wave_id: str | None = None,
         dry_run: bool = False,
         now_utc: str | None = None,
+        staleness_decay_seconds: float | None = None,
+        require_telemetry_timestamp: bool = False,
     ) -> WaveTelemetryEvaluation:
         """Ingest wave telemetry, evaluate dormant hypotheses, emit unlock receipts."""
         evaluated_at = now_utc or utc_now_iso()
+        decay_window = (
+            staleness_decay_seconds
+            if staleness_decay_seconds is not None
+            else self.staleness_decay_seconds
+        )
         snapshot, all_sources = collect_wave_telemetry(
             self.repo_root,
             wave_telemetry=wave_telemetry,
             telemetry_path=telemetry_path,
             overrides=overrides,
         )
+
+        # Fail-closed staleness decay check on wave telemetry signals.
+        staleness_source: dict[str, Any] = {}
+        staleness_source.update(snapshot)
+        if isinstance(wave_telemetry, Mapping):
+            staleness_source.update(wave_telemetry)
+        if isinstance(overrides, Mapping):
+            staleness_source.update(overrides)
+        stale, reason = is_telemetry_stale(
+            staleness_source,
+            now_utc=evaluated_at,
+            max_age_seconds=decay_window,
+            require_timestamp=require_telemetry_timestamp,
+        )
+        if stale:
+            empty_report = EvaluationReport(
+                evaluated_at_utc=evaluated_at,
+                store_path=str(self.store_path),
+                total_hypotheses=0,
+                dormant_checked=0,
+                reopened_count=0,
+                reopened_ids=(),
+                receipts=(),
+                alerts=(),
+                telemetry_keys=tuple(sorted(snapshot.keys())),
+                telemetry_sources=all_sources,
+                dry_run=dry_run,
+            )
+            return WaveTelemetryEvaluation(
+                report=empty_report,
+                unlock_receipts=(),
+                quarantined_lines=0,
+                telemetry_sources=all_sources,
+                wave_id=wave_id,
+                stale_suppressed=True,
+                suppression_reason=reason,
+            )
+
         registry = ReopenRadarRegistry(
             store_path=self.store_path,
             repo_root=self.repo_root,
@@ -373,20 +563,35 @@ class TriggerEvaluator:
             dry_run=dry_run,
             now_utc=evaluated_at,
         )
-        unlock_receipts = tuple(
-            ReopenUnlockReceipt.from_trigger_receipt(
-                receipt,
-                wave_id=wave_id,
-                extra_sources=all_sources,
+
+        unlock_receipts: list[ReopenUnlockReceipt] = []
+        dedup_suppressed = 0
+        for receipt in report.receipts:
+            fp_source: dict[str, Any] = dict(staleness_source)
+            fp_source["root_cause"] = receipt.summary
+            fp = normalize_trigger_fingerprint(
+                fp_source,
+                hypothesis_id=receipt.hypothesis_id,
             )
-            for receipt in report.receipts
-        )
+            if fp in self._seen_fingerprints:
+                dedup_suppressed += 1
+                continue
+            self._seen_fingerprints.add(fp)
+            unlock_receipts.append(
+                ReopenUnlockReceipt.from_trigger_receipt(
+                    receipt,
+                    wave_id=wave_id,
+                    extra_sources=all_sources,
+                )
+            )
+
         return WaveTelemetryEvaluation(
             report=report,
-            unlock_receipts=unlock_receipts,
+            unlock_receipts=tuple(unlock_receipts),
             quarantined_lines=registry.quarantined_lines,
             telemetry_sources=all_sources,
             wave_id=wave_id,
+            dedup_suppressed_count=dedup_suppressed,
         )
 
 
@@ -400,9 +605,15 @@ def evaluate_wave_telemetry(
     wave_id: str | None = None,
     dry_run: bool = False,
     now_utc: str | None = None,
+    staleness_decay_seconds: float | None = None,
+    require_telemetry_timestamp: bool = False,
 ) -> WaveTelemetryEvaluation:
     """Callable entrypoint for ``wave closeout`` and ``autopilot`` telemetry ticks."""
-    evaluator = TriggerEvaluator(repo_root, store_path=store_path)
+    evaluator = TriggerEvaluator(
+        repo_root,
+        store_path=store_path,
+        staleness_decay_seconds=staleness_decay_seconds,
+    )
     return evaluator.evaluate(
         wave_telemetry=wave_telemetry,
         telemetry_path=telemetry_path,
@@ -410,14 +621,20 @@ def evaluate_wave_telemetry(
         wave_id=wave_id,
         dry_run=dry_run,
         now_utc=now_utc,
+        staleness_decay_seconds=staleness_decay_seconds,
+        require_telemetry_timestamp=require_telemetry_timestamp,
     )
 
 
 __all__ = [
+    "DEFAULT_STALENESS_DECAY_SECONDS",
     "ReopenUnlockReceipt",
     "TriggerEvaluator",
     "WaveTelemetryEvaluation",
     "collect_wave_telemetry",
     "evaluate_wave_telemetry",
+    "is_telemetry_stale",
+    "normalize_trigger_fingerprint",
     "normalize_wave_telemetry",
+    "parse_telemetry_timestamp_utc",
 ]

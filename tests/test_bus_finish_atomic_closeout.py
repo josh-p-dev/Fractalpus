@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+import fractalpus.bus
 from fractalpus.bus.finish import (
     atomic_write_done_json,
     build_board_sync_command,
@@ -196,3 +200,55 @@ def test_atomic_write_done_json_replaces_existing_file_cleanly(tmp_path: Path) -
     assert json.loads(raw.decode("utf-8")) == {"issue": 5753, "status": "done"}
     leftover_tmps = list(tmp_path.glob("*.tmp"))
     assert leftover_tmps == []
+
+
+def test_bus_registry_discovers_and_dispatches_finish_end_to_end(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    specs = fractalpus.bus.discover_bus_commands()
+    assert any("finish" in spec.names for spec in specs)
+
+    parser = argparse.ArgumentParser(prog="fractalpus bus")
+    subparsers = parser.add_subparsers(dest="bus_cmd", required=True)
+    registered = fractalpus.bus.register_all_bus_commands(subparsers)
+    assert "finish" in registered
+
+    done_path = tmp_path / "registry_dispatch" / "DONE.json"
+    parsed = parser.parse_args(
+        [
+            "finish",
+            "--output",
+            str(done_path),
+            "--status",
+            "pr_ready",
+            "--issue",
+            "5753",
+            "--pr-number",
+            "5780",
+            "--pr-url",
+            "https://github.com/josh-p-dev/Fractalpus/pull/5780",
+            "--commit-sha",
+            "abcdef1234567",
+            "--gh-issue-updated",
+            "--json",
+        ]
+    )
+    rc = parsed.func(parsed)
+    assert rc == 0
+
+    captured = capsys.readouterr()
+    receipt = json.loads(captured.out)
+    assert receipt["ok"] is True
+    assert receipt["written"] is True
+    assert receipt["dry_run"] is False
+
+    raw_bytes = done_path.read_bytes()
+    assert not raw_bytes.startswith(b"\xef\xbb\xbf")
+    assert b"\r\n" not in raw_bytes
+    assert raw_bytes.endswith(b"\n")
+    written = json.loads(raw_bytes.decode("utf-8"))
+    assert written["status"] == "pr_ready"
+    assert written["issue"] == 5753
+    assert written["pr_number"] == 5780
+    assert written["gh_issue_updated"] is True

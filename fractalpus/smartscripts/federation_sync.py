@@ -703,7 +703,11 @@ def export_federation_bundle(
         )
     source_root = Path(source_repo)
     repo_variants = _build_repo_root_variants(source_root)
+    if source_repo_id is not None and (not isinstance(source_repo_id, str) or not source_repo_id.strip()):
+        raise FederationIntegrityError("source_repo_id must be a non-empty string")
     logical_repo_id = (source_repo_id or source_root.name or "source-repo").strip()
+    if not logical_repo_id:
+        raise FederationIntegrityError("source_repo_id must be a non-empty string")
     id_leaks = _detect_federation_leaks(logical_repo_id)
     if id_leaks:
         raise FederationLeakError(
@@ -930,8 +934,14 @@ def verify_federation_bundle(
                 f"pack_count_mismatch:recorded={raw_count},actual={len(entries)}"
             )
 
-    expected_bundle_sha = _compute_bundle_payload_sha256(data)
-    if not recorded_bundle_sha or not hmac.compare_digest(recorded_bundle_sha, expected_bundle_sha):
+    try:
+        expected_bundle_sha = _compute_bundle_payload_sha256(data)
+    except (TypeError, ValueError) as exc:
+        expected_bundle_sha = ""
+        errors.append(f"unserializable_bundle_payload:{exc}")
+    if expected_bundle_sha and (
+        not recorded_bundle_sha or not hmac.compare_digest(recorded_bundle_sha, expected_bundle_sha)
+    ):
         errors.append(
             f"bundle_sha256_mismatch:expected={expected_bundle_sha},got={recorded_bundle_sha}"
         )
@@ -982,7 +992,11 @@ def verify_federation_bundle(
             )
             continue
         recorded_pack_sha = raw_pack_sha
-        computed_pack_sha = compute_sha256_digest(pack_obj)
+        try:
+            computed_pack_sha = compute_sha256_digest(pack_obj)
+        except (TypeError, ValueError) as exc:
+            errors.append(f"unserializable_pack:{pack_id or idx}:{exc}")
+            continue
         if not recorded_pack_sha or not hmac.compare_digest(recorded_pack_sha, computed_pack_sha):
             errors.append(
                 f"pack_sha256_mismatch:{pack_id or idx}:expected={computed_pack_sha},got={recorded_pack_sha}"
@@ -1000,13 +1014,22 @@ def verify_federation_bundle(
     if sig_obj is not None and not signed:
         errors.append("invalid_signature_envelope")
     elif signed:
-        sig_alg = str(sig_obj.get("signature_alg") or "")
-        sig_key_id = str(sig_obj.get("key_id") or "") or None
-        sig_hex = str(sig_obj.get("signature_hex") or "")
-        if sig_alg != SIGNATURE_ALG_HMAC_SHA256:
-            errors.append(f"unsupported_signature_alg:{sig_alg!r}")
-        elif not sig_hex:
+        raw_sig_alg = sig_obj.get("signature_alg")
+        raw_sig_key_id = sig_obj.get("key_id")
+        raw_sig_hex = sig_obj.get("signature_hex")
+        sig_alg = raw_sig_alg if isinstance(raw_sig_alg, str) else ""
+        sig_key_id = (raw_sig_key_id or None) if isinstance(raw_sig_key_id, str) else None
+        sig_hex = raw_sig_hex if isinstance(raw_sig_hex, str) else ""
+        if raw_sig_key_id is not None and not isinstance(raw_sig_key_id, str):
+            errors.append(f"invalid_signature_key_id:{raw_sig_key_id!r}")
+        if not isinstance(raw_sig_alg, str) or sig_alg != SIGNATURE_ALG_HMAC_SHA256:
+            errors.append(f"unsupported_signature_alg:{raw_sig_alg!r}")
+        elif not isinstance(raw_sig_hex, str) or not sig_hex:
             errors.append("missing_signature_hex")
+        elif not re.fullmatch(r"[0-9a-f]{64}", sig_hex):
+            errors.append(f"invalid_signature_hex:{sig_hex!r}")
+        elif not expected_bundle_sha:
+            errors.append("signature_cannot_verify_unserializable_bundle")
         else:
             key = _resolve_verification_key(
                 key_id=sig_key_id,

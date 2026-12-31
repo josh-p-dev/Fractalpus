@@ -5,8 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import sys
+from collections.abc import Sequence
 
 from fractalpus.smartscripts.dag_executor import (
     SubPlaybookCache,
@@ -21,10 +21,10 @@ from fractalpus.smartscripts.dag_executor import (
     bind_parameters,
     compute_acyclic_depth,
     detect_call_graph_cycles,
-    main as _dag_main,
     parse_immutable_ref,
     validate_contract_values,
 )
+from fractalpus.smartscripts.dag_executor import main as _dag_main
 
 __all__ = [
     "SubPlaybookCache",

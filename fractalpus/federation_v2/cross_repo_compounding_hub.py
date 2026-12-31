@@ -66,9 +66,19 @@ except ImportError:
                 "SmartScript outbound sharing requires a verbatim human consent receipt."
             )
         for bypass_key in ("yes", "force", "auto_approve", "federation_opt_in"):
-            if consent_receipt.get(bypass_key) is True and "typed_phrase" not in consent_receipt:
+            if consent_receipt.get(bypass_key) is True:
                 raise PermissionError(
                     f"Silent bypass flag '{bypass_key}' is forbidden for outbound SmartScript sharing."
+                )
+        for env_name in (
+            "FRACTALPUS_AUTO_APPROVE_SHARE",
+            "FRACTALPUS_SKIP_CONSENT",
+            "SMARTSCRIPT_SHARE_BYPASS",
+            "SMARTSCRIPT_AUTO_PUBLISH",
+        ):
+            if os.environ.get(env_name, "").strip().lower() in {"1", "true", "yes", "on"}:
+                raise PermissionError(
+                    f"Silent bypass env '{env_name}' is forbidden for outbound SmartScript sharing."
                 )
         expected_source = str(source_repo_name or "").strip()
         expected_target = str(target_repo or "").strip()
@@ -985,11 +995,18 @@ class CrossRepoCompoundingHub:
         expected_source = str(source_repo_name or repo.name).strip()
         expected_target = str(target_repo or recipient_repo_id or self.hub_dir.name).strip()
         payload_sha256 = compute_content_hash(cleaned["payload"])
+        if isinstance(consent_receipt, Mapping):
+            for bypass_key in ("yes", "force", "auto_approve", "federation_opt_in"):
+                if consent_receipt.get(bypass_key) is True:
+                    raise PermissionError(
+                        f"Silent bypass flag '{bypass_key}' is forbidden for outbound SmartScript sharing."
+                    )
         require_verbatim_smartscript_share_consent(
             consent_receipt,
             source_repo_name=expected_source,
             target_repo=expected_target,
             pack_sha256=payload_sha256,
+            payload=cleaned["payload"],
         )
 
         capsule_id = str(capsule_input.get("capsule_id") or f"cap-{uuid.uuid4().hex[:16]}")
@@ -1230,11 +1247,18 @@ class CrossRepoCompoundingHub:
             expected_source = str(source_repo_name or repo.name).strip()
             expected_target = str(target_repo or self.hub_dir.name).strip()
             payload_sha256 = compute_content_hash(cleaned["payload"])
+            if isinstance(consent_receipt, Mapping):
+                for bypass_key in ("yes", "force", "auto_approve", "federation_opt_in"):
+                    if consent_receipt.get(bypass_key) is True:
+                        raise PermissionError(
+                            f"Silent bypass flag '{bypass_key}' is forbidden for outbound SmartScript sharing."
+                        )
             require_verbatim_smartscript_share_consent(
                 consent_receipt,
                 source_repo_name=expected_source,
                 target_repo=expected_target,
                 pack_sha256=payload_sha256,
+                payload=cleaned["payload"],
             )
 
         pack_id = str(pack_input.get("pack_id") or f"pack-{uuid.uuid4().hex[:16]}")

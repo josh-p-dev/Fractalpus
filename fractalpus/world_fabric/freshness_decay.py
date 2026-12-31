@@ -40,11 +40,23 @@ def _clamp_non_negative_int(value: int) -> int:
     return max(0, int(value))
 
 
-def _clamp_non_negative_float(value: float) -> float:
-    """Clamp a float duration or rate to ``>= 0.0``."""
+def _validate_finite_non_negative_float(name: str, value: float) -> float:
+    """Validate that ``value`` is a finite float >= 0.0 (fail-closed)."""
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a finite non-negative float, got {value!r}")
     numeric = float(value)
-    if math.isnan(numeric) or numeric < 0.0:
-        return 0.0
+    if not math.isfinite(numeric) or numeric < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0.0, got {value!r}")
+    return numeric
+
+
+def _validate_finite_positive_float(name: str, value: float) -> float:
+    """Validate that ``value`` is a finite float > 0.0 (fail-closed)."""
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a finite positive float, got {value!r}")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0.0, got {value!r}")
     return numeric
 
 
@@ -90,7 +102,11 @@ class CachedGroundingEntry:
         object.__setattr__(self, "label", str(self.label))
         object.__setattr__(self, "base_confidence", _clamp01(self.base_confidence))
         object.__setattr__(self, "source", str(self.source or "jev").strip().lower())
-        object.__setattr__(self, "cached_at", _clamp_non_negative_float(self.cached_at))
+        object.__setattr__(
+            self,
+            "cached_at",
+            _validate_finite_non_negative_float("cached_at", self.cached_at),
+        )
         if not isinstance(self.metadata, dict):
             object.__setattr__(self, "metadata", dict(self.metadata))
 
@@ -149,7 +165,9 @@ class FreshnessSignals:
             object.__setattr__(
                 self,
                 "elapsed_seconds",
-                _clamp_non_negative_float(self.elapsed_seconds),
+                _validate_finite_non_negative_float(
+                    "elapsed_seconds", self.elapsed_seconds
+                ),
             )
 
     def to_dict(self) -> dict[str, Any]:
@@ -261,11 +279,26 @@ class FreshnessPolicy:
     model_slug: str = MODEL_SLUG_JEV_1_16_0
 
     def __post_init__(self) -> None:
-        if self.half_life_seconds <= 0.0:
-            raise ValueError("half_life_seconds must be > 0")
-        object.__setattr__(self, "pixel_decay_rate", _clamp_non_negative_float(self.pixel_decay_rate))
-        object.__setattr__(self, "focus_decay_rate", _clamp_non_negative_float(self.focus_decay_rate))
-        object.__setattr__(self, "input_decay_rate", _clamp_non_negative_float(self.input_decay_rate))
+        object.__setattr__(
+            self,
+            "half_life_seconds",
+            _validate_finite_positive_float("half_life_seconds", self.half_life_seconds),
+        )
+        object.__setattr__(
+            self,
+            "pixel_decay_rate",
+            _validate_finite_non_negative_float("pixel_decay_rate", self.pixel_decay_rate),
+        )
+        object.__setattr__(
+            self,
+            "focus_decay_rate",
+            _validate_finite_non_negative_float("focus_decay_rate", self.focus_decay_rate),
+        )
+        object.__setattr__(
+            self,
+            "input_decay_rate",
+            _validate_finite_non_negative_float("input_decay_rate", self.input_decay_rate),
+        )
         object.__setattr__(self, "fresh_threshold", _clamp01(self.fresh_threshold))
         object.__setattr__(self, "verify_threshold", _clamp01(self.verify_threshold))
         object.__setattr__(self, "pixel_evict_threshold", _clamp01(self.pixel_evict_threshold))
@@ -293,9 +326,19 @@ class FreshnessPolicy:
         """Score a cached grounding entry and return a deterministic 3-outcome decision."""
         sig = signals if signals is not None else FreshnessSignals()
         if sig.elapsed_seconds is not None:
-            elapsed = _clamp_non_negative_float(sig.elapsed_seconds)
+            elapsed = _validate_finite_non_negative_float(
+                "elapsed_seconds", sig.elapsed_seconds
+            )
         elif now_ts is not None:
-            elapsed = _clamp_non_negative_float(float(now_ts) - entry.cached_at)
+            validated_now = _validate_finite_non_negative_float("now_ts", now_ts)
+            validated_cached = _validate_finite_non_negative_float(
+                "entry.cached_at", entry.cached_at
+            )
+            if validated_now < validated_cached:
+                raise ValueError(
+                    f"now_ts ({validated_now}) must be >= entry.cached_at ({validated_cached})"
+                )
+            elapsed = validated_now - validated_cached
         else:
             elapsed = 0.0
 

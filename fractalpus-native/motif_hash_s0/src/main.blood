@@ -282,7 +282,7 @@ pub fn fnv1a_64(text: str) -> u64 {
     let h: u64 = offset_basis
     let i: u64 = 0u64
     while i < bytes.len() {
-        h = h ^ (bytes[i] as u64)
+        h = h ^ bytes[i].to_u64()
         h = h.wrapping_mul(prime)
         i += 1u64
     }
@@ -291,9 +291,9 @@ pub fn fnv1a_64(text: str) -> u64 {
 
 priv fn hex_nibble(v: u64) -> u8 {
     if v < 10u64 {
-        (48u64 + v) as u8
+        (48u64 + v).to_u8()
     } else {
-        (87u64 + v) as u8
+        (87u64 + v).to_u8()
     }
 }
 

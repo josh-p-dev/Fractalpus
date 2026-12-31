@@ -1,0 +1,28 @@
+namespace headroom_s0_tests
+
+test "test_headroom_s0_cli_health_dispatch" {
+    let code = provide { std.sys.Stdio.Capture } {
+        headroom_s0.run_cli_args(["--health"])
+    }
+    assert(code == 0u8)
+}
+
+test "test_headroom_s0_cli_eval_dispatch" {
+    let payload = "{\"ram_used_pct\":40.0,\"cpu_used_pct\":25.0,\"latency_ms\":80.0,\"rate_limit_429\":false,\"retry_after_s\":0.0}"
+    let code = provide { std.sys.Stdio.Capture } {
+        headroom_s0.run_cli_args(["eval", payload])
+    }
+    assert(code == 0u8)
+}
+
+test "test_headroom_s0_invalid_rejected" {
+    let receipt = headroom_s0.evaluate_headroom(headroom_s0.HeadroomSignalInput {
+        ram_used_pct: -1.0,
+        cpu_used_pct: 10.0,
+        latency_ms: 50.0,
+        rate_limit_429: false,
+        retry_after_s: 0.0,
+    })
+    assert(!receipt.ok)
+    assert(receipt.error == "invalid_ram_used_pct")
+}

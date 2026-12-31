@@ -180,6 +180,33 @@ def bisect_regression(
             timestamp_utc=timestamp,
         )
 
+    if good_sha == bad_sha:
+        return BisectWitness(
+            ok=False,
+            found=False,
+            good_ref=good_ref,
+            bad_ref=bad_ref,
+            worktree_cleaned=True,
+            error="good_ref and bad_ref resolve to the same commit",
+            timestamp_utc=timestamp,
+        )
+
+    ancestor_proc = _run_git(
+        root,
+        ["merge-base", "--is-ancestor", good_sha, bad_sha],
+        timeout_seconds=timeout_seconds,
+    )
+    if ancestor_proc.returncode != 0:
+        return BisectWitness(
+            ok=False,
+            found=False,
+            good_ref=good_ref,
+            bad_ref=bad_ref,
+            worktree_cleaned=True,
+            error="good_ref is not an ancestor of bad_ref",
+            timestamp_utc=timestamp,
+        )
+
     tmp_dir = Path(tempfile.mkdtemp(prefix="fractalpus-bisect-"))
     worktree_added = False
     tested_commits: list[dict[str, Any]] = []

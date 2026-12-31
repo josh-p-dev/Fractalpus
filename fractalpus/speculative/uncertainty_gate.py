@@ -477,7 +477,13 @@ def _decide_k(
     failure_streak: int,
 ) -> tuple[int, str]:
     """Combine calibrated Jev scores and failure streak into ``k in {1, 2, 3}``."""
-    streak = max(0, int(failure_streak or 0))
+    epistemic_uncertainty = validate_unit_score(
+        epistemic_uncertainty, field_name="epistemic_uncertainty"
+    )
+    coupling_risk = validate_unit_score(coupling_risk, field_name="coupling_risk")
+    if isinstance(failure_streak, bool) or not isinstance(failure_streak, int) or failure_streak < 0:
+        raise ValueError("failure_streak must be a non-negative int")
+    streak = failure_streak
     streak_boost = min(0.45, streak * 0.15)
     combined = epistemic_uncertainty + (0.5 * coupling_risk) + streak_boost
 
@@ -535,7 +541,9 @@ def evaluate_speculation_k(
     jev_client: Any = None,
 ) -> SpeculationPlanV1:
     """Evaluate epistemic uncertainty and semantic coupling to plan ``k in {1, 2, 3}``."""
-    streak = max(0, int(failure_streak or 0))
+    if isinstance(failure_streak, bool) or not isinstance(failure_streak, int) or failure_streak < 0:
+        return _degraded_plan("invalid_failure_streak")
+    streak = failure_streak
     state = _normalize_task_state(
         task_spec,
         failure_streak=streak,

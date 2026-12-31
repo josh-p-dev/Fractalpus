@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -132,18 +133,18 @@ class AdaptiveAnomalyDetector:
     ) -> None:
         if warmup_min_samples < 0:
             raise ValueError("warmup_min_samples must be >= 0")
-        if warmup_min_seconds < 0:
-            raise ValueError("warmup_min_seconds must be >= 0")
+        if not math.isfinite(warmup_min_seconds) or warmup_min_seconds < 0:
+            raise ValueError("warmup_min_seconds must be finite and >= 0")
         if min_count_floor < 1:
             raise ValueError("min_count_floor must be >= 1")
-        if window_seconds <= 0:
-            raise ValueError("window_seconds must be > 0")
-        if cooldown_seconds < 0:
-            raise ValueError("cooldown_seconds must be >= 0")
+        if not math.isfinite(window_seconds) or window_seconds <= 0:
+            raise ValueError("window_seconds must be finite and > 0")
+        if not math.isfinite(cooldown_seconds) or cooldown_seconds < 0:
+            raise ValueError("cooldown_seconds must be finite and >= 0")
         if fallback_rate_threshold < 1:
             raise ValueError("fallback_rate_threshold must be >= 1")
-        if adaptive_z_threshold <= 0:
-            raise ValueError("adaptive_z_threshold must be > 0")
+        if not math.isfinite(adaptive_z_threshold) or adaptive_z_threshold <= 0:
+            raise ValueError("adaptive_z_threshold must be finite and > 0")
 
         self.warmup_min_samples = warmup_min_samples
         self.warmup_min_seconds = float(warmup_min_seconds)
@@ -181,8 +182,11 @@ class AdaptiveAnomalyDetector:
         *,
         timestamp: float | None = None,
     ) -> None:
+        wc = float(window_count)
+        if not math.isfinite(wc) or wc < 0:
+            raise ValueError("window_count must be finite and >= 0")
         baseline = self._baseline.setdefault(event_type, deque(maxlen=1000))
-        baseline.append(float(window_count))
+        baseline.append(wc)
         self._sample_count += 1
 
     def observe(
@@ -193,6 +197,11 @@ class AdaptiveAnomalyDetector:
         value: float = 1.0,
     ) -> AnomalyEvent | None:
         now = float(self._clock()) if timestamp is None else float(timestamp)
+        val = float(value)
+        if not math.isfinite(now):
+            raise ValueError("timestamp must be finite")
+        if not math.isfinite(val):
+            raise ValueError("value must be finite")
 
         bucket = int(now // self.window_seconds)
         if event_type in self._last_bucket and bucket > self._last_bucket[event_type]:
@@ -201,7 +210,7 @@ class AdaptiveAnomalyDetector:
             self._sample_count += 1
             self._bucket_count[event_type] = 0.0
         self._last_bucket[event_type] = bucket
-        self._bucket_count[event_type] = self._bucket_count.get(event_type, 0.0) + float(value)
+        self._bucket_count[event_type] = self._bucket_count.get(event_type, 0.0) + val
 
         dq = self._windows.setdefault(event_type, deque())
         dq.append(now)
@@ -261,6 +270,13 @@ class AdaptiveAnomalyDetector:
             std = max(raw_std, 1.0)
             z = (count - mean) / std
             score = z
+            if not (
+                math.isfinite(mean)
+                and math.isfinite(raw_std)
+                and math.isfinite(z)
+                and math.isfinite(score)
+            ):
+                return None
             threshold = float(self.adaptive_z_threshold)
             if z < self.adaptive_z_threshold:
                 _emit_rsi_decision_effect(
@@ -301,18 +317,20 @@ class AdaptiveAnomalyDetector:
 
     def status(self) -> dict[str, Any]:
         now = float(self._clock())
+        raw_elapsed = now - self._started_at
+        elapsed_s = raw_elapsed if math.isfinite(raw_elapsed) else 0.0
         return {
             "mode": self._mode_at(now),
             "sample_count": self._sample_count,
             "warmup_complete": self._sample_count >= self.warmup_min_samples,
-            "elapsed_s": now - self._started_at,
+            "elapsed_s": elapsed_s,
             "warmup_min_samples": self.warmup_min_samples,
             "warmup_min_seconds": self.warmup_min_seconds,
             "min_count_floor": self.min_count_floor,
             "active_cooldowns": {
                 k: round(v - now, 6)
                 for k, v in self._cooldowns.items()
-                if v > now
+                if math.isfinite(v) and math.isfinite(now) and v > now
             },
             "tracked_event_types": sorted(
                 set(self._windows.keys()) | set(self._baseline.keys())
@@ -351,7 +369,10 @@ class ProposalSynthesizer:
             Path(ops_dir) if ops_dir is not None else (self.repo_root / ".ops")
         )
         self.proposals_dir = self.ops_dir / "rsi_proposals"
-        self.ttl_seconds = float(ttl_seconds)
+        ttl = float(ttl_seconds)
+        if not math.isfinite(ttl) or ttl < 0:
+            raise ValueError("ttl_seconds must be finite and >= 0")
+        self.ttl_seconds = ttl
 
     def _resolve_and_verify_proposals_dir(self, *, create: bool) -> Path:
         for comp in (self.ops_dir, self.proposals_dir):
@@ -414,7 +435,10 @@ class ProposalSynthesizer:
                 if data.get("dedup_key") != dedup_key:
                     continue
                 expires_at = data.get("expires_at")
-                if expires_at is None or float(expires_at) > now:
+                if expires_at is None:
+                    return resolved
+                exp_f = float(expires_at)
+                if math.isfinite(exp_f) and exp_f > now:
                     return resolved
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 continue
@@ -434,6 +458,8 @@ class ProposalSynthesizer:
         proposals_root = self._resolve_and_verify_proposals_dir(create=True)
         now = time.time()
         effective_ttl = float(self.ttl_seconds if ttl_seconds is None else ttl_seconds)
+        if not math.isfinite(effective_ttl) or effective_ttl < 0:
+            raise ValueError("ttl_seconds must be finite and >= 0")
         anomaly_data = anomaly.to_dict() if isinstance(anomaly, AnomalyEvent) else dict(anomaly)
 
         if dedup_key is None:
@@ -489,7 +515,7 @@ class ProposalSynthesizer:
                 delete=False,
             ) as f:
                 tmp_path = f.name
-                json.dump(payload, f, indent=2)
+                json.dump(payload, f, indent=2, allow_nan=False)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, target_path)
@@ -543,9 +569,12 @@ class ProposalSynthesizer:
                     continue
                 if not include_expired:
                     expires_at = data.get("expires_at")
-                    if expires_at is not None and float(expires_at) <= now:
-                        continue
-                sort_key = float(data.get("created_at", resolved.stat().st_mtime))
+                    if expires_at is not None:
+                        exp_f = float(expires_at)
+                        if not math.isfinite(exp_f) or exp_f <= now:
+                            continue
+                raw_created = float(data.get("created_at", resolved.stat().st_mtime))
+                sort_key = raw_created if math.isfinite(raw_created) else 0.0
                 items.append((sort_key, data))
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 continue
@@ -584,9 +613,11 @@ class ProposalSynthesizer:
                 if not isinstance(data, dict):
                     continue
                 expires_at = data.get("expires_at")
-                if expires_at is not None and float(expires_at) <= cutoff:
-                    resolved.unlink()
-                    removed += 1
+                if expires_at is not None:
+                    exp_f = float(expires_at)
+                    if math.isfinite(exp_f) and exp_f <= cutoff:
+                        resolved.unlink()
+                        removed += 1
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 continue
         return removed

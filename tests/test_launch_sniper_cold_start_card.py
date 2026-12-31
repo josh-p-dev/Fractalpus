@@ -101,7 +101,7 @@ def test_dispatch_lane_non_pooled_cold_start_card_and_reserved_keys(tmp_path: pa
 
     class _FakeOb:
         def create_full_conversation(self, **_kwargs: Any) -> tuple[dict[str, Any], str]:
-            return {"id": "cid-dispatch-1"}, "gemini-helium-medium"
+            return {"id": "cid-dispatch-1"}, "test-model"
 
     raw_card = {
         "conversation_id": "should-be-filtered",
@@ -118,7 +118,7 @@ def test_dispatch_lane_non_pooled_cold_start_card_and_reserved_keys(tmp_path: pa
     }
     conv, model = _dispatch_lane(_FakeOb(), None, cold_start_card=raw_card, cwd=tmp_path)
     assert conv["id"] == "cid-dispatch-1"
-    assert model == "gemini-helium-medium"
+    assert model == "test-model"
     assert raw_card["conversation_id"] == "should-be-filtered"
     card = _read_card(shifts_dir, "cid-dispatch-1")
     assert card["conversation_id"] == "cid-dispatch-1"
@@ -149,7 +149,7 @@ def test_dispatch_lane_pooled_cold_start_card_binds_lease(
 
     class _FakeOb:
         def create_full_conversation(self, **_kwargs: Any) -> tuple[dict[str, Any], str]:
-            return {"id": "cid-pooled-1"}, "gemini-helium-medium"
+            return {"id": "cid-pooled-1"}, "test-model"
 
     plan = {
         "repo_root": str(tmp_path),
@@ -171,7 +171,7 @@ def test_dispatch_lane_pooled_cold_start_card_binds_lease(
     }
     conv, model = _dispatch_lane(_FakeOb(), plan, cold_start_card=raw_card, cwd=tmp_path)
     assert conv["id"] == "cid-pooled-1"
-    assert model == "gemini-helium-medium"
+    assert model == "test-model"
     assert bound == [(str(tmp_path), "lease-123", "cid-pooled-1")]
     card = _read_card(shifts_dir, "cid-pooled-1")
     assert card["conversation_id"] == "cid-pooled-1"

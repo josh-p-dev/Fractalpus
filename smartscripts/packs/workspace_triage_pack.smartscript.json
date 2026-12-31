@@ -1,0 +1,133 @@
+{
+  "schema": "smartscript.v2",
+  "schema_version": "smartscript.v2",
+  "id": "workspace-triage-pack",
+  "name": "Universal Real-Computer Workspace Triage Pack",
+  "version": "1.0.0",
+  "category": "hands",
+  "enabled": true,
+  "entrypoint": "fractalpus.creative_packs.universal_pack_harness:run_universal_pack",
+  "description": "Generic real-computer workspace triage, window and file inventory, hygiene audit, and non-destructive action-plan workflow executed under Canon Law 1 hybrid read and hardware-only write constraints.",
+  "canon_law_1": {
+    "mode": "hybrid_read_hardware_write",
+    "hardware_input_only_writes": true,
+    "read_only_uia_ax": true
+  },
+  "safety_walls": {
+    "canon_law_1_mode": "hybrid_read_hardware_write",
+    "read_only_perception": [
+      "uia_ax_tree",
+      "window_bounds",
+      "viewport_screenshots"
+    ],
+    "hardware_only_mutations": [
+      "os_mouse_move",
+      "os_click",
+      "os_drag",
+      "os_scroll",
+      "os_keyboard_input"
+    ],
+    "banned_hollowing_shortcuts": [
+      "headless_background_script_bypass",
+      "cli_audio_or_render_bypass",
+      "raw_http_download_replacing_ui_click",
+      "cdp_js_runtime_evaluate_injection",
+      "native_message_text_injection",
+      "private_rpc_or_osc_bypass"
+    ],
+    "tier_b_human_pause_gates": [
+      "login",
+      "mfa",
+      "captcha",
+      "payment",
+      "external_post"
+    ],
+    "non_destructive_default": true
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "workspace_root"
+    ],
+    "properties": {
+      "workspace_root": {
+        "type": "string",
+        "default": ".",
+        "description": "Repo-relative workspace root directory to inventory and audit."
+      },
+      "window_filter": {
+        "type": "string",
+        "default": "",
+        "description": "Optional window title substring filter for read-only open window inventory."
+      },
+      "hygiene_rules": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "no_secrets",
+          "no_machine_local_paths",
+          "no_orphaned_temp_files"
+        ],
+        "description": "Hygiene rules evaluated during the read-only workspace audit."
+      },
+      "output_plan_path": {
+        "type": "string",
+        "default": ".ops/triage/workspace_action_plan.json",
+        "description": "Repo-relative destination path for the non-destructive triage action plan."
+      }
+    },
+    "additionalProperties": true
+  },
+  "stages": [
+    {
+      "id": "inventory_open_windows",
+      "depends_on": [],
+      "tier": "S0",
+      "kind": "read_only_window_inventory",
+      "entrypoint": "fractalpus.creative_packs.universal_pack_harness:run_universal_pack",
+      "description": "Collect a read-only inventory of open windows, titles, and bounds matching window_filter."
+    },
+    {
+      "id": "inventory_workspace_files",
+      "depends_on": [],
+      "tier": "S0",
+      "kind": "read_only_file_inventory",
+      "entrypoint": "fractalpus.creative_packs.universal_pack_harness:run_universal_pack",
+      "description": "Scan workspace_root in read-only mode to catalog files, sizes, and modification timestamps."
+    },
+    {
+      "id": "audit_workspace_hygiene",
+      "depends_on": [
+        "inventory_open_windows",
+        "inventory_workspace_files"
+      ],
+      "tier": "S0",
+      "kind": "hygiene_audit",
+      "entrypoint": "fractalpus.creative_packs.universal_pack_harness:run_universal_pack",
+      "description": "Evaluate hygiene_rules against the combined window and file inventories without modifying workspace state."
+    },
+    {
+      "id": "verify_action_safety",
+      "depends_on": [
+        "audit_workspace_hygiene"
+      ],
+      "tier": "S1",
+      "kind": "safety_gate_review",
+      "entrypoint": "fractalpus.creative_packs.universal_pack_harness:run_universal_pack",
+      "description": "Classify candidate triage recommendations against non-destructive defaults and Tier B human-pause gates."
+    },
+    {
+      "id": "emit_triage_action_plan",
+      "depends_on": [
+        "verify_action_safety"
+      ],
+      "tier": "S2",
+      "kind": "non_destructive_action_plan",
+      "entrypoint": "fractalpus.creative_packs.universal_pack_harness:run_universal_pack",
+      "description": "Emit the verified, non-destructive triage action plan to output_plan_path."
+    }
+  ],
+  "canonical_sha256": "8f30607b239b42fcc957146d1f352390aab90c86288fc83e261744f8e042a9e2"
+}

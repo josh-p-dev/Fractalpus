@@ -1,0 +1,150 @@
+{
+  "schema": "smartscript.v2",
+  "schema_version": "smartscript.v2",
+  "id": "multi-browser-research-pack",
+  "name": "Universal Multi-Browser Research & Synthesis Pack",
+  "version": "1.0.0",
+  "category": "hands",
+  "enabled": true,
+  "entrypoint": "fractalpus.creative_packs.universal_pack_harness:run_universal_pack",
+  "description": "Generic multi-browser research, citation and artifact collection, hosted visual grounding (jev-1.16.0), and structured synthesis workflow executed under Canon Law 1 hybrid read and hardware-only write constraints.",
+  "visual_grounding": {
+    "enabled": true,
+    "model": "jev-1.16.0",
+    "execution_kind": "hosted_api",
+    "endpoint": "hosted_jev_ssot",
+    "local_zero_cost": false,
+    "require_receipt": true
+  },
+  "canon_law_1": {
+    "mode": "hybrid_read_hardware_write",
+    "hardware_input_only_writes": true,
+    "read_only_uia_ax": true
+  },
+  "safety_walls": {
+    "canon_law_1_mode": "hybrid_read_hardware_write",
+    "read_only_perception": [
+      "uia_ax_tree",
+      "window_bounds",
+      "viewport_screenshots"
+    ],
+    "hardware_only_mutations": [
+      "os_mouse_move",
+      "os_click",
+      "os_drag",
+      "os_scroll",
+      "os_keyboard_input"
+    ],
+    "banned_hollowing_shortcuts": [
+      "headless_background_script_bypass",
+      "cli_audio_or_render_bypass",
+      "raw_http_download_replacing_ui_click",
+      "cdp_js_runtime_evaluate_injection",
+      "native_message_text_injection",
+      "private_rpc_or_osc_bypass"
+    ],
+    "tier_b_human_pause_gates": [
+      "login",
+      "mfa",
+      "captcha",
+      "payment",
+      "external_post"
+    ]
+  },
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "research_query",
+      "target_urls"
+    ],
+    "properties": {
+      "research_query": {
+        "type": "string",
+        "description": "Primary research question or topic to investigate across browser sessions."
+      },
+      "target_urls": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "format": "uri"
+        },
+        "description": "Seed URLs to open and inspect via genuine OS hardware input."
+      },
+      "browser_profiles": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "default"
+        ],
+        "description": "Named browser profiles or isolated tab groups used for parallel research."
+      },
+      "output_artifact_path": {
+        "type": "string",
+        "default": ".ops/research/multi_browser_report.json",
+        "description": "Repo-relative path for the synthesized research report artifact."
+      },
+      "citation_target_count": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 5,
+        "description": "Target number of cross-checked citations to gather before synthesis."
+      }
+    },
+    "additionalProperties": true
+  },
+  "stages": [
+    {
+      "id": "plan_browser_tabs",
+      "depends_on": [],
+      "tier": "S0",
+      "kind": "browser_planning",
+      "entrypoint": "fractalpus.creative_packs.universal_pack_harness:run_universal_pack",
+      "description": "Partition research_query and target_urls across browser_profiles with backpressure-governed scheduling."
+    },
+    {
+      "id": "collect_page_artifacts",
+      "depends_on": [
+        "plan_browser_tabs"
+      ],
+      "tier": "S0",
+      "kind": "hardware_ui_collection",
+      "entrypoint": "fractalpus.creative_packs.universal_pack_harness:run_universal_pack",
+      "description": "Navigate tabs and collect page artifacts and viewport screenshots strictly through OS hardware input and read-only perception."
+    },
+    {
+      "id": "visual_grounding_verify",
+      "depends_on": [
+        "collect_page_artifacts"
+      ],
+      "tier": "S1",
+      "kind": "visual_grounding",
+      "execution_kind": "hosted_api",
+      "local_zero_cost": false,
+      "entrypoint": "fractalpus.creative_packs.universal_pack_harness:run_universal_pack",
+      "description": "Verify collected viewport screenshots and UI state via hosted jev-1.16.0 visual grounding with verifiable API receipts."
+    },
+    {
+      "id": "cross_check_citations",
+      "depends_on": [
+        "visual_grounding_verify"
+      ],
+      "tier": "S1",
+      "kind": "citation_verification",
+      "entrypoint": "fractalpus.creative_packs.universal_pack_harness:run_universal_pack",
+      "description": "Cross-check extracted claims against source URLs and confirm citation_target_count coverage with provenance."
+    },
+    {
+      "id": "synthesize_research_report",
+      "depends_on": [
+        "cross_check_citations"
+      ],
+      "tier": "S2",
+      "kind": "structured_synthesis",
+      "entrypoint": "fractalpus.creative_packs.universal_pack_harness:run_universal_pack",
+      "description": "Synthesize verified findings and citations into the structured artifact at output_artifact_path."
+    }
+  ],
+  "canonical_sha256": "85eccb2d01eba79793015a5251588a488ddad133c885d49e580c2d9b71f679d3"
+}

@@ -1,0 +1,25 @@
+namespace dirty_hash_s0
+
+test "test_dirty_hash_s0_tests_compute_delta" {
+    let prev = Vec<TileDigest>.new()
+    prev.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "aaa" })
+    prev.push(TileDigest { tile_id: "1:0", x: 1i64, y: 0i64, digest: "bbb" })
+
+    let curr = Vec<TileDigest>.new()
+    curr.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "aaa" })
+    curr.push(TileDigest { tile_id: "2:0", x: 2i64, y: 0i64, digest: "ccc" })
+
+    let resp = compute_delta(DeltaRequest { previous: prev, current: curr })
+    assert(resp.ok)
+    assert(resp.unchanged_count == 1u64)
+    assert(resp.changed_count == 2u64)
+}
+
+test "test_dirty_hash_s0_tests_cli_entrypoint" {
+    let args = Vec<str>.new()
+    args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(args.view_of())
+        assert(code == 0u8)
+    }
+}

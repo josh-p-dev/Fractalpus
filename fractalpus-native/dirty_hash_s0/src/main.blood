@@ -1,0 +1,257 @@
+namespace dirty_hash_s0
+
+@derive(std.Json)
+pub struct TileDigest {
+    pub tile_id: str
+    pub x: i64
+    pub y: i64
+    pub digest: str
+}
+
+@derive(std.Json)
+pub struct DeltaRequest {
+    pub previous: Vec<TileDigest>
+    pub current: Vec<TileDigest>
+}
+
+@derive(std.Json)
+pub struct DeltaTile {
+    pub tile_id: str
+    pub x: i64
+    pub y: i64
+    pub prev_digest: str
+    pub curr_digest: str
+    pub change: str
+}
+
+@derive(std.Json)
+pub struct DeltaResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub total_prev: u64
+    pub total_curr: u64
+    pub changed_count: u64
+    pub unchanged_count: u64
+    pub dirty_ratio: f64
+    pub dirty: Vec<DeltaTile>
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub error: str
+}
+
+priv fn find_tile_index(tiles: [TileDigest], tile_id: str) -> i64 needs {} {
+    let i: u64 = 0
+    while (i < tiles.len()) {
+        if (tiles[i].tile_id == tile_id) {
+            return i as i64
+        }
+        i += 1
+    }
+    -1i64
+}
+
+pub fn compute_delta(req: DeltaRequest) -> DeltaResponse needs {} {
+    let dirty = Vec<DeltaTile>.new()
+    let unchanged_count: u64 = 0
+    let prev_view = req.previous.view_of()
+    let curr_view = req.current.view_of()
+
+    let i: u64 = 0
+    while (i < curr_view.len()) {
+        let curr = curr_view[i]
+        let prev_idx = find_tile_index(prev_view, curr.tile_id)
+        if (prev_idx < 0i64) {
+            dirty.push(DeltaTile {
+                tile_id: curr.tile_id.clone(),
+                x: curr.x,
+                y: curr.y,
+                prev_digest: "",
+                curr_digest: curr.digest.clone(),
+                change: "added",
+            })
+        } else {
+            let prev = prev_view[prev_idx as u64]
+            if (prev.digest != curr.digest) {
+                dirty.push(DeltaTile {
+                    tile_id: curr.tile_id.clone(),
+                    x: curr.x,
+                    y: curr.y,
+                    prev_digest: prev.digest.clone(),
+                    curr_digest: curr.digest.clone(),
+                    change: "modified",
+                })
+            } else {
+                unchanged_count += 1
+            }
+        }
+        i += 1
+    }
+
+    let removed_count: u64 = 0
+    let j: u64 = 0
+    while (j < prev_view.len()) {
+        let prev = prev_view[j]
+        let curr_idx = find_tile_index(curr_view, prev.tile_id)
+        if (curr_idx < 0i64) {
+            removed_count += 1
+            dirty.push(DeltaTile {
+                tile_id: prev.tile_id.clone(),
+                x: prev.x,
+                y: prev.y,
+                prev_digest: prev.digest.clone(),
+                curr_digest: "",
+                change: "removed",
+            })
+        }
+        j += 1
+    }
+
+    let total_prev = prev_view.len()
+    let total_curr = curr_view.len()
+    let changed_count = dirty.len()
+    let union_count = total_curr + removed_count
+    let dirty_ratio = if (union_count == 0u64) {
+        0.0f64
+    } else {
+        (changed_count as f64) / (union_count as f64)
+    }
+
+    DeltaResponse {
+        ok: true,
+        backend: "blood_s0",
+        engine: "dirty_hash_s0",
+        total_prev: total_prev,
+        total_curr: total_curr,
+        changed_count: changed_count,
+        unchanged_count: unchanged_count,
+        dirty_ratio: dirty_ratio,
+        dirty: dirty,
+    }
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false,
+        backend: "blood_s0",
+        engine: "dirty_hash_s0",
+        error: msg.clone(),
+    })
+    std.sys.Stdio.write_out("$out\n")?
+    1u8
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.is_empty()) {
+        std.sys.Stdio.write_out("usage: dirty_hash_s0 <--version|self-test|diff>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+        std.sys.Stdio.write_out("dirty_hash_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if (cmd == "self-test") {
+        let out = std.json.encode(SelfTestResponse {
+            ok: true,
+            backend: "blood_s0",
+            engine: "dirty_hash_s0",
+            version: "0.1.0",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if (cmd == "diff") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<DeltaRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON: failed to decode diff request")?
+            }
+            let resp = compute_delta(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            write_err("IO_ERROR: failed to read stdin")?
+        }
+    } else {
+        write_err("UNKNOWN_CMD: $cmd")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}
+
+test "test_compute_delta_all_changes" {
+    let prev = Vec<TileDigest>.new()
+    prev.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "aaa" })
+    prev.push(TileDigest { tile_id: "1:0", x: 1i64, y: 0i64, digest: "bbb" })
+    prev.push(TileDigest { tile_id: "2:0", x: 2i64, y: 0i64, digest: "ccc" })
+
+    let curr = Vec<TileDigest>.new()
+    curr.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "aaa" })
+    curr.push(TileDigest { tile_id: "1:0", x: 1i64, y: 0i64, digest: "ddd" })
+    curr.push(TileDigest { tile_id: "3:0", x: 3i64, y: 0i64, digest: "eee" })
+
+    let resp = compute_delta(DeltaRequest { previous: prev, current: curr })
+    assert(resp.ok)
+    assert(resp.total_prev == 3u64)
+    assert(resp.total_curr == 3u64)
+    assert(resp.unchanged_count == 1u64)
+    assert(resp.changed_count == 3u64)
+    assert(resp.dirty[0].change == "modified")
+    assert(resp.dirty[1].change == "added")
+    assert(resp.dirty[2].change == "removed")
+}
+
+test "test_cli_live_entrypoint" {
+    let args = Vec<str>.new()
+    args.push("--version")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(args.view_of())
+        assert(code == 0u8)
+    }
+    let st_args = Vec<str>.new()
+    st_args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let st_code = run_cli_args(st_args.view_of())
+        assert(st_code == 0u8)
+    }
+}

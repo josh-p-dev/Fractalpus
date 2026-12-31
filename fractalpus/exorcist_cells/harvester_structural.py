@@ -579,7 +579,7 @@ def _harvest_structural_inventory(
     cpu_count = os.cpu_count() or 1
     results: list[dict[str, Any]] = []
 
-    if len(items) >= 64 and cpu_count > 1:
+    if len(items) >= 256 and cpu_count > 1:
         chunk_size = max(1, (len(items) + cpu_count - 1) // cpu_count)
         batches = [
             (items[i : i + chunk_size], max_doc_chars)
@@ -761,19 +761,21 @@ def harvest_repo_evidence(
         struct_fn = _facade_attr(
             "_harvest_structural_inventory", _harvest_structural_inventory
         )
-        with ThreadPoolExecutor(max_workers=3) as stage_pool:
+        # Overlap I/O-bound docs and git harvesting on worker threads while running
+        # structural inventory (which may spawn a ProcessPoolExecutor) on the main
+        # thread to avoid POSIX fork-from-thread deadlocks on Linux.
+        with ThreadPoolExecutor(max_workers=2) as stage_pool:
             docs_fut = stage_pool.submit(
                 docs_fn, files, max_doc_chars=effective_max_doc_chars
             )
             git_fut = stage_pool.submit(
                 git_fn, root, files, max_doc_chars=effective_max_doc_chars
             )
-            struct_fut = stage_pool.submit(
-                struct_fn, files, max_doc_chars=effective_max_doc_chars
+            structural, unparseable_py = struct_fn(
+                files, max_doc_chars=effective_max_doc_chars
             )
             instruction_docs = docs_fut.result()
             git_arch = git_fut.result()
-            structural, unparseable_py = struct_fut.result()
     council_packets = _facade_attr(
         "_build_council_review_packets", _build_council_review_packets
     )(instruction_docs, git_arch, structural)

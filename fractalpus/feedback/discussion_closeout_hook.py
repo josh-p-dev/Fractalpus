@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from fractalpus.feedback import discussion_sync
+from fractalpus.feedback import discussion_sync, intake_dispatcher
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _UNAVAILABLE_HELPER_RESULT: dict[str, Any] = {
@@ -290,6 +290,13 @@ def handle_board_close_discussion_hook(
                 entry["final_receipt"] = final_res
                 entry["close_discussion"] = close_res
                 entry["auto_closed"] = bool(close_res.get("ok"))
+                if entry["auto_closed"]:
+                    entry["cache_pruned"] = intake_dispatcher.prune_resolved_from_cache(
+                        repo_root=repo_root,
+                        discussion_numbers=[dnum],
+                        reason="RESOLVED",
+                        dry_run=dry_run,
+                    )
             else:
                 entry["auto_closed"] = False
             results.append(entry)
@@ -353,8 +360,17 @@ def handle_release_closeout_discussion(
         runner=runner,
         dry_run=dry_run,
     )
+    auto_closed = bool(close_res.get("ok"))
+    cache_pruned: dict[str, Any] | None = None
+    if auto_closed:
+        cache_pruned = intake_dispatcher.prune_resolved_from_cache(
+            repo_root=repo_root,
+            discussion_numbers=[disc_num],
+            reason="RESOLVED",
+            dry_run=dry_run,
+        )
     return {
-        "ok": bool(final_res.get("ok")) or bool(close_res.get("ok")),
+        "ok": bool(final_res.get("ok")) or auto_closed,
         "discussion_number": disc_num,
         "release_tag": norm_tag,
         "linked_issues_count": len(linked),
@@ -362,7 +378,8 @@ def handle_release_closeout_discussion(
         "forced": bool(force),
         "final_receipt": final_res,
         "close_discussion": close_res,
-        "auto_closed": bool(close_res.get("ok")),
+        "auto_closed": auto_closed,
+        "cache_pruned": cache_pruned,
     }
 
 

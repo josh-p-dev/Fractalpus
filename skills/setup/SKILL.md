@@ -78,7 +78,7 @@ fractalpus keys verify --provider all --json
 
 Routing & privacy notes:
 - **OpenRouter default:** `deepseek/deepseek-v4.1-flash-1214:floor` with `provider.sort="price"` (avoid `:nitro` / `sort="throughput"` as a default).
-- **Hosted Jev note:** `jev-1.16.0` calls `https://api.typesafe.ai` — never claim it is local-only or `$0`.
+- **Hosted Jev note:** `jev-1.16.0` calls the hosted TypeSafe System-1 API endpoint configured in `fractalpus.config.json` (`setup-keys`) — never claim it is local-only or `$0`.
 - **Offline / no keys:** Silence reminders with `fractalpus playbook dismiss-keys-nudge` (`reset-keys-nudge` to re-enable).
 - **Clear stored keys:** `fractalpus keys clear --all` (or `--openrouter` / `--jev`).
 - Key lookup order: process env -> `*_API_KEY_FILE` -> `.ops/fractalpus.local.json` -> `.ops/.{jev,openrouter}.key` -> `~/.fractalpus/secrets.json` -> Windows `HKCU\Environment`.
@@ -91,11 +91,11 @@ Routing & privacy notes:
 
 Canonical **`(Recommended)` default preset** (especially for users on the `$20` plan):
 
-| Tier / Role | Model |
+| Tier / Role | Model (resolved from `fractalpus.config.json` / `.ops/fractalpus.json`) |
 | :--- | :--- |
-| `L0` | `gemini-4-neon-high` |
-| `L1` | `gemini-helium-medium` |
-| `L2`, `L3`, `l3_subagent`, `worker`, `subagent`, `peer_sniper` | `gemini-helium-low` |
+| `L0` | High-tier coordinator (`models.l0` — inspect via `fractalpus models status`) |
+| `L1` | Balanced lead (`models.l1` — inspect via `fractalpus models status`) |
+| `L2`, `L3`, `l3_subagent`, `worker`, `subagent`, `peer_sniper` | Fast eco-tier (`models.l2` / `models.l3` / `models.worker` — inspect via `fractalpus models status`) |
 
 Two-layer progressive UX with fail-closed banned-model enforcement:
 

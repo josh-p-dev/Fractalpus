@@ -187,11 +187,11 @@ fractalpus catalog                  # browse 50+ executable SmartScripts across 
 
 The canonical `(Recommended)` default preset keeps frontier capacity at `L0` and runs high-leverage parallel execution cheaply — ideal for users on the `$20` plan. Tune or preview dry-run diffs anytime with `/setup` (`fractalpus gear`):
 
-| Tier / Role | Model |
+| Tier / Role | Model (resolved from `fractalpus.config.json` / `.ops/fractalpus.json`) |
 | :--- | :--- |
-| `L0` | `gemini-4-neon-high` |
-| `L1` | `gemini-helium-medium` |
-| `L2`, `L3`, `l3_subagent`, `worker`, `subagent`, `peer_sniper` | `gemini-helium-low` |
+| `L0` | High-tier coordinator (`models.l0` — inspect via `fractalpus models status`) |
+| `L1` | Balanced lead (`models.l1` — inspect via `fractalpus models status`) |
+| `L2`, `L3`, `l3_subagent`, `worker`, `subagent`, `peer_sniper` | Fast eco-tier (`models.l2` / `models.l3` / `models.worker` — inspect via `fractalpus models status`) |
 
 ---
 

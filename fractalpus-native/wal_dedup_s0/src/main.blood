@@ -171,8 +171,8 @@ priv fn write_err(code: str, msg: str) -> u8 needs { std.sys.Stdio } fails { std
     let out = std.json.encode(ErrorResponse {
         ok: false
         backend: "native_blood_s0"
-        error: msg.clone()
-        error_code: code.clone()
+        error: msg
+        error_code: code
     })
     std.sys.Stdio.write_out(out)?
     std.sys.Stdio.write_out("\n")?
@@ -193,7 +193,7 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     while (i < args.len()) {
         let a = args[i]
         if (a == "--input" && i + 1u64 < args.len()) {
-            input_path = args[i + 1u64].clone()
+            input_path = args[i + 1u64]
             i += 1u64
         }
         i += 1u64

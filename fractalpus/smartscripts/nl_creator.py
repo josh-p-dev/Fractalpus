@@ -27,6 +27,7 @@ import argparse
 import copy
 import difflib
 import json
+import math
 import os
 import re
 import sys
@@ -217,12 +218,43 @@ def _compute_cost_estimate(nodes: Sequence[Mapping[str, Any]]) -> dict[str, Any]
     }
 
 
+def _scan_spec_for_forbidden(value: Any, *, prefix: str, hits: list[str]) -> None:
+    if isinstance(value, str):
+        for label, pattern in _FORBIDDEN_COMMAND_PATTERNS:
+            if pattern.search(value):
+                hits.append(f"{prefix}:{label}")
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            _scan_spec_for_forbidden(v, prefix=f"{prefix}.{k}", hits=hits)
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _scan_spec_for_forbidden(item, prefix=f"{prefix}[{idx}]", hits=hits)
+
+
+def _validate_unit_float(value: Any, *, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
+    return fval
+
+
 def run_safety_checks(manifest: Mapping[str, Any]) -> list[dict[str, str]]:
     """Run static safety checks on a candidate ``smartscript.v2`` manifest."""
     from fractalpus.smartscripts.s2_providers import is_model_banned_safe
 
     checks: list[dict[str, str]] = []
-    nodes = list(manifest.get("nodes") or [])
+    if not isinstance(manifest, Mapping):
+        return [
+            {
+                "check": "smartscript_v2_dag_valid",
+                "status": "fail",
+                "detail": f"Manifest must be a mapping, got {type(manifest).__name__}",
+            }
+        ]
+    raw_nodes = manifest.get("nodes")
+    nodes = list(raw_nodes) if isinstance(raw_nodes, Sequence) and not isinstance(raw_nodes, (str, bytes)) else []
 
     forbidden_hits: list[str] = []
     timer_hits: list[str] = []
@@ -231,20 +263,16 @@ def run_safety_checks(manifest: Mapping[str, Any]) -> list[dict[str, str]]:
     deopt_policy_hits: list[str] = []
     ui_tools = {"ghost_hands", "browser", "desktop"}
 
-    for node in nodes:
+    for idx, node in enumerate(nodes):
         if not isinstance(node, Mapping):
+            forbidden_hits.append(f"nodes[{idx}]:non_mapping:{type(node).__name__}")
             continue
         nid = str(node.get("id") or "<unknown>")
         kind = str(node.get("kind") or "").lower()
         spec = node.get("spec") if isinstance(node.get("spec"), Mapping) else {}
 
-        # Inspect text fields inside spec for forbidden commands/secrets.
-        for key in ("command", "ref", "prompt", "prompt_template", "system_prompt", "description"):
-            val = spec.get(key)
-            if isinstance(val, str):
-                for label, pattern in _FORBIDDEN_COMMAND_PATTERNS:
-                    if pattern.search(val):
-                        forbidden_hits.append(f"{nid}:{key}:{label}")
+        # Recursively inspect spec values for forbidden commands/secrets.
+        _scan_spec_for_forbidden(spec, prefix=f"{nid}:spec", hits=forbidden_hits)
 
         # Verify no clock/timer triggers on S1/S2 nodes (G9).
         if kind in {"jev_s1", "embedded_s2", "llm_s2", "agentic_explore"}:
@@ -823,9 +851,9 @@ def compile_nl_to_smartscript(
     to the deterministic S0 compiler if no key is present, offline mode is set,
     or the LLM response fails ``smartscript.v2`` or safety validation.
     """
-    cleaned_desc = (description or "").strip()
-    if not cleaned_desc:
+    if not isinstance(description, str) or not description.strip():
         raise ValueError("description must be a non-empty string")
+    cleaned_desc = description.strip()
 
     resolved_root = Path(repo_root) if repo_root is not None else None
     plan_id = _slugify(name if name else cleaned_desc)
@@ -880,9 +908,12 @@ def compile_nl_to_smartscript_v2(
     """Compile plain English into a ``smartscript.v2`` result bundle with active S2 support."""
     from fractalpus.smartscripts.s2_providers import is_model_banned_safe
 
-    cleaned_desc = (description or "").strip()
-    if not cleaned_desc:
+    if not isinstance(description, str) or not description.strip():
         raise ValueError("description must be a non-empty string")
+    cleaned_desc = description.strip()
+    mad_confidence_min = _validate_unit_float(mad_confidence_min, name="mad_confidence_min")
+    if pilot_prevalence is not None:
+        pilot_prevalence = _validate_unit_float(pilot_prevalence, name="pilot_prevalence")
     if is_model_banned_safe(model):
         raise ValueError(f"Model is banned by policy: {model!r}")
 
@@ -1069,6 +1100,10 @@ def save_custom_smartscript(
     repo_root: Path | str | None = None,
 ) -> Path:
     """Validate and atomically persist a custom SmartScript manifest under ``.ops/smartscripts/custom/``."""
+    if not isinstance(manifest, Mapping):
+        raise DagValidationError(
+            f"Refusing to save non-mapping SmartScript manifest: {type(manifest).__name__}"
+        )
     checks = run_safety_checks(manifest)
     if not _safety_checks_passed(checks):
         failed = [f"{c['check']}: {c['detail']}" for c in checks if c["status"] == "fail"]

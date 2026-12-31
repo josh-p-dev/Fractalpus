@@ -218,6 +218,25 @@ class ReadShareLedger:
         self._seen_keys_by_agent: dict[str, set[str]] = {}
         self._per_agent_counts: dict[str, dict[str, int]] = {}
         self._hit_rate_by_agent_count: dict[int, float] = {}
+        self._invalidation_reasons: dict[str, int] = {}
+
+    def record_invalidation(self, cache_key: str, *, reason: str = "dirty_tile") -> None:
+        """Record an explicit cache invalidation event and clear key populator attribution."""
+        if not isinstance(cache_key, str) or not cache_key.strip():
+            raise ValueError("cache_key must be a non-empty string")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-empty string")
+        normalized_reason = reason.strip()
+        with self._lock:
+            self._key_populators.pop(cache_key, None)
+            self._invalidation_reasons[normalized_reason] = (
+                self._invalidation_reasons.get(normalized_reason, 0) + 1
+            )
+
+    def snapshot_invalidation_counts(self) -> dict[str, int]:
+        """Return a thread-safe copy of recorded invalidation reason counts."""
+        with self._lock:
+            return dict(self._invalidation_reasons)
 
     def record_lookup(
         self,
@@ -234,6 +253,7 @@ class ReadShareLedger:
         write_back: bool = False,
         bytes_served: int = 0,
         cold_baseline_bytes: int = 0,
+        invalidation_reason: str | None = None,
     ) -> LookupReceipt:
         """Record a single cache lookup and return its immutable receipt."""
         if not isinstance(agent_id, str) or not agent_id.strip():
@@ -334,6 +354,12 @@ class ReadShareLedger:
             else:
                 self._misses += 1
                 agent_counts["misses"] += 1
+
+            if invalidation_reason is not None and invalidation_reason.strip():
+                normalized_reason = invalidation_reason.strip()
+                self._invalidation_reasons[normalized_reason] = (
+                    self._invalidation_reasons.get(normalized_reason, 0) + 1
+                )
 
             if is_write_back:
                 self._write_backs += 1

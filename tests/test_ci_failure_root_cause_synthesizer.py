@@ -44,7 +44,7 @@ def test_empty_input_returns_zeroed_synthesis_report() -> None:
 def test_normalize_ci_log_noise_strips_non_deterministic_artifacts() -> None:
     raw = (
         "\x1b[31m2026-12-31T03:58:19.123456Z\x1b[0m "
-        "runner=fv-az123-456 10.244.0.15 pid=4821 "
+        "runner=fv-az123-456 192.0.2.15 pid=4821 "
         "D:/Fractalpus-worktrees/so2-5643/tests/test_alpha.py::test_one "
         "temp=/tmp/pytest-of-runner/run_99 "
         "win_tmp=C:\\Users\\runner\\AppData\\Local\\Temp\\abc123 "
@@ -54,7 +54,7 @@ def test_normalize_ci_log_noise_strips_non_deterministic_artifacts() -> None:
     assert "\x1b[" not in cleaned
     assert "2026-12-31T03:58:19" not in cleaned
     assert "fv-az123-456" not in cleaned
-    assert "10.244.0.15" not in cleaned
+    assert "192.0.2.15" not in cleaned
     assert "4821" not in cleaned
     assert "so2-5643" not in cleaned
     assert "/tmp/pytest-of-runner" not in cleaned
@@ -159,12 +159,12 @@ def test_transient_infra_flake_without_run_id_gives_backoff_advice() -> None:
 
 def test_cross_pr_deduplication_ignores_ci_noise_and_sorts_prs_naturally() -> None:
     log_pr_102 = (
-        "\x1b[31m2026-12-31T01:02:03.456Z\x1b[0m fv-az10-100 10.0.0.5 pid=111 "
+        "\x1b[31m2026-12-31T01:02:03.456Z\x1b[0m fv-az10-100 198.51.100.5 pid=111 "
         "D:/Fractalpus-worktrees/wt-102/tests/test_shared.py::test_boom "
         "FAILED tests/test_shared.py::test_boom - AssertionError at 0x7f00aa11bb22 in 0.42s"
     )
     log_pr_9 = (
-        "\x1b[31m2026-12-31T05:06:07.890Z\x1b[0m fv-az99-200 10.0.1.9 pid=999 "
+        "\x1b[31m2026-12-31T05:06:07.890Z\x1b[0m fv-az99-200 203.0.113.9 pid=999 "
         "/home/runner/work/Fractalpus/Fractalpus/tests/test_shared.py::test_boom "
         "FAILED tests/test_shared.py::test_boom - AssertionError at 0x7fffcc33dd44 in 3.81s"
     )

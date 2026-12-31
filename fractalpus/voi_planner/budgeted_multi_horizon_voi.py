@@ -771,6 +771,14 @@ class BudgetedMultiHorizonVOI:
             voi_per_dollar_second = bet.expected_info_gain / max(
                 eff_cost * eff_duration, 1e-12
             )
+            if not (
+                math.isfinite(voi_per_dollar)
+                and math.isfinite(voi_per_second)
+                and math.isfinite(voi_per_dollar_second)
+            ):
+                raise ValueError(
+                    f"bet {bet.bet_id!r} produced non-finite VOI metric"
+                )
             scored.append((bet, voi_per_dollar, voi_per_second, voi_per_dollar_second))
 
         scored.sort(

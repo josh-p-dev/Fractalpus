@@ -61,6 +61,144 @@ class FederationLeakError(FederationError):
     """Raised when a pack or bundle contains unsanitized secrets or private paths."""
 
 
+class FederationConsentError(FederationError, PermissionError):
+    """Raised when outbound SmartScript federation lacks valid verbatim human consent."""
+
+
+_CONSENT_PHRASE_TEMPLATE = "I CONSENT TO SHARE SMARTSCRIPTS FROM {source_repo_name} TO {target_repo}"
+
+
+def _fallback_require_verbatim_smartscript_share_consent(
+    *,
+    consent_receipt: Mapping[str, Any] | None,
+    source_repo_name: str,
+    target_repo: str,
+    pack_sha256: str,
+    payload: Any = None,
+    yes: bool = False,
+    force: bool = False,
+    auto_approve: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed fallback verifier matching SL-1 (#5944) consent contract."""
+    if yes or force or auto_approve:
+        raise FederationConsentError(
+            "Outbound SmartScript sharing forbids bypass flags (--yes/--force/--auto-approve)."
+        )
+    if not isinstance(consent_receipt, Mapping) or not consent_receipt:
+        raise FederationConsentError(
+            "Outbound SmartScript sharing is default-OFF and requires a verbatim human consent receipt."
+        )
+    for bypass_key in ("yes", "force", "auto_approve", "bypass", "skip_consent"):
+        if consent_receipt.get(bypass_key):
+            raise FederationConsentError(
+                f"Outbound SmartScript consent receipt forbids bypass field: {bypass_key}"
+            )
+    src = str(source_repo_name or "").strip()
+    if not src:
+        raise FederationConsentError("Missing required source_repo_name for outbound SmartScript sharing.")
+    tgt = str(target_repo or "").strip()
+    if not tgt:
+        raise FederationConsentError("Missing required target_repo for outbound SmartScript sharing.")
+
+    receipt_src = str(consent_receipt.get("source_repo_name") or "").strip()
+    if receipt_src != src:
+        raise FederationConsentError(
+            f"Consent receipt source_repo_name mismatch: expected {src!r}, got {receipt_src!r}."
+        )
+    receipt_tgt = str(consent_receipt.get("target_repo") or "").strip()
+    if receipt_tgt != tgt:
+        raise FederationConsentError(
+            f"Consent receipt target_repo mismatch: expected {tgt!r}, got {receipt_tgt!r}."
+        )
+    if consent_receipt.get("preview_shown") is not True:
+        raise FederationConsentError(
+            "Outbound SmartScript sharing requires preview_shown=True prior to consent."
+        )
+    if consent_receipt.get("bucket_a_redacted") is not True:
+        raise FederationConsentError(
+            "Outbound SmartScript sharing requires bucket_a_redacted=True."
+        )
+    expected_sha = str(pack_sha256 or "").strip().lower()
+    receipt_sha = str(consent_receipt.get("pack_sha256") or "").strip().lower()
+    if not expected_sha or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        raise FederationConsentError("Invalid or missing expected pack_sha256 hex digest.")
+    if not receipt_sha or not hmac.compare_digest(receipt_sha, expected_sha):
+        raise FederationConsentError(
+            f"Consent receipt pack_sha256 mismatch: expected {expected_sha!r}, got {receipt_sha!r}."
+        )
+    expected_phrase = _CONSENT_PHRASE_TEMPLATE.format(source_repo_name=src, target_repo=tgt)
+    typed_phrase = str(
+        consent_receipt.get("typed_phrase")
+        or consent_receipt.get("consent_phrase")
+        or ""
+    ).strip()
+    if typed_phrase != expected_phrase:
+        raise FederationConsentError(
+            f"Outbound SmartScript sharing requires exact verbatim phrase: {expected_phrase!r}"
+        )
+    if payload is not None:
+        leaks = _detect_federation_leaks(payload)
+        if leaks:
+            raise FederationLeakError(
+                "Outbound SmartScript payload failed Bucket-A redaction check: " + "; ".join(leaks)
+            )
+    return {
+        "ok": True,
+        "source_repo_name": src,
+        "target_repo": tgt,
+        "pack_sha256": expected_sha,
+        "preview_shown": True,
+        "bucket_a_redacted": True,
+        "typed_phrase": expected_phrase,
+    }
+
+
+def _verify_outbound_share_consent(
+    *,
+    consent_receipt: Mapping[str, Any] | None,
+    source_repo_name: str,
+    target_repo: str,
+    pack_sha256: str,
+    payload: Any = None,
+    yes: bool = False,
+    force: bool = False,
+    auto_approve: bool = False,
+) -> dict[str, Any]:
+    """Delegate to SL-1 (#5944) consent gate when present, else fail-closed fallback."""
+    if yes or force or auto_approve:
+        raise FederationConsentError(
+            "Outbound SmartScript sharing forbids bypass flags (--yes/--force/--auto-approve)."
+        )
+    try:
+        from fractalpus.security.smartscript_share_consent import (
+            require_verbatim_smartscript_share_consent,
+        )
+    except ImportError:
+        return _fallback_require_verbatim_smartscript_share_consent(
+            consent_receipt=consent_receipt,
+            source_repo_name=source_repo_name,
+            target_repo=target_repo,
+            pack_sha256=pack_sha256,
+            payload=payload,
+            yes=yes,
+            force=force,
+            auto_approve=auto_approve,
+        )
+    try:
+        result = require_verbatim_smartscript_share_consent(
+            consent_receipt=consent_receipt,
+            source_repo_name=source_repo_name,
+            target_repo=target_repo,
+            pack_sha256=pack_sha256,
+            payload=payload,
+        )
+    except FederationError:
+        raise
+    except Exception as exc:
+        raise FederationConsentError(str(exc)) from exc
+    return dict(result) if isinstance(result, Mapping) else {"ok": True}
+
+
 @dataclass
 class FederationBundle:
     """Signed or SHA-256-sealed SmartScripts v2 federation bundle."""
@@ -511,14 +649,30 @@ def export_federation_bundle(
     store_dir: Path | str | None = None,
     pack_paths: Sequence[Path | str] | None = None,
     source_repo_id: str | None = None,
+    target_repo: str | None = None,
+    consent_receipt: Mapping[str, Any] | None = None,
     signing_key: str | bytes | None = None,
     key_id: str | None = None,
     strict_zero_secret: bool = True,
     sanitize_before_export: bool = False,
     include_ungraduated: bool = False,
     exported_utc: str | None = None,
+    yes: bool = False,
+    force: bool = False,
+    auto_approve: bool = False,
 ) -> FederationExportReceipt:
-    """Export verified, zero-secret SmartScript v2 packs into a signed federation bundle."""
+    """Export verified, zero-secret SmartScript v2 packs into a signed federation bundle.
+
+    P0 Security Contract (#5945): default-OFF fail-closed. Requires a valid verbatim
+    human consent receipt matching ``source_repo_name``, ``target_repo``,
+    ``pack_sha256`` (``bundle_sha256``), ``preview_shown=True``, and
+    ``bucket_a_redacted=True``. Bypass flags (``yes``/``force``/``auto_approve``)
+    are unconditionally rejected.
+    """
+    if yes or force or auto_approve:
+        raise FederationConsentError(
+            "Outbound SmartScript federation forbids bypass flags (--yes/--force/--auto-approve)."
+        )
     source_root = Path(source_repo)
     repo_variants = _build_repo_root_variants(source_root)
     logical_repo_id = (source_repo_id or source_root.name or "source-repo").strip()
@@ -627,6 +781,22 @@ def export_federation_bundle(
             raise FederationLeakError(
                 "Final bundle failed zero-secret check: " + "; ".join(final_leaks)
             )
+
+    resolved_target_repo = (
+        str(target_repo).strip()
+        if target_repo is not None
+        else str((consent_receipt or {}).get("target_repo") or "").strip()
+    )
+    _verify_outbound_share_consent(
+        consent_receipt=consent_receipt,
+        source_repo_name=logical_repo_id,
+        target_repo=resolved_target_repo,
+        pack_sha256=bundle_sha256,
+        payload=bundle_dict,
+        yes=yes,
+        force=force,
+        auto_approve=auto_approve,
+    )
 
     written_path: str | None = None
     if output_path is not None:
@@ -1163,6 +1333,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Explicit pack file or directory (repeatable).",
     )
     p_export.add_argument("--source-repo-id", default=None, help="Logical source repository ID.")
+    p_export.add_argument(
+        "--target-repo",
+        default=None,
+        help="Exact target repository/hub for verbatim human consent verification.",
+    )
+    p_export.add_argument(
+        "--consent-receipt",
+        default=None,
+        help="Path to JSON file containing the verbatim human consent receipt.",
+    )
     p_export.add_argument("--signing-key", default=None, help="HMAC-SHA256 signing key.")
     p_export.add_argument(
         "--signing-key-env",
@@ -1230,12 +1410,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.command == "export":
+            loaded_consent: dict[str, Any] | None = None
+            if getattr(args, "consent_receipt", None):
+                receipt_path = Path(args.consent_receipt)
+                loaded_consent = json.loads(receipt_path.read_text(encoding="utf-8"))
             receipt = export_federation_bundle(
                 args.source_repo,
                 output_path=args.output,
                 store_dir=args.store_dir,
                 pack_paths=args.pack_path,
                 source_repo_id=args.source_repo_id,
+                target_repo=getattr(args, "target_repo", None),
+                consent_receipt=loaded_consent,
                 signing_key=key,
                 key_id=args.key_id,
                 sanitize_before_export=bool(args.sanitize),
@@ -1289,6 +1475,7 @@ __all__ = [
     "SIGNATURE_ALG_HMAC_SHA256",
     "SMARTSCRIPT_V2_SCHEMA",
     "FederationBundle",
+    "FederationConsentError",
     "FederationError",
     "FederationExportReceipt",
     "FederationImportReceipt",

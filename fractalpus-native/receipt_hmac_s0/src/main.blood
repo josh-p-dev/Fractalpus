@@ -970,12 +970,14 @@ pub fn verify_jsonl_chain(jsonl: str, hmac_key: str) -> VerifyChainResponse {
         if e > s {
             let line_opt = slice_to_str(bv, s, e)
             if line_opt is .Some(line) {
-                let res = verify_one_line(line, seq, prev_hash, hmac_key)
-                if res is .Ok(next_hash) {
-                    prev_hash = next_hash
-                    seq += 1u64
-                } else if res is .Err(err_resp) {
-                    return err_resp
+                match verify_one_line(line, seq, prev_hash, hmac_key) {
+                    .Ok(next_hash) => {
+                        prev_hash = next_hash
+                        seq += 1u64
+                    }
+                    .Err(err_resp) => {
+                        return err_resp
+                    }
                 }
             } else {
                 return fail_chain(seq, prev_hash, seq.to_i64(), "INVALID_UTF8", "invalid UTF-8 line in chain")

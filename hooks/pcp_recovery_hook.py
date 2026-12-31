@@ -2304,7 +2304,12 @@ def _consume_human_pcp_anchor_for_compaction(
         _warn_degraded("human_pcp_anchor.write", exc)
 
     scope_label = str(doc.get("scope") or "conversation")
-    return f"## [HUMAN PCP ANCHOR | scope={scope_label} | compactions_survived={survived}]\n{body}"
+    return (
+        f"## [HUMAN PCP ANCHOR | scope={scope_label} | compactions_survived={survived}]\n"
+        f"{body}\n"
+        f"_Manage anchor: [pcp](slashCommand;pcp) · Prompts: [pp](slashCommand;pp) · "
+        f"Guide: [guide](slashCommand;guide) · Compact: [compact](slashCommand;compact)_"
+    )
 
 
 def format_rotation_health_pointer(ws_root: Path | None, *, max_chars: int = 260) -> str:

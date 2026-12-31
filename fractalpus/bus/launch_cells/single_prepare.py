@@ -6,14 +6,40 @@ import concurrent.futures
 import json
 import os
 import pathlib
+import re
 import sys
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
 from fractalpus.bus.launch_cells.context_binding import compact_capability_hints_header
-from fractalpus.bus.launch_cells.worktree_and_gh import (
-    validate_sniper_files_for_root,
-)
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _validate_sniper_paths_allow_new(
+    sniper_files: list[str],
+    sniper_scope_root: pathlib.Path,
+) -> list[str]:
+    """Validate sniper target paths for repo-relative POSIX hygiene, allowing new files."""
+    root_resolved = sniper_scope_root.resolve()
+    normalized: list[str] = []
+    for raw in sniper_files:
+        text = str(raw or "").strip().replace("\\", "/")
+        if not text:
+            continue
+        if text.startswith("/") or _WIN_DRIVE_RE.match(text):
+            raise ValueError(f"Sniper target path must be repo-relative POSIX, got: {raw!r}")
+        parts = [p for p in text.split("/") if p and p != "."]
+        if not parts or any(p == ".." for p in parts):
+            raise ValueError(f"Sniper target path must not traverse outside repo root: {raw!r}")
+        rel = "/".join(parts)
+        candidate = (root_resolved / rel).resolve()
+        try:
+            candidate.relative_to(root_resolved)
+        except ValueError as exc:
+            raise ValueError(f"Sniper target path resolves outside repo/worktree root: {raw!r}") from exc
+        normalized.append(rel)
+    return normalized
 
 
 def prepare_launch_one_context(
@@ -197,11 +223,11 @@ def prepare_launch_one_context(
             cwd=sniper_scope_root,
         )
         try:
-            sniper_files = validate_sniper_files_for_root(sniper_files, sniper_scope_root)
+            sniper_files = _validate_sniper_paths_allow_new(sniper_files, sniper_scope_root)
         except ValueError as exc:
             raise ob.BusUserError(
                 str(exc),
-                hint="Use existing repo-relative file paths under the active sniper repo/worktree root.",
+                hint="Use repo-relative file paths under the active sniper repo/worktree root.",
             ) from exc
         for sf in sniper_files:
             if sf.lower() not in {g.lower() for g in owned_globs}:

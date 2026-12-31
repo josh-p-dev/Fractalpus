@@ -82,6 +82,7 @@ Workspace {
     "plan_seal_s0",
     "meld_sync_s0",
     "airlock_hash_s0",
+    "freshness_decay_s0",
   ],
   toolchain: "0.0.23",
 }

@@ -1,0 +1,6 @@
+Package {
+    name: "freshness_decay_s0"
+    version: "0.1.0"
+    entry: "freshness_decay_s0.main"
+    caps: [.Env, .Stdio]
+}

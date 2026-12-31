@@ -565,6 +565,28 @@ def validate_uia_cache_entry(
     )
 
 
+def evaluate_entry_freshness_native(
+    entry: CachedGroundingEntry,
+    signals: FreshnessSignals | None = None,
+    *,
+    policy: FreshnessPolicy | None = None,
+    now_ts: float | None = None,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Evaluate a cached grounding entry via ``freshness_decay_s0`` with stdlib fallback."""
+    from fractalpus.world_fabric.native_freshness_decay_bridge import (
+        evaluate_entry_freshness,
+    )
+
+    return evaluate_entry_freshness(
+        entry,
+        signals,
+        policy=policy,
+        now_ts=now_ts,
+        prefer_native=prefer_native,
+    )
+
+
 class FreshnessBoundedGroundingCache:
     """Thread-safe cache for reusing freshness-bounded grounding decisions."""
 

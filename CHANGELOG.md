@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.27] - 2026-12-31
+
+Patch release shipping 17 merged PRs since `v5.21.26`, completing P0 Epic `UG` (`#6779`), Epics `TV`, `UD`, and `UE`, and Pure-Blood S0 `plan_seal_s0` & `meld_sync_s0`.
+
+### Fixed — P0 Epic `UG` (`#6779`): Hook Protojson Hygiene, cp1252 UTF-8 Safety & Atomic Native Sync
+- **Strict Empty Antigravity `PostToolUse` (`#6780`, `#6798`):** Emit strictly `{}` on Antigravity `PostToolUse` and buffer advisories out-of-band.
+- **UTF-8 / ASCII-Safe Hook Stdout (`#6781`, `#6799`):** Enforce UTF-8/ASCII-safe hook stdout under Windows `cp1252`.
+- **Atomic 3-Target Native & `SHA256SUMS.txt` Sync (`#6783`, `#6800`):** Sync native binaries and `SHA256SUMS.txt` atomically across all 3 install targets.
+
+### Added — Pure-Blood S0 Organs (`#6206`, `#6207`)
+- **`plan_seal_s0` (`#6206`, `#6754`):** Added pure-Blood S0 crate and bridge for planner-council sealing.
+- **`meld_sync_s0` (`#6207`, `#6756`):** Added pure-Blood S0 crate and bridge for federation meld sync.
+
+### Fixed — Telemetry Outcome Integrity (`TV`), Upgrade/CI/Exorcist (`UD`) & Fail-Closed Hardening (`UE`)
+- **Clean-Allow `noop` Outcome Integrity (`#6704`–`#6706`, `#6773`, `#6778`, `#6787`):** Emit `outcome=noop` on clean-allow/healthy pass-throughs across `native_cutover`, `oss_shield`, `anti_sandbag_auditor`, `title_guard`, and board lifecycle checks.
+- **Auto-Triage Sniper Routing & Stale `.egg-info` Eviction (`#6764`, `#6766`, `#6782`, `#6784`):** Route auto-triage snipers to Mode A L3 and auto-evict stale untracked `*.egg-info` directories on upgrade.
+- **Exorcist Performance (`#6765`, `#6788`):** Single-pass AST, inverted import index, and fast git archaeology.
+- **SmartScripts & Onboarding Fail-Closed Hardening (`#6746`–`#6748`, `#6767`–`#6769`, `#6770`–`#6772`, `#6785`, `#6786`, `#6789`):** Fail-closed validation across `preflight`, profile activation, `auto_consent_flow`, `capability_playbook_generator`, `nl_composer_v2`, `graduation_pipeline`, `port_graph`, compounding/federation sync, and `dag_executor`.
+
 ## [5.21.26] - 2026-12-31
 
 Patch release shipping 9 merged P0 PRs across Epics `TZ` (`#6730`), `UB` (`#6740`), and `UA` (`#6731`).

@@ -154,8 +154,7 @@ test "boundary coordinates empty single-tile default tile_size and ttl edge" {
     }
 }
 
-pub fn test_tile_determinism() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_tile_determinism() -> u8 needs { std.sys.Random } {
         let tiles_a: Vec<TileInput> = [
             TileInput { col: 0, row: 0, hash: "h0" }
             TileInput { col: 1, row: 0, hash: "h1" }
@@ -195,11 +194,9 @@ pub fn test_tile_determinism() -> u8 {
             i += 1
         }
         0u8
-    }
 }
 
-pub fn test_overflow_underflow_safety() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_overflow_underflow_safety() -> u8 needs { std.sys.Random } {
         let tiles: Vec<TileInput> = [
             TileInput { col: 0, row: 0, hash: "future" }
             TileInput { col: 1, row: 0, hash: "immortal" }
@@ -233,11 +230,9 @@ pub fn test_overflow_underflow_safety() -> u8 {
         if (!inv.ok || inv.invalidated_tiles.len() != 1) { return 8u8 }
         if (inv.invalidated_tiles[0].col != 1 || inv.invalidated_tiles[0].row != 1) { return 9u8 }
         0u8
-    }
 }
 
-pub fn test_malformed_empty_inputs() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_malformed_empty_inputs() -> u8 needs { std.sys.Random } {
         let empty_tiles: Vec<TileInput> = []
         let empty_cache: Vec<CachedTileInput> = []
         let df = diff_frame(1000, .None, empty_tiles.view_of(), empty_cache.view_of())
@@ -275,11 +270,9 @@ pub fn test_malformed_empty_inputs() -> u8 {
         if (wi_dup.unchanged_windows.len() != 1 || wi_dup.unchanged_windows[0] != "w1") { return 7u8 }
         if (wi_dup.dirty_windows.len() != 1 || wi_dup.dirty_windows[0].reason != "moved") { return 8u8 }
         0u8
-    }
 }
 
-pub fn test_fail_closed_invariants() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_fail_closed_invariants() -> u8 needs { std.sys.Random } {
         let prev: Vec<WindowInput> = [
             WindowInput { window_id: "all_three", x: 0, y: 0, w: 100, h: 100, frame_hash: "h1" }
             WindowInput { window_id: "move_and_mut", x: 0, y: 0, w: 100, h: 100, frame_hash: "h2" }
@@ -302,5 +295,4 @@ pub fn test_fail_closed_invariants() -> u8 {
         if (resp.dirty_windows[2].reason != "mutated") { return 6u8 }
         if (resp.dirty_windows[3].window_id != "brand_new" || resp.dirty_windows[3].reason != "new") { return 7u8 }
         0u8
-    }
 }

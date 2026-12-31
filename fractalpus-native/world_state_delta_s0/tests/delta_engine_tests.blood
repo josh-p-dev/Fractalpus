@@ -257,8 +257,7 @@ test "upsert compaction no-op, replace_tiles removal, and invalid proof" {
     }
 }
 
-pub fn test_delta_determinism_reordered_inputs() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_delta_determinism_reordered_inputs() -> u8 needs { std.sys.Random } {
         let prev_a: Vec<TileHashInput> = [
             TileHashInput { tile_id: "t0", hash: "h0" }
             TileHashInput { tile_id: "t1", hash: "h1" }
@@ -329,11 +328,9 @@ pub fn test_delta_determinism_reordered_inputs() -> u8 {
         let ha_b: Option<str> = try { .Some(rb.seat_hashes.get("seat-a")?) } catch { NotFound { .. } => .None }
         if (ha_a != ha_b) { return 8u8 }
         0u8
-    }
 }
 
-pub fn test_overflow_underflow_safety() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_overflow_underflow_safety() -> u8 needs { std.sys.Random } {
         let max_u64: u64 = 18446744073709551615u64
         let entries: Vec<FrameDeltaEntry> = [
             FrameDeltaEntry {
@@ -365,11 +362,9 @@ pub fn test_overflow_underflow_safety() -> u8 {
         let h2 = fnv1a_64_hex("overflow-safety-check")
         if (h1 != h2) { return 4u8 }
         0u8
-    }
 }
 
-pub fn test_malformed_and_empty_inputs() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_malformed_and_empty_inputs() -> u8 needs { std.sys.Random } {
         // Empty tile_id and empty hash
         let prev: Vec<TileHashInput> = [
             TileHashInput { tile_id: "", hash: "" }
@@ -404,11 +399,9 @@ pub fn test_malformed_and_empty_inputs() -> u8 {
         if (!v_inv.ok || !v_r.ok) { return 6u8 }
         if (v_inv.computed_root != v_r.computed_root) { return 7u8 }
         0u8
-    }
 }
 
-pub fn test_fail_closed_invariants() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_fail_closed_invariants() -> u8 needs { std.sys.Random } {
         // Missing content key fails closed (hit == false, status == "miss")
         let entries: Vec<FrameDeltaEntry> = []
         let miss = frame_delta_lookup(entries.view_of(), "unknown_key", "d0", 1000u64)
@@ -425,5 +418,4 @@ pub fn test_fail_closed_invariants() -> u8 {
         let bad = verify_proof(leaf, [].view_of(), root.root_hash)
         if (!bad.ok || bad.valid) { return 4u8 }
         0u8
-    }
 }

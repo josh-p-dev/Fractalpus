@@ -239,6 +239,30 @@ def stamp_hooks_manifests_in_root(
             )
         else:
             stamped_total += int(res.get("stamped_count", 0))
+            if label == "antigravity":
+                try:
+                    from fractalpus.native_cutover.hooks_rewriter import (
+                        maybe_auto_cutover_hooks_json,
+                    )
+
+                    meta = _cli_attr("_read_plugin_meta", _read_plugin_meta)(root)
+                    expected_ver = (
+                        str(meta.get("version")).strip()
+                        if isinstance(meta, dict) and meta.get("version")
+                        else None
+                    )
+                    cutover = maybe_auto_cutover_hooks_json(
+                        path,
+                        expected_version=expected_ver,
+                        python_exe=resolved_exe,
+                    )
+                    res["native_cutover"] = cutover.to_dict()
+                except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                    res["native_cutover"] = {
+                        "ok": False,
+                        "mode": "python_stamp",
+                        "reason": f"auto_cutover_error:{type(exc).__name__}",
+                    }
 
     return {
         "ok": not errors,

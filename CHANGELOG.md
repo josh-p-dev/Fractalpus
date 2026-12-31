@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.25] - 2026-12-31
+
+Patch release shipping 34 merged commits since `v5.21.24`, delivering the P0 Downstream Lifecycle Epic `TX` (`#6712`: `#6727`, `#6726`, `#6738`), the P1 Downstream Fidelity Epic `TY` (`#6722`–`#6724`: `#6725`, `#6728`, `#6729`), P0 anti-stall & upgrade hang fixes (`#6696`, `#6699`, `#6701`), Pure-Blood S0 World-Fabric organs (`tile_coherence_s0`, `uia_cache_s0`, `share_hit_s0`), and broad fail-closed hardening.
+
+### Fixed — P0 Downstream Lifecycle (`TX` `#6712`) & Fidelity (`TY` `#6722`–`#6724`)
+- **Hard-Kill Timers & Archived Send Guard (`#6713`, `#6727`):** Blocked one-shot wait timers and `send_message` calls to archived/retired children.
+- **Saturation Nudge & Active Shifts Scan (`#6714`, `#6726`):** Added ultra-aggro saturation nudge, `shifts/active` scan, and banned passive waiting phrasing in hooks/PCP.
+- **Orphan Reaper Cascade, Retire & Tidy (`#6715`, `#6738`):** Hardened orphan reaper cascade, retire, and tidy flows across `bus` and `autopilot`.
+- **Feedback Collector Fidelity (`#6722`, `#6725`):** Fixed 4 downstream metadata inaccuracies in `collector.py`.
+- **Multi-Python Parity Check (`#6723`, `#6729`):** Added multi-Python version parity check to `doctor` and `--owned-glob` regression test.
+- **DONE.json Auto-Population & E2E Test (`#6724`, `#6728`):** Hardened `DONE.json` auto-population and added installed downstream E2E coverage.
+
+### Fixed — P0 Anti-Stall, Upgrade Hang & Autopilot Resilience
+- **Upgrade Post-Commit Hang Fix (`#6679`, `#6696`):** Pruned stale worktrees from walks and added post-commit cleanup timeouts.
+- **O(active) Worktree Scan & Deadline (`#6680`, `#6699`):** Short-circuited worktree scans, memoized merge-base, and enforced fail-closed deadlines.
+- **CoS Liveness Check (`#6681`, `#6701`):** Verified CoS liveness before `yielded_to_cos` and aligned PCP safety-net cadence.
+
+### Added — Pure-Blood S0 World-Fabric Organs
+- **`tile_coherence_s0` (`#6223`, `#6257`), `uia_cache_s0` (`#6224`, `#6249`), and `share_hit_s0`:** Added pure-Blood S0 crates, Python bridges, and tests.
+
 ## [5.21.24] - 2026-12-31
 
 Patch release shipping 81 merged commits since `v5.21.23`, delivering the P0 `#5570` C5 ledger/telemetry fixes (`#6641`, `#6652`), Pure-Blood S0 Waves 9 & 13 (`headroom_s0`, `surface_id_s0`, `motif_hash_s0`, `focus_guard_s0`, `hwnd_bounds_s0`, `wasapi_meter_s0`), and broad fail-closed hardening across Autopilot, Bus, Comms, Ghost Hands, RSI, and SmartScripts.

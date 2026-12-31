@@ -51,7 +51,22 @@ _ANTIGRAVITY_ENV_VARS = (
     "ANTIGRAVITY_CONVERSATION_ID",
     "ANTIGRAVITY_API_BASE",
     "ANTIGRAVITY_SOCKET",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_CSRF_TOKEN",
 )
+
+_INACTIVE_ANCESTOR_STATES = frozenset({
+    "retired",
+    "archived",
+    "completed",
+    "closed",
+    "done",
+    "canceled",
+    "cancelled",
+    "dead",
+    "superseded",
+    "terminated",
+})
 
 _SECRET_TEXT_PATTERNS = (
     re.compile(r"(?i)(gh[pousr]_[A-Za-z0-9_]{10,})"),
@@ -98,6 +113,184 @@ def _is_l0_recipient(recipient: dict[str, Any]) -> bool:
     role = str(recipient.get("role") or "").strip().lower()
     slot = str(recipient.get("slot") or "").strip().lower()
     return logical_key == "@l0" or role == "l0" or slot == "l0"
+
+
+def _is_recipient_inactive(recipient: dict[str, Any]) -> bool:
+    """Return True if a recipient record is archived, retired, or otherwise inactive."""
+    if bool(recipient.get("archived")):
+        return True
+    if str(recipient.get("retired_utc") or recipient.get("archived_utc") or "").strip():
+        return True
+    for key in ("status", "state"):
+        val = str(recipient.get(key) or "").strip().lower()
+        if val in _INACTIVE_ANCESTOR_STATES:
+            return True
+    return False
+
+
+def _walk_to_live_ancestors(
+    recipients: list[dict[str, Any]],
+    *,
+    ops_dir: Path,
+    shifts_dirs: list[Path] | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Auto-walk parent_cid for inactive/retired recipients to the first live unarchived ancestor."""
+    if not recipients:
+        return [], False
+
+    try:
+        from fractalpus.comms.directory import load_directory
+    except ImportError:
+        load_directory = None  # type: ignore[assignment]
+
+    dir_entries: dict[str, Any] = {}
+    if load_directory is not None:
+        try:
+            loaded = load_directory(ops_dir=ops_dir)
+            if isinstance(loaded, dict):
+                raw_entries = loaded.get("entries")
+                if isinstance(raw_entries, dict):
+                    dir_entries = raw_entries
+        except (OSError, ValueError, TypeError):
+            dir_entries = {}
+
+    def _find_entry_for_cid(cid: str) -> dict[str, Any] | None:
+        if not cid:
+            return None
+        for entry in dir_entries.values():
+            if isinstance(entry, dict) and str(entry.get("conversation_id") or "").strip() == cid:
+                return entry
+        return None
+
+    live_results: list[dict[str, Any]] = []
+    seen_live_cids: set[str] = set()
+    walked_any = False
+
+    for rec in recipients:
+        cid = str(rec.get("conversation_id") or "").strip()
+        dir_entry = _find_entry_for_cid(cid) if cid else None
+        is_inactive = _is_recipient_inactive(rec) or (
+            dir_entry is not None and _is_recipient_inactive(dir_entry)
+        )
+        if not is_inactive:
+            if cid and cid in seen_live_cids:
+                continue
+            if cid:
+                seen_live_cids.add(cid)
+            live_results.append(rec)
+            continue
+
+        visited: set[str] = set()
+        curr_cid = str(rec.get("conversation_id") or "").strip()
+        if curr_cid:
+            visited.add(curr_cid)
+        next_parent = str(
+            rec.get("parent_cid") or rec.get("parent_conversation_id") or ""
+        ).strip()
+        if not next_parent and curr_cid:
+            entry = _find_entry_for_cid(curr_cid)
+            if entry is not None:
+                next_parent = str(
+                    entry.get("parent_cid") or entry.get("parent_conversation_id") or ""
+                ).strip()
+
+        found_live = False
+        while next_parent and next_parent not in visited:
+            visited.add(next_parent)
+            walked_any = True
+            resolved_parent = resolve_address(
+                next_parent,
+                ops_dir=ops_dir,
+                shifts_dirs=shifts_dirs,
+            )
+            parent_entry = _find_entry_for_cid(next_parent)
+            if parent_entry is not None and _is_recipient_inactive(parent_entry):
+                next_parent = str(
+                    parent_entry.get("parent_cid")
+                    or parent_entry.get("parent_conversation_id")
+                    or ""
+                ).strip()
+                continue
+            if resolved_parent:
+                active_parent = [p for p in resolved_parent if not _is_recipient_inactive(p)]
+                if active_parent:
+                    for p in active_parent:
+                        pcid = str(p.get("conversation_id") or "").strip()
+                        if pcid and pcid in seen_live_cids:
+                            continue
+                        if pcid:
+                            seen_live_cids.add(pcid)
+                        annotated = dict(p)
+                        annotated["routed_via_ancestor_walk"] = True
+                        if curr_cid:
+                            annotated["original_inactive_cid"] = curr_cid
+                        live_results.append(annotated)
+                    found_live = True
+                    break
+                next_parent = str(
+                    resolved_parent[0].get("parent_cid")
+                    or resolved_parent[0].get("parent_conversation_id")
+                    or (parent_entry.get("parent_cid") if parent_entry else "")
+                    or ""
+                ).strip()
+            elif parent_entry is not None:
+                pcid = str(parent_entry.get("conversation_id") or "").strip()
+                if not pcid or pcid not in seen_live_cids:
+                    if pcid:
+                        seen_live_cids.add(pcid)
+                    annotated = dict(parent_entry)
+                    annotated["routed_via_ancestor_walk"] = True
+                    if curr_cid:
+                        annotated["original_inactive_cid"] = curr_cid
+                    live_results.append(annotated)
+                found_live = True
+                break
+            else:
+                break
+
+        if not found_live:
+            live_results.append(rec)
+
+    return live_results, walked_any
+
+
+def _record_comms_push_receipt(
+    ops_dir: Path,
+    *,
+    envelope: CommsEnvelopeV1,
+    delivery_state: str,
+    deliveries: list[dict[str, Any]],
+    pushed_count: int,
+    spooled_count: int,
+) -> None:
+    """Persist true delivery status into <ops_dir>/comms_push_receipts/."""
+    import json
+    from datetime import datetime, timezone
+
+    receipts_dir = ops_dir / "comms_push_receipts"
+    try:
+        receipts_dir.mkdir(parents=True, exist_ok=True)
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(envelope.envelope_id or "unknown")).strip("._-") or "unknown"
+        receipt_path = receipts_dir / f"{safe_id}.json"
+        payload = {
+            "schema_version": "1.0",
+            "envelope_id": envelope.envelope_id,
+            "idempotency_key": envelope.idempotency_key,
+            "kind": envelope.kind.value,
+            "priority": envelope.priority.value,
+            "to": envelope.to,
+            "sender_cid": envelope.sender_cid,
+            "delivery_state": delivery_state,
+            "pushed_count": int(pushed_count),
+            "spooled_count": int(spooled_count),
+            "deliveries": redact_payload(deliveries),
+            "recorded_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        tmp_path = receipts_dir / f".{safe_id}.{os.getpid()}.tmp"
+        tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp_path, receipt_path)
+    except (OSError, ValueError, TypeError):
+        return
 
 
 _VALID_ERROR_CLASS_VALUES = frozenset(member.value for member in ErrorClass)
@@ -474,6 +667,14 @@ def route_envelope(
     active_transport = transport if transport is not None else default_live_transport
 
     def _finish(result: dict[str, Any]) -> dict[str, Any]:
+        _record_comms_push_receipt(
+            resolved_ops_dir,
+            envelope=env,
+            delivery_state=str(result.get("delivery_state") or "unknown"),
+            deliveries=list(result.get("deliveries") or []),
+            pushed_count=int(result.get("pushed_count") or 0),
+            spooled_count=int(result.get("spooled_count") or 0),
+        )
         _emit_comms_decision_effect(
             action="route_envelope",
             consumer_id="fractalpus.bus.recipient_delivery",
@@ -623,11 +824,16 @@ def route_envelope(
         )
 
     # 3. NORMAL priority DONE (and any other NORMAL kind): route to envelope.to,
-    #    falling back to @l0 if unresolved.
+    #    auto-walking parent_cid past retired/archived ancestors, falling back to @l0 if unresolved.
     if env.priority == EnvelopePriority.NORMAL:
         recipients = resolve_address(
             env.to,
             sender_cid=env.sender_cid,
+            ops_dir=resolved_ops_dir,
+            shifts_dirs=shifts_dirs,
+        )
+        recipients, _walked = _walk_to_live_ancestors(
+            recipients,
             ops_dir=resolved_ops_dir,
             shifts_dirs=shifts_dirs,
         )
@@ -667,11 +873,17 @@ def route_envelope(
             }
         )
 
-    # 4. URGENT priority: immediate dispatch to ALL resolved recipients, spooling on
+    # 4. URGENT priority: immediate dispatch to ALL resolved recipients,
+    #    auto-walking parent_cid past retired/archived ancestors, spooling on
     #    any transient failure or unresolved logical role.
     recipients = resolve_address(
         env.to,
         sender_cid=env.sender_cid,
+        ops_dir=resolved_ops_dir,
+        shifts_dirs=shifts_dirs,
+    )
+    recipients, _walked = _walk_to_live_ancestors(
+        recipients,
         ops_dir=resolved_ops_dir,
         shifts_dirs=shifts_dirs,
     )

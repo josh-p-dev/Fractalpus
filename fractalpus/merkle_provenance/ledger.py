@@ -255,6 +255,46 @@ def compute_merkle_root(leaf_hashes: Sequence[str]) -> str:
     return hash_node(left_root, right_root)
 
 
+class MerkleFrontier:
+    """Streaming O(log N)-memory RFC 6962 Merkle Tree Hash accumulator.
+
+    Maintains a stack of complete power-of-two subtree peaks ordered by
+    strictly decreasing height. Producing the root is mathematically identical
+    to ``compute_merkle_root(all_leaves)`` without retaining all leaves in RAM.
+    """
+
+    __slots__ = ("_peaks", "_size")
+
+    def __init__(self) -> None:
+        self._peaks: list[tuple[int, str]] = []
+        self._size: int = 0
+
+    @property
+    def size(self) -> int:
+        return self._size
+
+    def append(self, leaf_hash: str) -> str:
+        """Append *leaf_hash* and return the updated RFC 6962 Merkle root."""
+        level = 0
+        current = leaf_hash
+        while self._peaks and self._peaks[-1][0] == level:
+            _, left_hash = self._peaks.pop()
+            current = hash_node(left_hash, current)
+            level += 1
+        self._peaks.append((level, current))
+        self._size += 1
+        return self.root()
+
+    def root(self) -> str:
+        """Return the current RFC 6962 Merkle root in O(log N) time."""
+        if not self._peaks:
+            return EMPTY_TREE_ROOT
+        acc = self._peaks[-1][1]
+        for _, peak_hash in reversed(self._peaks[:-1]):
+            acc = hash_node(peak_hash, acc)
+        return acc
+
+
 def _check_extra_secrets(value: Any, path: str) -> None:
     if isinstance(value, (bytes, bytearray)):
         raise ReceiptPrivacyError(f"Raw binary value forbidden in payload at {path}")

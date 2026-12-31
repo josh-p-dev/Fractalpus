@@ -159,6 +159,7 @@ def discover_autopilot_subsystems(
     return discovered
 
 
+from . import downstream_auto_upgrade as downstream_auto_upgrade
 from . import smartscript_crystallizer as smartscript_crystallizer
 
 __all__ = [

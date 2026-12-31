@@ -19,13 +19,36 @@ def test_normalize_all_canonical_commands_in_empty_downstream_repo(tmp_path: Pat
     empty_repo.mkdir()
     monkeypatch.setattr(auto_invoke, "_candidate_skill_roots", lambda repo_root=None: [empty_repo])
 
-    assert len(auto_invoke.CANONICAL_FRACTALPUS_COMMANDS) == 21
+    required_cmds = {
+        "fractalpus",
+        "ambitionmaxx",
+        "brainstorm",
+        "mega-plan",
+        "megaswarm",
+        "anti-monkey-paw",
+        "ship",
+        "status",
+        "guide",
+        "pp",
+        "pcp",
+        "upgrade",
+        "exorcise",
+        "recover-intent",
+        "init-org",
+        "setup-keys",
+        "ghost-hands",
+        "podcast",
+        "smartscripts",
+        "fractalpus-feedback",
+        "submit-feedback",
+    }
+    assert required_cmds.issubset(auto_invoke.CANONICAL_FRACTALPUS_COMMANDS)
     sorted_cmds = sorted(auto_invoke.CANONICAL_FRACTALPUS_COMMANDS)
     prompt_text = " ".join(f"/{cmd}" for cmd in sorted_cmds)
 
     res = auto_invoke.normalize_prompt_auto_invoke(prompt_text, repo_root=empty_repo)
-    assert res.count == 21
-    assert set(res.converted_commands) == auto_invoke.CANONICAL_FRACTALPUS_COMMANDS
+    assert res.count == len(sorted_cmds)
+    assert required_cmds.issubset(set(res.converted_commands))
     for cmd in sorted_cmds:
         assert f"[{cmd}](slashCommand;{cmd})" in res.text
 

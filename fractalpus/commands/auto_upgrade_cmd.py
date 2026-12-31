@@ -20,21 +20,7 @@ from fractalpus.upgrade_cells.downstream_auto_upgrade import (
     save_auto_upgrade_config,
 )
 
-_DEFAULT_AUTOPILOT_SUBSYSTEM = "downstream_auto_upgrade"
-
-
-def _resolve_autopilot_subsystem_name() -> str:
-    try:
-        from fractalpus.autopilot.subsystems.downstream_auto_upgrade import (
-            SUBSYSTEM_SPEC,
-        )
-
-        name = SUBSYSTEM_SPEC.get("name")
-        if isinstance(name, str) and name.strip():
-            return name
-    except Exception:  # noqa: BLE001, S110
-        pass
-    return _DEFAULT_AUTOPILOT_SUBSYSTEM
+_AUTOPILOT_SUBSYSTEM_NAME = "downstream_auto_upgrade"
 
 
 def _resolve_repo(repo_arg: str | None) -> Path:
@@ -105,7 +91,7 @@ def cmd_auto_upgrade_status(args: argparse.Namespace) -> int:
         "config": cfg,
         "state_path": str(state_path),
         "state": state,
-        "autopilot_subsystem": _resolve_autopilot_subsystem_name(),
+        "autopilot_subsystem": _AUTOPILOT_SUBSYSTEM_NAME,
     }
     if args.json:
         print(json.dumps(payload, indent=2))

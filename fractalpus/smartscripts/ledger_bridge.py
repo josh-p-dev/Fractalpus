@@ -10,8 +10,9 @@ from __future__ import annotations
 import copy
 import json
 import threading
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from fractalpus.smartscripts.recorder import (
     PROVENANCE_LIVE,
@@ -21,13 +22,13 @@ from fractalpus.smartscripts.recorder import (
 )
 
 __all__ = [
+    "DEFAULT_BASELINE_LATENCY_MS",
     "DEFAULT_USD_PER_1K_TOKENS",
     "SAVINGS_PRICING_BASIS",
-    "DEFAULT_BASELINE_LATENCY_MS",
-    "record_seed_lifecycle_events",
     "record_execution_outcome",
-    "sync_receipts_to_ledger",
+    "record_seed_lifecycle_events",
     "summarize_capability_ledger",
+    "sync_receipts_to_ledger",
 ]
 
 DEFAULT_USD_PER_1K_TOKENS: float = 0.003
@@ -52,7 +53,6 @@ _INACTIVE_HEALTH_STATES: frozenset[str] = frozenset(
 _DISABLED_HEALTH_STATES: frozenset[str] = frozenset(
     {"degraded", "quarantined", "retired", "disabled"}
 )
-_TAIL_MAX_BYTES: int = 262_144  # 256 KB per JSONL file
 _CACHE_MAX_ENTRIES: int = 64
 
 _SUMMARY_CACHE_LOCK = threading.Lock()
@@ -779,7 +779,7 @@ def summarize_capability_ledger(
             disk_enabled_ids.add(sid)
     disk_disabled_or_degraded_ids = disk_available_ids - disk_enabled_ids
 
-    receipts = _read_jsonl_records(target_receipts, max_bytes=_TAIL_MAX_BYTES)
+    receipts = _read_jsonl_records(target_receipts)
     receipt_by_rcpt: dict[str, dict[str, Any]] = {}
     receipt_by_exec: dict[str, dict[str, Any]] = {}
     for rec in receipts:
@@ -793,7 +793,7 @@ def summarize_capability_ledger(
         if ex_id:
             receipt_by_exec[ex_id] = rec
 
-    ledger_entries = _read_jsonl_records(target_ledger, max_bytes=_TAIL_MAX_BYTES)
+    ledger_entries = _read_jsonl_records(target_ledger)
 
     ledger_available_ids: set[str] = set()
     ledger_enabled_ids: set[str] = set()
@@ -872,9 +872,8 @@ def summarize_capability_ledger(
         # state in {"invoked", "executed", "effective"}
         if state in {"executed", "effective"} and provenance == PROVENANCE_SYNTHETIC:
             continue
-        if state == "effective":
-            if "success" in detail and detail.get("success") is False:
-                continue
+        if state == "effective" and "success" in detail and detail.get("success") is False:
+            continue
 
         if not cap_id:
             legacy_stub_rows_skipped += 1
@@ -936,6 +935,16 @@ def summarize_capability_ledger(
             legacy_stub_rows_skipped += 1
             continue
         if str(rec.get("outcome") or "").strip().lower() == "noop":
+            noop_rows_suppressed += 1
+            continue
+        if (
+            str(rec.get("source") or "").strip() == "bus_retire"
+            and str(rec.get("skill_id") or "").strip() == "retire-and-prune"
+            and rec.get("success") is False
+            and rec.get("retired_cids") == []
+            and str(rec.get("outcome") or "").strip().lower() != "failed"
+            and not rec.get("error")
+        ):
             noop_rows_suppressed += 1
             continue
         skill_id = str(rec.get("skill_id") or rec.get("capability_id") or "").strip()

@@ -32,7 +32,11 @@ from fractalpus.eval.consequential_perturbation import (
     build_flattening_realm_pack,
     evaluate_flattening_realm,
 )
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except ModuleNotFoundError:
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 
 logger = logging.getLogger(__name__)
 

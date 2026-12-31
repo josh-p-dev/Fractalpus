@@ -85,12 +85,25 @@ def cmd_consent_onboarding(args: argparse.Namespace) -> int:
             enable_au = True
         else:
             enable_au = None
-        res = unlock_all_organs(
-            repo_root,
-            enable_auto_upgrade=enable_au,
-            harness=harness,
-            user_config_path=user_config,
-        )
+        try:
+            res = unlock_all_organs(
+                repo_root,
+                enable_auto_upgrade=enable_au,
+                harness=harness,
+                user_config_path=user_config,
+            )
+        except (ValueError, OSError) as exc:
+            print(
+                json.dumps({"ok": False, "error": str(exc)}, indent=2, sort_keys=True)
+            )
+            return 2
+        if isinstance(res, dict) and "status" not in res:
+            res = {
+                **res,
+                "status": "unlocked"
+                if res.get("granted") or res.get("activated_local_organs")
+                else "already_unlocked",
+            }
         print(json.dumps(res, indent=2, sort_keys=True))
         return 0
 

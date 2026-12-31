@@ -58,11 +58,12 @@ __all__ = [
 
 
 def _is_real_finite(value: Any) -> bool:
-    return (
-        not isinstance(value, bool)
-        and isinstance(value, (int, float))
-        and math.isfinite(float(value))
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _validate_unit_obs(value: Any, name: str = "x") -> float:
@@ -73,7 +74,7 @@ def _validate_unit_obs(value: Any, name: str = "x") -> float:
     fval = float(value)
     if not (0.0 <= fval <= 1.0):
         raise ValueError(f"{name} must be in [0, 1], got {fval!r}")
-    return fval
+    return 0.0 if fval == 0.0 else fval
 
 
 def _validate_open_unit(value: Any, name: str) -> float:
@@ -93,7 +94,7 @@ def _validate_nonneg_finite(value: Any, name: str) -> float:
     fval = float(value)
     if fval < 0.0:
         raise ValueError(f"{name} must be >= 0, got {fval!r}")
-    return fval
+    return 0.0 if fval == 0.0 else fval
 
 
 def _validate_consumer_id(consumer_id: str) -> str:

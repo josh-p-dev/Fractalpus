@@ -26,8 +26,14 @@ COMPILER_CANDIDATES: tuple[str, ...] = (
 
 
 def detect_compiler(candidates: tuple[str, ...] = COMPILER_CANDIDATES) -> tuple[str, str] | None:
-    """Return `(compiler_name, resolved_path)` for the first available C compiler."""
+    """Return `(compiler_name, resolved_path)` for the first available Win32 C compiler.
+
+    On non-Windows hosts, only MinGW cross-compilers (name containing ``mingw``) are
+    selected so native host ``gcc``/``clang`` is not used for ``windows.h``.
+    """
     for name in candidates:
+        if sys.platform != "win32" and "mingw" not in name.lower():
+            continue
         path = shutil.which(name)
         if path:
             return (name, path)

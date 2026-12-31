@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
@@ -92,8 +93,12 @@ def test_check_gui_trampoline_size_missing_flagged(tmp_path: Path) -> None:
 
 def test_build_trampoline_live_compile_if_available(tmp_path: Path) -> None:
     mod = _load_build_module()
-    if mod.detect_compiler() is None:
-        pytest.skip("No C compiler installed in this environment")
+    detected = mod.detect_compiler()
+    if detected is None:
+        pytest.skip("No Win32 C compiler installed in this environment")
+    compiler_name, _ = detected
+    if sys.platform != "win32" and "mingw" not in compiler_name.lower():
+        pytest.skip(f"Skipping Win32 compile on {sys.platform} with non-mingw compiler {compiler_name}")
     out = tmp_path / "fractalpus-nativew.exe"
     res = mod.build_trampoline(source=TRAMPOLINE_SRC, output=out)
     assert res["status"] == "ok", res

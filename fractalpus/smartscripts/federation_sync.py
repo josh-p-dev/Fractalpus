@@ -627,7 +627,7 @@ def sanitize_federation_pack(
 def _load_pack_from_file(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise FederationIntegrityError(f"Failed to read pack file {path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise FederationIntegrityError(f"Pack file {path} must contain a JSON object")
@@ -861,7 +861,7 @@ def _load_bundle(bundle_or_path: FederationBundle | Mapping[str, Any] | Path | s
     path = Path(bundle_or_path)
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise FederationIntegrityError(f"Failed to load federation bundle {path}: {exc}") from exc
     if not isinstance(loaded, dict):
         raise FederationIntegrityError("Federation bundle must be a JSON object")
@@ -901,19 +901,23 @@ def verify_federation_bundle(
             raise FederationIntegrityError("; ".join(receipt.errors)) from exc
         return receipt
 
-    schema = str(data.get("schema_version") or "")
+    raw_schema = data.get("schema_version")
+    schema = raw_schema if isinstance(raw_schema, str) else ""
     raw_source_repo_id = data.get("source_repo_id")
     source_repo_id = raw_source_repo_id if isinstance(raw_source_repo_id, str) else ""
     raw_exported_utc = data.get("exported_utc")
-    recorded_bundle_sha = str(data.get("bundle_sha256") or "")
+    raw_bundle_sha = data.get("bundle_sha256")
+    recorded_bundle_sha = raw_bundle_sha if isinstance(raw_bundle_sha, str) else ""
     entries = data.get("packs")
 
-    if schema != FEDERATION_BUNDLE_SCHEMA:
-        errors.append(f"invalid_schema_version:{schema!r}")
+    if not isinstance(raw_schema, str) or schema != FEDERATION_BUNDLE_SCHEMA:
+        errors.append(f"invalid_schema_version:{raw_schema!r}")
     if not source_repo_id.strip():
         errors.append("missing_source_repo_id")
     if not isinstance(raw_exported_utc, str) or not raw_exported_utc.strip():
         errors.append("missing_exported_utc")
+    if not isinstance(raw_bundle_sha, str):
+        errors.append(f"invalid_bundle_sha256:{raw_bundle_sha!r}")
     if not isinstance(entries, list):
         errors.append("invalid_packs_list")
         entries = []
@@ -943,21 +947,41 @@ def verify_federation_bundle(
             errors.append(f"missing_pack_payload:{idx}")
             continue
 
-        pack_id = str(entry.get("pack_id") or "")
-        id_issues = _validate_safe_pack_id(pack_id)
-        if id_issues:
-            errors.extend(f"{issue}:entry[{idx}]" for issue in id_issues)
-        elif pack_id in seen_pack_ids:
-            errors.append(f"duplicate_pack_id:{pack_id}:entry[{idx}]")
+        raw_pack_id = entry.get("pack_id")
+        if not isinstance(raw_pack_id, str):
+            errors.append(f"invalid_pack_id:non_string:{raw_pack_id!r}:entry[{idx}]")
+            pack_id = ""
+            id_issues = ["invalid_pack_id:non_string"]
         else:
-            seen_pack_ids.add(pack_id)
+            pack_id = raw_pack_id
+            id_issues = _validate_safe_pack_id(pack_id)
+            if id_issues:
+                errors.extend(f"{issue}:entry[{idx}]" for issue in id_issues)
+            elif pack_id in seen_pack_ids:
+                errors.append(f"duplicate_pack_id:{pack_id}:entry[{idx}]")
+            else:
+                seen_pack_ids.add(pack_id)
 
-        rel_path = str(entry.get("relative_path") or f"{pack_id}.json")
-        rel_issues = _validate_safe_relative_path(rel_path)
+        raw_rel_path = entry.get("relative_path")
+        if raw_rel_path is None:
+            rel_path = f"{pack_id}.json" if pack_id else ""
+            rel_issues = _validate_safe_relative_path(rel_path) if pack_id else ["invalid_relative_path:missing_pack_id"]
+        elif not isinstance(raw_rel_path, str):
+            rel_path = ""
+            rel_issues = [f"invalid_relative_path:non_string:{raw_rel_path!r}"]
+        else:
+            rel_path = raw_rel_path
+            rel_issues = _validate_safe_relative_path(rel_path)
         if rel_issues:
             errors.extend(f"{issue}:entry[{idx}]" for issue in rel_issues)
 
-        recorded_pack_sha = str(entry.get("pack_sha256") or "")
+        raw_pack_sha = entry.get("pack_sha256")
+        if not isinstance(raw_pack_sha, str):
+            errors.append(
+                f"invalid_pack_sha256:{pack_id or idx}:non_string:{raw_pack_sha!r}"
+            )
+            continue
+        recorded_pack_sha = raw_pack_sha
         computed_pack_sha = compute_sha256_digest(pack_obj)
         if not recorded_pack_sha or not hmac.compare_digest(recorded_pack_sha, computed_pack_sha):
             errors.append(
@@ -1023,10 +1047,13 @@ def verify_federation_bundle(
     return receipt
 
 
-def _index_existing_packs(store_resolved: Path) -> dict[str, tuple[Path, dict[str, Any]]]:
+def _index_existing_packs(
+    store_resolved: Path,
+) -> tuple[dict[str, tuple[Path, dict[str, Any]]], list[str]]:
     index: dict[str, tuple[Path, dict[str, Any]]] = {}
+    errors: list[str] = []
     if not store_resolved.exists():
-        return index
+        return index, errors
     for entry in sorted(store_resolved.iterdir(), key=lambda p: p.name):
         file_path: Path | None = None
         if entry.is_file() and entry.suffix == ".json":
@@ -1037,17 +1064,20 @@ def _index_existing_packs(store_resolved: Path) -> dict[str, tuple[Path, dict[st
             continue
         try:
             raw = json.loads(file_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            errors.append(f"invalid_existing_pack:{file_path}:{exc}")
             continue
         if not isinstance(raw, dict):
+            errors.append(f"invalid_existing_pack_not_object:{file_path}")
             continue
         fallback = file_path.parent.name if file_path.name == "manifest.json" else file_path.stem
         try:
             skill_id = _extract_skill_id(raw, fallback=fallback)
-        except FederationIntegrityError:
+        except FederationIntegrityError as exc:
+            errors.append(f"invalid_existing_pack_missing_id:{file_path}:{exc}")
             continue
         index[skill_id] = (file_path, raw)
-    return index
+    return index, errors
 
 
 def _is_local_override(existing_pack: Mapping[str, Any]) -> tuple[bool, str | None]:
@@ -1176,8 +1206,27 @@ def import_federation_bundle(
             raise FederationIntegrityError("; ".join(preflight_errors))
         return receipt
 
-    # All checks passed: merge against existing destination store.
-    existing_index = _index_existing_packs(store_resolved)
+    # All checks passed: index existing destination store (fail-closed before any write).
+    existing_index, existing_errors = _index_existing_packs(store_resolved)
+    if existing_errors:
+        receipt = FederationImportReceipt(
+            verified=False,
+            ok=False,
+            dest_repo=str(dest_root),
+            store_dir=str(store_path),
+            bundle_sha256=verification.bundle_sha256,
+            source_repo_id=verification.source_repo_id,
+            activated_count=0,
+            imported_count=0,
+            upgraded_count=0,
+            skipped_duplicate_count=0,
+            skipped_older_count=0,
+            preserved_override_count=0,
+            errors=existing_errors,
+        )
+        if raise_on_error:
+            raise FederationIntegrityError("; ".join(existing_errors))
+        return receipt
     imported_utc = _utc_now_iso()
 
     entries_out: list[dict[str, Any]] = []

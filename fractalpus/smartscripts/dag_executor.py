@@ -564,7 +564,11 @@ def compute_execution_waves(plan: DagPlan) -> list[tuple[DagNode, ...]]:
     Delegates missing-dep and cycle validation to ``smartscript_depot.core.dag.topological_sort_steps``
     when available, then layers nodes into deterministic parallel waves.
     """
-    node_map: dict[str, DagNode] = {node.id: node for node in plan.nodes}
+    node_map: dict[str, DagNode] = {}
+    for node in plan.nodes:
+        if node.id in node_map:
+            raise DagValidationError(f"Duplicate node id detected in DAG plan: {node.id!r}")
+        node_map[node.id] = node
     if not node_map:
         return []
 

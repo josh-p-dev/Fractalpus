@@ -2864,24 +2864,42 @@ def _discover_prompt_presets(
 
 
 def _discover_cli_commands(plugin_root: Path) -> list[str]:
-    """Dynamically discover CLI command names from ``<plugin_root>/fractalpus/commands/*_cmd.py``."""
-    cmd_dir = plugin_root / "fractalpus" / "commands"
-    if not cmd_dir.is_dir():
-        return []
-    commands: list[str] = []
-    try:
-        entries = sorted(cmd_dir.glob("*_cmd.py"), key=lambda p: p.name.lower())
-    except OSError:
-        return []
-    for fpath in entries:
-        if not fpath.is_file():
+    """Dynamically discover CLI command names from ``<plugin_root>/fractalpus/commands/*_cmd.py``.
+
+    When running from an installed plugin bundle (which may omit the Python source tree),
+    fall back to the active ``fractalpus`` package's own ``commands/`` directory.
+    """
+    candidates = (
+        plugin_root / "fractalpus" / "commands",
+        Path(__file__).resolve().parent / "commands",
+    )
+    seen: set[Path] = set()
+    for cmd_dir in candidates:
+        try:
+            resolved = cmd_dir.resolve()
+        except OSError:
+            resolved = cmd_dir
+        if resolved in seen:
             continue
-        stem = fpath.stem
-        if stem.endswith("_cmd"):
-            cmd_name = stem[:-4].replace("_", "-")
-            if cmd_name:
-                commands.append(cmd_name)
-    return commands
+        seen.add(resolved)
+        if not cmd_dir.is_dir():
+            continue
+        try:
+            entries = sorted(cmd_dir.glob("*_cmd.py"), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        commands: list[str] = []
+        for fpath in entries:
+            if not fpath.is_file():
+                continue
+            stem = fpath.stem
+            if stem.endswith("_cmd"):
+                cmd_name = stem[:-4].replace("_", "-")
+                if cmd_name:
+                    commands.append(cmd_name)
+        if commands:
+            return commands
+    return []
 
 
 def _summarize_capability_ledger(repo_root: Path) -> dict[str, Any]:

@@ -91,7 +91,66 @@ build_compounding_heartbeat = _pcp_cell.build_compounding_heartbeat
 build_astra_pass1_banner = _pcp_cell.build_astra_pass1_banner
 format_board_audit_digest = _pcp_cell.format_board_audit_digest
 _read_board_audit_cache = _pcp_cell._read_board_audit_cache
-validate_mission_authority = _pcp_cell.validate_mission_authority
+import re
+
+_OWNER_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_GITHUB_URL_SLUG_RE = re.compile(r"(?:github\.com[:/])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.IGNORECASE)
+
+
+def _resolve_workspace_repo_slug_stdlib(workspace_root: Path) -> str | None:
+    """Resolve canonical ``owner/repo`` slug for *workspace_root* without spawning subprocesses."""
+    cfg_path = workspace_root / ".ops" / "fractalpus.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError, TypeError):
+            cfg = None
+        if isinstance(cfg, dict):
+            gh = cfg.get("github")
+            repo = gh.get("repo") if isinstance(gh, dict) else None
+            if isinstance(repo, str):
+                candidate = repo.strip().removesuffix(".git")
+                if _OWNER_REPO_SLUG_RE.match(candidate):
+                    return candidate
+
+    common_dir = resolve_git_common_dir(workspace_root)
+    if common_dir is not None:
+        git_cfg_path = common_dir / "config"
+        if git_cfg_path.is_file():
+            try:
+                text = git_cfg_path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                text = ""
+            in_origin = False
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    in_origin = stripped.lower() == '[remote "origin"]'
+                    continue
+                if in_origin and stripped.lower().startswith("url"):
+                    _, _, rhs = stripped.partition("=")
+                    url = rhs.strip()
+                    m = _GITHUB_URL_SLUG_RE.search(url)
+                    if m:
+                        return m.group(1)
+    return None
+
+
+def validate_mission_authority(mission: Any, workspace_root: Path) -> tuple[bool, str]:
+    """Validate mission authority, also accepting matching ``owner/repo`` ``scope_repo`` slugs."""
+    ok, reason = _pcp_cell.validate_mission_authority(mission, workspace_root)
+    if ok or not reason.startswith("scope_mismatch:") or not isinstance(mission, dict):
+        return ok, reason
+    scope_raw = mission.get("scope_repo")
+    if not isinstance(scope_raw, str):
+        return ok, reason
+    scope_slug = scope_raw.strip().removesuffix(".git")
+    if not _OWNER_REPO_SLUG_RE.match(scope_slug):
+        return ok, reason
+    ws_slug = _resolve_workspace_repo_slug_stdlib(workspace_root)
+    if ws_slug and ws_slug.lower() == scope_slug.lower():
+        return True, "ok"
+    return ok, reason
 build_rev64_hydration_block = _pcp_cell.build_rev64_hydration_block
 build_triad_readiness_hint = _pcp_cell.build_triad_readiness_hint
 build_ghost_hands_readiness_hint = _pcp_cell.build_ghost_hands_readiness_hint

@@ -14,7 +14,7 @@ priv struct ErrorResponse {
     pub error: str
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct MeldSyncInput {
     pub fast_accept: i64
     pub semantic_merge: i64

@@ -1991,11 +1991,14 @@ def main() -> int:
                 _log_stderr("invalid stdin JSON (fail-closed)", detail)
                 response_started[0] = True
                 _emit_utf8_json(
-                    env.format_hook_response(
-                        decision="deny",
-                        reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: malformed JSON on stdin ({detail}).",
-                        harness=env.Harness.ANTIGRAVITY,
-                        event_type=env.EventType.PRE_TOOL_USE,
+                    _sanitize_pre_tool_use_response(
+                        env.format_hook_response(
+                            decision="deny",
+                            reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: malformed JSON on stdin ({detail}).",
+                            harness=env.Harness.ANTIGRAVITY,
+                            event_type=env.EventType.PRE_TOOL_USE,
+                        ),
+                        env.Harness.ANTIGRAVITY,
                     )
                 )
                 return 0
@@ -2004,11 +2007,14 @@ def main() -> int:
                 _log_stderr("invalid stdin payload (fail-closed)", detail)
                 response_started[0] = True
                 _emit_utf8_json(
-                    env.format_hook_response(
-                        decision="deny",
-                        reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: invalid stdin payload ({detail}).",
-                        harness=env.Harness.ANTIGRAVITY,
-                        event_type=env.EventType.PRE_TOOL_USE,
+                    _sanitize_pre_tool_use_response(
+                        env.format_hook_response(
+                            decision="deny",
+                            reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: invalid stdin payload ({detail}).",
+                            harness=env.Harness.ANTIGRAVITY,
+                            event_type=env.EventType.PRE_TOOL_USE,
+                        ),
+                        env.Harness.ANTIGRAVITY,
                     )
                 )
                 return 0
@@ -2025,11 +2031,14 @@ def main() -> int:
             _log_stderr("unhandled dispatcher exception (fail-closed)", detail)
             response_started[0] = True
             _emit_utf8_json(
-                env.format_hook_response(
-                    decision="deny",
-                    reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: internal error ({detail}).",
-                    harness=env.Harness.ANTIGRAVITY,
-                    event_type=env.EventType.PRE_TOOL_USE,
+                _sanitize_pre_tool_use_response(
+                    env.format_hook_response(
+                        decision="deny",
+                        reason=f"[PRE-TOOL-USE DISPATCHER] FAIL-CLOSED: internal error ({detail}).",
+                        harness=env.Harness.ANTIGRAVITY,
+                        event_type=env.EventType.PRE_TOOL_USE,
+                    ),
+                    env.Harness.ANTIGRAVITY,
                 )
             )
             return 0

@@ -88,7 +88,7 @@ pub fn validate_hdesk_leases(req: ValidateRequest) -> ValidateResponse needs {} 
     let i: u64 = 0
     while (i < req.leases.len()) {
         let entry = req.leases[i]
-        let is_dup = desktop_already_seen(seen.clone(), entry.desktop_name.clone())
+        let is_dup = desktop_already_seen(seen, entry.desktop_name)
         let reason = classify_hdesk_lease(entry, req.now_ms, is_dup)
         let is_valid = reason == "isolated_valid"
         let verdict = LeaseVerdict {

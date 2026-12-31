@@ -854,3 +854,241 @@ class DirtyTileIndex:
 def canonicalize_window_rect(rect: dict[str, Any]) -> dict[str, Any]:
     """Canonicalize a raw HWND rectangle via ``hwnd_bounds_s0`` (read-only)."""
     return canonicalize_hwnd_bounds(rect)
+
+
+@dataclass(frozen=True)
+class SemanticTileLookupResult:
+    """Result of resolving a tile perception request across concurrent seats."""
+
+    seat_id: str
+    tile_key: str
+    frame_version: int
+    decision: str
+    cache_hit: bool
+    cross_agent_reuse: bool
+    hosted_jev_invoked: bool
+    entry_id: str | None
+    latency_ms: float
+    cost_usd: float
+    jev_receipt: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this lookup result to a JSON-safe dictionary."""
+        return {
+            "seat_id": self.seat_id,
+            "tile_key": self.tile_key,
+            "frame_version": self.frame_version,
+            "decision": self.decision,
+            "cache_hit": self.cache_hit,
+            "cross_agent_reuse": self.cross_agent_reuse,
+            "hosted_jev_invoked": self.hosted_jev_invoked,
+            "entry_id": self.entry_id,
+            "latency_ms": self.latency_ms,
+            "cost_usd": self.cost_usd,
+            "jev_receipt": dict(self.jev_receipt) if self.jev_receipt is not None else None,
+        }
+
+
+class SemanticTileDedupPipeline:
+    """Cross-seat semantic tile dedup pipeline with hosted ``jev-1.16.0`` receipt hooks.
+
+    Composes ``DirtyTileIndex``, ``FreshnessBoundedGroundingCache``, and
+    ``ReadShareLedger`` under a single ``threading.RLock`` with zero invented
+    concurrency caps. All perception dedup is strictly read-only (Canon Law 1).
+    """
+
+    def __init__(
+        self,
+        *,
+        tile_index: DirtyTileIndex | None = None,
+        tile_size: int = 64,
+        cold_latency_ms: float = 120.0,
+        cold_cost_usd: float = 0.002,
+        hit_latency_ms: float = 0.5,
+        hit_cost_usd: float = 0.0,
+    ) -> None:
+        from fractalpus.world_fabric.freshness_decay import (
+            FreshnessBoundedGroundingCache,
+            FreshnessPolicy,
+        )
+        from fractalpus.world_fabric.read_share_metrics import ReadShareLedger
+
+        self._lock = threading.RLock()
+        self.tile_index = tile_index if tile_index is not None else DirtyTileIndex(tile_size=tile_size)
+        self.freshness_policy = FreshnessPolicy()
+        self.freshness_cache = FreshnessBoundedGroundingCache(policy=self.freshness_policy)
+        self.ledger = ReadShareLedger()
+        self._cold_latency_ms = float(cold_latency_ms)
+        self._cold_cost_usd = float(cold_cost_usd)
+        self._hit_latency_ms = float(hit_latency_ms)
+        self._hit_cost_usd = float(hit_cost_usd)
+        self._tile_entries: dict[str, int] = {}
+        self._hosted_jev_calls = 0
+        self._deduped_calls = 0
+        self._jev_receipts: list[dict[str, Any]] = []
+
+    def ingest_frame(
+        self,
+        frame_bytes: bytes,
+        width: int,
+        height: int,
+        *,
+        channels: int = 4,
+        frame_id: str | None = None,
+        frame_version: int | None = None,
+    ) -> FrameDiffResult:
+        """Update the dirty-tile index and invalidate freshness cache for dirty tiles."""
+        with self._lock:
+            diff = self.tile_index.update_frame(
+                frame_bytes,
+                width,
+                height,
+                channels=channels,
+                frame_id=frame_id,
+                frame_version=frame_version,
+            )
+            for col, row in diff.dirty_tiles:
+                tile_key = f"{col},{row}"
+                self.freshness_cache.invalidate(tile_key)
+                self._tile_entries.pop(tile_key, None)
+            return diff
+
+    def resolve_tile(
+        self,
+        seat_id: str,
+        tile_col: int,
+        tile_row: int,
+        *,
+        label: str = "ui_tile",
+        pixel_delta_magnitude: float = 0.0,
+        focus_transitions: int = 0,
+        input_mutations: int = 0,
+        now_ts: float = 0.0,
+        jev_fetcher: Any | None = None,
+    ) -> SemanticTileLookupResult:
+        """Resolve a semantic tile lookup for ``seat_id``, reusing fresh entries across seats."""
+        from fractalpus.world_fabric.freshness_decay import (
+            DECISION_HIT_FRESH,
+            CachedGroundingEntry,
+            FreshnessSignals,
+            build_hosted_jev_receipt,
+        )
+
+        tile_key = f"{tile_col},{tile_row}"
+        signals = FreshnessSignals(
+            pixel_delta_magnitude=pixel_delta_magnitude,
+            focus_transitions=focus_transitions,
+            input_mutations=input_mutations,
+        )
+
+        with self._lock:
+            current_version = self.tile_index._frame_version
+            cached_version = self._tile_entries.get(tile_key)
+            if cached_version is not None and cached_version == current_version:
+                decision = self.freshness_cache.get_or_evaluate(
+                    tile_key, signals=signals, now_ts=now_ts
+                )
+                if decision is not None and decision.decision == DECISION_HIT_FRESH:
+                    self._deduped_calls += 1
+                    receipt = self.ledger.record_lookup(
+                        seat_id,
+                        tile_key,
+                        hit=True,
+                        latency_ms=self._hit_latency_ms,
+                        cost_usd=self._hit_cost_usd,
+                        cold_baseline_latency_ms=self._cold_latency_ms,
+                        cold_baseline_cost_usd=self._cold_cost_usd,
+                        entry_version=cached_version,
+                        current_version=current_version,
+                        bytes_served=64,
+                        cold_baseline_bytes=4096,
+                    )
+                    return SemanticTileLookupResult(
+                        seat_id=seat_id,
+                        tile_key=tile_key,
+                        frame_version=current_version,
+                        decision=decision.decision,
+                        cache_hit=True,
+                        cross_agent_reuse=receipt.cross_agent_reuse,
+                        hosted_jev_invoked=False,
+                        entry_id=tile_key,
+                        latency_ms=self._hit_latency_ms,
+                        cost_usd=self._hit_cost_usd,
+                        jev_receipt=None,
+                    )
+
+            # Cache miss or stale: invoke hosted jev-1.16.0 receipt hook.
+            if callable(jev_fetcher):
+                fetch_meta = jev_fetcher(tile_key, current_version)
+                call_latency_ms = float(fetch_meta.get("latency_ms", self._cold_latency_ms))
+                call_cost_usd = float(fetch_meta.get("cost_usd", self._cold_cost_usd))
+                request_id = str(fetch_meta.get("request_id", ""))
+                base_conf = float(fetch_meta.get("confidence", 0.96))
+            else:
+                call_latency_ms = self._cold_latency_ms
+                call_cost_usd = self._cold_cost_usd
+                request_id = f"jev-{current_version}-{tile_key}"
+                base_conf = 0.96
+
+            jev_receipt = build_hosted_jev_receipt(
+                tile_key,
+                current_version,
+                latency_ms=call_latency_ms,
+                cost_usd=call_cost_usd,
+                request_id=request_id,
+            )
+            jev_dict = jev_receipt.to_dict()
+            self._hosted_jev_calls += 1
+            self._jev_receipts.append(jev_dict)
+
+            entry = CachedGroundingEntry(
+                entry_id=tile_key,
+                label=label,
+                base_confidence=base_conf,
+                source="jev",
+                cached_at=now_ts,
+                metadata={"jev_receipt_sha256": jev_receipt.receipt_sha256},
+            )
+            self.freshness_cache.put(entry, FreshnessSignals())
+            self._tile_entries[tile_key] = current_version
+
+            self.ledger.record_lookup(
+                seat_id,
+                tile_key,
+                hit=False,
+                write_back=True,
+                latency_ms=call_latency_ms,
+                cost_usd=call_cost_usd,
+                cold_baseline_latency_ms=self._cold_latency_ms,
+                cold_baseline_cost_usd=self._cold_cost_usd,
+                entry_version=current_version,
+                current_version=current_version,
+                bytes_served=4096,
+                cold_baseline_bytes=4096,
+            )
+            return SemanticTileLookupResult(
+                seat_id=seat_id,
+                tile_key=tile_key,
+                frame_version=current_version,
+                decision="miss_hosted_jev",
+                cache_hit=False,
+                cross_agent_reuse=False,
+                hosted_jev_invoked=True,
+                entry_id=tile_key,
+                latency_ms=call_latency_ms,
+                cost_usd=call_cost_usd,
+                jev_receipt=jev_dict,
+            )
+
+    def snapshot_summary(self, *, verification_level: str = "unit_verified") -> dict[str, Any]:
+        """Return combined scaling summary, witness receipt, and hosted-Jev counters."""
+        with self._lock:
+            scaling = self.ledger.summarize_scaling(verification_level=verification_level)
+            return {
+                "scaling": scaling.to_dict(),
+                "witness_receipt": scaling.to_witness_receipt(),
+                "hosted_jev_calls": self._hosted_jev_calls,
+                "deduped_calls": self._deduped_calls,
+                "freshness_cache_stats": self.freshness_cache.snapshot_stats(),
+                "dirty_tile_stats": self.tile_index.snapshot_stats(),
+            }

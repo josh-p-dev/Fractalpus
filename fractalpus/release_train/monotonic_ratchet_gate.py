@@ -170,7 +170,14 @@ def run_monotonic_ratchet_gate(
         failures.append("crucible_receipt_invalid")
     elif receipt_data is not None:
         status_str = str(receipt_data.get("status") or "").strip().lower()
-        if (
+        passed_present = "passed" in receipt_data
+        ok_present = "ok" in receipt_data
+        if (passed_present and not isinstance(receipt_data["passed"], bool)) or (
+            ok_present and not isinstance(receipt_data["ok"], bool)
+        ):
+            crucible_ok = False
+            failures.append("crucible_receipt_invalid")
+        elif (
             receipt_data.get("passed") is False
             or receipt_data.get("ok") is False
             or status_str in _FAILED_STATUSES

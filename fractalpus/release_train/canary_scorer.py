@@ -85,6 +85,13 @@ def _normalize_cli_discovery_errors(raw: Any) -> dict[str, Any]:
         return {"present": True, "count": len(errs), "errors": errs}
     if isinstance(raw, dict):
         errs_raw = raw.get("errors")
+        if "errors" in raw and errs_raw is not None and not isinstance(errs_raw, (list, tuple)):
+            return {
+                "present": True,
+                "count": 1,
+                "errors": [f"invalid_errors:{errs_raw!r}"],
+                "invalid": True,
+            }
         errs = [str(item) for item in errs_raw] if isinstance(errs_raw, (list, tuple)) else []
         if "count" in raw and raw["count"] is not None:
             count_raw = raw["count"]
@@ -132,8 +139,22 @@ def _normalize_native_self_test(raw: Any) -> dict[str, Any]:
     if isinstance(raw, bool):
         return {"present": True, "ok": raw, "failed_checks": []}
     if isinstance(raw, dict):
-        failed_raw = raw.get("failed_checks", raw.get("failures", []))
-        failed = [str(item) for item in failed_raw] if isinstance(failed_raw, (list, tuple)) else []
+        failed_key = (
+            "failed_checks"
+            if "failed_checks" in raw
+            else ("failures" if "failures" in raw else None)
+        )
+        if failed_key is not None:
+            failed_raw = raw.get(failed_key)
+            if failed_raw is not None and not isinstance(failed_raw, (list, tuple)):
+                return {
+                    "present": True,
+                    "ok": False,
+                    "failed_checks": [f"invalid_{failed_key}:{failed_raw!r}"],
+                }
+            failed = [str(item) for item in failed_raw] if isinstance(failed_raw, (list, tuple)) else []
+        else:
+            failed = []
         if "ok" in raw:
             if not isinstance(raw["ok"], bool):
                 return {
@@ -432,9 +453,9 @@ def collect_post_cut_canary_signals(
     sums = sums_sync if isinstance(sums_sync, dict) else {}
 
     if "checksum_verified" in rec:
-        collected["wheel_sha_parity"] = bool(rec["checksum_verified"])
+        collected["wheel_sha_parity"] = rec["checksum_verified"]
     elif "ok" in sums:
-        collected["wheel_sha_parity"] = bool(sums["ok"])
+        collected["wheel_sha_parity"] = sums["ok"]
 
     if "cli_discovery_errors" in rec:
         collected["cli_discovery_errors"] = rec["cli_discovery_errors"]
@@ -459,13 +480,15 @@ def collect_post_cut_canary_signals(
         collected["native_self_test"] = canary["native_self_test"]
     elif "ok" in canary:
         collected["native_self_test"] = {
-            "ok": bool(canary["ok"]),
-            "failed_checks": [] if canary["ok"] else [str(canary.get("error") or "live_contract_canary")],
+            "ok": canary["ok"],
+            "failed_checks": []
+            if canary["ok"] is True
+            else [str(canary.get("error") or "live_contract_canary")],
         }
     elif "canary_ok" in rec:
         collected["native_self_test"] = {
-            "ok": bool(rec["canary_ok"]),
-            "failed_checks": [] if rec["canary_ok"] else ["post_cut_canary"],
+            "ok": rec["canary_ok"],
+            "failed_checks": [] if rec["canary_ok"] is True else ["post_cut_canary"],
         }
 
     if isinstance(explicit_signals, dict):

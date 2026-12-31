@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
+import os
+import sqlite3
+import sys
+import time
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext, suppress
 from decimal import Decimal, InvalidOperation
-import json
-import math
-import os
 from pathlib import Path
-import sqlite3
-import sys
-import time
 from typing import Any
 
 from fractalpus.budget.ledger import (
@@ -111,8 +111,8 @@ def _percentile(sorted_values: Sequence[float], pct: float) -> float | None:
     if n == 1:
         return round(sorted_values[0], 4)
     rank = (pct / 100.0) * (n - 1)
-    lo = int(math.floor(rank))
-    hi = int(math.ceil(rank))
+    lo = math.floor(rank)
+    hi = math.ceil(rank)
     if lo == hi:
         return round(sorted_values[lo], 4)
     frac = rank - lo
@@ -241,7 +241,7 @@ def _read_budget_db(db_path: Path) -> tuple[dict[str, Any], int]:
             row_count += caps_count
 
         if "window_spend" in tables:
-            total_spent = Decimal("0")
+            total_spent = Decimal(0)
             for (raw_spent,) in conn.execute("SELECT spent_usd FROM window_spend"):
                 dec = _to_decimal_safe(raw_spent)
                 if dec is not None:
@@ -251,7 +251,7 @@ def _read_budget_db(db_path: Path) -> tuple[dict[str, Any], int]:
 
         if "reservations" in tables:
             committed = 0
-            active_reserved = Decimal("0")
+            active_reserved = Decimal(0)
             for state, raw_est in conn.execute("SELECT state, estimated_usd FROM reservations"):
                 row_count += 1
                 state_str = str(state or "").strip().upper()
@@ -433,7 +433,7 @@ def _emit_pareto_radar_telemetry(
             decision_contract=decision_contract,
             decision_effect=decision_effect,
         )
-    except Exception:
+    except (ImportError, OSError, ValueError, TypeError, RuntimeError):
         return None
 
 
@@ -832,6 +832,8 @@ def compute_pareto_radar(
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     within_slo = elapsed_ms < 300.0
+    frontier_gears = [g for g in active_gears if per_gear[g]["pareto_frontier"]]
+    dominated_gears = [g for g in active_gears if not per_gear[g]["pareto_frontier"]]
 
     return {
         "schema": SCHEMA_VERSION,
@@ -839,6 +841,8 @@ def compute_pareto_radar(
         "cold_start": cold_start,
         "elapsed_ms": elapsed_ms,
         "within_300ms_slo": within_slo,
+        "frontier_gears": frontier_gears,
+        "dominated_gears": dominated_gears,
         "per_gear": per_gear,
         "jev_telemetry": jev_telemetry,
         "budget_summary": budget_summary,

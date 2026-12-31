@@ -824,6 +824,7 @@ def collect_compounding_scorecard(repo_root: str | Path | None = None) -> dict[s
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     return {
+        "schema_version": "1.0",
         "releases": releases,
         "elapsed_ms": elapsed_ms,
         "metrics": metrics,
@@ -837,6 +838,7 @@ def collect_compounding_scorecard(repo_root: str | Path | None = None) -> dict[s
                 "unmeasured": len(unmeasured),
             },
         },
+        "missing_metrics": list(unmeasured),
     }
 
 

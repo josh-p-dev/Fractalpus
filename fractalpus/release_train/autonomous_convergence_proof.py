@@ -14,7 +14,9 @@ Produces a canonically sealed SHA-256 proof bundle with structured rollback rece
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -77,14 +79,59 @@ def seal_proof_bundle(bundle: Mapping[str, Any] | ConvergenceProofReport) -> dic
     return data
 
 
+def _strict_bool(value: Any) -> bool:
+    """Return True only for an actual boolean True (never truthy strings like 'false')."""
+    return isinstance(value, bool) and value
+
+
+def _safe_int(value: Any) -> int | None:
+    """Parse a non-boolean integer, returning None on corrupt/invalid values."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _safe_float(value: Any) -> float | None:
+    """Parse a finite non-boolean float, returning None on NaN/Inf/corrupt values."""
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def _is_timed_out(spec: Mapping[str, Any]) -> bool:
+    """Fail-closed check for explicit timeout flags or status strings."""
+    if _strict_bool(spec.get("timed_out")):
+        return True
+    status = str(spec.get("status", "")).strip().lower()
+    return status in {"timeout", "timed_out"}
+
+
 def verify_proof_bundle(bundle: Mapping[str, Any] | ConvergenceProofReport) -> bool:
     """Verify that a proof bundle's proof_sha256 matches its canonical JSON payload."""
-    data = bundle.to_dict() if isinstance(bundle, ConvergenceProofReport) else dict(bundle)
+    if isinstance(bundle, ConvergenceProofReport):
+        data = bundle.to_dict()
+    elif isinstance(bundle, Mapping):
+        data = dict(bundle)
+    else:
+        return False
     recorded = data.get("proof_sha256")
     if not isinstance(recorded, str) or not _SHA256_RE.match(recorded):
         return False
     expected = compute_proof_sha256(data)
-    return recorded.lower() == expected.lower()
+    return hmac.compare_digest(recorded.lower(), expected.lower())
 
 
 @dataclass
@@ -216,19 +263,50 @@ class ConvergenceProofReport:
 
 def verify_micro_release_trigger(spec: Mapping[str, Any]) -> StageReceipt:
     """Stage 1: Verify commit count / age threshold and green main CI."""
-    commit_count = int(spec.get("commit_count", 0))
-    min_commits = int(spec.get("min_commits", 1))
-    age_minutes = float(spec.get("age_minutes", 0.0))
-    max_age_minutes = float(spec.get("max_age_minutes", 60.0))
-    main_ci_green = bool(spec.get("main_ci_green", False))
+    if not isinstance(spec, Mapping):
+        return StageReceipt(
+            stage="micro_release_trigger",
+            passed=False,
+            summary="invalid micro_release_trigger spec (expected mapping)",
+            failure_reasons=["invalid micro_release_trigger spec (expected mapping)"],
+        )
 
     reasons: list[str] = []
-    threshold_met = commit_count >= min_commits or age_minutes >= max_age_minutes
-    if not threshold_met:
-        reasons.append(
-            f"trigger threshold not met (commits={commit_count}<{min_commits} "
-            f"and age_minutes={age_minutes}<{max_age_minutes})"
-        )
+    if _is_timed_out(spec):
+        reasons.append("micro-release trigger check timed out")
+
+    commit_count = _safe_int(spec.get("commit_count", 0))
+    min_commits = _safe_int(spec.get("min_commits", 1))
+    age_minutes = _safe_float(spec.get("age_minutes", 0.0))
+    max_age_minutes = _safe_float(spec.get("max_age_minutes", 60.0))
+    main_ci_green = _strict_bool(spec.get("main_ci_green", False))
+
+    if commit_count is None or commit_count < 0:
+        reasons.append(f"invalid commit_count: {spec.get('commit_count')!r}")
+    if min_commits is None or min_commits < 1:
+        reasons.append(f"invalid min_commits: {spec.get('min_commits')!r}")
+    if age_minutes is None or age_minutes < 0:
+        reasons.append(f"invalid age_minutes: {spec.get('age_minutes')!r}")
+    if max_age_minutes is None or max_age_minutes < 0:
+        reasons.append(f"invalid max_age_minutes: {spec.get('max_age_minutes')!r}")
+
+    threshold_met = False
+    if (
+        commit_count is not None
+        and min_commits is not None
+        and age_minutes is not None
+        and max_age_minutes is not None
+        and commit_count >= 0
+        and min_commits >= 1
+        and age_minutes >= 0
+        and max_age_minutes >= 0
+    ):
+        threshold_met = commit_count >= min_commits or age_minutes >= max_age_minutes
+        if not threshold_met:
+            reasons.append(
+                f"trigger threshold not met (commits={commit_count}<{min_commits} "
+                f"and age_minutes={age_minutes}<{max_age_minutes})"
+            )
     if not main_ci_green:
         reasons.append("main CI is not green")
 
@@ -257,9 +335,11 @@ def verify_3os_build_parity(spec: Mapping[str, Any]) -> StageReceipt:
     """Stage 2: Verify Windows/Linux/macOS wheel & Pure-Blood native asset SHA-256 parity."""
     platforms_raw = spec.get("platforms")
     platforms: Mapping[str, Any] = platforms_raw if isinstance(platforms_raw, Mapping) else {}
-    require_native = bool(spec.get("require_native_asset", True))
+    require_native = spec.get("require_native_asset", True) is not False
 
     reasons: list[str] = []
+    if _is_timed_out(spec):
+        reasons.append("3-OS build parity check timed out")
     platform_summary: dict[str, dict[str, Any]] = {}
     wheel_versions: dict[str, str] = {}
 
@@ -268,6 +348,13 @@ def verify_3os_build_parity(spec: Mapping[str, Any]) -> StageReceipt:
         if not isinstance(entry, Mapping):
             reasons.append(f"missing build parity entry for platform '{plat}'")
             continue
+
+        if _is_timed_out(entry):
+            reasons.append(f"build parity timed out for platform '{plat}'")
+
+        entry_status = str(entry.get("status", "")).strip().lower()
+        if entry_status and entry_status not in {"passed", "ok", "success", "verified"}:
+            reasons.append(f"platform '{plat}' build parity status is {entry_status!r}")
 
         wheel_sha = str(entry.get("wheel_sha256", "")).strip().lower()
         native_sha = str(entry.get("native_asset_sha256", "")).strip().lower()
@@ -286,6 +373,9 @@ def verify_3os_build_parity(spec: Mapping[str, Any]) -> StageReceipt:
             "version": version,
         }
 
+    if wheel_versions and len(wheel_versions) < len(platform_summary):
+        missing_ver = sorted(set(platform_summary) - set(wheel_versions))
+        reasons.append(f"missing wheel version for platform(s): {missing_ver}")
     unique_versions = sorted(set(wheel_versions.values()))
     if len(unique_versions) > 1:
         reasons.append(f"3-OS wheel version mismatch: {wheel_versions}")
@@ -313,10 +403,12 @@ def verify_host_self_upgrade(spec: Mapping[str, Any]) -> StageReceipt:
     """Stage 3: Verify host version parity and isolated wheel import canary."""
     expected_version = str(spec.get("expected_version", "")).strip()
     installed_version = str(spec.get("installed_version", "")).strip()
-    canary_passed = bool(spec.get("import_canary_passed", False))
+    canary_passed = _strict_bool(spec.get("import_canary_passed", False))
     canary_error = str(spec.get("import_canary_error", "")).strip()
 
     reasons: list[str] = []
+    if _is_timed_out(spec):
+        reasons.append("host self-upgrade verification timed out")
     if not expected_version:
         reasons.append("missing expected_version")
     if not installed_version:
@@ -355,6 +447,8 @@ def verify_downstream_sync_convergence(spec: Mapping[str, Any]) -> StageReceipt:
     target_version = str(spec.get("target_version", "")).strip()
 
     reasons: list[str] = []
+    if _is_timed_out(spec):
+        reasons.append("downstream sync convergence check timed out")
     synced: list[str] = []
     drifted: list[dict[str, str]] = []
 
@@ -367,10 +461,19 @@ def verify_downstream_sync_convergence(spec: Mapping[str, Any]) -> StageReceipt:
             continue
         name = str(entry.get("repo", entry.get("name", f"repo-{idx}"))).strip()
         repo_version = str(entry.get("version", "")).strip()
-        repo_synced = bool(entry.get("synced", False))
+        repo_synced = _strict_bool(entry.get("synced", False))
         expected = target_version or str(entry.get("expected_version", "")).strip()
 
-        if not repo_synced or (expected and repo_version != expected):
+        if _is_timed_out(entry):
+            drifted.append(
+                {
+                    "repo": name,
+                    "version": repo_version,
+                    "expected": expected,
+                }
+            )
+            reasons.append(f"downstream repo '{name}' sync timed out")
+        elif not repo_synced or (expected and repo_version != expected):
             drifted.append(
                 {
                     "repo": name,
@@ -409,32 +512,74 @@ def verify_live_telemetry_non_regression(spec: Mapping[str, Any]) -> StageReceip
     """Stage 5: Verify live telemetry latency / error-rate / health ratchet."""
     baseline = spec.get("baseline") if isinstance(spec.get("baseline"), Mapping) else {}
     candidate = spec.get("candidate") if isinstance(spec.get("candidate"), Mapping) else {}
-    max_latency_regression_pct = float(spec.get("max_latency_regression_pct", 10.0))
-    max_error_rate_delta = float(spec.get("max_error_rate_delta", 0.01))
-    min_health_score = float(spec.get("min_health_score", 0.95))
-
-    base_latency = float(baseline.get("latency_p95_ms", 0.0))
-    cand_latency = float(candidate.get("latency_p95_ms", 0.0))
-    base_err = float(baseline.get("error_rate", 0.0))
-    cand_err = float(candidate.get("error_rate", 0.0))
-    cand_health = float(candidate.get("health_score", 1.0))
+    max_latency_regression_pct = _safe_float(spec.get("max_latency_regression_pct", 10.0))
+    max_error_rate_delta = _safe_float(spec.get("max_error_rate_delta", 0.01))
+    min_health_score = _safe_float(spec.get("min_health_score", 0.95))
 
     reasons: list[str] = []
+    if _is_timed_out(spec):
+        reasons.append("live telemetry non-regression check timed out")
+    if not baseline:
+        reasons.append("missing baseline telemetry metrics")
+    if not candidate:
+        reasons.append("missing candidate telemetry metrics")
+
+    base_latency = _safe_float(baseline.get("latency_p95_ms", 0.0))
+    cand_latency = _safe_float(candidate.get("latency_p95_ms", 0.0))
+    base_err = _safe_float(baseline.get("error_rate", 0.0))
+    cand_err = _safe_float(candidate.get("error_rate", 0.0))
+    cand_health = _safe_float(candidate.get("health_score", 1.0))
+
+    if max_latency_regression_pct is None or max_latency_regression_pct < 0:
+        reasons.append(f"invalid max_latency_regression_pct: {spec.get('max_latency_regression_pct')!r}")
+    if max_error_rate_delta is None or max_error_rate_delta < 0:
+        reasons.append(f"invalid max_error_rate_delta: {spec.get('max_error_rate_delta')!r}")
+    if min_health_score is None or min_health_score < 0 or min_health_score > 1.0:
+        reasons.append(f"invalid min_health_score: {spec.get('min_health_score')!r}")
+    if base_latency is None or base_latency < 0:
+        reasons.append(f"invalid baseline latency_p95_ms: {baseline.get('latency_p95_ms')!r}")
+    if cand_latency is None or cand_latency < 0:
+        reasons.append(f"invalid candidate latency_p95_ms: {candidate.get('latency_p95_ms')!r}")
+    if base_err is None or base_err < 0:
+        reasons.append(f"invalid baseline error_rate: {baseline.get('error_rate')!r}")
+    if cand_err is None or cand_err < 0:
+        reasons.append(f"invalid candidate error_rate: {candidate.get('error_rate')!r}")
+    if cand_health is None or cand_health < 0 or cand_health > 1.0:
+        reasons.append(f"invalid candidate health_score: {candidate.get('health_score')!r}")
+
     latency_regression_pct = 0.0
-    if base_latency > 0:
+    if (
+        base_latency is not None
+        and cand_latency is not None
+        and max_latency_regression_pct is not None
+        and base_latency > 0
+        and cand_latency >= 0
+    ):
         latency_regression_pct = ((cand_latency - base_latency) / base_latency) * 100.0
         if latency_regression_pct > max_latency_regression_pct:
             reasons.append(
                 f"latency p95 regressed by {latency_regression_pct:.2f}% "
                 f"(limit {max_latency_regression_pct:.2f}%)"
             )
-    error_rate_delta = cand_err - base_err
-    if error_rate_delta > max_error_rate_delta:
-        reasons.append(
-            f"error rate regressed by {error_rate_delta:.4f} "
-            f"(limit {max_error_rate_delta:.4f})"
-        )
-    if cand_health < min_health_score:
+    error_rate_delta = 0.0
+    if (
+        base_err is not None
+        and cand_err is not None
+        and max_error_rate_delta is not None
+        and base_err >= 0
+        and cand_err >= 0
+    ):
+        error_rate_delta = cand_err - base_err
+        if error_rate_delta > max_error_rate_delta:
+            reasons.append(
+                f"error rate regressed by {error_rate_delta:.4f} "
+                f"(limit {max_error_rate_delta:.4f})"
+            )
+    if (
+        cand_health is not None
+        and min_health_score is not None
+        and cand_health < min_health_score
+    ):
         reasons.append(
             f"health score {cand_health:.4f} below minimum {min_health_score:.4f}"
         )

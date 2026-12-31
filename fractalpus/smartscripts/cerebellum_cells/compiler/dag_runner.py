@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
 import copy
+import math
 import os
 import time
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from fractalpus.budget.ledger import (
@@ -52,10 +53,10 @@ from fractalpus.smartscripts.trajectory_cerebellum import (
 )
 
 from .constants import (
+    _VALID_HEAL_STRATEGIES,
     TIER_LOCAL_CODE,
     TIER_SYSTEM1_JEV,
     TIER_SYSTEM2_ESCALATE,
-    _VALID_HEAL_STRATEGIES,
     _facade_attr,
 )
 from .io_templates import _render_step_with_inputs
@@ -96,8 +97,11 @@ def _extract_heal_strategy_and_confidence(answer: Any) -> tuple[str | None, floa
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 confidence = float(v)
                 break
-    if confidence is not None and confidence > 1.0:
-        confidence = min(1.0, max(0.0, confidence / 4.0))
+    if confidence is not None:
+        if not math.isfinite(confidence) or confidence < 0.0:
+            confidence = None
+        elif confidence > 1.0:
+            confidence = min(1.0, confidence / 4.0)
     return strategy, confidence
 
 
@@ -112,6 +116,22 @@ class CerebellumDagRunner:
         budget_ledger: BudgetLedger | None = None,
         conformal_gate: ConformalGate | None = None,
     ) -> None:
+        if (
+            isinstance(sla_ms, bool)
+            or not isinstance(sla_ms, (int, float))
+            or not math.isfinite(float(sla_ms))
+            or float(sla_ms) <= 0.0
+        ):
+            raise CerebellumError(f"sla_ms must be a finite number > 0, got {sla_ms!r}")
+        if (
+            isinstance(confidence_threshold, bool)
+            or not isinstance(confidence_threshold, (int, float))
+            or not math.isfinite(float(confidence_threshold))
+            or not (0.0 <= float(confidence_threshold) <= 1.0)
+        ):
+            raise CerebellumError(
+                f"confidence_threshold must be a finite number in [0.0, 1.0], got {confidence_threshold!r}"
+            )
         self.sla_ms = float(sla_ms)
         self.confidence_threshold = float(confidence_threshold)
         self.budget_ledger = budget_ledger
@@ -192,7 +212,7 @@ class CerebellumDagRunner:
     def replay(
         self,
         dag: CompiledCerebellumDag,
-        inputs: Mapping[str, Any] = {},  # noqa: B006
+        inputs: Mapping[str, Any] = {},
         *,
         auto_heal: bool = True,
         inject_drift: Mapping[str, Any] | None = None,
@@ -506,11 +526,20 @@ class CerebellumDagRunner:
                         if ring_res.heal_provenance is not None
                         else []
                     )
-                    ring_conf = (
-                        float(ring_res.grounding_receipt.get("confidence", 1.0))
+                    raw_ring_conf = (
+                        ring_res.grounding_receipt.get("confidence", 1.0)
                         if isinstance(ring_res.grounding_receipt, Mapping)
                         else 1.0
                     )
+                    if (
+                        isinstance(raw_ring_conf, (int, float))
+                        and not isinstance(raw_ring_conf, bool)
+                        and math.isfinite(float(raw_ring_conf))
+                        and 0.0 <= float(raw_ring_conf) <= 1.0
+                    ):
+                        ring_conf = float(raw_ring_conf)
+                    else:
+                        ring_conf = 0.0
                     return CerebellumReplayReceipt(
                         dag_id=dag.dag_id,
                         dag_sha256=dag.dag_sha256,
@@ -584,6 +613,8 @@ class CerebellumDagRunner:
         estimate_cost_fn = _facade_attr("estimate_hosted_jev_cost_usd", estimate_hosted_jev_cost_usd)
         ssot_cost = estimate_cost_fn(in_tok, out_tok)
         est_cost = 0.0 if ssot_cost is None else float(ssot_cost)
+        if not math.isfinite(est_cost) or est_cost < 0.0:
+            raise CerebellumError(f"Invalid estimated_cost_usd from cost estimator: {ssot_cost!r}")
         jev_call_id = str(heal_resp.get("call_id") or "") or None
         jev_model_id = str(heal_resp.get("model_id") or HOSTED_JEV_MODEL_ID)
         strategy, confidence = _extract_heal_strategy_and_confidence(heal_resp.get("anchor_patch"))

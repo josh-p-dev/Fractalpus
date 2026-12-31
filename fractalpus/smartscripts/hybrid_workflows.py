@@ -87,6 +87,9 @@ _REQUIRED_DEOPT_KEYS = (
 
 _BROWSER_MODALITIES = frozenset({"browser", "browser_cdp"})
 _NATIVE_OS_MODALITIES = frozenset({"desktop", "fs", "native_os"})
+_AUX_MODALITIES = frozenset({"receipt", "visual_verification"})
+_ALL_MODALITIES = _BROWSER_MODALITIES | _NATIVE_OS_MODALITIES | _AUX_MODALITIES
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _DEFAULT_DEOPT_POLICY: dict[str, Any] = {
     "on_selector_drift": "heal_or_bail",
@@ -292,6 +295,14 @@ class HybridWorkflowReceipt:
         payload["receipt_sha256"] = ""
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def verify_sha256(self) -> bool:
+        """Return True iff ``receipt_sha256`` is valid 64-char hex and matches payload."""
+        if not isinstance(self.receipt_sha256, str) or not _SHA256_HEX_RE.match(
+            self.receipt_sha256
+        ):
+            return False
+        return self.receipt_sha256 == self.compute_sha256()
 
     def save(self, path: Path | str) -> Path:
         if not self.receipt_sha256:
@@ -634,7 +645,7 @@ def _scan_forbidden_cap_keys(obj: Any, path: str = "$") -> list[str]:
                     errors.append(f"Forbidden invented-cap key at {path}.{key}")
                     break
             errors.extend(_scan_forbidden_cap_keys(value, f"{path}.{key}"))
-    elif isinstance(obj, list):
+    elif isinstance(obj, (list, tuple)):
         for idx, item in enumerate(obj):
             errors.extend(_scan_forbidden_cap_keys(item, f"{path}[{idx}]"))
     return errors
@@ -701,6 +712,13 @@ def validate_hybrid_workflow_pack(pack: Mapping[str, Any]) -> list[str]:
         for req_key in _REQUIRED_DEOPT_KEYS:
             if req_key not in deopt_policy:
                 errors.append(f"deopt_policy missing required key '{req_key}'")
+                continue
+            val = deopt_policy[req_key]
+            if req_key == "emit_receipt":
+                if not isinstance(val, bool):
+                    errors.append("deopt_policy.emit_receipt must be a bool")
+            elif not isinstance(val, str) or not val.strip():
+                errors.append(f"deopt_policy.{req_key} must be a non-empty string")
 
     gate = pack.get("visual_verification_gate")
     if not isinstance(gate, Mapping):
@@ -720,13 +738,41 @@ def validate_hybrid_workflow_pack(pack: Mapping[str, Any]) -> list[str]:
             )
 
     seen_modalities: set[str] = set()
-    for step in steps:
+    for idx, step in enumerate(steps):
         if not isinstance(step, Mapping):
+            errors.append(f"steps[{idx}] must be a mapping")
             continue
         for field_name in ("modality", "kind"):
+            if field_name not in step:
+                continue
             val = step.get(field_name)
-            if isinstance(val, str) and val.strip():
-                seen_modalities.add(val.strip().lower())
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"steps[{idx}].{field_name} must be a non-empty string")
+                continue
+            norm = val.strip().lower()
+            if norm not in _ALL_MODALITIES:
+                errors.append(
+                    f"steps[{idx}].{field_name} '{val}' is invalid; expected one of {sorted(_ALL_MODALITIES)}"
+                )
+                continue
+            seen_modalities.add(norm)
+        for sel_field in ("selector", "primary_selector"):
+            if sel_field in step and step[sel_field] is not None:
+                sel_val = step[sel_field]
+                if not isinstance(sel_val, str) or _parse_selector(sel_val) is None:
+                    errors.append(
+                        f"steps[{idx}].{sel_field} must be a valid non-empty CSS selector"
+                    )
+        if "fallback_selectors" in step and step["fallback_selectors"] is not None:
+            fbs = step["fallback_selectors"]
+            if not isinstance(fbs, list):
+                errors.append(f"steps[{idx}].fallback_selectors must be a list")
+            else:
+                for fb_idx, fb_val in enumerate(fbs):
+                    if not isinstance(fb_val, str) or _parse_selector(fb_val) is None:
+                        errors.append(
+                            f"steps[{idx}].fallback_selectors[{fb_idx}] must be a valid non-empty CSS selector"
+                        )
 
     if not (seen_modalities & _BROWSER_MODALITIES):
         errors.append(

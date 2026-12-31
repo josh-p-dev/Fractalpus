@@ -228,6 +228,8 @@ def rotate_ledger_if_needed(
     prev_name: str = LEDGER_PREV_FILENAME,
 ) -> bool:
     """Rotate `path` to `path.parent / prev_name` when size reaches or exceeds `max_bytes`."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError(f"max_bytes must be a positive non-bool integer, got {max_bytes!r}")
     ledger_path = Path(path)
     try:
         st = os.stat(ledger_path)
@@ -262,6 +264,15 @@ _COMPARATIVE_RETIRE_VERDICTS: frozenset[str] = frozenset(
 )
 
 
+def _require_non_negative_int(value: Any, name: str) -> int:
+    """Validate a non-bool, finite, non-negative integer count."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be a non-bool integer, got {value!r}")
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative, got {value!r}")
+    return value
+
+
 def classify_organ_utilization(
     *,
     invoked: int,
@@ -272,8 +283,8 @@ def classify_organ_utilization(
     Zero invocation (``invoked <= 0`` with ``effective <= 0``) is ALWAYS
     ``UNREALIZED_POTENTIAL`` (never evidence of negative utility, never compostable).
     """
-    inv = max(0, int(invoked))
-    eff = max(0, int(effective))
+    inv = _require_non_negative_int(invoked, "invoked")
+    eff = _require_non_negative_int(effective, "effective")
     if inv <= 0:
         return {
             "status": STATUS_UNREALIZED_POTENTIAL,
@@ -638,11 +649,11 @@ def is_eligible_for_comparative_retirement(
     3. Meaningful comparative evaluation demonstrating redundancy, harmful performance,
        or empirically measured negative/insufficient marginal utility.
     """
-    inv = max(0, int(invoked))
-    eff = max(0, int(effective))
-    waves = max(0, int(observation_waves))
-    inv_floor = max(1, int(min_fair_eval_invocations))
-    wave_floor = max(1, int(min_waves))
+    inv = _require_non_negative_int(invoked, "invoked")
+    eff = _require_non_negative_int(effective, "effective")
+    waves = _require_non_negative_int(observation_waves, "observation_waves")
+    inv_floor = max(1, _require_non_negative_int(min_fair_eval_invocations, "min_fair_eval_invocations"))
+    wave_floor = max(1, _require_non_negative_int(min_waves, "min_waves"))
 
     if inv <= 0:
         return (False, "zero_invocations_unrealized_potential")
@@ -818,10 +829,21 @@ def _has_crash_evidence(containers: list[Mapping[str, Any]]) -> bool:
             return True
         if any(isinstance(src.get(k), str) and src[k].strip() for k in ("error_type", "crash_reason")):
             return True
-        if any(not isinstance(src.get(k), bool) and isinstance(src.get(k), (int, float)) and src[k] > 0 for k in ("crash_count", "crashes")):
-            return True
+        for k in ("crash_count", "crashes"):
+            val = src.get(k)
+            if (
+                not isinstance(val, bool)
+                and isinstance(val, (int, float))
+                and (not math.isfinite(val) or val > 0)
+            ):
+                return True
         ec = src.get("exit_code")
-        if ec is not None and not isinstance(ec, bool) and isinstance(ec, (int, float)) and ec != 0:
+        if (
+            ec is not None
+            and not isinstance(ec, bool)
+            and isinstance(ec, (int, float))
+            and (not math.isfinite(ec) or ec != 0)
+        ):
             return True
     return False
 
@@ -1300,6 +1322,7 @@ def compute_canonical_effectiveness_join(
 
     eligible_rows: list[tuple[Mapping[str, Any], Mapping[str, Any], str, str, str]] = []
     noop_suppressed = 0
+    malformed_rows_rejected = 0
     invoked_keys: set[tuple[str, str]] = set()
     unkeyed_invoked_by_cap: dict[str, int] = {}
     invoked_by_cap: dict[str, int] = {}
@@ -1309,6 +1332,7 @@ def compute_canonical_effectiveness_join(
 
     for row in rows:
         if not isinstance(row, Mapping):
+            malformed_rows_rejected += 1
             continue
         detail = row.get("detail") if isinstance(row.get("detail"), Mapping) else {}
         if not _is_canonical_live_row(row, detail):
@@ -1374,14 +1398,16 @@ def compute_canonical_effectiveness_join(
 
     distinct_invoked = len(invoked_by_cap)
     distinct_effective = len(effective_by_cap)
+    raw_ratio = distinct_effective / distinct_invoked if distinct_invoked > 0 else None
     effective_ratio = (
-        round(distinct_effective / distinct_invoked, 4) if distinct_invoked > 0 else None
+        round(raw_ratio, 4) if raw_ratio is not None and math.isfinite(raw_ratio) else None
     )
 
     return {
         "invoked_count": invoked_count,
         "effective_count": effective_count,
         "orphan_effective_rejected": orphan_effective_rejected,
+        "malformed_rows_rejected": malformed_rows_rejected,
         "noop_suppressed": noop_suppressed,
         "distinct_invoked": distinct_invoked,
         "distinct_effective": distinct_effective,

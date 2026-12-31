@@ -1,0 +1,16 @@
+namespace audio_route_s0
+
+pub fn test_audio_route_s0_tests_cli_entrypoint() {
+    let args = Vec<str>.new()
+    args.push("--version")
+    provide { std.sys.Stdio.Capture } {
+        let code = audio_route_s0.run_cli_args(args.view_of())
+        assert(code == 0u8)
+    }
+    let st_args = Vec<str>.new()
+    st_args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let code = audio_route_s0.run_cli_args(st_args.view_of())
+        assert(code == 0u8)
+    }
+}

@@ -9,10 +9,12 @@ atomic N-1 rollback.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import hashlib
 import json
-from typing import Any, Callable, Mapping, Sequence
+import math
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
 
 def _receipt_digest(payload: Mapping[str, Any]) -> str:
@@ -33,11 +35,24 @@ class EvaluationEpisode:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EvaluationEpisode:
+        if not isinstance(data, Mapping):
+            raise TypeError("EvaluationEpisode data must be a mapping")
+        episode_id = str(data.get("episode_id", "")).strip()
+        if not episode_id:
+            raise ValueError("EvaluationEpisode episode_id must be non-empty")
+        is_failure = data.get("is_failure")
+        if not isinstance(is_failure, bool):
+            raise TypeError("EvaluationEpisode is_failure must be a bool")
         tags_raw = data.get("symptom_tags", ())
-        tags = tuple(str(t).strip() for t in tags_raw if str(t).strip()) if isinstance(tags_raw, (list, tuple)) else ()
+        if tags_raw is None:
+            tags: tuple[str, ...] = ()
+        elif isinstance(tags_raw, (list, tuple)):
+            tags = tuple(str(t).strip() for t in tags_raw if str(t).strip())
+        else:
+            raise ValueError("EvaluationEpisode symptom_tags must be a list or tuple")
         return cls(
-            episode_id=str(data.get("episode_id", "")).strip(),
-            is_failure=bool(data.get("is_failure", False)),
+            episode_id=episode_id,
+            is_failure=is_failure,
             description=str(data.get("description", "")).strip(),
             error_class=str(data.get("error_class", "")).strip(),
             phase=str(data.get("phase", "")).strip(),
@@ -59,6 +74,14 @@ class FacultyCandidate:
     min_match_score: float = 1.0
     parent_id: str | None = None
     depth: int = 0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.min_match_score, bool) or not math.isfinite(self.min_match_score):
+            raise ValueError("min_match_score must be a finite number")
+        if self.min_match_score < 0.0:
+            raise ValueError("min_match_score must be >= 0.0")
+        if isinstance(self.depth, bool) or self.depth < 0:
+            raise ValueError("depth must be a non-negative integer")
 
     def predict_failure(self, episode: EvaluationEpisode) -> bool:
         """Deterministically score whether this candidate flags the episode as a failure."""
@@ -175,8 +198,12 @@ def evaluate_candidate(
     held_out_episodes: Sequence[EvaluationEpisode],
 ) -> UpliftMetrics:
     """Evaluate a candidate faculty on held-out failure and clean episodes."""
+    if not held_out_episodes:
+        raise ValueError("held_out_episodes must be non-empty")
     tp = fp = tn = fn = 0
-    for ep in held_out_episodes:
+    for ep_idx, ep in enumerate(held_out_episodes):
+        if not isinstance(ep, EvaluationEpisode):
+            raise TypeError(f"held_out_episodes[{ep_idx}] must be an EvaluationEpisode")
         predicted = candidate.predict_failure(ep)
         if ep.is_failure and predicted:
             tp += 1
@@ -218,10 +245,17 @@ class FormationMetaUpgrader:
     _rollbacks: list[RollbackReceipt] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        if self.depth_limit < 1:
+        if isinstance(self.depth_limit, bool) or self.depth_limit < 1:
             raise ValueError("depth_limit must be >= 1")
-        if self.min_uplift <= 0.0:
-            raise ValueError("min_uplift must be strictly positive")
+        if isinstance(self.min_uplift, bool) or not math.isfinite(self.min_uplift) or self.min_uplift <= 0.0:
+            raise ValueError("min_uplift must be a finite strictly positive number")
+        if (
+            isinstance(self.max_specificity_drop, bool)
+            or not math.isfinite(self.max_specificity_drop)
+            or self.max_specificity_drop < 0.0
+            or self.max_specificity_drop > 1.0
+        ):
+            raise ValueError("max_specificity_drop must be a finite number in [0.0, 1.0]")
 
     @property
     def receipts(self) -> tuple[UpgradeReceipt, ...]:
@@ -245,6 +279,8 @@ class FormationMetaUpgrader:
         inc_metrics = evaluate_candidate(incumbent_before, held_out_episodes)
         cand_metrics = evaluate_candidate(candidate, held_out_episodes)
         uplift = cand_metrics.composite_score - inc_metrics.composite_score
+        if not math.isfinite(uplift):
+            raise ValueError("Computed uplift must be finite")
 
         rejection_reason: str | None = None
         if candidate.depth > self.depth_limit:
@@ -256,7 +292,7 @@ class FormationMetaUpgrader:
         elif uplift <= self.min_uplift:
             rejection_reason = f"insufficient_uplift:{uplift:.6f}<={self.min_uplift:.6f}"
 
-        promoted = rejection_reason is None
+        promoted = (rejection_reason is None) and (uplift > self.min_uplift)
         if promoted:
             self._history.append(incumbent_before)
             self.incumbent = candidate

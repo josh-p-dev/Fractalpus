@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from enum import Enum
 import hashlib
 import json
+import math
 import re
 import threading
 from typing import Any
@@ -56,6 +57,8 @@ _NON_TOKEN_SECRET_KEY_RE = re.compile(
 
 def _fallback_redact_secret_text(text: str, max_len: int = 240) -> str:
     """Pure-stdlib fallback secret redactor when `hooks._hook_envelope` is unavailable."""
+    if isinstance(max_len, bool) or not isinstance(max_len, int) or max_len < 0:
+        raise ValueError(f"max_len must be a non-negative int, got {max_len!r}")
     if text is None:
         cleaned = ""
     elif isinstance(text, str):
@@ -159,6 +162,7 @@ def _redact_payload_impl(obj: Any, *, max_str_len: int = 2000) -> Any:
                     and not _NON_TOKEN_SECRET_KEY_RE.search(key_str)
                     and isinstance(value, (int, float))
                     and not isinstance(value, bool)
+                    and (isinstance(value, int) or math.isfinite(value))
                 ):
                     redacted[key] = value
                 else:
@@ -247,6 +251,19 @@ def _coerce_priority(value: EnvelopePriority | str) -> EnvelopePriority:
     raise ValueError(f"Unknown envelope priority: {value!r}")
 
 
+def _assert_finite_payload(obj: Any, path: str = "payload") -> None:
+    """Recursively reject non-finite floats (NaN/Inf) inside envelope payloads."""
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float at {path}: {obj!r}")
+    elif isinstance(obj, dict):
+        for key, value in obj.items():
+            _assert_finite_payload(value, f"{path}.{key}")
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            _assert_finite_payload(item, f"{path}[{idx}]")
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -332,14 +349,30 @@ class CommsEnvelopeV1:
             )
 
     def validate(self) -> None:
+        if not isinstance(self.schema_version, str) or not self.schema_version.strip():
+            raise ValueError("Envelope 'schema_version' must be a non-empty string")
         if not isinstance(self.to, str) or not self.to.strip():
             raise ValueError("Envelope 'to' must be a non-empty string")
         if not isinstance(self.kind, EnvelopeKind):
             raise ValueError(f"Envelope 'kind' must be an EnvelopeKind, got {self.kind!r}")
         if not isinstance(self.priority, EnvelopePriority):
             raise ValueError(f"Envelope 'priority' must be an EnvelopePriority, got {self.priority!r}")
+        if not isinstance(self.message, str):
+            raise ValueError("Envelope 'message' must be a str")
+        for field_name in (
+            "envelope_id",
+            "timestamp_utc",
+            "idempotency_key",
+            "correlation_id",
+            "sender_cid",
+            "sender_role",
+            "sender_slot",
+        ):
+            if not isinstance(getattr(self, field_name), str):
+                raise ValueError(f"Envelope '{field_name}' must be a str")
         if not isinstance(self.payload, dict):
             raise ValueError("Envelope 'payload' must be a dict")
+        _assert_finite_payload(self.payload)
         if self.ttl_s is not None:
             if isinstance(self.ttl_s, bool) or not isinstance(self.ttl_s, int) or self.ttl_s <= 0:
                 raise ValueError("Envelope 'ttl_s' must be None or a positive int")
@@ -373,18 +406,27 @@ class CommsEnvelopeV1:
         if not isinstance(data, dict):
             raise ValueError("CommsEnvelopeV1.from_dict expects a dict")
         raw_message = data.get("message", "")
-        if not isinstance(raw_message, str) or not raw_message.strip():
+        if "message" in data and raw_message is not None and not isinstance(raw_message, str):
+            raise ValueError("CommsEnvelopeV1 'message' must be a str")
+        if raw_message is None or not raw_message.strip():
             raw_body = data.get("body", "")
             if isinstance(raw_body, str) and raw_body.strip():
                 raw_message = raw_body
-            elif not isinstance(raw_message, str):
+            elif raw_message is None:
                 raw_message = ""
+        raw_payload = data.get("payload")
+        if raw_payload is None:
+            payload: dict[str, Any] = {}
+        elif isinstance(raw_payload, dict):
+            payload = raw_payload
+        else:
+            raise ValueError("CommsEnvelopeV1 'payload' must be a dict")
         return cls(
             to=data.get("to", ""),
             kind=data.get("kind", ""),
             priority=data.get("priority"),
             message=raw_message,
-            payload=data.get("payload") if data.get("payload") is not None else {},
+            payload=payload,
             sender_cid=data.get("sender_cid", ""),
             sender_role=data.get("sender_role", ""),
             sender_slot=data.get("sender_slot", ""),

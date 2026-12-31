@@ -6,6 +6,7 @@ from typing import Any
 from typing import Callable
 import collections
 import json
+import math
 import os
 import pathlib
 import re
@@ -18,6 +19,7 @@ from fractalpus.supervisor.common import (
     _default_brain_roots,
     _emit_supervisor_decision_effect,
     _import_config_loader,
+    _is_finite_num,
     _load_shift_cards_map,
     _parse_iso_utc_ts,
     _read_json_dict_quiet,
@@ -124,7 +126,19 @@ def detect_active_background_tasks(
         return False, {}
 
     roots = list(brain_roots) if brain_roots is not None else _default_brain_roots()
-    ref_now = time.time() if now_s is None else float(now_s)
+    if now_s is not None:
+        if not _is_finite_num(now_s) or float(now_s) < 0:
+            return False, {"reason": "invalid_now_s"}
+        ref_now = float(now_s)
+    else:
+        ref_now = time.time()
+    if (
+        not _is_finite_num(active_window_s)
+        or float(active_window_s) < 0
+        or not _is_finite_num(max_task_age_s)
+        or float(max_task_age_s) < 0
+    ):
+        return False, {"reason": "invalid_time_window"}
     effective_max_age = max(float(max_task_age_s), float(active_window_s), 60.0)
 
     tasks_dirs: list[pathlib.Path] = []
@@ -171,6 +185,8 @@ def detect_active_background_tasks(
                 if not f.is_file():
                     continue
                 mtime = float(f.stat().st_mtime)
+                if not math.isfinite(mtime) or mtime < 0:
+                    continue
             except OSError:
                 continue
             task_files.append((f, mtime))
@@ -204,6 +220,8 @@ def detect_active_background_tasks(
     for tx_path in tx_paths:
         try:
             tx_mtime = float(tx_path.stat().st_mtime)
+            if not math.isfinite(tx_mtime) or tx_mtime < 0:
+                continue
         except OSError:
             continue
         text = _read_tail_text(tx_path, tail_bytes=524288)
@@ -271,7 +289,7 @@ def detect_active_background_tasks(
             start_ts = task_file_mtimes_by_key.get(f"{short_tid}.log")
         if start_ts is None:
             start_ts = meta.get("tx_mtime")
-        if start_ts is not None and (ref_now - float(start_ts)) <= effective_max_age:
+        if _is_finite_num(start_ts) and float(start_ts) >= 0 and (ref_now - float(start_ts)) <= effective_max_age:
             unresolved_tasks.append(tid)
 
     # Signal C: last non-hook step in transcript is RUNNING / IN_PROGRESS.
@@ -299,7 +317,7 @@ def detect_active_background_tasks(
             continue
         rec_ts = _parse_iso_utc_ts(last_rec.get("created_at"))
         step_ts = rec_ts if rec_ts is not None else tx_mtime
-        if (ref_now - float(step_ts)) <= effective_max_age:
+        if _is_finite_num(step_ts) and float(step_ts) >= 0 and (ref_now - float(step_ts)) <= effective_max_age:
             running_tail_step = {
                 "status": st_up,
                 "type": str(last_rec.get("type") or ""),
@@ -347,7 +365,7 @@ def _has_recent_brain_or_swarm_activity(
     brain_roots: list[pathlib.Path] | None = None,
 ) -> bool:
     """Detect active `/swarm` workers, subagents, or background tasks under `brain/<cid>`."""
-    if not cid:
+    if not cid or not _is_finite_num(grace_seconds) or float(grace_seconds) < 0:
         return False
     bg_active, _ = detect_active_background_tasks(
         cid,
@@ -370,10 +388,14 @@ def _has_recent_brain_or_swarm_activity(
             if not sub.is_dir():
                 continue
             try:
-                newest = max(newest, sub.stat().st_mtime)
+                sub_mtime = float(sub.stat().st_mtime)
+                if math.isfinite(sub_mtime) and sub_mtime >= 0:
+                    newest = max(newest, sub_mtime)
                 for child in sub.iterdir():
                     try:
-                        newest = max(newest, child.stat().st_mtime)
+                        child_mtime = float(child.stat().st_mtime)
+                        if math.isfinite(child_mtime) and child_mtime >= 0:
+                            newest = max(newest, child_mtime)
                     except OSError:
                         pass
             except OSError:
@@ -640,7 +662,8 @@ def has_active_descendants(
         )
         return []
     contract_max_depth = OrgPhysicsContract().max_depth
-    effective_max_depth = min(max(0, int(max_depth)), contract_max_depth)
+    safe_max_depth = int(max_depth) if _is_finite_num(max_depth) else 0
+    effective_max_depth = min(max(0, safe_max_depth), contract_max_depth)
     cards_by_cid: dict[str, dict[str, Any]] = {}
     if active_children_fn is None:
         for sd in _collect_candidate_shifts_dirs(shifts_dir, entry=entry):

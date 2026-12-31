@@ -1558,36 +1558,71 @@ def probe_autopilot_rpc_health(
     issues: list[str] = []
     warnings: list[str] = []
 
-    if probe_fn is not None:
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(float(timeout_s))
+        or float(timeout_s) <= 0.0
+    ):
+        issues = ["rpc_probe_invalid_timeout"]
+    elif probe_fn is not None:
         try:
             raw = probe_fn(root)
             if isinstance(raw, Mapping):
                 issues = _dedupe([str(x) for x in (raw.get("issues") or []) if str(x)])
                 warnings = _dedupe([str(x) for x in (raw.get("warnings") or []) if str(x)])
-                raw_ec = raw.get("exit_code")
-                if isinstance(raw_ec, int) and not isinstance(raw_ec, bool):
-                    exit_code = raw_ec
+                invalid_payload = False
+                if "exit_code" in raw and raw.get("exit_code") is not None:
+                    raw_ec = raw.get("exit_code")
+                    if isinstance(raw_ec, int) and not isinstance(raw_ec, bool):
+                        exit_code = raw_ec
+                    else:
+                        issues = _dedupe([*issues, "rpc_probe_invalid_exit_code"])
+                        exit_code = 1
+                        invalid_payload = True
                 else:
                     exit_code = 0 if raw.get("ok", not issues) else 1
-                raw_status = str(raw.get("status") or "").strip().lower()
-                if raw_status in ("healthy", "degraded", "unhealthy"):
-                    status = raw_status
+                raw_status_val = raw.get("status")
+                raw_status = (
+                    raw_status_val.strip().lower()
+                    if isinstance(raw_status_val, str)
+                    else ""
+                )
+                if isinstance(raw_status_val, str) and raw_status:
+                    if raw_status in ("healthy", "degraded", "unhealthy"):
+                        status = raw_status
+                    else:
+                        issues = _dedupe([*issues, "rpc_probe_invalid_status"])
+                        status = "unhealthy"
+                        if exit_code == 0:
+                            exit_code = 1
+                        invalid_payload = True
                 elif issues or exit_code != 0:
                     status = "unhealthy"
                 elif warnings:
                     status = "degraded"
                 else:
                     status = "healthy"
-                ok = bool(raw.get("ok", status != "unhealthy" and exit_code == 0))
+                if invalid_payload:
+                    ok = False
+                    status = "unhealthy"
+                else:
+                    ok = bool(raw.get("ok", status != "unhealthy" and exit_code == 0))
             elif isinstance(raw, tuple) and len(raw) >= 1:
-                exit_code = int(raw[0])
-                if exit_code == 0:
-                    ok = True
-                    status = "healthy"
+                if isinstance(raw[0], int) and not isinstance(raw[0], bool):
+                    exit_code = raw[0]
+                    if exit_code == 0:
+                        ok = True
+                        status = "healthy"
+                    else:
+                        ok = False
+                        status = "unhealthy"
+                        issues.append(f"rpc_probe_exit_{exit_code}")
                 else:
                     ok = False
                     status = "unhealthy"
-                    issues.append(f"rpc_probe_exit_{exit_code}")
+                    exit_code = 1
+                    issues = ["rpc_probe_invalid_exit_code"]
             elif isinstance(raw, bool):
                 ok = raw
                 exit_code = 0 if raw else 1
@@ -1595,9 +1630,10 @@ def probe_autopilot_rpc_health(
                 if not raw:
                     issues.append("rpc_probe_failed")
             else:
-                ok = bool(raw)
-                exit_code = 0 if ok else 1
-                status = "healthy" if ok else "unhealthy"
+                ok = False
+                status = "unhealthy"
+                exit_code = 1
+                issues = ["rpc_probe_invalid_payload"]
         except (TimeoutError, subprocess.TimeoutExpired):
             ok = False
             status = "unhealthy"
@@ -1764,8 +1800,11 @@ def diff_health_transition(
     changed = from_status != to_status
     transition = f"{from_status}->{to_status}"
     raw_ec = current_report.get("exit_code")
-    if isinstance(raw_ec, int) and not isinstance(raw_ec, bool):
-        exit_code = raw_ec
+    if raw_ec is not None:
+        if isinstance(raw_ec, int) and not isinstance(raw_ec, bool):
+            exit_code = raw_ec
+        else:
+            exit_code = 1
     else:
         exit_code = 0 if to_status == "healthy" else 1
     detected_utc = now_utc or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")

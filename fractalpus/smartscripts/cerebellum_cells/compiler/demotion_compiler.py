@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import copy
+import math
+from collections.abc import Sequence
 from typing import Any
 
-from fractalpus.smartscripts.trajectory_cerebellum import ActionTrajectory, TrajectoryStep
+from fractalpus.smartscripts.trajectory_cerebellum import (
+    ActionTrajectory,
+    TrajectoryStep,
+)
 
 from .demotion_rules import (
     DEFAULT_DEMOTION_RULES,
@@ -81,6 +85,20 @@ class ActionSpaceDemotionCompiler:
                 candidate = rule.matcher(orig_steps, idx, blocked_unsafe)
                 if candidate is None:
                     continue
+                if (
+                    candidate.start_index < idx
+                    or candidate.end_index <= candidate.start_index
+                    or candidate.end_index > n
+                ):
+                    blocked_unsafe.append(
+                        {
+                            "rule_name": rule.name,
+                            "start_index": candidate.start_index,
+                            "end_index": candidate.end_index,
+                            "reason": "invalid_match_bounds",
+                        }
+                    )
+                    continue
                 window = orig_steps[candidate.start_index : candidate.end_index]
                 if not window:
                     continue
@@ -154,6 +172,9 @@ class ActionSpaceDemotionCompiler:
             step.step_index = new_idx
 
         ratio = (demoted_steps_count / original_gui_count) if original_gui_count > 0 else 0.0
+        if not math.isfinite(ratio):
+            raise ValueError(f"Non-finite demotion_ratio computed: {ratio!r}")
+        ratio = max(0.0, min(1.0, ratio))
         report = DemotionReport(
             demoted_sequences_count=len(receipts),
             demoted_steps_count=demoted_steps_count,
@@ -170,8 +191,25 @@ class ActionSpaceDemotionCompiler:
         demoted = copy.deepcopy(trajectory)
         new_steps, report = self.demote_steps(demoted.steps)
         demoted.steps = new_steps
-        demoted.total_latency_ms = sum(float(s.latency_ms or 0.0) for s in new_steps)
-        demoted.total_tokens = sum(int(s.tokens_used or 0) for s in new_steps)
+        total_latency_ms = 0.0
+        total_tokens = 0
+        for s in new_steps:
+            if s.latency_ms is not None:
+                if isinstance(s.latency_ms, bool):
+                    raise ValueError(f"Invalid latency_ms (bool): {s.latency_ms!r}")
+                lat = float(s.latency_ms)
+                if not math.isfinite(lat) or lat < 0.0:
+                    raise ValueError(f"Invalid latency_ms (must be finite and >= 0): {s.latency_ms!r}")
+                total_latency_ms += lat
+            if s.tokens_used is not None:
+                if isinstance(s.tokens_used, bool):
+                    raise ValueError(f"Invalid tokens_used (bool): {s.tokens_used!r}")
+                tok = int(s.tokens_used)
+                if tok < 0:
+                    raise ValueError(f"Invalid tokens_used (must be >= 0): {s.tokens_used!r}")
+                total_tokens += tok
+        demoted.total_latency_ms = total_latency_ms
+        demoted.total_tokens = total_tokens
         demoted.metadata["action_demotion"] = report.to_dict()
         return demoted, report
 

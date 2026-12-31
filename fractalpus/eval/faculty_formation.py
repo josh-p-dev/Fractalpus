@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import re
 from typing import Any, Literal
 
@@ -830,17 +831,32 @@ def _synthesize_candidate_nouls(
 # ---------------------------------------------------------------------------
 
 
+def _require_finite_number(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number, got {type(value).__name__}")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return num
+
+
 def _score_to_flag_prob(raw_val: Any) -> float | None:
     if isinstance(raw_val, Mapping):
         for key in ("p_true", "prob", "probability", "score", "value"):
             cand = raw_val.get(key)
             if isinstance(cand, (int, float)) and not isinstance(cand, bool):
-                return max(0.0, min(1.0, float(cand)))
+                num = float(cand)
+                if not math.isfinite(num):
+                    raise ValueError("non_finite_score")
+                return max(0.0, min(1.0, num))
         raw_val = raw_val.get("verdict", raw_val.get("answer"))
     if isinstance(raw_val, bool):
         return 1.0 if raw_val else 0.0
     if isinstance(raw_val, (int, float)):
-        return max(0.0, min(1.0, float(raw_val)))
+        num = float(raw_val)
+        if not math.isfinite(num):
+            raise ValueError("non_finite_score")
+        return max(0.0, min(1.0, num))
     if raw_val is None:
         return None
     norm = str(raw_val).strip().lower()
@@ -942,10 +958,18 @@ def prune_zero_uplift_nouls(
     max_redundancy_jaccard: float = DEFAULT_MAX_REDUNDANCY_JACCARD,
 ) -> SurvivalPruningReport:
     """Prune zero/negative-uplift and near-duplicate candidate questions."""
+    min_uplift_val = _require_finite_number(min_uplift, "min_uplift")
+    max_redundancy_val = _require_finite_number(max_redundancy_jaccard, "max_redundancy_jaccard")
     scored_candidates: list[tuple[NoulSpec, float, float, float]] = []
     for noul in candidate_nouls:
-        f_vals = list(failure_scores.get(noul.noul_id) or ())
-        c_vals = list(clean_scores.get(noul.noul_id) or ())
+        f_vals = [
+            _require_finite_number(v, f"failure_scores[{noul.noul_id}]")
+            for v in (failure_scores.get(noul.noul_id) or ())
+        ]
+        c_vals = [
+            _require_finite_number(v, f"clean_scores[{noul.noul_id}]")
+            for v in (clean_scores.get(noul.noul_id) or ())
+        ]
         f_rate = (sum(f_vals) / len(f_vals)) if f_vals else 0.0
         c_rate = (sum(c_vals) / len(c_vals)) if c_vals else 0.0
         uplift = f_rate - c_rate
@@ -960,7 +984,7 @@ def prune_zero_uplift_nouls(
     stats_by_id: dict[str, NoulUpliftStats] = {}
 
     for noul, f_rate, c_rate, uplift in scored_candidates:
-        if uplift < min_uplift:
+        if uplift < min_uplift_val:
             pruned_ids.append(noul.noul_id)
             stats_by_id[noul.noul_id] = NoulUpliftStats(
                 noul_id=noul.noul_id,
@@ -974,7 +998,7 @@ def prune_zero_uplift_nouls(
 
         toks = _tokenize_question(noul.question)
         is_redundant = any(
-            _jaccard_similarity(toks, prev_toks) >= max_redundancy_jaccard
+            _jaccard_similarity(toks, prev_toks) >= max_redundancy_val
             for prev_toks in retained_tokens
         )
         if is_redundant:
@@ -1460,6 +1484,9 @@ def form_autonomous_faculty(
        ``FormationMetaUpgradeReceiptV1``, revises the strategy, and retries.
     6. Persists active/final faculty and meta-upgrade receipts to ``FacultyRegistry``.
     """
+    min_uplift_val = _require_finite_number(min_uplift, "min_uplift")
+    max_redundancy_val = _require_finite_number(max_redundancy_jaccard, "max_redundancy_jaccard")
+    min_discrimination_val = _require_finite_number(min_discrimination, "min_discrimination")
     norm_family = _normalize_family(family)
     fail_eps = tuple(sorted((_coerce_episode(e) for e in failure_episodes), key=lambda e: e.episode_id))
     clean_eps = tuple(sorted((_coerce_episode(e) for e in clean_episodes), key=lambda e: e.episode_id))
@@ -1508,8 +1535,8 @@ def form_autonomous_faculty(
                 candidates,
                 f_scores,
                 c_scores,
-                min_uplift=min_uplift,
-                max_redundancy_jaccard=max_redundancy_jaccard,
+                min_uplift=min_uplift_val,
+                max_redundancy_jaccard=max_redundancy_val,
             )
         else:
             pruning = SurvivalPruningReport(
@@ -1563,8 +1590,11 @@ def form_autonomous_faculty(
 
         qualified = (
             cal_receipt.status == "active"
+            and cal_receipt.consequential is True
+            and not cal_receipt.cosmetic_intelligence_detected
+            and math.isfinite(pruning.discrimination_score)
             and len(pruning.retained_nouls) > 0
-            and (not has_any_scores or pruning.discrimination_score >= min_discrimination)
+            and (not has_any_scores or pruning.discrimination_score >= min_discrimination_val)
         )
 
         final_faculty = SevenNoulFaculty(
@@ -1671,6 +1701,8 @@ def run_bounded_faculty_meta_upgrade(
     rollback_on_regression: bool = False,
 ) -> dict[str, Any]:
     """Evaluate candidate faculty uplift on held-out episodes with bounded N-1 rollback."""
+    min_uplift_val = _require_finite_number(min_uplift, "min_uplift")
+    max_specificity_drop_val = _require_finite_number(max_specificity_drop, "max_specificity_drop")
     eval_eps = tuple(
         ep if isinstance(ep, EvaluationEpisode) else EvaluationEpisode.from_dict(ep)
         for ep in held_out_episodes
@@ -1678,8 +1710,8 @@ def run_bounded_faculty_meta_upgrade(
     upgrader = FormationMetaUpgrader(
         incumbent=incumbent,
         depth_limit=max(1, int(depth_limit)),
-        min_uplift=max(1e-6, float(min_uplift)),
-        max_specificity_drop=float(max_specificity_drop),
+        min_uplift=max(1e-6, min_uplift_val),
+        max_specificity_drop=max_specificity_drop_val,
     )
     initial_metrics = evaluate_candidate(incumbent, eval_eps)
     round_receipts = upgrader.run_recursive_upgrade(candidate_generator, eval_eps)

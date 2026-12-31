@@ -20,6 +20,7 @@ Honors:
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -224,15 +225,45 @@ def _utc_now(now_utc: datetime | None = None) -> datetime:
     return now_utc.astimezone(timezone.utc)
 
 
+def _strict_nonneg_int(value: Any, *, default: int = -1) -> int:
+    """Parse a strict non-negative integer, rejecting bools and non-finite floats."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value if value >= 0 else default
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return default
+        parsed = int(value)
+        return parsed if parsed >= 0 else default
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return default
+        try:
+            parsed = int(stripped)
+        except ValueError:
+            return default
+        return parsed if parsed >= 0 else default
+    return default
+
+
 def _compute_cpu_idle_pct(cpu_probe: Mapping[str, Any]) -> float:
     """Derive an approximate CPU idle percentage from live OS load telemetry."""
-    cores = max(1, int(cpu_probe.get("logical_cores") or 1))
+    raw_cores = cpu_probe.get("logical_cores")
+    parsed_cores = _strict_nonneg_int(raw_cores, default=1)
+    cores = max(1, parsed_cores)
     load_1m = cpu_probe.get("load_avg_1m")
-    if load_1m is None:
+    if load_1m is None or isinstance(load_1m, bool):
         return 80.0
     try:
-        busy_pct = (float(load_1m) / float(cores)) * 100.0
+        load_val = float(load_1m)
     except (TypeError, ValueError):
+        return 80.0
+    if not math.isfinite(load_val) or load_val < 0.0:
+        return 80.0
+    busy_pct = (load_val / float(cores)) * 100.0
+    if not math.isfinite(busy_pct):
         return 80.0
     idle = 100.0 - busy_pct
     if idle < 0.0:
@@ -247,10 +278,17 @@ def _build_live_headroom_snapshot() -> tuple[HeadroomSnapshot, dict[str, Any]]:
     ram_probe = probe_ram_headroom()
     cpu_probe = probe_cpu_headroom()
     avail_raw = ram_probe.get("available_mb")
-    try:
-        available_ram_mb = float(avail_raw) if avail_raw is not None else 4096.0
-    except (TypeError, ValueError):
+    if avail_raw is None or isinstance(avail_raw, bool):
         available_ram_mb = 4096.0
+    else:
+        try:
+            parsed_ram = float(avail_raw)
+        except (TypeError, ValueError):
+            available_ram_mb = 4096.0
+        else:
+            available_ram_mb = (
+                parsed_ram if math.isfinite(parsed_ram) and parsed_ram > 0.0 else 4096.0
+            )
     cpu_idle_pct = _compute_cpu_idle_pct(cpu_probe)
     snapshot = HeadroomSnapshot(
         available_ram_mb=available_ram_mb,
@@ -259,7 +297,7 @@ def _build_live_headroom_snapshot() -> tuple[HeadroomSnapshot, dict[str, Any]]:
     details: dict[str, Any] = {
         "ram": dict(ram_probe),
         "cpu": dict(cpu_probe),
-        "logical_cores": int(cpu_probe.get("logical_cores") or 1),
+        "logical_cores": max(1, _strict_nonneg_int(cpu_probe.get("logical_cores"), default=1)),
         "available_ram_mb": snapshot.available_ram_mb,
         "cpu_idle_pct": snapshot.cpu_idle_pct,
         "ram_per_dispatch_mb": snapshot.ram_per_dispatch_mb,
@@ -381,7 +419,7 @@ class AutopilotTickOrganWiring:
             now_utc=now,
         )
         hud_latency_ms = round((time.perf_counter() - p1_start) * 1000.0, 3)
-        hud_unavailable_count = int(hud_result.get("unavailable_count", -1))
+        hud_unavailable_count = _strict_nonneg_int(hud_result.get("unavailable_count"), default=-1)
         hud_phase: dict[str, Any] = {
             **hud_result,
             "ok": hud_unavailable_count == 0,
@@ -506,7 +544,7 @@ class AutopilotTickOrganWiring:
         except Exception as exc:  # noqa: BLE001 — fail-open organ phase
             ci_phase = {
                 "ok": False,
-                "error": str(exc),
+                "error": f"{type(exc).__name__}: {exc}",
                 "processed_count": 0,
                 "crystallized_count": 0,
             }
@@ -539,7 +577,16 @@ class AutopilotTickOrganWiring:
         hud_ms = float(hud_latency_ms or 0.0)
         smartscript_ms = float(heal_latency_ms or 0.0)
         ci_ms = float(ci_phase.get("latency_ms") or 0.0)
-        resolved_release_ms = float(release_ms) if release_ms is not None else 0.0
+        if release_ms is None:
+            resolved_release_ms = 0.0
+        else:
+            if isinstance(release_ms, bool):
+                raise ValueError("release_ms must be a finite non-negative number, not bool")
+            resolved_release_ms = float(release_ms)
+            if not math.isfinite(resolved_release_ms) or resolved_release_ms < 0.0:
+                raise ValueError(
+                    f"release_ms must be a finite non-negative number, got {release_ms!r}"
+                )
         proprioception_timings: dict[str, float] = {
             "hud_ms": hud_ms,
             "smartscript_ms": smartscript_ms,
@@ -657,7 +704,10 @@ def verify_tick_wiring(repo_root: Path | str, **kwargs: Any) -> dict[str, Any]:
     """Execute one tick and validate HUD health and atomic receipt persistence."""
     receipt = run_autopilot_tick_wiring(repo_root, **kwargs)
     hud_phase = receipt.get("phases", {}).get("hud_refresh", {})
-    hud_unavailable_count = int(hud_phase.get("unavailable_count", -1))
+    if not isinstance(hud_phase, Mapping):
+        hud_unavailable_count = -1
+    else:
+        hud_unavailable_count = _strict_nonneg_int(hud_phase.get("unavailable_count"), default=-1)
     hud_ok = hud_unavailable_count == 0
 
     receipt_path = Path(str(receipt.get("receipt_path") or ""))

@@ -20,7 +20,7 @@
       <p>Paste the <strong>Step 1</strong> install prompt below to get started in 30 seconds. Once installed, type <strong><code>/fractalpus</code></strong> in any Antigravity chat.</p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-        <img alt="Version: 5.21.20" src="https://img.shields.io/badge/version-5.21.20-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+        <img alt="Version: 5.21.24" src="https://img.shields.io/badge/version-5.21.24-7e22ce?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
       </p>
@@ -163,7 +163,7 @@ vision.
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.20/fractalpus-5.21.20-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.24/fractalpus-5.21.24-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --interactive       # pick autonomy: careful | balanced | high | ultra-aggro
 fractalpus doctor                   # verify hooks, rules, and environment health
@@ -319,13 +319,13 @@ Fractalpus upstream (`josh-p-dev/Fractalpus`).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v5.21.20` | `pyproject.toml` |
+| **Version** | `v5.21.24` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `210` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
 | **Bundled Skills** | `47` (`15` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `82` | `scripts/*.py` |
-| **Core Python Modules** | `1585` | `fractalpus/**/*.py` |
-| **Native Blood Crates** | `67` | `fractalpus-native/*/package.blood` |
+| **Live Scripts** | `83` | `scripts/*.py` |
+| **Core Python Modules** | `1609` | `fractalpus/**/*.py` |
+| **Native Blood Crates** | `88` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `12` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `150/175` · L1–L3 `150/175` | `fractalpus.config.json` (`shift_budgets`) |
@@ -333,14 +333,16 @@ Fractalpus upstream (`josh-p-dev/Fractalpus`).
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · coupling-based 1-hop sniper | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 47 skills · 67 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 47 skills · 88 Blood crates)</summary>
 
-- **Native Blood Crates (67):** `architect` · `autopilot` · `autopilot_fast_ticks` · `autopilot_ipc` · `backoff_window_s0` · `budget_ledger_s0` · `bus` · `bus_comms` · `bus_compact_s0` · `bus_dispatch`
-  `bus_envelope_lint_s0` · `bus_router_s0` · `bus_status_fast` · `cli` · `cli_doctor_fast` · `conflict_cone_s0` · `contract_verify_s0` · `cutover_oracle_s0` · `dirty_tile_s0` · `disjoint_glob_s0` · `disk_reap_s0`
-  `doctrine_gate_s0` · `git_lock_probe_s0` · `hook_policy_s0` · `hooks` · `humanizer` · `inject_filter_s0` · `input_lease_arbiter` · `intel` · `kernel` · `lease_broker_s0` · `lease_reap_s0` · `lifecycle` · `mcp`
-  `memory` · `memory_cone_s0` · `multi_repo_hub_s0` · `octopus_brain` · `oracle_rsi` · `pheromone_decay_s0` · `podcast` · `proc_hygiene_s0` · `prompt_scan_s0` · `quality_gates` · `receipt_digest_s0` · `release_verify_s0`
-  `scar_dedup_s0` · `seat_fabric_s0` · `shift_card_scan_s0` · `skill_lint_s0` · `skill_route_s0` · `smartscript_dag_s0` · `smartscript_match_s0` · `smartscript_runner` · `smartscript_seal_s0` · `smartscript_verify_s0`
-  `smartscripts` · `squad_spec_s0` · `stack_detect_s0` · `stigmergy_s0` · `sys_ffi` · `train_queue_s0` · `wire_mesh` · `worktree_diff_s0` · `world_delta_index_s0` · `world_ring_shm` · `world_state_delta_s0`
+- **Native Blood Crates (88):** `architect` · `audio_route_s0` · `autopilot` · `autopilot_fast_ticks` · `autopilot_ipc` · `backoff_window_s0` · `budget_ledger_s0` · `bus` · `bus_comms` · `bus_compact_s0` · `bus_dispatch`
+  `bus_envelope_lint_s0` · `bus_router_s0` · `bus_status_fast` · `cli` · `cli_doctor_fast` · `conflict_cone_s0` · `contract_verify_s0` · `cutover_oracle_s0` · `diff_scope_s0` · `dirty_hash_s0` · `dirty_tile_s0`
+  `disjoint_glob_s0` · `disk_reap_s0` · `doctrine_gate_s0` · `epoch_stamp_s0` · `focus_guard_s0` · `git_lock_probe_s0` · `hdesk_lease_s0` · `headroom_s0` · `hook_policy_s0` · `hooks` · `humanizer` · `hwnd_bounds_s0`
+  `inject_filter_s0` · `input_lease_arbiter` · `intel` · `kernel` · `lease_broker_s0` · `lease_reap_s0` · `lifecycle` · `lock_path_s0` · `mcp` · `memory` · `memory_cone_s0` · `motif_hash_s0` · `multi_repo_hub_s0`
+  `octopus_brain` · `oracle_rsi` · `pheromone_decay_s0` · `play_lint_s0` · `podcast` · `pr_queue_rank_s0` · `proc_hygiene_s0` · `prompt_scan_s0` · `quality_gates` · `receipt_digest_s0` · `receipt_hmac_s0`
+  `release_verify_s0` · `scar_cluster_s0` · `scar_dedup_s0` · `seat_fabric_s0` · `seat_pressure_s0` · `shift_card_scan_s0` · `skill_lint_s0` · `skill_route_s0` · `smartscript_dag_s0` · `smartscript_match_s0`
+  `smartscript_runner` · `smartscript_seal_s0` · `smartscript_verify_s0` · `smartscripts` · `sniper_scope_s0` · `squad_spec_s0` · `stack_detect_s0` · `stigmergy_s0` · `surface_id_s0` · `sys_ffi` · `tile_cohere_s0`
+  `train_queue_s0` · `wal_dedup_s0` · `wasapi_meter_s0` · `wire_mesh` · `worktree_diff_s0` · `world_delta_index_s0` · `world_ring_shm` · `world_state_delta_s0` · `yield_gate_s0`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
 - **Skills (47):** `/ambitionmaxx` · `/anti-monkey-paw` · `/astra-sniper` · `/blood` · `/borax-party` · `/brainstorm` · `/chief-of-staff` · `/depot-contribute` · `/exorcise` · `/feedback` · `/fractalpus`

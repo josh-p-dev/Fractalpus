@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Any, Sequence
@@ -66,11 +67,60 @@ def _emit_manifest_decision_effect(
         return None
 
 
+def _require_finite_float(value: Any, name: str, *, allow_negative: bool = True) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite float, got bool")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite float, got {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if not allow_negative and parsed < 0.0:
+        raise ValueError(f"{name} must be non-negative, got {parsed!r}")
+    return parsed
+
+
+def _require_non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative, got {value!r}")
+    return value
+
+
+def _validate_repo_root(repo_root: str | Path) -> None:
+    if not isinstance(repo_root, (str, Path)):
+        raise ValueError(f"repo_root must be str or Path, got {type(repo_root).__name__}")
+    if isinstance(repo_root, str) and not repo_root.strip():
+        raise ValueError("repo_root must not be empty")
+    if not str(repo_root).strip():
+        raise ValueError("repo_root must not be empty")
+
+
+def _validate_budget_tokens(budget_tokens: int | None) -> None:
+    if budget_tokens is not None:
+        _require_non_negative_int(budget_tokens, "budget_tokens")
+
+
+def _validate_valuation(val: Any, *, require_expected_voi: bool = False) -> None:
+    target_id = getattr(val, "target_id", None)
+    if not isinstance(target_id, str) or not target_id.strip():
+        raise ValueError(f"valuation.target_id must be a non-empty str, got {target_id!r}")
+    _require_finite_float(getattr(val, "voi_per_token", None), "valuation.voi_per_token")
+    _require_finite_float(getattr(val, "net_voi", None), "valuation.net_voi")
+    if require_expected_voi:
+        _require_finite_float(getattr(val, "expected_voi", None), "valuation.expected_voi")
+    _require_non_negative_int(getattr(val, "estimated_tokens", None), "valuation.estimated_tokens")
+
+
 def _normalize_epic_issue(epic_issue: int | str | None) -> int | str | None:
     """Normalize an epic issue identifier from int, '#123'-style str, or None."""
     if epic_issue is None:
         return None
-    if isinstance(epic_issue, int) and not isinstance(epic_issue, bool):
+    if isinstance(epic_issue, bool):
+        raise ValueError(f"epic_issue must not be bool: {epic_issue!r}")
+    if isinstance(epic_issue, int):
         return epic_issue
     if isinstance(epic_issue, str):
         stripped = epic_issue.strip()
@@ -80,7 +130,7 @@ def _normalize_epic_issue(epic_issue: int | str | None) -> int | str | None:
         if candidate.isdigit():
             return int(candidate)
         return stripped
-    return epic_issue
+    raise ValueError(f"epic_issue must be None, int, or str, got {type(epic_issue).__name__}")
 
 
 def _build_conversation_entries(
@@ -93,6 +143,7 @@ def _build_conversation_entries(
     """Build ``bus launch --manifest`` conversation entries from ordered valuations."""
     conversations: list[dict[str, Any]] = []
     for idx, val in enumerate(valuations, start=1):
+        _validate_valuation(val)
         entry: dict[str, Any] = {
             "slot": f"voi-scout-{idx}",
             "title": f"VoI Scout: {val.target_id}",
@@ -133,9 +184,17 @@ def compile_voi_scout_manifest(
     """
     from .allocator import VoIScoutAllocator, scan_repo_targets
 
+    _validate_repo_root(repo_root)
+    _validate_budget_tokens(budget_tokens)
+
     targets = scan_repo_targets(repo_root, paths=paths)
     allocator = VoIScoutAllocator(targets, use_jev=use_jev)
     decision = allocator.select_next_batch(budget_tokens=budget_tokens)
+
+    for val in decision.selected:
+        _validate_valuation(val)
+    for val in decision.skipped:
+        _validate_valuation(val)
 
     conversations = _build_conversation_entries(
         decision.selected,
@@ -204,6 +263,14 @@ def run_stage1_voi_scouting(
     """
     from .allocator import VoIScoutAllocator, scan_repo_targets
 
+    _validate_repo_root(repo_root)
+    _validate_budget_tokens(budget_tokens)
+    cost_per_1k = _require_finite_float(
+        cost_per_1k_tokens,
+        "cost_per_1k_tokens",
+        allow_negative=False,
+    )
+
     targets = scan_repo_targets(
         repo_root,
         paths=target_files,
@@ -211,15 +278,20 @@ def run_stage1_voi_scouting(
     )
     allocator = VoIScoutAllocator(
         targets,
-        cost_per_1k_tokens=cost_per_1k_tokens,
+        cost_per_1k_tokens=cost_per_1k,
         cost_per_second=0.015,
         use_jev=use_jev,
     )
-    marginal_voi_threshold = round(2.0 * max(0.0, float(cost_per_1k_tokens)), 6)
+    marginal_voi_threshold = round(2.0 * cost_per_1k, 6)
     decision = allocator.select_next_batch(
         budget_tokens=budget_tokens,
         min_net_voi=marginal_voi_threshold,
     )
+
+    for val in decision.selected:
+        _validate_valuation(val, require_expected_voi=True)
+    for val in decision.skipped:
+        _validate_valuation(val, require_expected_voi=True)
 
     def _rank_key(v: Any) -> tuple[float, float, str]:
         return (-v.voi_per_token, -v.net_voi, v.target_id)

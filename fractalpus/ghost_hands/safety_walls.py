@@ -882,6 +882,10 @@ def check_five_immutable_hard_walls(
 
     Returns ``(wall_id, tier, reason)`` if triggered, otherwise ``None``.
     """
+    if context is not None and not isinstance(context, Mapping):
+        raise TypeError(
+            f"context must be a Mapping or None, got {type(context).__name__}"
+        )
     ctx: Mapping[str, Any] = context if context is not None else {}
     decoded_action = _strip_obfuscation(_unquote_bounded("" if action is None else str(action)))
     decoded_target = _strip_obfuscation(_unquote_bounded("" if target is None else str(target)))
@@ -1961,23 +1965,40 @@ def validate_private_capture_path(
     return resolved
 
 
+def _to_finite_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _extract_region_xywh(region: Any) -> tuple[int, int, int, int] | None:
     if isinstance(region, (list, tuple)) and len(region) == 4:
-        try:
-            x, y, w, h = int(region[0]), int(region[1]), int(region[2]), int(region[3])
-            return (x, y, w, h) if w > 0 and h > 0 else None
-        except (TypeError, ValueError):
+        x = _to_finite_int(region[0])
+        y = _to_finite_int(region[1])
+        w = _to_finite_int(region[2])
+        h = _to_finite_int(region[3])
+        if x is None or y is None or w is None or h is None:
             return None
+        return (x, y, w, h) if w > 0 and h > 0 else None
     if isinstance(region, Mapping):
         if all(k in region for k in ("x", "y", "w", "h")):
             return _extract_region_xywh((region["x"], region["y"], region["w"], region["h"]))
         if all(k in region for k in ("left", "top", "right", "bottom")):
-            try:
-                left, top = int(region["left"]), int(region["top"])
-                w, h = int(region["right"]) - left, int(region["bottom"]) - top
-                return (left, top, w, h) if w > 0 and h > 0 else None
-            except (TypeError, ValueError):
+            left = _to_finite_int(region["left"])
+            top = _to_finite_int(region["top"])
+            right = _to_finite_int(region["right"])
+            bottom = _to_finite_int(region["bottom"])
+            if left is None or top is None or right is None or bottom is None:
                 return None
+            w, h = right - left, bottom - top
+            return (left, top, w, h) if w > 0 and h > 0 else None
     return None
 
 
@@ -1993,7 +2014,7 @@ def redact_sensitive_regions_black(
     for region in regions:
         bbox = _extract_region_xywh(region)
         if bbox is None:
-            continue
+            raise ValueError(f"Malformed sensitive region: {region!r}")
         rx, ry, rw, rh = bbox
         x0 = max(0, min(width, rx))
         y0 = max(0, min(height, ry))
@@ -2030,7 +2051,7 @@ def verify_redacted_regions_black(
     for region in regions:
         bbox = _extract_region_xywh(region)
         if bbox is None:
-            continue
+            return False
         rx, ry, rw, rh = bbox
         x0 = max(0, min(width, rx))
         y0 = max(0, min(height, ry))

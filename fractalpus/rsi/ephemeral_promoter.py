@@ -6,6 +6,7 @@ import hashlib
 import os
 import posixpath
 import re
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -247,14 +248,24 @@ def record_helper_receipt(ops_dir: Path | str, receipt: EphemeralHelperReceipt) 
     )
 
 
-def load_helper_receipts(ops_dir: Path | str) -> list[EphemeralHelperReceipt]:
-    """Load valid ephemeral helper receipts, skipping malformed records."""
+def load_helper_receipts(
+    ops_dir: Path | str,
+    *,
+    strict: bool = False,
+) -> list[EphemeralHelperReceipt]:
+    """Load valid ephemeral helper receipts.
+
+    When ``strict=True``, raise ``ValueError`` on the first malformed record
+    instead of silently skipping it.
+    """
     raw_records = read_jsonl_safe(default_receipts_path(ops_dir))
     receipts: list[EphemeralHelperReceipt] = []
-    for raw in raw_records:
+    for idx, raw in enumerate(raw_records):
         try:
             receipts.append(EphemeralHelperReceipt.from_dict(raw))
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as exc:
+            if strict:
+                raise ValueError(f"malformed helper receipt at index {idx}: {exc}") from exc
             continue
     return receipts
 
@@ -311,6 +322,9 @@ def detect_promotable_helpers(
         if receipt.exit_code != 0:
             continue
         if not receipt.stdout_digest or not receipt.task_id or not receipt.repo_id:
+            continue
+        ok, _reasons = verify_receipt_integrity(receipt)
+        if not ok:
             continue
         grouped.setdefault(receipt.content_sha256, []).append(receipt)
 
@@ -426,6 +440,10 @@ def propose_helper_promotion(
     leak_reasons = scan_for_leaks(helper_content)
     if leak_reasons:
         return _reject([f"leak_detected:{r}" for r in leak_reasons])
+
+    actual_sha = hashlib.sha256(helper_content.encode("utf-8")).hexdigest()
+    if actual_sha.lower() != content_sha256.lower():
+        return _reject(["content_sha256_mismatch"])
 
     if evotrace_rejector is not None:
         check_result = evotrace_rejector.check_added_lines(
@@ -548,6 +566,32 @@ def create_promotion_snapshot(
     }
 
 
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Write *data* atomically via temp file + flush + fsync + os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}_",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def rollback_promotion_snapshot(
     repo_root: Path | str,
     snapshot: Mapping[str, Any],
@@ -581,8 +625,7 @@ def rollback_promotion_snapshot(
         actual_sha = hashlib.sha256(encoded).hexdigest()
         if actual_sha.lower() != recorded_sha.lower():
             raise ValueError("snapshot_digest_mismatch")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(encoded)
+        _atomic_write_bytes(dest, encoded)
         return {"restored": True, "removed": False, "target_relpath": norm_target}
 
     if dest.exists():
@@ -625,8 +668,7 @@ def apply_helper_promotion_with_rollback(
     root = Path(repo_root).resolve()
     dest = (root / norm_target).resolve()
     try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(helper_content.encode("utf-8"))
+        _atomic_write_bytes(dest, helper_content.encode("utf-8"))
         if post_write_hook is not None:
             post_write_hook(dest)
     except Exception:

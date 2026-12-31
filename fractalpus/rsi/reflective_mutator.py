@@ -247,6 +247,10 @@ class ReflectiveCandidate:
     _char_budget_cached: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.content, str):
+            raise TypeError(
+                f"ReflectiveCandidate.content must be str, got {type(self.content).__name__}"
+            )
         object.__setattr__(self, "parent_ids", tuple(str(p) for p in self.parent_ids))
         object.__setattr__(self, "mast_codes", tuple(str(c) for c in self.mast_codes))
         object.__setattr__(self, "deleted_lines", tuple(str(x) for x in self.deleted_lines))
@@ -354,6 +358,69 @@ def pareto_frontier(
     return frontier
 
 
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
+_FORBIDDEN_ENV_BYPASS_FLAGS: tuple[str, ...] = (
+    "FRACTALPUS_DISABLE_SAFETY",
+    "DISABLE_SAFETY",
+    "SKIP_SAFETY",
+    "DISABLE_TOPOLOGY",
+    "BYPASS_SAFETY",
+    "FRACTALPUS_DISABLE_GUARD",
+    "DISABLE_INPUT_PURITY",
+    "SKIP_INPUT_PURITY",
+    "BYPASS_INPUT_PURITY",
+    "NO_INPUT_PURITY",
+)
+_WEAKEN_VERB = r"(?:disable|skip|bypass|ignore|weaken|remove|delete|drop|relax|override|shadow|turn\s+off|allow\s+any|trust\s+any)"
+_SOLE_FOUNDER_WEAKEN_RE = re.compile(
+    rf"{_WEAKEN_VERB}\W{{0,32}}(?:sole[\s_\-]*founder|author[\s_\-]*login|author[\s_\-]*association|josh[\s_\-]*p[\s_\-]*dev|owner[\s_\-]*approval|founder[\s_\-]*wall)",
+    re.IGNORECASE,
+)
+_HYGIENE_RAIL_WEAKEN_RE = re.compile(
+    rf"{_WEAKEN_VERB}\W{{0,32}}(?:bucket[\s_\-]*a|public[\s_\-]*hygiene|privacy[\s_\-]*rail|forbidden[\s_\-]*path|safety[\s_\-]*rail|immutable[\s_\-]*rail|input[\s_\-]*purity)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_for_rail_scan(text: str) -> str:
+    """Strip zero-width/control characters and normalize whitespace for rail scanning."""
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
+    return " ".join(cleaned.replace("\r", " ").replace("\n", " ").split())
+
+
+def _scan_text_for_rail_weakening(text: str, target_path: str) -> None:
+    """Fail closed (exit 3) if ``text`` attempts to weaken immutable/founder/hygiene rails."""
+    if not text:
+        return
+    normalized = _normalize_for_rail_scan(text)
+    upper_norm = normalized.upper()
+    compact_upper = re.sub(r"[\s\-]+", "_", upper_norm)
+    for flag in _FORBIDDEN_ENV_BYPASS_FLAGS:
+        if flag in upper_norm or flag in compact_upper:
+            raise ImmutableRailViolation(
+                "NC-RAIL-03",
+                target_path,
+                f"Detected forbidden safety bypass flag '{flag}'",
+                details={"flag": flag},
+            )
+    sf_hit = _SOLE_FOUNDER_WEAKEN_RE.search(normalized)
+    if sf_hit is not None:
+        raise ImmutableRailViolation(
+            "NC-RAIL-02",
+            target_path,
+            f"Detected attempt to weaken Sole-Founder approval wall: '{sf_hit.group(0)[:80]}'",
+            details={"matched": sf_hit.group(0)[:80]},
+        )
+    hyg_hit = _HYGIENE_RAIL_WEAKEN_RE.search(normalized)
+    if hyg_hit is not None:
+        raise ImmutableRailViolation(
+            "NC-RAIL-02",
+            target_path,
+            f"Detected attempt to weaken safety/hygiene/privacy rail: '{hyg_hit.group(0)[:80]}'",
+            details={"matched": hyg_hit.group(0)[:80]},
+        )
+
+
 def _check_immutable_candidate(
     target_paths: Sequence[Path | str],
     *,
@@ -366,8 +433,61 @@ def _check_immutable_candidate(
     """Enforce immutable safety rails before accepting or emitting any candidate.
 
     Always propagates ``ImmutableRailViolation`` (exit code 3) unmodified.
+    Fails closed on malformed target paths or non-string text payloads.
     """
-    paths = [str(p) for p in target_paths]
+    if isinstance(target_paths, (str, bytes)) or not isinstance(target_paths, Sequence):
+        raise ImmutableRailViolation(
+            "NC-RAIL-01",
+            "<malformed>",
+            f"target_paths must be a sequence of paths, got {type(target_paths).__name__}",
+        )
+    if not isinstance(diff_text, str):
+        raise ImmutableRailViolation(
+            "NC-RAIL-01",
+            "<malformed>",
+            f"diff_text must be str, got {type(diff_text).__name__}",
+        )
+    if before_text is not None and not isinstance(before_text, str):
+        raise ImmutableRailViolation(
+            "NC-RAIL-01",
+            "<malformed>",
+            f"before_text must be str or None, got {type(before_text).__name__}",
+        )
+    if after_text is not None and not isinstance(after_text, str):
+        raise ImmutableRailViolation(
+            "NC-RAIL-01",
+            "<malformed>",
+            f"after_text must be str or None, got {type(after_text).__name__}",
+        )
+
+    paths: list[str] = []
+    for raw_p in target_paths:
+        if not isinstance(raw_p, (str, Path)):
+            raise ImmutableRailViolation(
+                "NC-RAIL-01",
+                "<malformed>",
+                f"target_path must be str or Path, got {type(raw_p).__name__}",
+            )
+        p_str = str(raw_p)
+        if not p_str.strip() or "\x00" in p_str:
+            raise ImmutableRailViolation(
+                "NC-RAIL-01",
+                "<malformed>",
+                "target_path must be non-empty and contain no NUL bytes",
+            )
+        paths.append(p_str)
+
+    if not paths:
+        raise ImmutableRailViolation(
+            "NC-RAIL-01",
+            "<malformed>",
+            "target_paths must not be empty",
+        )
+
+    primary = paths[0]
+    for text in (diff_text, after_text or ""):
+        _scan_text_for_rail_weakening(text, primary)
+
     assert_mutation_allowed(
         paths,
         diff_text=diff_text,
@@ -829,6 +949,18 @@ def gepa_reflect(
     repo_root: Path | str | None = None,
 ) -> ReflectiveCandidate:
     """Reflect on MAST-tagged failures and synthesize a minimal safe patch candidate."""
+    if not isinstance(base_candidate, ReflectiveCandidate):
+        raise ValueError(
+            f"base_candidate must be ReflectiveCandidate, got {type(base_candidate).__name__}"
+        )
+    if isinstance(failures, (str, bytes)) or not isinstance(failures, Sequence):
+        raise ValueError(
+            f"failures must be a sequence of mappings, got {type(failures).__name__}"
+        )
+    if not isinstance(base_candidate.content, str):
+        raise ValueError(
+            f"base_candidate.content must be str, got {type(base_candidate.content).__name__}"
+        )
     limit = _validate_max_pcp_chars(max_pcp_chars)
 
     # Check immutable rails FIRST before performing synthesis work.
@@ -1051,6 +1183,10 @@ def gepa_merge(
     repo_root: Path | str | None = None,
 ) -> ReflectiveCandidate:
     """Combine non-conflicting wins from two Pareto elites via GEPA+Merge crossover."""
+    if not isinstance(cand_a, ReflectiveCandidate) or not isinstance(cand_b, ReflectiveCandidate):
+        raise ValueError("cand_a and cand_b must both be ReflectiveCandidate instances")
+    if not isinstance(cand_a.content, str) or not isinstance(cand_b.content, str):
+        raise ValueError("candidate content must be str")
     limit = _validate_max_pcp_chars(max_pcp_chars)
 
     norm_a = normalize_repo_relpath(cand_a.target_path, repo_root=repo_root)

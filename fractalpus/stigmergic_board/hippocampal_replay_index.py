@@ -149,10 +149,12 @@ class ReplayEpisode:
             motif_key=str(data["motif_key"]),
             summary=str(data["summary"]),
             outcome=str(data.get("outcome", "routine")),
-            expected_prob=float(data.get("expected_prob", 0.5)),
-            observed_outcome=float(data.get("observed_outcome", 0.5)),
-            surprise_override=None if raw_override is None else float(raw_override),
-            timestamp_epoch=float(data.get("timestamp_epoch", 0.0)),
+            expected_prob=_validate_finite(data.get("expected_prob", 0.5), "expected_prob"),
+            observed_outcome=_validate_finite(data.get("observed_outcome", 0.5), "observed_outcome"),
+            surprise_override=(
+                None if raw_override is None else _validate_finite(raw_override, "surprise_override")
+            ),
+            timestamp_epoch=_validate_finite(data.get("timestamp_epoch", 0.0), "timestamp_epoch"),
             wave_id=str(data.get("wave_id", "wave-0")),
             source=str(data.get("source", "stigmergic_board")),
             tags=tags,
@@ -200,18 +202,25 @@ class ConsolidatedMotifV1:
             )
         raw_waves = data.get("wave_ids", ())
         raw_eps = data.get("episode_ids", ())
+        raw_support_count = data.get("support_count", 0)
+        if isinstance(raw_support_count, bool) or not isinstance(raw_support_count, int):
+            raise ValueError(f"support_count must be an integer, got {raw_support_count!r}")
+        if raw_support_count < 0:
+            raise ValueError(f"support_count must be >= 0, got {raw_support_count!r}")
         return cls(
             schema_version=schema_version,
             motif_id=str(data.get("motif_id", "")),
             motif_key=str(data.get("motif_key", "")),
             signature=str(data.get("signature", "")),
-            support_count=int(data.get("support_count", 0)),
-            mean_surprise=float(data.get("mean_surprise", 0.0)),
-            max_priority=float(data.get("max_priority", 0.0)),
+            support_count=raw_support_count,
+            mean_surprise=_validate_finite(data.get("mean_surprise", 0.0), "mean_surprise"),
+            max_priority=_validate_finite(data.get("max_priority", 0.0), "max_priority"),
             wave_ids=tuple(str(w) for w in raw_waves),
             episode_ids=tuple(str(e) for e in raw_eps),
             provenance_hash=str(data.get("provenance_hash", "")),
-            consolidated_at_epoch=float(data.get("consolidated_at_epoch", 0.0)),
+            consolidated_at_epoch=_validate_finite(
+                data.get("consolidated_at_epoch", 0.0), "consolidated_at_epoch"
+            ),
         )
 
 
@@ -343,6 +352,7 @@ class HippocampalReplayIndex:
                 "episode_count": len(self._episodes),
             }
 
+        _validate_finite(episode.timestamp_epoch, "timestamp_epoch")
         surprise = compute_surprise(
             episode.expected_prob,
             episode.observed_outcome,
@@ -434,7 +444,7 @@ class HippocampalReplayIndex:
         now_epoch: float | None = None,
     ) -> list[dict[str, Any]]:
         """Return episodes ranked descending by ``(-priority, -surprise, -timestamp_epoch, episode_id)``."""
-        now = float(self._now_fn() if now_epoch is None else now_epoch)
+        now = _validate_finite(self._now_fn() if now_epoch is None else now_epoch, "now_epoch")
         scored: list[tuple[tuple[float, float, float, str], dict[str, Any]]] = []
         for ep in self._episodes.values():
             surprise = compute_surprise(
@@ -443,7 +453,8 @@ class HippocampalReplayIndex:
                 outcome=ep.outcome,
                 surprise_override=ep.surprise_override,
             )
-            age_seconds = max(0.0, now - float(ep.timestamp_epoch))
+            ep_ts = _validate_finite(ep.timestamp_epoch, "timestamp_epoch")
+            age_seconds = max(0.0, now - ep_ts)
             priority = compute_priority(
                 surprise,
                 age_seconds,
@@ -470,7 +481,7 @@ class HippocampalReplayIndex:
         now_epoch: float | None = None,
     ) -> list[ConsolidatedMotifV1]:
         """Deduplicate and distill episodes into deterministic ``ConsolidatedMotifV1`` records."""
-        now = float(self._now_fn() if now_epoch is None else now_epoch)
+        now = _validate_finite(self._now_fn() if now_epoch is None else now_epoch, "now_epoch")
         min_sup = max(1, int(min_support))
 
         groups: dict[str, list[tuple[ReplayEpisode, float, float]]] = {}
@@ -482,7 +493,8 @@ class HippocampalReplayIndex:
                 outcome=ep.outcome,
                 surprise_override=ep.surprise_override,
             )
-            age_seconds = max(0.0, now - float(ep.timestamp_epoch))
+            ep_ts = _validate_finite(ep.timestamp_epoch, "timestamp_epoch")
+            age_seconds = max(0.0, now - ep_ts)
             priority = compute_priority(
                 surprise,
                 age_seconds,
@@ -548,7 +560,7 @@ class HippocampalReplayIndex:
         now_epoch: float | None = None,
     ) -> dict[str, Any]:
         """Execute a full sleep-replay cycle and return ``HippocampalReplayResultV1``."""
-        now = float(self._now_fn() if now_epoch is None else now_epoch)
+        now = _validate_finite(self._now_fn() if now_epoch is None else now_epoch, "now_epoch")
         ranked = self.ranked_episodes(top_k=top_k, now_epoch=now)
         motifs = self.consolidate_motifs(
             min_support=min_support,
@@ -681,7 +693,11 @@ class HippocampalReplayIndex:
             episode = ReplayEpisode.from_dict(item)
             # Re-validate privacy fail-closed on load.
             index.ingest_episode(episode)
-        stored_rejected = int(raw.get("rejected_count", 0))
+        stored_rejected = raw.get("rejected_count", 0)
+        if isinstance(stored_rejected, bool) or not isinstance(stored_rejected, int):
+            raise ValueError(f"rejected_count must be an integer, got {stored_rejected!r}")
+        if stored_rejected < 0:
+            raise ValueError(f"rejected_count must be >= 0, got {stored_rejected!r}")
         if stored_rejected > index.rejected_count:
             index.rejected_count = stored_rejected
         return index

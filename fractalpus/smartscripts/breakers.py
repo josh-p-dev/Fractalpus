@@ -11,6 +11,7 @@ import argparse
 import ast
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -129,6 +130,13 @@ def _parse_iso_ts(value: str) -> float:
     return dt.timestamp()
 
 
+def _finite_ts(ts: float | None) -> float:
+    if ts is None:
+        return time.time()
+    val = float(ts)
+    return val if math.isfinite(val) else time.time()
+
+
 def _trip(
     breaker: str,
     code: str,
@@ -139,8 +147,9 @@ def _trip(
     expiry_s: float = 3600.0,
     now_s: float | None = None,
 ) -> BreakerResult:
-    base_ts = time.time() if now_s is None else float(now_s)
-    ttl_s = max(0.0, float(expiry_s))
+    base_ts = _finite_ts(now_s)
+    raw_expiry = float(expiry_s)
+    ttl_s = max(0.0, raw_expiry) if math.isfinite(raw_expiry) else 3600.0
     clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else f"{breaker} tripped ({code})"
     return BreakerResult(
         breaker=breaker,
@@ -352,7 +361,9 @@ def file_lock(
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
     acquired = False
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    raw_timeout = float(timeout_s)
+    safe_timeout = max(0.0, raw_timeout) if math.isfinite(raw_timeout) else 0.0
+    deadline = time.monotonic() + safe_timeout
     try:
         # Ensure at least 1 byte exists for Windows msvcrt byte-range locking.
         if os.fstat(fd).st_size == 0:
@@ -498,17 +509,25 @@ def check_g1_preflight(
 
     free_bytes: int | None = None
     if min_free_bytes is not None:
+        if isinstance(min_free_bytes, bool) or not isinstance(min_free_bytes, int) or min_free_bytes < 0:
+            return _trip(
+                "G1",
+                "G1_INVALID_CONFIG",
+                f"Invalid min_free_bytes threshold: {min_free_bytes!r}",
+                details={"worktree_path": str(root), "min_free_bytes": repr(min_free_bytes)},
+                expiry_s=expiry_s,
+            )
         usage = shutil.disk_usage(root)
         free_bytes = int(usage.free)
-        if free_bytes < int(min_free_bytes):
+        if free_bytes < min_free_bytes:
             return _trip(
                 "G1",
                 "G1_LOW_DISK",
-                f"Free disk space {free_bytes} bytes is below required {int(min_free_bytes)} bytes",
+                f"Free disk space {free_bytes} bytes is below required {min_free_bytes} bytes",
                 details={
                     "worktree_path": str(root),
                     "free_bytes": free_bytes,
-                    "min_free_bytes": int(min_free_bytes),
+                    "min_free_bytes": min_free_bytes,
                 },
                 expiry_s=expiry_s,
             )
@@ -536,20 +555,33 @@ def check_g2_retry_cause(
     expiry_s: float = 3600.0,
 ) -> BreakerResult:
     """G2: Retry-cause loop breaker reusing ``TraceAbortTracker``."""
-    threshold = max(1, int(max_same_cause if max_same_cause is not None else max_aborts))
+    raw_threshold = max_same_cause if max_same_cause is not None else max_aborts
+    if isinstance(raw_threshold, bool) or not isinstance(raw_threshold, int) or raw_threshold < 1:
+        return _trip(
+            "G2",
+            "G2_INVALID_CONFIG",
+            f"Invalid retry threshold: {raw_threshold!r}",
+            details={"threshold": repr(raw_threshold)},
+            expiry_s=expiry_s,
+            now_s=now_s,
+        )
+    threshold = raw_threshold
     active_tracker = tracker
     if active_tracker is not None and active_tracker.is_blacklisted(now_s=now_s):
-        remaining = active_tracker.cooldown_remaining_s(now_s=now_s)
+        remaining = float(active_tracker.cooldown_remaining_s(now_s=now_s))
+        safe_remaining = max(0.0, remaining) if math.isfinite(remaining) else 0.0
+        raw_expiry = float(expiry_s)
+        safe_expiry = max(0.0, raw_expiry) if math.isfinite(raw_expiry) else 3600.0
         return _trip(
             "G2",
             "G2_TRACE_BLACKLISTED",
-            f"TraceAbortTracker is blacklisted (abort_count={active_tracker.abort_count}, cooldown_remaining_s={remaining:.2f})",
+            f"TraceAbortTracker is blacklisted (abort_count={active_tracker.abort_count}, cooldown_remaining_s={safe_remaining:.2f})",
             details={
                 "tracker_state": active_tracker.state,
                 "abort_count": active_tracker.abort_count,
-                "cooldown_remaining_s": remaining,
+                "cooldown_remaining_s": safe_remaining,
             },
-            expiry_s=max(float(expiry_s), remaining),
+            expiry_s=max(safe_expiry, safe_remaining),
             now_s=now_s,
         )
 
@@ -628,12 +660,22 @@ def check_g3_freshness_contract(
                 now_s=current_ts,
             )
         age_s = current_ts - payload_ts
-        if age_s > float(max_age_s):
+        max_age_val = float(max_age_s)
+        if not math.isfinite(max_age_val) or max_age_val < 0.0:
             return _trip(
                 "G3",
                 "G3_CONTRACT_STALE",
-                f"Contract payload age {age_s:.2f}s exceeds max_age_s={float(max_age_s):.2f}s",
-                details={"timestamp_iso": timestamp_iso, "age_s": age_s, "max_age_s": float(max_age_s)},
+                f"Invalid max_age_s threshold: {max_age_s!r}",
+                details={"timestamp_iso": timestamp_iso, "age_s": age_s, "max_age_s": max_age_s},
+                expiry_s=expiry_s,
+                now_s=current_ts,
+            )
+        if not math.isfinite(age_s) or age_s > max_age_val:
+            return _trip(
+                "G3",
+                "G3_CONTRACT_STALE",
+                f"Contract payload age {age_s:.2f}s exceeds max_age_s={max_age_val:.2f}s",
+                details={"timestamp_iso": timestamp_iso, "age_s": age_s, "max_age_s": max_age_val},
                 expiry_s=expiry_s,
                 now_s=current_ts,
             )
@@ -690,7 +732,16 @@ def check_g4_author_loop(
             details={"already_satisfied": True},
         )
 
-    limit = max(2, int(max_repeats))
+    limit_raw = max_repeats
+    if isinstance(limit_raw, bool) or not isinstance(limit_raw, int) or limit_raw < 1:
+        return _trip(
+            "G4",
+            "G4_INVALID_CONFIG",
+            f"Invalid max_repeats threshold: {limit_raw!r}",
+            details={"max_repeats": repr(limit_raw)},
+            expiry_s=expiry_s,
+        )
+    limit = max(2, limit_raw)
     hashes = [str(h) for h in diff_hashes if str(h)]
     if len(hashes) >= limit:
         trailing = hashes[-limit:]
@@ -800,13 +851,16 @@ def check_g6_payload_merge_gate(
 ) -> BreakerResult:
     """G6: Payload validation, outage cooldown, and merge gate breaker."""
     if outage_tracker is not None and outage_tracker.is_blacklisted(now_s=now_s):
-        remaining = outage_tracker.cooldown_remaining_s(now_s=now_s)
+        raw_remaining = float(outage_tracker.cooldown_remaining_s(now_s=now_s))
+        safe_remaining = max(0.0, raw_remaining) if math.isfinite(raw_remaining) else 0.0
+        raw_expiry = float(expiry_s)
+        safe_expiry = max(0.0, raw_expiry) if math.isfinite(raw_expiry) else 3600.0
         return _trip(
             "G6",
             "G6_OUTAGE_OPEN",
-            f"Outage circuit open (cooldown_remaining_s={remaining:.2f})",
-            details={"tracker_state": outage_tracker.state, "cooldown_remaining_s": remaining},
-            expiry_s=max(float(expiry_s), remaining),
+            f"Outage circuit open (cooldown_remaining_s={safe_remaining:.2f})",
+            details={"tracker_state": outage_tracker.state, "cooldown_remaining_s": safe_remaining},
+            expiry_s=max(safe_expiry, safe_remaining),
             now_s=now_s,
         )
 
@@ -897,7 +951,12 @@ def check_g6_payload_merge_gate(
         )
 
     if gate_exit_codes:
-        failing = {k: int(v) for k, v in gate_exit_codes.items() if int(v) != 0}
+        failing: dict[str, Any] = {}
+        for k, v in gate_exit_codes.items():
+            if isinstance(v, bool) or not isinstance(v, int):
+                failing[k] = repr(v)
+            elif v != 0:
+                failing[k] = v
         if failing:
             return _trip(
                 "G6",
@@ -977,7 +1036,7 @@ class SmartScriptCircuitBreaker:
         now_s: float | None = None,
         drift_detected: bool = False,
     ) -> CircuitBreakerTransition:
-        ts = time.time() if now_s is None else float(now_s)
+        ts = _finite_ts(now_s)
         transition = CircuitBreakerTransition(
             skill_id=self.skill_id,
             from_state=self.state,
@@ -998,14 +1057,29 @@ class SmartScriptCircuitBreaker:
         if self.state == "demoted":
             return False, "demoted"
         if self.state == "open":
-            now = time.time() if now_s is None else float(now_s)
-            cooldown = max(0.0, float(self.policy.cooldown_s))
-            if self.opened_at_s is None or (now - self.opened_at_s) >= cooldown:
+            now = _finite_ts(now_s)
+            raw_cooldown = float(self.policy.cooldown_s)
+            if math.isnan(raw_cooldown):
+                return False, "open_cooldown"
+            cooldown = max(0.0, raw_cooldown)
+            opened_at = self.opened_at_s
+            if opened_at is None or not math.isfinite(float(opened_at)):
+                self.half_open_successes = 0
+                self._record_transition("half_open", "cooldown_elapsed", now_s=now)
+                return True, "half_open_probe"
+            opened_at_f = float(opened_at)
+            # Recover from backward clock skew instead of staying stuck open.
+            if now < opened_at_f:
+                self.opened_at_s = now
+                opened_at_f = now
+            if (now - opened_at_f) >= cooldown:
                 self.half_open_successes = 0
                 self._record_transition("half_open", "cooldown_elapsed", now_s=now)
                 return True, "half_open_probe"
             return False, "open_cooldown"
-        return True, "half_open_probe"
+        if self.state == "half_open":
+            return True, "half_open_probe"
+        return False, "invalid_state"
 
     def record_success(self, *, now_s: float | None = None) -> CircuitBreakerTransition | None:
         if self.state == "closed":
@@ -1032,7 +1106,7 @@ class SmartScriptCircuitBreaker:
         if self.state == "demoted":
             return None
 
-        now = time.time() if now_s is None else float(now_s)
+        now = _finite_ts(now_s)
         demotion_cycles = max(1, int(self.policy.demotion_open_cycles))
         drift_demote = bool(structural_drift and self.policy.demote_on_structural_drift)
 

@@ -121,6 +121,10 @@ def _is_real_number(value: Any) -> bool:
     )
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def _as_nonneg_int(value: Any) -> int:
     if isinstance(value, bool):
         return 0
@@ -490,10 +494,10 @@ def compute_backoff_delay(
     rng: random.Random | None = None,
 ) -> float:
     """Compute bounded jittered exponential backoff delay in seconds."""
-    base = max(0.0, float(base_seconds))
-    ceiling = max(base, float(ceiling_seconds))
+    base = max(0.0, float(base_seconds)) if _is_real_number(base_seconds) else 0.0
+    ceiling = max(base, float(ceiling_seconds) if _is_real_number(ceiling_seconds) else 0.0)
     streak = int(unchanged_streak)
-    jitter = max(0.0, float(jitter_ratio))
+    jitter = max(0.0, float(jitter_ratio)) if _is_real_number(jitter_ratio) else 0.0
 
     if base <= 0.0 or ceiling <= 0.0:
         return 0.0
@@ -553,7 +557,7 @@ def record_etag_poll_result(
 
     if transitioned:
         unchanged_streak = 0
-        next_delay_s = float(base_seconds)
+        next_delay_s = max(0.0, float(base_seconds)) if _is_real_number(base_seconds) else 0.0
     else:
         unchanged_streak = _as_nonneg_int(prev.get("unchanged_streak")) + 1
         next_delay_s = compute_backoff_delay(
@@ -662,6 +666,30 @@ def poll_conditional_endpoint(
     timeout_s: float = 15.0,
 ) -> dict[str, Any]:
     """Perform a conditional HTTP poll using stored ETag and update backoff state."""
+    if not _is_real_number(timeout_s) or float(timeout_s) <= 0.0:
+        record = record_etag_poll_result(
+            state,
+            resource_key,
+            status_code=0,
+            etag=None,
+            transitioned=False,
+            base_seconds=base_seconds,
+            ceiling_seconds=ceiling_seconds,
+            jitter_ratio=jitter_ratio,
+            rng=rng,
+        )
+        return {
+            "resource_key": resource_key,
+            "status_code": 0,
+            "not_modified": False,
+            "etag": record["etag"],
+            "transitions": [],
+            "next_delay_s": record["next_delay_s"],
+            "unchanged_streak": record["unchanged_streak"],
+            "error": "invalid_timeout",
+            "zero_llm_tokens": True,
+        }
+
     req_headers = build_conditional_headers(state, resource_key)
     try:
         if fetcher is not None:
@@ -700,14 +728,46 @@ def poll_conditional_endpoint(
     transitions: list[dict[str, Any]] = []
 
     if status_int == 200 and transition_fn is not None:
-        if body is None or isinstance(body, (Mapping, list)):
-            parsed = body
-        elif isinstance(body, (bytes, bytearray)):
-            text = body.decode("utf-8", errors="replace")
-            parsed = json.loads(text) if text.strip() else None
-        else:
-            text = str(body)
-            parsed = json.loads(text) if text.strip() else None
+        try:
+            if body is None or isinstance(body, (Mapping, list)):
+                parsed = body
+            elif isinstance(body, (bytes, bytearray)):
+                text = body.decode("utf-8", errors="replace")
+                parsed = (
+                    json.loads(text, parse_constant=_reject_non_finite)
+                    if text.strip()
+                    else None
+                )
+            else:
+                text = str(body)
+                parsed = (
+                    json.loads(text, parse_constant=_reject_non_finite)
+                    if text.strip()
+                    else None
+                )
+        except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+            record = record_etag_poll_result(
+                state,
+                resource_key,
+                status_code=status_int,
+                etag=etag or None,
+                transitioned=False,
+                base_seconds=base_seconds,
+                ceiling_seconds=ceiling_seconds,
+                jitter_ratio=jitter_ratio,
+                rng=rng,
+            )
+            return {
+                "resource_key": resource_key,
+                "status_code": status_int,
+                "not_modified": False,
+                "etag": record["etag"],
+                "transitions": [],
+                "next_delay_s": record["next_delay_s"],
+                "unchanged_streak": record["unchanged_streak"],
+                "error": f"invalid_json:{type(exc).__name__}",
+                "zero_llm_tokens": True,
+            }
         raw_transitions = transition_fn(parsed)
         if raw_transitions:
             transitions = list(raw_transitions)
@@ -1160,12 +1220,24 @@ def classify_shift_zone(
     )
     red_reasons: list[str] = []
     for metric_key, thresh_key in red_checks:
-        val = float(metrics.get(metric_key) or 0.0)
+        raw_val = metrics.get(metric_key)
+        if raw_val is None:
+            val = 0.0
+        elif isinstance(raw_val, bool):
+            red_reasons.append(f"invalid_metric:{metric_key}")
+            continue
+        else:
+            try:
+                val = float(raw_val)
+            except (TypeError, ValueError):
+                red_reasons.append(f"invalid_metric:{metric_key}")
+                continue
+            if not math.isfinite(val):
+                red_reasons.append(f"invalid_metric:{metric_key}")
+                continue
         limit = thresholds.get(thresh_key)
         if limit is not None and val >= limit:
             red_reasons.append(f"{metric_key}={val:.4g}>={thresh_key}({limit:.4g})")
-    if red_reasons:
-        return {"zone": ZONE_RED, "reasons": red_reasons, "thresholds": thresholds}
 
     yellow_checks = (
         ("steps", "yellow_steps"),
@@ -1176,10 +1248,27 @@ def classify_shift_zone(
     )
     yellow_reasons: list[str] = []
     for metric_key, thresh_key in yellow_checks:
-        val = float(metrics.get(metric_key) or 0.0)
+        raw_val = metrics.get(metric_key)
+        if raw_val is None:
+            val = 0.0
+        elif isinstance(raw_val, bool):
+            red_reasons.append(f"invalid_metric:{metric_key}")
+            continue
+        else:
+            try:
+                val = float(raw_val)
+            except (TypeError, ValueError):
+                red_reasons.append(f"invalid_metric:{metric_key}")
+                continue
+            if not math.isfinite(val):
+                red_reasons.append(f"invalid_metric:{metric_key}")
+                continue
         limit = thresholds.get(thresh_key)
         if limit is not None and val >= limit:
             yellow_reasons.append(f"{metric_key}={val:.4g}>={thresh_key}({limit:.4g})")
+
+    if red_reasons:
+        return {"zone": ZONE_RED, "reasons": red_reasons, "thresholds": thresholds}
     if yellow_reasons:
         return {"zone": ZONE_YELLOW, "reasons": yellow_reasons, "thresholds": thresholds}
 

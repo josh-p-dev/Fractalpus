@@ -207,6 +207,20 @@ def rewrite_parent_references(
     """
     cleaned_from = str(from_cid or "").strip()
     cleaned_new = str(new_cid or "").strip()
+    if not cleaned_new:
+        return {
+            "ok": False,
+            "error": "new_cid must be non-empty",
+            "dry_run": bool(dry_run),
+            "from_cid": cleaned_from,
+            "new_cid": cleaned_new,
+            "role_key": role_key,
+            "rewritten": [],
+            "rewritten_count": 0,
+            "cleared_new_l0_cards": [],
+            "skipped_self": [],
+            "errors": [{"file": "", "error": "new_cid must be non-empty"}],
+        }
     norm_role = str(role_key or "").strip().lower()
     is_l0_rotation = norm_role in {"@l0", "l0"}
 
@@ -358,6 +372,16 @@ def rebind_children(
     quarantined_corrupt_cards: list[dict[str, Any]] = []
     fenced_rotation_seq: int | None = None
     fenced_logical_role = ""
+    clean_new_parent = str(new_parent_cid or "").strip()
+    if not clean_new_parent:
+        return {
+            "action": "rebind",
+            "error": "Missing target parent conversation ID (new_parent_cid must be non-empty).",
+            "rebound": [],
+            "skipped_manifests": skipped_manifests,
+            "skipped_invalid_cards": skipped_invalid_cards,
+            "quarantined_corrupt_cards": quarantined_corrupt_cards,
+        }, 2
     for target_cid in (new_parent_cid, from_parent_cid):
         if str(target_cid or "").strip():
             w = ob._warn_non_uuid_cid(target_cid, context="rebind")
@@ -623,8 +647,17 @@ def rebind_children(
                                     "quarantined": True,
                                 }
                             )
-                        except OSError:
-                            pass
+                        except OSError as exc:
+                            quarantined_corrupt_cards.append(
+                                {
+                                    "file": p.name,
+                                    "reason": reason,
+                                    "source": str(p),
+                                    "quarantined_to": str(p.parent / ".corrupt" / p.name),
+                                    "quarantined": False,
+                                    "error": str(exc),
+                                }
+                            )
                     else:
                         quarantined_corrupt_cards.append(
                             {

@@ -6,9 +6,9 @@ Shared by ``fractalpus.smartscripts.agentic.toolsets``,
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import fnmatch
 import os
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 
 __all__ = [
@@ -50,6 +50,8 @@ FORBIDDEN_BASENAMES: frozenset[str] = frozenset({
 
 def is_forbidden_path(rel_posix: str, *, for_write: bool = False) -> bool:
     """Return True if a normalized relative POSIX path hits a forbidden secret/safety rail."""
+    if not isinstance(rel_posix, str) or "\x00" in rel_posix:
+        return True
     cleaned = rel_posix.replace("\\", "/").strip("/")
     if not cleaned:
         return False
@@ -57,6 +59,8 @@ def is_forbidden_path(rel_posix: str, *, for_write: bool = False) -> bool:
     parts = [p for p in lowered.split("/") if p]
     if not parts:
         return False
+    if ".." in parts:
+        return True
 
     if (
         lowered == ".ops/captures"
@@ -76,7 +80,7 @@ def is_forbidden_path(rel_posix: str, *, for_write: bool = False) -> bool:
             return True
 
     basename = parts[-1]
-    if basename.startswith(".env") or basename.startswith("secrets") or basename.startswith("credentials"):
+    if basename.startswith((".env", "secrets", "credentials")):
         return True
     if basename in FORBIDDEN_BASENAMES or basename.startswith("id_rsa"):
         return True
@@ -97,9 +101,11 @@ def resolve_safe_path(
         raise ValueError("invalid_path: path must be a non-empty string")
     if "\x00" in raw_path:
         raise ValueError("invalid_path: null byte in path")
+    if isinstance(repo_root, str) and (not repo_root.strip() or "\x00" in repo_root):
+        raise ValueError("invalid_path: repo_root must be a non-empty string without null bytes")
 
     root = Path(repo_root).resolve()
-    candidate = Path(raw_path)
+    candidate = Path(raw_path.replace("\\", "/"))
     full_candidate = candidate if candidate.is_absolute() else (root / candidate)
 
     # Check lexical relative form first to catch forbidden names even when absent.
@@ -129,14 +135,17 @@ def _normalize_allowed_patterns(
     root = repo_root.resolve()
     normalized: list[str] = []
     for raw in allowed_paths:
-        if not isinstance(raw, str) or not raw.strip():
+        if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
             continue
         cleaned = raw.strip().replace("\\", "/")
         has_glob = any(ch in cleaned for ch in ("*", "?", "["))
         if has_glob:
-            if cleaned.startswith("./"):
-                cleaned = cleaned[2:]
-            if cleaned.startswith("/") or ".." in cleaned.split("/"):
+            cleaned = cleaned.removeprefix("./")
+            if (
+                cleaned.startswith("/")
+                or ".." in cleaned.split("/")
+                or (len(cleaned) >= 2 and cleaned[1] == ":")
+            ):
                 continue
             normalized.append(cleaned.rstrip("/"))
             continue
@@ -149,12 +158,12 @@ def _normalize_allowed_patterns(
 
 
 def _path_matches_allowed(rel_posix: str, patterns: Sequence[str]) -> bool:
-    if not patterns:
+    if not patterns or not isinstance(rel_posix, str) or not rel_posix.strip() or "\x00" in rel_posix:
         return False
     norm = rel_posix.replace("\\", "/").strip("/")
     posix_path = PurePosixPath(norm)
     for pat in patterns:
-        if not pat:
+        if not isinstance(pat, str) or not pat or "\x00" in pat:
             continue
         if pat == ".":
             return True
@@ -174,9 +183,7 @@ def _is_excluded_dir(rel_posix: str, dirname: str) -> bool:
     if lower_name in {"credentials", ".aws", ".ssh"}:
         return True
     rel_lower = rel_posix.replace("\\", "/").strip("/").lower()
-    if rel_lower == ".ops/captures" or rel_lower.startswith(".ops/captures/"):
-        return True
-    return False
+    return rel_lower == ".ops/captures" or rel_lower.startswith(".ops/captures/")
 
 
 def _walk_safe_files(root: Path, base_dir: Path) -> list[tuple[Path, str]]:

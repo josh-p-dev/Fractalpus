@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import py_compile
 import re
@@ -22,12 +23,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from fractalpus import capability_discovery
-from fractalpus.smartscripts._primitives import InputParamSpec, SkillCondition, _utc_now_iso
+from fractalpus.smartscripts._primitives import (
+    InputParamSpec,
+    SkillCondition,
+    _utc_now_iso,
+)
 from fractalpus.smartscripts.compiler import (
     SmartScriptManifest,
     SmartScriptStep,
@@ -153,8 +159,18 @@ ensure_godot_adapter_registered()
 # ---------------------------------------------------------------------------
 
 
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    return value
+
+
 def detect_repo_stacks(repo_root: Path | str) -> list[str]:
     """Detect supported stack pack keys for *repo_root* in canonical order."""
+    if not isinstance(repo_root, (Path, str)):
+        raise ValueError("repo_root must be a Path or non-empty string")  # noqa: TRY004
+    if isinstance(repo_root, str) and not repo_root.strip():
+        raise ValueError("repo_root must be a non-empty string")
     ensure_godot_adapter_registered()
     root = Path(repo_root)
     report = profile_repo(root)
@@ -201,16 +217,27 @@ class StackPackSpec:
 
 def _load_stack_pack_specs() -> dict[str, StackPackSpec]:
     raw_specs = load_declarative_packs_in_category("stack")
-    return {
-        skill_id: StackPackSpec(
-            skill_id=str(data["skill_id"]),
-            stack=str(data["stack"]),
-            workflow_name=str(data["workflow_name"]),
-            description=str(data["description"]),
-            supports_prune=bool(data.get("supports_prune", False)),
+    specs: dict[str, StackPackSpec] = {}
+    for key, data in raw_specs.items():
+        if not isinstance(data, dict):
+            raise ValueError(f"stack pack entry for {key!r} must be a dict")  # noqa: TRY004
+        skill_id = _require_non_empty_str(data.get("skill_id"), "skill_id")
+        if skill_id != key:
+            raise ValueError(f"stack pack skill_id {skill_id!r} != map key {key!r}")
+        stack = _require_non_empty_str(data.get("stack"), "stack")
+        workflow_name = _require_non_empty_str(data.get("workflow_name"), "workflow_name")
+        description = _require_non_empty_str(data.get("description"), "description")
+        supports_prune = data.get("supports_prune", False)
+        if "supports_prune" in data and not isinstance(supports_prune, bool):
+            raise ValueError(f"supports_prune for {key!r} must be a bool")
+        specs[key] = StackPackSpec(
+            skill_id=skill_id,
+            stack=stack,
+            workflow_name=workflow_name,
+            description=description,
+            supports_prune=supports_prune,
         )
-        for skill_id, data in raw_specs.items()
-    }
+    return specs
 
 
 STACK_PACK_SPECS: dict[str, StackPackSpec] = _load_stack_pack_specs()
@@ -232,10 +259,18 @@ def _run_cmd(
     timeout_s: float = 120.0,
 ) -> tuple[int, str, str]:
     """Run an explicit argv list with shell=False."""
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s <= 0
+    ):
+        return 1, "", f"invalid timeout_s: {timeout_s!r}"
     try:
         proc = subprocess.run(
             list(argv),
             cwd=str(cwd),
+            check=False,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -525,7 +560,7 @@ def _exec_node_ts_verify(root: Path, *, dry_run: bool) -> dict[str, Any]:
         try:
             loaded = json.loads(pkg_path.read_text(encoding="utf-8"))
             if not isinstance(loaded, dict):
-                raise ValueError("package.json root must be a JSON object")
+                raise ValueError("package.json root must be a JSON object")  # noqa: TRY004
             pkg_data = loaded
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             return {
@@ -541,7 +576,7 @@ def _exec_node_ts_verify(root: Path, *, dry_run: bool) -> dict[str, Any]:
         try:
             loaded_ts = json.loads(tsconfig_path.read_text(encoding="utf-8"))
             if not isinstance(loaded_ts, dict):
-                raise ValueError("tsconfig.json root must be a JSON object")
+                raise ValueError("tsconfig.json root must be a JSON object")  # noqa: TRY004
             tsconfig_valid = True
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             return {
@@ -805,6 +840,29 @@ def execute_stack_pack(
     prune: bool = False,
 ) -> dict[str, Any]:
     """Execute a built-in $0 stack verification SmartScript pack."""
+    if not isinstance(skill_id, str) or not skill_id.strip():
+        return {
+            "ok": False,
+            "skill_id": skill_id,
+            "status": "invalid_skill_id",
+            "error": "skill_id must be a non-empty string",
+        }
+    if not isinstance(repo_root, (Path, str)) or (
+        isinstance(repo_root, str) and not repo_root.strip()
+    ):
+        return {
+            "ok": False,
+            "skill_id": skill_id,
+            "status": "invalid_repo_root",
+            "error": "repo_root must be a Path or non-empty string",
+        }
+    if not isinstance(dry_run, bool) or not isinstance(prune, bool):
+        return {
+            "ok": False,
+            "skill_id": skill_id,
+            "status": "invalid_flag",
+            "error": "dry_run and prune must be booleans",
+        }
     if skill_id not in STACK_PACK_SPECS:
         return {
             "ok": False,
@@ -852,6 +910,9 @@ def build_stack_pack_manifest(
     version: int = 1,
 ) -> tuple[SmartScriptManifest, str]:
     """Build and SHA-256-seal a ``SmartScriptManifest`` and its generated Python script."""
+    _require_non_empty_str(skill_id, "skill_id")
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise ValueError(f"version must be an int >= 1, got {version!r}")
     if skill_id not in STACK_PACK_SPECS:
         raise ValueError(f"Unknown stack pack skill_id: {skill_id}")
 
@@ -936,6 +997,22 @@ def materialize_stack_packs(
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Materialize SHA-256-sealed stack SmartScript packs into *store_dir*."""
+    if not isinstance(repo_root, (Path, str)) or (
+        isinstance(repo_root, str) and not repo_root.strip()
+    ):
+        raise ValueError("repo_root must be a Path or non-empty string")
+    if store_dir is not None and (
+        not isinstance(store_dir, (Path, str))
+        or (isinstance(store_dir, str) and not store_dir.strip())
+    ):
+        raise ValueError("store_dir must be a Path, non-empty string, or None")
+    if not isinstance(overwrite, bool):
+        raise ValueError("overwrite must be a bool")  # noqa: TRY004
+    if stacks is not None:
+        if isinstance(stacks, (str, bytes)):
+            raise ValueError("stacks must be a sequence of non-empty strings, not str/bytes")
+        for s in stacks:
+            _require_non_empty_str(s, "stacks item")
     root = Path(repo_root)
     base_store = Path(store_dir) if store_dir is not None else (root / ".ops" / "smartscripts")
 

@@ -15,6 +15,7 @@ import base64
 import ctypes
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -255,6 +256,37 @@ def _make_keybd_input(*, vk: int = 0, scan: int = 0, flags: int = 0) -> _INPUT:
     return inp
 
 
+def _validate_int(value: Any, name: str, *, min_value: int | None = None) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must not be a bool.")  # noqa: TRY004
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{name} must be finite (got {value!r}).")
+    result = int(value)
+    if min_value is not None and result < min_value:
+        raise ValueError(f"{name} must be >= {min_value} (got {result}).")
+    return result
+
+
+def _validate_finite_float(
+    value: Any,
+    name: str,
+    *,
+    min_value: float | None = None,
+    strict: bool = False,
+) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must not be a bool.")  # noqa: TRY004
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite (got {value!r}).")
+    if min_value is not None and (
+        (strict and result <= min_value) or (not strict and result < min_value)
+    ):
+        op = ">" if strict else ">="
+        raise ValueError(f"{name} must be {op} {min_value} (got {result}).")
+    return result
+
+
 def build_win32_sendinput_structs(
     event: HardwareInputEvent,
     *,
@@ -262,6 +294,8 @@ def build_win32_sendinput_structs(
     screen_height: int = 1080,
 ) -> list[_INPUT]:
     """Build 64-bit-safe Win32 ``INPUT`` structures for a ``HardwareInputEvent``."""
+    screen_width = _validate_int(screen_width, "screen_width", min_value=1)
+    screen_height = _validate_int(screen_height, "screen_height", min_value=1)
     kind = _normalize_token(event.kind)
     structs: list[_INPUT] = []
     move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
@@ -483,12 +517,12 @@ class HardwareInputEvent:
         meta_dict = dict(raw_meta) if isinstance(raw_meta, dict) else {}
         return cls(
             kind=str(event.get("kind", "")),
-            x=int(event["x"]) if event.get("x") is not None else None,
-            y=int(event["y"]) if event.get("y") is not None else None,
-            end_x=int(event["end_x"]) if event.get("end_x") is not None else None,
-            end_y=int(event["end_y"]) if event.get("end_y") is not None else None,
+            x=_validate_int(event["x"], "x") if event.get("x") is not None else None,
+            y=_validate_int(event["y"], "y") if event.get("y") is not None else None,
+            end_x=_validate_int(event["end_x"], "end_x") if event.get("end_x") is not None else None,
+            end_y=_validate_int(event["end_y"], "end_y") if event.get("end_y") is not None else None,
             button=str(event.get("button", "left")),
-            delta_y=int(event.get("delta_y", 0)),
+            delta_y=_validate_int(event.get("delta_y", 0), "delta_y"),
             key=str(event["key"]) if event.get("key") is not None else None,
             keys=keys_tuple,
             text=str(event["text"]) if event.get("text") is not None else None,
@@ -677,9 +711,9 @@ class NativeWindowsVirtualDesktopSeat(SeatSurface):
         super().__init__(seat_id=seat_id)
         self.desktop_index = int(desktop_index)
         self.allow_desktop_1_focus_steal = False
-        self.width = int(width)
-        self.height = int(height)
-        self.dpi_scale = float(dpi_scale)
+        self.width = _validate_int(width, "width", min_value=1)
+        self.height = _validate_int(height, "height", min_value=1)
+        self.dpi_scale = _validate_finite_float(dpi_scale, "dpi_scale", min_value=0.0, strict=True)
         self._driver = driver
         self.live_sendinput_enabled = bool(live_sendinput_enabled)
         self.live_uia_enabled = bool(live_uia_enabled)
@@ -829,14 +863,15 @@ class IsolatedDisplayContainerSeat(SeatSurface):
     ) -> None:
         super().__init__(seat_id=seat_id)
         self.image = image or self.default_image
-        self.display_num = int(display_num)
-        self.width = int(width)
-        self.height = int(height)
+        self.display_num = _validate_int(display_num, "display_num", min_value=0)
+        self.width = _validate_int(width, "width", min_value=1)
+        self.height = _validate_int(height, "height", min_value=1)
         self.container_name = container_name
         self._runner = runner
         self._driver = driver
 
     def _run_docker(self, args: list[str], *, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+        timeout = _validate_finite_float(timeout, "timeout", min_value=0.0, strict=True)
         cmd = ["docker", *args]
         if self._runner is not None:
             return self._runner(
@@ -1200,6 +1235,11 @@ class SeatRuntimeManager:
         **kwargs: Any,
     ) -> SeatSurface:
         """Create a seat and bind it to an explicit lease for stale/orphan cleanup."""
+        validated_ttl = (
+            _validate_finite_float(ttl_seconds, "ttl_seconds", min_value=0.0)
+            if ttl_seconds is not None
+            else None
+        )
         seat = self.create_seat(surface_kind, **kwargs)
         now_ns = time.time_ns()
         with self._lock:
@@ -1209,7 +1249,7 @@ class SeatRuntimeManager:
                 surface_kind=seat.surface_kind,
                 acquired_at_ns=now_ns,
                 last_heartbeat_ns=now_ns,
-                ttl_seconds=float(ttl_seconds) if ttl_seconds is not None else None,
+                ttl_seconds=validated_ttl,
             )
         return seat
 
@@ -1259,11 +1299,18 @@ class SeatRuntimeManager:
         now_ns: int | None = None,
     ) -> list[str]:
         """Release and close any leases whose TTL or max_idle_seconds has expired."""
+        validated_max_idle = (
+            _validate_finite_float(max_idle_seconds, "max_idle_seconds", min_value=0.0)
+            if max_idle_seconds is not None
+            else None
+        )
         current_ns = time.time_ns() if now_ns is None else int(now_ns)
         expired_ids: list[str] = []
         with self._lock:
             for seat_id, lease in list(self._leases.items()):
-                effective_ttl = lease.ttl_seconds if lease.ttl_seconds is not None else max_idle_seconds
+                effective_ttl = (
+                    lease.ttl_seconds if lease.ttl_seconds is not None else validated_max_idle
+                )
                 if effective_ttl is None:
                     continue
                 idle_seconds = (current_ns - lease.last_heartbeat_ns) / 1_000_000_000.0
@@ -1336,10 +1383,22 @@ def dispatch_seat_runtime(action: str, **kwargs: Any) -> dict[str, Any]:
             "action": "list-surfaces",
             "surfaces": sorted(_SURFACE_REGISTRY),
         }
+    if normalized == "validate-hdesk-leases":
+        from fractalpus.ghost_hands.native_hdesk_lease_bridge import (
+            validate_hdesk_leases,
+        )
+
+        now_ms = int(kwargs.get("now_ms", 0))
+        leases = list(kwargs.get("leases") or [])
+        force_python = bool(kwargs.get("force_python", False))
+        return validate_hdesk_leases(now_ms, leases, force_python=force_python)
     return {
         "ok": False,
         "action": normalized,
-        "error": f"Unknown action '{action}'. Supported: probe, status, list-surfaces.",
+        "error": (
+            f"Unknown action '{action}'. "
+            "Supported: probe, status, list-surfaces, validate-hdesk-leases."
+        ),
     }
 
 

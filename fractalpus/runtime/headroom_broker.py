@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -780,6 +780,41 @@ class CrossProjectHeadroomBroker:
             "leases": dict(leases),
             "rate_limits": list(state["rate_limits"]),
         }
+
+    def aggregate_cross_project_pressure_telemetry(
+        self,
+        *,
+        repos: Sequence[str | Path | Mapping[str, Any]] = (),
+        sample: MachineHeadroomSample | None = None,
+        disk_readings: Mapping[str, Any] | Sequence[Any] | None = None,
+        hygiene_receipts: Mapping[str, Mapping[str, Any]] | None = None,
+        provider: str | None = None,
+        now: float | None = None,
+        warning_free_gb: float = 15.0,
+        critical_free_gb: float = 5.0,
+        warning_free_pct: float = 10.0,
+        critical_free_pct: float = 5.0,
+        disk_usage_fn: Callable[[str | Path], Any] | None = None,
+    ) -> Any:
+        """Aggregate cross-project live pressure telemetry using this broker."""
+        from fractalpus.rsi_cockpit.cross_project_pressure_telemetry import (
+            aggregate_cross_project_pressure_telemetry as _aggregate,
+        )
+
+        return _aggregate(
+            self,
+            repos=repos,
+            sample=sample,
+            disk_readings=disk_readings,
+            hygiene_receipts=hygiene_receipts,
+            provider=provider,
+            now=now,
+            warning_free_gb=warning_free_gb,
+            critical_free_gb=critical_free_gb,
+            warning_free_pct=warning_free_pct,
+            critical_free_pct=critical_free_pct,
+            disk_usage_fn=disk_usage_fn,
+        )
 
 
 HeadroomBroker = CrossProjectHeadroomBroker

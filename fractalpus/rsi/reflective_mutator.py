@@ -247,6 +247,10 @@ class ReflectiveCandidate:
     _char_budget_cached: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.content, str):
+            raise TypeError(
+                f"ReflectiveCandidate.content must be str, got {type(self.content).__name__}"
+            )
         object.__setattr__(self, "parent_ids", tuple(str(p) for p in self.parent_ids))
         object.__setattr__(self, "mast_codes", tuple(str(c) for c in self.mast_codes))
         object.__setattr__(self, "deleted_lines", tuple(str(x) for x in self.deleted_lines))

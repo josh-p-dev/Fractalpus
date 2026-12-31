@@ -285,17 +285,26 @@ class PreMergeGateSpec:
             raise ValueError(
                 f"PreMergeGateSpec.check_config must be a mapping, got {type(raw_cfg).__name__}"
             )
+
+        def _req_int(key: str, default: int) -> int:
+            raw_val = data.get(key, default)
+            if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+                raise TypeError(
+                    f"PreMergeGateSpec.{key} must be an integer, got {raw_val!r}"
+                )
+            return raw_val
+
         return cls(
             gate_id=gate_id,
             family=family,
             reason=str(data.get("reason", "")),
             created_at_utc=str(data.get("created_at_utc", "")),
             expires_at_utc=str(data.get("expires_at_utc", "")),
-            expires_after_waves=int(data.get("expires_after_waves", DEFAULT_EXPIRES_AFTER_WAVES)),
-            created_wave=int(data.get("created_wave", 0)),
+            expires_after_waves=_req_int("expires_after_waves", DEFAULT_EXPIRES_AFTER_WAVES),
+            created_wave=_req_int("created_wave", 0),
             status=str(data.get("status", "active")),
             superseded_by=str(data["superseded_by"]) if data.get("superseded_by") else None,
-            evidence_count=int(data.get("evidence_count", 0)),
+            evidence_count=_req_int("evidence_count", 0),
             mast_tags=tuple(str(t) for t in data.get("mast_tags", ())),
             target_globs=tuple(str(g) for g in data.get("target_globs", ())),
             check_kind=str(data.get("check_kind", "pattern_forbidden")),
@@ -626,7 +635,10 @@ def cluster_friction_events(
         last_seen = timestamps[-1] if timestamps else ""
         samples: list[str] = []
         seen_samples: set[str] = set()
-        for ev in items:
+        for ev in sorted(
+            items,
+            key=lambda e: (e.timestamp_utc, e.signature, e.source_ref, e.message),
+        ):
             sample = ev.message
             if sample and sample not in seen_samples:
                 seen_samples.add(sample)
@@ -753,11 +765,11 @@ def synthesize_pre_merge_gates(
     provenance: str = "live_execution",
 ) -> dict[str, Any]:
     """Synthesize deterministic, self-expiring pre-merge gates from friction sources."""
-    if min_occurrences < 1:
+    if isinstance(min_occurrences, bool) or not isinstance(min_occurrences, int) or min_occurrences < 1:
         raise ValueError(f"min_occurrences must be >= 1, got {min_occurrences!r}")
-    if expiry_days < 0:
+    if isinstance(expiry_days, bool) or not isinstance(expiry_days, int) or expiry_days < 0:
         raise ValueError(f"expiry_days must be >= 0, got {expiry_days!r}")
-    if expiry_waves < 0:
+    if isinstance(expiry_waves, bool) or not isinstance(expiry_waves, int) or expiry_waves < 0:
         raise ValueError(f"expiry_waves must be >= 0, got {expiry_waves!r}")
     now_dt = _parse_iso_utc(now_utc) or datetime.now(timezone.utc)
     created_iso = _format_iso_utc(now_dt)
@@ -1191,7 +1203,12 @@ def run_gate_checks(
     provenance: str = "live_execution",
 ) -> GateSuiteReport:
     """Execute deterministic on-disk checks for all active ``PreMergeGateSpec`` items."""
-    if not math.isfinite(stale_lock_age_seconds) or stale_lock_age_seconds < 0:
+    if (
+        isinstance(stale_lock_age_seconds, bool)
+        or not isinstance(stale_lock_age_seconds, (int, float))
+        or not math.isfinite(stale_lock_age_seconds)
+        or stale_lock_age_seconds < 0
+    ):
         raise ValueError(
             f"stale_lock_age_seconds must be finite and >= 0, got {stale_lock_age_seconds!r}"
         )

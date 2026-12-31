@@ -199,3 +199,101 @@ test "arbitrate lease handoff renew and already_leased denial" {
     assert(resp.decisions[2].conflict_pr == 103)
     assert(resp.decisions[2].conflicting_globs.len() == 0)
 }
+
+test "order empty and single pr queue" {
+    let empty = order_train_queue(OrderRequest { prs: [] })
+    assert(empty.ok)
+    assert(empty.backend == "blood_s0")
+    assert(empty.selected.len() == 0)
+    assert(empty.deferred.len() == 0)
+    assert(empty.waves.len() == 0)
+
+    let single = order_train_queue(OrderRequest {
+        prs: [
+            OrderPrInput { pr_number: 42, created_at: "2026-01-01T00:00:00Z", priority: 1, files: ["src/only.blood"] }
+        ]
+    })
+    assert(single.ok)
+    assert(single.waves.len() == 1)
+    assert(single.selected.len() == 1)
+    assert(single.selected[0] == 42)
+    assert(single.deferred.len() == 0)
+}
+
+test "order deterministic tie breaking and backslash glob normalization" {
+    let req = OrderRequest {
+        prs: [
+            OrderPrInput { pr_number: 99, created_at: "2026-02-01T00:00:00Z", priority: 5, files: ["src\\mod\\a.blood"] }
+            OrderPrInput { pr_number: 12, created_at: "2026-02-01T00:00:00Z", priority: 5, files: ["src/mod/*.blood"] }
+            OrderPrInput { pr_number: 7, created_at: "2026-02-01T00:00:00Z", priority: 5, files: ["docs/guide.md"] }
+        ]
+    }
+    let resp = order_train_queue(req)
+    assert(resp.ok)
+    assert(resp.selected.len() == 2)
+    assert(resp.selected[0] == 7)
+    assert(resp.selected[1] == 12)
+    assert(resp.waves.len() == 2)
+    assert(resp.deferred.len() == 1)
+    assert(resp.deferred[0].pr_number == 99)
+    assert(resp.deferred[0].overlap.len() == 1)
+    assert(resp.deferred[0].overlap[0] == "src\\mod\\a.blood")
+}
+
+test "arbitrate empty request and same priority pr_number tie break" {
+    let empty = arbitrate_leases(ArbitrateRequest {
+        now: 0.0
+        active_leases: []
+        requests: []
+    })
+    assert(empty.ok)
+    assert(empty.backend == "blood_s0")
+    assert(empty.decisions.len() == 0)
+
+    let req = ArbitrateRequest {
+        now: 10.0
+        active_leases: []
+        requests: [
+            LeaseRequest {
+                pr_number: 50
+                shard_id: "s-50"
+                owned_globs: ["pkg/b.blood", "pkg/a.blood"]
+                priority: 3
+                handoff_from_token: ""
+            }
+            LeaseRequest {
+                pr_number: 25
+                shard_id: "s-25"
+                owned_globs: ["pkg/**"]
+                priority: 3
+                handoff_from_token: ""
+            }
+        ]
+    }
+    let resp = arbitrate_leases(req)
+    assert(resp.ok)
+    assert(resp.decisions.len() == 2)
+    assert(resp.decisions[0].pr_number == 25)
+    assert(resp.decisions[0].granted)
+    assert(resp.decisions[0].action == "grant")
+    assert(resp.decisions[1].pr_number == 50)
+    assert(!resp.decisions[1].granted)
+    assert(resp.decisions[1].action == "deny")
+    assert(resp.decisions[1].reason == "glob_conflict")
+    assert(resp.decisions[1].conflict_pr == 25)
+    assert(resp.decisions[1].conflicting_globs.len() == 2)
+    assert(resp.decisions[1].conflicting_globs[0] == "pkg/a.blood")
+    assert(resp.decisions[1].conflicting_globs[1] == "pkg/b.blood")
+}
+
+priv fn test_train_queue_cli_version() needs { std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    let code = run_cli_args(args.view_of())
+    assert(code == 0u8)
+}
+
+test "cli version entrypoint returns zero" {
+    provide { std.sys.Host } {
+        test_train_queue_cli_version()
+    }
+}

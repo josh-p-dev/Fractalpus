@@ -77,5 +77,58 @@ test "glob overlap handles star double star question and backslash normalization
     assert(globs_overlap("src/?.py", "src/x.py"))
     assert(!globs_overlap("src/?.py", "src/xy.py"))
     assert(globs_overlap("src/**", "src/deep/nested/file.blood"))
+    assert(globs_overlap("src\\**", "src/deep/nested/file.blood"))
     assert(!globs_overlap("src/*.py", "tests/*.py"))
+}
+
+test "single pr and disjoint deferred prs pack into shared wave 1" {
+    let single = rank_pr_queue(RankRequest {
+        prs: [
+            RankPrInput { pr_number: 77, priority: 3, age_seconds: 50, ci_green: false, risk_score: 9, files: ["a.blood"] }
+        ]
+    })
+    assert(single.ok)
+    assert(single.waves.len() == 1)
+    assert(single.selected.len() == 1)
+    assert(single.selected[0] == 77)
+    assert(single.deferred.len() == 0)
+
+    let req = RankRequest {
+        prs: [
+            RankPrInput { pr_number: 1, priority: 10, age_seconds: 10, ci_green: true, risk_score: 0, files: ["a.py", "b.py"] }
+            RankPrInput { pr_number: 2, priority: 8, age_seconds: 10, ci_green: true, risk_score: 0, files: ["a.py"] }
+            RankPrInput { pr_number: 3, priority: 7, age_seconds: 10, ci_green: true, risk_score: 0, files: ["b.py"] }
+        ]
+    }
+    let resp = rank_pr_queue(req)
+    assert(resp.ok)
+    assert(resp.ranked_order.len() == 3)
+    assert(resp.waves.len() == 2)
+    assert(resp.selected.len() == 1)
+    assert(resp.selected[0] == 1)
+    assert(resp.waves[1].len() == 2)
+    assert(resp.waves[1][0] == 2)
+    assert(resp.waves[1][1] == 3)
+    assert(resp.deferred.len() == 2)
+    assert(resp.deferred[0].pr_number == 2)
+    assert(resp.deferred[1].pr_number == 3)
+}
+
+test "ci_green false pr still joins wave 0 when disjoint" {
+    let req = RankRequest {
+        prs: [
+            RankPrInput { pr_number: 10, priority: 10, age_seconds: 10, ci_green: false, risk_score: 0, files: ["docs/a.md"] }
+            RankPrInput { pr_number: 2, priority: 1, age_seconds: 10, ci_green: true, risk_score: 5, files: ["src/b.py"] }
+        ]
+    }
+    let resp = rank_pr_queue(req)
+    assert(resp.ok)
+    assert(resp.ranked_order.len() == 2)
+    assert(resp.ranked_order[0] == 2)
+    assert(resp.ranked_order[1] == 10)
+    assert(resp.waves.len() == 1)
+    assert(resp.selected.len() == 2)
+    assert(resp.selected[0] == 2)
+    assert(resp.selected[1] == 10)
+    assert(resp.deferred.len() == 0)
 }

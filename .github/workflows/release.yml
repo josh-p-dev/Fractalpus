@@ -784,6 +784,7 @@ jobs:
                   "fractalpus-native/package.blood",
                   "fractalpus-native/package.lock",
                   "fractalpus-native/toolchain/",
+                  "fractalpus-native/launcher_gui/",
                   "fractalpus-native/scripts/build_windowless_pe.py",
               }
               for d in watch_dirs:
@@ -846,6 +847,11 @@ jobs:
                           raise ValueError(f"Expected JSON object from {asset} {' '.join(args)}")
 
                   if is_windows:
+                      trampoline_size = (root / windowless_asset).stat().st_size
+                      if trampoline_size >= 100 * 1024:
+                          raise ValueError(
+                              f"Windowless trampoline {windowless_asset} exceeds 100 KB cap ({trampoline_size} bytes); rebuilding thin trampoline"
+                          )
                       verify_proc = subprocess.run(
                           [
                               sys.executable,
@@ -1216,52 +1222,60 @@ jobs:
         run: |
           set -euo pipefail
           python -B - <<'PY'
+          import hashlib
           import json
           import pathlib
           import shutil
           import subprocess
           import sys
 
-          src = pathlib.Path("dist-native/fractalpus-native-windows-x86_64.exe")
-          assert src.is_file(), f"Missing Windows Blood binary: {src}"
-
+          max_trampoline_bytes = 100 * 1024
           out_arch = pathlib.Path("dist-native/fractalpus-nativew-windows-x86_64.exe")
           out_short = pathlib.Path("dist-native/fractalpus-nativew.exe")
-          script = pathlib.Path("fractalpus-native/scripts/build_windowless_pe.py")
+          trampoline_script = pathlib.Path("fractalpus-native/launcher_gui/build_trampoline.py")
 
           build_proc = subprocess.run(
-              [sys.executable, "-B", str(script), "--input", str(src), "--output", str(out_arch), "--json"],
+              [
+                  sys.executable,
+                  "-B",
+                  str(trampoline_script),
+                  "--output",
+                  str(out_arch),
+                  "--max-bytes",
+                  str(max_trampoline_bytes),
+                  "--require-compiler",
+              ],
               capture_output=True,
               text=True,
               check=False,
           )
           if build_proc.returncode != 0:
               raise SystemExit(
-                  f"build_windowless_pe.py failed (exit {build_proc.returncode})\n"
+                  f"build_trampoline.py failed (exit {build_proc.returncode})\n"
                   f"stdout: {build_proc.stdout}\nstderr: {build_proc.stderr}"
               )
           build_data = json.loads(build_proc.stdout)
-          assert build_data.get("ok") is True, f"build_windowless_pe.py returned ok!=true: {build_data}"
+          assert build_data.get("status") == "ok", f"build_trampoline.py returned status!=ok: {build_data}"
+          assert build_data.get("pe_magic") is True, f"Trampoline missing PE magic: {build_data}"
+          assert int(build_data.get("size_bytes", 0)) < max_trampoline_bytes, (
+              f"Trampoline exceeds <100 KB limit: {build_data}"
+          )
+          expected_sha = str(build_data.get("sha256", "")).lower()
+          assert len(expected_sha) == 64, f"Missing valid sha256 from build_trampoline.py: {build_data}"
 
           shutil.copy2(out_arch, out_short)
 
           for target in (out_arch, out_short):
-              verify_proc = subprocess.run(
-                  [sys.executable, "-B", str(script), "--verify", "--input", str(target), "--json"],
-                  capture_output=True,
-                  text=True,
-                  check=False,
+              raw = target.read_bytes()
+              assert len(raw) < max_trampoline_bytes, (
+                  f"{target} exceeds <100 KB limit: {len(raw)} bytes"
               )
-              if verify_proc.returncode != 0:
-                  raise SystemExit(
-                      f"build_windowless_pe.py --verify failed for {target} (exit {verify_proc.returncode})\n"
-                      f"stdout: {verify_proc.stdout}\nstderr: {verify_proc.stderr}"
-                  )
-              data = json.loads(verify_proc.stdout)
-              assert data.get("ok") is True, f"PE verify ok!=true for {target}: {data}"
-              assert data.get("subsystem") == 2, f"Expected subsystem == 2 for {target}, got: {data}"
-              assert data.get("checksum_valid") is not False, f"Invalid PE checksum for {target}: {data}"
-              print(f"OK: verified {target} (subsystem=2, checksum_valid={data.get('checksum_valid', True)})")
+              assert raw[:2] == b"MZ", f"{target} missing PE MZ magic"
+              actual_sha = hashlib.sha256(raw).hexdigest().lower()
+              assert actual_sha == expected_sha, (
+                  f"SHA-256 mismatch for {target}: {actual_sha} != {expected_sha}"
+              )
+              print(f"OK: verified {target} ({len(raw)} bytes, sha256={actual_sha})")
           PY
 
       - name: Upload unified native Blood CLI artifact
@@ -1667,9 +1681,14 @@ jobs:
               "fractalpus-nativew-windows-x86_64.exe",
               "fractalpus-nativew.exe",
           )
+          max_trampoline_bytes = 100 * 1024
           for req_name in required_native_windowless_names:
               native_path = dist / req_name
               assert native_path.is_file(), f"Missing required windowless native Blood artifact in dist/: {native_path}"
+              size_bytes = native_path.stat().st_size
+              assert size_bytes < max_trampoline_bytes, (
+                  f"Windowless native trampoline {native_path} exceeds <100 KB limit: {size_bytes} bytes"
+              )
               native_artifacts.append(native_path)
 
           artifact_by_name = {

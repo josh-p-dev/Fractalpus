@@ -8,6 +8,7 @@ installed, skips cleanly with JSON `{"status": "skipped", ...}` and exit code 0.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import subprocess
@@ -78,8 +79,8 @@ def verify_trampoline_output(output: Path, max_bytes: int = MAX_TRAMPOLINE_BYTES
         return {"ok": False, "reason": "missing", "exists": False, "pe_magic": False, "size_bytes": 0}
     size_bytes = output.stat().st_size
     try:
-        with output.open("rb") as fh:
-            magic = fh.read(2)
+        raw_bytes = output.read_bytes()
+        magic = raw_bytes[:2]
     except OSError as exc:
         return {
             "ok": False,
@@ -113,6 +114,7 @@ def verify_trampoline_output(output: Path, max_bytes: int = MAX_TRAMPOLINE_BYTES
         "pe_magic": True,
         "size_bytes": size_bytes,
         "max_bytes": max_bytes,
+        "sha256": hashlib.sha256(raw_bytes).hexdigest().lower(),
     }
 
 
@@ -181,10 +183,19 @@ def main(argv: list[str] | None = None) -> int:
         default=MAX_TRAMPOLINE_BYTES,
         help=f"Maximum allowed PE size in bytes (default: {MAX_TRAMPOLINE_BYTES})",
     )
+    parser.add_argument(
+        "--require-compiler",
+        action="store_true",
+        help="Fail with non-zero exit code if no C compiler is installed (status=skipped).",
+    )
     args = parser.parse_args(argv)
     result = build_trampoline(source=args.source, output=args.output, max_bytes=args.max_bytes)
     print(json.dumps(result, indent=2))
-    return 0 if result["status"] in ("ok", "skipped") else 1
+    if result["status"] == "ok":
+        return 0
+    if result["status"] == "skipped" and not args.require_compiler:
+        return 0
+    return 1
 
 
 if __name__ == "__main__":

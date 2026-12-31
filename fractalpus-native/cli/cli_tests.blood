@@ -532,3 +532,33 @@ test "surface_id_s0 wired entrypoint health check" {
         }
     }
 }
+
+test "route board close parity" {
+    let r_help = route_args(["board", "close", "--help"])
+    assert(r_help.exit_code == 0)
+    assert(r_help.stderr.is_empty())
+    assert(std.text.contains(r_help.stdout, "--issue"))
+
+    let r_missing = route_args(["board", "close"])
+    assert(r_missing.exit_code == 2)
+    assert(r_missing.stdout.is_empty())
+    assert(std.text.contains(r_missing.stderr, "missing required --issue"))
+
+    let r_json = route_args(["board", "close", "--issue", "6953", "--reason", "completed", "--repo", "josh-p-dev/Fractalpus", "--comment", "PR #123", "--json"])
+    assert(r_json.exit_code == 0)
+    assert(r_json.stderr.is_empty())
+    assert(std.text.contains(r_json.stdout, "\"command\":\"board.close\""))
+    assert(std.text.contains(r_json.stdout, "\"issue\":\"6953\""))
+    assert(std.text.contains(r_json.stdout, "\"reason\":\"completed\""))
+    assert(std.text.contains(r_json.stdout, "\"status\":\"closed\""))
+
+    let r_text = route_args(["board", "close", "--issue", "6953"])
+    assert(r_text.exit_code == 0)
+    assert(r_text.stderr.is_empty())
+    assert(std.text.contains(r_text.stdout, "issue=6953"))
+    assert(std.text.contains(r_text.stdout, "reason=completed"))
+
+    let r_root_help = route_args(["--help"])
+    assert(r_root_help.exit_code == 0)
+    assert(std.text.contains(r_root_help.stdout, "close"))
+}

@@ -1,5 +1,19 @@
 namespace yield_gate_s0
 
+fn make_clear_yield_input() -> YieldGateInput {
+    YieldGateInput {
+        human_input_age_ms: 5000i64,
+        yield_threshold_ms: 2000i64,
+        emergency_stop: false,
+        tier_b_wall: false,
+        auth_wall: false,
+        payment_wall: false,
+        mfa_wall: false,
+        lease_active: true,
+        action_class: "input",
+    }
+}
+
 pub fn test_version_entrypoint() {
     provide { std.sys.Stdio.Capture } {
         let code = run_cli_args(["--version"])
@@ -19,4 +33,92 @@ pub fn test_cli_live_entrypoint_fn() {
         let code = test_cli_live_entrypoint()
         assert(code == 0u8)
     }
+}
+
+pub fn test_clear_allow() {
+    let v = evaluate_yield_gate(make_clear_yield_input())
+    assert(v.ok)
+    assert(v.allow)
+    assert(v.verdict == "allow")
+    assert(v.reason_codes[0] == "CLEAR")
+}
+
+pub fn test_human_input_yield_preemption() {
+    let inp = make_clear_yield_input()
+    inp.human_input_age_ms = 250i64
+    let v = evaluate_yield_gate(inp)
+    assert(v.ok)
+    assert(!v.allow)
+    assert(v.verdict == "yield")
+    assert(v.reason_codes[0] == "RECENT_HUMAN_INPUT")
+}
+
+pub fn test_human_input_threshold_boundary_allows() {
+    let inp = make_clear_yield_input()
+    inp.human_input_age_ms = 2000i64
+    let v = evaluate_yield_gate(inp)
+    assert(v.ok)
+    assert(v.allow)
+    assert(v.verdict == "allow")
+}
+
+pub fn test_pause_walls_override_yield() {
+    let inp = make_clear_yield_input()
+    inp.emergency_stop = true
+    inp.human_input_age_ms = 100i64
+    let v = evaluate_yield_gate(inp)
+    assert(v.ok)
+    assert(!v.allow)
+    assert(v.verdict == "pause")
+    assert(v.reason_codes[0] == "EMERGENCY_STOP")
+
+    let pay_inp = make_clear_yield_input()
+    pay_inp.payment_wall = true
+    let v_pay = evaluate_yield_gate(pay_inp)
+    assert(v_pay.verdict == "pause")
+    assert(v_pay.reason_codes[0] == "PAYMENT_WALL")
+
+    let mfa_inp = make_clear_yield_input()
+    mfa_inp.mfa_wall = true
+    let v_mfa = evaluate_yield_gate(mfa_inp)
+    assert(v_mfa.verdict == "pause")
+    assert(v_mfa.reason_codes[0] == "MFA_WALL")
+
+    let auth_inp = make_clear_yield_input()
+    auth_inp.auth_wall = true
+    let v_auth = evaluate_yield_gate(auth_inp)
+    assert(v_auth.verdict == "pause")
+    assert(v_auth.reason_codes[0] == "AUTH_WALL")
+
+    let tier_inp = make_clear_yield_input()
+    tier_inp.action_class = "tier_b"
+    let v_tier = evaluate_yield_gate(tier_inp)
+    assert(v_tier.verdict == "pause")
+    assert(v_tier.reason_codes[0] == "TIER_B_WALL")
+}
+
+pub fn test_inactive_lease_yields_on_gated_action() {
+    let inp = make_clear_yield_input()
+    inp.lease_active = false
+    inp.action_class = "hardware"
+    let v = evaluate_yield_gate(inp)
+    assert(v.ok)
+    assert(!v.allow)
+    assert(v.verdict == "yield")
+    assert(v.reason_codes[0] == "LEASE_INACTIVE")
+}
+
+pub fn test_fail_closed_json_defaults() {
+    let fail_json = fail_safe_yield_json("EMPTY_INPUT")
+    let decoded = std.json.decode<YieldGateVerdict>(fail_json) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(!decoded.ok)
+    assert(!decoded.allow)
+    assert(decoded.verdict == "yield")
+    assert(decoded.human_input_age_ms == -1i64)
+    assert(decoded.reason_codes[0] == "EMPTY_INPUT")
 }

@@ -18,6 +18,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from fractalpus.cost.roi import compute_s0_s1_vs_s2_savings
+from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+
 SWARM_ROI_FORENSICS_SCHEMA_VERSION = "swarm_roi_forensics.v1"
 VALID_SINCE_WINDOWS: tuple[str, ...] = ("24h", "7d", "all")
 
@@ -100,7 +103,24 @@ _FAILED_STATES = frozenset({
     "timeout",
 })
 _RETRY_STATES = frozenset({"retry", "retried", "rolled_back", "expired"})
+_IDLE_ROTATION_STATES = frozenset({
+    "idle_rotation",
+    "idle_rotate",
+    "rotated_idle",
+    "shift_rotated_idle",
+    "idle",
+})
+_STUCK_LANE_STATES = frozenset({
+    "stalled",
+    "stuck",
+    "hung",
+    "timed_out",
+    "timeout",
+})
 _LEAF_ROLES = frozenset({"L3", "worker", "sniper"})
+IDLE_ROTATION_MIN_ATTEMPTS: int = 2
+STUCK_LANE_MIN_ATTEMPTS: int = 2
+STUCK_LANE_MIN_DURATION_HOURS: float = 1.0
 _HIGHER_TIER_ROLES = frozenset({"L0", "L1", "L2"})
 _CANONICAL_LEVEL_RE = re.compile(r"^l([0-3])(?:[-_].*)?$", re.IGNORECASE)
 _EPIC_NUM_RE = re.compile(r"^#?(\d+)$")
@@ -286,6 +306,10 @@ def _new_bucket() -> dict[str, Any]:
         "merged_prs": 0,
         "failed_runs": 0,
         "metered": False,
+        "first_seen_at": None,
+        "last_seen_at": None,
+        "idle_rotation_events": 0,
+        "stuck_lane_events": 0,
     }
 
 
@@ -295,6 +319,21 @@ def _finalize_bucket(bucket: Mapping[str, Any]) -> dict[str, Any]:
     merged_prs = int(bucket["merged_prs"])
     total_tokens = int(bucket["total_tokens"])
     spend_usd = round(float(bucket["spend_usd"]), 6)
+
+    first_dt: datetime | None = bucket.get("first_seen_at")
+    last_dt: datetime | None = bucket.get("last_seen_at")
+    if isinstance(first_dt, datetime) and isinstance(last_dt, datetime) and last_dt > first_dt:
+        duration_hours: float | None = round((last_dt - first_dt).total_seconds() / 3600.0, 4)
+    else:
+        duration_hours = None
+
+    if duration_hours is not None and duration_hours > 0.0:
+        burn_rate_usd_per_hour: float | None = round(spend_usd / duration_hours, 6)
+        burn_rate_tokens_per_hour: float | None = round(total_tokens / duration_hours, 2)
+    else:
+        burn_rate_usd_per_hour = None
+        burn_rate_tokens_per_hour = None
+
     return {
         "input_tokens": int(bucket["input_tokens"]),
         "output_tokens": int(bucket["output_tokens"]),
@@ -311,8 +350,58 @@ def _finalize_bucket(bucket: Mapping[str, Any]) -> dict[str, Any]:
         "tokens_per_merged_pr": (
             round(total_tokens / merged_prs, 2) if merged_prs > 0 else None
         ),
+        "first_seen_at": _format_iso_utc(first_dt) if isinstance(first_dt, datetime) else None,
+        "last_seen_at": _format_iso_utc(last_dt) if isinstance(last_dt, datetime) else None,
+        "duration_hours": duration_hours,
+        "burn_rate_usd_per_hour": burn_rate_usd_per_hour,
+        "burn_rate_tokens_per_hour": burn_rate_tokens_per_hour,
         "metered": bool(bucket["metered"]),
     }
+
+
+def _classify_cascade_tier(record: Mapping[str, Any]) -> str:
+    source = str(record.get("source") or "").strip().lower()
+    tier = str(record.get("tier") or record.get("system_tier") or "").strip().lower()
+    model = str(record.get("model") or "").strip().lower()
+    level = str(record.get("level") or "").strip().lower()
+
+    if tier in {"s0", "s0_blood", "blood"} or "blood" in source or "smartscript" in source:
+        return "s0_blood"
+    if (
+        tier in {"s1", "s1_jev", "jev"}
+        or "jev" in source
+        or "jev" in model
+        or model == MODEL_SLUG_JEV_1_16_0.lower()
+    ):
+        return "s1_jev"
+    if (
+        tier in {"s2a", "s2a_openrouter", "openrouter"}
+        or "openrouter" in source
+        or "openrouter" in model
+    ):
+        return "s2a_openrouter"
+    if tier in {"s2b", "s2b_swarm", "swarm"} or level in {"l0", "l1", "l2", "l3"}:
+        return "s2b_swarm"
+    return "s2b_swarm"
+
+
+def _ingest_cascade_tier_record(
+    record: Mapping[str, Any],
+    cascade_tiers: dict[str, dict[str, Any]],
+) -> None:
+    tier_key = _classify_cascade_tier(record)
+    tier_bucket = cascade_tiers[tier_key]
+    in_tok, out_tok, _total_tok = _extract_tokens(record)
+    spend_usd, metered = _extract_spend(record)
+    calls = _to_nonneg_int(record.get("calls")) if record.get("calls") is not None else 1
+    calls = max(1, calls)
+    tier_bucket["calls"] += calls
+    tier_bucket["realized_spend_usd"] += spend_usd
+    tier_bucket["input_tokens"] += in_tok
+    tier_bucket["output_tokens"] += out_tok
+    tier_bucket["observed"] = True
+    if metered:
+        tier_bucket["cost_metered"] = True
 
 
 def _record_malformed(
@@ -491,6 +580,7 @@ def _ingest_record(
     by_role: dict[str, dict[str, Any]],
     by_ticket: dict[str, dict[str, Any]],
     totals: dict[str, Any],
+    ts: datetime | None = None,
 ) -> None:
     epic = _normalize_epic(record)
     role = _normalize_role(record)
@@ -504,6 +594,9 @@ def _ingest_record(
         or record.get("state")
         or ""
     ).strip().lower()
+    event_name = str(record.get("event") or "").strip().lower()
+    is_idle_rotation = status in _IDLE_ROTATION_STATES or event_name in _IDLE_ROTATION_STATES
+    is_stuck_lane = status in _STUCK_LANE_STATES or event_name in _STUCK_LANE_STATES
 
     if "attempts" in record and record.get("attempts") is not None:
         attempts = _to_nonneg_int(record.get("attempts"))
@@ -568,6 +661,17 @@ def _ingest_record(
         bucket["failed_runs"] += failed_runs
         if metered:
             bucket["metered"] = True
+        if is_idle_rotation:
+            bucket["idle_rotation_events"] += 1
+        if is_stuck_lane:
+            bucket["stuck_lane_events"] += 1
+        if ts is not None:
+            first_seen = bucket.get("first_seen_at")
+            last_seen = bucket.get("last_seen_at")
+            if first_seen is None or ts < first_seen:
+                bucket["first_seen_at"] = ts
+            if last_seen is None or ts > last_seen:
+                bucket["last_seen_at"] = ts
 
 
 def _detect_anomalies(
@@ -751,6 +855,74 @@ def _detect_anomalies(
                 ),
             })
 
+    # 4. idle_rotation_waste (ticket/epic level, purely observational)
+    for _key, raw_ticket in sorted(by_ticket.items()):
+        epic = str(raw_ticket["epic"])
+        ticket = str(raw_ticket["ticket"])
+        attempts = int(raw_ticket["attempts"])
+        merged_prs = int(raw_ticket["merged_prs"])
+        total_tokens = int(raw_ticket["total_tokens"])
+        spend_usd = round(float(raw_ticket["spend_usd"]), 6)
+        idle_events = int(raw_ticket.get("idle_rotation_events", 0))
+        if (idle_events > 0) or (
+            total_tokens == 0 and merged_prs == 0 and attempts >= IDLE_ROTATION_MIN_ATTEMPTS
+        ):
+            severity = "warning" if spend_usd < ZERO_MERGE_SPEND_ALERT_USD else "critical"
+            anomalies.append({
+                "kind": "idle_rotation_waste",
+                "severity": severity,
+                "scope": {"epic": epic, "ticket": ticket},
+                "evidence": {
+                    "attempts": attempts,
+                    "spend_usd": spend_usd,
+                    "total_tokens": total_tokens,
+                    "merged_prs": merged_prs,
+                    "idle_rotation_events": idle_events,
+                },
+                "recommendation": (
+                    f"Ticket {ticket} (epic {epic}) shows idle rotation waste "
+                    "with zero merged PRs; verify dispatch readiness before rotating."
+                ),
+            })
+
+    # 5. stuck_lane_waste (ticket/lane level, purely observational)
+    for _key, raw_ticket in sorted(by_ticket.items()):
+        epic = str(raw_ticket["epic"])
+        ticket = str(raw_ticket["ticket"])
+        attempts = int(raw_ticket["attempts"])
+        merged_prs = int(raw_ticket["merged_prs"])
+        stuck_events = int(raw_ticket.get("stuck_lane_events", 0))
+        first_dt = raw_ticket.get("first_seen_at")
+        last_dt = raw_ticket.get("last_seen_at")
+        duration_hours = (
+            round((last_dt - first_dt).total_seconds() / 3600.0, 4)
+            if isinstance(first_dt, datetime) and isinstance(last_dt, datetime) and last_dt > first_dt
+            else None
+        )
+        if stuck_events > 0 or (
+            attempts >= STUCK_LANE_MIN_ATTEMPTS
+            and merged_prs == 0
+            and duration_hours is not None
+            and duration_hours >= STUCK_LANE_MIN_DURATION_HOURS
+        ):
+            severity = "critical" if stuck_events >= 2 or (duration_hours or 0.0) >= 6.0 else "warning"
+            anomalies.append({
+                "kind": "stuck_lane_waste",
+                "severity": severity,
+                "scope": {"epic": epic, "ticket": ticket},
+                "evidence": {
+                    "attempts": attempts,
+                    "merged_prs": merged_prs,
+                    "stuck_lane_events": stuck_events,
+                    "duration_hours": duration_hours,
+                    "spend_usd": round(float(raw_ticket["spend_usd"]), 6),
+                },
+                "recommendation": (
+                    f"Lane {ticket} (epic {epic}) appears stuck with zero merged PRs; "
+                    "inspect blocker logs, stale locks, or handoff state before re-dispatching."
+                ),
+            })
+
     return anomalies
 
 
@@ -782,6 +954,17 @@ def analyze_swarm_roi_forensics(
     by_role_raw: dict[str, dict[str, Any]] = {}
     by_ticket_raw: dict[str, dict[str, Any]] = {}
     totals_raw = _new_bucket()
+    cascade_tiers: dict[str, dict[str, Any]] = {
+        key: {
+            "calls": 0,
+            "realized_spend_usd": 0.0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "observed": False,
+            "cost_metered": False,
+        }
+        for key in ("s0_blood", "s1_jev", "s2a_openrouter", "s2b_swarm")
+    }
     records_ingested = 0
 
     def _process(items: Sequence[Mapping[str, Any]]) -> None:
@@ -799,7 +982,9 @@ def analyze_swarm_roi_forensics(
                 by_role=by_role_raw,
                 by_ticket=by_ticket_raw,
                 totals=totals_raw,
+                ts=ts,
             )
+            _ingest_cascade_tier_record(item, cascade_tiers)
             records_ingested += 1
 
     resolved_ops = _resolve_ops_dir(repo_root, ops_dir)
@@ -841,6 +1026,9 @@ def analyze_swarm_roi_forensics(
     metered_roles = sorted(r for r, b in by_role.items() if b["metered"])
     unmetered_roles = sorted(r for r, b in by_role.items() if not b["metered"])
     anomalies = _detect_anomalies(by_epic, by_role, by_ticket_raw)
+    cascade_savings_breakdown = compute_s0_s1_vs_s2_savings(
+        {"observed": records_ingested > 0, "tiers": cascade_tiers}
+    )
 
     return {
         "schema_version": SWARM_ROI_FORENSICS_SCHEMA_VERSION,
@@ -856,6 +1044,7 @@ def analyze_swarm_roi_forensics(
         "totals": totals,
         "by_epic": by_epic,
         "by_role": by_role,
+        "cascade_savings_breakdown": cascade_savings_breakdown,
         "anomalies": anomalies,
     }
 
@@ -933,9 +1122,107 @@ def format_swarm_roi_forensics_summary(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_swarm_roi_forensics_json(report: Mapping[str, Any]) -> str:
+    """Format a ``swarm_roi_forensics.v1`` report as deterministic sorted JSON."""
+    return json.dumps(dict(report), indent=2, sort_keys=True)
+
+
+def format_swarm_roi_forensics_markdown(report: Mapping[str, Any]) -> str:
+    """Format a ``swarm_roi_forensics.v1`` report as concise Markdown."""
+    since = str(report.get("since") or "all")
+    observed = bool(report.get("observed", False))
+    lines = [
+        f"## Swarm Cost & Shift-ROI Forensics (`{since}`)",
+        "",
+    ]
+    if not observed:
+        lines.append("No swarm forensic records observed in this window (no fabricated figures).")
+        return "\n".join(lines)
+
+    totals = report.get("totals") if isinstance(report.get("totals"), Mapping) else {}
+    burn_usd = totals.get("burn_rate_usd_per_hour")
+    burn_tok = totals.get("burn_rate_tokens_per_hour")
+    burn_usd_txt = f"${float(burn_usd):.4f}/h" if burn_usd is not None else "n/a"
+    burn_tok_txt = f"{float(burn_tok):.1f}/h" if burn_tok is not None else "n/a"
+    lines.extend([
+        (
+            f"- **Records ingested:** {int(report.get('records_ingested') or 0)} "
+            f"(malformed: {int(report.get('malformed_records') or 0)})"
+        ),
+        (
+            f"- **Totals:** spend=${float(totals.get('spend_usd') or 0.0):.6f}, "
+            f"tokens={int(totals.get('total_tokens') or 0)}, "
+            f"merged_prs={int(totals.get('merged_prs') or 0)}, "
+            f"burn_rate={burn_usd_txt} ({burn_tok_txt} tok)"
+        ),
+        "",
+    ])
+
+    by_epic = report.get("by_epic") if isinstance(report.get("by_epic"), Mapping) else {}
+    if by_epic:
+        lines.extend([
+            "### Per-Epic Burn Rates",
+            "| Epic | Spend (USD) | Tokens | Merged PRs | USD/h | Tokens/h |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for epic, stats in by_epic.items():
+            e_burn_usd = stats.get("burn_rate_usd_per_hour")
+            e_burn_tok = stats.get("burn_rate_tokens_per_hour")
+            lines.append(
+                f"| {epic} | ${float(stats.get('spend_usd') or 0.0):.4f} "
+                f"| {int(stats.get('total_tokens') or 0)} "
+                f"| {int(stats.get('merged_prs') or 0)} "
+                f"| {f'${float(e_burn_usd):.4f}' if e_burn_usd is not None else 'n/a'} "
+                f"| {f'{float(e_burn_tok):.1f}' if e_burn_tok is not None else 'n/a'} |"
+            )
+        lines.append("")
+
+    csb = report.get("cascade_savings_breakdown")
+    if isinstance(csb, Mapping) and csb.get("observed"):
+        lines.extend([
+            "### Counterfactual Cascade Savings (S0+S1 vs S2)",
+            (
+                f"- **Provenance:** `{csb.get('provenance', 'derived_counterfactual')}` "
+                f"(S1 model: `{csb.get('s1_model', MODEL_SLUG_JEV_1_16_0)}`)"
+            ),
+            (
+                f"- **S0+S1:** calls={int(csb.get('s0_s1_calls') or 0)}, "
+                f"spend=${float(csb.get('s0_s1_spend_usd') or 0.0):.6f}, "
+                f"tokens={int(csb.get('s0_s1_tokens') or 0)}"
+            ),
+            (
+                f"- **S2:** calls={int(csb.get('s2_calls') or 0)}, "
+                f"spend=${float(csb.get('s2_spend_usd') or 0.0):.6f}, "
+                f"tokens={int(csb.get('s2_tokens') or 0)}"
+            ),
+            (
+                f"- **Estimated Savings:** ${float(csb.get('usd_saved') or 0.0):.6f} "
+                f"({float(csb.get('savings_pct') or 0.0):.1f}%) vs baseline "
+                f"${float(csb.get('baseline_usd') or 0.0):.6f}"
+            ),
+            "",
+        ])
+
+    anomalies = list(report.get("anomalies") or [])
+    if anomalies:
+        lines.append(f"### Anomalies ({len(anomalies)})")
+        for item in anomalies:
+            lines.append(
+                f"- **[{item.get('severity', 'info')}] `{item.get('kind', 'unknown')}`** "
+                f"(`{item.get('scope', {})}`): {item.get('recommendation', '')}"
+            )
+    else:
+        lines.append("### Anomalies\n- None detected.")
+
+    return "\n".join(lines)
+
+
 __all__ = [
+    "IDLE_ROTATION_MIN_ATTEMPTS",
     "RETRY_LOOP_MIN_EVENTS",
     "RETRY_WASTE_ALERT_THRESHOLD",
+    "STUCK_LANE_MIN_ATTEMPTS",
+    "STUCK_LANE_MIN_DURATION_HOURS",
     "SWARM_ROI_FORENSICS_SCHEMA_VERSION",
     "TIER_OUTLIER_MIN_SPEND_USD",
     "TIER_OUTLIER_MIN_TOKENS",
@@ -944,5 +1231,7 @@ __all__ = [
     "ZERO_MERGE_SPEND_ALERT_USD",
     "ZERO_MERGE_TOKEN_ALERT",
     "analyze_swarm_roi_forensics",
+    "format_swarm_roi_forensics_json",
+    "format_swarm_roi_forensics_markdown",
     "format_swarm_roi_forensics_summary",
 ]

@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from fractalpus.budget.ledger import _find_budget_ledger_s0_binary
+from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 ROI_SCHEMA_VERSION = "cascade_roi.v1"
 
@@ -574,3 +575,61 @@ def format_cascade_cost_summary(report: Mapping[str, Any], *, base_summary: str 
             lines.append(f"  unmetered_tiers: {', '.join(str(t) for t in unmetered)}")
 
     return "\n".join(lines)
+
+
+def compute_s0_s1_vs_s2_savings(
+    cascade_telemetry: Mapping[str, Any],
+    *,
+    assumptions: Mapping[str, Mapping[str, float]] | None = None,
+) -> dict[str, Any]:
+    """Compute a pure-stdlib, zero-subprocess S0+S1 vs S2 counterfactual savings breakdown."""
+    roi = compute_cascade_roi(
+        cascade_telemetry,
+        assumptions=assumptions,
+        force_python=True,
+    )
+    tiers = _as_mapping(cascade_telemetry.get("tiers"))
+    observed = bool(roi.get("observed", False))
+
+    s0_s1_calls = 0
+    s0_s1_spend_usd = 0.0
+    s0_s1_tokens = 0
+    s2_calls = 0
+    s2_spend_usd = 0.0
+    s2_tokens = 0
+
+    for tier_key in ("s0_blood", "s1_jev"):
+        tier = _as_mapping(tiers.get(tier_key))
+        s0_s1_calls += max(0, _as_int(tier.get("calls")))
+        s0_s1_spend_usd += max(0.0, _as_float(tier.get("realized_spend_usd")))
+        s0_s1_tokens += max(0, _as_int(tier.get("input_tokens"))) + max(
+            0, _as_int(tier.get("output_tokens"))
+        )
+
+    for tier_key in ("s2a_openrouter", "s2b_swarm"):
+        tier = _as_mapping(tiers.get(tier_key))
+        s2_calls += max(0, _as_int(tier.get("calls")))
+        s2_spend_usd += max(0.0, _as_float(tier.get("realized_spend_usd")))
+        s2_tokens += max(0, _as_int(tier.get("input_tokens"))) + max(
+            0, _as_int(tier.get("output_tokens"))
+        )
+
+    baseline = _as_mapping(roi.get("counterfactual_baseline"))
+    delta = _as_mapping(roi.get("delta"))
+
+    return {
+        "observed": observed,
+        "provenance": "derived_counterfactual",
+        "s1_model": MODEL_SLUG_JEV_1_16_0,
+        "s0_s1_calls": s0_s1_calls,
+        "s0_s1_spend_usd": round(s0_s1_spend_usd, 6),
+        "s0_s1_tokens": s0_s1_tokens,
+        "s2_calls": s2_calls,
+        "s2_spend_usd": round(s2_spend_usd, 6),
+        "s2_tokens": s2_tokens,
+        "baseline_usd": round(_as_float(baseline.get("baseline_usd")), 6),
+        "usd_saved": round(_as_float(delta.get("usd_saved")), 6),
+        "savings_pct": round(_as_float(delta.get("savings_pct")), 2),
+        "tokens_saved_est": _as_int(delta.get("tokens_saved_est")),
+        "cascade_cost_multiplier": round(_as_float(delta.get("cascade_cost_multiplier")), 2),
+    }

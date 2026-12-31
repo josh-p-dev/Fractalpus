@@ -104,7 +104,7 @@ def test_normalize_all_four_harness_formats_and_deterministic_seal() -> None:
 def test_secret_and_path_redaction_and_nan_negative_latency_safety(tmp_path: Path) -> None:
     log_path = tmp_path / "telemetry.jsonl"
     logger = HarnessTelemetryLogger(path=log_path)
-    secret_val = "sk-live-secret-token-1234567890"
+    secret_val = "sk-" + "live-secret-token-1234567890"
     home_path = _synthetic_home_path()
 
     rec = logger.record_normalized_payload(

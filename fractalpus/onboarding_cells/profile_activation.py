@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -126,7 +126,9 @@ def has_explicit_user_opt_out(
     user_config_path: str | Path | None = None,
 ) -> bool:
     """Return True iff the user explicitly denied/opted out of ``capability``."""
-    cap = str(capability or "").strip().lower()
+    if not isinstance(cfg, Mapping) or not isinstance(capability, str):
+        return False
+    cap = capability.strip().lower()
     if not cap:
         return False
 
@@ -196,11 +198,21 @@ def activate_profile_capabilities(
     """
     if not isinstance(cfg, Mapping):
         raise TypeError(f"cfg must be a Mapping, got {type(cfg).__name__}")
+    if profile is not None and not isinstance(profile, str):
+        raise TypeError(f"profile must be a str or None, got {type(profile).__name__}")
+    if explicit_overrides is not None and not isinstance(explicit_overrides, Mapping):
+        raise TypeError(
+            f"explicit_overrides must be a Mapping or None, got {type(explicit_overrides).__name__}"
+        )
     out: dict[str, Any] = dict(cfg)
     raw_profile = profile if profile is not None else out.get("autonomy_profile")
-    norm_profile = str(raw_profile or DEFAULT_PROFILE).strip().lower()
+    norm_profile = (
+        raw_profile.strip().lower()
+        if isinstance(raw_profile, str) and raw_profile.strip()
+        else DEFAULT_PROFILE
+    )
     bundle = PROFILE_CAPABILITY_BUNDLES.get(norm_profile, PROFILE_CAPABILITY_BUNDLES[DEFAULT_PROFILE])
-    overrides = dict(explicit_overrides or {})
+    overrides = dict(explicit_overrides) if explicit_overrides is not None else {}
     activations: list[dict[str, Any]] = []
 
     # 1. adhoc_interceptor (top-level + smartscripts mirror)
@@ -395,16 +407,35 @@ def _collect_opt_in_suggestions(
 
 def format_capability_migration_summary(report: Mapping[str, Any]) -> str:
     """Format a crisp plain-English summary of what was activated vs. optional."""
+    if not isinstance(report, Mapping):
+        report = {}
     profile = str(report.get("profile") or DEFAULT_PROFILE)
-    activated = report.get("activated") or []
-    needs_opt_in = report.get("needs_opt_in") or []
+    raw_activated = report.get("activated")
+    activated = (
+        raw_activated
+        if isinstance(raw_activated, Sequence) and not isinstance(raw_activated, (str, bytes))
+        else []
+    )
+    raw_needs_opt_in = report.get("needs_opt_in")
+    needs_opt_in = (
+        raw_needs_opt_in
+        if isinstance(raw_needs_opt_in, Sequence) and not isinstance(raw_needs_opt_in, (str, bytes))
+        else []
+    )
     dry_run = bool(report.get("dry_run", False))
 
     lines: list[str] = []
     prefix = "[dry-run] " if dry_run else ""
     if activated:
-        labels = ", ".join(str(item.get("label") or item.get("capability")) for item in activated)
-        lines.append(f"{prefix}Profile capabilities activated ({profile}): {labels}")
+        labels = ", ".join(
+            str(item.get("label") or item.get("capability"))
+            for item in activated
+            if isinstance(item, Mapping) and (item.get("label") or item.get("capability"))
+        )
+        if labels:
+            lines.append(f"{prefix}Profile capabilities activated ({profile}): {labels}")
+        else:
+            lines.append(f"{prefix}Profile capabilities ({profile}): already up to date.")
     else:
         lines.append(f"{prefix}Profile capabilities ({profile}): already up to date.")
 
@@ -433,7 +464,35 @@ def run_non_destructive_capability_migration(
     safe ``$0`` local capabilities when standing ``unlock-all`` consent is granted)
     while respecting explicit user ``deny`` opt-outs, and returns a plain-English report.
     """
+    if not isinstance(repo_root, (str, Path)) or not str(repo_root).strip():
+        err = (
+            f"repo_root must be a non-empty str or Path, got {type(repo_root).__name__}"
+            if not isinstance(repo_root, (str, Path))
+            else "repo_root must be a non-empty directory path"
+        )
+        return {
+            "ok": False,
+            "changed": False,
+            "dry_run": bool(dry_run),
+            "profile": DEFAULT_PROFILE,
+            "activated": [],
+            "needs_opt_in": [],
+            "error": err,
+            "summary": f"Capability migration aborted (fail-closed): {err}",
+        }
     root = Path(repo_root).expanduser().resolve()
+    if not root.is_dir():
+        err = f"repo_root does not exist or is not a directory: {root}"
+        return {
+            "ok": False,
+            "changed": False,
+            "dry_run": bool(dry_run),
+            "profile": DEFAULT_PROFILE,
+            "activated": [],
+            "needs_opt_in": [],
+            "error": err,
+            "summary": f"Capability migration aborted (fail-closed): {err}",
+        }
     cfg_path = root / ".ops" / "fractalpus.json"
     if not cfg_path.is_file():
         return {

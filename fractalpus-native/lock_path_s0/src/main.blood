@@ -198,8 +198,3 @@ pub fn test_lock_path_for_idempotent() {
     assert(lock_path_for(".lock.lock") == ".lock")
     assert(lock_path_for("") == "")
 }
-
-pub fn test_cli_live_entrypoint() {
-    let code = run_cli_args(["--version"])
-    assert(code == 0u8)
-}

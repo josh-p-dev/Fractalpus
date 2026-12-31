@@ -253,6 +253,8 @@ class PIDTierConfig:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PIDTierConfig:
+        if not isinstance(data, Mapping):
+            raise ValueError("PIDTierConfig data must be a mapping")
         return cls(
             alpha_target=data["alpha_target"],
             eta=data["eta"],
@@ -471,7 +473,10 @@ class ConformalPIDController:
         escalate_threshold = float(state.q)
         act_threshold = float(max(cfg.q_min, state.q - band))
 
-        if jev_status in FAIL_CLOSED_JEV_STATUSES:
+        if not isinstance(jev_status, str):
+            action = "escalate"
+            reason = "invalid_jev_status"
+        elif jev_status in FAIL_CLOSED_JEV_STATUSES:
             action = "escalate"
             reason = f"jev_status_{jev_status}"
         elif not score_valid:
@@ -787,6 +792,8 @@ class ConformalPIDController:
         """Reconstruct a controller from a serialized dict with strict validation."""
         if not isinstance(data, Mapping):
             raise ValueError("data must be a mapping")
+        if "default_config" not in data:
+            raise ValueError("default_config is required")
         default_cfg = PIDTierConfig.from_dict(data["default_config"])
         tiers_raw = data.get("tiers")
         if not isinstance(tiers_raw, Mapping):
@@ -797,12 +804,18 @@ class ConformalPIDController:
         ):
             raise ValueError("risk_tiers must be a list or tuple of tier names")
         risk_tiers = tuple(raw_risk_tiers)
+        if len(risk_tiers) != len(set(risk_tiers)):
+            raise ValueError("risk_tiers must not contain duplicates")
         if set(tiers_raw.keys()) != set(risk_tiers):
             raise ValueError("tiers keys must match risk_tiers exactly")
         tier_configs: dict[str, PIDTierConfig] = {}
         for tier, tdata in tiers_raw.items():
             if not isinstance(tdata, Mapping):
                 raise ValueError(f"tiers[{tier!r}] must be a mapping")
+            if "config" not in tdata:
+                raise ValueError(f"tiers[{tier!r}].config is required")
+            if "q" not in tdata:
+                raise ValueError(f"tiers[{tier!r}].q is required")
             tier_configs[tier] = PIDTierConfig.from_dict(tdata["config"])
         ctrl = cls(
             default_config=default_cfg,
@@ -868,6 +881,15 @@ class ConformalPIDController:
                 raise ValueError(
                     f"tiers[{tier!r}].history length {len(raw_hist)} exceeds "
                     f"step_count {step_count}"
+                )
+            if total_err > step_count + 1e-9:
+                raise ValueError(
+                    f"tiers[{tier!r}].total_err={total_err} exceeds step_count={step_count}"
+                )
+            if total_loss > step_count * cfg.max_loss + 1e-9:
+                raise ValueError(
+                    f"tiers[{tier!r}].total_loss={total_loss} exceeds "
+                    f"step_count * max_loss={step_count * cfg.max_loss}"
                 )
             if step_count == 0 and (
                 len(raw_hist) != 0

@@ -292,6 +292,9 @@ class BettingMartingaleEProcess:
     def from_dict(cls, data: Mapping[str, Any]) -> BettingMartingaleEProcess:
         if not isinstance(data, Mapping):
             raise ValueError("data must be a mapping")
+        for req_key in ("mu_0", "alpha", "max_bet_fraction"):
+            if req_key not in data:
+                raise ValueError(f"{req_key} is required")
         two_sided = data.get("two_sided", False)
         if not isinstance(two_sided, bool):
             raise ValueError(f"two_sided must be a bool, got {two_sided!r}")
@@ -630,6 +633,10 @@ class EBHWaveFDRSelector:
         if not isinstance(grouped_e_values, Mapping):
             raise ValueError(
                 "grouped_e_values must be a mapping of candidate_id -> sequence of e-values"
+            )
+        if weights is not None and not isinstance(weights, Mapping):
+            raise ValueError(
+                "weights must be a mapping of candidate_id -> sequence of weights"
             )
         merged: dict[str, float] = {}
         for cid, evs in grouped_e_values.items():

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import os
 import re
 import subprocess
@@ -17,6 +18,15 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+
+def _is_finite_number(val: Any) -> bool:
+    """Return True iff val is a real int/float (not bool) and finite."""
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -282,6 +292,8 @@ def _scan_graveyard(
         return
     records = read_jsonl_safe(gy_path)
     for idx, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            continue
         status = str(rec.get("status") or "").strip().lower()
         if status in {"retired", "archived", "deleted"}:
             continue
@@ -326,6 +338,8 @@ def _load_smartscript_last_receipt(ops_dir: Path) -> dict[str, datetime]:
     if not receipts_path.is_file():
         return last_seen
     for rec in read_jsonl_safe(receipts_path):
+        if not isinstance(rec, dict):
+            continue
         script_id = str(
             rec.get("script_id")
             or rec.get("smartscript_id")
@@ -353,7 +367,10 @@ def _load_smartscript_last_receipt(ops_dir: Path) -> dict[str, datetime]:
 
 def _read_json_dict(path: Path) -> dict[str, Any]:
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        loaded = json.loads(
+            path.read_text(encoding="utf-8", errors="replace"),
+            parse_constant=_reject_non_finite_constant,
+        )
         if isinstance(loaded, dict):
             return loaded
     except (OSError, ValueError, TypeError):
@@ -484,6 +501,8 @@ def audit_retirements(
     patch_out_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Audit expired rules, graveyard entries, and stale SmartScripts."""
+    if not _is_finite_number(stale_days) or float(stale_days) < 0:
+        raise ValueError(f"invalid stale_days: {stale_days!r}")
     repo_path = Path(repo_root)
     ops_path = Path(ops_dir)
     queue_path, patches_dir = _validate_output_paths(repo_path, ops_path, patch_out_dir)
@@ -610,6 +629,12 @@ def _run_negative_control_canary(
     canary_timeout_seconds: float,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Execute or evaluate a negative-control S0 gate canary fail-closed."""
+    if not _is_finite_number(canary_timeout_seconds) or float(canary_timeout_seconds) <= 0:
+        return (
+            False,
+            "invalid_canary_timeout",
+            {"canary_timeout_seconds": repr(canary_timeout_seconds)},
+        )
     if negative_control_canary is None and not canary_command:
         return False, "negative_control_canary_missing", {}
 
@@ -779,6 +804,21 @@ def execute_verified_rule_retirement(
             "schema_version": "1.0",
             "retired": False,
             "reason": "rule_selector_missing",
+            "target": rel_target,
+            "superseding_gate": superseding_gate,
+            "canary_verified": True,
+            "canary_detail": canary_detail,
+            "removed_lines": [],
+            "removed_count": 0,
+            "dry_run": bool(dry_run),
+            "ts_utc": ts_utc,
+        }
+
+    if line_number is not None and (isinstance(line_number, bool) or not isinstance(line_number, int) or line_number <= 0):
+        return {
+            "schema_version": "1.0",
+            "retired": False,
+            "reason": "invalid_line_number",
             "target": rel_target,
             "superseding_gate": superseding_gate,
             "canary_verified": True,

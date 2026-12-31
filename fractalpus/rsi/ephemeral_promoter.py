@@ -55,6 +55,7 @@ _POSIX_USER_PATH_RE = re.compile(
 )
 
 _SNAKE_NON_ALNUM_RE = re.compile(r"[^a-zA-Z0-9]+")
+_HEX_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def _emit_rsi_decision_effect(
@@ -503,6 +504,143 @@ def propose_helper_promotion(
     }
 
 
+def verify_receipt_integrity(receipt: EphemeralHelperReceipt) -> tuple[bool, tuple[str, ...]]:
+    """Fail-closed integrity check for an :class:`EphemeralHelperReceipt`."""
+    reasons: list[str] = []
+    if not isinstance(receipt, EphemeralHelperReceipt):
+        return False, ("invalid_receipt_type",)
+    if not _HEX_SHA256_RE.match(receipt.content_sha256):
+        reasons.append("invalid_content_sha256")
+    if _is_unsafe_relpath(receipt.helper_path):
+        reasons.append("unsafe_helper_path")
+    if scan_for_leaks(receipt.helper_path):
+        reasons.append("host_path_leak_in_helper_path")
+    if scan_for_leaks(receipt.command_summary):
+        reasons.append("leak_in_command_summary")
+    return len(reasons) == 0, tuple(reasons)
+
+
+def create_promotion_snapshot(
+    repo_root: Path | str,
+    target_relpath: str,
+) -> dict[str, Any]:
+    """Capture pre-promotion state for *target_relpath* so rollback can restore it."""
+    raw_target = str(target_relpath).strip()
+    if _is_unsafe_relpath(raw_target):
+        raise ValueError(f"unsafe_target_path:{raw_target}")
+    norm_target = normalize_repo_relpath(raw_target, repo_root=repo_root)
+    if not _is_allowlisted_target(norm_target):
+        raise ValueError(f"target_outside_allowlist:{norm_target}")
+
+    root = Path(repo_root).resolve()
+    dest = (root / norm_target).resolve()
+    if root not in dest.parents:
+        raise ValueError(f"target_escapes_repo_root:{norm_target}")
+
+    existed = dest.exists()
+    content_bytes = dest.read_bytes() if existed else b""
+    content_sha = hashlib.sha256(content_bytes).hexdigest() if existed else None
+    return {
+        "target_relpath": norm_target,
+        "existed": existed,
+        "content_utf8": content_bytes.decode("utf-8") if existed else None,
+        "content_sha256": content_sha,
+    }
+
+
+def rollback_promotion_snapshot(
+    repo_root: Path | str,
+    snapshot: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Fail-closed restore of *target_relpath* from a verified pre-promotion snapshot."""
+    if not isinstance(snapshot, Mapping):
+        raise ValueError("invalid_snapshot: must be a mapping")
+    raw_target = snapshot.get("target_relpath")
+    if not isinstance(raw_target, str) or _is_unsafe_relpath(raw_target.strip()):
+        raise ValueError(f"invalid_snapshot_target_path:{raw_target!r}")
+    norm_target = normalize_repo_relpath(raw_target.strip(), repo_root=repo_root)
+    if not _is_allowlisted_target(norm_target):
+        raise ValueError(f"snapshot_target_outside_allowlist:{norm_target}")
+    existed = snapshot.get("existed")
+    if not isinstance(existed, bool):
+        raise ValueError("invalid_snapshot_existed_flag")
+
+    root = Path(repo_root).resolve()
+    dest = (root / norm_target).resolve()
+    if root not in dest.parents:
+        raise ValueError(f"snapshot_target_escapes_repo_root:{norm_target}")
+
+    if existed:
+        raw_content = snapshot.get("content_utf8")
+        recorded_sha = snapshot.get("content_sha256")
+        if not isinstance(raw_content, str) or not isinstance(recorded_sha, str):
+            raise ValueError("invalid_snapshot_content_or_digest")
+        if not _HEX_SHA256_RE.match(recorded_sha):
+            raise ValueError("invalid_snapshot_sha256_format")
+        encoded = raw_content.encode("utf-8")
+        actual_sha = hashlib.sha256(encoded).hexdigest()
+        if actual_sha.lower() != recorded_sha.lower():
+            raise ValueError("snapshot_digest_mismatch")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(encoded)
+        return {"restored": True, "removed": False, "target_relpath": norm_target}
+
+    if dest.exists():
+        dest.unlink()
+    return {"restored": True, "removed": True, "target_relpath": norm_target}
+
+
+def apply_helper_promotion_with_rollback(
+    repo_root: Path | str,
+    ops_dir: Path | str,
+    *,
+    target_relpath: str,
+    helper_content: str,
+    receipt: EphemeralHelperReceipt,
+    post_write_hook: Any = None,
+) -> dict[str, Any]:
+    """Promote *helper_content* to *target_relpath* with fail-closed snapshot rollback."""
+    ok, reasons = verify_receipt_integrity(receipt)
+    if not ok:
+        raise ValueError(f"invalid_promotion_receipt:{','.join(reasons)}")
+    if not isinstance(helper_content, str) or not helper_content.strip():
+        raise ValueError("empty_helper_content")
+    leak_reasons = scan_for_leaks(helper_content)
+    if leak_reasons:
+        raise ValueError(f"leak_detected:{','.join(leak_reasons)}")
+    actual_sha = hashlib.sha256(helper_content.encode("utf-8")).hexdigest()
+    if actual_sha.lower() != receipt.content_sha256.lower():
+        raise ValueError("receipt_content_sha256_mismatch")
+
+    snapshot = create_promotion_snapshot(repo_root, target_relpath)
+    norm_target = snapshot["target_relpath"]
+    check_path_immutable(norm_target, repo_root=repo_root, ops_dir=ops_dir)
+    assert_mutation_allowed(
+        [norm_target],
+        diff_text=helper_content,
+        repo_root=repo_root,
+        ops_dir=ops_dir,
+    )
+
+    root = Path(repo_root).resolve()
+    dest = (root / norm_target).resolve()
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(helper_content.encode("utf-8"))
+        if post_write_hook is not None:
+            post_write_hook(dest)
+    except Exception:
+        rollback_promotion_snapshot(repo_root, snapshot)
+        raise
+
+    return {
+        "promoted": True,
+        "target_relpath": norm_target,
+        "content_sha256": actual_sha,
+        "snapshot": snapshot,
+    }
+
+
 __all__ = [
     "ALLOWLISTED_CORE_DIRS",
     "DEFAULT_PROMOTION_TARGET_DIR",
@@ -510,11 +648,15 @@ __all__ = [
     "EphemeralHelperReceipt",
     "IMMUTABLE_RAIL_EXIT_CODE",
     "ImmutableRailViolation",
+    "apply_helper_promotion_with_rollback",
     "compute_proposed_target_path",
+    "create_promotion_snapshot",
     "default_receipts_path",
     "detect_promotable_helpers",
     "load_helper_receipts",
     "propose_helper_promotion",
     "record_helper_receipt",
+    "rollback_promotion_snapshot",
     "scan_for_leaks",
+    "verify_receipt_integrity",
 ]

@@ -1,0 +1,6 @@
+Package {
+    name: "receipt_hmac_s0"
+    version: "0.1.0"
+    entry: "receipt_hmac_s0.main"
+    caps: [.Env, .Fs, .Stdio]
+}

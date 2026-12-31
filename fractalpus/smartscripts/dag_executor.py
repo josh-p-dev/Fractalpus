@@ -21,6 +21,7 @@ import importlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -2971,7 +2972,9 @@ def execute_step(runtime: Any, step: Any, resolved_params: dict[str, Any], conte
     if not ok:
         return {"step_index": step.step_index, "step_kind": step.step_kind, "action": step.action, "exit_code": 1, "stdout": "", "stderr": reason, "outputs": {}, "latency_ms": 0.0, "tokens_used": 0, "succeeded": False, "attempts": 0, "error_message": f"unsafe step: {reason}"}
 
-    max_retries, backoff_s = max(0, int(step.retry_max)), max(0.0, float(step.retry_backoff_s))
+    max_retries = max(0, int(step.retry_max))
+    raw_backoff = float(step.retry_backoff_s)
+    backoff_s = max(0.0, raw_backoff) if math.isfinite(raw_backoff) else 0.0
     t_start, last_result, attempts = time.perf_counter(), {}, 0
     for attempt_idx in range(max_retries + 1):
         if health_target is not None:

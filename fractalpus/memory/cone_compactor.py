@@ -554,6 +554,21 @@ def compact_cone_records(
     structured :class:`CompactionReceipt`.
     """
     resolved_now: datetime | float | str | None = now_utc if now_utc is not None else now_ts
+    if not scars and not pheromones:
+        return ConeRecordsCompaction(
+            scars=[],
+            pheromones=[],
+            scars_deduped=0,
+            pheromones_deduped=0,
+            receipt=CompactionReceipt(
+                input_entries=0,
+                output_entries=0,
+                expired_pruned=0,
+                deduped=0,
+                estimated_tokens_saved=0,
+                critical_retained=0,
+            ),
+        )
     input_scars = [dict(s) for s in scars]
     input_pheromones = [dict(p) for p in pheromones]
     input_entries = len(input_scars) + len(input_pheromones)

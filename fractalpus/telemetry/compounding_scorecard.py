@@ -1148,6 +1148,10 @@ def format_compounding_blood_digest_markdown(digest: dict[str, Any]) -> str:
         ),
         f"- Active native hit rate: {_fmt_opt(blood_s0.get('active_native_hit_rate'))}",
         (
+            f"- Python fallback ratio: {_fmt_opt(blood_s0.get('python_fallback_ratio'))} "
+            f"({blood_s0.get('fallback_ratio_status', 'unmeasured')})"
+        ),
+        (
             f"- Ledger present: {blood_s0.get('ledger_present', False)} | "
             f"Terminal events: {blood_s0.get('terminal_event_count', 0)} | "
             f"Gate passed: {blood_s0.get('gate_passed', False)}"

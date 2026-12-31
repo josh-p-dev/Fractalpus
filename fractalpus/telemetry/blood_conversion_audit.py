@@ -565,6 +565,16 @@ def audit_blood_conversion(
     active_native_crates = sum(1 for c in crates if c["native_cutover_status"] == "active_native")
     degraded_crates = sum(1 for c in crates if c["native_cutover_status"] == "degraded")
 
+    total_calls = sum(int(m["total_calls"]) for m in domains.values())
+    total_native_calls = sum(int(m["native_calls"]) for m in domains.values())
+    total_fallback_calls = sum(int(m["fallback_calls"]) for m in domains.values())
+    if ledger_present and total_calls > 0:
+        python_fallback_ratio: float | None = round(total_fallback_calls / total_calls, 4)
+        fallback_ratio_status = "measured"
+    else:
+        python_fallback_ratio = None
+        fallback_ratio_status = "unmeasured"
+
     return {
         "schema_version": "1.0",
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -579,6 +589,11 @@ def audit_blood_conversion(
             "active_native_crates": active_native_crates,
             "degraded_crates": degraded_crates,
             "compilation_coverage_ratio": round(compiled_crates / total_crates, 4) if total_crates else 0.0,
+            "total_calls": total_calls,
+            "total_native_calls": total_native_calls,
+            "total_fallback_calls": total_fallback_calls,
+            "python_fallback_ratio": python_fallback_ratio,
+            "fallback_ratio_status": fallback_ratio_status,
         },
         "crates": crates,
         "domains": domains,
@@ -691,16 +706,22 @@ def summarize_blood_s0_conversion(audit_report: Mapping[str, Any]) -> dict[str, 
     )
 
     total_native_calls = 0
+    total_fallback_calls = 0
     total_calls = 0
     for metrics in domains.values():
         if not isinstance(metrics, Mapping):
             continue
         total_native_calls += int(metrics.get("native_calls") or 0)
+        total_fallback_calls += int(metrics.get("fallback_calls") or 0)
         total_calls += int(metrics.get("total_calls") or 0)
 
     active_native_hit_rate: float | None = (
         round(total_native_calls / total_calls, 4) if total_calls > 0 else None
     )
+    python_fallback_ratio: float | None = (
+        round(total_fallback_calls / total_calls, 4) if total_calls > 0 else None
+    )
+    fallback_ratio_status = "measured" if total_calls > 0 else "unmeasured"
 
     ledger_present = bool(audit_report.get("ledger_present", False))
     terminal_event_count = int(audit_report.get("terminal_event_count", 0) or 0)
@@ -722,6 +743,11 @@ def summarize_blood_s0_conversion(audit_report: Mapping[str, Any]) -> dict[str, 
         "degraded_crates": degraded_crates,
         "compilation_coverage_ratio": compilation_coverage_ratio,
         "active_native_hit_rate": active_native_hit_rate,
+        "python_fallback_ratio": python_fallback_ratio,
+        "fallback_ratio_status": fallback_ratio_status,
+        "total_calls": total_calls,
+        "total_native_calls": total_native_calls,
+        "total_fallback_calls": total_fallback_calls,
         "ledger_present": ledger_present,
         "terminal_event_count": terminal_event_count,
         "gate_passed": gate_passed,

@@ -15,6 +15,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.desktop_pool.native_wasapi_meter_bridge import (
+    validate_meters as _validate_wasapi_meters,
+)
+
 _DESKTOP_1_ALIASES = frozenset(
     {
         "desktop-1",
@@ -441,6 +445,26 @@ class DesktopPoolTelemetryGuard:
             "seats": [seat.to_dict() for seat in seats],
             "human_yield_receipts": [ev.to_dict() for ev in yield_events],
         }
+
+    def validate_audio_meters(
+        self,
+        *,
+        now_ms: int,
+        stale_after_ms: int = 1000,
+        noise_floor: float = 0.005,
+        target_pids: list[int] | None = None,
+        samples: list[dict[str, Any]] | None = None,
+        force_python: bool = False,
+    ) -> dict[str, Any]:
+        """Validate per-process WASAPI audio-meter snapshots via ``wasapi_meter_s0``."""
+        return _validate_wasapi_meters(
+            now_ms=now_ms,
+            stale_after_ms=stale_after_ms,
+            noise_floor=noise_floor,
+            target_pids=target_pids,
+            samples=samples,
+            force_python=force_python,
+        )
 
     def render_plain_english_summary(self) -> str:
         """Render a concise plain-English operator summary for a watchable mosaic dashboard."""

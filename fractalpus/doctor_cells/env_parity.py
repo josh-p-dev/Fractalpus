@@ -5,8 +5,10 @@ Pure Python 3.10+ stdlib only (``python -I`` safe, zero external dependencies).
 
 from __future__ import annotations
 
-from pathlib import Path
 import re
+import shutil
+import subprocess
+from pathlib import Path
 from typing import Any
 
 from ._common import (
@@ -22,6 +24,7 @@ from ._common import (
     _resolve_ops_dir,
     _sha256_file,
     _utc_now,
+    windows_silent_subprocess_kwargs,
 )
 
 _PYPROJECT_VER_RE = re.compile(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']')
@@ -363,9 +366,141 @@ def _check_parity_ops_lock_json(repo_root: Path, ctx: dict[str, Any]) -> dict[st
     )
 
 
+_METADATA_VER_RE = re.compile(r"(?m)^Version:\s*(\S+)\s*$")
+_CLI_VER_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:[+-][0-9A-Za-z.-]+)?)\b")
+
+
+def _read_dist_info_version(venv_dir: Path) -> str | None:
+    """Read fractalpus version from dist-info/METADATA inside a venv directory."""
+    candidates = [
+        venv_dir / "Lib" / "site-packages",
+    ]
+    lib_dir = venv_dir / "lib"
+    if lib_dir.is_dir():
+        try:
+            for child in sorted(lib_dir.iterdir()):
+                sp = child / "site-packages"
+                if sp.is_dir():
+                    candidates.append(sp)
+        except OSError:
+            pass
+    for sp in candidates:
+        if not sp.is_dir():
+            continue
+        try:
+            for entry in sorted(sp.iterdir()):
+                if entry.is_dir() and entry.name.lower().startswith("fractalpus-") and entry.name.endswith(".dist-info"):
+                    meta = entry / "METADATA"
+                    if meta.is_file():
+                        text, err = _read_text_cached(meta, encoding="utf-8")
+                        if not err and text is not None:
+                            m = _METADATA_VER_RE.search(text)
+                            if m is not None:
+                                return m.group(1).strip()
+        except OSError:
+            continue
+    return None
+
+
+def _read_shim_version(shim_path: Path) -> str | None:
+    """Read fractalpus version from a PATH shim without hanging."""
+    # First check if the shim lives inside a venv (Scripts/ or bin/).
+    parent = shim_path.parent
+    if parent.name.lower() in ("scripts", "bin"):
+        ver = _read_dist_info_version(parent.parent)
+        if ver:
+            return ver
+    # Fallback: short-timeout `--version` probe with silent Windows flags.
+    try:
+        proc = subprocess.run(
+            [str(shim_path), "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = f"{proc.stdout or ''} {proc.stderr or ''}".strip()
+    m = _CLI_VER_RE.search(out)
+    return m.group(1) if m is not None else None
+
+
+def _read_plugin_version(plugins_dir: Path) -> tuple[str | None, str | None]:
+    """Read fractalpus version from plugin manifest JSON files."""
+    for rel in _MANIFEST_RELS:
+        p = plugins_dir / rel
+        if p.is_file():
+            data, err = _read_json(p)
+            if not err and isinstance(data, dict) and isinstance(data.get("version"), str):
+                ver = data["version"].strip()
+                if ver:
+                    return ver, rel
+    return None, None
+
+
+def _check_parity_multipython_version(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "parity.multipython_version"
+    versions: dict[str, str] = {}
+
+    # 1. Project venvs under repo_root.
+    for venv_name in (".venv", "venv"):
+        venv_dir = repo_root / venv_name
+        if venv_dir.is_dir():
+            ver = _read_dist_info_version(venv_dir)
+            if ver:
+                versions[f"venv:{venv_name}"] = ver
+
+    # 2. PATH shim (`fractalpus`).
+    shim = shutil.which("fractalpus")
+    if shim:
+        shim_ver = _read_shim_version(Path(shim))
+        if shim_ver:
+            versions[f"path:{shim}"] = shim_ver
+
+    # 3. Plugin install directory.
+    plugins_dir: Path | None = ctx.get("plugins_dir")
+    if isinstance(plugins_dir, Path) and plugins_dir.is_dir():
+        plug_ver, plug_rel = _read_plugin_version(plugins_dir)
+        if plug_ver and plug_rel:
+            versions[f"plugin:{plug_rel}"] = plug_ver
+
+    unique = sorted(set(versions.values()))
+    if len(versions) <= 1 or len(unique) == 1:
+        symptom = (
+            f"Multi-Python fractalpus version parity ok ({unique[0]} across {len(versions)} source(s))."
+            if unique
+            else "Multi-Python fractalpus version parity skipped/ok (no installs detected)."
+        )
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="ok",
+            symptom=symptom,
+            evidence={"versions": versions, "unique_versions": unique},
+        )
+
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="warn",
+        fixable=False,
+        symptom=f"Multi-Python fractalpus version mismatch across {len(versions)} sources: {unique}",
+        root_cause="Different fractalpus versions are installed across venv, PATH shim, and/or plugin directory.",
+        evidence={"versions": versions, "unique_versions": unique},
+        remediation="fractalpus upgrade",
+    )
+
+
 CELL_CHECKS = {
     "parity.release_semver": _check_parity_release_semver,
     "parity.live_runtime_plugin": _check_parity_live_runtime_plugin,
     "parity.plugin_root_order": _check_parity_plugin_root_order,
     "parity.ops_lock_json": _check_parity_ops_lock_json,
+    "parity.multipython_version": _check_parity_multipython_version,
 }

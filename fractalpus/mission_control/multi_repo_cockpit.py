@@ -44,11 +44,29 @@ _INTERNAL_KV_RE = re.compile(
 _LANE_TAG_RE = re.compile(r"\[L[0-3][^\]]*\]")
 _WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|,;)]+")
 _POSIX_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home)/[^\s\"'<>|,;)]+")
+_TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])~/[^\s\"'<>|,;)]+")
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _compute_age_seconds(iso_ts: Any, *, now_utc: datetime | None = None) -> float | None:
+    """Return non-negative age in seconds for an ISO-8601 UTC timestamp, or ``None``."""
+    raw = str(iso_ts or "").strip()
+    if not raw:
+        return None
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    ref = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    age_s = (ref - parsed.astimezone(timezone.utc)).total_seconds()
+    return round(max(0.0, age_s), 2)
 
 
 def _normalize_path_key(path: Path | str) -> str:
@@ -64,6 +82,7 @@ def _sanitize_text(text: Any) -> str:
     cleaned = _LANE_TAG_RE.sub("", cleaned)
     cleaned = _WIN_PATH_RE.sub("", cleaned)
     cleaned = _POSIX_HOME_PATH_RE.sub("", cleaned)
+    cleaned = _TILDE_PATH_RE.sub("", cleaned)
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip(" ,;:-")
     return cleaned
 
@@ -80,9 +99,9 @@ def _safe_nonneg_int(value: Any) -> int | None:
 
 def _try_load_json_with_error(path: Path) -> tuple[Any | None, str | None]:
     """Read JSON from ``path`` distinguishing missing from unreadable/malformed."""
-    if not path.is_file():
-        return None, None
     try:
+        if not path.is_file():
+            return None, None
         raw = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         return None, f"unreadable {path.name}: {exc.__class__.__name__}"
@@ -361,7 +380,37 @@ def _collect_workspace_status(
     include_prs: bool,
 ) -> dict[str, Any]:
     repo_name = repo_root.name or str(repo_root)
-    if not repo_root.is_dir():
+    try:
+        repo_exists = repo_root.is_dir()
+    except OSError as exc:
+        repo_exists = False
+        alert = _make_alert(
+            "workspace",
+            "Repository directory is unreachable",
+            severity="critical",
+            detail=f"unreachable directory ({exc.__class__.__name__}): {repo_root}",
+        )
+        return {
+            "repo_name": repo_name,
+            "repo_root": str(repo_root),
+            "exists": False,
+            "ops_initialized": False,
+            "status": "degraded",
+            "hub_status": str(hub_meta.get("status") or "offline"),
+            "active_waves": 0,
+            "active_shifts": 0,
+            "active_shift_ids": [],
+            "total_shifts": 0,
+            "open_prs": 0,
+            "queued_prs": 0,
+            "pr_source": "none",
+            "tick_count": int(hub_meta.get("tick_count") or 0),
+            "tick_latency_ms": None,
+            "last_tick_utc": "",
+            "last_tick_age_s": None,
+            "degraded_organ_alerts": [alert],
+        }
+    if not repo_exists:
         alert = _make_alert(
             "workspace",
             "Repository directory is offline or missing",
@@ -384,11 +433,16 @@ def _collect_workspace_status(
             "pr_source": "none",
             "tick_count": int(hub_meta.get("tick_count") or 0),
             "tick_latency_ms": None,
+            "last_tick_utc": "",
+            "last_tick_age_s": None,
             "degraded_organ_alerts": [alert],
         }
 
     ops_dir = _prefer_local_ops_dir(repo_root)
-    ops_initialized = ops_dir.is_dir()
+    try:
+        ops_initialized = ops_dir.is_dir()
+    except OSError:
+        ops_initialized = False
 
     daemon_state, daemon_error = (
         _try_load_json_with_error(ops_dir / "autopilot_daemon.json")
@@ -449,6 +503,8 @@ def _collect_workspace_status(
     status = "degraded" if alerts else "healthy"
     raw_tick_count = autopilot_health.get("tick_count")
     tick_count = int(raw_tick_count) if isinstance(raw_tick_count, int) and raw_tick_count > 0 else int(hub_meta.get("tick_count") or 0)
+    last_tick_utc = str(autopilot_health.get("last_tick_utc") or hub_meta.get("last_tick_utc") or "").strip()
+    last_tick_age_s = _compute_age_seconds(last_tick_utc)
 
     return {
         "repo_name": repo_name,
@@ -466,6 +522,8 @@ def _collect_workspace_status(
         "pr_source": pr_source,
         "tick_count": tick_count,
         "tick_latency_ms": autopilot_health.get("tick_latency_ms"),
+        "last_tick_utc": last_tick_utc,
+        "last_tick_age_s": last_tick_age_s,
         "degraded_organ_alerts": alerts,
     }
 
@@ -490,6 +548,16 @@ def collect_multi_repo_cockpit(
 
     healthy_repos = sum(1 for r in repos if r["status"] == "healthy")
     degraded_repos = sum(1 for r in repos if r["status"] != "healthy")
+    latencies = [
+        float(r["tick_latency_ms"])
+        for r in repos
+        if isinstance(r.get("tick_latency_ms"), (int, float)) and not isinstance(r.get("tick_latency_ms"), bool)
+    ]
+    ages = [
+        float(r["last_tick_age_s"])
+        for r in repos
+        if isinstance(r.get("last_tick_age_s"), (int, float)) and not isinstance(r.get("last_tick_age_s"), bool)
+    ]
     totals = {
         "enrolled_repos": len(repos),
         "healthy_repos": healthy_repos,
@@ -499,6 +567,8 @@ def collect_multi_repo_cockpit(
         "open_prs": sum(int(r.get("open_prs") or 0) for r in repos),
         "queued_prs": sum(int(r.get("queued_prs") or 0) for r in repos),
         "degraded_organ_alerts": sum(len(r.get("degraded_organ_alerts") or []) for r in repos),
+        "max_tick_latency_ms": max(latencies) if latencies else None,
+        "max_tick_age_s": max(ages) if ages else None,
     }
 
     return {

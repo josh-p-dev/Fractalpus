@@ -12,6 +12,7 @@ Refuses unsafe/unknown causes and tracked-file mutations fail-closed.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -220,6 +221,93 @@ class AutoHealOutcome:
             "receipt_path": self.receipt_path,
             "error": self.error,
         }
+
+
+def _tail_text(value: Any, *, limit: int = 1000) -> str:
+    """Return a bounded UTF-8 text tail for subprocess stdout/stderr capture."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace")
+    else:
+        text = str(value)
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[-limit:]
+
+
+def _compute_heal_content_hash(diagnosis: DeoptDiagnosis) -> str:
+    """Compute a deterministic content hash for a deopt diagnosis state."""
+    payload = {
+        "skill_id": diagnosis.skill_id,
+        "cause_class": diagnosis.cause_class,
+        "deopt_code": diagnosis.deopt_code,
+        "artifacts": sorted(diagnosis.artifacts),
+        "reason": diagnosis.reason,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _check_heal_cooldown(
+    health: Mapping[str, Any],
+    content_hash: str,
+    *,
+    now_ts: float,
+) -> tuple[bool, float]:
+    """Return ``(active, cooldown_until_ts)`` if ``content_hash`` is in cooldown."""
+    last_hash = str(health.get("last_heal_content_hash") or "")
+    raw_until = health.get("heal_cooldown_until_ts")
+    if last_hash != content_hash or not _is_finite_number(raw_until):
+        return False, 0.0
+    until_ts = float(raw_until)
+    if now_ts < until_ts:
+        return True, until_ts
+    return False, until_ts
+
+
+def _record_heal_failure_cooldown(
+    store_dir: Path,
+    skill_id: str,
+    *,
+    content_hash: str,
+    error: str,
+    cooldown_s: float,
+    now_ts: float,
+    stdout_tail: str = "",
+    stderr_tail: str = "",
+) -> None:
+    """Persist content-hash cooldown metadata on heal failure to break retry loops."""
+    if cooldown_s <= 0.0:
+        return
+    skill_dir = store_dir / skill_id
+    if not skill_dir.is_dir():
+        return
+    with _health_lock(skill_dir):
+        health = _read_state_file(skill_dir / "health.json")
+        same_hash = str(health.get("last_heal_content_hash") or "") == content_hash
+        prev_attempts = health.get("heal_attempt_count")
+        attempt_count = (
+            int(prev_attempts) + 1
+            if same_hash and isinstance(prev_attempts, int) and not isinstance(prev_attempts, bool) and prev_attempts >= 0
+            else 1
+        )
+        health.update(
+            {
+                "skill_id": skill_id,
+                "health_state": "degraded",
+                "degraded": True,
+                "last_heal_content_hash": content_hash,
+                "last_heal_attempt_ts": now_ts,
+                "heal_cooldown_until_ts": now_ts + cooldown_s,
+                "heal_attempt_count": attempt_count,
+                "last_error": _tail_text(error, limit=500),
+                "last_stdout_tail": _tail_text(stdout_tail),
+                "last_stderr_tail": _tail_text(stderr_tail),
+            }
+        )
+        _atomic_write_json(skill_dir / "health.json", health)
 
 
 def _run_git(worktree: Path, args: list[str]) -> tuple[int, str, str]:
@@ -773,6 +861,9 @@ def promote_smartscript_active(
                 "last_healed_utc": now,
                 "healed_by": "deopt_auto_healer",
                 "heal_cause_class": diagnosis.cause_class,
+                "last_heal_content_hash": "",
+                "heal_cooldown_until_ts": 0.0,
+                "heal_attempt_count": 0,
                 "cost_tokens": 0,
             }
         )
@@ -821,8 +912,17 @@ def auto_heal_smartscript(
     repo_root: Path | None = None,
     dry_run: bool = False,
     shadow_checker: ShadowChecker | None = None,
+    cooldown_s: float = 300.0,
+    now_ts: float | None = None,
 ) -> AutoHealOutcome:
     """Run diagnose -> plan -> repair -> shadow-verify -> fail-closed promote."""
+    if not _is_finite_number(cooldown_s) or float(cooldown_s) < 0.0:
+        raise ValueError(f"cooldown_s must be a non-negative finite number, got {cooldown_s!r}")
+    if now_ts is not None and not _is_finite_number(now_ts):
+        raise ValueError(f"now_ts must be a finite number, got {now_ts!r}")
+    cooldown = float(cooldown_s)
+    now = float(time.time() if now_ts is None else now_ts)
+
     skill_dir = store_dir / skill_id
     if not skill_dir.is_dir():
         diag = DeoptDiagnosis(
@@ -837,6 +937,7 @@ def auto_heal_smartscript(
             healed=False,
             promoted=False,
             status="not_found",
+            health_state="degraded",
             diagnosis=diag,
             error=diag.reason,
         )
@@ -847,13 +948,52 @@ def auto_heal_smartscript(
         worktree=worktree,
         repo_root=repo_root,
     )
+    content_hash = _compute_heal_content_hash(diagnosis)
+    if not dry_run and cooldown > 0.0:
+        try:
+            current_health = _read_state_file(skill_dir / "health.json")
+        except (OSError, ValueError):
+            current_health = {}
+        in_cooldown, until_ts = _check_heal_cooldown(current_health, content_hash, now_ts=now)
+        if in_cooldown:
+            return AutoHealOutcome(
+                skill_id=skill_id,
+                healed=False,
+                promoted=False,
+                status="cooldown_skipped",
+                health_state="degraded",
+                diagnosis=diagnosis,
+                shadow_details={
+                    "cooldown_active": True,
+                    "content_hash": content_hash,
+                    "cooldown_until_ts": until_ts,
+                    "stdout_tail": _tail_text(current_health.get("last_stdout_tail")),
+                    "stderr_tail": _tail_text(current_health.get("last_stderr_tail")),
+                },
+                error=(
+                    f"cooldown_active: skipping heal retry for content_hash={content_hash[:12]} "
+                    f"until {until_ts:.1f}"
+                ),
+            )
+
     plan = synthesize_repair_plan(diagnosis, worktree=worktree)
     if plan.refused:
+        if not dry_run:
+            _record_heal_failure_cooldown(
+                store_dir,
+                skill_id,
+                content_hash=content_hash,
+                error=plan.refusal_reason,
+                cooldown_s=cooldown,
+                now_ts=now,
+                stderr_tail=_tail_text(diagnosis.evidence.get("git_error")),
+            )
         return AutoHealOutcome(
             skill_id=skill_id,
             healed=False,
             promoted=False,
             status="rejected_unsafe",
+            health_state="degraded",
             diagnosis=diagnosis,
             repair_plan=plan,
             error=plan.refusal_reason,
@@ -865,6 +1005,7 @@ def auto_heal_smartscript(
             healed=False,
             promoted=False,
             status="dry_run",
+            health_state="degraded",
             diagnosis=diagnosis,
             repair_plan=plan,
         )
@@ -872,11 +1013,21 @@ def auto_heal_smartscript(
     assert worktree is not None
     ok_apply, _applied, apply_err = apply_repair_plan(plan, worktree=worktree)
     if not ok_apply:
+        _record_heal_failure_cooldown(
+            store_dir,
+            skill_id,
+            content_hash=content_hash,
+            error=apply_err,
+            cooldown_s=cooldown,
+            now_ts=now,
+            stderr_tail=_tail_text(apply_err),
+        )
         return AutoHealOutcome(
             skill_id=skill_id,
             healed=False,
             promoted=False,
             status="rejected_unsafe",
+            health_state="degraded",
             diagnosis=diagnosis,
             repair_plan=plan,
             error=apply_err,
@@ -888,16 +1039,37 @@ def auto_heal_smartscript(
         shadow_checker=shadow_checker,
     )
     if not shadow_ok:
+        stdout_tail = _tail_text(shadow_details.get("stdout_tail") or shadow_details.get("stdout"))
+        stderr_tail = _tail_text(
+            shadow_details.get("stderr_tail") or shadow_details.get("stderr") or shadow_details.get("error")
+        )
+        enriched_details = dict(shadow_details)
+        if stdout_tail:
+            enriched_details["stdout_tail"] = stdout_tail
+        if stderr_tail:
+            enriched_details["stderr_tail"] = stderr_tail
+        err_msg = str(shadow_details.get("error") or "Shadow verification failed.")
+        _record_heal_failure_cooldown(
+            store_dir,
+            skill_id,
+            content_hash=content_hash,
+            error=err_msg,
+            cooldown_s=cooldown,
+            now_ts=now,
+            stdout_tail=stdout_tail,
+            stderr_tail=stderr_tail,
+        )
         return AutoHealOutcome(
             skill_id=skill_id,
             healed=False,
             promoted=False,
             status="rejected_shadow_failed",
+            health_state="degraded",
             diagnosis=diagnosis,
             repair_plan=plan,
             shadow_verified=False,
-            shadow_details=shadow_details,
-            error=str(shadow_details.get("error") or "Shadow verification failed."),
+            shadow_details=enriched_details,
+            error=err_msg,
         )
 
     try:
@@ -913,6 +1085,7 @@ def auto_heal_smartscript(
             healed=False,
             promoted=False,
             status="rejected_vetoed",
+            health_state="degraded",
             diagnosis=diagnosis,
             repair_plan=plan,
             shadow_verified=True,
@@ -924,6 +1097,7 @@ def auto_heal_smartscript(
         healed=True,
         promoted=True,
         status="healed",
+        health_state="healthy",
         diagnosis=diagnosis,
         repair_plan=plan,
         shadow_verified=True,

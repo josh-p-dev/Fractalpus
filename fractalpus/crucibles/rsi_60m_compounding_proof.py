@@ -159,23 +159,45 @@ def _read_validated_loop_state(repo_root: Path) -> dict[str, Any] | None:
 def _build_delta_snapshot(
     ledger_summary: Mapping[str, Any] | None,
     *,
-    latency_ms: float = 0.0,
-    token_cost: float = 0.0,
+    latency_ms: float | None = None,
+    token_cost: float | None = None,
 ) -> dict[str, Any]:
     summary = dict(ledger_summary) if isinstance(ledger_summary, Mapping) else {}
     counts_raw = summary.get("counts")
     counts = dict(counts_raw) if isinstance(counts_raw, Mapping) else {}
     per_skill_raw = summary.get("per_skill")
     per_skill = dict(per_skill_raw) if isinstance(per_skill_raw, Mapping) else {}
+    telemetry_raw = summary.get("telemetry")
+    telemetry = dict(telemetry_raw) if isinstance(telemetry_raw, Mapping) else {}
+
+    if latency_ms is None:
+        raw_lat = telemetry.get("mean_latency_ms")
+        resolved_latency_ms = float(raw_lat) if raw_lat is not None else 0.0
+    else:
+        resolved_latency_ms = float(latency_ms)
+
+    if token_cost is None:
+        raw_cost = telemetry.get("mean_token_cost_usd")
+        resolved_token_cost = float(raw_cost) if raw_cost is not None else 0.0
+    else:
+        resolved_token_cost = float(token_cost)
+
+    invoked_count = int(counts.get("invoked", 0) or 0)
+    effective_count = int(counts.get("effective", 0) or 0)
+    effectiveness_rate = (
+        round(effective_count / invoked_count, 6) if invoked_count > 0 else 0.0
+    )
+
     return {
         "denominator_version": _DENOMINATOR_VERSION,
-        "latency_ms": float(latency_ms),
-        "token_cost": float(token_cost),
+        "latency_ms": resolved_latency_ms,
+        "token_cost": resolved_token_cost,
         "capability_effectiveness": {
             "counts": {
-                "invoked": int(counts.get("invoked", 0) or 0),
-                "effective": int(counts.get("effective", 0) or 0),
+                "invoked": invoked_count,
+                "effective": effective_count,
             },
+            "effectiveness_rate": effectiveness_rate,
             "per_skill": per_skill,
         },
         "captured_utc": _utc_now_iso(),

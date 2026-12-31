@@ -56,6 +56,23 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
             f"(default: {DEFAULT_SAMPLE_INTERVAL_SECONDS})."
         ),
     )
+    parser.add_argument(
+        "--broker",
+        action="store_true",
+        help="Run admission check via Cross-Project Live OS Headroom Broker.",
+    )
+    parser.add_argument(
+        "--workspace",
+        type=str,
+        default="",
+        help="Workspace identifier for --broker fair-share evaluation.",
+    )
+    parser.add_argument(
+        "--state-file",
+        type=str,
+        default=None,
+        help="Optional path to shared JSON state file for --broker.",
+    )
 
 
 def register_parser(
@@ -72,6 +89,83 @@ def register_parser(
 
 def cmd_host_governor(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "as_json", False))
+    use_broker = bool(getattr(args, "broker", False))
+    sample_interval = float(
+        getattr(args, "sample_interval", DEFAULT_SAMPLE_INTERVAL_SECONDS)
+    )
+
+    if use_broker:
+        try:
+            from fractalpus.runtime.headroom_broker import CrossProjectHeadroomBroker
+
+            broker = CrossProjectHeadroomBroker(
+                state_file=getattr(args, "state_file", None),
+                sample_interval_seconds=sample_interval,
+            )
+            workspace = str(getattr(args, "workspace", "") or "")
+            decision = broker.request_admission(
+                workspace=workspace,
+                acquire_lease=False,
+            )
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            if as_json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(
+                    f"host-governor error: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+            return 2
+
+        gpu = decision.sample.gpu
+        broker_payload: dict[str, Any] = {
+            "action": decision.action,
+            "admitted": decision.admitted,
+            "retry_after_seconds": decision.retry_after_seconds,
+            "reason": decision.reason,
+            "workspace": decision.workspace,
+            "cpu_pct": decision.sample.cpu_pct,
+            "ram_pct": decision.sample.ram_pct,
+            "ram_available_mb": decision.sample.ram_available_mb,
+            "gpu_utilization_pct": gpu.utilization_pct if gpu is not None else None,
+            "vram_utilization_pct": gpu.vram_utilization_pct if gpu is not None else None,
+            "active_429_count": len(decision.sample.active_429_windows),
+            "active_workspace_leases": decision.active_workspace_leases,
+            "total_active_leases": decision.total_active_leases,
+            "source": decision.sample.source,
+        }
+        if as_json:
+            print(json.dumps(broker_payload, indent=2))
+        else:
+            gpu_text = (
+                f"gpu_utilization_pct={gpu.utilization_pct:.2f}% "
+                f"vram_utilization_pct={gpu.vram_utilization_pct:.2f}% "
+                if gpu is not None
+                else "gpu_utilization_pct=none vram_utilization_pct=none "
+            )
+            print(
+                f"host-governor action={decision.action} admitted={decision.admitted} "
+                f"retry_after_seconds={decision.retry_after_seconds} "
+                f"reason={decision.reason} workspace={decision.workspace!r} "
+                f"cpu_pct={decision.sample.cpu_pct:.2f}% "
+                f"ram_pct={decision.sample.ram_pct:.2f}% "
+                f"ram_available_mb={decision.sample.ram_available_mb:.2f} "
+                f"{gpu_text}"
+                f"active_429_count={len(decision.sample.active_429_windows)} "
+                f"active_workspace_leases={decision.active_workspace_leases} "
+                f"total_active_leases={decision.total_active_leases} "
+                f"source={decision.sample.source}"
+            )
+        return 0 if decision.action == "admit" else 1
+
     try:
         governor = HostSmoothnessGovernor(
             cpu_threshold_pct=float(
@@ -80,13 +174,11 @@ def cmd_host_governor(args: argparse.Namespace) -> int:
             ram_threshold_pct=float(
                 getattr(args, "ram_threshold", DEFAULT_RAM_THRESHOLD_PCT)
             ),
-            sample_interval_seconds=float(
-                getattr(args, "sample_interval", DEFAULT_SAMPLE_INTERVAL_SECONDS)
-            ),
+            sample_interval_seconds=sample_interval,
         )
         snapshot = governor.sample_headroom()
         decision = governor.evaluate_snapshot(snapshot)
-    except Exception as exc:
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
         if as_json:
             print(
                 json.dumps(

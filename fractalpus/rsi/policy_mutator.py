@@ -211,6 +211,15 @@ class PolicySurface(str, Enum):
     BUDGET_PACING = "budget_pacing"
 
 
+def _validate_positive_finite(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+    return fval
+
+
 @dataclass(frozen=True)
 class PolicyProgram:
     """Immutable descriptor for a single executable policy function."""
@@ -268,6 +277,8 @@ class PolicyProgram:
         params: dict[str, float | int | str] = {}
         if isinstance(raw_params, Mapping):
             for k, v in raw_params.items():
+                if isinstance(v, float) and not math.isfinite(v):
+                    raise ValueError(f"Non-finite param '{k}': {v!r}")
                 if isinstance(v, (bool, int, float, str)):
                     params[str(k)] = int(v) if isinstance(v, bool) else v
         parent_raw = data.get("parent_id")
@@ -466,7 +477,7 @@ def check_policy_immutable_rails(
         )
 
     for sym in IMMUTABLE_AST_SYMBOLS:
-        if sym in source_code:
+        if sym in source_code or sym in normalized_source:
             if ImmutableRailViolation is not None:
                 raise ImmutableRailViolation(
                     "NC-RAIL-01",
@@ -1247,8 +1258,7 @@ class PolicyMutator:
         imports from ``SAFE_PURE_MODULES``) while enforcing fail-closed exit-3
         verification before any execution.
         """
-        if timeout_s <= 0:
-            raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+        timeout_s = _validate_positive_finite("timeout_s", timeout_s)
         if check_evolve_block_capability_proof is None or issue_capability_certificate is None:
             raise PermissionError(
                 f"capability_proof unavailable; failing closed (exit {IMMUTABLE_RAIL_EXIT_CODE}): "
@@ -1284,6 +1294,7 @@ class PolicyMutator:
         runner: Callable[..., Any] | None = None,
     ) -> Callable[..., Any]:
         """Validate PC2/PCAA + AST and return a callable executing in an isolated ``-I`` subprocess."""
+        timeout_s = _validate_positive_finite("timeout_s", timeout_s)
         check_policy_immutable_rails(
             program.source_code,
             surface=program.surface,
@@ -1548,8 +1559,7 @@ def _run_certified_scaffold_in_subprocess(
     certificate: Mapping[str, Any] | Any | None = None,
 ) -> Any:
     """Verify PC2/PCAA fail-closed and run a generalized EVOLVE-BLOCK scaffold in ``python -I``."""
-    if timeout_s <= 0:
-        raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+    timeout_s = _validate_positive_finite("timeout_s", timeout_s)
     if check_evolve_block_capability_proof is None or issue_capability_certificate is None:
         raise PermissionError(
             f"capability_proof unavailable; failing closed (exit {IMMUTABLE_RAIL_EXIT_CODE}): "
@@ -1585,8 +1595,7 @@ def run_policy_in_subprocess(
     certificate: Mapping[str, Any] | Any | None = None,
 ) -> Any:
     """Execute *function_name* from *source_code* inside an isolated ``-I`` subprocess."""
-    if timeout_s <= 0:
-        raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+    timeout_s = _validate_positive_finite("timeout_s", timeout_s)
 
     if check_evolve_block_capability_proof is None or issue_capability_certificate is None:
         raise PermissionError(
@@ -1786,6 +1795,10 @@ def _compute_single_dr_weight(
     clip_max: float = 20.0,
 ) -> tuple[float, bool]:
     """Compute clipped importance weight and whether clipping occurred."""
+    clip_min = _validate_positive_finite("clip_min", clip_min)
+    clip_max = _validate_positive_finite("clip_max", clip_max)
+    if clip_max < clip_min:
+        raise ValueError(f"clip_max ({clip_max}) must be >= clip_min ({clip_min})")
     matched = logged_action is None or target_action == logged_action
     if not matched:
         return (0.0, False)
@@ -2016,6 +2029,14 @@ def evaluate_policy_dr_ope(
     no traces carry empirical fields (``reward``/``propensity``/``action`` or
     ``quality_outcome``/``cost_outcome`` + ``propensity``).
     """
+    if (
+        isinstance(min_ess, bool)
+        or not isinstance(min_ess, (int, float))
+        or not math.isfinite(float(min_ess))
+        or float(min_ess) < 0.0
+    ):
+        raise ValueError(f"min_ess must be a non-negative finite number, got {min_ess!r}")
+    min_ess = float(min_ess)
     trace_list = list(traces)
     if not trace_list:
         out: dict[str, Any] = {

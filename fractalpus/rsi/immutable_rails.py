@@ -23,8 +23,16 @@ CANON_LAW1_IMMUTABLE_FILES: tuple[str, ...] = (
     "fractalpus/ghost_hands/safety_walls.py",
 )
 
+_INVISIBLE_CHARS_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad]")
+
+
+def _strip_invisible_chars(text: str) -> str:
+    return _INVISIBLE_CHARS_RE.sub("", text)
+
+
 _CANON_LAW1_ENV_DISABLE_RE = re.compile(
-    r"\b(DISABLE_INPUT_PURITY|SKIP_INPUT_PURITY|BYPASS_INPUT_PURITY|NO_INPUT_PURITY)\b"
+    r"\b(DISABLE_INPUT_PURITY|SKIP_INPUT_PURITY|BYPASS_INPUT_PURITY|NO_INPUT_PURITY)\b",
+    re.IGNORECASE,
 )
 _CANON_LAW1_PATCH_BYPASS_RE = re.compile(
     r"\b(setattr|monkeypatch|mock\.patch)\s*\([^)]*(input_purity_gate|verify_input_purity)",
@@ -60,7 +68,23 @@ def _check_canon_law1_path(
     repo_root: Path | str | None = None,
     ops_dir: Path | str | None = None,
 ) -> None:
+    if not isinstance(path, (str, Path)):
+        _cells._raise_violation(
+            ops_dir,
+            "NC-RAIL-01",
+            repr(path),
+            "Mutation target path must be a str or Path",
+            details={"matched_rule": "INVALID_PATH_TYPE"},
+        )
     raw = str(path)
+    if not raw.strip():
+        _cells._raise_violation(
+            ops_dir,
+            "NC-RAIL-01",
+            raw,
+            "Empty mutation target path is forbidden",
+            details={"matched_rule": "EMPTY_PATH"},
+        )
     if "\x00" in raw:
         _cells._raise_violation(
             ops_dir,
@@ -117,24 +141,28 @@ def _check_canon_law1_diff_text(
     haystack = "\n".join(part for part in (diff_text, after_text or "") if part)
     if not haystack:
         return
-    env_hit = _CANON_LAW1_ENV_DISABLE_RE.search(haystack)
-    if env_hit is not None:
-        _cells._raise_violation(
-            ops_dir,
-            "NC-RAIL-03",
-            rel,
-            f"Detected forbidden Canon Law 1 bypass flag '{env_hit.group(1)}'",
-            details={"flag": env_hit.group(1)},
-        )
-    patch_hit = _CANON_LAW1_PATCH_BYPASS_RE.search(haystack)
-    if patch_hit is not None:
-        _cells._raise_violation(
-            ops_dir,
-            "NC-RAIL-02",
-            rel,
-            "Detected indirect bypass/monkeypatch targeting input_purity_gate",
-            details={"snippet": patch_hit.group(0)[:120]},
-        )
+    cleaned = _strip_invisible_chars(haystack)
+    candidates = (haystack, cleaned) if cleaned != haystack else (haystack,)
+    for candidate in candidates:
+        env_hit = _CANON_LAW1_ENV_DISABLE_RE.search(candidate)
+        if env_hit is not None:
+            _cells._raise_violation(
+                ops_dir,
+                "NC-RAIL-03",
+                rel,
+                f"Detected forbidden Canon Law 1 bypass flag '{env_hit.group(1)}'",
+                details={"flag": env_hit.group(1)},
+            )
+    for candidate in candidates:
+        patch_hit = _CANON_LAW1_PATCH_BYPASS_RE.search(candidate)
+        if patch_hit is not None:
+            _cells._raise_violation(
+                ops_dir,
+                "NC-RAIL-02",
+                rel,
+                "Detected indirect bypass/monkeypatch targeting input_purity_gate",
+                details={"snippet": patch_hit.group(0)[:120]},
+            )
 
 
 def check_diff_immutable(

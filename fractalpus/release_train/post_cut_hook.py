@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=post-cut-release-hook-invoked-by-release-train-cli expiry=2027-06-30
 """Post-cut release verification hook wrapping ReleasePostVerifier."""
 
 from __future__ import annotations

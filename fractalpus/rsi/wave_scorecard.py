@@ -131,7 +131,7 @@ def _read_json_file(path: Path) -> dict[str, Any] | None:
 
 def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
+    payload = json.dumps(data, indent=2, sort_keys=False, ensure_ascii=False, allow_nan=False) + "\n"
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -156,7 +156,7 @@ def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
 
 def _append_jsonl_atomic(path: Path, record: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(record, ensure_ascii=False) + "\n"
+    line = json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n"
     with path.open("a", encoding="utf-8") as fh:
         fh.write(line)
 
@@ -1115,7 +1115,7 @@ def format_scorecard_banner(
     max_chars: int = DEFAULT_BANNER_MAX_CHARS,
 ) -> str:
     """Format a compact single-line ``[RSI-SCORECARD ...]`` banner guaranteed <= max_chars."""
-    if not isinstance(scorecard, Mapping) or max_chars <= 0:
+    if not isinstance(scorecard, Mapping) or isinstance(max_chars, bool) or max_chars <= 0:
         return ""
     _ = prev_scorecard
     wave_id = str(scorecard.get("wave_id") or "wave").strip() or "wave"

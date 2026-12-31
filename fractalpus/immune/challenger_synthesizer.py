@@ -9,9 +9,10 @@ Enforces:
 
 from __future__ import annotations
 
+import math
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import os
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,19 @@ __all__ = [
 ]
 
 
+def _require_finite_float(value: Any, *, field_name: str, min_value: float | None = None, max_value: float | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{field_name} must be a finite number, got {value!r}")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError(f"{field_name} must be finite (no NaN/Inf), got {value!r}")
+    if min_value is not None and numeric < min_value:
+        raise ValueError(f"{field_name} must be >= {min_value}, got {numeric}")
+    if max_value is not None and numeric > max_value:
+        raise ValueError(f"{field_name} must be <= {max_value}, got {numeric}")
+    return numeric
+
+
 @dataclass(frozen=True)
 class ChallengerBrief:
     """Actionable Box-A or Box-Z challenger proposal brief."""
@@ -67,6 +81,12 @@ class ChallengerBrief:
     immutable_rail_safe: bool
 
     def to_dict(self) -> dict[str, Any]:
+        score = _require_finite_float(
+            self.leverage_score,
+            field_name="leverage_score",
+            min_value=0.0,
+            max_value=1.0,
+        )
         return {
             "strategy": self.strategy,
             "title": self.title,
@@ -74,7 +94,7 @@ class ChallengerBrief:
             "target_files": list(self.target_files),
             "repro_fixture_spec": dict(self.repro_fixture_spec),
             "blast_radius": self.blast_radius,
-            "leverage_score": round(float(self.leverage_score), 4),
+            "leverage_score": round(score, 4),
             "launch_mode": self.launch_mode,
             "launch_command": list(self.launch_command),
             "immutable_rail_safe": bool(self.immutable_rail_safe),
@@ -237,10 +257,16 @@ def _extract_choice_from_value(value: Any, allowed: frozenset[str]) -> str | Non
                     return found
         probs = value.get("probabilities")
         if isinstance(probs, Mapping) and probs:
-            best_label = max(
-                probs.items(),
-                key=lambda kv: kv[1] if isinstance(kv[1], (int, float)) else -1.0,
-            )[0]
+            finite_probs = [
+                (k, float(v))
+                for k, v in probs.items()
+                if not isinstance(v, bool)
+                and isinstance(v, (int, float))
+                and math.isfinite(float(v))
+            ]
+            if not finite_probs:
+                return None
+            best_label = max(finite_probs, key=lambda kv: kv[1])[0]
             return _extract_choice_from_value(str(best_label), allowed)
     return None
 
@@ -416,12 +442,21 @@ def _score_with_live_jev(
     if decision.status != "ok" or not decision.call_id:
         return None
 
+    try:
+        latency_ms_val = _require_finite_float(decision.latency_ms, field_name="latency_ms", min_value=0.0)
+    except ValueError:
+        return None
+
     receipt_verified = _verify_receipt_chain_bool(receipts_path)
     cost_usd = estimate_hosted_jev_cost_usd(
         decision.input_tokens,
         decision.output_tokens,
         cache_hit=bool(decision.cache_hit),
     )
+    try:
+        cost_usd = _require_finite_float(cost_usd, field_name="cost_usd_est", min_value=0.0)
+    except ValueError:
+        return None
     model_used = decision.answered_model or decision.requested_model or HOSTED_JEV_MODEL_ID
     recommended = _extract_recommended_strategy(decision.answer)
     if recommended is None:
@@ -436,7 +471,7 @@ def _score_with_live_jev(
         "pricing_basis": HOSTED_JEV_PRICING_BASIS,
         "input_usd_per_1m": TYPESAFE_STD_2027_INPUT_USD_PER_1M,
         "output_usd_per_1m": TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
-        "latency_ms": int(decision.latency_ms),
+        "latency_ms": int(latency_ms_val),
         "receipt_verified": receipt_verified,
         "receipt_path": str(receipts_path),
         "endpoint": HOSTED_JEV_ENDPOINT,
@@ -450,7 +485,7 @@ def _score_with_live_jev(
     blast_clause = f", blast_radius={blast_radius}" if blast_radius is not None else ""
     rationale = (
         f"Hosted Jev ({model_used}, call_id={decision.call_id}) selected {recommended} "
-        f"(receipt_verified={receipt_verified}, latency_ms={int(decision.latency_ms)}{blast_clause})."
+        f"(receipt_verified={receipt_verified}, latency_ms={int(latency_ms_val)}{blast_clause})."
     )
     return recommended, rationale, "hosted_jev_live", receipt_payload
 
@@ -466,6 +501,13 @@ def synthesize_challenger_packet(
     parent_cid: str | None = None,
 ) -> ChallengerTournamentPacket:
     """Synthesize a rail-verified Box-A vs Box-Z challenger tournament packet."""
+    if not isinstance(friction.friction_id, str) or not friction.friction_id.strip():
+        raise ValueError("friction.friction_id must be a non-empty string")
+    if isinstance(friction.recurrence_count, bool) or not isinstance(friction.recurrence_count, int) or friction.recurrence_count < 0:
+        raise ValueError(f"friction.recurrence_count must be a non-negative int, got {friction.recurrence_count!r}")
+    if epic_issue is not None and (isinstance(epic_issue, bool) or not isinstance(epic_issue, int) or epic_issue <= 0):
+        raise ValueError(f"epic_issue must be a positive int when provided, got {epic_issue!r}")
+
     resolved_work = Path(work_dir).resolve()
     resolved_ops = Path(ops_dir).resolve() if ops_dir is not None else (resolved_work / ".ops")
 

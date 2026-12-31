@@ -119,6 +119,65 @@ def _is_strictly_inside(candidate: Path, parent: Path) -> bool:
     return bool(rel.parts)
 
 
+_EXTERNAL_URI_SCHEMES: tuple[str, ...] = (
+    "http://",
+    "https://",
+    "ftp://",
+    "s3://",
+    "gs://",
+    "az://",
+    "file://",
+)
+
+
+def _has_escaping_symlink(
+    raw_path: Path,
+    *,
+    resolved_repo: Path,
+    allowed_zones: tuple[Path, ...],
+) -> bool:
+    """Return True if ``raw_path`` or an existing ancestor inside repo is a symlink escaping allowed zones."""
+    current = raw_path if raw_path.is_absolute() else (resolved_repo / raw_path)
+    checked: set[Path] = set()
+    for candidate in (current, *current.parents):
+        if candidate in checked:
+            continue
+        checked.add(candidate)
+        if candidate.is_symlink():
+            target = candidate.resolve()
+            if not any(
+                target == zone or _is_strictly_inside(target, zone)
+                for zone in allowed_zones
+            ):
+                return True
+        if candidate == resolved_repo:
+            break
+    return False
+
+
+def _is_git_tracked_path(candidate: Path, resolved_repo: Path) -> bool:
+    """Return True if ``candidate`` is tracked by git inside ``resolved_repo``."""
+    try:
+        rel = candidate.relative_to(resolved_repo)
+    except ValueError:
+        return False
+    if not rel.parts:
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", "--", str(rel)],
+            cwd=str(resolved_repo),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def validate_capture_output_path(
     path: str | Path,
     *,
@@ -130,18 +189,44 @@ def validate_capture_output_path(
     - ``<repo_root>/.ops/captures/...``
     - ``<system_temp_dir>/...``
 
-    Refuses tracked repository directories, the repository root itself, and any path
+    Refuses external URIs, UNC paths, escaping symlinks, git-tracked paths,
+    tracked repository directories, the repository root itself, and any path
     outside the two allowed zones.
     """
     if path is None or not str(path).strip() or "\x00" in str(path):
         raise PrivacyRailError("Capture output path must not be empty or contain null bytes.")
 
-    resolved = Path(path).expanduser().resolve()
+    raw_text = str(path).strip()
+    raw_lower = raw_text.lower()
+    if raw_lower.startswith(_EXTERNAL_URI_SCHEMES):
+        raise PrivacyRailError(
+            f"Refusing external URI capture output target: {raw_text}"
+        )
+    if raw_text.startswith(("\\\\", "//")):
+        raise PrivacyRailError(
+            f"Refusing UNC network capture output path: {raw_text}"
+        )
+
+    raw_path = Path(raw_text).expanduser()
     resolved_repo = (
         Path(repo_root).expanduser().resolve()
         if repo_root is not None
         else _default_repo_root()
     )
+    captures_dir = (resolved_repo / ".ops" / "captures").resolve()
+    temp_dir = Path(tempfile.gettempdir()).resolve()
+    allowed_zones = (captures_dir, temp_dir)
+
+    if _has_escaping_symlink(
+        raw_path,
+        resolved_repo=resolved_repo,
+        allowed_zones=allowed_zones,
+    ):
+        raise PrivacyRailError(
+            f"Refusing capture output path with symlink escaping allowed capture zones: {raw_text}"
+        )
+
+    resolved = raw_path.resolve()
 
     if resolved == resolved_repo:
         raise PrivacyRailError(
@@ -155,10 +240,11 @@ def validate_capture_output_path(
                 f"Refusing capture output inside tracked directory '{tracked}': {resolved}"
             )
 
-    captures_dir = (resolved_repo / ".ops" / "captures").resolve()
-    temp_dir = Path(tempfile.gettempdir()).resolve()
-
     if _is_strictly_inside(resolved, captures_dir):
+        if _is_git_tracked_path(resolved, resolved_repo):
+            raise PrivacyRailError(
+                f"Refusing capture output targeting git-tracked path: {resolved}"
+            )
         return resolved
     if _is_strictly_inside(resolved, temp_dir):
         return resolved

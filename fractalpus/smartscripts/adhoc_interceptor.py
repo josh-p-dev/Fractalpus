@@ -1629,7 +1629,11 @@ def match_command_blood_s0(
             m_norm = motif.strip().lower()
             if m_norm and m_norm in cmd_norm:
                 score = max(score, 10.0)
-        if score > 0.0 and (best is None or score > best[0]):
+        if score > 0.0 and (
+            best is None
+            or score > best[0]
+            or (score == best[0] and entry["capability_id"] < best[1]["capability_id"])
+        ):
             best = (score, entry)
 
     if best is not None:

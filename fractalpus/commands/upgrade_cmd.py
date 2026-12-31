@@ -1851,6 +1851,11 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         help="Local repository checkout root for --local-main (defaults to --repo or cwd).",
     )
     p_upgrade.add_argument(
+        "--skip-wheel",
+        action="store_true",
+        help="Skip building/installing the local Python wheel during --local-main.",
+    )
+    p_upgrade.add_argument(
         "--skip-native",
         action="store_true",
         help="Skip rebuilding/staging unified native Blood binary during --local-main.",

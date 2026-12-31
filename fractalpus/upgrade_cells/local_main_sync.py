@@ -31,6 +31,7 @@ from typing import Any
 
 from fractalpus.local_self_upgrade import (
     _RECEIPT_REL_PATH,
+    _WHEEL_INSTALL_META_FILENAME,
     _atomic_copy_file,
     _atomic_write_bytes,
     _native_binary_name,
@@ -833,6 +834,87 @@ def find_fresh_native_binary(repo_root: Path) -> Path | None:
     return freshest_path
 
 
+def _commit_shas_match(a: str, b: str) -> bool:
+    """Return True when two non-empty hex commit SHAs match (exact or prefix)."""
+    left = str(a or "").strip().lower()
+    right = str(b or "").strip().lower()
+    if not left or not right:
+        return False
+    return left == right or left.startswith(right) or right.startswith(left)
+
+
+def _read_interpreter_wheel_commit_sha(probe_res: dict[str, Any]) -> str:
+    """Extract the installed wheel commit SHA from a probe result or sidecar metadata."""
+    if not isinstance(probe_res, dict):
+        return ""
+    direct = str(
+        probe_res.get("commit_sha") or probe_res.get("installed_commit_sha") or ""
+    ).strip()
+    if direct:
+        return direct
+    raw_loc = str(probe_res.get("package_location") or "").strip()
+    if not raw_loc:
+        return ""
+    loc_path = Path(raw_loc)
+    meta_dir = loc_path if loc_path.is_dir() else loc_path.parent
+    meta_path = meta_dir / _WHEEL_INSTALL_META_FILENAME
+    if not meta_path.is_file():
+        return ""
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("commit_sha") or "").strip()
+
+
+def _evaluate_site_packages_freshness(
+    python_site_packages: dict[str, dict[str, Any]],
+    *,
+    norm_target: str,
+    target_sha: str,
+    repo_dirty: bool = False,
+    require_commit_sha: bool = True,
+) -> tuple[list[str], dict[str, str]]:
+    """Return ``(stale_interpreters, stale_reasons)`` for probed site-packages."""
+    stale_interpreters: list[str] = []
+    stale_reasons: dict[str, str] = {}
+    norm_expected = str(norm_target or "").strip().lstrip("v")
+    expected_sha = str(target_sha or "").strip()
+
+    for interp, res in python_site_packages.items():
+        probe = res if isinstance(res, dict) else {}
+        reason = ""
+        if not probe.get("ok"):
+            err = str(probe.get("error") or "probe_failed").strip()
+            reason = f"probe_not_ok: {err}"
+        elif probe.get("is_site_packages") is False:
+            loc = str(probe.get("package_location") or "").strip()
+            reason = f"not_site_packages ({loc})" if loc else "not_site_packages"
+        else:
+            installed_ver = str(probe.get("version") or "").strip().lstrip("v")
+            if norm_expected and installed_ver != norm_expected:
+                reason = (
+                    f"version_mismatch (installed={installed_ver or 'none'}, "
+                    f"expected={norm_expected})"
+                )
+            elif repo_dirty:
+                reason = "repo_dirty"
+            elif expected_sha and require_commit_sha:
+                installed_sha = _read_interpreter_wheel_commit_sha(probe)
+                if not _commit_shas_match(installed_sha, expected_sha):
+                    reason = (
+                        f"commit_sha_mismatch (installed={installed_sha or 'none'}, "
+                        f"expected={expected_sha})"
+                    )
+        if reason:
+            stale_interpreters.append(interp)
+            stale_reasons[interp] = reason
+
+    return (stale_interpreters, stale_reasons)
+
+
 def _read_latest_recycled_mcp_pids(repo_root: Path) -> list[int]:
     """Read ``mcp_recycled_pids`` from the latest valid host upgrade receipt row."""
     receipt_file = repo_root / _RECEIPT_REL_PATH
@@ -1024,7 +1106,7 @@ def run_local_main_with_full_sync(
         shadow_eviction["deferred"] = existing_deferred
         shadow_eviction["degraded"] = True
 
-    # Step 3: Resolve target version and HEAD commit SHA.
+    # Step 3: Resolve target version, HEAD commit SHA, and dirty status.
     target_version = _read_repo_version(root)
     target_sha = ""
     try:
@@ -1033,6 +1115,14 @@ def run_local_main_with_full_sync(
             target_sha = (sha_proc.stdout or "").strip()
     except (OSError, subprocess.TimeoutExpired):
         target_sha = ""
+    repo_dirty = False
+    if target_sha:
+        try:
+            status_proc = _run_git(root, "status", "--porcelain")
+            if status_proc.returncode == 0 and bool((status_proc.stdout or "").strip()):
+                repo_dirty = True
+        except (OSError, subprocess.TimeoutExpired):
+            repo_dirty = False
 
     # Step 4: Probe all local Pythons strictly out-of-CWD.
     canary_start = time.perf_counter()
@@ -1042,6 +1132,7 @@ def run_local_main_with_full_sync(
     # Step 5: Ensure wheel is installed across all missing/stale discovered Pythons (real runs only).
     norm_target = target_version.lstrip("v")
     force_deps = bool(getattr(args, "force_deps", False))
+    skip_wheel = bool(getattr(args, "skip_wheel", False))
     use_no_deps, dep_lock_hash = should_use_no_deps_wheel_install(root, force_deps=force_deps)
     wheel_sync: dict[str, Any] = {
         "attempted": False,
@@ -1052,31 +1143,48 @@ def run_local_main_with_full_sync(
         "no_deps_fast_path": use_no_deps,
         "dependency_lock_hash": dep_lock_hash,
     }
-    if rc == 0 and not dry_run and not upgrade_deferred and python_prober is None:
-        stale_interpreters = [
-            interp
-            for interp, res in python_site_packages.items()
-            if (not res.get("ok"))
-            or (str(res.get("version") or "").strip().lstrip("v") != norm_target)
-        ]
+    if skip_wheel:
+        wheel_sync["skipped"] = "skip_wheel"
+    elif rc == 0 and not dry_run and not upgrade_deferred and python_prober is None:
+        if not python_site_packages:
+            discovered = discover_local_python_interpreters(repo_root=root)
+            stale_interpreters = list(discovered)
+            stale_reasons = {interp: "not_probed" for interp in stale_interpreters}
+        else:
+            stale_interpreters, stale_reasons = _evaluate_site_packages_freshness(
+                python_site_packages,
+                norm_target=norm_target,
+                target_sha=target_sha,
+                repo_dirty=repo_dirty,
+                require_commit_sha=bool(target_sha),
+            )
         wheel_sync["stale_interpreters"] = stale_interpreters
+        wheel_sync["stale_reasons"] = stale_reasons
         if stale_interpreters:
             wheel_sync["attempted"] = True
             wheel_install_start = time.perf_counter()
             try:
-                cached_wheel = (
-                    _read_cached_wheel_info(
-                        root,
-                        merge_commit_sha=target_sha,
-                        version=target_version,
-                    )
-                    if target_sha
-                    else None
-                )
+                cached_wheel = None
+                if target_sha and not repo_dirty:
+                    cache_kwargs: dict[str, Any] = {
+                        "merge_commit_sha": target_sha,
+                        "version": target_version,
+                    }
+                    try:
+                        if "dirty" in inspect.signature(_read_cached_wheel_info).parameters:
+                            cache_kwargs["dirty"] = repo_dirty
+                    except (TypeError, ValueError):
+                        pass
+                    cached_wheel = _read_cached_wheel_info(root, **cache_kwargs)
                 install_kwargs: dict[str, Any] = {"expected_version": target_version}
                 try:
-                    if "no_deps" in inspect.signature(install_wheel_across_interpreters).parameters:
+                    install_params = inspect.signature(
+                        install_wheel_across_interpreters
+                    ).parameters
+                    if "no_deps" in install_params:
                         install_kwargs["no_deps"] = use_no_deps
+                    if "expected_commit_sha" in install_params:
+                        install_kwargs["expected_commit_sha"] = target_sha
                 except (TypeError, ValueError):
                     pass
                 if cached_wheel is not None:
@@ -1141,6 +1249,28 @@ def run_local_main_with_full_sync(
                     (time.perf_counter() - wheel_install_start) * 1000.0,
                     2,
                 )
+        # Fail-closed post-install verification.
+        if wheel_sync["ok"]:
+            if not python_site_packages:
+                wheel_sync["ok"] = False
+                wheel_sync["error"] = (
+                    "post-install verification failed: no local Python interpreters probed"
+                )
+            else:
+                post_stale, post_reasons = _evaluate_site_packages_freshness(
+                    python_site_packages,
+                    norm_target=norm_target,
+                    target_sha=target_sha,
+                    repo_dirty=False,
+                    require_commit_sha=bool(target_sha),
+                )
+                if post_stale:
+                    wheel_sync["ok"] = False
+                    wheel_sync["post_stale_interpreters"] = post_stale
+                    wheel_sync["post_stale_reasons"] = post_reasons
+                    wheel_sync["error"] = "post-install verification failed: " + "; ".join(
+                        f"{interp}: {post_reasons[interp]}" for interp in post_stale
+                    )
     elif dry_run:
         wheel_sync["skipped"] = "dry_run"
     elif upgrade_deferred:
@@ -1149,6 +1279,27 @@ def run_local_main_with_full_sync(
         wheel_sync["skipped"] = "upgrade_failed"
     elif python_prober is not None:
         wheel_sync["skipped"] = "custom_prober"
+        has_commit_signal = any(
+            isinstance(res, dict)
+            and any(
+                res.get(k) for k in ("package_location", "commit_sha", "installed_commit_sha")
+            )
+            for res in python_site_packages.values()
+        )
+        prober_stale, prober_reasons = _evaluate_site_packages_freshness(
+            python_site_packages,
+            norm_target=norm_target,
+            target_sha=target_sha,
+            repo_dirty=False,
+            require_commit_sha=bool(target_sha and has_commit_signal),
+        )
+        wheel_sync["stale_interpreters"] = prober_stale
+        wheel_sync["stale_reasons"] = prober_reasons
+        if prober_stale:
+            wheel_sync["ok"] = False
+            wheel_sync["error"] = "stale site-packages detected: " + "; ".join(
+                f"{interp}: {prober_reasons[interp]}" for interp in prober_stale
+            )
 
     # Step 6: Sync freshest native binary to ~/.local/bin (or record skipped/not-found honestly).
     fresh_bin = find_fresh_native_binary(root)

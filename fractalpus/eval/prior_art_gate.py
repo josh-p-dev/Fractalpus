@@ -531,9 +531,9 @@ def _extract_markdown_units(text: str) -> list[tuple[int, str, str]]:
 
 
 def _resolve_default_s1_model() -> str:
-    """Resolve the configured System-1 model slug via ``scripts.config_loader``."""
+    """Resolve the configured System-1 model slug via ``fractalpus.config_loader``."""
     try:
-        from scripts.config_loader import load_config  # type: ignore[import-not-found]
+        from fractalpus.config_loader import load_config
 
         cfg = load_config()
         models = cfg.get("models") if isinstance(cfg, Mapping) else {}

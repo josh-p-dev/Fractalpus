@@ -256,14 +256,7 @@ def resolve_default_shifts_dir(repo_dir: Path | str) -> Path:
         if isinstance(loaded, dict):
             cfg = loaded
     except Exception:
-        try:
-            from scripts.config_loader import load_config as _load_config
-
-            loaded = _load_config(repo_path)
-            if isinstance(loaded, dict):
-                cfg = loaded
-        except Exception:
-            cfg = {}
+        cfg = {}
 
     paths_cfg = cfg.get("paths")
     if isinstance(paths_cfg, dict):

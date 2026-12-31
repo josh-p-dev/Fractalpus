@@ -323,7 +323,7 @@ def _resolve_openrouter_floor_model() -> str:
 def _resolve_jev_model() -> str:
     """Dynamically resolve the hosted Jev model slug without hardcoded literals."""
     try:
-        from scripts import config_loader as _cfg_loader
+        from fractalpus import config_loader as _cfg_loader
 
         slug = getattr(_cfg_loader, "MODEL_SLUG_JEV_1_16_0", None)
         if isinstance(slug, str) and slug.strip():

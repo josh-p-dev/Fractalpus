@@ -734,9 +734,10 @@ def _detect_borax_in_file(repo_root: Path, rel: str) -> list[TriageFinding]:
 
 def _load_borax_audit_module(repo_root: Path) -> Any | None:
     try:
-        from scripts import borax_stub_audit as mod  # type: ignore[import-not-found]
-        return mod
-    except ImportError:
+        from fractalpus._paths import load_plugin_script
+
+        return load_plugin_script("borax_stub_audit")
+    except (ImportError, OSError):
         pass
     mod_name = "_worktree_borax_stub_audit"
     script_path = (repo_root / "scripts" / "borax_stub_audit.py").resolve()

@@ -106,6 +106,24 @@ def _ensure_index() -> dict[str, str]:
         return _SYMBOL_INDEX
 
 
+def _load_cell_from_disk(stem: str, full_name: str) -> ModuleType:
+    """Load ``fractalpus.auditor_cells.<stem>`` directly from ``_CELLS_DIR``."""
+    cell_path = _CELLS_DIR / f"{stem}.py"
+    if not cell_path.is_file():
+        raise ModuleNotFoundError(f"No module named {full_name!r}", name=full_name)
+    spec = importlib.util.spec_from_file_location(full_name, str(cell_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not create module spec for {cell_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[full_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(full_name, None)
+        raise
+    return mod
+
+
 def load_cell(stem: str) -> ModuleType:
     """Import and cache ``fractalpus.auditor_cells.<stem>`` (works with ``PYTHONPATH=""``)."""
     cached = _LOADED_CELLS.get(stem)
@@ -116,26 +134,21 @@ def load_cell(stem: str) -> ModuleType:
         if cached is not None:
             return cached
         full_name = f"fractalpus.auditor_cells.{stem}"
+        expected_path = (_CELLS_DIR / f"{stem}.py").resolve()
         existing = sys.modules.get(full_name)
         if existing is not None:
-            _LOADED_CELLS[stem] = existing
-            return existing
+            existing_file = getattr(existing, "__file__", None)
+            if existing_file:
+                try:
+                    if pathlib.Path(existing_file).resolve() == expected_path:
+                        _LOADED_CELLS[stem] = existing
+                        return existing
+                except OSError:
+                    pass
         try:
             mod = importlib.import_module(full_name)
         except ModuleNotFoundError:
-            cell_path = _CELLS_DIR / f"{stem}.py"
-            if not cell_path.is_file():
-                raise
-            spec = importlib.util.spec_from_file_location(full_name, str(cell_path))
-            if spec is None or spec.loader is None:
-                raise ImportError(f"Could not create module spec for {cell_path}")
-            mod = importlib.util.module_from_spec(spec)
-            sys.modules[full_name] = mod
-            try:
-                spec.loader.exec_module(mod)
-            except BaseException:
-                sys.modules.pop(full_name, None)
-                raise
+            mod = _load_cell_from_disk(stem, full_name)
         _LOADED_CELLS[stem] = mod
         return mod
 
@@ -148,6 +161,13 @@ def resolve_symbol(name: str) -> Any:
         mod = load_cell(stem)
         if hasattr(mod, name):
             return getattr(mod, name)
+        # Recover if a stale/partial module was cached before execution finished.
+        full_name = f"fractalpus.auditor_cells.{stem}"
+        if (_CELLS_DIR / f"{stem}.py").is_file():
+            mod = _load_cell_from_disk(stem, full_name)
+            _LOADED_CELLS[stem] = mod
+            if hasattr(mod, name):
+                return getattr(mod, name)
     for stem in discover_cell_names(include_private=True):
         mod = load_cell(stem)
         if hasattr(mod, name):

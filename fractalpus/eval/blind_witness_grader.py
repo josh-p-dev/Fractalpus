@@ -526,7 +526,7 @@ def grade_blind_witness(
 def resolve_jev_s1_model() -> str:
     """Resolve the SSOT Jev S1 model slug without hardcoding duplicate literals."""
     try:
-        from scripts import config_loader as _cfg  # type: ignore[import-not-found]
+        from fractalpus import config_loader as _cfg
 
         slug = getattr(_cfg, "MODEL_SLUG_JEV_1_16_0", None)
         if isinstance(slug, str) and slug.strip():

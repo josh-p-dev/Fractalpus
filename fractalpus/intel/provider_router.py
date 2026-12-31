@@ -21,7 +21,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0 as _SSOT_JEV_MODEL_SLUG
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0 as _SSOT_JEV_MODEL_SLUG
 except ImportError:
     from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID as _SSOT_JEV_MODEL_SLUG
 

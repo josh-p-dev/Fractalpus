@@ -155,7 +155,7 @@ def reset_degraded_organs() -> None:
 
 
 def _get_sibling_loader() -> Callable[..., Any]:
-    """Lazily resolve ``load_sibling_module`` from ``scripts/_sibling_loader.py``."""
+    """Lazily resolve ``load_sibling_module`` from ``<plugin_root>/scripts/_sibling_loader.py``."""
     global _SIBLING_LOADER_FN
     if _SIBLING_LOADER_FN is not None:
         return _SIBLING_LOADER_FN
@@ -163,47 +163,59 @@ def _get_sibling_loader() -> Callable[..., Any]:
         if _SIBLING_LOADER_FN is not None:
             return _SIBLING_LOADER_FN
         try:
-            from scripts._sibling_loader import load_sibling_module as fn
-        except ImportError:
-            try:
-                from _sibling_loader import load_sibling_module as fn  # type: ignore[import-not-found]
-            except ImportError:
-                _loader_mod = sys.modules.get("_sibling_loader")
-                if _loader_mod is None:
-                    _loader_path = _SCRIPTS_DIR / "_sibling_loader.py"
-                    _loader_spec = importlib.util.spec_from_file_location("_sibling_loader", _loader_path)
-                    if _loader_spec is None or _loader_spec.loader is None:
-                        raise ImportError(f"Cannot load _sibling_loader from {_loader_path}")
-                    _loader_mod = importlib.util.module_from_spec(_loader_spec)
-                    sys.modules["_sibling_loader"] = _loader_mod
+            from fractalpus._paths import load_plugin_script
+
+            _loader_mod = load_plugin_script("_sibling_loader")
+            fn = _loader_mod.load_sibling_module
+        except Exception:
+            _loader_mod = sys.modules.get("_sibling_loader")
+            _loader_path = (_SCRIPTS_DIR / "_sibling_loader.py").resolve()
+            _reuse = False
+            if _loader_mod is not None:
+                _existing_file = getattr(_loader_mod, "__file__", None)
+                if _existing_file:
                     try:
-                        _loader_spec.loader.exec_module(_loader_mod)
-                    except BaseException:
-                        sys.modules.pop("_sibling_loader", None)
-                        raise
-                fn = _loader_mod.load_sibling_module
+                        _reuse = pathlib.Path(_existing_file).resolve() == _loader_path
+                    except OSError:
+                        _reuse = False
+            if not _reuse:
+                _loader_spec = importlib.util.spec_from_file_location("_sibling_loader", _loader_path)
+                if _loader_spec is None or _loader_spec.loader is None:
+                    raise ImportError(f"Cannot load _sibling_loader from {_loader_path}")
+                _loader_mod = importlib.util.module_from_spec(_loader_spec)
+                sys.modules["_sibling_loader"] = _loader_mod
+                try:
+                    _loader_spec.loader.exec_module(_loader_mod)
+                except BaseException:
+                    sys.modules.pop("_sibling_loader", None)
+                    raise
+            fn = _loader_mod.load_sibling_module
         _SIBLING_LOADER_FN = fn
         return fn
 
 
 def _load_sibling_module(name: str) -> Any:
-    """Import a sibling module under ``scripts/`` and unify bare/qualified keys."""
-    qualified = name if name.startswith("scripts.") else f"scripts.{name}"
+    """Import a plugin module under ``<plugin_root>/scripts/`` with path-identity verification."""
     bare = name.split(".", 1)[1] if name.startswith("scripts.") else name
+    qualified = f"scripts.{bare}"
+    expected_path = (_SCRIPTS_DIR / f"{bare}.py").resolve()
     for key in (bare, qualified):
         existing = sys.modules.get(key)
         if existing is not None:
-            sys.modules.setdefault(bare, existing)
-            sys.modules.setdefault(qualified, existing)
-            return existing
-    mod: Any | None = None
-    for candidate in (bare, qualified):
-        try:
-            mod = importlib.import_module(candidate)
-            break
-        except ImportError:
-            pass
-    if mod is None:
+            existing_file = getattr(existing, "__file__", None)
+            if existing_file:
+                try:
+                    if pathlib.Path(existing_file).resolve() == expected_path:
+                        sys.modules.setdefault(bare, existing)
+                        sys.modules.setdefault(qualified, existing)
+                        return existing
+                except OSError:
+                    pass
+    try:
+        from fractalpus._paths import load_plugin_script
+
+        mod = load_plugin_script(bare)
+    except Exception:
         mod = _get_sibling_loader()(bare, base_dir=_SCRIPTS_DIR)
     sys.modules.setdefault(bare, mod)
     sys.modules.setdefault(qualified, mod)
@@ -348,16 +360,24 @@ def _load_gear_shifting() -> dict[str, Any]:
         "usl_n_peak",
     )
     last_exc: Exception | None = None
+    resolved: dict[str, Any] = {}
     for loader in (
+        lambda: importlib.import_module("fractalpus.gear_shifting"),
         lambda: _load_sibling_module("gear_shifting"),
-        lambda: importlib.import_module("scripts.gear_shifting"),
-        lambda: importlib.import_module("gear_shifting"),
     ):
         try:
             mod = loader()
-            return {sym: getattr(mod, sym) for sym in _symbols}
+            for sym in _symbols:
+                if sym not in resolved and hasattr(mod, sym):
+                    resolved[sym] = getattr(mod, sym)
+            if len(resolved) == len(_symbols):
+                return resolved
         except Exception as exc:
             last_exc = exc
+    if resolved:
+        for sym in _symbols:
+            resolved.setdefault(sym, None)
+        return resolved
     record_degraded_organ(
         "gear_shifting",
         last_exc if last_exc is not None else ImportError("gear_shifting unavailable"),
@@ -450,50 +470,32 @@ def _load_infra_resilience() -> dict[str, Any]:
 
 def _load_memory_rollup() -> dict[str, Any]:
     try:
-        from scripts.memory_rollup import append_episode as _mr_append_episode
-        from scripts.memory_rollup import compact_incremental as _mr_compact_incremental
-        from scripts.memory_rollup import recall_budgeted as _mr_recall_budgeted
+        from fractalpus._paths import load_plugin_script
 
+        mod = load_plugin_script("memory_rollup")
         return {
-            "_mr_append_episode": _mr_append_episode,
-            "_mr_compact_incremental": _mr_compact_incremental,
-            "_mr_recall_budgeted": _mr_recall_budgeted,
+            "_mr_append_episode": mod.append_episode,
+            "_mr_compact_incremental": mod.compact_incremental,
+            "_mr_recall_budgeted": mod.recall_budgeted,
         }
-    except Exception:
-        try:
-            from memory_rollup import append_episode as _mr_append_episode  # type: ignore[import-not-found]
-            from memory_rollup import compact_incremental as _mr_compact_incremental
-            from memory_rollup import recall_budgeted as _mr_recall_budgeted
-
-            return {
-                "_mr_append_episode": _mr_append_episode,
-                "_mr_compact_incremental": _mr_compact_incremental,
-                "_mr_recall_budgeted": _mr_recall_budgeted,
-            }
-        except Exception as exc:
-            record_degraded_organ("memory_rollup", exc, context="import", emit_stderr=False)
-            return {
-                "_mr_append_episode": None,
-                "_mr_compact_incremental": None,
-                "_mr_recall_budgeted": None,
-            }
+    except Exception as exc:
+        record_degraded_organ("memory_rollup", exc, context="import", emit_stderr=False)
+        return {
+            "_mr_append_episode": None,
+            "_mr_compact_incremental": None,
+            "_mr_recall_budgeted": None,
+        }
 
 
 def _load_blind_excerpt() -> dict[str, Any]:
     try:
-        from scripts.blind_excerpt import (
-            create_blind_excerpt as _be_create_blind_excerpt,
-        )
+        from fractalpus._paths import load_plugin_script
 
-        return {"_be_create_blind_excerpt": _be_create_blind_excerpt}
-    except Exception:
-        try:
-            from blind_excerpt import create_blind_excerpt as _be_create_blind_excerpt  # type: ignore[import-not-found]
-
-            return {"_be_create_blind_excerpt": _be_create_blind_excerpt}
-        except Exception as exc:
-            record_degraded_organ("blind_excerpt", exc, context="import", emit_stderr=False)
-            return {"_be_create_blind_excerpt": None}
+        mod = load_plugin_script("blind_excerpt")
+        return {"_be_create_blind_excerpt": mod.create_blind_excerpt}
+    except Exception as exc:
+        record_degraded_organ("blind_excerpt", exc, context="import", emit_stderr=False)
+        return {"_be_create_blind_excerpt": None}
 
 
 class _FallbackBusUserError(ValueError):

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 except ImportError:
     MODEL_SLUG_JEV_1_16_0 = os.environ.get("FRACTALPUS_JEV_MODEL_SLUG", "")
 

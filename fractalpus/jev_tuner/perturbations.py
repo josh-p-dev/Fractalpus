@@ -16,7 +16,7 @@ from .calibration import (
 from .client import EvaluationResult, EvaluatorProtocol
 
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 except ImportError:
     from .client import DEFAULT_MODEL as MODEL_SLUG_JEV_1_16_0
 

@@ -401,10 +401,11 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
     """Run closed-loop org benchmark or fault-injection suite."""
     as_json = bool(getattr(args, "json", False))
     try:
-        from scripts.closed_loop_org_benchmark import (
-            run_closed_loop_org_benchmark,
-            run_fault_injection_suite,
-        )
+        from fractalpus._paths import load_plugin_script
+
+        _bench_mod = load_plugin_script("closed_loop_org_benchmark")
+        run_closed_loop_org_benchmark = _bench_mod.run_closed_loop_org_benchmark
+        run_fault_injection_suite = _bench_mod.run_fault_injection_suite
 
         if getattr(args, "fault_injection", False):
             res = run_fault_injection_suite()

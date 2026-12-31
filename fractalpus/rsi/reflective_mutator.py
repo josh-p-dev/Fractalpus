@@ -638,7 +638,7 @@ def _run_optional_jev_critique(
         }
 
     try:
-        from scripts import jev_adapter  # noqa: PLC0415
+        from fractalpus import jev_adapter
 
         state = {
             "target_path": base_candidate.target_path,

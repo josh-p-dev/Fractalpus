@@ -87,36 +87,36 @@ def _repo_root() -> Path:
 
 
 def _load_script_module(module_name: str) -> Any:
-    """Load a module from ``scripts.<name>`` or sibling ``scripts/<name>.py``."""
-    qualname = f"scripts.{module_name}"
-    try:
-        return importlib.import_module(qualname)
-    except ImportError:
-        pass
+    """Load a module via ``fractalpus.<name>``, ``load_plugin_script``, or sibling ``scripts/<name>.py``."""
+    from fractalpus.wheel_import_bridge import resolve_internal_module
+
+    resolved = resolve_internal_module(module_name, fallback_script=module_name)
+    if resolved is not None:
+        return resolved
 
     script_path = _repo_root() / "scripts" / f"{module_name}.py"
     if not script_path.is_file():
         raise ImportError(f"Unable to locate script module {module_name} at {script_path}")
 
-    existing = sys.modules.get(qualname)
+    existing = sys.modules.get(module_name)
     if existing is not None:
         return existing
 
-    spec = importlib.util.spec_from_file_location(qualname, script_path)
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to build import spec for {script_path}")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[qualname] = module
+    sys.modules[module_name] = module
     try:
         spec.loader.exec_module(module)
     except Exception:
-        sys.modules.pop(qualname, None)
+        sys.modules.pop(module_name, None)
         raise
     return module
 
 
 def _resolve_jev_model() -> str:
-    """Resolve the canonical Jev model slug dynamically via ``scripts.config_loader``."""
+    """Resolve the canonical Jev model slug dynamically via ``fractalpus.config_loader``."""
     cfg_mod = _load_script_module("config_loader")
     slug = getattr(cfg_mod, "MODEL_SLUG_JEV_1_16_0", None)
     if isinstance(slug, str) and slug.strip():
@@ -128,11 +128,11 @@ def _resolve_jev_model() -> str:
             model = jev_cfg.get("model")
             if isinstance(model, str) and model.strip():
                 return model.strip()
-    raise RuntimeError("Unable to resolve Jev model slug from scripts.config_loader")
+    raise RuntimeError("Unable to resolve Jev model slug from fractalpus.config_loader")
 
 
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 except ImportError:
     MODEL_SLUG_JEV_1_16_0: str = _resolve_jev_model()
 

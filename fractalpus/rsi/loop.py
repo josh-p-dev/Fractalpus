@@ -229,12 +229,7 @@ def _maybe_jev_critique(
 
         jev_adapter = _jev_adapter
     except ImportError:
-        try:
-            from scripts import jev_adapter as _scripts_jev_adapter  # type: ignore[import-not-found]
-
-            jev_adapter = _scripts_jev_adapter
-        except ImportError:
-            return None
+        return None
     critique_fn = getattr(jev_adapter, "critique_policy", None)
     if not callable(critique_fn):
         return None

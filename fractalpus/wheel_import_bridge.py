@@ -175,7 +175,16 @@ def load_config_safe(repo_dir: str | Path | None = None) -> dict[str, Any]:
         load_fn = getattr(loader, "load_config", None)
         if callable(load_fn):
             try:
-                result = load_fn(repo_dir=repo_dir) if repo_dir is not None else load_fn()
+                if repo_dir is not None:
+                    try:
+                        result = load_fn(cwd=repo_dir)
+                    except TypeError:
+                        try:
+                            result = load_fn(repo_dir=repo_dir)
+                        except TypeError:
+                            result = load_fn(repo_dir)
+                else:
+                    result = load_fn()
                 if isinstance(result, dict):
                     return result
             except TypeError:

@@ -812,7 +812,7 @@ def _run_live_jev_probe(*, max_live_gates: int) -> dict[str, Any]:
     # Ensure thin facade registers validate_response_payload (avoids pre-existing
     # transport_retry.py fallback to non-existent .validation module).
     try:
-        import scripts.jev_adapter  # noqa: F401
+        import fractalpus.jev_adapter  # noqa: F401
     except ImportError:
         pass
     from fractalpus.jev_cells import ask_pack

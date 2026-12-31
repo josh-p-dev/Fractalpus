@@ -807,10 +807,20 @@ def _resolve_active_gear_safe(
     if active_gear is not None and str(active_gear).strip():
         return str(active_gear).strip().lower()
     try:
-        import gear_shifting  # type: ignore[import-not-found]
+        try:
+            from fractalpus import gear_shifting  # type: ignore[no-redef]
+        except ImportError:
+            from fractalpus._paths import load_plugin_script
+
+            gear_shifting = load_plugin_script("gear_shifting")  # type: ignore[no-redef]
 
         if cfg is None:
-            import config_loader  # type: ignore[import-not-found]
+            try:
+                from fractalpus import config_loader  # type: ignore[no-redef]
+            except ImportError:
+                from fractalpus._paths import load_plugin_script
+
+                config_loader = load_plugin_script("config_loader")  # type: ignore[no-redef]
 
             cfg_dict = config_loader.load_config(Path(cwd) if cwd else Path.cwd())
         else:
@@ -1222,9 +1232,20 @@ _ROUTING_DISPLAY_FLAGS: tuple[str, ...] = (
 
 def _render_aligned_table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
     """Render an aligned plain-text table using ``gear_shifting._render_aligned_table``."""
-    import gear_shifting  # type: ignore[import-not-found]
+    gs_mod: Any = None
+    try:
+        from fractalpus import gear_shifting as _gs_pkg
 
-    return gear_shifting._render_aligned_table(headers, rows)
+        if hasattr(_gs_pkg, "_render_aligned_table"):
+            gs_mod = _gs_pkg
+    except ImportError:
+        pass
+    if gs_mod is None:
+        from fractalpus._paths import load_plugin_script
+
+        gs_mod = load_plugin_script("gear_shifting")
+
+    return gs_mod._render_aligned_table(headers, rows)
 
 
 def format_routing_table(payload: Mapping[str, Any]) -> str:

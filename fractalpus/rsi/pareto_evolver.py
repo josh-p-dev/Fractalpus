@@ -690,7 +690,9 @@ def enforce_mutation_firewall(
     anti_theater_blocked = False
     if rel_path.endswith(".py"):
         try:
-            guard_mod = importlib.import_module("scripts.anti_theater_guard")
+            from fractalpus._paths import load_plugin_script
+
+            guard_mod = load_plugin_script("anti_theater_guard")
             findings = guard_mod.scan_source(after_text, rel_path=rel_path)
         except Exception as exc:
             anti_theater_blocked = True

@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Callable, Mapping, Sequence
 
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 except Exception:  # pragma: no cover - fallback when run outside repo root
     MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
 

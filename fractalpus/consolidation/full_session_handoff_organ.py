@@ -119,7 +119,7 @@ _MANDATORY_SECTIONS: tuple[str, ...] = (
 def _resolve_jev_model() -> str:
     """Resolve hosted Jev model ID dynamically from SSOT config/ledger."""
     try:
-        from scripts import config_loader
+        from fractalpus import config_loader
 
         resolve_fn = getattr(config_loader, "resolve_jev_config", None)
         if callable(resolve_fn):

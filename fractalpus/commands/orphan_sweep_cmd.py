@@ -12,10 +12,11 @@ from fractalpus.commands import CommandSpec
 
 
 def _load_run_orphan_sweep_audit():
-    try:
-        from scripts.orphan_sweep_audit import run_orphan_sweep_audit
+    from fractalpus._paths import load_plugin_script
 
-        return run_orphan_sweep_audit
+    try:
+        mod = load_plugin_script("orphan_sweep_audit")
+        return mod.run_orphan_sweep_audit
     except ImportError:
         script_path = Path(__file__).resolve().parents[2] / "scripts" / "orphan_sweep_audit.py"
         spec = importlib.util.spec_from_file_location("_fractalpus_orphan_sweep_audit", script_path)

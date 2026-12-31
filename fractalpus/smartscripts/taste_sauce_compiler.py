@@ -890,6 +890,37 @@ def compile_taste_sauce_trajectory(
         rulings = _redact_value(list(raw_rulings))
     else:
         rulings = []
+    if "schema_version" in trajectory and trajectory["schema_version"] is not None:
+        raw_sv = trajectory["schema_version"]
+        if not isinstance(raw_sv, str) or not raw_sv.strip():
+            compiled_dag = {
+                "schema_version": "smartscript.v2",
+                "trajectory_id": traj_id,
+                "nodes": [],
+                "prep_s0_count": 0,
+                "taste_checkpoint_count": 0,
+            }
+            dag_sha256 = hashlib.sha256(
+                json.dumps(compiled_dag, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            return {
+                "trajectory_id": traj_id,
+                "decision": "escalate",
+                "outcome": "escalate",
+                "reason": "invalid_schema_version",
+                "prep_steps": [],
+                "taste_checkpoints": [],
+                "calcification_prevented_count": 0,
+                "compiled_smartscript": compiled_dag,
+                "dag_sha256": dag_sha256,
+                "decision_effect": _build_decision_effect(
+                    decision="escalate",
+                    prep_s0_count=0,
+                    taste_checkpoint_count=0,
+                    dag_sha256=dag_sha256,
+                ),
+                "classification_sources": [],
+            }
     raw_steps = trajectory.get("steps")
     steps_invalid = False
     dropped_steps_count = 0
@@ -1124,6 +1155,7 @@ def scan_and_compile_taste_sauce(
             p = ops_path / rel
             if p.is_file() and p not in candidates:
                 candidates.append(p)
+        candidates.sort(key=lambda path: (path.name, str(path)))
         for p in candidates:
             try:
                 with p.open("r", encoding="utf-8", errors="replace") as fh:

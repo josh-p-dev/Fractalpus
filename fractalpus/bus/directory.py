@@ -184,6 +184,33 @@ def resolve_forwarding_alias(
 
 from fractalpus.bus.rotate_shift import rotate_shift
 
+
+def rotate_shift_and_list(
+    shifts_dir: pathlib.Path | str,
+    old_cid: str,
+    new_cid: str,
+    *,
+    handoff_capsule: dict[str, Any] | None = None,
+    handoff_dir: pathlib.Path | str | None = None,
+    new_card_overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Rotate ``old_cid`` to ``new_cid`` and return the updated directory snapshot."""
+    rotation = rotate_shift(
+        shifts_dir,
+        old_cid,
+        new_cid,
+        handoff_capsule=handoff_capsule,
+        handoff_dir=handoff_dir,
+        new_card_overrides=new_card_overrides,
+    )
+    directory = list_bus_directory(shifts_dir)
+    return {
+        "ok": bool(rotation.get("ok")) and bool(directory.get("ok")),
+        "rotation": rotation,
+        "directory": directory,
+    }
+
+
 __all__ = [
     "FORWARDING_ALIASES_FILENAME",
     "find_bus_status_fast_binary",
@@ -192,4 +219,5 @@ __all__ = [
     "register_forwarding_alias",
     "resolve_forwarding_alias",
     "rotate_shift",
+    "rotate_shift_and_list",
 ]

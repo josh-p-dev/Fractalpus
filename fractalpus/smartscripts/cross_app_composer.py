@@ -381,6 +381,8 @@ class CrossAppSmartScriptComposer:
             raise ValueError("goal must be a non-empty string")
         if not isinstance(self.planner_model, str) or not self.planner_model.strip():
             raise ValueError("planner_model must be a non-empty string")
+        if plan_id is not None and (not isinstance(plan_id, str) or not plan_id.strip()):
+            raise ValueError("plan_id must be a non-empty string when provided")
 
         if callable(validate_canon_law_1):
             validate_canon_law_1(goal, context="cross_app_composer.goal")
@@ -394,6 +396,27 @@ class CrossAppSmartScriptComposer:
             raise TypeError("registry.apps must be a sequence of app descriptors")
         if not active_registry.apps:
             raise ValueError("registry contains no apps to compose")
+        for idx, app in enumerate(active_registry.apps):
+            app_id = getattr(app, "app_id", None)
+            if not isinstance(app_id, str) or not app_id.strip():
+                raise ValueError(
+                    f"registry.apps[{idx}] must expose a non-empty string 'app_id'"
+                )
+            display_name = getattr(app, "display_name", None)
+            if not isinstance(display_name, str) or not display_name.strip():
+                raise ValueError(
+                    f"registry.apps[{idx}] must expose a non-empty string 'display_name'"
+                )
+            domain = getattr(app, "domain", None)
+            if not isinstance(domain, str):
+                raise TypeError(
+                    f"registry.apps[{idx}] must expose a string 'domain'"
+                )
+            channels = getattr(app, "channels", None)
+            if not isinstance(channels, Sequence) or isinstance(channels, (str, bytes)):
+                raise TypeError(
+                    f"registry.apps[{idx}].channels must be a sequence of strings"
+                )
         selected = _match_apps_to_goal(goal, active_registry.apps)
         if not selected:
             raise ValueError("no apps matched goal for composition")

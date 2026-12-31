@@ -38,8 +38,59 @@ def _resolve_native_binary() -> str | None:
     return shutil.which(_CRATE_NAME)
 
 
-def evaluate_tile_coherence_stdlib(payload: dict[str, Any]) -> dict[str, Any]:
+def evaluate_tile_coherence_stdlib(payload: dict[str, Any] | str | bytes) -> dict[str, Any]:
     """Pure-stdlib fallback matching `tile_coherence_s0` verdict semantics."""
+    if isinstance(payload, (str, bytes)):
+        text = payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else payload
+        if not text.strip():
+            return {
+                "ok": False,
+                "backend": "python_stdlib_fallback",
+                "read_only": True,
+                "fallback_reason": None,
+                "tile_id": "",
+                "coherent": False,
+                "action": "invalidate",
+                "reason_codes": ["EMPTY_INPUT"],
+                "cache_gen": -1,
+                "frame_gen": -1,
+                "cache_epoch": -1,
+                "frame_epoch": -1,
+            }
+        try:
+            decoded = json.loads(text)
+        except json.JSONDecodeError:
+            return {
+                "ok": False,
+                "backend": "python_stdlib_fallback",
+                "read_only": True,
+                "fallback_reason": None,
+                "tile_id": "",
+                "coherent": False,
+                "action": "invalidate",
+                "reason_codes": ["MALFORMED_INPUT"],
+                "cache_gen": -1,
+                "frame_gen": -1,
+                "cache_epoch": -1,
+                "frame_epoch": -1,
+            }
+        if not isinstance(decoded, dict):
+            return {
+                "ok": False,
+                "backend": "python_stdlib_fallback",
+                "read_only": True,
+                "fallback_reason": None,
+                "tile_id": "",
+                "coherent": False,
+                "action": "invalidate",
+                "reason_codes": ["MALFORMED_INPUT"],
+                "cache_gen": -1,
+                "frame_gen": -1,
+                "cache_epoch": -1,
+                "frame_epoch": -1,
+            }
+        payload = decoded
+
     if not isinstance(payload, dict):
         return {
             "ok": False,
@@ -121,7 +172,7 @@ def evaluate_tile_coherence_stdlib(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def evaluate_tile_coherence(
-    payload: dict[str, Any],
+    payload: dict[str, Any] | str | bytes,
     *,
     binary_path: str | Path | None = None,
     timeout_s: float = 2.0,
@@ -130,7 +181,16 @@ def evaluate_tile_coherence(
     resolved = str(binary_path) if binary_path is not None else _resolve_native_binary()
     fallback_reason = "binary_not_found"
     if resolved and Path(resolved).is_file():
-        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if isinstance(payload, dict):
+            encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        elif isinstance(payload, str):
+            encoded = payload.encode("utf-8")
+        elif isinstance(payload, bytes):
+            encoded = payload
+        else:
+            result = evaluate_tile_coherence_stdlib(payload)
+            result["fallback_reason"] = "invalid_input"
+            return result
         try:
             proc = subprocess.run(
                 [resolved, "eval"],

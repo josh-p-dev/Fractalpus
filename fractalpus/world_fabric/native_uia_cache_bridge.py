@@ -36,8 +36,10 @@ def find_uia_cache_binary(explicit_path: str | Path | None = None) -> Path | Non
 
     repo_root = Path(__file__).resolve().parents[2]
     candidates = (
+        repo_root / "fractalpus-native" / "uia_cache_s0" / "build" / "release" / _BIN_NAME,
         repo_root / "fractalpus-native" / "uia_cache_s0" / "target" / "release" / _BIN_NAME,
         repo_root / "fractalpus-native" / "uia_cache_s0" / "target" / "debug" / _BIN_NAME,
+        repo_root / "fractalpus-native" / "build" / "release" / _BIN_NAME,
         repo_root / "fractalpus-native" / "target" / "release" / _BIN_NAME,
         repo_root / "fractalpus-native" / "target" / "debug" / _BIN_NAME,
     )

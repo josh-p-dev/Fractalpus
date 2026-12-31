@@ -1,5 +1,68 @@
 namespace tile_coherence_s0
 
+test "tile_coherence_version_and_health_dispatch" {
+    provide { std.sys.Stdio.Capture } {
+        let rc_ver = run_cli_args(["--version"])
+        assert(rc_ver == 0u8)
+        let rc_health = run_cli_args(["health"])
+        assert(rc_health == 0u8)
+        let rc_unknown = run_cli_args(["__no_such_cmd__"])
+        assert(rc_unknown == 2u8)
+    }
+}
+
+test "tile_coherence_coherent_and_invalid_verdicts" {
+    let ok_v = evaluate_tile_coherence(TileCoherenceInput {
+        tile_id: "t_0_0",
+        cache_gen: 10i64,
+        frame_gen: 10i64,
+        cache_epoch: 2i64,
+        frame_epoch: 2i64,
+        cache_hash: "aaa",
+        frame_hash: "aaa",
+        ttl_ms: 500i64,
+        age_ms: 100i64,
+        force_invalidate: false,
+    })
+    assert(ok_v.coherent)
+    assert(ok_v.action == "hit")
+    assert(ok_v.reason_codes.len() == 1)
+    assert(ok_v.reason_codes[0] == "COHERENT")
+
+    let stale_v = evaluate_tile_coherence(TileCoherenceInput {
+        tile_id: "t_0_0",
+        cache_gen: 9i64,
+        frame_gen: 10i64,
+        cache_epoch: 3i64,
+        frame_epoch: 2i64,
+        cache_hash: "aaa",
+        frame_hash: "bbb",
+        ttl_ms: 500i64,
+        age_ms: 600i64,
+        force_invalidate: true,
+    })
+    assert(!stale_v.coherent)
+    assert(stale_v.action == "invalidate")
+    assert(stale_v.reason_codes.len() >= 4)
+}
+
+test "tile_coherence_boundary_stamps_and_age" {
+    let neg_stamp = evaluate_tile_coherence(TileCoherenceInput {
+        tile_id: "t_neg",
+        cache_gen: -1i64,
+        frame_gen: 0i64,
+        cache_epoch: 0i64,
+        frame_epoch: 0i64,
+        cache_hash: "a",
+        frame_hash: "a",
+        ttl_ms: 100i64,
+        age_ms: -5i64,
+        force_invalidate: false,
+    })
+    assert(!neg_stamp.coherent)
+    assert(neg_stamp.action == "invalidate")
+}
+
 pub fn test_tile_coherence_s0_live_entrypoint() -> u8 {
     provide { std.sys.Stdio.Capture } {
         let rc_ver = run_cli_args(["--version"])

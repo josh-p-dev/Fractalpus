@@ -71,6 +71,7 @@ function New-ParallelRunspacePool {
     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
     $helperNames = @(
         'Invoke-ExternalProcess',
+        'Strip-NativeBinaryIfAvailable',
         'Add-StepTimingRow',
         'Assert-StrictSingleJsonObject',
         'Test-ExactJsonInt',
@@ -178,6 +179,41 @@ function Write-GitHubEnv {
     if (-not [string]::IsNullOrEmpty($ghEnv)) {
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::AppendAllText($ghEnv, "$Key=$Value`n", $utf8NoBom)
+    }
+}
+
+function Strip-NativeBinaryIfAvailable {
+    param(
+        [string]$BinaryPath
+    )
+    $sizeBefore = (Get-Item -LiteralPath $BinaryPath).Length
+    $stripCmd = Get-Command llvm-strip -ErrorAction SilentlyContinue
+    if ($null -eq $stripCmd) {
+        $stripCmd = Get-Command strip -ErrorAction SilentlyContinue
+    }
+    if ($null -eq $stripCmd) {
+        return [pscustomobject]@{
+            SizeBefore  = $sizeBefore
+            SizeAfter   = $sizeBefore
+            StripStatus = 'unstripped'
+            Message     = "INFO: no llvm-strip/strip found; leaving $(Split-Path -Leaf $BinaryPath) unstripped ($sizeBefore bytes)"
+        }
+    }
+    $stripRes = Invoke-ExternalProcess -FilePath $stripCmd.Source -Arguments @('--strip-debug', $BinaryPath)
+    $sizeAfter = if (Test-Path -LiteralPath $BinaryPath -PathType Leaf) { (Get-Item -LiteralPath $BinaryPath).Length } else { 0 }
+    if ($stripRes.ExitCode -eq 0 -and $sizeAfter -gt 0) {
+        return [pscustomobject]@{
+            SizeBefore  = $sizeBefore
+            SizeAfter   = $sizeAfter
+            StripStatus = 'stripped'
+            Message     = "Stripped $(Split-Path -Leaf $BinaryPath) with $($stripCmd.Name) --strip-debug: $sizeBefore -> $sizeAfter bytes"
+        }
+    }
+    return [pscustomobject]@{
+        SizeBefore  = $sizeBefore
+        SizeAfter   = if ($sizeAfter -gt 0) { $sizeAfter } else { $sizeBefore }
+        StripStatus = 'failed-open'
+        Message     = "WARN: strip failed-open for $(Split-Path -Leaf $BinaryPath) (tool=$($stripCmd.Name), rc=$($stripRes.ExitCode)): $($stripRes.Stderr)"
     }
 }
 
@@ -1033,9 +1069,10 @@ try {
             return [pscustomobject]@{ Ok = $false; Error = "unified CLI build failed with exit code $($res.ExitCode)"; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds }
         }
         if (-not (Test-Path -LiteralPath $OutPath -PathType Leaf) -or (Get-Item -LiteralPath $OutPath).Length -le 0) {
-            return [pscustomobject]@{ Ok = $false; Error = "Expected unified CLI binary not found or empty at $OutPath"; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds }
+            return [pscustomobject]@{ Ok = $false; Error = "Expected unified CLI binary not found or empty at $OutPath"; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds; SizeBefore = 0; SizeAfter = 0; StripStatus = 'missing'; StripMessage = '' }
         }
-        return [pscustomobject]@{ Ok = $true; Error = ''; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds }
+        $stripInfo = Strip-NativeBinaryIfAvailable -BinaryPath $OutPath
+        return [pscustomobject]@{ Ok = $true; Error = ''; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds; SizeBefore = $stripInfo.SizeBefore; SizeAfter = $stripInfo.SizeAfter; StripStatus = $stripInfo.StripStatus; StripMessage = $stripInfo.Message }
     } -Parameters @{
         FpBloodBin = $fpBloodBin
         NativeDir  = $nativeDir
@@ -1054,9 +1091,10 @@ try {
             return [pscustomobject]@{ Ok = $false; Error = "standalone smartscripts build failed with exit code $($res.ExitCode)"; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds }
         }
         if (-not (Test-Path -LiteralPath $OutPath -PathType Leaf) -or (Get-Item -LiteralPath $OutPath).Length -le 0) {
-            return [pscustomobject]@{ Ok = $false; Error = "Expected standalone smartscripts binary not found or empty at $OutPath"; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds }
+            return [pscustomobject]@{ Ok = $false; Error = "Expected standalone smartscripts binary not found or empty at $OutPath"; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds; SizeBefore = 0; SizeAfter = 0; StripStatus = 'missing'; StripMessage = '' }
         }
-        return [pscustomobject]@{ Ok = $true; Error = ''; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds }
+        $stripInfo = Strip-NativeBinaryIfAvailable -BinaryPath $OutPath
+        return [pscustomobject]@{ Ok = $true; Error = ''; Log = $res.Output; ElapsedSec = $sw.Elapsed.TotalSeconds; SizeBefore = $stripInfo.SizeBefore; SizeAfter = $stripInfo.SizeAfter; StripStatus = $stripInfo.StripStatus; StripMessage = $stripInfo.Message }
     } -Parameters @{
         FpBloodBin = $fpBloodBin
         NativeDir  = $nativeDir
@@ -1069,12 +1107,20 @@ try {
     $p2Sw.Stop()
 
     if ($resBuildCli.Result -and $resBuildCli.Result.Log) { Write-Host $resBuildCli.Result.Log }
+    if ($resBuildCli.Result -and $resBuildCli.Result.StripMessage) { Write-Host $resBuildCli.Result.StripMessage }
     if ($resBuildSs.Result -and $resBuildSs.Result.Log) { Write-Host $resBuildSs.Result.Log }
+    if ($resBuildSs.Result -and $resBuildSs.Result.StripMessage) { Write-Host $resBuildSs.Result.StripMessage }
 
     $cliOk = $resBuildCli.Ok -and ($resBuildCli.Result -and $resBuildCli.Result.Ok)
     $ssOk = $resBuildSs.Ok -and ($resBuildSs.Result -and $resBuildSs.Result.Ok)
     Add-StepTimingRow -Rows $rows -StepName 'build unified CLI (--release)' -ElapsedSec ($(if ($resBuildCli.Result) { $resBuildCli.Result.ElapsedSec } else { 0.0 })) -Status ($(if ($cliOk) { 'PASS' } else { 'FAIL' }))
+    if ($cliOk -and $resBuildCli.Result) {
+        $rows.Add("| binary size: unified CLI | $($resBuildCli.Result.SizeBefore) -> $($resBuildCli.Result.SizeAfter) bytes | $($resBuildCli.Result.StripStatus) |")
+    }
     Add-StepTimingRow -Rows $rows -StepName 'build smartscripts (--release)' -ElapsedSec ($(if ($resBuildSs.Result) { $resBuildSs.Result.ElapsedSec } else { 0.0 })) -Status ($(if ($ssOk) { 'PASS' } else { 'FAIL' }))
+    if ($ssOk -and $resBuildSs.Result) {
+        $rows.Add("| binary size: smartscripts | $($resBuildSs.Result.SizeBefore) -> $($resBuildSs.Result.SizeAfter) bytes | $($resBuildSs.Result.StripStatus) |")
+    }
     Add-StepTimingRow -Rows $rows -StepName 'Phase 2 parallel release builds' -ElapsedSec $p2Sw.Elapsed.TotalSeconds -Status ($(if ($cliOk -and $ssOk) { 'PASS' } else { 'FAIL' }))
     if (-not $cliOk -or -not $ssOk) {
         $bErrs = @()

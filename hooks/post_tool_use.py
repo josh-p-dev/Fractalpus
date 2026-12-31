@@ -1262,7 +1262,7 @@ def _dispatch_optional_tool_output_filter(payload: dict[str, Any]) -> dict[str, 
                             }
                         )
                     else:
-                        _env.emit_response({"additionalContext": card_text})
+                        _env.emit_response({"systemMessage": card_text})
                 return dict(result)
     except Exception as exc:  # noqa: BLE001
         print(f"[post_tool_use] optional tool_output_spooled_filter error: {exc}", file=sys.stderr)

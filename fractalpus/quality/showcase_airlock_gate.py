@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Migrated during W1-2 Ghost Hands package consolidation; unified in Wave 2 expiry=2027-06-30
 """Public-showcase airlock gate for Fractalpus artifacts and telemetry bundles.
 
 Enforces four fail-closed detection categories using pure Python stdlib only:

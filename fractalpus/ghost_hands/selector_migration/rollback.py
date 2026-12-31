@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Migrated during W1-2 Ghost Hands package consolidation; unified in Wave 2 expiry=2027-06-30
 """Atomic SHA-256-verified rollback and backup inspection for selector migrations."""
 
 from __future__ import annotations

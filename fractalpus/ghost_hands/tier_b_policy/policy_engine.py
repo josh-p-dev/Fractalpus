@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Migrated during W1-2 Ghost Hands package consolidation; unified in Wave 2 expiry=2027-06-30
 """Standalone fail-closed Tier B policy engine for Computer-Use Layer (Ghost Hands).
 
 Pure Python 3.10+ standard library implementation with zero dependencies on

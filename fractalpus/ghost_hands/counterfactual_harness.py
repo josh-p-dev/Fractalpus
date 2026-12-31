@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Migrated during W1-2 Ghost Hands package consolidation; unified in Wave 2 expiry=2027-06-30
 """Multi-tab CDP counterfactual UI verification harness.
 
 Runs 10 isolated Target UI HTML/DOM variants (2 clean negative controls and

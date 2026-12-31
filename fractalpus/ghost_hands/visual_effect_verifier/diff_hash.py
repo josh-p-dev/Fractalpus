@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Migrated during W1-2 Ghost Hands package consolidation; unified in Wave 2 expiry=2027-06-30
 """Frame delta hashing, pure-stdlib PNG decoding, and ROI diff verification.
 
 Pure Python 3.10+ standard library with an optional Pillow fast-path when installed.

@@ -16,39 +16,11 @@ LEGACY_CUL_TOKEN_RE = re.compile(
 )
 
 # W1-1 deleted/quarantined app-macro & gauntlet files excluded from W1-2 scope.
-W1_1_EXCLUDED_FILENAMES = frozenset(
-    {
-        "real_blender_driver.py",
-        "real_blender_showcase.py",
-        "real_daw_driver.py",
-        "real_daw_showcase.py",
-        "studio_bridge.py",
-        "studio_hardware.py",
-        "founder_showcase.py",
-        "live_multiseat_crucible.py",
-        "dogfood_loopback_server.py",
-        "axis_b_gauntlet.py",
-        "bloodshot_ux_crucible.py",
-        "shared_world_fabric_bench.py",
-        "gh_browser_farm_cmd.py",
-        "gh_founder_showcase_cmd.py",
-        "gh_gauntlet_cmd.py",
-        "gh_multiseat_crucible_cmd.py",
-        "gh_real_blender_cmd.py",
-        "gh_real_daw_showcase_cmd.py",
-        "gh_real_images_cmd.py",
-        "hands_studio_cmd.py",
-        "screenspot_bench_cmd.py",
-        "studio_hardware_cmd.py",
-        "world_fabric_bench_cmd.py",
-    }
-)
-
-W1_1_EXCLUDED_PREFIXES = (
-    "real_blender_",
-    "real_daw_",
-    "studio_",
-    "founder_showcase_",
+_W1_1_EXCLUDED_NAME_RE = re.compile(
+    r"^(?:real_(?:blender|daw)_|studio_|founder_showcase|hands_studio_cmd"
+    r"|dogfood_loopback_server|screenspot_bench_cmd"
+    r"|gh_(?:browser_farm|founder_showcase|gauntlet|multiseat_crucible|real_blender|real_daw_showcase|real_images)_cmd)"
+    r"|(?:crucible|gauntlet|world_fabric_bench)"
 )
 
 EXCLUDED_PATH_SEGMENTS = (
@@ -63,9 +35,7 @@ def _is_w1_1_excluded(path: Path) -> bool:
     rel = path.relative_to(REPO_ROOT).as_posix()
     if any(seg in f"/{rel}" for seg in EXCLUDED_PATH_SEGMENTS):
         return True
-    if path.name in W1_1_EXCLUDED_FILENAMES:
-        return True
-    return path.name.startswith(W1_1_EXCLUDED_PREFIXES)
+    return bool(_W1_1_EXCLUDED_NAME_RE.search(path.name))
 
 
 def _scan_legacy_tokens(root_dir: Path, suffixes: tuple[str, ...]) -> list[str]:

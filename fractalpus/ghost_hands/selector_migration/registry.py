@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Migrated during W1-2 Ghost Hands package consolidation; unified in Wave 2 expiry=2027-06-30
 """Persistent, tamper-evident registry for UI selector migrations.
 
 Stores a canonical JSON snapshot (``migrations.json``) alongside an

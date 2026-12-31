@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Migrated during W1-2 Ghost Hands package consolidation; unified in Wave 2 expiry=2027-06-30
 """Benchmark crucible runner with strict privacy rail, timing, and cost accounting."""
 
 from __future__ import annotations

@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Migrated during W1-2 Ghost Hands package consolidation; unified in Wave 2 expiry=2027-06-30
 """Scorecard generation, anonymization, rendering, and I/O for Ghost Hands Benchmark Crucible."""
 
 from __future__ import annotations

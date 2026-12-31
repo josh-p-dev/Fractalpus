@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Migrated during W1-2 Ghost Hands package consolidation; unified in Wave 2 expiry=2027-06-30
 """Hybrid Browser + Native Desktop Session Lease and Manager.
 
 Composes:
@@ -23,6 +24,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from fractalpus.ghost_hands.hdesk_barrier import (
+    DeterministicTeardownRegistry,
+    FocusViolationError,
+    ForegroundFocusGuard,
+    ForegroundFocusProbe,
+)
 from fractalpus.ghost_hands.hybrid_session.handoff import HybridHandoffChannel
 from fractalpus.ghost_hands.hybrid_session.receipts import (
     VALID_BACKENDS,
@@ -32,12 +39,6 @@ from fractalpus.ghost_hands.hybrid_session.receipts import (
     HybridSessionReceiptV1,
     TeardownAudit,
     build_receipt,
-)
-from fractalpus.ghost_hands.hdesk_barrier import (
-    DeterministicTeardownRegistry,
-    FocusViolationError,
-    ForegroundFocusGuard,
-    ForegroundFocusProbe,
 )
 
 __all__ = [

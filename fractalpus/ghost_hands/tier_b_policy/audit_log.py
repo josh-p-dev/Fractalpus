@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Migrated during W1-2 Ghost Hands package consolidation; unified in Wave 2 expiry=2027-06-30
 """Append-only SHA-256 hash-chained JSONL audit log for Tier B policy receipts.
 
 Pure Python 3.10+ standard library implementation.

@@ -6,6 +6,7 @@ import hashlib
 import os
 import posixpath
 import re
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -548,6 +549,32 @@ def create_promotion_snapshot(
     }
 
 
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Write *data* atomically via temp file + flush + fsync + os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}_",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def rollback_promotion_snapshot(
     repo_root: Path | str,
     snapshot: Mapping[str, Any],
@@ -581,8 +608,7 @@ def rollback_promotion_snapshot(
         actual_sha = hashlib.sha256(encoded).hexdigest()
         if actual_sha.lower() != recorded_sha.lower():
             raise ValueError("snapshot_digest_mismatch")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(encoded)
+        _atomic_write_bytes(dest, encoded)
         return {"restored": True, "removed": False, "target_relpath": norm_target}
 
     if dest.exists():
@@ -625,8 +651,7 @@ def apply_helper_promotion_with_rollback(
     root = Path(repo_root).resolve()
     dest = (root / norm_target).resolve()
     try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(helper_content.encode("utf-8"))
+        _atomic_write_bytes(dest, helper_content.encode("utf-8"))
         if post_write_hook is not None:
             post_write_hook(dest)
     except Exception:

@@ -72,6 +72,22 @@ _FORBIDDEN_COMMAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("embedded_aiza_secret", re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b")),
 )
 
+# Bucket-A hygiene: detect machine-local host paths without embedding literal prefixes.
+_HOST_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "host_path_windows_users",
+        re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:\\+" + "Users" + r"\\+[^\s'\"<>|]+", re.IGNORECASE),
+    ),
+    (
+        "host_path_macos_users",
+        re.compile(r"(?<![A-Za-z0-9])/" + "Users" + r"/[A-Za-z0-9._-]+/"),
+    ),
+    (
+        "host_path_linux_home",
+        re.compile(r"(?<![A-Za-z0-9])/" + "home" + r"/[A-Za-z0-9._-]+/"),
+    ),
+)
+
 _TIMER_TRIGGER_TOKENS: frozenset[str] = frozenset(
     {
         "clock",
@@ -186,8 +202,9 @@ def _compute_edges(nodes: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
     edges: list[dict[str, str]] = []
     for node in nodes:
         dst = str(node.get("id") or "")
-        for dep in node.get("depends_on") or ():
-            edges.append({"from": str(dep), "to": dst})
+        for dep in sorted({str(d) for d in (node.get("depends_on") or ())}):
+            edges.append({"from": dep, "to": dst})
+    edges.sort(key=lambda e: (e["from"], e["to"]))
     return edges
 
 
@@ -231,6 +248,19 @@ def _scan_spec_for_forbidden(value: Any, *, prefix: str, hits: list[str]) -> Non
             _scan_spec_for_forbidden(item, prefix=f"{prefix}[{idx}]", hits=hits)
 
 
+def _scan_spec_for_host_paths(value: Any, *, prefix: str, hits: list[str]) -> None:
+    if isinstance(value, str):
+        for label, pattern in _HOST_PATH_PATTERNS:
+            if pattern.search(value):
+                hits.append(f"{prefix}:{label}")
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            _scan_spec_for_host_paths(v, prefix=f"{prefix}.{k}", hits=hits)
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _scan_spec_for_host_paths(item, prefix=f"{prefix}[{idx}]", hits=hits)
+
+
 def _validate_unit_float(value: Any, *, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
@@ -257,11 +287,17 @@ def run_safety_checks(manifest: Mapping[str, Any]) -> list[dict[str, str]]:
     nodes = list(raw_nodes) if isinstance(raw_nodes, Sequence) and not isinstance(raw_nodes, (str, bytes)) else []
 
     forbidden_hits: list[str] = []
+    host_path_hits: list[str] = []
     timer_hits: list[str] = []
     wire_type_hits: list[str] = []
     banned_model_hits: list[str] = []
     deopt_policy_hits: list[str] = []
     ui_tools = {"ghost_hands", "browser", "desktop"}
+
+    for top_key in ("description", "name"):
+        top_val = manifest.get(top_key)
+        if isinstance(top_val, str):
+            _scan_spec_for_host_paths(top_val, prefix=top_key, hits=host_path_hits)
 
     for idx, node in enumerate(nodes):
         if not isinstance(node, Mapping):
@@ -271,8 +307,9 @@ def run_safety_checks(manifest: Mapping[str, Any]) -> list[dict[str, str]]:
         kind = str(node.get("kind") or "").lower()
         spec = node.get("spec") if isinstance(node.get("spec"), Mapping) else {}
 
-        # Recursively inspect spec values for forbidden commands/secrets.
+        # Recursively inspect spec values for forbidden commands/secrets and host paths.
         _scan_spec_for_forbidden(spec, prefix=f"{nid}:spec", hits=forbidden_hits)
+        _scan_spec_for_host_paths(spec, prefix=f"{nid}:spec", hits=host_path_hits)
 
         # Verify no clock/timer triggers on S1/S2 nodes (G9).
         if kind in {"jev_s1", "embedded_s2", "llm_s2", "agentic_explore"}:
@@ -320,6 +357,17 @@ def run_safety_checks(manifest: Mapping[str, Any]) -> list[dict[str, str]]:
                 f"Detected forbidden patterns: {', '.join(forbidden_hits)}"
                 if forbidden_hits
                 else "No eval/exec/shell=True/force-push/rm-rf-root/secret patterns found."
+            ),
+        }
+    )
+    checks.append(
+        {
+            "check": "no_host_path_leakage",
+            "status": "fail" if host_path_hits else "pass",
+            "detail": (
+                f"Detected machine-local host path leakage: {', '.join(host_path_hits)}"
+                if host_path_hits
+                else "No machine-local host paths found."
             ),
         }
     )

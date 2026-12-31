@@ -145,6 +145,23 @@ def verify_lineage_record(record: Mapping[str, Any]) -> tuple[bool, tuple[str, .
             if not isinstance(raw_hash, str) or not _HEX_SHA256_RE.match(raw_hash.strip()):
                 reasons.append(f"invalid_{hash_field}")
 
+    jev_score = record.get("jev_critique_score")
+    if jev_score is not None:
+        if isinstance(jev_score, bool) or not isinstance(jev_score, (int, float)):
+            reasons.append("invalid_jev_critique_score")
+        elif not math.isfinite(float(jev_score)):
+            reasons.append("invalid_jev_critique_score")
+
+    fitness_vec = record.get("holdout_fitness_vector")
+    if fitness_vec is not None:
+        if not isinstance(fitness_vec, Mapping):
+            reasons.append("invalid_holdout_fitness_vector")
+        else:
+            for fk, fv in fitness_vec.items():
+                if isinstance(fv, bool) or not isinstance(fv, (int, float)) or not math.isfinite(float(fv)):
+                    reasons.append(f"invalid_holdout_fitness_vector_value:{fk}")
+                    break
+
     recorded_digest = record.get("provenance_digest")
     if recorded_digest is not None:
         if not isinstance(recorded_digest, str) or not _HEX_SHA256_RE.match(recorded_digest.strip()):
@@ -1745,7 +1762,10 @@ def run_auto_prune(
 
         delta_val = rule.get("delta", rule.get("observed_delta"))
         if isinstance(delta_val, (int, float)) and not isinstance(delta_val, bool):
-            if float(delta_val) <= 0.0:
+            f_delta = float(delta_val)
+            if not math.isfinite(f_delta):
+                reasons.append("invalid_delta")
+            elif f_delta <= 0.0:
                 reasons.append("zero_delta")
 
         loo_dec = loo_by_id.get(rule_id)
@@ -1898,6 +1918,24 @@ class ArchiveEntry3D:
     generation: int = 0
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.program_id, str) or not self.program_id.strip():
+            raise ValueError("program_id must be a non-empty string")
+        if not isinstance(self.surface, str) or not self.surface.strip():
+            raise ValueError("surface must be a non-empty string")
+        if (
+            not isinstance(self.cell, tuple)
+            or len(self.cell) != 3
+            or not all(_is_strict_int(c) and c >= 0 for c in self.cell)
+        ):
+            raise ValueError(f"cell must be a 3-tuple of non-negative ints, got {self.cell!r}")
+        for metric_name in ("fitness", "quality_lift", "cost_efficiency", "complexity_parsimony"):
+            val = getattr(self, metric_name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(f"{metric_name} must be a finite number, got {val!r}")
+        if not _is_strict_int(self.generation) or self.generation < 0:
+            raise ValueError(f"generation must be a non-negative int, got {self.generation!r}")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "program_id": self.program_id,
@@ -1924,7 +1962,12 @@ class MapElitesArchive3D:
         self.total_attempts: int = 0
 
     def _axis_bin(self, value: float) -> int:
-        clamped = max(0.0, min(1.0, float(value)))
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"axis value must be a finite number, got {value!r}")
+        fval = float(value)
+        if not math.isfinite(fval):
+            raise ValueError(f"axis value must be finite, got {value!r}")
+        clamped = max(0.0, min(1.0, fval))
         idx = int(clamped * self.bins_per_axis)
         return min(idx, self.bins_per_axis - 1)
 

@@ -379,7 +379,7 @@ pub fn test_malformed_and_empty_inputs() -> u8 needs { std.sys.Random } {
         let d = diff_tiles(prev.view_of(), curr.view_of())
         if (!d.ok) { return 1u8 }
         if (d.dirty_count != 0u64) { return 2u8 }
-        if (d.unchanged_count != 2u64) { return 3u64 }
+        if (d.unchanged_count != 2u64) { return 3u8 }
 
         // Empty proof verifies only when seat_hash == expected_root
         let leaf = fnv1a_64_hex("solo")
@@ -415,7 +415,8 @@ pub fn test_fail_closed_invariants() -> u8 needs { std.sys.Random } {
 
         // Proof verification against mismatched root fails closed (valid == false)
         let leaf = fnv1a_64_hex("leaf-x")
-        let bad = verify_proof(leaf, [].view_of(), root.root_hash)
+        let empty_bad_proof: Vec<ProofStep> = []
+        let bad = verify_proof(leaf, empty_bad_proof.view_of(), root.root_hash)
         if (!bad.ok || bad.valid) { return 4u8 }
         0u8
 }

@@ -308,7 +308,9 @@ def validate_contract(
         or consumer.strip() == producer
     ):
         raise ValueError("expected a distinct consumer lane")
-    if not re.fullmatch("[0-9a-f]{64}", expected_sha256):
+    if not isinstance(expected_sha256, str) or not re.fullmatch(
+        "[0-9a-f]{64}", expected_sha256
+    ):
         raise ValueError("invalid SHA-256 pin")
     local = freeze_contract(name, producer, kind, schema)
     path = Path(root) / ".ops/contracts" / f"{name}.json"

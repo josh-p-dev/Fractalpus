@@ -35,6 +35,7 @@ query($owner: String!, $name: String!, $limit: Int!) {
         url
         title
         body
+        closed
         createdAt
         updatedAt
         authorAssociation
@@ -274,6 +275,8 @@ def ingest_discussions(
     open_issue_titles: Sequence[str] | None = None,
     dry_run: bool = False,
     max_items: int = 25,
+    sync_intake_receipts: bool = False,
+    comment_runner: Any = None,
 ) -> dict[str, Any]:
     """Ingest GitHub Discussions into quarantine or sole-founder intake cards."""
     root = Path(repo_root).expanduser()
@@ -352,6 +355,36 @@ def ingest_discussions(
         }
         _write_json_atomic(cursor_path, new_cursor)
 
+    receipt_results: list[dict[str, Any]] = []
+    if sync_intake_receipts and not dry_run and ingested:
+        from fractalpus.feedback.discussion_sync import (
+            format_intake_comment,
+            post_discussion_comment,
+        )
+
+        for card in ingested:
+            disc_num = int(card.get("discussion_number") or 0)
+            if disc_num <= 0:
+                continue
+            body = format_intake_comment(
+                summary=f"Discussion #{disc_num} accepted into intake."
+            )
+            receipt_results.append(
+                post_discussion_comment(
+                    repo_root=root,
+                    discussion_number=disc_num,
+                    body=body,
+                    kind="intake",
+                    dedup_key=f"intake:{disc_num}",
+                    repo_slug=repo_slug,
+                    discussion_id=str(card.get("discussion_id") or ""),
+                    author_login=str(card.get("author_login") or ""),
+                    author_association=str(card.get("author_association") or ""),
+                    runner=comment_runner,
+                    dry_run=dry_run,
+                )
+            )
+
     return {
         "ok": True,
         "dry_run": bool(dry_run),
@@ -363,6 +396,7 @@ def ingest_discussions(
         "ingested": ingested,
         "quarantined": quarantined,
         "cursor_path": str(cursor_path),
+        "intake_receipts": receipt_results,
     }
 
 

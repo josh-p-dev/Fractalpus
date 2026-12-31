@@ -268,6 +268,7 @@ def _run_launch_smartscript_and_s2_hooks(
     brief_threshold: int = 1200,
 ) -> dict[str, Any]:
     """Fail-open SmartScripts portal telemetry + S2 :floor brief compression hook."""
+    t0 = time.perf_counter()
     summary: dict[str, Any] = {
         "smartscript_receipt_recorded": False,
         "s2_floor_triggered": False,
@@ -289,26 +290,35 @@ def _run_launch_smartscript_and_s2_hooks(
         ts_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         dry_run = bool(getattr(args, "dry_run", False))
         provenance = "dry_run" if dry_run else "live_execution"
+        receipt_path = ops_dir / "smartscripts" / "exec_receipts.jsonl"
 
-        # 1. Record SmartScript portal telemetry receipt.
-        try:
-            receipt_path = ops_dir / "smartscripts" / "exec_receipts.jsonl"
+        def _append_exec_receipt(
+            *,
+            skill_id: str,
+            success: bool,
+            latency_ms: float,
+            tokens_saved_est: int,
+            error: str = "",
+        ) -> None:
             receipt_path.parent.mkdir(parents=True, exist_ok=True)
-            receipt = {
+            receipt: dict[str, Any] = {
                 "ts_utc": ts_utc,
-                "smartscript": "worktree-forge",
+                "skill_id": skill_id,
+                "smartscript": skill_id,
+                "success": bool(success),
+                "latency_ms": round(max(0.0, float(latency_ms)), 3),
+                "tokens_saved_est": max(0, int(tokens_saved_est)),
                 "portal_tags": ["worktree-forge", "seed-epic-tree", "bus-launch"],
                 "source": "bus_launch",
                 "provenance": provenance,
                 "dry_run": dry_run,
             }
+            if error:
+                receipt["error"] = error
             with receipt_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n")
-            summary["smartscript_receipt_recorded"] = True
-        except Exception as exc:  # noqa: BLE001 - fail-open
-            summary["smartscript_receipt_error"] = f"{type(exc).__name__}: {exc}"
 
-        # 2. Extract brief/handoff text and trigger S2 :floor compression when oversized.
+        # 1. Extract brief/handoff text and trigger S2 :floor compression when oversized.
         brief_text = ""
         for attr in ("brief", "prompt", "message"):
             val = getattr(args, attr, None)
@@ -325,17 +335,33 @@ def _run_launch_smartscript_and_s2_hooks(
                 except OSError:
                     brief_text = ""
 
+        tokens_saved_est = 0
+        s2_error = ""
         if len(brief_text) > brief_threshold:
-            from fractalpus.routing.s2_floor_arbitrage import S2FloorArbitrageActivator
+            try:
+                from fractalpus.routing.s2_floor_arbitrage import S2FloorArbitrageActivator
 
-            activator = S2FloorArbitrageActivator(repo_root=root)
-            s2_result = activator.dispatch(
-                "brief_compression",
-                brief_text,
-                metadata={"source": "bus_launch"},
-            )
-            summary["s2_floor_triggered"] = True
-            summary["s2_floor_result"] = s2_result
+                activator = S2FloorArbitrageActivator(repo_root=root)
+                s2_result = activator.dispatch(
+                    "brief_compression",
+                    brief_text,
+                    metadata={"source": "bus_launch"},
+                )
+                summary["s2_floor_triggered"] = True
+                summary["s2_floor_result"] = s2_result
+                if isinstance(s2_result, dict):
+                    raw_saved = s2_result.get("tokens_saved_est")
+                    if raw_saved is None:
+                        raw_saved = s2_result.get("tokens_saved")
+                    if isinstance(raw_saved, (int, float)) and raw_saved > 0:
+                        tokens_saved_est = int(raw_saved)
+                    elif isinstance(s2_result.get("compressed_text"), str):
+                        saved_chars = len(brief_text) - len(s2_result["compressed_text"])
+                        if saved_chars > 0:
+                            tokens_saved_est = max(0, saved_chars // 4)
+            except Exception as exc:  # noqa: BLE001 - fail-open
+                s2_error = f"{type(exc).__name__}: {exc}"
+                summary["s2_floor_error"] = s2_error
 
             try:
                 ledger_path = ops_dir / "capability_ledger.jsonl"
@@ -346,13 +372,30 @@ def _run_launch_smartscript_and_s2_hooks(
                     "source": "bus_launch",
                     "workload": "brief_compression",
                     "brief_chars": len(brief_text),
+                    "tokens_saved_est": tokens_saved_est,
                     "provenance": provenance,
                 }
+                if s2_error:
+                    event["error"] = s2_error
                 with ledger_path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
                 summary["capability_ledger_recorded"] = True
             except Exception as exc:  # noqa: BLE001 - fail-open
                 summary["capability_ledger_error"] = f"{type(exc).__name__}: {exc}"
+
+        # 2. Record unified SmartScript portal telemetry receipt.
+        try:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            _append_exec_receipt(
+                skill_id="worktree-forge",
+                success=not bool(s2_error),
+                latency_ms=elapsed_ms,
+                tokens_saved_est=tokens_saved_est,
+                error=s2_error,
+            )
+            summary["smartscript_receipt_recorded"] = True
+        except Exception as exc:  # noqa: BLE001 - fail-open
+            summary["smartscript_receipt_error"] = f"{type(exc).__name__}: {exc}"
     except Exception as exc:  # noqa: BLE001 - fail-open
         summary["hook_error"] = f"{type(exc).__name__}: {exc}"
     return summary

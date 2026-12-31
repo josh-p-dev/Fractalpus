@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import math
 import pathlib
 import re
+import sys
 import time
 from typing import Any
 
@@ -151,7 +152,13 @@ def _dispatch_wire_mesh_route(
     else:
         py_topo = "Heterogeneous4Tier"
 
-    def _py_fallback(reason: str) -> dict[str, Any]:
+    def _py_fallback(
+        reason: str,
+        *,
+        tier_pin_applied: bool = False,
+        tier_pin_reason: str | None = None,
+        native_stderr: str = "",
+    ) -> dict[str, Any]:
         return {
             "topology": py_topo,
             "selected_model": model,
@@ -159,15 +166,36 @@ def _dispatch_wire_mesh_route(
             "gear": eff_gear,
             "engine": "python",
             "fallback_reason": reason,
+            "tier_pin_applied": tier_pin_applied,
+            "tier_pin_reason": tier_pin_reason,
+            "native_stderr": native_stderr,
             "binary_sha256": "",
         }
 
-    # L0 tier pin: default L0 is Gemini Neon (XHigh) (`gemini-4-neon-xhigh`);
+    # L0 tier pin: default L0 is Gemini Neon (XHigh) (`gemini-4-neon-xhigh`) / Carbon (`gemini-4-carbon-high`);
     # never let an older native wire-mesh binary reject or silently override L0.
-    if allow_l0 and model.strip().lower() in _L0_NEON_XHIGH_MODEL_EQUIVALENTS:
-        return _py_fallback("l0_neon_xhigh_tier_pin")
-    if allow_l0 and model.strip().lower() in _L0_CARBON_MODEL_EQUIVALENTS:
-        return _py_fallback("l0_rev64_carbon_tier_pin")
+    # Emit explicit tier-pin transparency metadata so it never masquerades as a silent config override.
+    norm_model_low = model.strip().lower()
+    if allow_l0 and norm_model_low in _L0_NEON_XHIGH_MODEL_EQUIVALENTS:
+        sys.stderr.write(
+            f"[role_routing] L0 tier pin applied: model={model!r} reason=l0_neon_xhigh_tier_pin "
+            f"(explicit tier pin bypassing native wire-mesh, not a silent config override)\n"
+        )
+        return _py_fallback(
+            "l0_neon_xhigh_tier_pin",
+            tier_pin_applied=True,
+            tier_pin_reason="l0_neon_xhigh_tier_pin",
+        )
+    if allow_l0 and norm_model_low in _L0_CARBON_MODEL_EQUIVALENTS:
+        sys.stderr.write(
+            f"[role_routing] L0 tier pin applied: model={model!r} reason=l0_rev64_carbon_tier_pin "
+            f"(explicit tier pin bypassing native wire-mesh, not a silent config override)\n"
+        )
+        return _py_fallback(
+            "l0_rev64_carbon_tier_pin",
+            tier_pin_applied=True,
+            tier_pin_reason="l0_rev64_carbon_tier_pin",
+        )
 
     if not emit_ledger:
         return _py_fallback("read_only_probe")
@@ -199,10 +227,16 @@ def _dispatch_wire_mesh_route(
             parse_json=True,
         )
     except Exception as exc:
-        return _py_fallback(f"dispatch_error:{type(exc).__name__}")
+        err_detail = f"{type(exc).__name__}: {exc}"
+        sys.stderr.write(f"[wire-mesh] dispatch error (fallback to python): {err_detail}\n")
+        return _py_fallback(f"dispatch_error:{type(exc).__name__}", native_stderr=err_detail)
 
+    native_stderr = str(getattr(res, "stderr", "") or "").strip()
     if not res.used_native or not isinstance(res.value, dict):
-        return _py_fallback(str(res.reason or "python_fallback"))
+        reason = str(res.reason or "python_fallback")
+        if native_stderr:
+            sys.stderr.write(f"[wire-mesh] stderr on fallback ({reason}): {native_stderr}\n")
+        return _py_fallback(reason, native_stderr=native_stderr)
 
     native_val = dict(res.value)
     cand_model = str(native_val.get("selected_model") or "").strip()
@@ -211,13 +245,19 @@ def _dispatch_wire_mesh_route(
             resolved_cand = config_loader.resolve_model_alias(cand_model, cfg)
             validate_fn(resolved_cand, allow_l0=allow_l0, cwd=cwd)
             native_val["selected_model"] = resolved_cand
-        except Exception:
-            return _py_fallback("native_model_failed_policy_validation")
+        except Exception as exc:
+            err_detail = f"{type(exc).__name__}: {exc}"
+            combined_stderr = f"{native_stderr}; {err_detail}".strip("; ") if native_stderr else err_detail
+            sys.stderr.write(f"[wire-mesh] native model failed policy validation: {combined_stderr}\n")
+            return _py_fallback("native_model_failed_policy_validation", native_stderr=combined_stderr)
     else:
         native_val["selected_model"] = model
 
     native_val["engine"] = "native"
     native_val["fallback_reason"] = None
+    native_val["tier_pin_applied"] = False
+    native_val["tier_pin_reason"] = None
+    native_val["native_stderr"] = native_stderr
     native_val["binary_sha256"] = str(res.binary_sha256 or "")
     return native_val
 
@@ -930,6 +970,9 @@ def route_model_for_role(
         "engine": "native" if engine == "native" else "python",
         "topology": mesh_topology,
         "fallback_reason": mesh_fallback_reason,
+        "tier_pin_applied": bool(mesh_res.get("tier_pin_applied", False)),
+        "tier_pin_reason": mesh_res.get("tier_pin_reason"),
+        "native_stderr": str(mesh_res.get("native_stderr") or ""),
         "binary_sha256": mesh_sha,
         "routing_economy": dict(econ_telemetry),
         "created_utc": datetime.now(timezone.utc).isoformat(),

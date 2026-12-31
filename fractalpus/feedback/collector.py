@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 import fractalpus
+from fractalpus.feedback.deep_synthesizer import (
+    render_deep_feedback_markdown,
+    synthesize_deep_feedback,
+)
 from fractalpus.feedback.redactor import redact_text, verify_redacted
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -324,7 +328,10 @@ def collect_ops_signals(repo_root: Path, *, depth: str = "standard") -> dict[str
         "shifts_count": 0,
         "shift_handoffs_count": 0,
     }
+    is_deep = str(depth).strip().lower() == "deep"
     if not ops_dir.is_dir():
+        if is_deep:
+            result["deep_synthesis"] = synthesize_deep_feedback(root, ops_signals=result)
         return result
 
     scar_count = 0
@@ -448,6 +455,8 @@ def collect_ops_signals(repo_root: Path, *, depth: str = "standard") -> dict[str
 
     result["shifts_count"] = shifts_count
     result["shift_handoffs_count"] = handoffs_count + shifts_count
+    if is_deep:
+        result["deep_synthesis"] = synthesize_deep_feedback(root, ops_signals=result)
     return result
 
 
@@ -554,6 +563,17 @@ def build_feedback_draft(
         lines.append("- **scar_summaries**:")
         for summary in ops_signals["scar_summaries"]:
             lines.append(f"  - {summary}")
+
+    if str(depth).strip().lower() == "deep":
+        deep_synthesis = ops_signals.get("deep_synthesis")
+        if not isinstance(deep_synthesis, dict):
+            deep_synthesis = synthesize_deep_feedback(
+                root,
+                ops_signals=ops_signals,
+                runtime_metadata=runtime_meta,
+            )
+            ops_signals["deep_synthesis"] = deep_synthesis
+        lines.extend(["", render_deep_feedback_markdown(deep_synthesis)])
 
     raw_markdown = "\n".join(lines).strip() + "\n"
     redacted = redact_text(

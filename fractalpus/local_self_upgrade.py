@@ -628,6 +628,83 @@ def _is_windows_apps_stub(candidate: str | Path) -> bool:
     return "windowsapps" in parts
 
 
+def _has_pyvenv_cfg(exe: Path) -> bool:
+    """Return True when ``exe`` belongs to a real virtual environment (has ``pyvenv.cfg``)."""
+    try:
+        return (exe.parent / "pyvenv.cfg").is_file() or (exe.parent.parent / "pyvenv.cfg").is_file()
+    except OSError:
+        return False
+
+
+def _has_uv_python_cache_parts(path_obj: Path) -> bool:
+    """Return True if consecutive lowercased path parts contain ``('uv', 'python')``."""
+    parts = [p.lower() for p in path_obj.parts]
+    return any(parts[i] == "uv" and parts[i + 1] == "python" for i in range(len(parts) - 1))
+
+
+def _has_pep668_marker_near_python(exe: Path) -> bool:
+    """Return True if a PEP 668 ``EXTERNALLY-MANAGED`` marker exists near ``exe``."""
+    exe_dir = exe.parent
+    try:
+        if (exe_dir / "EXTERNALLY-MANAGED").is_file():
+            return True
+    except OSError:
+        pass
+    for prefix in (exe_dir, exe_dir.parent):
+        for rel_dir in ("Lib", "lib"):
+            try:
+                if (prefix / rel_dir / "EXTERNALLY-MANAGED").is_file():
+                    return True
+            except OSError:
+                pass
+        for lib_dir_name in ("lib", "lib64"):
+            lib_dir = prefix / lib_dir_name
+            try:
+                if not lib_dir.is_dir():
+                    continue
+                for py_dir in lib_dir.glob("python*"):
+                    if (py_dir / "EXTERNALLY-MANAGED").is_file():
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def _is_externally_managed_base_python(exe_path: str | Path) -> bool:
+    """Return True for PEP 668 / ``uv``-managed base Pythons (never skipping real venvs)."""
+    raw = str(exe_path or "").strip()
+    if not raw:
+        return False
+    p = Path(raw)
+    if not p.is_absolute() and len(p.parts) <= 1:
+        return False
+    if _has_pyvenv_cfg(p):
+        return False
+    candidates = [p]
+    try:
+        resolved = Path(os.path.realpath(str(p)))
+        if resolved != p:
+            if _has_pyvenv_cfg(resolved):
+                return False
+            candidates.append(resolved)
+    except OSError:
+        pass
+    for candidate in candidates:
+        if _has_uv_python_cache_parts(candidate) or _has_pep668_marker_near_python(candidate):
+            return True
+    return False
+
+
+def _is_pep668_pip_error(output: str | None) -> bool:
+    """Return True if pip output indicates a PEP 668 externally-managed environment error."""
+    text = str(output or "").lower()
+    return (
+        "externally-managed-environment" in text
+        or "this environment is externally managed" in text
+        or "externally-managed" in text
+    )
+
+
 def _read_configured_interpreters(repo_root: Path | None) -> list[str]:
     out: list[str] = []
     env_val = os.environ.get("FRACTALPUS_LOCAL_PYTHONS", "").strip()
@@ -794,15 +871,16 @@ def discover_local_python_interpreters(
 ) -> list[str]:
     """Discover, probe (>=3.10), filter WindowsApps stubs, and deduplicate local Python binaries."""
     root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
-    candidates: list[str] = [sys.executable]
+    candidates: list[tuple[str, bool]] = [(sys.executable, True)]
 
     if extra_interpreters:
         for item in extra_interpreters:
             text = str(item).strip()
             if text:
-                candidates.append(text)
+                candidates.append((text, True))
 
-    candidates.extend(_read_configured_interpreters(root))
+    for cfg_item in _read_configured_interpreters(root):
+        candidates.append((cfg_item, True))
 
     if probe_where:
         cmd = ["where.exe", "python"] if os.name == "nt" else ["which", "-a", "python3", "python"]
@@ -820,18 +898,23 @@ def discover_local_python_interpreters(
                 for line in proc.stdout.splitlines():
                     cleaned = line.strip()
                     if cleaned:
-                        candidates.append(cleaned)
+                        candidates.append((cleaned, False))
         except (OSError, subprocess.TimeoutExpired):
             pass
-        candidates.extend(_discover_standard_host_pythons())
+        for std_item in _discover_standard_host_pythons():
+            candidates.append((std_item, False))
 
     discovered: list[str] = []
     seen_canonical: set[str] = set()
-    for cand in candidates:
+    for cand, is_explicit in candidates:
         if _is_windows_apps_stub(cand):
+            continue
+        if not is_explicit and _is_externally_managed_base_python(cand):
             continue
         resolved_exe = _probe_python_interpreter(cand)
         if resolved_exe is None:
+            continue
+        if not is_explicit and _is_externally_managed_base_python(resolved_exe):
             continue
         canonical = os.path.normcase(os.path.realpath(resolved_exe))
         if canonical in seen_canonical:
@@ -1232,7 +1315,10 @@ def _install_single_wheel_and_verify(
         )
         row["install_rc"] = inst.returncode
         if inst.returncode != 0:
-            row["error"] = (inst.stderr or inst.stdout or "").strip()[-400:]
+            err_text = (inst.stderr or inst.stdout or "").strip()[-400:]
+            row["error"] = err_text
+            if _is_pep668_pip_error(err_text):
+                row["pep668_externally_managed"] = True
             return row
 
         ver_proc = subprocess.run(
@@ -2637,6 +2723,7 @@ def run_local_self_upgrade(
                 "live_swap_utc": _utc_now_iso(),
                 "elapsed_s": round(time.perf_counter() - t0, 3),
                 "interpreters_verified": [],
+                "interpreters_skipped": [],
                 "native_rebuilt": False,
                 "native_sha256": None,
                 "canary_5of5_ok": False,
@@ -2663,6 +2750,7 @@ def run_local_self_upgrade(
         "live_swap_utc": _utc_now_iso(),
         "elapsed_s": 0.0,
         "interpreters_verified": [],
+        "interpreters_skipped": [],
         "native_rebuilt": False,
         "native_sha256": None,
         "canary_5of5_ok": False,
@@ -2888,12 +2976,63 @@ def run_local_self_upgrade(
                                 expected_version=version,
                                 expected_commit_sha=merge_sha,
                             )
-                    receipt["interpreters_verified"] = install_results
-                    failed_installs = [r for r in install_results if not r.get("ok")]
+                    required_canonical: set[str] = {
+                        os.path.normcase(os.path.realpath(sys.executable))
+                    }
+                    for req_item in (*(extra_interpreters or ()), *_read_configured_interpreters(root)):
+                        req_text = str(req_item).strip()
+                        if req_text:
+                            required_canonical.add(os.path.normcase(os.path.realpath(req_text)))
+
+                    verified_rows: list[dict[str, Any]] = []
+                    skipped_rows: list[dict[str, Any]] = []
+                    failed_installs: list[dict[str, Any]] = []
+                    succeeded_canons: set[str] = set()
+                    interp_canons: set[str] = {
+                        os.path.normcase(os.path.realpath(p)) for p in interpreters
+                    }
+                    sys_canon = os.path.normcase(os.path.realpath(sys.executable))
+
+                    for row in install_results:
+                        interp_raw = str(row.get("interpreter") or "")
+                        interp_canon = os.path.normcase(os.path.realpath(interp_raw)) if interp_raw else ""
+                        if row.get("ok"):
+                            verified_rows.append(row)
+                            if interp_canon:
+                                succeeded_canons.add(interp_canon)
+                        elif (
+                            (
+                                bool(row.get("pep668_externally_managed"))
+                                or _is_pep668_pip_error(row.get("error"))
+                            )
+                            and interp_canon not in required_canonical
+                        ):
+                            skipped_rows.append(
+                                {
+                                    "interpreter": interp_raw,
+                                    "reason": "externally_managed_pep668",
+                                    "error": row.get("error"),
+                                }
+                            )
+                        else:
+                            verified_rows.append(row)
+                            failed_installs.append(row)
+
+                    receipt["interpreters_verified"] = verified_rows
+                    receipt["interpreters_skipped"] = skipped_rows
+
                     if failed_installs:
                         raise RuntimeError(
                             f"Wheel install/verify failed on {len(failed_installs)} interpreter(s): "
                             f"{failed_installs[0].get('interpreter')}: {failed_installs[0].get('error')}"
+                        )
+                    if not succeeded_canons:
+                        raise RuntimeError(
+                            "Wheel install/verify succeeded on 0 interpreters (all skipped or failed)."
+                        )
+                    if sys_canon in interp_canons and sys_canon not in succeeded_canons:
+                        raise RuntimeError(
+                            f"Wheel install/verify did not succeed on active interpreter: {sys.executable}"
                         )
                 except Exception:
                     _rollback_swapped_plugin()

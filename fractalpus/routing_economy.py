@@ -12,6 +12,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from fractalpus.routing.bandit_cells.economy_core import (
+    DEFAULT_MIN_CALIBRATION_SAMPLES,
+)
 from fractalpus.routing.thompson_bandit import (
     DEFAULT_ARMS,
     HOSTED_JEV_PRICING_BASIS,
@@ -43,6 +46,7 @@ def record_routing_economy_outcome(
     actual_usd: float = 0.0,
     context: Mapping[str, Any] | None = None,
     state_path: Path | str | None = None,
+    config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record a routing outcome in ``RoutingEconomy`` and persist state."""
     if state_path is not None and str(state_path).strip():
@@ -56,20 +60,68 @@ def record_routing_economy_outcome(
         else:
             target_path = Path.cwd() / ".ops" / "routing_economy_state.json"
 
-    economy = RoutingEconomy(state_path=target_path)
+    config_loader_mod: Any | None = None
+    try:
+        from fractalpus._paths import load_plugin_script
+
+        config_loader_mod = load_plugin_script("config_loader")
+    except Exception:  # noqa: BLE001
+        config_loader_mod = None
+
+    resolved_cfg: dict[str, Any] | None = None
+    if isinstance(config, Mapping):
+        resolved_cfg = dict(config)
+    elif config_loader_mod is not None:
+        cfg_cwd: Path | None = None
+        if ops_dir is not None and str(ops_dir).strip():
+            cfg_cwd = Path(ops_dir).parent
+        elif target_path.parent.name == ".ops":
+            cfg_cwd = target_path.parent.parent
+        try:
+            loaded = config_loader_mod.load_config(cfg_cwd)
+            if isinstance(loaded, Mapping):
+                resolved_cfg = dict(loaded)
+        except Exception:  # noqa: BLE001
+            resolved_cfg = None
+
+    economy = RoutingEconomy(state_path=target_path, config=resolved_cfg)
 
     resolved_arm_id = ""
     arm_id_clean = str(arm_id or "").strip()
     model_clean = str(model or "").strip()
     tier_clean = str(tier or "").strip().lower()
 
+    model_candidates: list[str] = []
+    if model_clean:
+        model_candidates.append(model_clean.lower())
+        if config_loader_mod is not None:
+            try:
+                resolved_model = str(
+                    config_loader_mod.resolve_model_alias(model_clean, resolved_cfg) or ""
+                ).strip()
+                if resolved_model and resolved_model.lower() not in model_candidates:
+                    model_candidates.append(resolved_model.lower())
+            except Exception:  # noqa: BLE001, S110
+                pass
+
     if arm_id_clean and any(a.arm_id == arm_id_clean for a in economy.arms):
         resolved_arm_id = arm_id_clean
-    elif model_clean:
+    elif model_candidates:
         for a in economy.arms:
-            if a.model_or_tool == model_clean:
+            if str(a.model_or_tool or "").strip().lower() in model_candidates:
                 resolved_arm_id = a.arm_id
                 break
+        if not resolved_arm_id and config_loader_mod is not None:
+            try:
+                for a in economy.arms:
+                    arm_resolved = str(
+                        config_loader_mod.resolve_model_alias(a.model_or_tool, resolved_cfg) or ""
+                    ).strip().lower()
+                    if arm_resolved and arm_resolved in model_candidates:
+                        resolved_arm_id = a.arm_id
+                        break
+            except Exception:  # noqa: BLE001, S110
+                pass
     if not resolved_arm_id and tier_clean:
         for a in economy.arms:
             if tier_clean in a.arm_id.lower():
@@ -78,8 +130,14 @@ def record_routing_economy_outcome(
     if not resolved_arm_id:
         resolved_arm_id = economy.arms[0].arm_id
 
+    outcome_ctx = dict(context) if isinstance(context, Mapping) else {}
+    if outcome_ctx.get("role"):
+        outcome_ctx["role"] = str(outcome_ctx["role"]).strip()
+    if outcome_ctx.get("task_family"):
+        outcome_ctx["task_family"] = str(outcome_ctx["task_family"]).strip()
+
     economy.record_outcome(
-        dict(context) if isinstance(context, Mapping) else {},
+        outcome_ctx,
         resolved_arm_id,
         quality=float(quality),
         actual_usd=float(actual_usd),
@@ -95,6 +153,7 @@ def record_routing_economy_outcome(
 
 __all__ = [
     "DEFAULT_ARMS",
+    "DEFAULT_MIN_CALIBRATION_SAMPLES",
     "HOSTED_JEV_PRICING_BASIS",
     "JEV_HOSTED_MODEL_ID",
     "JEV_HOSTED_PROFILE",

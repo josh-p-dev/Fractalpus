@@ -67,12 +67,12 @@ def cmd_jev_probe(args: argparse.Namespace) -> int:
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
-    payload = {
-        "ok": False,
-        "error": "FrontierArenaV2 was archived in v5.5.0 (archive/frontier-2026-12-28).",
-    }
-    print(json.dumps(payload, indent=2) if getattr(args, "json", False) else payload["error"])
-    return 1
+    from fractalpus.eval import standalone_ergonomics
+
+    eval_args = list(getattr(args, "eval_args", None) or [])
+    if getattr(args, "json", False) and "--json" not in eval_args:
+        eval_args.append("--json")
+    return int(standalone_ergonomics.main(eval_args))
 
 
 def cmd_specialization(args: argparse.Namespace) -> int:
@@ -198,7 +198,7 @@ def cmd_route(args: argparse.Namespace) -> int:
             "subcommand": "recommend",
             "economy": re_mod.RoutingEconomy.__name__,
             "filter_fn": re_mod.filter_allowed_arms.__name__,
-            "feature_fn": getattr(jf_mod, "extract_routing_feature_vector", getattr(jf_mod, "extract_topology_features")).__name__,
+            "feature_fn": getattr(jf_mod, "extract_routing_feature_vector", jf_mod.extract_topology_features).__name__,
             "topology_fn": jf_mod.extract_topology_features.__name__,
             "canonical_route": canonical_route,
         }
@@ -383,6 +383,8 @@ def cmd_peer_review_run(args: argparse.Namespace) -> int:
 
 
 def passthrough_dispatch(raw_argv: list[str]) -> int | None:
+    if len(raw_argv) >= 2 and raw_argv[0] == "eval" and raw_argv[1] in {"init", "run", "harvest", "--help", "-h"}:
+        return int(cmd_eval(argparse.Namespace(eval_args=raw_argv[1:])))
     if len(raw_argv) >= 2 and raw_argv[0] == "jev" and raw_argv[1] == "receipts":
         return int(cmd_jev_receipts(argparse.Namespace(receipts_args=raw_argv[2:])))
     if len(raw_argv) >= 2 and raw_argv[0] == "scar" and raw_argv[1] == "triage":
@@ -458,8 +460,13 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         p_jev_rec.set_defaults(func=cmd_jev_receipts)
 
     if "eval" not in skip:
-        p_eval = subparsers.add_parser("eval", help="Run Frontier Arena v2 evaluation harness.")
+        p_eval = subparsers.add_parser(
+            "eval",
+            add_help=False,
+            help="Standalone eval ergonomics harness (init | run | harvest).",
+        )
         p_eval.add_argument("--json", action="store_true", help="Emit JSON output.")
+        p_eval.add_argument("eval_args", nargs=argparse.REMAINDER)
         p_eval.set_defaults(func=cmd_eval)
 
     if "specialization" not in skip:

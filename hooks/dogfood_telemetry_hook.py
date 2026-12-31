@@ -184,7 +184,41 @@ _TOOL_DEFAULT_ACTIONS: dict[str, str] = {
 
 _CMD_ARG_KEYS = ("CommandLine", "command", "cmd", "script")
 _PATH_ARG_KEYS = ("Path", "TargetFile", "path", "file_path", "target_file", "filePath")
-_RESULT_CONTAINER_KEYS = ("toolResult", "tool_response", "response", "tool_output")
+_RESULT_CONTAINER_KEYS = (
+    "toolResult",
+    "tool_result",
+    "tool_response",
+    "response",
+    "tool_output",
+    "result",
+    "output",
+)
+_EXIT_CODE_KEYS = (
+    "exit_code",
+    "exitCode",
+    "returncode",
+    "return_code",
+    "status_code",
+    "statusCode",
+)
+_EXIT_CODE_TEXT_KEYS = (
+    "stdout",
+    "stderr",
+    "output",
+    "text",
+    "content",
+    "message",
+    "error",
+)
+_INT_STR_RE = re.compile(r"-?\d+")
+_EXIT_CODE_TEXT_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:command|process)\s+exited\s+with\s+code\s+"
+    r"|exited\s+with\s+(?:exit\s+)?(?:code|status)[:=\s]+"
+    r"|exit[_ ]?code[:=\s]+"
+    r"|returncode[:=\s]+"
+    r")(-?\d+)"
+)
 _INACTIVE_ANTIBODY_STATES = frozenset({
     "hardened_by_test",
     "superseded",
@@ -1176,16 +1210,87 @@ def _iter_result_mappings(event: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return containers
 
 
+def _coerce_exit_code_value(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        stripped = val.strip()
+        if _INT_STR_RE.fullmatch(stripped):
+            try:
+                return int(stripped)
+            except ValueError:
+                return None
+    return None
+
+
+def _parse_exit_code_from_text(text: str) -> int | None:
+    match = _EXIT_CODE_TEXT_RE.search(text)
+    if match is None:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def _collect_nested_mappings(
+    root: Mapping[str, Any],
+    *,
+    max_depth: int = 4,
+) -> list[Mapping[str, Any]]:
+    collected: list[Mapping[str, Any]] = []
+    seen_ids: set[int] = set()
+    queue: list[tuple[Mapping[str, Any], int]] = [(root, 0)]
+    while queue:
+        cur, depth = queue.pop(0)
+        obj_id = id(cur)
+        if obj_id in seen_ids:
+            continue
+        seen_ids.add(obj_id)
+        collected.append(cur)
+        if depth >= max_depth:
+            continue
+        for val in cur.values():
+            if isinstance(val, Mapping) and id(val) not in seen_ids:
+                queue.append((val, depth + 1))
+    return collected
+
+
 def _extract_exit_code(event: Mapping[str, Any]) -> int | None:
-    for code_key in ("exit_code", "returncode", "exitCode"):
-        val = event.get(code_key)
-        if isinstance(val, int) and not isinstance(val, bool):
-            return val
-    for container in _iter_result_mappings(event):
-        for code_key in ("exit_code", "returncode", "exitCode"):
-            val = container.get(code_key)
-            if isinstance(val, int) and not isinstance(val, bool):
-                return val
+    for code_key in _EXIT_CODE_KEYS:
+        code = _coerce_exit_code_value(event.get(code_key))
+        if code is not None:
+            return code
+
+    nested_containers: list[Mapping[str, Any]] = []
+    raw_texts: list[str] = []
+    for key in _RESULT_CONTAINER_KEYS:
+        val = event.get(key)
+        if isinstance(val, Mapping):
+            nested_containers.extend(_collect_nested_mappings(val, max_depth=4))
+        elif isinstance(val, str) and val:
+            raw_texts.append(val)
+
+    for container in nested_containers:
+        for code_key in _EXIT_CODE_KEYS:
+            code = _coerce_exit_code_value(container.get(code_key))
+            if code is not None:
+                return code
+
+    for text in raw_texts:
+        code = _parse_exit_code_from_text(text)
+        if code is not None:
+            return code
+
+    for container in (event, *nested_containers):
+        for tkey in _EXIT_CODE_TEXT_KEYS:
+            val = container.get(tkey)
+            if isinstance(val, str) and val:
+                code = _parse_exit_code_from_text(val)
+                if code is not None:
+                    return code
     return None
 
 
@@ -1373,6 +1478,17 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
 
 
 def _build_friction_candidate(record: Mapping[str, Any]) -> dict[str, Any]:
+    receipt_payload = {
+        "tool_name": record["tool_name"],
+        "command_skeleton": record["command_skeleton"],
+        "exit_code": record["exit_code"],
+        "status": record["status"],
+        "fingerprint": record["fingerprint"],
+        "ts_utc": record["ts_utc"],
+    }
+    falsifying_receipt = json.dumps(
+        receipt_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
     return {
         "schema_version": record["schema_version"],
         "ts_utc": record["ts_utc"],
@@ -1387,6 +1503,7 @@ def _build_friction_candidate(record: Mapping[str, Any]) -> dict[str, Any]:
         "status": record["status"],
         "hook_decision": record["hook_decision"],
         "fingerprint": record["fingerprint"],
+        "falsifying_receipt": falsifying_receipt,
         "redacted": True,
     }
 

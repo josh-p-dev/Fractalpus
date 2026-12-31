@@ -715,8 +715,41 @@ _WAL_FALLBACK_KEYS: tuple[str, ...] = (
     "summary",
     "query",
 )
-_WAL_EXIT_CODE_KEYS: tuple[str, ...] = ("exit_code", "exitCode", "returncode", "status_code")
-_WAL_RESULT_CONTAINERS: tuple[str, ...] = ("toolResult", "tool_result", "result", "output")
+_WAL_EXIT_CODE_KEYS: tuple[str, ...] = (
+    "exit_code",
+    "exitCode",
+    "returncode",
+    "return_code",
+    "status_code",
+    "statusCode",
+)
+_WAL_RESULT_CONTAINERS: tuple[str, ...] = (
+    "toolResult",
+    "tool_result",
+    "tool_response",
+    "response",
+    "tool_output",
+    "result",
+    "output",
+)
+_WAL_TEXT_KEYS: tuple[str, ...] = (
+    "stdout",
+    "stderr",
+    "output",
+    "text",
+    "content",
+    "message",
+    "error",
+)
+_WAL_INT_STR_RE = re.compile(r"-?\d+")
+_WAL_EXIT_CODE_TEXT_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:command|process)\s+exited\s+with\s+code\s+"
+    r"|exited\s+with\s+(?:exit\s+)?(?:code|status)[:=\s]+"
+    r"|exit[_ ]?code[:=\s]+"
+    r"|returncode[:=\s]+"
+    r")(-?\d+)"
+)
 _WAL_REPO_ROOT_CACHE: dict[tuple[str, ...], Path] = {}
 _WAL_CWD_SCRUB_CACHE: dict[str, str] = {}
 
@@ -818,27 +851,88 @@ def _extract_wal_command(payload: dict[str, Any], event: Any) -> str:
     return ""
 
 
+def _coerce_wal_exit_code(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        stripped = val.strip()
+        if _WAL_INT_STR_RE.fullmatch(stripped):
+            try:
+                return int(stripped)
+            except ValueError:
+                return None
+    return None
+
+
+def _parse_wal_exit_code_from_text(text: str) -> int | None:
+    match = _WAL_EXIT_CODE_TEXT_RE.search(text)
+    if match is None:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def _collect_wal_nested_dicts(
+    root: dict[str, Any],
+    *,
+    max_depth: int = 4,
+) -> list[dict[str, Any]]:
+    collected: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    queue: list[tuple[dict[str, Any], int]] = [(root, 0)]
+    while queue:
+        cur, depth = queue.pop(0)
+        obj_id = id(cur)
+        if obj_id in seen_ids:
+            continue
+        seen_ids.add(obj_id)
+        collected.append(cur)
+        if depth >= max_depth:
+            continue
+        for val in cur.values():
+            if isinstance(val, dict) and id(val) not in seen_ids:
+                queue.append((val, depth + 1))
+    return collected
+
+
 def _extract_wal_exit_code(payload: dict[str, Any]) -> int | None:
-    """Extract integer exit code from payload or result container, else None."""
-    containers: list[dict[str, Any]] = [payload]
+    """Extract integer exit code from payload, nested result containers, or text output."""
+    for key in _WAL_EXIT_CODE_KEYS:
+        code = _coerce_wal_exit_code(payload.get(key))
+        if code is not None:
+            return code
+
+    nested_containers: list[dict[str, Any]] = []
+    raw_texts: list[str] = []
     for ckey in _WAL_RESULT_CONTAINERS:
         val = payload.get(ckey)
         if isinstance(val, dict):
-            containers.append(val)
-    for container in containers:
+            nested_containers.extend(_collect_wal_nested_dicts(val, max_depth=4))
+        elif isinstance(val, str) and val:
+            raw_texts.append(val)
+
+    for container in nested_containers:
         for key in _WAL_EXIT_CODE_KEYS:
-            val = container.get(key)
-            if isinstance(val, bool) or val is None:
-                continue
-            if isinstance(val, int):
-                return val
-            if isinstance(val, str):
-                stripped = val.strip()
-                if stripped.lstrip("-").isdigit():
-                    try:
-                        return int(stripped)
-                    except ValueError:
-                        continue
+            code = _coerce_wal_exit_code(container.get(key))
+            if code is not None:
+                return code
+
+    for text in raw_texts:
+        code = _parse_wal_exit_code_from_text(text)
+        if code is not None:
+            return code
+
+    for container in (payload, *nested_containers):
+        for tkey in _WAL_TEXT_KEYS:
+            val = container.get(tkey)
+            if isinstance(val, str) and val:
+                code = _parse_wal_exit_code_from_text(val)
+                if code is not None:
+                    return code
     return None
 
 

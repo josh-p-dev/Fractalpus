@@ -601,6 +601,26 @@ def route_model_for_role(
                 except OSError:
                     econ_telemetry["state_exists"] = False
             if econ_mode == "active":
+                is_calibrated_fn = getattr(econ, "is_calibrated", None)
+                calibrated = True
+                if callable(is_calibrated_fn):
+                    total_obs_fn = getattr(econ, "total_observations", None)
+                    min_cal_fn = getattr(econ, "min_calibration_samples", None)
+                    try:
+                        total_obs = int(total_obs_fn()) if callable(total_obs_fn) else 0
+                    except (TypeError, ValueError, RuntimeError):
+                        total_obs = 0
+                    try:
+                        min_cal = int(min_cal_fn()) if callable(min_cal_fn) else 0
+                    except (TypeError, ValueError, RuntimeError):
+                        min_cal = 0
+                    try:
+                        calibrated = bool(is_calibrated_fn())
+                    except (TypeError, ValueError, RuntimeError):
+                        calibrated = False
+                    econ_telemetry["total_observations"] = total_obs
+                    econ_telemetry["min_calibration_samples"] = min_cal
+                    econ_telemetry["calibrated"] = calibrated
                 allowed_models_set = set(config_loader.resolve_allowed_models(allow_l0=allow_l0, cfg=cfg))
                 if allow_l0:
                     allowed_low = {str(m).strip().lower() for m in allowed_models_set if str(m).strip()}
@@ -703,6 +723,18 @@ def route_model_for_role(
                 ops_dir=(cwd / ".ops") if (cwd is not None and emit_ledger) else None,
             )
             auto_tx_model = ""
+
+    if (
+        econ_telemetry.get("calibrated") is False
+        and auto_tx_model
+        and (
+            str(tx_dict.get("source") or "").strip().lower() == "jev_hosted"
+            or bool(str(requested_gear or "").strip())
+        )
+    ):
+        economy_model = ""
+        econ_telemetry["applied"] = False
+        econ_telemetry["fallback_reason"] = "uncalibrated_cold_start"
 
     gear_model = ""
     if (

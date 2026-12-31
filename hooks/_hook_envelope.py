@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import random
 import re
 import sys
 import tempfile
@@ -38,6 +39,8 @@ __all__ = [
     "resolve_canonical_cid",
     "record_session_start_binding",
     "resolve_session_start_binding",
+    "lock_path_for",
+    "replace_with_retry",
     "file_lock",
     "atomic_write_json",
     "append_jsonl_locked",
@@ -211,10 +214,49 @@ def _candidate_workspace_roots(payload: dict[str, Any] | None) -> list[Path]:
     return roots
 
 
+def lock_path_for(target: str | Path) -> Path:
+    """Return the canonical idempotent lock file path for ``target``.
+
+    Strips trailing ``.lock`` suffixes so calling
+    ``lock_path_for(lock_path_for(p)) == lock_path_for(p)`` and callers never
+    create ``*.lock.lock`` double-locks.
+    """
+    resolved = Path(target).resolve()
+    name = resolved.name
+    while name.endswith(".lock"):
+        name = name[: -len(".lock")]
+    if not name:
+        name = "state"
+    stem = name if name.startswith(".") else f".{name}"
+    return resolved.parent / f"{stem}.lock"
+
+
+def replace_with_retry(
+    src: str | Path,
+    dst: str | Path,
+    *,
+    max_attempts: int = 8,
+    base_delay_s: float = 0.01,
+) -> None:
+    """Atomically replace ``dst`` with ``src``, retrying transient Windows sharing errors."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            retryable = isinstance(exc, PermissionError) or winerror in (5, 32)
+            if not retryable or attempt + 1 >= attempts:
+                raise
+            delay = base_delay_s * (2 ** min(attempt, 5)) + random.uniform(0.0, base_delay_s)
+            time.sleep(delay)
+
+
 @contextmanager
 def _strict_file_lock(lock_path: Path, timeout_s: float = 0.5) -> Iterator[None]:
     """Exclusive cross-platform file lock that raises TimeoutError instead of entering unlocked."""
-    target = Path(lock_path)
+    target = lock_path_for(lock_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     fh = open(target, "a+b")
@@ -292,7 +334,7 @@ def record_session_start_binding(
     if not ops_dir.is_dir():
         return False
     binding_path = ops_dir / _SESSION_BINDINGS_FILENAME
-    lock_path = ops_dir / f".{_SESSION_BINDINGS_FILENAME}.lock"
+    lock_path = lock_path_for(binding_path)
     norm_ws = _norm_workspace_path(root_path)
     try:
         with _strict_file_lock(lock_path, timeout_s=0.5):
@@ -980,7 +1022,7 @@ def safe_cid(cid: str) -> str:
 @contextmanager
 def file_lock(lock_path: Path, timeout_s: float = 0.5) -> Iterator[None]:
     """Best-effort cross-platform file lock that never blocks longer than `timeout_s`."""
-    target = Path(lock_path)
+    target = lock_path_for(lock_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + max(0.0, float(timeout_s))
 
@@ -1091,7 +1133,7 @@ def atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
             tf.write(payload)
             tf.flush()
             os.fsync(tf.fileno())
-        os.replace(tmp_path, str(target))
+        replace_with_retry(tmp_path, str(target))
         tmp_path = None
     finally:
         if tmp_path is not None:
@@ -1105,7 +1147,7 @@ def append_jsonl_locked(path: Path, record: dict[str, Any], lock_timeout_s: floa
     """Append a single JSON line with LF newline under `file_lock`."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target.parent / f".{target.name}.lock"
+    lock_path = lock_path_for(target)
     line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
     with file_lock(lock_path, timeout_s=lock_timeout_s):
         with open(target, "ab") as fh:

@@ -78,6 +78,8 @@ def _scar_key(scar_fingerprint: str, touched_glob: str) -> str:
 
 
 def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> None:
+    if not isinstance(payload, Mapping):
+        raise TypeError("loop state payload must be a JSON object")
     target.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n"
     tmp_path: Path | None = None
@@ -249,17 +251,41 @@ def save_loop_state_cas(
     expected_generation: int | None = None,
 ) -> RSILoopStateV1:
     """Persist ``state`` atomically with compare-and-swap generation validation."""
+    if not isinstance(state, RSILoopStateV1):
+        raise TypeError("state must be an RSILoopStateV1 instance")
     target = Path(path)
-    expected = state.generation if expected_generation is None else int(expected_generation)
+    if expected_generation is None:
+        expected = state.generation
+    else:
+        if isinstance(expected_generation, bool) or not isinstance(expected_generation, int):
+            raise ValueError(f"Invalid expected_generation: {expected_generation!r}")
+        expected = expected_generation
+    if isinstance(expected, bool) or not isinstance(expected, int) or expected < 0:
+        raise ValueError(f"Invalid expected_generation: {expected!r}")
+    if state.phase not in VALID_PHASES:
+        raise ValueError(f"Invalid loop phase: {state.phase!r}")
+    effective_schema = state.schema_version or SCHEMA_VERSION
+    if effective_schema != SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported schema_version: {effective_schema!r} (expected {SCHEMA_VERSION!r})"
+        )
 
     if target.exists():
         try:
             on_disk_raw = json.loads(target.read_text(encoding="utf-8"))
-            on_disk_gen = on_disk_raw.get("generation") if isinstance(on_disk_raw, Mapping) else None
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             raise StateGenerationConflictError(
                 f"Cannot verify on-disk generation for {target}: {type(exc).__name__}: {exc}"
             ) from exc
+        if not isinstance(on_disk_raw, Mapping):
+            raise StateGenerationConflictError(
+                f"Cannot verify on-disk generation for {target}: payload is not a JSON object"
+            )
+        on_disk_gen = on_disk_raw.get("generation")
+        if isinstance(on_disk_gen, bool) or not isinstance(on_disk_gen, int) or on_disk_gen < 0:
+            raise StateGenerationConflictError(
+                f"Cannot verify on-disk generation for {target}: invalid generation {on_disk_gen!r}"
+            )
         if on_disk_gen != expected:
             raise StateGenerationConflictError(
                 f"Generation conflict for {target}: expected {expected}, found {on_disk_gen!r}"
@@ -270,7 +296,7 @@ def save_loop_state_cas(
         )
 
     next_state = RSILoopStateV1(
-        schema_version=state.schema_version or SCHEMA_VERSION,
+        schema_version=effective_schema,
         generation=expected + 1,
         phase=state.phase,
         cycle_id=state.cycle_id,

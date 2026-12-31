@@ -814,6 +814,10 @@ def summarize_capability_ledger(
     total_tokens_saved = 0
     total_ms_saved = 0.0
     total_usd_saved = 0.0
+    total_latency_ms = 0.0
+    latency_samples = 0
+    total_token_cost_usd = 0.0
+    cost_samples = 0
     effective_runs = 0
     legacy_stub_rows_skipped = 0
     noop_rows_suppressed = 0
@@ -920,6 +924,36 @@ def summarize_capability_ledger(
             bucket["tokens_saved"] += eff_savings["tokens_saved"]
             bucket["ms_saved"] += eff_savings["ms_saved"]
             bucket["usd_saved"] += eff_savings["usd_saved"]
+            raw_lat = (
+                detail.get("latency_ms")
+                if detail.get("latency_ms") is not None
+                else (matched_receipt.get("latency_ms") if matched_receipt else None)
+            )
+            if raw_lat is not None:
+                lat_val = max(0.0, _safe_float(raw_lat, 0.0))
+                total_latency_ms += lat_val
+                latency_samples += 1
+            raw_cost = None
+            for cost_key in ("token_cost", "cost_usd", "usd_cost"):
+                if detail.get(cost_key) is not None:
+                    raw_cost = detail.get(cost_key)
+                    break
+                if matched_receipt and matched_receipt.get(cost_key) is not None:
+                    raw_cost = matched_receipt.get(cost_key)
+                    break
+            if raw_cost is not None:
+                total_token_cost_usd += max(0.0, _safe_float(raw_cost, 0.0))
+                cost_samples += 1
+            else:
+                raw_tok = (
+                    detail.get("tokens_used")
+                    if detail.get("tokens_used") is not None
+                    else (matched_receipt.get("tokens_used") if matched_receipt else None)
+                )
+                if raw_tok is not None:
+                    tok_used = max(0, _safe_int(raw_tok, 0))
+                    total_token_cost_usd += (tok_used / 1000.0) * DEFAULT_USD_PER_1K_TOKENS
+                    cost_samples += 1
 
     # Reconcile receipts that were not already represented in capability_ledger.jsonl
     for rec in receipts:
@@ -984,6 +1018,21 @@ def summarize_capability_ledger(
                 bucket["tokens_saved"] += eff_savings["tokens_saved"]
                 bucket["ms_saved"] += eff_savings["ms_saved"]
                 bucket["usd_saved"] += eff_savings["usd_saved"]
+                if rec.get("latency_ms") is not None:
+                    total_latency_ms += max(0.0, _safe_float(rec.get("latency_ms"), 0.0))
+                    latency_samples += 1
+                raw_cost = None
+                for cost_key in ("token_cost", "cost_usd", "usd_cost"):
+                    if rec.get(cost_key) is not None:
+                        raw_cost = rec.get(cost_key)
+                        break
+                if raw_cost is not None:
+                    total_token_cost_usd += max(0.0, _safe_float(raw_cost, 0.0))
+                    cost_samples += 1
+                elif rec.get("tokens_used") is not None:
+                    tok_used = max(0, _safe_int(rec.get("tokens_used"), 0))
+                    total_token_cost_usd += (tok_used / 1000.0) * DEFAULT_USD_PER_1K_TOKENS
+                    cost_samples += 1
 
     available_ids = disk_available_ids | ledger_available_ids
     enabled_ids = (
@@ -1002,6 +1051,18 @@ def summarize_capability_ledger(
         bucket["ms_saved"] = round(float(bucket["ms_saved"]), 2)
         bucket["usd_saved"] = round(float(bucket["usd_saved"]), 6)
 
+    invoked_count = counts.get("invoked", 0)
+    effective_count = counts.get("effective", 0)
+    effectiveness_rate = (
+        round(effective_count / invoked_count, 6) if invoked_count > 0 else 0.0
+    )
+    mean_latency_ms = (
+        round(total_latency_ms / latency_samples, 2) if latency_samples > 0 else 0.0
+    )
+    mean_token_cost_usd = (
+        round(total_token_cost_usd / cost_samples, 6) if cost_samples > 0 else 0.0
+    )
+
     result: dict[str, Any] = {
         "counts": counts,
         "savings": {
@@ -1010,6 +1071,15 @@ def summarize_capability_ledger(
             "usd_saved": round(total_usd_saved, 6),
             "effective_runs": effective_runs,
             "pricing_basis": SAVINGS_PRICING_BASIS,
+        },
+        "telemetry": {
+            "total_latency_ms": round(total_latency_ms, 2),
+            "mean_latency_ms": mean_latency_ms,
+            "latency_samples": latency_samples,
+            "total_token_cost_usd": round(total_token_cost_usd, 6),
+            "mean_token_cost_usd": mean_token_cost_usd,
+            "cost_samples": cost_samples,
+            "effectiveness_rate": effectiveness_rate,
         },
         "per_skill": per_skill,
         "legacy_stub_rows_skipped": legacy_stub_rows_skipped,

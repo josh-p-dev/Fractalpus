@@ -151,8 +151,15 @@ def load_declarative_junction_dirs(primary_repo_root: Path) -> list[str]:
     return result
 
 
+def _is_forbidden_ops_junction_rel(norm_rel: str) -> bool:
+    """Return True if *norm_rel* targets ``.ops`` or any subdirectory inside ``.ops/``."""
+    posix_norm = str(norm_rel).replace("\\", "/")
+    parts = [p for p in posix_norm.split("/") if p not in ("", ".")]
+    return bool(parts) and parts[0].casefold() == ".ops"
+
+
 def _validate_junction_rel(rel: str) -> str:
-    """Validate and normalize a junction relative path; reject absolute paths and ``..`` traversal."""
+    """Validate and normalize a junction relative path; reject absolute paths, ``..``, and ``.ops``."""
     if not isinstance(rel, str):
         raise TypeError(f"junction_dir must be a string, got {type(rel).__name__}")
     raw = rel.strip()
@@ -174,7 +181,15 @@ def _validate_junction_rel(rel: str) -> str:
         raise ValueError(f"junction_dir resolves to repository root: {rel!r}")
     if any(p == ".." for p in parts):
         raise ValueError(f"junction_dir must not contain path traversal '..': {rel!r}")
-    return "/".join(parts)
+    norm_rel = "/".join(parts)
+    if _is_forbidden_ops_junction_rel(norm_rel):
+        raise ValueError(
+            f"junction_dir {rel!r} is forbidden: NTFS junctions/symlinks into '.ops' or "
+            "its subdirectories (e.g. '.ops/smartscripts') cause catastrophic Windows data "
+            "loss on 'git worktree remove'. Use FRACTALPUS_OPS_DIR / "
+            "resolve_smartscript_store_hierarchy() read-only resolution or an isolated copy instead."
+        )
+    return norm_rel
 
 
 def _merge_junction_dirs(

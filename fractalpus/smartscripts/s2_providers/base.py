@@ -62,10 +62,10 @@ _FALLBACK_UNIVERSAL_BANNED_SUBSTRINGS: tuple[str, ...] = (
 )
 
 try:
-    from scripts.config_loader import (
-        CANONICAL_UNIVERSAL_BANNED_SUBSTRINGS as _LOADED_BANNED,
-    )
-except ImportError:
+    from fractalpus._paths import load_plugin_script
+
+    _LOADED_BANNED = load_plugin_script("config_loader").CANONICAL_UNIVERSAL_BANNED_SUBSTRINGS
+except (ImportError, AttributeError):
     CANONICAL_UNIVERSAL_BANNED_SUBSTRINGS: tuple[str, ...] = _FALLBACK_UNIVERSAL_BANNED_SUBSTRINGS
 else:
     CANONICAL_UNIVERSAL_BANNED_SUBSTRINGS = tuple(_LOADED_BANNED)
@@ -290,8 +290,10 @@ def is_model_banned_safe(model: str | None, *, cwd: Path | str | None = None) ->
     if not model:
         return False
     try:
-        from scripts.config_loader import is_model_banned as _is_model_banned  # type: ignore[import-not-found]
-    except ImportError:
+        from fractalpus._paths import load_plugin_script
+
+        _is_model_banned = load_plugin_script("config_loader").is_model_banned
+    except (ImportError, AttributeError):
         _is_model_banned = None
 
     if _is_model_banned is not None:
@@ -322,10 +324,10 @@ def is_model_banned_safe(model: str | None, *, cwd: Path | str | None = None) ->
 def resolve_forbidden_patterns_safe(*, cwd: Path | str | None = None) -> tuple[str, ...]:
     """Return forbidden path patterns, falling back cleanly when ``scripts/`` is absent."""
     try:
-        from scripts.config_loader import (  # type: ignore[import-not-found]
-            resolve_forbidden_patterns as _resolve_forbidden_patterns,
-        )
-    except ImportError:
+        from fractalpus._paths import load_plugin_script
+
+        _resolve_forbidden_patterns = load_plugin_script("config_loader").resolve_forbidden_patterns
+    except (ImportError, AttributeError):
         return _FALLBACK_FORBIDDEN_PATTERNS
 
     try:

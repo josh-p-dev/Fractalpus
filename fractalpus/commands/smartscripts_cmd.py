@@ -55,8 +55,8 @@ Authoring, composition, creative packs, depot & diagnostics:
       Compile verified WAL trajectories into System-1 SkillManifests.
 
 Runtime commands (forwarded to fractalpus.smartscripts.__main__):
-  doctor [--store-dir PATH] [--sandbox PATH] [--json]
-      Run health and integrity diagnostics on the SmartScript store.
+  doctor [--store-dir PATH] [--sandbox PATH] [--fix] [--dry-run] [--json]
+      Run health and integrity diagnostics on the SmartScript store (and safely auto-migrate legacy manifests with --fix).
   list [--state STATE] [--store-dir PATH] [--sandbox PATH] [--json]
       List compiled SmartScripts in the store.
   inspect <skill_id> [--version N] [--store-dir PATH] [--sandbox PATH] [--json]

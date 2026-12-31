@@ -629,6 +629,33 @@ def repair_manifest_integrity(
             or manifest.manifest_sha256 != expected_manifest_sha
         )
 
+        # Tamper boundary: NEVER silently re-sign a manifest whose non-empty
+        # manifest_sha256 does not match any known legacy canonicalization.
+        if (
+            not legacy_day0_normalized
+            and manifest.manifest_sha256
+            and manifest.manifest_sha256 != expected_manifest_sha
+        ):
+            check_script: Path | None = None
+            if manifest.script_filename:
+                candidate = target_dir / manifest.script_filename
+                if candidate.is_file():
+                    check_script = candidate
+            status, detail = manifest.classify_integrity(
+                check_script,
+                raw_manifest=raw_data,
+            )
+            if status == "tampered":
+                tampered.append(
+                    {
+                        "skill_id": manifest.skill_id,
+                        "version": manifest.version,
+                        "path": str(manifest_path),
+                        "reason": detail,
+                    }
+                )
+                continue
+
         if script_hash_filled or needs_manifest_seal:
             if legacy_day0_normalized and script_generated:
                 reason = "legacy_day0_normalized_and_script_generated"

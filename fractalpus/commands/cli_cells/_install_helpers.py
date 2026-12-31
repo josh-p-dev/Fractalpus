@@ -287,8 +287,32 @@ def _remove_install_target(dst: Path) -> None:
         _cli_attr("_win_retry_os_op", _win_retry_os_op)(_rmtree_safe, dst)
 
 
+def _path_touches_ops_dir(path: Path) -> bool:
+    """Return True if *path* is ``.ops`` or lies anywhere inside a ``.ops`` directory."""
+    candidates: list[Path] = [path]
+    try:
+        candidates.append(_absolute_no_follow(path))
+    except OSError:
+        pass
+    try:
+        candidates.append(path.resolve())
+    except OSError:
+        pass
+    for candidate in candidates:
+        if any(part.casefold() == ".ops" for part in candidate.parts):
+            return True
+    return False
+
+
 def _create_junction(src: Path, dst: Path) -> None:
     """Create a native Windows NTFS directory junction pointing dst -> src."""
+    if _path_touches_ops_dir(src) or _path_touches_ops_dir(dst):
+        raise ValueError(
+            f"Refusing to create NTFS junction involving '.ops' ({dst!r} -> {src!r}): "
+            "NTFS junctions/symlinks into '.ops' or its subdirectories cause catastrophic "
+            "Windows data loss on 'git worktree remove'. Use FRACTALPUS_OPS_DIR / "
+            "resolve_smartscript_store_hierarchy() read-only resolution or an isolated copy instead."
+        )
     if os.name != "nt":
         raise OSError("NTFS directory junctions are only supported on Windows")
     proc = subprocess.run(

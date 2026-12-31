@@ -29,10 +29,10 @@ from fractalpus.smartscripts.s2_providers.registry import register_s2_provider
 def _resolve_default_model_slug() -> str:
     """Resolve the default model slug from canonical config (wheel-safe)."""
     try:
-        from scripts.config_loader import MODEL_SLUG_GEMINI_HELIUM_MEDIUM
+        from fractalpus._paths import load_plugin_script
 
-        return MODEL_SLUG_GEMINI_HELIUM_MEDIUM
-    except ImportError:
+        return str(load_plugin_script("config_loader").MODEL_SLUG_GEMINI_HELIUM_MEDIUM)
+    except (ImportError, AttributeError):
         return ""
 
 

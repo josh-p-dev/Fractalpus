@@ -259,6 +259,7 @@ def _default_list_processes() -> list[dict[str, Any]]:
             timeout=5.0,
             shell=False,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode != 0 or not proc.stdout:
             return []

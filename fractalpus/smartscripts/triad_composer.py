@@ -1,4 +1,5 @@
 """Recursive ``sub_smartscript`` & 3-System (``S0 -> S1 -> S2``) early-exit cascade engine.
+# cli-only-intentional: reason=RY-2 scope restricts edits to triad_composer.py; live seam wiring tracked in follow-up expiry=2027-06-30
 
 Reuses Fractalpus primitives:
 - ``fractalpus.budget.ledger`` (``HOSTED_JEV_MODEL_ID``, ``OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL``,

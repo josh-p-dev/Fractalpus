@@ -46,6 +46,8 @@ def parse_retry_after_seconds(value: Any, *, now: float | None = None) -> float 
         return None
     if isinstance(value, (int, float)):
         secs = float(value)
+        if not math.isfinite(secs):
+            return None
         return max(secs, 0.0)
     if isinstance(value, str):
         cleaned = value.strip()
@@ -53,6 +55,8 @@ def parse_retry_after_seconds(value: Any, *, now: float | None = None) -> float 
             return None
         try:
             secs = float(cleaned)
+            if not math.isfinite(secs):
+                return None
             return max(secs, 0.0)
         except ValueError:
             pass
@@ -61,7 +65,11 @@ def parse_retry_after_seconds(value: Any, *, now: float | None = None) -> float 
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
             current = time.time() if now is None else float(now)
+            if not math.isfinite(current):
+                current = time.time()
             delta = dt.timestamp() - current
+            if not math.isfinite(delta):
+                return None
             return max(delta, 0.0)
         except (TypeError, ValueError, OverflowError):
             return None
@@ -144,8 +152,8 @@ class TierHysteresisController:
             raise ValueError("escalate_threshold must be >= 1")
         if recover_threshold < 1:
             raise ValueError("recover_threshold must be >= 1")
-        if dwell_seconds < 0.0:
-            raise ValueError("dwell_seconds must be >= 0.0")
+        if not math.isfinite(dwell_seconds) or dwell_seconds < 0.0:
+            raise ValueError("dwell_seconds must be finite and >= 0.0")
         self._escalate_threshold = int(escalate_threshold)
         self._recover_threshold = int(recover_threshold)
         self._dwell_seconds = float(dwell_seconds)
@@ -401,6 +409,19 @@ def _is_banned_model(model: str, banned_substrings: Sequence[str]) -> bool:
     return any(sub in low for sub in banned_substrings if sub)
 
 
+def _finite_nonneg_float(value: Any) -> float | None:
+    """Return a finite non-negative float, or None if invalid/non-finite."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num < 0.0:
+        return None
+    return num
+
+
 def _build_fallback_tiers(
     primary_model: str,
     extra: Sequence[str] | None = None,
@@ -408,7 +429,7 @@ def _build_fallback_tiers(
     banned_substrings: Sequence[str] = (),
 ) -> tuple[str, ...]:
     candidates: list[str] = [primary_model]
-    if extra:
+    if extra is not None:
         candidates.extend(str(m).strip() for m in extra if str(m).strip())
     else:
         candidates.extend(
@@ -421,12 +442,13 @@ def _build_fallback_tiers(
     deduped: list[str] = []
     seen: set[str] = set()
     for item in candidates:
-        if item and item not in seen:
-            seen.add(item)
-            if _is_banned_model(item, banned_substrings):
+        cleaned = str(item).strip() if item is not None else ""
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            if _is_banned_model(cleaned, banned_substrings):
                 continue
-            deduped.append(item)
-    if banned_substrings and not deduped:
+            deduped.append(cleaned)
+    if not deduped:
         raise ValueError("All fallback tier candidates are banned or invalid")
     return tuple(deduped)
 
@@ -658,11 +680,12 @@ def route_s2_floor(
     if use_cache:
         cached = _read_cache_entry(cache_path)
         if cached is not None:
-            in_tok = int(cached.get("input_tokens") or 0)
-            out_tok = int(cached.get("output_tokens") or 0)
-            frontier_usd = float(
-                cached.get("frontier_baseline_usd")
-                if cached.get("frontier_baseline_usd") is not None
+            in_tok = max(0, int(cached.get("input_tokens") or 0))
+            out_tok = max(0, int(cached.get("output_tokens") or 0))
+            raw_frontier = _finite_nonneg_float(cached.get("frontier_baseline_usd"))
+            frontier_usd = (
+                raw_frontier
+                if raw_frontier is not None
                 else _estimate_frontier_cost_usd(in_tok, out_tok)
             )
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -753,6 +776,8 @@ def route_s2_floor(
                     system=system,
                     provider={"sort": provider_sort},
                 )
+                if not isinstance(raw, Mapping):
+                    raise TypeError("transport returned non-mapping response")
                 ok = bool(raw.get("ok", True))
                 error = str(raw["error"]) if raw.get("error") else None
                 is_429 = _is_rate_limit_error(
@@ -788,9 +813,12 @@ def route_s2_floor(
                     if raw.get("output_tokens") is not None
                     else _estimate_tokens(text)
                 )
-                res_model = str(raw.get("model") or tier_model)
+                res_model = str(raw.get("model") or tier_model).strip() or tier_model
                 if raw.get("cost_usd") is not None:
-                    cost_usd = float(raw["cost_usd"])
+                    parsed_cost = _finite_nonneg_float(raw.get("cost_usd"))
+                    if parsed_cost is None:
+                        raise ValueError("non-finite or negative cost_usd from transport")
+                    cost_usd = parsed_cost
                 else:
                     cost_usd = float(
                         estimate_openrouter_cost_usd(
@@ -800,12 +828,13 @@ def route_s2_floor(
                     )
                 frontier_usd = _estimate_frontier_cost_usd(in_tok, out_tok)
                 saved_usd = round(max(0.0, frontier_usd - cost_usd), 10)
-                latency_ms = round(
-                    float(raw.get("latency_ms"))
-                    if raw.get("latency_ms") is not None
-                    else (time.perf_counter() - t0) * 1000.0,
-                    3,
-                )
+                if raw.get("latency_ms") is not None:
+                    parsed_lat = _finite_nonneg_float(raw.get("latency_ms"))
+                    if parsed_lat is None:
+                        raise ValueError("non-finite or negative latency_ms from transport")
+                    latency_ms = round(parsed_lat, 3)
+                else:
+                    latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                 attempts.append(
                     {
                         "tier_index": idx,
@@ -1028,8 +1057,9 @@ def route_s2_floor(
             text = str(resp.raw_text or "")
             in_tok = _estimate_tokens((system or "") + "\n" + prompt)
             out_tok = _estimate_tokens(text)
-            res_model = str(resp.model or tier_model)
-            cost_usd = float(resp.cost_usd or 0.0)
+            res_model = str(resp.model or tier_model).strip() or tier_model
+            parsed_cost = _finite_nonneg_float(resp.cost_usd)
+            cost_usd = parsed_cost if parsed_cost is not None else 0.0
             if cost_usd == 0.0 and ok:
                 cost_usd = float(
                     estimate_openrouter_cost_usd(
@@ -1039,7 +1069,11 @@ def route_s2_floor(
                 )
             frontier_usd = _estimate_frontier_cost_usd(in_tok, out_tok)
             saved_usd = round(max(0.0, frontier_usd - cost_usd), 10)
-            latency_ms = round(float(resp.latency_ms or (time.perf_counter() - t0) * 1000.0), 3)
+            parsed_lat = _finite_nonneg_float(resp.latency_ms)
+            latency_ms = round(
+                parsed_lat if parsed_lat is not None else (time.perf_counter() - t0) * 1000.0,
+                3,
+            )
             attempts.append(
                 {
                     "tier_index": idx,
@@ -1273,10 +1307,12 @@ def get_s2_floor_status(repo_root: Path | str | None = None) -> dict[str, Any]:
                             fallback_count += 1
                         if rec.get("rate_limited_429"):
                             rate_limited_429_count += 1
-                        cumulative_cost_usd += float(rec.get("cost_usd") or 0.0)
-                        cumulative_arbitrage_saved_usd += float(
-                            rec.get("arbitrage_saved_usd") or 0.0
-                        )
+                        parsed_cost = _finite_nonneg_float(rec.get("cost_usd"))
+                        if parsed_cost is not None:
+                            cumulative_cost_usd += parsed_cost
+                        parsed_saved = _finite_nonneg_float(rec.get("arbitrage_saved_usd"))
+                        if parsed_saved is not None:
+                            cumulative_arbitrage_saved_usd += parsed_saved
         except OSError:
             pass
 

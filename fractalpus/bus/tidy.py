@@ -26,6 +26,8 @@ from fractalpus.supervisor import lifecycle as _supervisor_lifecycle
 
 _DONE_TERMINAL_STATUSES = frozenset({"completed", "done", "success"})
 _CARD_TERMINAL_STATUSES = frozenset({"retired", "archived", "completed", "done"})
+_FINISHED_TITLE_PREFIXES = ("[shift-ended]", "[done]", "[completed]", "[closed]", "[merged]")
+_WORKER_SNIPER_MARKERS = frozenset({"sniper", "worker", "l2", "l3", "level:l2", "level:l3"})
 _BUS_TAG_MARKERS = frozenset({
     "fractalpus",
     "org-bus",
@@ -473,10 +475,16 @@ def _is_completed_bus_conversation(card: dict[str, Any] | None, fields: dict[str
             return True
         if _card_title(card).startswith("[SHIFT-ENDED]"):
             return True
-    if str(fields.get("title") or "").startswith("[SHIFT-ENDED]"):
+    title = str(fields.get("title") or "").strip()
+    title_lower = title.lower()
+    if title_lower.startswith("[shift-ended]"):
         return True
-    if any(t.strip().lower() == "shift-ended" for t in (fields.get("tags") or [])):
+    tags_lower = {t.strip().lower() for t in (fields.get("tags") or []) if isinstance(t, str)}
+    if "shift-ended" in tags_lower:
         return True
+    if any(title_lower.startswith(pref) for pref in _FINISHED_TITLE_PREFIXES):
+        if card is not None or (tags_lower & _WORKER_SNIPER_MARKERS) or "sniper" in title_lower or "worker" in title_lower:
+            return True
     return False
 
 

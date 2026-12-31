@@ -23,6 +23,11 @@ priv fn pv_is_name_char(b: u8) -> bool {
     is_ascii_alnum(b) || b == 95u8 || b == 46u8 || b == 45u8
 }
 
+priv fn pv_is_trailing_punct(b: u8) -> bool {
+    b == 46u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 33u8 || b == 63u8
+        || b == 41u8 || b == 93u8 || b == 125u8 || b == 39u8 || b == 34u8 || b == 96u8
+}
+
 priv fn pv_is_safe_name(name: str) -> bool {
     let n = name.len()
     if n == 0u64 { return false }
@@ -119,8 +124,12 @@ priv fn pv_parse_prompt_tokens(text: str) -> Vec<str> {
             while end < n && pv_is_name_char(text.byte(end)) {
                 end = end + 1u64
             }
-            if end > start {
-                let raw_name: view str = text[start..end]
+            let trim_end = end
+            while trim_end > start && pv_is_trailing_punct(text.byte(trim_end - 1u64)) {
+                trim_end = trim_end - 1u64
+            }
+            if trim_end > start {
+                let raw_name: view str = text[start..trim_end]
                 let name = raw_name.to_owned()
                 if pv_is_safe_name(name) {
                     let low = ascii_lower(name)
@@ -256,6 +265,47 @@ priv fn evaluate_prompt_vault_pre_invocation(
         return pv_empty_output()
     }
 
+    let conv_id = if !event.conversation_id.is_empty() {
+        event.conversation_id.clone()
+    } else {
+        event.session_id.clone()
+    }
+    let force = event.post_compact
+        || map_get_bool(root, "forcePromptVault")
+        || map_get_bool(root, "force_prompt_vault")
+    let dedup_enabled = !conv_id.is_empty()
+        && !event.cwd.is_empty()
+        && fs_exists(join_path(event.cwd, ".ops"))
+    let dedup_dir = if dedup_enabled {
+        join_path(event.cwd, ".ops/state/prompt_vault_dedup")
+    } else {
+        ""
+    }
+    let marker_path = if dedup_enabled {
+        let conv_hash = mk_sha256_str(conv_id)
+        let conv_key = if conv_hash.len() >= 24u64 {
+            let v: view str = conv_hash[0..24]
+            v.to_owned()
+        } else {
+            conv_hash
+        }
+        join_path(dedup_dir, "${conv_key}.blood.sha256")
+    } else {
+        ""
+    }
+    let input_hash = if dedup_enabled {
+        mk_sha256_str(text)
+    } else {
+        ""
+    }
+    if dedup_enabled && !force {
+        if fs_read_text(marker_path) is .Some(prev) {
+            if prev.trim() == input_hash {
+                return pv_empty_output()
+            }
+        }
+    }
+
     let sys_buf = std.bytes.Bytes.with_capacity(512u64)
     let md_buf = std.bytes.Bytes.with_capacity(256u64)
     let resolved_count: u64 = 0u64
@@ -292,9 +342,16 @@ priv fn evaluate_prompt_vault_pre_invocation(
         }
     }
 
+    let sys_msg = sys_buf.to_str() ?? ""
+    let user_md = md_buf.to_str() ?? ""
+    if dedup_enabled && (!sys_msg.is_empty() || !user_md.is_empty()) {
+        fs_make_dir_all(dedup_dir)
+        fs_write_text(marker_path, input_hash)
+    }
+
     PromptVaultOutput {
-        system_message: sys_buf.to_str() ?? "",
-        user_markdown: md_buf.to_str() ?? "",
+        system_message: sys_msg,
+        user_markdown: user_md,
     }
 }
 
@@ -332,7 +389,8 @@ test "prompt vault: precedence repo > global > builtin and frontmatter stripping
         assert !out_g.contains("summary: g")
 
         std.sys.write_text("/repo/.ops/prompts/AmbitionMaxx.md", "REPO_BODY\n")?
-        let out_r = finish_delivery(prepare_pre_invocation_payload_with_global(p0, "/global"), true)
+        let p1 = "{\"cwd\":\"/repo\",\"conversationId\":\"c2\",\"invocationNum\":0,\"lastUserInput\":\"@prompt:AmbitionMaxx\"}"
+        let out_r = finish_delivery(prepare_pre_invocation_payload_with_global(p1, "/global"), true)
         assert out_r.contains("REPO_BODY")
         assert out_r.contains("scope=repo")
         assert !out_r.contains("GLOBAL_BODY")
@@ -344,5 +402,46 @@ test "prompt vault: unknown prompt suggests close builtin" {
         let p0 = "{\"cwd\":\"/repo\",\"conversationId\":\"c1\",\"invocationNum\":0,\"lastUserInput\":\"@prompt:Ambition\"}"
         let out = finish_delivery(prepare_pre_invocation_payload_with_global(p0, ""), true)
         assert out.contains("Did you mean: AmbitionMaxx")
+    }
+}
+
+test "prompt vault: strips trailing sentence punctuation from prompt tokens" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let cases = [
+            "Use @prompt:AmbitionMaxx.",
+            "Use @prompt:AmbitionMaxx...",
+            "Use @prompt:AmbitionMaxx, please",
+        ]
+        for input in cases {
+            let payload = "{\"cwd\":\"/repo\",\"conversationId\":\"c_punct\",\"invocationNum\":0,\"lastUserInput\":\"$input\"}"
+            let out = finish_delivery(prepare_pre_invocation_payload_with_global(payload, ""), true)
+            assert out.contains("AmbitionMaxx")
+            assert out.contains("scope=builtin")
+            assert !out.contains("Unknown prompt")
+        }
+    }
+}
+
+test "prompt vault: deduplicates unchanged lastUserInput per conversation unless changed or postCompact" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops")?
+        let p1 = "{\"cwd\":\"/repo\",\"conversationId\":\"c_dedup\",\"invocationNum\":0,\"lastUserInput\":\"Please use @prompt:AmbitionMaxx\"}"
+        let out1 = finish_delivery(prepare_pre_invocation_payload_with_global(p1, ""), true)
+        assert out1.contains("AmbitionMaxx")
+        assert out1.contains("scope=builtin")
+
+        let out2 = finish_delivery(prepare_pre_invocation_payload_with_global(p1, ""), true)
+        assert !out2.contains("PROMPT-VAULT")
+        assert !out2.contains("AmbitionMaxx")
+
+        let p3 = "{\"cwd\":\"/repo\",\"conversationId\":\"c_dedup\",\"invocationNum\":0,\"lastUserInput\":\"Now also use @prompt:AmbitionMaxx\"}"
+        let out3 = finish_delivery(prepare_pre_invocation_payload_with_global(p3, ""), true)
+        assert out3.contains("AmbitionMaxx")
+        assert out3.contains("scope=builtin")
+
+        let p4 = "{\"cwd\":\"/repo\",\"conversationId\":\"c_dedup\",\"invocationNum\":0,\"postCompact\":true,\"lastUserInput\":\"Now also use @prompt:AmbitionMaxx\"}"
+        let out4 = finish_delivery(prepare_pre_invocation_payload_with_global(p4, ""), true)
+        assert out4.contains("AmbitionMaxx")
+        assert out4.contains("scope=builtin")
     }
 }

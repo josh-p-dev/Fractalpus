@@ -118,7 +118,7 @@ def test_antigravity_custom_rule_resolved_via_cwd_and_workspace_paths(
     # 1. Resolved via cwd
     proc_cwd = _run_dispatcher(
         {
-            "conversationId": "test-cid",
+            "conversationId": "test-cid-cwd",
             "lastUserInput": "Apply @prompt:CustomRule now",
             "invocationNum": 0,
             "cwd": str(repo_dir),
@@ -137,7 +137,7 @@ def test_antigravity_custom_rule_resolved_via_cwd_and_workspace_paths(
     # 2. Resolved via workspacePaths[0] when cwd is absent
     proc_ws = _run_dispatcher(
         {
-            "conversationId": "test-cid",
+            "conversationId": "test-cid-ws",
             "lastUserInput": "Apply @prompt:CustomRule now",
             "invocationNum": 0,
             "workspacePaths": [str(repo_dir)],
@@ -201,3 +201,124 @@ def test_mcp_server_prompt_vault_end_to_end(tmp_path: Path) -> None:
     assert r_read is not None
     assert r_read["result"]["contents"][0]["mimeType"] == "text/markdown"
     assert rule_body in r_read["result"]["contents"][0]["text"]
+
+
+def test_antigravity_trailing_punctuation_resolves_cleanly(tmp_path: Path) -> None:
+    global_dir = tmp_path / "global_prompts"
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    ambition = get_builtin_preset("AmbitionMaxx")
+    assert ambition is not None
+
+    for idx, prompt_text in enumerate(
+        (
+            "Please apply @prompt:AmbitionMaxx.",
+            "Please apply @prompt:AmbitionMaxx...",
+            "Use @prompt:AmbitionMaxx, then ship it.",
+        )
+    ):
+        proc = _run_dispatcher(
+            {
+                "conversationId": f"test-cid-punct-{idx}",
+                "lastUserInput": prompt_text,
+                "invocationNum": 0,
+                "cwd": str(repo_dir),
+                "workspacePaths": [str(repo_dir)],
+                "hookEventName": "PreInvocation",
+            },
+            cwd=repo_dir,
+            global_dir=global_dir,
+        )
+        assert proc.returncode == 0, proc.stderr
+        data = json.loads(proc.stdout)
+        pv_steps = _find_prompt_vault_steps(data)
+        assert len(pv_steps) == 1
+        msg = pv_steps[0]["systemMessage"]
+        assert ambition.content.strip() in msg
+        assert "Unknown @prompt:" not in msg
+
+
+def test_antigravity_repeat_last_user_input_dedup_and_post_compact_bypass(
+    tmp_path: Path,
+) -> None:
+    global_dir = tmp_path / "global_prompts"
+    repo_dir = tmp_path / "repo"
+    (repo_dir / ".ops").mkdir(parents=True)
+
+    base_payload = {
+        "conversationId": "test-cid-dedup",
+        "lastUserInput": "Run with @prompt:AmbitionMaxx.",
+        "invocationNum": 0,
+        "cwd": str(repo_dir),
+        "workspacePaths": [str(repo_dir)],
+        "hookEventName": "PreInvocation",
+    }
+
+    # 1. First invocation injects
+    proc1 = _run_dispatcher(base_payload, cwd=repo_dir, global_dir=global_dir)
+    assert proc1.returncode == 0, proc1.stderr
+    assert len(_find_prompt_vault_steps(json.loads(proc1.stdout))) == 1
+
+    # 2. Repeat with identical lastUserInput and same conversationId -> deduplicated
+    proc2 = _run_dispatcher(base_payload, cwd=repo_dir, global_dir=global_dir)
+    assert proc2.returncode == 0, proc2.stderr
+    assert "[PromptVault]" not in proc2.stdout
+
+    # 3. New lastUserInput -> re-injects
+    new_payload = dict(base_payload, lastUserInput="Now also apply @prompt:AmbitionMaxx!")
+    proc3 = _run_dispatcher(new_payload, cwd=repo_dir, global_dir=global_dir)
+    assert proc3.returncode == 0, proc3.stderr
+    assert len(_find_prompt_vault_steps(json.loads(proc3.stdout))) == 1
+
+    # 4. Same lastUserInput with postCompact=True -> re-injects
+    compact_payload = dict(new_payload, postCompact=True)
+    proc4 = _run_dispatcher(compact_payload, cwd=repo_dir, global_dir=global_dir)
+    assert proc4.returncode == 0, proc4.stderr
+    assert len(_find_prompt_vault_steps(json.loads(proc4.stdout))) == 1
+
+
+def test_ghost_hands_auto_route_ignores_readme_prose_and_triggers_on_genuine_gui(
+    tmp_path: Path,
+) -> None:
+    global_dir = tmp_path / "global_prompts"
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+
+    readme_prose = (
+        "# Project README\n\n"
+        "> Quoted mention of desktop and browser automation.\n\n"
+        "The docs mention 'desktop' and \"browser\" modes.\n\n"
+        "```bash\n"
+        "open chrome http://localhost:3000\n"
+        "```\n"
+    )
+    proc_readme = _run_dispatcher(
+        {
+            "conversationId": "test-cid-gh-readme",
+            "lastUserInput": readme_prose,
+            "invocationNum": 0,
+            "cwd": str(repo_dir),
+            "workspacePaths": [str(repo_dir)],
+            "hookEventName": "PreInvocation",
+        },
+        cwd=repo_dir,
+        global_dir=global_dir,
+    )
+    assert proc_readme.returncode == 0, proc_readme.stderr
+    assert "[GHOST HANDS AUTO-ROUTE" not in proc_readme.stdout
+
+    proc_gui = _run_dispatcher(
+        {
+            "conversationId": "test-cid-gh-gui",
+            "lastUserInput": "Open Chrome and verify the checkout form at http://localhost:3000",
+            "invocationNum": 0,
+            "cwd": str(repo_dir),
+            "workspacePaths": [str(repo_dir)],
+            "hookEventName": "PreInvocation",
+        },
+        cwd=repo_dir,
+        global_dir=global_dir,
+    )
+    assert proc_gui.returncode == 0, proc_gui.stderr
+    assert "[GHOST HANDS AUTO-ROUTE" in proc_gui.stdout
+    assert "surface=browser" in proc_gui.stdout

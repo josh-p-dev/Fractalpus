@@ -11,9 +11,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-from pathlib import Path
+import re
 import sys
 import types
+from pathlib import Path
 from typing import Any
 
 _HOOKS_DIR = Path(__file__).resolve().parent
@@ -68,7 +69,7 @@ def _redact_single_line(text: str, max_len: int = 220) -> str:
     try:
         env = _get_envelope()
         redacted = str(env.redact_secret_text(text, max_len=max_len))
-    except Exception:
+    except Exception:  # noqa: BLE001
         redacted = str(text)[:max_len]
     return " ".join(redacted.splitlines()).strip()
 
@@ -77,7 +78,7 @@ def _log_stderr(prefix: str, detail: str) -> None:
     try:
         sys.stderr.write(f"[pre_invocation_dispatcher] {prefix}: {_redact_single_line(detail)}\n")
         sys.stderr.flush()
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
 
@@ -207,20 +208,52 @@ def _load_pre_invocation_cells_package() -> Any:
     return module
 
 
+_FENCED_CODE_BLOCK_RE = re.compile(r"(```[\s\S]*?```|~~~[\s\S]*?~~~)")
+_MARKDOWN_BLOCKQUOTE_RE = re.compile(r"(?m)^\s*>.*$")
+_QUOTED_GUI_SURFACE_RE = re.compile(
+    r"""(["'])(?:desktop|browser|window|screen|ui|gui|tab)s?\1""",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_ghost_hands_prompt_text(text: str) -> str:
+    """Strip non-intent prose (fenced code, blockquotes, quoted GUI literals) before intent detection."""
+    cleaned = _FENCED_CODE_BLOCK_RE.sub(" ", text)
+    cleaned = _MARKDOWN_BLOCKQUOTE_RE.sub(" ", cleaned)
+    cleaned = _QUOTED_GUI_SURFACE_RE.sub(" ", cleaned)
+    try:
+        from fractalpus.bus.launch_cells.worktree_and_gh import _strip_non_intent_text
+
+        cleaned = _strip_non_intent_text(cleaned)
+    except Exception:  # noqa: BLE001, S110
+        pass
+    return cleaned.strip()
+
+
 def detect_ghost_hands_pre_invocation_hint(payload: dict[str, Any]) -> str:
     """Return a Ghost Hands auto-route hint for GUI/visual prompts (fail-open, zero I/O)."""
     try:
         text = _extract_pre_invocation_prompt_text(payload)
-        if not text:
+        sanitized = _sanitize_ghost_hands_prompt_text(text)
+        if not sanitized:
             return ""
         from fractalpus.do_router import classify_ghost_hands_intent
 
-        reflex = classify_ghost_hands_intent(text, use_s1=False)
-        if isinstance(reflex, dict) and reflex.get("matched"):
-            return str(reflex.get("hint") or "").strip()
-    except Exception:
+        reflex = classify_ghost_hands_intent(sanitized, use_s1=False)
+        if not (isinstance(reflex, dict) and reflex.get("matched")):
+            return ""
+        try:
+            from fractalpus.bus.launch_cells.worktree_and_gh import (
+                _has_genuine_gui_intent,
+            )
+
+            if not _has_genuine_gui_intent(sanitized, reflex):
+                return ""
+        except Exception:  # noqa: BLE001, S110
+            pass
+        return str(reflex.get("hint") or "").strip()
+    except Exception:  # noqa: BLE001
         return ""
-    return ""
 
 
 def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = True) -> dict[str, Any]:
@@ -255,7 +288,7 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
                 )
                 if native_res.certified_s0 and not nc.is_double_check_s0_enabled():
                     native_certified_s0 = True
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             _log_stderr("native_cutover degraded", f"{type(exc).__name__}: {exc}")
 
     # 1. pcp_recovery_hook (always runs: Blood pre-invocation handles topology/staleness/nudges, not PCP recovery)
@@ -267,7 +300,7 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
         _collect_pre_invocation_output(
             pcp_res, inject_steps, system_messages, additional_contexts, termination_behavior
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         _log_stderr("pcp_recovery_hook degraded", f"{type(exc).__name__}: {exc}")
 
     # 2. shift_staleness_guard (always runs: parity with pre_tool_use_dispatcher W0-03
@@ -280,7 +313,7 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
         _collect_pre_invocation_output(
             stale_res, inject_steps, system_messages, additional_contexts, termination_behavior
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         _log_stderr("shift_staleness_guard degraded", f"{type(exc).__name__}: {exc}")
 
     if not native_certified_s0:
@@ -293,7 +326,7 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
             _collect_pre_invocation_output(
                 topo_res, inject_steps, system_messages, additional_contexts, termination_behavior
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             _log_stderr("fractal_topology_guard degraded", f"{type(exc).__name__}: {exc}")
 
     # 4. Durable file-inbox URGENT/HIGH drain (<5ms no-op fast path; fail-open).
@@ -326,7 +359,7 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
                                 os.chmod(ep_file, 0o600)
                             except OSError:
                                 pass
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
     try:
@@ -345,7 +378,7 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
                 step = {"systemMessage": {"systemMessage": urgent_inbox_ctx}}
                 if step not in inject_steps:
                     inject_steps.append(step)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         _log_stderr("urgent_bus_inbox degraded", f"{type(exc).__name__}: {exc}")
 
     # 5. Ghost Hands S0 intent reflex (pure local regex, zero network I/O, <1ms; fail-open).
@@ -359,7 +392,7 @@ def dispatch_pre_invocation(payload: dict[str, Any], *, allow_native: bool = Tru
                 step = {"systemMessage": {"systemMessage": gh_hint}}
                 if step not in inject_steps:
                     inject_steps.append(step)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         _log_stderr("ghost_hands_reflex degraded", f"{type(exc).__name__}: {exc}")
 
     # 6. Cellular PreInvocation drop-in extension point (fail-open per cell).
@@ -493,7 +526,7 @@ def main() -> int:
             return 0
         env.emit_response(dispatch_pre_invocation(parsed))
         return 0
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         _log_stderr("unhandled dispatcher exception", f"{type(exc).__name__}: {exc}")
         env.emit_response({})
         return 0

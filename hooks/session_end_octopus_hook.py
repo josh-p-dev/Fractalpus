@@ -1367,7 +1367,8 @@ def _load_stop_truth_check_hook() -> Any | None:
 def main() -> int:
     try:
         payload = _read_stdin_json()
-        if isinstance(payload, dict) and payload and _resolve_existing_ops_dir(payload) is not None:
+        ops_dir = _resolve_existing_ops_dir(payload) if isinstance(payload, dict) and payload else None
+        if ops_dir is not None:
             with suppress(Exception):
                 _load_octopus_brain()
         resp = run_stop_hook(payload)
@@ -1380,7 +1381,21 @@ def main() -> int:
                     verdict = handler(payload)
                     if isinstance(verdict, dict):
                         out["honestyLadder"] = verdict
-        _emit_response(out)
+        if ops_dir is not None and out:
+            with suppress(Exception):
+                telemetry_rec = {
+                    "ts_utc": _utc_now_iso(),
+                    "organ": ORGAN_NAME,
+                    **out,
+                }
+                if _ENV_MOD is not None and hasattr(_ENV_MOD, "append_jsonl_locked"):
+                    _ENV_MOD.append_jsonl_locked(ops_dir / "stop_hook_telemetry.jsonl", telemetry_rec)
+        if _ENV_MOD is not None and hasattr(_ENV_MOD, "sanitize_antigravity_hook_response"):
+            wire_out = _ENV_MOD.sanitize_antigravity_hook_response(out)
+        else:
+            allowed = frozenset({"systemMessage", "decision", "reason"})
+            wire_out = {k: v for k, v in out.items() if k in allowed}
+        _emit_response(wire_out)
     except Exception:  # noqa: BLE001
         try:
             _emit_response({})

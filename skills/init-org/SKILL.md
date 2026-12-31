@@ -9,6 +9,9 @@ disable-slash-command: true
 
 # `init-org` — Repository Setup
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run setup-and-heal`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 > **Hidden legacy skill:** Use [setup](slashCommand;setup) instead. Kept for hook and agent references.
 
 Initialize Fractalpus in the current repository with a clean `git status`, a chosen autonomy profile, per-feature toggles, and safe local-only capture defaults.

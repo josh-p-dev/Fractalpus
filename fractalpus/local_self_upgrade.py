@@ -1654,10 +1654,52 @@ def _default_shared_blood_db() -> Path:
     return base / "fractalpus" / _DEFAULT_SHARED_DB_NAME
 
 
-def _write_sha256sums_for_binary(dir_path: Path, binary_name: str, digest_hex: str) -> Path:
-    sums_path = dir_path / "SHA256SUMS.txt"
-    _atomic_write_bytes(sums_path, f"{digest_hex.lower()}  {binary_name}\n".encode())
+def _upsert_sha256sums_file(sums_path: Path, binary_name: str, digest_hex: str) -> Path:
+    """Atomically upsert ``binary_name`` in ``sums_path``, preserving other entries."""
+    digest_norm = digest_hex.strip().lower()
+    entries: dict[str, str] = {}
+    if sums_path.is_file():
+        try:
+            for line in sums_path.read_text(encoding="utf-8-sig").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                parts = stripped.split(None, 1)
+                if len(parts) == 2 and _HEX64_RE.match(parts[0]):
+                    entries[parts[1].lstrip("*").strip()] = parts[0].lower()
+        except (OSError, UnicodeDecodeError):
+            entries = {}
+    entries[binary_name] = digest_norm
+    content = "".join(f"{entries[name]}  {name}\n" for name in sorted(entries))
+    _atomic_write_bytes(sums_path, content.encode("utf-8"))
     return sums_path
+
+
+def _write_sha256sums_for_binary(dir_path: Path, binary_name: str, digest_hex: str) -> Path:
+    sums_path = _upsert_sha256sums_file(dir_path / "SHA256SUMS.txt", binary_name, digest_hex)
+    prefixed_path = dir_path / "fractalpus-native-SHA256SUMS.txt"
+    if prefixed_path.is_file():
+        _upsert_sha256sums_file(prefixed_path, binary_name, digest_hex)
+    return sums_path
+
+
+def _stage_binary_and_manifest_atomic(
+    src_bin: Path,
+    dest_dir: Path,
+    binary_name: str,
+    digest_hex: str,
+) -> Path:
+    """Atomically copy binary, verify its on-disk SHA-256, then sync SHA256SUMS manifests."""
+    expected = digest_hex.strip().lower()
+    dest_bin = dest_dir / binary_name
+    _atomic_copy_file(src_bin, dest_bin, make_executable=True)
+    actual = _sha256_file(dest_bin)
+    if actual != expected:
+        raise RuntimeError(
+            f"Staged binary SHA-256 mismatch for {dest_bin}: expected {expected}, got {actual}"
+        )
+    _write_sha256sums_for_binary(dest_dir, binary_name, expected)
+    return dest_bin
 
 
 def build_and_stage_native_blood(
@@ -1778,9 +1820,7 @@ def build_and_stage_native_blood(
         digest_hex = _sha256_file(tmp_out)
         staged_paths: list[str] = []
         for sdir in target_dirs:
-            dest_bin = sdir / bin_name
-            _atomic_copy_file(tmp_out, dest_bin, make_executable=True)
-            _write_sha256sums_for_binary(sdir, bin_name, digest_hex)
+            dest_bin = _stage_binary_and_manifest_atomic(tmp_out, sdir, bin_name, digest_hex)
             staged_paths.append(str(dest_bin))
 
     return {

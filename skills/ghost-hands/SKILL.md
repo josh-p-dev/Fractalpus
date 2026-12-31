@@ -8,6 +8,9 @@ cli_verb: "fractalpus hands"
 
 # [ghost-hands](slashCommand;ghost-hands) — Ghost Hands (Desktop & Parallel Browser Control)
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Automate real desktop applications and parallel Chrome/Edge browser tabs through **Ghost Hands** (`fractalpus/ghost_hands`, `crates/fractalpus-ghost-hands`, and `scripts/ghost_hands_*.py`). Safe observation, testing, and navigation run autonomously; execution pauses immediately on login, MFA, CAPTCHA, KYC, payment, or secret-access walls. All captures stay local and excluded from git.
 
 CLI alias: `fractalpus hands` (or `fractalpus ghost-hands`). Architecture reference: `docs/GHOST-HANDS.md`.
@@ -25,7 +28,7 @@ CLI alias: `fractalpus hands` (or `fractalpus ghost-hands`). Architecture refere
    - Call `build_parameterized_execution_spec` to lock runtime parameters into an executable spec.
 3. Persist durable defaults when onboarding or reconfiguring:
    ```bash
-   fractalpus skill-config set ghost-hands --scope repo --mark-onboarded --json-patch '<json>'
+   fractalpus skill-config set ghost-hands --scope repo --mark-onboarded --set key=value
    ```
 
 ## 1. Explicit Dry-Run & Consent Gate

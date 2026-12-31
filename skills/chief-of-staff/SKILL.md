@@ -6,6 +6,9 @@ disable-slash-command: true
 
 # `[chief-of-staff](slashCommand;chief-of-staff)` — Sharded Ops & Release Charter (L0–L3)
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Role: `pcp/roles/chief_of_staff.md` (`allow_at_levels`: `["L0","L1","L2","L3"]`). Shared rules: `pcp/base.md`, `rules/AGENTS.md`. Operate exclusively through the Living CLI (`fractalpus status`, `fractalpus doctor --fix`, `fractalpus capabilities --verify-live`, `fractalpus ship`, `fractalpus ship-sharded`), SmartScripts, and hash-chained receipts.
 
 ## 1. Sharded Multi-LLM CoS Pool (`@cos-1..@cos-N`) & Adaptive Topology

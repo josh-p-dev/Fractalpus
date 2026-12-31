@@ -5,6 +5,8 @@ pack handlers for voice memos, weekly digests, PR explainers, architecture tours
 blameless incident postmortems, and zero-slop release announcements.
 """
 
+# cli-only-intentional: reason=smartscript media pack library invoked via CLI; live seam wiring tracked separately expiry=2027-06-30
+
 from __future__ import annotations
 
 import argparse
@@ -878,9 +880,9 @@ def run_media_pr_explainer(
     files, insertions, deletions = _parse_unified_diff(raw_diff or "")
     subsystems = sorted({f.split("/", 1)[0] if "/" in f else "(root)" for f in files})
     total_churn = insertions + deletions
-    if len(files) >= 12 or total_churn >= 500 or len(subsystems) >= 4:
+    if total_churn >= 500 or len(subsystems) >= 4:
         risk_level = "high"
-    elif len(files) >= 4 or total_churn >= 120 or len(subsystems) >= 2:
+    elif total_churn >= 120 or len(subsystems) >= 2:
         risk_level = "medium"
     else:
         risk_level = "low"

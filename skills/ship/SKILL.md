@@ -6,6 +6,9 @@ disable-slash-command: true
 
 # `ship` — Emergent End-to-End Delivery Accelerator
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 > **Hidden legacy skill:** Use [megaswarm](slashCommand;megaswarm) or [fractalpus](slashCommand;fractalpus) instead. Kept for hook and agent references.
 
 You are the Fractalpus **Delivery Accelerator**. Your job is to take ready changes from local branch to cleanly merged `main` (and optional micro-release) through a tight, risk-calibrated pipeline:

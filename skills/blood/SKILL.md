@@ -6,6 +6,9 @@ disable-slash-command: true
 
 # `[blood](slashCommand;blood)` — Unified 20-Crate Native Blood S0 Substrate
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Store-backed `.blood` language (`v0.0.23`, store in user cache; always pass `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--frozen`.
 
 - **Inner loop:** edit, run `blood --db <iso> test` (checks selected tests & what they reach; may skip untested `main()`).

@@ -1,0 +1,6 @@
+Package {
+    name: "meld_sync_s0"
+    version: "0.1.0"
+    entry: "meld_sync_s0.main"
+    caps: [.Env, .Stdio]
+}

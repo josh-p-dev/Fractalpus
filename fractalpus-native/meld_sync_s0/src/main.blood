@@ -1,0 +1,195 @@
+namespace meld_sync_s0
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub ok: bool
+    pub crate: str
+    pub version: str
+    pub capabilities: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+@derive(Copy, std.Json)
+priv struct MeldSyncInput {
+    pub fast_accept: i64
+    pub semantic_merge: i64
+    pub quarantine_conflict: i64
+    pub reject_regression: i64
+    pub hold_needs_evidence: i64
+    pub expected_revision: i64
+    pub current_revision: i64
+    pub consent_allowed: bool
+}
+
+@derive(std.Json)
+priv struct MeldSyncVerdict {
+    pub ok: bool
+    pub backend: str
+    pub valid: bool
+    pub status: str
+    pub total_outcomes: i64
+    pub next_revision: i64
+    pub reason_codes: Vec<str>
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn evaluate_meld_sync(inp: MeldSyncInput) -> MeldSyncVerdict {
+    let reasons: Vec<str> = Vec.new()
+
+    if inp.fast_accept < 0i64
+        || inp.semantic_merge < 0i64
+        || inp.quarantine_conflict < 0i64
+        || inp.reject_regression < 0i64
+        || inp.hold_needs_evidence < 0i64 {
+        reasons.push("NEGATIVE_COUNT")
+    }
+    if inp.expected_revision < 0i64 || inp.current_revision < 0i64 {
+        reasons.push("INVALID_REVISION")
+    }
+    if inp.expected_revision != inp.current_revision {
+        reasons.push("REVISION_MISMATCH")
+    }
+
+    let is_valid = reasons.is_empty()
+    let total = inp.fast_accept
+        + inp.semantic_merge
+        + inp.quarantine_conflict
+        + inp.reject_regression
+        + inp.hold_needs_evidence
+
+    let status = if !is_valid {
+        "invalid"
+    } else if !inp.consent_allowed {
+        reasons.push("CONSENT_BLOCKED")
+        "blocked"
+    } else if inp.quarantine_conflict > 0i64 {
+        reasons.push("QUARANTINED")
+        "quarantined"
+    } else if inp.reject_regression > 0i64 || inp.hold_needs_evidence > 0i64 {
+        reasons.push("PARTIAL")
+        "partial"
+    } else {
+        reasons.push("OK")
+        "ok"
+    }
+
+    let next_rev = if is_valid && inp.consent_allowed {
+        inp.current_revision + 1i64
+    } else {
+        inp.current_revision
+    }
+
+    MeldSyncVerdict {
+        ok: true,
+        backend: "native_blood_s0",
+        valid: is_valid,
+        status: status,
+        total_outcomes: total,
+        next_revision: next_rev,
+        reason_codes: reasons,
+    }
+}
+
+priv fn fail_safe_verdict_json(code: str) -> str {
+    let reasons: Vec<str> = Vec.new()
+    reasons.push(code.clone())
+    std.json.encode(MeldSyncVerdict {
+        ok: false,
+        backend: "native_blood_s0",
+        valid: false,
+        status: "invalid",
+        total_outcomes: 0i64,
+        next_revision: -1i64,
+        reason_codes: reasons,
+    })
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.write_out("usage: meld_sync_s0 <--version|health|--health|eval>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("meld_sync_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if cmd == "health" || cmd == "--health" {
+        let out = std.json.encode(HealthResponse {
+            ok: true,
+            crate: "meld_sync_s0",
+            version: "0.1.0",
+            capabilities: ["meld_sync_state_validate"],
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if cmd == "eval" {
+        let raw_opt = read_stdin_text()?
+        if raw_opt is .Some(raw_json) {
+            if raw_json.trim().is_empty() {
+                let out = fail_safe_verdict_json("EMPTY_INPUT")
+                std.sys.Stdio.write_out("$out\n")?
+                return 1u8
+            }
+            let parsed = std.json.decode<MeldSyncInput>(raw_json) catch {
+                _ => {
+                    let out = fail_safe_verdict_json("MALFORMED_INPUT")
+                    std.sys.Stdio.write_out("$out\n")?
+                    return 1u8
+                }
+            }
+            let out = std.json.encode(evaluate_meld_sync(parsed))
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            let out = fail_safe_verdict_json("STDIN_READ_ERROR")
+            std.sys.Stdio.write_out("$out\n")?
+            1u8
+        }
+    } else {
+        let out = std.json.encode(ErrorResponse {
+            ok: false,
+            error: "unknown_command",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        2u8
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn test_cli_live_entrypoint() -> u8 needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.new()
+    args.push("--version")
+    run_cli_args(args.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

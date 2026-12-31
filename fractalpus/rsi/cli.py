@@ -25,6 +25,7 @@ from typing import Any, Mapping, Sequence
 import uuid
 
 from fractalpus.crucibles.rsi_60m_compounding_proof import (
+    DEFAULT_WINDOW_MINUTES,
     evaluate_existing_proof,
     run_live_proof_crucible,
 )
@@ -2168,7 +2169,7 @@ def _probe_rsi_organ(
 def _handle_proof(args: argparse.Namespace) -> int:
     if (
         not math.isfinite(args.window_minutes)
-        or args.window_minutes <= 0
+        or args.window_minutes < 0
         or not math.isfinite(args.heartbeat_interval)
         or args.heartbeat_interval <= 0
     ):
@@ -2176,7 +2177,7 @@ def _handle_proof(args: argparse.Namespace) -> int:
             "ok": False,
             "command": "proof",
             "error": "invalid_args",
-            "reason": "window_minutes and heartbeat_interval must be > 0",
+            "reason": "window_minutes must be >= 0 and heartbeat_interval must be > 0",
         }
         _emit_output(
             payload,
@@ -2545,8 +2546,8 @@ def _build_parser() -> _RsiArgumentParser:
     p_organs.add_argument("--json", action="store_true")
     p_organs.set_defaults(handler=_handle_organs)
 
-    p_proof = sub.add_parser("proof", help="Evaluate or run the 60-minute compounding RSI proof crucible.")
-    p_proof.add_argument("--window-minutes", type=float, default=60.0)
+    p_proof = sub.add_parser("proof", help="Evaluate or run the live compounding RSI proof crucible.")
+    p_proof.add_argument("--window-minutes", type=float, default=DEFAULT_WINDOW_MINUTES)
     p_proof.add_argument("--repo-root", default=".")
     p_proof.add_argument("--ops-dir", default=None)
     p_proof.add_argument("--evaluate-only", action="store_true")

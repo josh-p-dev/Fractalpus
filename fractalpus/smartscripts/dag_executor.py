@@ -307,6 +307,91 @@ def _load_openrouter_api_key() -> str | None:
     return None
 
 
+def _validate_finite_non_negative_number(
+    value: Any,
+    name: str,
+    *,
+    allow_none: bool = False,
+) -> float | None:
+    """Validate that *value* is a finite, non-negative int/float (rejecting bools)."""
+    if value is None:
+        if allow_none:
+            return None
+        raise DagValidationError(f"{name} must be a finite non-negative number, got None")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DagValidationError(f"{name} must be a finite non-negative number, got {type(value).__name__}")
+    num = float(value)
+    if not math.isfinite(num) or num < 0.0:
+        raise DagValidationError(f"{name} must be finite and non-negative, got {value!r}")
+    return num
+
+
+def _validate_non_negative_int(
+    value: Any,
+    name: str,
+    *,
+    allow_none: bool = False,
+) -> int | None:
+    """Validate that *value* is a non-negative int (rejecting bools and floats)."""
+    if value is None:
+        if allow_none:
+            return None
+        raise DagValidationError(f"{name} must be a non-negative int, got None")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise DagValidationError(f"{name} must be a non-negative int, got {type(value).__name__}")
+    if value < 0:
+        raise DagValidationError(f"{name} must be non-negative, got {value!r}")
+    return value
+
+
+def _validate_node_output(value: Any, *, path: str = "output") -> None:
+    """Recursively reject non-finite float values (NaN, inf, -inf) in outputs/receipts."""
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise DagValidationError(f"Non-finite float detected in {path}: {value!r}")
+        return
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            _validate_node_output(v, path=f"{path}.{k}")
+        return
+    if isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _validate_node_output(item, path=f"{path}[{idx}]")
+
+
+def _validate_dag_plan_nodes(plan: DagPlan) -> dict[str, DagNode]:
+    """Fail-closed validation for DAG plan node structure, IDs, kinds, specs, and deps."""
+    if not hasattr(plan, "nodes") or not isinstance(plan.nodes, Sequence) or isinstance(plan.nodes, (str, bytes)):
+        raise DagValidationError("DAG plan must contain a sequence of nodes")
+    node_map: dict[str, DagNode] = {}
+    for idx, node in enumerate(plan.nodes):
+        if not hasattr(node, "id") or not hasattr(node, "kind") or not hasattr(node, "spec") or not hasattr(node, "depends_on"):
+            raise DagValidationError(f"DAG node at index {idx} is malformed")
+        if not isinstance(node.id, str) or not node.id.strip():
+            raise DagValidationError(f"DAG node at index {idx} has invalid or empty id: {node.id!r}")
+        if node.id in node_map:
+            raise DagValidationError(f"Duplicate node id detected in DAG plan: {node.id!r}")
+        if not isinstance(node.kind, str) or not node.kind.strip():
+            raise DagValidationError(f"DAG node {node.id!r} has invalid or empty kind: {node.kind!r}")
+        if not isinstance(node.spec, Mapping):
+            raise DagValidationError(f"DAG node {node.id!r} spec must be a mapping, got {type(node.spec).__name__}")
+        for key in ("timeout_s", "timeout"):
+            if key in node.spec and node.spec[key] is not None:
+                _validate_finite_non_negative_number(node.spec[key], f"node[{node.id!r}].spec.{key}")
+        for key in ("max_retries", "retries"):
+            if key in node.spec and node.spec[key] is not None:
+                _validate_non_negative_int(node.spec[key], f"node[{node.id!r}].spec.{key}")
+        if not isinstance(node.depends_on, Sequence) or isinstance(node.depends_on, (str, bytes)):
+            raise DagValidationError(f"DAG node {node.id!r} depends_on must be a sequence")
+        for dep in node.depends_on:
+            if not isinstance(dep, str) or not dep.strip():
+                raise DagValidationError(f"DAG node {node.id!r} has invalid dependency id: {dep!r}")
+            if dep == node.id:
+                raise DagValidationError(f"DAG node {node.id!r} cannot depend on itself")
+        node_map[node.id] = node
+    return node_map
+
+
 def _invoke_openrouter_embedded_s2(
     *,
     prompt: str,
@@ -319,6 +404,9 @@ def _invoke_openrouter_embedded_s2(
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     """Call embedded S2 via ``fractalpus.intel.openrouter_client`` if present, else stdlib HTTP."""
+    _validate_finite_non_negative_number(timeout_s, "timeout_s")
+    _validate_non_negative_int(max_tokens, "max_tokens", allow_none=True)
+    _validate_finite_non_negative_number(temperature, "temperature", allow_none=True)
     redacted_prompt = _redact_embedded_s2_text(prompt)
     redacted_system = _redact_embedded_s2_text(system_prompt) if system_prompt else None
 
@@ -401,8 +489,10 @@ def _parse_json_output(raw_text: str) -> tuple[bool, Any]:
         lines = lines[:-1] if lines and lines[-1].strip() == "```" else lines
         text = "\n".join(lines).strip()
     try:
-        return True, json.loads(text)
-    except ValueError:
+        parsed = json.loads(text)
+        _validate_node_output(parsed, path="json_output")
+        return True, parsed
+    except (ValueError, DagValidationError):
         return False, None
 
 
@@ -540,7 +630,10 @@ class SmartScriptDagReceipt:
 
 def _plan_to_depot_manifest(plan: DagPlan | Mapping[str, Any]) -> Any:
     """Convert a Fractalpus ``DagPlan`` or raw dict into a ``smartscript_depot.DagManifest``."""
+    if not isinstance(plan, (DagPlan, Mapping)):
+        raise DagValidationError(f"DAG plan must be a DagPlan or mapping, got {type(plan).__name__}")
     dag_plan = lift_plan(plan) if isinstance(plan, Mapping) else plan
+    _validate_dag_plan_nodes(dag_plan)
     depot_steps = [
         _DepotDagNode(
             id=n.id,
@@ -565,11 +658,7 @@ def compute_execution_waves(plan: DagPlan) -> list[tuple[DagNode, ...]]:
     Delegates missing-dep and cycle validation to ``smartscript_depot.core.dag.topological_sort_steps``
     when available, then layers nodes into deterministic parallel waves.
     """
-    node_map: dict[str, DagNode] = {}
-    for node in plan.nodes:
-        if node.id in node_map:
-            raise DagValidationError(f"Duplicate node id detected in DAG plan: {node.id!r}")
-        node_map[node.id] = node
+    node_map = _validate_dag_plan_nodes(plan)
     if not node_map:
         return []
 
@@ -641,6 +730,8 @@ def run_speculative_race(
     cancel_losers: bool = True,
 ) -> dict[str, Any]:
     """Run concurrent hedged arms via ``smartscript_depot.frontier.speculative.Race``."""
+    _validate_non_negative_int(quorum, "quorum")
+    _validate_finite_non_negative_number(timeout_s, "timeout_s", allow_none=True)
     if HAS_SMARTSCRIPT_DEPOT and _DepotRace is not None:
         receipt = _DepotRace(
             arms,
@@ -669,6 +760,8 @@ def run_speculative_pair(
     parallel_launch: bool = True,
 ) -> dict[str, Any]:
     """Run speculative fast+deep execution via ``smartscript_depot.frontier.speculative.Speculate``."""
+    _validate_finite_non_negative_number(confidence_threshold, "confidence_threshold")
+    _validate_finite_non_negative_number(timeout_s, "timeout_s", allow_none=True)
     if HAS_SMARTSCRIPT_DEPOT and _DepotSpeculate is not None:
         receipt = _DepotSpeculate(
             fast_arm,
@@ -1490,7 +1583,10 @@ class HybridDagExecutor:
     ) -> SmartScriptDagReceipt:
         t0 = time.perf_counter()
         started_at_utc = _utc_now_iso()
+        if not isinstance(plan, (DagPlan, Mapping)):
+            raise DagValidationError(f"DAG plan must be a DagPlan or mapping, got {type(plan).__name__}")
         dag_plan = lift_plan(plan) if isinstance(plan, Mapping) else plan
+        _validate_dag_plan_nodes(dag_plan)
         ctx: dict[str, Any] = dict(context or {})
 
         adaptive_concurrency = resolve_adaptive_concurrency(requested=self.requested_concurrency)
@@ -1725,7 +1821,9 @@ class HybridDagExecutor:
             if kind == "ghost_hands_act":
                 return self._run_ghost_hands_act_node(node, wave_index=wave_index, context=context, node_breakers=node_breakers, t0=t0), new_skips
             if kind == "det":
-                return _mk_receipt(node, wave_index, "tier0_det", "ok", t0, node_breakers, output=self._run_det_node(node, context)), new_skips
+                det_out = self._run_det_node(node, context)
+                _validate_node_output(det_out, path=f"node[{node.id!r}].output")
+                return _mk_receipt(node, wave_index, "tier0_det", "ok", t0, node_breakers, output=det_out), new_skips
             if kind == "call":
                 out, err, meta = self._run_call_node(node, context)
                 return _mk_receipt(

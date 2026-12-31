@@ -9,6 +9,9 @@ disable-slash-command: true
 
 # `model-gearing` — Easy Model Tiers & Gear Shifting
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 > **Hidden legacy skill:** Use [setup](slashCommand;setup) instead. Kept for hook and agent references.
 
 Tune which models power each Fractalpus tier, turn automatic gear shifting on or off, set your allowed gear envelope (`eco`, `cruise`, `high`, `overdrive`), and review every change as a plain-English before/after diff before anything is written.

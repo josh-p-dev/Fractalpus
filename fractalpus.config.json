@@ -425,8 +425,7 @@
   "release_train": {
     "enabled": false,
     "auto_merge_disjoint_green": true,
-    "require_ci_green": true,
-    "max_batch_size": 6
+    "require_ci_green": true
   },
   "adhoc_interceptor": {
     "mode": "advisory"

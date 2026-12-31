@@ -553,7 +553,15 @@ def validate_graduation_promotion_gate(
     if status != expected_status:
         return False, f"status_mismatch:{status}!={expected_status}"
 
-    numeric_fields = ("score", "pass_rate", "error_rate", "threshold", "duration_ms", "cost_usd")
+    numeric_fields = (
+        "score",
+        "confidence",
+        "pass_rate",
+        "error_rate",
+        "threshold",
+        "duration_ms",
+        "cost_usd",
+    )
     for field_name in numeric_fields:
         if field_name in data and data[field_name] is not None:
             val = data[field_name]
@@ -561,6 +569,11 @@ def validate_graduation_promotion_gate(
                 return False, f"bool_as_number:{field_name}"
             if not _is_finite_number(val):
                 return False, f"non_finite_or_non_numeric:{field_name}"
+
+    if "confidence" in data and data["confidence"] is not None:
+        conf = float(data["confidence"])
+        if not (0.0 <= conf <= 1.0):
+            return False, "out_of_range:confidence"
 
     if "pass_rate" in data and data["pass_rate"] is not None:
         pr = float(data["pass_rate"])
@@ -594,8 +607,16 @@ def validate_graduation_promotion_gate(
         if cr.get("passed") is not True and cr.get("recovered") is not True:
             return False, "canary_receipt_not_verified"
         for field_name in numeric_fields:
-            if field_name in cr and cr[field_name] is not None and not _is_finite_number(cr[field_name]):
-                return False, f"non_finite_canary_field:{field_name}"
+            if field_name in cr and cr[field_name] is not None:
+                cval = cr[field_name]
+                if isinstance(cval, bool):
+                    return False, f"bool_as_number:canary.{field_name}"
+                if not _is_finite_number(cval):
+                    return False, f"non_finite_canary_field:{field_name}"
+                if field_name in {"confidence", "pass_rate", "error_rate"} and not (
+                    0.0 <= float(cval) <= 1.0
+                ):
+                    return False, f"out_of_range:canary.{field_name}"
 
     return True, "ok"
 
@@ -1463,13 +1484,17 @@ def crystallize_live_trajectories(
             raw_steps = item.get("steps") or ()
             raw_exit_codes = item.get("exit_codes") or ()
             session_id = str(item.get("session_id") or "")
-        else:
+        elif isinstance(item, LiveTrajectory):
             verified = bool(item.verified)
             raw_steps = item.steps
             raw_exit_codes = item.exit_codes
             session_id = str(item.session_id)
+        else:
+            continue
 
         if not verified:
+            continue
+        if not isinstance(raw_steps, (list, tuple)):
             continue
         if not isinstance(raw_exit_codes, (list, tuple)):
             continue

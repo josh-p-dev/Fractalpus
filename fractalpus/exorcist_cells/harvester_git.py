@@ -89,10 +89,15 @@ def _harvest_todo_comments(
         if suffix not in _CODE_EXTENSIONS or suffix in _DOC_TEXT_EXTENSIONS:
             continue
         try:
-            text, _b, _s, _t, _o = _read_bounded_text(fpath, max_chars=max_doc_chars)
+            raw_bytes = fpath.read_bytes()
         except OSError:
             continue
+        text = raw_bytes.decode("utf-8", errors="replace")
+        if max_doc_chars > 0 and len(text) > max_doc_chars:
+            text = text[:max_doc_chars]
         if suffix == ".py":
+            if not _TODO_TAG_RE.search(text):
+                continue
             try:
                 for tok_type, tok_str, (start_line, _), _, _ in tokenize.generate_tokens(
                     io.StringIO(text).readline
@@ -190,10 +195,21 @@ def _harvest_git_archaeology(
 
     fmt = "%H%x1f%aI%x1f%s%x1f%b%x1e"
     ok_early, early_out, early_err = run_git(
-        repo_root, ["log", "--reverse", f"--format={fmt}"]
+        repo_root, ["rev-list", "--reverse", "HEAD"]
     )
-    earliest_commits = _parse_git_log_records(early_out)[:5] if ok_early else ()
-    if not ok_early and early_err:
+    earliest_commits: tuple[dict[str, Any], ...] = ()
+    if ok_early:
+        first_shas = [s.strip() for s in early_out.splitlines() if s.strip()][:5]
+        if first_shas:
+            ok_show_early, show_early_out, show_early_err = run_git(
+                repo_root,
+                ["show", "--no-patch", f"--format={fmt}", *first_shas],
+            )
+            if ok_show_early:
+                earliest_commits = _parse_git_log_records(show_early_out)
+            elif show_early_err:
+                errors.append(f"git_earliest_log: {show_early_err}")
+    elif early_err:
         errors.append(f"git_earliest_log: {early_err}")
 
     ok_recent, recent_out, recent_err = run_git(

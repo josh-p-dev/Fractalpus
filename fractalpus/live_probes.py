@@ -43,7 +43,6 @@ HONESTY_LEVELS: tuple[str, ...] = (
 _HONESTY_SET: frozenset[str] = frozenset(HONESTY_LEVELS)
 
 DEFAULT_GLOBAL_BUDGET_MS: int = 1950
-DEFAULT_MAX_WORKERS: int = max(6, os.cpu_count() or 6)
 _SUBPROCESS_CREATIONFLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 COMMAND_NAME: str = "fractalpus capabilities --verify-live"
 SCHEMA_VERSION: str = "1.0"
@@ -1762,7 +1761,7 @@ def run_live_probes(
     include_network: bool = False,
     skip_live: bool = False,
     probe_ids: Sequence[str] | None = None,
-    max_workers: int = DEFAULT_MAX_WORKERS,
+    max_workers: int | None = None,
     global_budget_ms: int = DEFAULT_GLOBAL_BUDGET_MS,
     command_name: str = COMMAND_NAME,
 ) -> dict[str, Any]:
@@ -1886,7 +1885,11 @@ def run_live_probes(
         threads.append(ht)
         ht.start()
 
-    max_other_workers = max(1, min(int(max_workers), len(other_specs) or 1))
+    max_other_workers = (
+        (len(other_specs) or 1)
+        if max_workers is None
+        else max(1, min(int(max_workers), len(other_specs) or 1))
+    )
     sem = threading.Semaphore(max_other_workers)
 
     def _run_one_bounded(spec: ProbeSpec) -> None:

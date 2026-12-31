@@ -1471,6 +1471,11 @@ def validate_port_graph(
                 "INVALID_SCHEMA",
                 f"nodes[{idx}] has empty node_id",
             )
+        if node_id == "__input__":
+            return _graph_validation_error(
+                "INVALID_SCHEMA",
+                f"nodes[{idx}] cannot use reserved node_id '__input__'",
+            )
         if node_id in consumes_by_node:
             return _graph_validation_error(
                 "DUPLICATE_NODE_ID",
@@ -1560,12 +1565,30 @@ def validate_port_graph(
                 edge_count=len(seen_edges),
             )
 
+        if edge.from_node == edge.to_node:
+            return _graph_validation_error(
+                "CYCLE_DETECTED",
+                f"self-loop detected on node {edge.from_node!r}",
+                node_count=node_count,
+                edge_count=len(seen_edges),
+            )
+
         if edge.from_node != "__input__":
             prod_spec = produces_by_node[edge.from_node].get(edge.from_port)
             if prod_spec is None:
                 return _graph_validation_error(
                     "DANGLING_PORT",
                     f"source node {edge.from_node!r} has no produces port {edge.from_port!r}",
+                    node_count=node_count,
+                    edge_count=len(seen_edges),
+                )
+            if not is_port_compatible(prod_spec.schema_type, edge.schema_type):
+                return _graph_validation_error(
+                    "INCOMPATIBLE_PORT_TYPE",
+                    (
+                        f"edge schema_type {edge.schema_type!r} is incompatible with producer "
+                        f"{edge.from_node}.{edge.from_port} ({prod_spec.schema_type})"
+                    ),
                     node_count=node_count,
                     edge_count=len(seen_edges),
                 )

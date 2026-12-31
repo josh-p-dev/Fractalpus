@@ -5,6 +5,9 @@ description: Prepare consent-gated SmartScript contributions with full diff revi
 
 # [depot-contribute](slashCommand;depot-contribute) — Consent-Gated SmartScript Contribution Workflow
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Package local SmartScripts and public `depot://` packs into a verified, review-ready local PR bundle with **explicit verbatim typed consent**. Nothing is ever pushed or merged automatically.
 
 ## 1. Create / Recombine

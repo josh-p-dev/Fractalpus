@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import os
 from pathlib import Path
+import subprocess
 from typing import Any
 
 from .models import (
@@ -129,13 +130,49 @@ def _prune_empty_markdown_headings(lines: list[str]) -> list[str]:
 def _iter_repo_files(
     repo_root: Path, *, max_files: int | None = None
 ) -> tuple[list[tuple[Path, str]], bool]:
-    """Walk ``repo_root`` skipping build/vendor/archive dirs.
+    """List repo files skipping build/vendor/archive/worktree dirs.
 
+    Prefers ``git ls-files -z`` when inside a git repository so large untracked
+    trees (``.ops/``, ``worktrees/``, ``node_modules/``) are never walked.
     Returns ``(files, truncated)``. ``max_files=None`` scans all matching files.
     """
     collected: list[tuple[Path, str]] = []
     truncated = False
     root_resolved = repo_root.resolve()
+
+    if (root_resolved / ".git").exists():
+        try:
+            proc = subprocess.run(
+                ["git", "ls-files", "-z"],
+                cwd=str(root_resolved),
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            proc = None
+        if proc is not None and proc.returncode == 0:
+            entries = sorted(
+                raw.decode("utf-8", errors="surrogateescape")
+                for raw in proc.stdout.split(b"\x00")
+                if raw
+            )
+            for rel in entries:
+                rel_posix = rel.replace("\\", "/")
+                rel_parts = tuple(rel_posix.split("/"))
+                if any(part in _SKIP_DIR_NAMES for part in rel_parts[:-1]):
+                    continue
+                if _is_skipped_rel_parts(rel_parts):
+                    continue
+                fpath = root_resolved / rel_posix
+                if not fpath.is_file():
+                    continue
+                if max_files is not None and len(collected) >= max_files:
+                    truncated = True
+                    return collected, truncated
+                collected.append((fpath, rel_posix))
+            return collected, truncated
+
     for dirpath, dirnames, filenames in os.walk(root_resolved):
         cur_dir = Path(dirpath)
         try:

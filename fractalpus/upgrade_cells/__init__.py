@@ -67,6 +67,9 @@ from fractalpus.upgrade_cells.shadow_eviction import (
     is_transient_lock_error,
     resilient_shadow_eviction_context,
 )
+from fractalpus.upgrade_cells.stale_egg_info_eviction import (
+    evict_stale_untracked_egg_info_dirs,
+)
 
 __all__ = [
     "DEFAULT_CANARY_PROBES",
@@ -87,6 +90,7 @@ __all__ = [
     "evaluate_active_shift_gate",
     "evaluate_monotonic_guard",
     "evict_shadow_plugin_dirs_resilient",
+    "evict_stale_untracked_egg_info_dirs",
     "find_fresh_native_binary",
     "find_stale_mcp_daemon_pids",
     "heal_dirty_install",

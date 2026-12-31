@@ -13,6 +13,8 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from fractalpus.cli_json_arg import parse_ps51_json
+
 from .compiler import SmartScriptCompiler
 from .healer import SelfHealingEngine, _parse_flag_hints, main as healer_main
 from .recorder import (
@@ -112,8 +114,8 @@ def _parse_value_for_schema_type(raw: str, schema_type: str | None) -> Any:
         return raw
     if norm in ("list", "dict"):
         try:
-            parsed = json.loads(raw)
-        except (json.JSONDecodeError, ValueError):
+            parsed = parse_ps51_json(raw)
+        except ValueError:
             return raw
         if norm == "list" and isinstance(parsed, list):
             return parsed
@@ -132,6 +134,13 @@ def _parse_inputs(
     if not pairs:
         return inputs
     for item in pairs:
+        stripped = item.strip()
+        if stripped.startswith("{") and "=" not in stripped.split(":", 1)[0]:
+            parsed_obj = parse_ps51_json(stripped)
+            if not isinstance(parsed_obj, dict):
+                raise ValueError(f"Invalid --input {item!r}: expected JSON object")
+            inputs.update(parsed_obj)
+            continue
         if "=" not in item:
             raise ValueError(f"Invalid --input {item!r}: expected key=value")
         key, value = item.split("=", 1)

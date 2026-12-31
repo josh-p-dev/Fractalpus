@@ -5,6 +5,9 @@ description: Update to the latest release, repair installs, and run doctor. (Fra
 
 # [update](slashCommand;update) — Check, Upgrade, Repair & Verify Fractalpus
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run update-and-verify`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Keep Fractalpus up to date with automatic rollback protection, SHA-256 checksum verification, multi-Python sync, stale MCP cleanup, and post-upgrade `doctor` checks.
 
 ## 0. Live Repo & Learned Prefs Inspection First
@@ -21,7 +24,7 @@ Read live installation context via `fractalpus/skill_prefs/emergent_interview.py
 - When `onboarded == false`, the upgrade source/mode is unspecified, or the user asks to reconfigure, call `generate_emergent_interview` -> `render_ask_question_payload` and present an adaptive **`ask_question`** interview with `(Recommended)` defaults derived from live signals and learned preferences (e.g., latest GitHub release `(Recommended)` vs. `main` vs. `--local-main`, symlink vs. copy mode, and optional background auto-upgrade).
 - Lock the plan with `build_parameterized_execution_spec` and persist durable defaults when onboarding or reconfiguring:
   ```bash
-  fractalpus skill-config set update --scope repo --mark-onboarded --json-patch '<json>'
+  fractalpus skill-config set update --scope repo --mark-onboarded --set key=value
   ```
 
 ## 1. Dry-Run Preview & Consent Gate

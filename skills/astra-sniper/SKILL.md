@@ -9,6 +9,9 @@ disable-slash-command: true
 
 # `[astra-sniper](slashCommand;astra-sniper)` — Dual-Engine Cross-Family Builder, Forensics & Auto-Scar Sniper
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Pair Fractalpus's primary 4-tier orchestration (`L0 -> L1 -> L2 -> Mode A L3 -> Native [swarm](slashCommand;swarm)`) with cross-family **`gpt-6.3-astra`** via Codex CLI (`fractalpus astra-pool` + `scripts/invoke_astra_portable.py`) — not just as a passive reviewer, but as a **Dual-Engine parallel headless worktree builder**, `E+ A- C+ N- O+` adversarial interrogator, multimodal QA verifier, and **Auto-Scar immune compiler**. Canonical rules: `pcp/base.md`, `rules/AGENTS.md`.
 
 > **Opt-In Config & Unified Parity:** `models.peer_sniper_enabled` defaults to `false` in stock configs (zero silent external API calls); when enabled, every run emits hash-chained receipts and respects Bucket-A `safety_rails.forbidden_path_patterns`. For unified `codex` + `claude-code` PR review policy, see `[peer-reviewer](slashCommand;peer-reviewer)` (`skills/peer-reviewer/SKILL.md`). MCP surface: unified `astra_sniper` tool.

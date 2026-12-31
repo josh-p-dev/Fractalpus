@@ -164,7 +164,11 @@ def test_valid_5_rung_bundle_proven_and_persist(tmp_path: Path) -> None:
 def test_condition_1_elapsed_under_3600_refuses_proven() -> None:
     bundle = _make_valid_bundle()
     bundle["elapsed_seconds"] = 3599.0
-    receipt = evaluate_proof_bundle(bundle)
+    # Default is immediate on-demand (required_window_seconds=0.0).
+    immediate_receipt = evaluate_proof_bundle(bundle)
+    assert immediate_receipt["verdict"] == "PROVEN"
+    # Explicit window still fails closed when elapsed < required_window_seconds.
+    receipt = evaluate_proof_bundle(bundle, required_window_seconds=3600.0)
     assert receipt["verdict"] == "INCOMPLETE"
     assert receipt["verdict"] != "PROVEN"
 
@@ -172,7 +176,7 @@ def test_condition_1_elapsed_under_3600_refuses_proven() -> None:
 def test_condition_1_missing_heartbeats_refuses_proven() -> None:
     bundle = _make_valid_bundle()
     bundle["heartbeats"] = []
-    receipt = evaluate_proof_bundle(bundle)
+    receipt = evaluate_proof_bundle(bundle, required_window_seconds=3600.0)
     assert receipt["verdict"] != "PROVEN"
 
 
@@ -508,6 +512,8 @@ def test_cli_proof_evaluate_only_incomplete_returns_exit_failure(
         [
             "proof",
             "--evaluate-only",
+            "--window-minutes",
+            "60",
             "--evidence-file",
             str(incomplete_json),
             "--repo-root",

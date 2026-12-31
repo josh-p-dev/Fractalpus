@@ -119,6 +119,9 @@ def _emit_bus_decision_effect(
             "receipt_id": str(receipt_id),
         },
     }
+    event_detail: dict[str, Any] = {"action": action, **(detail or {})}
+    if not effective and not crash:
+        event_detail["outcome"] = "noop"
     try:
         return record_organ_activation(
             organ_id,
@@ -128,7 +131,7 @@ def _emit_bus_decision_effect(
             provenance="live_execution",
             decision_contract=contract,
             decision_effect=effect,
-            detail={"action": action, **(detail or {})},
+            detail=event_detail,
             ops_dir=eff_ops,
         )
     except Exception:

@@ -8,6 +8,9 @@ cli_verb: "fractalpus exorcise"
 
 # [exorcise](slashCommand;exorcise) — Brownfield Repository Audit & Safe Cleanup
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run exorcise-fast`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Audit any existing repository (Python, Blood, JS/TS, Rust, Go) to separate real engineering/safety invariants from stale AI-generated rules, dead caps, or unused scaffolding — always archiving originals safely before changing anything.
 
 ## 0. Live Repo & Learned Preferences Inspection First + Adaptive Interview
@@ -25,7 +28,7 @@ Audit any existing repository (Python, Blood, JS/TS, Rust, Go) to separate real 
    - Call `build_parameterized_execution_spec` to lock audit scope, intensity, and archive strategy.
 3. Persist choices durably:
    ```bash
-   fractalpus skill-config set exorcise --scope repo --mark-onboarded --json-patch '<json>'
+   fractalpus skill-config set exorcise --scope repo --mark-onboarded --set key=value
    ```
 
 ## Core Safety Rules

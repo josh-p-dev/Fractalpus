@@ -42,6 +42,7 @@ _SKIP_DIR_NAMES: frozenset[str] = frozenset(
         ".git",
         ".ops",
         ".worktrees",
+        "worktrees",
         "node_modules",
         ".venv",
         "venv",

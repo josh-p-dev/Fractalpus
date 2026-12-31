@@ -1,0 +1,55 @@
+namespace plan_seal_s0
+
+pub fn test_plan_seal_s0_live_entrypoint() -> u8 {
+    provide { std.sys.Stdio.Capture } {
+        let rc_ver = run_cli_args(["--version"])
+        assert(rc_ver == 0u8)
+        let rc_health = run_cli_args(["health"])
+        assert(rc_health == 0u8)
+        let rc_unknown = run_cli_args(["__no_such_cmd__"])
+        assert(rc_unknown == 2u8)
+        0u8
+    }
+}
+
+pub fn test_version_and_health_dispatch() -> u8 {
+    provide { std.sys.Stdio.Capture } {
+        let rc_ver = run_cli_args(["--version"])
+        assert(rc_ver == 0u8)
+        let rc_health = run_cli_args(["health"])
+        assert(rc_health == 0u8)
+        let rc_unknown = run_cli_args(["__no_such_cmd__"])
+        assert(rc_unknown == 2u8)
+        0u8
+    }
+}
+
+pub fn test_valid_and_invalid_seal_verdicts() -> u8 {
+    let ok_v = evaluate_plan_seal(PlanSealInput {
+        work_id: "pb12-1",
+        expected_hash: "abc123",
+        computed_hash: "abc123",
+        council_seat_count: 3i64,
+        required_quorum: 2i64,
+        has_independent_verifier: true,
+        skeptic_verdict: "PASS",
+        force_reject: false,
+    })
+    assert(ok_v.sealed)
+    assert(ok_v.action == "accept")
+
+    let bad_v = evaluate_plan_seal(PlanSealInput {
+        work_id: "pb12-1",
+        expected_hash: "abc123",
+        computed_hash: "def456",
+        council_seat_count: 1i64,
+        required_quorum: 3i64,
+        has_independent_verifier: false,
+        skeptic_verdict: "FAIL",
+        force_reject: true,
+    })
+    assert(!bad_v.sealed)
+    assert(bad_v.action == "reject")
+    assert(bad_v.reason_codes.len() >= 5)
+    0u8
+}

@@ -117,7 +117,9 @@ def stamp_repo_onboarding_version(
         state["schema_version"] = SCHEMA_VERSION
         if eff_ver:
             state["last_onboarded_version"] = eff_ver
-        if repo_decisions:
+        if repo_decisions is not None:
+            if not isinstance(repo_decisions, Mapping):
+                raise ValueError("repo_decisions must be a mapping of organ_id to consent state")
             existing_dec = state.get("repo_decisions")
             if "repo_decisions" in state and not isinstance(existing_dec, dict):
                 raise ValueError(
@@ -125,12 +127,20 @@ def stamp_repo_onboarding_version(
                 )
             dec_map: dict[str, Any] = dict(existing_dec) if isinstance(existing_dec, dict) else {}
             for oid, st in repo_decisions.items():
-                st_norm = str(st or "").strip().lower()
+                if not isinstance(oid, str) or not oid.strip():
+                    raise ValueError(
+                        f"Invalid organ_id {oid!r}; expected a non-empty string"
+                    )
+                if not isinstance(st, str):
+                    raise ValueError(  # noqa: TRY004
+                        f"Invalid consent state {st!r} for organ {oid!r}; expected one of {sorted(DECIDED_STATES)}"
+                    )
+                st_norm = st.strip().lower()
                 if st_norm not in DECIDED_STATES:
                     raise ValueError(
                         f"Invalid consent state {st!r} for organ {oid!r}; expected one of {sorted(DECIDED_STATES)}"
                     )
-                dec_map[str(oid)] = {"state": st_norm, "decided_utc": now_iso}
+                dec_map[oid.strip()] = {"state": st_norm, "decided_utc": now_iso}
             state["repo_decisions"] = dec_map
         if auto_enabled_capabilities:
             state["auto_enabled_notice"] = {
@@ -210,7 +220,12 @@ def _resolve_user_config_path(user_config_path: str | Path | None = None) -> Pat
 
 
 def _resolve_repo_root(repo_root: str | Path) -> Path:
-    return Path(repo_root).expanduser().resolve()
+    if repo_root is None or not str(repo_root).strip():
+        raise ValueError("repo_root must be a non-empty directory path")
+    root = Path(repo_root).expanduser().resolve()
+    if root.exists() and not root.is_dir():
+        raise ValueError(f"repo_root must be a directory, got non-directory path: {root}")
+    return root
 
 
 def _is_ci_env(env: Mapping[str, str] | None = None) -> bool:
@@ -322,9 +337,11 @@ def _load_extended_decisions(user_config_path: str | Path | None = None) -> dict
     result: dict[str, str] = {}
     for organ_id, rec in raw_decisions.items():
         if isinstance(organ_id, str) and isinstance(rec, dict):
-            state = str(rec.get("state") or "").strip().lower()
-            if state:
-                result[organ_id] = state
+            raw_state = rec.get("state")
+            if isinstance(raw_state, str):
+                state = raw_state.strip().lower()
+                if state in DECIDED_STATES:
+                    result[organ_id] = state
     return result
 
 
@@ -423,9 +440,11 @@ def get_unasked_organs(
     if isinstance(raw_repo_dec, dict):
         for oid, rec in raw_repo_dec.items():
             if isinstance(oid, str) and isinstance(rec, dict):
-                st = str(rec.get("state") or "").strip().lower()
-                if st:
-                    repo_dec[oid] = st
+                raw_st = rec.get("state")
+                if isinstance(raw_st, str):
+                    st = raw_st.strip().lower()
+                    if st in DECIDED_STATES:
+                        repo_dec[oid] = st
 
     statuses = discover_organs(
         root,

@@ -725,6 +725,85 @@ class WorldStateFabric:
                 backend=self._backend,
             )
 
+    _GROUNDING_SNAPSHOT_INTENT = "__grounding_snapshot__"
+
+    def broadcast_grounding_snapshot(
+        self,
+        surface_key: str,
+        frame_hash: str,
+        elements: Sequence[Mapping[str, Any]],
+        *,
+        agent_id: str = "default",
+        source_gear: str = "jev_vision",
+        confidence: float = 1.0,
+        pixel_delta: float = 0.0,
+        metadata: Mapping[str, Any] | None = None,
+        ttl_s: float | None = None,
+    ) -> WorldStateEntry:
+        """Broadcast a packed read-only UIA/Jev Vision grounding snapshot for cross-agent reuse."""
+        packed = [dict(item) for item in elements]
+        meta = dict(metadata) if metadata is not None else {}
+        meta["grounding_kind"] = "packed_snapshot"
+        meta["element_count"] = len(packed)
+        return self.record_discovery(
+            surface_key,
+            self._GROUNDING_SNAPSHOT_INTENT,
+            target_bbox=(0, 0, 0, 0),
+            action_spec={"elements": packed, "read_only": True},
+            agent_id=agent_id,
+            source_gear=source_gear,
+            confidence=confidence,
+            pixel_delta=pixel_delta,
+            frame_hash=frame_hash,
+            metadata=meta,
+            ttl_s=ttl_s,
+        )
+
+    def lookup_grounding_snapshot(
+        self,
+        surface_key: str,
+        frame_hash: str | None = None,
+        *,
+        agent_id: str = "default",
+        max_age_s: float | None = None,
+        max_pixel_delta: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Look up a fresh packed grounding snapshot with staleness gating."""
+        entry = self.lookup(
+            surface_key,
+            self._GROUNDING_SNAPSHOT_INTENT,
+            frame_hash=frame_hash,
+            agent_id=agent_id,
+            max_age_s=max_age_s,
+        )
+        if entry is None:
+            return None
+        if max_pixel_delta is not None:
+            delta_limit = _validate_finite_float(
+                "max_pixel_delta", max_pixel_delta, min_value=0.0
+            )
+            if entry.pixel_delta > delta_limit:
+                self.invalidate(
+                    surface_key,
+                    self._GROUNDING_SNAPSHOT_INTENT,
+                    reason="pixel_delta_exceeded",
+                )
+                return None
+        raw_elements = entry.action_spec.get("elements", ())
+        elements = [dict(item) for item in raw_elements if isinstance(item, Mapping)]
+        return {
+            "surface_key": entry.surface_key,
+            "frame_hash": entry.frame_hash,
+            "elements": elements,
+            "source_gear": entry.source_gear,
+            "agent_id": entry.agent_id,
+            "confidence": entry.confidence,
+            "pixel_delta": entry.pixel_delta,
+            "updated_at": entry.updated_at,
+            "hits": entry.hits,
+            "reused": True,
+        }
+
     def close(self) -> None:
         """Close the underlying SQLite connection."""
         with self._lock:

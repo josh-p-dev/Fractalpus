@@ -154,6 +154,8 @@ class HeadroomArbitration:
     pacing_multiplier: float
     should_backpressure: bool
     snapshot: HardwareHeadroomSnapshot
+    retry_after_seconds: float = 0.0
+    rate_limit_429_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -167,6 +169,8 @@ class HeadroomArbitration:
             "fair_cpu_share_pct": self.fair_cpu_share_pct,
             "pacing_multiplier": self.pacing_multiplier,
             "should_backpressure": self.should_backpressure,
+            "retry_after_seconds": self.retry_after_seconds,
+            "rate_limit_429_count": self.rate_limit_429_count,
             "snapshot": self.snapshot.to_dict(),
         }
 
@@ -703,6 +707,8 @@ class CrossRepoHeadroomBroker:
         process_rss_mb: float | None = None,
         process_cpu_pct: float | None = None,
         vram_claimed_mb: float | None = None,
+        retry_after_seconds: float = 0.0,
+        rate_limit_429_count: int = 0,
     ) -> HeadroomArbitration:
         """Refresh lease, evict stale tenants, sample hardware, and compute fair shares."""
         if not repo_id or not repo_id.strip():
@@ -755,6 +761,12 @@ class CrossRepoHeadroomBroker:
             pressure_score=hw_snapshot.pressure_score,
             active_tenant_count=len(active_tenants),
         )
+        retry_after = max(0.0, float(retry_after_seconds))
+        rl_429 = max(0, int(rate_limit_429_count))
+        if retry_after > 0.0 or rl_429 > 0:
+            rate_penalty = 1.0 + (retry_after / 5.0) + (rl_429 * 0.5)
+            pacing_multiplier = round(max(pacing_multiplier, rate_penalty), 4)
+            should_backpressure = True
 
         return HeadroomArbitration(
             repo_id=repo_id,
@@ -768,6 +780,8 @@ class CrossRepoHeadroomBroker:
             pacing_multiplier=pacing_multiplier,
             should_backpressure=should_backpressure,
             snapshot=hw_snapshot,
+            retry_after_seconds=retry_after,
+            rate_limit_429_count=rl_429,
         )
 
     def snapshot(self) -> dict[str, Any]:

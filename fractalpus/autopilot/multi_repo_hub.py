@@ -1013,6 +1013,7 @@ class MultiRepoAutopilotHub:
         federation_hub_dir: Path | str | None = None,
         enable_rsi_flywheel: bool = True,
         enable_cross_repo_smartscript_sync: bool = True,
+        headroom_broker: Any | None = None,
     ) -> None:
         self.paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
         self.poll_interval = max(0.05, _require_finite_float(poll_interval, "poll_interval"))
@@ -1046,8 +1047,11 @@ class MultiRepoAutopilotHub:
         self.enable_cross_repo_smartscript_sync = bool(enable_cross_repo_smartscript_sync)
         self.last_cross_repo_sync_receipt: dict[str, Any] | None = None
         self._stop_event = threading.Event()
+        self._headroom_broker = headroom_broker
         self._next_due: dict[str, float] = {}
         self._repo_fault_streaks: dict[str, int] = {}
+        self._last_served: dict[str, float] = {}
+        self._repo_retry_after: dict[str, float] = {}
         self._repo_in_flight: dict[str, threading.Thread] = {}
         self._supervisors: dict[str, Any] = {}
         self._hub_pid = os.getpid()
@@ -1379,6 +1383,20 @@ class MultiRepoAutopilotHub:
         for stale_key in list(self._repo_fault_streaks.keys()):
             if stale_key not in active_keys:
                 self._repo_fault_streaks.pop(stale_key, None)
+        for stale_key in list(self._last_served.keys()):
+            if stale_key not in active_keys:
+                self._last_served.pop(stale_key, None)
+        for stale_key in list(self._repo_retry_after.keys()):
+            if stale_key not in active_keys:
+                self._repo_retry_after.pop(stale_key, None)
+
+        repos = sorted(
+            (r for r in repos if r.get("repo_dir")),
+            key=lambda r: (
+                self._last_served.get(_normalize_repo_key(r["repo_dir"]), 0.0),
+                _normalize_repo_key(r["repo_dir"]),
+            ),
+        )
 
         now = time.monotonic()
         receipts: list[dict[str, Any]] = []
@@ -1449,6 +1467,53 @@ class MultiRepoAutopilotHub:
                 if timed_out and effective_timeout is not None:
                     next_delay = max(next_delay, effective_timeout)
 
+            retry_after_s = 0.0
+            rl_429 = 0
+            ram_bp = False
+            if isinstance(res, dict):
+                try:
+                    retry_after_s = max(
+                        0.0,
+                        float(res.get("retry_after_seconds") or res.get("retry_after_s") or 0.0),
+                    )
+                except (ValueError, TypeError):
+                    retry_after_s = 0.0
+                try:
+                    rl_429 = int(
+                        res.get("rate_limit_429_count")
+                        or (1 if res.get("rate_limit_429") or res.get("status_code") == 429 else 0)
+                    )
+                except (ValueError, TypeError):
+                    rl_429 = 0
+                ram_bp = bool(res.get("ram_backpressure") or res.get("should_backpressure"))
+
+            if retry_after_s > 0.0:
+                next_delay = max(next_delay, retry_after_s)
+                self._repo_retry_after[key] = retry_after_s
+            else:
+                self._repo_retry_after.pop(key, None)
+
+            arb: Any = None
+            if self._headroom_broker is not None:
+                try:
+                    arb = self._headroom_broker.arbitrate(
+                        key,
+                        repo_path=str(repo_dir),
+                        retry_after_seconds=retry_after_s,
+                        rate_limit_429_count=rl_429,
+                    )
+                    if arb is not None and getattr(arb, "should_backpressure", False):
+                        next_delay = max(
+                            next_delay,
+                            interval * float(getattr(arb, "pacing_multiplier", 1.0) or 1.0),
+                        )
+                        ram_bp = True
+                except Exception as exc:  # noqa: BLE001 — fail-open headroom arbitration
+                    LOGGER.warning("Headroom broker arbitration failed for %s: %s", repo_dir, exc)
+                    arb = None
+
+            self._last_served[key] = time.monotonic()
+
             rsi_flywheel_receipt: dict[str, Any] | None = None
             if self.enable_rsi_flywheel:
                 rsi_flywheel_receipt = self._advance_repo_rsi_flywheel(
@@ -1496,7 +1561,13 @@ class MultiRepoAutopilotHub:
                 "backoff_active": fault_streak > 0,
                 "next_delay_s": round(next_delay, 3),
                 "timed_out": timed_out,
+                "retry_after_seconds": round(retry_after_s, 3),
+                "rate_limit_429_count": rl_429,
+                "backpressure_active": bool(ram_bp or retry_after_s > 0.0 or rl_429 > 0),
             }
+            if arb is not None:
+                repo_receipt["headroom_pressure_level"] = getattr(arb, "pressure_level", None)
+                repo_receipt["pacing_multiplier"] = getattr(arb, "pacing_multiplier", 1.0)
             if rsi_flywheel_receipt is not None:
                 repo_receipt["rsi_flywheel"] = rsi_flywheel_receipt
             receipts.append(repo_receipt)

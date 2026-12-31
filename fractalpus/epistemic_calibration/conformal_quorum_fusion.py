@@ -595,6 +595,7 @@ class CorrelatedConformalQuorumFusion:
         if brier_weights is None and self.brier_tracker is not None:
             brier_weights = self.brier_tracker.get_weights(verifier_ids)
 
+        brier_zero_consensus = False
         if brier_weights is not None:
             modulated = {
                 vid: raw_weights[vid] * max(0.0, float(brier_weights.get(vid, 1.0)))
@@ -603,6 +604,8 @@ class CorrelatedConformalQuorumFusion:
             total_mod = sum(modulated.values())
             if total_mod > 0.0 and math.isfinite(total_mod):
                 raw_weights = {vid: modulated[vid] / total_mod for vid in verifier_ids}
+            else:
+                brier_zero_consensus = True
 
         fused_log_odds = sum(
             raw_weights[obs.verifier_id] * _logit(obs.probability, self.logit_eps)
@@ -634,7 +637,11 @@ class CorrelatedConformalQuorumFusion:
         conformal_set = tuple(
             y for y in (0, 1) if abs(float(y) - fused_probability) <= conformal_quantile
         )
-        if conformal_set == (1,):
+        if brier_zero_consensus:
+            # Fail closed: zero total effective weight cannot justify act/hold.
+            conformal_set = (0, 1)
+            decision = "escalate"
+        elif conformal_set == (1,):
             decision = "act"
         elif conformal_set == (0,):
             decision = "hold"

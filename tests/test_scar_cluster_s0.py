@@ -112,3 +112,19 @@ def test_cli_live_entrypoint_via_fake_binary(tmp_path: Path) -> None:
     assert res["backend"] in {"native_blood_s0", "python_fallback"}
     assert sys.platform is not None
     assert json.dumps(res["clusters"])
+
+
+def test_live_rsi_cli_wires_scar_cluster_bridge() -> None:
+    from fractalpus.rsi import cli as rsi_cli
+
+    res = rsi_cli.cluster_scars_via_s0(
+        [
+            {"id": "x1", "text": "# heading"},
+            {"id": "x2", "text": "TimeoutError: failed after 10s"},
+        ],
+        force_python=True,
+    )
+    assert res["ok"] is True
+    assert res["noise_filtered"] == 1
+    assert res["cluster_count"] == 1
+

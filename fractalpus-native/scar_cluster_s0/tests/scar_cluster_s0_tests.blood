@@ -1,0 +1,14 @@
+namespace scar_cluster_s0_tests
+
+test "test_cli_live_entrypoint" {
+    let args: Vec<str> = ["--version"]
+    provide { std.sys.Host } {
+        let rc = scar_cluster_s0.run_cli_args(args.view_of())
+        assert(rc == 0u8)
+    }
+}
+
+test "test_cluster_and_noise_filter" {
+    assert(scar_cluster_s0.is_prose_noise("# heading"))
+    assert(!scar_cluster_s0.is_prose_noise("TimeoutError: operation timed out"))
+}

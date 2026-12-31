@@ -115,7 +115,7 @@ priv fn fnv1a_64(s: str) -> u64 {
     let prime: u64 = 1099511628211u64
     let i: u64 = 0
     while (i < s.len()) {
-        h = (h ^ (s.byte(i) as u64)) * prime
+        h = (h ^ s.byte(i).to_u64()) * prime
         i += 1
     }
     h

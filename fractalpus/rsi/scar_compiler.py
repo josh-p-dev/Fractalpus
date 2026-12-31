@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import hashlib
 import json
 import math
 import os
@@ -19,6 +18,8 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 from fractalpus.memory_cone_injector import CANONICAL_UNVERIFIED_TRUST_TIER
+from fractalpus.merkle_provenance.native_digest_bridge import digest_text
+from fractalpus.rsi.native_scar_cluster_bridge import cluster_scars
 from fractalpus.rsi.scar_dedup_bridge import dedup_scars
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -731,7 +732,72 @@ def _resolve_finding_scope(
 
 
 def _digest(*values: Any) -> str:
-    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+    payload = json.dumps(values, sort_keys=True)
+    resp = digest_text(payload)
+    return str(resp["sha256"])
+
+
+def summarize_scar_s0_receipts(scars: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Run native Blood S0 dedup/cluster/digest bridges with explicit latency receipts."""
+    dedup_input = [
+        {
+            "file": str(s.get("file") or ""),
+            "symbol": str(s.get("symbol") or s.get("rule_id") or ""),
+            "error_signature": str(s.get("error_signature") or s.get("title") or ""),
+            "mast_category": str(s.get("mast_category") or s.get("severity") or ""),
+        }
+        for s in scars
+        if isinstance(s, Mapping)
+    ]
+    cluster_input = [
+        {
+            "id": str(s.get("id") or s.get("rule_id") or ""),
+            "text": str(s.get("text") or s.get("title") or s.get("reason") or ""),
+            "file": str(s.get("file") or ""),
+            "error_signature": str(s.get("error_signature") or s.get("title") or ""),
+        }
+        for s in scars
+        if isinstance(s, Mapping)
+    ]
+    dedup_resp = dedup_scars(dedup_input) if dedup_input else None
+    cluster_resp = cluster_scars(cluster_input) if cluster_input else None
+    t0_ns = time.perf_counter_ns()
+    digest_resp = digest_text(json.dumps(dedup_input, sort_keys=True, separators=(",", ":")))
+    digest_elapsed_ms = round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 4)
+    digest_native = bool(digest_resp.get("used_native", False))
+    return {
+        "dedup": (
+            {
+                "backend": dedup_resp.get("backend", "python_fallback"),
+                "used_native": bool(dedup_resp.get("used_native", False)),
+                "fallback_reason": dedup_resp.get("fallback_reason"),
+                "elapsed_ms": dedup_resp.get("elapsed_ms", 0.0),
+                "total": dedup_resp.get("total", 0),
+                "duplicate_count": dedup_resp.get("duplicate_count", 0),
+            }
+            if dedup_resp is not None
+            else None
+        ),
+        "cluster": (
+            {
+                "backend": cluster_resp.get("backend", "python_fallback"),
+                "used_native": bool(cluster_resp.get("used_native", False)),
+                "fallback_reason": cluster_resp.get("fallback_reason"),
+                "elapsed_ms": cluster_resp.get("elapsed_ms", 0.0),
+                "cluster_count": cluster_resp.get("cluster_count", 0),
+                "noise_filtered": cluster_resp.get("noise_filtered", 0),
+            }
+            if cluster_resp is not None
+            else None
+        ),
+        "digest": {
+            "backend": str(digest_resp.get("backend") or ("native_blood_s0" if digest_native else "python_fallback")),
+            "used_native": digest_native,
+            "fallback_reason": None if digest_native else str(digest_resp.get("fallback_reason") or "native_unavailable"),
+            "elapsed_ms": digest_elapsed_ms,
+            "sha256": str(digest_resp["sha256"]),
+        },
+    }
 
 
 def synthesize_candidate_rule(

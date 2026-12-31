@@ -25,12 +25,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.merkle_provenance.native_digest_bridge import digest_text
 from fractalpus.rsi._io import (
     atomic_write_json,
     is_rsi_telemetry_suppressed,
     sha256_canonical_json,
     utc_now_iso,
 )
+from fractalpus.rsi.native_scar_cluster_bridge import cluster_scars
+from fractalpus.rsi.scar_dedup_bridge import dedup_scars
 from fractalpus.rsi.telemetry_miner import MASTTag
 
 SCHEMA_VERSION = "1.0"
@@ -751,6 +754,22 @@ def prune_gates(
     )
 
 
+def _digest_with_receipt(value: Any) -> tuple[str, dict[str, Any]]:
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    t0_ns = time.perf_counter_ns()
+    resp = digest_text(canonical)
+    elapsed_ms = round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 4)
+    used_native = bool(resp.get("used_native", False))
+    backend = str(resp.get("backend") or ("native_blood_s0" if used_native else "python_fallback"))
+    fallback_reason = None if used_native else str(resp.get("fallback_reason") or "native_unavailable")
+    return str(resp["sha256"]), {
+        "backend": backend,
+        "used_native": used_native,
+        "fallback_reason": fallback_reason,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
 def synthesize_pre_merge_gates(
     sources: Sequence[Path | str],
     *,
@@ -775,8 +794,29 @@ def synthesize_pre_merge_gates(
     created_iso = _format_iso_utc(now_dt)
     expires_iso = _format_iso_utc(now_dt + timedelta(days=int(expiry_days)))
 
+    raw_events = list(iter_friction_events(sources))
+    dedup_input = [
+        {
+            "file": ev.target_globs[0] if ev.target_globs else ev.source_ref,
+            "symbol": ev.family,
+            "error_signature": ev.message,
+            "mast_category": ev.mast_tag,
+        }
+        for ev in raw_events
+    ]
+    dedup_resp = dedup_scars(dedup_input) if dedup_input else None
+    cluster_input = [
+        {
+            "id": ev.signature,
+            "text": ev.message,
+            "file": ev.target_globs[0] if ev.target_globs else ev.source_ref,
+            "error_signature": ev.message,
+        }
+        for ev in raw_events
+    ]
+    cluster_resp = cluster_scars(cluster_input) if cluster_input else None
     clusters = cluster_friction_events(
-        iter_friction_events(sources),
+        raw_events,
         min_occurrences=min_occurrences,
     )
 
@@ -820,6 +860,36 @@ def synthesize_pre_merge_gates(
     else:
         final_gates = combined
 
+    digest_hex, digest_receipt = _digest_with_receipt(
+        {"wave": current_wave, "count": len(synthesized), "clusters": len(clusters)}
+    )
+    s0_receipts: dict[str, Any] = {
+        "dedup": (
+            {
+                "backend": dedup_resp.get("backend", "python_fallback"),
+                "used_native": bool(dedup_resp.get("used_native", False)),
+                "fallback_reason": dedup_resp.get("fallback_reason"),
+                "elapsed_ms": dedup_resp.get("elapsed_ms", 0.0),
+                "duplicate_count": dedup_resp.get("duplicate_count", 0),
+                "novel_count": dedup_resp.get("novel_count", 0),
+            }
+            if dedup_resp is not None
+            else None
+        ),
+        "cluster": (
+            {
+                "backend": cluster_resp.get("backend", "python_fallback"),
+                "used_native": bool(cluster_resp.get("used_native", False)),
+                "fallback_reason": cluster_resp.get("fallback_reason"),
+                "elapsed_ms": cluster_resp.get("elapsed_ms", 0.0),
+                "cluster_count": cluster_resp.get("cluster_count", 0),
+                "noise_filtered": cluster_resp.get("noise_filtered", 0),
+            }
+            if cluster_resp is not None
+            else None
+        ),
+        "digest": digest_receipt,
+    }
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": created_iso,
@@ -828,6 +898,7 @@ def synthesize_pre_merge_gates(
         "cluster_count": len(clusters),
         "synthesized_count": len(synthesized),
         "gates": [g.to_dict() for g in final_gates],
+        "s0_receipts": s0_receipts,
     }
     if prune_report is not None:
         payload["prune_report"] = prune_report.to_dict()
@@ -838,11 +909,15 @@ def synthesize_pre_merge_gates(
         activation_mechanism=f"{_ORGAN_ID}:synthesize_pre_merge_gates",
         before=f"gates={len(existing_gates)}",
         after=f"gates={len(final_gates)}",
-        receipt_id=f"synth:{sha256_canonical_json({'wave': current_wave, 'count': len(synthesized)})[:12]}",
+        receipt_id=f"synth:{digest_hex[:12]}",
         effective=bool(synthesized or prune_report),
         ops_dir=ops_dir,
         provenance=provenance,
-        detail={"cluster_count": len(clusters), "synthesized_count": len(synthesized)},
+        detail={
+            "cluster_count": len(clusters),
+            "synthesized_count": len(synthesized),
+            "s0_receipts": s0_receipts,
+        },
     )
     return payload
 
@@ -1243,17 +1318,25 @@ def run_gate_checks(
         results=tuple(results),
     )
 
+    check_digest, check_digest_receipt = _digest_with_receipt(
+        {"ts": now_utc or utc_now_iso(), "v": total_violations}
+    )
     _emit_gate_telemetry(
         event="run_gate_checks",
         consumer_id="fractalpus.rsi.pre_merge_gate_runner",
         activation_mechanism=f"{_ORGAN_ID}:run_gate_checks",
         before=f"gates={len(results)}",
         after=f"passed={passed_gates},failed={failed_gates},violations={total_violations}",
-        receipt_id=f"check:{sha256_canonical_json({'ts': now_utc or utc_now_iso(), 'v': total_violations})[:12]}",
+        receipt_id=f"check:{check_digest[:12]}",
         effective=True,
         ops_dir=ops_dir,
         provenance=provenance,
-        detail={"passed_gates": passed_gates, "failed_gates": failed_gates, "total_violations": total_violations},
+        detail={
+            "passed_gates": passed_gates,
+            "failed_gates": failed_gates,
+            "total_violations": total_violations,
+            "s0_digest_receipt": check_digest_receipt,
+        },
     )
     return report
 

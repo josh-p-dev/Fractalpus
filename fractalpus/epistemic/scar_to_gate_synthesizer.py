@@ -11,10 +11,15 @@ import hashlib
 import json
 import math
 import re
+import time
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from fractalpus.merkle_provenance.native_digest_bridge import digest_text
+from fractalpus.rsi.native_scar_cluster_bridge import cluster_scars
+from fractalpus.rsi.scar_dedup_bridge import dedup_scars
 
 SCHEMA_VERSION = "1.0"
 
@@ -353,9 +358,10 @@ class ScarToGateReport:
     min_hits: int
     proposals: tuple[GateProposal, ...]
     unpromoted_families: tuple[str, ...] = ()
+    s0_receipts: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "total_scars_ingested": self.total_scars_ingested,
             "total_hits": self.total_hits,
@@ -364,6 +370,9 @@ class ScarToGateReport:
             "proposals": [p.to_dict() for p in self.proposals],
             "unpromoted_families": list(self.unpromoted_families),
         }
+        if self.s0_receipts:
+            payload["s0_receipts"] = dict(self.s0_receipts)
+        return payload
 
     def to_markdown(self) -> str:
         lines = [
@@ -662,6 +671,63 @@ def synthesize_scar_to_gate_proposals(
         normalize_scar(item, index=i) for i, item in enumerate(scars)
     ]
 
+    dedup_input = [
+        {
+            "file": s.target_path,
+            "symbol": s.category or s.scar_id,
+            "error_signature": s.text,
+            "mast_category": s.severity,
+        }
+        for s in normalized
+    ]
+    cluster_input = [
+        {
+            "id": s.scar_id,
+            "text": s.text,
+            "file": s.target_path,
+            "error_signature": s.text,
+        }
+        for s in normalized
+    ]
+    dedup_resp = dedup_scars(dedup_input) if dedup_input else None
+    cluster_resp = cluster_scars(cluster_input) if cluster_input else None
+    t0_ns = time.perf_counter_ns()
+    digest_resp = digest_text(json.dumps(dedup_input, sort_keys=True, separators=(",", ":")))
+    digest_elapsed_ms = round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 4)
+    digest_native = bool(digest_resp.get("used_native", False))
+    s0_receipts: dict[str, Any] = {
+        "dedup": (
+            {
+                "backend": dedup_resp.get("backend", "python_fallback"),
+                "used_native": bool(dedup_resp.get("used_native", False)),
+                "fallback_reason": dedup_resp.get("fallback_reason"),
+                "elapsed_ms": dedup_resp.get("elapsed_ms", 0.0),
+                "total": dedup_resp.get("total", 0),
+                "duplicate_count": dedup_resp.get("duplicate_count", 0),
+            }
+            if dedup_resp is not None
+            else None
+        ),
+        "cluster": (
+            {
+                "backend": cluster_resp.get("backend", "python_fallback"),
+                "used_native": bool(cluster_resp.get("used_native", False)),
+                "fallback_reason": cluster_resp.get("fallback_reason"),
+                "elapsed_ms": cluster_resp.get("elapsed_ms", 0.0),
+                "cluster_count": cluster_resp.get("cluster_count", 0),
+                "noise_filtered": cluster_resp.get("noise_filtered", 0),
+            }
+            if cluster_resp is not None
+            else None
+        ),
+        "digest": {
+            "backend": str(digest_resp.get("backend") or ("native_blood_s0" if digest_native else "python_fallback")),
+            "used_native": digest_native,
+            "fallback_reason": None if digest_native else str(digest_resp.get("fallback_reason") or "native_unavailable"),
+            "elapsed_ms": digest_elapsed_ms,
+        },
+    }
+
     clusters: dict[str, list[ScarRecord]] = {}
     specs_by_family: dict[str, FailureFamilySpec] = {}
     for scar in normalized:
@@ -715,6 +781,7 @@ def synthesize_scar_to_gate_proposals(
         min_hits=min_hits,
         proposals=tuple(proposals),
         unpromoted_families=tuple(unpromoted),
+        s0_receipts=s0_receipts,
     )
 
 

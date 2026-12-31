@@ -596,7 +596,20 @@ def detect_pack_drift(
         )
 
     if isinstance(active_data, dict):
-        if type(active_data.get("active_version")) is int and (
+        if "active_version" in active_data and type(active_data["active_version"]) is not int:
+            findings.append(
+                DriftFinding(
+                    skill_id=skill_id,
+                    drift_kind=DRIFT_SCHEMA_OR_SHA_DRIFT,
+                    detail=(
+                        "active.json active_version must be an int, "
+                        f"got {type(active_data['active_version']).__name__}"
+                    ),
+                    expected="int",
+                    actual=active_data["active_version"],
+                )
+            )
+        elif type(active_data.get("active_version")) is int and (
             active_data["active_version"] != manifest.version
         ):
             findings.append(
@@ -616,8 +629,20 @@ def detect_pack_drift(
             ("manifest_sha256", manifest.manifest_sha256),
             ("active_sha256", manifest.manifest_sha256),
         ):
-            expected_val = active_data.get(key)
-            if isinstance(expected_val, str) and expected_val and expected_val != actual_val:
+            if key not in active_data:
+                continue
+            expected_val = active_data[key]
+            if not isinstance(expected_val, str) or not expected_val.strip():
+                findings.append(
+                    DriftFinding(
+                        skill_id=skill_id,
+                        drift_kind=DRIFT_SCHEMA_OR_SHA_DRIFT,
+                        detail=f"active.json {key} is empty or non-string",
+                        expected=actual_val,
+                        actual=expected_val,
+                    )
+                )
+            elif expected_val != actual_val:
                 findings.append(
                     DriftFinding(
                         skill_id=skill_id,
@@ -903,6 +928,10 @@ def shadow_verify_candidate(
                 mismatches.append("contract_runner returned False")
             elif raw_contract is True:
                 exit_code = expected_exit_code
+            else:
+                mismatches.append(
+                    f"unexpected_contract_runner_return_type: {type(raw_contract).__name__}"
+                )
     elif shadow_runner is not None:
         try:
             raw_res = shadow_runner(candidate.script_path, candidate.manifest)

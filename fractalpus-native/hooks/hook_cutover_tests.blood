@@ -188,15 +188,15 @@ test "cutover: all 5 hook events handle empty stdin, malformed JSON, and aliases
             "post-tool",
         ]
         for phase in phases {
-            let out_empty = cutover_run_phase([phase], "").trim()
+            let out_empty = cutover_run_phase([phase.clone()], "").trim()
             let parsed_empty = parse_json_object_secure(out_empty)?
             assert parsed_empty.is_empty()
 
-            let out_obj = cutover_run_phase([phase], "{}").trim()
+            let out_obj = cutover_run_phase([phase.clone()], "{}").trim()
             let parsed_obj = parse_json_object_secure(out_obj)?
             assert parsed_obj.is_empty()
 
-            let out_bad = cutover_run_phase([phase], "{not-json").trim()
+            let out_bad = cutover_run_phase([phase.clone()], "{not-json").trim()
             let parsed_bad = parse_json_object_secure(out_bad)?
             if phase == "pre-tool-use" || phase == "pre-tool" {
                 assert map_get_str(parsed_bad, "decision") == "deny"

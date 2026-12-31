@@ -25,7 +25,9 @@ from typing import Any
 
 from fractalpus.autopilot.adaptive_scheduler import (
     DEFAULT_BACKOFF_SCHEDULE,
+    IDLE_BACKOFF_SCHEDULE,
     AdaptiveScheduler,
+    is_fullscreen_or_game_active,
 )
 from fractalpus.autopilot.cross_os_proc import (
     atomic_write_lockfile,
@@ -1007,6 +1009,7 @@ class MultiRepoAutopilotHub:
         repo_tick_timeout: float | None = None,
         use_adaptive_scheduler: bool = True,
         adaptive_scheduler: AdaptiveScheduler | None = None,
+        game_state_probe: Callable[[], bool] | None = None,
         federation_hub_dir: Path | str | None = None,
         enable_rsi_flywheel: bool = True,
         enable_cross_repo_smartscript_sync: bool = True,
@@ -1020,15 +1023,20 @@ class MultiRepoAutopilotHub:
             else self._default_repo_tick_timeout()
         )
         self.use_adaptive_scheduler = bool(use_adaptive_scheduler)
+        resolved_probe = (
+            game_state_probe if game_state_probe is not None else is_fullscreen_or_game_active
+        )
         if adaptive_scheduler is not None:
             self._scheduler: AdaptiveScheduler | None = adaptive_scheduler
         elif self.use_adaptive_scheduler:
             self._scheduler = AdaptiveScheduler(
-                backoff_schedule=DEFAULT_BACKOFF_SCHEDULE,
+                backoff_schedule=IDLE_BACKOFF_SCHEDULE,
+                game_state_probe=resolved_probe,
             )
         else:
             self._scheduler = None
         self.scheduler = self._scheduler
+        self.last_priority_status: dict[str, Any] | None = None
         self.federation_hub_dir = (
             Path(federation_hub_dir).expanduser().resolve()
             if federation_hub_dir is not None
@@ -1438,6 +1446,8 @@ class MultiRepoAutopilotHub:
                 fault_streak = int(self._repo_fault_streaks.get(key, 0)) + 1
                 self._repo_fault_streaks[key] = fault_streak
                 next_delay = interval * (2 ** min(fault_streak, 4))
+                if timed_out and effective_timeout is not None:
+                    next_delay = max(next_delay, effective_timeout)
 
             rsi_flywheel_receipt: dict[str, Any] | None = None
             if self.enable_rsi_flywheel:
@@ -1509,10 +1519,12 @@ class MultiRepoAutopilotHub:
     def run_forever(self, *, max_cycles: int | None = None) -> dict[str, Any]:
         """Acquire singleton hub PID lock and run the round-robin loop until stopped."""
         from fractalpus.autopilot.daemon_supervisor import (
+            apply_windows_background_priority,
             install_daemon_silent_subprocess_guard,
         )
 
         install_daemon_silent_subprocess_guard()
+        self.last_priority_status = apply_windows_background_priority()
 
         if not self._acquire_lock():
             return {
@@ -1561,6 +1573,7 @@ class MultiRepoAutopilotHub:
             "hub_pid": self._hub_pid,
             "cycles": cycles,
             "use_adaptive_scheduler": self.use_adaptive_scheduler,
+            "priority_status": self.last_priority_status,
         }
         if self._scheduler is not None:
             snap = self._scheduler.snapshot()

@@ -328,7 +328,7 @@ def test_cli_json_smoke(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     )
 
     captured = capsys.readouterr()
-    assert exit_code == 0
+    assert exit_code == 0, captured.out
     data = json.loads(captured.out)
     assert data["passed"] is True
     assert data["superlinear_speedup_verified"] is True

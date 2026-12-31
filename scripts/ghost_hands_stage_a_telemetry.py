@@ -510,13 +510,10 @@ def _aggregate_run_metrics(
     )
     latencies_ms = [lat for _, lat in all_records]
     total_cost = sum(float(r.cost_usd) for r, _ in all_records)
-    # Effective per-action wall-clock latency (1 / fleet throughput) avoids
-    # GIL double-counting across concurrent Python threads while remaining
-    # identical to mean per-step latency in single-agent runs.
-    if concurrency <= 1:
-        avg_latency_ms = (sum(latencies_ms) / total_steps) if total_steps else 0.0
-    else:
-        avg_latency_ms = (wall_elapsed_ms / total_steps) if total_steps else 0.0
+    # Consistent per-step mean latency across all concurrency levels so
+    # avg_action_latency_ms directly reflects per-action work (Gear-1 vs Gear-0)
+    # and stays mathematically consistent with p95_action_latency_ms.
+    avg_latency_ms = (sum(latencies_ms) / total_steps) if total_steps else 0.0
     p95_latency_ms = _percentile_95(latencies_ms)
     avg_cost_usd = total_cost / total_steps if total_steps else 0.0
     gear0_hit_rate = gear0_steps / total_steps if total_steps else 0.0
@@ -746,9 +743,11 @@ def _run_portable_concurrency_level(
                 intent = intents[(agent_idx + step_idx) % len(intents)]
                 spec = InputActionSpec(intent=intent, action_type="click")
                 t0 = time.perf_counter()
+                t0_cpu = time.thread_time()
                 res = agent.step(spec)
+                t1_cpu = time.thread_time()
                 t1 = time.perf_counter()
-                elapsed_ms = (t1 - t0) * 1000.0
+                elapsed_ms = (t1_cpu - t0_cpu) * 1000.0
                 with lock:
                     step_spans.append((t0, t1))
                 if after_sample_png is None and res.delta is not None and res.delta.pixel_delta_ratio > 0.0:

@@ -125,7 +125,7 @@ pub fn evaluate_headroom(sig: HeadroomSignalInput) -> HeadroomDecisionReceipt {
             engine: "blood_s0",
             decision: "defer",
             reason: "rate_limit_429_backoff",
-            recommended_delay_ms: delay_f as u64,
+            recommended_delay_ms: delay_f.to_u64(),
             pressure: breakdown,
             error: "",
         }

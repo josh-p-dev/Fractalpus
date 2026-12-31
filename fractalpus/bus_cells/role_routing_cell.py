@@ -172,7 +172,7 @@ def _dispatch_wire_mesh_route(
             "binary_sha256": "",
         }
 
-    # L0 tier pin: default L0 is Gemini Neon (XHigh) (`gemini-4-neon-xhigh`) / Carbon (`gemini-4-carbon-high`);
+    # L0 tier pin: default L0 is Gemini Neon (XHigh) or Carbon;
     # never let an older native wire-mesh binary reject or silently override L0.
     # Emit explicit tier-pin transparency metadata so it never masquerades as a silent config override.
     norm_model_low = model.strip().lower()

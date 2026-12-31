@@ -9,6 +9,11 @@ from types import SimpleNamespace
 
 from fractalpus.bus.launch import _run_launch_smartscript_and_s2_hooks
 from fractalpus.bus_cells import role_routing_cell as rrc
+from scripts import config_loader
+
+_L0_MODEL = "orchestrator-neon-xhigh"
+_L2_MODEL = config_loader.resolve_model("l2")
+_CARBON_L0_ALIAS = "orchestrator-carbon-high"
 
 
 class _FakeDispatchResult:
@@ -36,7 +41,7 @@ def test_l0_neon_xhigh_tier_pin_transparency(capsys, tmp_path: pathlib.Path) -> 
     res = rrc._dispatch_wire_mesh_route(
         norm_lvl="l0",
         gear="high",
-        model="gemini-4-neon-xhigh",
+        model=_L0_MODEL,
         owned_globs=["fractalpus/bus_cells/role_routing_cell.py"],
         risk_high=False,
         shared_contracts=False,
@@ -60,7 +65,7 @@ def test_l0_carbon_tier_pin_transparency(capsys, tmp_path: pathlib.Path) -> None
     res = rrc._dispatch_wire_mesh_route(
         norm_lvl="l0",
         gear="high",
-        model="gemini-4-carbon-high",
+        model=_CARBON_L0_ALIAS,
         owned_globs=["fractalpus/bus_cells/role_routing_cell.py"],
         risk_high=False,
         shared_contracts=False,
@@ -96,7 +101,7 @@ def test_wire_mesh_stderr_surfaced_on_fallback(capsys, monkeypatch, tmp_path: pa
     res = rrc._dispatch_wire_mesh_route(
         norm_lvl="l2",
         gear="cruise",
-        model="gemini-4-neon-medium",
+        model=_L2_MODEL,
         owned_globs=["fractalpus/bus/launch.py"],
         risk_high=False,
         shared_contracts=False,
@@ -126,7 +131,7 @@ def test_wire_mesh_dispatch_exception_surfaces_stderr(capsys, monkeypatch, tmp_p
     res = rrc._dispatch_wire_mesh_route(
         norm_lvl="l2",
         gear="cruise",
-        model="gemini-4-neon-medium",
+        model=_L2_MODEL,
         owned_globs=["fractalpus/bus/launch.py"],
         risk_high=False,
         shared_contracts=False,

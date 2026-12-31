@@ -1,8 +1,8 @@
 """Atomic, shell-safe rewriter and detector for Fractalpus ``hooks.json``.
 
 Pure Python 3.10+ stdlib module with zero external or sibling dependencies.
-Supports rewriting the three native-eligible hook sections while leaving
-``fractalpus-session-mission`` and all unrelated configuration untouched.
+Supports rewriting all five native-eligible hook sections while leaving
+all unrelated configuration untouched.
 """
 
 from __future__ import annotations
@@ -21,14 +21,24 @@ from typing import Any, Mapping
 NATIVE_HOOK_SECTIONS: dict[str, tuple[str, str]] = {
     "fractalpus-pre-tool-use": ("pre-tool-use", "./hooks/pre_tool_use_dispatcher.py"),
     "fractalpus-pre-invocation": ("pre-invocation", "./hooks/pre_invocation_dispatcher.py"),
+    "fractalpus-post-tool-use": ("post-tool-use", "./hooks/post_tool_use_dispatcher.py"),
+    "fractalpus-session-mission": ("session-start", "./hooks/session_start.py"),
+    "fractalpus-session-end-octopus": ("stop", "./hooks/session_end_octopus_hook.py"),
 }
 
-PRESERVED_PYTHON_HOOK_SECTIONS: dict[str, tuple[str, str]] = {
-    "fractalpus-post-tool-use": ("post-tool-use", "./hooks/post_tool_use_dispatcher.py"),
-}
+PRESERVED_PYTHON_HOOK_SECTIONS: dict[str, tuple[str, str]] = {}
 
 VALID_HOOK_MODES = frozenset({"native_direct", "native_shim", "python_fallback"})
-VALID_HOOK_SUBCOMMANDS = frozenset({"pre-tool-use", "post-tool-use", "pre-invocation", "safety"})
+VALID_HOOK_SUBCOMMANDS = frozenset(
+    {
+        "pre-tool-use",
+        "post-tool-use",
+        "pre-invocation",
+        "session-start",
+        "stop",
+        "safety",
+    }
+)
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -36,6 +46,8 @@ _PYTHON_DISPATCHERS: dict[str, str] = {
     "pre-tool-use": "./hooks/pre_tool_use_dispatcher.py",
     "post-tool-use": "./hooks/post_tool_use_dispatcher.py",
     "pre-invocation": "./hooks/pre_invocation_dispatcher.py",
+    "session-start": "./hooks/session_start.py",
+    "stop": "./hooks/session_end_octopus_hook.py",
     "safety": "./hooks/guard_universal_safety.py",
 }
 
@@ -790,8 +802,6 @@ def _extract_script_token(command: str) -> str:
 def _is_owned_native_command(command: str) -> bool:
     if not isinstance(command, str) or not command.strip():
         return False
-    if "fractalpus-session-mission" in command:
-        return False
     exe = _extract_executable(command)
     return (
         _executable_basename(command) in _OWNED_NATIVE_BASENAMES
@@ -802,8 +812,6 @@ def _is_owned_native_command(command: str) -> bool:
 
 def _is_owned_shim_command(command: str) -> bool:
     if not isinstance(command, str) or not command.strip():
-        return False
-    if "fractalpus-session-mission" in command:
         return False
     script = _extract_script_token(command)
     if not script:
@@ -818,12 +826,17 @@ def _is_owned_native_or_shim_command(command: str) -> bool:
 def _is_owned_python_dispatcher_command(command: str) -> bool:
     if not isinstance(command, str) or not command.strip():
         return False
-    if "fractalpus-session-mission" in command:
-        return False
     script = _extract_script_token(command)
-    if not script:
+    if script:
+        return _path_basename_lower(script) in _PYTHON_FALLBACK_MARKERS_LOWER
+    # Also recognize verbose `python -B -c "...<script>.py..."` wrapper commands.
+    lowered = command.lower()
+    if "python" not in lowered:
         return False
-    return _path_basename_lower(script) in _PYTHON_FALLBACK_MARKERS_LOWER
+    tokens = _split_command_tokens(command)
+    if "-c" in tokens:
+        return any(marker in lowered for marker in _PYTHON_FALLBACK_MARKERS_LOWER)
+    return False
 
 
 def _extract_flag_value(command: str, flag: str) -> str | None:

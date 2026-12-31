@@ -1125,6 +1125,19 @@ def _coerce_str_tuple(raw: Any) -> tuple[str, ...]:
     return (val,) if val else ()
 
 
+_BUCKET_A_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\[^\s\"'`,;)]+|/(?:Users|home)/[^/\s\"'`,;)]+(?:/[^\s\"'`,;)]*)?)"
+)
+
+
+def _sanitize_bucket_a_ref(value: str) -> str:
+    """Redact machine-local host paths so emitted wisdom stays Bucket-A clean."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return _BUCKET_A_PATH_RE.sub("<local-path>", text)
+
+
 def _pick_later_expiry(existing_expiry: str, incoming_expiry: str) -> str:
     if not existing_expiry:
         return incoming_expiry
@@ -1134,6 +1147,10 @@ def _pick_later_expiry(existing_expiry: str, incoming_expiry: str) -> str:
     dt_incoming = _parse_utc_iso(incoming_expiry)
     if dt_existing is not None and dt_incoming is not None:
         return existing_expiry if dt_existing >= dt_incoming else incoming_expiry
+    if dt_existing is not None:
+        return existing_expiry
+    if dt_incoming is not None:
+        return incoming_expiry
     return max(existing_expiry, incoming_expiry)
 
 
@@ -1269,7 +1286,9 @@ def synthesize_wisdom_cards(
             continue
 
         source_kind = str(rec.get("source_kind") or rec.get("source") or "graveyard").strip()
-        source_ref = str(rec.get("source_ref") or rec.get("evidence_path") or "").strip()
+        source_ref = _sanitize_bucket_a_ref(
+            str(rec.get("source_ref") or rec.get("evidence_path") or "").strip()
+        )
 
         raw_sig = str(rec.get("signature") or "").strip()
         signature = raw_sig or compute_wisdom_card_signature(
@@ -1297,7 +1316,9 @@ def synthesize_wisdom_cards(
             raw_links = rec.get("provenance")
         if raw_links is None:
             raw_links = rec.get("links")
-        incoming_links = _coerce_str_tuple(raw_links)
+        incoming_links = tuple(
+            _sanitize_bucket_a_ref(link) for link in _coerce_str_tuple(raw_links)
+        )
         if not incoming_links and source_ref:
             incoming_links = (source_ref,)
 
@@ -1441,7 +1462,7 @@ def format_wisdom_cards_for_cone(
     for card in cards:
         if not include_expired and now_dt is not None and card.expiry_utc:
             exp_dt = _parse_utc_iso(card.expiry_utc)
-            if exp_dt is not None and exp_dt <= now_dt:
+            if exp_dt is None or exp_dt <= now_dt:
                 continue
         active.append(card)
 

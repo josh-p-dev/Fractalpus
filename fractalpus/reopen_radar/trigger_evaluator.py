@@ -145,6 +145,8 @@ def is_telemetry_stale(
     for age_key in _AGE_KEYS:
         if age_key in data and data[age_key] is not None:
             has_signal = True
+            if isinstance(data[age_key], bool):
+                return True, f"malformed_age:{age_key}"
             try:
                 age = float(data[age_key])
             except (TypeError, ValueError):
@@ -171,6 +173,8 @@ def is_telemetry_stale(
 
 
 def _is_scalar(value: Any) -> bool:
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
     return isinstance(value, _SCALAR_TYPES)
 
 
@@ -332,7 +336,7 @@ def collect_wave_telemetry(
             try:
                 rel = str(tpath.relative_to(root)).replace("\\", "/")
             except ValueError:
-                rel = str(tpath)
+                rel = tpath.name
             extra_sources.append(rel)
 
     if wave_telemetry:

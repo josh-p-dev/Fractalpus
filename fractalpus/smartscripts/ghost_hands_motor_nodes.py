@@ -20,6 +20,7 @@ Provides pure OS hardware-input motor nodes compatible with ``smartscript.v2``
 
 from __future__ import annotations
 
+import math
 import re
 import time
 import uuid
@@ -209,18 +210,20 @@ class DeoptPolicy:
         if (
             isinstance(self.min_pixel_delta, bool)
             or not isinstance(self.min_pixel_delta, (int, float))
+            or not math.isfinite(float(self.min_pixel_delta))
             or float(self.min_pixel_delta) < 0.0
         ):
             raise DeoptPolicyRequiredError(
-                f"deopt_policy.min_pixel_delta must be a non-negative number, got {self.min_pixel_delta!r}"
+                f"deopt_policy.min_pixel_delta must be a finite non-negative number, got {self.min_pixel_delta!r}"
             )
         if (
             isinstance(self.vision_confidence_threshold, bool)
             or not isinstance(self.vision_confidence_threshold, (int, float))
+            or not math.isfinite(float(self.vision_confidence_threshold))
             or not (0.0 <= float(self.vision_confidence_threshold) <= 1.0)
         ):
             raise DeoptPolicyRequiredError(
-                "deopt_policy.vision_confidence_threshold must be in [0.0, 1.0], "
+                "deopt_policy.vision_confidence_threshold must be a finite number in [0.0, 1.0], "
                 f"got {self.vision_confidence_threshold!r}"
             )
         if not isinstance(self.escalation_target, str) or not self.escalation_target.strip():
@@ -275,6 +278,8 @@ class HardwareMotorNode:
     def __post_init__(self) -> None:
         if not isinstance(self.node_id, str) or not self.node_id.strip():
             raise ValueError(f"node_id must be a non-empty string, got {self.node_id!r}")
+        if not isinstance(self.channel, str) or not self.channel.strip():
+            raise ValueError(f"channel must be a non-empty string, got {self.channel!r}")
         _require_deopt_policy(self.deopt_policy)
         input_purity_gate(
             {
@@ -355,6 +360,26 @@ def _make_node_id(action: str, node_id: str | None) -> str:
     return f"{action}_{uuid.uuid4().hex[:8]}"
 
 
+def _validate_coord(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return int(fval)
+
+
+def _validate_non_negative_duration(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite non-negative number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if fval < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
+    return int(fval)
+
+
 def hw_move(
     x: int,
     y: int,
@@ -370,7 +395,11 @@ def hw_move(
     return HardwareMotorNode(
         node_id=_make_node_id("hw_move", node_id),
         action="hw_move",
-        params={"x": int(x), "y": int(y), "duration_ms": max(0, int(duration_ms))},
+        params={
+            "x": _validate_coord(x, "x"),
+            "y": _validate_coord(y, "y"),
+            "duration_ms": _validate_non_negative_duration(duration_ms, "duration_ms"),
+        },
         deopt_policy=policy,
         depends_on=tuple(depends_on),
         metadata=dict(metadata or {}),
@@ -393,12 +422,17 @@ def hw_click(
     norm_button = str(button).strip().lower()
     if norm_button not in ALLOWED_MOUSE_BUTTONS:
         raise ValueError(f"Unsupported mouse button {button!r}; allowed={sorted(ALLOWED_MOUSE_BUTTONS)}")
-    if clicks < 1:
-        raise ValueError(f"clicks must be >= 1, got {clicks!r}")
+    if isinstance(clicks, bool) or not isinstance(clicks, int) or clicks < 1:
+        raise ValueError(f"clicks must be an integer >= 1, got {clicks!r}")
     return HardwareMotorNode(
         node_id=_make_node_id("hw_click", node_id),
         action="hw_click",
-        params={"x": int(x), "y": int(y), "button": norm_button, "clicks": int(clicks)},
+        params={
+            "x": _validate_coord(x, "x"),
+            "y": _validate_coord(y, "y"),
+            "button": norm_button,
+            "clicks": clicks,
+        },
         deopt_policy=policy,
         depends_on=tuple(depends_on),
         metadata=dict(metadata or {}),
@@ -427,12 +461,12 @@ def hw_drag(
         node_id=_make_node_id("hw_drag", node_id),
         action="hw_drag",
         params={
-            "x1": int(x1),
-            "y1": int(y1),
-            "x2": int(x2),
-            "y2": int(y2),
+            "x1": _validate_coord(x1, "x1"),
+            "y1": _validate_coord(y1, "y1"),
+            "x2": _validate_coord(x2, "x2"),
+            "y2": _validate_coord(y2, "y2"),
             "button": norm_button,
-            "duration_ms": max(0, int(duration_ms)),
+            "duration_ms": _validate_non_negative_duration(duration_ms, "duration_ms"),
         },
         deopt_policy=policy,
         depends_on=tuple(depends_on),
@@ -456,7 +490,12 @@ def hw_scroll(
     return HardwareMotorNode(
         node_id=_make_node_id("hw_scroll", node_id),
         action="hw_scroll",
-        params={"x": int(x), "y": int(y), "dx": int(dx), "dy": int(dy)},
+        params={
+            "x": _validate_coord(x, "x"),
+            "y": _validate_coord(y, "y"),
+            "dx": _validate_coord(dx, "dx"),
+            "dy": _validate_coord(dy, "dy"),
+        },
         deopt_policy=policy,
         depends_on=tuple(depends_on),
         metadata=dict(metadata or {}),
@@ -479,7 +518,10 @@ def hw_type(
     return HardwareMotorNode(
         node_id=_make_node_id("hw_type", node_id),
         action="hw_type",
-        params={"text": text, "interval_ms": max(0, int(interval_ms))},
+        params={
+            "text": text,
+            "interval_ms": _validate_non_negative_duration(interval_ms, "interval_ms"),
+        },
         deopt_policy=policy,
         depends_on=tuple(depends_on),
         metadata=dict(metadata or {}),
@@ -617,10 +659,16 @@ def execute_motor_node(
             )
         if (
             bool(check_res.get("visual_mismatch"))
-            or (pixel_delta is not None and pixel_delta < policy.min_pixel_delta)
+            or (
+                pixel_delta is not None
+                and (not math.isfinite(pixel_delta) or pixel_delta < policy.min_pixel_delta)
+            )
             or (
                 vision_confidence is not None
-                and vision_confidence < policy.vision_confidence_threshold
+                and (
+                    not math.isfinite(vision_confidence)
+                    or vision_confidence < policy.vision_confidence_threshold
+                )
             )
             or check_res.get("ok") is False
         ):

@@ -116,8 +116,8 @@ def validate_done_payload(payload: Mapping[str, Any]) -> list[str]:
     ):
         errors.append("l3_subagents_count must be a non-negative integer when provided")
 
-    if "receipts" in payload and payload["receipts"] is not None and _contains_non_finite_float(payload["receipts"]):
-        errors.append("receipts must not contain non-finite float values (NaN/Infinity)")
+    if _contains_non_finite_float(payload):
+        errors.append("payload must not contain non-finite float values (NaN/Infinity)")
 
     return errors
 

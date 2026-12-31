@@ -27,10 +27,8 @@ def _get_alias_lock(alias_path: pathlib.Path) -> threading.Lock:
         return lock
 
 
-def _silent_subprocess_kwargs() -> dict[str, Any]:
-    if os.name == "nt":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
-    return {}
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {token}")
 
 
 def find_bus_status_fast_binary(
@@ -90,10 +88,10 @@ def list_bus_directory(
                         ]
                         result["entries"] = filtered
                         result["count"] = len(filtered)
-                    result["used_native"] = True
-                    result["engine"] = "blood_s0"
-                    result["binary_path"] = str(bin_path)
-                    return result
+                        result["used_native"] = True
+                        result["engine"] = "blood_s0"
+                        result["binary_path"] = str(bin_path)
+                        return result
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
 
@@ -139,7 +137,7 @@ def _atomic_write_json(path: pathlib.Path, payload: dict[str, Any]) -> None:
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            handle.write(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_name, path)
@@ -166,7 +164,10 @@ def load_forwarding_aliases(
     if not alias_path.is_file():
         return {}
     try:
-        raw = json.loads(alias_path.read_text(encoding="utf-8"))
+        raw = json.loads(
+            alias_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+        )
     except (OSError, ValueError) as exc:
         if strict:
             raise ValueError(f"Corrupt forwarding aliases file {alias_path}: {exc}") from exc
@@ -190,7 +191,7 @@ def register_forwarding_alias(
     """Atomically register a ``old_cid -> new_cid`` forwarding alias."""
     if not isinstance(old_cid, str) or not isinstance(new_cid, str) or not old_cid.strip() or not new_cid.strip():
         raise ValueError("old_cid and new_cid must be non-empty strings")
-    if old_cid == new_cid:
+    if old_cid.strip() == new_cid.strip():
         raise ValueError("old_cid and new_cid must differ")
     shifts_path = pathlib.Path(shifts_dir)
     alias_path = shifts_path / FORWARDING_ALIASES_FILENAME

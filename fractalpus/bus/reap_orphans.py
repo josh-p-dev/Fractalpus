@@ -66,6 +66,20 @@ def _read_json(path: pathlib.Path | str) -> dict[str, Any] | None:
         return None
 
 
+def validate_exact_pid(raw: Any) -> int | None:
+    """Return a positive exact integer PID, rejecting bools, floats, wildcards, and non-numeric values."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text and text.isascii() and text.isdecimal():
+            pid = int(text)
+            return pid if pid > 0 else None
+    return None
+
+
 def _is_symlink_or_reparse(path: pathlib.Path) -> bool:
     try:
         if os.path.islink(path):
@@ -355,6 +369,8 @@ def _is_active_worktree(card: Mapping[str, Any], *, repo_root: str = "") -> bool
         return False
     wt_path = pathlib.Path(raw_wt)
     try:
+        if _is_symlink_or_reparse(wt_path):
+            return True
         if not wt_path.is_dir() or not (wt_path / ".git").exists():
             return False
     except OSError:
@@ -428,11 +444,29 @@ def evaluate_orphan_reap_s0(
             for f in ("slot", "handle", "name", "title")
         )
     )
-    rot_epoch = float(payload.get("rotation_epoch") or 0.0)
-    now_epoch = float(payload.get("now_epoch") or 0.0)
-    rot_grace = float(payload.get("rotation_grace_seconds") or _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS)
-    idle_grace = float(payload.get("idle_grace_seconds") or _IDLE_COORD_SNIPER_GRACE_SECONDS)
-    silence_age = float(payload.get("silence_age_seconds") if payload.get("silence_age_seconds") is not None else -1.0)
+    rot_epoch = _parse_epoch_value(payload.get("rotation_epoch")) or 0.0
+    now_epoch = _parse_epoch_value(payload.get("now_epoch")) or 0.0
+    raw_rot_grace = payload.get("rotation_grace_seconds")
+    try:
+        rot_grace = float(raw_rot_grace) if raw_rot_grace is not None and not isinstance(raw_rot_grace, bool) else _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS
+    except (TypeError, ValueError):
+        rot_grace = _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS
+    if not math.isfinite(rot_grace) or rot_grace < 0.0:
+        rot_grace = _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS
+    raw_idle_grace = payload.get("idle_grace_seconds")
+    try:
+        idle_grace = float(raw_idle_grace) if raw_idle_grace is not None and not isinstance(raw_idle_grace, bool) else _IDLE_COORD_SNIPER_GRACE_SECONDS
+    except (TypeError, ValueError):
+        idle_grace = _IDLE_COORD_SNIPER_GRACE_SECONDS
+    if not math.isfinite(idle_grace) or idle_grace < 0.0:
+        idle_grace = _IDLE_COORD_SNIPER_GRACE_SECONDS
+    raw_sil = payload.get("silence_age_seconds")
+    try:
+        silence_age = float(raw_sil) if raw_sil is not None and not isinstance(raw_sil, bool) else -1.0
+    except (TypeError, ValueError):
+        silence_age = -1.0
+    if not math.isfinite(silence_age):
+        silence_age = -1.0
     is_coord_sniper = (
         level in _COORD_SNIPER_LEVELS
         or payload.get("category") == "workspace_orphan"
@@ -617,7 +651,7 @@ def _worktree_has_recent_unpushed_work(card: Mapping[str, Any], *, now_ts: float
         return False
     wt_path, cutoff = pathlib.Path(raw_wt), max(0.0, float(recent_minutes)) * 60.0
     try:
-        if not wt_path.is_dir() or not (wt_path / ".git").exists():
+        if _is_symlink_or_reparse(wt_path) or not wt_path.is_dir() or not (wt_path / ".git").exists():
             return True
         st_p = subprocess.run(["git", "-C", str(wt_path), "--no-optional-locks", "status", "--porcelain"], **windows_silent_subprocess_kwargs(), capture_output=True, text=True, timeout=15, check=False)
         if st_p.returncode != 0:

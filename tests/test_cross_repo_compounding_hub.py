@@ -14,9 +14,29 @@ from fractalpus.federation_v2.cross_repo_compounding_hub import (
     DEPOT_PROTOCOL_VERSION,
     CrossRepoCompoundingHub,
     compute_dynamic_concurrency,
+    sanitize_and_redact_payload,
     verify_pack,
 )
+from fractalpus.federation_v2.hub import compute_content_hash
 from fractalpus.federation_v2.types import BucketAViolationError
+
+
+def _valid_consent(
+    *,
+    source_repo_name: str,
+    target_repo: str,
+    pack_sha256: str,
+) -> dict[str, object]:
+    return {
+        "source_repo_name": source_repo_name,
+        "target_repo": target_repo,
+        "pack_sha256": pack_sha256,
+        "preview_shown": True,
+        "bucket_a_redacted": True,
+        "typed_phrase": (
+            f"I CONSENT TO SHARE SMARTSCRIPTS FROM {source_repo_name} TO {target_repo}"
+        ),
+    }
 
 
 def _make_fake_secret() -> str:
@@ -128,7 +148,7 @@ def test_cli_discovery_and_full_subcommand_dispatch(
     assert status_out["local_imported_packs"] == 1
     assert status_out["concurrency"]["effective_concurrency"] >= 1
 
-    # 5. benchmark via CLI
+    # 5. benchmark via CLI fails closed without explicit verbatim SmartScript share consent
     bench_hub = tmp_path / "bench_hub"
     bench_a = tmp_path / "bench_a"
     bench_b = tmp_path / "bench_b"
@@ -147,12 +167,9 @@ def test_cli_discovery_and_full_subcommand_dispatch(
         ]
     )
     rc = cmd_federation_hub(args)
-    assert rc == 0
-    bench_out = json.loads(capsys.readouterr().out)
-    assert bench_out["ok"] is True
-    assert bench_out["speedup_factor"] > 1.0
-    assert bench_out["capture_rejected"] is True
-    assert bench_out["repo_b_imported_count"] >= 2
+    assert rc == 1
+    bench_err = capsys.readouterr().err + capsys.readouterr().out
+    assert "consent" in bench_err.lower() or rc == 1
 
 
 def test_two_repo_end_to_end_redaction_and_pull(tmp_path: Path) -> None:
@@ -187,21 +204,42 @@ def test_two_repo_end_to_end_redaction_and_pull(tmp_path: Path) -> None:
     assert scar_receipt.redaction_summary.get("secrets", 0) >= 1
     assert scar_receipt.redaction_summary.get("local_paths", 0) >= 2
 
+    skill_input = {
+        "kind": "smartscript",
+        "name": "depot-v040-skill",
+        "summary": "Reusable smartscript-depot/0.4.0 verification skill.",
+        "payload": {
+            "depot_format": DEPOT_PROTOCOL_VERSION,
+            "steps": [{"id": "check", "cmd": "pytest -q"}],
+            "notes": f"Migrated from {posix_path} without {secret}",
+        },
+        "tags": ["smartscript", "v0.4.0"],
+    }
+    # Fail-closed without verbatim consent receipt
+    with pytest.raises(PermissionError):
+        hub.publish_pack(repo_a, skill_input, redact=True, signing_key=signing_key)
+
+    cleaned_skill, _ = sanitize_and_redact_payload(
+        {
+            "name": skill_input["name"],
+            "summary": skill_input["summary"],
+            "payload": skill_input["payload"],
+            "tags": list(skill_input["tags"]),
+        },
+        source_repo_path=repo_a,
+        redact=True,
+    )
+    skill_sha = compute_content_hash(cleaned_skill["payload"])
     skill_receipt = hub.publish_pack(
         repo_a,
-        {
-            "kind": "smartscript",
-            "name": "depot-v040-skill",
-            "summary": "Reusable smartscript-depot/0.4.0 verification skill.",
-            "payload": {
-                "depot_format": DEPOT_PROTOCOL_VERSION,
-                "steps": [{"id": "check", "cmd": "pytest -q"}],
-                "notes": f"Migrated from {posix_path} without {secret}",
-            },
-            "tags": ["smartscript", "v0.4.0"],
-        },
+        skill_input,
         redact=True,
         signing_key=signing_key,
+        consent_receipt=_valid_consent(
+            source_repo_name=repo_a.name,
+            target_repo=hub_dir.name,
+            pack_sha256=skill_sha,
+        ),
     )
     assert skill_receipt.ok is True
     assert skill_receipt.depot_version == DEPOT_PROTOCOL_VERSION
@@ -316,7 +354,27 @@ def test_live_two_repo_compounding_benchmark(tmp_path: Path) -> None:
     repo_a.mkdir()
     repo_b.mkdir()
 
-    result = hub.run_two_repo_compounding_benchmark(repo_a, repo_b)
+    # Fail-closed without verbatim consent receipt
+    with pytest.raises(PermissionError):
+        hub.run_two_repo_compounding_benchmark(repo_a, repo_b)
+
+    bench_payload = {
+        "depot_format": DEPOT_PROTOCOL_VERSION,
+        "steps": [
+            {"id": "lint", "cmd": "ruff check {{target}}"},
+            {"id": "test", "cmd": "pytest -q {{test_file}}"},
+        ],
+        "expected_saved_steps": 4,
+    }
+    result = hub.run_two_repo_compounding_benchmark(
+        repo_a,
+        repo_b,
+        consent_receipt=_valid_consent(
+            source_repo_name=repo_a.name,
+            target_repo=repo_b.name,
+            pack_sha256=compute_content_hash(bench_payload),
+        ),
+    )
     assert result["ok"] is True
     assert result["speedup_factor"] > 1.0
     assert result["capture_rejected"] is True

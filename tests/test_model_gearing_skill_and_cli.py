@@ -55,6 +55,44 @@ def _run_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.Comple
     )
 
 
+def _load_canonical_config() -> dict:
+    return json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
+
+
+def _canonical_test_models(cfg: dict | None = None) -> dict[str, str]:
+    data = cfg if cfg is not None else _load_canonical_config()
+    models_cfg = data["models"]
+    gears_cfg = data["gears"]
+    banned_cfg = data["banned_models"]
+    child_only_bans = [s.lower() for s in banned_cfg["child_only_substrings"]]
+    allowed_l0 = list(models_cfg["allowed_l0_models"])
+    allowed_child = list(models_cfg["allowed_child_models"])
+    allowed_peer = list(models_cfg["allowed_peer_sniper_models"])
+
+    l0 = next(
+        (m for m in allowed_l0 if any(b in m.lower() for b in child_only_bans)),
+        str(models_cfg["l0"]),
+    )
+    l1 = str(gears_cfg["overdrive"]["models"]["l1"][0])
+    worker = str(gears_cfg["high"]["models"]["worker"][0])
+    l2 = next(
+        (m for m in allowed_child if m not in {l1, worker} and m != models_cfg["l3_subagent"]),
+        str(models_cfg["l2"]),
+    )
+    l3_subagent = str(models_cfg["l3_subagent"])
+    peer_sniper = next((m for m in allowed_peer if m == l2), str(allowed_peer[0]))
+    return {
+        "l0": l0,
+        "l1": l1,
+        "l2": l2,
+        "l3": worker,
+        "l3_subagent": l3_subagent,
+        "worker": worker,
+        "subagent": l3_subagent,
+        "peer_sniper": peer_sniper,
+    }
+
+
 def _load_slash_gate():
     gate_path = REPO_ROOT / "scripts" / "slash_command_syntax_gate.py"
     spec = importlib.util.spec_from_file_location("_slash_gate_mg", str(gate_path))
@@ -144,6 +182,7 @@ def test_build_execution_spec_presets(
 
 
 def test_build_execution_spec_custom_flexible_keys(tmp_path: Path) -> None:
+    models = _canonical_test_models()
     ctx = inspect_project_context(tmp_path)
     spec = build_parameterized_execution_spec(
         "model-gearing",
@@ -152,9 +191,9 @@ def test_build_execution_spec_custom_flexible_keys(tmp_path: Path) -> None:
             "gearing_preset": "custom",
             "auto_transmission": "disabled",
             "gear_envelope": "eco..high",
-            "model_l1": "gemini-4-neon-high",
-            "worker": "gemini-helium-medium",
-            "models": {"l2": "gemini-4-neon-low"},
+            "model_l1": models["l1"],
+            "worker": models["worker"],
+            "models": {"l2": models["l2"]},
             "add_banned_substrings": "legacy-test-ban",
             "refresh_agents_md": "yes",
         },
@@ -162,9 +201,9 @@ def test_build_execution_spec_custom_flexible_keys(tmp_path: Path) -> None:
     assert spec["gear_state"]["auto_transmission"] is False
     assert spec["gear_state"]["min_gear"] == "eco"
     assert spec["gear_state"]["max_gear"] == "high"
-    assert spec["models"]["l1"] == "gemini-4-neon-high"
-    assert spec["models"]["l2"] == "gemini-4-neon-low"
-    assert spec["models"]["worker"] == "gemini-helium-medium"
+    assert spec["models"]["l1"] == models["l1"]
+    assert spec["models"]["l2"] == models["l2"]
+    assert spec["models"]["worker"] == models["worker"]
     assert spec["banned_models"]["add_universal"] == ["legacy-test-ban"]
     assert spec["refresh_agents_md"] is True
 
@@ -221,6 +260,7 @@ def test_cli_gear_apply_spec_dry_run_repo_global_and_agents_md(tmp_path: Path) -
         encoding="utf-8",
     )
 
+    models = _canonical_test_models()
     spec_payload = {
         "schema_version": "1.0",
         "skill_name": "model-gearing",
@@ -232,16 +272,7 @@ def test_cli_gear_apply_spec_dry_run_repo_global_and_agents_md(tmp_path: Path) -
             "min_gear": "eco",
             "max_gear": "overdrive",
         },
-        "models": {
-            "l0": "gemini-4-neon-xhigh",
-            "l1": "gemini-4-neon-high",
-            "l2": "gemini-4-neon-low",
-            "l3": "gemini-helium-medium",
-            "l3_subagent": "gemini-helium-low",
-            "worker": "gemini-helium-medium",
-            "subagent": "gemini-helium-low",
-            "peer_sniper": "gemini-4-neon-low",
-        },
+        "models": models,
         "refresh_agents_md": True,
     }
     spec_file = tmp_path / "spec.json"
@@ -289,16 +320,16 @@ def test_cli_gear_apply_spec_dry_run_repo_global_and_agents_md(tmp_path: Path) -
     saved = json.loads(raw_bytes.decode("utf-8"))
     assert saved["gear_state"]["auto_transmission"] is False
     assert saved["gear_state"]["active_gear"] == "high"
-    assert saved["models"]["l1"] == "gemini-4-neon-high"
+    assert saved["models"]["l1"] == models["l1"]
 
     updated_agents_bytes = agents_md.read_bytes()
     assert not updated_agents_bytes.startswith(b"\xef\xbb\xbf")
     assert b"\r\n" not in updated_agents_bytes
     updated_agents = updated_agents_bytes.decode("utf-8")
-    assert "- **L0 (gemini-4-neon-xhigh):**" in updated_agents
-    assert "- **L1 (gemini-4-neon-high):**" in updated_agents
-    assert "- **L2 (gemini-4-neon-low):**" in updated_agents
-    assert "- **Workers (gemini-helium-medium):**" in updated_agents
+    assert f"- **L0 ({models['l0']}):**" in updated_agents
+    assert f"- **L1 ({models['l1']}):**" in updated_agents
+    assert f"- **L2 ({models['l2']}):**" in updated_agents
+    assert f"- **Workers ({models['worker']}):**" in updated_agents
     assert "Keep this exact user rule untouched." in updated_agents
 
     # 3. Global scope writes only FRACTALPUS_USER_CONFIG, not a separate repo
@@ -325,6 +356,9 @@ def test_cli_gear_apply_spec_dry_run_repo_global_and_agents_md(tmp_path: Path) -
 
 
 def test_cli_gear_apply_spec_fail_closed_bans_and_envelope(tmp_path: Path) -> None:
+    cfg = _load_canonical_config()
+    models = _canonical_test_models(cfg)
+    universal_ban = str(cfg["banned_models"]["universal_substrings"][0])
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
     target = repo_dir / ".ops" / "fractalpus.json"
@@ -334,7 +368,7 @@ def test_cli_gear_apply_spec_fail_closed_bans_and_envelope(tmp_path: Path) -> No
     # Universal banned model rejected on both dry-run and apply
     banned_spec = {
         "scope": "repo",
-        "models": {"l1": "claude-sonnet-4"},
+        "models": {"l1": f"{universal_ban}-test-model"},
     }
     for extra in (("--dry-run",), ()):
         r = _run_cli(
@@ -354,7 +388,7 @@ def test_cli_gear_apply_spec_fail_closed_bans_and_envelope(tmp_path: Path) -> No
     # Child-only banned substring rejected on non-L0 tier
     child_banned_spec = {
         "scope": "repo",
-        "models": {"worker": "gemini-4-neon-xhigh"},
+        "models": {"worker": models["l0"]},
     }
     r_child = _run_cli(
         "gear",
@@ -516,6 +550,7 @@ def test_all_enrolled_discovery_in_round1_interview_and_spec(tmp_path: Path) -> 
 
 
 def test_cli_gear_apply_spec_all_enrolled_dry_run_and_apply(tmp_path: Path) -> None:
+    models = _canonical_test_models()
     repo_1 = tmp_path / "repo-one"
     repo_2 = tmp_path / "repo-two"
     repo_1.mkdir()
@@ -533,10 +568,10 @@ def test_cli_gear_apply_spec_all_enrolled_dry_run_and_apply(tmp_path: Path) -> N
                         "max_gear": "overdrive",
                     },
                     "models": {
-                        "l0": "gemini-4-neon-xhigh",
-                        "l1": "gemini-4-neon-high",
-                        "l2": "gemini-4-neon-low",
-                        "worker": "gemini-helium-medium",
+                        "l0": models["l0"],
+                        "l1": models["l1"],
+                        "l2": models["l2"],
+                        "worker": models["worker"],
                     },
                 }
             ),
@@ -569,16 +604,7 @@ def test_cli_gear_apply_spec_all_enrolled_dry_run_and_apply(tmp_path: Path) -> N
             "min_gear": "eco",
             "max_gear": "overdrive",
         },
-        "models": {
-            "l0": "gemini-4-neon-xhigh",
-            "l1": "gemini-4-neon-high",
-            "l2": "gemini-4-neon-low",
-            "l3": "gemini-helium-medium",
-            "l3_subagent": "gemini-helium-low",
-            "worker": "gemini-helium-medium",
-            "subagent": "gemini-helium-low",
-            "peer_sniper": "gemini-4-neon-low",
-        },
+        "models": models,
         "refresh_agents_md": True,
     }
     spec_file = tmp_path / "spec.json"
@@ -642,7 +668,7 @@ def test_cli_gear_apply_spec_all_enrolled_dry_run_and_apply(tmp_path: Path) -> N
         agents_bytes = (r / "AGENTS.md").read_bytes()
         assert not agents_bytes.startswith(b"\xef\xbb\xbf")
         assert b"\r\n" not in agents_bytes
-        assert "- **L1 (gemini-4-neon-high):**" in agents_bytes.decode("utf-8")
+        assert f"- **L1 ({models['l1']}):**" in agents_bytes.decode("utf-8")
 
 
 def test_cli_gear_apply_spec_all_enrolled_fail_closed_atomic_abort(tmp_path: Path) -> None:

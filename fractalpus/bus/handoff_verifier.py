@@ -20,6 +20,7 @@ fail-closed continuity invariants before rotating a shift:
 from __future__ import annotations
 
 import json
+import math
 import pathlib
 import subprocess
 from collections.abc import Callable, Mapping
@@ -288,7 +289,7 @@ def _check_live_child_cid_accounting(
     if handoff_md_path.is_file():
         try:
             md_text = handoff_md_path.read_text(encoding="utf-8-sig")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             md_err = f"unreadable: {exc}"
 
     has_json = handoff_data is not None
@@ -461,6 +462,13 @@ def _check_current_mission_sync(
             )
 
     current_age_hours: float | None = None
+    if (
+        isinstance(max_current_age_hours, bool)
+        or not isinstance(max_current_age_hours, (int, float))
+        or not math.isfinite(max_current_age_hours)
+        or max_current_age_hours < 0
+    ):
+        issues.append(f"invalid max_current_age_hours: {max_current_age_hours!r}")
     if not current_path.is_file():
         issues.append("CURRENT.md is missing")
     else:
@@ -471,11 +479,17 @@ def _check_current_mission_sync(
             ref_now = now_utc or datetime.now(timezone.utc)
             mtime = datetime.fromtimestamp(current_path.stat().st_mtime, tz=timezone.utc)
             current_age_hours = max(0.0, (ref_now - mtime).total_seconds() / 3600.0)
-            if max_current_age_hours > 0 and current_age_hours > max_current_age_hours:
+            if (
+                not isinstance(max_current_age_hours, bool)
+                and isinstance(max_current_age_hours, (int, float))
+                and math.isfinite(max_current_age_hours)
+                and max_current_age_hours > 0
+                and current_age_hours > max_current_age_hours
+            ):
                 issues.append(
                     f"CURRENT.md is stale ({current_age_hours:.1f}h old > {max_current_age_hours:.1f}h)"
                 )
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             issues.append(f"CURRENT.md unreadable: {exc}")
 
     if issues:

@@ -651,6 +651,9 @@ def _invoke_native_runtime(
     if schema_err is not None:
         return None, f"schema_mismatch:{schema_err}", wall_ms
 
+    if proc.returncode != 0 and parsed.get("ok") is True:
+        return None, "schema_mismatch:nonzero_exit_claims_ok", wall_ms
+
     return parsed, None, wall_ms
 
 

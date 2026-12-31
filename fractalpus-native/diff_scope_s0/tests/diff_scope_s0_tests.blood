@@ -35,3 +35,79 @@ pub fn test_cli_entrypoint_version_dispatch() needs { std.sys.Fs, std.sys.Stdio 
     let rc = run_cli_args(["--version"])
     assert(rc == 0)
 }
+
+test "clean tree fast path with empty changed_paths" {
+    let resp = check_scope(CheckScopeRequest {
+        op: "check_scope"
+        changed_paths: []
+        owned_globs: ["src/**"]
+        forbidden_globs: .Some(["secrets/**"])
+    })
+    assert(resp.ok)
+    assert(resp.backend == "blood_s0")
+    assert(resp.in_scope.len() == 0)
+    assert(resp.out_of_scope.len() == 0)
+    assert(resp.conflicts.len() == 0)
+}
+
+test "whitespace and empty changed paths are skipped" {
+    let resp = check_scope(CheckScopeRequest {
+        op: "check_scope"
+        changed_paths: ["", "   ", "./", "/"]
+        owned_globs: ["src/**"]
+        forbidden_globs: .None
+    })
+    assert(resp.ok)
+    assert(resp.in_scope.len() == 0)
+    assert(resp.out_of_scope.len() == 0)
+    assert(resp.conflicts.len() == 0)
+}
+
+test "windows backslash normalization and renamed or deleted pairs" {
+    let resp = check_scope(CheckScopeRequest {
+        op: "check_scope"
+        changed_paths: [
+            "src\\owned\\old_name.py",
+            "src\\owned\\new_name.py",
+            "other\\deleted.py",
+        ]
+        owned_globs: ["src\\owned\\"]
+        forbidden_globs: .None
+    })
+    assert(!resp.ok)
+    assert(resp.in_scope.len() == 2)
+    assert(resp.in_scope[0] == "src/owned/old_name.py")
+    assert(resp.in_scope[1] == "src/owned/new_name.py")
+    assert(resp.out_of_scope.len() == 1)
+    assert(resp.out_of_scope[0] == "other/deleted.py")
+    assert(resp.conflicts.len() == 0)
+}
+
+test "empty owned_globs flags all non-empty changes out_of_scope" {
+    let resp = check_scope(CheckScopeRequest {
+        op: "check_scope"
+        changed_paths: ["a.py", "b/c.py"]
+        owned_globs: []
+        forbidden_globs: .None
+    })
+    assert(!resp.ok)
+    assert(resp.in_scope.len() == 0)
+    assert(resp.out_of_scope.len() == 2)
+    assert(resp.conflicts.len() == 0)
+}
+
+test "forbidden glob overrides owned glob and single-segment star respects slash" {
+    let resp = check_scope(CheckScopeRequest {
+        op: "check_scope"
+        changed_paths: ["src/a.py", "src/sub/b.py", "src/secret.py"]
+        owned_globs: ["src/*.py"]
+        forbidden_globs: .Some(["src/secret.py"])
+    })
+    assert(!resp.ok)
+    assert(resp.in_scope.len() == 1)
+    assert(resp.in_scope[0] == "src/a.py")
+    assert(resp.out_of_scope.len() == 1)
+    assert(resp.out_of_scope[0] == "src/sub/b.py")
+    assert(resp.conflicts.len() == 1)
+    assert(resp.conflicts[0] == "src/secret.py")
+}

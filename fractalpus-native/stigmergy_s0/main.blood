@@ -510,7 +510,11 @@ pub fn validate_json_object(payload: str) -> bool {
 
         if state == 1u8 {
             if b == 125u8 {
-                let _: Option<u8> = try stack.pop()
+                try {
+                    let _ = stack.pop()?
+                } catch {
+                    std.NotFound { .. } => return false,
+                }
                 p += 1u64
             } else if b == 34u8 {
                 match scan_json_string(bv, p, n) {
@@ -531,7 +535,11 @@ pub fn validate_json_object(payload: str) -> bool {
             stack[top_idx] = 3u8
         } else if state == 3u8 || state == 5u8 {
             if state == 5u8 && b == 93u8 {
-                let _: Option<u8> = try stack.pop()
+                try {
+                    let _ = stack.pop()?
+                } catch {
+                    std.NotFound { .. } => return false,
+                }
                 p += 1u64
             } else {
                 let next_state = if state == 3u8 { 4u8 } else { 6u8 }
@@ -589,7 +597,11 @@ pub fn validate_json_object(payload: str) -> bool {
             }
         } else if state == 4u8 {
             if b == 125u8 {
-                let _: Option<u8> = try stack.pop()
+                try {
+                    let _ = stack.pop()?
+                } catch {
+                    std.NotFound { .. } => return false,
+                }
                 p += 1u64
             } else if b == 44u8 {
                 p += 1u64
@@ -609,7 +621,11 @@ pub fn validate_json_object(payload: str) -> bool {
             }
         } else if state == 6u8 {
             if b == 93u8 {
-                let _: Option<u8> = try stack.pop()
+                try {
+                    let _ = stack.pop()?
+                } catch {
+                    std.NotFound { .. } => return false,
+                }
                 p += 1u64
             } else if b == 44u8 {
                 p += 1u64

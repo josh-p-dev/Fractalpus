@@ -17,6 +17,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
 
 
+def _unquote(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
 def _parse_workflow_yaml(text: str) -> dict[str, Any]:
     """Parse release.yml using PyYAML if available, else a minimal stdlib fallback."""
     try:
@@ -86,7 +92,7 @@ def _parse_workflow_yaml(text: str) -> dict[str, Any]:
             rest = stripped[2:].strip()
             if ":" in rest:
                 k, v = rest.split(":", 1)
-                current_step[k.strip()] = v.strip().strip("'\"")
+                current_step[k.strip()] = _unquote(v.strip())
             i += 1
             continue
 
@@ -116,7 +122,7 @@ def _parse_workflow_yaml(text: str) -> dict[str, Any]:
                 except ValueError:
                     current_step[key] = val
             else:
-                current_step[key] = val.strip("'\"")
+                current_step[key] = _unquote(val)
             i += 1
             continue
 

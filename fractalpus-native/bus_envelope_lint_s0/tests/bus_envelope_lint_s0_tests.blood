@@ -1,10 +1,16 @@
 namespace bus_envelope_lint_s0
 
-test "bus_envelope_lint_s0_cli_entrypoint_version" {
+fn test_bus_envelope_lint_s0_cli_entrypoint() needs { std.sys.Fs } {
     let args: Vec<str> = ["--version"]
-    provide { std.sys.Host } {
+    provide { std.sys.Stdio.Capture } {
         let rc = run_cli_args(args.view_of())
         assert(rc == 0u8)
+    }
+}
+
+test "bus_envelope_lint_s0_cli_entrypoint_version" {
+    provide { std.sys.Host } {
+        test_bus_envelope_lint_s0_cli_entrypoint()
     }
 }
 

@@ -124,19 +124,28 @@ def _count_active_shifts(
     active_ids: set[str] = set()
 
     if eff_shifts_dir is not None and eff_shifts_dir.is_dir():
-        try:
-            card_paths = sorted(eff_shifts_dir.glob("*.json"))
-        except OSError:
-            card_paths = []
-        for card_path in card_paths[:_PULSE_MAX_SCAN_ENTRIES]:
-            if not card_path.is_file():
+        shift_card_dirs = [eff_shifts_dir]
+        active_subdir = eff_shifts_dir / "active"
+        if active_subdir.is_dir():
+            shift_card_dirs.append(active_subdir)
+        scanned_cards = 0
+        for sdir in shift_card_dirs:
+            try:
+                card_paths = sorted(sdir.glob("*.json"))
+            except OSError:
                 continue
-            card = _read_json_dict_quiet(card_path)
-            if card is None or _is_entry_retired(card):
-                continue
-            cid = str(card.get("conversation_id") or card_path.stem).strip()
-            if cid:
-                active_ids.add(cid)
+            for card_path in card_paths:
+                if scanned_cards >= _PULSE_MAX_SCAN_ENTRIES:
+                    break
+                scanned_cards += 1
+                if not card_path.is_file():
+                    continue
+                card = _read_json_dict_quiet(card_path)
+                if card is None or _is_entry_retired(card):
+                    continue
+                cid = str(card.get("conversation_id") or card_path.stem).strip()
+                if cid:
+                    active_ids.add(cid)
 
     if eff_ops_dir is not None and eff_ops_dir.is_dir():
         for mpath in _iter_bounded_manifests(eff_ops_dir, max_depth=_PULSE_MAX_MANIFEST_DEPTH):
@@ -196,6 +205,9 @@ def _has_child_shift_card(
         return False
 
     candidate_dirs = [eff_shifts_dir]
+    active_dir = eff_shifts_dir / "active"
+    if active_dir.is_dir():
+        candidate_dirs.append(active_dir)
     archive_dir = eff_shifts_dir / "archive"
     if archive_dir.is_dir():
         candidate_dirs.append(archive_dir)

@@ -1,0 +1,197 @@
+namespace seat_pressure_s0
+
+@derive(std.Json, Copy)
+pub struct PressureRequest {
+    pub requested_seats: u64
+    pub ram_used_pct: f64
+    pub cpu_used_pct: f64
+    pub retry_after_ms: u64
+    pub rate_limited: bool
+    pub ram_throttle_pct: f64
+    pub cpu_throttle_pct: f64
+    pub throttle_delay_ms: u64
+}
+
+@derive(std.Json)
+pub struct PressureResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub decision: str
+    pub reason: str
+    pub requested_seats: u64
+    pub admitted_seats: u64
+    pub recommended_delay_ms: u64
+    pub ram_used_pct: f64
+    pub cpu_used_pct: f64
+    pub retry_after_ms: u64
+    pub rate_limited: bool
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub error: str
+}
+
+pub fn evaluate_pressure(req: PressureRequest) -> PressureResponse needs {} {
+    let ram_limit = if (req.ram_throttle_pct > 0.0) { req.ram_throttle_pct } else { 85.0 }
+    let cpu_limit = if (req.cpu_throttle_pct > 0.0) { req.cpu_throttle_pct } else { 85.0 }
+    let base_delay = if (req.throttle_delay_ms > 0u64) { req.throttle_delay_ms } else { 250u64 }
+
+    if (req.rate_limited || req.retry_after_ms > 0u64) {
+        let delay = if (req.retry_after_ms > 0u64) { req.retry_after_ms } else { base_delay }
+        PressureResponse {
+            ok: true,
+            backend: "blood_s0",
+            engine: "seat_pressure_s0",
+            decision: "backoff",
+            reason: "rate_limited_429",
+            requested_seats: req.requested_seats,
+            admitted_seats: 0u64,
+            recommended_delay_ms: delay,
+            ram_used_pct: req.ram_used_pct,
+            cpu_used_pct: req.cpu_used_pct,
+            retry_after_ms: req.retry_after_ms,
+            rate_limited: req.rate_limited,
+        }
+    } else if (req.ram_used_pct >= ram_limit || req.cpu_used_pct >= cpu_limit) {
+        let ram_hot = req.ram_used_pct >= ram_limit
+        let cpu_hot = req.cpu_used_pct >= cpu_limit
+        let reason = if (ram_hot && cpu_hot) {
+            "ram_and_cpu_pressure"
+        } else if (ram_hot) {
+            "ram_pressure"
+        } else {
+            "cpu_pressure"
+        }
+        let admitted = if (req.ram_used_pct >= 95.0 || req.cpu_used_pct >= 95.0 || req.requested_seats == 0u64) {
+            0u64
+        } else {
+            let half = req.requested_seats / 2u64
+            if (half == 0u64) { 1u64 } else { half }
+        }
+        PressureResponse {
+            ok: true,
+            backend: "blood_s0",
+            engine: "seat_pressure_s0",
+            decision: "throttle",
+            reason: reason,
+            requested_seats: req.requested_seats,
+            admitted_seats: admitted,
+            recommended_delay_ms: base_delay,
+            ram_used_pct: req.ram_used_pct,
+            cpu_used_pct: req.cpu_used_pct,
+            retry_after_ms: req.retry_after_ms,
+            rate_limited: req.rate_limited,
+        }
+    } else {
+        PressureResponse {
+            ok: true,
+            backend: "blood_s0",
+            engine: "seat_pressure_s0",
+            decision: "admit",
+            reason: "healthy",
+            requested_seats: req.requested_seats,
+            admitted_seats: req.requested_seats,
+            recommended_delay_ms: 0u64,
+            ram_used_pct: req.ram_used_pct,
+            cpu_used_pct: req.cpu_used_pct,
+            retry_after_ms: req.retry_after_ms,
+            rate_limited: req.rate_limited,
+        }
+    }
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false,
+        backend: "blood_s0",
+        engine: "seat_pressure_s0",
+        error: msg.clone(),
+    })
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.write_out("\n")?
+    1u8
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() > 0u64) {
+        let first = args[0]
+        if (first == "--version" || first == "-V" || first == "version") {
+            std.sys.Stdio.write_out("seat_pressure_s0 0.1.0\n")?
+            return 0u8
+        }
+        if (first == "self-test" || first == "self_test") {
+            let out = std.json.encode(SelfTestResponse {
+                ok: true,
+                backend: "blood_s0",
+                engine: "seat_pressure_s0",
+                version: "0.1.0",
+            })
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            return 0u8
+        }
+        if (first == "evaluate") {
+            let raw_opt = read_stdin_text()?
+            if (raw_opt is .Some(raw_json)) {
+                let req = std.json.decode<PressureRequest>(raw_json) catch {
+                    std.json.Bad { .. } => return write_err("invalid JSON request")?
+                }
+                let resp = evaluate_pressure(req)
+                let out = std.json.encode(resp)
+                std.sys.Stdio.write_out(out)?
+                std.sys.Stdio.write_out("\n")?
+                return 0u8
+            } else {
+                return write_err("failed to read stdin")?
+            }
+        }
+        return write_err("unknown command: ${first}")?
+    }
+    write_err("usage: seat_pressure_s0 <version|self-test|evaluate>")?
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}
+
+pub fn test_cli_live_entrypoint() {
+    let args = Vec<str>.new()
+    args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let rc = run_cli_args(args.view_of())
+        assert(rc == 0u8)
+    }
+}

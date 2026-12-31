@@ -395,6 +395,37 @@ def _build_verdict(
     )
 
 
+def _check_grader_independence(
+    response: Mapping[str, Any],
+    *,
+    builder_cid: str = "",
+    builder_model_family: str = "",
+) -> str | None:
+    """Return an error reason if a grader/judge response fails independence or taint checks."""
+    if response.get("tainted") is True or str(response.get("status") or "").strip().lower() == "tainted":
+        return "tainted_grader_response"
+    if response.get("self_graded") is True:
+        return "self_graded_response"
+    grader_id = str(response.get("grader_id") or response.get("judge_id") or "").strip()
+    if (
+        builder_cid
+        and builder_cid != "unknown_builder"
+        and grader_id
+        and grader_id.lower() == builder_cid.lower()
+    ):
+        return "self_graded_response"
+    grader_family = str(
+        response.get("model_family")
+        or response.get("grader_model_family")
+        or response.get("judge_model_family")
+        or ""
+    ).strip()
+    b_family = str(builder_model_family or response.get("builder_model_family") or "").strip()
+    if grader_family and b_family and grader_family.lower() == b_family.lower():
+        return "same_family_non_independent"
+    return None
+
+
 def grade_blind_witness(
     payload: Mapping[str, Any],
     judge_fn: JudgeFn | None = None,
@@ -462,6 +493,23 @@ def grade_blind_witness(
         return _build_verdict(
             decision="hold",
             reason="malformed_judge_response",
+            grounding=grounding,
+            evidence=evidence,
+            proxy_substitution_detected=False,
+            judge_verdict=None,
+        ).to_dict()
+
+    builder_cid = str(payload.get("builder_cid") or payload.get("failing_builder_cid") or "").strip()
+    builder_model_family = str(payload.get("builder_model_family") or "").strip()
+    independence_err = _check_grader_independence(
+        raw_judge,
+        builder_cid=builder_cid,
+        builder_model_family=builder_model_family,
+    )
+    if independence_err is not None:
+        return _build_verdict(
+            decision="hold",
+            reason=independence_err,
             grounding=grounding,
             evidence=evidence,
             proxy_substitution_detected=False,
@@ -1041,9 +1089,29 @@ def audit_contested_failure(
         triage_steps.append("injected_s1" if s1_client is not None else "jev_s1")
         try:
             s1_raw = active_s1(witness_payload)
-            s1_model = str(s1_raw.get("model") or resolve_jev_s1_model() or "jev-s1") if isinstance(s1_raw, Mapping) else None
-            classification, confidence, reason = _parse_triage_response(s1_raw)
-            s1_cls, s1_conf = classification, confidence
+            s1_err = (
+                _check_grader_independence(
+                    s1_raw,
+                    builder_cid=failing_builder_cid,
+                    builder_model_family=str(raw_observed_evidence.get("builder_model_family") or ""),
+                )
+                if isinstance(s1_raw, Mapping)
+                else None
+            )
+            if s1_err is not None:
+                classification = "indeterminate"
+                confidence = 0.0
+                reason = s1_err
+                s1_cls = "indeterminate"
+                s1_conf = 0.0
+            else:
+                s1_model = (
+                    str(s1_raw.get("model") or resolve_jev_s1_model() or "jev-s1")
+                    if isinstance(s1_raw, Mapping)
+                    else None
+                )
+                classification, confidence, reason = _parse_triage_response(s1_raw)
+                s1_cls, s1_conf = classification, confidence
         except Exception as exc:  # noqa: BLE001
             classification = "indeterminate"
             confidence = 0.0
@@ -1059,29 +1127,47 @@ def audit_contested_failure(
         triage_steps.append("injected_s2" if s2_client is not None else "openrouter_s2")
         try:
             s2_raw = active_s2(witness_payload)
-            s2_model = str(s2_raw.get("model") or DEFAULT_OPENROUTER_FLOOR_MODEL) if isinstance(s2_raw, Mapping) else None
-            s2_cls, s2_conf, s2_reason = _parse_triage_response(s2_raw)
-            if s1_cls in VALID_FAULT_CLASSIFICATIONS and s2_cls in VALID_FAULT_CLASSIFICATIONS:
-                s1_vid = f"s1:{s1_model or 'jev-s1'}"
-                s2_vid = f"s2:{s2_model or DEFAULT_OPENROUTER_FLOOR_MODEL}"
-                q_receipt = fuse_witness_observations(
-                    [
-                        (s1_vid, s1_conf if s2_cls == s1_cls else (1.0 - s1_conf)),
-                        (s2_vid, s2_conf),
-                    ],
-                    stratum="blind_witness_fault_attribution",
+            s2_err = (
+                _check_grader_independence(
+                    s2_raw,
+                    builder_cid=failing_builder_cid,
+                    builder_model_family=str(raw_observed_evidence.get("builder_model_family") or ""),
                 )
-                quorum_receipt_dict = q_receipt.to_dict()
-            if s2_cls in VALID_FAULT_CLASSIFICATIONS:
-                classification = s2_cls
-                confidence = (
-                    round(quorum_receipt_dict["fused_probability"], 6)
-                    if quorum_receipt_dict is not None and s1_cls == s2_cls
-                    else s2_conf
+                if isinstance(s2_raw, Mapping)
+                else None
+            )
+            if s2_err is not None:
+                classification = "indeterminate"
+                confidence = 0.0
+                reason = s2_err
+            else:
+                s2_model = (
+                    str(s2_raw.get("model") or DEFAULT_OPENROUTER_FLOOR_MODEL)
+                    if isinstance(s2_raw, Mapping)
+                    else None
                 )
-                reason = s2_reason
-            elif classification == "indeterminate":
-                reason = s2_reason
+                s2_cls, s2_conf, s2_reason = _parse_triage_response(s2_raw)
+                if s1_cls in VALID_FAULT_CLASSIFICATIONS and s2_cls in VALID_FAULT_CLASSIFICATIONS:
+                    s1_vid = f"s1:{s1_model or 'jev-s1'}"
+                    s2_vid = f"s2:{s2_model or DEFAULT_OPENROUTER_FLOOR_MODEL}"
+                    q_receipt = fuse_witness_observations(
+                        [
+                            (s1_vid, s1_conf if s2_cls == s1_cls else (1.0 - s1_conf)),
+                            (s2_vid, s2_conf),
+                        ],
+                        stratum="blind_witness_fault_attribution",
+                    )
+                    quorum_receipt_dict = q_receipt.to_dict()
+                if s2_cls in VALID_FAULT_CLASSIFICATIONS:
+                    classification = s2_cls
+                    confidence = (
+                        round(quorum_receipt_dict["fused_probability"], 6)
+                        if quorum_receipt_dict is not None and s1_cls == s2_cls
+                        else s2_conf
+                    )
+                    reason = s2_reason
+                elif classification == "indeterminate":
+                    reason = s2_reason
         except Exception as exc:  # noqa: BLE001
             if classification == "indeterminate":
                 reason = f"s2_unavailable:{type(exc).__name__}"

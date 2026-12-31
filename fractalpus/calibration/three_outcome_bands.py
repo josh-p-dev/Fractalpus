@@ -24,8 +24,18 @@ from typing import Any
 
 from fractalpus.calibration.brier_tracker import (
     CalibrationOutcome,
-    _validate_probability,
+    _validate_probability as _raw_validate_probability,
 )
+
+
+def _validate_probability(value: Any, *, field_name: str = "predicted_prob") -> float:
+    try:
+        fval = _raw_validate_probability(value, field_name=field_name)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{field_name} must be a finite numeric float in [0.0, 1.0]."
+        ) from exc
+    return 0.0 if fval == 0.0 else fval
 from fractalpus.calibration.conformal_pid_v2 import VALID_ACTIONS
 from fractalpus.conformal_gate import _clip, _is_valid_number
 from fractalpus.evolve_calibration import brier_score, ece_10bin

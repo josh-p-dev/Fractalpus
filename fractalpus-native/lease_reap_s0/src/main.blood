@@ -1,0 +1,254 @@
+namespace lease_reap_s0
+
+@derive(std.Json)
+pub struct LeaseEntry {
+    pub lease_id: str
+    pub holder_cid: str
+    pub pid: u64
+    pub expires_at_ms: i64
+    pub status: str
+    pub pid_alive: bool
+}
+
+@derive(std.Json)
+pub struct ClassifiedLease {
+    pub lease_id: str
+    pub holder_cid: str
+    pub pid: u64
+    pub expires_at_ms: i64
+    pub status: str
+    pub pid_alive: bool
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct ReapRequest {
+    pub now_ms: i64
+    pub leases: Vec<LeaseEntry>
+}
+
+@derive(std.Json)
+pub struct ReapResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub now_ms: i64
+    pub reap: Vec<ClassifiedLease>
+    pub keep: Vec<ClassifiedLease>
+    pub reap_count: u64
+    pub keep_count: u64
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub error: str
+}
+
+pub fn classify_lease_reason(entry: LeaseEntry, now_ms: i64) -> str needs {} {
+    if (entry.status == "released" || entry.status == "stale") {
+        "already_released"
+    } else if (!entry.pid_alive) {
+        "dead_pid"
+    } else if (entry.expires_at_ms <= now_ms) {
+        "ttl_expired"
+    } else {
+        "active"
+    }
+}
+
+pub fn partition_leases(req: ReapRequest) -> ReapResponse needs {} {
+    let reap = Vec<ClassifiedLease>.new()
+    let keep = Vec<ClassifiedLease>.new()
+    let i: u64 = 0
+    while (i < req.leases.len()) {
+        let entry = req.leases[i]
+        let reason = classify_lease_reason(entry, req.now_ms)
+        let classified = ClassifiedLease {
+            lease_id: entry.lease_id.clone(),
+            holder_cid: entry.holder_cid.clone(),
+            pid: entry.pid,
+            expires_at_ms: entry.expires_at_ms,
+            status: entry.status.clone(),
+            pid_alive: entry.pid_alive,
+            reason: reason.clone(),
+        }
+        if (reason == "active") {
+            keep.push(classified)
+        } else {
+            reap.push(classified)
+        }
+        i += 1
+    }
+    let reap_count = reap.len()
+    let keep_count = keep.len()
+    ReapResponse {
+        ok: true,
+        backend: "blood_s0",
+        engine: "lease_reap_s0",
+        now_ms: req.now_ms,
+        reap: reap,
+        keep: keep,
+        reap_count: reap_count,
+        keep_count: keep_count,
+    }
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false,
+        backend: "blood_s0",
+        engine: "lease_reap_s0",
+        error: msg.clone(),
+    })
+    std.sys.Stdio.write_out("$out\n")?
+    1u8
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.is_empty()) {
+        std.sys.Stdio.write_out("usage: lease_reap_s0 <--version|self-test|reap>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if (cmd == "--version" || cmd == "-V" || cmd == "version") {
+        std.sys.Stdio.write_out("lease_reap_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if (cmd == "self-test") {
+        let out = std.json.encode(SelfTestResponse {
+            ok: true,
+            backend: "blood_s0",
+            engine: "lease_reap_s0",
+            version: "0.1.0",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if (cmd == "reap") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<ReapRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON: failed to decode reap request")?
+            }
+            let resp = partition_leases(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            write_err("IO_ERROR: failed to read stdin")?
+        }
+    } else {
+        write_err("UNKNOWN_CMD: $cmd")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}
+
+test "test_partition_leases_all_reasons" {
+    let leases = Vec<LeaseEntry>.new()
+    leases.push(LeaseEntry {
+        lease_id: "l-active",
+        holder_cid: "cid-1",
+        pid: 101u64,
+        expires_at_ms: 2000i64,
+        status: "active",
+        pid_alive: true,
+    })
+    leases.push(LeaseEntry {
+        lease_id: "l-expired",
+        holder_cid: "cid-2",
+        pid: 102u64,
+        expires_at_ms: 1000i64,
+        status: "active",
+        pid_alive: true,
+    })
+    leases.push(LeaseEntry {
+        lease_id: "l-dead",
+        holder_cid: "cid-3",
+        pid: 103u64,
+        expires_at_ms: 2000i64,
+        status: "active",
+        pid_alive: false,
+    })
+    leases.push(LeaseEntry {
+        lease_id: "l-released",
+        holder_cid: "cid-4",
+        pid: 104u64,
+        expires_at_ms: 2000i64,
+        status: "released",
+        pid_alive: true,
+    })
+    leases.push(LeaseEntry {
+        lease_id: "l-stale",
+        holder_cid: "cid-5",
+        pid: 105u64,
+        expires_at_ms: 2000i64,
+        status: "stale",
+        pid_alive: false,
+    })
+
+    let resp = partition_leases(ReapRequest {
+        now_ms: 1000i64,
+        leases: leases,
+    })
+    assert(resp.ok)
+    assert(resp.keep_count == 1u64)
+    assert(resp.reap_count == 4u64)
+    assert(resp.keep[0].lease_id == "l-active")
+    assert(resp.keep[0].reason == "active")
+    assert(resp.reap[0].reason == "ttl_expired")
+    assert(resp.reap[1].reason == "dead_pid")
+    assert(resp.reap[2].reason == "already_released")
+    assert(resp.reap[3].reason == "already_released")
+}
+
+test "test_cli_live_entrypoint" {
+    let args = Vec<str>.new()
+    args.push("--version")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(args.view_of())
+        assert(code == 0u8)
+    }
+    let st_args = Vec<str>.new()
+    st_args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let st_code = run_cli_args(st_args.view_of())
+        assert(st_code == 0u8)
+    }
+}

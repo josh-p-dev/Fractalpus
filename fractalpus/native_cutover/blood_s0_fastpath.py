@@ -65,6 +65,7 @@ CANONICAL_SKIP_DIRS: frozenset[str] = frozenset(
 _NATIVE_PROBE_LOCK = threading.Lock()
 _NATIVE_BIN_CACHE: dict[tuple[str, str], Path | None] = {}
 _NATIVE_SUBCMD_SUPPORTED: dict[tuple[str, str], bool] = {}
+_NATIVE_SUBCMD_REASON: dict[tuple[str, str], str] = {}
 
 # Minimum batch size before paying subprocess IPC overhead for native skip_dirs.
 _NATIVE_SKIP_DIRS_MIN_BATCH = 256
@@ -111,6 +112,7 @@ def clear_fastpath_caches() -> None:
     with _NATIVE_PROBE_LOCK:
         _NATIVE_BIN_CACHE.clear()
         _NATIVE_SUBCMD_SUPPORTED.clear()
+        _NATIVE_SUBCMD_REASON.clear()
 
 
 def fastpath_status(
@@ -176,6 +178,20 @@ def prune_dirnames_in_place(
         )
 
 
+def _record_subcmd_status(key: tuple[str, str], supported: bool, reason: str = "") -> None:
+    with _NATIVE_PROBE_LOCK:
+        _NATIVE_SUBCMD_SUPPORTED[key] = supported
+        if reason:
+            _NATIVE_SUBCMD_REASON[key] = reason
+        else:
+            _NATIVE_SUBCMD_REASON.pop(key, None)
+
+
+def _get_subcmd_reason(key: tuple[str, str], default: str = "native_subcmd_unsupported") -> str:
+    with _NATIVE_PROBE_LOCK:
+        return _NATIVE_SUBCMD_REASON.get(key, default)
+
+
 def _try_native_filter_paths(
     native_bin: Path,
     paths: Sequence[str],
@@ -196,33 +212,28 @@ def _try_native_filter_paths(
             check=False,
         )
     except Exception:
-        with _NATIVE_PROBE_LOCK:
-            _NATIVE_SUBCMD_SUPPORTED[key] = False
+        _record_subcmd_status(key, False, "native_exec_error")
         return None
     if proc.returncode != 0 or not proc.stdout.strip():
-        with _NATIVE_PROBE_LOCK:
-            _NATIVE_SUBCMD_SUPPORTED[key] = False
+        _record_subcmd_status(key, False, "native_nonzero_or_empty")
         return None
     try:
         parsed = json.loads(proc.stdout)
     except Exception:
-        with _NATIVE_PROBE_LOCK:
-            _NATIVE_SUBCMD_SUPPORTED[key] = False
+        _record_subcmd_status(key, False, "native_invalid_json")
         return None
     if (
         isinstance(parsed, dict)
         and isinstance(parsed.get("kept"), list)
         and isinstance(parsed.get("skipped_count"), int)
     ):
-        with _NATIVE_PROBE_LOCK:
-            _NATIVE_SUBCMD_SUPPORTED[key] = True
+        _record_subcmd_status(key, True)
         return {
             "kept": [str(p) for p in parsed["kept"]],
             "skipped_count": int(parsed["skipped_count"]),
             "backend": "native",
         }
-    with _NATIVE_PROBE_LOCK:
-        _NATIVE_SUBCMD_SUPPORTED[key] = False
+    _record_subcmd_status(key, False, "native_invalid_schema")
     return None
 
 
@@ -235,12 +246,27 @@ def filter_paths_batch(
     force_native: bool = False,
 ) -> dict[str, Any]:
     """Filter relative paths against canonical skip dirs with native S0 fast-path."""
-    if prefer_native and (force_native or len(paths) >= _NATIVE_SKIP_DIRS_MIN_BATCH):
+    t0 = time.perf_counter()
+    native_available = False
+    fallback_reason: str | None = None
+    if not prefer_native:
+        fallback_reason = "prefer_native_disabled"
+    elif not force_native and len(paths) < _NATIVE_SKIP_DIRS_MIN_BATCH:
+        fallback_reason = "below_min_batch"
+    else:
         native_bin = _resolve_native_bin(repo_root=repo_root, env=env)
-        if native_bin is not None:
+        if native_bin is None:
+            fallback_reason = "native_unavailable"
+        else:
+            native_available = True
             native_res = _try_native_filter_paths(native_bin, paths)
             if native_res is not None:
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                native_res["elapsed_ms"] = elapsed_ms
+                native_res["fallback_reason"] = None
+                native_res["native_available"] = True
                 return native_res
+            fallback_reason = _get_subcmd_reason((str(native_bin), "skip-dirs"))
 
     kept: list[str] = []
     skipped = 0
@@ -249,10 +275,14 @@ def filter_paths_batch(
             skipped += 1
         else:
             kept.append(p)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     return {
         "kept": kept,
         "skipped_count": skipped,
         "backend": "python",
+        "elapsed_ms": elapsed_ms,
+        "fallback_reason": fallback_reason,
+        "native_available": native_available,
     }
 
 
@@ -317,26 +347,21 @@ def _try_native_hygiene_fast(
             check=False,
         )
     except Exception:
-        with _NATIVE_PROBE_LOCK:
-            _NATIVE_SUBCMD_SUPPORTED[key] = False
+        _record_subcmd_status(key, False, "native_exec_error")
         return None
     if proc.returncode != 0 or not proc.stdout.strip():
-        with _NATIVE_PROBE_LOCK:
-            _NATIVE_SUBCMD_SUPPORTED[key] = False
+        _record_subcmd_status(key, False, "native_nonzero_or_empty")
         return None
     try:
         parsed = json.loads(proc.stdout)
     except Exception:
-        with _NATIVE_PROBE_LOCK:
-            _NATIVE_SUBCMD_SUPPORTED[key] = False
+        _record_subcmd_status(key, False, "native_invalid_json")
         return None
     if isinstance(parsed, dict) and isinstance(parsed.get("ok"), bool) and isinstance(parsed.get("findings"), list):
-        with _NATIVE_PROBE_LOCK:
-            _NATIVE_SUBCMD_SUPPORTED[key] = True
+        _record_subcmd_status(key, True)
         parsed["backend"] = "native"
         return parsed
-    with _NATIVE_PROBE_LOCK:
-        _NATIVE_SUBCMD_SUPPORTED[key] = False
+    _record_subcmd_status(key, False, "native_invalid_schema")
     return None
 
 
@@ -349,12 +374,24 @@ def scan_diff_batch_fast(
 ) -> dict[str, Any]:
     """Run Blood S0 `hygiene_fast` diff scanner with zero-overhead Python fallback."""
     t0 = time.perf_counter()
-    if prefer_native:
+    native_available = False
+    fallback_reason: str | None = None
+    if not prefer_native:
+        fallback_reason = "prefer_native_disabled"
+    else:
         native_bin = _resolve_native_bin(repo_root=repo_root, env=env)
-        if native_bin is not None:
+        if native_bin is None:
+            fallback_reason = "native_unavailable"
+        else:
+            native_available = True
             native_res = _try_native_hygiene_fast(native_bin, files)
             if native_res is not None:
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                native_res["elapsed_ms"] = elapsed_ms
+                native_res["fallback_reason"] = None
+                native_res["native_available"] = True
                 return native_res
+            fallback_reason = _get_subcmd_reason((str(native_bin), "hygiene-fast"))
 
     all_findings: list[dict[str, Any]] = []
     for item in files:
@@ -368,6 +405,8 @@ def scan_diff_batch_fast(
         "findings": all_findings,
         "elapsed_ms": elapsed_ms,
         "backend": "python",
+        "fallback_reason": fallback_reason,
+        "native_available": native_available,
     }
 
 

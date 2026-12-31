@@ -9,6 +9,7 @@ secret hygiene via ``fractalpus.skill_prefs.store``.
 from __future__ import annotations
 
 import copy
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -67,8 +68,23 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _safe_non_negative_int(value: Any, default: int = 0) -> int:
+    """Coerce ``value`` to a non-negative finite int, or return ``default``."""
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value if value >= 0 else default
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0:
+            return default
+        return int(value)
+    return default
+
+
 def resolve_canonical_skill_name(name: str) -> str:
     """Normalize a skill name or legacy alias to its canonical skill name."""
+    if not isinstance(name, str):
+        return ""
     cleaned = name.strip().lower().lstrip("/")
     if cleaned in CANONICAL_SKILL_NAMES:
         return cleaned
@@ -89,11 +105,19 @@ def _extract_choice_tokens(value: Any) -> list[str]:
     """Extract one or more normalized choice tokens from a scalar or sequence value."""
     if value is None:
         return []
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Non-finite numeric preference value is not allowed: {value!r}")
+    if isinstance(value, dict):
+        raise TypeError("Preference value cannot be a dict.")
     if isinstance(value, (list, tuple, set)):
         tokens: list[str] = []
         for item in value:
             if item is None:
                 continue
+            if isinstance(item, float) and not math.isfinite(item):
+                raise ValueError(f"Non-finite numeric preference value is not allowed: {item!r}")
+            if isinstance(item, (dict, list, tuple, set)):
+                raise TypeError("Nested container preference values are not allowed.")
             token = _normalize_choice_token(item)
             if token and token not in tokens:
                 tokens.append(token)
@@ -113,11 +137,16 @@ def _select_top_choice(choices: dict[str, dict[str, Any]]) -> tuple[str, int, in
     latest_utc = ""
 
     for choice_key, meta in choices.items():
+        if not isinstance(choice_key, str) or not choice_key.strip():
+            continue
         if not isinstance(meta, dict):
             continue
-        count = int(meta.get("count", 0))
-        last_used = str(meta.get("last_used_utc", ""))
-        total_observations += max(count, 0)
+        count = _safe_non_negative_int(meta.get("count", 0))
+        if count <= 0:
+            continue
+        raw_last = meta.get("last_used_utc", "")
+        last_used = raw_last if isinstance(raw_last, str) else ""
+        total_observations += count
         latest_utc = max(latest_utc, last_used)
         # Higher frequency wins; break ties by most recent timestamp, then lexicographically.
         if (count, last_used, choice_key) > (top_count, top_last_used, top_choice):
@@ -145,7 +174,11 @@ def _apply_preference_update(
 
     for token in tokens:
         choice_meta = choices.get(token)
-        prev_count = int(choice_meta.get("count", 0)) if isinstance(choice_meta, dict) else 0
+        prev_count = (
+            _safe_non_negative_int(choice_meta.get("count", 0))
+            if isinstance(choice_meta, dict)
+            else 0
+        )
         choices[token] = {
             "count": prev_count + 1,
             "last_used_utc": timestamp_utc,
@@ -192,6 +225,10 @@ def record_skill_preference(
     global_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Record a single preference observation for a skill (canonicalized)."""
+    if not isinstance(skill, str) or not skill.strip():
+        raise ValueError("Skill name must be a non-empty string.")
+    if not isinstance(key, str):
+        raise TypeError("Preference key must be a string.")
     canonical = resolve_canonical_skill_name(skill)
     pref_key = key.strip().lower()
     if not pref_key:
@@ -209,6 +246,10 @@ def record_skill_preference(
         global_path=global_path,
     )
     doc = load_prefs_file(target_path)
+    if not isinstance(doc, dict):
+        doc = {"schema_version": SCHEMA_VERSION, "skills": {}}
+    if not isinstance(doc.get("skills"), dict):
+        doc["skills"] = {}
     existing_skill = doc["skills"].get(canonical)
     if not isinstance(existing_skill, dict):
         existing_skill = {}
@@ -253,6 +294,8 @@ def learn_from_answers(
     global_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Batch-learn all non-empty preference answers for a skill in one atomic write."""
+    if not isinstance(skill, str) or not skill.strip():
+        raise ValueError("Skill name must be a non-empty string.")
     if not isinstance(answers, dict):
         raise TypeError("answers must be a dict.")
 
@@ -261,7 +304,9 @@ def learn_from_answers(
 
     updates: list[tuple[str, list[str]]] = []
     for raw_key, raw_value in answers.items():
-        pref_key = str(raw_key).strip().lower()
+        if not isinstance(raw_key, str):
+            continue
+        pref_key = raw_key.strip().lower()
         if not pref_key:
             continue
         tokens = _extract_choice_tokens(raw_value)
@@ -275,6 +320,10 @@ def learn_from_answers(
         global_path=global_path,
     )
     doc = load_prefs_file(target_path)
+    if not isinstance(doc, dict):
+        doc = {"schema_version": SCHEMA_VERSION, "skills": {}}
+    if not isinstance(doc.get("skills"), dict):
+        doc["skills"] = {}
     existing_skill = doc["skills"].get(canonical)
     if not isinstance(existing_skill, dict):
         existing_skill = {}
@@ -340,6 +389,8 @@ def get_learned_preferences(
     global_path: str | Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Return learned preferences for ``skill`` with repo-over-global precedence."""
+    if not isinstance(skill, str) or not skill.strip():
+        return {}
     canonical = resolve_canonical_skill_name(skill)
     g_path = resolve_global_prefs_path(global_path)
     r_path = resolve_repo_prefs_path(repo_root)
@@ -349,7 +400,12 @@ def get_learned_preferences(
 
     merged: dict[str, dict[str, Any]] = {}
     for source, doc in (("global", global_doc), ("repo", repo_doc)):
-        skill_entry = doc["skills"].get(canonical)
+        if not isinstance(doc, dict):
+            continue
+        skills_map = doc.get("skills")
+        if not isinstance(skills_map, dict):
+            continue
+        skill_entry = skills_map.get(canonical)
         if not isinstance(skill_entry, dict):
             continue
         raw_learned = skill_entry.get("learned_prefs")
@@ -372,6 +428,8 @@ def get_recommended_choice(
     global_path: str | Path | None = None,
 ) -> dict[str, Any] | None:
     """Return the highest-precedence learned recommendation for ``(skill, key)``."""
+    if not isinstance(skill, str) or not isinstance(key, str):
+        return None
     pref_key = key.strip().lower()
     if not pref_key:
         return None

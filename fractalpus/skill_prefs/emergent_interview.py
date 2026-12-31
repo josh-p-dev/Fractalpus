@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import math
 import os
 import re
 import subprocess
@@ -167,7 +168,7 @@ def _extract_scars_from_json(path: Path) -> tuple[int, list[str]]:
     elif isinstance(data, dict):
         for count_key in ("count", "total", "total_scars"):
             raw_count = data.get(count_key)
-            if isinstance(raw_count, int) and raw_count > explicit_count:
+            if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count > explicit_count:
                 explicit_count = raw_count
         for list_key in ("scars", "items", "entries", "triaged", "records"):
             raw_list = data.get(list_key)
@@ -992,7 +993,11 @@ def _build_followup_round(
 
     raw_focus = prior_answers.get("focus_areas")
     if raw_focus:
-        focus_text = " ".join(raw_focus) if isinstance(raw_focus, list) else str(raw_focus)
+        focus_text = (
+            " ".join(str(item) for item in raw_focus if item is not None)
+            if isinstance(raw_focus, (list, tuple, set))
+            else str(raw_focus)
+        )
         if "scar" in focus_text.lower() or "friction" in focus_text.lower():
             scar_hint = (
                 f" (e.g. {', '.join(context.scar_titles[:2])})"
@@ -1134,12 +1139,24 @@ def _build_onboarding_round1_questions(context: ProjectContext) -> list[Intervie
     return [autonomy_q, setup_q, features_q]
 
 
+def _safe_positive_int(value: Any, default: int = 1) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value if value > 0 else default
+    if isinstance(value, float):
+        if not math.isfinite(value) or value <= 0:
+            return default
+        return int(value)
+    return default
+
+
 def _apply_learned_preferences_to_questions(
     questions: list[InterviewQuestion],
     learned_prefs: dict[str, dict[str, Any]],
 ) -> list[InterviewQuestion]:
     """Promote learned preference choices to first position with '(Recommended) ' prefix."""
-    if not learned_prefs:
+    if not isinstance(learned_prefs, dict) or not learned_prefs:
         return questions
 
     updated: list[InterviewQuestion] = []
@@ -1168,8 +1185,8 @@ def _apply_learned_preferences_to_questions(
         promoted = stripped_options[match_idx]
         remaining = [opt for i, opt in enumerate(stripped_options) if i != match_idx]
         source = str(pref.get("source", "repo"))
-        count = int(pref.get("count", 1))
-        total = int(pref.get("total_observations", count))
+        count = _safe_positive_int(pref.get("count", 1), default=1)
+        total = max(_safe_positive_int(pref.get("total_observations", count), default=count), count)
         note = (
             f"Recommended from {source} learned preference "
             f"('{target_value}', {count}/{total} uses)."
@@ -1197,6 +1214,12 @@ def generate_emergent_interview(
     use_learned_prefs: bool = True,
 ) -> EmergentInterviewPlan:
     """Generate a tailored multi-round interview plan for any Fractalpus skill."""
+    if not isinstance(skill_name, str) or not skill_name.strip():
+        raise ValueError("skill_name must be a non-empty string.")
+    if not isinstance(context, ProjectContext):
+        raise TypeError("context must be a ProjectContext.")
+    if prior_answers is not None and not isinstance(prior_answers, dict):
+        raise TypeError("prior_answers must be a dict or None.")
     normalized = _normalize_skill_name(skill_name)
     if normalized == "model-gearing":
         from fractalpus.skill_prefs.model_gearing_interview import (
@@ -1268,7 +1291,7 @@ def generate_emergent_interview(
 
 
 def _extract_choice_key(raw: Any, default: str) -> str:
-    if raw is None:
+    if raw is None or (isinstance(raw, float) and not math.isfinite(raw)):
         return default
     cleaned = _strip_recommended(str(raw))
     if not cleaned:
@@ -1279,9 +1302,11 @@ def _extract_choice_key(raw: Any, default: str) -> str:
 def _extract_choice_list(raw: Any) -> list[str]:
     if raw is None:
         return []
-    items = raw if isinstance(raw, list) else [raw]
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
     result: list[str] = []
     for item in items:
+        if item is None or (isinstance(item, float) and not math.isfinite(item)):
+            continue
         cleaned = _strip_recommended(str(item))
         if not cleaned:
             continue
@@ -1297,6 +1322,12 @@ def build_parameterized_execution_spec(
     answers: dict[str, Any],
 ) -> dict[str, Any]:
     """Build a deterministic, JSON-serializable execution spec from interview answers."""
+    if not isinstance(skill_name, str) or not skill_name.strip():
+        raise ValueError("skill_name must be a non-empty string.")
+    if not isinstance(context, ProjectContext):
+        raise TypeError("context must be a ProjectContext.")
+    if not isinstance(answers, dict):
+        raise TypeError("answers must be a dict.")
     normalized = _normalize_skill_name(skill_name)
     if normalized == "model-gearing":
         from fractalpus.skill_prefs.model_gearing_interview import (
@@ -1384,8 +1415,10 @@ def render_ask_question_payload(
     """Render an InterviewRound or EmergentInterviewPlan into Antigravity ask_question tool schema payloads."""
     if isinstance(round_obj, EmergentInterviewPlan):
         questions = [q for r in round_obj.rounds for q in r.questions]
-    else:
+    elif isinstance(round_obj, InterviewRound):
         questions = round_obj.questions
+    else:
+        raise TypeError("round_obj must be an InterviewRound or EmergentInterviewPlan.")
     return [
         {
             "question": q.question,

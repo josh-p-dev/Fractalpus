@@ -66,11 +66,11 @@ priv fn evaluate_focus_guard(inp: FocusGuardInput) -> FocusGuardVerdict {
             }
         }
 
-        if decision == "allow" && !inp.lease_owner.is_empty() && inp.lease_owner != inp.seat_id {
+        if decision == "allow" && !inp.lease_owner.is_empty() {
             if inp.lease_expires_at_ms > 0i64 && inp.requested_at_ms >= inp.lease_expires_at_ms {
                 decision = "block_expired_input"
                 reasons.push("LEASE_EXPIRED")
-            } else {
+            } else if inp.lease_owner != inp.seat_id {
                 decision = "block_lease_conflict"
                 reasons.push("LEASE_CONFLICT")
             }

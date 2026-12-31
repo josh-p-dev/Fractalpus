@@ -155,6 +155,7 @@ pub fn test_hdesk_lease_s0_expired_lease_reclaim() {
     assert(resp.rejected[0].reason == "ttl_expired")
     assert(resp.rejected[1].lease_id == "h-exp-eq")
     assert(resp.rejected[1].reason == "ttl_expired")
+    assert(resp.reclaimed_expired_count == 2u64)
     assert(resp.accepted[0].lease_id == "h-reclaim-new")
     assert(resp.accepted[0].reason == "isolated_valid")
 }

@@ -85,6 +85,7 @@ def validate_hdesk_leases_python(
     accepted: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     seen_desktops: set[str] = set()
+    reclaimed_expired_count = 0
 
     for raw in leases:
         if not isinstance(raw, dict):
@@ -121,6 +122,8 @@ def validate_hdesk_leases_python(
             seen_desktops.add(entry["desktop_name"].strip())
             accepted.append(verdict)
         else:
+            if reason == "ttl_expired":
+                reclaimed_expired_count += 1
             rejected.append(verdict)
 
     return {
@@ -132,6 +135,7 @@ def validate_hdesk_leases_python(
         "rejected": rejected,
         "accepted_count": len(accepted),
         "rejected_count": len(rejected),
+        "reclaimed_expired_count": reclaimed_expired_count,
     }
 
 

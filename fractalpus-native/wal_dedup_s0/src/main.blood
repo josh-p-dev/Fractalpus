@@ -53,7 +53,7 @@ priv fn fnv1a_64_hex(event_id: str, payload: str) -> str {
     let bytes = combined.as_bytes()
     let i: u64 = 0u64
     while (i < bytes.len()) {
-        h = h ^ (bytes[i] as u64)
+        h = h ^ bytes[i].to_u64()
         h = h * prime
         i += 1u64
     }
@@ -61,7 +61,7 @@ priv fn fnv1a_64_hex(event_id: str, payload: str) -> str {
     let out = ""
     let shift: i64 = 60
     while (shift >= 0) {
-        let nibble = ((h >> (shift as u64)) & 0xfu64) as u64
+        let nibble = (h >> shift.to_u64()) & 0xfu64
         out = "${out}${hex_chars.slice(nibble, nibble + 1u64)}"
         shift -= 4
     }
@@ -95,13 +95,13 @@ priv fn dedup_and_verify(events: [WalEvent]) -> DedupResponse {
         let j: u64 = 0u64
         while (j < seen_ids.len()) {
             if (seen_ids[j] == ev.event_id) {
-                found_idx = j as i64
+                found_idx = j.to_i64()
                 break
             }
             j += 1u64
         }
         if (found_idx >= 0) {
-            if (seen_digests[found_idx as u64] != expected_digest) {
+            if (seen_digests[found_idx.to_u64()] != expected_digest) {
                 conflict_count += 1u64
             } else {
                 duplicates_removed += 1u64

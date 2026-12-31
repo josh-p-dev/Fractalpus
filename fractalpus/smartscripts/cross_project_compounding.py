@@ -723,10 +723,20 @@ def verify_bundle_integrity(
     if schema != TRANSFER_SCHEMA_VERSION:
         errors.append(f"invalid_schema_version:{schema!r}")
 
-    recorded_manifest_sha = str(data.get("manifest_sha256") or "")
-    expected_manifest_sha = compute_sha256_digest(_bundle_without_manifest_sha(data))
-    if not recorded_manifest_sha or not hmac.compare_digest(
-        recorded_manifest_sha, expected_manifest_sha
+    raw_manifest_sha = data.get("manifest_sha256")
+    if not isinstance(raw_manifest_sha, str):
+        recorded_manifest_sha = ""
+        errors.append(f"invalid_manifest_sha256:{raw_manifest_sha!r}")
+    else:
+        recorded_manifest_sha = raw_manifest_sha
+    try:
+        expected_manifest_sha = compute_sha256_digest(_bundle_without_manifest_sha(data))
+    except (TypeError, ValueError) as exc:
+        expected_manifest_sha = ""
+        errors.append(f"unserializable_manifest:{exc}")
+    if expected_manifest_sha and (
+        not recorded_manifest_sha
+        or not hmac.compare_digest(recorded_manifest_sha, expected_manifest_sha)
     ):
         errors.append(
             f"manifest_sha256_mismatch:expected={expected_manifest_sha},got={recorded_manifest_sha}"
@@ -754,17 +764,33 @@ def verify_bundle_integrity(
         if not isinstance(pack_obj, Mapping):
             errors.append(f"missing_pack_payload:{idx}")
             continue
-        entry_id = str(entry.get("pack_id") or "").strip()
-        obj_pack_id = str(pack_obj.get("pack_id") or "").strip()
+        raw_entry_id = entry.get("pack_id")
+        if raw_entry_id is not None and not isinstance(raw_entry_id, str):
+            errors.append(f"invalid_pack_id:non_string:{raw_entry_id!r}")
+            continue
+        entry_id = raw_entry_id.strip() if isinstance(raw_entry_id, str) else ""
+        raw_obj_pack_id = pack_obj.get("pack_id")
+        if raw_obj_pack_id is not None and not isinstance(raw_obj_pack_id, str):
+            errors.append(f"invalid_pack_id:non_string:{raw_obj_pack_id!r}")
+            continue
+        obj_pack_id = raw_obj_pack_id.strip() if isinstance(raw_obj_pack_id, str) else ""
         if entry_id and obj_pack_id and entry_id != obj_pack_id:
             errors.append(f"pack_id_mismatch:{entry_id}!={obj_pack_id}")
             continue
-        pack_id = str(entry.get("pack_id") or pack_obj.get("pack_id") or pack_obj.get("skill_id") or f"pack_{idx}")
+        pack_id = str(entry_id or obj_pack_id or pack_obj.get("skill_id") or f"pack_{idx}")
         if not _is_safe_pack_id(pack_id):
             errors.append(f"unsafe_pack_id:{pack_id!r}")
             continue
-        recorded_sha = str(entry.get("sha256") or "")
-        computed_sha = compute_sha256_digest(pack_obj)
+        raw_recorded_sha = entry.get("sha256")
+        if not isinstance(raw_recorded_sha, str):
+            errors.append(f"invalid_pack_sha256:{pack_id}:{raw_recorded_sha!r}")
+            continue
+        recorded_sha = raw_recorded_sha
+        try:
+            computed_sha = compute_sha256_digest(pack_obj)
+        except (TypeError, ValueError) as exc:
+            errors.append(f"unserializable_pack:{pack_id}:{exc}")
+            continue
         if not recorded_sha or not hmac.compare_digest(recorded_sha, computed_sha):
             errors.append(f"pack_sha256_mismatch:{pack_id}:expected={computed_sha},got={recorded_sha}")
             continue
@@ -924,12 +950,19 @@ def execute_transferred_packs(
     available: dict[str, dict[str, Any]] = {}
     for entry in sorted(resolved_store.iterdir(), key=lambda p: p.name):
         if entry.is_file() and entry.suffix == ".json":
-            pack = json.loads(entry.read_text(encoding="utf-8"))
+            try:
+                pack = json.loads(entry.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise CompoundingError(f"Failed to read SmartScript pack {entry}: {exc}") from exc
             if isinstance(pack, dict):
                 pid = _extract_pack_id(pack, fallback=entry.stem)
                 available[pid] = pack
         elif entry.is_dir() and (entry / "manifest.json").is_file():
-            pack = json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
+            manifest_path = entry / "manifest.json"
+            try:
+                pack = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise CompoundingError(f"Failed to read SmartScript pack {manifest_path}: {exc}") from exc
             if isinstance(pack, dict):
                 pid = _extract_pack_id(pack, fallback=entry.name)
                 available[pid] = pack
@@ -991,6 +1024,12 @@ def measure_compounding_delta(
     usd_per_1k_tokens: float = DEFAULT_USD_PER_1K_TOKENS,
 ) -> dict[str, Any]:
     """Compute compounding savings and speedup relative to ``baseline``."""
+    if not isinstance(baseline, Mapping):
+        raise CompoundingError(f"baseline must be a mapping, got {type(baseline).__name__}")
+    if not isinstance(execution_result, Mapping):
+        raise CompoundingError(
+            f"execution_result must be a mapping, got {type(execution_result).__name__}"
+        )
     safe_usd_rate = _require_finite_float(usd_per_1k_tokens, "usd_per_1k_tokens", default=DEFAULT_USD_PER_1K_TOKENS)
     executed_count = _require_non_negative_int(execution_result.get("executed_count", 0), "executed_count")
     zero_dollar_hits = _require_non_negative_int(execution_result.get("zero_dollar_hits", 0), "zero_dollar_hits")

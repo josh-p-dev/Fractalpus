@@ -651,6 +651,28 @@ def _run_post_retire_hooks(
     return result
 
 
+def _resolve_retire_target_level(args: argparse.Namespace) -> str:
+    """Best-effort lowercase level ('l0', 'l1', 'l2', 'l3', or '') for a single retire target."""
+    cid = str(getattr(args, "conversation_id", "") or "").strip()
+    if not cid:
+        pos = getattr(args, "positional_cids", None)
+        if isinstance(pos, Sequence) and not isinstance(pos, (str, bytes)) and len(pos) == 1:
+            cid = str(pos[0] or "").strip()
+    if not cid:
+        return ""
+    raw_root = getattr(args, "repo_root", None) or getattr(args, "repo", None)
+    raw_ops = getattr(args, "ops_dir", None)
+    raw_shifts = getattr(args, "shifts_dir", None)
+    repo_root = pathlib.Path(raw_root) if raw_root else pathlib.Path.cwd()
+    target_ops = pathlib.Path(raw_ops) if raw_ops else (repo_root / ".ops")
+    card = _load_retire_card(
+        cid,
+        target_ops=target_ops,
+        shifts_dir=pathlib.Path(raw_shifts) if raw_shifts else None,
+    )
+    return str(card.get("level") or "").strip().lower()
+
+
 def cmd_retire(args: argparse.Namespace) -> int:
     """Forward to CLI retire modes with dynamic ``resolve_org_bus`` lookup."""
     raw_root = getattr(args, "repo_root", None) or getattr(args, "repo", None)
@@ -663,6 +685,13 @@ def cmd_retire(args: argparse.Namespace) -> int:
         dry_run=bool(getattr(args, "dry_run", False)),
         emit_receipt=False,
     )
+    target_level = _resolve_retire_target_level(args)
+    if target_level == "l0":
+        # L0 -> L0 shift rotations MUST stay strictly non-recursive so active L1/L2/L3 trees survive.
+        args.recursive = False
+    elif target_level in {"l1", "l2"} and bool(getattr(args, "archive", True)):
+        # Retiring a completed L2 (or L1 Epic) sweeps IDLE/completed descendants cleanly.
+        args.recursive = True
     return run_cmd_retire(
         args,
         resolve_org_bus_fn=resolve_org_bus,

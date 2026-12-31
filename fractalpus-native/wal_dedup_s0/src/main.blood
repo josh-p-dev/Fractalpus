@@ -64,7 +64,7 @@ priv fn fnv1a_64_hex(event_id: str, payload: str) -> str {
     let i: u64 = 0u64
     while (i < bytes.len()) {
         h = h ^ bytes[i].to_u64()
-        h = h * prime
+        h = h.wrapping_mul(prime)
         i += 1u64
     }
     let out = std.bytes.Bytes.new()

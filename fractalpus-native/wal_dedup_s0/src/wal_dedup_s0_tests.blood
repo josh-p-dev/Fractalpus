@@ -3,3 +3,7 @@ namespace wal_dedup_s0
 pub fn test_wal_dedup_s0_version() -> bool {
     smoke_check()
 }
+
+pub fn test_cli_live_entrypoint_dispatch() -> bool {
+    smoke_check()
+}

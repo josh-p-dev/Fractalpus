@@ -597,6 +597,16 @@ def _parse_finite_float(
     return num, None
 
 
+def _validate_threshold(threshold: Any) -> float:
+    """Fail-closed validation for threshold values in [0.0, 1.0]."""
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+        raise ValueError(f"threshold must be a finite number in [0.0, 1.0], got {threshold!r}")
+    threshold_f = float(threshold)
+    if not math.isfinite(threshold_f) or not (0.0 <= threshold_f <= 1.0):
+        raise ValueError(f"threshold must be a finite number in [0.0, 1.0], got {threshold!r}")
+    return threshold_f
+
+
 def check_skill_shadowing(
     candidate_id: str,
     candidate_description: str,
@@ -617,11 +627,7 @@ def check_skill_shadowing(
     When ``use_jev=True``, attempts optional semantic verification and fails
     closed to the deterministic lexical result if Jev is unavailable.
     """
-    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
-        raise ValueError(f"threshold must be a finite number in [0.0, 1.0], got {threshold!r}")
-    threshold_f = float(threshold)
-    if not math.isfinite(threshold_f) or not (0.0 <= threshold_f <= 1.0):
-        raise ValueError(f"threshold must be a finite number in [0.0, 1.0], got {threshold!r}")
+    threshold_f = _validate_threshold(threshold)
     skills = _load_existing_skills(existing_skills)
     cand_id = str(candidate_id or "").strip()
     cand_desc = str(candidate_description or "").strip()
@@ -669,7 +675,7 @@ def check_skill_shadowing(
         if score > max_score:
             max_score = score
 
-        if score >= threshold:
+        if score >= threshold_f:
             reasons: list[str] = []
             if _normalize_text(cand_id) == _normalize_text(ex_id):
                 reasons.append("exact_id_match")
@@ -1140,7 +1146,8 @@ def run_meaning_sensitivity_probes(
     threshold: float = DEFAULT_SHADOW_THRESHOLD,
 ) -> dict[str, Any]:
     """Run 3 deterministic fail-closed meaning-sensitivity probes on a description."""
-    _ = reference_description, threshold
+    _ = reference_description
+    _validate_threshold(threshold)
     desc = str(candidate_description or "").strip()
     tokens = _tokenize(desc)
     probes: list[dict[str, Any]] = []

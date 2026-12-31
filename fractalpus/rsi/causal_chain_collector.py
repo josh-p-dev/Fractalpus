@@ -200,7 +200,7 @@ def _load_jsonl_records(path: Path) -> tuple[list[dict[str, Any]], int, str | No
     malformed = 0
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return [], 0, f"read_error:{exc.__class__.__name__}"
     for line in text.splitlines():
         stripped = line.strip()
@@ -384,7 +384,7 @@ def _within_window(
     )
     ts = _parse_utc(ts_raw)
     if ts is None:
-        return True
+        return False
     if window_start is not None and ts < window_start:
         return False
     return not (window_end is not None and ts > window_end)

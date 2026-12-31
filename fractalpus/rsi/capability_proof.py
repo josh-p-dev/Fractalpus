@@ -1504,10 +1504,30 @@ def verify_capability_certificate(
                 reasons.append(
                     f"[PC2-CERT-05] invalid certificate_type: expected {CERTIFICATE_TYPE!r}, got {cert_dict.get('certificate_type')!r}"
                 )
+            block_mode = cert_dict.get("block_mode")
+            if block_mode != fresh.block_mode:
+                reasons.append(
+                    f"[PC2-CERT-05] block_mode mismatch: expected {fresh.block_mode!r}, got {block_mode!r}"
+                )
             block_count = cert_dict.get("block_count")
             if isinstance(block_count, bool) or not isinstance(block_count, int) or block_count < 0:
                 reasons.append(
                     f"[PC2-CERT-05] block_count must be a non-negative int (not bool), got {block_count!r}"
+                )
+            elif block_count != fresh.block_count:
+                reasons.append(
+                    f"[PC2-CERT-05] block_count mismatch: expected {fresh.block_count!r}, got {block_count!r}"
+                )
+            declared_caps = cert_dict.get("declared_capabilities")
+            if not isinstance(declared_caps, (list, tuple)) or not all(
+                isinstance(c, str) for c in declared_caps
+            ):
+                reasons.append(
+                    f"[PC2-CERT-05] declared_capabilities must be a list/tuple of strings, got {type(declared_caps).__name__}"
+                )
+            elif sorted(set(declared_caps)) != list(fresh.declared_capabilities):
+                reasons.append(
+                    f"[PC2-CERT-05] declared_capabilities mismatch: expected {list(fresh.declared_capabilities)!r}, got {sorted(set(declared_caps))!r}"
                 )
             exit_code = cert_dict.get("exit_code")
             if isinstance(exit_code, bool) or exit_code != 0:
@@ -1524,11 +1544,17 @@ def verify_capability_certificate(
                     f"[PC2-CERT-05] verified=True certificate cannot contain {len(violations)} violation(s)"
                 )
             expected_cert_sha = cert_dict.get("certificate_sha256")
-            recomputed_cert_sha = compute_certificate_sha256(cert_dict)
-            if not expected_cert_sha or expected_cert_sha != recomputed_cert_sha:
+            try:
+                recomputed_cert_sha = compute_certificate_sha256(cert_dict)
+            except (TypeError, ValueError) as exc:
                 reasons.append(
-                    f"[PC2-CERT-01] certificate_sha256 mismatch: expected {expected_cert_sha!r}, got {recomputed_cert_sha!r}"
+                    f"[PC2-CERT-01] failed to compute certificate_sha256: {exc.__class__.__name__}: {exc}"
                 )
+            else:
+                if not expected_cert_sha or expected_cert_sha != recomputed_cert_sha:
+                    reasons.append(
+                        f"[PC2-CERT-01] certificate_sha256 mismatch: expected {expected_cert_sha!r}, got {recomputed_cert_sha!r}"
+                    )
             if cert_dict.get("evolve_block_sha256") != fresh.evolve_block_sha256:
                 reasons.append(
                     f"[PC2-CERT-02] evolve_block_sha256 mismatch: cert={cert_dict.get('evolve_block_sha256')!r}, actual={fresh.evolve_block_sha256!r}"

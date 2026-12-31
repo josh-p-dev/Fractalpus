@@ -12,6 +12,7 @@ Run a repo-grounded, unconstrained divergent ideation swarm that surfaces high-l
 - **Repo-Grounded Emergent Interview (Zero Static Menus):** Always inspect the live repository first and synthesize tailored questions dynamically via `fractalpus/skill_prefs/emergent_interview.py` (`inspect_project_context`, `generate_emergent_interview`, `render_ask_question_payload`, `build_parameterized_execution_spec`) paired with native `ask_question`. Never fall back to canned static menus.
 - **Unbounded Disjoint Parallelism (Zero Invented Caps):** Fan out all 5 divergent scout lenses concurrently (and sub-scouts if the problem spans multiple subsystems) bounded only by live OS headroom and read-only disjoint focus. Never invent arbitrary static cutoffs.
 - **Universal & Domain-Agnostic:** Works identically on compilers, web apps, data pipelines, CLIs, hardware/firmware, docs, or creative studios.
+- **Plain English by Default:** Present breakthroughs, trade-offs, and falsification criteria in crisp, friendly, plain human English. Never leak internal jargon (`cid=`, `slot=`, `conflict-cone`, `S0/S1/S2`, `MAST-tagged`, raw UUIDs, or internal hook names) in user replies unless the user explicitly asks for verbose or debug details.
 - **Evidence & Falsification:** Every proposed breakthrough must cite grounded repo context, concrete trade-offs, and explicit falsification criteria that would disprove it.
 
 ## Execution Protocol
@@ -47,3 +48,7 @@ End every session with concrete, clickable 1-tap next steps tailored to the user
 - Turn the winning breakthrough into a frozen, disjoint GitHub Epic & Sub-Issue roadmap: [mega-plan](slashCommand;mega-plan)
 - Launch parallel multi-agent execution immediately on a well-scoped breakthrough: [megaswarm](slashCommand;megaswarm)
 - Push the top idea even further into an unconstrained frontier-ambition wave: [ambitionmaxx](slashCommand;ambitionmaxx)
+
+## Advanced / Power-User Options
+- **Multi-Subsystem Sub-Scouts:** For large monorepos, fan out per-subsystem sub-scouts under each of the 5 lenses to surface cross-boundary synthesis opportunities.
+- **Custom Falsification Matrices:** Request a full side-by-side trade-off and falsification table across all 5 scouts before locking in a winning direction.

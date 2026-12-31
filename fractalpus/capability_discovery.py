@@ -3104,10 +3104,16 @@ def render_capability_compass(
 
     lines: list[str] = [
         f"[CAPABILITY COMPASS] ({languages})",
-        "Try: [guide](slashCommand;guide) | [pp](slashCommand;pp) | [pcp](slashCommand;pcp) @prompt:AmbitionMaxx | [ambitionmaxx](slashCommand;ambitionmaxx) | [megaswarm](slashCommand;megaswarm) | [brainstorm](slashCommand;brainstorm) | [mega-plan](slashCommand;mega-plan) | [anti-monkey-paw](slashCommand;anti-monkey-paw) | [fractalpus-feedback](slashCommand;fractalpus-feedback)",
-        f"Discovered: {len(skills)} skills, {len(presets)} presets, {len(smartscripts)} smartscripts, {len(cli_commands)} CLI cmds.",
+        "Start here: [guide](slashCommand;guide) | [status](slashCommand;status) | [brainstorm](slashCommand;brainstorm) | [mega-plan](slashCommand;mega-plan) | [megaswarm](slashCommand;megaswarm) | [ship](slashCommand;ship)",
+        f"Available: {len(skills)} skills, {len(presets)} presets, {len(smartscripts)} smartscripts, {len(cli_commands)} CLI commands.",
     ]
 
+    if untapped:
+        top_untapped = " | ".join(
+            str(u["launch_command"]) for u in untapped[:4] if isinstance(u, Mapping) and u.get("launch_command")
+        )
+        if top_untapped:
+            lines.append(f"Try next: {top_untapped}")
     if skills:
         top_skills = ", ".join(str(s["name"]) for s in skills[:6] if isinstance(s, Mapping) and s.get("name"))
         if top_skills:
@@ -3116,12 +3122,6 @@ def render_capability_compass(
         top_presets = ", ".join(str(p["name"]) for p in presets[:5] if isinstance(p, Mapping) and p.get("name"))
         if top_presets:
             lines.append(f"Presets: {top_presets}" + (f" (+{len(presets) - 5} more)" if len(presets) > 5 else ""))
-    if untapped:
-        top_untapped = ", ".join(
-            str(u["launch_command"]) for u in untapped[:4] if isinstance(u, Mapping) and u.get("launch_command")
-        )
-        if top_untapped:
-            lines.append(f"Untapped: {top_untapped}")
 
     out_lines: list[str] = []
     for line in lines:

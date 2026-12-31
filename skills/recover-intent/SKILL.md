@@ -35,11 +35,12 @@ Mine repo-scoped prompt history from local coding tools (Antigravity, Claude Cod
 
 ## Safety & Privacy Rules
 
-1. **Local Private Storage Only:** Raw prompt history lives exclusively in `.ops/intent_archaeology/`, excluded via `.git/info/exclude` (never dirtying tracked `.gitignore`). `git check-ignore -q .ops/intent_archaeology/prompts_corpus.jsonl` must pass before any raw write.
-2. **Pre-Storage Scrubbing:** API keys, tokens, PEM blocks, passwords, and home-directory paths are scrubbed before storage.
-3. **Public Airgap Gate:** `verify_public_plan_airgap` must pass before emitting shareable plans, opening PRs, or creating GitHub issues — zero raw prompts, secrets, or local paths leave the machine.
-4. **Full Coverage:** Reads the full repo-scoped corpus (`records_read == total_records`, `truncated_bytes == 0`) with no arbitrary slicing or skimming.
-5. **Code Truth Over Prose:** Every verdict requires concrete `file:line` or test/live evidence — never rely on README claims or mock-only tests alone.
+1. **Plain English by Default:** Present recovered goals, gaps, and recurring friction in crisp, friendly, plain human English. Never leak internal jargon (`cid=`, `slot=`, `conflict-cone`, `S0/S1/S2`, `MAST-tagged`, raw UUIDs, or internal hook names) in user replies unless the user explicitly asks for verbose or debug details.
+2. **Local Private Storage Only:** Raw prompt history lives exclusively in `.ops/intent_archaeology/`, excluded via `.git/info/exclude` (never dirtying tracked `.gitignore`). `git check-ignore -q .ops/intent_archaeology/prompts_corpus.jsonl` must pass before any raw write.
+3. **Pre-Storage Scrubbing:** API keys, tokens, PEM blocks, passwords, and home-directory paths are scrubbed before storage.
+4. **Public Airgap Gate:** `verify_public_plan_airgap` must pass before emitting shareable plans, opening PRs, or creating GitHub issues — zero raw prompts, secrets, or local paths leave the machine.
+5. **Full Coverage:** Reads the full repo-scoped corpus (`records_read == total_records`, `truncated_bytes == 0`) with no arbitrary slicing or skimming.
+6. **Code Truth Over Prose:** Every verdict requires concrete `file:line` or test/live evidence — never rely on README claims or mock-only tests alone.
 
 ## Workflow
 
@@ -113,3 +114,7 @@ Offer only the next steps relevant to the gap report using native auto-invoke sy
 - [anti-monkey-paw](slashCommand;anti-monkey-paw) — Verify that `HOLLOWED_OUT` items aren't masked by reward-hacking or silent mocks.
 - [smartscripts](slashCommand;smartscripts) — Package fixes for `REPEATED_FRICTION` loops into reusable deterministic SmartScripts.
 - [ghost-hands](slashCommand;ghost-hands) — Run live browser or desktop verification on recovered interactive user flows.
+
+## Advanced / Power-User Options
+- **Synthesis Model Routing:** When OpenRouter is configured, `--mode s2` (or `--mode auto`) uses `deepseek/deepseek-v4.1-flash-1214:floor` with `provider.sort="price"` and no artificial `max_tokens` cap. Subtle ambiguities can also use hosted `jev-1.16.0` (paid HTTPS API, never local-only).
+- **Epistemic Tablets & SmartScripts:** Run `fractalpus epistemic tablets --json` to inspect distilled project tablets, or `fractalpus smartscripts list --json` to map repeated friction points onto reusable workflows.

@@ -53,12 +53,16 @@ If a command is unavailable (for example, `gh` not authenticated or `fractalpus`
 
 ## How to Report
 
-Present a crisp, scannable summary with these four sections — keep it concise and free of internal jargon:
+Present a crisp, scannable summary with these four sections — keep it in plain human English and never leak internal jargon (`cid=`, `slot=`, `conflict-cone`, `S0/S1/S2`, `MAST-tagged`, raw UUIDs, or internal hook names) unless the user explicitly asks for verbose or debug details:
 
 1. **Overall Health** — Pass/warn/fail from `fractalpus status` and `fractalpus doctor`, current installed version, and whether any background daemon (`fractalpus autopilot status`) is running or idle.
 2. **Active Work** — Current branch, uncommitted changes from `git status`, active worktrees, and open PRs (number, title, draft/CI state if visible).
 3. **Blockers** — Any failing checks, stale daemon lock, missing auth/CLI tools, merge conflicts, or version drift. Say "None" if clear.
 4. **Disk & Worktree Hygiene** — Free disk space (flag if below 10 GB), count of extra worktrees, and whether any old worktrees look ready to clean up (recommend `git worktree remove <path>` — never delete them automatically during [status](slashCommand;status)).
+
+## Advanced / Power-User Options
+- **Verbose / Debug Diagnostics:** Add `--json` to `fractalpus status` or `fractalpus doctor`, or run `python -B -m fractalpus.cli <command>` if `fractalpus` is not on `PATH`.
+- **Customize Saved Defaults:** Re-run `fractalpus skill-config set status --scope repo --mark-onboarded --json-patch '<json>'` to switch your default view between the 4-section dashboard, a one-liner, or deep worktree diagnostics.
 
 ## 1-Tap Contextual Handoffs
 Offer only the next steps relevant to what the dashboard surfaced using native auto-invoke syntax:

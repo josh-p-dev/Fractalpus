@@ -56,6 +56,11 @@ Offer only the next steps relevant to the outcome using native auto-invoke synta
 - [fractalpus-feedback](slashCommand;fractalpus-feedback) — Capture local-only delivery friction or workflow improvement notes.
 
 ## Guardrails
+- **Plain English by Default:** Keep PR summaries, status updates, and user replies in crisp, friendly, plain human English. Never leak internal jargon (`cid=`, `slot=`, `conflict-cone`, `S0/S1/S2`, `MAST-tagged`, raw UUIDs, or internal hook names) unless the user explicitly asks for verbose or debug details.
 - **Honesty Ladder:** Attach exact command receipts to every verification claim and label `unit_verified` vs `live_verified` accurately.
 - **No static menus or arbitrary cutoffs:** Every interview option and check is grounded in live context from `emergent_interview.py`.
 - **Zero secrets or machine-local paths:** Keep all PR notes, commands, and receipts portable and clean.
+
+## Advanced / Power-User Options
+- **Strict Peer-Review Presets:** Pair Step 3B with `@prompt:StrictVerifier` or a cross-family reviewer when shipping high-risk security, auth, or migration diffs.
+- **Merge-Train & Micro-Release Automation:** Combine [ship](slashCommand;ship) with `fractalpus train run` for multi-PR waves, or opt into automated micro-release tagging and live release receipts during the emergent interview.

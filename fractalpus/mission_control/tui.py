@@ -220,10 +220,13 @@ _TICKET_NUM_RE = re.compile(r"#\d+\b")
 _WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s,;)]+")
 _UNIX_PATH_RE = re.compile(r"/(?:Users|home|tmp|var|opt)/[^\s,;)]+")
 _SITE_PKG_RE = re.compile(r"\S*site-packages\S*", re.IGNORECASE)
+_INTERNAL_KV_RE = re.compile(r"\b(?:cid|slot)=[^\s,;)]+", re.IGNORECASE)
+_INTERNAL_PHRASES_RE = re.compile(r"\b(?:conflict[-_ ]?cone|MAST[-_ ]?tagged)\b", re.IGNORECASE)
 _INTERNAL_FIELDS_RE = re.compile(
     r"\b(?:plugin_root|schema_version|legacy_org_config|tick_latency_ms)\b"
 )
 _INTERNAL_ACRONYMS_RE = re.compile(r"\b(?:CID|PCP|BAI|MAST|S0|S1|S2)\b")
+_EMPTY_PARENS_RE = re.compile(r"\(\s*\)")
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 
 
@@ -231,6 +234,8 @@ def _sanitize_plain_english(text: str) -> str:
     """Strip internal IDs, acronyms, ticket soup, and filesystem paths."""
     cleaned = str(text or "")
     cleaned = _UUID_RE.sub("", cleaned)
+    cleaned = _INTERNAL_KV_RE.sub("", cleaned)
+    cleaned = _INTERNAL_PHRASES_RE.sub("", cleaned)
     cleaned = _LANE_TAG_RE.sub("", cleaned)
     cleaned = _SLOT_TOKEN_RE.sub("", cleaned)
     cleaned = _TICKET_NUM_RE.sub("", cleaned)
@@ -239,6 +244,7 @@ def _sanitize_plain_english(text: str) -> str:
     cleaned = _SITE_PKG_RE.sub("", cleaned)
     cleaned = _INTERNAL_FIELDS_RE.sub("", cleaned)
     cleaned = _INTERNAL_ACRONYMS_RE.sub("", cleaned)
+    cleaned = _EMPTY_PARENS_RE.sub("", cleaned)
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
     return cleaned
 
@@ -255,11 +261,25 @@ def render_plain_snapshot(summary: dict[str, Any], *, use_color: bool = False) -
         lines.append(title)
     lines.append(_paint("-" * 60, _CYAN, use_color=use_color))
 
+    health_sec = summary.get("autopilot_health") or {}
+    health_raw = _sanitize_plain_english(
+        str(health_sec.get("summary") or "") if isinstance(health_sec, dict) else ""
+    )
+    low_health = health_raw.lower()
+    if any(tok in low_health for tok in ("stuck", "error", "fail", "blocked", "degraded")):
+        verdict = "Attention needed — check the details below."
+    elif health_raw and "idle" not in low_health:
+        verdict = "Healthy — work is moving smoothly."
+    else:
+        verdict = "Ready — no blockers detected."
+    lines.append(f"{_paint('Health Verdict', f'{_BOLD}{_CYAN}', use_color=use_color)}")
+    lines.append(f"  {verdict}")
+
     sections = (
         ("Backlog Runway", summary.get("backlog_runway") or {}, "No local backlog summary recorded yet."),
         ("Active Waves", summary.get("active_waves") or {}, "No active work waves recorded locally."),
         ("Release Train", summary.get("release_train") or {}, "No release train state recorded yet."),
-        ("Autopilot Health", summary.get("autopilot_health") or {}, "Idle (no heartbeat recorded yet)."),
+        ("Autopilot Health", health_sec, "Idle (no heartbeat recorded yet)."),
         ("Cost & Savings ROI", summary.get("cost_savings_roi") or {}, "No cost receipts recorded yet (local checks run at $0)."),
     )
     for label, section, fallback in sections:
@@ -268,6 +288,9 @@ def render_plain_snapshot(summary: dict[str, Any], *, use_color: bool = False) -
         safe_text = _sanitize_plain_english(raw_text) or fallback
         lines.append(f"{heading}")
         lines.append(f"  {safe_text}")
+
+    lines.append(f"{_paint('Next Step', f'{_BOLD}{_CYAN}', use_color=use_color)}")
+    lines.append("  Run fractalpus status --tree for lane details or fractalpus doctor to verify setup.")
 
     return "\n".join(lines) + "\n"
 

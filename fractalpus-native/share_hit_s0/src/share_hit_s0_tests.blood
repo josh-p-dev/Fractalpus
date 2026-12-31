@@ -30,3 +30,7 @@ test "score_share_hit_behavioral" {
     assert !res.coherency_verified
     assert res.bytes_saved == 700i64
 }
+
+pub fn test_share_hit_s0_live_entrypoint() -> u8 needs { std.sys.Stdio } {
+    share_hit_s0.run_cli_args(["--version"])
+}

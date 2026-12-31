@@ -1,20 +1,24 @@
 """depot://org/self-cleaning-lease — Zero-zombie lease lifecycle & shift-card archive engine."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import json
+import logging
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import threading
 import time
+import uuid
+from collections.abc import Callable, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+_LOGGER = logging.getLogger(__name__)
 
 _PROCESS_LOCKS_GUARD = threading.Lock()
 _PROCESS_LOCKS: dict[str, threading.RLock] = {}
@@ -110,6 +114,64 @@ def _read_json_dict(path: Path) -> dict[str, Any] | None:
     return raw if isinstance(raw, dict) else None
 
 
+def _read_lock_token(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _try_reclaim_stale_lock(lock_file: Path, stale_seconds: float) -> bool:
+    """Safely reclaim a stale lockfile using a sidecar guard and identity/token re-check."""
+    try:
+        st_before = lock_file.stat()
+    except OSError:
+        return False
+    if (time.time() - st_before.st_mtime) <= stale_seconds:
+        return False
+    initial_token = _read_lock_token(lock_file)
+    if initial_token is None:
+        return False
+
+    reclaim_file = lock_file.with_name(f"{lock_file.name}.reclaim")
+    reclaim_token = f"{os.getpid()}:{uuid.uuid4().hex}:{time.time():.6f}\n"
+    try:
+        rfd = os.open(str(reclaim_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        try:
+            os.write(rfd, reclaim_token.encode("utf-8"))
+        finally:
+            os.close(rfd)
+    except FileExistsError:
+        return False
+    except OSError as exc:
+        _LOGGER.warning("Failed to create reclaim guard %s: %s", reclaim_file, exc)
+        return False
+
+    try:
+        try:
+            st_after = lock_file.stat()
+        except OSError:
+            return False
+        if (time.time() - st_after.st_mtime) <= stale_seconds:
+            return False
+        if (st_after.st_ino, st_after.st_dev) != (st_before.st_ino, st_before.st_dev):
+            return False
+        current_token = _read_lock_token(lock_file)
+        if current_token != initial_token:
+            return False
+        _safe_unlink(lock_file)
+        return True
+    except OSError as exc:
+        _LOGGER.warning("Failed to reclaim stale lock %s: %s", lock_file, exc)
+        return False
+    finally:
+        if _read_lock_token(reclaim_file) == reclaim_token:
+            try:
+                _safe_unlink(reclaim_file)
+            except OSError as exc:
+                _LOGGER.warning("Failed to release reclaim guard %s: %s", reclaim_file, exc)
+
+
 @contextmanager
 def _ledger_lock(ops_dir: Path):
     """Reentrant in-process + cross-process atomic lockfile for the lease ledger."""
@@ -124,26 +186,24 @@ def _ledger_lock(ops_dir: Path):
     with proc_lock:
         current_depth = depths.get(key, 0)
         acquired_file = False
+        lock_token: str | None = None
         if current_depth == 0:
             lock_file.parent.mkdir(parents=True, exist_ok=True)
             deadline = time.monotonic() + 5.0
             while True:
+                candidate_token = f"{os.getpid()}:{uuid.uuid4().hex}:{time.time():.6f}\n"
                 try:
                     fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                     try:
-                        os.write(fd, f"{os.getpid()}:{time.time():.3f}\n".encode("utf-8"))
+                        os.write(fd, candidate_token.encode("utf-8"))
                     finally:
                         os.close(fd)
                     acquired_file = True
+                    lock_token = candidate_token
                     break
                 except FileExistsError:
-                    try:
-                        age = time.time() - lock_file.stat().st_mtime
-                        if age > _LOCK_STALE_SECONDS:
-                            _safe_unlink(lock_file)
-                            continue
-                    except OSError:
-                        pass
+                    if _try_reclaim_stale_lock(lock_file, _LOCK_STALE_SECONDS):
+                        continue
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"Timed out acquiring lease ledger lock: {lock_file}")
                     time.sleep(0.01)
@@ -152,11 +212,11 @@ def _ledger_lock(ops_dir: Path):
             yield
         finally:
             depths[key] = max(0, depths.get(key, 1) - 1)
-            if acquired_file:
+            if acquired_file and lock_token is not None and _read_lock_token(lock_file) == lock_token:
                 try:
                     _safe_unlink(lock_file)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _LOGGER.warning("Failed to release lease ledger lock %s: %s", lock_file, exc)
 
 
 def _sanitize_cid(cid: str) -> str:
@@ -356,7 +416,11 @@ class LeaseRecord:
                 if s and s not in children:
                     children.append(s)
         issue_raw = data.get("issue_number")
-        issue_num = int(issue_raw) if isinstance(issue_raw, int) else None
+        issue_num = (
+            int(issue_raw)
+            if isinstance(issue_raw, int) and not isinstance(issue_raw, bool)
+            else None
+        )
         return cls(
             cid=str(data.get("cid") or "").strip(),
             parent_cid=str(data["parent_cid"]).strip() if data.get("parent_cid") else None,

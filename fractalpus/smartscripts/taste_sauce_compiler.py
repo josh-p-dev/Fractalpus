@@ -16,13 +16,14 @@ Satisfies ``run_perturbation_suite`` (SS-09..SS-11) via injectable ``judge_fn``.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import math
-from pathlib import Path
 import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from fractalpus.eval.consequential_perturbation import (
@@ -31,6 +32,13 @@ from fractalpus.eval.consequential_perturbation import (
     build_flattening_realm_pack,
     evaluate_flattening_realm,
 )
+
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except ModuleNotFoundError:
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
+
+logger = logging.getLogger(__name__)
 
 Decision = Literal["act", "escalate", "hold"]
 StepClass = Literal["prep_s0", "taste_checkpoint"]
@@ -253,9 +261,12 @@ def _normalize_noul_entry(raw_entry: Any) -> Any:
     is_prob_field = False
     if isinstance(val, Mapping):
         for pkey in (*_PROBABILITY_KEYS, "confidence"):
-            if pkey in val and val[pkey] is not None:
-                if _parse_unit_probability(val[pkey]) is None:
-                    return "cannot-tell"
+            if (
+                pkey in val
+                and val[pkey] is not None
+                and _parse_unit_probability(val[pkey]) is None
+            ):
+                return "cannot-tell"
         extracted: Any = None
         found = False
         for key in ("noul", "probability", "score", "p", "value", "verdict", "answer"):
@@ -335,9 +346,7 @@ def _has_explicit_judgment_marker(step: Mapping[str, Any]) -> bool:
 
     if _SHELL_CHAIN_RE.search(cmd):
         return True
-    if _JUDGMENT_KEYWORDS_RE.search(combined):
-        return True
-    return False
+    return bool(_JUDGMENT_KEYWORDS_RE.search(combined))
 
 
 def _evaluate_offline_s0_step(
@@ -624,7 +633,7 @@ def classify_step_via_jev_s1(
             s1_decision = ask_s1_pack(
                 state,
                 wire_questions,
-                model="jev-1.16.0",
+                model=MODEL_SLUG_JEV_1_16_0,
                 caller_scope="fractalpus.smartscripts.taste_sauce_compiler",
                 ask_pack_fn=ask_pack_fn,
             )
@@ -804,8 +813,8 @@ def _emit_provenance(
             taste_checkpoint_count=taste_checkpoint_count,
             classification_sources=classification_sources,
         )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Skipping provenance decision emit for %s: %s", traj_id, exc)
 
 
 def compile_taste_sauce_trajectory(
@@ -830,8 +839,21 @@ def compile_taste_sauce_trajectory(
     rulings = _redact_value(
         [raw_rulings] if isinstance(raw_rulings, (str, bytes)) else list(raw_rulings)
     )
-    raw_steps = trajectory.get("steps") or []
-    steps = [s for s in raw_steps if isinstance(s, Mapping)]
+    raw_steps = trajectory.get("steps")
+    steps_invalid = False
+    dropped_steps_count = 0
+    if raw_steps is None:
+        steps: list[Mapping[str, Any]] = []
+    elif not isinstance(raw_steps, Sequence) or isinstance(raw_steps, (str, bytes, Mapping)):
+        steps = []
+        steps_invalid = True
+    else:
+        steps = []
+        for s in raw_steps:
+            if isinstance(s, Mapping):
+                steps.append(s)
+            else:
+                dropped_steps_count += 1
 
     prep_steps: list[dict[str, Any]] = []
     taste_checkpoints: list[dict[str, Any]] = []
@@ -916,8 +938,14 @@ def compile_taste_sauce_trajectory(
         json.dumps(compiled_dag, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
 
-    if judge_fn is None:
+    if steps_invalid:
         decision: Decision = "escalate"
+        reason = "invalid_trajectory_steps"
+    elif dropped_steps_count > 0:
+        decision = "escalate"
+        reason = f"malformed_step_entries:{dropped_steps_count}"
+    elif judge_fn is None:
+        decision = "escalate"
         reason = "no_judge_fail_closed"
     else:
         judge_payload = {
@@ -1021,8 +1049,14 @@ def scan_and_compile_taste_sauce(
     """Scan repeated multi-step trajectories and compile decision-preserving SmartScripts."""
     ops_path = Path(ops_dir)
     loaded: list[Mapping[str, Any]] = []
+    skipped_malformed_lines = 0
+    read_errors: list[str] = []
     if trajectories is not None:
-        loaded.extend(trajectories)
+        for traj in trajectories:
+            if isinstance(traj, Mapping):
+                loaded.append(traj)
+            else:
+                skipped_malformed_lines += 1
     else:
         candidates: list[Path] = []
         if traces_path is not None:
@@ -1041,10 +1075,14 @@ def scan_and_compile_taste_sauce(
                         try:
                             parsed = json.loads(raw)
                         except (json.JSONDecodeError, ValueError):
+                            skipped_malformed_lines += 1
                             continue
                         if isinstance(parsed, dict) and isinstance(parsed.get("steps"), list):
                             loaded.append(parsed)
-            except OSError:
+                        else:
+                            skipped_malformed_lines += 1
+            except OSError as exc:
+                read_errors.append(f"{p}:{type(exc).__name__}")
                 continue
 
     compiled = [
@@ -1056,6 +1094,8 @@ def scan_and_compile_taste_sauce(
     return {
         "trajectories_scanned": len(loaded),
         "compiled_count": len(compiled),
+        "skipped_malformed_lines": skipped_malformed_lines,
+        "read_errors": read_errors,
         "total_prep_s0_steps": total_prep,
         "total_taste_checkpoints": total_taste,
         "decision_counts": {

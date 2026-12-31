@@ -15,6 +15,7 @@ Covers three operational failure families:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -348,6 +349,19 @@ _MONOTONIC_PROGRESS_FIELDS: tuple[str, ...] = (
 )
 
 
+def _cooldown_active(last_ts: Any, now: float, cooldown_sec: float) -> bool:
+    """Return True when a cooldown timestamp is active, without freezing on backward clock skew."""
+    try:
+        last_f = float(last_ts or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(last_f) or last_f <= 0.0:
+        return False
+    if now < last_f:
+        return False
+    return (now - last_f) < cooldown_sec
+
+
 def _extract_monotonic_progress_snapshot(card: dict[str, Any]) -> dict[str, float]:
     """Extract numeric monotonic progress signals from a lane card."""
     snapshot: dict[str, float] = {}
@@ -631,8 +645,16 @@ class StuckSwarmDetector:
             lane_state.pop("last_escalated_at", None)
             return True
 
-        last_progress_at = float(lane_state.get("last_progress_at", 0.0) or 0.0)
-        return bool(last_progress_at > 0.0 and (now - last_progress_at) <= self.nudge_threshold_sec)
+        try:
+            last_progress_at = float(lane_state.get("last_progress_at", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(last_progress_at) or last_progress_at <= 0.0:
+            return False
+        if now < last_progress_at:
+            lane_state["last_progress_at"] = now
+            return True
+        return (now - last_progress_at) <= self.nudge_threshold_sec
 
     def _sweep_stalled_lanes(
         self,
@@ -689,8 +711,7 @@ class StuckSwarmDetector:
             }
 
             if idle_age > self.escalate_threshold_sec:
-                last_esc = float(lane_state.get("last_escalated_at", 0.0) or 0.0)
-                if last_esc > 0.0 and (now - last_esc) < self.escalate_cooldown_sec:
+                if _cooldown_active(lane_state.get("last_escalated_at"), now, self.escalate_cooldown_sec):
                     continue
                 parent_cid = str(
                     card.get("parent_cid") or card.get("parent_conversation_id") or ""
@@ -719,8 +740,7 @@ class StuckSwarmDetector:
                 )
                 continue
 
-            last_nudge = float(lane_state.get("last_nudged_at", 0.0) or 0.0)
-            if last_nudge > 0.0 and (now - last_nudge) < self.nudge_cooldown_sec:
+            if _cooldown_active(lane_state.get("last_nudged_at"), now, self.nudge_cooldown_sec):
                 continue
             nudge_count += 1
             payload["nudge_count"] = nudge_count
@@ -750,8 +770,7 @@ class StuckSwarmDetector:
         now: float,
     ) -> dict[str, Any] | None:
         cos_alerts: dict[str, Any] = state["cos_alerts"]
-        last_sent = float(cos_alerts.get(trigger_key, 0.0) or 0.0)
-        if last_sent > 0.0 and (now - last_sent) < self.cos_alert_cooldown_sec:
+        if _cooldown_active(cos_alerts.get(trigger_key), now, self.cos_alert_cooldown_sec):
             return None
 
         full_payload = {
@@ -844,6 +863,13 @@ class StuckSwarmDetector:
                 continue
             worktree = card_worktree(card)
             if self._has_active_process(worktree):
+                continue
+
+            lane_state = state["lanes"].setdefault(cid, {})
+            if not isinstance(lane_state, dict):
+                lane_state = {}
+                state["lanes"][cid] = lane_state
+            if self._has_monotonic_progress(card, lane_state, now):
                 continue
 
             idle_age = _extract_idle_age_sec(card, now)

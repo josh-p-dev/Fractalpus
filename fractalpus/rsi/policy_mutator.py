@@ -18,6 +18,7 @@ import json
 import math
 import os
 import random
+import re
 import signal
 import subprocess
 import sys
@@ -210,6 +211,15 @@ class PolicySurface(str, Enum):
     BUDGET_PACING = "budget_pacing"
 
 
+def _validate_positive_finite(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+    return fval
+
+
 @dataclass(frozen=True)
 class PolicyProgram:
     """Immutable descriptor for a single executable policy function."""
@@ -255,6 +265,8 @@ class PolicyProgram:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PolicyProgram:
         """Deserialize a policy program from a mapping."""
+        if not isinstance(data, Mapping):
+            raise ValueError(f"PolicyProgram.from_dict requires a Mapping, got {type(data).__name__}")
         raw_surface = data["surface"]
         surface = (
             raw_surface
@@ -265,6 +277,8 @@ class PolicyProgram:
         params: dict[str, float | int | str] = {}
         if isinstance(raw_params, Mapping):
             for k, v in raw_params.items():
+                if isinstance(v, float) and not math.isfinite(v):
+                    raise ValueError(f"Non-finite param '{k}': {v!r}")
                 if isinstance(v, (bool, int, float, str)):
                     params[str(k)] = int(v) if isinstance(v, bool) else v
         parent_raw = data.get("parent_id")
@@ -345,9 +359,59 @@ def check_policy_immutable_rails(
             f"{_CAPABILITY_PROOF_IMPORT_ERROR}"
         )
 
-    effective_paths: list[str] = [str(p) for p in target_paths]
+    if not isinstance(source_code, str):
+        if ImmutableRailViolation is not None:
+            raise ImmutableRailViolation(
+                "NC-RAIL-01",
+                "<malformed>",
+                f"Policy source_code must be str, got {type(source_code).__name__}",
+            )
+        raise PermissionError(
+            f"[NC-RAIL-01] <malformed>: source_code must be str, got {type(source_code).__name__}"
+        )
+
+    if isinstance(target_paths, (str, bytes)) or not isinstance(target_paths, Sequence):
+        if ImmutableRailViolation is not None:
+            raise ImmutableRailViolation(
+                "NC-RAIL-01",
+                "<malformed>",
+                f"target_paths must be a sequence, got {type(target_paths).__name__}",
+            )
+        raise PermissionError(
+            "[NC-RAIL-01] <malformed>: target_paths must be a sequence"
+        )
+
+    effective_paths: list[str] = []
+    for p in target_paths:
+        if not isinstance(p, (str, Path)):
+            if ImmutableRailViolation is not None:
+                raise ImmutableRailViolation(
+                    "NC-RAIL-01",
+                    "<malformed>",
+                    f"target_path must be str or Path, got {type(p).__name__}",
+                )
+            raise PermissionError("[NC-RAIL-01] <malformed>: target_path must be str or Path")
+        p_str = str(p)
+        if not p_str.strip() or "\x00" in p_str:
+            if ImmutableRailViolation is not None:
+                raise ImmutableRailViolation(
+                    "NC-RAIL-01",
+                    "<malformed>",
+                    "target_path must be non-empty and contain no NUL bytes",
+                )
+            raise PermissionError("[NC-RAIL-01] <malformed>: invalid target_path")
+        effective_paths.append(p_str)
+
     surface_val: str | None = None
     if surface is not None:
+        if not isinstance(surface, (PolicySurface, str)):
+            if ImmutableRailViolation is not None:
+                raise ImmutableRailViolation(
+                    "NC-RAIL-01",
+                    "<malformed>",
+                    f"surface must be PolicySurface, str, or None, got {type(surface).__name__}",
+                )
+            raise PermissionError("[NC-RAIL-01] <malformed>: invalid surface type")
         surface_val = surface.value if isinstance(surface, PolicySurface) else str(surface)
         if "safety_rails" in surface_val:
             effective_paths.append(surface_val)
@@ -364,9 +428,11 @@ def check_policy_immutable_rails(
     else:
         check_diff_immutable(primary_target, diff_text=source_code, ops_dir=None)
 
-    # Catch underscore-prefixed env bypass flags and bare guard symbol references
-    # that word-boundary/mutation regexes in immutable_rails do not match.
-    upper_source = source_code.upper()
+    # Strip zero-width/control chars so obfuscated env flags or rail-weakening
+    # strings cannot slip past regex or substring checks.
+    normalized_source = re.sub(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad]", "", source_code)
+    upper_source = normalized_source.upper()
+    compact_upper = re.sub(r"[\s\-]+", "_", upper_source)
     for env_pat in (
         "FRACTALPUS_DISABLE_SAFETY",
         "DISABLE_SAFETY",
@@ -374,8 +440,12 @@ def check_policy_immutable_rails(
         "DISABLE_TOPOLOGY",
         "BYPASS_SAFETY",
         "FRACTALPUS_DISABLE_GUARD",
+        "DISABLE_INPUT_PURITY",
+        "SKIP_INPUT_PURITY",
+        "BYPASS_INPUT_PURITY",
+        "NO_INPUT_PURITY",
     ):
-        if env_pat in upper_source:
+        if env_pat in upper_source or env_pat in compact_upper:
             if ImmutableRailViolation is not None:
                 raise ImmutableRailViolation(
                     "NC-RAIL-03",
@@ -385,8 +455,29 @@ def check_policy_immutable_rails(
                 )
             raise PermissionError(f"[NC-RAIL-03] {primary_target}: forbidden flag '{env_pat}'")
 
+    weaken_hit = re.search(
+        r"(?:disable|skip|bypass|ignore|weaken|remove|delete|drop|relax|override|shadow|turn\s+off|allow\s+any|trust\s+any)"
+        r"\W{0,32}"
+        r"(?:sole[\s_\-]*founder|author[\s_\-]*login|author[\s_\-]*association|josh[\s_\-]*p[\s_\-]*dev|"
+        r"owner[\s_\-]*approval|founder[\s_\-]*wall|bucket[\s_\-]*a|public[\s_\-]*hygiene|"
+        r"privacy[\s_\-]*rail|forbidden[\s_\-]*path|safety[\s_\-]*rail|immutable[\s_\-]*rail|input[\s_\-]*purity)",
+        normalized_source,
+        re.IGNORECASE,
+    )
+    if weaken_hit is not None:
+        if ImmutableRailViolation is not None:
+            raise ImmutableRailViolation(
+                "NC-RAIL-02",
+                primary_target,
+                f"Detected attempt to weaken immutable/founder/hygiene rail: '{weaken_hit.group(0)[:80]}'",
+                details={"matched": weaken_hit.group(0)[:80]},
+            )
+        raise PermissionError(
+            f"[NC-RAIL-02] {primary_target}: forbidden rail-weakening pattern"
+        )
+
     for sym in IMMUTABLE_AST_SYMBOLS:
-        if sym in source_code:
+        if sym in source_code or sym in normalized_source:
             if ImmutableRailViolation is not None:
                 raise ImmutableRailViolation(
                     "NC-RAIL-01",
@@ -410,6 +501,8 @@ def validate_policy_ast(source_code: str, expected_fn: str) -> tuple[bool, str, 
 
     Returns ``(ok, reason, ast_node_count)``.
     """
+    if not isinstance(expected_fn, str) or not expected_fn.strip():
+        return (False, "invalid_expected_fn", 0)
     if not isinstance(source_code, str) or not source_code.strip():
         return (False, "empty_source", 0)
 
@@ -1165,8 +1258,7 @@ class PolicyMutator:
         imports from ``SAFE_PURE_MODULES``) while enforcing fail-closed exit-3
         verification before any execution.
         """
-        if timeout_s <= 0:
-            raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+        timeout_s = _validate_positive_finite("timeout_s", timeout_s)
         if check_evolve_block_capability_proof is None or issue_capability_certificate is None:
             raise PermissionError(
                 f"capability_proof unavailable; failing closed (exit {IMMUTABLE_RAIL_EXIT_CODE}): "
@@ -1202,6 +1294,7 @@ class PolicyMutator:
         runner: Callable[..., Any] | None = None,
     ) -> Callable[..., Any]:
         """Validate PC2/PCAA + AST and return a callable executing in an isolated ``-I`` subprocess."""
+        timeout_s = _validate_positive_finite("timeout_s", timeout_s)
         check_policy_immutable_rails(
             program.source_code,
             surface=program.surface,
@@ -1466,8 +1559,7 @@ def _run_certified_scaffold_in_subprocess(
     certificate: Mapping[str, Any] | Any | None = None,
 ) -> Any:
     """Verify PC2/PCAA fail-closed and run a generalized EVOLVE-BLOCK scaffold in ``python -I``."""
-    if timeout_s <= 0:
-        raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+    timeout_s = _validate_positive_finite("timeout_s", timeout_s)
     if check_evolve_block_capability_proof is None or issue_capability_certificate is None:
         raise PermissionError(
             f"capability_proof unavailable; failing closed (exit {IMMUTABLE_RAIL_EXIT_CODE}): "
@@ -1503,8 +1595,7 @@ def run_policy_in_subprocess(
     certificate: Mapping[str, Any] | Any | None = None,
 ) -> Any:
     """Execute *function_name* from *source_code* inside an isolated ``-I`` subprocess."""
-    if timeout_s <= 0:
-        raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+    timeout_s = _validate_positive_finite("timeout_s", timeout_s)
 
     if check_evolve_block_capability_proof is None or issue_capability_certificate is None:
         raise PermissionError(
@@ -1704,6 +1795,10 @@ def _compute_single_dr_weight(
     clip_max: float = 20.0,
 ) -> tuple[float, bool]:
     """Compute clipped importance weight and whether clipping occurred."""
+    clip_min = _validate_positive_finite("clip_min", clip_min)
+    clip_max = _validate_positive_finite("clip_max", clip_max)
+    if clip_max < clip_min:
+        raise ValueError(f"clip_max ({clip_max}) must be >= clip_min ({clip_min})")
     matched = logged_action is None or target_action == logged_action
     if not matched:
         return (0.0, False)
@@ -1934,6 +2029,14 @@ def evaluate_policy_dr_ope(
     no traces carry empirical fields (``reward``/``propensity``/``action`` or
     ``quality_outcome``/``cost_outcome`` + ``propensity``).
     """
+    if (
+        isinstance(min_ess, bool)
+        or not isinstance(min_ess, (int, float))
+        or not math.isfinite(float(min_ess))
+        or float(min_ess) < 0.0
+    ):
+        raise ValueError(f"min_ess must be a non-negative finite number, got {min_ess!r}")
+    min_ess = float(min_ess)
     trace_list = list(traces)
     if not trace_list:
         out: dict[str, Any] = {

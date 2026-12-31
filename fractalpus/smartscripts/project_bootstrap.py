@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import tempfile
 import time
@@ -77,6 +78,14 @@ _STACK_VERIFY_COMMANDS: dict[str, tuple[str, list[str], list[str]]] = {
     "godot": ("stack-godot-verify", ["godot --headless --quit --path ."], []),
     "git": ("stack-git-verify", ["git status --short"], ["git diff --check"]),
 }
+
+
+def _require_repo_root(repo_root: Any) -> Path:
+    if not isinstance(repo_root, (str, Path)):
+        raise ValueError("repo_root must be a str or Path")  # noqa: TRY004
+    if isinstance(repo_root, str) and not repo_root.strip():
+        raise ValueError("repo_root must be a non-empty path")
+    return Path(repo_root).expanduser().resolve()
 
 
 def _utc_now_iso() -> str:
@@ -148,7 +157,7 @@ def _compact_proof_certificate(pack_id: str, cert_or_report: Any) -> dict[str, A
         return {
             "pack_id": pack_id,
             "schema_version": str(cert_or_report.get("schema_version", "")),
-            "verified": bool(cert_or_report.get("verified", False)),
+            "verified": cert_or_report.get("verified", False) is True,
             "verdict": str(cert_or_report.get("verdict", "")),
             "certificate_sha256": str(cert_or_report.get("certificate_sha256", "")),
             "manifest_sha256": str(cert_or_report.get("manifest_sha256", "")),
@@ -161,7 +170,7 @@ def _compact_proof_certificate(pack_id: str, cert_or_report: Any) -> dict[str, A
     return {
         "pack_id": pack_id,
         "schema_version": str(getattr(cert, "schema_version", "")),
-        "verified": bool(getattr(cert, "verified", False)),
+        "verified": getattr(cert, "verified", False) is True,
         "verdict": str(getattr(cert, "verdict", "")),
         "certificate_sha256": str(getattr(cert, "certificate_sha256", "")),
         "manifest_sha256": str(getattr(cert, "manifest_sha256", "")),
@@ -280,7 +289,7 @@ def _compute_fast_repo_fingerprint(repo_root: Path) -> str:
 
 def detect_project_stacks(repo_root: Path | str) -> list[PolyglotStackDetection]:
     """Detect repository stacks using all 5 onboarding adapter cells + Godot + Git fallback."""
-    root = Path(repo_root).expanduser().resolve()
+    root = _require_repo_root(repo_root)
     file_index = build_repo_file_index(root, max_files=2000)
     detections = list(detect_polyglot_stacks(root, index=file_index))
     seen_ids = {d.stack_id.strip().lower() for d in detections}
@@ -424,6 +433,13 @@ def _build_portable_core_packs() -> list[dict[str, Any]]:
 
 def _build_stack_verify_pack(detection: PolyglotStackDetection) -> dict[str, Any]:
     """Build a portable, zero-absolute-path verify/test pack for a detected stack."""
+    if not isinstance(detection.stack_id, str) or not detection.stack_id.strip():
+        raise ValueError("detection.stack_id must be a non-empty str")
+    confidence = detection.confidence
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        raise ValueError("detection.confidence must be a finite float between 0.0 and 1.0")  # noqa: TRY004
+    if not math.isfinite(confidence) or not (0.0 <= confidence <= 1.0):
+        raise ValueError("detection.confidence must be a finite float between 0.0 and 1.0")
     sid = detection.stack_id.strip().lower()
     default_id, default_tests, default_lints = _STACK_VERIFY_COMMANDS.get(
         sid,
@@ -481,7 +497,7 @@ def _build_stack_verify_pack(detection: PolyglotStackDetection) -> dict[str, Any
 
 def get_smartscripts_auto_activate_state(repo_root: Path | str) -> bool | None:
     """Return ``True``/``False`` if ``smartscripts.auto_activate`` is explicitly set, else ``None``."""
-    root = Path(repo_root).expanduser().resolve()
+    root = _require_repo_root(repo_root)
     cfg = _safe_load_json(root / ".ops" / "fractalpus.json")
     section = cfg.get("smartscripts")
     if isinstance(section, dict) and isinstance(section.get("auto_activate"), bool):
@@ -494,7 +510,9 @@ def record_smartscripts_auto_activate_choice(
     enabled: bool,
 ) -> Path:
     """Persist the user's explicit ``smartscripts.auto_activate`` choice in ``.ops/fractalpus.json``."""
-    root = Path(repo_root).expanduser().resolve()
+    if not isinstance(enabled, bool):
+        raise ValueError("enabled must be a bool")  # noqa: TRY004
+    root = _require_repo_root(repo_root)
     cfg_path = root / ".ops" / "fractalpus.json"
     cfg = _safe_load_json(cfg_path)
     section = cfg.get("smartscripts")
@@ -530,7 +548,9 @@ def ensure_project_smartscripts(
     and ``capability_index.json`` exists, returns in ``<2ms`` as an idempotent no-op.
     """
     t0 = time.perf_counter()
-    root = Path(repo_root).expanduser().resolve()
+    if not isinstance(force, bool):
+        raise ValueError("force must be a bool")  # noqa: TRY004
+    root = _require_repo_root(repo_root)
     store_dir = root / ".ops" / "smartscripts"
     marker_path = store_dir / BOOTSTRAP_MARKER_FILENAME
     index_path = store_dir / CAPABILITY_INDEX_FILENAME

@@ -9,7 +9,12 @@ from typing import Any, Sequence
 
 from ._io import atomic_write_json, utc_now_iso
 from .consult import enrich_launch_brief
-from .harvest import harvest_wave
+from .harvest import (
+    _contains_non_finite_number,
+    _is_strict_int,
+    _reject_non_finite_json_constant,
+    harvest_wave,
+)
 from .retire import audit_retirements
 
 RETIRE_AUDIT_EVERY_N_WAVES = 3
@@ -133,9 +138,14 @@ def _load_wave_count(state_path: Path) -> int:
     if not state_path.is_file():
         return 0
     try:
-        data = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+        data = json.loads(
+            state_path.read_text(encoding="utf-8", errors="replace"),
+            parse_constant=_reject_non_finite_json_constant,
+        )
         if isinstance(data, dict):
-            return max(0, int(data.get("wave_count") or 0))
+            raw = data.get("wave_count")
+            if _is_strict_int(raw) and raw >= 0:
+                return int(raw)
     except (OSError, ValueError, TypeError):
         pass
     return 0
@@ -162,6 +172,9 @@ def on_retire_closeout(
 
         try:
             harvest_result = harvest_wave(ops_path, wave_id=wave_id, dry_run=False)
+            if not isinstance(harvest_result, dict) or _contains_non_finite_number(harvest_result):
+                errors.append("harvest: invalid_or_non_finite_result")
+                harvest_result = None
         except Exception as exc:
             errors.append(f"harvest: {type(exc).__name__}: {exc}")
 
@@ -178,7 +191,14 @@ def on_retire_closeout(
         except Exception as exc:
             errors.append(f"state: {type(exc).__name__}: {exc}")
 
-        cadence = max(1, int(retire_every_n)) if retire_every_n else RETIRE_AUDIT_EVERY_N_WAVES
+        if not _is_strict_int(retire_every_n) or retire_every_n <= 0:
+            errors.append(
+                f"retire_every_n: invalid_positive_int ({retire_every_n!r})"
+            )
+            cadence = RETIRE_AUDIT_EVERY_N_WAVES
+        else:
+            cadence = int(retire_every_n)
+
         if wave_count % cadence == 0:
             try:
                 retire_result = audit_retirements(
@@ -187,6 +207,9 @@ def on_retire_closeout(
                     emit_patches=emit_patches,
                     dry_run=False,
                 )
+                if not isinstance(retire_result, dict) or _contains_non_finite_number(retire_result):
+                    errors.append("retire: invalid_or_non_finite_result")
+                    retire_result = None
             except Exception as exc:
                 errors.append(f"retire: {type(exc).__name__}: {exc}")
     except Exception as exc:

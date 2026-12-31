@@ -45,6 +45,24 @@ _STALLED_STATUSES = frozenset(
 _ACTIVE_STATUSES = frozenset(
     {"active", "running", "healthy", "in_progress", "working", "started"}
 )
+_HUMAN_TAKEOVER_STATUSES = frozenset({"human_takeover", "human-takeover", "paused_by_human"})
+
+
+def _is_human_takeover(card: dict[str, Any], status: str) -> bool:
+    """Return True when a shift card is under active human takeover."""
+    if status in _HUMAN_TAKEOVER_STATUSES:
+        return True
+    if bool(card.get("human_takeover")) or bool(card.get("taken_over_by_human")):
+        return True
+    owner_mode = str(card.get("owner_mode") or "").strip().lower()
+    return owner_mode == "human"
+
+
+def _runner_succeeded(result: Any) -> bool:
+    rc = getattr(result, "returncode", None)
+    if isinstance(rc, int):
+        return rc == 0
+    return bool(result) if result is not None else True
 
 CommandRunner = Callable[[list[str]], Any]
 WorktreeInspector = Callable[[Path], list["WorktreeInfo"]]
@@ -647,6 +665,8 @@ def inspect_shifts(
 
             if status in _COMPLETED_STATUSES:
                 classification = "completed"
+            elif _is_human_takeover(card, status):
+                classification = "healthy"
             elif swarm_active and (
                 has_trailing_system_no_planner or (started_before_restart and is_stale)
             ):
@@ -858,22 +878,35 @@ def run_bus_resume(
 
     zombies = [s for s in shifts if s.classification == "zombie_swarm_l3"]
     stalled = [s for s in shifts if s.classification == "stalled_l1_l2"]
+    active_slots = {s.slot for s in shifts if s.classification == "healthy" and s.slot}
 
     planned_commands: list[list[str]] = []
     executed_commands: list[list[str]] = []
 
+    seen_action_cids: set[str] = set()
     for zombie in zombies:
+        if zombie.conversation_id in seen_action_cids:
+            continue
+        if zombie.slot and zombie.slot in active_slots:
+            continue
+        seen_action_cids.add(zombie.conversation_id)
         retire_cmd = build_zombie_retire_cmd(zombie.conversation_id)
         launch_cmd = build_zombie_launch_cmd(zombie, parent_cid=parent_cid)
         zombie.planned_actions.extend([retire_cmd, launch_cmd])
         planned_commands.extend([retire_cmd, launch_cmd])
         if auto_replace_zombies and not dry_run:
-            runner(retire_cmd)
-            runner(launch_cmd)
-            zombie.executed_actions.extend([retire_cmd, launch_cmd])
-            executed_commands.extend([retire_cmd, launch_cmd])
+            retire_res = runner(retire_cmd)
+            zombie.executed_actions.append(retire_cmd)
+            executed_commands.append(retire_cmd)
+            if _runner_succeeded(retire_res):
+                runner(launch_cmd)
+                zombie.executed_actions.append(launch_cmd)
+                executed_commands.append(launch_cmd)
 
     for shift in stalled:
+        if shift.conversation_id in seen_action_cids:
+            continue
+        seen_action_cids.add(shift.conversation_id)
         wake_cmd = build_wake_cmd(shift)
         shift.planned_actions.append(wake_cmd)
         planned_commands.append(wake_cmd)

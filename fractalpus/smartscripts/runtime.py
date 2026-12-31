@@ -149,8 +149,8 @@ class SmartScriptRuntime:
             from .fleet_ops import get_fleet_callable_registry
 
             fleet_callables = get_fleet_callable_registry()
-        except ImportError:
-            pass
+        except ImportError as exc:
+            logger.warning("fleet_ops callable registry unavailable: %s", exc)
         self.callable_registry: dict[str, Callable[..., Any]] = {
             **fleet_callables,
             **(callable_registry or {}),

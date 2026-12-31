@@ -165,21 +165,34 @@ def _extract_polyglot_exports(src: str, family: str) -> set[str]:
     return exports
 
 
-def _collect_family_sources(repo_dir: Path, family: str) -> dict[str, str]:
+def _collect_family_sources(
+    repo_dir: Path,
+    family: str,
+    *,
+    errors: list[dict[str, Any]] | None = None,
+) -> dict[str, str]:
     """Read and comment-strip all non-excluded files belonging to a language family."""
     excluded_dirs = _facade_attr("_EXCLUDED_WALK_DIRS", _EXCLUDED_WALK_DIRS)
     norm_rel = _facade_attr("_norm_rel", _norm_rel)
     sources: dict[str, str] = {}
     for root, dirs, files in os.walk(repo_dir):
-        dirs[:] = [d for d in dirs if d not in excluded_dirs]
-        for fname in files:
+        dirs[:] = sorted(d for d in dirs if d not in excluded_dirs)
+        for fname in sorted(files):
             if _polyglot_family(fname) != family:
                 continue
             fpath = Path(root) / fname
             rel = norm_rel(str(fpath.relative_to(repo_dir)))
             try:
-                raw = fpath.read_text(encoding="utf-8", errors="replace")
-            except (OSError, UnicodeDecodeError):
+                raw = fpath.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                if errors is not None:
+                    errors.append({
+                        "file": rel,
+                        "symbol": "<module>",
+                        "kind": "decode_error" if isinstance(exc, UnicodeDecodeError) else "read_error",
+                        "detail": f"{type(exc).__name__}: {exc}",
+                        "references": [],
+                    })
                 continue
             sources[rel] = _strip_c_style_comments(raw, family)
     return sources
@@ -196,7 +209,7 @@ def validate_ast_drift(wt_path: Path, base_sha: str) -> list[dict[str, Any]]:
     other_refs_fn = _facade_attr("_other_refs", _other_refs)
     max_ref_list = _facade_attr("_MAX_REF_LIST", _MAX_REF_LIST)
 
-    changed = get_changed_files_status(wt_path, base_sha)
+    changed = sorted(get_changed_files_status(wt_path, base_sha), key=lambda item: (item[1], item[0]))
     py_changed = [(st, rel) for st, rel in changed if rel.endswith(".py") and st in ("M", "D", "A")]
     poly_changed = [
         (st, rel, fam)
@@ -217,7 +230,18 @@ def validate_ast_drift(wt_path: Path, base_sha: str) -> list[dict[str, Any]]:
             new_path = wt_path / rel
             if new_path.is_file():
                 try:
-                    ast.parse(new_path.read_text(encoding="utf-8"), filename=rel)
+                    new_src = new_path.read_text(encoding="utf-8")
+                except (UnicodeDecodeError, OSError) as exc:
+                    findings.append({
+                        "file": rel,
+                        "symbol": "<module>",
+                        "kind": "decode_error" if isinstance(exc, UnicodeDecodeError) else "read_error",
+                        "detail": f"{type(exc).__name__}: {exc}",
+                        "references": [],
+                    })
+                    continue
+                try:
+                    ast.parse(new_src, filename=rel)
                 except SyntaxError as exc:
                     findings.append({
                         "file": rel,
@@ -233,8 +257,14 @@ def validate_ast_drift(wt_path: Path, base_sha: str) -> list[dict[str, Any]]:
             continue
         try:
             base_surface = extract_surface(base_src)
-        except SyntaxError:
-            # Cannot meaningfully diff an unparseable base file.
+        except SyntaxError as exc:
+            findings.append({
+                "file": rel,
+                "symbol": "<module>",
+                "kind": "base_syntax_error",
+                "detail": f"SyntaxError at line {exc.lineno}: {exc.msg}",
+                "references": [],
+            })
             continue
 
         if status == "D":
@@ -275,7 +305,17 @@ def validate_ast_drift(wt_path: Path, base_sha: str) -> list[dict[str, Any]]:
         new_path = wt_path / rel
         if not new_path.is_file():
             continue
-        new_src = new_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            new_src = new_path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError) as exc:
+            findings.append({
+                "file": rel,
+                "symbol": "<module>",
+                "kind": "decode_error" if isinstance(exc, UnicodeDecodeError) else "read_error",
+                "detail": f"{type(exc).__name__}: {exc}",
+                "references": [],
+            })
+            continue
         try:
             new_surface = extract_surface(new_src)
         except SyntaxError as exc:
@@ -384,15 +424,22 @@ def validate_ast_drift(wt_path: Path, base_sha: str) -> list[dict[str, Any]]:
             if not new_path.is_file():
                 continue
             try:
-                new_src = new_path.read_text(encoding="utf-8", errors="replace")
-            except (OSError, UnicodeDecodeError):
+                new_src = new_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                findings.append({
+                    "file": rel,
+                    "symbol": "<module>",
+                    "kind": "decode_error" if isinstance(exc, UnicodeDecodeError) else "read_error",
+                    "detail": f"{type(exc).__name__}: {exc}",
+                    "references": [],
+                })
                 continue
             new_exports = _extract_polyglot_exports(new_src, family)
         removed = sorted(base_exports - new_exports)
         if not removed:
             continue
         if family not in family_sources:
-            family_sources[family] = _collect_family_sources(wt_path, family)
+            family_sources[family] = _collect_family_sources(wt_path, family, errors=findings)
         sources = family_sources[family]
         for sym in removed:
             if family == "js_ts" and sym == "default":
@@ -425,4 +472,12 @@ def validate_ast_drift(wt_path: Path, base_sha: str) -> list[dict[str, Any]]:
                     "references": refs,
                 })
 
+    findings.sort(
+        key=lambda f: (
+            f.get("file", ""),
+            f.get("kind", ""),
+            f.get("symbol", ""),
+            f.get("detail", ""),
+        )
+    )
     return findings

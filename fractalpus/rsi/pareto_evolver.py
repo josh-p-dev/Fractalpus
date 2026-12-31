@@ -276,6 +276,148 @@ def _require_finite_float(value: Any, name: str) -> float:
     return out
 
 
+def pareto_dominates(
+    candidate: Mapping[str, float] | Sequence[float],
+    other: Mapping[str, float] | Sequence[float],
+    *,
+    maximize: bool | Mapping[str, bool] = True,
+) -> bool:
+    """Return True iff ``candidate`` Pareto-dominates ``other`` with finite checks.
+
+    Fails closed with ``ValueError`` if objectives are empty, mismatched,
+    boolean, non-numeric, NaN, or Inf.
+    """
+    if isinstance(candidate, Mapping) and isinstance(other, Mapping):
+        cand_keys = set(candidate.keys())
+        other_keys = set(other.keys())
+        if not cand_keys:
+            raise ValueError("objectives must not be empty")
+        if cand_keys != other_keys:
+            raise ValueError(
+                f"objective keys mismatch: {sorted(cand_keys)!r} != {sorted(other_keys)!r}"
+            )
+        keys = sorted(cand_keys)
+        cand_vals = [_require_finite_float(candidate[k], f"candidate[{k}]") for k in keys]
+        other_vals = [_require_finite_float(other[k], f"other[{k}]") for k in keys]
+        dirs = [
+            bool(maximize[k]) if isinstance(maximize, Mapping) else bool(maximize)
+            for k in keys
+        ]
+    elif isinstance(candidate, Sequence) and not isinstance(candidate, (str, bytes)) and isinstance(other, Sequence) and not isinstance(other, (str, bytes)):
+        if not candidate:
+            raise ValueError("objectives must not be empty")
+        if len(candidate) != len(other):
+            raise ValueError(
+                f"objective length mismatch: {len(candidate)} != {len(other)}"
+            )
+        if isinstance(maximize, Mapping):
+            raise ValueError("maximize mapping cannot be used with sequence objectives")
+        cand_vals = [
+            _require_finite_float(v, f"candidate[{i}]") for i, v in enumerate(candidate)
+        ]
+        other_vals = [
+            _require_finite_float(v, f"other[{i}]") for i, v in enumerate(other)
+        ]
+        dirs = [bool(maximize)] * len(cand_vals)
+    else:
+        raise ValueError(
+            "candidate and other must both be Mappings or both be numeric Sequences"
+        )
+
+    strictly_better = False
+    for c_val, o_val, is_max in zip(cand_vals, other_vals, dirs):
+        if is_max:
+            if c_val < o_val:
+                return False
+            if c_val > o_val:
+                strictly_better = True
+        else:
+            if c_val > o_val:
+                return False
+            if c_val < o_val:
+                strictly_better = True
+    return strictly_better
+
+
+def select_pareto_frontier(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    objective_keys: Sequence[str],
+    maximize: bool | Mapping[str, bool] = True,
+    id_key: str = "id",
+) -> list[dict[str, Any]]:
+    """Select the non-dominated Pareto frontier with fail-closed finite guards.
+
+    Ordering is strictly deterministic under tied or permuted inputs:
+    primary sort by objective values (best-first according to ``maximize``),
+    tie-broken by ``id_key`` and then canonical JSON SHA-256 digest.
+    """
+    keys = tuple(str(k) for k in objective_keys)
+    if not keys:
+        raise ValueError("objective_keys must not be empty")
+    if not candidates:
+        return []
+
+    normalized: list[tuple[dict[str, float], dict[str, Any], tuple[Any, ...]]] = []
+    for idx, item in enumerate(candidates):
+        if not isinstance(item, Mapping):
+            raise ValueError(
+                f"candidate[{idx}] must be a Mapping, got {type(item).__name__}"
+            )
+        scores: dict[str, float] = {}
+        sort_vals: list[float] = []
+        for k in keys:
+            if k not in item:
+                raise ValueError(f"candidate[{idx}] missing objective key {k!r}")
+            val = _require_finite_float(item[k], f"candidate[{idx}][{k}]")
+            scores[k] = val
+            is_max = bool(maximize[k]) if isinstance(maximize, Mapping) else bool(maximize)
+            sort_vals.append(-val if is_max else val)
+        item_copy = dict(item)
+        item_id = str(item_copy.get(id_key, ""))
+        digest = sha256_canonical_json(item_copy)
+        sort_key = (*sort_vals, item_id, digest)
+        normalized.append((scores, item_copy, sort_key))
+
+    frontier: list[tuple[dict[str, Any], tuple[Any, ...]]] = []
+    for i, (cand_scores, cand_copy, cand_sort_key) in enumerate(normalized):
+        dominated = False
+        for j, (other_scores, _, _) in enumerate(normalized):
+            if i == j:
+                continue
+            if pareto_dominates(other_scores, cand_scores, maximize=maximize):
+                dominated = True
+                break
+        if not dominated:
+            frontier.append((cand_copy, cand_sort_key))
+
+    frontier.sort(key=lambda pair: pair[1])
+    return [pair[0] for pair in frontier]
+
+
+def _finite_non_negative_float(value: Any, *, default: float = 0.0) -> float:
+    """Return ``float(value)`` if non-bool, finite, and ``>= 0.0``; else ``default``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    out = float(value)
+    if not math.isfinite(out) or out < 0.0:
+        return default
+    return out
+
+
+def _non_negative_int_or_none(value: Any) -> int | None:
+    """Return ``int(value)`` if non-bool non-negative int/integral finite float; else ``None``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer() or value < 0.0:
+            return None
+        return int(value)
+    return None
+
+
 def _validate_max_char_budget(max_char_budget: int) -> int:
     if (
         isinstance(max_char_budget, bool)
@@ -408,6 +550,14 @@ def harvest_execution_traces(
     max_tail_bytes: int = 262144,
 ) -> TraceReflectionBundle:
     """Harvest cognitive traces, role outcomes, graveyard entries, and holdout diagnostics."""
+    if (
+        isinstance(max_tail_bytes, bool)
+        or not isinstance(max_tail_bytes, int)
+        or max_tail_bytes < 0
+    ):
+        raise ValueError(
+            f"max_tail_bytes must be a non-negative integer, got {max_tail_bytes!r}"
+        )
     resolved_root = Path(repo_root).resolve()
     resolved_ops = (
         Path(ops_dir).resolve() if ops_dir is not None else (resolved_root / ".ops")
@@ -631,14 +781,21 @@ def reflect_with_jev(
     answered_model = getattr(decision, "answered_model", None)
     requested_model = getattr(decision, "requested_model", None)
     model = str(answered_model or requested_model) if (answered_model or requested_model) else None
-    input_tokens = getattr(decision, "input_tokens", None)
-    output_tokens = getattr(decision, "output_tokens", None)
-    latency_ms = float(getattr(decision, "latency_ms", 0.0) or 0.0)
+    input_tokens = _non_negative_int_or_none(getattr(decision, "input_tokens", None))
+    output_tokens = _non_negative_int_or_none(getattr(decision, "output_tokens", None))
+    latency_ms = _finite_non_negative_float(getattr(decision, "latency_ms", 0.0), default=0.0)
     raw_answer = getattr(decision, "answer", None)
 
     est_cost_usd: float | None = None
     if input_tokens is not None or output_tokens is not None:
-        est_cost_usd = estimate_hosted_jev_cost_usd(input_tokens, output_tokens)
+        raw_cost = estimate_hosted_jev_cost_usd(input_tokens, output_tokens)
+        if (
+            not isinstance(raw_cost, bool)
+            and isinstance(raw_cost, (int, float))
+            and math.isfinite(float(raw_cost))
+            and float(raw_cost) >= 0.0
+        ):
+            est_cost_usd = float(raw_cost)
 
     has_live_receipt = status == "ok" and bool(call_id)
     evidence_class = (

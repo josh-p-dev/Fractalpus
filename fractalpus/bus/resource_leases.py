@@ -28,6 +28,7 @@ from fractalpus.bus.machine_pressure_broker import (
 __all__ = [
     "_command",
     "acquire_machine_lease",
+    "audit_resource_leases",
     "inspect_machine_pressure",
     "machine_pressure_lease",
     "reclaim_dead_leases",
@@ -114,12 +115,95 @@ def _observe(db, resource):
     row = db.execute(
         "SELECT holder, fence, expires_ns FROM leases WHERE resource=?", (resource,)
     ).fetchone()
-    owner, generation, expiry = row or (None, 0, 0)
+    if row is None:
+        return None, 0, 0, time.time_ns()
+    if len(row) != 3:
+        raise ValueError(f"corrupt lease row for resource {resource!r}")
+    owner, generation, expiry = row
+    if type(generation) is not int or not 0 <= generation <= _MAX:
+        raise ValueError(f"corrupt lease fence for resource {resource!r}")
+    if owner is not None:
+        _identifier(owner)
+        if type(expiry) is not int or not 0 < expiry <= _MAX:
+            raise ValueError(f"corrupt lease expiry for resource {resource!r}")
+    elif type(expiry) is not int or not 0 <= expiry <= _MAX:
+        raise ValueError(f"corrupt lease expiry for resource {resource!r}")
     now = time.time_ns()
     if owner is not None and now >= expiry:
         _clear_holder(db, resource)
         owner, expiry = None, 0
     return owner, generation, expiry, now
+
+
+def audit_resource_leases(ops_dir) -> dict[str, Any]:
+    """Read-only inspection of resource leases for expired, active, or corrupt rows."""
+    import sqlite3
+    from pathlib import Path
+
+    if ops_dir is None or not str(ops_dir).strip():
+        raise ValueError("ops_dir must be a nonempty path")
+    db_path = Path(ops_dir) / "resource_leases.sqlite3"
+    if not db_path.is_file():
+        return {
+            "ok": True,
+            "total_rows": 0,
+            "active_count": 0,
+            "expired_count": 0,
+            "corrupt_rows": [],
+        }
+
+    now = time.time_ns()
+    active_count = 0
+    expired_count = 0
+    corrupt_rows: list[dict[str, Any]] = []
+    total_rows = 0
+    with closing(sqlite3.connect(db_path, timeout=10)) as db:
+        has_table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='leases'"
+        ).fetchone()
+        if not has_table:
+            return {
+                "ok": True,
+                "total_rows": 0,
+                "active_count": 0,
+                "expired_count": 0,
+                "corrupt_rows": [],
+            }
+        rows = db.execute(
+            "SELECT resource, holder, fence, expires_ns FROM leases"
+        ).fetchall()
+        for resource, owner, generation, expiry in rows:
+            total_rows += 1
+            reason = None
+            try:
+                _identifier(resource)
+            except ValueError:
+                reason = "invalid_resource"
+            if reason is None and (type(generation) is not int or not 0 <= generation <= _MAX):
+                reason = "invalid_fence"
+            if reason is None and owner is not None:
+                try:
+                    _identifier(owner)
+                except ValueError:
+                    reason = "invalid_holder"
+                if reason is None and (type(expiry) is not int or not 0 < expiry <= _MAX):
+                    reason = "invalid_expiry"
+            elif reason is None and (type(expiry) is not int or not 0 <= expiry <= _MAX):
+                reason = "invalid_expiry"
+            if reason is not None:
+                corrupt_rows.append({"resource": repr(resource), "reason": reason})
+            elif owner is not None:
+                if now >= expiry:
+                    expired_count += 1
+                else:
+                    active_count += 1
+    return {
+        "ok": len(corrupt_rows) == 0,
+        "total_rows": total_rows,
+        "active_count": active_count,
+        "expired_count": expired_count,
+        "corrupt_rows": corrupt_rows,
+    }
 
 
 def _clear_holder(db, resource):
@@ -146,6 +230,8 @@ def resource_lease(
     if action == "acquire" and (type(ttl_seconds) is not int or ttl_seconds <= 0):
         raise ValueError("ttl_seconds must be a positive integer")
 
+    if ops_dir is None or not str(ops_dir).strip():
+        raise ValueError("ops_dir must be a nonempty path")
     ops = Path(ops_dir)
     ops.mkdir(parents=True, exist_ok=True)
     with (

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import socket
 import threading
@@ -112,7 +113,8 @@ class S0IpcClient:
         timeout_s: float = DEFAULT_TIMEOUT_S,
     ) -> None:
         self.state_file = Path(state_file)
-        self.timeout_s = max(0.05, float(timeout_s))
+        raw_timeout = float(timeout_s)
+        self.timeout_s = DEFAULT_TIMEOUT_S if not math.isfinite(raw_timeout) else max(0.05, raw_timeout)
         self._lock = threading.Lock()
         self._k32 = _configure_client_kernel32() if os.name == "nt" else None
         self._handle: Any = None
@@ -141,8 +143,12 @@ class S0IpcClient:
             raise ConnectionError(f"state_file_invalid:{exc}") from exc
         if not isinstance(raw, dict):
             raise ConnectionError("state_file_invalid:expected_object")
-        endpoint = str(raw.get("endpoint") or "").strip()
-        nonce = str(raw.get("nonce") or "").strip()
+        raw_endpoint = raw.get("endpoint")
+        raw_nonce = raw.get("nonce")
+        if not isinstance(raw_endpoint, str) or not isinstance(raw_nonce, str):
+            raise ConnectionError("state_file_invalid:missing_endpoint_or_nonce")
+        endpoint = raw_endpoint.strip()
+        nonce = raw_nonce.strip()
         if not endpoint or not nonce:
             raise ConnectionError("state_file_invalid:missing_endpoint_or_nonce")
         return endpoint, nonce
@@ -206,16 +212,28 @@ class S0IpcClient:
             self._close_locked()
 
     def _send_and_recv_locked(self, payload: bytes) -> bytes:
+        deadline = time.monotonic() + self.timeout_s
         if os.name == "nt":
             from ctypes import wintypes
 
             assert self._k32 is not None and self._handle is not None
             written = wintypes.DWORD(0)
-            if not self._k32.WriteFile(self._handle, payload, len(payload), ctypes.byref(written), None):
-                raise BrokenPipeError("pipe_write_failed")
+            offset = 0
+            total = len(payload)
+            while offset < total:
+                chunk_view = payload[offset:]
+                if not self._k32.WriteFile(
+                    self._handle, chunk_view, len(chunk_view), ctypes.byref(written), None
+                ):
+                    raise BrokenPipeError("pipe_write_failed")
+                if written.value == 0:
+                    raise BrokenPipeError("pipe_write_eof")
+                offset += written.value
             buf = ctypes.create_string_buffer(PIPE_READ_CHUNK)
             read_n = wintypes.DWORD(0)
             while b"\n" not in self._rx_buf:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("pipe_read_timeout")
                 ok = bool(self._k32.ReadFile(self._handle, buf, PIPE_READ_CHUNK, ctypes.byref(read_n), None))
                 if not ok or read_n.value == 0:
                     raise BrokenPipeError("pipe_read_eof")
@@ -224,6 +242,8 @@ class S0IpcClient:
             assert self._sock is not None
             self._sock.sendall(payload)
             while b"\n" not in self._rx_buf:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("uds_read_timeout")
                 chunk = self._sock.recv(PIPE_READ_CHUNK)
                 if not chunk:
                     raise BrokenPipeError("uds_read_eof")
@@ -236,18 +256,25 @@ class S0IpcClient:
 
     def request(self, op: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Send one authenticated JSON-lines request over the warm connection."""
+        if not isinstance(op, str) or not op.strip():
+            raise ValueError("invalid_op")
+        if params is not None and not isinstance(params, dict):
+            raise TypeError("invalid_params:expected_dict")
         with self._lock:
             self._connect_locked()
             self._req_seq += 1
+            expected_id = str(self._req_seq)
             frame = {
                 "op": op,
                 "nonce": self._nonce,
                 "params": params or {},
-                "id": str(self._req_seq),
+                "id": expected_id,
             }
             raw_req = (json.dumps(frame, separators=(",", ":")) + "\n").encode("utf-8")
             try:
                 raw_resp = self._send_and_recv_locked(raw_req)
+            except TimeoutError:
+                raise
             except (BrokenPipeError, ConnectionError, OSError):
                 self._close_locked()
                 self._connect_locked()
@@ -259,6 +286,8 @@ class S0IpcClient:
             raise ValueError(f"invalid_json:{exc}") from exc
         if not isinstance(resp, dict):
             raise TypeError("invalid_json:expected_object")
+        if "id" in resp and resp["id"] is not None and str(resp["id"]) != expected_id:
+            raise ValueError(f"response_id_mismatch:expected={expected_id}:got={resp['id']}")
         return resp
 
 

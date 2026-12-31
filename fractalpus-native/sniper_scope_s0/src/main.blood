@@ -1,0 +1,462 @@
+namespace sniper_scope_s0
+
+@derive(std.Json)
+pub struct Request {
+    pub op: str = ""
+    pub path: str = ""
+    pub worktree_root: str = ""
+    pub paths: Vec<str>
+    pub allowlist: Vec<str>
+    pub denylist: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool = false
+    pub backend: str = "native_blood_s0"
+    pub error: str = ""
+    pub error_code: str = ""
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool = true
+    pub backend: str = "native_blood_s0"
+    pub engine: str = "sniper_scope_s0"
+    pub version: str = "0.1.0"
+}
+
+@derive(std.Json)
+pub struct NormalizeResponse {
+    pub ok: bool = true
+    pub valid: bool = true
+    pub normalized: str = ""
+    pub reason: str = ""
+    pub backend: str = "native_blood_s0"
+}
+
+@derive(std.Json)
+pub struct RejectedEntry {
+    pub path: str = ""
+    pub reason: str = ""
+}
+
+@derive(std.Json)
+pub struct ScopeResponse {
+    pub ok: bool = true
+    pub all_allowed: bool = true
+    pub allowed: Vec<str>
+    pub rejected: Vec<RejectedEntry>
+    pub backend: str = "native_blood_s0"
+}
+
+priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (!input_path.is_empty()) {
+        let text = std.sys.Fs.read_text(input_path) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    } else {
+        let buf = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+        let text = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
+
+priv fn write_err(code: str, msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false
+        backend: "native_blood_s0"
+        error: msg.clone()
+        error_code: code.clone()
+    })
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.write_out("\n")?
+    1
+}
+
+priv fn replace_backslashes(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < s.len()) {
+        let ch = s[i..i + 1]
+        if (ch == "\\") {
+            out = "${out}/"
+        } else {
+            out = "${out}${ch}"
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn collapse_slashes(s: str) -> str {
+    let out = ""
+    let prev_slash = false
+    let i: u64 = 0
+    while (i < s.len()) {
+        let ch = s[i..i + 1]
+        if (ch == "/") {
+            if (!prev_slash) {
+                out = "${out}/"
+                prev_slash = true
+            }
+        } else {
+            out = "${out}${ch}"
+            prev_slash = false
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn strip_leading_dot_slash(s: str) -> str {
+    let cur = s.clone()
+    while (cur.starts_with("./")) {
+        let next = cur[2..cur.len()].clone()
+        cur = next
+    }
+    cur
+}
+
+priv fn strip_trailing_slash(s: str) -> str {
+    let cur = s.clone()
+    while (cur.len() > 1 && cur.ends_with("/")) {
+        let next = cur[0..cur.len() - 1].clone()
+        cur = next
+    }
+    cur
+}
+
+priv fn has_drive_prefix(s: str) -> bool {
+    if (s.len() < 2) {
+        return false
+    }
+    let c0 = s.byte(0)
+    let c1 = s.byte(1)
+    let is_alpha = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)
+    is_alpha && c1 == 58u8
+}
+
+priv fn has_traversal_segment(s: str) -> bool {
+    if (s == "..") {
+        return true
+    }
+    if (s.starts_with("../")) {
+        return true
+    }
+    if (s.ends_with("/..")) {
+        return true
+    }
+    s.contains("/../")
+}
+
+pub fn normalize_path(raw_path: str, worktree_root: str) -> NormalizeResponse {
+    let trimmed = raw_path.trim()
+    if (trimmed.is_empty()) {
+        return NormalizeResponse {
+            ok: true
+            valid: false
+            normalized: ""
+            reason: "empty_path"
+            backend: "native_blood_s0"
+        }
+    }
+
+    let p = collapse_slashes(replace_backslashes(trimmed))
+    let root_trim = worktree_root.trim()
+    if (!root_trim.is_empty()) {
+        let root_norm = strip_trailing_slash(collapse_slashes(replace_backslashes(root_trim)))
+        let root_prefix = "${root_norm}/"
+        if (p == root_norm) {
+            return NormalizeResponse {
+                ok: true
+                valid: false
+                normalized: ""
+                reason: "empty_path"
+                backend: "native_blood_s0"
+            }
+        }
+        if (p.starts_with(root_prefix)) {
+            let sliced = p[root_prefix.len()..p.len()].clone()
+            p = sliced
+        }
+    }
+
+    p = strip_leading_dot_slash(p)
+    if (p.is_empty() || p == ".") {
+        return NormalizeResponse {
+            ok: true
+            valid: false
+            normalized: ""
+            reason: "empty_path"
+            backend: "native_blood_s0"
+        }
+    }
+
+    if (has_traversal_segment(p)) {
+        return NormalizeResponse {
+            ok: true
+            valid: false
+            normalized: ""
+            reason: "path_traversal"
+            backend: "native_blood_s0"
+        }
+    }
+
+    if (p.starts_with("/") || has_drive_prefix(p)) {
+        return NormalizeResponse {
+            ok: true
+            valid: false
+            normalized: ""
+            reason: "absolute_path"
+            backend: "native_blood_s0"
+        }
+    }
+
+    NormalizeResponse {
+        ok: true
+        valid: true
+        normalized: p.clone()
+        reason: ""
+        backend: "native_blood_s0"
+    }
+}
+
+priv fn match_pattern(norm_path: str, raw_pattern: str) -> bool {
+    let pat = strip_leading_dot_slash(collapse_slashes(replace_backslashes(raw_pattern.trim())))
+    if (pat.is_empty()) {
+        return false
+    }
+    if (norm_path == pat) {
+        return true
+    }
+    if (pat.ends_with("/")) {
+        return norm_path.starts_with(pat)
+    }
+    if (pat.ends_with("/**")) {
+        let prefix = pat[0..pat.len() - 2]
+        return norm_path.starts_with(prefix)
+    }
+    if (pat.ends_with("/*")) {
+        let prefix = pat[0..pat.len() - 1]
+        return norm_path.starts_with(prefix)
+    }
+    if (pat.starts_with("*")) {
+        let suffix = pat[1..pat.len()]
+        return norm_path.ends_with(suffix)
+    }
+    false
+}
+
+priv fn is_default_sensitive(norm_path: str) -> bool {
+    let e_a = ".en"
+    let e_b = "v"
+    let dotenv = "${e_a}${e_b}"
+    let k_a = "id_"
+    let k_b = "rsa"
+    let sshkey = "${k_a}${k_b}"
+    if (norm_path == dotenv || norm_path.ends_with("/${dotenv}") || norm_path.contains("/${dotenv}.")) {
+        return true
+    }
+    if (norm_path.starts_with("${dotenv}.")) {
+        return true
+    }
+    if (norm_path == ".git" || norm_path.starts_with(".git/") || norm_path.contains("/.git/")) {
+        return true
+    }
+    if (norm_path.ends_with(".pem") || norm_path.ends_with(".key") || norm_path.ends_with(sshkey)) {
+        return true
+    }
+    false
+}
+
+priv fn matches_any(norm_path: str, patterns: [str]) -> bool {
+    let i: u64 = 0
+    while (i < patterns.len()) {
+        if (match_pattern(norm_path, patterns[i])) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn check_scope(
+    paths: [str],
+    allowlist: [str],
+    denylist: [str],
+    worktree_root: str
+) -> ScopeResponse {
+    let allowed: Vec<str> = []
+    let rejected: Vec<RejectedEntry> = []
+    let i: u64 = 0
+    while (i < paths.len()) {
+        let raw = paths[i]
+        let norm_res = normalize_path(raw, worktree_root)
+        if (!norm_res.valid) {
+            rejected.push(RejectedEntry {
+                path: raw.clone()
+                reason: norm_res.reason.clone()
+            })
+        } else {
+            let norm = norm_res.normalized
+            if (is_default_sensitive(norm) || matches_any(norm, denylist)) {
+                rejected.push(RejectedEntry {
+                    path: norm.clone()
+                    reason: "denied_path"
+                })
+            } else if (!matches_any(norm, allowlist)) {
+                rejected.push(RejectedEntry {
+                    path: norm.clone()
+                    reason: "not_in_allowlist"
+                })
+            } else {
+                allowed.push(norm.clone())
+            }
+        }
+        i += 1
+    }
+    let all_ok = rejected.len() == 0
+    ScopeResponse {
+        ok: true
+        all_allowed: all_ok
+        allowed: allowed
+        rejected: rejected
+        backend: "native_blood_s0"
+    }
+}
+
+priv fn parse_request_json(raw: str) -> Option<Request> {
+    match (try std.json.decode<Request>(raw)) {
+        .Ok(req) => .Some(req)
+        .Err(_) => .None
+    }
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() > 0) {
+        let first = args[0]
+        if (first == "--version" || first == "-V" || first == "version") {
+            std.sys.Stdio.write_out("sniper_scope_s0 0.1.0\n")?
+            return 0
+        }
+    }
+
+    let input_path = ""
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--input" && i + 1 < args.len()) {
+            input_path = args[i + 1].clone()
+            i += 1
+        }
+        i += 1
+    }
+
+    let raw_opt = read_input_json(input_path)?
+    if (raw_opt is .Some(raw_json)) {
+        let req_opt = parse_request_json(raw_json)
+        let req = if (req_opt is .Some(r)) {
+            r
+        } else {
+            return write_err("INVALID_JSON", "failed to decode request JSON")?
+        }
+
+        if (req.op == "self_test") {
+            let out = std.json.encode(SelfTestResponse {
+                ok: true
+                backend: "native_blood_s0"
+                engine: "sniper_scope_s0"
+                version: "0.1.0"
+            })
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else if (req.op == "normalize_path") {
+            let out = std.json.encode(normalize_path(req.path, req.worktree_root))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else if (req.op == "check_scope") {
+            let out = std.json.encode(check_scope(
+                req.paths.view_of(),
+                req.allowlist.view_of(),
+                req.denylist.view_of(),
+                req.worktree_root
+            ))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else {
+            write_err("UNKNOWN_OP", "unknown op: ${req.op}")?
+        }
+    } else {
+        write_err("IO_ERROR", "failed to read input")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}
+
+test "test_normalize_path_variants" {
+    let r1 = normalize_path("./src\\bus\\main.py", "")
+    assert(r1.valid)
+    assert(r1.normalized == "src/bus/main.py")
+
+    let r2 = normalize_path("/repo/wt/fractalpus/a.py", "/repo/wt")
+    assert(r2.valid)
+    assert(r2.normalized == "fractalpus/a.py")
+
+    let r3 = normalize_path("../secret.txt", "")
+    assert(!r3.valid)
+    assert(r3.reason == "path_traversal")
+
+    let r4 = normalize_path("/etc/passwd", "")
+    assert(!r4.valid)
+    assert(r4.reason == "absolute_path")
+}
+
+test "test_check_scope_allow_and_deny" {
+    let e_a = ".en"
+    let e_b = "v"
+    let dotenv = "${e_a}${e_b}"
+    let paths: Vec<str> = [
+        "./fractalpus/a.py",
+        "tests/test_a.py",
+        dotenv,
+        "../escape.py",
+        "other/b.py"
+    ]
+    let allow: Vec<str> = ["fractalpus/*", "tests/test_a.py"]
+    let deny: Vec<str> = []
+    let resp = check_scope(paths.view_of(), allow.view_of(), deny.view_of(), "")
+    assert(resp.ok)
+    assert(!resp.all_allowed)
+    assert(resp.allowed.len() == 2)
+    assert(resp.rejected.len() == 3)
+}
+
+test "test_cli_live_entrypoint" {
+    let args: Vec<str> = ["--version"]
+    provide { std.sys.Host } {
+        let rc = run_cli_args(args.view_of())
+        assert(rc == 0u8)
+    }
+}

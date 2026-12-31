@@ -132,13 +132,24 @@ class RollbackPlan:
 
 
 def _normalize_shas(bad_shas: str | Sequence[str]) -> tuple[str, ...]:
-    raw_list = [bad_shas] if isinstance(bad_shas, str) else list(bad_shas)
+    if isinstance(bad_shas, str):
+        raw_list = [bad_shas]
+    elif isinstance(bad_shas, Sequence) and not isinstance(bad_shas, (bytes, bytearray)):
+        raw_list = list(bad_shas)
+    else:
+        raise TypeError(
+            "bad_shas must be a commit SHA string or a sequence of commit SHA strings."
+        )
     cleaned: list[str] = []
     seen: set[str] = set()
     for raw in raw_list:
-        sha = str(raw).strip()
+        if not isinstance(raw, str):
+            raise TypeError(
+                f"Invalid commit SHA type {type(raw).__name__}: expected string."
+            )
+        sha = raw.strip()
         if not sha:
-            continue
+            raise ValueError("Commit SHA entry cannot be empty or whitespace.")
         if not _SHA_RE.match(sha):
             raise ValueError(
                 f"Invalid commit SHA {sha!r}: expected 7-40 hexadecimal characters."
@@ -149,7 +160,7 @@ def _normalize_shas(bad_shas: str | Sequence[str]) -> tuple[str, ...]:
             cleaned.append(lowered)
     if not cleaned:
         raise ValueError("At least one valid bad commit SHA is required.")
-    return tuple(cleaned)
+    return tuple(sorted(cleaned))
 
 
 def _compute_next_release_tag(release_tag: str | None) -> str:
@@ -223,13 +234,59 @@ def identify_affected_artifacts(
 def find_destructive_violations(plan: RollbackPlan) -> list[str]:
     """Return a list of safety violations for any destructive git operations in plan."""
     violations: list[str] = []
-    if plan.hotfix_branch.strip().lower() in _FORBIDDEN_BRANCH_NAMES:
+    if not plan.hotfix_branch or not plan.hotfix_branch.strip():
+        violations.append("hotfix_branch is required and cannot be empty.")
+    elif plan.hotfix_branch.strip().lower() in _FORBIDDEN_BRANCH_NAMES:
         violations.append(
             f"hotfix_branch {plan.hotfix_branch!r} targets protected branch directly."
         )
+    if not plan.bad_shas:
+        violations.append("bad_shas is required and cannot be empty.")
+    else:
+        seen_shas: set[str] = set()
+        for raw_sha in plan.bad_shas:
+            if not isinstance(raw_sha, str):
+                violations.append(
+                    f"bad_shas entry {raw_sha!r} must be a string."
+                )
+                continue
+            sha = raw_sha.strip()
+            if not sha:
+                violations.append("bad_shas entry cannot be empty or whitespace.")
+                continue
+            if not _SHA_RE.match(sha):
+                violations.append(
+                    f"bad_shas entry {raw_sha!r} is not a valid 7-40 hex commit SHA."
+                )
+                continue
+            lowered = sha.lower()
+            if lowered in seen_shas:
+                violations.append(f"bad_shas contains duplicate commit SHA {lowered!r}.")
+            else:
+                seen_shas.add(lowered)
+    if not plan.steps:
+        violations.append("rollback plan must contain at least one step.")
+    seen_indices: set[int] = set()
     for step in plan.steps:
-        cmd = step.command.strip()
+        if isinstance(step.index, bool) or not isinstance(step.index, int) or step.index < 1:
+            violations.append(
+                f"step {step.index!r} ({step.title}): index must be a positive integer."
+            )
+        elif step.index in seen_indices:
+            violations.append(
+                f"step {step.index} ({step.title}): duplicate step index."
+            )
+        else:
+            seen_indices.add(step.index)
+        if not str(step.phase or "").strip():
+            violations.append(f"step {step.index}: phase is required.")
+        if not str(step.title or "").strip():
+            violations.append(f"step {step.index}: title is required.")
+        if not str(step.rationale or "").strip():
+            violations.append(f"step {step.index}: rationale is required.")
+        cmd = str(step.command or "").strip()
         if not cmd:
+            violations.append(f"step {step.index} ({step.title}): command is required.")
             continue
         for label, pattern in _DESTRUCTIVE_PATTERNS:
             if pattern.search(cmd):

@@ -73,6 +73,10 @@ CANON_LAW_FORBIDDEN_BYPASSES: tuple[str, ...] = (
     "cli_bypass",
     "bpy_bypass",
     "osc_bypass",
+    "rpc_bypass",
+    "fluidsynth",
+    "renderproject",
+    "blender --background",
 )
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -1041,6 +1045,17 @@ class ClosedLoopAgent:
         )
 
     def _actuate(self, action: InputActionSpec, target: dict[str, Any]) -> dict[str, Any]:
+        bypass = check_canon_law_1(action, target)
+        if bypass is not None:
+            if self.strict_canon_law:
+                raise CanonLawViolationError(bypass)
+            return {
+                "ok": False,
+                "blocked": True,
+                "bypass": bypass,
+                "driver": "blocked_canon_law_1",
+                "reason": f"canon_law_1_violation:{bypass}",
+            }
         if self.actuator is not None:
             res = self.actuator(action, target)
             return dict(res) if isinstance(res, Mapping) else {"ok": bool(res)}
@@ -1577,8 +1592,53 @@ class ClosedLoopAgent:
                     redacted_region_count=total_redacted,
                 )
 
+            # Canon Law 1 re-check with resolved target BEFORE actuation.
+            target_bypass = check_canon_law_1(action, target)
+            if target_bypass is not None:
+                if self.strict_canon_law:
+                    raise CanonLawViolationError(target_bypass)
+                return ClosedLoopStepResult(
+                    success=False,
+                    paused=False,
+                    wall_triggered=None,
+                    dispatched=False,
+                    grounding_source="blocked_canon_law_1",
+                    target=target,
+                    delta=last_delta,
+                    cache_written=False,
+                    attempts=attempt,
+                    cost_usd=total_cost,
+                    execution_kind=execution_kind,
+                    reason=f"canon_law_1_violation:{target_bypass}",
+                    gear=gear,
+                    model=model,
+                    popup_recovered=popup_recovered,
+                    redacted_region_count=total_redacted,
+                )
+
             # Actuate via hardware input
-            self._actuate(action, target)
+            act_res = self._actuate(action, target)
+            if not bool(act_res.get("ok", True)):
+                driver = str(act_res.get("driver") or "unknown")
+                reason = str(act_res.get("reason") or f"hardware_input_unavailable:{driver}")
+                return ClosedLoopStepResult(
+                    success=False,
+                    paused=False,
+                    wall_triggered=None,
+                    dispatched=False,
+                    grounding_source="blocked_canon_law_1" if act_res.get("blocked") else source,
+                    target=target,
+                    delta=last_delta,
+                    cache_written=False,
+                    attempts=attempt,
+                    cost_usd=total_cost,
+                    execution_kind=execution_kind,
+                    reason=reason,
+                    gear=gear,
+                    model=model,
+                    popup_recovered=popup_recovered,
+                    redacted_region_count=total_redacted,
+                )
             dispatched = True
 
             # Observe post-action state

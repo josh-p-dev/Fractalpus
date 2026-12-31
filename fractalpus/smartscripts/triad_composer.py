@@ -721,7 +721,12 @@ class TriadComposerEngine:
 
         active_stack = (*call_stack, skill_id)
         run_inputs: dict[str, Any] = dict(inputs or {})
-        triad_meta = manifest.get("triad_meta") if isinstance(manifest.get("triad_meta"), Mapping) else {}
+        raw_triad_meta = manifest.get("triad_meta")
+        if raw_triad_meta is not None and not isinstance(raw_triad_meta, Mapping):
+            raise TriadComposerError(
+                f"SmartScript 'triad_meta' must be a mapping for {skill_id!r}"
+            )
+        triad_meta = raw_triad_meta if raw_triad_meta is not None else {}
         early_exit_enabled = bool(triad_meta.get("early_exit_enabled", True))
         s0_conf_threshold = _validate_probability_threshold(
             "s0_confidence_threshold", triad_meta.get("s0_confidence_threshold", 0.80)
@@ -732,6 +737,10 @@ class TriadComposerEngine:
         hold_threshold = _validate_probability_threshold(
             "s1_hold_threshold", triad_meta.get("s1_hold_threshold", 0.40)
         )
+        if hold_threshold > act_threshold:
+            raise TriadComposerError(
+                f"s1_hold_threshold ({hold_threshold}) must be <= s1_act_threshold ({act_threshold})"
+            )
 
         steps_raw = manifest.get("steps")
         if steps_raw is None:
@@ -744,6 +753,12 @@ class TriadComposerEngine:
                 if not isinstance(item, Mapping):
                     raise TriadComposerError(
                         f"SmartScript step[{idx}] must be a mapping for {skill_id!r}"
+                    )
+                tier = _step_tier(item)
+                if tier not in ("S0", "S1", "S2"):
+                    raise TriadComposerError(
+                        f"SmartScript step[{idx}] has invalid tier {tier!r} for {skill_id!r}; "
+                        "expected one of 'S0', 'S1', 'S2'"
                     )
                 steps.append(item)
 
@@ -982,8 +997,12 @@ class TriadComposerEngine:
             raise TriadComposerError(
                 f"Step {step_id!r} input_bindings must be a mapping"
             )
-        if step_kind == "sub_smartscript" or sub_ref:
-            child_ref = str(sub_ref)
+        if step_kind == "sub_smartscript" or sub_ref is not None:
+            if not isinstance(sub_ref, str) or not sub_ref.strip():
+                raise TriadComposerError(
+                    f"Step {step_id!r} requires a non-empty string 'sub_smartscript' reference"
+                )
+            child_ref = sub_ref.strip()
             child_expected_sha = step.get("expected_sha256")
             bound_inputs = _bind_step_inputs(
                 raw_bindings,

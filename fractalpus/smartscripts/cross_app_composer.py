@@ -397,6 +397,18 @@ class CrossAppSmartScriptComposer:
         selected = _match_apps_to_goal(goal, active_registry.apps)
         if not selected:
             raise ValueError("no apps matched goal for composition")
+        seen_app_ids: set[str] = set()
+        for idx, app in enumerate(selected):
+            app_id = getattr(app, "app_id", None)
+            if not isinstance(app_id, str) or not app_id.strip():
+                raise ValueError(
+                    f"registry.apps[{idx}] must expose a non-empty string 'app_id'"
+                )
+            if app_id in seen_app_ids:
+                raise ValueError(
+                    f"Duplicate app_id {app_id!r} in registry.apps; lanes must be strictly disjoint"
+                )
+            seen_app_ids.add(app_id)
         app_summaries = [_app_summary(app) for app in selected]
         planner_mode, s2_plan = self._plan_with_s2(
             goal,

@@ -92,41 +92,252 @@ def _check_shifts_orphaned_cards(repo_root: Path, ctx: dict[str, Any]) -> dict[s
     )
 
 
+def _norm_path(path: str | Path) -> str:
+    return os.path.normcase(os.path.realpath(str(path)))
+
+
+def _run_git_safe(
+    args: list[str],
+    *,
+    cwd: Path,
+    timeout: float = 15.0,
+) -> subprocess.CompletedProcess[str]:
+    cmd = ["git", *args]
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=124,
+            stdout="",
+            stderr=f"git timed out after {timeout}s",
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=127,
+            stdout="",
+            stderr=f"git execution failed: {exc}",
+        )
+
+
+def _resolve_base_ref(repo_root: Path, base_ref: str | None = None) -> str:
+    if base_ref:
+        return str(base_ref)
+    for candidate in ("origin/main", "main"):
+        proc = _run_git_safe(["rev-parse", "--verify", candidate], cwd=repo_root, timeout=5.0)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return candidate
+    return "main"
+
+
+def _parse_worktree_porcelain(output: str) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] = {}
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if current:
+                entries.append(current)
+                current = {}
+            continue
+        if line.startswith("worktree "):
+            if current:
+                entries.append(current)
+                current = {}
+            current["path"] = line[len("worktree ") :].strip()
+        elif line.startswith("HEAD "):
+            current["head"] = line[len("HEAD ") :].strip()
+        elif line.startswith("branch "):
+            current["branch"] = line[len("branch ") :].strip().removeprefix("refs/heads/")
+        elif line == "detached":
+            current["detached"] = True
+        elif line == "locked" or line.startswith("locked "):
+            current["locked"] = True
+    if current:
+        entries.append(current)
+    return entries
+
+
+def _has_active_owner_or_lock(wt_path: Path) -> bool:
+    for rel in (".worktree.lock", "owner.json", ".ops/owner.json"):
+        if (wt_path / rel).exists():
+            return True
+    locks_dir = wt_path / ".ops" / "locks"
+    if locks_dir.is_dir():
+        try:
+            if any(locks_dir.glob("*.lock")):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def reap_stale_worktrees(
+    repo_root: Path | str,
+    *,
+    base_ref: str | None = None,
+    dry_run: bool = False,
+    cwd: Path | str | None = None,
+) -> dict[str, Any]:
+    """Safely reap clean, merged, unlocked linked git worktrees.
+
+    Fail-closed: never removes the primary checkout, locked/detached worktrees,
+    active owner/lock worktrees, the current working directory (or its parent),
+    dirty worktrees, or unmerged worktrees. Never uses ``--force`` or ``rm -rf``.
+    """
+    root = Path(repo_root).expanduser().resolve()
+    resolved_base = _resolve_base_ref(root, base_ref)
+    current_dir = Path(cwd).expanduser().resolve() if cwd is not None else Path.cwd().resolve()
+    norm_cwd = _norm_path(current_dir)
+
+    reaped: list[str] = []
+    skipped: list[str] = []
+    reasons: dict[str, str] = {}
+    errors: list[str] = []
+    needs_prune = False
+    pruned = False
+
+    list_proc = _run_git_safe(["worktree", "list", "--porcelain"], cwd=root)
+    if list_proc.returncode != 0:
+        detail = (list_proc.stderr or list_proc.stdout or f"exit {list_proc.returncode}").strip()
+        errors.append(f"git worktree list failed: {detail}")
+        return {
+            "repo_root": str(root),
+            "base_ref": resolved_base,
+            "dry_run": bool(dry_run),
+            "reaped": reaped,
+            "skipped": skipped,
+            "reasons": reasons,
+            "pruned": pruned,
+            "errors": errors,
+        }
+
+    entries = _parse_worktree_porcelain(list_proc.stdout)
+    for idx, entry in enumerate(entries):
+        wt_path_str = str(entry.get("path") or "").strip()
+        if not wt_path_str:
+            continue
+        wt_path = Path(wt_path_str)
+        norm_wt = _norm_path(wt_path)
+
+        if idx == 0:
+            skipped.append(wt_path_str)
+            reasons[wt_path_str] = "primary_checkout"
+            continue
+        if entry.get("locked"):
+            skipped.append(wt_path_str)
+            reasons[wt_path_str] = "locked_worktree"
+            continue
+        if entry.get("detached"):
+            skipped.append(wt_path_str)
+            reasons[wt_path_str] = "detached_head"
+            continue
+        if norm_cwd == norm_wt or norm_cwd.startswith(norm_wt + os.sep):
+            skipped.append(wt_path_str)
+            reasons[wt_path_str] = "current_working_directory"
+            continue
+        if not wt_path.exists():
+            needs_prune = True
+            skipped.append(wt_path_str)
+            reasons[wt_path_str] = "missing_directory"
+            continue
+        if _has_active_owner_or_lock(wt_path):
+            skipped.append(wt_path_str)
+            reasons[wt_path_str] = "active_owner_or_lock"
+            continue
+
+        status_proc = _run_git_safe(["status", "--porcelain"], cwd=wt_path)
+        if status_proc.returncode != 0:
+            skipped.append(wt_path_str)
+            reasons[wt_path_str] = "status_check_failed"
+            continue
+        if status_proc.stdout.strip():
+            skipped.append(wt_path_str)
+            reasons[wt_path_str] = "dirty_worktree"
+            continue
+
+        head = str(entry.get("head") or "").strip()
+        if not head:
+            skipped.append(wt_path_str)
+            reasons[wt_path_str] = "missing_head"
+            continue
+
+        anc_proc = _run_git_safe(
+            ["merge-base", "--is-ancestor", head, resolved_base],
+            cwd=root,
+        )
+        if anc_proc.returncode != 0:
+            skipped.append(wt_path_str)
+            reasons[wt_path_str] = "unmerged_worktree"
+            continue
+
+        if dry_run:
+            reaped.append(wt_path_str)
+            reasons[wt_path_str] = "would_reap"
+            continue
+
+        rm_proc = _run_git_safe(["worktree", "remove", wt_path_str], cwd=root)
+        if rm_proc.returncode == 0:
+            reaped.append(wt_path_str)
+            reasons[wt_path_str] = "reaped"
+        else:
+            detail = (rm_proc.stderr or rm_proc.stdout or f"exit {rm_proc.returncode}").strip()
+            errors.append(f"worktree remove failed for {wt_path_str}: {detail}")
+            skipped.append(wt_path_str)
+            reasons[wt_path_str] = "remove_failed"
+
+    if not dry_run and (needs_prune or reaped):
+        prune_proc = _run_git_safe(["worktree", "prune"], cwd=root)
+        if prune_proc.returncode == 0:
+            pruned = True
+        else:
+            detail = (prune_proc.stderr or prune_proc.stdout or f"exit {prune_proc.returncode}").strip()
+            errors.append(f"git worktree prune failed: {detail}")
+
+    return {
+        "repo_root": str(root),
+        "base_ref": resolved_base,
+        "dry_run": bool(dry_run),
+        "reaped": reaped,
+        "skipped": skipped,
+        "reasons": reasons,
+        "pruned": pruned,
+        "errors": errors,
+    }
+
+
 def _check_worktree_stale_merged(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
     cid = "worktree.stale_merged"
+    if ctx["apply_fix"]:
+        report = reap_stale_worktrees(repo_root, dry_run=bool(ctx.get("dry_run", False)))
+        has_errors = bool(report.get("errors"))
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="warn" if has_errors else "fixed",
+            fixable=True,
+            fixed=not has_errors and not report.get("dry_run", False),
+            symptom=(
+                f"Safe worktree reaper completed: reaped={len(report['reaped'])}, "
+                f"skipped={len(report['skipped'])}, errors={len(report['errors'])}."
+            ),
+            evidence=report,
+        )
+
     # Lazy import to avoid circular/parallel build dependency on worktree_ops.py.
     try:
         from fractalpus import worktree_ops  # type: ignore[import-not-found]
     except ImportError:
         worktree_ops = None
-
-    if ctx["apply_fix"] and worktree_ops is not None:
-        try:
-            res = worktree_ops.gc_worktrees(
-                repo_root=repo_root,
-                apply=True,
-                stale_hours=24,
-                max_remove=10,
-                prune=True,
-            )
-            return _make_check(
-                cid,
-                severity="WARN",
-                status="fixed",
-                fixable=True,
-                fixed=True,
-                symptom="Executed bounded worktree GC via worktree_ops.",
-                evidence=res if isinstance(res, dict) else {"result": res},
-            )
-        except Exception as exc:
-            return _make_check(
-                cid,
-                severity="WARN",
-                status="warn",
-                symptom=f"worktree_ops check failed gracefully: {exc}",
-                evidence={"error": str(exc)},
-                remediation="Run `git worktree list` to inspect worktrees manually.",
-            )
 
     # Fast read-only count via `git worktree list --porcelain` (never runs full GC scan).
     linked_count = 0

@@ -70,6 +70,29 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     raw_check = getattr(args, "check", None)
     check_id: str | None = None if raw_check in (None, "__ALL__") else str(raw_check)
 
+    if bool(getattr(args, "fix_worktrees", False)):
+        from fractalpus.doctor_cells.worktrees_shifts import reap_stale_worktrees
+
+        report = reap_stale_worktrees(
+            repo_dir,
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        out_path = getattr(args, "out", "") or ""
+        if getattr(args, "json", False):
+            text = json.dumps(report, indent=2)
+        else:
+            mode = "dry-run" if report["dry_run"] else "apply"
+            text = (
+                f"Safe worktree reaper ({mode}, base={report['base_ref']}): "
+                f"reaped={len(report['reaped'])} skipped={len(report['skipped'])} "
+                f"pruned={report['pruned']} errors={len(report['errors'])}"
+            )
+        if out_path:
+            Path(out_path).write_text(text + "\n", encoding="utf-8", newline="\n")
+        else:
+            print(text, flush=True)
+        return 0 if not report["errors"] else 1
+
     if check_id is not None:
         resolved_plugins_dir = plugins_dir if plugins_dir is not None else _default_plugins_dir()
         report = doctor_mod.run_doctor(
@@ -437,6 +460,11 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     p_doctor.add_argument("--repo", help="Repository directory to check.")
     p_doctor.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
     p_doctor.add_argument("--fix", action="store_true", help="Auto-fix lockfile version drift and orphaned staging dirs.")
+    p_doctor.add_argument(
+        "--fix-worktrees",
+        action="store_true",
+        help="Safely reap clean, merged, unlocked linked git worktrees.",
+    )
     p_doctor.add_argument("--dry-run", action="store_true", help="Preview --fix actions without writing to disk.")
     p_doctor.add_argument("--yes", action="store_true", help="Confirm destructive repairs.")
     p_doctor.add_argument("--strict", action="store_true", help="Treat warnings as non-zero exit (exit=1).")

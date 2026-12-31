@@ -30,20 +30,28 @@ def _validate_non_empty_str(value: Any, name: str) -> str:
     return stripped
 
 
-def _validate_probability(value: Any, name: str = "probability") -> float:
+def _to_finite_float(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
-    fval = float(value)
-    if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+        raise ValueError(f"{name} must be a finite float, got {value!r}")
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a finite float, got {value!r}") from exc
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be a finite float, got {value!r}")
+    return fval
+
+
+def _validate_probability(value: Any, name: str = "probability") -> float:
+    fval = _to_finite_float(value, name)
+    if fval < 0.0 or fval > 1.0:
         raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
     return fval
 
 
 def _validate_alpha(value: Any, name: str = "alpha") -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite float in (0, 1), got {value!r}")
-    fval = float(value)
-    if not math.isfinite(fval) or not (0.0 < fval < 1.0):
+    fval = _to_finite_float(value, name)
+    if not (0.0 < fval < 1.0):
         raise ValueError(f"{name} must be a finite float in (0, 1), got {value!r}")
     return fval
 
@@ -325,37 +333,25 @@ class CorrelatedConformalQuorumFusion:
             )
         self.min_stratum_samples = min_stratum_samples
 
-        if isinstance(ridge, bool) or not isinstance(ridge, (int, float)):
-            raise ValueError(f"ridge must be a finite float > 0, got {ridge!r}")
-        ridge_f = float(ridge)
-        if not math.isfinite(ridge_f) or ridge_f <= 0.0:
+        ridge_f = _to_finite_float(ridge, "ridge")
+        if ridge_f <= 0.0:
             raise ValueError(f"ridge must be > 0, got {ridge!r}")
         self.ridge = ridge_f
 
-        if isinstance(clone_corr_threshold, bool) or not isinstance(
-            clone_corr_threshold, (int, float)
-        ):
-            raise ValueError(
-                f"clone_corr_threshold must be in [-1, 1], got {clone_corr_threshold!r}"
-            )
-        clone_f = float(clone_corr_threshold)
-        if not math.isfinite(clone_f) or clone_f < -1.0 or clone_f > 1.0:
+        clone_f = _to_finite_float(clone_corr_threshold, "clone_corr_threshold")
+        if clone_f < -1.0 or clone_f > 1.0:
             raise ValueError(
                 f"clone_corr_threshold must be in [-1, 1], got {clone_corr_threshold!r}"
             )
         self.clone_corr_threshold = clone_f
 
-        if isinstance(shrinkage, bool) or not isinstance(shrinkage, (int, float)):
-            raise ValueError(f"shrinkage must be in [0, 1), got {shrinkage!r}")
-        shrink_f = float(shrinkage)
-        if not math.isfinite(shrink_f) or not (0.0 <= shrink_f < 1.0):
+        shrink_f = _to_finite_float(shrinkage, "shrinkage")
+        if not (0.0 <= shrink_f < 1.0):
             raise ValueError(f"shrinkage must be in [0, 1), got {shrinkage!r}")
         self.shrinkage = shrink_f
 
-        if isinstance(logit_eps, bool) or not isinstance(logit_eps, (int, float)):
-            raise ValueError(f"logit_eps must be in (0, 0.5), got {logit_eps!r}")
-        eps_f = float(logit_eps)
-        if not math.isfinite(eps_f) or not (0.0 < eps_f < 0.5):
+        eps_f = _to_finite_float(logit_eps, "logit_eps")
+        if not (0.0 < eps_f < 0.5):
             raise ValueError(f"logit_eps must be in (0, 0.5), got {logit_eps!r}")
         self.logit_eps = eps_f
         self.brier_tracker = brier_tracker
@@ -479,8 +475,13 @@ class CorrelatedConformalQuorumFusion:
                 if i == j:
                     row.append(1.0)
                 else:
-                    raw = float(corr[vi][vj])
-                    raw_sym = 0.5 * (raw + float(corr[vj][vi]))
+                    raw = _to_finite_float(
+                        corr[vi][vj], f"correlation_matrix[{vi!r}][{vj!r}]"
+                    )
+                    raw_sym_peer = _to_finite_float(
+                        corr[vj][vi], f"correlation_matrix[{vj!r}][{vi!r}]"
+                    )
+                    raw_sym = 0.5 * (raw + raw_sym_peer)
                     row.append(_clip(raw_sym, -1.0, 1.0))
             sigma.append(row)
 
@@ -597,10 +598,20 @@ class CorrelatedConformalQuorumFusion:
 
         brier_zero_consensus = False
         if brier_weights is not None:
-            modulated = {
-                vid: raw_weights[vid] * max(0.0, float(brier_weights.get(vid, 1.0)))
-                for vid in verifier_ids
-            }
+            if not isinstance(brier_weights, Mapping):
+                raise ValueError(
+                    f"brier_weights must be a Mapping or None, got {type(brier_weights).__name__}"
+                )
+            modulated: dict[str, float] = {}
+            for vid in verifier_ids:
+                w = _to_finite_float(
+                    brier_weights.get(vid, 1.0), f"brier_weights[{vid!r}]"
+                )
+                if w < 0.0:
+                    raise ValueError(
+                        f"brier_weights[{vid!r}] must be >= 0, got {w!r}"
+                    )
+                modulated[vid] = raw_weights[vid] * w
             total_mod = sum(modulated.values())
             if total_mod > 0.0 and math.isfinite(total_mod):
                 raw_weights = {vid: modulated[vid] / total_mod for vid in verifier_ids}
@@ -825,10 +836,8 @@ class OnlineConformalQuorumFusion:
     ) -> None:
         self.target_alpha = _validate_alpha(target_alpha, "target_alpha")
 
-        if isinstance(gamma, bool) or not isinstance(gamma, (int, float)):
-            raise ValueError(f"gamma must be a finite float >= 0, got {gamma!r}")
-        gamma_f = float(gamma)
-        if not math.isfinite(gamma_f) or gamma_f < 0.0:
+        gamma_f = _to_finite_float(gamma, "gamma")
+        if gamma_f < 0.0:
             raise ValueError(f"gamma must be a finite float >= 0, got {gamma!r}")
         self.gamma = gamma_f
 

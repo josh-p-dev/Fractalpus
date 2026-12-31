@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.19] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering Stop pheromone spam filtering (`#6084`), compact `status --fleet` cockpit & HUD organ audit fix (`#6082`), adaptive width-1 right-sizing (`#6081`), Blood-conversion audit & compounding scorecard determinism (`#6078`), `s2-floor` router banned-model fail-closed & monotonic telemetry (`#6074`), ROI forensics NaN/Inf/negative spend rejection (`#6072`), fail-closed exorcist classifier & safe compost manifest (`#6071`), contract schema pin validation (`#6070`), and grader quarantine & blind-witness independence (`#6069`) (9 merged commits since `v5.21.18`, `7f01a306..06d37caf`).
+
+### Added — Fleet Status, Adaptive Topology, Cascade Router, Exorcist & Eval (`#6055`, `#6060`, `#6009`, `#6016`, `#6014`)
+- **Compact `status --fleet` Cockpit & HUD Organ Audit Fix (`#6055`, `#6082`):** Added compact `status --fleet` cockpit and fixed vacuous HUD organ audit.
+- **Adaptive Width-1 Right-Sizing (`#6060`, `#6081`):** Collapsed hollow 1:1 `L2 -> L3` wrappers with adaptive width-1 right-sizing.
+- **`s2-floor` Router Hardening (`#6009`, `#6074`):** Hardened banned-model fail-closed enforcement and monotonic telemetry in `s2-floor` router.
+- **Exorcist Classifier & Safe Compost Manifest (`#6016`, `#6071`):** Added fail-closed exorcist classifier and safe compost manifest (FC-3).
+- **Grader Quarantine & Blind-Witness Independence (`#6014`, `#6069`):** Hardened grader quarantine and blind-witness independence in eval.
+
+### Fixed — Stop Hooks, Blood-Conversion Telemetry, Cost ROI & Contract Schemas (`#6057`, `#6010`, `#6008`, `#6013`)
+- **Stop Pheromone Spam Filtering & Fresh `valid_from_utc` (`#6057`, `#6084`):** Filtered zero-delta Stop pheromone spam and used fresh `valid_from_utc`.
+- **Blood-Conversion Audit & Compounding Scorecard Determinism (`#6010`, `#6078`):** Hardened Blood-conversion audit and compounding scorecard determinism (EC-3).
+- **ROI Forensics Fail-Closed Spend Rejection (`#6008`, `#6072`):** Rejected NaN, Inf, and negative spend values in ROI forensics.
+- **Contract Schema Pin Validation (`#6013`, `#6070`):** Hardened schema pin validation and added behavioral tests.
+
 ## [5.21.18] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the Founder P0 batch: MCP slash-menu prompt suppression (`#6045`), wheel organ import parity registry & CI smoke test (`#6050`), Windows `~*` upgrade debris hygiene & atomic lockfile (`#6049`), live push `ops_dir` forwarding & live-ancestor routing (`#6042`), unified idempotent `lock_path_for()` & Windows `os.replace()` retry (`#6041`), async budget lease binding to `conversation_id` (`#6047`), bus C1 sidebar & lifecycle hardening (`#6048`), Windows NTFS ReparsePoint-safe worktree unlink (`#6044`), feedback collector/redactor alignment (`#6043`), crystallizer differential oracle & strangler deleter hardening (`#6039`), and `reopen_radar` fail-closed trigger precision & Bucket-A path hygiene (`#6037`) (11 merged commits since `v5.21.17`, `6acd9136..d66ada48`).

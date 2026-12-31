@@ -14,3 +14,164 @@ pub fn test_audio_route_s0_tests_cli_entrypoint() {
         assert(code == 0u8)
     }
 }
+
+test "test_per_seat_endpoint_isolation" {
+    let routes = Vec<AudioRouteEntry>.new()
+    routes.push(AudioRouteEntry {
+        pid: 201u64,
+        seat_id: "seat-1",
+        process_name: "app-s1",
+        endpoint_id: "virt-1",
+        expected_endpoint_id: "virt-1",
+        sample_rate_hz: 48000u64,
+        volume_pct: 75u64,
+        muted: false,
+        leak_to_primary: false,
+    })
+    routes.push(AudioRouteEntry {
+        pid: 202u64,
+        seat_id: "seat-2",
+        process_name: "app-s2",
+        endpoint_id: "virt-2",
+        expected_endpoint_id: "virt-2",
+        sample_rate_hz: 48000u64,
+        volume_pct: 75u64,
+        muted: false,
+        leak_to_primary: false,
+    })
+    routes.push(AudioRouteEntry {
+        pid: 203u64,
+        seat_id: "seat-3",
+        process_name: "app-cross-seat",
+        endpoint_id: "virt-2",
+        expected_endpoint_id: "virt-3",
+        sample_rate_hz: 48000u64,
+        volume_pct: 75u64,
+        muted: false,
+        leak_to_primary: false,
+    })
+    routes.push(AudioRouteEntry {
+        pid: 204u64,
+        seat_id: "seat-4",
+        process_name: "app-leak-matching-ep",
+        endpoint_id: "virt-4",
+        expected_endpoint_id: "virt-4",
+        sample_rate_hz: 48000u64,
+        volume_pct: 75u64,
+        muted: false,
+        leak_to_primary: true,
+    })
+
+    let resp = audio_route_s0.validate_audio_routes(ValidateRequest { routes: routes })
+    assert(resp.ok)
+    assert(resp.valid_count == 2u64)
+    assert(resp.invalid_count == 2u64)
+    assert(resp.valid[0].seat_id == "seat-1")
+    assert(resp.valid[1].seat_id == "seat-2")
+    assert(resp.invalid[0].reason == "endpoint_mismatch")
+    assert(resp.invalid[1].reason == "leak_to_primary")
+}
+
+test "test_silence_and_clipping_boundaries" {
+    let routes = Vec<AudioRouteEntry>.new()
+    routes.push(AudioRouteEntry {
+        pid: 301u64,
+        seat_id: "seat-1",
+        process_name: "app-silent-muted",
+        endpoint_id: "virt-1",
+        expected_endpoint_id: "virt-1",
+        sample_rate_hz: 48000u64,
+        volume_pct: 0u64,
+        muted: true,
+        leak_to_primary: false,
+    })
+    routes.push(AudioRouteEntry {
+        pid: 302u64,
+        seat_id: "seat-2",
+        process_name: "app-silent-unmuted",
+        endpoint_id: "virt-2",
+        expected_endpoint_id: "virt-2",
+        sample_rate_hz: 48000u64,
+        volume_pct: 0u64,
+        muted: false,
+        leak_to_primary: false,
+    })
+    routes.push(AudioRouteEntry {
+        pid: 303u64,
+        seat_id: "seat-3",
+        process_name: "app-full-scale",
+        endpoint_id: "virt-3",
+        expected_endpoint_id: "virt-3",
+        sample_rate_hz: 48000u64,
+        volume_pct: 100u64,
+        muted: false,
+        leak_to_primary: false,
+    })
+    routes.push(AudioRouteEntry {
+        pid: 304u64,
+        seat_id: "seat-4",
+        process_name: "app-clip-101",
+        endpoint_id: "virt-4",
+        expected_endpoint_id: "virt-4",
+        sample_rate_hz: 48000u64,
+        volume_pct: 101u64,
+        muted: false,
+        leak_to_primary: false,
+    })
+    routes.push(AudioRouteEntry {
+        pid: 305u64,
+        seat_id: "seat-5",
+        process_name: "app-zero-rate",
+        endpoint_id: "virt-5",
+        expected_endpoint_id: "virt-5",
+        sample_rate_hz: 0u64,
+        volume_pct: 50u64,
+        muted: false,
+        leak_to_primary: false,
+    })
+
+    let resp = audio_route_s0.validate_audio_routes(ValidateRequest { routes: routes })
+    assert(resp.ok)
+    assert(resp.valid_count == 3u64)
+    assert(resp.invalid_count == 2u64)
+    assert(resp.valid[0].reason == "muted")
+    assert(resp.valid[1].reason == "ok")
+    assert(resp.valid[2].reason == "ok")
+    assert(resp.invalid[0].reason == "invalid_volume")
+    assert(resp.invalid[1].reason == "invalid_sample_rate")
+}
+
+test "test_fail_closed_invalid_ids_and_commands" {
+    let empty_ep = AudioRouteEntry {
+        pid: 401u64,
+        seat_id: "seat-1",
+        process_name: "app-empty-ep",
+        endpoint_id: "",
+        expected_endpoint_id: "virt-1",
+        sample_rate_hz: 48000u64,
+        volume_pct: 50u64,
+        muted: false,
+        leak_to_primary: false,
+    }
+    assert(audio_route_s0.classify_audio_route_reason(empty_ep) == "endpoint_mismatch")
+
+    let leak_empty_expected = AudioRouteEntry {
+        pid: 402u64,
+        seat_id: "seat-2",
+        process_name: "app-leak-no-expected",
+        endpoint_id: "primary-speakers",
+        expected_endpoint_id: "",
+        sample_rate_hz: 48000u64,
+        volume_pct: 50u64,
+        muted: false,
+        leak_to_primary: true,
+    }
+    assert(audio_route_s0.classify_audio_route_reason(leak_empty_expected) == "leak_to_primary")
+
+    let bad_args = Vec<str>.new()
+    bad_args.push("unknown-cmd")
+    provide { std.sys.Stdio.Capture } {
+        let code = audio_route_s0.run_cli_args(bad_args.view_of())
+        assert(code == 1u8)
+    }
+}

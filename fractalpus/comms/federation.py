@@ -152,12 +152,22 @@ def _read_json_file(path: str | Path, default: Any = None) -> Any:
         return default
 
 
+def _validate_non_negative_timeout_s(value: Any, *, field_name: str = "timeout_s") -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a non-negative finite number")
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise ValueError(f"{field_name} must be a non-negative finite number, got {value!r}")
+    return parsed
+
+
 @contextmanager
 def _file_lock(lock_path: Path, timeout_s: float = 5.0) -> Iterator[None]:
     """Cross-platform advisory file lock (msvcrt on Windows, fcntl on POSIX)."""
+    validated_timeout = _validate_non_negative_timeout_s(timeout_s, field_name="timeout_s")
     target = Path(lock_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    deadline = time.monotonic() + validated_timeout
 
     msvcrt_mod: Any = None
     fcntl_mod: Any = None
@@ -280,11 +290,12 @@ def _append_jsonl_locked(
     record: dict[str, Any],
     lock_timeout_s: float = 5.0,
 ) -> None:
+    validated_timeout = _validate_non_negative_timeout_s(lock_timeout_s, field_name="lock_timeout_s")
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.parent / f".{target.name}.lock"
     line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-    with _file_lock(lock_path, timeout_s=lock_timeout_s):
+    with _file_lock(lock_path, timeout_s=validated_timeout):
         with open(target, "ab") as fh:
             fh.write(line)
             fh.flush()
@@ -1387,6 +1398,10 @@ def get_federation_status(
     recent_limit: int = 20,
 ) -> dict[str, Any]:
     """Return a read-only summary of the federation mesh and recent event receipts."""
+    if isinstance(recent_limit, bool) or not isinstance(recent_limit, int):
+        raise ValueError(f"recent_limit must be a non-negative integer, got {recent_limit!r}")
+    if recent_limit < 0:
+        raise ValueError(f"recent_limit must be >= 0, got {recent_limit}")
     mesh = load_federation_mesh(ops_dir=ops_dir)
     repos = mesh["repos"]
 

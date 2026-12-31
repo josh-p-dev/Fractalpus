@@ -14,6 +14,7 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from typing import Any, Mapping
@@ -945,3 +946,135 @@ def detect_hooks_mode(hooks_json_path: Path | str) -> dict[str, Any]:
         "legacy_direct_count": legacy_direct_count,
         "python_command_count": python_command_count,
     }
+
+
+def _normalize_version_token(raw: str | None) -> str:
+    if not raw:
+        return ""
+    return raw.strip().lstrip("vV")
+
+
+def _probe_native_version(exe: Path) -> str:
+    """Return the version string reported by ``exe --version``, or ``''`` on failure."""
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": 5,
+    }
+    if os.name == "nt":
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if create_no_window:
+            kwargs["creationflags"] = create_no_window
+    try:
+        proc = subprocess.run([str(exe), "--version"], check=False, **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    output = (proc.stdout or "").strip()
+    if not output:
+        return ""
+    # Expect formats like "fractalpus-native 5.21.34" or "v5.21.34".
+    match = re.search(r"\bv?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.]+)?)\b", output)
+    return match.group(1) if match else ""
+
+
+def _resolve_candidate_native_exe(
+    native_hooks_exe: Path | str | None,
+    *,
+    platform: str | None = None,
+) -> Path | None:
+    if native_hooks_exe is not None:
+        candidate = Path(native_hooks_exe)
+        if candidate.is_file():
+            resolved = resolve_windowless_hook_exe(candidate, platform=platform)
+            return Path(resolved)
+        return None
+
+    try:
+        from fractalpus.native_cutover.hook_daemon import resolve_native_binary
+
+        found = resolve_native_binary()
+        if found is not None and Path(found).is_file():
+            resolved = resolve_windowless_hook_exe(found, platform=platform)
+            return Path(resolved)
+    except (ImportError, OSError, RuntimeError):
+        resolved = None
+
+    for name in ("fractalpus-nativew", "fractalpus-native"):
+        which_path = shutil.which(name)
+        if which_path:
+            resolved = resolve_windowless_hook_exe(which_path, platform=platform)
+            return Path(resolved)
+    return None
+
+
+def maybe_auto_cutover_hooks_json(
+    hooks_json_path: Path | str,
+    *,
+    expected_version: str | None = None,
+    native_hooks_exe: Path | str | None = None,
+    platform: str | None = None,
+    python_exe: str | None = None,
+    create_backup: bool = False,
+) -> HooksRewriteResult:
+    """Automatically cut over ``hooks_json_path`` to ``native_direct`` when ready.
+
+    If a native binary is present and matches ``expected_version`` (when given),
+    rewrites all owned hook sections to ``<exe> hooks <subcommand>`` (preferring
+    the windowless Windows sibling when present). Otherwise fails open to
+    :func:`stamp_hooks_json_python_exe`.
+    """
+    target = Path(hooks_json_path)
+    if not target.is_file():
+        return HooksRewriteResult(
+            ok=False,
+            mode="missing",
+            hooks_json_path=str(target),
+            commands_rewritten=0,
+            reason="hooks_json_missing",
+        )
+
+    candidate = _resolve_candidate_native_exe(native_hooks_exe, platform=platform)
+    if candidate is None:
+        return stamp_hooks_json_python_exe(
+            target,
+            python_exe=python_exe,
+            create_backup=create_backup,
+        )
+
+    exp_norm = _normalize_version_token(expected_version)
+    if exp_norm:
+        actual_ver = _probe_native_version(candidate)
+        if not actual_ver or _normalize_version_token(actual_ver) != exp_norm:
+            return stamp_hooks_json_python_exe(
+                target,
+                python_exe=python_exe,
+                create_backup=create_backup,
+            )
+
+    detected = detect_hooks_mode(target)
+    if detected["mode"] == "native_direct" and detected["python_command_count"] == 0:
+        cand_norm = os.path.normcase(os.path.normpath(str(candidate)))
+        existing_paths = {
+            os.path.normcase(os.path.normpath(p))
+            for p in detected.get("native_binary_paths", [])
+        }
+        if existing_paths == {cand_norm}:
+            return HooksRewriteResult(
+                ok=True,
+                mode="native_direct",
+                hooks_json_path=str(target),
+                commands_rewritten=0,
+                native_binary_path=str(candidate),
+                reason="already_native_direct",
+            )
+
+    backup_path = target.with_suffix(target.suffix + ".bak") if create_backup else None
+    return rewrite_hooks_json(
+        target,
+        mode="native_direct",
+        native_hooks_exe=candidate,
+        python_exe=python_exe or sys.executable,
+        backup_path=backup_path,
+    )

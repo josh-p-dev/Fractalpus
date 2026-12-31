@@ -106,6 +106,7 @@ pub struct ArbiterState {
     pub seats: std.SecureMap<str, LeaseRecord>,
     pub resources: std.SecureMap<str, ResourceHolder>,
     pub next_generation: u64,
+    pub wait_queue: Vec<str>,
 }
 
 pub fn new_arbiter() -> ArbiterState needs { std.sys.Random } fails { std.sys.IoError } {
@@ -113,7 +114,37 @@ pub fn new_arbiter() -> ArbiterState needs { std.sys.Random } fails { std.sys.Io
         seats: std.SecureMap.new<str, LeaseRecord>()?,
         resources: std.SecureMap.new<str, ResourceHolder>()?,
         next_generation: 1u64,
+        wait_queue: [],
     }
+}
+
+pub fn enqueue_waiter(mut state: ArbiterState, seat_id: str) -> bool needs {} {
+    if seat_id.is_empty() {
+        return false
+    }
+    for existing in state.wait_queue.view_of() {
+        if existing == seat_id {
+            return false
+        }
+    }
+    state.wait_queue.push(seat_id.clone())
+    true
+}
+
+pub fn pop_next_waiter(mut state: ArbiterState) -> str needs {} {
+    if state.wait_queue.is_empty() {
+        return ""
+    }
+    let next = state.wait_queue[0].clone()
+    let remaining: Vec<str> = []
+    let i: u64 = 1u64
+    let n = state.wait_queue.len()
+    while i < n {
+        remaining.push(state.wait_queue[i].clone())
+        i += 1u64
+    }
+    state.wait_queue = remaining
+    next
 }
 
 priv fn make_resource_keys(desktop_id: str, hwnd: str, input_channel: str, clipboard_slot: str) -> Vec<str> needs {} {
@@ -202,6 +233,31 @@ pub fn acquire(mut state: ArbiterState, req: AcquireRequest) -> ArbiterResponse 
     let req_keys = make_resource_keys(req.desktop_id, req.hwnd, req.input_channel, req.clipboard_slot)
     if req_keys.is_empty() {
         return empty_response(false, "acquire", "no_resources_requested", state)
+    }
+
+    // Fail-closed on double-acquire: reject if seat_id already holds an unexpired lease.
+    match state.seats.get_cloned(req.seat_id) {
+        .Some(existing) => {
+            if !is_expired(existing.expires_at_ms, req.now_ms) {
+                return ArbiterResponse {
+                    ok: false,
+                    engine: "blood_s0",
+                    op: "acquire",
+                    error: "double_acquire",
+                    conflict_resource: "",
+                    holder_seat_id: existing.seat_id.clone(),
+                    holder_generation: existing.generation,
+                    generation: 0u64,
+                    expires_at_ms: 0u64,
+                    active_seats: state.seats.len(),
+                    active_resources: state.resources.len(),
+                    next_generation: state.next_generation,
+                    released: false,
+                    pong: false,
+                }
+            }
+        }
+        .None => (),
     }
 
     // Phase 1: atomic all-or-nothing conflict check (no mutations yet).
@@ -412,6 +468,42 @@ pub fn release(mut state: ArbiterState, req: ReleaseRequest) -> ArbiterResponse 
     }
 }
 
+pub fn yield_on_human_input(mut state: ArbiterState, desktop_id: str, now_ms: u64) -> ArbiterResponse needs {} {
+    let _ = reap_expired(mut state, now_ms)
+    let targets: Vec<str> = []
+    state.seats.for_each { k, v =>
+        if desktop_id.is_empty() || v.desktop_id == desktop_id {
+            targets.push(k.clone())
+        }
+    }
+    let any_released = false
+    for seat_id in targets {
+        match state.seats.remove(seat_id) {
+            .Some(lease) => {
+                release_seat_resources(mut state, lease)
+                any_released = true
+            }
+            .None => (),
+        }
+    }
+    ArbiterResponse {
+        ok: true,
+        engine: "blood_s0",
+        op: "human_yield",
+        error: "",
+        conflict_resource: "",
+        holder_seat_id: "",
+        holder_generation: 0u64,
+        generation: 0u64,
+        expires_at_ms: 0u64,
+        active_seats: state.seats.len(),
+        active_resources: state.resources.len(),
+        next_generation: state.next_generation,
+        released: any_released,
+        pong: false,
+    }
+}
+
 pub fn status(mut state: ArbiterState, seat_id: str, now_ms: u64) -> ArbiterResponse needs {} {
     let _ = reap_expired(mut state, now_ms)
     if seat_id.is_empty() {
@@ -552,6 +644,11 @@ priv fn handle_serve_line(mut state: ArbiterState, line: str) -> bool needs { st
                 generation: decoded.generation,
                 now_ms: decoded.now_ms,
             })
+            write_stdout_line(std.json.encode(r))
+            true
+        }
+        "human_yield" => {
+            let r = yield_on_human_input(mut state, decoded.desktop_id, decoded.now_ms)
             write_stdout_line(std.json.encode(r))
             true
         }

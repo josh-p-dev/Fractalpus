@@ -199,3 +199,128 @@ test "cli_health_and_ping_exit_zero" {
         assert(test_cli_helper(["ping"]) == 0u8)
     }
 }
+
+test "disjoint_per_hdesk_concurrent_writes" {
+    provide { std.sys.Host } {
+        let state = new_arbiter()?
+        let a = acquire(mut state, AcquireRequest {
+            seat_id: "seat-hdesk-a",
+            desktop_id: "hdesk-a",
+            hwnd: "hwnd-a",
+            input_channel: "input-a",
+            clipboard_slot: "clip-a",
+            ttl_ms: 5000u64,
+            now_ms: 1000u64,
+        })
+        let b = acquire(mut state, AcquireRequest {
+            seat_id: "seat-hdesk-b",
+            desktop_id: "hdesk-b",
+            hwnd: "hwnd-b",
+            input_channel: "input-b",
+            clipboard_slot: "clip-b",
+            ttl_ms: 5000u64,
+            now_ms: 1000u64,
+        })
+        assert(a.ok)
+        assert(b.ok)
+        assert(state.seats.len() == 2u64)
+        assert(state.resources.len() == 8u64)
+    }
+}
+
+test "human_input_yield_preemption" {
+    provide { std.sys.Host } {
+        let state = new_arbiter()?
+        let a = acquire(mut state, AcquireRequest {
+            seat_id: "seat-a",
+            desktop_id: "desk-1",
+            hwnd: "hwnd-1",
+            input_channel: "input-1",
+            clipboard_slot: "clip-1",
+            ttl_ms: 5000u64,
+            now_ms: 1000u64,
+        })
+        let b = acquire(mut state, AcquireRequest {
+            seat_id: "seat-b",
+            desktop_id: "desk-2",
+            hwnd: "hwnd-2",
+            input_channel: "input-2",
+            clipboard_slot: "clip-2",
+            ttl_ms: 5000u64,
+            now_ms: 1000u64,
+        })
+        assert(a.ok)
+        assert(b.ok)
+
+        let y1 = yield_on_human_input(mut state, "desk-1", 1100u64)
+        assert(y1.ok)
+        assert(y1.released)
+        assert(y1.op == "human_yield")
+        assert(state.seats.len() == 1u64)
+        assert(status(mut state, "seat-a", 1100u64).ok == false)
+        assert(status(mut state, "seat-b", 1100u64).ok)
+
+        let y2 = yield_on_human_input(mut state, "desk-1", 1200u64)
+        assert(y2.ok)
+        assert(!y2.released)
+
+        let y_all = yield_on_human_input(mut state, "", 1300u64)
+        assert(y_all.ok)
+        assert(y_all.released)
+        assert(state.seats.len() == 0u64)
+        assert(state.resources.len() == 0u64)
+    }
+}
+
+test "starvation_free_fair_queue_across_competing_seats" {
+    provide { std.sys.Host } {
+        let state = new_arbiter()?
+        assert(enqueue_waiter(mut state, "seat-1"))
+        assert(enqueue_waiter(mut state, "seat-2"))
+        assert(enqueue_waiter(mut state, "seat-3"))
+        assert(!enqueue_waiter(mut state, "seat-2"))
+        assert(!enqueue_waiter(mut state, ""))
+        assert(state.wait_queue.len() == 3u64)
+
+        assert(pop_next_waiter(mut state) == "seat-1")
+        assert(pop_next_waiter(mut state) == "seat-2")
+        assert(pop_next_waiter(mut state) == "seat-3")
+        assert(pop_next_waiter(mut state) == "")
+        assert(state.wait_queue.len() == 0u64)
+    }
+}
+
+test "fail_closed_double_acquire_rejection" {
+    provide { std.sys.Host } {
+        let state = new_arbiter()?
+        let first = acquire(mut state, AcquireRequest {
+            seat_id: "seat-a",
+            desktop_id: "desk-1",
+            hwnd: "hwnd-1",
+            input_channel: "input-1",
+            clipboard_slot: "clip-1",
+            ttl_ms: 5000u64,
+            now_ms: 1000u64,
+        })
+        assert(first.ok)
+        assert(first.generation == 1u64)
+
+        let second = acquire(mut state, AcquireRequest {
+            seat_id: "seat-a",
+            desktop_id: "desk-2",
+            hwnd: "hwnd-2",
+            input_channel: "input-2",
+            clipboard_slot: "clip-2",
+            ttl_ms: 5000u64,
+            now_ms: 1500u64,
+        })
+        assert(!second.ok)
+        assert(second.error == "double_acquire")
+        assert(second.holder_seat_id == "seat-a")
+        assert(second.holder_generation == 1u64)
+        assert(state.seats.len() == 1u64)
+        assert(state.resources.len() == 4u64)
+        assert(state.next_generation == 2u64)
+        assert(state.resources.get_cloned("desktop:desk-2").is_none())
+    }
+}

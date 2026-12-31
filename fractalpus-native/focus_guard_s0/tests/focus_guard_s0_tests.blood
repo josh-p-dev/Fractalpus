@@ -1,5 +1,22 @@
 namespace focus_guard_s0
 
+fn make_clear_focus_input() -> FocusGuardInput {
+    FocusGuardInput {
+        foreground_hwnd: 100i64,
+        human_desktop_id: "desktop-human",
+        lease_owner: "seat-a",
+        lease_desktop_id: "desktop-agent",
+        lease_expires_at_ms: 9000i64,
+        last_human_input_ms: 1000i64,
+        seat_id: "seat-a",
+        desktop_id: "desktop-agent",
+        target_hwnd: 200i64,
+        requires_focus: true,
+        requested_at_ms: 5000i64,
+        cooldown_ms: 2000i64,
+    }
+}
+
 pub fn test_version_entrypoint() {
     provide { std.sys.Stdio.Capture } {
         let code = run_cli_args(["--version"])
@@ -19,4 +36,104 @@ pub fn test_cli_live_entrypoint_fn() {
         let code = test_cli_live_entrypoint()
         assert(code == 0u8)
     }
+}
+
+pub fn test_clear_allow() {
+    let v = evaluate_focus_guard(make_clear_focus_input())
+    assert(v.ok)
+    assert(v.allow)
+    assert(v.decision == "allow")
+    assert(v.reason_code == "CLEAR")
+}
+
+pub fn test_foreground_steal_blocks_matching_hwnd() {
+    let inp = make_clear_focus_input()
+    inp.target_hwnd = 100i64
+    let v = evaluate_focus_guard(inp)
+    assert(v.ok)
+    assert(!v.allow)
+    assert(v.decision == "block_focus_steal")
+    assert(v.reason_code == "TARGET_IS_FOREGROUND_HWND")
+}
+
+pub fn test_foreground_steal_blocks_human_desktop() {
+    let inp = make_clear_focus_input()
+    inp.desktop_id = "desktop-human"
+    inp.lease_desktop_id = "desktop-human"
+    let v = evaluate_focus_guard(inp)
+    assert(v.ok)
+    assert(!v.allow)
+    assert(v.decision == "block_focus_steal")
+    assert(v.reason_code == "FOCUS_ON_HUMAN_DESKTOP")
+}
+
+pub fn test_human_input_yield_preemption() {
+    let inp = make_clear_focus_input()
+    inp.last_human_input_ms = 4500i64
+    let v = evaluate_focus_guard(inp)
+    assert(v.ok)
+    assert(!v.allow)
+    assert(v.decision == "yield_human")
+    assert(v.reason_code == "RECENT_HUMAN_INPUT")
+}
+
+pub fn test_human_input_cooldown_boundary_allows() {
+    let inp = make_clear_focus_input()
+    inp.last_human_input_ms = 3000i64
+    inp.requested_at_ms = 5000i64
+    inp.cooldown_ms = 2000i64
+    let v = evaluate_focus_guard(inp)
+    assert(v.ok)
+    assert(v.allow)
+    assert(v.decision == "allow")
+    assert(v.reason_code == "CLEAR")
+}
+
+pub fn test_lease_conflict_and_expiry() {
+    let conflict_inp = make_clear_focus_input()
+    conflict_inp.lease_owner = "seat-other"
+    conflict_inp.lease_expires_at_ms = 8000i64
+    let v_conflict = evaluate_focus_guard(conflict_inp)
+    assert(!v_conflict.allow)
+    assert(v_conflict.decision == "block_lease_conflict")
+    assert(v_conflict.reason_code == "LEASE_CONFLICT")
+
+    let expired_inp = make_clear_focus_input()
+    expired_inp.lease_owner = "seat-other"
+    expired_inp.lease_expires_at_ms = 5000i64
+    let v_expired = evaluate_focus_guard(expired_inp)
+    assert(!v_expired.allow)
+    assert(v_expired.decision == "block_expired_input")
+    assert(v_expired.reason_code == "LEASE_EXPIRED")
+}
+
+pub fn test_desktop_isolation_mismatch_blocks() {
+    let inp = make_clear_focus_input()
+    inp.lease_desktop_id = "desktop-other"
+    let v = evaluate_focus_guard(inp)
+    assert(!v.allow)
+    assert(v.decision == "block_lease_conflict")
+    assert(v.reason_code == "DESKTOP_ISOLATION_MISMATCH")
+}
+
+pub fn test_fail_closed_invalid_timestamp_and_json() {
+    let inp = make_clear_focus_input()
+    inp.requested_at_ms = -1i64
+    let v = evaluate_focus_guard(inp)
+    assert(v.ok)
+    assert(!v.allow)
+    assert(v.decision == "block_expired_input")
+    assert(v.reason_code == "INVALID_TIMESTAMP")
+
+    let fail_json = fail_safe_json("MALFORMED_INPUT")
+    let decoded = std.json.decode<FocusGuardVerdict>(fail_json) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(!decoded.ok)
+    assert(!decoded.allow)
+    assert(decoded.decision == "block_expired_input")
+    assert(decoded.reason_code == "MALFORMED_INPUT")
 }

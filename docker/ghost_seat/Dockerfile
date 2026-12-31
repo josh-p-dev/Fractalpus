@@ -7,6 +7,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xdotool \
     python3-tk \
     procps \
+    libgl1-mesa-dri \
+    libegl1 \
+    libvulkan1 \
+    mesa-vulkan-drivers \
+    libgbm1 \
+    libx11-6 \
+    libxext6 \
+    libxtst6 \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 LABEL fractalpus.ghost_seat="true"

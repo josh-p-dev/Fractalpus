@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import math
 import os
 import re
 from collections.abc import Iterator
@@ -65,7 +66,7 @@ def _emit_token_accounting_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except ImportError:
         return None
     organ_id = "fractalpus.voi_planner.token_accounting"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
@@ -102,7 +103,7 @@ def _emit_token_accounting_decision_effect(
             detail={"action": "count_tokens_exact", **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -115,7 +116,7 @@ def _get_tiktoken_encoder():
             import tiktoken  # type: ignore[import-not-found]
 
             _TIKTOKEN_ENC = tiktoken.get_encoding("cl100k_base")
-        except Exception:
+        except Exception:  # noqa: BLE001
             _TIKTOKEN_ENC = None
     return _TIKTOKEN_ENC
 
@@ -201,9 +202,54 @@ def count_tokens_exact(text: str) -> tuple[int, str]:
                 )
                 if emitted is not None:
                     _EMITTED_LEDGER_KEYS.add(key)
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
     return count, method
 
 
-__all__ = ["count_tokens_exact", "get_voi_telemetry_provenance", "voi_telemetry_provenance"]
+def validate_non_negative_finite(value: Any, name: str = "value") -> float:
+    """Validate that ``value`` is a finite, non-negative real number (not bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number (not bool)")  # noqa: TRY004
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if result < 0.0:
+        raise ValueError(f"{name} must be >= 0.0, got {result!r}")
+    return result
+
+
+def validate_token_delta(delta: Any, name: str = "token_delta") -> float:
+    """Fail-closed validation for non-negative, finite token deltas."""
+    return validate_non_negative_finite(delta, name)
+
+
+def validate_token_budget(budget: Any, name: str = "token_budget") -> float:
+    """Fail-closed validation for non-negative, finite token budgets."""
+    return validate_non_negative_finite(budget, name)
+
+
+def apply_token_delta(remaining_budget: float, delta: float) -> float:
+    """Subtract a validated token delta from a validated token budget.
+
+    Raises ``ValueError`` if either input is negative/non-finite/bool or if
+    ``delta`` exceeds ``remaining_budget``.
+    """
+    budget = validate_token_budget(remaining_budget, "remaining_budget")
+    cost = validate_token_delta(delta, "delta")
+    if cost > budget:
+        raise ValueError(
+            f"token delta ({cost!r}) exceeds remaining budget ({budget!r})"
+        )
+    return budget - cost
+
+
+__all__ = [
+    "apply_token_delta",
+    "count_tokens_exact",
+    "get_voi_telemetry_provenance",
+    "validate_non_negative_finite",
+    "validate_token_budget",
+    "validate_token_delta",
+    "voi_telemetry_provenance",
+]

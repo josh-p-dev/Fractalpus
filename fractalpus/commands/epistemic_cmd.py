@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
+import sys
+import tempfile
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from enum import Enum
-import json
-import math
 from pathlib import Path
-import tempfile
 from typing import Any
 
 from fractalpus.commands import CommandSpec
@@ -26,8 +27,9 @@ subcommands:
   reopen      Inspect or probe the Decision Reopen-Trigger Registry.
   p3          Inspect, evaluate, or probe the Prediction P3 A/B trial harness.
   crucible    Inspect or calibrate the 5-arm generational crucible judge suite.
-  tournament  Run or inspect speculative policy replay and blind decomposition.
-  extinction  Evaluate belief records with the BeliefExtinctionTracker.
+  tournament    Run or inspect speculative policy replay and blind decomposition.
+  extinction    Evaluate belief records with the BeliefExtinctionTracker.
+  scar-to-gate  Cluster recurring scars and synthesize ROI-ranked CI gate proposals.
 
 Run `fractalpus epistemic <subcommand> --help` for subcommand options.
 """
@@ -497,6 +499,48 @@ def _cmd_extinction(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_scar_to_gate(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="fractalpus epistemic scar-to-gate",
+        description="Cluster recurring scars and synthesize ROI-ranked CI gate proposals.",
+    )
+    parser.add_argument(
+        "--input",
+        type=_repo_path,
+        default=None,
+        help="Optional JSON, JSONL, or text file containing scar records.",
+    )
+    parser.add_argument(
+        "--min-hits",
+        type=int,
+        default=1,
+        help="Minimum cumulative hits per failure family to promote a gate proposal.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    from fractalpus.epistemic import scar_to_gate_synthesizer
+
+    scars: list[scar_to_gate_synthesizer.ScarRecord] = []
+    if args.input is not None:
+        scars = scar_to_gate_synthesizer.load_scars_from_path(Path(args.input))
+    else:
+        default_store = _repo_root() / ".ops" / "scars.jsonl"
+        if default_store.is_file():
+            scars = scar_to_gate_synthesizer.load_scars_from_path(default_store)
+
+    report = scar_to_gate_synthesizer.synthesize_scar_to_gate_proposals(
+        scars,
+        min_hits=args.min_hits,
+    )
+    _emit(
+        report,
+        as_json=args.json,
+        summary=report.to_markdown(),
+    )
+    return 0
+
+
 _SUBCOMMAND_HANDLERS = {
     "tablets": _cmd_tablets,
     "null-work": _cmd_null_work,
@@ -506,6 +550,7 @@ _SUBCOMMAND_HANDLERS = {
     "crucible": _cmd_crucible,
     "tournament": _cmd_tournament,
     "extinction": _cmd_extinction,
+    "scar-to-gate": _cmd_scar_to_gate,
 }
 
 
@@ -526,6 +571,10 @@ def _dispatch_epistemic(forwarded: list[str]) -> int:
 
 def cmd_epistemic(args: argparse.Namespace) -> int:
     return _dispatch_epistemic(list(getattr(args, "epistemic_args", []) or []))
+
+
+def main(argv: list[str] | None = None) -> int:
+    return _dispatch_epistemic(list(sys.argv[1:] if argv is None else argv))
 
 
 def register_parser(

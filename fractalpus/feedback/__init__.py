@@ -12,6 +12,10 @@ from fractalpus.feedback.collector import (
     load_feedback_draft,
     save_feedback_draft,
 )
+from fractalpus.feedback.discussion_ingestor import (
+    fetch_github_discussions,
+    ingest_discussions,
+)
 from fractalpus.feedback.redactor import (
     CONSENT_PHRASE,
     LeakFinding,
@@ -35,6 +39,8 @@ __all__ = [
     "collect_ops_signals",
     "collect_runtime_metadata",
     "collect_system_specs",
+    "fetch_github_discussions",
+    "ingest_discussions",
     "list_feedback_drafts",
     "load_feedback_draft",
     "redact_text",

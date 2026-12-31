@@ -439,7 +439,8 @@ def check_invoke_subagent_allowlist(ctx: GuardContext) -> dict[str, Any] | None:
                     "(research/custom subagents are L3 leaf-only). "
                     "For multi-investigator fan-out (e.g. `/exorcise` Phase 2 or `/research-plan`), use "
                     "`fractalpus bus launch --manifest <manifest.json>`, or for a single scout use "
-                    f"`fractalpus bus launch-one --level {next_lvl} --role researcher ...`.",
+                    f"`fractalpus bus launch-one --level {next_lvl} --role researcher ...`."
+                    f' Fix (1 line): `fractalpus bus launch-one --level {next_lvl} --role researcher --slot <slot> --title "<t>" --epic <E> --issue <I> --brief-file <f>` (or batch via `fractalpus bus launch --manifest <MANIFEST.json>`).',
                     ctx.harness,
                     ws_root=ctx.ws_root,
                     payload=ctx.payload,
@@ -1070,12 +1071,17 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
 
     if _is_swarm_add(tool_name, args):
         l2_sprint_ok = level == "L2" and _is_adaptive_sprint_allowed(payload, ws_root, topo, [])
+        next_lvl = _target_level_for(level, topo)
+        fix_hint = (
+            f' Fix (1 line): `fractalpus bus launch-one --level {next_lvl} --role builder --slot <slot> --title "<t>" --epic <E> --issue <I> --brief-file <f>` '
+            "(or batch via `fractalpus bus launch --manifest <MANIFEST.json>`)."
+        )
         if level in _HARD_BLOCK_SWARM_ADD_LEVELS:
-            return _deny_response(build_guard_message(level, "swarm_add", "swarm:add", topo), harness)
+            return _deny_response(build_guard_message(level, "swarm_add", "swarm:add", topo) + fix_hint, harness)
         if _is_strict_org_bus_law(ctx.law_val) and not l2_sprint_ok:
-            return _deny_response(build_guard_message(level, "swarm_add", "swarm:add", topo), harness)
+            return _deny_response(build_guard_message(level, "swarm_add", "swarm:add", topo) + fix_hint, harness)
         if level == "L2" and ctx.l2_mode == "strict" and not l2_sprint_ok:
-            return _deny_response(_build_l2_strict_swarm_add_block_message(topo), harness)
+            return _deny_response(_build_l2_strict_swarm_add_block_message(topo) + fix_hint, harness)
 
     if level == "L3":
         if _is_swarm_add(tool_name, args) or _is_invoke_subagent(tool_name):

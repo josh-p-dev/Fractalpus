@@ -1,0 +1,1001 @@
+namespace scar_dedup_s0
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub error: str
+    pub error_code: str
+}
+
+@derive(std.Json)
+pub struct FingerprintResponse {
+    pub ok: bool
+    pub backend: str
+    pub fingerprint: str
+    pub canonical: str
+}
+
+@derive(std.Json)
+pub struct PendulumResponse {
+    pub ok: bool
+    pub backend: str
+    pub pendulum_detected: bool
+    pub cycle_length: u64
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct ScarResult {
+    pub is_duplicate: bool
+    pub is_resurrection: bool
+    pub pendulum_detected: bool
+    pub cycle_length: u64
+    pub fingerprint: str
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct BatchResponse {
+    pub ok: bool
+    pub backend: str
+    pub total: u64
+    pub novel_count: u64
+    pub duplicate_count: u64
+    pub resurrection_count: u64
+    pub pendulum_count: u64
+    pub pendulum_detected: bool
+    pub cycle_length: u64
+    pub results: Vec<ScarResult>
+}
+
+pub struct ScarInput {
+    pub file: str
+    pub symbol: str
+    pub error_signature: str
+    pub mast_category: str
+}
+
+pub struct ParsedRequest {
+    pub op: str
+    pub scar: Option<ScarInput>
+    pub scars: Vec<ScarInput>
+    pub resolved_fingerprints: Vec<str>
+    pub seen_fingerprints: Vec<str>
+    pub history: Vec<str>
+    pub candidate: str
+}
+
+@derive(Copy)
+priv struct ParsePos {
+    idx: u64
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if (b >= 48u8 && b <= 57u8) {
+        .Some((b - 48u8).to_u32())
+    } else if (b >= 65u8 && b <= 70u8) {
+        .Some((b - 55u8).to_u32())
+    } else if (b >= 97u8 && b <= 102u8) {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65u8 && b <= 90u8) {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn hex_char_lower(nibble: u64) -> u8 {
+    let n = nibble & 0xFu64
+    if (n < 10u64) {
+        (48u64 + n).to_u8()
+    } else {
+        (87u64 + n).to_u8()
+    }
+}
+
+priv fn push_hex64(mut out: std.bytes.Bytes, v: u64) {
+    let shift: u64 = 60u64
+    loop {
+        out.push_byte(hex_char_lower(v >> shift))
+        if (shift == 0u64) {
+            break
+        }
+        shift -= 4u64
+    }
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if (cp <= 0x7Fu32) {
+        out.push_byte(cp.to_u8())
+    } else if (cp <= 0x7FFu32) {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0xFFFFu32) {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if (cp <= 0x10FFFFu32) {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn strip_leading_bom_bytes(bytes: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while (i + 3 <= end && bytes[i] == 0xEFu8 && bytes[i + 1] == 0xBBu8 && bytes[i + 2] == 0xBFu8) {
+        i += 3
+    }
+    i
+}
+
+priv fn slice_to_str(bytes: [u8], start: u64, end: u64) -> Option<str> {
+    if (end < start || end > bytes.len()) {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(bytes[i])
+    }
+    match (try out.to_str()) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+pub fn strip_bom(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let start = strip_leading_bom_bytes(bytes.view_of(), 0, n)
+    if (start == 0) {
+        return text.clone()
+    }
+    slice_to_str(bytes.view_of(), start, n) ?? text.clone()
+}
+
+priv fn normalize_field(s: str, replace_backslash: bool, collapse_ws: bool) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let start = strip_leading_bom_bytes(bytes.view_of(), 0, n)
+    while (start < n && is_ws(bytes[start])) {
+        start += 1
+    }
+    let end = n
+    while (end > start && is_ws(bytes[end - 1])) {
+        end -= 1
+    }
+    if (start >= end) {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let in_ws = false
+    for i in start..end {
+        let b = bytes[i]
+        if (collapse_ws && is_ws(b)) {
+            if (!in_ws) {
+                out.push_byte(32u8)
+                in_ws = true
+            }
+        } else {
+            in_ws = false
+            let out_b = if (replace_backslash && b == 92u8) {
+                47u8
+            } else {
+                ascii_lower_byte(b)
+            }
+            out.push_byte(out_b)
+        }
+    }
+    match (try out.to_str()) {
+        .Ok(res) => res
+        .Err(_) => ""
+    }
+}
+
+pub fn normalize_token(s: str) -> str {
+    normalize_field(s, false, false)
+}
+
+pub fn canonicalize_scar(scar: ScarInput) -> str {
+    let file = normalize_field(scar.file, true, false)
+    let symbol = normalize_field(scar.symbol, false, false)
+    let error_sig = normalize_field(scar.error_signature, false, true)
+    let mast_cat = normalize_field(scar.mast_category, false, false)
+    "${file.len()}:${file}|${symbol.len()}:${symbol}|${error_sig.len()}:${error_sig}|${mast_cat.len()}:${mast_cat}"
+}
+
+@overflow(wrap)
+pub fn fnv1a_dual_128(canonical: str) -> str {
+    let bytes = std.bytes.of_str(canonical)
+    let prime: u64 = 0x00000100000001B3u64
+    let h1: u64 = 0xCBF29CE484222325u64
+    let h2: u64 = 0x84222325CBF29CE4u64
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        h1 = (h1 ^ b) * prime
+        h2 = (h2 ^ (b ^ 0x5Au64)) * prime
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    push_hex64(mut out, h1)
+    push_hex64(mut out, h2)
+    match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+pub fn fingerprint_scar(scar: ScarInput) -> (str, str) {
+    let canonical = canonicalize_scar(scar)
+    let fp = fnv1a_dual_128(canonical)
+    (fp, canonical)
+}
+
+pub fn detect_trailing_pendulum(seq: [str]) -> (bool, u64) {
+    let n = seq.len()
+    if (n < 3u64) {
+        return (false, 0u64)
+    }
+    let last = seq[n - 1u64]
+    let l: u64 = 2u64
+    while (l < n) {
+        if (last == seq[n - 1u64 - l]) {
+            let has_other = false
+            let k: u64 = n - l
+            while (k < n - 1u64) {
+                if (seq[k] != last) {
+                    has_other = true
+                    break
+                }
+                k += 1u64
+            }
+            if (has_other) {
+                return (true, l)
+            }
+        }
+        l += 1u64
+    }
+    (false, 0u64)
+}
+
+pub fn detect_pendulum_request(history: [str], candidate: str) -> PendulumResponse {
+    let seq: Vec<str> = []
+    for item in history {
+        seq.push(normalize_token(item))
+    }
+    let norm_cand = normalize_token(candidate)
+    if (!norm_cand.is_empty()) {
+        seq.push(norm_cand)
+    }
+    let (detected, cycle_len) = detect_trailing_pendulum(seq.view_of())
+    let reason = if (detected) {
+        "pendulum_cycle_detected"
+    } else {
+        "no_pendulum"
+    }
+    PendulumResponse {
+        ok: true
+        backend: "native_blood_s0"
+        pendulum_detected: detected
+        cycle_length: cycle_len
+        reason: reason
+    }
+}
+
+pub fn evaluate_batch(
+    scars: [ScarInput],
+    resolved_fingerprints: [str],
+    seen_fingerprints: [str],
+    history: [str]
+) -> Result<BatchResponse, str> needs { std.sys.Random } {
+    let resolved_set: std.SecureMap<str, bool> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => return .Err("failed to initialize resolved SecureMap")
+    }
+    let seen_set: std.SecureMap<str, bool> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => return .Err("failed to initialize seen SecureMap")
+    }
+
+    for rf in resolved_fingerprints {
+        let norm = normalize_token(rf)
+        if (!norm.is_empty()) {
+            resolved_set.insert(norm, true)
+        }
+    }
+    for sf in seen_fingerprints {
+        let norm = normalize_token(sf)
+        if (!norm.is_empty()) {
+            seen_set.insert(norm, true)
+        }
+    }
+
+    let seq: Vec<str> = []
+    for h in history {
+        let norm = normalize_token(h)
+        if (!norm.is_empty()) {
+            seq.push(norm)
+        }
+    }
+
+    let results: Vec<ScarResult> = []
+    let novel_count: u64 = 0u64
+    let duplicate_count: u64 = 0u64
+    let resurrection_count: u64 = 0u64
+    let pendulum_count: u64 = 0u64
+    let any_pendulum = false
+    let last_cycle_len: u64 = 0u64
+
+    for scar in scars {
+        let (fp, _canonical) = fingerprint_scar(scar)
+        let is_resurrection = (try resolved_set.get(fp)) is .Ok(_)
+        let is_duplicate = (try seen_set.get(fp)) is .Ok(_)
+        seen_set.insert(fp.clone(), true)
+
+        seq.push(fp.clone())
+        let (pendulum_detected, cycle_len) = detect_trailing_pendulum(seq.view_of())
+        if (pendulum_detected) {
+            any_pendulum = true
+            last_cycle_len = cycle_len
+        }
+
+        let reason = if (pendulum_detected) {
+            "pendulum_cycle_detected"
+        } else if (is_resurrection) {
+            "resurrection_of_resolved_scar"
+        } else if (is_duplicate) {
+            "duplicate_scar"
+        } else {
+            "novel"
+        }
+
+        if (reason == "novel") {
+            novel_count += 1u64
+        }
+        if (is_duplicate) {
+            duplicate_count += 1u64
+        }
+        if (is_resurrection) {
+            resurrection_count += 1u64
+        }
+        if (pendulum_detected) {
+            pendulum_count += 1u64
+        }
+
+        results.push(ScarResult {
+            is_duplicate: is_duplicate
+            is_resurrection: is_resurrection
+            pendulum_detected: pendulum_detected
+            cycle_length: cycle_len
+            fingerprint: fp
+            reason: reason
+        })
+    }
+
+    .Ok(BatchResponse {
+        ok: true
+        backend: "native_blood_s0"
+        total: results.len()
+        novel_count: novel_count
+        duplicate_count: duplicate_count
+        resurrection_count: resurrection_count
+        pendulum_count: pendulum_count
+        pendulum_detected: any_pendulum
+        cycle_length: last_cycle_len
+        results: results
+    })
+}
+
+priv fn skip_ws(bytes: [u8], mut p: ParsePos) {
+    let n = bytes.len()
+    while (p.idx < n && is_ws(bytes[p.idx])) {
+        p.idx += 1
+    }
+}
+
+priv fn parse_hex4(bytes: [u8], idx: u64) -> Option<u32> {
+    if (idx + 4 > bytes.len()) {
+        return .None
+    }
+    let v: u32 = 0
+    for k in 0..4 {
+        let d = hex_val(bytes[idx + k])
+        if (d is .Some(dv)) {
+            v = (v << 4) | dv
+        } else {
+            return .None
+        }
+    }
+    .Some(v)
+}
+
+priv fn parse_json_string(bytes: [u8], mut p: ParsePos) -> Option<str> {
+    let n = bytes.len()
+    if (p.idx >= n || bytes[p.idx] != 34u8) {
+        return .None
+    }
+    p.idx += 1
+    let out = std.bytes.Bytes.new()
+    while (p.idx < n) {
+        let b = bytes[p.idx]
+        if (b == 34u8) {
+            p.idx += 1
+            return match (try out.to_str()) {
+                .Ok(s) => .Some(s)
+                .Err(_) => .None
+            }
+        }
+        if (b < 0x20u8) {
+            return .None
+        }
+        if (b == 92u8) {
+            p.idx += 1
+            if (p.idx >= n) {
+                return .None
+            }
+            let esc = bytes[p.idx]
+            p.idx += 1
+            if (esc == 34u8) {
+                out.push_byte(34u8)
+            } else if (esc == 92u8) {
+                out.push_byte(92u8)
+            } else if (esc == 47u8) {
+                out.push_byte(47u8)
+            } else if (esc == 98u8) {
+                out.push_byte(8u8)
+            } else if (esc == 102u8) {
+                out.push_byte(12u8)
+            } else if (esc == 110u8) {
+                out.push_byte(10u8)
+            } else if (esc == 114u8) {
+                out.push_byte(13u8)
+            } else if (esc == 116u8) {
+                out.push_byte(9u8)
+            } else if (esc == 117u8) {
+                let cp1_opt = parse_hex4(bytes, p.idx)
+                if (cp1_opt is .Some(cp1)) {
+                    p.idx += 4
+                    if (cp1 >= 0xD800u32 && cp1 <= 0xDBFFu32) {
+                        if (p.idx + 2 <= n && bytes[p.idx] == 92u8 && bytes[p.idx + 1] == 117u8) {
+                            let cp2_opt = parse_hex4(bytes, p.idx + 2)
+                            if (cp2_opt is .Some(cp2)) {
+                                if (cp2 >= 0xDC00u32 && cp2 <= 0xDFFFu32) {
+                                    p.idx += 6
+                                    let combined = 0x10000u32 + (((cp1 - 0xD800u32) << 10) | (cp2 - 0xDC00u32))
+                                    push_utf8_scalar(mut out, combined)
+                                } else {
+                                    return .None
+                                }
+                            } else {
+                                return .None
+                            }
+                        } else {
+                            return .None
+                        }
+                    } else if (cp1 >= 0xDC00u32 && cp1 <= 0xDFFFu32) {
+                        return .None
+                    } else {
+                        push_utf8_scalar(mut out, cp1)
+                    }
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(b)
+            p.idx += 1
+        }
+    }
+    .None
+}
+
+priv fn skip_json_string(bytes: [u8], mut p: ParsePos) -> bool {
+    let n = bytes.len()
+    if (p.idx >= n || bytes[p.idx] != 34u8) {
+        return false
+    }
+    p.idx += 1
+    while (p.idx < n) {
+        let b = bytes[p.idx]
+        if (b == 34u8) {
+            p.idx += 1
+            return true
+        }
+        if (b < 0x20u8) {
+            return false
+        }
+        if (b == 92u8) {
+            p.idx += 1
+            if (p.idx >= n) {
+                return false
+            }
+            let esc = bytes[p.idx]
+            p.idx += 1
+            if (esc == 117u8) {
+                if (parse_hex4(bytes, p.idx) is .Some(_)) {
+                    p.idx += 4
+                } else {
+                    return false
+                }
+            } else if (esc != 34u8 && esc != 92u8 && esc != 47u8 && esc != 98u8 && esc != 102u8 && esc != 110u8 && esc != 114u8 && esc != 116u8) {
+                return false
+            }
+        } else {
+            p.idx += 1
+        }
+    }
+    false
+}
+
+priv fn match_literal(bytes: [u8], mut p: ParsePos, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    let m = lb.len()
+    if (p.idx + m > bytes.len()) {
+        return false
+    }
+    for i in 0..m {
+        if (bytes[p.idx + i] != lb[i]) {
+            return false
+        }
+    }
+    p.idx += m
+    true
+}
+
+priv fn skip_json_number(bytes: [u8], mut p: ParsePos) -> bool {
+    let n = bytes.len()
+    if (p.idx < n && bytes[p.idx] == 45u8) {
+        p.idx += 1
+    }
+    if (p.idx >= n) {
+        return false
+    }
+    if (bytes[p.idx] == 48u8) {
+        p.idx += 1
+    } else if (is_digit(bytes[p.idx])) {
+        p.idx += 1
+        while (p.idx < n && is_digit(bytes[p.idx])) {
+            p.idx += 1
+        }
+    } else {
+        return false
+    }
+    if (p.idx < n && bytes[p.idx] == 46u8) {
+        p.idx += 1
+        if (p.idx >= n || !is_digit(bytes[p.idx])) {
+            return false
+        }
+        while (p.idx < n && is_digit(bytes[p.idx])) {
+            p.idx += 1
+        }
+    }
+    if (p.idx < n && (bytes[p.idx] == 101u8 || bytes[p.idx] == 69u8)) {
+        p.idx += 1
+        if (p.idx < n && (bytes[p.idx] == 43u8 || bytes[p.idx] == 45u8)) {
+            p.idx += 1
+        }
+        if (p.idx >= n || !is_digit(bytes[p.idx])) {
+            return false
+        }
+        while (p.idx < n && is_digit(bytes[p.idx])) {
+            p.idx += 1
+        }
+    }
+    true
+}
+
+priv fn skip_json_value(bytes: [u8], mut p: ParsePos) -> bool {
+    skip_ws(bytes, mut p)
+    let n = bytes.len()
+    if (p.idx >= n) {
+        return false
+    }
+    let b = bytes[p.idx]
+    if (b == 34u8) {
+        skip_json_string(bytes, mut p)
+    } else if (b == 123u8) {
+        p.idx += 1
+        skip_ws(bytes, mut p)
+        if (p.idx < n && bytes[p.idx] == 125u8) {
+            p.idx += 1
+            return true
+        }
+        loop {
+            skip_ws(bytes, mut p)
+            if (!skip_json_string(bytes, mut p)) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if (p.idx >= n || bytes[p.idx] != 58u8) {
+                return false
+            }
+            p.idx += 1
+            if (!skip_json_value(bytes, mut p)) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if (p.idx >= n) {
+                return false
+            }
+            if (bytes[p.idx] == 125u8) {
+                p.idx += 1
+                return true
+            }
+            if (bytes[p.idx] == 44u8) {
+                p.idx += 1
+            } else {
+                return false
+            }
+        }
+    } else if (b == 91u8) {
+        p.idx += 1
+        skip_ws(bytes, mut p)
+        if (p.idx < n && bytes[p.idx] == 93u8) {
+            p.idx += 1
+            return true
+        }
+        loop {
+            if (!skip_json_value(bytes, mut p)) {
+                return false
+            }
+            skip_ws(bytes, mut p)
+            if (p.idx >= n) {
+                return false
+            }
+            if (bytes[p.idx] == 93u8) {
+                p.idx += 1
+                return true
+            }
+            if (bytes[p.idx] == 44u8) {
+                p.idx += 1
+            } else {
+                return false
+            }
+        }
+    } else if (b == 116u8) {
+        match_literal(bytes, mut p, "true")
+    } else if (b == 102u8) {
+        match_literal(bytes, mut p, "false")
+    } else if (b == 110u8) {
+        match_literal(bytes, mut p, "null")
+    } else if (b == 45u8 || is_digit(b)) {
+        skip_json_number(bytes, mut p)
+    } else {
+        false
+    }
+}
+
+priv fn parse_scar_object(bytes: [u8], mut p: ParsePos) -> Option<ScarInput> {
+    let n = bytes.len()
+    skip_ws(bytes, mut p)
+    if (p.idx >= n || bytes[p.idx] != 123u8) {
+        return .None
+    }
+    p.idx += 1
+    skip_ws(bytes, mut p)
+
+    let file = ""
+    let symbol = ""
+    let error_signature = ""
+    let mast_category = ""
+
+    if (p.idx < n && bytes[p.idx] == 125u8) {
+        p.idx += 1
+        return .Some(ScarInput {
+            file: file
+            symbol: symbol
+            error_signature: error_signature
+            mast_category: mast_category
+        })
+    }
+
+    loop {
+        skip_ws(bytes, mut p)
+        let key_opt = parse_json_string(bytes, mut p)
+        let key = if (key_opt is .Some(k)) { k } else { return .None }
+
+        skip_ws(bytes, mut p)
+        if (p.idx >= n || bytes[p.idx] != 58u8) {
+            return .None
+        }
+        p.idx += 1
+        skip_ws(bytes, mut p)
+
+        if (key == "file" || key == "symbol" || key == "error_signature" || key == "mast_category") {
+            if (p.idx < n && bytes[p.idx] == 110u8) {
+                if (!match_literal(bytes, mut p, "null")) {
+                    return .None
+                }
+            } else {
+                let v_opt = parse_json_string(bytes, mut p)
+                let v = if (v_opt is .Some(sv)) { sv } else { return .None }
+                if (key == "file") {
+                    file = v
+                } else if (key == "symbol") {
+                    symbol = v
+                } else if (key == "error_signature") {
+                    error_signature = v
+                } else if (key == "mast_category") {
+                    mast_category = v
+                }
+            }
+        } else {
+            if (!skip_json_value(bytes, mut p)) {
+                return .None
+            }
+        }
+
+        skip_ws(bytes, mut p)
+        if (p.idx >= n) {
+            return .None
+        }
+        if (bytes[p.idx] == 125u8) {
+            p.idx += 1
+            break
+        }
+        if (bytes[p.idx] == 44u8) {
+            p.idx += 1
+        } else {
+            return .None
+        }
+    }
+
+    .Some(ScarInput {
+        file: file
+        symbol: symbol
+        error_signature: error_signature
+        mast_category: mast_category
+    })
+}
+
+priv fn parse_str_array(bytes: [u8], mut p: ParsePos) -> Option<Vec<str>> {
+    let n = bytes.len()
+    skip_ws(bytes, mut p)
+    if (p.idx < n && bytes[p.idx] == 110u8) {
+        if (match_literal(bytes, mut p, "null")) {
+            return .Some([])
+        } else {
+            return .None
+        }
+    }
+    if (p.idx >= n || bytes[p.idx] != 91u8) {
+        return .None
+    }
+    p.idx += 1
+    skip_ws(bytes, mut p)
+    let out: Vec<str> = []
+    if (p.idx < n && bytes[p.idx] == 93u8) {
+        p.idx += 1
+        return .Some(out)
+    }
+    loop {
+        skip_ws(bytes, mut p)
+        let s_opt = parse_json_string(bytes, mut p)
+        let s = if (s_opt is .Some(sv)) { sv } else { return .None }
+        out.push(s)
+        skip_ws(bytes, mut p)
+        if (p.idx >= n) {
+            return .None
+        }
+        if (bytes[p.idx] == 93u8) {
+            p.idx += 1
+            return .Some(out)
+        }
+        if (bytes[p.idx] == 44u8) {
+            p.idx += 1
+        } else {
+            return .None
+        }
+    }
+}
+
+priv fn parse_scar_array(bytes: [u8], mut p: ParsePos) -> Option<Vec<ScarInput>> {
+    let n = bytes.len()
+    skip_ws(bytes, mut p)
+    if (p.idx < n && bytes[p.idx] == 110u8) {
+        if (match_literal(bytes, mut p, "null")) {
+            return .Some([])
+        } else {
+            return .None
+        }
+    }
+    if (p.idx >= n || bytes[p.idx] != 91u8) {
+        return .None
+    }
+    p.idx += 1
+    skip_ws(bytes, mut p)
+    let out: Vec<ScarInput> = []
+    if (p.idx < n && bytes[p.idx] == 93u8) {
+        p.idx += 1
+        return .Some(out)
+    }
+    loop {
+        skip_ws(bytes, mut p)
+        let s_opt = parse_scar_object(bytes, mut p)
+        let s = if (s_opt is .Some(sv)) { sv } else { return .None }
+        out.push(s)
+        skip_ws(bytes, mut p)
+        if (p.idx >= n) {
+            return .None
+        }
+        if (bytes[p.idx] == 93u8) {
+            p.idx += 1
+            return .Some(out)
+        }
+        if (bytes[p.idx] == 44u8) {
+            p.idx += 1
+        } else {
+            return .None
+        }
+    }
+}
+
+pub fn parse_request_json(raw_json: str) -> Option<ParsedRequest> {
+    let cleaned = strip_bom(raw_json)
+    let bytes = std.bytes.of_str(cleaned)
+    let n = bytes.len()
+    let p = ParsePos { idx: 0 }
+    skip_ws(bytes.view_of(), mut p)
+    if (p.idx >= n || bytes[p.idx] != 123u8) {
+        return .None
+    }
+    p.idx += 1
+    skip_ws(bytes.view_of(), mut p)
+
+    let op = ""
+    let scar_opt: Option<ScarInput> = .None
+    let scars: Vec<ScarInput> = []
+    let resolved_fingerprints: Vec<str> = []
+    let seen_fingerprints: Vec<str> = []
+    let history: Vec<str> = []
+    let candidate = ""
+
+    if (p.idx < n && bytes[p.idx] == 125u8) {
+        p.idx += 1
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx != n) {
+            return .None
+        }
+        return .Some(ParsedRequest {
+            op: op
+            scar: scar_opt
+            scars: scars
+            resolved_fingerprints: resolved_fingerprints
+            seen_fingerprints: seen_fingerprints
+            history: history
+            candidate: candidate
+        })
+    }
+
+    loop {
+        skip_ws(bytes.view_of(), mut p)
+        let key_opt = parse_json_string(bytes.view_of(), mut p)
+        let key = if (key_opt is .Some(k)) { k } else { return .None }
+
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx >= n || bytes[p.idx] != 58u8) {
+            return .None
+        }
+        p.idx += 1
+        skip_ws(bytes.view_of(), mut p)
+
+        if (key == "op") {
+            let s_opt = parse_json_string(bytes.view_of(), mut p)
+            if (s_opt is .Some(s)) {
+                op = s
+            } else {
+                return .None
+            }
+        } else if (key == "candidate") {
+            if (p.idx < n && bytes[p.idx] == 110u8) {
+                if (!match_literal(bytes.view_of(), mut p, "null")) {
+                    return .None
+                }
+            } else {
+                let s_opt = parse_json_string(bytes.view_of(), mut p)
+                if (s_opt is .Some(s)) {
+                    candidate = s
+                } else {
+                    return .None
+                }
+            }
+        } else if (key == "scar") {
+            if (p.idx < n && bytes[p.idx] == 110u8) {
+                if (!match_literal(bytes.view_of(), mut p, "null")) {
+                    return .None
+                }
+            } else {
+                let s_opt = parse_scar_object(bytes.view_of(), mut p)
+                if (s_opt is .Some(s)) {
+                    scar_opt = .Some(s)
+                } else {
+                    return .None
+                }
+            }
+        } else if (key == "scars") {
+            let arr_opt = parse_scar_array(bytes.view_of(), mut p)
+            if (arr_opt is .Some(arr)) {
+                scars = arr
+            } else {
+                return .None
+            }
+        } else if (key == "resolved_fingerprints") {
+            let arr_opt = parse_str_array(bytes.view_of(), mut p)
+            if (arr_opt is .Some(arr)) {
+                resolved_fingerprints = arr
+            } else {
+                return .None
+            }
+        } else if (key == "seen_fingerprints") {
+            let arr_opt = parse_str_array(bytes.view_of(), mut p)
+            if (arr_opt is .Some(arr)) {
+                seen_fingerprints = arr
+            } else {
+                return .None
+            }
+        } else if (key == "history") {
+            let arr_opt = parse_str_array(bytes.view_of(), mut p)
+            if (arr_opt is .Some(arr)) {
+                history = arr
+            } else {
+                return .None
+            }
+        } else {
+            if (!skip_json_value(bytes.view_of(), mut p)) {
+                return .None
+            }
+        }
+
+        skip_ws(bytes.view_of(), mut p)
+        if (p.idx >= n) {
+            return .None
+        }
+        if (bytes[p.idx] == 125u8) {
+            p.idx += 1
+            break
+        }
+        if (bytes[p.idx] == 44u8) {
+            p.idx += 1
+        } else {
+            return .None
+        }
+    }
+
+    skip_ws(bytes.view_of(), mut p)
+    if (p.idx != n) {
+        return .None
+    }
+
+    .Some(ParsedRequest {
+        op: op
+        scar: scar_opt
+        scars: scars
+        resolved_fingerprints: resolved_fingerprints
+        seen_fingerprints: seen_fingerprints
+        history: history
+        candidate: candidate
+    })
+}

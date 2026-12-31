@@ -87,6 +87,16 @@ Routing & privacy notes:
 
 ## 3. Model Presets & Gear Limits (`fractalpus gear`)
 
+> *"It's not the size of the model that counts, it's how you use it... if you have a wicked smahht brain in charge."* — Josh Peterson
+
+Canonical **`(Recommended)` default preset** (especially for users on the `$20` plan):
+
+| Tier / Role | Model |
+| :--- | :--- |
+| `L0` | `gemini-4-neon-high` |
+| `L1` | `gemini-helium-medium` |
+| `L2`, `L3`, `l3_subagent`, `worker`, `subagent`, `peer_sniper` | `gemini-helium-low` |
+
 Two-layer progressive UX with fail-closed banned-model enforcement:
 
 1. **Round 1 — Easy Mode:**

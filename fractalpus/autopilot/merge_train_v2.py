@@ -24,6 +24,7 @@ from fractalpus.autopilot.pr_lease_registry import (
     arbitrate_pr_leases as arbitrate_pr_leases,
 )
 from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT, HOSTED_JEV_MODEL_ID
+from fractalpus.security.pr_origin_gate import evaluate_pr_origin_gate
 from fractalpus.specialization.jev_triage import (
     HostedJevTriageReceipt,
     triage_with_hosted_jev,
@@ -1321,11 +1322,28 @@ class PREligibilityResult:
     comments: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
 
+_ORIGIN_GATE_TRIGGER_KEYS: frozenset[str] = frozenset(
+    {
+        "author",
+        "author_login",
+        "authorAssociation",
+        "author_association",
+        "isCrossRepository",
+        "is_cross_repository",
+        "headRepository",
+        "headRepositoryOwner",
+        "head_repo_full_name",
+        "base_repo_full_name",
+    }
+)
+
+
 def evaluate_pr_eligibility(
     pr: dict[str, Any],
     forbidden_patterns: Sequence[str] | None = None,
     *,
     repo_dir: Path | str | None = None,
+    enforce_origin_gate: bool | None = None,
 ) -> PREligibilityResult:
     """Evaluate whether a PR is eligible for deterministic autonomous merge."""
     pr_number = int(pr["number"])
@@ -1338,6 +1356,32 @@ def evaluate_pr_eligibility(
     checks = list(pr.get("statusCheckRollup") or [])
     reviews = tuple(r for r in (pr.get("reviews") or ()) if isinstance(r, dict))
     comments = tuple(c for c in (pr.get("comments") or ()) if isinstance(c, dict))
+
+    should_enforce_origin = (
+        enforce_origin_gate is True
+        or (
+            enforce_origin_gate is not False
+            and any(k in pr for k in _ORIGIN_GATE_TRIGGER_KEYS)
+        )
+    )
+    if should_enforce_origin:
+        origin_decision = evaluate_pr_origin_gate(pr, repo_dir=repo_dir)
+        if not origin_decision.allowed:
+            return PREligibilityResult(
+                pr_number=pr_number,
+                head_ref=head_ref,
+                eligible=False,
+                reason=origin_decision.reason,
+                escalate=True,
+                violations=(origin_decision.reason,),
+                files=files,
+                created_at=created_at,
+                title=title,
+                body=body,
+                head_sha=head_sha,
+                reviews=reviews,
+                comments=comments,
+            )
 
     if pr.get("isDraft"):
         return PREligibilityResult(
@@ -2658,11 +2702,17 @@ class MergeTrainDaemonV2:
         comms_emitter: Callable[..., Any] | None = None,
         force_merge_train: bool = False,
         shifts_dir: Path | str | None = None,
+        enforce_origin_gate: bool | None = None,
     ) -> None:
         self.repo_dir = Path(repo_dir).resolve() if repo_dir is not None else Path.cwd().resolve()
         self.dry_run = dry_run
         self.interval_seconds = float(interval_seconds)
         self.force_merge_train = bool(force_merge_train)
+        self.enforce_origin_gate: bool | None = (
+            bool(enforce_origin_gate)
+            if enforce_origin_gate is not None
+            else (True if runner is None else None)
+        )
         self.enable_hosted_jev_triage = bool(enable_hosted_jev_triage)
         if shifts_dir is not None:
             self.shifts_dir: Path | None = Path(shifts_dir).expanduser()
@@ -2764,7 +2814,8 @@ class MergeTrainDaemonV2:
 
     _PR_JSON_FIELDS = (
         "number,title,isDraft,mergeable,mergeStateStatus,"
-        "statusCheckRollup,headRefName,headRefOid,files,createdAt,body,reviews,comments"
+        "statusCheckRollup,headRefName,headRefOid,files,createdAt,body,reviews,comments,"
+        "author,authorAssociation,isCrossRepository,headRepository,headRepositoryOwner"
     )
 
     def _poll_open_prs(self) -> list[dict[str, Any]]:
@@ -3254,6 +3305,7 @@ class MergeTrainDaemonV2:
                 pr,
                 forbidden_patterns=forbidden_patterns,
                 repo_dir=self.repo_dir,
+                enforce_origin_gate=self.enforce_origin_gate,
             )
             if ev.eligible:
                 eligible.append(ev)
@@ -3649,6 +3701,7 @@ class MergeTrainDaemonV2:
                 fresh_pr,
                 forbidden_patterns=forbidden_patterns,
                 repo_dir=self.repo_dir,
+                enforce_origin_gate=self.enforce_origin_gate,
             )
             if not fresh_ev.eligible:
                 skip_reason = f"pre_merge_recheck_failed:{fresh_ev.reason}"

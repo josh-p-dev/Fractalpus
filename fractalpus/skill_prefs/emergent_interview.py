@@ -14,12 +14,16 @@ from typing import Any
 
 from fractalpus.feedback.collector import collect_runtime_metadata
 from fractalpus.feedback.redactor import CONSENT_PHRASE, verify_redacted
+from fractalpus.skill_prefs.preference_learner import (
+    get_learned_preferences,
+    resolve_canonical_skill_name,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _RECOMMENDED_PREFIX = "(Recommended) "
 _SMARTSCRIPT_SUFFIXES = {".json", ".yaml", ".yml", ".py"}
 _MAX_SCAR_TITLES = 12
-_ONBOARDING_SKILLS = {"init-org", "init", "fractalpus"}
+_ONBOARDING_SKILLS = {"init-org", "init", "fractalpus", "setup"}
 _WORKSPACE_SUBDIRS = ("crates", "packages", "apps", "services", "fractalpus-native", "src")
 _CAPABILITY_LEDGER_TAIL_BYTES = 256 * 1024
 _FAILED_OUTCOMES = {"failed", "fail", "error", "ineffective", "timeout", "blocked"}
@@ -698,7 +702,7 @@ def _build_focus_areas_question(skill_name: str, context: ProjectContext) -> Int
                 "lessons_learned — Scars, wins, and next shift goals",
             ]
         )
-    elif skill_name == "status":
+    elif skill_name in {"status", "swarm-status"}:
         candidates.extend(
             [
                 "active_blockers — Stuck lanes, failing gates, and open risks",
@@ -1065,11 +1069,67 @@ def _build_onboarding_round1_questions(context: ProjectContext) -> list[Intervie
     return [autonomy_q, setup_q, features_q]
 
 
+def _apply_learned_preferences_to_questions(
+    questions: list[InterviewQuestion],
+    learned_prefs: dict[str, dict[str, Any]],
+) -> list[InterviewQuestion]:
+    """Promote learned preference choices to first position with '(Recommended) ' prefix."""
+    if not learned_prefs:
+        return questions
+
+    updated: list[InterviewQuestion] = []
+    for q in questions:
+        pref = learned_prefs.get(q.key)
+        if not isinstance(pref, dict):
+            updated.append(q)
+            continue
+        target_value = str(pref.get("value", "")).strip().lower()
+        if not target_value:
+            updated.append(q)
+            continue
+
+        stripped_options = [_strip_recommended(opt) for opt in q.options]
+        match_idx: int | None = None
+        for idx, opt in enumerate(stripped_options):
+            token = _extract_choice_key(opt, "")
+            if token == target_value:
+                match_idx = idx
+                break
+
+        if match_idx is None:
+            updated.append(q)
+            continue
+
+        promoted = stripped_options[match_idx]
+        remaining = [opt for i, opt in enumerate(stripped_options) if i != match_idx]
+        source = str(pref.get("source", "repo"))
+        count = int(pref.get("count", 1))
+        total = int(pref.get("total_observations", count))
+        note = (
+            f"Recommended from {source} learned preference "
+            f"('{target_value}', {count}/{total} uses)."
+        )
+        rationale = f"{q.rationale} {note}".strip() if q.rationale else note
+        updated.append(
+            InterviewQuestion(
+                key=q.key,
+                question=q.question,
+                options=_recommend(promoted, remaining),
+                is_multi_select=q.is_multi_select,
+                rationale=rationale,
+            )
+        )
+    return updated
+
+
 def generate_emergent_interview(
     skill_name: str,
     context: ProjectContext,
     *,
     prior_answers: dict[str, Any] | None = None,
+    repo_root: Path | None = None,
+    global_path: Path | None = None,
+    use_learned_prefs: bool = True,
 ) -> EmergentInterviewPlan:
     """Generate a tailored multi-round interview plan for any Fractalpus skill."""
     normalized = _normalize_skill_name(skill_name)
@@ -1082,6 +1142,8 @@ def generate_emergent_interview(
             context,
             prior_answers=prior_answers,
         )
+
+    canonical = resolve_canonical_skill_name(normalized)
     if normalized in _ONBOARDING_SKILLS:
         round1_questions = _build_onboarding_round1_questions(context)
         round1_title = f"Quick setup for '{normalized}' ({context.repo_name})"
@@ -1090,9 +1152,26 @@ def generate_emergent_interview(
             _build_depth_question(normalized, context),
             _build_gearing_question(normalized, context),
             _build_focus_areas_question(normalized, context),
-            *_build_skill_specific_round1_questions(normalized, context),
+            *_build_skill_specific_round1_questions(canonical, context),
         ]
         round1_title = f"Emergent preferences for '{normalized}' ({context.repo_name})"
+
+    learned_prefs: dict[str, dict[str, Any]] = {}
+    if use_learned_prefs and (
+        repo_root is not None
+        or global_path is not None
+        or os.environ.get("FRACTALPUS_SKILL_PREFS_GLOBAL", "").strip()
+    ):
+        learned_prefs = get_learned_preferences(
+            canonical,
+            repo_root=repo_root,
+            global_path=global_path,
+        )
+        if learned_prefs:
+            round1_questions = _apply_learned_preferences_to_questions(
+                round1_questions,
+                learned_prefs,
+            )
 
     rounds = [
         InterviewRound(
@@ -1105,6 +1184,15 @@ def generate_emergent_interview(
     if prior_answers:
         followup = _build_followup_round(normalized, context, prior_answers)
         if followup is not None:
+            if learned_prefs:
+                followup = InterviewRound(
+                    round_number=followup.round_number,
+                    title=followup.title,
+                    questions=_apply_learned_preferences_to_questions(
+                        followup.questions,
+                        learned_prefs,
+                    ),
+                )
             rounds.append(followup)
 
     return EmergentInterviewPlan(
@@ -1214,7 +1302,7 @@ def build_parameterized_execution_spec(
         spec["init_command"] = init_command
         spec["keys_note"] = keys_note
 
-    if normalized in {"feedback", "fractalpus-feedback"}:
+    if normalized in {"feedback", "fractalpus-feedback", "submit-feedback"}:
         effective_tier = redaction_tier if redaction_tier in {"standard", "strict", "paranoid"} else "standard"
         verification = verify_redacted(json.dumps(answers, sort_keys=True), tier=effective_tier)
         spec["consent_phrase"] = CONSENT_PHRASE

@@ -1,0 +1,161 @@
+namespace prompt_scan_s0
+
+priv fn test_cli_live_entrypoint() needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    let code = run_cli_args(args.view_of())
+    assert(code == 0u8)
+
+    let resp = scan_text("Run @prompt:AmbitionMaxx. and /ship")
+    assert(resp.ok)
+    assert(resp.backend == "native_blood_s0")
+    assert(resp.prompts.len() == 1)
+    assert(resp.prompts[0].name == "AmbitionMaxx")
+    assert(resp.bare_slash_commands.len() == 1)
+    assert(resp.bare_slash_commands[0].name == "ship")
+}
+
+test "cli live entrypoint and basic scan" {
+    provide { std.sys.Host } {
+        test_cli_live_entrypoint()
+    }
+}
+
+test "prompt trailing punctuation stripping and dedup order" {
+    provide { std.sys.Host } {
+        let text = "Use @prompt:AmbitionMaxx., then @prompt:Second! Also @prompt:AmbitionMaxx? and @prompt:Third_1; (@prompt:Fourth) [@prompt:Fifth] \"@prompt:Sixth\" '@prompt:Seventh' @prompt:Eighth:"
+        let resp = scan_text(text)
+        assert(resp.ok)
+        assert(resp.prompts.len() == 8)
+        assert(resp.prompts[0].name == "AmbitionMaxx")
+        assert(resp.prompts[1].name == "Second")
+        assert(resp.prompts[2].name == "Third_1")
+        assert(resp.prompts[3].name == "Fourth")
+        assert(resp.prompts[4].name == "Fifth")
+        assert(resp.prompts[5].name == "Sixth")
+        assert(resp.prompts[6].name == "Seventh")
+        assert(resp.prompts[7].name == "Eighth")
+        assert(resp.prompts[0].byte_offset == 4)
+        assert(resp.prompts[0].line == 1)
+    }
+}
+
+test "fenced code blocks backticks and tildes skipped" {
+    provide { std.sys.Host } {
+        let text = "line1 @prompt:Before\n```markdown\n@prompt:InsideTick\n/insidetick\n[a](slashCommand;inside-tick)\n```\n~~~\n@prompt:InsideTilde\n/insidetilde\n~~~\n@prompt:After\n"
+        let resp = scan_text(text)
+        assert(resp.ok)
+        assert(resp.fenced_blocks_skipped == 2)
+        assert(resp.prompts.len() == 2)
+        assert(resp.prompts[0].name == "Before")
+        assert(resp.prompts[0].line == 1)
+        assert(resp.prompts[1].name == "After")
+        assert(resp.prompts[1].line == 11)
+        assert(resp.bare_slash_commands.len() == 0)
+        assert(resp.dual_surface_commands.len() == 0)
+    }
+}
+
+test "fenced code block closing rules require same char and >= len" {
+    provide { std.sys.Host } {
+        let text = "  ````text\n```\n~~~\n@prompt:StillInside\n  ````   \n@prompt:Outside\n"
+        let resp = scan_text(text)
+        assert(resp.ok)
+        assert(resp.fenced_blocks_skipped == 1)
+        assert(resp.prompts.len() == 1)
+        assert(resp.prompts[0].name == "Outside")
+        assert(resp.prompts[0].line == 6)
+    }
+}
+
+test "inline backtick spans single and double backticks" {
+    provide { std.sys.Host } {
+        let text = "Keep @prompt:Real and skip `@prompt:Skip1 /skip1` and ``@prompt:Skip2 `still` /skip2`` then /real"
+        let resp = scan_text(text)
+        assert(resp.ok)
+        assert(resp.prompts.len() == 1)
+        assert(resp.prompts[0].name == "Real")
+        assert(resp.bare_slash_commands.len() == 1)
+        assert(resp.bare_slash_commands[0].name == "real")
+    }
+}
+
+test "unmatched inline backtick advances past opening run" {
+    provide { std.sys.Host } {
+        let text = "Open ` @prompt:FoundAfterUnmatched"
+        let resp = scan_text(text)
+        assert(resp.ok)
+        assert(resp.prompts.len() == 1)
+        assert(resp.prompts[0].name == "FoundAfterUnmatched")
+    }
+}
+
+test "dual surface commands dedup case-insensitive and skip past paren" {
+    provide { std.sys.Host } {
+        let text = "Run [Deploy](slashCommand;Deploy-Prod) and [dup](slashCommand;deploy-prod) and [Status](slashCommand;status_1)"
+        let resp = scan_text(text)
+        assert(resp.ok)
+        assert(resp.dual_surface_commands.len() == 2)
+        assert(resp.dual_surface_commands[0].name == "Deploy-Prod")
+        assert(resp.dual_surface_commands[0].byte_offset == 4)
+        assert(resp.dual_surface_commands[0].line == 1)
+        assert(resp.dual_surface_commands[1].name == "status_1")
+        assert(resp.bare_slash_commands.len() == 0)
+    }
+}
+
+test "bare slash commands URL exclusion and file path exclusion" {
+    provide { std.sys.Host } {
+        let text = "See https://example.com/foo http://a.b/bar file:///tmp/x ftp://h/d mailto:u@h/m /usr/bin /tmp/foo.txt /foo/bar foo/bar a-b/c (/help) [/run] \"/Ship\" /ship"
+        let resp = scan_text(text)
+        assert(resp.ok)
+        assert(resp.bare_slash_commands.len() == 3)
+        assert(resp.bare_slash_commands[0].name == "help")
+        assert(resp.bare_slash_commands[1].name == "run")
+        assert(resp.bare_slash_commands[2].name == "Ship")
+    }
+}
+
+test "byte and line offsets across multiline UTF-8 text" {
+    provide { std.sys.Host } {
+        let text = "caf\u{00E9} @prompt:One\r\n  [Go](slashCommand;go)\n/done"
+        let resp = scan_text(text)
+        assert(resp.ok)
+        // "caf" (3) + é (2) + " " (1) = 6
+        assert(resp.prompts.len() == 1)
+        assert(resp.prompts[0].byte_offset == 6)
+        assert(resp.prompts[0].line == 1)
+        // line 1 ends after \r\n: 6 + 11 ("@prompt:One") + 2 ("\r\n") = 19; + 2 spaces = 21
+        assert(resp.dual_surface_commands.len() == 1)
+        assert(resp.dual_surface_commands[0].byte_offset == 21)
+        assert(resp.dual_surface_commands[0].line == 2)
+        // line 2 ends after \n: 21 + 21 ("[Go](slashCommand;go)") + 1 ("\n") = 43
+        assert(resp.bare_slash_commands.len() == 1)
+        assert(resp.bare_slash_commands[0].byte_offset == 43)
+        assert(resp.bare_slash_commands[0].line == 3)
+    }
+}
+
+test "json request parsing for scan and self_test" {
+    provide { std.sys.Host } {
+        let r1 = parse_request_json("{\"op\":\"scan\",\"text\":\"@prompt:Hi\\n/bye\"}")
+        assert(r1 is .Some(_))
+        if (r1 is .Some(req)) {
+            assert(req.op == "scan")
+            let resp = scan_text(req.text)
+            assert(resp.prompts.len() == 1)
+            assert(resp.prompts[0].name == "Hi")
+            assert(resp.bare_slash_commands.len() == 1)
+            assert(resp.bare_slash_commands[0].name == "bye")
+            assert(resp.bare_slash_commands[0].line == 2)
+        }
+
+        let r2 = parse_request_json("{\"op\":\"self_test\"}")
+        assert(r2 is .Some(_))
+        if (r2 is .Some(req)) {
+            assert(req.op == "self_test")
+        }
+
+        let bad = parse_request_json("{not valid json")
+        assert(bad is .None)
+    }
+}

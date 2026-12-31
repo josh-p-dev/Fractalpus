@@ -73,6 +73,7 @@ _BUS_CHILD_WAIT_SCHEDULE_BLOCK_REASON = (
     "via `fractalpus autopilot start --background --subsystems heartbeat`) instead of polling timers. "
     f"Standing IsDaemon=True crons require a valid 5-field schedule with cadence >= {_MIN_DAEMON_CRON_INTERVAL_MINUTES} "
     "minutes and a non-empty non-polling Prompt."
+    " Fix (1 line): end your turn with zero polling tasks for reactive send_message wakeup, or ensure the singleton watchdog runs via `fractalpus autopilot start --background --subsystems heartbeat`."
 )
 
 

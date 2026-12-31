@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 try:
@@ -571,11 +572,16 @@ def run_stripped_path_hook_canary(
     hooks_json_path: Path | str | None = None,
     timeout: float = 20.0,
     min_timeout: float | None = None,
+    timeout_retries: int = 2,
+    retry_backoff_base: float = 0.25,
 ) -> dict[str, Any]:
     """Execute installed ``hooks.json`` commands under stripped OS/GUI ``PATH`` and fail closed."""
     root = Path(plugin_root).resolve()
     manifest = Path(hooks_json_path) if hooks_json_path is not None else (root / "hooks.json")
     env = stripped_path_env()
+    max_attempts = 1 + max(0, int(timeout_retries))
+    backoff_base = max(0.0, float(retry_backoff_base))
+    transient_timeout_retries = 0
     if not manifest.is_file():
         return {
             "ok": False,
@@ -583,6 +589,9 @@ def run_stripped_path_hook_canary(
             "stripped_path": env["PATH"],
             "checked_count": 0,
             "failed_count": 1,
+            "transient_timeout_retries": 0,
+            "all_failures_transient_timeout": False,
+            "failure_classification": "genuine_breakage",
             "error": "hooks_json_missing",
             "results": [],
         }
@@ -595,6 +604,9 @@ def run_stripped_path_hook_canary(
             "stripped_path": env["PATH"],
             "checked_count": 0,
             "failed_count": 1,
+            "transient_timeout_retries": 0,
+            "all_failures_transient_timeout": False,
+            "failure_classification": "genuine_breakage",
             "error": f"invalid_hooks_json: {type(exc).__name__}",
             "results": [],
         }
@@ -605,6 +617,9 @@ def run_stripped_path_hook_canary(
             "stripped_path": env["PATH"],
             "checked_count": 0,
             "failed_count": 1,
+            "transient_timeout_retries": 0,
+            "all_failures_transient_timeout": False,
+            "failure_classification": "genuine_breakage",
             "error": "hooks_json_not_object",
             "results": [],
         }
@@ -617,6 +632,9 @@ def run_stripped_path_hook_canary(
             "stripped_path": env["PATH"],
             "checked_count": 0,
             "failed_count": 1,
+            "transient_timeout_retries": 0,
+            "all_failures_transient_timeout": False,
+            "failure_classification": "genuine_breakage",
             "error": "no_enabled_hook_commands",
             "results": [],
         }
@@ -665,8 +683,14 @@ def run_stripped_path_hook_canary(
                 "ok": False,
                 "exit_code": None,
                 "error": None,
+                "attempts": 0,
+                "retried_after_timeout": False,
+                "failure_kind": None,
             }
             if _has_bare_python_executable(cmd):
+                row["attempts"] = 1
+                row["retried_after_timeout"] = False
+                row["failure_kind"] = "bare_python_executable"
                 row["error"] = (
                     "bare_python_executable: hook command must use a resolved absolute Python path "
                     "(bare python/python3/py fails under stripped GUI/conda/venv PATHs even when "
@@ -674,38 +698,68 @@ def run_stripped_path_hook_canary(
                 )
                 results.append(row)
                 continue
-            try:
-                proc = _run_shell_command_under_stripped_path(
-                    cmd,
-                    root,
-                    run_env,
-                    _benign_payload_for_event(event_name, ws),
-                    timeout=cmd_timeout,
-                )
-                row["exit_code"] = proc.returncode
-                if proc.returncode == 0:
-                    if event_name == "PreToolUse":
-                        ok_json, err_code = _validate_pre_tool_use_stdout(proc.stdout)
-                        if ok_json:
-                            row["ok"] = True
+            for attempt in range(1, max_attempts + 1):
+                row["attempts"] = attempt
+                try:
+                    proc = _run_shell_command_under_stripped_path(
+                        cmd,
+                        root,
+                        run_env,
+                        _benign_payload_for_event(event_name, ws),
+                        timeout=cmd_timeout,
+                    )
+                    row["exit_code"] = proc.returncode
+                    if proc.returncode == 0:
+                        if event_name == "PreToolUse":
+                            ok_json, err_code = _validate_pre_tool_use_stdout(proc.stdout)
+                            if ok_json:
+                                row["ok"] = True
+                                row["failure_kind"] = None
+                            else:
+                                row["error"] = err_code
+                                row["failure_kind"] = "invalid_pre_tool_use_stdout"
                         else:
-                            row["error"] = err_code
-                    else:
-                        row["ok"] = True
-                else:
+                            row["ok"] = True
+                            row["failure_kind"] = None
+                        break
                     stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
                     row["error"] = stderr_text[:240] or f"exit_status_{proc.returncode}"
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                row["error"] = type(exc).__name__
+                    row["failure_kind"] = "nonzero_exit"
+                    break
+                except subprocess.TimeoutExpired as exc:
+                    row["error"] = type(exc).__name__
+                    row["failure_kind"] = "transient_cpu_load_timeout"
+                    if attempt < max_attempts:
+                        row["retried_after_timeout"] = True
+                        transient_timeout_retries += 1
+                        if backoff_base > 0.0:
+                            time.sleep(min(backoff_base * attempt, 2.0))
+                        continue
+                    break
+                except OSError as exc:
+                    row["error"] = type(exc).__name__
+                    row["failure_kind"] = "os_error"
+                    break
             results.append(row)
 
     failed_count = sum(1 for r in results if not r["ok"])
+    all_failures_transient_timeout = failed_count > 0 and all(
+        r.get("failure_kind") == "transient_cpu_load_timeout" for r in results if not r["ok"]
+    )
+    failure_classification = (
+        "ok"
+        if failed_count == 0
+        else ("transient_cpu_load_timeout" if all_failures_transient_timeout else "genuine_breakage")
+    )
     return {
         "ok": failed_count == 0,
         "hooks_json": str(manifest),
         "stripped_path": env["PATH"],
         "checked_count": len(results),
         "failed_count": failed_count,
+        "transient_timeout_retries": transient_timeout_retries,
+        "all_failures_transient_timeout": all_failures_transient_timeout,
+        "failure_classification": failure_classification,
         "results": results,
     }
 

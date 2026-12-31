@@ -1,22 +1,29 @@
 """Shared directory transactions for plugin upgrade and the hook watchdog."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from datetime import datetime, timezone
+import ctypes
 import json
+import logging
 import os
-from pathlib import Path
 import random
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
 
+_LOGGER = logging.getLogger(__name__)
 _NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+_ERROR_ACCESS_DENIED = 5
 
 PLUGIN_STATE_DIR_NAME = ".fractalpus-plugin-state"
 RUNTIME_STATE_DIRS: frozenset[str] = frozenset({".ops"})
@@ -138,25 +145,146 @@ def _write_meta_atomic(meta_path: Path, payload: str) -> None:
             pass
 
 
-def _format_lock_holder(meta_path: Path) -> str:
-    """Return a concise diagnostic string describing the current lock holder."""
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if ``pid`` is alive (fail-closed on permission/query errors)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                err = kernel32.GetLastError()
+                return err == _ERROR_ACCESS_DENIED
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return True
+                return exit_code.value == _STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except OSError:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
+def _read_lock_meta(meta_path: Path) -> dict[str, object] | None:
+    """Read lock metadata sidecar if present and valid JSON."""
     try:
         data = json.loads(meta_path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            pid = data.get("pid", "unknown")
-            acquired = data.get("acquired_utc", "unknown")
-            thread_id = data.get("thread_id")
-            holder_caller = data.get("holder_caller")
-            parts = [f"pid={pid}"]
-            if thread_id is not None:
-                parts.append(f"thread_id={thread_id}")
-            if holder_caller:
-                parts.append(f"holder_caller={holder_caller}")
-            parts.append(f"acquired_utc={acquired}")
-            return ", ".join(parts)
+            return data
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
         pass
+    return None
+
+
+def _compute_lock_age_s(meta: dict[str, object], lock_path: Path) -> float | None:
+    """Return lock age in seconds from metadata timestamp or lockfile mtime."""
+    now_dt = datetime.now(timezone.utc)
+    raw_ts = meta.get("acquired_at_utc") or meta.get("acquired_utc")
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        try:
+            parsed = datetime.fromisoformat(raw_ts.strip())
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return max(0.0, (now_dt - parsed).total_seconds())
+        except ValueError:
+            pass
+    try:
+        return max(0.0, time.time() - lock_path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _format_lock_holder(meta_path: Path) -> str:
+    """Return a concise diagnostic string describing the current lock holder."""
+    data = _read_lock_meta(meta_path)
+    if data is not None:
+        pid = data.get("pid", "unknown")
+        acquired = data.get("acquired_at_utc") or data.get("acquired_utc") or "unknown"
+        thread_id = data.get("thread_id")
+        holder_caller = data.get("holder_caller")
+        host = data.get("host")
+        parts = [f"pid={pid}"]
+        if host:
+            parts.append(f"host={host}")
+        if thread_id is not None:
+            parts.append(f"thread_id={thread_id}")
+        if holder_caller:
+            parts.append(f"holder_caller={holder_caller}")
+        parts.append(f"acquired_utc={acquired}")
+        return ", ".join(parts)
     return "unknown"
+
+
+def _try_acquire_lock_nb(lock: object, fd: int) -> None:
+    """Attempt a single non-blocking OS lock acquisition on ``lock``/``fd``."""
+    if os.name == "nt":
+        import msvcrt
+
+        lock.seek(0)  # type: ignore[attr-defined]
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # type: ignore[arg-type]
+
+
+def _release_lock(lock: object, fd: int) -> None:
+    """Release an OS lock on ``lock``/``fd``."""
+    if os.name == "nt":
+        import msvcrt
+
+        lock.seek(0)  # type: ignore[attr-defined]
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(lock, fcntl.LOCK_UN)  # type: ignore[arg-type]
+
+
+def _check_stale_lock(
+    lock_path: Path,
+    meta_path: Path,
+    *,
+    current_host: str,
+    stale_grace_s: float,
+    checker: Callable[[int], bool],
+) -> tuple[int, str, float] | None:
+    """Return ``(stale_pid, host, age_s)`` if lock is provably stale, else None (fail-closed)."""
+    meta = _read_lock_meta(meta_path)
+    if meta is None:
+        return None
+    stale_pid = meta.get("pid")
+    if not isinstance(stale_pid, int) or isinstance(stale_pid, bool) or stale_pid <= 0:
+        return None
+    if stale_pid == os.getpid():
+        return None
+    meta_host = meta.get("host")
+    if meta_host is not None and str(meta_host).strip() != "":
+        if str(meta_host) != current_host:
+            return None
+        resolved_host = str(meta_host)
+    else:
+        resolved_host = current_host
+    age_s = _compute_lock_age_s(meta, lock_path)
+    if age_s is None or age_s <= float(stale_grace_s):
+        return None
+    try:
+        if checker(stale_pid):
+            return None
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return None
+    return stale_pid, resolved_host, age_s
 
 
 @contextmanager
@@ -165,6 +293,9 @@ def plugin_lock(
     timeout_s: float = 15.0,
     poll_interval_s: float = 0.1,
     holder_caller: str | None = None,
+    pid_alive_checker: Callable[[int], bool] | None = None,
+    stale_grace_s: float = 30.0,
+    on_reclaim: Callable[[dict[str, object]], None] | None = None,
 ) -> Iterator[None]:
     """Bounded-wait process lock, non-inheritable and released by the OS on crash."""
     # Keep a stable inode outside plugins_dir so Antigravity never scans it.
@@ -176,30 +307,74 @@ def plugin_lock(
     # locking on byte 0 never blocks contention readers with PermissionError.
     meta_path = state_dir / f"{lock_name}.meta"
     deadline = time.monotonic() + max(0.0, float(timeout_s))
-    sleep_step = max(0.005, float(poll_interval_s))
+    base_sleep = max(0.005, float(poll_interval_s))
+    sleep_ceiling = max(base_sleep, 1.0)
     resolved_caller = str(holder_caller).strip() if holder_caller else _default_holder_caller()
+    current_host = socket.gethostname()
+    checker = pid_alive_checker if pid_alive_checker is not None else _is_pid_alive
     acquired = False
+    attempt = 0
 
-    with lock_path.open("a+b") as lock:
-        fd = lock.fileno()
+    def _open_lock() -> tuple[object, int]:
+        handle = lock_path.open("a+b")
+        file_fd = handle.fileno()
         try:
-            os.set_inheritable(fd, False)
+            os.set_inheritable(file_fd, False)
         except OSError:
             pass
+        return handle, file_fd
+
+    lock, fd = _open_lock()
+    try:
         while True:
             try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    lock.seek(0)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _try_acquire_lock_nb(lock, fd)
                 acquired = True
                 break
             except OSError as exc:
+                stale_info = _check_stale_lock(
+                    lock_path,
+                    meta_path,
+                    current_host=current_host,
+                    stale_grace_s=stale_grace_s,
+                    checker=checker,
+                )
+                if stale_info is not None:
+                    stale_pid, stale_host, age_s = stale_info
+                    lock.close()  # type: ignore[attr-defined]
+                    reclaimed = False
+                    stale_tmp = state_dir / f"{lock_name}.stale.{os.getpid()}.{time.time_ns()}"
+                    try:
+                        try:
+                            os.replace(lock_path, stale_tmp)
+                            stale_tmp.unlink(missing_ok=True)
+                        except OSError:
+                            lock_path.unlink(missing_ok=True)
+                        meta_path.unlink(missing_ok=True)
+                        reclaimed = True
+                    except OSError:
+                        stale_tmp.unlink(missing_ok=True)
+                    lock, fd = _open_lock()
+                    if reclaimed:
+                        try:
+                            _try_acquire_lock_nb(lock, fd)
+                            acquired = True
+                            receipt: dict[str, object] = {
+                                "event": "reclaimed_stale_lock",
+                                "stale_pid": stale_pid,
+                                "host": stale_host,
+                                "lock_path": str(lock_path),
+                                "age_s": round(age_s, 3),
+                                "reclaimed_at_utc": datetime.now(timezone.utc).isoformat(),
+                                "reclaimed_by_pid": os.getpid(),
+                            }
+                            _LOGGER.warning("Reclaimed stale plugin activation lock: %s", json.dumps(receipt))
+                            if on_reclaim is not None:
+                                on_reclaim(receipt)
+                            break
+                        except OSError:
+                            pass
+
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     holder = _format_lock_holder(meta_path)
@@ -207,37 +382,38 @@ def plugin_lock(
                         f"plugin activation lock unavailable for {live} "
                         f"(held by {holder}), retry later"
                     ) from exc
-                time.sleep(min(sleep_step, remaining))
+                exp_delay = min(sleep_ceiling, base_sleep * (2 ** min(attempt, 10)))
+                jittered_delay = exp_delay * (0.5 + random.random() * 0.5)
+                time.sleep(min(jittered_delay, remaining))
+                attempt += 1
 
+        now_iso = datetime.now(timezone.utc).isoformat()
+        meta_payload = json.dumps(
+            {
+                "pid": os.getpid(),
+                "host": current_host,
+                "thread_id": threading.get_ident(),
+                "holder_caller": resolved_caller,
+                "acquired_utc": now_iso,
+                "acquired_at_utc": now_iso,
+            }
+        )
+        _write_meta_atomic(meta_path, meta_payload)
+        yield
+    finally:
+        if acquired:
+            try:
+                meta_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                _release_lock(lock, fd)
+            except OSError:
+                pass
         try:
-            meta_payload = json.dumps(
-                {
-                    "pid": os.getpid(),
-                    "thread_id": threading.get_ident(),
-                    "holder_caller": resolved_caller,
-                    "acquired_utc": datetime.now(timezone.utc).isoformat(),
-                }
-            )
-            _write_meta_atomic(meta_path, meta_payload)
-            yield
-        finally:
-            if acquired:
-                try:
-                    meta_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-
-                        lock.seek(0)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(lock, fcntl.LOCK_UN)
-                except OSError:
-                    pass
+            lock.close()  # type: ignore[attr-defined]
+        except OSError:
+            pass
 
 
 def _quarantine_path(live: Path) -> Path:
@@ -266,7 +442,7 @@ def is_shadow_plugin_entry(entry: Path) -> tuple[bool, str]:
     lower = entry.name.lower()
     if lower == "fractalpus":
         return False, ""
-    if lower.startswith("..fractalpus") or lower.startswith(".fractalpus"):
+    if lower.startswith(("..fractalpus", ".fractalpus")):
         return True, "dot-prefixed fractalpus state/staging entry inside plugins_dir shadows live plugin"
     if (lower.startswith(".") and "staging" in lower) or ("fractalpus" in lower and "staging" in lower):
         return True, "staging directory inside plugins_dir can shadow live plugin"
@@ -331,7 +507,7 @@ def _default_list_processes_for_shadow() -> list[dict[str, object]]:
                 text=True,
                 timeout=10.0,
                 shell=False,
-                creationflags=_NO_WINDOW_FLAGS,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
                 check=False,
             )
             raw = (proc.stdout or "").strip()
@@ -361,7 +537,7 @@ def _default_list_processes_for_shadow() -> list[dict[str, object]]:
             text=True,
             timeout=10.0,
             shell=False,
-            creationflags=_NO_WINDOW_FLAGS,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
             check=False,
         )
         if proc.returncode == 0 and proc.stdout:
@@ -397,7 +573,7 @@ def _default_kill_exact_pid(pid: int) -> bool:
                     text=True,
                     timeout=5.0,
                     shell=False,
-                    creationflags=_NO_WINDOW_FLAGS,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0,
                     check=False,
                 )
                 return proc.returncode == 0

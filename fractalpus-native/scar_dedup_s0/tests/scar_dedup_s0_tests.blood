@@ -1,0 +1,206 @@
+namespace scar_dedup_s0
+
+fn test_cli_live_entrypoint() needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    let code = run_cli_args(args.view_of())
+    assert(code == 0u8)
+}
+
+test "normalization and dual-lane FNV-1a fingerprinting" {
+    provide { std.sys.Host } {
+        let bom_buf = std.bytes.Bytes.new()
+        bom_buf.push_byte(0xEFu8)
+        bom_buf.push_byte(0xBBu8)
+        bom_buf.push_byte(0xBFu8)
+        bom_buf.push_str("  Src\\Core\\Engine.PY  ")
+        let bom_file = match (try bom_buf.to_str()) {
+            .Ok(s) => s
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+
+        let s1 = ScarInput {
+            file: bom_file
+            symbol: "  Run_Loop\t"
+            error_signature: "  ValueError:\t\tbad\r\n   token  "
+            mast_category: "  FM-2.3 "
+        }
+        let s2 = ScarInput {
+            file: "src/core/engine.py"
+            symbol: "run_loop"
+            error_signature: "valueerror: bad token"
+            mast_category: "fm-2.3"
+        }
+
+        let (fp1, canon1) = fingerprint_scar(s1)
+        let (fp2, canon2) = fingerprint_scar(s2)
+
+        assert(canon1 == "18:src/core/engine.py|8:run_loop|21:valueerror: bad token|6:fm-2.3")
+        assert(canon1 == canon2)
+        assert(fp1 == fp2)
+        assert(fp1.len() == 32u64)
+
+        let s3 = ScarInput {
+            file: "src/core/engine.py"
+            symbol: "run_loop"
+            error_signature: "valueerror: bad token"
+            mast_category: ""
+        }
+        let (fp3, canon3) = fingerprint_scar(s3)
+        assert(canon3 == "18:src/core/engine.py|8:run_loop|21:valueerror: bad token|0:")
+        assert(fp3 != fp1)
+    }
+}
+
+test "dedup and non-resurrection against resolved and seen sets" {
+    provide { std.sys.Host } {
+        let s_novel = ScarInput {
+            file: "a.py"
+            symbol: "f1"
+            error_signature: "err1"
+            mast_category: "c1"
+        }
+        let s_dup = ScarInput {
+            file: "a.py"
+            symbol: "f1"
+            error_signature: "err1"
+            mast_category: "c1"
+        }
+        let s_resolved = ScarInput {
+            file: "b.py"
+            symbol: "f2"
+            error_signature: "err2"
+            mast_category: "c2"
+        }
+        let s_preseen = ScarInput {
+            file: "c.py"
+            symbol: "f3"
+            error_signature: "err3"
+            mast_category: "c3"
+        }
+
+        let (fp_resolved, _) = fingerprint_scar(s_resolved)
+        let (fp_preseen, _) = fingerprint_scar(s_preseen)
+
+        let scars: Vec<ScarInput> = [s_novel, s_dup, s_resolved, s_preseen]
+        let resolved: Vec<str> = ["  ${fp_resolved}  "]
+        let seen: Vec<str> = [fp_preseen]
+        let history: Vec<str> = []
+
+        let res = evaluate_batch(scars.view_of(), resolved.view_of(), seen.view_of(), history.view_of())
+        let resp = match (res) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(resp.ok)
+        assert(resp.backend == "native_blood_s0")
+        assert(resp.total == 4u64)
+        assert(resp.novel_count == 1u64)
+        assert(resp.duplicate_count == 2u64)
+        assert(resp.resurrection_count == 1u64)
+        assert(resp.pendulum_count == 0u64)
+        assert(!resp.pendulum_detected)
+        assert(resp.cycle_length == 0u64)
+
+        assert(!resp.results[0].is_duplicate)
+        assert(!resp.results[0].is_resurrection)
+        assert(resp.results[0].reason == "novel")
+
+        assert(resp.results[1].is_duplicate)
+        assert(!resp.results[1].is_resurrection)
+        assert(resp.results[1].reason == "duplicate_scar")
+
+        assert(!resp.results[2].is_duplicate)
+        assert(resp.results[2].is_resurrection)
+        assert(resp.results[2].reason == "resurrection_of_resolved_scar")
+
+        assert(resp.results[3].is_duplicate)
+        assert(!resp.results[3].is_resurrection)
+        assert(resp.results[3].reason == "duplicate_scar")
+    }
+}
+
+test "pendulum cycle detection" {
+    provide { std.sys.Host } {
+        let h1: Vec<str> = ["a", "b"]
+        let r1 = detect_pendulum_request(h1.view_of(), "A")
+        assert(r1.pendulum_detected)
+        assert(r1.cycle_length == 2u64)
+        assert(r1.reason == "pendulum_cycle_detected")
+
+        let h2: Vec<str> = ["a", "b", "c"]
+        let r2 = detect_pendulum_request(h2.view_of(), "a")
+        assert(r2.pendulum_detected)
+        assert(r2.cycle_length == 3u64)
+
+        let h3: Vec<str> = ["a", "b", "a"]
+        let r3 = detect_pendulum_request(h3.view_of(), "b")
+        assert(r3.pendulum_detected)
+        assert(r3.cycle_length == 2u64)
+
+        let h4: Vec<str> = ["a", "a"]
+        let r4 = detect_pendulum_request(h4.view_of(), "a")
+        assert(!r4.pendulum_detected)
+        assert(r4.cycle_length == 0u64)
+
+        let h5: Vec<str> = ["a", "b"]
+        let r5 = detect_pendulum_request(h5.view_of(), "c")
+        assert(!r5.pendulum_detected)
+        assert(r5.cycle_length == 0u64)
+    }
+}
+
+test "json parsing, evaluate_batch pendulum, and cli live entrypoint" {
+    provide { std.sys.Host } {
+        test_cli_live_entrypoint()
+
+        let req_json = "{\"op\":\"evaluate_batch\",\"scars\":[{\"file\":\"a\\\\b.py\",\"symbol\":\"fnA\",\"error_signature\":\"err A\"},{\"file\":\"c/d.py\",\"symbol\":\"fnB\",\"error_signature\":\"err B\"},{\"file\":\"a/b.py\",\"symbol\":\"fna\",\"error_signature\":\"err   a\"}],\"resolved_fingerprints\":[],\"seen_fingerprints\":[],\"history\":[]}"
+        let req_opt = parse_request_json(req_json)
+        let req = match (req_opt) {
+            .Some(r) => r
+            .None => {
+                assert(false)
+                return
+            }
+        }
+        assert(req.op == "evaluate_batch")
+        assert(req.scars.len() == 3u64)
+
+        let res = evaluate_batch(
+            req.scars.view_of(),
+            req.resolved_fingerprints.view_of(),
+            req.seen_fingerprints.view_of(),
+            req.history.view_of()
+        )
+        let resp = match (res) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(resp.ok)
+        assert(resp.total == 3u64)
+        assert(resp.novel_count == 2u64)
+        assert(resp.pendulum_count == 1u64)
+        assert(resp.pendulum_detected)
+        assert(resp.cycle_length == 2u64)
+        assert(resp.results[2].pendulum_detected)
+        assert(resp.results[2].cycle_length == 2u64)
+        assert(resp.results[2].is_duplicate)
+        assert(resp.results[2].reason == "pendulum_cycle_detected")
+
+        let fp_json = "{\"op\":\"fingerprint\",\"scar\":{\"file\":\"x.py\",\"symbol\":\"s\",\"error_signature\":\"e\",\"mast_category\":\"m\"}}"
+        let fp_req = parse_request_json(fp_json)
+        assert(fp_req is .Some(_))
+
+        let pend_json = "{\"op\":\"detect_pendulum\",\"history\":[\"h1\",\"h2\"],\"candidate\":\"h1\"}"
+        let pend_req = parse_request_json(pend_json)
+        assert(pend_req is .Some(_))
+    }
+}

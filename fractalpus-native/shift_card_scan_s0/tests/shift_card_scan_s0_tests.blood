@@ -1,0 +1,261 @@
+namespace shift_card_scan_s0
+
+priv fn write_bytes_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } {
+    std.sys.Fs.write(path, bytes) catch {
+        std.sys.IoError { .. } => assert(false)
+    }
+}
+
+priv fn make_dir_ok(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { .. } => assert(false)
+    }
+}
+
+fn test_cli_live_entrypoint() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args: Vec<str> = ["--version"]
+    let code = run_cli_args(args.view_of())
+    assert(code == 0u8)
+
+    let tmp_res = try std.r#test.TempDir.with_prefix("scs_cli")
+    let tmp = match (tmp_res) {
+        .Ok(t) => t
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let root = tmp.path()
+    let cards_dir = std.path.join(root, "cards")
+    make_dir_ok(cards_dir)
+    let card_bytes = std.bytes.of_str("{\"conversation_id\":\"cid-1\",\"slot\":\"L1-a\",\"level\":\"L1\",\"role\":\"coord\",\"status\":\"active\"}")
+    write_bytes_file(std.path.join(cards_dir, "a.json"), card_bytes)
+
+    let req_path = std.path.join(root, "req.json")
+    let escaped_cards_dir = cards_dir.replace("\\", "\\\\")
+    let req_text = "{\"op\":\"scan_shift_cards\",\"dir\":\"${escaped_cards_dir}\"}"
+    write_bytes_file(req_path, std.bytes.of_str(req_text))
+
+    let run_args: Vec<str> = ["--input", req_path]
+    let scan_code = run_cli_args(run_args.view_of())
+    assert(scan_code == 0u8)
+
+    tmp.close_quiet()
+}
+
+test "strip_bom_bytes strips repeated leading UTF-8 BOMs" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0xEFu8)
+    b.push_byte(0xBBu8)
+    b.push_byte(0xBFu8)
+    b.push_byte(0xEFu8)
+    b.push_byte(0xBBu8)
+    b.push_byte(0xBFu8)
+    b.push_str("{}")
+    let (start, stripped) = strip_bom_bytes(b.view_of())
+    assert(start == 6)
+    assert(stripped)
+
+    let plain = std.bytes.of_str("{}")
+    let (pstart, pstripped) = strip_bom_bytes(plain.view_of())
+    assert(pstart == 0)
+    assert(!pstripped)
+}
+
+test "scan_shift_cards filters sidecars, strips BOM, handles corrupt and invalid UTF-8" {
+    provide { std.sys.Host } {
+        let tmp_res = try std.r#test.TempDir.with_prefix("scs_cards")
+        let tmp = match (tmp_res) {
+            .Ok(t) => t
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        let root = tmp.path()
+        let cards_dir = std.path.join(root, "cards")
+        let done_dir = std.path.join(root, "done")
+        make_dir_ok(cards_dir)
+        make_dir_ok(done_dir)
+        make_dir_ok(std.path.join(cards_dir, "nested_subdir"))
+        make_dir_ok(std.path.join(done_dir, "cid-ret"))
+        make_dir_ok(std.path.join(done_dir, "L2-slot"))
+        make_dir_ok(std.path.join(cards_dir, "cid-inline"))
+
+        // Sidecars (should be ignored_sidecars = 3)
+        write_bytes_file(std.path.join(cards_dir, "a.staleness"), std.bytes.of_str("123"))
+        write_bytes_file(std.path.join(cards_dir, "b.staleness.json"), std.bytes.of_str("{}"))
+        write_bytes_file(std.path.join(cards_dir, "notes.txt"), std.bytes.of_str("hi"))
+
+        // DONE markers for done_present checks
+        write_bytes_file(std.path.join(std.path.join(done_dir, "cid-ret"), "DONE.json"), std.bytes.of_str("{\"status\":\"completed\"}"))
+        write_bytes_file(std.path.join(std.path.join(done_dir, "L2-slot"), "DONE.json"), std.bytes.of_str("{\"status\":\"done\"}"))
+        write_bytes_file(std.path.join(done_dir, "cid-flat.DONE.json"), std.bytes.of_str("{\"status\":\"ok\"}"))
+        write_bytes_file(std.path.join(std.path.join(cards_dir, "cid-inline"), "DONE.json"), std.bytes.of_str("{\"status\":\"ok\"}"))
+
+        // 01_active.json: BOM + active + done via done_dir/<slot>/DONE.json
+        let b1 = std.bytes.Bytes.new()
+        b1.push_byte(0xEFu8)
+        b1.push_byte(0xBBu8)
+        b1.push_byte(0xBFu8)
+        b1.push_str("{\"conversation_id\":\"cid-act\",\"slot\":\"L2-slot\",\"level\":\"L2\",\"role\":\"worker\",\"status\":\"in_progress\"}")
+        write_bytes_file(std.path.join(cards_dir, "01_active.json"), std.bytes.Bytes.into_vec(move b1))
+
+        // 02_retired.json: retired + done via done_dir/<conversation_id>/DONE.json
+        write_bytes_file(
+            std.path.join(cards_dir, "02_retired.json"),
+            std.bytes.of_str("{\"conversation_id\":\"cid-ret\",\"slot\":\"S2\",\"level\":\"L1\",\"role\":\"lead\",\"status\":\"Archived\"}")
+        )
+
+        // 03_stale.json: stale + done via done_dir/<conversation_id>.DONE.json
+        write_bytes_file(
+            std.path.join(cards_dir, "03_stale.json"),
+            std.bytes.of_str("{\"conversation_id\":\"cid-flat\",\"slot\":\"S3\",\"level\":\"L3\",\"role\":\"leaf\",\"status\":\"expired\"}")
+        )
+
+        // 04_inline.json: active + done via <dir>/<conversation_id>/DONE.json
+        write_bytes_file(
+            std.path.join(cards_dir, "04_inline.json"),
+            std.bytes.of_str("{\"conversation_id\":\"cid-inline\",\"slot\":\"S4\",\"level\":\"L0\",\"role\":\"exec\",\"status\":\"running\"}")
+        )
+
+        // 05_corrupt_trailing.json: trailing garbage -> invalid_json
+        write_bytes_file(
+            std.path.join(cards_dir, "05_corrupt_trailing.json"),
+            std.bytes.of_str("{\"status\":\"active\"} trailing")
+        )
+
+        // 06_corrupt_array.json: non-object JSON -> invalid_json
+        write_bytes_file(
+            std.path.join(cards_dir, "06_corrupt_array.json"),
+            std.bytes.of_str("[1, 2, 3]")
+        )
+
+        // 07_invalid_utf8.json: BOM + invalid UTF-8 byte sequence
+        let b7 = std.bytes.Bytes.new()
+        b7.push_byte(0xEFu8)
+        b7.push_byte(0xBBu8)
+        b7.push_byte(0xBFu8)
+        b7.push_byte(0xFFu8)
+        b7.push_byte(0xFEu8)
+        write_bytes_file(std.path.join(cards_dir, "07_invalid_utf8.json"), std.bytes.Bytes.into_vec(move b7))
+
+        let res = scan_shift_cards(cards_dir, done_dir)
+        let resp = match (res) {
+            .Ok(r) => r
+            .Err(_) => {
+                tmp.close_quiet()
+                assert(false)
+                return
+            }
+        }
+
+        assert(resp.ok)
+        assert(resp.backend == "native_blood_s0")
+        assert(resp.op == "scan_shift_cards")
+        assert(resp.total_scanned == 7)
+        assert(resp.ignored_sidecars == 3)
+        assert(resp.active_count == 2)
+        assert(resp.retired_count == 1)
+        assert(resp.stale_count == 1)
+        assert(resp.corrupt_count == 3)
+        assert(resp.cards.len() == 7)
+
+        assert(resp.cards[0].file_name == "01_active.json")
+        assert(resp.cards[0].bom_stripped)
+        assert(resp.cards[0].done_present)
+        assert(resp.cards[0].parse_error == "")
+
+        assert(resp.cards[1].file_name == "02_retired.json")
+        assert(resp.cards[1].done_present)
+        assert(!resp.cards[1].bom_stripped)
+
+        assert(resp.cards[2].file_name == "03_stale.json")
+        assert(resp.cards[2].done_present)
+
+        assert(resp.cards[3].file_name == "04_inline.json")
+        assert(resp.cards[3].done_present)
+
+        assert(resp.cards[4].file_name == "05_corrupt_trailing.json")
+        assert(resp.cards[4].parse_error == "invalid_json")
+        assert(!resp.cards[4].done_present)
+
+        assert(resp.cards[5].file_name == "06_corrupt_array.json")
+        assert(resp.cards[5].parse_error == "invalid_json")
+
+        assert(resp.cards[6].file_name == "07_invalid_utf8.json")
+        assert(resp.cards[6].bom_stripped)
+        assert(resp.cards[6].parse_error == "invalid_utf8")
+
+        tmp.close_quiet()
+    }
+}
+
+test "scan_done_manifests walks recursively and classifies statuses" {
+    provide { std.sys.Host } {
+        let tmp_res = try std.r#test.TempDir.with_prefix("scs_done")
+        let tmp = match (tmp_res) {
+            .Ok(t) => t
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        let root = tmp.path()
+        let a_dir = std.path.join(root, "alpha")
+        let b_dir = std.path.join(std.path.join(root, "beta"), "deep")
+        let c_dir = std.path.join(root, "gamma")
+        make_dir_ok(a_dir)
+        make_dir_ok(b_dir)
+        make_dir_ok(c_dir)
+
+        write_bytes_file(std.path.join(root, "README.md"), std.bytes.of_str("ignore"))
+        write_bytes_file(std.path.join(a_dir, "other.json"), std.bytes.of_str("{}"))
+
+        let bom_done = std.bytes.Bytes.new()
+        bom_done.push_byte(0xEFu8)
+        bom_done.push_byte(0xBBu8)
+        bom_done.push_byte(0xBFu8)
+        bom_done.push_str("{\"conversation_id\":\"c1\",\"slot\":\"s1\",\"level\":\"L2\",\"role\":\"b\",\"status\":\"COMPLETED\"}")
+        write_bytes_file(std.path.join(a_dir, "DONE.json"), std.bytes.Bytes.into_vec(move bom_done))
+
+        write_bytes_file(
+            std.path.join(b_dir, "done.json"),
+            std.bytes.of_str("{\"conversation_id\":\"c2\",\"slot\":\"s2\",\"level\":\"L3\",\"role\":\"w\",\"status\":\"blocked\"}")
+        )
+        write_bytes_file(std.path.join(c_dir, "DONE.json"), std.bytes.of_str("{bad json"))
+
+        let res = scan_done_manifests(root)
+        let resp = match (res) {
+            .Ok(r) => r
+            .Err(_) => {
+                tmp.close_quiet()
+                assert(false)
+                return
+            }
+        }
+
+        assert(resp.ok)
+        assert(resp.backend == "native_blood_s0")
+        assert(resp.op == "scan_done_manifests")
+        assert(resp.total_scanned == 3)
+        assert(resp.completed_count == 1)
+        assert(resp.failed_count == 1)
+        assert(resp.corrupt_count == 1)
+        assert(resp.ignored_sidecars == 2)
+        assert(resp.manifests.len() == 3)
+        assert(resp.manifests[0].file_name == "alpha/DONE.json")
+        assert(resp.manifests[0].bom_stripped)
+        assert(resp.manifests[1].file_name == "beta/deep/done.json")
+        assert(resp.manifests[2].file_name == "gamma/DONE.json")
+        assert(resp.manifests[2].parse_error == "invalid_json")
+
+        tmp.close_quiet()
+    }
+}
+
+test "live cli entrypoint executes version and scan_shift_cards" {
+    provide { std.sys.Host } {
+        test_cli_live_entrypoint()
+    }
+}

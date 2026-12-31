@@ -22,11 +22,15 @@ from __future__ import annotations
 import json
 import pathlib
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.epistemic.handoff_fidelity_verifier import (
+    HandoffFidelityReceipt,
+    verify_handoff_fidelity,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "HandoffVerificationV1"
@@ -86,10 +90,11 @@ class HandoffVerificationReport:
     checks: list[CheckResult]
     failing_checks: list[str]
     summary: str
+    fidelity_receipt: HandoffFidelityReceipt | None = None
     schema_version: str = SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "ready": self.ready,
             "repo_root": self.repo_root,
@@ -100,6 +105,9 @@ class HandoffVerificationReport:
             "failing_checks": list(self.failing_checks),
             "checks": [c.to_dict() for c in self.checks],
         }
+        if self.fidelity_receipt is not None:
+            payload["fidelity_receipt"] = self.fidelity_receipt.to_dict()
+        return payload
 
     def format_checklist(self) -> str:
         """Render a plain-English readiness checklist."""
@@ -622,13 +630,14 @@ def verify_shift_handoff(
     repo_root: pathlib.Path | str = ".",
     handoff_dir: pathlib.Path | str | None = None,
     shifts_dir: pathlib.Path | str | None = None,
+    incoming_handoff: pathlib.Path | str | Mapping[str, Any] | None = None,
     expected_scope_repo: str | None = None,
     max_current_age_hours: float = 24.0,
     now_utc: datetime | None = None,
     git_status_fn: Callable[[pathlib.Path], tuple[int, str, str]] | None = None,
     active_processes_fn: Callable[[], list[dict[str, Any]]] | None = None,
 ) -> HandoffVerificationReport:
-    """Run all 5 pre-rotation continuity and context-budget checks (fail-closed)."""
+    """Run pre-rotation continuity checks and optional Shift N -> N+1 fidelity verification."""
     resolved_repo = pathlib.Path(repo_root).resolve()
     resolved_shifts = (
         pathlib.Path(shifts_dir).resolve()
@@ -662,6 +671,35 @@ def verify_shift_handoff(
         ),
     ]
 
+    arrival_source: pathlib.Path | str | Mapping[str, Any] | None = incoming_handoff
+    if arrival_source is None:
+        default_arrival = resolved_handoff / "SHIFT_HANDOFF_ARRIVAL.json"
+        if default_arrival.is_file():
+            arrival_source = default_arrival
+
+    fidelity_receipt: HandoffFidelityReceipt | None = None
+    if arrival_source is not None:
+        fidelity_receipt = verify_handoff_fidelity(
+            outgoing=resolved_handoff / "SHIFT_HANDOFF.json",
+            incoming=arrival_source,
+        )
+        checks.append(
+            CheckResult(
+                check_id="shift_handoff_fidelity",
+                passed=fidelity_receipt.passed,
+                summary=fidelity_receipt.summary,
+                details=fidelity_receipt.to_dict(),
+                remediation=(
+                    ""
+                    if fidelity_receipt.passed
+                    else (
+                        "Restore dropped Epics/PRs, rebind stale parent CIDs to Shift N+1, "
+                        "and preserve all Founder invariants before finalizing rotation."
+                    )
+                ),
+            )
+        )
+
     failing = [c.check_id for c in checks if not c.passed]
     ready = len(failing) == 0
     summary = (
@@ -679,4 +717,5 @@ def verify_shift_handoff(
         checks=checks,
         failing_checks=failing,
         summary=summary,
+        fidelity_receipt=fidelity_receipt,
     )

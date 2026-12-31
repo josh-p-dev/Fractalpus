@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.18] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the Founder P0 batch: MCP slash-menu prompt suppression (`#6045`), wheel organ import parity registry & CI smoke test (`#6050`), Windows `~*` upgrade debris hygiene & atomic lockfile (`#6049`), live push `ops_dir` forwarding & live-ancestor routing (`#6042`), unified idempotent `lock_path_for()` & Windows `os.replace()` retry (`#6041`), async budget lease binding to `conversation_id` (`#6047`), bus C1 sidebar & lifecycle hardening (`#6048`), Windows NTFS ReparsePoint-safe worktree unlink (`#6044`), feedback collector/redactor alignment (`#6043`), crystallizer differential oracle & strangler deleter hardening (`#6039`), and `reopen_radar` fail-closed trigger precision & Bucket-A path hygiene (`#6037`) (11 merged commits since `v5.21.17`, `6acd9136..d66ada48`).
+
+### Added — Wheel Parity, MCP, Locks, Bus & Worktrees (`#6024`, `#6023`, `#6027`, `#6030`, `#6031`)
+- **Wheel Organ Import Parity Registry & CI Smoke Test (`#6024`, `#6050`):** Added organ import parity registry, real `last_seen` timestamps, and CI smoke test.
+- **MCP Slash-Menu Prompt Suppression (`#6023`, `#6045`):** Stopped advertising slash-menu prompts by default in MCP.
+- **Unified `lock_path_for()` & Windows `os.replace()` Retry (`#6027`, `#6041`):** Unified idempotent `lock_path_for()` and added Windows `os.replace()` retry.
+- **Bus C1 Sidebar & Lifecycle (`#6030`, `#6048`):** Added rebind ENOENT/staleness handling, `retire --json`, tidy isolation, and wake support.
+- **Windows NTFS ReparsePoint-Safe Worktree Unlink (`#6031`, `#6044`):** Added NTFS ReparsePoint-safe unlink and shift-card binding.
+
+### Fixed — Upgrade, Comms, Budget, Feedback, Crystallizer & Reopen Radar (`#6025`, `#6026`, `#6028`, `#6033`, `#5987`, `#5988`)
+- **Upgrade `~*` Debris Hygiene & Native PATH Shadow Check (`#6025`, `#6049`):** Prevented Windows `~*` debris, enforced `<240s` sync timeout, added atomic lockfile, and native PATH shadow check.
+- **Live Push Comms Forwarding & Routing (`#6026`, `#6042`):** Fixed live push `ops_dir` forwarding, delivery receipts, and live-ancestor routing.
+- **Budget Async Lease Binding (`#6028`, `#6047`):** Bound async leases to `conversation_id` and shared the canonical DB.
+- **Feedback Collector & Redactor Alignment (`#6033`, `#6043`):** Fixed collector metadata, redactor slug filter, and `emergent_interview` alignment.
+- **Crystallizer Differential Oracle & Strangler Deleter (`#5987`, `#6039`):** Hardened differential oracle and strangler deleter.
+- **Reopen Radar Trigger Precision & Hygiene (`#5988`, `#6037`):** Hardened fail-closed trigger precision, expiry filtering, and Bucket-A path hygiene.
+
 ## [5.21.17] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering octopus-mesh fail-closed routing validation & wire-mesh peer hardening (`#6029`), docs-sync S0 offline facts & zero-drift pipeline hardening (`#6003`), SmartScripts fail-closed drift recompiler & constitution kernel hardening (`#6018`), epistemic calibration CRC & Brier bounds hardening (`#6017`), consolidation contradiction_detector tie-breaking & fail-closed guards (`#6015`), Pure-Blood S0 `bus_envelope_lint_s0` validator (`#5939`), fleet handoff schema fail-closed field checks (`#6012`), and world_fabric dirty_tile_index & freshness_decay fail-closed validation (`#6011`) (8 merged commits since `v5.21.16`, `5d79a4a6..62f9b40f`).

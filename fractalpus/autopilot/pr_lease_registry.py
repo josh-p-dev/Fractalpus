@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fnmatch
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -163,6 +164,8 @@ class PRLease:
     legacy_format: bool = False
 
     def is_expired(self, now: float | None = None) -> bool:
+        if not math.isfinite(self.expires_at):
+            return True
         current = time.time() if now is None else float(now)
         return current >= self.expires_at
 
@@ -209,19 +212,33 @@ class PRLease:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PRLease:
+        raw_pr = data["pr_number"]
+        if isinstance(raw_pr, bool):
+            raise ValueError(f"pr_number must be a positive int, got {raw_pr!r}")
+        pr_number = _validate_pr_number(int(raw_pr))
+        shard_id = str(data["shard_id"]).strip()
+        if not shard_id:
+            raise ValueError("shard_id must be a non-empty string")
+        lease_token = str(data["lease_token"]).strip()
+        if not lease_token:
+            raise ValueError("lease_token must be a non-empty string")
         acquired_at = float(data["acquired_at"])
         ttl_sec = float(data.get("ttl_sec", 300.0))
         expires_at = float(data.get("expires_at", acquired_at + ttl_sec))
+        if not (math.isfinite(acquired_at) and math.isfinite(ttl_sec) and math.isfinite(expires_at)):
+            raise ValueError("lease timestamps and ttl_sec must be finite floats")
+        if ttl_sec <= 0:
+            raise ValueError(f"ttl_sec must be positive, got {ttl_sec!r}")
         acquired_utc = str(data.get("acquired_utc") or _utc_iso(acquired_at))
         expires_utc = str(data.get("expires_utc") or _utc_iso(expires_at))
         raw_meta = data.get("metadata")
         metadata = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
         return cls(
             schema_version=str(data.get("schema_version") or PR_LEASE_SCHEMA_VERSION),
-            pr_number=int(data["pr_number"]),
-            shard_id=str(data["shard_id"]),
+            pr_number=pr_number,
+            shard_id=shard_id,
             conversation_id=str(data.get("conversation_id") or ""),
-            lease_token=str(data["lease_token"]),
+            lease_token=lease_token,
             acquired_at=acquired_at,
             acquired_utc=acquired_utc,
             expires_at=expires_at,
@@ -614,7 +631,21 @@ class PRLeaseRegistry:
 
         with _exclusive_sidecar_lock(lock_path, self.lock_timeout_sec):
             now = float(self._clock())
-            existing = self._read_claim_file(target, num) if target.exists() else None
+            target_exists = target.exists()
+            existing = self._read_claim_file(target, num) if target_exists else None
+
+            if target_exists and existing is None:
+                return LeaseClaimResult(
+                    acquired=False,
+                    pr_number=num,
+                    shard_id=shard_id,
+                    reason="corrupt_lease",
+                    lease=None,
+                    holder=None,
+                    reclaimed_stale=False,
+                    lease_token="",
+                    claim_path=str(target),
+                )
 
             if existing is not None and not existing.is_expired(now):
                 if (
@@ -690,7 +721,19 @@ class PRLeaseRegistry:
                 except FileExistsError:
                     # Race with an external non-locking writer; re-check once.
                     raced = self._read_claim_file(target, num)
-                    if raced is not None and not raced.is_expired(now):
+                    if raced is None:
+                        return LeaseClaimResult(
+                            acquired=False,
+                            pr_number=num,
+                            shard_id=shard_id,
+                            reason="corrupt_lease",
+                            lease=None,
+                            holder=None,
+                            reclaimed_stale=False,
+                            lease_token="",
+                            claim_path=str(target),
+                        )
+                    if not raced.is_expired(now):
                         return LeaseClaimResult(
                             acquired=False,
                             pr_number=num,
@@ -747,7 +790,21 @@ class PRLeaseRegistry:
 
         with _exclusive_sidecar_lock(lock_path, self.lock_timeout_sec):
             now = float(self._clock())
-            existing = self._read_claim_file(target, num) if target.exists() else None
+            target_exists = target.exists()
+            existing = self._read_claim_file(target, num) if target_exists else None
+
+            if target_exists and existing is None:
+                return LeaseClaimResult(
+                    acquired=False,
+                    pr_number=num,
+                    shard_id=shard_id,
+                    reason="corrupt_lease",
+                    lease=None,
+                    holder=None,
+                    reclaimed_stale=False,
+                    lease_token="",
+                    claim_path=str(target),
+                )
             if existing is None:
                 return LeaseClaimResult(
                     acquired=False,
@@ -921,7 +978,21 @@ class PRLeaseRegistry:
 
         with _exclusive_sidecar_lock(lock_path, self.lock_timeout_sec):
             now = float(self._clock())
-            existing = self._read_claim_file(target, num) if target.exists() else None
+            target_exists = target.exists()
+            existing = self._read_claim_file(target, num) if target_exists else None
+
+            if target_exists and existing is None:
+                return LeaseClaimResult(
+                    acquired=False,
+                    pr_number=num,
+                    shard_id=to_shard_id,
+                    reason="corrupt_lease",
+                    lease=None,
+                    holder=None,
+                    reclaimed_stale=False,
+                    lease_token="",
+                    claim_path=str(target),
+                )
             if existing is None:
                 return LeaseClaimResult(
                     acquired=False,
@@ -1434,8 +1505,11 @@ class PRLeaseRegistry:
                     stale = True
                     can_acquire = True
                 else:
-                    exp = float(existing_meta.get("expires_at", 0.0))
-                    if now >= exp:
+                    try:
+                        exp = float(existing_meta.get("expires_at", 0.0))
+                    except (ValueError, TypeError):
+                        exp = 0.0
+                    if not math.isfinite(exp) or now >= exp:
                         stale = True
                         can_acquire = True
 

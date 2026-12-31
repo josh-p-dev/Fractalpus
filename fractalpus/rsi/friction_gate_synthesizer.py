@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import fnmatch
 import json
+import math
 import os
 import re
 import time
@@ -271,9 +272,22 @@ class PreMergeGateSpec:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PreMergeGateSpec:
+        if not isinstance(data, Mapping):
+            raise TypeError(f"PreMergeGateSpec requires a mapping, got {type(data).__name__}")
+        gate_id = str(data.get("gate_id", "")).strip()
+        family = str(data.get("family", "")).strip()
+        if not gate_id:
+            raise ValueError("PreMergeGateSpec.gate_id must be a non-empty string")
+        if not family:
+            raise ValueError("PreMergeGateSpec.family must be a non-empty string")
+        raw_cfg = data.get("check_config")
+        if raw_cfg is not None and not isinstance(raw_cfg, Mapping):
+            raise ValueError(
+                f"PreMergeGateSpec.check_config must be a mapping, got {type(raw_cfg).__name__}"
+            )
         return cls(
-            gate_id=str(data["gate_id"]),
-            family=str(data["family"]),
+            gate_id=gate_id,
+            family=family,
             reason=str(data.get("reason", "")),
             created_at_utc=str(data.get("created_at_utc", "")),
             expires_at_utc=str(data.get("expires_at_utc", "")),
@@ -285,7 +299,7 @@ class PreMergeGateSpec:
             mast_tags=tuple(str(t) for t in data.get("mast_tags", ())),
             target_globs=tuple(str(g) for g in data.get("target_globs", ())),
             check_kind=str(data.get("check_kind", "pattern_forbidden")),
-            check_config=dict(data.get("check_config") or {}),
+            check_config=dict(raw_cfg or {}),
         )
 
 
@@ -714,6 +728,8 @@ def prune_gates(
 
         active.append(gate)
 
+    active.sort(key=lambda g: g.gate_id)
+    pruned.sort(key=lambda g: g.gate_id)
     return PruneReport(
         active=tuple(active),
         pruned=tuple(pruned),
@@ -737,6 +753,12 @@ def synthesize_pre_merge_gates(
     provenance: str = "live_execution",
 ) -> dict[str, Any]:
     """Synthesize deterministic, self-expiring pre-merge gates from friction sources."""
+    if min_occurrences < 1:
+        raise ValueError(f"min_occurrences must be >= 1, got {min_occurrences!r}")
+    if expiry_days < 0:
+        raise ValueError(f"expiry_days must be >= 0, got {expiry_days!r}")
+    if expiry_waves < 0:
+        raise ValueError(f"expiry_waves must be >= 0, got {expiry_waves!r}")
     now_dt = _parse_iso_utc(now_utc) or datetime.now(timezone.utc)
     created_iso = _format_iso_utc(now_dt)
     expires_iso = _format_iso_utc(now_dt + timedelta(days=int(expiry_days)))
@@ -814,16 +836,30 @@ def synthesize_pre_merge_gates(
 
 
 def load_gate_specs(path: Path | str) -> list[PreMergeGateSpec]:
-    """Load ``PreMergeGateSpec`` list from a JSON file."""
+    """Load ``PreMergeGateSpec`` list from a JSON file, failing closed on invalid schema."""
     target = Path(path)
     if not target.exists():
         return []
     with target.open("r", encoding="utf-8") as fh:
         data = json.load(fh)
-    raw_gates = data.get("gates", data) if isinstance(data, dict) else data
+    if isinstance(data, dict):
+        if "gates" not in data:
+            raise ValueError(f"{target.name}: missing 'gates' key in gate specification object")
+        raw_gates = data["gates"]
+    else:
+        raw_gates = data
     if not isinstance(raw_gates, list):
-        return []
-    return [PreMergeGateSpec.from_dict(item) for item in raw_gates if isinstance(item, dict)]
+        raise TypeError(
+            f"{target.name}: expected list of gate specs, got {type(raw_gates).__name__}"
+        )
+    specs: list[PreMergeGateSpec] = []
+    for idx, item in enumerate(raw_gates):
+        if not isinstance(item, dict):
+            raise TypeError(
+                f"{target.name}: gate spec at index {idx} must be an object, got {type(item).__name__}"
+            )
+        specs.append(PreMergeGateSpec.from_dict(item))
+    return specs
 
 
 def save_gate_specs(
@@ -1057,16 +1093,46 @@ def _check_pattern(gate: PreMergeGateSpec, root: Path, *, forbidden: bool) -> Ga
     cfg = gate.check_config or {}
     pattern = str(cfg.get("pattern") or "")
     use_regex = bool(cfg.get("regex", False))
-    if not pattern:
+    if not pattern.strip():
         return GateCheckResult(
             gate_id=gate.gate_id,
             family=gate.family,
             check_kind=gate.check_kind,
-            passed=True,
+            passed=False,
             checked_files=0,
-            violations=(),
+            violations=(
+                GateViolation(
+                    gate_id=gate.gate_id,
+                    family=gate.family,
+                    check_kind=gate.check_kind,
+                    path="",
+                    line=0,
+                    message="Invalid gate: empty pattern predicate",
+                ),
+            ),
         )
-    compiled = re.compile(pattern) if use_regex else None
+    compiled: re.Pattern[str] | None = None
+    if use_regex:
+        try:
+            compiled = re.compile(pattern)
+        except re.error as exc:
+            return GateCheckResult(
+                gate_id=gate.gate_id,
+                family=gate.family,
+                check_kind=gate.check_kind,
+                passed=False,
+                checked_files=0,
+                violations=(
+                    GateViolation(
+                        gate_id=gate.gate_id,
+                        family=gate.family,
+                        check_kind=gate.check_kind,
+                        path="",
+                        line=0,
+                        message=f"Invalid gate regex {pattern!r}: {exc}",
+                    ),
+                ),
+            )
     violations: list[GateViolation] = []
     checked = 0
     for path in _iter_repo_files(root, gate.target_globs):
@@ -1125,11 +1191,13 @@ def run_gate_checks(
     provenance: str = "live_execution",
 ) -> GateSuiteReport:
     """Execute deterministic on-disk checks for all active ``PreMergeGateSpec`` items."""
+    if not math.isfinite(stale_lock_age_seconds) or stale_lock_age_seconds < 0:
+        raise ValueError(
+            f"stale_lock_age_seconds must be finite and >= 0, got {stale_lock_age_seconds!r}"
+        )
     root = Path(target_root)
     results: list[GateCheckResult] = []
-    for gate in gates:
-        if gate.status != "active":
-            continue
+    for gate in sorted((g for g in gates if g.status == "active"), key=lambda g: g.gate_id):
         if gate.check_kind == "wheel_import_drift":
             results.append(_check_wheel_import_drift(gate, root))
         elif gate.check_kind == "nul_corruption":

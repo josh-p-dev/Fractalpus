@@ -1490,24 +1490,56 @@ def verify_capability_certificate(
             reasons.append(f"[{v.code}] L{v.lineno}: {v.message}")
 
     if certificate is not None:
-        cert_dict = certificate.to_dict() if isinstance(certificate, CapabilityCertificate) else dict(certificate)
-        expected_cert_sha = cert_dict.get("certificate_sha256")
-        recomputed_cert_sha = compute_certificate_sha256(cert_dict)
-        if not expected_cert_sha or expected_cert_sha != recomputed_cert_sha:
+        if not isinstance(certificate, (CapabilityCertificate, Mapping)):
             reasons.append(
-                f"[PC2-CERT-01] certificate_sha256 mismatch: expected {expected_cert_sha!r}, got {recomputed_cert_sha!r}"
+                f"[PC2-CERT-05] certificate must be CapabilityCertificate or Mapping, got {type(certificate).__name__}"
             )
-        if cert_dict.get("evolve_block_sha256") != fresh.evolve_block_sha256:
-            reasons.append(
-                f"[PC2-CERT-02] evolve_block_sha256 mismatch: cert={cert_dict.get('evolve_block_sha256')!r}, actual={fresh.evolve_block_sha256!r}"
-            )
-        if cert_dict.get("verified") is not True:
-            reasons.append("[PC2-CERT-03] certificate is not marked verified=True")
-        cert_rails_sha = cert_dict.get("immutable_rails_sha256")
-        if not cert_rails_sha or cert_rails_sha != fresh.immutable_rails_sha256:
-            reasons.append(
-                f"[PC2-CERT-04] immutable_rails_sha256 mismatch: cert={cert_rails_sha!r}, actual={fresh.immutable_rails_sha256!r}"
-            )
+        else:
+            cert_dict = certificate.to_dict() if isinstance(certificate, CapabilityCertificate) else dict(certificate)
+            if cert_dict.get("schema_version") != CERTIFICATE_SCHEMA_VERSION:
+                reasons.append(
+                    f"[PC2-CERT-05] invalid schema_version: expected {CERTIFICATE_SCHEMA_VERSION!r}, got {cert_dict.get('schema_version')!r}"
+                )
+            if cert_dict.get("certificate_type") != CERTIFICATE_TYPE:
+                reasons.append(
+                    f"[PC2-CERT-05] invalid certificate_type: expected {CERTIFICATE_TYPE!r}, got {cert_dict.get('certificate_type')!r}"
+                )
+            block_count = cert_dict.get("block_count")
+            if isinstance(block_count, bool) or not isinstance(block_count, int) or block_count < 0:
+                reasons.append(
+                    f"[PC2-CERT-05] block_count must be a non-negative int (not bool), got {block_count!r}"
+                )
+            exit_code = cert_dict.get("exit_code")
+            if isinstance(exit_code, bool) or exit_code != 0:
+                reasons.append(
+                    f"[PC2-CERT-05] exit_code must be int 0 (not bool), got {exit_code!r}"
+                )
+            violations = cert_dict.get("violations")
+            if not isinstance(violations, (list, tuple)):
+                reasons.append(
+                    f"[PC2-CERT-05] violations must be a list or tuple, got {type(violations).__name__}"
+                )
+            elif cert_dict.get("verified") is True and len(violations) > 0:
+                reasons.append(
+                    f"[PC2-CERT-05] verified=True certificate cannot contain {len(violations)} violation(s)"
+                )
+            expected_cert_sha = cert_dict.get("certificate_sha256")
+            recomputed_cert_sha = compute_certificate_sha256(cert_dict)
+            if not expected_cert_sha or expected_cert_sha != recomputed_cert_sha:
+                reasons.append(
+                    f"[PC2-CERT-01] certificate_sha256 mismatch: expected {expected_cert_sha!r}, got {recomputed_cert_sha!r}"
+                )
+            if cert_dict.get("evolve_block_sha256") != fresh.evolve_block_sha256:
+                reasons.append(
+                    f"[PC2-CERT-02] evolve_block_sha256 mismatch: cert={cert_dict.get('evolve_block_sha256')!r}, actual={fresh.evolve_block_sha256!r}"
+                )
+            if cert_dict.get("verified") is not True:
+                reasons.append("[PC2-CERT-03] certificate is not marked verified=True")
+            cert_rails_sha = cert_dict.get("immutable_rails_sha256")
+            if not cert_rails_sha or cert_rails_sha != fresh.immutable_rails_sha256:
+                reasons.append(
+                    f"[PC2-CERT-04] immutable_rails_sha256 mismatch: cert={cert_rails_sha!r}, actual={fresh.immutable_rails_sha256!r}"
+                )
 
     ok = len(reasons) == 0
     _emit_rsi_decision_effect(

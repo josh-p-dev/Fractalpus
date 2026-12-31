@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import shutil
 import time
 from collections.abc import Sequence
@@ -53,6 +54,7 @@ from fractalpus.smartscripts.recorder import atomic_append_jsonl
 
 _FLEET_RECOMPILE_COOLDOWN_SEC = 300.0
 _FLEET_RECOMPILE_STATE_FILENAME = "fleet_recompile_guard.json"
+_LOGGER = logging.getLogger(__name__)
 
 
 def _is_virtual_fleet_target(skill_id: str) -> bool:
@@ -108,8 +110,8 @@ def _filter_drifted_packs_with_guard(
         try:
             store_dir.mkdir(parents=True, exist_ok=True)
             guard_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        except OSError:
-            pass
+        except OSError as exc:
+            _LOGGER.warning("Failed to persist fleet recompile guard state: %s", exc)
     return allowed, skipped
 
 __all__ = [
@@ -362,16 +364,17 @@ def sanitize_worktree_for_merge_closeout(
             stale_locks_removed=tuple(stale_locks_removed),
         )
 
+    active_lock = _find_stale_index_lock(wt)
+    if active_lock is not None and not dry_run:
+        return WorktreeSanitizeResult(
+            worktree_path=str(wt),
+            clean=False,
+            refused=True,
+            refusal_reason=f"Active (non-stale) index.lock present: {active_lock}",
+            stale_locks_removed=tuple(stale_locks_removed),
+        )
+
     if not ephemeral_paths:
-        active_lock = _find_stale_index_lock(wt)
-        if active_lock is not None and not dry_run:
-            return WorktreeSanitizeResult(
-                worktree_path=str(wt),
-                clean=False,
-                refused=True,
-                refusal_reason=f"Active (non-stale) index.lock present: {active_lock}",
-                stale_locks_removed=tuple(stale_locks_removed),
-            )
         return WorktreeSanitizeResult(
             worktree_path=str(wt),
             clean=active_lock is None or dry_run,

@@ -553,6 +553,8 @@ def _push_pr_ready(
         "receipt_key": pr_hash,
         "result": result,
     }
+    if isinstance(result, dict) and isinstance(result.get("delivery_receipt"), dict):
+        action["delivery_receipt"] = result["delivery_receipt"]
     return (True, False, action)
 
 
@@ -629,13 +631,16 @@ def handle_auto_push_event(
                 ops_dir=resolved_ops,
                 transport=transport,
             )
-            actions.append({
+            done_action = {
                 "trigger": "done_json",
                 "kind": EnvelopeKind.DONE.value,
                 "to": "@parent",
                 "receipt_key": done_hash,
                 "result": result,
-            })
+            }
+            if isinstance(result, dict) and isinstance(result.get("delivery_receipt"), dict):
+                done_action["delivery_receipt"] = result["delivery_receipt"]
+            actions.append(done_action)
             triggered = True
 
         if pr_url:
@@ -730,14 +735,17 @@ def handle_auto_push_event(
                     ops_dir=resolved_ops,
                     transport=transport,
                 )
-                actions.append({
+                alert_action = {
                     "trigger": "stop_silence_alert",
                     "kind": EnvelopeKind.HEARTBEAT_ALERT.value,
                     "to": "@parent",
                     "silence_marker": silence_marker,
                     "receipt_key": alert_idem,
                     "result": alert_result,
-                })
+                }
+                if isinstance(alert_result, dict) and isinstance(alert_result.get("delivery_receipt"), dict):
+                    alert_action["delivery_receipt"] = alert_result["delivery_receipt"]
+                actions.append(alert_action)
 
     is_clean_noop = not triggered and not duplicate_suppressed
     _emit_comms_decision_effect(

@@ -268,6 +268,16 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
         if isinstance(receipt, dict)
         else f"send:{to}"
     )
+    delivery_receipt = receipt.get("delivery_receipt") if isinstance(receipt, dict) else None
+    effect_detail: dict[str, Any] = {
+        "to": to,
+        "kind": kind,
+        "delivery_state": delivery_state,
+    }
+    if isinstance(delivery_receipt, dict):
+        effect_detail["delivery_status"] = delivery_receipt.get("status")
+        effect_detail["fallback_ancestor"] = delivery_receipt.get("fallback_ancestor")
+        effect_detail["attempt_count"] = delivery_receipt.get("attempt_count")
     _emit_bus_decision_effect(
         action="handle_send",
         consumer_id="fractalpus.comms.router_consumer",
@@ -282,7 +292,7 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
         effective=is_effective,
         crash=is_crash,
         ops_dir=ops_dir,
-        detail={"to": to, "kind": kind, "delivery_state": delivery_state},
+        detail=effect_detail,
     )
     if not isinstance(receipt, dict):
         _emit_json({

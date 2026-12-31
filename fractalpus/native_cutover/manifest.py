@@ -187,6 +187,68 @@ def is_unified_native_binary(binary_path: Path | str) -> bool:
     return False
 
 
+THIN_GUI_TRAMPOLINE_MAX_BYTES: int = 100 * 1024
+
+
+def check_gui_trampoline_size(binary_path: Path | str) -> dict[str, Any]:
+    """Audit a Win32 GUI trampoline binary for existence, MZ magic, and <= 100 KB size."""
+    path = Path(binary_path)
+    if not path.exists():
+        return {
+            "ok": False,
+            "path": str(path),
+            "exists": False,
+            "pe_magic": False,
+            "size_bytes": 0,
+            "max_bytes": THIN_GUI_TRAMPOLINE_MAX_BYTES,
+            "reason": "missing",
+        }
+    try:
+        size_bytes = path.stat().st_size
+        with path.open("rb") as fh:
+            head = fh.read(2)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "path": str(path),
+            "exists": True,
+            "pe_magic": False,
+            "size_bytes": 0,
+            "max_bytes": THIN_GUI_TRAMPOLINE_MAX_BYTES,
+            "reason": f"read_error:{exc}",
+        }
+    pe_magic = head == b"MZ"
+    if not pe_magic:
+        return {
+            "ok": False,
+            "path": str(path),
+            "exists": True,
+            "pe_magic": False,
+            "size_bytes": size_bytes,
+            "max_bytes": THIN_GUI_TRAMPOLINE_MAX_BYTES,
+            "reason": "not_pe",
+        }
+    if size_bytes > THIN_GUI_TRAMPOLINE_MAX_BYTES:
+        return {
+            "ok": False,
+            "path": str(path),
+            "exists": True,
+            "pe_magic": True,
+            "size_bytes": size_bytes,
+            "max_bytes": THIN_GUI_TRAMPOLINE_MAX_BYTES,
+            "reason": "oversized",
+        }
+    return {
+        "ok": True,
+        "path": str(path),
+        "exists": True,
+        "pe_magic": True,
+        "size_bytes": size_bytes,
+        "max_bytes": THIN_GUI_TRAMPOLINE_MAX_BYTES,
+        "reason": "ok",
+    }
+
+
 def canonical_domain_subcommand(
     domain: str, *, native_root: Path | str | None = None
 ) -> str:

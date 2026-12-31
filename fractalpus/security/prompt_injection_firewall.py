@@ -76,6 +76,11 @@ _INVISIBLE_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "variation_selectors",
         re.compile(r"[\uFE00-\uFE0F\U000E0100-\U000E01EF]+"),
     ),
+    (
+        "invisible_unicode",
+        "control_chars",
+        re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+"),
+    ),
 )
 
 _HTML_COMMENT_CLOSED_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -191,9 +196,9 @@ def classify_author_trust(
 ) -> str:
     """Return sole-founder trust tier only on exact match of login and association."""
     if (
-        isinstance(author_login, str)
+        type(author_login) is str
         and author_login == SOLE_FOUNDER_LOGIN
-        and isinstance(author_association, str)
+        and type(author_association) is str
         and author_association == SOLE_FOUNDER_ASSOCIATION
     ):
         return TRUST_TIER_SOLE_FOUNDER
@@ -274,7 +279,11 @@ def sanitize_external_text(
         cleaned = _apply_rule(cleaned, category, rule_id, pattern, detections)
 
     normalized = re.sub(r"\s+", " ", cleaned).strip()
-    limit = max(0, max_chars)
+    limit = (
+        0
+        if isinstance(max_chars, bool) or not isinstance(max_chars, int)
+        else max(0, max_chars)
+    )
     truncated = len(normalized) > limit
     if truncated:
         normalized = normalized[:limit].rstrip()

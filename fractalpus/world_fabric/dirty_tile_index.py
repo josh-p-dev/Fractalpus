@@ -14,6 +14,8 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
+from fractalpus.world_fabric.native_hwnd_bounds_bridge import canonicalize_hwnd_bounds
+
 VALID_SOURCES: frozenset[str] = frozenset({"uia", "som", "jev"})
 
 
@@ -665,3 +667,8 @@ class DirtyTileIndex:
                 "frame_version": self._frame_version,
                 "tile_size": self._tile_size,
             }
+
+
+def canonicalize_window_rect(rect: dict[str, Any]) -> dict[str, Any]:
+    """Canonicalize a raw HWND rectangle via ``hwnd_bounds_s0`` (read-only)."""
+    return canonicalize_hwnd_bounds(rect)

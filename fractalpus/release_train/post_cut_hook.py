@@ -14,6 +14,10 @@ from fractalpus.fleet.release_post_verifier import (
     DEFAULT_CANARY_CMD,
     ReleasePostVerifier,
 )
+from fractalpus.release_train.canary_scorer import (
+    collect_post_cut_canary_signals,
+    score_release_canary,
+)
 
 DEFAULT_RECEIPT_DIR = ".ops/release_train"
 _SAFE_TAG_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -61,6 +65,7 @@ def run_post_cut_verification(
     rollback_live_dir: Path | str | None = None,
     rollback_backup_dir: Path | str | None = None,
     manifest_backups: dict[Path | str, Path | str] | None = None,
+    canary_signals: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run fail-closed post-cut verification and persist a structured JSON receipt.
 
@@ -181,6 +186,17 @@ def run_post_cut_verification(
             reason=error or "post_cut_verification_failed",
         )
 
+    collected_canary_signals = collect_post_cut_canary_signals(
+        receipt=receipt_dict,
+        live_contract_canary=live_contract_canary,
+        sums_sync=sums_sync,
+        explicit_signals=canary_signals,
+    )
+    canary_score = score_release_canary(
+        collected_canary_signals,
+        release_tag=release_tag,
+    ).to_dict()
+
     safe_tag = _sanitize_tag(release_tag)
     target_dir = root / (receipt_dir or DEFAULT_RECEIPT_DIR)
     target_path = target_dir / f"post_cut_verify_{safe_tag}.json"
@@ -197,6 +213,7 @@ def run_post_cut_verification(
         "sums_sync": sums_sync,
         "behavioral_regression": behavioral_regression,
         "rollback": rollback_receipt,
+        "canary_score": canary_score,
     }
 
     try:

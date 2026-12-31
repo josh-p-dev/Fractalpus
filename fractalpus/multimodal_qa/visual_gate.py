@@ -1727,8 +1727,363 @@ def evaluate_visual_qa(
     )
 
 
+def _decode_png_luminances_raw(data: bytes) -> dict[str, Any]:
+    """Decode PNG bytes into sampled luminances and dimensions (pure stdlib)."""
+    if not isinstance(data, (bytes, bytearray)) or not data.startswith(_PNG_SIGNATURE):
+        return {"ok": False, "issues": ["invalid_png_signature"], "dimensions": None, "luminances": None}
+
+    pos = len(_PNG_SIGNATURE)
+    ihdr: tuple[int, int, int, int, int, int, int] | None = None
+    plte_data: bytes | None = None
+    trns_data: bytes | None = None
+    idat_parts: list[bytes] = []
+    data_len = len(data)
+
+    while pos + 8 <= data_len:
+        length = struct.unpack_from(">I", data, pos)[0]
+        chunk_type = bytes(data[pos + 4 : pos + 8])
+        chunk_start = pos + 8
+        chunk_end = chunk_start + length
+        next_pos = chunk_end + 4
+        if chunk_end > data_len:
+            return {"ok": False, "issues": ["truncated_png_chunk"], "dimensions": None, "luminances": None}
+        chunk_data = bytes(data[chunk_start:chunk_end])
+        if chunk_type == b"IHDR":
+            if length != 13:
+                return {"ok": False, "issues": ["invalid_png_ihdr_length"], "dimensions": None, "luminances": None}
+            ihdr = struct.unpack(">IIBBBBB", chunk_data)
+        elif chunk_type == b"PLTE":
+            if plte_data is not None:
+                return {"ok": False, "issues": ["invalid_png_plte"], "dimensions": None, "luminances": None}
+            plte_data = chunk_data
+        elif chunk_type == b"tRNS":
+            if trns_data is not None:
+                return {"ok": False, "issues": ["invalid_png_trns"], "dimensions": None, "luminances": None}
+            trns_data = chunk_data
+        elif chunk_type == b"IDAT":
+            idat_parts.append(chunk_data)
+        elif chunk_type == b"IEND":
+            break
+        pos = next_pos
+
+    if ihdr is None:
+        return {"ok": False, "issues": ["missing_png_ihdr"], "dimensions": None, "luminances": None}
+
+    width, height, bit_depth, color_type, compression, filter_method, interlace = ihdr
+    dimensions = (int(width), int(height))
+    if compression != 0 or filter_method != 0:
+        return {"ok": False, "issues": ["unsupported_png_encoding"], "dimensions": dimensions, "luminances": None}
+    if interlace != 0:
+        return {"ok": False, "issues": ["unsupported_png_interlace"], "dimensions": dimensions, "luminances": None}
+    if color_type not in _PNG_CHANNELS_BY_COLOR_TYPE:
+        return {
+            "ok": False,
+            "issues": [f"unsupported_png_color_type_{color_type}"],
+            "dimensions": dimensions,
+            "luminances": None,
+        }
+    valid_bit_depths = (1, 2, 4, 8) if color_type == 3 else (8, 16)
+    if bit_depth not in valid_bit_depths:
+        return {
+            "ok": False,
+            "issues": [f"unsupported_png_bit_depth_{bit_depth}"],
+            "dimensions": dimensions,
+            "luminances": None,
+        }
+
+    palette: list[tuple[int, int, int]] | None = None
+    trns_gray: int | None = None
+    trns_rgb: tuple[int, int, int] | None = None
+    trns_palette: bytes | None = None
+
+    if color_type == 3:
+        if plte_data is None or len(plte_data) == 0 or len(plte_data) > 768 or (len(plte_data) % 3) != 0:
+            return {"ok": False, "issues": ["invalid_png_plte"], "dimensions": dimensions, "luminances": None}
+        palette = [(plte_data[i], plte_data[i + 1], plte_data[i + 2]) for i in range(0, len(plte_data), 3)]
+        if trns_data is not None:
+            if len(trns_data) > len(palette):
+                return {"ok": False, "issues": ["invalid_png_trns"], "dimensions": dimensions, "luminances": None}
+            trns_palette = trns_data
+    elif trns_data is not None:
+        if color_type == 0 and len(trns_data) == 2:
+            trns_gray = struct.unpack(">H", trns_data)[0]
+        elif color_type == 2 and len(trns_data) == 6:
+            trns_rgb = struct.unpack(">HHH", trns_data)
+        else:
+            return {"ok": False, "issues": ["invalid_png_trns"], "dimensions": dimensions, "luminances": None}
+
+    if not idat_parts:
+        return {"ok": False, "issues": ["missing_png_idat"], "dimensions": dimensions, "luminances": None}
+
+    channels = _PNG_CHANNELS_BY_COLOR_TYPE[color_type]
+    bpp = channels * (bit_depth // 8) if bit_depth >= 8 else 1
+    stride = (width * channels * bit_depth + 7) // 8
+    expected_bytes = height * (1 + stride)
+    if width <= 0 or height <= 0 or expected_bytes > _MAX_PNG_UNCOMPRESSED_BYTES:
+        return {
+            "ok": False,
+            "issues": ["png_dimensions_exceed_safety_limit"],
+            "dimensions": dimensions,
+            "luminances": None,
+        }
+
+    try:
+        decompressor = zlib.decompressobj()
+        decompressed = decompressor.decompress(b"".join(idat_parts), expected_bytes + 1)
+    except zlib.error:
+        return {"ok": False, "issues": ["corrupt_png_idat"], "dimensions": dimensions, "luminances": None}
+    if len(decompressed) > expected_bytes or decompressor.unconsumed_tail:
+        return {
+            "ok": False,
+            "issues": ["png_decompressed_size_exceeds_expected"],
+            "dimensions": dimensions,
+            "luminances": None,
+        }
+
+    try:
+        pixels = _unfilter_scanlines(decompressed, height, stride, bpp)
+        luminances = _sample_luminances(
+            pixels,
+            width,
+            height,
+            color_type,
+            bit_depth,
+            palette=palette,
+            trns_gray=trns_gray,
+            trns_rgb=trns_rgb,
+            trns_palette=trns_palette,
+        )
+    except ValueError as exc:
+        return {"ok": False, "issues": [f"png_decode_error:{exc}"], "dimensions": dimensions, "luminances": None}
+
+    if not luminances:
+        return {"ok": False, "issues": ["empty_png_pixels"], "dimensions": dimensions, "luminances": None}
+    return {"ok": True, "issues": [], "dimensions": dimensions, "luminances": luminances}
+
+
+def compute_frame_diff_metrics(
+    before_bytes: bytes,
+    after_bytes: bytes,
+    *,
+    min_changed_ratio: float = 0.005,
+    min_mean_abs_diff: float = 0.005,
+    pixel_diff_threshold: float = 0.02,
+    min_variance: float = 1e-4,
+) -> dict[str, Any]:
+    """Compute fail-closed empirical frame-diff metrics between two PNG frames."""
+    issues: list[str] = []
+    checks: dict[str, Any] = {
+        "before_valid": False,
+        "after_valid": False,
+        "dimensions_match": False,
+        "not_blank": False,
+        "diff_ok": False,
+    }
+    if (
+        not _is_finite_number(min_changed_ratio)
+        or not (0.0 <= float(min_changed_ratio) <= 1.0)
+        or not _is_finite_number(min_mean_abs_diff)
+        or float(min_mean_abs_diff) < 0.0
+        or not _is_finite_number(pixel_diff_threshold)
+        or float(pixel_diff_threshold) < 0.0
+        or not _is_finite_number(min_variance)
+        or float(min_variance) < 0.0
+    ):
+        issues.append("invalid_frame_diff_threshold")
+        return {
+            "ok": False,
+            "changed_pixel_ratio": None,
+            "mean_abs_diff": None,
+            "dimensions": None,
+            "before_is_blank": None,
+            "after_is_blank": None,
+            "issues": issues,
+            "checks": checks,
+        }
+
+    dec_before = _decode_png_luminances_raw(before_bytes)
+    dec_after = _decode_png_luminances_raw(after_bytes)
+    checks["before_valid"] = bool(dec_before["ok"])
+    checks["after_valid"] = bool(dec_after["ok"])
+
+    if not dec_before["ok"]:
+        issues.extend(f"before_{i}" for i in dec_before["issues"])
+    if not dec_after["ok"]:
+        issues.extend(f"after_{i}" for i in dec_after["issues"])
+    if not (dec_before["ok"] and dec_after["ok"]):
+        return {
+            "ok": False,
+            "changed_pixel_ratio": None,
+            "mean_abs_diff": None,
+            "dimensions": dec_after["dimensions"] or dec_before["dimensions"],
+            "before_is_blank": None,
+            "after_is_blank": None,
+            "issues": issues,
+            "checks": checks,
+        }
+
+    if dec_before["dimensions"] != dec_after["dimensions"]:
+        issues.append("frame_dimensions_mismatch")
+        return {
+            "ok": False,
+            "changed_pixel_ratio": None,
+            "mean_abs_diff": None,
+            "dimensions": dec_after["dimensions"],
+            "before_is_blank": None,
+            "after_is_blank": None,
+            "issues": issues,
+            "checks": checks,
+        }
+    checks["dimensions_match"] = True
+
+    lum_a: list[float] = dec_before["luminances"]
+    lum_b: list[float] = dec_after["luminances"]
+    mean_a = sum(lum_a) / len(lum_a)
+    mean_b = sum(lum_b) / len(lum_b)
+    var_a = sum((v - mean_a) ** 2 for v in lum_a) / len(lum_a)
+    var_b = sum((v - mean_b) ** 2 for v in lum_b) / len(lum_b)
+    before_blank = var_a < float(min_variance)
+    after_blank = var_b < float(min_variance)
+    checks["not_blank"] = not (before_blank or after_blank)
+    if before_blank:
+        issues.append("before_frame_blank")
+    if after_blank:
+        issues.append("after_frame_blank")
+
+    n = min(len(lum_a), len(lum_b))
+    total_abs = 0.0
+    changed = 0
+    px_thr = float(pixel_diff_threshold)
+    for i in range(n):
+        d = abs(lum_b[i] - lum_a[i])
+        total_abs += d
+        if d >= px_thr:
+            changed += 1
+    mean_abs_diff = total_abs / n if n > 0 else 0.0
+    changed_ratio = changed / n if n > 0 else 0.0
+    diff_ok = (changed_ratio >= float(min_changed_ratio)) and (mean_abs_diff >= float(min_mean_abs_diff))
+    checks["diff_ok"] = diff_ok
+    if not diff_ok:
+        issues.append("frame_diff_below_minimum")
+
+    return {
+        "ok": len(issues) == 0,
+        "changed_pixel_ratio": round(changed_ratio, 6),
+        "mean_abs_diff": round(mean_abs_diff, 6),
+        "dimensions": dec_after["dimensions"],
+        "before_is_blank": before_blank,
+        "after_is_blank": after_blank,
+        "issues": issues,
+        "checks": checks,
+    }
+
+
+def grade_visual_frame_pair(
+    before_path: str | Path,
+    after_path: str | Path,
+    *,
+    provenance: str = "synthetic_render",
+    min_changed_ratio: float = 0.005,
+    min_mean_abs_diff: float = 0.005,
+    pixel_diff_threshold: float = 0.02,
+    min_variance: float = 1e-4,
+) -> dict[str, Any]:
+    """Fail-closed frame-pair visual grading gate with strict privacy rails."""
+    t0 = time.monotonic()
+    prov = validate_capture_provenance(provenance)
+    assert_privacy_safe_path(before_path)
+    assert_privacy_safe_path(after_path)
+    before_ref = scrub_local_path(str(before_path))
+    after_ref = scrub_local_path(str(after_path))
+    bp = Path(before_path)
+    ap = Path(after_path)
+
+    issues: list[str] = []
+    if not bp.is_file():
+        issues.append("before_file_not_found")
+    if not ap.is_file():
+        issues.append("after_file_not_found")
+    if issues:
+        return {
+            "ok": False,
+            "status": "HOLD",
+            "decision": "hold",
+            "provenance": prov,
+            "before_ref": before_ref,
+            "after_ref": after_ref,
+            "changed_pixel_ratio": None,
+            "mean_abs_diff": None,
+            "dimensions": None,
+            "issues": tuple(scrub_local_path(i) for i in issues),
+            "checks": {"before_valid": bp.is_file(), "after_valid": ap.is_file()},
+            "summary": scrub_local_path(
+                f"HOLD: missing frame(s) for diff gate ({', '.join(issues)})."
+            ),
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        }
+
+    try:
+        before_bytes = bp.read_bytes()
+        after_bytes = ap.read_bytes()
+    except OSError as exc:
+        err = scrub_local_path(str(exc))
+        return {
+            "ok": False,
+            "status": "HOLD",
+            "decision": "hold",
+            "provenance": prov,
+            "before_ref": before_ref,
+            "after_ref": after_ref,
+            "changed_pixel_ratio": None,
+            "mean_abs_diff": None,
+            "dimensions": None,
+            "issues": (f"frame_read_error:{err}",),
+            "checks": {"before_valid": False, "after_valid": False},
+            "summary": scrub_local_path(f"HOLD: unable to read frame pair ({err})."),
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
+        }
+
+    metrics = compute_frame_diff_metrics(
+        before_bytes,
+        after_bytes,
+        min_changed_ratio=min_changed_ratio,
+        min_mean_abs_diff=min_mean_abs_diff,
+        pixel_diff_threshold=pixel_diff_threshold,
+        min_variance=min_variance,
+    )
+    ok = bool(metrics["ok"])
+    status: QAStatus = "PASS" if ok else "FAIL"
+    decision: QADecision = "act" if ok else "hold"
+    safe_issues = tuple(scrub_local_path(i) for i in metrics["issues"])
+    summary = (
+        f"PASS: frame diff verified ({before_ref} -> {after_ref}, "
+        f"changed={metrics['changed_pixel_ratio']}, mad={metrics['mean_abs_diff']})."
+        if ok
+        else f"FAIL: frame diff rejected ({', '.join(safe_issues)})."
+    )
+    return {
+        "ok": ok,
+        "status": status,
+        "decision": decision,
+        "provenance": prov,
+        "before_ref": before_ref,
+        "after_ref": after_ref,
+        "changed_pixel_ratio": metrics["changed_pixel_ratio"],
+        "mean_abs_diff": metrics["mean_abs_diff"],
+        "dimensions": metrics["dimensions"],
+        "before_is_blank": metrics["before_is_blank"],
+        "after_is_blank": metrics["after_is_blank"],
+        "issues": safe_issues,
+        "checks": scrub_value(metrics["checks"]),
+        "summary": scrub_local_path(summary),
+        "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
+    }
+
+
 __all__ = [
+    "compute_frame_diff_metrics",
     "evaluate_visual_qa",
+    "grade_visual_frame_pair",
     "inspect_html_text",
     "inspect_png_bytes",
 ]

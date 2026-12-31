@@ -89,3 +89,87 @@ test "cli version and health" {
         test_hook_policy_s0_cli_entrypoint()?
     }
 }
+
+test "plan_contract fail-closed denials" {
+    let bad_json = plan_contract_eval_json("{not valid json")
+    assert(std.text.contains(bad_json, "\"ok\":false"))
+    assert(std.text.contains(bad_json, "\"decision\":\"deny\""))
+    assert(std.text.contains(bad_json, "\"reason\":\"invalid_json\""))
+    assert(std.text.contains(bad_json, "\"protected_hit\":false"))
+
+    let missing_c = "{\"target_paths\":[\"src/app.blood\"],\"owned_globs\":[\"src/*.blood\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":false,\"contract_valid\":true}"
+    let out_missing = plan_contract_eval_json(missing_c)
+    assert(std.text.contains(out_missing, "\"decision\":\"deny\""))
+    assert(std.text.contains(out_missing, "\"reason\":\"tier2_contract_missing\""))
+
+    let invalid_c = "{\"target_paths\":[\"src/app.blood\"],\"owned_globs\":[\"src/*.blood\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":false}"
+    let out_invalid = plan_contract_eval_json(invalid_c)
+    assert(std.text.contains(out_invalid, "\"decision\":\"deny\""))
+    assert(std.text.contains(out_invalid, "\"reason\":\"tier2_contract_invalid\""))
+
+    let empty_targets = "{\"target_paths\":[],\"owned_globs\":[\"src/*.blood\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    let out_empty = plan_contract_eval_json(empty_targets)
+    assert(std.text.contains(out_empty, "\"decision\":\"allow\""))
+    assert(std.text.contains(out_empty, "\"reason\":\"ok\""))
+    assert(std.text.contains(out_empty, "\"out_of_scope\":[]"))
+
+    let missing_targets = "{\"owned_globs\":[\"src/*.blood\"],\"work_id\":\"w1\",\"expected_work_id\":\"w1\",\"repo\":\"o/r\",\"expected_repo\":\"o/r\",\"base_sha\":\"abc\",\"current_base_sha\":\"abc\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    let out_mt = plan_contract_eval_json(missing_targets)
+    assert(std.text.contains(out_mt, "\"ok\":false"))
+    assert(std.text.contains(out_mt, "\"decision\":\"deny\""))
+    assert(std.text.contains(out_mt, "\"reason\":\"invalid_json\""))
+}
+
+test "orphan_reap fail-closed guards" {
+    let bad = orphan_reap_eval_json("{broken")
+    assert(std.text.contains(bad, "\"ok\":false"))
+    assert(std.text.contains(bad, "\"eligible\":false"))
+    assert(std.text.contains(bad, "\"skip_reason\":\"invalid_json\""))
+
+    let prot = "{\"live_state\":\"IDLE\",\"level\":\"L3\",\"role\":\"worker\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":true,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":500,\"idle_grace_seconds\":120}"
+    let out_prot = orphan_reap_eval_json(prot)
+    assert(std.text.contains(out_prot, "\"eligible\":false"))
+    assert(std.text.contains(out_prot, "\"skip_reason\":\"protected\""))
+
+    let pinned = "{\"live_state\":\"IDLE\",\"level\":\"L3\",\"role\":\"worker\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":true,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":500,\"idle_grace_seconds\":120}"
+    let out_pinned = orphan_reap_eval_json(pinned)
+    assert(std.text.contains(out_pinned, "\"eligible\":false"))
+    assert(std.text.contains(out_pinned, "\"skip_reason\":\"protected\""))
+
+    let dirty = "{\"live_state\":\"IDLE\",\"level\":\"L3\",\"role\":\"worker\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":true,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":500,\"idle_grace_seconds\":120}"
+    let out_dirty = orphan_reap_eval_json(dirty)
+    assert(std.text.contains(out_dirty, "\"eligible\":false"))
+    assert(std.text.contains(out_dirty, "\"skip_reason\":\"active_worktree\""))
+    assert(std.text.contains(out_dirty, "\"active_worktree_preserved\":true"))
+
+    let cos_role = "{\"live_state\":\"IDLE\",\"level\":\"L1\",\"role\":\"chief_of_staff\",\"slot\":\"w1\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":500,\"idle_grace_seconds\":120}"
+    let out_cos_role = orphan_reap_eval_json(cos_role)
+    assert(std.text.contains(out_cos_role, "\"eligible\":false"))
+    assert(std.text.contains(out_cos_role, "\"skip_reason\":\"protected_cos\""))
+
+    let cos_slot = "{\"live_state\":\"IDLE\",\"level\":\"L3\",\"role\":\"worker\",\"slot\":\"@cos\",\"title\":\"t\",\"category\":\"\",\"delegation_mode\":\"\",\"is_sniper\":false,\"pinned\":false,\"protected\":false,\"terminal\":false,\"has_done\":false,\"retired\":false,\"active_worktree\":false,\"worktree_dirty_or_recent\":false,\"now_epoch\":1000,\"rotation_epoch\":0,\"rotation_grace_seconds\":60,\"silence_age_seconds\":500,\"idle_grace_seconds\":120}"
+    let out_cos_slot = orphan_reap_eval_json(cos_slot)
+    assert(std.text.contains(out_cos_slot, "\"eligible\":false"))
+    assert(std.text.contains(out_cos_slot, "\"skip_reason\":\"protected_cos\""))
+}
+
+test "plan_contract clean allow fast path" {
+    let req = "{\"target_paths\":[\"docs/guide.md\"],\"owned_globs\":[\"docs/guide.md\"],\"work_id\":\"w-clean\",\"expected_work_id\":\"w-clean\",\"repo\":\"josh-p-dev/Fractalpus\",\"expected_repo\":\"josh-p-dev/Fractalpus\",\"base_sha\":\"abc12345\",\"current_base_sha\":\"abc12345\",\"now_epoch\":100,\"expiry_epoch\":200,\"has_contract\":true,\"contract_valid\":true}"
+    let out = plan_contract_eval_json(req)
+    assert(std.text.contains(out, "\"decision\":\"allow\""))
+    assert(std.text.contains(out, "\"reason\":\"ok\""))
+    assert(std.text.contains(out, "\"architectural\":false"))
+    assert(std.text.contains(out, "\"protected_hit\":false"))
+}
+
+priv fn test_cli_unknown_cmd() fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        assert(run_cli_args(["does-not-exist"]) == 2u8)
+    }
+}
+
+test "cli unknown command returns exit code 2" {
+    provide { std.sys.Host } {
+        test_cli_unknown_cmd()?
+    }
+}

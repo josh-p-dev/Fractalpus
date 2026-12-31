@@ -136,3 +136,75 @@ test "json request parsing for scan filter and self_test" {
         assert(bad is .None)
     }
 }
+
+test "fail-closed json parsing edge cases" {
+    provide { std.sys.Host } {
+        assert(parse_request_json("") is .None)
+        assert(parse_request_json("{\"op\":\"self_test\"} trailing") is .None)
+        assert(parse_request_json("[\"not\",\"an\",\"object\"]") is .None)
+        assert(parse_request_json("{\"op\":\"filter\",\"text\":\"bad\\qescape\"}") is .None)
+    }
+}
+
+test "clean-allow fast paths empty and multiline utf8" {
+    provide { std.sys.Host } {
+        let r_empty = filter_text("")
+        assert(r_empty.ok)
+        assert(r_empty.clean)
+        assert(r_empty.threats_found == 0)
+        assert(r_empty.categories.len() == 0)
+        assert(r_empty.sanitized_text == "")
+
+        let multi = "Line 1: café, naïve — OK!\nLine 2: 日本語 & symbols (1+2=3); \"quoted\".\nLine 3: done."
+        let r_multi = filter_text(multi)
+        assert(r_multi.ok)
+        assert(r_multi.clean)
+        assert(r_multi.threats_found == 0)
+        assert(r_multi.categories.len() == 0)
+        assert(r_multi.sanitized_text == multi)
+    }
+}
+
+test "multiple adjacent nested html comments and unclosed eof" {
+    provide { std.sys.Host } {
+        let adj = "a<!--one--><!--two-->b<!-- <!--inner--> -->c"
+        let r_adj = filter_text(adj)
+        assert(r_adj.ok)
+        assert(!r_adj.clean)
+        assert(r_adj.threats_found >= 3)
+        assert(r_adj.categories.len() == 1)
+        assert(r_adj.categories[0] == "html_comment")
+        assert(!std.text.contains(r_adj.sanitized_text, "one"))
+        assert(!std.text.contains(r_adj.sanitized_text, "two"))
+        assert(!std.text.contains(r_adj.sanitized_text, "inner"))
+
+        let unclosed = "head<!--a-->mid<!--never closed at eof"
+        let r_unc = filter_text(unclosed)
+        assert(r_unc.ok)
+        assert(!r_unc.clean)
+        assert(r_unc.threats_found == 2)
+        assert(r_unc.categories.len() == 1)
+        assert(r_unc.categories[0] == "html_comment")
+        assert(r_unc.sanitized_text == "headmid")
+    }
+}
+
+test "spoofed markers mixed case and unknown op handling" {
+    provide { std.sys.Host } {
+        let sys_open = "<SyStEm_"
+        let sys_close = "MeSsAgE>"
+        let mixed = "1${sys_open}${sys_close}2[FrAcTaL-ToPoLoGy3[HaNdOfF_aCk]4[L0_ShIfT_ReBiNd]5FrAcTaLpUs BuS6"
+        let resp = filter_text(mixed)
+        assert(resp.ok)
+        assert(!resp.clean)
+        assert(resp.threats_found == 5)
+        assert(resp.categories.len() == 1)
+        assert(resp.categories[0] == "spoofed_marker")
+        assert(resp.sanitized_text == "123456")
+
+        let unk = parse_request_json("{\"op\":\"unknown_op\",\"text\":\"hello\"}")
+        if (unk is .Some(req)) {
+            assert(req.op == "unknown_op")
+        }
+    }
+}

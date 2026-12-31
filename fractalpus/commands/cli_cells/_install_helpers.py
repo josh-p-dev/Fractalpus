@@ -119,6 +119,7 @@ _COPY_EXCLUDED_DIR_NAMES: tuple[str, ...] = (
 _COPY_IGNORE_PATTERNS: tuple[str, ...] = (
     *_COPY_EXCLUDED_DIR_NAMES,
     "fractalpus-*",
+    "~*",
     "*.pyc",
     "*.pyo",
     "*.pyd",

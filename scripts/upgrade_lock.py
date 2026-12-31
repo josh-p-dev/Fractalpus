@@ -256,31 +256,40 @@ def _default_site_packages_dirs() -> list[Path]:
 
 
 def cleanup_pip_debris(site_packages_dirs: Iterable[Path] | None = None) -> list[str]:
-    """Best-effort removal of stale ``~ractalpus-*.dist-info`` directories.
+    """Best-effort recursive removal of stale ``~*`` pip debris entries.
 
-    Skips non-debris entries and never raises if a directory is locked by
-    another live process. Returns the list of removed directory paths.
+    Skips non-debris entries and never raises if an entry is locked by
+    another live process. Returns the list of removed paths.
     """
     dirs = list(site_packages_dirs) if site_packages_dirs is not None else _default_site_packages_dirs()
     removed: list[str] = []
     for sp_dir in dirs:
         if not sp_dir.is_dir():
             continue
-        try:
-            entries = list(sp_dir.iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            if not entry.is_dir():
-                continue
-            if not _DEBRIS_RE.match(entry.name):
-                continue
-            try:
-                shutil.rmtree(entry)
-                removed.append(str(entry))
-            except OSError:
-                # Directory may still be locked by another live process; skip safely.
-                continue
+        for dirpath, dirnames, filenames in os.walk(sp_dir, topdown=True, followlinks=False):
+            current = Path(dirpath)
+            keep_dirs: list[str] = []
+            for dname in dirnames:
+                if dname.startswith("~"):
+                    entry = current / dname
+                    try:
+                        shutil.rmtree(entry, ignore_errors=False)
+                        removed.append(str(entry))
+                    except OSError:
+                        # Directory may still be locked by another live process; skip safely.
+                        pass
+                else:
+                    keep_dirs.append(dname)
+            dirnames[:] = keep_dirs
+            for fname in filenames:
+                if fname.startswith("~"):
+                    entry = current / fname
+                    try:
+                        entry.unlink()
+                        removed.append(str(entry))
+                    except OSError:
+                        # File may still be locked by another live process; skip safely.
+                        pass
     return removed
 
 

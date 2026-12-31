@@ -669,7 +669,7 @@ def _default_upgrade_runner(
     target_ref: str,
     *,
     repo_root: Path | None = None,
-    timeout: float = 240.0,
+    timeout: float = 180.0,
 ) -> dict[str, Any]:
     cmd = [
         sys.executable,
@@ -1224,6 +1224,64 @@ def verify_staged_wheel_canary(
     }
 
 
+def reconcile_timed_out_tx(
+    repo_root: Path | str,
+    *,
+    tx_timeout_seconds: float = 180.0,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Reconcile a stale/pending ``.ops/auto_upgrade_tx.json`` left behind by a timeout."""
+    root = Path(repo_root)
+    tx_path = root / ".ops" / "auto_upgrade_tx.json"
+    if not tx_path.is_file():
+        return {"ok": True, "reconciled": False, "reason": "no_tx_file", "path": str(tx_path)}
+    tx_data = _read_json_dict(tx_path)
+    status = str(tx_data.get("status") or "").strip().lower()
+    if status != "pending":
+        return {
+            "ok": True,
+            "reconciled": False,
+            "reason": f"status_{status or 'unknown'}",
+            "path": str(tx_path),
+            "status": status,
+        }
+    cur_now = now or _utc_now()
+    ts_raw = tx_data.get("updated_utc") or tx_data.get("started_utc") or tx_data.get("created_utc")
+    ts_dt = _parse_utc(ts_raw)
+    if ts_dt is None:
+        try:
+            ts_dt = datetime.fromtimestamp(tx_path.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            ts_dt = None
+    age_s = (cur_now - ts_dt).total_seconds() if ts_dt is not None else tx_timeout_seconds + 1.0
+    if age_s < float(tx_timeout_seconds):
+        return {
+            "ok": True,
+            "reconciled": False,
+            "reason": "tx_still_fresh",
+            "age_seconds": round(max(0.0, age_s), 2),
+            "path": str(tx_path),
+        }
+    reconciled = dict(tx_data)
+    reconciled["previous_status"] = status
+    reconciled["status"] = "timed_out_reconciled"
+    reconciled["reconciled_utc"] = _format_utc(cur_now)
+    reconciled["reconciled_reason"] = f"pending_tx_exceeded_{int(tx_timeout_seconds)}s"
+    reconciled["age_seconds"] = round(max(0.0, age_s), 2)
+    try:
+        _atomic_write_json(tx_path, reconciled)
+    except OSError as exc:
+        return {"ok": False, "reconciled": False, "error": f"{type(exc).__name__}: {exc}", "path": str(tx_path)}
+    return {
+        "ok": True,
+        "reconciled": True,
+        "reason": reconciled["reconciled_reason"],
+        "age_seconds": reconciled["age_seconds"],
+        "path": str(tx_path),
+        "status": "timed_out_reconciled",
+    }
+
+
 def run_downstream_auto_upgrade(
     repo_root: Path | str | None = None,
     *,
@@ -1265,6 +1323,11 @@ def run_downstream_auto_upgrade(
         receipt["status"] = "skipped"
         receipt["skipped_reason"] = "disabled"
         return receipt
+
+    if root is not None and (root / ".ops" / "auto_upgrade_tx.json").is_file():
+        tx_rec = reconcile_timed_out_tx(root, now=cur_now)
+        if tx_rec.get("reconciled"):
+            receipt["tx_reconciled"] = tx_rec
 
     if is_self_repo(root):
         receipt["status"] = "skipped"

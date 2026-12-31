@@ -55,6 +55,12 @@ from fractalpus.ghost_hands.mosaic_recorder import (
     SeatFrameInput,
     dispatch_mosaic_recorder,
 )
+from fractalpus.ghost_hands.native_hdesk_lease_bridge import (
+    classify_hdesk_lease,
+    find_hdesk_lease_binary,
+    validate_hdesk_leases,
+    validate_hdesk_leases_python,
+)
 from fractalpus.ghost_hands.orchestrator import (
     GhostHandsOrchestrator,
     OrchestratorConfig,
@@ -202,6 +208,7 @@ __all__ = [
     "build_som_index",
     "capture_normalized_frame",
     "check_five_immutable_hard_walls",
+    "classify_hdesk_lease",
     "closed_loop_agent",
     "compute_headroom_budget",
     "compute_pixel_delta",
@@ -217,6 +224,7 @@ __all__ = [
     "encode_png",
     "extract_readonly_ax_elements",
     "fence_untrusted_web_content",
+    "find_hdesk_lease_binary",
     "ground_with_hosted_jev",
     "is_budget_error",
     "is_fenced_web_content",
@@ -234,6 +242,8 @@ __all__ = [
     "run_multi_agent_task",
     "safety_walls",
     "seat_runtime",
+    "validate_hdesk_leases",
+    "validate_hdesk_leases_python",
     "validate_private_capture_path",
     "validate_private_output_dir",
     "verify_input_purity",

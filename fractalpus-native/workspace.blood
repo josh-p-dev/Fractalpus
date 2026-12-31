@@ -58,6 +58,7 @@ Workspace {
     "bus_envelope_lint_s0",
     "pheromone_decay_s0",
     "lease_reap_s0",
+    "hdesk_lease_s0",
   ],
   toolchain: "0.0.23",
 }

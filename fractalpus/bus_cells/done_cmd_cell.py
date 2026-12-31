@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import json
 import os
 import pathlib
 import sys
 import tempfile
+from datetime import datetime, timezone
 from typing import Any
 
 from ._shared import get_org_bus
@@ -26,7 +26,7 @@ def _emit_cell_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
     organ_id = "fractalpus.bus_cells.done_cmd_cell"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
@@ -62,8 +62,17 @@ def _emit_cell_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
+
+
+def _read_done_json_bom_safe(path: pathlib.Path) -> dict[str, Any] | None:
+    """Read a DONE.json file as a dict, tolerating a leading UTF-8 BOM."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _enqueue_done_audit_recheck(
@@ -377,7 +386,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
             "file": args.file,
             "kind": args.kind,
         }
-        data = ob._read_json_dict_quiet(path)
+        data = _read_done_json_bom_safe(path) if path.is_file() else ob._read_json_dict_quiet(path)
         if data is not None:
             has_honesty_fields = any(
                 k in data and data[k] is not None
@@ -492,10 +501,10 @@ def _maybe_run_jev_done_audit(
         return None
     try:
         jev_cfg = resolve_fn(cwd=path.parent)
-    except Exception:
+    except Exception:  # noqa: BLE001
         try:
             jev_cfg = resolve_fn()
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
     if not isinstance(jev_cfg, dict):
         return None
@@ -506,13 +515,13 @@ def _maybe_run_jev_done_audit(
     timeout_s = budget.get("timeout_s") or budget.get("request_timeout_s")
     try:
         import jev_adapter  # type: ignore[import-not-found]
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return {"status": "degraded", "unavailable_reason": f"jev_adapter_import:{exc}"}
     if not callable(getattr(jev_adapter, "compute_judgment_cache_key", None)):
         return None
     try:
         import jev_gates  # type: ignore[import-not-found]
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return {"status": "degraded", "unavailable_reason": f"jev_gates_import:{exc}"}
     audit_fn = getattr(jev_gates, "audit_done_receipt", None)
     if not callable(audit_fn):
@@ -528,9 +537,9 @@ def _maybe_run_jev_done_audit(
     except TypeError:
         try:
             result = audit_fn(data if isinstance(data, dict) else {"file": str(path)}, live=True)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return {"status": "degraded", "on_error": str(exc)}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return {"status": "degraded", "on_error": str(exc)}
     try:
         ledger_path = pathlib.Path(".ops") / "routing_ledger.jsonl"

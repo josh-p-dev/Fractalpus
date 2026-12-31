@@ -1352,3 +1352,333 @@ def register_tidy_commands(subparsers: Any, org_bus_mod: Any = None) -> None:
     p.add_argument("--shifts-dir", default="", help="Optional explicit shifts directory")
     p.add_argument("--json", action="store_true", help="No-op compat flag; stdout is always JSON")
     p.set_defaults(func=_cmd_tidy)
+
+
+def _load_protected_role_cids(shifts_dir: pathlib.Path, *, repo_root: str = "") -> set[str]:
+    """Load CIDs bound to active ``@role`` entries from ``bus_directory.json`` and ``directory.json``."""
+    cids = _load_active_role_cids([shifts_dir], repo_root=repo_root)
+    ops_dirs: list[pathlib.Path] = []
+    if str(repo_root or "").strip():
+        ops_dirs.append(pathlib.Path(repo_root).resolve() / ".ops")
+    if shifts_dir.parent not in ops_dirs:
+        ops_dirs.append(shifts_dir.parent)
+
+    inactive_statuses = {"archived", "retired", "closed", "done", "ended", "inactive", "dead"}
+
+    def _is_active(entry: dict[str, Any]) -> bool:
+        if entry.get("archived") is True or entry.get("active") is False:
+            return False
+        return str(entry.get("status") or "").strip().lower() not in inactive_statuses
+
+    def _collect(item: Any, *, default_role: str = "") -> None:
+        if isinstance(item, str):
+            val = item.strip()
+            if val and default_role:
+                cids.add(val)
+            return
+        if not isinstance(item, dict) or not _is_active(item):
+            return
+        role = str(default_role or item.get("role") or item.get("handle") or item.get("slot") or "").strip()
+        if not role:
+            return
+        for key in ("conversation_id", "cid"):
+            val = str(item.get(key) or "").strip()
+            if val:
+                cids.add(val)
+
+    for ops_dir in ops_dirs:
+        for fname in ("directory.json", "bus_directory.json"):
+            dpath = ops_dir / fname
+            if not dpath.is_file():
+                continue
+            try:
+                data = json.loads(dpath.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            roles = data.get("roles")
+            if isinstance(roles, dict):
+                for rk, item in roles.items():
+                    if isinstance(item, list):
+                        for sub in item:
+                            _collect(sub, default_role=str(rk or "").strip())
+                    else:
+                        _collect(item, default_role=str(rk or "").strip())
+            entries = data.get("entries")
+            if isinstance(entries, dict):
+                for ek, item in entries.items():
+                    default_role = str(ek or "").strip() if str(ek or "").startswith("@") else ""
+                    _collect(item, default_role=default_role)
+            elif isinstance(entries, list):
+                for item in entries:
+                    _collect(item)
+    return cids
+
+
+def _move_to_archive_unique(src: pathlib.Path, archive_dir: pathlib.Path, *, dry_run: bool) -> pathlib.Path:
+    dest = archive_dir / src.name
+    if dest.exists():
+        stem = src.stem
+        suffix = src.suffix
+        idx = 1
+        while True:
+            cand = archive_dir / f"{stem}_{idx}{suffix}"
+            if not cand.exists():
+                dest = cand
+                break
+            idx += 1
+    if not dry_run:
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        src.replace(dest)
+    return dest
+
+
+def _is_hygiene_skip_filename(name: str) -> bool:
+    lower = name.lower()
+    return (
+        lower in {"manifest.json", "index.json", "bus_directory.json", "directory.json"}
+        or lower.endswith("_manifest.json")
+    )
+
+
+def _find_staleness_sidecars(directory: pathlib.Path, stem: str, cid: str = "") -> list[pathlib.Path]:
+    found: list[pathlib.Path] = []
+    seen: set[pathlib.Path] = set()
+    prefixes = [stem]
+    if cid and cid != stem:
+        prefixes.append(cid)
+    for pref in prefixes:
+        for ext in (".staleness", ".staleness.json"):
+            cand = directory / f"{pref}{ext}"
+            if cand.is_file() and cand not in seen:
+                seen.add(cand)
+                found.append(cand)
+    return found
+
+
+def run_shift_hygiene(
+    *,
+    repo_root: str = "",
+    shifts_dir: str = "",
+    dry_run: bool = False,
+    live_cids: set[str] | list[str] | tuple[str, ...] | None = None,
+    preserve_cids: set[str] | list[str] | tuple[str, ...] | None = None,
+    org_bus_mod: Any = None,
+) -> dict[str, Any]:
+    """Prune stale/orphaned files from ``shifts/active/`` and compact retired/unknown ``shifts/*.json`` into ``shifts/archive/``.
+
+    Strictly preserves every live conversation and every CID bound in the live ``@role`` bus directory.
+    """
+    effective_repo_path = (
+        pathlib.Path(repo_root).resolve()
+        if str(repo_root or "").strip()
+        else pathlib.Path.cwd().resolve()
+    )
+    resolved_shifts_dir = (
+        pathlib.Path(shifts_dir).resolve()
+        if str(shifts_dir or "").strip()
+        else (effective_repo_path / ".ops" / "shifts")
+    )
+    active_dir = resolved_shifts_dir / "active"
+    archive_dir = resolved_shifts_dir / "archive"
+
+    live_cids_known = live_cids is not None
+    resolved_live_cids: set[str] = (
+        {str(c).strip() for c in live_cids if str(c).strip()}
+        if live_cids is not None
+        else set()
+    )
+    if not live_cids_known:
+        try:
+            ob = resolve_org_bus(org_bus_mod)
+            call_cs = getattr(ob, "call_cs", None)
+            if callable(call_cs):
+                resp = call_cs("ListConversations", {"includeArchived": False})
+                raw_convs = (resp.get("conversations") or resp.get("items") or []) if isinstance(resp, dict) else []
+                for conv in raw_convs:
+                    if not isinstance(conv, dict):
+                        continue
+                    cid = _extract_conv_id(conv)
+                    fields = _extract_conv_fields(conv)
+                    if cid and not fields.get("archived"):
+                        resolved_live_cids.add(cid)
+                live_cids_known = True
+        except Exception:  # noqa: BLE001
+            live_cids_known = False
+
+    active_role_cids = _load_protected_role_cids(resolved_shifts_dir, repo_root=str(effective_repo_path))
+    extra_preserve = {str(c).strip() for c in (preserve_cids or []) if str(c).strip()}
+    protected_cids = resolved_live_cids | active_role_cids | extra_preserve
+
+    pruned_active: list[dict[str, Any]] = []
+    archived_root: list[dict[str, Any]] = []
+    pruned_sidecars: list[dict[str, Any]] = []
+    preserved: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+
+    moved_sidecars: set[pathlib.Path] = set()
+    remaining_active_stems: set[str] = set()
+
+    # Step (c): prune stale inactive/orphaned zombie files from shifts/active/
+    if active_dir.is_dir():
+        for path in sorted(active_dir.glob("*.json")):
+            if not path.is_file() or _is_hygiene_skip_filename(path.name):
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError) as exc:
+                errors.append({"file": str(path), "error": str(exc)})
+                continue
+            if not isinstance(data, dict):
+                continue
+            cid = _card_cid(data) or path.stem
+            if cid in protected_cids:
+                remaining_active_stems.add(path.stem)
+                reason = "live_role_binding" if cid in active_role_cids else "live_conversation"
+                preserved.append({"file": str(path), "cid": cid, "reason": reason})
+                continue
+
+            prune_reason = ""
+            if _is_retired_card(data):
+                prune_reason = "inactive_or_retired_in_active"
+            elif live_cids_known and cid not in resolved_live_cids:
+                prune_reason = "orphaned_not_live"
+            elif not _card_cid(data):
+                prune_reason = "missing_cid"
+
+            if not prune_reason:
+                remaining_active_stems.add(path.stem)
+                preserved.append({"file": str(path), "cid": cid, "reason": "active_card"})
+                continue
+
+            try:
+                dest = _move_to_archive_unique(path, archive_dir, dry_run=dry_run)
+                sidecar_dests: list[str] = []
+                for sc in _find_staleness_sidecars(active_dir, path.stem, cid=cid):
+                    sc_dest = _move_to_archive_unique(sc, archive_dir, dry_run=dry_run)
+                    moved_sidecars.add(sc)
+                    sidecar_dests.append(str(sc_dest))
+                    pruned_sidecars.append(
+                        {
+                            "file": str(sc),
+                            "dest": str(sc_dest),
+                            "moved": not dry_run,
+                            "reason": f"sidecar_for:{prune_reason}",
+                        }
+                    )
+                pruned_active.append(
+                    {
+                        "file": str(path),
+                        "cid": cid,
+                        "reason": prune_reason,
+                        "dest": str(dest),
+                        "moved": not dry_run,
+                        "sidecars": sidecar_dests,
+                    }
+                )
+            except OSError as exc:
+                errors.append({"file": str(path), "error": str(exc)})
+
+        # Prune orphaned *.staleness / *.staleness.json sidecars in shifts/active/
+        for pattern in ("*.staleness", "*.staleness.json"):
+            for sc in sorted(active_dir.glob(pattern)):
+                if not sc.is_file() or sc in moved_sidecars:
+                    continue
+                base_stem = sc.name
+                if base_stem.endswith(".staleness.json"):
+                    base_stem = base_stem[: -len(".staleness.json")]
+                elif base_stem.endswith(".staleness"):
+                    base_stem = base_stem[: -len(".staleness")]
+                if base_stem in remaining_active_stems or base_stem in protected_cids:
+                    continue
+                try:
+                    sc_dest = _move_to_archive_unique(sc, archive_dir, dry_run=dry_run)
+                    moved_sidecars.add(sc)
+                    pruned_sidecars.append(
+                        {
+                            "file": str(sc),
+                            "dest": str(sc_dest),
+                            "moved": not dry_run,
+                            "reason": "orphaned_staleness_sidecar",
+                        }
+                    )
+                except OSError as exc:
+                    errors.append({"file": str(sc), "error": str(exc)})
+
+    # Step (d): compact/archive old retired and level=unknown historical records from root shifts/*.json
+    if resolved_shifts_dir.is_dir():
+        for path in sorted(resolved_shifts_dir.glob("*.json")):
+            if not path.is_file() or _is_hygiene_skip_filename(path.name):
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError) as exc:
+                errors.append({"file": str(path), "error": str(exc)})
+                continue
+            if not isinstance(data, dict):
+                continue
+            cid = _card_cid(data) or path.stem
+            if cid in protected_cids:
+                reason = "live_role_binding" if cid in active_role_cids else "live_conversation"
+                preserved.append({"file": str(path), "cid": cid, "reason": reason})
+                continue
+
+            raw_level = str(data.get("level") or data.get("role_level") or "").strip().lower()
+            archive_reason = ""
+            if _is_retired_card(data):
+                archive_reason = "retired_historical_record"
+            elif raw_level in {"", "unknown"}:
+                archive_reason = "level_unknown_historical_record"
+            elif live_cids_known and cid not in resolved_live_cids:
+                archive_reason = "orphaned_root_record"
+
+            if not archive_reason:
+                preserved.append({"file": str(path), "cid": cid, "reason": "active_root_record"})
+                continue
+
+            try:
+                dest = _move_to_archive_unique(path, archive_dir, dry_run=dry_run)
+                sidecar_dests = []
+                for sc in _find_staleness_sidecars(resolved_shifts_dir, path.stem, cid=cid):
+                    sc_dest = _move_to_archive_unique(sc, archive_dir, dry_run=dry_run)
+                    sidecar_dests.append(str(sc_dest))
+                    pruned_sidecars.append(
+                        {
+                            "file": str(sc),
+                            "dest": str(sc_dest),
+                            "moved": not dry_run,
+                            "reason": f"sidecar_for:{archive_reason}",
+                        }
+                    )
+                archived_root.append(
+                    {
+                        "file": str(path),
+                        "cid": cid,
+                        "reason": archive_reason,
+                        "dest": str(dest),
+                        "moved": not dry_run,
+                        "sidecars": sidecar_dests,
+                    }
+                )
+            except OSError as exc:
+                errors.append({"file": str(path), "error": str(exc)})
+
+    return {
+        "ok": not errors,
+        "action": "shift_hygiene",
+        "dry_run": bool(dry_run),
+        "shifts_dir": str(resolved_shifts_dir),
+        "archive_dir": str(archive_dir),
+        "protected_role_cids": sorted(active_role_cids),
+        "live_cids_count": len(resolved_live_cids),
+        "pruned_active": pruned_active,
+        "archived_root": archived_root,
+        "pruned_sidecars": pruned_sidecars,
+        "preserved": preserved,
+        "pruned_active_count": len(pruned_active),
+        "archived_root_count": len(archived_root),
+        "pruned_sidecars_count": len(pruned_sidecars),
+        "preserved_count": len(preserved),
+        "errors": errors,
+    }

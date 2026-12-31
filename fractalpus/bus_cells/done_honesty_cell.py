@@ -1,12 +1,14 @@
 """DONE.json honesty ladder, telemetry, and Astra pass-1 validation helpers."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import os
 import pathlib
 import re
+from datetime import datetime, timezone
 from typing import Any
+
+from fractalpus.supervisor.cards import _read_json_dict_quiet
 
 from ._shared import (
     VALID_DELEGATION_MODES,
@@ -14,7 +16,15 @@ from ._shared import (
     get_org_bus,
 )
 from .federated_tablet_and_qa_cell import validate_done_multimodal_qa_artifacts
-from org_bus_supervisor import _read_json_dict_quiet
+
+
+def _read_done_json_bom_safe(path: pathlib.Path) -> dict[str, Any] | None:
+    """Read a DONE.json file as a dict, tolerating a leading UTF-8 BOM."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _is_nonempty_str(val: Any) -> bool:
@@ -35,7 +45,7 @@ def _emit_cell_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
     organ_id = "fractalpus.bus_cells.done_honesty_cell"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
@@ -71,7 +81,7 @@ def _emit_cell_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -83,9 +93,12 @@ def _validate_l3_telemetry_fields(data: dict[str, Any]) -> list[str]:
             val = data[key]
             if isinstance(val, bool) or not isinstance(val, int) or val < 0:
                 errs.append(f"invalid_{key}:{val!r}")
-    if "independent_verifier_used" in data and data["independent_verifier_used"] is not None:
-        if not isinstance(data["independent_verifier_used"], bool):
-            errs.append(f"invalid_independent_verifier_used:{data['independent_verifier_used']!r}")
+    if (
+        "independent_verifier_used" in data
+        and data["independent_verifier_used"] is not None
+        and not isinstance(data["independent_verifier_used"], bool)
+    ):
+        errs.append(f"invalid_independent_verifier_used:{data['independent_verifier_used']!r}")
     if "delegation_mode" in data and data["delegation_mode"] is not None:
         dm = data["delegation_mode"]
         if not isinstance(dm, str) or not dm.strip() or dm.strip() not in VALID_DELEGATION_MODES:
@@ -102,9 +115,12 @@ def _validate_honesty_fields(data: dict[str, Any]) -> list[str]:
         if not isinstance(vt, str) or vt.strip().lower() not in VALID_VERIFICATION_TIERS:
             allowed_vt = ", ".join(sorted(VALID_VERIFICATION_TIERS))
             errs.append(f"invalid_verification_tier:{vt!r} (allowed: {allowed_vt})")
-    if "activated_live" in data and data["activated_live"] is not None:
-        if not isinstance(data["activated_live"], bool):
-            errs.append(f"invalid_activated_live:{data['activated_live']!r}")
+    if (
+        "activated_live" in data
+        and data["activated_live"] is not None
+        and not isinstance(data["activated_live"], bool)
+    ):
+        errs.append(f"invalid_activated_live:{data['activated_live']!r}")
     if "capability_accounting" in data and data["capability_accounting"] is not None:
         ca = data["capability_accounting"]
         if not isinstance(ca, list):
@@ -226,9 +242,7 @@ def _evaluate_done_decision_effects(
     primary: dict[str, Any] | None = None
     for idx, (c_item, e_item) in enumerate(items):
         res = evaluate_decision_effect_gates(data, contract=c_item, effect=e_item)
-        if primary is None:
-            primary = res
-        elif res["downgraded"] and not primary["downgraded"]:
+        if primary is None or (res["downgraded"] and not primary["downgraded"]):
             primary = res
         if idx > 0 and res["downgraded"]:
             errs.append(
@@ -236,13 +250,17 @@ def _evaluate_done_decision_effects(
                 f"claimed={res['claimed_state']},effective={res['effective_state']},"
                 f"failures={','.join(res['gate_failures'])}"
             )
-    if primary is not None and claimed_credit > 0.0 and primary["operational_credit"] == 0.0:
-        if not primary["downgraded"]:
-            errs.append(
-                "operational_credit_rejected:"
-                f"claimed={claimed_credit},effective={primary['effective_state']},"
-                f"failures={','.join(primary['gate_failures'])}"
-            )
+    if (
+        primary is not None
+        and claimed_credit > 0.0
+        and primary["operational_credit"] == 0.0
+        and not primary["downgraded"]
+    ):
+        errs.append(
+            "operational_credit_rejected:"
+            f"claimed={claimed_credit},effective={primary['effective_state']},"
+            f"failures={','.join(primary['gate_failures'])}"
+        )
     return primary, errs
 
 
@@ -375,7 +393,7 @@ def _assess_merkle_provenance(
         )
     try:
         from fractalpus.merkle_provenance.verifier import verify_ledger_file
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return (
             {
                 "status": "unavailable",
@@ -390,7 +408,7 @@ def _assess_merkle_provenance(
 
     try:
         audit = verify_ledger_file(ledger_path)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         reason = f"verifier_error:{type(exc).__name__}: {exc}"
         return (
             {
@@ -492,7 +510,7 @@ def _assess_epistemic_calibration(data: dict[str, Any]) -> dict[str, Any]:
             CalibrationOutcome,
             evaluate_persona,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         brier = round((confidence - (1.0 if actual_defect else 0.0)) ** 2, 6)
         return {
             "status": "scored",
@@ -540,7 +558,7 @@ def _coerce_text_snippet(val: Any) -> str:
     if isinstance(val, dict) and val:
         try:
             return json.dumps(val, sort_keys=True)
-        except Exception:
+        except Exception:  # noqa: BLE001
             return str(val)
     return ""
 
@@ -573,7 +591,7 @@ def _assess_dual_blade(
 
     try:
         from fractalpus.calibration.dual_blade_scorer import evaluate_dual_blade
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return (
             {
                 "verdict": "UNAVAILABLE",
@@ -865,7 +883,7 @@ def validate_done_sentinel(
         expected_slot=expected_slot,
         strict=strict,
     )
-    data = _read_json_dict_quiet(path) if path.is_file() else None
+    data = _read_done_json_bom_safe(path) if path.is_file() else None
     honesty = ob.assess_done_honesty(path, data) if data is not None else {
         "warnings": [],
         "signal_first": None,

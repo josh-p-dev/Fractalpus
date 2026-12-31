@@ -166,6 +166,158 @@ def _resolve_effective_shifts_dir(
     return None
 
 
+def _atomic_write_json_lf(path: pathlib.Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        tmp_path.replace(path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def rewrite_parent_references(
+    *,
+    from_cid: str,
+    new_cid: str,
+    role_key: str = "",
+    shifts_dir: str = "",
+    repo_root: str = "",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Rewrite BOTH ``parent_conversation_id`` and ``parent_cid`` from ``from_cid`` -> ``new_cid``.
+
+    Scans ``shifts/active/*.json``, legacy ``shifts/*.json``, and ``runs/*/pcp_card.json``.
+    Skips ``new_cid`` itself, and clears both parent fields on ``new_cid``'s card when rotating ``@l0``.
+    """
+    cleaned_from = str(from_cid or "").strip()
+    cleaned_new = str(new_cid or "").strip()
+    norm_role = str(role_key or "").strip().lower()
+    is_l0_rotation = norm_role in {"@l0", "l0"}
+
+    effective_repo = (
+        pathlib.Path(repo_root).resolve()
+        if str(repo_root or "").strip()
+        else pathlib.Path.cwd().resolve()
+    )
+    resolved_shifts = (
+        pathlib.Path(shifts_dir).resolve()
+        if str(shifts_dir or "").strip()
+        else (effective_repo / ".ops" / "shifts")
+    )
+    ops_dir = (
+        effective_repo / ".ops"
+        if str(repo_root or "").strip()
+        else resolved_shifts.parent
+    )
+
+    candidate_paths: list[pathlib.Path] = []
+    seen_paths: set[pathlib.Path] = set()
+
+    def _add_path(p: pathlib.Path) -> None:
+        if not p.is_file() or _is_manifest_filename(p.name):
+            return
+        rp = p.resolve()
+        if rp not in seen_paths:
+            seen_paths.add(rp)
+            candidate_paths.append(p)
+
+    active_dir = resolved_shifts / "active"
+    if active_dir.is_dir():
+        for p in sorted(active_dir.glob("*.json")):
+            _add_path(p)
+    if resolved_shifts.is_dir():
+        for p in sorted(resolved_shifts.glob("*.json")):
+            _add_path(p)
+    for runs_root in (ops_dir / "runs", resolved_shifts / "runs"):
+        if runs_root.is_dir():
+            for p in sorted(runs_root.glob("*/pcp_card.json")):
+                _add_path(p)
+
+    rewritten: list[dict[str, Any]] = []
+    cleared_new_l0_cards: list[dict[str, Any]] = []
+    skipped_self: list[str] = []
+    errors: list[dict[str, str]] = []
+
+    for path in candidate_paths:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            errors.append({"file": str(path), "error": str(exc)})
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        card_cid = str(data.get("conversation_id") or data.get("cid") or "").strip()
+        if card_cid == cleaned_new:
+            if is_l0_rotation:
+                old_pconv = str(data.get("parent_conversation_id") or "").strip()
+                old_pcid = str(data.get("parent_cid") or "").strip()
+                if old_pconv or old_pcid:
+                    data["parent_conversation_id"] = ""
+                    data["parent_cid"] = ""
+                    if not dry_run:
+                        try:
+                            _atomic_write_json_lf(path, data)
+                        except OSError as exc:
+                            errors.append({"file": str(path), "error": str(exc)})
+                            continue
+                    cleared_new_l0_cards.append(
+                        {
+                            "file": str(path),
+                            "cid": card_cid,
+                            "cleared_parent_conversation_id": old_pconv,
+                            "cleared_parent_cid": old_pcid,
+                            "written": not dry_run,
+                        }
+                    )
+            else:
+                skipped_self.append(str(path))
+            continue
+
+        cur_pconv = str(data.get("parent_conversation_id") or "").strip()
+        cur_pcid = str(data.get("parent_cid") or "").strip()
+        if cleaned_from and (cur_pconv == cleaned_from or cur_pcid == cleaned_from):
+            data["parent_conversation_id"] = cleaned_new
+            data["parent_cid"] = cleaned_new
+            if not dry_run:
+                try:
+                    _atomic_write_json_lf(path, data)
+                except OSError as exc:
+                    errors.append({"file": str(path), "error": str(exc)})
+                    continue
+            rewritten.append(
+                {
+                    "file": str(path),
+                    "cid": card_cid,
+                    "old_parent_conversation_id": cur_pconv,
+                    "old_parent_cid": cur_pcid,
+                    "new_parent": cleaned_new,
+                    "written": not dry_run,
+                }
+            )
+
+    return {
+        "ok": not errors,
+        "dry_run": bool(dry_run),
+        "from_cid": cleaned_from,
+        "new_cid": cleaned_new,
+        "role_key": role_key,
+        "rewritten": rewritten,
+        "rewritten_count": len(rewritten),
+        "cleared_new_l0_cards": cleared_new_l0_cards,
+        "skipped_self": skipped_self,
+        "errors": errors,
+    }
+
+
 def rebind_children(
     *,
     manifest_path: str | pathlib.Path = "",

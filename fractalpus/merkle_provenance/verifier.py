@@ -31,6 +31,10 @@ from fractalpus.merkle_provenance.ledger import (
     record_provenance_decision,
     scan_hard_privacy_rail,
 )
+from fractalpus.merkle_provenance.native_digest_bridge import (
+    find_native_binary,
+    verify_jsonl_chain,
+)
 
 
 @dataclass(frozen=True)
@@ -560,6 +564,27 @@ def verify_ledger_file(
                     "checkpoint_last_entry_hash": expected_checkpoint.last_entry_hash,
                 },
             )
+
+    if find_native_binary() is not None:
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            raw_text = None
+        if raw_text is not None:
+            native_resp = verify_jsonl_chain(raw_text, use_native=True)
+            if native_resp.get("used_native") and native_resp.get("valid") is False:
+                failure_seq = native_resp.get("failure_seq")
+                return LedgerAuditResult(
+                    valid=False,
+                    entry_count=int(native_resp.get("entry_count", 0)),
+                    merkle_root=EMPTY_TREE_ROOT,
+                    failure_seq=int(failure_seq) if isinstance(failure_seq, int) and failure_seq >= 0 else None,
+                    reason=str(native_resp.get("reason") or "native hash-chain verification failed"),
+                    details={
+                        "backend": native_resp.get("backend"),
+                        "error_code": native_resp.get("error_code"),
+                    },
+                )
 
     result, _ = _verify_ledger_stream(path, expected_checkpoint=expected_checkpoint)
     return result

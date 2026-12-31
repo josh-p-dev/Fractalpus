@@ -920,6 +920,14 @@ def run_organ_census(
         raw_ts = event.get("ts_utc") or event.get("timestamp_utc")
         ts_utc = raw_ts.strip() if isinstance(raw_ts, str) and raw_ts.strip() else None
 
+        detail = event.get("detail")
+        detail_dict = detail if isinstance(detail, dict) else {}
+        if (
+            str(event.get("outcome") or "").strip().lower() == "noop"
+            or str(detail_dict.get("outcome") or "").strip().lower() == "noop"
+        ):
+            continue
+
         _plumbing = is_plumbing_receipt(event)
         ledger_total_events += 1
         if state in ("effective", "outcome_verified") and not _plumbing:
@@ -929,8 +937,6 @@ def run_organ_census(
         ):
             ledger_invoked_events += 1
 
-        detail = event.get("detail")
-        detail_dict = detail if isinstance(detail, dict) else {}
         tok = _extract_metric(event, detail_dict, "tokens_saved_est")
         if tok is not None:
             ledger_tokens_saved += int(tok)
@@ -1038,6 +1044,24 @@ def run_organ_census(
     unrealized_potential = [
         item for item in integration_gaps if item["classification"] == "UNREALIZED_POTENTIAL"
     ]
+    invoked_only_scars = [
+        {
+            "organ_id": row["organ_id"],
+            "kind": row["kind"],
+            "rel_path": row["rel_path"],
+            "status": row["status"],
+            "invoked": row["invoked"],
+            "effective": row["effective"],
+            "scar_type": "INTEGRATION_GAP",
+            "compost_eligible": False,
+            "recommended_action": "wire_consumer_effect_receipt",
+            "reason": (
+                f"Organ invoked {row['invoked']} times with 0 verified effective outcomes."
+            ),
+        }
+        for row in organ_rows
+        if row["status"] == "INVOKED_ONLY" and row["invoked"] >= 20
+    ]
     # Legacy alias preserved for downstream readers; Rev 62 Pillar 4 guarantees
     # compost_eligible=False and never tags invoked==0 organs for deletion/pruning.
     autophagy_candidates = integration_gaps
@@ -1120,6 +1144,7 @@ def run_organ_census(
         "digest_banner": "",
         "top_roi_organs": top_roi_organs,
         "integration_gaps": integration_gaps,
+        "invoked_only_scars": invoked_only_scars,
         "unwired_subsystem_gaps": unwired_subsystem_gaps,
         "unrealized_potential": unrealized_potential,
         "autophagy_candidates": autophagy_candidates,

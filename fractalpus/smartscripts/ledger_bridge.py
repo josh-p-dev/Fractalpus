@@ -815,6 +815,10 @@ def summarize_capability_ledger(
     total_ms_saved = 0.0
     total_usd_saved = 0.0
     effective_runs = 0
+    legacy_stub_rows_skipped = 0
+    noop_rows_suppressed = 0
+    plumbing_rows_coalesced = 0
+    _seen_envelope_redact = False
 
     for entry in ledger_entries:
         state = str(entry.get("state") or "").strip()
@@ -827,6 +831,23 @@ def summarize_capability_ledger(
 
         cap_id = str(entry.get("capability_id") or "").strip()
         provenance = _normalize_provenance(entry.get("provenance"))
+
+        if (
+            str(entry.get("outcome") or "").strip().lower() == "noop"
+            or str(detail.get("outcome") or "").strip().lower() == "noop"
+        ):
+            noop_rows_suppressed += 1
+            continue
+
+        if (
+            cap_id == "fractalpus.comms.envelope"
+            and "redact" in str(entry.get("phase") or "").strip().lower()
+            and state in {"invoked", "executed"}
+        ):
+            if _seen_envelope_redact:
+                plumbing_rows_coalesced += 1
+                continue
+            _seen_envelope_redact = True
 
         if state == "available":
             if cap_id:
@@ -855,6 +876,10 @@ def summarize_capability_ledger(
             if "success" in detail and detail.get("success") is False:
                 continue
 
+        if not cap_id:
+            legacy_stub_rows_skipped += 1
+            continue
+
         ex_id = str(entry.get("execution_id") or "").strip()
         rc_id = str(detail.get("receipt_id") or "").strip()
         matched_receipt: dict[str, Any] | None = None
@@ -881,10 +906,9 @@ def summarize_capability_ledger(
         if rc_id:
             seen_receipt_ids[state].add(rc_id)
 
+        bucket = _ensure_skill(cap_id)
         counts[state] += 1
-        bucket = _ensure_skill(cap_id) if cap_id else None
-        if bucket is not None:
-            bucket[state] += 1
+        bucket[state] += 1
 
         if state == "effective":
             eff_savings = _extract_effective_savings_from_ledger(
@@ -894,17 +918,30 @@ def summarize_capability_ledger(
             total_tokens_saved += eff_savings["tokens_saved"]
             total_ms_saved += eff_savings["ms_saved"]
             total_usd_saved += eff_savings["usd_saved"]
-            if bucket is not None:
-                bucket["tokens_saved"] += eff_savings["tokens_saved"]
-                bucket["ms_saved"] += eff_savings["ms_saved"]
-                bucket["usd_saved"] += eff_savings["usd_saved"]
+            bucket["tokens_saved"] += eff_savings["tokens_saved"]
+            bucket["ms_saved"] += eff_savings["ms_saved"]
+            bucket["usd_saved"] += eff_savings["usd_saved"]
 
     # Reconcile receipts that were not already represented in capability_ledger.jsonl
     for rec in receipts:
         mode = str(rec.get("execution_mode") or "live").strip().lower()
         if mode == "dry_run":
             continue
+        if (
+            "smartscript" in rec
+            and not rec.get("skill_id")
+            and not rec.get("execution_id")
+            and "success" not in rec
+        ):
+            legacy_stub_rows_skipped += 1
+            continue
+        if str(rec.get("outcome") or "").strip().lower() == "noop":
+            noop_rows_suppressed += 1
+            continue
         skill_id = str(rec.get("skill_id") or rec.get("capability_id") or "").strip()
+        if not skill_id:
+            legacy_stub_rows_skipped += 1
+            continue
         ex_id = str(rec.get("execution_id") or "").strip()
         rc_id = str(rec.get("receipt_id") or "").strip()
         success = rec.get("success") is True
@@ -920,10 +957,9 @@ def summarize_capability_ledger(
             if rc_id:
                 seen_receipt_ids[state].add(rc_id)
 
+            bucket = _ensure_skill(skill_id)
             counts[state] += 1
-            bucket = _ensure_skill(skill_id) if skill_id else None
-            if bucket is not None:
-                bucket[state] += 1
+            bucket[state] += 1
 
             if state == "effective":
                 eff_savings = _compute_savings(
@@ -936,10 +972,9 @@ def summarize_capability_ledger(
                 total_tokens_saved += eff_savings["tokens_saved"]
                 total_ms_saved += eff_savings["ms_saved"]
                 total_usd_saved += eff_savings["usd_saved"]
-                if bucket is not None:
-                    bucket["tokens_saved"] += eff_savings["tokens_saved"]
-                    bucket["ms_saved"] += eff_savings["ms_saved"]
-                    bucket["usd_saved"] += eff_savings["usd_saved"]
+                bucket["tokens_saved"] += eff_savings["tokens_saved"]
+                bucket["ms_saved"] += eff_savings["ms_saved"]
+                bucket["usd_saved"] += eff_savings["usd_saved"]
 
     available_ids = disk_available_ids | ledger_available_ids
     enabled_ids = (
@@ -968,6 +1003,9 @@ def summarize_capability_ledger(
             "pricing_basis": SAVINGS_PRICING_BASIS,
         },
         "per_skill": per_skill,
+        "legacy_stub_rows_skipped": legacy_stub_rows_skipped,
+        "noop_rows_suppressed": noop_rows_suppressed,
+        "plumbing_rows_coalesced": plumbing_rows_coalesced,
     }
 
     with _SUMMARY_CACHE_LOCK:

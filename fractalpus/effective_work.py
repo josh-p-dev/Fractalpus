@@ -21,7 +21,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
-from typing import Any, Iterator, Mapping
+from typing import Any, Collection, Iterator, Mapping, Sequence
 
 from .smartscripts.recorder import PROVENANCE_LIVE
 
@@ -1235,3 +1235,158 @@ def upsert_integration_backlog(
         }
         _atomic_write_json(backlog_path, payload)
     return {"path": str(backlog_path), **payload}
+
+
+def _extract_row_wave_id(row: Mapping[str, Any], detail: Mapping[str, Any]) -> str:
+    """Extract canonical wave identifier from a ledger row or its detail payload."""
+    for src in (row, detail):
+        for key in ("wave_id", "wave"):
+            val = src.get(key)
+            if val is not None:
+                text = str(val).strip()
+                if text:
+                    return text
+    return ""
+
+
+def _is_canonical_live_row(row: Mapping[str, Any], detail: Mapping[str, Any]) -> bool:
+    """Return True iff a ledger row represents eligible live execution."""
+    raw_prov = row.get("provenance")
+    prov_src: str | None = None
+    if isinstance(raw_prov, str):
+        prov_src = raw_prov.strip()
+    elif isinstance(raw_prov, Mapping):
+        if raw_prov.get("dry_run") or raw_prov.get("fixture") or raw_prov.get("synthetic_test"):
+            return False
+        raw_src = raw_prov.get("source")
+        if isinstance(raw_src, str):
+            prov_src = raw_src.strip()
+    if prov_src != PROVENANCE_LIVE:
+        return False
+
+    for src in (row, detail):
+        if src.get("dry_run") or src.get("fixture") or src.get("synthetic_test"):
+            return False
+        mode = src.get("execution_mode")
+        if mode is not None and str(mode).strip().lower() in {"dry_run", "mock"}:
+            return False
+    return True
+
+
+def _is_noop_row(row: Mapping[str, Any], detail: Mapping[str, Any]) -> bool:
+    """Return True iff a row explicitly declares a noop-only outcome."""
+    return (
+        str(row.get("outcome") or "").strip().lower() == "noop"
+        or str(detail.get("outcome") or "").strip().lower() == "noop"
+    )
+
+
+def compute_canonical_effectiveness_join(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    wave_id: str | None = None,
+    exclude_capabilities: Collection[str] = (),
+) -> dict[str, Any]:
+    """Compute the single canonical consumer-closed effectiveness join over ledger rows.
+
+    Joins ``effective`` / ``outcome_verified`` events strictly to eligible live
+    ``invoked`` / ``executed`` events by ``(execution_id, capability_id)``.
+    Orphan effective rows (missing ``execution_id`` or without a matching eligible
+    live invocation) are structurally rejected with 0 credit so ``effective_ratio``
+    is always ``<= 1.0`` without clipping.
+    """
+    excluded = {str(cap).strip() for cap in exclude_capabilities if str(cap).strip()}
+    target_wave = str(wave_id).strip() if wave_id is not None and str(wave_id).strip() else None
+
+    eligible_rows: list[tuple[Mapping[str, Any], Mapping[str, Any], str, str, str]] = []
+    noop_suppressed = 0
+    invoked_keys: set[tuple[str, str]] = set()
+    unkeyed_invoked_by_cap: dict[str, int] = {}
+    invoked_by_cap: dict[str, int] = {}
+    effective_by_cap: dict[str, int] = {}
+    known_caps: set[str] = set()
+    invoked_count = 0
+
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        detail = row.get("detail") if isinstance(row.get("detail"), Mapping) else {}
+        if not _is_canonical_live_row(row, detail):
+            continue
+        if target_wave is not None and _extract_row_wave_id(row, detail) != target_wave:
+            continue
+
+        cap_id = str(row.get("capability_id") or row.get("organ_id") or "").strip()
+        if not cap_id or cap_id in excluded:
+            continue
+
+        if _is_noop_row(row, detail):
+            noop_suppressed += 1
+            continue
+
+        state = str(row.get("state") or row.get("event_type") or "").strip().lower()
+        exec_id = str(row.get("execution_id") or detail.get("execution_id") or "").strip()
+        known_caps.add(cap_id)
+
+        if state in {"invoked", "executed"}:
+            invoked_count += 1
+            invoked_by_cap[cap_id] = invoked_by_cap.get(cap_id, 0) + 1
+            if exec_id:
+                invoked_keys.add((exec_id, cap_id))
+            else:
+                unkeyed_invoked_by_cap[cap_id] = unkeyed_invoked_by_cap.get(cap_id, 0) + 1
+            continue
+
+        if state in {"effective", "outcome_verified"}:
+            eligible_rows.append((row, detail, cap_id, exec_id, state))
+
+    effective_count = 0
+    orphan_effective_rejected = 0
+    effective_keys: set[tuple[str, str]] = set()
+    unkeyed_effective_by_cap: dict[str, int] = {}
+
+    for row, detail, cap_id, exec_id, _state in eligible_rows:
+        if row.get("unverified_effective") is True or detail.get("unverified_effective") is True:
+            orphan_effective_rejected += 1
+            continue
+        dec_state = str(
+            row.get("decision_effect_state") or detail.get("decision_effect_state") or ""
+        ).strip().upper()
+        if dec_state in {"INVOKED", "UNVERIFIED"}:
+            orphan_effective_rejected += 1
+            continue
+        if exec_id:
+            key = (exec_id, cap_id)
+            if key not in invoked_keys:
+                orphan_effective_rejected += 1
+                continue
+            if key in effective_keys:
+                continue
+            effective_keys.add(key)
+        else:
+            if unkeyed_effective_by_cap.get(cap_id, 0) >= unkeyed_invoked_by_cap.get(cap_id, 0):
+                orphan_effective_rejected += 1
+                continue
+            unkeyed_effective_by_cap[cap_id] = unkeyed_effective_by_cap.get(cap_id, 0) + 1
+
+        effective_count += 1
+        effective_by_cap[cap_id] = effective_by_cap.get(cap_id, 0) + 1
+
+    distinct_invoked = len(invoked_by_cap)
+    distinct_effective = len(effective_by_cap)
+    effective_ratio = (
+        round(distinct_effective / distinct_invoked, 4) if distinct_invoked > 0 else None
+    )
+
+    return {
+        "invoked_count": invoked_count,
+        "effective_count": effective_count,
+        "orphan_effective_rejected": orphan_effective_rejected,
+        "noop_suppressed": noop_suppressed,
+        "distinct_invoked": distinct_invoked,
+        "distinct_effective": distinct_effective,
+        "effective_ratio": effective_ratio,
+        "invoked_by_cap": invoked_by_cap,
+        "effective_by_cap": effective_by_cap,
+        "known_capabilities": sorted(known_caps),
+    }

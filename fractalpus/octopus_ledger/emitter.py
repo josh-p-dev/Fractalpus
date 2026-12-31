@@ -664,11 +664,19 @@ def record_organ_activation(
 
     try:
         path = resolve_ledger_path(ops_dir=ops_dir)
-        if should_suppress_plumbing_event(
-            phase,
-            event_type,
-            detail=detail,
-            decision_effect=decision_effect,
+        is_envelope_redact_heartbeat = (
+            str(organ_id or "").strip() == "fractalpus.comms.envelope"
+            and "redact" in str(phase or "").strip().lower()
+            and event_type in ("invoked", "executed")
+        )
+        if (
+            is_envelope_redact_heartbeat
+            or should_suppress_plumbing_event(
+                phase,
+                event_type,
+                detail=detail,
+                decision_effect=decision_effect,
+            )
         ) and should_coalesce_plumbing_row(path, organ_id, phase):
             return None
         record = _build_record(

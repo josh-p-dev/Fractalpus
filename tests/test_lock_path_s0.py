@@ -109,3 +109,10 @@ def test_package_blood_exists() -> None:
     src = repo_root / "fractalpus-native" / "lock_path_s0" / "src" / "main.blood"
     assert pkg.is_file()
     assert src.is_file()
+
+
+def test_live_packet_validate_cell_wiring() -> None:
+    from fractalpus.bus_cells.packet_validate_cell import lock_path_s0
+
+    assert lock_path_s0(r"state\bus.json.lock.lock") == "state/bus.json.lock"
+    assert lock_path_s0("state/bus.json.lock") == "state/bus.json.lock"

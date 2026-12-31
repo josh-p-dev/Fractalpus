@@ -46,8 +46,8 @@
 Install and set up Fractalpus (https://github.com/josh-p-dev/Fractalpus) in this repository (install the latest release wheel, run `fractalpus install --mode copy`, walk me through `fractalpus init` so I can pick my autonomy profile and feature toggles, and confirm `fractalpus doctor` passes).
 
 Once Fractalpus is live, do NOT jump straight into coding:
-1. Recover my real intent — inspect git history, docs, open issues, and prompt history (`/recover-intent`), and fan out parallel read-only scouts to map what actually works end-to-end today vs. what is half-built, broken, or dead cruft.
-2. Interview me (`/grill-me`) — walk me through gaps, trade-offs, architecture, taste, and definition of "done" one question at a time until we are 100% aligned.
+1. Recover my real intent — inspect git history, docs, open issues, and prompt history ([recover-intent](slashCommand;recover-intent)), and fan out parallel read-only scouts to map what actually works end-to-end today vs. what is half-built, broken, or dead cruft.
+2. Interview me ([grill-me](slashCommand;grill-me)) — walk me through gaps, trade-offs, architecture, taste, and definition of "done" one question at a time until we are 100% aligned.
 3. Plan the roadmap — turn our aligned vision into an ordered GitHub Epic + strictly disjoint Sub-Issue roadmap where every milestone has real end-to-end verification (no mocks, no stubs, no theater).
 4. Build it to completion — execute in parallel across isolated worktrees (branch -> PR -> green CI -> merge -> fast-forward main), rotating shifts cleanly before context decays, until verified live. Pause only for logins, MFA, CAPTCHAs, payments, or major pivots.
 ```
@@ -61,24 +61,24 @@ Use `--autonomy ultra-aggro` (`overdrive` gear, `#unlimited` disjoint parallel f
 **Optional Addendum — De-Sandbagging & Hyper-Aggressive Repo Exorcism:**
 
 ```text
-Run an aggressive `/exorcise` audit during Phase 1 before planning new work: push a safe git archive tag, then hunt down and purge legacy overly cautious caps, mock-tautologies, half-wired stubs, and obsolete rules/dogma left behind by prior AI runs so we build only what serves my real vision.
+Run an aggressive [exorcise](slashCommand;exorcise) audit during Phase 1 before planning new work: push a safe git archive tag, then hunt down and purge legacy overly cautious caps, mock-tautologies, half-wired stubs, and obsolete rules/dogma left behind by prior AI runs so we build only what serves my real vision.
 ```
 
 **New Project (Greenfield):**
 
 ```text
 Install and set up Fractalpus (https://github.com/josh-p-dev/Fractalpus) in this repository (`fractalpus install --mode copy`, walk me through `fractalpus init`, and verify `fractalpus doctor` passes).
-Interview me with `/grill-me` to lock my exact vision, architecture, and definition of "done" before writing code.
+Interview me with [grill-me](slashCommand;grill-me) to lock my exact vision, architecture, and definition of "done" before writing code.
 Turn our plan into a strictly disjoint GitHub Epic + Sub-Issue roadmap and build and verify it end-to-end in parallel worktrees (branch -> PR -> green CI -> merge).
 ```
 
 **Daily Launch — One Command:**
 
 ```text
-/fractalpus <what you want to build, fix, or ship>
+[fractalpus](slashCommand;fractalpus) <what you want to build, fix, or ship>
 ```
 
-*Run `/fractalpus` from any normal Antigravity chat to bootstrap a dedicated pinned project lead (`[L0]`) — it checks setup, recovers intent or interviews you if needed, and fans out parallel work.*
+*Run [fractalpus](slashCommand;fractalpus) from any normal Antigravity chat to bootstrap a dedicated pinned project lead (`[L0]`) — it checks setup, recovers intent or interviews you if needed, and fans out parallel work.*
 
 > [!TIP]
 > **For Coding Agents:** Read [`llms.txt`](llms.txt) for the compact machine contract, or [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) for cross-OS setup and config schemas.
@@ -176,22 +176,22 @@ Full details: [`docs/GHOST-HANDS.md`](docs/GHOST-HANDS.md) · [`docs/OSS-SECURIT
 
 We genuinely love hearing how Fractalpus behaves in your real-world repositories — what flew, what snagged, what felt magical, and what we should fix next. Because real projects contain private code, internal names, and secrets, we built **`/fractalpus-feedback`** and **`/submit-feedback`** so sharing actionable feedback is effortless, strictly private by default, and 100% under your control:
 
-1. **Run `/fractalpus-feedback`** — Starts an emergent adaptive interview tailored to your project. You choose the depth, gearing, focus areas, redaction strictness, and whether to include effortless Fractalpus version + OS/system specs. Everything is written locally to `.ops/feedback/` alongside a clear **Redaction Audit** preview (zero external sends!).
+1. **Run [fractalpus-feedback](slashCommand;fractalpus-feedback)** — Starts an emergent adaptive interview tailored to your project. You choose the depth, gearing, focus areas, redaction strictness, and whether to include effortless Fractalpus version + OS/system specs. Everything is written locally to `.ops/feedback/` alongside a clear **Redaction Audit** preview (zero external sends!).
 2. **Review & optionally edit the local draft** — Open the redacted markdown draft in `.ops/feedback/`, verify that zero private IP, PII, tokens, or repo secrets remain, and tweak anything you want.
-3. **Run `/submit-feedback`** — When you are completely happy with the draft, run `/submit-feedback` and type the exact verbatim consent phrase:
+3. **Run [submit-feedback](slashCommand;submit-feedback)** — When you are completely happy with the draft, run [submit-feedback](slashCommand;submit-feedback) and type the exact verbatim consent phrase:
    `I consent to public submission of this feedback.`
    Fractalpus posts your approved draft publicly to `josh-p-dev/Fractalpus` GitHub Discussions (with an automatic labeled GitHub Issue fallback if Discussions are disabled).
 
 **Copy-Paste Downstream L0 Prompt (paste directly into your Fractalpus `[L0]` project chat):**
 
 ```text
-Run `/fractalpus-feedback` in this repository to help improve Fractalpus upstream (`josh-p-dev/Fractalpus`).
+Run [fractalpus-feedback](slashCommand;fractalpus-feedback) in this repository to help improve Fractalpus upstream (`josh-p-dev/Fractalpus`).
 
 1. Fan out an emergent adaptive feedback interview with me — let me choose depth, gearing, focus areas (wins, friction, bugs, feature ideas), and redaction strictness.
 2. Ask for my explicit consent before collecting Fractalpus version, OS, and high-level system specs (CPU/RAM/Python/install mode).
 3. Automatically redact all proprietary IP, private repo names, file paths, usernames, PII, and secrets, and write the draft + Redaction Audit preview locally under `.ops/feedback/` with ZERO external network sends.
 4. Pause and show me the local draft so I can review or edit it myself.
-5. Only when I am ready, hand off to `/submit-feedback` and wait for me to type the exact verbatim consent phrase (`I consent to public submission of this feedback.`) before posting to `josh-p-dev/Fractalpus` GitHub Discussions (or labeled Issue fallback).
+5. Only when I am ready, hand off to [submit-feedback](slashCommand;submit-feedback) and wait for me to type the exact verbatim consent phrase (`I consent to public submission of this feedback.`) before posting to `josh-p-dev/Fractalpus` GitHub Discussions (or labeled Issue fallback).
 ```
 
 ---

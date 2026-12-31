@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import tempfile
 import threading
 from typing import Any, Mapping, Sequence
+
+from fractalpus.fs_atomic import atomic_write_text as _fs_atomic_write_text
 
 # Optional sibling storage_io with clean local stdlib fallback.
 _STORAGE_LOCKS_GUARD = threading.Lock()
@@ -68,22 +69,7 @@ def _fallback_locked_rewrite_jsonl(path: Path, records: Sequence[Mapping[str, An
         json.dumps(dict(rec), sort_keys=True, ensure_ascii=False) + "\n" for rec in records
     )
     with lock:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, target)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        _fs_atomic_write_text(target, payload, encoding="utf-8")
     return target
 
 

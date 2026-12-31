@@ -16,8 +16,11 @@ Honors the Honesty Ladder: missing local telemetry files always report
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
+import shutil
+import subprocess
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -26,10 +29,20 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.rsi.compounding_scorecard import compute_compounding_scorecard
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
 
 SCHEMA_VERSION = "1.0"
 _PYPROJECT_VERSION_RE = re.compile(r'^\s*version\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
+_CARGO_PACKAGE_SECTION_RE = re.compile(
+    r"(?ms)^\[(?:workspace\.)?package\]\s*(.*?)(?=^\[|\Z)"
+)
 _SYSTEM_KEYS = ("s0_blood", "s1_jev", "s2_deepseek_floor", "s2_swarm")
+_GIT_DESCRIBE_TIMEOUT_S = 15.0
 
 
 def _utc_now(now_utc: datetime | None = None) -> datetime:
@@ -402,38 +415,203 @@ def _collect_multiseat(root: Path) -> dict[str, Any]:
     }
 
 
-def _collect_release_version(root: Path) -> dict[str, Any]:
-    pyproject = root / "pyproject.toml"
-    if pyproject.is_file():
-        try:
-            text = pyproject.read_text(encoding="utf-8", errors="replace")
-            match = _PYPROJECT_VERSION_RE.search(text)
-            if match:
-                return {
-                    "status": "ok",
-                    "version": match.group(1),
-                    "source_path": _rel_path(pyproject, root),
-                }
-        except OSError:
-            pass
+def _clean_version(raw: Any) -> str | None:
+    if isinstance(raw, str):
+        val = raw.strip()
+        if val:
+            return val
+    return None
 
-    plugin_json = root / "plugin.json"
+
+def _extract_pyproject_version(path: Path) -> str | None:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if tomllib is not None:
+        with contextlib.suppress(ValueError):
+            data = tomllib.loads(text)
+            if isinstance(data, Mapping):
+                project = data.get("project")
+                if isinstance(project, Mapping):
+                    ver = _clean_version(project.get("version"))
+                    if ver:
+                        return ver
+                tool = data.get("tool")
+                if isinstance(tool, Mapping):
+                    poetry = tool.get("poetry")
+                    if isinstance(poetry, Mapping):
+                        ver = _clean_version(poetry.get("version"))
+                        if ver:
+                            return ver
+    match = _PYPROJECT_VERSION_RE.search(text)
+    if match:
+        return _clean_version(match.group(1))
+    return None
+
+
+def _extract_cargo_version(path: Path) -> str | None:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if tomllib is not None:
+        with contextlib.suppress(ValueError):
+            data = tomllib.loads(text)
+            if isinstance(data, Mapping):
+                pkg = data.get("package")
+                if isinstance(pkg, Mapping):
+                    ver = _clean_version(pkg.get("version"))
+                    if ver:
+                        return ver
+                workspace = data.get("workspace")
+                if isinstance(workspace, Mapping):
+                    ws_pkg = workspace.get("package")
+                    if isinstance(ws_pkg, Mapping):
+                        ver = _clean_version(ws_pkg.get("version"))
+                        if ver:
+                            return ver
+    for section in _CARGO_PACKAGE_SECTION_RE.findall(text):
+        match = _PYPROJECT_VERSION_RE.search(section)
+        if match:
+            return _clean_version(match.group(1))
+    return None
+
+
+def _extract_json_version(path: Path, keys: tuple[str, ...]) -> str | None:
+    data = _read_json(path)
+    if not isinstance(data, Mapping):
+        return None
+    for key in keys:
+        ver = _clean_version(data.get(key))
+        if ver:
+            return ver
+    return None
+
+
+def _extract_git_describe_version(root: Path) -> str | None:
+    if not (root / ".git").exists():
+        return None
+    git_exe = shutil.which("git")
+    if not git_exe:
+        return None
+    try:
+        proc = subprocess.run(
+            [git_exe, "describe", "--tags", "--abbrev=0"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=_GIT_DESCRIBE_TIMEOUT_S,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _clean_version(proc.stdout)
+
+
+def resolve_release_version(root: Path | str) -> dict[str, Any]:
+    """Resolve release version across polyglot manifests or git tags.
+
+    Order:
+    1. ``pyproject.toml``
+    2. ``plugin.json``
+    3. ``package.json``
+    4. ``Cargo.toml``
+    5. ``.ops/fractalpus.lock.json``
+    6. ``.ops/fractalpus.json``
+    7. ``git describe --tags --abbrev=0``
+
+    Returns a graceful non-degrading ``status="ok", version="n/a"`` entry when
+    no version manifest or git tag exists in the repository.
+    """
+    resolved_root = Path(root)
+
+    pyproject = resolved_root / "pyproject.toml"
+    if pyproject.is_file():
+        ver = _extract_pyproject_version(pyproject)
+        if ver:
+            return {
+                "status": "ok",
+                "version": ver,
+                "source_path": _rel_path(pyproject, resolved_root),
+            }
+
+    plugin_json = resolved_root / "plugin.json"
     if plugin_json.is_file():
-        data = _read_json(plugin_json)
-        if isinstance(data, Mapping):
-            ver = data.get("version")
-            if isinstance(ver, str) and ver.strip():
-                return {
-                    "status": "ok",
-                    "version": ver.strip(),
-                    "source_path": _rel_path(plugin_json, root),
-                }
+        ver = _extract_json_version(plugin_json, ("version",))
+        if ver:
+            return {
+                "status": "ok",
+                "version": ver,
+                "source_path": _rel_path(plugin_json, resolved_root),
+            }
+
+    package_json = resolved_root / "package.json"
+    if package_json.is_file():
+        ver = _extract_json_version(package_json, ("version",))
+        if ver:
+            return {
+                "status": "ok",
+                "version": ver,
+                "source_path": _rel_path(package_json, resolved_root),
+            }
+
+    cargo_toml = resolved_root / "Cargo.toml"
+    if cargo_toml.is_file():
+        ver = _extract_cargo_version(cargo_toml)
+        if ver:
+            return {
+                "status": "ok",
+                "version": ver,
+                "source_path": _rel_path(cargo_toml, resolved_root),
+            }
+
+    lock_json = resolved_root / ".ops" / "fractalpus.lock.json"
+    if lock_json.is_file():
+        ver = _extract_json_version(
+            lock_json,
+            ("installed_version", "version", "lock_version", "plugin_version", "release_version"),
+        )
+        if ver:
+            return {
+                "status": "ok",
+                "version": ver,
+                "source_path": _rel_path(lock_json, resolved_root),
+            }
+
+    ops_json = resolved_root / ".ops" / "fractalpus.json"
+    if ops_json.is_file():
+        ver = _extract_json_version(
+            ops_json,
+            ("version", "installed_version", "plugin_version", "release_version"),
+        )
+        if ver:
+            return {
+                "status": "ok",
+                "version": ver,
+                "source_path": _rel_path(ops_json, resolved_root),
+            }
+
+    git_tag = _extract_git_describe_version(resolved_root)
+    if git_tag:
+        return {
+            "status": "ok",
+            "version": git_tag,
+            "source_path": "git:describe",
+        }
 
     return {
-        "status": "unavailable",
-        "version": None,
-        "source_path": "pyproject.toml",
+        "status": "ok",
+        "version": "n/a",
+        "source_path": "n/a",
     }
+
+
+def _collect_release_version(root: Path) -> dict[str, Any]:
+    return resolve_release_version(root)
 
 
 def collect_organism_hud(
@@ -484,9 +662,10 @@ def _badge(status: str) -> str:
 
 def render_organism_hud(snapshot: OrganismHudSnapshot) -> str:
     """Render a compact 1-screen plain-English terminal HUD (<= 20 lines)."""
-    ver = snapshot.release_version.get("version") or "unavailable"
+    ver = snapshot.release_version.get("version") or "n/a"
+    ver_label = ver if ver == "n/a" else f"v{ver}"
     lines = [
-        f"FRACTALPUS LIVING ORGANISM HUD | v{ver} | {snapshot.elapsed_ms:.1f}ms",
+        f"FRACTALPUS LIVING ORGANISM HUD | {ver_label} | {snapshot.elapsed_ms:.1f}ms",
         f"Repo: {snapshot.repo_root} | UTC: {snapshot.generated_utc}",
         "-" * 72,
         f"  1. Organ Activation   {_badge(snapshot.organ_activation_audit['status']):<10} {snapshot.organ_activation_audit['summary']}",
@@ -495,7 +674,7 @@ def render_organism_hud(snapshot: OrganismHudSnapshot) -> str:
         f"  4. 4-System Scorecard {_badge(snapshot.compounding_scorecard['status']):<10} {snapshot.compounding_scorecard['summary']}",
         f"  5. Depot Parity       {_badge(snapshot.depot_parity['status']):<10} {snapshot.depot_parity['summary']}",
         f"  6. Multiseat          {_badge(snapshot.multiseat['status']):<10} {snapshot.multiseat['summary']}",
-        f"  7. Release Version    {_badge(snapshot.release_version['status']):<10} v{ver} ({snapshot.release_version['source_path']})",
+        f"  7. Release Version    {_badge(snapshot.release_version['status']):<10} {ver_label} ({snapshot.release_version['source_path']})",
         "-" * 72,
     ]
     return "\n".join(lines)

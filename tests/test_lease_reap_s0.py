@@ -152,3 +152,21 @@ def test_native_vs_python_parity() -> None:
     assert native_resp["keep_count"] == py_resp["keep_count"]
     assert native_resp["reap"] == py_resp["reap"]
     assert native_resp["keep"] == py_resp["keep"]
+
+
+def test_desktop_pool_live_reexport_entrypoint() -> None:
+    from fractalpus.desktop_pool import (
+        classify_lease_reason as pool_classify,
+    )
+    from fractalpus.desktop_pool import (
+        reap_leases as pool_reap,
+    )
+
+    sample = _sample_leases()
+    assert pool_classify(sample[0], 1000) == "active"
+    assert pool_classify(sample[1], 1000) == "ttl_expired"
+    resp = pool_reap(1000, sample, force_python=True)
+    assert resp["ok"] is True
+    assert resp["keep_count"] == 1
+    assert resp["reap_count"] == 4
+

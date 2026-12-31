@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from fractalpus.desktop_pool.native_lease_reap_bridge import (
+    classify_lease_reason,
+    find_lease_reap_binary,
+    reap_leases,
+    reap_leases_python,
+)
 from fractalpus.desktop_pool.seat_scheduler import (
     DESKTOP_1_FORBIDDEN_INDEX,
     FIRST_ISOLATED_DESKTOP_INDEX,
@@ -18,4 +24,8 @@ __all__ = [
     "SeatAcquireResult",
     "SeatLease",
     "SeatPoolScheduler",
+    "classify_lease_reason",
+    "find_lease_reap_binary",
+    "reap_leases",
+    "reap_leases_python",
 ]

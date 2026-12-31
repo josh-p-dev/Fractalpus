@@ -9,18 +9,26 @@ from typing import Any
 
 from fractalpus.bus import BusCommandSpec, resolve_org_bus
 from fractalpus.bus.worktree_pool import (
+    bind_shift_card_worktree,
     build_shared_cargo_env,
+    find_reparse_points,
+    is_reparse_point,
     resolve_shared_cargo_target_dir,
+    unlink_reparse_points,
 )
 
 __all__ = [
     "BUS_COMMAND_SPEC",
     "audit_worktrees",
+    "bind_shift_card_worktree",
     "build_shared_cargo_env",
     "classify_worktrees",
     "cmd_audit_worktrees",
+    "find_reparse_points",
+    "is_reparse_point",
     "register_worktree_commands",
     "resolve_shared_cargo_target_dir",
+    "unlink_reparse_points",
 ]
 
 
@@ -247,6 +255,9 @@ def audit_worktrees(
             wt_path = pathlib.Path(str(wt["path"]))
             if ob._norm_resolved_path(wt_path) == main_norm:
                 continue
+            # Safely unlink any Windows NTFS ReparsePoint junctions / symlinks inside
+            # the worktree BEFORE calling `git worktree remove` so targets are never wiped.
+            unlink_reparse_points(wt_path)
             # Strictly `git worktree remove` without `--force` (never rm -rf / shutil.rmtree).
             if run_cmd is None and ob.worktree_ops is not None:
                 wt_res = ob.worktree_ops.remove_worktree_safe(

@@ -210,6 +210,31 @@ def register_parser(subparsers: Any) -> Any:
     )
     p_pcp.set_defaults(func=_cmd_pcp)
 
+    # telemetry
+    p_tel = prompt_sub.add_parser(
+        "telemetry",
+        help="Show zero-leak Prompt Vault usage and /pcp compounding telemetry.",
+    )
+    p_tel.add_argument(
+        "--repo",
+        "--repo-root",
+        dest="repo_root",
+        default=".",
+        help="Repository root directory",
+    )
+    p_tel.add_argument(
+        "--global-dir",
+        default=None,
+        help="Override global prompt vault directory",
+    )
+    p_tel.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Emit structured JSON output",
+    )
+    p_tel.set_defaults(func=_cmd_telemetry)
+
     parser.set_defaults(func=cmd_prompt)
     return parser
 
@@ -220,7 +245,7 @@ def cmd_prompt(args: Any) -> int:
     if handler is not None and handler is not cmd_prompt:
         return int(handler(args))
     print(
-        "Usage: fractalpus prompt {list,save,show,get,delete,import,resolve,pcp} ... "
+        "Usage: fractalpus prompt {list,save,show,get,delete,import,resolve,pcp,telemetry} ... "
         "(chat shortcuts: [pp](slashCommand;pp), [pcp](slashCommand;pcp))"
     )
     return 1
@@ -591,6 +616,23 @@ def _cmd_pcp(args: Any) -> int:
         return 0
 
     return 1
+
+
+def _cmd_telemetry(args: Any) -> int:
+    from fractalpus.prompts.vault_telemetry import (
+        collect_vault_telemetry,
+        render_vault_telemetry_summary,
+    )
+
+    repo_root = Path(getattr(args, "repo_root", ".") or ".").resolve()
+    raw_global = getattr(args, "global_dir", None)
+    global_dir = Path(raw_global).expanduser().resolve() if raw_global else None
+    report = collect_vault_telemetry(repo_root=repo_root, global_dir=global_dir)
+    if getattr(args, "json_output", False):
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        print(render_vault_telemetry_summary(report))
+    return 0
 
 
 COMMAND_SPEC = CommandSpec(

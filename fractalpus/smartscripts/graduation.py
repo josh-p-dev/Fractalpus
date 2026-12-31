@@ -562,6 +562,41 @@ def _try_jev_shadow_verify(
         return False, None
 
 
+def _parse_non_negative_int(value: Any, name: str) -> tuple[int, str | None]:
+    """Fail-closed parser for non-negative integer metrics (rejects bool/float/NaN/negative)."""
+    if value is None:
+        return 0, None
+    if isinstance(value, bool):
+        return 0, f"invalid_{name}:bool_rejected"
+    if isinstance(value, int):
+        if value < 0:
+            return 0, f"invalid_{name}:negative({value})"
+        return value, None
+    return 0, f"invalid_{name}:expected_int_got_{type(value).__name__}"
+
+
+def _parse_finite_float(
+    value: Any,
+    name: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> tuple[float, str | None]:
+    """Fail-closed parser for finite numeric metrics (rejects bool/NaN/Inf/out-of-range)."""
+    if value is None:
+        return 0.0, None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0, f"invalid_{name}:expected_number_got_{type(value).__name__}"
+    num = float(value)
+    if not math.isfinite(num):
+        return 0.0, f"invalid_{name}:non_finite({value!r})"
+    if min_value is not None and num < min_value:
+        return 0.0, f"invalid_{name}:below_min({num}<{min_value})"
+    if max_value is not None and num > max_value:
+        return 0.0, f"invalid_{name}:above_max({num}>{max_value})"
+    return num, None
+
+
 def check_skill_shadowing(
     candidate_id: str,
     candidate_description: str,
@@ -582,6 +617,11 @@ def check_skill_shadowing(
     When ``use_jev=True``, attempts optional semantic verification and fails
     closed to the deterministic lexical result if Jev is unavailable.
     """
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+        raise ValueError(f"threshold must be a finite number in [0.0, 1.0], got {threshold!r}")
+    threshold_f = float(threshold)
+    if not math.isfinite(threshold_f) or not (0.0 <= threshold_f <= 1.0):
+        raise ValueError(f"threshold must be a finite number in [0.0, 1.0], got {threshold!r}")
     skills = _load_existing_skills(existing_skills)
     cand_id = str(candidate_id or "").strip()
     cand_desc = str(candidate_description or "").strip()
@@ -889,11 +929,27 @@ def prepare_graduation(
             "receipts": {},
         }
 
-    live_pass_count = int(meta.get("live_pass_count", 0) or 0)
-    distinct_sessions = int(meta.get("distinct_sessions", 0) or 0)
-    pass_rate = float(meta.get("pass_rate", 0.0) or 0.0)
-    consecutive_failures = int(meta.get("consecutive_failures", 0) or 0)
-    tokens_saved_est = float(meta.get("tokens_saved_est", 0.0) or 0.0)
+    live_pass_count, err = _parse_non_negative_int(meta.get("live_pass_count"), "live_pass_count")
+    if err:
+        blocking_reasons.append(err)
+    distinct_sessions, err = _parse_non_negative_int(meta.get("distinct_sessions"), "distinct_sessions")
+    if err:
+        blocking_reasons.append(err)
+    pass_rate, err = _parse_finite_float(
+        meta.get("pass_rate"), "pass_rate", min_value=0.0, max_value=1.0
+    )
+    if err:
+        blocking_reasons.append(err)
+    consecutive_failures, err = _parse_non_negative_int(
+        meta.get("consecutive_failures"), "consecutive_failures"
+    )
+    if err:
+        blocking_reasons.append(err)
+    tokens_saved_est, err = _parse_finite_float(
+        meta.get("tokens_saved_est"), "tokens_saved_est", min_value=0.0
+    )
+    if err:
+        blocking_reasons.append(err)
 
     if live_pass_count < GRAD_MIN_LIVE_PASSES:
         blocking_reasons.append(f"live_pass_count={live_pass_count} < {GRAD_MIN_LIVE_PASSES}")
@@ -1048,8 +1104,19 @@ def validate_pre_candidate_contract_freeze(contract: Mapping[str, Any]) -> dict[
 
 
 def select_winner_incumbent_tiebreak(incumbent_score: float, candidate_score: float) -> str:
-    """Strict incumbent-wins-on-tie selector."""
-    return "candidate" if candidate_score > incumbent_score else "incumbent"
+    """Strict incumbent-wins-on-tie selector (fails closed to incumbent on non-finite/bool)."""
+    if (
+        isinstance(incumbent_score, bool)
+        or isinstance(candidate_score, bool)
+        or not isinstance(incumbent_score, (int, float))
+        or not isinstance(candidate_score, (int, float))
+    ):
+        return "incumbent"
+    inc = float(incumbent_score)
+    cand = float(candidate_score)
+    if not (math.isfinite(inc) and math.isfinite(cand)):
+        return "incumbent"
+    return "candidate" if cand > inc else "incumbent"
 
 
 def _flip_polarity(text: str) -> tuple[str, bool]:

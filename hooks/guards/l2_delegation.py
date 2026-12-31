@@ -63,6 +63,22 @@ _SNIPER_CLOSEOUT_BASENAMES: frozenset[str] = frozenset({
 })
 _L2_RUNTIME_BRIEF_SUFFIX = "_brief.md"
 _RUNTIME_DOC_EXTENSIONS: frozenset[str] = frozenset({".md", ".json", ".txt", ".yaml", ".yml"})
+
+
+def _collect_declared_sniper_scope(
+    payload: dict[str, Any],
+    ws_root: Path,
+    sniper_files: list[str],
+) -> list[str]:
+    card = _resolve_shift_card_dict(payload, ws_root)
+    raw_globs = payload.get("owned_globs")
+    if not isinstance(raw_globs, list) and isinstance(card, dict):
+        raw_globs = card.get("owned_globs")
+    declared_scope: list[str] = list(sniper_files)
+    for g in raw_globs or []:
+        if isinstance(g, str) and g.strip() and g.strip() not in declared_scope:
+            declared_scope.append(g.strip())
+    return declared_scope
 _RUNTIME_RUN_EXTENSIONS: frozenset[str] = frozenset({".md", ".json", ".jsonl", ".txt", ".yaml", ".yml"})
 _RUNTIME_LEASE_EXTENSIONS: frozenset[str] = frozenset({".claim", ".json", ".lock"})
 
@@ -957,18 +973,23 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                         l2_product_target_pairs.append((target, norm_target))
                 if not l2_product_target_pairs:
                     return _allow_response(harness)
-                if not l2_sniper_files:
+                l2_declared_scope = _collect_declared_sniper_scope(payload, ws_root, l2_sniper_files)
+                if not l2_declared_scope:
                     return _deny_response(
                         f"HARD BLOCK: Sniper L2 edit '{l2_product_target_pairs[0][1]}' denied "
-                        "(missing/empty declared sniper_files).",
+                        "(missing/empty declared sniper_files/owned_globs).",
                         harness,
                     )
                 for raw_target, norm_target in l2_product_target_pairs:
                     if not _is_target_in_declared_sniper_files(
-                        raw_target, l2_sniper_files, ws_root, payload=payload
+                        raw_target,
+                        l2_declared_scope,
+                        ws_root,
+                        payload=payload,
+                        allow_globs=True,
                     ):
                         return _deny_response(
-                            f"HARD BLOCK: Sniper L2 edit '{norm_target}' is not in declared sniper_files.",
+                            f"HARD BLOCK: Sniper L2 edit '{norm_target}' is not in declared sniper_files/owned_globs.",
                             harness,
                         )
 
@@ -1106,14 +1127,7 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                         l3_sniper_target_pairs.append((target, norm_target))
                 if not l3_sniper_target_pairs:
                     return _allow_response(harness)
-                card = _resolve_shift_card_dict(payload, ws_root)
-                raw_globs = payload.get("owned_globs")
-                if not isinstance(raw_globs, list) and isinstance(card, dict):
-                    raw_globs = card.get("owned_globs")
-                declared_scope: list[str] = list(l3_sniper_files)
-                for g in raw_globs or []:
-                    if isinstance(g, str) and g.strip() and g.strip() not in declared_scope:
-                        declared_scope.append(g.strip())
+                declared_scope = _collect_declared_sniper_scope(payload, ws_root, l3_sniper_files)
                 if not declared_scope:
                     return _deny_response(
                         f"HARD BLOCK: Direct L3 sniper edit '{l3_sniper_target_pairs[0][1]}' denied "
@@ -1223,18 +1237,23 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                     if not sniper_product_pairs:
                         return _allow_response(harness)
                     sniper_product_targets = [norm for _, norm in sniper_product_pairs]
-                    if not sniper_files:
+                    declared_scope = _collect_declared_sniper_scope(payload, ws_root, sniper_files)
+                    if not declared_scope:
                         return _deny_response(
                             f"HARD BLOCK: Sniper L2 edit '{sniper_product_targets[0]}' denied "
-                            "(missing/empty declared sniper_files).",
+                            "(missing/empty declared sniper_files/owned_globs).",
                             harness,
                         )
                     for raw_target, norm_target in sniper_product_pairs:
                         if not _is_target_in_declared_sniper_files(
-                            raw_target, sniper_files, ws_root, payload=payload
+                            raw_target,
+                            declared_scope,
+                            ws_root,
+                            payload=payload,
+                            allow_globs=True,
                         ):
                             return _deny_response(
-                                f"HARD BLOCK: Sniper L2 edit '{norm_target}' is not in declared sniper_files.",
+                                f"HARD BLOCK: Sniper L2 edit '{norm_target}' is not in declared sniper_files/owned_globs.",
                                 harness,
                             )
                     effective_cap = sniper_max_files

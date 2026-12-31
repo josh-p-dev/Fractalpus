@@ -74,7 +74,9 @@ from fractalpus.routing.thompson_bandit import (
 logger = logging.getLogger(__name__)
 
 PROMPT_CACHE_SCHEMA_VERSION: str = "1.0"
-MODEL_SLUG_DEEPSEEK_FLOOR: str = "deepseek/deepseek-v4.1-flash-1214:floor"
+MODEL_SLUG_DEEPSEEK_FLOOR: str = str(
+    getattr(_config_loader, "MODEL_SLUG_DEEPSEEK_FLOOR", "deepseek/deepseek-v4.1-flash-1214:floor")
+)
 
 
 @dataclass(frozen=True)
@@ -499,6 +501,22 @@ class CanonicalRouter:
         self.s1_advisor: SemanticRouteAdvisor | None = s1_advisor
         self._trust_store: dict[str, WarningTrustState] | None = trust_store
         self.prompt_cache: DistilledPromptCache = prompt_cache or DistilledPromptCache()
+        self._route_counts: dict[str, int] = {
+            "total": 0,
+            "s0": 0,
+            "s1": 0,
+            "s2": 0,
+            "fallback": 0,
+        }
+
+    def routing_metrics(self) -> dict[str, Any]:
+        """Return live Triad S0/S1/S2 engagement and fallback ratio metrics."""
+        total = self._route_counts["total"]
+        fallback = self._route_counts["fallback"]
+        return {
+            **self._route_counts,
+            "fallback_ratio": (fallback / total) if total > 0 else 0.0,
+        }
 
     def route(self, request: CanonicalRouteRequest) -> CanonicalRouteResult:
         """Route *request* sequentially through S0 -> S1 -> S2."""
@@ -528,6 +546,14 @@ class CanonicalRouter:
         s1_advisor_used = decision.intelligence_source == "semantic_advisor"
         if s1_advisor_used:
             layers.append("S1")
+
+        self._route_counts["total"] += 1
+        self._route_counts["s0"] += 1
+        if s1_advisor_used:
+            self._route_counts["s1"] += 1
+        elif active_advisor is not None:
+            self._route_counts["fallback"] += 1
+        self._route_counts["s2"] += 1
 
         role = (
             str(request.role).strip()

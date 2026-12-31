@@ -46,20 +46,50 @@ def find_tile_cohere_binary() -> str | None:
     return None
 
 
-def _classify_tile_reason(tile_epoch: int, digest: str, current_epoch: int) -> str:
+def _classify_tile_reason(
+    tile_epoch: int,
+    digest: str,
+    current_epoch: int,
+    tile_bounds: tuple[float, float, float, float] | None = None,
+    expected_bounds: tuple[float, float, float, float] | None = None,
+) -> str:
     if tile_epoch > current_epoch:
         return "future_epoch"
     if tile_epoch < current_epoch:
         return "stale_epoch"
     if not digest:
         return "missing_digest"
+    if (
+        expected_bounds is not None
+        and tile_bounds is not None
+        and tile_bounds != expected_bounds
+    ):
+        return "geometry_resized"
     return "coherent"
+
+
+def _normalize_bounds(raw: Any) -> tuple[float, float, float, float] | None:
+    if not isinstance(raw, dict):
+        return None
+    keys = ("x1", "y1", "x2", "y2")
+    vals: list[float] = []
+    for k in keys:
+        v = raw.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        fv = float(v)
+        if fv == 0.0:
+            fv = 0.0
+        vals.append(fv)
+    return (vals[0], vals[1], vals[2], vals[3])
 
 
 def _check_coherence_python(
     current_epoch: int,
     previous_epoch: int,
     tiles: Sequence[dict[str, Any]],
+    *,
+    expected_bounds: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]:
     epoch_monotonic = current_epoch >= previous_epoch
     coherent_tiles: list[str] = []
@@ -69,7 +99,14 @@ def _check_coherence_python(
         tile_key = str(entry.get("tile_key", ""))
         tile_epoch = int(entry.get("tile_epoch", -1))
         digest = str(entry.get("digest", ""))
-        reason = _classify_tile_reason(tile_epoch, digest, current_epoch)
+        tile_bounds = _normalize_bounds(entry.get("bounds"))
+        reason = _classify_tile_reason(
+            tile_epoch,
+            digest,
+            current_epoch,
+            tile_bounds=tile_bounds,
+            expected_bounds=expected_bounds,
+        )
         if reason == "coherent":
             coherent_tiles.append(tile_key)
         else:
@@ -88,6 +125,8 @@ def _check_coherence_python(
         verdict = "coherent"
     elif not epoch_monotonic:
         verdict = "epoch_regression"
+    elif stale_tiles and all(t["reason"] == "geometry_resized" for t in stale_tiles):
+        verdict = "geometry_resized"
     else:
         verdict = "stale_tiles"
 
@@ -138,6 +177,7 @@ def check_tile_coherence(
     tiles: Sequence[dict[str, Any]] | None,
     *,
     prefer_blood: bool = True,
+    expected_bounds: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Check dirty-tile cache coherence and monotonic epoch ordering.
 
@@ -184,24 +224,31 @@ def check_tile_coherence(
                 "engine": ENGINE_NAME,
                 "error": "INVALID_INPUT: tile_epoch must be an integer",
             }
-        normalized_tiles.append(
-            {
-                "tile_key": str(item.get("tile_key", "")),
-                "tile_epoch": tile_epoch,
-                "digest": str(item.get("digest", "")),
-            }
-        )
+        normalized_entry: dict[str, Any] = {
+            "tile_key": str(item.get("tile_key", "")),
+            "tile_epoch": tile_epoch,
+            "digest": str(item.get("digest", "")),
+        }
+        if "bounds" in item and isinstance(item["bounds"], dict):
+            normalized_entry["bounds"] = item["bounds"]
+        normalized_tiles.append(normalized_entry)
 
+    norm_expected = _normalize_bounds(expected_bounds) if expected_bounds is not None else None
     payload: dict[str, Any] = {
         "current_epoch": current_epoch,
         "previous_epoch": previous_epoch,
         "tiles": normalized_tiles,
     }
-    if prefer_blood:
+    if prefer_blood and norm_expected is None:
         binary = find_tile_cohere_binary()
         if binary is not None:
             result = _invoke_binary(binary, payload)
             if result is not None:
                 return result
 
-    return _check_coherence_python(current_epoch, previous_epoch, normalized_tiles)
+    return _check_coherence_python(
+        current_epoch,
+        previous_epoch,
+        normalized_tiles,
+        expected_bounds=norm_expected,
+    )

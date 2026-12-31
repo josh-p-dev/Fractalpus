@@ -20,9 +20,21 @@ SHADOW_SUFFIX = ".prev_known_good"
 _VALID_CHECKPOINT_MODES = frozenset({"PASSIVE", "FULL", "RESTART", "TRUNCATE"})
 
 
+def _validate_target_path(path: str | Path, *, label: str = "path") -> Path:
+    """Validate and normalize a target file/directory path, failing closed on empty/NUL inputs."""
+    if not isinstance(path, (str, Path)):
+        raise TypeError(f"Invalid {label}: expected str or Path, got {type(path).__name__}")
+    raw = str(path)
+    if not raw or not raw.strip():
+        raise ValueError(f"Invalid {label}: path must not be empty or whitespace")
+    if "\x00" in raw:
+        raise ValueError(f"Invalid {label}: path must not contain NUL bytes")
+    return Path(raw)
+
+
 def get_shadow_path(path: str | Path) -> Path:
     """Return the known-good shadow path for a given file path."""
-    p = Path(path)
+    p = _validate_target_path(path, label="shadow target path")
     return p.with_name(p.name + SHADOW_SUFFIX)
 
 
@@ -55,7 +67,12 @@ def flush_dir_durable(dir_path: Path) -> None:
 
 def is_nul_corrupted(path: str | Path) -> tuple[bool, str]:
     """Detect zero-filled or embedded-NUL corruption in a file."""
-    p = Path(path)
+    if not isinstance(path, (str, Path)):
+        return (False, "ok")
+    raw = str(path)
+    if not raw or not raw.strip() or "\x00" in raw:
+        return (False, "ok")
+    p = Path(raw)
     if not p.is_file():
         return (False, "ok")
     try:
@@ -89,6 +106,10 @@ def _serialize_payload(path: Path, payload: Any) -> bytes:
 
 def _write_bytes_atomic(target: Path, data: bytes) -> None:
     """Durably write bytes to target via temp-file + fsync + atomic replace."""
+    if not target.name or target.name in {".", ".."}:
+        raise ValueError(f"Invalid atomic write target path: {str(target)!r}")
+    if target.is_dir():
+        raise IsADirectoryError(f"Atomic write target is a directory: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -120,7 +141,7 @@ def atomic_write_durable(
     backup_prev: bool = True,
 ) -> dict[str, Any]:
     """Atomically and durably write payload to path, maintaining a known-good shadow."""
-    p = Path(path)
+    p = _validate_target_path(path, label="atomic write path")
     data = _serialize_payload(p, payload)
     shadow = get_shadow_path(p)
     shadow_updated = False
@@ -179,7 +200,11 @@ def checkpoint_sqlite_wal(
     mode: str = "TRUNCATE",
 ) -> dict[str, Any]:
     """Run a validated SQLite WAL checkpoint and return frame counts."""
-    normalized = mode.upper()
+    if not isinstance(mode, str) or not mode.strip():
+        raise ValueError(
+            f"Invalid WAL checkpoint mode {mode!r}; expected one of {sorted(_VALID_CHECKPOINT_MODES)}"
+        )
+    normalized = mode.strip().upper()
     if normalized not in _VALID_CHECKPOINT_MODES:
         raise ValueError(
             f"Invalid WAL checkpoint mode {mode!r}; expected one of {sorted(_VALID_CHECKPOINT_MODES)}"

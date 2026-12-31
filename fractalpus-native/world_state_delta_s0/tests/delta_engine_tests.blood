@@ -127,3 +127,132 @@ test "merkle root, upsert, and verify parity" {
         assert(up.seat_count == 2u64)
     }
 }
+
+test "diff_tiles unchanged-frame zero-delta fast path and empty" {
+    provide { std.sys.Host } {
+        let empty_tiles: Vec<TileHashInput> = []
+        let empty_resp = diff_tiles(empty_tiles.view_of(), empty_tiles.view_of())
+        assert(empty_resp.ok)
+        assert(empty_resp.total_tiles == 0u64)
+        assert(empty_resp.dirty_count == 0u64)
+        assert(empty_resp.unchanged_count == 0u64)
+        assert(empty_resp.dirty_tiles.len() == 0u64)
+        assert(empty_resp.removed_tiles.len() == 0u64)
+        assert(empty_resp.delta_hash == fnv1a_64_hex("dirty:|removed:"))
+
+        let frame: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "t0", hash: "h0" }
+            TileHashInput { tile_id: "t1", hash: "h1" }
+            TileHashInput { tile_id: "t2", hash: "h2" }
+        ]
+        let same = diff_tiles(frame.view_of(), frame.view_of())
+        assert(same.ok)
+        assert(same.total_tiles == 3u64)
+        assert(same.unchanged_count == 3u64)
+        assert(same.dirty_count == 0u64)
+        assert(same.dirty_tiles.len() == 0u64)
+        assert(same.removed_tiles.len() == 0u64)
+        assert(same.delta_hash == fnv1a_64_hex("dirty:|removed:"))
+    }
+}
+
+test "frame_delta_lookup boundary epochs and precedence" {
+    provide { std.sys.Host } {
+        let entries: Vec<FrameDeltaEntry> = [
+            FrameDeltaEntry {
+                content_key: "k1"
+                dirty_hash: "d1"
+                payload_json: "{\"v\":1}"
+                updated_at_ms: 1000u64
+                ttl_ms: 500u64
+            }
+            FrameDeltaEntry {
+                content_key: "k_immortal"
+                dirty_hash: "d0"
+                payload_json: "{\"v\":0}"
+                updated_at_ms: 1000u64
+                ttl_ms: 0u64
+            }
+        ]
+        // Clock before updated_at_ms clamps age_ms to 0
+        let before = frame_delta_lookup(entries.view_of(), "k1", "d1", 900u64)
+        assert(before.ok && before.hit && before.status == "hit" && before.age_ms == 0u64)
+
+        // Exact epoch start
+        let at_start = frame_delta_lookup(entries.view_of(), "k1", "d1", 1000u64)
+        assert(at_start.ok && at_start.hit && at_start.status == "hit" && at_start.age_ms == 0u64)
+
+        // One ms before expiry
+        let just_valid = frame_delta_lookup(entries.view_of(), "k1", "d1", 1499u64)
+        assert(just_valid.ok && just_valid.hit && just_valid.status == "hit" && just_valid.age_ms == 499u64)
+
+        // Exact expiry boundary
+        let at_expiry = frame_delta_lookup(entries.view_of(), "k1", "d1", 1500u64)
+        assert(at_expiry.ok && !at_expiry.hit && at_expiry.status == "expired" && at_expiry.age_ms == 500u64)
+
+        // Stale dirty_hash takes precedence over expiry
+        let stale_and_exp = frame_delta_lookup(entries.view_of(), "k1", "d_wrong", 2000u64)
+        assert(stale_and_exp.ok && !stale_and_exp.hit && stale_and_exp.status == "stale_dirty_hash")
+
+        // ttl_ms == 0 never expires
+        let immortal = frame_delta_lookup(entries.view_of(), "k_immortal", "d0", 999999u64)
+        assert(immortal.ok && immortal.hit && immortal.status == "hit" && immortal.age_ms == 998999u64)
+    }
+}
+
+test "upsert compaction no-op, replace_tiles removal, and invalid proof" {
+    provide { std.sys.Host } {
+        let seats: Vec<SeatInput> = [
+            SeatInput {
+                seat_id: "seat-1"
+                uia_hash: "u1"
+                vision_hash: "v1"
+                tiles: [
+                    TileHashInput { tile_id: "t0", hash: "h0" }
+                    TileHashInput { tile_id: "t1", hash: "h1" }
+                ]
+            }
+        ]
+        // No-op upsert compaction
+        let noop = upsert_seat(
+            seats.view_of(),
+            "seat-1",
+            "u1",
+            "v1",
+            [
+                TileHashInput { tile_id: "t0", hash: "h0" }
+                TileHashInput { tile_id: "t1", hash: "h1" }
+            ],
+            false,
+        )
+        assert(noop.ok && !noop.changed && !noop.root_changed)
+        assert(noop.dirty_tile_count == 0u64)
+        assert(noop.prev_root_hash == noop.root_hash)
+
+        // replace_tiles removing t1 counts as 1 dirty tile
+        let replaced = upsert_seat(
+            seats.view_of(),
+            "seat-1",
+            "u1",
+            "v1",
+            [TileHashInput { tile_id: "t0", hash: "h0" }],
+            true,
+        )
+        assert(replaced.ok && replaced.changed && replaced.root_changed)
+        assert(replaced.dirty_tile_count == 1u64)
+
+        // Odd-leaf (3 leaves) Merkle root & invalid proof
+        let l0 = fnv1a_64_hex("leaf0")
+        let l1 = fnv1a_64_hex("leaf1")
+        let l2 = fnv1a_64_hex("leaf2")
+        let leaves3: Vec<str> = [l0.clone(), l1.clone(), l2.clone()]
+        let root3 = compute_merkle_root_from_leaves(leaves3.view_of())
+        let p01 = fnv1a_64_hex("node:${l0}:${l1}")
+        let p22 = fnv1a_64_hex("node:${l2}:${l2}")
+        assert(root3 == fnv1a_64_hex("node:${p01}:${p22}"))
+
+        let bad_proof: Vec<ProofStep> = [ProofStep { side: "right", hash: "0000000000000000" }]
+        let bad_v = verify_proof(l0, bad_proof.view_of(), root3)
+        assert(bad_v.ok && !bad_v.valid)
+    }
+}

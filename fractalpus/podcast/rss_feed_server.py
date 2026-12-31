@@ -17,7 +17,7 @@ import threading
 import wave
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from email.utils import format_datetime
+from email.utils import format_datetime, parsedate_to_datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,6 +41,11 @@ DEFAULT_FEED_GENERATOR = "Fractalpus Private Local Feed"
 
 _RANGE_HEADER_RE = re.compile(r"^bytes=(\d*)-(\d*)$", re.IGNORECASE)
 _STREAM_CHUNK_BYTES = 65536
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_WIN_DRIVE_BACKSLASH_RE = re.compile(r"[A-Za-z]:\\(?:[^\s\"'<>|]+\\)*[^\s\"'<>|]*")
+_WIN_DRIVE_SLASH_RE = re.compile(r"[A-Za-z]:/(?:[^\s\"'<>|]+/)*[^\s\"'<>|]*")
+_POSIX_HOME_RE = re.compile(r"/(?:Users|home)/[^\s\"'<>|]+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,15 +68,47 @@ def _is_hidden_rel_path(rel_path: Path) -> bool:
     return any(part.startswith(".") for part in rel_path.parts)
 
 
+def _validate_loopback_host(host: str) -> str:
+    """Enforce strict localhost-only binding; reject non-loopback hosts."""
+    cleaned = str(host).strip().lower()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if cleaned not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            f"Non-loopback bind host rejected (localhost only): {host!r}"
+        )
+    return cleaned
+
+
+def _sanitize_xml_text(value: str) -> str:
+    """Strip illegal XML 1.0 control characters."""
+    return _XML_ILLEGAL_CTRL_RE.sub("", value)
+
+
+def _strip_host_paths(value: str) -> str:
+    """Strip machine-local host paths (Windows drives, Unix/macOS home dirs)."""
+    sanitized = _WIN_DRIVE_BACKSLASH_RE.sub("[local-path]", value)
+    sanitized = _WIN_DRIVE_SLASH_RE.sub("[local-path]", sanitized)
+    return _POSIX_HOME_RE.sub("[local-path]", sanitized)
+
+
+def _sanitize_feed_text(value: str) -> str:
+    """Strip illegal XML 1.0 control characters and machine-local host paths."""
+    return _sanitize_xml_text(_strip_host_paths(value))
+
+
 def _rfc2822_from_timestamp(ts: float) -> str:
     return format_datetime(datetime.fromtimestamp(ts, tz=timezone.utc), usegmt=True)
 
 
 def _coerce_pub_date(raw: Any, fallback_mtime: float) -> str:
-    if isinstance(raw, (int, float)):
-        return _rfc2822_from_timestamp(float(raw))
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        try:
+            return _rfc2822_from_timestamp(float(raw))
+        except (OSError, OverflowError, ValueError):
+            return _rfc2822_from_timestamp(fallback_mtime)
     if isinstance(raw, str) and raw.strip():
-        text = raw.strip()
+        text = _sanitize_xml_text(raw).strip()
         try:
             iso_candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
             dt = datetime.fromisoformat(iso_candidate)
@@ -79,7 +116,14 @@ def _coerce_pub_date(raw: Any, fallback_mtime: float) -> str:
                 dt = dt.replace(tzinfo=timezone.utc)
             return format_datetime(dt.astimezone(timezone.utc), usegmt=True)
         except ValueError:
-            return text
+            pass
+        try:
+            dt = parsedate_to_datetime(text)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return format_datetime(dt.astimezone(timezone.utc), usegmt=True)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return _rfc2822_from_timestamp(fallback_mtime)
     return _rfc2822_from_timestamp(fallback_mtime)
 
 
@@ -230,27 +274,32 @@ def build_rss_feed_xml(
     rss = ET.Element("rss", {"version": "2.0"})
     channel = ET.SubElement(rss, "channel")
 
-    ET.SubElement(channel, "title").text = title
+    clean_title = _sanitize_feed_text(title)
+    clean_description = _sanitize_feed_text(description)
+    clean_language = _sanitize_xml_text(language)
+    ET.SubElement(channel, "title").text = clean_title
     ET.SubElement(channel, "link").text = f"{clean_base}/feed.xml"
-    ET.SubElement(channel, "description").text = description
-    ET.SubElement(channel, "language").text = language
+    ET.SubElement(channel, "description").text = clean_description
+    ET.SubElement(channel, "language").text = clean_language
     last_build = (
-        episodes[0].pub_date
+        _coerce_pub_date(episodes[0].pub_date, episodes[0].mtime)
         if episodes
         else format_datetime(datetime.now(timezone.utc), usegmt=True)
     )
     ET.SubElement(channel, "lastBuildDate").text = last_build
     ET.SubElement(channel, "generator").text = DEFAULT_FEED_GENERATOR
-    ET.SubElement(channel, f"{{{ITUNES_NS}}}summary").text = description
+    ET.SubElement(channel, f"{{{ITUNES_NS}}}summary").text = clean_description
     ET.SubElement(channel, f"{{{ITUNES_NS}}}explicit").text = "false"
 
     for ep in episodes:
         item = ET.SubElement(channel, "item")
-        ET.SubElement(item, "title").text = ep.title
-        ET.SubElement(item, "description").text = ep.description
-        ET.SubElement(item, "pubDate").text = ep.pub_date
+        ep_title = _sanitize_feed_text(ep.title)
+        ep_description = _sanitize_feed_text(ep.description)
+        ET.SubElement(item, "title").text = ep_title
+        ET.SubElement(item, "description").text = ep_description
+        ET.SubElement(item, "pubDate").text = _coerce_pub_date(ep.pub_date, ep.mtime)
         guid_el = ET.SubElement(item, "guid", {"isPermaLink": "false"})
-        guid_el.text = ep.guid
+        guid_el.text = _sanitize_xml_text(ep.guid)
 
         quoted_rel = quote(ep.rel_path, safe="/")
         enclosure_url = f"{clean_base}/episodes/{quoted_rel}"
@@ -263,7 +312,7 @@ def build_rss_feed_xml(
                 "type": ep.mime_type,
             },
         )
-        ET.SubElement(item, f"{{{ITUNES_NS}}}summary").text = ep.description
+        ET.SubElement(item, f"{{{ITUNES_NS}}}summary").text = ep_description
         if ep.duration_seconds is not None:
             ET.SubElement(item, f"{{{ITUNES_NS}}}duration").text = _format_itunes_duration(
                 ep.duration_seconds
@@ -546,18 +595,17 @@ class PodcastFeedServer(ThreadingHTTPServer):
         feed_description: str = DEFAULT_FEED_DESCRIPTION,
         advertise_host: str | None = None,
     ) -> None:
+        validated_host = _validate_loopback_host(server_address[0])
         self.episodes_dir = Path(episodes_dir).resolve()
         self.feed_title = feed_title
         self.feed_description = feed_description
         self._thread: threading.Thread | None = None
         self._stopped = False
-        super().__init__(server_address, _PodcastFeedHandler)
+        super().__init__((validated_host, server_address[1]), _PodcastFeedHandler)
 
         bind_host, bind_port = self.server_address[0], self.server_address[1]
         if advertise_host:
-            adv_host = advertise_host
-        elif bind_host in ("0.0.0.0", ""):
-            adv_host = detect_lan_ip()
+            adv_host = _validate_loopback_host(advertise_host)
         else:
             adv_host = str(bind_host)
 
@@ -608,17 +656,18 @@ def start_server(
     description: str = DEFAULT_FEED_DESCRIPTION,
     advertise_host: str | None = None,
 ) -> tuple[PodcastFeedServer, str]:
-    """Create and start a private local/LAN podcast feed server in the background."""
-    bind_host = "0.0.0.0" if lan else host
-    adv_host = advertise_host
-    if adv_host is None and bind_host == "0.0.0.0":
-        adv_host = detect_lan_ip()
+    """Create and start a private localhost-only podcast feed server in the background."""
+    if lan:
+        raise ValueError(
+            "LAN binding is disabled; only localhost loopback binding is permitted."
+        )
+    bind_host = _validate_loopback_host(host)
     server = PodcastFeedServer(
         (bind_host, int(port)),
         episodes_dir,
         feed_title=title,
         feed_description=description,
-        advertise_host=adv_host,
+        advertise_host=advertise_host,
     )
     server.start_background()
     return server, server.feed_url
@@ -682,7 +731,7 @@ def serve_feed_cli(
                 "ok": True,
                 "feed_url": feed_url,
                 "episodes": len(episodes),
-                "episodes_dir": str(server.episodes_dir),
+                "episodes_dir": server.episodes_dir.name,
                 "scope": scope,
                 "local_only": True,
             }
@@ -692,7 +741,7 @@ def serve_feed_cli(
         else:
             print(f"Fractalpus Private Podcast Feed ({scope})", flush=True)
             print(f"Feed URL:  {feed_url}", flush=True)
-            print(f"Episodes:  {len(episodes)} from {server.episodes_dir}", flush=True)
+            print(f"Episodes:  {len(episodes)} from {server.episodes_dir.name}", flush=True)
             print("Privacy:   Local/LAN direct-from-disk server (zero public cloud exposure).", flush=True)
             if qr:
                 print(flush=True)

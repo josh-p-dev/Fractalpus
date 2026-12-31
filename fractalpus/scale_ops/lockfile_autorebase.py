@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 MECHANICAL_LOCKFILES: frozenset[str] = frozenset(
     {
         "package-lock.json",
@@ -230,6 +232,7 @@ def _discover_conflicted_files(repo_path: Path) -> list[str]:
             capture_output=True,
             text=True,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except OSError:
         return []

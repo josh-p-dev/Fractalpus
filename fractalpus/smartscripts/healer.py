@@ -698,6 +698,8 @@ def _validate_proposal_safety(step: SmartScriptStep) -> tuple[bool, str]:
         argv = params.get("argv")
         if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
             return False, "shell step argv must be a non-empty list of strings"
+        if not argv[0].strip():
+            return False, "shell step argv[0] must be a non-empty executable name"
     return True, "ok"
 
 
@@ -1490,7 +1492,7 @@ class SelfHealingEngine:
             step_res = runtime.execute_step(
                 step, resolved_params, context, health_target=(skill_dir, manifest.version),
             )
-            if step_res.get("health_veto"):
+            if isinstance(step_res, dict) and step_res.get("health_veto"):
                 return HealResult(healed=False, error_message=step_res["health_veto"], tokens_used=total_tokens)
             step_tokens = int(step_res.get("tokens_used", 0)) if isinstance(step_res, dict) else 0
             total_tokens += step_tokens
@@ -1901,8 +1903,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.jev:
         try:
             drift_resolver = build_hosted_jev_drift_resolver()
-        except Exception:
+        except Exception as exc:
             drift_resolver = None
+            if not args.json:
+                print(
+                    f"warning: hosted Jev drift resolver unavailable ({type(exc).__name__}: {exc})",
+                    file=sys.stderr,
+                )
 
     engine = SelfHealingEngine(
         flag_hints=merged_hints,

@@ -278,10 +278,12 @@ class SeatPoolScheduler:
         self._use_native_broker = bool(use_native_broker)
         self._clock = clock
         self._pid_alive_fn = pid_alive_fn if pid_alive_fn is not None else _default_pid_alive
+        if default_lease_ttl_seconds is not None and not _is_valid_positive_finite(
+            default_lease_ttl_seconds
+        ):
+            raise ValueError("default_lease_ttl_seconds must be a finite number > 0.0")
         self._default_lease_ttl_seconds = (
-            float(default_lease_ttl_seconds)
-            if default_lease_ttl_seconds is not None and default_lease_ttl_seconds > 0.0
-            else None
+            float(default_lease_ttl_seconds) if default_lease_ttl_seconds is not None else None
         )
         self._lock = threading.RLock()
         self._seats: dict[str, SeatLease] = {}
@@ -298,6 +300,8 @@ class SeatPoolScheduler:
         """Register an agent in the FIFO/aging wait queue and return its effective wait age."""
         if not _is_valid_non_negative_finite(wait_age_seconds):
             raise ValueError("wait_age_seconds must be a finite number >= 0.0")
+        if not isinstance(agent_id, str):
+            return 0.0
         clean_agent = agent_id.strip()
         if not clean_agent:
             return 0.0
@@ -320,6 +324,8 @@ class SeatPoolScheduler:
     def next_fair_waiter(self) -> str | None:
         """Return the highest-priority waiting agent using FIFO/wait-age fairness."""
         now = float(self._clock())
+        if not math.isfinite(now):
+            raise ValueError("clock returned non-finite timestamp")
         with self._lock:
             if not self._wait_queue:
                 return None
@@ -333,6 +339,8 @@ class SeatPoolScheduler:
     def fairness_metrics(self) -> dict[str, Any]:
         """Return fairness aging and stale-lease reclamation counters."""
         now = float(self._clock())
+        if not math.isfinite(now):
+            raise ValueError("clock returned non-finite timestamp")
         with self._lock:
             waiting_ages = [max(0.0, now - enq) for enq, _ in self._wait_queue.values()]
             avg_wait = (
@@ -631,6 +639,17 @@ class SeatPoolScheduler:
                 )
 
             acquired_at = float(self._clock())
+            if not math.isfinite(acquired_at):
+                if decision.lease_id is not None:
+                    self._headroom_broker.release_lease(decision.lease_id)
+                return SeatAcquireResult(
+                    ok=False,
+                    admitted=False,
+                    action="reject",
+                    reason="invalid_clock",
+                    retry_after_seconds=0.0,
+                    headroom_decision=decision,
+                )
             effective_ttl = (
                 float(lease_ttl_seconds)
                 if lease_ttl_seconds is not None and lease_ttl_seconds > 0.0

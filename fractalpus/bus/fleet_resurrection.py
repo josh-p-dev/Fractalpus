@@ -16,6 +16,7 @@ from __future__ import annotations
 import concurrent.futures
 import ctypes
 import json
+import math
 import os
 import subprocess
 import sys
@@ -141,13 +142,30 @@ def _sample_os_cpu() -> tuple[int, float]:
     return (cpu_count, round(load_ratio, 4))
 
 
+def _is_finite_number(value: Any) -> bool:
+    """Return True only for real finite int/float values (rejecting bool, NaN, Inf)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
 def _parse_heartbeat_age(payload: dict[str, Any], file_mtime: float, now_ts: float) -> float:
     raw_age = payload.get("heartbeat_age_seconds")
-    if isinstance(raw_age, (int, float)):
-        return max(0.0, float(raw_age))
+    if raw_age is not None:
+        if not _is_finite_number(raw_age) or float(raw_age) < 0.0:
+            return float("inf")
+        return float(raw_age)
     for key in ("heartbeat_utc", "last_heartbeat", "updated_utc", "updated_at", "timestamp"):
         val = payload.get(key)
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            return float("inf")
         if isinstance(val, (int, float)):
+            if not math.isfinite(float(val)):
+                return float("inf")
             return max(0.0, now_ts - float(val))
         if isinstance(val, str) and val.strip():
             text = val.strip()
@@ -159,7 +177,7 @@ def _parse_heartbeat_age(payload: dict[str, Any], file_mtime: float, now_ts: flo
                     dt = dt.replace(tzinfo=timezone.utc)
                 return max(0.0, now_ts - dt.timestamp())
             except ValueError:
-                continue
+                return float("inf")
     return max(0.0, now_ts - file_mtime)
 
 
@@ -494,6 +512,8 @@ def build_resurrection_plan(
     dry_run: bool = True,
 ) -> ResurrectionPlan:
     """Inspect shift state files and build a non-destructive fleet resurrection plan."""
+    if not _is_finite_number(stale_seconds) or float(stale_seconds) < 0.0:
+        raise ValueError(f"stale_seconds must be a finite non-negative number, got {stale_seconds!r}")
     started = time.perf_counter()
     now_ts = time.time()
     repo_path = Path(repo_dir) if repo_dir else Path.cwd()
@@ -669,7 +689,7 @@ def build_resurrection_plan(
                     classification=CLASS_ZOMBIE_SWARM_L3,
                     reason=reason_text,
                     source_path=str(state_file),
-                    heartbeat_age_seconds=round(hb_age, 2),
+                    heartbeat_age_seconds=round(hb_age, 2) if math.isfinite(hb_age) else None,
                     boot_id=boot_id,
                     swarm_active=swarm_active,
                     worktree_preserved=True,
@@ -713,7 +733,7 @@ def build_resurrection_plan(
                     classification=CLASS_STALLED,
                     reason=reason_text,
                     source_path=str(state_file),
-                    heartbeat_age_seconds=round(hb_age, 2),
+                    heartbeat_age_seconds=round(hb_age, 2) if math.isfinite(hb_age) else None,
                     boot_id=boot_id,
                     swarm_active=swarm_active,
                     worktree_preserved=True,
@@ -862,7 +882,8 @@ def execute_resurrection_plan(
             **windows_silent_subprocess_kwargs(),
         )
     )
-    max_workers = max(1, int(plan.dispatch_budget.get("parallel_workers", 1)))
+    raw_workers = plan.dispatch_budget.get("parallel_workers", 1)
+    max_workers = max(1, int(raw_workers)) if _is_finite_number(raw_workers) else 1
 
     def _run_action(action: ResurrectionAction) -> dict[str, Any]:
         if not action.command:
@@ -876,13 +897,14 @@ def execute_resurrection_plan(
         try:
             proc = runner(list(action.command))
             rc = getattr(proc, "returncode", 0)
-            ok = rc == 0 if isinstance(rc, int) else bool(proc)
+            is_int_rc = isinstance(rc, int) and not isinstance(rc, bool)
+            ok = rc == 0 if is_int_rc else bool(proc)
             return {
                 "action_kind": action.action_kind,
                 "target_cid": action.target_cid,
                 "command": list(action.command),
                 "ok": ok,
-                "returncode": rc if isinstance(rc, int) else None,
+                "returncode": rc if is_int_rc else None,
                 "preserve_worktree": action.preserve_worktree,
             }
         except Exception as exc:  # noqa: BLE001

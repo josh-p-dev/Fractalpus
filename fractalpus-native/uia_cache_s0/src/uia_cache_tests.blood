@@ -1,0 +1,42 @@
+namespace uia_cache_s0
+
+test "uia_cache_cli_version_and_health" {
+    provide { std.sys.Stdio.Capture } {
+        let code_v = run_cli_args(["--version"])
+        assert code_v == 0u8
+        let code_h = run_cli_args(["--health"])
+        assert code_h == 0u8
+    }
+}
+
+test "uia_cache_hit_and_stale" {
+    let hit = evaluate_uia_cache(UiaCacheInput {
+        window_id: "hwnd-1",
+        tree_hash: "h1",
+        cached_tree_hash: "h1",
+        age_ms: 100i64,
+        ttl_ms: 5000i64,
+        focus_changed: false,
+        geometry_changed: false,
+    })
+    assert hit.ok
+    assert hit.is_fresh
+    assert hit.verdict == "hit"
+
+    let stale = evaluate_uia_cache(UiaCacheInput {
+        window_id: "hwnd-1",
+        tree_hash: "h2",
+        cached_tree_hash: "h1",
+        age_ms: 100i64,
+        ttl_ms: 5000i64,
+        focus_changed: true,
+        geometry_changed: false,
+    })
+    assert stale.ok
+    assert !stale.is_fresh
+    assert stale.verdict == "stale"
+}
+
+pub fn test_uia_cache_s0_live_entrypoint() -> u8 needs { std.sys.Stdio } {
+    run_cli_args(["--version"])
+}

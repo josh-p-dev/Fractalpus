@@ -108,6 +108,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "hwnd_bounds_s0",
         "wasapi_meter_s0",
         "share_hit_s0",
+        "uia_cache_s0",
         "sys_ffi",
         "cli",
         "sniper_scope_s0",

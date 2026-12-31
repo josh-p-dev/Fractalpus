@@ -1,0 +1,189 @@
+namespace uia_cache_s0
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub ok: bool
+    pub crate: str
+    pub version: str
+    pub capabilities: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct UiaCacheInput {
+    pub window_id: str
+    pub tree_hash: str
+    pub cached_tree_hash: str
+    pub age_ms: i64
+    pub ttl_ms: i64
+    pub focus_changed: bool
+    pub geometry_changed: bool
+}
+
+@derive(std.Json)
+priv struct UiaCacheVerdict {
+    pub ok: bool
+    pub backend: str
+    pub cache_key: str
+    pub verdict: str
+    pub reason_codes: Vec<str>
+    pub is_fresh: bool
+    pub age_ms: i64
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn evaluate_uia_cache(inp: UiaCacheInput) -> UiaCacheVerdict {
+    let reasons: Vec<str> = Vec.new()
+    let win_id = inp.window_id.trim()
+    let tree_h = inp.tree_hash.trim()
+    let cached_h = inp.cached_tree_hash.trim()
+    let cache_key = "$win_id|$tree_h"
+    let threshold = if inp.ttl_ms > 0i64 { inp.ttl_ms } else { 5000i64 }
+    let verdict = "hit"
+
+    if win_id.is_empty() || tree_h.is_empty() {
+        verdict = "miss"
+        reasons.push("INVALID_KEY")
+    } else if cached_h.is_empty() {
+        verdict = "miss"
+        reasons.push("CACHE_MISS")
+    } else {
+        if cached_h != tree_h {
+            verdict = "stale"
+            reasons.push("TREE_HASH_MISMATCH")
+        }
+        if inp.focus_changed {
+            verdict = "stale"
+            reasons.push("FOCUS_CHANGED")
+        }
+        if inp.geometry_changed {
+            verdict = "stale"
+            reasons.push("GEOMETRY_CHANGED")
+        }
+        if inp.age_ms < 0i64 {
+            verdict = "stale"
+            reasons.push("NEGATIVE_AGE")
+        } else if inp.age_ms >= threshold {
+            verdict = "stale"
+            reasons.push("TTL_EXPIRED")
+        }
+        if reasons.is_empty() {
+            reasons.push("FRESH")
+        }
+    }
+
+    let is_fresh = verdict == "hit"
+    UiaCacheVerdict {
+        ok: true,
+        backend: "native_blood_s0",
+        cache_key: cache_key,
+        verdict: verdict,
+        reason_codes: reasons,
+        is_fresh: is_fresh,
+        age_ms: inp.age_ms,
+    }
+}
+
+priv fn fail_safe_miss_json(code: str) -> str {
+    let reasons: Vec<str> = Vec.new()
+    reasons.push(code.clone())
+    std.json.encode(UiaCacheVerdict {
+        ok: false,
+        backend: "native_blood_s0",
+        cache_key: "",
+        verdict: "miss",
+        reason_codes: reasons,
+        is_fresh: false,
+        age_ms: -1i64,
+    })
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.write_out("usage: uia_cache_s0 <--version|health|--health|eval>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("uia_cache_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if cmd == "health" || cmd == "--health" {
+        let out = std.json.encode(HealthResponse {
+            ok: true,
+            crate: "uia_cache_s0",
+            version: "0.1.0",
+            capabilities: ["uia_cache_eval"],
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if cmd == "eval" {
+        let raw_opt = read_stdin_text()?
+        if raw_opt is .Some(raw_json) {
+            if raw_json.trim().is_empty() {
+                let out = fail_safe_miss_json("EMPTY_INPUT")
+                std.sys.Stdio.write_out("$out\n")?
+                return 1u8
+            }
+            let parsed = std.json.decode<UiaCacheInput>(raw_json) catch {
+                _ => {
+                    let out = fail_safe_miss_json("MALFORMED_INPUT")
+                    std.sys.Stdio.write_out("$out\n")?
+                    return 1u8
+                }
+            }
+            let out = std.json.encode(evaluate_uia_cache(parsed))
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            let out = fail_safe_miss_json("STDIN_READ_ERROR")
+            std.sys.Stdio.write_out("$out\n")?
+            1u8
+        }
+    } else {
+        let out = std.json.encode(ErrorResponse {
+            ok: false,
+            error: "unknown_command",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        2u8
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn test_cli_live_entrypoint() -> u8 needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.new()
+    args.push("--version")
+    run_cli_args(args.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

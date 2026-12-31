@@ -536,3 +536,29 @@ def decay_entries(
         decision_histogram=histogram,
         decisions=decisions,
     )
+
+
+def validate_uia_cache_entry(
+    window_id: str,
+    tree_hash: str,
+    cached_tree_hash: str,
+    *,
+    age_ms: int = 0,
+    ttl_ms: int = 5000,
+    focus_changed: bool = False,
+    geometry_changed: bool = False,
+) -> dict[str, Any]:
+    """Validate a read-only UIA perception cache entry via ``uia_cache_s0``."""
+    from fractalpus.world_fabric.native_uia_cache_bridge import evaluate_uia_cache
+
+    return evaluate_uia_cache(
+        {
+            "window_id": window_id,
+            "tree_hash": tree_hash,
+            "cached_tree_hash": cached_tree_hash,
+            "age_ms": age_ms,
+            "ttl_ms": ttl_ms,
+            "focus_changed": focus_changed,
+            "geometry_changed": geometry_changed,
+        }
+    )

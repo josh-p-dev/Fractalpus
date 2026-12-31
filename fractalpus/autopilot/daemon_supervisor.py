@@ -1419,7 +1419,12 @@ class AutopilotDaemonSupervisor:
             }
         return {"status": "ok", "returncode": 0}
 
-    def _run_local_self_upgrade(self, *, dry_run: bool) -> dict[str, Any]:
+    def _run_local_self_upgrade(
+        self,
+        *,
+        dry_run: bool,
+        defer_if_active: bool = False,
+    ) -> dict[str, Any]:
         if dry_run:
             return {"dry_run": True, "status": "dry_run_fast_path"}
         now_ts = self._clock()
@@ -1440,25 +1445,28 @@ class AutopilotDaemonSupervisor:
                 "status": "skipped",
                 "reason": "not_a_git_repository",
             }
-        try:
-            from fractalpus.local_self_upgrade import check_active_shifts_for_upgrade
+        if defer_if_active or bool(getattr(self, "defer_upgrade_if_active", False)):
+            try:
+                from fractalpus.local_self_upgrade import (
+                    check_active_shifts_for_upgrade,
+                )
 
-            shift_state = check_active_shifts_for_upgrade(
-                self.repo_dir,
-                shifts_dirs=(self.shifts_dir,) if self.shifts_dir is not None else None,
-            )
-            active_count = int(shift_state.get("active_shifts") or 0)
-            if active_count > 0:
-                return {
-                    "ok": True,
-                    "deferred": True,
-                    "status": "deferred_active_shifts",
-                    "reason": "active_shifts_running",
-                    "active_shifts": active_count,
-                    "active_shift_ids": list(shift_state.get("active_shift_ids") or ()),
-                }
-        except Exception as exc:  # noqa: BLE001 - fail-open shift probe
-            logging.getLogger(__name__).debug("active shift probe skipped: %s", exc)
+                shift_state = check_active_shifts_for_upgrade(
+                    self.repo_dir,
+                    shifts_dirs=(self.shifts_dir,) if self.shifts_dir is not None else None,
+                )
+                active_count = int(shift_state.get("active_shifts") or 0)
+                if active_count > 0:
+                    return {
+                        "ok": True,
+                        "deferred": True,
+                        "status": "deferred_active_shifts",
+                        "reason": "active_shifts_running",
+                        "active_shifts": active_count,
+                        "active_shift_ids": list(shift_state.get("active_shift_ids") or ()),
+                    }
+            except Exception as exc:  # noqa: BLE001 - fail-open shift probe
+                logging.getLogger(__name__).debug("active shift probe skipped: %s", exc)
         state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
         if isinstance(state, dict):
             code = (

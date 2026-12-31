@@ -1,16 +1,18 @@
 """Resilient shadow plugin directory eviction with bounded retries and retry queue."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
 import contextlib
-from datetime import datetime, timezone
 import errno
 import json
 import os
-from pathlib import Path
 import shutil
+import signal
+import subprocess
 import tempfile
 import time
+from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.plugin_recovery import (
@@ -18,6 +20,10 @@ from fractalpus.plugin_recovery import (
     is_link,
     is_shadow_plugin_entry,
     plugin_state_dir,
+)
+from fractalpus.subprocess_utils import (
+    build_powershell_command,
+    windows_silent_subprocess_kwargs,
 )
 
 SHADOW_RETRY_FILENAME: str = "shadow_eviction_retry.json"
@@ -31,6 +37,38 @@ _TRANSIENT_ERRNOS: frozenset[int] = frozenset(
         errno.EBUSY,
         errno.ETXTBSY,
     }
+)
+_PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset(
+    {
+        "antigravity.exe",
+        "antigravity",
+        "code.exe",
+        "code",
+        "electron.exe",
+        "electron",
+        "explorer.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "windowsterminal.exe",
+        "conhost.exe",
+        "svchost.exe",
+        "csrss.exe",
+        "lsass.exe",
+        "services.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "system",
+        "systemd",
+        "init",
+        "launchd",
+    }
+)
+_NEUTRALIZE_MANIFEST_RELPATHS: tuple[str, ...] = (
+    "plugin.json",
+    "hooks.json",
+    "mcp_config.json",
+    "rules/AGENTS.md",
 )
 
 
@@ -149,6 +187,240 @@ def _write_json_atomic(
         raise
 
 
+def _normalize_path_for_match(raw: str) -> str:
+    cleaned = raw.strip().strip('"').strip("'").replace("/", "\\") if os.name == "nt" else raw.strip().strip('"').strip("'")
+    normalized = os.path.normpath(cleaned)
+    return normalized.lower() if os.name == "nt" else normalized
+
+
+def _text_references_shadow_dir(text: str, target_norm: str) -> bool:
+    if not text or not target_norm:
+        return False
+    haystack = text.replace("/", "\\").lower() if os.name == "nt" else text
+    sep = "\\" if os.name == "nt" else "/"
+    prefix = target_norm.rstrip(sep)
+    if not prefix:
+        return False
+    start = 0
+    while True:
+        idx = haystack.find(prefix, start)
+        if idx < 0:
+            return False
+        before_ok = idx == 0 or haystack[idx - 1] in (' ', '\t', '"', "'", "=", ";", ",")
+        end = idx + len(prefix)
+        after_ok = end == len(haystack) or haystack[end] in (sep, ' ', '\t', '"', "'", ";", ",")
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
+
+
+def _default_list_processes() -> list[dict[str, Any]]:
+    if os.name == "nt":
+        ps_script = (
+            "Get-CimInstance Win32_Process "
+            "| Select-Object ProcessId,Name,ExecutablePath,CommandLine "
+            "| ConvertTo-Json -Compress"
+        )
+        try:
+            proc = subprocess.run(
+                build_powershell_command(ps_script),
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                shell=False,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                return []
+            raw = json.loads(proc.stdout)
+            items = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
+            results: list[dict[str, Any]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                results.append(
+                    {
+                        "pid": item.get("ProcessId"),
+                        "name": str(item.get("Name") or ""),
+                        "executable_path": str(item.get("ExecutablePath") or ""),
+                        "cmdline": str(item.get("CommandLine") or ""),
+                    }
+                )
+            return results
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+            return []
+
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,comm=,args="],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            shell=False,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return []
+        results = []
+        for line in proc.stdout.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 2:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            name = parts[1]
+            cmdline = parts[2] if len(parts) > 2 else name
+            results.append(
+                {
+                    "pid": pid,
+                    "name": name,
+                    "executable_path": "",
+                    "cmdline": cmdline,
+                }
+            )
+        return results
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+def _default_kill_pid(pid: int) -> bool:
+    killed = False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        killed = True
+    except OSError:
+        pass
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/F"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                shell=False,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+            if proc.returncode == 0:
+                killed = True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return killed
+
+
+def terminate_shadow_dir_processes(
+    shadow_dir: Path,
+    *,
+    process_lister: Callable[[], list[dict[str, Any]]] | None = None,
+    process_killer: Callable[[int], bool] | None = None,
+) -> list[int]:
+    """Terminate only exact numeric PIDs running inside ``shadow_dir``."""
+    target = Path(shadow_dir)
+    if target.name.lower() == "fractalpus":
+        return []
+    try:
+        target_resolved = target.resolve()
+    except OSError:
+        target_resolved = target
+    target_norm = _normalize_path_for_match(str(target_resolved))
+    raw_norm = _normalize_path_for_match(str(target))
+    protected_pids = {os.getpid(), os.getppid()}
+
+    lister = process_lister if process_lister is not None else _default_list_processes
+    killer = process_killer if process_killer is not None else _default_kill_pid
+
+    try:
+        procs = lister() or []
+    except Exception:  # noqa: BLE001
+        return []
+
+    terminated: list[int] = []
+    seen_pids: set[int] = set()
+    for proc in procs:
+        if not isinstance(proc, dict):
+            continue
+        raw_pid = proc.get("pid") if "pid" in proc else proc.get("ProcessId")
+        if not isinstance(raw_pid, int) or isinstance(raw_pid, bool) or raw_pid <= 0:
+            continue
+        if raw_pid in protected_pids or raw_pid in seen_pids:
+            continue
+        name = str(proc.get("name") or proc.get("Name") or "").strip().lower()
+        if name in _PROTECTED_PROCESS_NAMES:
+            continue
+        exe_path = str(proc.get("executable_path") or proc.get("ExecutablePath") or "")
+        cmdline = str(proc.get("cmdline") or proc.get("CommandLine") or "")
+        matches = (
+            _text_references_shadow_dir(exe_path, target_norm)
+            or _text_references_shadow_dir(cmdline, target_norm)
+            or (raw_norm != target_norm and (
+                _text_references_shadow_dir(exe_path, raw_norm)
+                or _text_references_shadow_dir(cmdline, raw_norm)
+            ))
+        )
+        if not matches:
+            continue
+        seen_pids.add(raw_pid)
+        try:
+            if killer(raw_pid):
+                terminated.append(raw_pid)
+        except Exception:  # noqa: BLE001, S112
+            continue
+
+    terminated.sort()
+    return terminated
+
+
+def neutralize_locked_shadow_plugin_dir(shadow_dir: Path) -> dict[str, Any]:
+    """Fail-closed neutralizer: disable plugin manifests inside a locked shadow dir."""
+    target = Path(shadow_dir)
+    if target.name.lower() == "fractalpus":
+        return {
+            "ok": False,
+            "refused": True,
+            "reason": "refused_live_plugin_dir",
+            "neutralized": False,
+            "neutralized_files": [],
+            "errors": [],
+        }
+
+    neutralized_files: list[str] = []
+    errors: list[str] = []
+    for rel in _NEUTRALIZE_MANIFEST_RELPATHS:
+        fpath = target / rel
+        if not fpath.exists() and not is_link(fpath):
+            continue
+        try:
+            fpath.unlink()
+            neutralized_files.append(rel)
+            continue
+        except OSError:
+            pass
+        try:
+            os.chmod(fpath, 0o666)
+            fpath.unlink()
+            neutralized_files.append(rel)
+            continue
+        except OSError:
+            pass
+        try:
+            disabled_path = fpath.with_name(f"{fpath.name}.disabled.{os.getpid()}")
+            os.replace(fpath, disabled_path)
+            neutralized_files.append(rel)
+        except OSError as exc:
+            errors.append(f"{rel}: {exc}")
+
+    return {
+        "ok": not errors,
+        "refused": False,
+        "neutralized": bool(neutralized_files),
+        "neutralized_files": neutralized_files,
+        "errors": errors,
+    }
+
+
 def evict_shadow_plugin_dirs_resilient(
     plugins_dir: Path,
     *,
@@ -157,6 +429,8 @@ def evict_shadow_plugin_dirs_resilient(
     retry_delay_s: float = 0.05,
     retry_queue_path: Path | None = None,
     move_fn: Callable[[Path, Path], Any] | None = None,
+    process_lister: Callable[[], list[dict[str, Any]]] | None = None,
+    process_killer: Callable[[int], bool] | None = None,
 ) -> dict[str, Any]:
     """Evict shadow/staging/duplicate plugin entries with bounded lock retries.
 
@@ -307,6 +581,35 @@ def evict_shadow_plugin_dirs_resilient(
                 if attempt < attempts and retry_delay_s > 0:
                     time.sleep(retry_delay_s)
 
+        terminated_pids: list[int] = []
+        if (
+            not moved
+            and not already_missing
+            and not source_still_exists
+            and last_exc is not None
+            and is_transient_lock_error(last_exc)
+        ):
+            terminated_pids = terminate_shadow_dir_processes(
+                entry,
+                process_lister=process_lister,
+                process_killer=process_killer,
+            )
+            if terminated_pids:
+                try:
+                    mover(entry, dest)
+                    moved = True
+                except Exception as exc:
+                    if is_missing_path_error(exc):
+                        if not entry.exists() and not is_link(entry):
+                            already_missing = True
+                        else:
+                            last_exc = exc
+                            source_still_exists = True
+                    elif is_transient_lock_error(exc):
+                        last_exc = exc
+                    else:
+                        raise
+
         if already_missing:
             skipped_missing.append(
                 {
@@ -318,16 +621,22 @@ def evict_shadow_plugin_dirs_resilient(
                 }
             )
         elif moved:
-            evicted.append(
-                {
-                    "name": entry.name,
-                    "source": str(entry),
-                    "destination": str(dest),
-                    "reason": effective_reason,
-                }
-            )
+            evicted_entry: dict[str, Any] = {
+                "name": entry.name,
+                "source": str(entry),
+                "destination": str(dest),
+                "reason": effective_reason,
+            }
+            if terminated_pids:
+                evicted_entry["terminated_pids"] = terminated_pids
+            evicted.append(evicted_entry)
         else:
             assert last_exc is not None
+            neutralize_info = (
+                neutralize_locked_shadow_plugin_dir(entry)
+                if (not source_still_exists and is_transient_lock_error(last_exc))
+                else {"neutralized": False, "neutralized_files": []}
+            )
             entry_deferred: dict[str, Any] = {
                 "name": entry.name,
                 "source": str(entry),
@@ -337,6 +646,9 @@ def evict_shadow_plugin_dirs_resilient(
                 "winerror": getattr(last_exc, "winerror", None),
                 "attempts": attempts,
                 "queued_utc": _utc_now_iso(),
+                "terminated_pids": terminated_pids,
+                "neutralized_files": list(neutralize_info.get("neutralized_files") or []),
+                "neutralized": bool(neutralize_info.get("neutralized")),
             }
             if source_still_exists:
                 entry_deferred["source_still_exists"] = True

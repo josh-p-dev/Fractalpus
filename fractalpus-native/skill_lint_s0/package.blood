@@ -1,0 +1,6 @@
+Package {
+    name: "skill_lint_s0"
+    version: "0.1.0"
+    entry: "skill_lint_s0.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+}

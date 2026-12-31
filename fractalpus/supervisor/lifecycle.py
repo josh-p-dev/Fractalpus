@@ -586,7 +586,18 @@ def _retire_conversation_quiet(
 ) -> dict[str, Any]:
     if call_cs_fn is None:
         raise RuntimeError("call_cs_fn is required to retire conversations.")
-    d = _safe_dict(call_cs_fn("GetConversation", {"conversationId": cid}))
+    try:
+        d = _safe_dict(call_cs_fn("GetConversation", {"conversationId": cid}))
+    except Exception as exc:
+        if _is_not_found_error(exc):
+            return {
+                "retired": "",
+                "pruned_not_found": cid,
+                "not_found": True,
+                "archived": False,
+                "error": str(exc),
+            }
+        raise
     if should_abort_fn is not None and should_abort_fn():
         return {"retired": "", "skipped_protected": cid, "archived": False}
     c = _safe_dict(d.get("conversation")) if "conversation" in d else d

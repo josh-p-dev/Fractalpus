@@ -536,15 +536,16 @@ def _release_lock(lock_path: Path, owner_token: str) -> None:
             pass
 
 
-_LOCAL_UNTRACKED_ALLOWLIST: frozenset[str] = frozenset({"AGENTS.md", ".ops"})
+_LOCAL_UNTRACKED_ALLOWLIST: frozenset[str] = frozenset({"AGENTS.md", ".ops", "worktrees"})
 
 
 def _is_blocking_dirty_line(line: str) -> bool:
     """Return True if a ``git status --porcelain`` line should block a release cut.
 
     Tracked changes (``M``, ``A``, ``D``, ``R``, ``C``, ``U``) always fail closed —
-    including under ``.ops/`` or ``AGENTS.md``. Only local-only untracked artifacts
-    (``?? AGENTS.md``, ``?? .ops``, ``?? .ops/...``) are exempted.
+    including under ``.ops/``, ``worktrees/``, or ``AGENTS.md``. Only local-only
+    untracked artifacts (``?? AGENTS.md``, ``?? .ops``, ``?? .ops/...``,
+    ``?? worktrees``, ``?? worktrees/...``) are exempted.
     """
     stripped = line.rstrip("\r\n")
     if not stripped.strip():
@@ -552,7 +553,12 @@ def _is_blocking_dirty_line(line: str) -> bool:
     status = stripped[:2]
     rel_path = stripped[3:].strip().strip('"').replace("\\", "/")
     if status == "??":
-        if rel_path in _LOCAL_UNTRACKED_ALLOWLIST or rel_path.startswith(".ops/"):
+        norm_path = rel_path.rstrip("/")
+        if (
+            norm_path in _LOCAL_UNTRACKED_ALLOWLIST
+            or rel_path.startswith(".ops/")
+            or rel_path.startswith("worktrees/")
+        ):
             return False
         return True
     return True

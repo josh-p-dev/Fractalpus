@@ -1,0 +1,351 @@
+namespace diff_scope_s0
+
+@derive(std.Json)
+pub struct OpOnlyRequest {
+    pub op: str
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub error: str
+    pub error_code: str
+}
+
+@derive(std.Json)
+pub struct CheckScopeRequest {
+    pub op: str
+    pub changed_paths: Vec<str>
+    pub owned_globs: Vec<str>
+    pub forbidden_globs: Option<Vec<str>>
+}
+
+@derive(std.Json)
+pub struct CheckScopeResponse {
+    pub ok: bool
+    pub backend: str
+    pub in_scope: Vec<str>
+    pub out_of_scope: Vec<str>
+    pub conflicts: Vec<str>
+}
+
+priv struct NormPath {
+    path: str
+    is_dir_hint: bool
+}
+
+priv fn normalize_path(raw: str) -> NormPath {
+    let trimmed = raw.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_slash = false
+    let ended_with_slash = false
+
+    for i in 0..n {
+        let b = bytes[i]
+        let c: u8 = if (b == 92u8) { 47u8 } else { b }
+        if (c == 47u8) {
+            if (!prev_slash) {
+                out.push_byte(47u8)
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_slash = false
+        }
+    }
+
+    let cleaned = match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => raw.trim()
+    }
+    let cbytes = std.bytes.of_str(cleaned)
+    let clen = cbytes.len()
+
+    let start: u64 = 0
+    loop {
+        if (start + 1 < clen && cbytes[start] == 46u8 && cbytes[start + 1] == 47u8) {
+            start += 2
+        } else if (start < clen && cbytes[start] == 47u8) {
+            start += 1
+        } else {
+            break
+        }
+    }
+
+    let end = clen
+    if (end > start && cbytes[end - 1] == 47u8) {
+        ended_with_slash = true
+        while (end > start && cbytes[end - 1] == 47u8) {
+            end -= 1
+        }
+    }
+
+    let final_buf = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        final_buf.push_byte(cbytes[i])
+    }
+    let final_str = match (try final_buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => cleaned.clone()
+    }
+
+    NormPath {
+        path: final_str
+        is_dir_hint: ended_with_slash
+    }
+}
+
+priv fn split_segments(path: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let bytes = std.bytes.of_str(path)
+    let n = bytes.len()
+    let cur = std.bytes.Bytes.new()
+    for i in 0..n {
+        let b = bytes[i]
+        if (b == 47u8) {
+            if (cur.len() > 0) {
+                let res = try cur.to_str()
+                if (res is .Ok(s)) {
+                    segs.push(s)
+                }
+                cur = std.bytes.Bytes.new()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if (cur.len() > 0) {
+        let res = try cur.to_str()
+        if (res is .Ok(s)) {
+            segs.push(s)
+        }
+    }
+    segs
+}
+
+priv fn segment_matches(pat: str, text: str) -> bool {
+    let pb = std.bytes.of_str(pat)
+    let tb = std.bytes.of_str(text)
+    let m = pb.len()
+    let n = tb.len()
+    let cols = n + 1
+    let dp: Vec<bool> = Vec.filled((m + 1) * cols, false)
+    dp[0] = true
+
+    for i in 1..(m + 1) {
+        if (pb[i - 1] == 42u8) {
+            dp[i * cols] = dp[(i - 1) * cols]
+        }
+    }
+
+    for i in 1..(m + 1) {
+        let pc = pb[i - 1]
+        for j in 1..(n + 1) {
+            if (pc == 42u8) {
+                dp[i * cols + j] = dp[(i - 1) * cols + j] || dp[i * cols + (j - 1)]
+            } else if (pc == 63u8 || pc == tb[j - 1]) {
+                dp[i * cols + j] = dp[(i - 1) * cols + (j - 1)]
+            }
+        }
+    }
+    dp[m * cols + n]
+}
+
+priv fn glob_matches_segments(pat_segs: [str], path_segs: [str]) -> bool {
+    let m = pat_segs.len()
+    let n = path_segs.len()
+    let cols = n + 1
+    let dp: Vec<bool> = Vec.filled((m + 1) * cols, false)
+    dp[0] = true
+
+    for i in 1..(m + 1) {
+        if (pat_segs[i - 1] == "**") {
+            dp[i * cols] = dp[(i - 1) * cols]
+        }
+    }
+
+    for i in 1..(m + 1) {
+        let ps = pat_segs[i - 1]
+        for j in 1..(n + 1) {
+            if (ps == "**") {
+                dp[i * cols + j] = dp[(i - 1) * cols + j] || dp[i * cols + (j - 1)]
+            } else if (segment_matches(ps, path_segs[j - 1])) {
+                dp[i * cols + j] = dp[(i - 1) * cols + (j - 1)]
+            }
+        }
+    }
+    dp[m * cols + n]
+}
+
+priv fn matches_any_glob(path_segs: [str], globs: [Vec<str>]) -> bool {
+    for g_segs in globs {
+        if (glob_matches_segments(g_segs.view_of(), path_segs)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn check_scope(req: CheckScopeRequest) -> CheckScopeResponse {
+    let owned_segs: Vec<Vec<str>> = []
+    for raw_g in req.owned_globs {
+        let ng = normalize_path(raw_g)
+        if (!ng.path.is_empty()) {
+            let segs = split_segments(ng.path)
+            if (ng.is_dir_hint) {
+                segs.push("**")
+            }
+            owned_segs.push(segs)
+        }
+    }
+
+    let forbidden_segs: Vec<Vec<str>> = []
+    if (req.forbidden_globs is .Some(fglobs)) {
+        for raw_f in fglobs {
+            let nf = normalize_path(raw_f)
+            if (!nf.path.is_empty()) {
+                let segs = split_segments(nf.path)
+                if (nf.is_dir_hint) {
+                    segs.push("**")
+                }
+                forbidden_segs.push(segs)
+            }
+        }
+    }
+
+    let in_scope: Vec<str> = []
+    let out_of_scope: Vec<str> = []
+    let conflicts: Vec<str> = []
+
+    for raw_p in req.changed_paths {
+        let np = normalize_path(raw_p)
+        if (np.path.is_empty()) {
+            continue
+        }
+        let p_segs = split_segments(np.path)
+        if (matches_any_glob(p_segs.view_of(), forbidden_segs.view_of())) {
+            conflicts.push(np.path)
+        } else if (matches_any_glob(p_segs.view_of(), owned_segs.view_of())) {
+            in_scope.push(np.path)
+        } else {
+            out_of_scope.push(np.path)
+        }
+    }
+
+    let ok = out_of_scope.len() == 0 && conflicts.len() == 0
+    CheckScopeResponse {
+        ok: ok
+        backend: "blood_s0"
+        in_scope: in_scope
+        out_of_scope: out_of_scope
+        conflicts: conflicts
+    }
+}
+
+priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (!input_path.is_empty()) {
+        let text = std.sys.Fs.read_text(input_path) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    } else {
+        let buf = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+        let text = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
+
+priv fn write_err(code: str, msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false
+        backend: "blood_s0"
+        error: msg.clone()
+        error_code: code.clone()
+    })
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.write_out("\n")?
+    1
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() > 0) {
+        let first = args[0]
+        if (first == "--version" || first == "-V" || first == "version") {
+            std.sys.Stdio.write_out("diff_scope_s0 0.1.0\n")?
+            return 0
+        }
+    }
+
+    let input_path = ""
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--input" && i + 1 < args.len()) {
+            input_path = args[i + 1].clone()
+            i += 1
+        }
+        i += 1
+    }
+
+    let raw_opt = read_input_json(input_path)?
+    if (raw_opt is .Some(raw_json)) {
+        let op_req = std.json.decode<OpOnlyRequest>(raw_json) catch {
+            std.json.Bad { .. } => return write_err("INVALID_JSON", "failed to decode op from JSON")?
+        }
+
+        if (op_req.op == "self_test") {
+            let out = std.json.encode(SelfTestResponse {
+                ok: true
+                backend: "blood_s0"
+                engine: "diff_scope_s0"
+                version: "0.1.0"
+            })
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else if (op_req.op == "check_scope") {
+            let req = std.json.decode<CheckScopeRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON", "failed to decode check_scope request")?
+            }
+            let resp = check_scope(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.ok) { 0 } else { 1 }
+        } else {
+            write_err("UNKNOWN_OP", "unknown op: ${op_req.op}")?
+        }
+    } else {
+        write_err("IO_ERROR", "failed to read input")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

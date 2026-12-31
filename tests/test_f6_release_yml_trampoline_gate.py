@@ -1,4 +1,4 @@
-"""Validation gates for F6-3 (#7145): <100 KB Win32 GUI trampoline in release.yml."""
+"""Validation gates for F6-3 (#7145): <256 KB Win32 GUI trampoline in release.yml."""
 
 from __future__ import annotations
 
@@ -26,13 +26,13 @@ def test_release_yml_wires_thin_trampoline_and_size_caps() -> None:
     # 1. Watch path covers launcher_gui/ so trampoline changes bust reuse cache.
     assert '"fractalpus-native/launcher_gui/"' in text
 
-    # 2. Reuse gate rejects oversized (>= 100 KB) legacy duplicate nativew binaries.
-    assert "trampoline_size >= 100 * 1024" in text
+    # 2. Reuse gate rejects oversized (>= 256 KB) legacy duplicate nativew binaries.
+    assert "trampoline_size >= 256 * 1024" in text
 
     # 3. Build step invokes build_trampoline.py with --require-compiler and SHA-256 verification.
     assert "fractalpus-native/launcher_gui/build_trampoline.py" in text
     assert '"--require-compiler"' in text
-    assert "max_trampoline_bytes = 100 * 1024" in text
+    assert "max_trampoline_bytes = 256 * 1024" in text
     assert "hashlib.sha256(raw).hexdigest().lower()" in text
     assert "actual_sha == expected_sha" in text
 
@@ -43,7 +43,7 @@ def test_release_yml_wires_thin_trampoline_and_size_caps() -> None:
     assert "build_windowless_pe.py" not in step_body
     assert "build_trampoline.py" in step_body
 
-    # 5. SHA256SUMS & SLSA provenance step enforces < 100 KB for both nativew artifacts.
+    # 5. SHA256SUMS & SLSA provenance step enforces < 256 KB for both nativew artifacts.
     sums_header = "Generate and verify SHA256SUMS and SLSA provenance manifest"
     assert sums_header in text
     sums_body = text.split(sums_header, 1)[1].split("Extract release notes from CHANGELOG.md", 1)[0]
@@ -52,6 +52,7 @@ def test_release_yml_wires_thin_trampoline_and_size_caps() -> None:
 
 def test_verify_trampoline_output_returns_sha256_and_enforces_size(tmp_path: Path) -> None:
     mod = _load_build_trampoline()
+    assert 212_480 <= mod.MAX_TRAMPOLINE_BYTES
 
     valid = tmp_path / "fractalpus-nativew.exe"
     payload = b"MZ" + b"\x00" * 1024

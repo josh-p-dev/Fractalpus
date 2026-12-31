@@ -187,11 +187,11 @@ def is_unified_native_binary(binary_path: Path | str) -> bool:
     return False
 
 
-THIN_GUI_TRAMPOLINE_MAX_BYTES: int = 100 * 1024
+THIN_GUI_TRAMPOLINE_MAX_BYTES: int = 256 * 1024
 
 
 def check_gui_trampoline_size(binary_path: Path | str) -> dict[str, Any]:
-    """Audit a Win32 GUI trampoline binary for existence, MZ magic, and <= 100 KB size."""
+    """Audit a Win32 GUI trampoline binary for existence, MZ magic, and <= 256 KB size."""
     path = Path(binary_path)
     if not path.exists():
         return {

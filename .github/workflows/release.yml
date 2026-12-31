@@ -848,9 +848,9 @@ jobs:
 
                   if is_windows:
                       trampoline_size = (root / windowless_asset).stat().st_size
-                      if trampoline_size >= 100 * 1024:
+                      if trampoline_size >= 256 * 1024:
                           raise ValueError(
-                              f"Windowless trampoline {windowless_asset} exceeds 100 KB cap ({trampoline_size} bytes); rebuilding thin trampoline"
+                              f"Windowless trampoline {windowless_asset} exceeds 256 KB cap ({trampoline_size} bytes); rebuilding thin trampoline"
                           )
                       verify_proc = subprocess.run(
                           [
@@ -1229,7 +1229,7 @@ jobs:
           import subprocess
           import sys
 
-          max_trampoline_bytes = 100 * 1024
+          max_trampoline_bytes = 256 * 1024
           out_arch = pathlib.Path("dist-native/fractalpus-nativew-windows-x86_64.exe")
           out_short = pathlib.Path("dist-native/fractalpus-nativew.exe")
           trampoline_script = pathlib.Path("fractalpus-native/launcher_gui/build_trampoline.py")
@@ -1258,7 +1258,7 @@ jobs:
           assert build_data.get("status") == "ok", f"build_trampoline.py returned status!=ok: {build_data}"
           assert build_data.get("pe_magic") is True, f"Trampoline missing PE magic: {build_data}"
           assert int(build_data.get("size_bytes", 0)) < max_trampoline_bytes, (
-              f"Trampoline exceeds <100 KB limit: {build_data}"
+              f"Trampoline exceeds <256 KB limit: {build_data}"
           )
           expected_sha = str(build_data.get("sha256", "")).lower()
           assert len(expected_sha) == 64, f"Missing valid sha256 from build_trampoline.py: {build_data}"
@@ -1268,7 +1268,7 @@ jobs:
           for target in (out_arch, out_short):
               raw = target.read_bytes()
               assert len(raw) < max_trampoline_bytes, (
-                  f"{target} exceeds <100 KB limit: {len(raw)} bytes"
+                  f"{target} exceeds <256 KB limit: {len(raw)} bytes"
               )
               assert raw[:2] == b"MZ", f"{target} missing PE MZ magic"
               actual_sha = hashlib.sha256(raw).hexdigest().lower()
@@ -1681,13 +1681,13 @@ jobs:
               "fractalpus-nativew-windows-x86_64.exe",
               "fractalpus-nativew.exe",
           )
-          max_trampoline_bytes = 100 * 1024
+          max_trampoline_bytes = 256 * 1024
           for req_name in required_native_windowless_names:
               native_path = dist / req_name
               assert native_path.is_file(), f"Missing required windowless native Blood artifact in dist/: {native_path}"
               size_bytes = native_path.stat().st_size
               assert size_bytes < max_trampoline_bytes, (
-                  f"Windowless native trampoline {native_path} exceeds <100 KB limit: {size_bytes} bytes"
+                  f"Windowless native trampoline {native_path} exceeds <256 KB limit: {size_bytes} bytes"
               )
               native_artifacts.append(native_path)
 

@@ -21,12 +21,37 @@ def _resolve(name: str, default: Any = None) -> Any:
     return resolve_symbol(name)
 
 
+def _require_non_empty_str(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value.strip()
+
+
+def _require_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _require_repo(repo: Any) -> str:
+    if not isinstance(repo, str):
+        raise ValueError("repo must be a non-empty 'owner/name' string")
+    parts = [p.strip() for p in repo.strip().split("/")]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError("repo must be a non-empty 'owner/name' string")
+    return f"{parts[0]}/{parts[1]}"
+
+
 def build_add_subissue_mutation(
     parent_node_id: str,
     child_node_id: str,
     *,
     replace_parent: bool = False,
 ) -> dict[str, Any]:
+    parent_id = _require_non_empty_str(parent_node_id, "parent_node_id")
+    child_id = _require_non_empty_str(child_node_id, "child_node_id")
+    if parent_id == child_id:
+        raise ValueError("parent_node_id and child_node_id must not be equal (self-linking is not allowed)")
     replace_literal = "true" if replace_parent else "false"
     return {
         "query": (
@@ -34,13 +59,24 @@ def build_add_subissue_mutation(
             f" addSubIssue(input: {{issueId: $parentId, subIssueId: $childId, replaceParent: {replace_literal}}}) {{"
             " issue { number } subIssue { number } } }"
         ),
-        "variables": {"parentId": parent_node_id, "childId": child_node_id},
+        "variables": {"parentId": parent_id, "childId": child_id},
     }
 
 
 def _get_issue_node(repo: str, num: int) -> dict[str, Any]:
+    clean_repo = _require_repo(repo)
+    clean_num = _require_positive_int(num, "num")
     run_gh_fn = _facade_attr("run_gh", run_gh)
-    return json.loads(run_gh_fn(["issue", "view", str(num), "-R", repo, "--json", "id,number,title,labels,url"]))
+    parsed = json.loads(run_gh_fn(["issue", "view", str(clean_num), "-R", clean_repo, "--json", "id,number,title,labels,url"]))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object for issue #{clean_num} in {clean_repo}")
+    node_id = parsed.get("id")
+    if not isinstance(node_id, str) or not node_id.strip():
+        raise ValueError(f"Issue #{clean_num} in {clean_repo} is missing a non-empty string 'id'")
+    number = parsed.get("number")
+    if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+        raise ValueError(f"Issue #{clean_num} in {clean_repo} is missing a positive integer 'number'")
+    return parsed
 
 
 def _is_subissue_parent_conflict_error(message: str) -> bool:
@@ -103,10 +139,18 @@ def link_subissue(
     gql=None,
 ) -> dict[str, Any]:
     """Link child to parent via addSubIssue, verifying parentage on conflict errors."""
+    parent_id = _require_non_empty_str(parent_node_id, "parent_node_id")
+    child_id = _require_non_empty_str(child_node_id, "child_node_id")
+    if parent_id == child_id:
+        raise ValueError("parent_node_id and child_node_id must not be equal (self-linking is not allowed)")
+    clean_epic = _require_positive_int(epic_number, "epic_number")
+    clean_child = _require_positive_int(child_number, "child_number")
+    if clean_epic == clean_child:
+        raise ValueError("epic_number and child_number must not be equal (self-linking is not allowed)")
     run_gql = gql or _facade_attr("graphql", graphql)
     mut = _facade_attr("build_add_subissue_mutation", build_add_subissue_mutation)(
-        parent_node_id,
-        child_node_id,
+        parent_id,
+        child_id,
         replace_parent=replace_parent,
     )
     is_conflict = _facade_attr("_is_subissue_parent_conflict_error", _is_subissue_parent_conflict_error)
@@ -119,7 +163,10 @@ def link_subissue(
             raise
     else:
         if isinstance(resp, dict) and resp.get("errors"):
-            err_msg = "; ".join(str(e.get("message", "")) for e in resp["errors"])
+            err_msg = "; ".join(
+                str(e.get("message", "")) if isinstance(e, dict) else str(e)
+                for e in resp["errors"]
+            )
             if replace_parent or not is_conflict(err_msg):
                 raise RuntimeError(f"GraphQL error: {err_msg}")
         else:
@@ -128,37 +175,36 @@ def link_subissue(
     fetch_info = _facade_attr("_fetch_child_parent_info", None)
     if fetch_info is not None:
         existing_parent_number, existing_parent_id = fetch_info(
-            parent_node_id,
-            child_node_id,
+            parent_id,
+            child_id,
             gql=run_gql,
         )
     else:
         facade_fetch_num = _facade_attr("_fetch_child_parent_number", None)
         if facade_fetch_num is not None and facade_fetch_num is not _fetch_child_parent_number:
             existing_parent_number = facade_fetch_num(
-                parent_node_id,
-                child_node_id,
+                parent_id,
+                child_id,
                 gql=run_gql,
             )
             existing_parent_id = None
         else:
             existing_parent_number, existing_parent_id = _fetch_child_parent_info(
-                parent_node_id,
-                child_node_id,
+                parent_id,
+                child_id,
                 gql=run_gql,
             )
 
-    normalized_parent_id = str(parent_node_id or "").strip()
-    if existing_parent_id is not None and existing_parent_id != normalized_parent_id:
+    if existing_parent_id is not None and existing_parent_id != parent_id:
         raise RuntimeError(
-            f"Issue #{child_number} already belongs to parent node {existing_parent_id} "
-            f"(requested parent node {normalized_parent_id}, #{epic_number}); "
+            f"Issue #{clean_child} already belongs to parent node {existing_parent_id} "
+            f"(requested parent node {parent_id}, #{clean_epic}); "
             "pass --replace-parent to reparent."
         )
-    if existing_parent_number is not None and existing_parent_number != int(epic_number):
+    if existing_parent_number is not None and existing_parent_number != clean_epic:
         raise RuntimeError(
-            f"Issue #{child_number} already belongs to parent #{existing_parent_number} "
-            f"(requested #{epic_number}); pass --replace-parent to reparent."
+            f"Issue #{clean_child} already belongs to parent #{existing_parent_number} "
+            f"(requested #{clean_epic}); pass --replace-parent to reparent."
         )
     return {"linked": True, "already_linked": True}
 

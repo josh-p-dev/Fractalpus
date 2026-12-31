@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ctypes
+import importlib.metadata
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -23,6 +25,7 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 SystemSpecsLevel = Literal["none", "os_only", "full_specs"]
 
 _VALID_SPEC_LEVELS = frozenset({"none", "os_only", "full_specs"})
+_GPU_INFO_CACHE: tuple[bool, str | None] = (False, None)
 _FORBIDDEN_FILENAMES = frozenset({".env", "id_rsa", "id_ed25519", "credentials.json"})
 _FORBIDDEN_EXTENSIONS = frozenset({".pem", ".key", ".p12", ".pfx", ".secret"})
 
@@ -98,7 +101,53 @@ def _count_smartscript_files(repo_root: Path) -> int:
                     seen.add(p.resolve())
         except OSError:
             pass
+    ss_dir = root / "smartscripts"
+    if ss_dir.is_dir():
+        try:
+            for p in ss_dir.iterdir():
+                if (
+                    p.is_file()
+                    and p.suffix.lower() in {".py", ".sh", ".json", ".yaml", ".yml"}
+                    and not _is_forbidden_path(p)
+                ):
+                    seen.add(p.resolve())
+        except OSError:
+            pass
     return len(seen)
+
+
+def _detect_fractalpus_version(repo_root: Path) -> str:
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            text = pyproject.read_text(encoding="utf-8", errors="replace")
+            match = re.search(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']', text)
+            if match:
+                return match.group(1).strip()
+        except OSError:
+            pass
+
+    ver = getattr(fractalpus, "__version__", None)
+    if isinstance(ver, str) and ver.strip() and ver.strip().lower() != "unknown":
+        return ver.strip()
+
+    try:
+        return importlib.metadata.version("fractalpus")
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def _extract_active_gear(cfg: dict[str, Any]) -> str | None:
+    gear_state = cfg.get("gear_state")
+    if isinstance(gear_state, dict):
+        nested = gear_state.get("active_gear")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    for key in ("active_gear", "gear"):
+        val = cfg.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
 
 
 def collect_runtime_metadata(repo_root: Path) -> dict[str, Any]:
@@ -107,11 +156,9 @@ def collect_runtime_metadata(repo_root: Path) -> dict[str, Any]:
     ops_cfg = _read_json_safe(root / ".ops" / "fractalpus.json") or {}
     base_cfg = _read_json_safe(root / "fractalpus.config.json") or {}
 
-    active_gear = str(
-        ops_cfg.get("active_gear")
-        or ops_cfg.get("gear")
-        or base_cfg.get("active_gear")
-        or base_cfg.get("gear")
+    active_gear = (
+        _extract_active_gear(ops_cfg)
+        or _extract_active_gear(base_cfg)
         or "unknown"
     )
     autonomy_profile = str(
@@ -122,14 +169,16 @@ def collect_runtime_metadata(repo_root: Path) -> dict[str, Any]:
 
     smartscripts_count = _count_smartscript_files(root)
     skills_dir = root / "skills"
-    skills_count = (
-        sum(1 for p in skills_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
-        if skills_dir.is_dir()
-        else 0
-    )
+    ops_skills_dir = root / ".ops" / "skills"
+    skills_count = 0
+    for sdir in (skills_dir, ops_skills_dir):
+        if sdir.is_dir():
+            skills_count += sum(
+                1 for p in sdir.iterdir() if p.is_dir() and not p.name.startswith(".")
+            )
 
     return {
-        "fractalpus_version": str(getattr(fractalpus, "__version__", "unknown")),
+        "fractalpus_version": _detect_fractalpus_version(root),
         "install_channel": _detect_install_channel(root),
         "python_version": platform.python_version(),
         "native_binary_status": _detect_native_binary_status(root),
@@ -173,7 +222,12 @@ def _get_total_ram_gb() -> float | None:
 
 
 def _get_gpu_info() -> str | None:
+    global _GPU_INFO_CACHE
+    cached, value = _GPU_INFO_CACHE
+    if cached:
+        return value
     kwargs = windows_silent_subprocess_kwargs()
+    result: str | None = None
     try:
         if sys.platform == "win32":
             proc = subprocess.run(
@@ -187,11 +241,11 @@ def _get_gpu_info() -> str | None:
                 check=False,
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
                 **kwargs,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                return proc.stdout.strip()
+                result = proc.stdout.strip()
         else:
             proc = subprocess.run(
                 ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
@@ -202,10 +256,11 @@ def _get_gpu_info() -> str | None:
                 **kwargs,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                return proc.stdout.strip().splitlines()[0].strip()
+                result = proc.stdout.strip().splitlines()[0].strip()
     except (OSError, subprocess.SubprocessError):
-        return None
-    return None
+        result = None
+    _GPU_INFO_CACHE = (True, result)
+    return result
 
 
 def collect_system_specs(level: str = "none") -> dict[str, Any]:
@@ -421,15 +476,15 @@ def collect_ops_signals(repo_root: Path, *, depth: str = "standard") -> dict[str
     )
 
     handoff_paths: set[Path] = set()
-    handoffs_dir = ops_dir / "handoffs"
-    if handoffs_dir.is_dir():
-        for pat in ("*.md", "*.json"):
-            try:
-                for p in handoffs_dir.glob(pat):
-                    if p.is_file() and not _is_forbidden_path(p):
-                        handoff_paths.add(p.resolve())
-            except OSError:
-                pass
+    for hdir in (ops_dir / "handoffs", ops_dir / "shift_handoffs"):
+        if hdir.is_dir():
+            for pat in ("*.md", "*.json"):
+                try:
+                    for p in hdir.glob(pat):
+                        if p.is_file() and not _is_forbidden_path(p):
+                            handoff_paths.add(p.resolve())
+                except OSError:
+                    pass
     try:
         for p in ops_dir.glob("*HANDOFF*"):
             if p.is_file() and not _is_forbidden_path(p):

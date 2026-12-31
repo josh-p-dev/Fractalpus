@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.2] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the P0 Zero-Popup Windows Native Cure for Blood `fractalpus-nativew.exe` (1 merged commit since `v5.21.1`, `1a3d5b31..77d48146`).
+
+### Fixed — P0 Windows Native Zero-Popup Cure
+- **P0 Zero-Popup Windows Native Cure (`#5547`, `#5558`):** Replaced `cmd.exe` shell execution in Blood native `fractalpus-nativew.exe` with Win32 `fp_sys_run_silent` (`CreateProcessW` + `CREATE_NO_WINDOW`), eliminating Windows Terminal / console focus-steal popups from Autopilot Hub.
+
 ## [5.21.1] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering L3/Sniper lifecycle & orphan zombie hygiene, commit-SHA-fresh local upgrade & wheel parity verification, faster release CI artifact uploads, native Antigravity auto-invoke docs, and 10 upgraded emergent human-facing skills (5 merged commits since `v5.21.0`, `683bdc34..727b56a1`).

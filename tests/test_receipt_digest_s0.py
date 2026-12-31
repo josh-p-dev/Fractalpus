@@ -132,3 +132,20 @@ def test_native_vs_python_parity_when_binary_present() -> None:
     assert nat_resp["entry_count"] == py_resp["entry_count"]
     assert nat_resp["last_entry_hash"] == py_resp["last_entry_hash"]
     assert nat_resp["used_native"] is True
+
+
+def test_live_verify_ledger_file_entrypoint(tmp_path: Path) -> None:
+    from fractalpus.merkle_provenance.verifier import verify_ledger_file
+
+    empty_ledger = tmp_path / "empty.jsonl"
+    empty_ledger.write_text("", encoding="utf-8")
+    empty_res = verify_ledger_file(empty_ledger)
+    assert empty_res.valid is True
+    assert empty_res.entry_count == 0
+
+    corrupt_ledger = tmp_path / "corrupt.jsonl"
+    corrupt_ledger.write_text("{not-json}\n", encoding="utf-8")
+    corrupt_res = verify_ledger_file(corrupt_ledger)
+    assert corrupt_res.valid is False
+    assert corrupt_res.failure_seq == 0
+

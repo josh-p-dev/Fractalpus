@@ -717,10 +717,10 @@ priv fn fail_chain(count: u64, last_hash: str, seq: i64, code: str, reason: str)
         ok: true
         valid: false
         entry_count: count
-        last_entry_hash: last_hash
+        last_entry_hash: last_hash.clone()
         failure_seq: seq
-        error_code: code
-        reason: reason
+        error_code: code.clone()
+        reason: reason.clone()
         engine: "receipt_digest_s0"
         backend: "native_blood_s0"
         used_native: true

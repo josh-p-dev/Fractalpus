@@ -170,3 +170,37 @@ def test_native_vs_python_parity() -> None:
         assert nat_res["threats_found"] == py_res["threats_found"]
         assert nat_res["categories"] == py_res["categories"]
         assert nat_res["sanitized_text"] == py_res["sanitized_text"]
+
+
+def test_inject_filter_probe_live_module_entrypoint(tmp_path: Path) -> None:
+    from fractalpus import organ_probes
+    from fractalpus.organ_probes import inject_filter_probe
+
+    repo_root = Path(__file__).resolve().parents[1]
+    assert hasattr(organ_probes, "register_organ_probe")
+    dogfood_res = inject_filter_probe.dogfood_inject_filter_s0(tmp_path, repo_root, {})
+    assert dogfood_res["ok"] is True
+    assert dogfood_res["elapsed_ms"] >= 0.0
+    assert isinstance(dogfood_res["evidence"], dict)
+    assert "zero_width" in dogfood_res["evidence"]["adversarial_categories"]
+    assert "spoofed_marker" in dogfood_res["evidence"]["adversarial_categories"]
+
+    ctx = OrganProbeContext(
+        spec={
+            "id": "inject_filter_s0",
+            "name": "Inject Filter S0 (Prompt-Injection Scanner)",
+            "required": False,
+            "optional_until_merged": True,
+            "order": 61,
+        },
+        repo_root=repo_root,
+        package_root=repo_root,
+        init_res={"ok": True, "detail": "ok", "evidence": {}},
+        shipped_cfg={},
+        active_cfg={},
+        has_prior_waves=False,
+    )
+    audit_res = inject_filter_probe.audit_inject_filter_s0(ctx)
+    assert audit_res["id"] == "inject_filter_s0"
+    assert audit_res["levels"]["l2_zero_flag_runtime"]["status"] == "pass"
+

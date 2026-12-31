@@ -51,6 +51,7 @@ __all__ = [
     "materialize_real_computer_packs",
     "scrub_pack_payload",
     "validate_canon_law_1_step_purity",
+    "verify_creative_studio_artifact_proof",
     "verify_sealed_pack_manifest",
 ]
 
@@ -876,3 +877,103 @@ def materialize_real_computer_packs(
         "skipped": skipped,
         "sealed_digests": sealed_digests,
     }
+
+
+def verify_creative_studio_artifact_proof(
+    artifacts: Sequence[dict[str, Any]],
+    *,
+    pack_id: str = "real-computer-creative-studio",
+    steps: Sequence[SmartScriptStep | dict[str, Any]] | None = None,
+    stage_b_paused: bool = True,
+) -> dict[str, Any]:
+    """Verify non-empty rendered pixel/audio/asset proof receipts with Bucket-A privacy.
+
+    Scrubs machine-local usernames/paths and secrets from all receipt fields and
+    never marks real captures as committable to git.
+    """
+    if not isinstance(artifacts, Sequence) or isinstance(artifacts, (str, bytes, bytearray)):
+        return {
+            "ok": False,
+            "pack_id": str(pack_id),
+            "error": f"artifacts must be a sequence of dicts, got {type(artifacts).__name__}",
+            "verified_artifacts": [],
+            "bucket_a_private": True,
+            "stage_b_paused": bool(stage_b_paused),
+            "commit_allowed": False,
+        }
+
+    violations: list[str] = []
+    if steps is not None:
+        pure, step_violations = validate_canon_law_1_step_purity(steps)
+        if not pure:
+            violations.extend(step_violations)
+
+    if not artifacts:
+        violations.append("no artifacts provided; bare-ok proof is rejected")
+
+    verified_artifacts: list[dict[str, Any]] = []
+    for idx, raw in enumerate(artifacts):
+        if not isinstance(raw, dict):
+            violations.append(f"artifact[{idx}]: must be a dict, got {type(raw).__name__}")
+            continue
+        modality = str(raw.get("modality") or "").strip().lower()
+        if modality not in {"pixel", "image", "audio", "asset"}:
+            violations.append(
+                f"artifact[{idx}]: unsupported modality {modality!r}; expected pixel/image/audio/asset"
+            )
+            continue
+
+        raw_path = raw.get("path")
+        raw_bytes = raw.get("bytes_content")
+        size_bytes = 0
+        digest = ""
+        if isinstance(raw_path, (str, Path)) and str(raw_path).strip():
+            path_obj = Path(raw_path)
+            if not path_obj.is_file():
+                violations.append(f"artifact[{idx}]: missing file for modality '{modality}'")
+                continue
+            data = path_obj.read_bytes()
+            size_bytes = len(data)
+            if size_bytes == 0:
+                violations.append(f"artifact[{idx}]: empty zero-byte file for modality '{modality}'")
+                continue
+            digest = _sha256_hex(data.decode("latin-1"))
+            display_path = _scrub_string(str(path_obj))
+        elif isinstance(raw_bytes, (bytes, bytearray)):
+            size_bytes = len(raw_bytes)
+            if size_bytes == 0:
+                violations.append(f"artifact[{idx}]: empty byte payload for modality '{modality}'")
+                continue
+            digest = _sha256_hex(bytes(raw_bytes).decode("latin-1"))
+            display_path = "<in_memory>"
+        else:
+            violations.append(
+                f"artifact[{idx}]: missing media evidence (path or bytes_content) for modality '{modality}'"
+            )
+            continue
+
+        verified_artifacts.append(
+            scrub_pack_payload(
+                {
+                    "modality": modality,
+                    "path": display_path,
+                    "size_bytes": size_bytes,
+                    "sha256": digest,
+                    "local_only": True,
+                }
+            )
+        )
+
+    ok = len(violations) == 0 and len(verified_artifacts) > 0
+    return scrub_pack_payload(
+        {
+            "ok": ok,
+            "pack_id": str(pack_id),
+            "verified_count": len(verified_artifacts),
+            "verified_artifacts": verified_artifacts,
+            "violations": violations,
+            "bucket_a_private": True,
+            "stage_b_paused": bool(stage_b_paused),
+            "commit_allowed": False,
+        }
+    )

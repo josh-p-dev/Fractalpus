@@ -50,6 +50,7 @@ __all__ = [
     "hw_scroll",
     "hw_type",
     "input_purity_gate",
+    "verify_motor_node_sequence_purity",
 ]
 
 ALLOWED_HARDWARE_MOTOR_ACTIONS: frozenset[str] = frozenset(
@@ -191,6 +192,16 @@ def input_purity_gate(node_spec: HardwareMotorNode | DagNode | Mapping[str, Any]
 
     _scan_for_bypass(payload)
     return action
+
+
+def verify_motor_node_sequence_purity(
+    nodes: Sequence[HardwareMotorNode | DagNode | Mapping[str, Any]],
+) -> list[str]:
+    """Validate every node in a sequence passes ``input_purity_gate``."""
+    actions: list[str] = []
+    for node in nodes:
+        actions.append(input_purity_gate(node))
+    return actions
 
 
 @dataclass(frozen=True)

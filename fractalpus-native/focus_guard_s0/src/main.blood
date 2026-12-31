@@ -1,0 +1,199 @@
+namespace focus_guard_s0
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub ok: bool
+    pub crate: str
+    pub version: str
+    pub capabilities: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct FocusGuardInput {
+    pub foreground_hwnd: i64
+    pub human_desktop_id: str
+    pub lease_owner: str
+    pub lease_desktop_id: str
+    pub lease_expires_at_ms: i64
+    pub last_human_input_ms: i64
+    pub seat_id: str
+    pub desktop_id: str
+    pub target_hwnd: i64
+    pub requires_focus: bool
+    pub requested_at_ms: i64
+    pub cooldown_ms: i64
+}
+
+@derive(std.Json)
+priv struct FocusGuardVerdict {
+    pub ok: bool
+    pub backend: str
+    pub decision: str
+    pub reason_code: str
+    pub allow: bool
+    pub reason_codes: Vec<str>
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn evaluate_focus_guard(inp: FocusGuardInput) -> FocusGuardVerdict {
+    let reasons: Vec<str> = Vec.new()
+    let decision = "allow"
+    let cooldown = if inp.cooldown_ms > 0i64 { inp.cooldown_ms } else { 2000i64 }
+
+    if inp.requested_at_ms < 0i64 {
+        decision = "block_expired_input"
+        reasons.push("INVALID_TIMESTAMP")
+    } else {
+        if inp.last_human_input_ms >= 0i64 {
+            let age_ms = inp.requested_at_ms - inp.last_human_input_ms
+            if age_ms >= 0i64 && age_ms < cooldown {
+                decision = "yield_human"
+                reasons.push("RECENT_HUMAN_INPUT")
+            }
+        }
+
+        if decision == "allow" && !inp.lease_owner.is_empty() && inp.lease_owner != inp.seat_id {
+            if inp.lease_expires_at_ms > 0i64 && inp.requested_at_ms >= inp.lease_expires_at_ms {
+                decision = "block_expired_input"
+                reasons.push("LEASE_EXPIRED")
+            } else {
+                decision = "block_lease_conflict"
+                reasons.push("LEASE_CONFLICT")
+            }
+        }
+
+        if decision == "allow" && !inp.lease_desktop_id.is_empty() && !inp.desktop_id.is_empty() && inp.lease_desktop_id != inp.desktop_id {
+            decision = "block_lease_conflict"
+            reasons.push("DESKTOP_ISOLATION_MISMATCH")
+        }
+
+        if decision == "allow" && inp.foreground_hwnd > 0i64 && inp.target_hwnd == inp.foreground_hwnd && inp.requires_focus {
+            decision = "block_focus_steal"
+            reasons.push("TARGET_IS_FOREGROUND_HWND")
+        }
+
+        if decision == "allow" && inp.requires_focus && !inp.human_desktop_id.is_empty() && inp.desktop_id == inp.human_desktop_id {
+            decision = "block_focus_steal"
+            reasons.push("FOCUS_ON_HUMAN_DESKTOP")
+        }
+    }
+
+    if reasons.is_empty() {
+        reasons.push("CLEAR")
+    }
+
+    let primary = reasons[0].clone()
+    let is_allow = decision == "allow"
+    FocusGuardVerdict {
+        ok: true,
+        backend: "native_blood_s0",
+        decision: decision,
+        reason_code: primary,
+        allow: is_allow,
+        reason_codes: reasons,
+    }
+}
+
+priv fn fail_safe_json(code: str) -> str {
+    let reasons: Vec<str> = Vec.new()
+    reasons.push(code.clone())
+    std.json.encode(FocusGuardVerdict {
+        ok: false,
+        backend: "native_blood_s0",
+        decision: "block_expired_input",
+        reason_code: code.clone(),
+        allow: false,
+        reason_codes: reasons,
+    })
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.write_out("usage: focus_guard_s0 <--version|health|--health|eval>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("focus_guard_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if cmd == "health" || cmd == "--health" {
+        let out = std.json.encode(HealthResponse {
+            ok: true,
+            crate: "focus_guard_s0",
+            version: "0.1.0",
+            capabilities: ["focus_guard_eval"],
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if cmd == "eval" {
+        let raw_opt = read_stdin_text()?
+        if raw_opt is .Some(raw_json) {
+            if raw_json.trim().is_empty() {
+                let out = fail_safe_json("EMPTY_INPUT")
+                std.sys.Stdio.write_out("$out\n")?
+                return 1u8
+            }
+            let parsed = std.json.decode<FocusGuardInput>(raw_json) catch {
+                _ => {
+                    let out = fail_safe_json("MALFORMED_INPUT")
+                    std.sys.Stdio.write_out("$out\n")?
+                    return 1u8
+                }
+            }
+            let out = std.json.encode(evaluate_focus_guard(parsed))
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            let out = fail_safe_json("STDIN_READ_ERROR")
+            std.sys.Stdio.write_out("$out\n")?
+            1u8
+        }
+    } else {
+        let out = std.json.encode(ErrorResponse {
+            ok: false,
+            error: "unknown_command",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        2u8
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn test_cli_live_entrypoint() -> u8 needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.new()
+    args.push("--version")
+    run_cli_args(args.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

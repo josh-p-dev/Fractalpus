@@ -377,13 +377,20 @@ echo "=== Phase 1: Launching parallel verification DAG (workspace + neg_compile 
 
   t0="$(date +%s)"
   echo "=== blood lint --format=json (workspace) ==="
-  ws_lint_out="$( (cd "${NATIVE_ROOT}" && "${BLOOD_EXE}" lint --format=json --db "${SHARED_DB}") )"
+  ws_lint_rc=0
+  ws_lint_out="$( (cd "${NATIVE_ROOT}" && "${BLOOD_EXE}" lint --format=json --db "${SHARED_DB}") 2>&1 )" || ws_lint_rc=$?
+  if [ "${ws_lint_rc}" -ne 0 ]; then
+    printf '%s\n' "${ws_lint_out}"
+    echo "ERROR: blood lint (workspace) failed with exit code ${ws_lint_rc}" >&2
+    exit "${ws_lint_rc}"
+  fi
   assert_strict_lint_json "workspace" "${ws_lint_out}"
   echo "Workspace lint clean: ${ws_lint_out}"
   printf '| %s | %ss |\n' "Workspace strict lint" "$(( $(date +%s) - t0 ))" >> "${TMP_WORK}/track_a.steps"
 
   t0="$(date +%s)"
   echo "=== blood test (workspace) ==="
+  ws_test_rc=0
   ws_test_out="$( (
     cd "${NATIVE_ROOT}" && "${BLOOD_EXE}" test \
       "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 0..2499=120" \
@@ -391,8 +398,12 @@ echo "=== Phase 1: Launching parallel verification DAG (workspace + neg_compile 
       "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 5000..7499=120" \
       "--timeout=fractalpus_hooks.bb1_10000_event_synthetic_replay_parity 7500..9999=120" \
       --db "${SHARED_DB}" 2>&1
-  ) )"
+  ) )" || ws_test_rc=$?
   printf '%s\n' "${ws_test_out}"
+  if [ "${ws_test_rc}" -ne 0 ]; then
+    echo "ERROR: blood test (workspace) failed with exit code ${ws_test_rc}" >&2
+    exit "${ws_test_rc}"
+  fi
   ws_tests="$(parse_test_count "workspace" "${ws_test_out}" "${WS_EXPECTED_SKIPPED}" "${HOST_OS}")"
   if [ "${ws_tests}" -lt 839 ]; then
     echo "ERROR: Expected at least 839 passed workspace tests, got ${ws_tests}" >&2
@@ -426,10 +437,21 @@ while IFS="$(printf '\t')" read -r extra_slug rel pkg_dir; do
     t0="$(date +%s)"
     echo "=== Extra package: ${rel} (db=${extra_db}) ==="
     (cd "${pkg_dir}" && "${BLOOD_EXE}" check --db "${extra_db}")
-    extra_lint="$( (cd "${pkg_dir}" && "${BLOOD_EXE}" lint --format=json --db "${extra_db}") )"
+    extra_lint_rc=0
+    extra_lint="$( (cd "${pkg_dir}" && "${BLOOD_EXE}" lint --format=json --db "${extra_db}") 2>&1 )" || extra_lint_rc=$?
+    if [ "${extra_lint_rc}" -ne 0 ]; then
+      printf '%s\n' "${extra_lint}"
+      echo "ERROR: blood lint (${rel}) failed with exit code ${extra_lint_rc}" >&2
+      exit "${extra_lint_rc}"
+    fi
     assert_strict_lint_json "${rel}" "${extra_lint}"
-    extra_test_out="$( (cd "${pkg_dir}" && "${BLOOD_EXE}" test --db "${extra_db}" 2>&1) )"
+    extra_test_rc=0
+    extra_test_out="$( (cd "${pkg_dir}" && "${BLOOD_EXE}" test --db "${extra_db}" 2>&1) )" || extra_test_rc=$?
     printf '%s\n' "${extra_test_out}"
+    if [ "${extra_test_rc}" -ne 0 ]; then
+      echo "ERROR: blood test (${rel}) failed with exit code ${extra_test_rc}" >&2
+      exit "${extra_test_rc}"
+    fi
     extra_tests="$(parse_test_count "${rel}" "${extra_test_out}" "0" "${HOST_OS}")"
     printf '%s\n' "${extra_tests}" > "${TMP_WORK}/extra_${extra_slug}.tests"
     printf '%s\n' "$(( $(date +%s) - t0 ))" > "${TMP_WORK}/extra_${extra_slug}.elapsed"

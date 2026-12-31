@@ -39,6 +39,17 @@ _SCHEMA_ID = "fleet_resurrection_v1"
 _ARCHIVED_STATUSES = frozenset(
     {"completed", "complete", "done", "archived", "retired", "closed", "cancelled", "canceled"}
 )
+_HUMAN_TAKEOVER_STATUSES = frozenset({"human_takeover", "human-takeover", "paused_by_human"})
+
+
+def _is_human_takeover(payload: dict[str, Any], status: str) -> bool:
+    """Return True when a worker record is owned by a human takeover."""
+    if status in _HUMAN_TAKEOVER_STATUSES:
+        return True
+    if bool(payload.get("human_takeover")) or bool(payload.get("taken_over_by_human")):
+        return True
+    owner_mode = str(payload.get("owner_mode") or "").strip().lower()
+    return owner_mode == "human"
 
 
 def _utc_now_iso() -> str:
@@ -499,6 +510,7 @@ def build_resurrection_plan(
     zombies: list[FleetShiftRecord] = []
     stalled: list[FleetShiftRecord] = []
     actions: list[ResurrectionAction] = []
+    seen_cids: set[str] = set()
     skipped_archived = 0
     scanned_cards = 0
 
@@ -595,6 +607,10 @@ def build_resurrection_plan(
             or payload.get("id")
             or state_file.stem
         ).strip()
+        if cid in seen_cids:
+            continue
+        seen_cids.add(cid)
+
         level = str(payload.get("level") or payload.get("tier") or "").strip().upper()
         role = str(payload.get("role") or "").strip()
         slot = str(payload.get("slot") or "").strip()
@@ -605,8 +621,32 @@ def build_resurrection_plan(
         swarm_active = bool(payload.get("swarm_active", False))
         hb_age = _parse_heartbeat_age(payload, file_mtime, now_ts)
 
+        if _is_human_takeover(payload, status):
+            healthy.append(
+                FleetShiftRecord(
+                    conversation_id=cid,
+                    level=level,
+                    role=role,
+                    slot=slot,
+                    parent_cid=card_parent,
+                    worktree=worktree,
+                    pid=pid,
+                    status=status,
+                    classification=CLASS_HEALTHY,
+                    reason="human takeover active — preserved",
+                    source_path=str(state_file),
+                    heartbeat_age_seconds=round(hb_age, 2),
+                    boot_id=boot_id,
+                    swarm_active=swarm_active,
+                    worktree_preserved=True,
+                )
+            )
+            continue
+
         reasons: list[str] = []
-        if pid is not None and not check_pid(pid):
+        if pid is not None and pid <= 0:
+            reasons.append(f"invalid PID {pid}")
+        elif pid is not None and not check_pid(pid):
             reasons.append(f"dead PID {pid}")
         if current_boot_id and boot_id and boot_id != current_boot_id:
             reasons.append(f"reboot boundary mismatch ({boot_id} != {current_boot_id})")
@@ -791,11 +831,24 @@ def execute_resurrection_plan(
         if not src.exists():
             continue
         dst = src.with_name(f"{src.name}.corrupt.{ts}")
+        suffix = 1
+        while dst.exists():
+            dst = src.with_name(f"{src.name}.corrupt.{ts}.{suffix}")
+            suffix += 1
         try:
             src.rename(dst)
             quarantined_files.append(str(dst))
         except OSError as exc:
             errors.append(f"failed to quarantine {src}: {exc}")
+
+    deduped_actions: list[ResurrectionAction] = []
+    seen_action_keys: set[tuple[str, str]] = set()
+    for action in plan.actions:
+        key = (action.action_kind, action.target_cid)
+        if key in seen_action_keys:
+            continue
+        seen_action_keys.add(key)
+        deduped_actions.append(action)
 
     runner = command_runner or (
         lambda cmd: subprocess.run(
@@ -839,9 +892,9 @@ def execute_resurrection_plan(
                 "preserve_worktree": action.preserve_worktree,
             }
 
-    if plan.actions:
+    if deduped_actions:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            for item in pool.map(_run_action, plan.actions):
+            for item in pool.map(_run_action, deduped_actions):
                 executed_actions.append(item)
                 if not item.get("ok", False):
                     errors.append(

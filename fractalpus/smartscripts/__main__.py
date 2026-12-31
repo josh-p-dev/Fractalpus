@@ -2228,7 +2228,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cb_inspect.set_defaults(func=_cmd_cerebellum_inspect)
 
+    p_wal_dedup = subparsers.add_parser(
+        "wal-dedup",
+        help="Deduplicate and digest-verify WAL events via wal_dedup_s0.",
+        parents=[json_parent],
+    )
+    p_wal_dedup.add_argument(
+        "--input",
+        default=DEFAULT_WAL_PATH,
+        help="Path to JSON/JSONL WAL file.",
+    )
+    p_wal_dedup.add_argument(
+        "--no-native",
+        action="store_true",
+        default=False,
+        help="Force pure-Python fallback instead of native Blood S0 binary.",
+    )
+    p_wal_dedup.set_defaults(func=_cmd_wal_dedup)
+
     return parser
+
+
+def _cmd_wal_dedup(args: argparse.Namespace) -> int:
+    from .native_wal_dedup_bridge import dedup_and_verify_wal_file
+
+    result = dedup_and_verify_wal_file(args.input, prefer_native=not args.no_native)
+    ok = bool(result.get("ok") and result.get("valid"))
+    summary = (
+        f"wal-dedup unique={result.get('unique_count', 0)} "
+        f"dups={result.get('duplicates_removed', 0)} valid={result.get('valid')}"
+    )
+    _emit_output(result, as_json=args.json, summary=summary, verb="wal-dedup", ok=ok)
+    return 0 if ok else 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:

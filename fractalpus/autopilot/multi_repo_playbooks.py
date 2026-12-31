@@ -19,6 +19,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import math
 import os
 import threading
 import time
@@ -33,6 +34,9 @@ from fractalpus.autopilot.cross_os_proc import (
     inspect_pid_lock,
     is_pid_alive,
     reclaim_stale_lockfile,
+)
+from fractalpus.autopilot.native_play_lint_bridge import (
+    lint_playbook as _lint_playbook_spec,
 )
 
 try:
@@ -154,6 +158,13 @@ class ResourceSnapshot:
         return asdict(self)
 
 
+def _require_finite_float(value: float, name: str) -> float:
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return val
+
+
 class FleetConcurrencyGovernor:
     """Computes fleet worker concurrency strictly from live OS RAM/CPU/429 headroom."""
 
@@ -167,9 +178,12 @@ class FleetConcurrencyGovernor:
         cpu_probe: Callable[[], float | None] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        self.ram_per_worker_mb = max(1.0, float(ram_per_worker_mb))
-        self.min_free_ram_mb = max(0.0, float(min_free_ram_mb))
-        self.cpu_high_watermark_pct = max(1.0, min(100.0, float(cpu_high_watermark_pct)))
+        self.ram_per_worker_mb = max(1.0, _require_finite_float(ram_per_worker_mb, "ram_per_worker_mb"))
+        self.min_free_ram_mb = max(0.0, _require_finite_float(min_free_ram_mb, "min_free_ram_mb"))
+        self.cpu_high_watermark_pct = max(
+            1.0,
+            min(100.0, _require_finite_float(cpu_high_watermark_pct, "cpu_high_watermark_pct")),
+        )
         self._ram_probe = ram_probe or _probe_available_ram_mb
         self._cpu_probe = cpu_probe or _probe_cpu_percent
         self._clock = clock or time.monotonic
@@ -178,7 +192,7 @@ class FleetConcurrencyGovernor:
 
     def record_rate_limit(self, retry_after_sec: float) -> float:
         """Record an HTTP-429 Retry-After window and return the resulting deadline."""
-        delay = max(0.0, float(retry_after_sec))
+        delay = max(0.0, _require_finite_float(retry_after_sec, "retry_after_sec"))
         with self._lock:
             candidate = self._clock() + delay
             self._retry_after_deadline = max(self._retry_after_deadline, candidate)
@@ -324,7 +338,7 @@ def triage_repo_prs(
     actions: list[dict[str, Any]] = []
 
     now_ts = time.time()
-    stale_threshold = max(0.0, float(stale_hours))
+    stale_threshold = max(0.0, _require_finite_float(stale_hours, "stale_hours"))
 
     for idx, rec in enumerate(records):
         pr_num = _pr_id(rec, idx)
@@ -627,9 +641,59 @@ def run_repo_playbooks(
     context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute selected playbooks on a single repository with per-playbook fault isolation."""
-    repo = Path(repo_dir)
+    repo_str = str(repo_dir).strip()
+    if not repo_str:
+        raise ValueError("repo_dir must be a non-empty path")
+    repo = Path(repo_str)
     selected = tuple(playbooks) if playbooks is not None else PLAYBOOK_NAMES
+    seen_playbooks: set[str] = set()
+    duplicates: list[str] = []
+    for pb in selected:
+        if pb in seen_playbooks and pb not in duplicates:
+            duplicates.append(pb)
+        seen_playbooks.add(pb)
+    if duplicates:
+        raise ValueError(f"Duplicate playbooks requested: {', '.join(duplicates)}")
     ctx = dict(context) if context is not None else {}
+
+    if "playbook_spec" in ctx and ctx["playbook_spec"] is not None:
+        playbook_spec = ctx["playbook_spec"]
+        if not isinstance(playbook_spec, Mapping):
+            return {
+                "ok": False,
+                "repo_dir": str(repo),
+                "playbooks_requested": list(selected),
+                "results": {},
+                "errors": {"playbook_spec": "playbook_spec must be a mapping"},
+            }
+        spec_repo = playbook_spec.get("repo_dir") or playbook_spec.get("repo_root")
+        if isinstance(spec_repo, (str, Path)) and str(spec_repo).strip():
+            norm = os.path.normcase if os.name == "nt" else (lambda p: p)
+            target_norm = norm(str(repo.expanduser().resolve()))
+            spec_norm = norm(str(Path(spec_repo).expanduser().resolve()))
+            if spec_norm != target_norm:
+                return {
+                    "ok": False,
+                    "repo_dir": str(repo),
+                    "playbooks_requested": list(selected),
+                    "results": {},
+                    "errors": {
+                        "playbook_spec": (
+                            f"cross-repo playbook_spec rejected: bound to {spec_repo!s}, "
+                            f"target is {repo!s}"
+                        )
+                    },
+                }
+        lint_receipt = _lint_playbook_spec(playbook_spec)
+        if not lint_receipt.get("valid"):
+            return {
+                "ok": False,
+                "repo_dir": str(repo),
+                "playbooks_requested": list(selected),
+                "results": {},
+                "errors": {"playbook_spec": "; ".join(lint_receipt.get("errors", []))},
+                "playbook_lint": lint_receipt,
+            }
 
     results: dict[str, Any] = {}
     errors: dict[str, str] = {}
@@ -676,11 +740,16 @@ def run_repo_playbooks(
 
 def _normalize_repo_entry(entry: Path | str | Mapping[str, Any]) -> tuple[Path, dict[str, Any]]:
     if isinstance(entry, Mapping):
-        raw_dir = entry.get("repo_dir", entry.get("path", ""))
-        repo = Path(str(raw_dir))
+        raw_dir = str(entry.get("repo_dir", entry.get("path", ""))).strip()
+        if not raw_dir:
+            raise ValueError("repo entry mapping must include a non-empty 'repo_dir' or 'path'")
+        repo = Path(raw_dir)
         ctx = {k: v for k, v in entry.items() if k not in {"repo_dir", "path"}}
         return repo, ctx
-    return Path(entry), {}
+    raw_dir = str(entry).strip()
+    if not raw_dir:
+        raise ValueError("repo entry must be a non-empty path")
+    return Path(raw_dir), {}
 
 
 def run_fleet_playbooks(
@@ -733,10 +802,15 @@ def run_fleet_playbooks(
                 errors.append(err)
 
     all_ok = len(errors) == 0 and all(bool(r.get("ok", False)) for r in results)
+    backpressure_active = wait_sec > 0.0 or snap.reason not in {
+        "unconstrained_headroom",
+        "no_pending_repos",
+    }
     return {
         "ok": all_ok,
         "repo_count": len(repos),
         "concurrency_used": concurrency,
+        "backpressure_active": backpressure_active,
         "resource_snapshot": snap.to_dict(),
         "rate_limit_wait_sec": wait_sec,
         "results": results,

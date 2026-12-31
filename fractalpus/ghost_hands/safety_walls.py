@@ -1066,9 +1066,51 @@ class TierPolicy:
         arm_foreground_copilot: bool | None = None,
     ) -> PolicyDecision:
         """Evaluate an action against the 5 Immutable Hard Walls and Tier A/B rules."""
-        ctx: Mapping[str, Any] = context if context is not None else {}
-        action_str = "" if action is None else str(action)
-        target_str = "" if target is None else str(target)
+        if context is not None and not isinstance(context, Mapping):
+            return self._record(
+                PolicyDecision(
+                    tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                    allowed=False,
+                    requires_human_handoff=True,
+                    reason=f"Malformed action context type '{type(context).__name__}'; failing closed.",
+                    rule_id="MALFORMED_ACTION_DESCRIPTOR",
+                    action=str(action) if action is not None else "",
+                    target=str(target) if target is not None else "",
+                    surface="browser" if surface is None else str(surface).strip().lower(),
+                    denial_reason="malformed_action_descriptor",
+                )
+            )
+        if not isinstance(action, str) or not action.strip():
+            return self._record(
+                PolicyDecision(
+                    tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                    allowed=False,
+                    requires_human_handoff=True,
+                    reason="Missing or invalid action descriptor; failing closed.",
+                    rule_id="MALFORMED_ACTION_DESCRIPTOR",
+                    action="" if action is None else str(action),
+                    target="" if target is None else str(target),
+                    surface="browser" if surface is None else str(surface).strip().lower(),
+                    denial_reason="malformed_action_descriptor",
+                )
+            )
+        if target is not None and not isinstance(target, str):
+            return self._record(
+                PolicyDecision(
+                    tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                    allowed=False,
+                    requires_human_handoff=True,
+                    reason=f"Malformed action target type '{type(target).__name__}'; failing closed.",
+                    rule_id="MALFORMED_ACTION_DESCRIPTOR",
+                    action=action,
+                    target=str(target),
+                    surface="browser" if surface is None else str(surface).strip().lower(),
+                    denial_reason="malformed_action_descriptor",
+                )
+            )
+        ctx: Mapping[str, Any] = context if isinstance(context, Mapping) else {}
+        action_str = action
+        target_str = "" if target is None else target
         surface_str = "browser" if surface is None else str(surface).strip().lower()
 
         arm_values = (

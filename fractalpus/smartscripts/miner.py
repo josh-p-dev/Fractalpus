@@ -209,8 +209,11 @@ def _compute_behavior_freedom(events_or_variants: Any) -> float:
         except TypeError:
             pass
 
-    if isinstance(events_or_variants, (int, float)):
-        return float(max(0.0, min(1.0, events_or_variants)))
+    if isinstance(events_or_variants, (int, float)) and not isinstance(events_or_variants, bool):
+        fval = float(events_or_variants)
+        if not math.isfinite(fval):
+            raise ValueError(f"behavior freedom must be finite, got {events_or_variants!r}")
+        return float(max(0.0, min(1.0, fval)))
 
     items = list(events_or_variants) if events_or_variants else []
     if len(items) <= 1:
@@ -224,8 +227,6 @@ def _compute_behavior_freedom(events_or_variants: Any) -> float:
     total = float(len(items))
     # Shannon entropy normalized by log(len(items)) so identical sequences => 0.0,
     # all-distinct sequences => 1.0.
-    import math
-
     entropy = -sum((c / total) * math.log(c / total) for c in counts.values())
     max_entropy = math.log(total)
     return round(min(1.0, max(0.0, entropy / max_entropy)) if max_entropy > 0 else 0.0, 6)
@@ -675,6 +676,23 @@ def mine_traces(
     use_jev: bool = False,
 ) -> dict[str, Any]:
     """Incrementally mine ``cognitive_traces.jsonl`` using an atomic cursor."""
+    if isinstance(min_support, bool) or type(min_support) is not int or min_support < 1:
+        raise ValueError(f"min_support must be an exact int >= 1, got {min_support!r}")
+    if (
+        isinstance(min_success, bool)
+        or not isinstance(min_success, (int, float))
+        or not math.isfinite(float(min_success))
+        or not (0.0 <= float(min_success) <= 1.0)
+    ):
+        raise ValueError(f"min_success must be a finite number in [0.0, 1.0], got {min_success!r}")
+    if (
+        isinstance(max_freedom, bool)
+        or not isinstance(max_freedom, (int, float))
+        or not math.isfinite(float(max_freedom))
+        or not (0.0 <= float(max_freedom) <= 1.0)
+    ):
+        raise ValueError(f"max_freedom must be a finite number in [0.0, 1.0], got {max_freedom!r}")
+
     traces_p = Path(traces_path)
     store_p = Path(store_dir) if store_dir is not None else None
     if cursor_path is not None:
@@ -762,7 +780,8 @@ def mine_traces(
 
     # Extract candidate multi-step motifs (length 2..5).
     candidates: dict[tuple[str, ...], list[list[dict[str, Any]]]] = defaultdict(list)
-    for sess_events in sessions.values():
+    for sess_id in sorted(sessions.keys()):
+        sess_events = sessions[sess_id]
         n = len(sess_events)
         if n < DEFAULT_WINDOW_MIN:
             continue
@@ -788,7 +807,7 @@ def mine_traces(
             )
             for occ in occurrences
         ]
-        behavior_freedom = _compute_behavior_freedom(variants)
+        behavior_freedom = _compute_behavior_freedom(sorted(variants))
 
         representative = occurrences[0]
         steps = _build_motif_steps(representative)
@@ -920,9 +939,16 @@ def compile_motif_to_store(
     store_p = Path(store_dir)
     motif = load_motif(motif_id, store_dir=store_p)
 
-    steps = motif.get("steps") or []
+    steps = motif.get("steps")
+    if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+        raise ValueError(f"Motif {motif_id} has malformed steps; expected list of dicts.")
     if len(steps) < 2 and not allow_synthetic:
         raise ValueError(f"Motif {motif_id} has fewer than 2 steps; refusing to compile.")
+    for metric_name in ("behavior_freedom", "support", "success_rate"):
+        if metric_name in motif:
+            mval = motif[metric_name]
+            if isinstance(mval, bool) or not isinstance(mval, (int, float)) or not math.isfinite(float(mval)):
+                raise ValueError(f"Motif {motif_id} has non-finite {metric_name}: {mval!r}")
 
     label = _slugify(str(motif.get("label") or motif_id))
     skill_id = f"{label}-{motif_id.removeprefix('motif-')[:8]}"

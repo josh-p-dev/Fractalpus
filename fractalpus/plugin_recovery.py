@@ -31,21 +31,36 @@ RUNTIME_STATE_DIRS: frozenset[str] = frozenset({".ops"})
 
 def _strip_runtime_state_dirs(slot_dir: Path) -> None:
     """Remove canary-created runtime state dirs (e.g. ``.ops``) from a staged slot."""
+    if is_link(slot_dir):
+        return
     for name in RUNTIME_STATE_DIRS:
         candidate = slot_dir / name
-        if candidate.exists() and not is_link(candidate):
+        if not is_link(candidate) and candidate.exists():
             shutil.rmtree(candidate, ignore_errors=True)
 
 
 def is_link(path: Path) -> bool:
-    """Include NTFS junctions even on Python versions before Path.is_junction."""
-    if path.is_symlink():
+    """Include NTFS junctions even on Python versions before Path.is_junction.
+
+    Fails closed (returns True) on permission/stat errors other than FileNotFoundError
+    so recovery and cleanup never follow uninspectable reparse points.
+    """
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
         return True
     if os.name == "nt":
-        try:
-            return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-        except FileNotFoundError:
-            pass
+        attrs = getattr(st, "st_file_attributes", 0)
+        return bool(isinstance(attrs, int) and (attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT))
     return False
 
 

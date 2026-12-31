@@ -8,7 +8,6 @@ proof receipts.
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
 import math
@@ -18,6 +17,8 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from fractalpus.rsi.native_receipt_hmac_bridge import digest_text
 
 SCHEMA_VERSION = "rsi_proof_receipt.v1"
 DEFAULT_REQUIRED_WINDOW_SECONDS = 3600.0
@@ -87,7 +88,7 @@ def compute_proof_receipt_sha256(receipt: Mapping[str, Any]) -> str:
         for k, v in receipt.items()
         if k not in {"receipt_sha256", "receipt_paths"}
     }
-    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+    return str(digest_text(_canonical_json(payload))["sha256"])
 
 
 def verify_proof_receipt_digest(receipt: Mapping[str, Any]) -> bool:
@@ -490,7 +491,7 @@ def _eval_condition_4(bundle: Mapping[str, Any]) -> dict[str, Any]:
     incomplete_reasons: list[str] = []
 
     release_tag = _non_empty_str(la_raw.get("release_tag"))
-    target_generation = _non_empty_str(la_raw.get("target_generation"))
+    target_generation = _non_empty_id(la_raw.get("target_generation"))
     generation_digest = _non_empty_str(la_raw.get("generation_digest"))
     prior_generation_digest = _non_empty_str(la_raw.get("prior_generation_digest"))
 
@@ -539,7 +540,7 @@ def _eval_condition_4(bundle: Mapping[str, Any]) -> dict[str, Any]:
     elif reload_required is not False:
         violations.append("reload_required_not_false")
 
-    loaded_generation = _non_empty_str(la_raw.get("loaded_generation"))
+    loaded_generation = _non_empty_id(la_raw.get("loaded_generation"))
     if target_generation is not None and loaded_generation != target_generation:
         violations.append("loaded_generation_mismatch")
     elif loaded_generation is None:

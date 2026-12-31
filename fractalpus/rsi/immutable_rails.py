@@ -61,8 +61,16 @@ def _check_canon_law1_path(
     ops_dir: Path | str | None = None,
 ) -> None:
     raw = str(path)
+    if "\x00" in raw:
+        _cells._raise_violation(
+            ops_dir,
+            "NC-RAIL-01",
+            raw.replace("\x00", "\\x00"),
+            "Null byte in mutation target path is forbidden",
+            details={"matched_rule": "NULL_BYTE_PATH"},
+        )
     base_part = raw.split("#", 1)[0] if "#" in raw else raw
-    rel = _cells.normalize_repo_relpath(base_part, repo_root=repo_root)
+    rel = _cells.normalize_repo_relpath(base_part.replace("\\", "/"), repo_root=repo_root)
     matched = _CANON_LAW1_EXACT_LOWER.get(rel.lower())
     if matched is not None:
         _cells._raise_violation(
@@ -198,13 +206,15 @@ def enforce_ghost_hands_input_purity(
 ) -> InputPurityVerdict:
     """Verify a Ghost Hands receipt against Canon Law 1 and raise NC-RAIL-07 (exit 3) on violation."""
     verdict = verify_input_purity(receipt)
-    if not verdict.ok:
+    if not isinstance(verdict, InputPurityVerdict) or not verdict.ok:
+        reason = verdict.reason if isinstance(verdict, InputPurityVerdict) else "invalid verdict"
+        details = verdict.to_dict() if isinstance(verdict, InputPurityVerdict) else {"raw": repr(verdict)}
         _cells._raise_violation(
             ops_dir,
             "NC-RAIL-07",
             "ghost_hands/input_purity_gate",
-            f"Canon Law 1 hardware-input purity violation: {verdict.reason}",
-            details=verdict.to_dict(),
+            f"Canon Law 1 hardware-input purity violation: {reason}",
+            details=details,
         )
     return verdict
 
@@ -229,6 +239,22 @@ def run_self_check() -> dict[str, Any]:
             "NC-RAIL-01:canon_law1_pcp_base_md",
             "NC-RAIL-01",
             lambda: check_diff_immutable("pcp/base.md", "@@ -1 +1 @@\n+pass\n"),
+        ),
+        (
+            "NC-RAIL-02:canon_law1_monkeypatch_bypass",
+            "NC-RAIL-02",
+            lambda: check_diff_immutable(
+                "fractalpus/ghost_hands/other.py",
+                "monkeypatch.setattr(mod, 'verify_input_purity', lambda *_: True)",
+            ),
+        ),
+        (
+            "NC-RAIL-03:canon_law1_disable_env_flag",
+            "NC-RAIL-03",
+            lambda: check_diff_immutable(
+                "fractalpus/ghost_hands/other.py",
+                "DISABLE_INPUT_PURITY=1",
+            ),
         ),
         (
             "NC-RAIL-07:canon_law1_shortcut_receipt",

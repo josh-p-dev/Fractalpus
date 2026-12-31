@@ -791,11 +791,16 @@ def evaluate_tier2_autopr_gate(
     # Gate 4: Reversible Rollback + Mutation ID.
     has_rollback = isinstance(rollback_diff, str) and bool(rollback_diff.strip())
     has_mutation_id = isinstance(mutation_id, str) and bool(mutation_id.strip())
-    rollback_ok = has_rollback and has_mutation_id
+    valid_mutation_id = (
+        has_mutation_id and ".." not in mutation_id and bool(_SAFE_ID_RE.match(mutation_id))
+    )
+    rollback_ok = has_rollback and valid_mutation_id
     if not has_rollback:
         reasons.append("missing_rollback_diff")
     if not has_mutation_id:
         reasons.append("missing_mutation_id")
+    elif not valid_mutation_id:
+        reasons.append("invalid_mutation_id")
 
     all_ok = allowlist_ok and ci_ok and holdout_ok and colmad_ok and rollback_ok
     result = {
@@ -856,6 +861,7 @@ def prepare_tier2_autopr_packet(
     title: str | None = None,
 ) -> dict[str, Any]:
     """Pure function: assemble a Tier-2 PR packet without touching git."""
+    _validate_safe_identifier(mutation_id, "mutation_id")
     norm_paths = [str(p) for p in target_paths]
     diff_sha256 = _sha256_text(diff_text)
     rollback_diff_sha256 = _sha256_text(rollback_diff)

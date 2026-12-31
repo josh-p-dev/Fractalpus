@@ -8,6 +8,7 @@ Provides:
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Iterable
@@ -53,6 +54,23 @@ class CapturePathViolationError(ValueError):
         super().__init__(message)
         self.reason = reason
         self.raw_path = raw_path
+
+
+def _require_non_negative_int(value: Any, name: str) -> int:
+    """Validate that *value* is a non-negative integer (rejecting booleans)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative int")
+    return value
+
+
+def _require_non_negative_finite(value: Any, name: str) -> float:
+    """Validate that *value* is a finite non-negative number (rejecting booleans)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number")  # noqa: TRY004
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number")
+    return result
 
 
 def is_desktop_one(desktop_id: str | None) -> bool:
@@ -246,13 +264,17 @@ class DesktopPoolTelemetryGuard:
         timestamp: float | None = None,
     ) -> dict[str, Any]:
         """Record reclaimed dead-PID and expired-lease counts."""
-        if dead_pid_count < 0 or expired_count < 0:
-            raise ValueError("reclamation counts must be >= 0")
-        ts = time.time() if timestamp is None else float(timestamp)
+        dead_count = _require_non_negative_int(dead_pid_count, "dead_pid_count")
+        exp_count = _require_non_negative_int(expired_count, "expired_count")
+        ts = (
+            time.time()
+            if timestamp is None
+            else _require_non_negative_finite(timestamp, "timestamp")
+        )
         with self._lock:
-            self._reclaimed_dead_pid_count += int(dead_pid_count)
-            self._reclaimed_expired_count += int(expired_count)
-            if dead_pid_count > 0 or expired_count > 0:
+            self._reclaimed_dead_pid_count += dead_count
+            self._reclaimed_expired_count += exp_count
+            if dead_count > 0 or exp_count > 0:
                 self._last_reclaim_ts = ts
             return {
                 "reclaimed_dead_pid_count": self._reclaimed_dead_pid_count,
@@ -265,9 +287,7 @@ class DesktopPoolTelemetryGuard:
 
     def record_fairness_wait(self, *, wait_age_seconds: float) -> dict[str, Any]:
         """Record a seat-acquisition wait-age sample for fairness telemetry."""
-        if wait_age_seconds < 0.0:
-            raise ValueError("wait_age_seconds must be >= 0.0")
-        age = float(wait_age_seconds)
+        age = _require_non_negative_finite(wait_age_seconds, "wait_age_seconds")
         with self._lock:
             self._fairness_wait_samples += 1
             self._fairness_wait_total_seconds += age
@@ -296,18 +316,19 @@ class DesktopPoolTelemetryGuard:
             raise ValueError("seat_id must be a non-empty string")
         if not isinstance(desktop_id, str) or not desktop_id.strip():
             raise ValueError("desktop_id must be a non-empty string")
-        if actions_completed < 0:
-            raise ValueError("actions_completed must be >= 0")
-        if latency_ms < 0.0:
-            raise ValueError("latency_ms must be >= 0.0")
-
-        ts = time.time() if last_heartbeat_ts is None else float(last_heartbeat_ts)
+        actions = _require_non_negative_int(actions_completed, "actions_completed")
+        latency = _require_non_negative_finite(latency_ms, "latency_ms")
+        ts = (
+            time.time()
+            if last_heartbeat_ts is None
+            else _require_non_negative_finite(last_heartbeat_ts, "last_heartbeat_ts")
+        )
         snapshot = SeatHealthSnapshot(
             seat_id=seat_id.strip(),
             desktop_id=desktop_id.strip(),
             status=str(status or "healthy").strip().lower(),
-            actions_completed=int(actions_completed),
-            latency_ms=float(latency_ms),
+            actions_completed=actions,
+            latency_ms=latency,
             last_heartbeat_ts=ts,
             active_task=str(active_task or "").strip(),
         )
@@ -333,7 +354,11 @@ class DesktopPoolTelemetryGuard:
 
         on_desktop_one = is_desktop_one(desktop_id)
         is_interference = on_desktop_one and normalized_type in _INTERFERENCE_EVENT_TYPES
-        ts = time.time() if timestamp is None else float(timestamp)
+        ts = (
+            time.time()
+            if timestamp is None
+            else _require_non_negative_finite(timestamp, "timestamp")
+        )
 
         with self._lock:
             self._event_seq += 1

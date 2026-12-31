@@ -445,19 +445,44 @@ class DiskWorktreeWatchdog:
         cwd: Path | None = None,
         timeout: float = 30.0,
     ) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["git", *args],
-            cwd=str(cwd or self.repo_root),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            **windows_silent_subprocess_kwargs(),
-        )
+        cmd = ["git", *args]
+        try:
+            return subprocess.run(
+                cmd,
+                cwd=str(cwd or self.repo_root),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=124,
+                stdout="",
+                stderr=f"git timed out after {timeout}s",
+            )
+        except OSError as exc:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=127,
+                stdout="",
+                stderr=f"git execution failed: {exc}",
+            )
 
     def check_disk_headroom(self) -> DiskHeadroomSnapshot:
-        """Measure free disk space on the repository volume."""
-        usage = shutil.disk_usage(self.repo_root)
+        """Measure free disk space on the repository volume (fail-closed on OS error)."""
+        try:
+            usage = shutil.disk_usage(self.repo_root)
+        except OSError:
+            return DiskHeadroomSnapshot(
+                path=str(self.repo_root),
+                free_gb=0.0,
+                total_gb=0.0,
+                used_percent=100.0,
+                status="critical",
+            )
         gib = float(1024**3)
         free_gb = round(usage.free / gib, 3)
         total_gb = round(usage.total / gib, 3)

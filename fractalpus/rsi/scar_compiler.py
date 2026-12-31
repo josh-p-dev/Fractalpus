@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -126,6 +127,29 @@ def _language(path: str) -> str:
     return _LANGUAGES.get(path.rsplit(".", 1)[-1].lower(), "generic")
 
 
+def _require_nonneg_int(value: Any, name: str, *, min_value: int = 0) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer >= {min_value}, got bool")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{name} must be an integer >= {min_value}, got {value!r}")
+        value = int(value)
+    elif not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer >= {min_value}, got {type(value).__name__}")
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    return value
+
+
+def _require_unit_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
+    num = float(value)
+    if not math.isfinite(num) or num < 0.0 or num > 1.0:
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {value!r}")
+    return num
+
+
 @dataclass(frozen=True)
 class CompiledScarRule:
     rule_id: str
@@ -148,7 +172,34 @@ class CompiledScarRule:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CompiledScarRule:
-        return cls(**{f.name: data[f.name] for f in fields(cls) if f.name in data})
+        if not isinstance(data, Mapping):
+            raise ValueError(f"CompiledScarRule data must be a Mapping, got {type(data).__name__}")
+        kwargs = {f.name: data[f.name] for f in fields(cls) if f.name in data}
+        for req in ("rule_id", "language", "kind", "pattern_or_ast_predicate", "severity"):
+            val = kwargs.get(req)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"CompiledScarRule.{req} must be a non-empty string")
+        if "expires_after_waves" in kwargs:
+            kwargs["expires_after_waves"] = _require_nonneg_int(
+                kwargs["expires_after_waves"], "expires_after_waves", min_value=0
+            )
+        if "created_wave_index" in kwargs:
+            kwargs["created_wave_index"] = _require_nonneg_int(
+                kwargs["created_wave_index"], "created_wave_index", min_value=0
+            )
+        if "affected_globs" in kwargs:
+            globs = kwargs["affected_globs"]
+            if not isinstance(globs, (list, tuple)):
+                raise ValueError(
+                    f"CompiledScarRule.affected_globs must be a list or tuple, got {type(globs).__name__}"
+                )
+            kwargs["affected_globs"] = list(globs)
+        if kwargs.get("created_at_utc"):
+            if _parse_utc_timestamp(kwargs["created_at_utc"]) is None:
+                raise ValueError(
+                    f"CompiledScarRule.created_at_utc is not a valid UTC timestamp: {kwargs['created_at_utc']!r}"
+                )
+        return cls(**kwargs)
 
 
 def resolve_wave_id(repo_root: Path | None = None, explicit: str = "") -> str:
@@ -1584,6 +1635,7 @@ def run_scar_pipeline_3gear(
     API keys are present, unless ``offline=True`` or ``FRACTALPUS_SCAR_OFFLINE=1``.
     """
     t_start = time.perf_counter()
+    jev_threshold = _require_unit_float(jev_threshold, "jev_threshold")
     eff_offline = bool(offline) or _is_env_offline()
     jev_model = _resolve_jev_model_slug()
     s2_model = _resolve_openrouter_floor_model()
@@ -1611,6 +1663,8 @@ def run_scar_pipeline_3gear(
     actual_s2_model: str | None = None
 
     for raw in candidates:
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"Each candidate must be a Mapping, got {type(raw).__name__}")
         item = dict(raw)
         facts = extract_structural_facts_s0(item)
         item["structural_facts"] = facts
@@ -1744,6 +1798,12 @@ def compile_scars_from_findings(
     s2_fn: Any = None,
 ) -> dict[str, Any]:
     """Compile structured failures. An omitted verdict denotes a caller-supplied failure."""
+    expires_after_waves = _require_nonneg_int(
+        expires_after_waves, "expires_after_waves", min_value=1
+    )
+    tablet_expiry_days = _require_nonneg_int(
+        tablet_expiry_days, "tablet_expiry_days", min_value=1
+    )
     root = Path(repo_root)
     wave = resolve_wave_id(root, wave_id)
     target = Path(rules_path) if rules_path else root / COMPILED_RULES_RELPATH
@@ -1820,12 +1880,15 @@ def compile_scars_from_findings(
         )
     tablet_errors: list[str] = []
     if promoted:
-        promoted = _merge_rules(target, promoted, now)
+        promoted = sorted(_merge_rules(target, promoted, now), key=lambda r: str(r.get("rule_id") or ""))
     if entries:
         _append_scars(graveyard, entries)
     if compiled_tablets:
         try:
-            compiled_tablets = _merge_compiled_tablets(tablet_target, compiled_tablets, now)
+            compiled_tablets = sorted(
+                _merge_compiled_tablets(tablet_target, compiled_tablets, now),
+                key=lambda t: str(t.get("tablet_id") or ""),
+            )
         except (OSError, ValueError, KeyError, TypeError) as exc:
             tablet_errors.append(f"tablet_persist_failed: {exc}")
             compiled_tablets = []
@@ -2207,6 +2270,8 @@ def _should_prune_item(
     now_dt: datetime,
     superseded_rules: Mapping[str, str],
 ) -> bool:
+    if not isinstance(item, Mapping):
+        return True
     item_id = str(item.get(id_key) or "")
     rule_id = str(item.get("rule_id") or "")
     if item.get("superseded_by"):
@@ -2220,13 +2285,19 @@ def _should_prune_item(
     raw_exp_waves = item.get("expires_after_waves")
     if raw_exp_waves is not None:
         try:
-            exp_waves = int(raw_exp_waves)
-        except (TypeError, ValueError):
-            return True
-        if exp_waves <= 0:
+            exp_waves = _require_nonneg_int(raw_exp_waves, "expires_after_waves", min_value=1)
+        except ValueError:
             return True
         if current_wave_index is not None:
-            created_wave = int(item.get("created_wave_index") or 0)
+            raw_created_wave = item.get("created_wave_index", 0)
+            try:
+                created_wave = (
+                    0
+                    if raw_created_wave is None
+                    else _require_nonneg_int(raw_created_wave, "created_wave_index", min_value=0)
+                )
+            except ValueError:
+                return True
             if current_wave_index - created_wave >= exp_waves:
                 return True
     exp_ts = _parse_utc_timestamp(

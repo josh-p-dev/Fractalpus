@@ -249,7 +249,13 @@ def _classify_ephemeral_artifact(rel_path: str) -> str | None:
 
 def _is_skill_degraded(health: Mapping[str, Any], active: Mapping[str, Any]) -> bool:
     for record in (health, active):
-        state = str(record.get("health_state") or record.get("skill_status") or record.get("status") or "").strip().lower()
+        state = str(
+            record.get("health_state")
+            or record.get("skill_status")
+            or record.get("status")
+            or record.get("state")
+            or ""
+        ).strip().lower()
         if state in ("degraded", "post_commit_deopt"):
             return True
         if record.get("degraded") is True:
@@ -261,7 +267,13 @@ def _is_skill_degraded(health: Mapping[str, Any], active: Mapping[str, Any]) -> 
 
 def _is_skill_vetoed(health: Mapping[str, Any], active: Mapping[str, Any]) -> bool:
     for record in (health, active):
-        state = str(record.get("health_state") or record.get("skill_status") or record.get("status") or "").strip().lower()
+        state = str(
+            record.get("health_state")
+            or record.get("skill_status")
+            or record.get("status")
+            or record.get("state")
+            or ""
+        ).strip().lower()
         if state in ("retired", "quarantined"):
             return True
         if record.get("retired") or record.get("quarantined"):
@@ -361,6 +373,20 @@ def diagnose_deopt(
             deopt_code="UNREADABLE_STATE",
             reason=f"Could not read state files: {exc}",
             safe_to_repair=False,
+        )
+
+    if _is_skill_vetoed(health, active):
+        return DeoptDiagnosis(
+            skill_id=skill_id,
+            cause_class=CAUSE_UNKNOWN_UNSAFE,
+            deopt_code="VETOED_SKILL",
+            reason="Skill is retired or quarantined; refusing automatic repair fail-closed.",
+            safe_to_repair=False,
+            evidence={
+                "health_state": health.get("health_state") or active.get("health_state") or "",
+                "retired": bool(health.get("retired") or active.get("retired")),
+                "quarantined": bool(health.get("quarantined") or active.get("quarantined")),
+            },
         )
 
     deopt_code = str(
@@ -550,6 +576,8 @@ def apply_repair_plan(plan: RepairPlan, *, worktree: Path) -> tuple[bool, list[s
             lock_path = Path(target)
             if not lock_path.is_absolute():
                 lock_path = worktree / lock_path
+            if lock_path.name != "index.lock":
+                return False, applied, f"Aborting: remove_stale_lock target must be index.lock: {target}"
             if lock_path.exists():
                 try:
                     lock_path.unlink()
@@ -701,6 +729,8 @@ def promote_smartscript_active(
     with _health_lock(skill_dir):
         health = _read_state_file(skill_dir / "health.json")
         active = _read_state_file(skill_dir / "active.json")
+        if _is_skill_vetoed(health, active):
+            raise ValueError(f"Refusing to promote vetoed skill {skill_id!r} (retired or quarantined)")
 
         health.update(
             {
@@ -841,12 +871,25 @@ def auto_heal_smartscript(
             error=str(shadow_details.get("error") or "Shadow verification failed."),
         )
 
-    receipt_path = promote_smartscript_active(
-        store_dir,
-        skill_id,
-        diagnosis=diagnosis,
-        shadow_details=shadow_details,
-    )
+    try:
+        receipt_path = promote_smartscript_active(
+            store_dir,
+            skill_id,
+            diagnosis=diagnosis,
+            shadow_details=shadow_details,
+        )
+    except ValueError as exc:
+        return AutoHealOutcome(
+            skill_id=skill_id,
+            healed=False,
+            promoted=False,
+            status="rejected_vetoed",
+            diagnosis=diagnosis,
+            repair_plan=plan,
+            shadow_verified=True,
+            shadow_details=shadow_details,
+            error=str(exc),
+        )
     return AutoHealOutcome(
         skill_id=skill_id,
         healed=True,

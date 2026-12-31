@@ -201,6 +201,10 @@ class TTLBeliefRetractionManager:
         retraction_window_sec: int = 86400 * 30,
     ) -> dict[str, Any]:
         """Auto-retract all expired or superseded beliefs and their dependents."""
+        if isinstance(retraction_window_sec, bool) or int(retraction_window_sec) <= 0:
+            raise ValueError(
+                f"retraction_window_sec must be a positive integer, got {retraction_window_sec!r}"
+            )
         now_dt = (
             parse_iso8601_utc(now_utc, field_name="now_utc")
             if now_utc is not None

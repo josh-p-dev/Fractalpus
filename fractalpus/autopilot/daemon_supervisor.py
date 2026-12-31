@@ -416,6 +416,27 @@ def current_cancel_event() -> threading.Event | None:
     return None
 
 
+_MAX_VALID_PID: int = 0x7FFFFFFF
+
+
+def _parse_valid_pid(value: Any) -> int | None:
+    """Return a strictly positive 32-bit OS PID or ``None`` if invalid/corrupt."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        pid = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text or not text.isascii() or not text.isdigit():
+            return None
+        pid = int(text)
+    else:
+        return None
+    if pid <= 0 or pid > _MAX_VALID_PID:
+        return None
+    return pid
+
+
 def _terminate_process_tree(proc: Any) -> bool:
     """Force-terminate a child subprocess (and its process tree on Windows) and reap it."""
     if proc is None:
@@ -423,9 +444,9 @@ def _terminate_process_tree(proc: Any) -> bool:
     poll_fn = getattr(proc, "poll", None)
     if callable(poll_fn) and poll_fn() is not None:
         return False
-    pid = getattr(proc, "pid", None)
+    pid = _parse_valid_pid(getattr(proc, "pid", None))
     try:
-        if os.name == "nt" and isinstance(pid, int) and pid > 0:
+        if os.name == "nt" and pid is not None:
             try:
                 subprocess.run(
                     ["taskkill", "/F", "/T", "/PID", str(pid)],
@@ -437,7 +458,7 @@ def _terminate_process_tree(proc: Any) -> bool:
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 logging.getLogger(__name__).debug("taskkill failed for PID %s: %s", pid, exc)
-        elif os.name != "nt" and isinstance(pid, int) and pid > 0:
+        elif os.name != "nt" and pid is not None:
             try:
                 pgid = os.getpgid(pid)
                 if pgid != os.getpgrp():
@@ -569,7 +590,10 @@ def _is_autopilot_process(pid: int) -> bool | None:
     Returns ``True`` if cmdline matches, ``False`` if cmdline is readable and clearly
     belongs to an unrelated process, or ``None`` if process inspection is unavailable.
     """
-    identity = get_process_identity(pid)
+    valid_pid = _parse_valid_pid(pid)
+    if valid_pid is None:
+        return None
+    identity = get_process_identity(valid_pid)
     if identity is None:
         return None
     cmdline = identity.cmdline_str.lower()
@@ -586,8 +610,10 @@ def _terminate_pid(
     identity_fn: Callable[[int], ProcessIdentity | None] | None = None,
 ) -> bool:
     """Best-effort graceful termination of another process with PID reuse guard."""
-    if pid <= 0 or pid == os.getpid():
+    valid_pid = _parse_valid_pid(pid)
+    if valid_pid is None or valid_pid == os.getpid():
         return False
+    pid = valid_pid
     if lock_data is not None or expected_repo_dir is not None:
         ok, reason = verify_process_ownership(
             pid,
@@ -1088,10 +1114,8 @@ class AutopilotDaemonSupervisor:
     # ------------------------------------------------------------------
     def _read_pid_lock(self) -> dict[str, Any] | None:
         data = _read_json(self.pid_path, None)
-        if isinstance(data, dict):
-            pid = data.get("pid")
-            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
-                return data
+        if isinstance(data, dict) and _parse_valid_pid(data.get("pid")) is not None:
+            return data
         return None
 
     def acquire_pid_lock(self) -> PIDLockInfo:
@@ -2994,10 +3018,14 @@ class AutopilotDaemonSupervisor:
                 lease_ttl_s = float(pending.get("lease_ttl_s", self._lease_ttl_for_subsystem(name)))
                 lease_elapsed_s = round(max(0.0, now_mono - t0_mono), 3)
                 lease_remaining_s = round(max(0.0, lease_ttl_s - lease_elapsed_s), 3)
+                lease_expired = (
+                    now_mono >= float(pending.get("lease_expires_mono", float("inf")))
+                    or lease_elapsed_s >= lease_ttl_s
+                )
                 receipt = SubsystemReceipt(
                     name=name,
-                    ok=True,
-                    status="running_async",
+                    ok=not lease_expired,
+                    status="in_flight_timeout" if lease_expired else "running_async",
                     ran_utc=now_iso,
                     duration_ms=0.0,
                     cadence_sec=cadence,
@@ -3006,9 +3034,10 @@ class AutopilotDaemonSupervisor:
                         "lease_ttl_s": round(lease_ttl_s, 3),
                         "lease_elapsed_s": lease_elapsed_s,
                         "lease_remaining_s": lease_remaining_s,
+                        "evicted": False,
                         "evicted_count": self._evicted_lease_count.get(name, 0),
                     },
-                    error=None,
+                    error="previous_execution_still_running" if lease_expired else None,
                 )
                 self._last_receipts[name] = receipt.to_dict()
                 return receipt

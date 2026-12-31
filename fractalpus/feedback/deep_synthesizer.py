@@ -511,6 +511,7 @@ def synthesize_deep_feedback(
                 "bullets": [],
             },
             "degraded_organs": {"live": [], "stale": [], "total_records": 0},
+            "degraded_organs_count": {"live": 0, "historical": 0, "total_organs": 0, "total_records": 0},
             "recommendations": [],
             "context_summary": {
                 "ops_signals_present": ops_signals is not None,
@@ -521,6 +522,12 @@ def synthesize_deep_feedback(
     scar_families, total_scar_occurrences = _synthesize_scar_families(ops_dir)
     ergonomics = _synthesize_ergonomics(ops_dir)
     degraded_organs = _synthesize_degraded_organs(ops_dir, now=now)
+    degraded_organs_count = {
+        "live": len(degraded_organs.get("live", [])),
+        "historical": len(degraded_organs.get("stale", [])),
+        "total_organs": len(degraded_organs.get("live", [])) + len(degraded_organs.get("stale", [])),
+        "total_records": int(degraded_organs.get("total_records", 0)),
+    }
     recommendations = _synthesize_recommendations(scar_families, ergonomics, degraded_organs)
 
     return {
@@ -529,6 +536,7 @@ def synthesize_deep_feedback(
         "scar_families": scar_families,
         "ergonomics": ergonomics,
         "degraded_organs": degraded_organs,
+        "degraded_organs_count": degraded_organs_count,
         "recommendations": recommendations,
         "context_summary": {
             "ops_signals_present": ops_signals is not None,
@@ -570,9 +578,16 @@ def render_deep_feedback_markdown(synthesis: dict[str, Any]) -> str:
     degraded = synthesis.get("degraded_organs") or {}
     live_organs = degraded.get("live") or []
     stale_organs = degraded.get("stale") or []
+    counts = synthesis.get("degraded_organs_count") or {}
+    live_cnt = int(counts.get("live", len(live_organs)))
+    hist_cnt = int(counts.get("historical", len(stale_organs)))
+    total_rec = int(counts.get("total_records", degraded.get("total_records", live_cnt + hist_cnt)))
     if not live_organs and not stale_organs:
-        lines.append("- No degraded organs recorded.")
+        lines.append(f"- No degraded organs recorded (live={live_cnt}, historical={hist_cnt}, total_records={total_rec}).")
     else:
+        lines.append(
+            f"- **degraded_organs_count**: live={live_cnt}, historical={hist_cnt}, total_records={total_rec}"
+        )
         lines.append(f"- **Live degraded organs ({len(live_organs)})**:")
         if live_organs:
             for item in live_organs:

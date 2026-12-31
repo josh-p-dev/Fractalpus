@@ -34,6 +34,7 @@ from fractalpus.budget.ledger import (
     OPENROUTER_ENDPOINT,
     _is_uncapped_budget_value,
 )
+from fractalpus.effective_work import compute_canonical_effectiveness_join
 
 UNMEASURED = "UNMEASURED"
 _PROVENANCE_LIVE_VERIFIED = "live_verified"
@@ -209,6 +210,7 @@ def _scan_capability_ledger(ops_dir: Path) -> dict[str, Any]:
             "provenance_counts": {},
             "invoked_count": 0,
             "effective_count": 0,
+            "orphan_effective_rejected": 0,
             "failed_count": 0,
             "distinct_capabilities": 0,
             "distinct_invoked": 0,
@@ -223,8 +225,7 @@ def _scan_capability_ledger(ops_dir: Path) -> dict[str, Any]:
     state_counts: Counter[str] = Counter()
     provenance_counts: Counter[str] = Counter()
     distinct_caps: set[str] = set()
-    distinct_invoked: set[str] = set()
-    distinct_effective: set[str] = set()
+    live_rows: list[Mapping[str, Any]] = []
     latest_ts: str | None = None
 
     with path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -256,20 +257,17 @@ def _scan_capability_ledger(ops_dir: Path) -> dict[str, Any]:
             state = str(obj.get("state") or "unknown").strip().lower()
             state_counts[state] += 1
             provenance_counts["live_execution"] += 1
-            if state == "invoked":
-                distinct_invoked.add(cap_id)
-            elif state == "effective":
-                distinct_effective.add(cap_id)
+            live_rows.append(obj)
             latest_ts = _update_latest_ts(latest_ts, _pick_ts(obj))
 
-    invoked_count = state_counts.get("invoked", 0)
-    effective_count = state_counts.get("effective", 0)
+    join = compute_canonical_effectiveness_join(live_rows)
+    invoked_count = int(join["invoked_count"])
+    effective_count = int(join["effective_count"])
+    orphan_effective_rejected = int(join["orphan_effective_rejected"])
     failed_count = state_counts.get("failed", 0) + state_counts.get("error", 0)
-    effective_ratio: float | None = None
-    if distinct_invoked:
-        effective_ratio = round(len(distinct_effective) / len(distinct_invoked), 4)
-    elif invoked_count > 0:
-        effective_ratio = round(effective_count / invoked_count, 4)
+    distinct_invoked = int(join["distinct_invoked"])
+    distinct_effective = int(join["distinct_effective"])
+    effective_ratio: float | None = join["effective_ratio"]
 
     return {
         "status": "MEASURED" if eligible_live_events > 0 else UNMEASURED,
@@ -282,10 +280,11 @@ def _scan_capability_ledger(ops_dir: Path) -> dict[str, Any]:
         "provenance_counts": dict(sorted(provenance_counts.items())),
         "invoked_count": invoked_count,
         "effective_count": effective_count,
+        "orphan_effective_rejected": orphan_effective_rejected,
         "failed_count": failed_count,
         "distinct_capabilities": len(distinct_caps),
-        "distinct_invoked": len(distinct_invoked),
-        "distinct_effective": len(distinct_effective),
+        "distinct_invoked": distinct_invoked,
+        "distinct_effective": distinct_effective,
         "effective_ratio": effective_ratio,
         "latest_timestamp_utc": latest_ts,
     }

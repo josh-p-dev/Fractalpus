@@ -720,6 +720,8 @@ def route_task(
             return {
                 **payload,
                 "engine": "native_blood",
+                "execution_mode": "native_executed",
+                "attribution_state": "native_executed",
                 "binary_sha256": sha,
                 "fallback_reason": "",
             }
@@ -739,6 +741,8 @@ def route_task(
     return {
         **result,
         "engine": "python_fallback",
+        "execution_mode": "python_fallback",
+        "attribution_state": "python_fallback",
         "binary_sha256": sha,
         "fallback_reason": fallback_reason,
     }
@@ -1309,13 +1313,39 @@ def run_bench(
     elapsed_ms = elapsed_s * 1000.0
     ops_per_sec = round(iterations / max(elapsed_s, 1e-9), 2)
 
+    execution_mode = "native_executed" if engine == "native_blood" else "python_fallback"
+    attribution_state = "python_fallback" if engine == "python_fallback" else "route_selected"
     return {
         "iterations": iterations,
         "elapsed_ms": round(elapsed_ms, 4),
         "ops_per_sec": ops_per_sec,
         "engine": engine,
+        "execution_mode": execution_mode,
+        "attribution_state": attribution_state,
         "binary_sha256": sha,
     }
+
+
+_NON_EFFECTIVE_TELEMETRY_ACTIONS: frozenset[str] = frozenset({
+    "route",
+    "route_select",
+    "route_selected",
+    "select",
+    "bench",
+    "benchmark",
+    "run_bench",
+    "parity",
+    "verify_parity",
+    "dry_run",
+})
+_FALLBACK_MANIFEST_REASONS: frozenset[str] = frozenset({
+    "sums_manifest_mismatch",
+    "sha256_mismatch",
+    "sha256sums_missing",
+    "sha256sums_entry_missing",
+    "binary_not_found",
+    "native_disabled",
+})
 
 
 def emit_wire_mesh_telemetry(
@@ -1331,7 +1361,48 @@ def emit_wire_mesh_telemetry(
     detail: dict[str, Any] | None = None,
     organ_id: str = ORGAN_ID,
 ) -> dict[str, Any]:
-    """Build DecisionContractV1/DecisionEffectV1 and emit fail-open via octopus_ledger."""
+    """Build DecisionContractV1/DecisionEffectV1 and emit fail-open via octopus_ledger.
+
+    Enforces fail-closed attribution honesty: Python fallbacks, manifest-mismatch
+    fallbacks, and pure route-selection/benchmark actions without verified consumer
+    execution are never recorded as ``EFFECTIVE``.
+    """
+    detail_dict: dict[str, Any] = dict(detail or {})
+    engine = str(detail_dict.get("engine") or "").strip().lower()
+    raw_exec_mode = str(detail_dict.get("execution_mode") or "").strip().lower()
+    fallback_reason = str(detail_dict.get("fallback_reason") or "").strip().lower()
+    norm_action = str(action or "").strip().lower()
+    consumer_verified = bool(detail_dict.get("consumer_verified", False))
+
+    is_python_fallback = (
+        engine == "python_fallback"
+        or raw_exec_mode == "python_fallback"
+        or fallback_reason in _FALLBACK_MANIFEST_REASONS
+        or (bool(fallback_reason) and engine != "native_blood")
+    )
+    is_pure_selection_or_bench = (
+        norm_action in _NON_EFFECTIVE_TELEMETRY_ACTIONS
+        or raw_exec_mode == "route_selected"
+    ) and not consumer_verified
+
+    is_effective = bool(effective) and not is_python_fallback and not is_pure_selection_or_bench
+    if raw_exec_mode in ("route_selected", "native_executed", "python_fallback"):
+        execution_mode = "python_fallback" if is_python_fallback else raw_exec_mode
+    elif is_python_fallback:
+        execution_mode = "python_fallback"
+    elif engine == "native_blood" and consumer_verified:
+        execution_mode = "native_executed"
+    else:
+        execution_mode = "route_selected"
+
+    attribution_state = str(detail_dict.get("attribution_state") or execution_mode)
+    if is_python_fallback and attribution_state == "native_executed":
+        attribution_state = "python_fallback"
+
+    detail_dict["execution_mode"] = execution_mode
+    detail_dict["attribution_state"] = attribution_state
+    detail_dict["effective"] = is_effective
+
     contract: dict[str, Any] = {
         "schema_version": "DecisionContractV1",
         "producer_id": organ_id,
@@ -1342,11 +1413,13 @@ def emit_wire_mesh_telemetry(
     effect: dict[str, Any] = {
         "schema_version": "DecisionEffectV1",
         "producer_id": organ_id,
-        "claimed_state": "EFFECTIVE" if effective else "INVOKED",
+        "claimed_state": "EFFECTIVE" if is_effective else "INVOKED",
         "provenance": "live_execution",
-        "crash_count": 0 if effective else 1,
+        "crash_count": 0 if is_effective else (0 if (is_python_fallback or is_pure_selection_or_bench) else 1),
+        "execution_mode": execution_mode,
+        "attribution_state": attribution_state,
         "behavioral_delta": {
-            "changed": bool(effective),
+            "changed": is_effective,
             "before": str(before),
             "after": str(after),
             "receipt_id": str(receipt_id),
@@ -1361,11 +1434,11 @@ def emit_wire_mesh_telemetry(
             organ_id,
             phase=f"wire_mesh:{action}",
             invoked=True,
-            effective=bool(effective),
+            effective=is_effective,
             provenance="live_execution",
             decision_contract=contract,
             decision_effect=effect,
-            detail={"action": action, **(detail or {})},
+            detail={"action": action, **detail_dict},
             ops_dir=eff_ops,
         )
     except Exception:

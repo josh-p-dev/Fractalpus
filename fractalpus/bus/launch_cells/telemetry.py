@@ -272,3 +272,48 @@ def _register_launch_card_hint(
         return True
     except Exception:
         return False
+
+
+def record_worktree_forge_receipt(
+    *,
+    ops_dir: pathlib.Path | str,
+    dry_run: bool = False,
+    succeeded: bool = False,
+    execution_id: str | None = None,
+    source: str = "bus_launch",
+    portal_tags: list[str] | None = None,
+    tokens_saved_est: int = 120,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Append a canonical ``worktree-forge`` receipt to ``exec_receipts.jsonl``.
+
+    Only emits ``success=True`` and positive ``tokens_saved_est`` when
+    ``succeeded`` is True and ``dry_run`` is False.
+    """
+    is_live_success = bool(succeeded) and not bool(dry_run)
+    exec_mode = "dry_run" if dry_run else "live"
+    provenance = "dry_run" if dry_run else "live_execution"
+    eid = str(execution_id or "").strip() or f"wf-{uuid.uuid4().hex[:12]}"
+    ts_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    receipt: dict[str, Any] = {
+        "ts_utc": ts_utc,
+        "skill_id": "worktree-forge",
+        "execution_id": eid,
+        "success": is_live_success,
+        "execution_mode": exec_mode,
+        "provenance": provenance,
+        "tokens_saved_est": int(tokens_saved_est) if is_live_success else 0,
+        "portal_tags": list(portal_tags) if portal_tags is not None else ["worktree-forge", "seed-epic-tree", "bus-launch"],
+        "source": source,
+        "dry_run": bool(dry_run),
+    }
+    if extra:
+        for k, v in extra.items():
+            if k not in receipt:
+                receipt[k] = v
+    receipt_path = pathlib.Path(ops_dir) / "smartscripts" / "exec_receipts.jsonl"
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    with receipt_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n")
+    return receipt
+

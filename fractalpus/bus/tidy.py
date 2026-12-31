@@ -293,6 +293,74 @@ def _load_bus_ledger_cids(dirs: list[pathlib.Path], *, repo_root: str = "") -> s
     return cids
 
 
+def _load_active_role_cids(dirs: list[pathlib.Path], *, repo_root: str = "") -> set[str]:
+    """Load conversation IDs currently bound to an active ``@role`` entry in ``bus_directory.json``.
+
+    Fail-safe: returns an empty set if files are missing, unreadable, or corrupt.
+    """
+    cids: set[str] = set()
+    ops_dirs: list[pathlib.Path] = []
+    if str(repo_root or "").strip():
+        ops_dirs.append(pathlib.Path(repo_root).resolve() / ".ops")
+    for sdir in dirs:
+        if sdir.parent.name == ".ops" and sdir.parent not in ops_dirs:
+            ops_dirs.append(sdir.parent)
+
+    _inactive_statuses = {"archived", "retired", "closed", "done", "ended", "inactive", "dead"}
+
+    def _is_entry_active(entry: dict[str, Any]) -> bool:
+        if entry.get("archived") is True or entry.get("active") is False:
+            return False
+        status = str(entry.get("status") or "").strip().lower()
+        return status not in _inactive_statuses
+
+    def _collect_role_binding(item: Any, *, default_role: str = "") -> None:
+        if isinstance(item, str):
+            val = item.strip()
+            if val and default_role:
+                cids.add(val)
+            return
+        if not isinstance(item, dict):
+            return
+        if not _is_entry_active(item):
+            return
+        role = str(default_role or item.get("role") or item.get("handle") or item.get("slot") or "").strip()
+        if not role:
+            return
+        for key in ("conversation_id", "cid"):
+            val = str(item.get(key) or "").strip()
+            if val:
+                cids.add(val)
+
+    for ops_dir in ops_dirs:
+        dir_path = ops_dir / "bus_directory.json"
+        try:
+            if not dir_path.is_file():
+                continue
+            data = json.loads(dir_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                continue
+            roles = data.get("roles")
+            if isinstance(roles, dict):
+                for role_key, item in roles.items():
+                    if isinstance(item, list):
+                        for sub in item:
+                            _collect_role_binding(sub, default_role=str(role_key or "").strip())
+                    else:
+                        _collect_role_binding(item, default_role=str(role_key or "").strip())
+            entries = data.get("entries")
+            if isinstance(entries, dict):
+                for entry_key, item in entries.items():
+                    default_role = str(entry_key or "").strip() if str(entry_key or "").startswith("@") else ""
+                    _collect_role_binding(item, default_role=default_role)
+            elif isinstance(entries, list):
+                for item in entries:
+                    _collect_role_binding(item)
+        except (OSError, ValueError):
+            continue
+    return cids
+
+
 def _has_subordinate_bus_tag(fields: dict[str, Any]) -> bool:
     tags = fields.get("tags") or []
     for raw_tag in tags:
@@ -985,6 +1053,7 @@ def tidy_bus_sidebar(
     skipped_other_project: list[str] = []
     cards_stamped: list[str] = []
     now_iso = _utc_now_iso()
+    active_role_cids = _load_active_role_cids(dirs, repo_root=effective_repo) if archive_done else set()
 
     for cid, conv in convs_by_cid.items():
         card = cards_by_cid.get(cid)
@@ -1009,8 +1078,12 @@ def tidy_bus_sidebar(
                 skipped_protected.append(cid)
             continue
 
-        # 1. Archive completed bus conversations (NEVER archive RUNNING).
+        # 1. Archive completed bus conversations (NEVER archive RUNNING or active @role bindings).
         if archive_done and run_state != "RUNNING" and _is_completed_bus_conversation(card, fields):
+            if cid in active_role_cids:
+                if cid not in skipped_protected:
+                    skipped_protected.append(cid)
+                continue
             record = {
                 "conversation_id": cid,
                 "level": level.upper() if level else "",

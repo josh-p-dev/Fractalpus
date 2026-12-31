@@ -98,11 +98,26 @@ test "verify_pack rejects schema invalid and missing or malformed digest" {
     assert(malformed.reason == "MALFORMED_DIGEST")
 }
 
+priv fn test_smartscript_verify_s0_live_entrypoint() needs { std.sys.Fs, std.sys.Stdio } {
+    let valid_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let resp = smartscript_verify_s0.verify_pack(VerifyPackRequest {
+        op: "verify_pack"
+        schema_version: "smartscript.v2"
+        pack_id: "pack-live-entrypoint-1"
+        has_steps_or_nodes: true
+        canonical_payload: "abc"
+        expected_sha256: valid_digest
+    })
+    assert(resp.ok)
+    assert(resp.verified)
+    let args: Vec<str> = ["--version"]
+    let code = smartscript_verify_s0.run_cli_args(args.view_of())
+    assert(code == 0u8)
+}
+
 test "run_cli_args handles version flag" {
     provide { std.sys.Host } {
-        let args: Vec<str> = ["--version"]
-        let code = smartscript_verify_s0.run_cli_args(args.view_of())
-        assert(code == 0u8)
+        test_smartscript_verify_s0_live_entrypoint()
     }
 }
 

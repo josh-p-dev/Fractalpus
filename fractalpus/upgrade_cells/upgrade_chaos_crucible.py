@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=fault-injection crucible invoked on demand via CLI/supervisor expiry=2027-06-30
 """Upgrade Chaos Crucible — real filesystem fault-injection verifier for upgrades.
 
 Exercises three real filesystem fault-injection scenarios strictly inside

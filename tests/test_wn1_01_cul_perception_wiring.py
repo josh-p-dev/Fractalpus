@@ -457,6 +457,7 @@ def test_culd_client_wiring(ops_dir: Path) -> None:
     finally:
         client.close()
         srv.close()
+    culd_client.flush_decision_effects()
     _assert_paired_effective(ops_dir, "fractalpus.ghost_hands.culd_client")
 
 

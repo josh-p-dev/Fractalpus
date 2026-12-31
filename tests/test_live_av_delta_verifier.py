@@ -115,8 +115,22 @@ def _write_purity_bundle(
 ) -> None:
     """Write a SHA-256 chained purity receipt bundle with real pre/post PNG frames."""
     purity_dir.mkdir(parents=True, exist_ok=True)
-    pre_rows = [bytes([20, 40, 80] * 16) for _ in range(16)]
-    post_rows = [bytes([200, 120, 40] * 16) for _ in range(16)]
+    pre_rows = [
+        bytes(
+            c
+            for x in range(16)
+            for c in ((20 + x * 12) % 256, (40 + y * 10) % 256, (80 + (x + y) * 7) % 256)
+        )
+        for y in range(16)
+    ]
+    post_rows = [
+        bytes(
+            c
+            for x in range(16)
+            for c in ((200 - x * 9) % 256, (120 + y * 8) % 256, (40 + (x * 13 + y * 5)) % 256)
+        )
+        for y in range(16)
+    ]
     pre_sha = _write_rgb_png(purity_dir / "pre_frame.png", 16, 16, pre_rows)
     post_sha = _write_rgb_png(purity_dir / "post_frame.png", 16, 16, post_rows)
 

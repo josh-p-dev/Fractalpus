@@ -82,7 +82,7 @@ _KNOWN_APP_NAMES: frozenset[str] = frozenset(
 _CANON_LAW_1_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "CANON_LAW_1_HEADLESS_BG",
-        re.compile(r"\b--background\b", re.IGNORECASE),
+        re.compile(r"(?<!\S)--background\b", re.IGNORECASE),
         "headless --background CLI bypass",
     ),
     (
@@ -97,7 +97,7 @@ _CANON_LAW_1_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "CANON_LAW_1_CLI_RENDER",
-        re.compile(r"\b-renderproject\b", re.IGNORECASE),
+        re.compile(r"(?<!\S)-renderproject\b", re.IGNORECASE),
         "-renderproject CLI bypass",
     ),
     (
@@ -594,22 +594,26 @@ def audit_source_for_overfitting(
         if isinstance(node, ast.If):
             for sub in ast.walk(node.test):
                 if isinstance(sub, ast.Compare):
-                    for comp in (sub.left, *sub.comparators):
-                        if (
-                            isinstance(comp, ast.Constant)
-                            and isinstance(comp.value, str)
-                            and comp.value.strip().lower() in _KNOWN_APP_NAMES
-                        ):
-                            findings.append(
-                                AntiOverfittingFinding(
-                                    code="APP_NAME_BRANCHING_OVERFIT",
-                                    line=int(getattr(node, "lineno", 1)),
-                                    detail=(
-                                        f"Detected app-specific branching on "
-                                        f"{comp.value!r} in conditional guard"
-                                    ),
+                    operands = (sub.left, *sub.comparators)
+                    has_app_var = any(
+                        isinstance(op, ast.Name)
+                        and op.id.lower() in {"app_name", "target_app", "application_name"}
+                        for op in operands
+                    )
+                    for comp in operands:
+                        if isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+                            val_lower = comp.value.strip().lower()
+                            if val_lower in _KNOWN_APP_NAMES or (has_app_var and bool(val_lower)):
+                                findings.append(
+                                    AntiOverfittingFinding(
+                                        code="APP_NAME_BRANCHING_OVERFIT",
+                                        line=int(getattr(node, "lineno", 1)),
+                                        detail=(
+                                            f"Detected app-specific branching on "
+                                            f"{comp.value!r} in conditional guard"
+                                        ),
+                                    )
                                 )
-                            )
 
     return AntiOverfittingReport(
         target=target,

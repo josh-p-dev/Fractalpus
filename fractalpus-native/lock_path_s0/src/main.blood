@@ -106,9 +106,10 @@ priv fn parse_request_json(raw: str) -> Option<Request> {
     if (trimmed.is_empty()) {
         return .None
     }
-    std.json.decode<Request>(trimmed) catch {
-        std.json.Bad { .. } => .None
+    let req = std.json.decode<Request>(trimmed) catch {
+        std.json.Bad { .. } => return .None
     }
+    .Some(req)
 }
 
 priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {

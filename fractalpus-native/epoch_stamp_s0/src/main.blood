@@ -42,6 +42,7 @@ pub struct ParityResponse {
     pub is_downgrade: bool = false
 }
 
+@derive(Copy)
 pub struct SemVer {
     pub major: u64
     pub minor: u64

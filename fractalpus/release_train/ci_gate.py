@@ -6,13 +6,14 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 from .git_history import get_head_sha, resolve_github_repo
+from .regression_bisector import BisectPredicate, BisectWitness, bisect_regression
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,7 @@ class CIStatus:
     checks_failed: int = 0
     detail: str = ""
     source: str = "gh"
+    bisect_witness: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -37,12 +39,53 @@ StatusProvider = Callable[[Path, str], CIStatus]
 _GREEN_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 
 
+def bisect_ci_regression(
+    repo_root: Path,
+    *,
+    good_ref: str,
+    bad_ref: str = "HEAD",
+    predicate: BisectPredicate,
+    timeout_seconds: float | None = None,
+) -> BisectWitness:
+    """Run detached-worktree regression bisection for a failing CI revision."""
+    return bisect_regression(
+        repo_root,
+        good_ref=good_ref,
+        bad_ref=bad_ref,
+        predicate=predicate,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def _maybe_attach_bisect_witness(
+    repo_root: Path,
+    status: CIStatus,
+    *,
+    branch: str,
+    bisect_good_ref: str,
+    bisect_predicate: BisectPredicate | None,
+) -> CIStatus:
+    """Attach a regression bisect witness when CI fails and a bisect spec is provided."""
+    good = bisect_good_ref.strip()
+    if status.green or status.state != "failure" or not good or bisect_predicate is None:
+        return status
+    witness = bisect_ci_regression(
+        repo_root,
+        good_ref=good,
+        bad_ref=status.head_sha or branch,
+        predicate=bisect_predicate,
+    )
+    return replace(status, bisect_witness=witness.to_dict())
+
+
 def check_ci_status(
     repo_root: Path,
     *,
     branch: str = "HEAD",
     provider: StatusProvider | None = None,
     github_repo: str = "",
+    bisect_good_ref: str = "",
+    bisect_predicate: BisectPredicate | None = None,
 ) -> CIStatus:
     """Check CI status for *branch* HEAD, failing closed on errors."""
     head_sha = get_head_sha(repo_root, branch=branch)
@@ -56,7 +99,13 @@ def check_ci_status(
         )
 
     if provider is not None:
-        return provider(repo_root, head_sha)
+        return _maybe_attach_bisect_witness(
+            repo_root,
+            provider(repo_root, head_sha),
+            branch=branch,
+            bisect_good_ref=bisect_good_ref,
+            bisect_predicate=bisect_predicate,
+        )
 
     repo = github_repo.strip() or resolve_github_repo(repo_root)
     if not repo:
@@ -142,14 +191,20 @@ def check_ci_status(
             failed += 1
 
     if failed > 0:
-        return CIStatus(
-            green=False,
-            state="failure",
-            head_sha=head_sha,
-            checks_total=total,
-            checks_failed=failed,
-            detail=f"{failed} of {total} check run(s) failed",
-            source="gh",
+        return _maybe_attach_bisect_witness(
+            repo_root,
+            CIStatus(
+                green=False,
+                state="failure",
+                head_sha=head_sha,
+                checks_total=total,
+                checks_failed=failed,
+                detail=f"{failed} of {total} check run(s) failed",
+                source="gh",
+            ),
+            branch=branch,
+            bisect_good_ref=bisect_good_ref,
+            bisect_predicate=bisect_predicate,
         )
     if pending > 0:
         return CIStatus(

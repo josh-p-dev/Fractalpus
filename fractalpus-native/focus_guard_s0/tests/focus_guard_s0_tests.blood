@@ -107,6 +107,17 @@ pub fn test_lease_conflict_and_expiry() {
     assert(v_expired.reason_code == "LEASE_EXPIRED")
 }
 
+pub fn test_same_seat_expired_lease_blocks() {
+    let inp = make_clear_focus_input()
+    inp.lease_owner = "seat-a"
+    inp.seat_id = "seat-a"
+    inp.lease_expires_at_ms = 5000i64
+    let v = evaluate_focus_guard(inp)
+    assert(!v.allow)
+    assert(v.decision == "block_expired_input")
+    assert(v.reason_code == "LEASE_EXPIRED")
+}
+
 pub fn test_desktop_isolation_mismatch_blocks() {
     let inp = make_clear_focus_input()
     inp.lease_desktop_id = "desktop-other"

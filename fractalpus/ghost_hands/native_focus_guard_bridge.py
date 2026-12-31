@@ -113,11 +113,11 @@ def evaluate_focus_guard_stdlib(raw_input: dict[str, Any] | str | bytes) -> dict
                 decision = "yield_human"
                 reasons.append("RECENT_HUMAN_INPUT")
 
-        if decision == "allow" and inp["lease_owner"] and inp["lease_owner"] != inp["seat_id"]:
+        if decision == "allow" and inp["lease_owner"]:
             if inp["lease_expires_at_ms"] > 0 and inp["requested_at_ms"] >= inp["lease_expires_at_ms"]:
                 decision = "block_expired_input"
                 reasons.append("LEASE_EXPIRED")
-            else:
+            elif inp["lease_owner"] != inp["seat_id"]:
                 decision = "block_lease_conflict"
                 reasons.append("LEASE_CONFLICT")
 

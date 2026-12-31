@@ -669,6 +669,281 @@ def _dispatch_native_route(
     return None, f"native_exit_{proc.returncode}"
 
 
+# ---------------------------------------------------------------------------
+# Circuit-Breaker Auto-Recovery Probing
+# ---------------------------------------------------------------------------
+
+_STALE_SUMS_REASONS: frozenset[str] = frozenset(
+    {
+        "sha256_mismatch",
+        "sha256sums_missing",
+        "sha256sums_entry_missing",
+        "sums_manifest_mismatch",
+    }
+)
+_WIRE_MESH_BREAKER_TARGETS: tuple[str, ...] = ("wire-mesh", "wire_mesh")
+
+
+def _breaker_path_for(root_path: Path | None) -> Path:
+    return (root_path if root_path is not None else Path.cwd()) / ".ops" / "native_circuit_breaker.json"
+
+
+def _resolve_candidate_binary(root_path: Path | None) -> Path | None:
+    try:
+        from fractalpus.cli_native_portal import _candidate_binary_paths
+
+        for candidate in _candidate_binary_paths(root_path):
+            if candidate.is_file():
+                return candidate
+    except (ImportError, OSError):
+        return None
+    return None
+
+
+def _probe_native_self_test(exe: Path, *, timeout: float = 5.0) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            [str(exe), "self-test", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return False, "timeout"
+    except OSError:
+        return False, "os_error"
+
+    if proc.returncode != 0:
+        return False, f"exit_{proc.returncode}"
+
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return False, "empty_output"
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return False, "invalid_json"
+    if not isinstance(payload, dict):
+        return False, "non_object_json"
+    if payload.get("ok") is False:
+        return False, "ok_false"
+    status_str = str(payload.get("status", "")).strip().lower()
+    if payload.get("ok") is True or status_str in ("ok", "pass", "passed", "healthy"):
+        return True, "ok"
+    return False, "missing_ok_status"
+
+
+def _open_wire_mesh_targets(cb: Any) -> list[str]:
+    from fractalpus.native_cutover.circuit_breaker import CircuitState
+
+    return [t for t in _WIRE_MESH_BREAKER_TARGETS if cb.get_state(t).state == CircuitState.OPEN]
+
+
+def probe_and_recover_wire_mesh_breaker(
+    repo_root: str | Path | None = None,
+    *,
+    timeout_seconds: float = 5.0,
+    trusted_receipt_paths: list[str | Path] | None = None,
+    resolve_reason: str = "",
+) -> dict[str, Any]:
+    """Probe and fail-closed auto-recover ``wire-mesh`` / ``wire_mesh`` circuit breakers."""
+    from fractalpus.native_cutover.circuit_breaker import (
+        CircuitState,
+        NativeCircuitBreaker,
+    )
+    from fractalpus.native_cutover.manifest import (
+        MAIN_RELEASE_SHA256SUMS_FILENAME,
+        SHA256SUMS_FILENAME,
+        UNIFIED_BINARY_TARGET,
+        UNIFIED_MANIFEST_FILENAME,
+        auto_repair_stale_sha256sums,
+        verify_binary_sha256,
+    )
+
+    root_path = Path(repo_root) if repo_root is not None else None
+    breaker_path = _breaker_path_for(root_path)
+    eff_timeout = _require_finite_pos_float(timeout_seconds, "timeout_seconds")
+
+    exe, sha, curr_reason = resolve_native_binary(root_path)
+    eff_reason = resolve_reason or curr_reason
+    candidate = exe if exe is not None else _resolve_candidate_binary(root_path)
+    if candidate is None:
+        return {
+            "recovered": False,
+            "exe": None,
+            "sha256": "",
+            "reason": eff_reason or "binary_not_found",
+            "repaired_sums": False,
+            "self_test_ok": False,
+            "closed_targets": [],
+        }
+
+    repair_repaired = False
+    if eff_reason in _STALE_SUMS_REASONS or exe is None:
+        manifest_candidate = candidate.parent / UNIFIED_MANIFEST_FILENAME
+        repair_res = auto_repair_stale_sha256sums(
+            candidate,
+            sha256sums_path=candidate.parent / SHA256SUMS_FILENAME,
+            fallback_sha256sums_path=candidate.parent / MAIN_RELEASE_SHA256SUMS_FILENAME,
+            manifest_path=manifest_candidate if manifest_candidate.is_file() else None,
+            trusted_receipt_paths=trusted_receipt_paths,
+            repo_root=root_path,
+            target=UNIFIED_BINARY_TARGET,
+        )
+        if isinstance(repair_res, dict):
+            repair_repaired = bool(repair_res.get("repaired"))
+        elif isinstance(repair_res, tuple) and len(repair_res) >= 1:
+            repair_repaired = bool(repair_res[0])
+        else:
+            repair_repaired = bool(repair_res)
+
+    verified_exe, sha, new_reason = resolve_native_binary(root_path)
+    verify_failed_reason = ""
+    if verified_exe is None:
+        verify_failed_reason = new_reason or eff_reason or "sha256_mismatch"
+    else:
+        manifest_path = verified_exe.parent / UNIFIED_MANIFEST_FILENAME
+        if manifest_path.is_file():
+            strict_res = verify_binary_sha256(
+                verified_exe,
+                sha256sums_path=verified_exe.parent / SHA256SUMS_FILENAME,
+                fallback_sha256sums_path=verified_exe.parent / MAIN_RELEASE_SHA256SUMS_FILENAME,
+                manifest_path=manifest_path,
+                target=UNIFIED_BINARY_TARGET,
+                auto_repair_stale_sums=False,
+            )
+            if isinstance(strict_res, tuple):
+                strict_ok = bool(strict_res[0])
+                strict_reason = str(strict_res[2]) if len(strict_res) > 2 else "sums_manifest_mismatch"
+            elif isinstance(strict_res, dict):
+                strict_ok = bool(strict_res.get("verified")) and not bool(
+                    strict_res.get("tampered")
+                )
+                strict_reason = str(strict_res.get("reason") or "sums_manifest_mismatch")
+            elif hasattr(strict_res, "verified"):
+                strict_ok = bool(getattr(strict_res, "verified", False)) and not bool(
+                    getattr(strict_res, "tampered", False)
+                )
+                strict_reason = str(getattr(strict_res, "reason", None) or "sums_manifest_mismatch")
+            else:
+                strict_ok = False
+                strict_reason = "verification_failed"
+            if not strict_ok:
+                verify_failed_reason = strict_reason
+
+    cb: NativeCircuitBreaker | None = None
+    open_targets: list[str] = []
+    if breaker_path.is_file():
+        cb = NativeCircuitBreaker(state_path=breaker_path)
+        open_targets = _open_wire_mesh_targets(cb)
+
+    if verify_failed_reason:
+        trip_reason = (
+            verify_failed_reason
+            if verify_failed_reason.startswith("tampered:")
+            else f"tampered:{verify_failed_reason}"
+        )
+        if cb is not None:
+            for t in open_targets or list(_WIRE_MESH_BREAKER_TARGETS):
+                cb.record_failure(t, reason=trip_reason, artifact_fingerprint=sha)
+        emit_wire_mesh_telemetry(
+            action="breaker_recovery",
+            consumer_id="wire_mesh_portal.route_task",
+            activation_mechanism="fractalpus/wire_mesh_portal.py:probe_and_recover_wire_mesh_breaker",
+            effective=False,
+            before="open" if open_targets else "unverified",
+            after="open",
+            receipt_id=trip_reason,
+            ops_dir=breaker_path.parent,
+            detail={
+                "reason": trip_reason,
+                "sha256": sha,
+                "repaired_sums": repair_repaired,
+                "self_test_ok": False,
+            },
+        )
+        return {
+            "recovered": False,
+            "exe": None,
+            "sha256": sha,
+            "reason": trip_reason,
+            "repaired_sums": bool(repair_repaired),
+            "self_test_ok": False,
+            "closed_targets": [],
+        }
+
+    assert verified_exe is not None
+    self_test_ok, probe_reason = _probe_native_self_test(verified_exe, timeout=eff_timeout)
+    if not self_test_ok:
+        fail_reason = f"self_test_failed:{probe_reason}"
+        if cb is not None:
+            for t in open_targets or list(_WIRE_MESH_BREAKER_TARGETS):
+                cb.record_failure(t, reason=fail_reason, artifact_fingerprint=sha)
+        emit_wire_mesh_telemetry(
+            action="breaker_recovery",
+            consumer_id="wire_mesh_portal.route_task",
+            activation_mechanism="fractalpus/wire_mesh_portal.py:probe_and_recover_wire_mesh_breaker",
+            effective=False,
+            before="open" if open_targets else "closed",
+            after="open",
+            receipt_id=fail_reason,
+            ops_dir=breaker_path.parent,
+            detail={
+                "reason": fail_reason,
+                "sha256": sha,
+                "repaired_sums": repair_repaired,
+                "self_test_ok": False,
+            },
+        )
+        return {
+            "recovered": False,
+            "exe": None,
+            "sha256": sha,
+            "reason": fail_reason,
+            "repaired_sums": bool(repair_repaired),
+            "self_test_ok": False,
+            "closed_targets": [],
+        }
+
+    closed_targets: list[str] = []
+    if cb is not None:
+        for t in open_targets:
+            cb.allow_native(t, artifact_fingerprint=sha)
+            cb.record_success(t)
+            if cb.get_state(t).state != CircuitState.CLOSED:
+                cb.reset(t)
+            closed_targets.append(t)
+
+    emit_wire_mesh_telemetry(
+        action="breaker_recovery",
+        consumer_id="wire_mesh_portal.route_task",
+        activation_mechanism="fractalpus/wire_mesh_portal.py:probe_and_recover_wire_mesh_breaker",
+        effective=True,
+        before="open" if closed_targets else "stale",
+        after="closed",
+        receipt_id=sha[:12] if sha else "recovered",
+        ops_dir=breaker_path.parent,
+        detail={
+            "reason": "recovered",
+            "sha256": sha,
+            "repaired_sums": repair_repaired,
+            "self_test_ok": True,
+            "closed_targets": closed_targets,
+        },
+    )
+    return {
+        "recovered": True,
+        "exe": verified_exe,
+        "sha256": sha,
+        "reason": "recovered",
+        "repaired_sums": bool(repair_repaired),
+        "self_test_ok": True,
+        "closed_targets": closed_targets,
+    }
+
+
 def route_task(
     *,
     tier: str,
@@ -703,6 +978,36 @@ def route_task(
     exe, sha, resolve_reason = resolve_native_binary(root_path)
 
     fallback_reason = ""
+    if resolve_reason != "native_disabled":
+        open_targets: list[str] = []
+        breaker_path = _breaker_path_for(root_path)
+        if breaker_path.is_file():
+            try:
+                from fractalpus.native_cutover.circuit_breaker import (
+                    NativeCircuitBreaker,
+                )
+
+                cb = NativeCircuitBreaker(state_path=breaker_path)
+                open_targets = _open_wire_mesh_targets(cb)
+            except (ImportError, OSError, ValueError):
+                open_targets = []
+        if open_targets or resolve_reason in _STALE_SUMS_REASONS:
+            rec = probe_and_recover_wire_mesh_breaker(
+                root_path,
+                timeout_seconds=timeout,
+                resolve_reason=resolve_reason,
+            )
+            if rec.get("recovered") and rec.get("exe") is not None:
+                exe = rec["exe"]
+                sha = rec["sha256"]
+                resolve_reason = "recovered"
+            else:
+                exe = None
+                if not open_targets and resolve_reason:
+                    fallback_reason = resolve_reason
+                else:
+                    fallback_reason = str(rec.get("reason") or resolve_reason or "recovery_failed")
+
     if exe is not None:
         payload, fallback_reason = _dispatch_native_route(
             exe=exe,
@@ -725,7 +1030,7 @@ def route_task(
                 "binary_sha256": sha,
                 "fallback_reason": "",
             }
-    else:
+    elif not fallback_reason:
         fallback_reason = resolve_reason or "binary_not_found"
 
     result = route_task_python(
@@ -1478,6 +1783,7 @@ __all__ = [
     "next_modality_tier",
     "normalize_gear",
     "normalize_tier",
+    "probe_and_recover_wire_mesh_breaker",
     "route_market_tasks",
     "route_task",
     "route_task_python",

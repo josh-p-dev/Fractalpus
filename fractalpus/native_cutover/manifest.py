@@ -32,7 +32,16 @@ BLOOD_TOOLCHAIN_VERSION: str = "0.0.23"
 BLOOD_TOOLCHAIN_TAG: str = "v0.0.23"
 NATIVE_TARGETS: tuple[str, ...] = ("hooks", "bus_comms", "autopilot")
 UNIFIED_BINARY_TARGET: str = "native"
-ALL_NATIVE_TARGETS: tuple[str, ...] = ("native", "hooks", "bus_comms", "autopilot")
+ALL_NATIVE_TARGETS: tuple[str, ...] = (
+    "native",
+    "hooks",
+    "bus_comms",
+    "autopilot",
+    "nativew",
+    "hooksw",
+    "bus_commsw",
+    "autopilotw",
+)
 UNIFIED_CRATE_DOMAINS: tuple[str, ...] = (
     "hooks",
     "status",
@@ -54,6 +63,69 @@ SHA256SUMS_FILENAME: str = "fractalpus-native-SHA256SUMS.txt"
 MAIN_RELEASE_SHA256SUMS_FILENAME: str = "SHA256SUMS.txt"
 MANIFEST_FILENAME: str = "fractalpus-native-manifest.json"
 UNIFIED_MANIFEST_FILENAME: str = "fractalpus-native-unified-manifest.json"
+TRUSTED_RECEIPT_FILENAMES: tuple[str, ...] = (
+    "native_build_receipt.json",
+    "upgrade_receipt.json",
+    "native_upgrade_receipt.json",
+    "install_receipt.json",
+)
+ALLOWED_TRUSTED_RECEIPT_KINDS: frozenset[str] = frozenset(
+    {
+        "native_build",
+        "native_build_receipt",
+        "native_upgrade",
+        "native_upgrade_receipt",
+        "upgrade_receipt",
+        "install_receipt",
+        "native_install",
+        "native_install_receipt",
+        "local_build",
+        "local_upgrade",
+        "local_install",
+        "local_main_sync",
+        "unified_manifest",
+        "release_manifest",
+    }
+)
+ALLOWED_TRUSTED_RECEIPT_SOURCES: frozenset[str] = frozenset(
+    {
+        "local_build",
+        "local_upgrade",
+        "local_install",
+        "local_main_sync",
+        "native_installer",
+        "sync_founder_horcrux_local",
+        "fractalpus_upgrade",
+        "ci_build",
+        "release_build",
+        "blood_build",
+        "native_cutover.installer",
+        "native_cutover.manifest",
+        "upgrade_cells.local_main_sync",
+    }
+)
+_TRUSTED_RECEIPT_TIMESTAMP_KEYS: tuple[str, ...] = (
+    "generated_utc",
+    "built_utc",
+    "installed_utc",
+    "timestamp",
+    "timestamp_utc",
+    "upgraded_utc",
+    "created_utc",
+)
+_HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_AUTO_REPAIRABLE_EXACT_REASONS: frozenset[str] = frozenset(
+    {
+        "sums_manifest_mismatch",
+        "sha256_mismatch",
+        "sha256sums_absent",
+    }
+)
+_AUTO_REPAIRABLE_PREFIX_REASONS: tuple[str, ...] = (
+    "missing_from_sha256sums:",
+    "invalid_sha256sums:",
+    "missing_from_manifest:",
+)
 
 DOMAIN_SUBCOMMAND_MAP: dict[str, str] = {
     "hooks": "hooks",
@@ -99,9 +171,14 @@ _NON_BINARY_SUFFIXES: tuple[str, ...] = (".json", ".txt", ".md", ".sha256", ".si
 
 def is_unified_native_binary(binary_path: Path | str) -> bool:
     name = Path(binary_path).name.lower()
-    if name in ("fractalpus-native", "fractalpus-native.exe"):
+    if name in (
+        "fractalpus-native",
+        "fractalpus-native.exe",
+        "fractalpus-nativew",
+        "fractalpus-nativew.exe",
+    ):
         return True
-    if name.startswith("fractalpus-native-"):
+    if name.startswith(("fractalpus-native-", "fractalpus-nativew-")):
         if name.endswith(_NON_BINARY_SUFFIXES):
             return False
         if "manifest" in name or "sha256sums" in name:
@@ -1348,6 +1425,508 @@ def _resolve_manifest_entry(
     return None
 
 
+def _is_auto_repairable_reason(reason: str) -> bool:
+    if reason in _AUTO_REPAIRABLE_EXACT_REASONS:
+        return True
+    return any(reason.startswith(prefix) for prefix in _AUTO_REPAIRABLE_PREFIX_REASONS)
+
+
+def validate_trusted_local_receipt(
+    receipt_path: Path | str,
+    *,
+    binary_path: Path | str,
+    actual_sha256: str | None = None,
+    target: str | None = None,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
+    """Validate an authentic trusted local build/upgrade/install/manifest receipt.
+
+    Fails closed on symlinks, unreadable/malformed JSON, missing provenance,
+    unlisted kind/source, size mismatch, name/target/platform mismatch, or
+    SHA-256 mismatch against the live binary.
+    """
+    rpath = Path(receipt_path)
+    bpath = Path(binary_path)
+
+    def _reject(reason: str) -> dict[str, Any]:
+        return {"trusted": False, "receipt_path": str(rpath), "reason": reason}
+
+    if rpath.is_symlink():
+        return _reject("receipt_is_symlink")
+    if not rpath.is_file():
+        return _reject("receipt_not_file")
+
+    if not bpath.is_file():
+        return _reject("binary_absent")
+
+    try:
+        binary_size = bpath.stat().st_size
+    except OSError as exc:
+        return _reject(f"binary_stat_error: {exc}")
+
+    if actual_sha256 is None:
+        try:
+            norm_actual = sha256_file(bpath)
+        except OSError as exc:
+            return _reject(f"binary_read_error: {exc}")
+    else:
+        try:
+            norm_actual = _validate_sha256_hex(actual_sha256, context="actual_sha256")
+        except ValueError as exc:
+            return _reject(f"invalid_actual_sha256: {exc}")
+
+    try:
+        raw_text = rpath.read_text(encoding="utf-8")
+    except OSError as exc:
+        return _reject(f"receipt_unreadable: {exc}")
+
+    if not raw_text or not raw_text.strip():
+        return _reject("receipt_empty")
+
+    try:
+        data = json.loads(raw_text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        return _reject(f"receipt_invalid_json: {exc}")
+
+    if not isinstance(data, dict):
+        return _reject("receipt_not_object")
+
+    if isinstance(data.get("entries"), list):
+        try:
+            manifest = NativeReleaseManifest.from_dict(data)
+        except (KeyError, TypeError, ValueError) as exc:
+            return _reject(f"invalid_manifest_receipt: {exc}")
+
+        if not manifest.schema_version or not manifest.schema_version.strip():
+            return _reject("missing_schema_version")
+        if not manifest.generated_utc or not manifest.generated_utc.strip():
+            return _reject("missing_generated_utc")
+        has_gen = bool(manifest.generation_id and manifest.generation_id.strip())
+        has_commit = bool(
+            manifest.commit_sha and _HEX_COMMIT_RE.match(manifest.commit_sha.strip())
+        )
+        if not has_gen and not has_commit:
+            return _reject("missing_provenance_id_or_commit")
+
+        matched_entry: PlatformBinaryEntry | None = None
+        matched_raw: Mapping[str, Any] | None = None
+        raw_entries = data["entries"]
+        for idx, entry in enumerate(manifest.entries):
+            raw_item = raw_entries[idx] if idx < len(raw_entries) else None
+            if target is not None and platform_name is not None:
+                if entry.target == target and entry.platform == platform_name:
+                    matched_entry = entry
+                    matched_raw = raw_item if isinstance(raw_item, Mapping) else None
+                    break
+            elif entry.installed_name == bpath.name or entry.asset_name == bpath.name:
+                matched_entry = entry
+                matched_raw = raw_item if isinstance(raw_item, Mapping) else None
+                break
+
+        if matched_entry is None:
+            return _reject("manifest_entry_not_found")
+        if target is not None and matched_entry.target != target:
+            return _reject(f"target_mismatch:{matched_entry.target}!={target}")
+        if platform_name is not None and matched_entry.platform != platform_name:
+            return _reject(
+                f"platform_mismatch:{matched_entry.platform}!={platform_name}"
+            )
+        if not hmac.compare_digest(matched_entry.sha256, norm_actual):
+            return _reject("sha256_mismatch")
+
+        if matched_raw is not None and "size_bytes" in matched_raw:
+            raw_size = matched_raw["size_bytes"]
+            if isinstance(raw_size, bool) or not isinstance(raw_size, int):
+                return _reject("invalid_size_bytes")
+            if raw_size != binary_size:
+                return _reject(f"size_bytes_mismatch:{raw_size}!={binary_size}")
+        elif matched_entry.size_bytes > 0 and matched_entry.size_bytes != binary_size:
+            return _reject(
+                f"size_bytes_mismatch:{matched_entry.size_bytes}!={binary_size}"
+            )
+
+        return {
+            "trusted": True,
+            "receipt_path": str(rpath),
+            "sha256": norm_actual,
+            "kind": str(data.get("kind") or "unified_manifest"),
+            "source": str(data.get("source") or ""),
+            "generation_id": manifest.generation_id.strip(),
+            "commit_sha": manifest.commit_sha.strip(),
+            "reason": "ok",
+        }
+
+    # Flat receipt JSON validation
+    schema_version = data.get("schema_version")
+    if not isinstance(schema_version, str) or not schema_version.strip():
+        return _reject("missing_schema_version")
+
+    raw_kind = data.get("kind")
+    raw_receipt_type = data.get("receipt_type")
+    raw_source = data.get("source")
+    any_allowlisted = False
+
+    if raw_kind is not None:
+        if not isinstance(raw_kind, str) or raw_kind.strip() not in ALLOWED_TRUSTED_RECEIPT_KINDS:
+            return _reject(f"unlisted_kind:{raw_kind!r}")
+        any_allowlisted = True
+    if raw_receipt_type is not None:
+        if (
+            not isinstance(raw_receipt_type, str)
+            or raw_receipt_type.strip() not in ALLOWED_TRUSTED_RECEIPT_KINDS
+        ):
+            return _reject(f"unlisted_receipt_type:{raw_receipt_type!r}")
+        any_allowlisted = True
+    if raw_source is not None:
+        if (
+            not isinstance(raw_source, str)
+            or raw_source.strip() not in ALLOWED_TRUSTED_RECEIPT_SOURCES
+        ):
+            return _reject(f"unlisted_source:{raw_source!r}")
+        any_allowlisted = True
+
+    if not any_allowlisted:
+        return _reject("missing_allowlisted_kind_or_source")
+
+    has_timestamp = any(
+        isinstance(data.get(k), str) and data[k].strip()
+        for k in _TRUSTED_RECEIPT_TIMESTAMP_KEYS
+    )
+    gen_id_raw = data.get("generation_id")
+    has_gen_id = isinstance(gen_id_raw, str) and bool(gen_id_raw.strip())
+    commit_raw = data.get("commit_sha")
+    has_commit_sha = isinstance(commit_raw, str) and bool(
+        _HEX_COMMIT_RE.match(commit_raw.strip())
+    )
+    if not (has_timestamp or has_gen_id or has_commit_sha):
+        return _reject("missing_provenance_timestamp_or_id")
+
+    raw_sha = data.get("sha256")
+    if raw_sha is None:
+        raw_sha = data.get("binary_sha256")
+    if raw_sha is None:
+        return _reject("missing_sha256")
+    try:
+        receipt_sha = _validate_sha256_hex(str(raw_sha), context="receipt sha256")
+    except ValueError as exc:
+        return _reject(f"invalid_receipt_sha256: {exc}")
+    if not hmac.compare_digest(receipt_sha, norm_actual):
+        return _reject("sha256_mismatch")
+
+    for size_key in ("size_bytes", "binary_size_bytes"):
+        if size_key in data and data[size_key] is not None:
+            raw_size = data[size_key]
+            if isinstance(raw_size, bool) or not isinstance(raw_size, int):
+                return _reject(f"invalid_{size_key}")
+            if raw_size != binary_size:
+                return _reject(f"size_bytes_mismatch:{raw_size}!={binary_size}")
+
+    allowed_names: set[str] = {bpath.name}
+    if target is not None and platform_name is not None:
+        try:
+            allowed_names.add(installed_binary_name(target, platform_name))
+            allowed_names.add(asset_name_for(target, platform_name))
+        except ValueError:
+            pass
+    for name_key in ("binary_name", "installed_name", "asset_name"):
+        if name_key in data and data[name_key] is not None:
+            raw_name = data[name_key]
+            try:
+                safe_name = _validate_safe_filename(str(raw_name))
+            except ValueError as exc:
+                return _reject(f"unsafe_{name_key}: {exc}")
+            if safe_name not in allowed_names:
+                return _reject(f"{name_key}_mismatch:{safe_name}")
+
+    for plat_key in ("platform", "platform_name"):
+        if plat_key in data and data[plat_key] is not None:
+            raw_plat = str(data[plat_key]).strip()
+            if platform_name is not None and raw_plat != platform_name:
+                return _reject(f"platform_mismatch:{raw_plat}!={platform_name}")
+    if "target" in data and data["target"] is not None:
+        raw_target = str(data["target"]).strip()
+        if target is not None and raw_target != target:
+            return _reject(f"target_mismatch:{raw_target}!={target}")
+
+    return {
+        "trusted": True,
+        "receipt_path": str(rpath),
+        "sha256": norm_actual,
+        "kind": (
+            raw_kind.strip()
+            if isinstance(raw_kind, str)
+            else (raw_receipt_type.strip() if isinstance(raw_receipt_type, str) else "")
+        ),
+        "source": raw_source.strip() if isinstance(raw_source, str) else "",
+        "generation_id": gen_id_raw.strip() if has_gen_id else "",
+        "commit_sha": commit_raw.strip() if has_commit_sha else "",
+        "reason": "ok",
+    }
+
+
+def auto_repair_stale_sha256sums(
+    binary_path: Path | str,
+    *,
+    sha256sums_path: Path | str | None = None,
+    fallback_sha256sums_path: Path | str | None = None,
+    manifest_path: Path | str | None = None,
+    trusted_receipt_paths: Sequence[Path | str] | None = None,
+    repo_root: Path | str | None = None,
+    target: str | None = None,
+    platform_name: str | None = None,
+    timeout_seconds: float = 30.0,
+) -> dict[str, Any]:
+    """Repair stale SHA256SUMS/manifest ONLY when backed by a trusted local receipt.
+
+    Strictly fail-closed: if no receipt passes ``validate_trusted_local_receipt``
+    against the live binary SHA-256, no file is modified.
+    """
+    bpath = Path(binary_path)
+    slot_dir = bpath.parent
+    if not bpath.is_file():
+        return {
+            "repaired": False,
+            "verified": False,
+            "tampered": False,
+            "reason": "binary_absent",
+            "binary_path": str(bpath),
+            "actual_sha256": None,
+            "receipt_path": None,
+            "rejected_receipts": [],
+            "updated_files": [],
+        }
+
+    actual_sha256 = sha256_file(bpath)
+    candidates: list[Path] = []
+    seen: set[str] = set()
+
+    def _add_candidate(p: Path | str | None) -> None:
+        if p is None:
+            return
+        cand = Path(p)
+        key = os.path.normcase(os.path.abspath(str(cand)))
+        if key not in seen:
+            seen.add(key)
+            candidates.append(cand)
+
+    if trusted_receipt_paths:
+        for rp in trusted_receipt_paths:
+            _add_candidate(rp)
+
+    for name in TRUSTED_RECEIPT_FILENAMES:
+        _add_candidate(slot_dir / name)
+
+    if repo_root is not None:
+        rroot = Path(repo_root)
+        for name in TRUSTED_RECEIPT_FILENAMES:
+            _add_candidate(rroot / ".ops" / name)
+            _add_candidate(rroot / ".ops" / "native" / name)
+
+    if manifest_path is not None:
+        _add_candidate(manifest_path)
+    else:
+        _add_candidate(slot_dir / UNIFIED_MANIFEST_FILENAME)
+        _add_candidate(slot_dir / MANIFEST_FILENAME)
+
+    trusted: dict[str, Any] | None = None
+    rejected: list[dict[str, str]] = []
+    for cand in candidates:
+        if not cand.exists() and not cand.is_symlink():
+            continue
+        check = validate_trusted_local_receipt(
+            cand,
+            binary_path=bpath,
+            actual_sha256=actual_sha256,
+            target=target,
+            platform_name=platform_name,
+        )
+        if check.get("trusted"):
+            trusted = check
+            break
+        rejected.append(
+            {
+                "receipt_path": str(cand),
+                "reason": str(check.get("reason", "rejected")),
+            }
+        )
+
+    if trusted is None:
+        _emit_manifest_decision_effect(
+            effective=False,
+            before="stale_sums_repair_requested",
+            after="untrusted_or_tampered_binary",
+            receipt_id=f"sha256_repair_denied:{actual_sha256[:12]}",
+            detail={
+                "binary_name": bpath.name,
+                "actual_sha256": actual_sha256,
+                "rejected_count": len(rejected),
+                "repaired": False,
+            },
+        )
+        return {
+            "repaired": False,
+            "verified": False,
+            "tampered": True,
+            "reason": "untrusted_or_tampered_binary",
+            "binary_path": str(bpath),
+            "actual_sha256": actual_sha256,
+            "receipt_path": None,
+            "rejected_receipts": rejected,
+            "updated_files": [],
+        }
+
+    names_to_update: list[str] = [bpath.name]
+    if target is not None and platform_name is not None:
+        try:
+            for nm in (
+                installed_binary_name(target, platform_name),
+                asset_name_for(target, platform_name),
+            ):
+                if nm not in names_to_update:
+                    names_to_update.append(nm)
+        except ValueError:
+            pass
+
+    sums_targets: list[Path] = []
+    seen_sums: set[str] = set()
+    for p in (
+        slot_dir / SHA256SUMS_FILENAME,
+        slot_dir / MAIN_RELEASE_SHA256SUMS_FILENAME,
+        Path(sha256sums_path) if sha256sums_path is not None else None,
+        Path(fallback_sha256sums_path) if fallback_sha256sums_path is not None else None,
+    ):
+        if p is None:
+            continue
+        key = os.path.normcase(os.path.abspath(str(p)))
+        if key not in seen_sums:
+            seen_sums.add(key)
+            sums_targets.append(p)
+
+    updated_files: list[str] = []
+    with slot_manifest_lock(slot_dir, timeout_seconds=timeout_seconds):
+        for sums_path in sums_targets:
+            merged_pairs: dict[str, str] = {}
+            if sums_path.is_file():
+                try:
+                    existing = parse_sha256sums(sums_path)
+                except (OSError, ValueError):
+                    existing = {}
+                merged_pairs.update(existing)
+            for nm in names_to_update:
+                merged_pairs[_validate_safe_filename(nm)] = actual_sha256
+            write_sha256sums(merged_pairs, sums_path)
+            updated_files.append(str(sums_path))
+
+        mpath = (
+            Path(manifest_path)
+            if manifest_path is not None
+            else (slot_dir / UNIFIED_MANIFEST_FILENAME)
+        )
+        if mpath.is_file():
+            try:
+                old_manifest = NativeReleaseManifest.load_json(mpath)
+                needs_update = False
+                new_entries: list[PlatformBinaryEntry] = []
+                live_size = bpath.stat().st_size
+                live_abi = _detect_abi_format(bpath)
+                for entry in old_manifest.entries:
+                    matches = (
+                        (
+                            target is not None
+                            and platform_name is not None
+                            and entry.target == target
+                            and entry.platform == platform_name
+                        )
+                        or entry.installed_name == bpath.name
+                        or entry.asset_name == bpath.name
+                    )
+                    if matches and not hmac.compare_digest(entry.sha256, actual_sha256):
+                        needs_update = True
+                        new_entries.append(
+                            dataclasses.replace(
+                                entry,
+                                sha256=actual_sha256,
+                                size_bytes=live_size,
+                                abi_format=live_abi or entry.abi_format,
+                            )
+                        )
+                    else:
+                        new_entries.append(entry)
+                if needs_update:
+                    updated_manifest = NativeReleaseManifest(
+                        schema_version=old_manifest.schema_version,
+                        version=old_manifest.version,
+                        blood_toolchain_version=old_manifest.blood_toolchain_version,
+                        generated_utc=_utc_now_iso(),
+                        commit_sha=trusted.get("commit_sha") or old_manifest.commit_sha,
+                        entries=tuple(new_entries),
+                        generation_id=(
+                            trusted.get("generation_id")
+                            or old_manifest.generation_id
+                            or generate_manifest_generation_id()
+                        ),
+                    )
+                    updated_manifest.write_json(mpath)
+                    updated_files.append(str(mpath))
+            except (OSError, ValueError):
+                pass
+
+    verify_sums = (
+        sha256sums_path
+        if sha256sums_path is not None
+        else (slot_dir / SHA256SUMS_FILENAME)
+    )
+    verify_fb = (
+        fallback_sha256sums_path
+        if fallback_sha256sums_path is not None
+        else (slot_dir / MAIN_RELEASE_SHA256SUMS_FILENAME)
+    )
+    verify_manifest = (
+        manifest_path
+        if manifest_path is not None
+        else (
+            (slot_dir / UNIFIED_MANIFEST_FILENAME)
+            if (slot_dir / UNIFIED_MANIFEST_FILENAME).is_file()
+            else None
+        )
+    )
+    vr = verify_binary_sha256(
+        bpath,
+        sha256sums_path=verify_sums,
+        fallback_sha256sums_path=verify_fb,
+        manifest_path=verify_manifest,
+        target=target,
+        platform_name=platform_name,
+        auto_repair_stale_sums=False,
+    )
+    repaired = bool(updated_files) and vr.verified
+    _emit_manifest_decision_effect(
+        effective=repaired,
+        before="stale_sums_detected",
+        after=f"repaired:{repaired}:verified:{vr.verified}",
+        receipt_id=f"sha256_repair:{actual_sha256[:12]}",
+        detail={
+            "binary_name": bpath.name,
+            "actual_sha256": actual_sha256,
+            "receipt_path": trusted["receipt_path"],
+            "updated_files": list(updated_files),
+            "verified": vr.verified,
+        },
+    )
+    return {
+        "repaired": repaired,
+        "verified": vr.verified,
+        "tampered": vr.tampered,
+        "reason": "ok" if vr.verified else vr.reason,
+        "binary_path": str(bpath),
+        "actual_sha256": actual_sha256,
+        "receipt_path": trusted["receipt_path"],
+        "rejected_receipts": rejected,
+        "updated_files": updated_files,
+        "verification": vr.to_dict(),
+    }
+
+
 def verify_binary_sha256(
     binary_path: Path | str,
     expected_sha256: str | None = None,
@@ -1358,8 +1937,40 @@ def verify_binary_sha256(
     asset_name: str | None = None,
     target: str | None = None,
     platform_name: str | None = None,
+    auto_repair_stale_sums: bool = False,
+    trusted_receipt_paths: Sequence[Path | str] | None = None,
+    repo_root: Path | str | None = None,
 ) -> BinaryVerificationResult:
     def _finish(res: BinaryVerificationResult) -> BinaryVerificationResult:
+        if (
+            auto_repair_stale_sums
+            and not res.verified
+            and _is_auto_repairable_reason(res.reason)
+        ):
+            repair = auto_repair_stale_sha256sums(
+                binary_path,
+                sha256sums_path=sha256sums_path,
+                fallback_sha256sums_path=fallback_sha256sums_path,
+                manifest_path=manifest_path,
+                trusted_receipt_paths=trusted_receipt_paths,
+                repo_root=repo_root,
+                target=res.target or target,
+                platform_name=res.platform or platform_name,
+            )
+            if repair.get("repaired") and repair.get("verified"):
+                vr_dict = repair.get("verification")
+                if isinstance(vr_dict, Mapping):
+                    return BinaryVerificationResult(
+                        verified=bool(vr_dict.get("verified")),
+                        tampered=bool(vr_dict.get("tampered")),
+                        target=vr_dict.get("target"),
+                        platform=vr_dict.get("platform"),
+                        asset_name=vr_dict.get("asset_name"),
+                        binary_path=vr_dict.get("binary_path"),
+                        expected_sha256=vr_dict.get("expected_sha256"),
+                        actual_sha256=vr_dict.get("actual_sha256"),
+                        reason=str(vr_dict.get("reason", "ok")),
+                    )
         if res.verified:
             actual_prefix = (res.actual_sha256 or "")[:12]
             _emit_manifest_decision_effect(

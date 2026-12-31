@@ -5,9 +5,12 @@ import json
 import os
 import pathlib
 import subprocess
+import tempfile
 from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+FORWARDING_ALIASES_FILENAME = ".forwarding_aliases.json"
 
 
 def _silent_subprocess_kwargs() -> dict[str, Any]:
@@ -102,7 +105,91 @@ def list_bus_directory(
     }
 
 
+def _atomic_write_json(path: pathlib.Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def load_forwarding_aliases(shifts_dir: pathlib.Path | str) -> dict[str, str]:
+    """Load the ``old_cid -> new_cid`` forwarding alias map from ``shifts_dir``."""
+    alias_path = pathlib.Path(shifts_dir) / FORWARDING_ALIASES_FILENAME
+    if not alias_path.is_file():
+        return {}
+    try:
+        raw = json.loads(alias_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k): str(v)
+        for k, v in raw.items()
+        if isinstance(k, str) and isinstance(v, str) and k and v
+    }
+
+
+def register_forwarding_alias(
+    shifts_dir: pathlib.Path | str,
+    old_cid: str,
+    new_cid: str,
+) -> dict[str, Any]:
+    """Atomically register a ``old_cid -> new_cid`` forwarding alias."""
+    if not old_cid or not new_cid:
+        raise ValueError("old_cid and new_cid must be non-empty strings")
+    if old_cid == new_cid:
+        raise ValueError("old_cid and new_cid must differ")
+    shifts_path = pathlib.Path(shifts_dir)
+    alias_path = shifts_path / FORWARDING_ALIASES_FILENAME
+    aliases = load_forwarding_aliases(shifts_path)
+    aliases[old_cid] = new_cid
+    _atomic_write_json(alias_path, aliases)
+    return {
+        "ok": True,
+        "old_cid": old_cid,
+        "new_cid": new_cid,
+        "alias_file": str(alias_path),
+    }
+
+
+def resolve_forwarding_alias(
+    shifts_dir: pathlib.Path | str,
+    cid: str,
+) -> str:
+    """Resolve ``cid`` through forwarding aliases with cycle-safe traversal."""
+    aliases = load_forwarding_aliases(shifts_dir)
+    current = cid
+    visited: set[str] = {current}
+    while current in aliases:
+        nxt = aliases[current]
+        if nxt in visited:
+            break
+        visited.add(nxt)
+        current = nxt
+    return current
+
+
+from fractalpus.bus.rotate_shift import rotate_shift
+
 __all__ = [
+    "FORWARDING_ALIASES_FILENAME",
     "find_bus_status_fast_binary",
     "list_bus_directory",
+    "load_forwarding_aliases",
+    "register_forwarding_alias",
+    "resolve_forwarding_alias",
+    "rotate_shift",
 ]

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import tempfile
 import time
 from collections.abc import Mapping
@@ -58,8 +59,19 @@ __all__ = [
 CRUCIBLE_SCHEMA_VERSION: str = "depot_v040_crucible_receipt.v1"
 
 
+def _require_finite_ms(value: Any, *, label: str = "latency_ms") -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{label} must be a finite non-negative number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(f"{label} must be a finite non-negative number, got {value!r}")
+    return fval
+
+
 def _sha256_json(payload: Any) -> str:
-    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    encoded = json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, default=str, allow_nan=False
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -378,6 +390,19 @@ def run_depot_v040_e2e_crucible(
     simulate_depot_absent: bool = False,
 ) -> dict[str, Any]:
     """Execute the 5-stage ``smartscript-depot`` v0.4.0 E2E parity crucible."""
+    if not isinstance(sterile_temp, bool):
+        raise TypeError(f"sterile_temp must be a bool, got {type(sterile_temp).__name__}")
+    if not isinstance(simulate_depot_absent, bool):
+        raise TypeError(
+            f"simulate_depot_absent must be a bool, got {type(simulate_depot_absent).__name__}"
+        )
+    if repo_root is not None:
+        if isinstance(repo_root, str):
+            if not repo_root.strip():
+                raise ValueError("repo_root must not be empty or whitespace")
+        elif not isinstance(repo_root, Path):
+            raise TypeError(f"repo_root must be a Path or None, got {type(repo_root).__name__}")
+
     t_start = time.perf_counter()
     sd, adapter_used, depot_version = _load_depot_substrate(
         simulate_absent=simulate_depot_absent
@@ -426,7 +451,9 @@ def run_depot_v040_e2e_crucible(
         if calls_ssdepot:
             all_ok = all(s.get("status") == "ok" for s in stages.values()) and vision_motor_roundtrip_ok
 
-        total_latency_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
+        total_latency_ms = _require_finite_ms(
+            round((time.perf_counter() - t_start) * 1000.0, 3), label="total_latency_ms"
+        )
         return {
             "schema_version": CRUCIBLE_SCHEMA_VERSION,
             "ok": all_ok,
@@ -447,16 +474,23 @@ def run_depot_v040_e2e_crucible(
 
 def format_crucible_report_text(receipt: Mapping[str, Any]) -> str:
     """Format a crucible parity receipt as human-readable plain text."""
+    if not isinstance(receipt, Mapping):
+        raise TypeError(f"receipt must be a mapping, got {type(receipt).__name__}")
+    total_ms = receipt.get("total_latency_ms")
+    if total_ms is not None:
+        total_ms = _require_finite_ms(total_ms, label="total_latency_ms")
     lines = [
         f"Depot v0.4.0 E2E Crucible: {'PASS' if receipt.get('ok') else 'FAIL'}",
         f"  calls_ssdepot: {receipt.get('calls_ssdepot')} (version={receipt.get('depot_version')}, adapter={receipt.get('adapter_used')})",
         f"  vision_motor_roundtrip_ok: {receipt.get('vision_motor_roundtrip_ok')}",
-        f"  total_latency_ms: {receipt.get('total_latency_ms')}",
+        f"  total_latency_ms: {total_ms}",
     ]
     stages = receipt.get("stages", {})
     if isinstance(stages, Mapping):
         for name, info in stages.items():
             status = info.get("status", "unknown") if isinstance(info, Mapping) else "unknown"
             lat = info.get("latency_ms", 0.0) if isinstance(info, Mapping) else 0.0
+            if lat is not None:
+                lat = _require_finite_ms(lat, label=f"stages.{name}.latency_ms")
             lines.append(f"  - {name}: {status} ({lat}ms)")
     return "\n".join(lines)

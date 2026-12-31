@@ -215,7 +215,7 @@ def _check_hooks_json_pre_invocation_parity(repo_root: Path, timeout_s: float) -
     if not pre_tool_cmd:
         errors.append("PreToolUse run_command command not found in hooks.json")
 
-    sub_timeout = max(0.5, min(timeout_s, 3.0))
+    sub_timeout = max(0.5, float(timeout_s))
     pre_inv_payload = {
         "lastUserInput": "check status",
         "invocationNum": 2,
@@ -286,17 +286,11 @@ def _check_hooks_json_pre_invocation_parity(repo_root: Path, timeout_s: float) -
         subtasks.append(("pre_tool_use_native_default", pre_tool_cmd, pre_tool_payload, False, False))
         subtasks.append(("pre_tool_use_python_parity", pre_tool_cmd, pre_tool_payload, True, False))
 
-    if subtasks:
-        with ThreadPoolExecutor(max_workers=len(subtasks)) as subpool:
-            futs = [
-                subpool.submit(_run_one_hook, lbl, cmd, pl, dis, validate_pre_inv=vpi)
-                for lbl, cmd, pl, dis, vpi in subtasks
-            ]
-            for fut in futs:
-                lbl, entry, err_msg = fut.result()
-                receipt[lbl] = entry
-                if err_msg:
-                    errors.append(err_msg)
+    for lbl, cmd, pl, dis, vpi in subtasks:
+        lbl_out, entry, err_msg = _run_one_hook(lbl, cmd, pl, dis, validate_pre_inv=vpi)
+        receipt[lbl_out] = entry
+        if err_msg:
+            errors.append(err_msg)
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
@@ -352,7 +346,7 @@ def _check_invocation_num_1_debounce(repo_root: Path, timeout_s: float) -> dict[
         pre_inv_cmd,
         payload,
         cwd=repo_root,
-        timeout_s=max(0.5, min(timeout_s, 3.0)),
+        timeout_s=max(0.5, float(timeout_s)),
         disable_native=True,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -459,7 +453,7 @@ def _check_cli_contract_health(repo_root: Path, timeout_s: float) -> dict[str, A
             text=True,
             cwd=str(repo_root),
             env=env,
-            timeout=max(0.5, min(timeout_s, 3.0)),
+            timeout=max(0.5, float(timeout_s)),
             **windows_silent_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired:

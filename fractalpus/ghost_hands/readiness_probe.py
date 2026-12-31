@@ -1,0 +1,164 @@
+"""Pure-stdlib Windows readiness probe for Ghost Hands.
+
+Provides platform-safe CPU-load probing (without crashing on missing
+``os.getloadavg`` on Windows) and ``gh`` CLI discovery using ``PATH``
+plus environment-derived standard Windows install locations.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+__all__ = [
+    "WindowsReadinessSnapshot",
+    "find_gh_cli",
+    "probe_cpu_load",
+    "probe_windows_readiness",
+]
+
+
+@dataclass(frozen=True)
+class WindowsReadinessSnapshot:
+    """Snapshot of Ghost Hands host readiness checks."""
+
+    platform: str
+    cpu_count: int
+    cpu_load_1m: float
+    cpu_load_source: str
+    gh_cli_path: str | None
+    gh_cli_available: bool
+    orchestrator_exportable: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return asdict(self)
+
+
+def probe_cpu_load() -> tuple[float, str]:
+    """Return ``(load_1m, source)`` safely across POSIX and Windows.
+
+    Uses ``os.getloadavg()[0]`` when available. On Windows (or any platform
+    where ``os.getloadavg`` is absent or raises ``OSError``), returns a
+    pure-stdlib non-crashing fallback without spawning console windows.
+    """
+    getloadavg = getattr(os, "getloadavg", None)
+    if callable(getloadavg):
+        try:
+            load_1m = float(getloadavg()[0])
+        except OSError:
+            pass
+        else:
+            if load_1m >= 0.0:
+                return (round(load_1m, 4), "os.getloadavg")
+
+    if sys.platform == "win32":
+        win_load = _probe_windows_idle_load()
+        if win_load is not None:
+            return (round(win_load, 4), "windows.GetSystemTimes")
+
+    return (0.0, "fallback.unavailable")
+
+
+def _probe_windows_idle_load() -> float | None:
+    """Estimate Windows CPU busy ratio (0.0..cpu_count) via ``GetSystemTimes``."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _FileTime(ctypes.Structure):
+            _fields_ = [
+                ("dwLowDateTime", wintypes.DWORD),
+                ("dwHighDateTime", wintypes.DWORD),
+            ]
+
+        idle = _FileTime()
+        kernel = _FileTime()
+        user = _FileTime()
+        if not ctypes.windll.kernel32.GetSystemTimes(
+            ctypes.byref(idle),
+            ctypes.byref(kernel),
+            ctypes.byref(user),
+        ):
+            return None
+
+        idle_t = (idle.dwHighDateTime << 32) | idle.dwLowDateTime
+        kernel_t = (kernel.dwHighDateTime << 32) | kernel.dwLowDateTime
+        user_t = (user.dwHighDateTime << 32) | user.dwLowDateTime
+        total_t = kernel_t + user_t
+        if total_t <= 0:
+            return 0.0
+        busy_ratio = max(0.0, min(1.0, (total_t - idle_t) / total_t))
+        cpu_count = max(1, os.cpu_count() or 1)
+        return busy_ratio * cpu_count
+    except Exception:  # noqa: BLE001 - pure-stdlib best-effort fallback
+        return None
+
+
+def _candidate_gh_paths(env: Mapping[str, str]) -> list[Path]:
+    """Build standard ``gh`` install candidates from environment variables."""
+    candidates: list[Path] = []
+    for var_name, rel_parts in (
+        ("ProgramFiles", ("GitHub CLI", "gh.exe")),
+        ("ProgramFiles(x86)", ("GitHub CLI", "gh.exe")),
+        ("LOCALAPPDATA", ("Programs", "GitHub CLI", "gh.exe")),
+        ("LOCALAPPDATA", ("Microsoft", "WinGet", "Links", "gh.exe")),
+    ):
+        base = env.get(var_name, "").strip()
+        if base:
+            candidates.append(Path(base).joinpath(*rel_parts))
+    return candidates
+
+
+def find_gh_cli(
+    *,
+    path_override: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Locate the ``gh`` CLI executable on ``PATH`` or standard install dirs."""
+    found = shutil.which("gh", path=path_override)
+    if found:
+        return found
+
+    if path_override is None:
+        effective_env = os.environ if env is None else env
+        for candidate in _candidate_gh_paths(effective_env):
+            if candidate.is_file():
+                return str(candidate)
+    elif env is not None:
+        for candidate in _candidate_gh_paths(env):
+            if candidate.is_file():
+                return str(candidate)
+
+    return None
+
+
+def probe_windows_readiness(
+    *,
+    path_override: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> WindowsReadinessSnapshot:
+    """Run all pure-stdlib Ghost Hands readiness checks and return a snapshot."""
+    load_1m, load_source = probe_cpu_load()
+    gh_path = find_gh_cli(path_override=path_override, env=env)
+    try:
+        from fractalpus.ghost_hands import orchestrator as _orchestrator
+
+        orchestrator_ok = _orchestrator is not None
+    except ImportError:
+        orchestrator_ok = False
+
+    return WindowsReadinessSnapshot(
+        platform=sys.platform,
+        cpu_count=max(1, os.cpu_count() or 1),
+        cpu_load_1m=load_1m,
+        cpu_load_source=load_source,
+        gh_cli_path=gh_path,
+        gh_cli_available=gh_path is not None,
+        orchestrator_exportable=orchestrator_ok,
+    )

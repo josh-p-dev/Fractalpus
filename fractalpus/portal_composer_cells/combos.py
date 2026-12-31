@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -52,7 +53,13 @@ def compose_with_auto_composer(
             top_k=top_k,
             source_tokens_est=source_tokens_est,
         )
-        return plan.to_dict() if hasattr(plan, "to_dict") else dict(plan)
+        to_dict = getattr(plan, "to_dict", None)
+        if callable(to_dict):
+            result = to_dict()
+            return dict(result) if isinstance(result, Mapping) else None
+        if isinstance(plan, Mapping):
+            return dict(plan)
+        return None
     except Exception:  # noqa: BLE001 - fail-open auto_composer delegation
         return None
 
@@ -109,7 +116,7 @@ def _score_combo_structural(
     live_ratio = len(live_organs) / total
     actuated_ratio = len(actuated_organs) / total
     stack_hit = len(set(domain_fit) & repo_stacks) / max(1, len(domain_fit)) if domain_fit else 0.0
-    kw_hits = sum(1 for kw in keywords if kw in goal_lower) if goal_lower else 0
+    kw_hits = sum(1 for kw in keywords if isinstance(kw, str) and kw in goal_lower) if goal_lower else 0
     kw_bonus = min(0.24, kw_hits * 0.08)
 
     score = 0.25 + (0.30 * live_ratio) + (0.18 * actuated_ratio) + (0.12 * stack_hit) + kw_bonus
@@ -136,14 +143,24 @@ def propose_portal_combos(
     """Synthesize and rank 2-4 organ portal combos with optional semantic evaluator."""
     gd = _as_graph_dict(organ_graph)
     profile = gd.get("repo_profile") if isinstance(gd.get("repo_profile"), Mapping) else {}
-    repo_stacks = {str(s) for s in (profile.get("stacks") or [])}
+    raw_stacks = profile.get("stacks")
+    repo_stacks = (
+        {str(s) for s in raw_stacks}
+        if isinstance(raw_stacks, (list, tuple, set, frozenset))
+        else set()
+    )
     goal_text = _goal_to_text(goal_context)
     goal_lower = goal_text.lower()
     cap = _normalize_limit(max_combos)
 
     combos: list[PortalCombo] = []
     for spec in _BUILTIN_COMBO_SPECS:
-        organs_t = tuple(str(o) for o in spec["organs"])
+        if not isinstance(spec, Mapping):
+            continue
+        raw_spec_organs = spec.get("organs")
+        if not isinstance(raw_spec_organs, (list, tuple)) or not raw_spec_organs:
+            continue
+        organs_t = tuple(str(o) for o in raw_spec_organs)
         live_t, actuated_t, missing_t, readiness = _partition_organs(organs_t, gd)
         domain_fit_t = tuple(str(d) for d in spec["domain_fit"])
         score, rationale = _score_combo_structural(
@@ -234,7 +251,11 @@ def _apply_combo_evaluator_result(
         old = by_id[cid]
         new_score = old.synergy_score
         raw_score = entry.get("synergy_score")
-        if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+        if (
+            isinstance(raw_score, (int, float))
+            and not isinstance(raw_score, bool)
+            and math.isfinite(float(raw_score))
+        ):
             new_score = max(0.0, min(1.0, float(raw_score)))
         new_rationale = str(entry.get("rationale") or old.rationale)
         by_id[cid] = PortalCombo(
@@ -264,7 +285,9 @@ def _apply_combo_evaluator_result(
             continue
         cleaned_organs: list[str] = []
         for o in raw_organs:
-            os_id = str(o).strip()
+            if not isinstance(o, str):
+                continue
+            os_id = o.strip()
             if os_id in valid_organ_ids and os_id not in cleaned_organs:
                 cleaned_organs.append(os_id)
         if len(cleaned_organs) < 2 or len(cleaned_organs) > 4:
@@ -278,7 +301,11 @@ def _apply_combo_evaluator_result(
         raw_score = item.get("synergy_score", 0.75)
         score = (
             max(0.0, min(1.0, float(raw_score)))
-            if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool)
+            if (
+                isinstance(raw_score, (int, float))
+                and not isinstance(raw_score, bool)
+                and math.isfinite(float(raw_score))
+            )
             else 0.75
         )
         domain_fit_raw = item.get("domain_fit") or ()

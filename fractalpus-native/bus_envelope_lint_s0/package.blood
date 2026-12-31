@@ -1,0 +1,6 @@
+Package {
+    name: "bus_envelope_lint_s0"
+    version: "0.1.0"
+    entry: "bus_envelope_lint_s0.main"
+    caps: [.Env, .Fs, .Stdio]
+}

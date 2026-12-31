@@ -1,0 +1,349 @@
+namespace bus_envelope_lint_s0
+
+@derive(std.Json)
+pub struct EnvelopePayload {
+    pub id: str = ""
+    pub sender: str = ""
+    pub recipient: str = ""
+    pub kind: str = ""
+    pub priority: str = ""
+    pub timestamp: str = ""
+    pub body: str = ""
+    pub raw_line_bytes: u64 = 0
+}
+
+@derive(std.Json)
+pub struct CardPayload {
+    pub slot: str = ""
+    pub cid: str = ""
+    pub level: str = ""
+    pub role: str = ""
+    pub updated_utc: str = ""
+    pub status: str = ""
+}
+
+@derive(std.Json)
+pub struct Request {
+    pub op: str = ""
+    pub envelope: Option<EnvelopePayload> = .None
+    pub card: Option<CardPayload> = .None
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool = false
+    pub backend: str = "native_blood_s0"
+    pub error: str = ""
+    pub error_code: str = ""
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool = true
+    pub backend: str = "native_blood_s0"
+    pub engine: str = "bus_envelope_lint_s0"
+    pub version: str = "0.1.0"
+}
+
+@derive(std.Json)
+pub struct LintResponse {
+    pub ok: bool = true
+    pub valid: bool = true
+    pub errors: Vec<str>
+    pub backend: str = "native_blood_s0"
+}
+
+priv fn read_input_json(input_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (!input_path.is_empty()) {
+        let text = std.sys.Fs.read_text(input_path) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    } else {
+        let buf = std.bytes.Bytes.new()
+        while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+        let text = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(text)
+    }
+}
+
+priv fn write_err(code: str, msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false
+        backend: "native_blood_s0"
+        error: msg.clone()
+        error_code: code.clone()
+    })
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.write_out("\n")?
+    1
+}
+
+priv fn has_whitespace(s: str) -> bool {
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_valid_iso_timestamp(ts: str) -> bool {
+    if (ts.len() < 10) {
+        return false
+    }
+    let has_dash = ts.contains("-")
+    let has_colon = ts.contains(":")
+    let has_sep = ts.contains("T") || ts.contains(" ")
+    has_dash && has_colon && has_sep
+}
+
+priv fn is_valid_kind(kind: str) -> bool {
+    kind == "message"
+        || kind == "handoff"
+        || kind == "status"
+        || kind == "blocker"
+        || kind == "result"
+        || kind == "directive"
+        || kind == "heartbeat"
+        || kind == "alert"
+        || kind == "receipt"
+}
+
+priv fn is_valid_priority(p: str) -> bool {
+    p.is_empty()
+        || p == "low"
+        || p == "normal"
+        || p == "high"
+        || p == "urgent"
+        || p == "critical"
+}
+
+priv fn is_valid_level(level: str) -> bool {
+    level == "L0" || level == "L1" || level == "L2" || level == "L3"
+}
+
+pub fn lint_envelope(env: EnvelopePayload) -> LintResponse {
+    let errs: Vec<str> = []
+    if (env.id.trim().is_empty()) {
+        errs.push("missing_field:id")
+    }
+    if (env.sender.trim().is_empty()) {
+        errs.push("missing_field:sender")
+    } else if (has_whitespace(env.sender)) {
+        errs.push("malformed_id:sender")
+    }
+    if (env.recipient.trim().is_empty()) {
+        errs.push("missing_field:recipient")
+    } else if (has_whitespace(env.recipient)) {
+        errs.push("malformed_id:recipient")
+    }
+    if (env.kind.trim().is_empty()) {
+        errs.push("missing_field:kind")
+    } else if (!is_valid_kind(env.kind)) {
+        errs.push("invalid_kind:${env.kind}")
+    }
+    if (!is_valid_priority(env.priority)) {
+        errs.push("invalid_priority:${env.priority}")
+    }
+    if (env.timestamp.trim().is_empty()) {
+        errs.push("missing_field:timestamp")
+    } else if (!is_valid_iso_timestamp(env.timestamp)) {
+        errs.push("invalid_timestamp:${env.timestamp}")
+    }
+    let valid = errs.len() == 0
+    LintResponse {
+        ok: true
+        valid: valid
+        errors: errs
+        backend: "native_blood_s0"
+    }
+}
+
+pub fn lint_card(card: CardPayload) -> LintResponse {
+    let errs: Vec<str> = []
+    if (card.slot.trim().is_empty()) {
+        errs.push("missing_field:slot")
+    }
+    if (card.cid.trim().is_empty()) {
+        errs.push("missing_field:cid")
+    } else if (has_whitespace(card.cid)) {
+        errs.push("malformed_id:cid")
+    }
+    if (card.level.trim().is_empty()) {
+        errs.push("missing_field:level")
+    } else if (!is_valid_level(card.level)) {
+        errs.push("invalid_level:${card.level}")
+    }
+    if (card.role.trim().is_empty()) {
+        errs.push("missing_field:role")
+    }
+    if (card.updated_utc.trim().is_empty()) {
+        errs.push("missing_field:updated_utc")
+    } else if (!is_valid_iso_timestamp(card.updated_utc)) {
+        errs.push("invalid_timestamp:${card.updated_utc}")
+    }
+    let valid = errs.len() == 0
+    LintResponse {
+        ok: true
+        valid: valid
+        errors: errs
+        backend: "native_blood_s0"
+    }
+}
+
+priv fn parse_request_json(raw: str) -> Option<Request> {
+    match (try std.json.decode<Request>(raw)) {
+        .Ok(req) => .Some(req)
+        .Err(_) => .None
+    }
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() > 0) {
+        let first = args[0]
+        if (first == "--version" || first == "-V" || first == "version") {
+            std.sys.Stdio.write_out("bus_envelope_lint_s0 0.1.0\n")?
+            return 0
+        }
+    }
+
+    let input_path = ""
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--input" && i + 1 < args.len()) {
+            input_path = args[i + 1].clone()
+            i += 1
+        }
+        i += 1
+    }
+
+    let raw_opt = read_input_json(input_path)?
+    if (raw_opt is .Some(raw_json)) {
+        let req_opt = parse_request_json(raw_json)
+        let req = if (req_opt is .Some(r)) {
+            r
+        } else {
+            return write_err("INVALID_JSON", "failed to decode request JSON")?
+        }
+
+        if (req.op == "self_test") {
+            let out = std.json.encode(SelfTestResponse {
+                ok: true
+                backend: "native_blood_s0"
+                engine: "bus_envelope_lint_s0"
+                version: "0.1.0"
+            })
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else if (req.op == "lint_envelope") {
+            if (req.envelope is .Some(env)) {
+                let out = std.json.encode(lint_envelope(env))
+                std.sys.Stdio.write_out(out)?
+                std.sys.Stdio.write_out("\n")?
+                0
+            } else {
+                write_err("MISSING_ENVELOPE", "lint_envelope op requires 'envelope' object")?
+            }
+        } else if (req.op == "lint_card") {
+            if (req.card is .Some(card)) {
+                let out = std.json.encode(lint_card(card))
+                std.sys.Stdio.write_out(out)?
+                std.sys.Stdio.write_out("\n")?
+                0
+            } else {
+                write_err("MISSING_CARD", "lint_card op requires 'card' object")?
+            }
+        } else {
+            write_err("UNKNOWN_OP", "unknown op: ${req.op}")?
+        }
+    } else {
+        write_err("IO_ERROR", "failed to read input")?
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}
+
+test "test_lint_envelope_valid" {
+    let resp = lint_envelope(EnvelopePayload {
+        id: "msg-1"
+        sender: "l2-coord"
+        recipient: "l3-worker"
+        kind: "directive"
+        priority: "high"
+        timestamp: "2026-12-31T02:00:00Z"
+        body: "hello"
+        raw_line_bytes: 64
+    })
+    assert(resp.ok)
+    assert(resp.valid)
+    assert(resp.errors.len() == 0)
+}
+
+test "test_lint_envelope_invalid_fields" {
+    let resp = lint_envelope(EnvelopePayload {
+        id: ""
+        sender: "bad sender"
+        recipient: ""
+        kind: "bogus"
+        priority: "super"
+        timestamp: "not-a-date"
+        body: ""
+        raw_line_bytes: 0
+    })
+    assert(resp.ok)
+    assert(!resp.valid)
+    assert(resp.errors.len() == 6)
+}
+
+test "test_lint_card_valid_and_invalid" {
+    let ok_resp = lint_card(CardPayload {
+        slot: "pb5-1"
+        cid: "cid-1234"
+        level: "L3"
+        role: "blood_worker"
+        updated_utc: "2026-12-31T02:00:00Z"
+        status: "active"
+    })
+    assert(ok_resp.valid)
+
+    let bad_resp = lint_card(CardPayload {
+        slot: ""
+        cid: "has space"
+        level: "L9"
+        role: ""
+        updated_utc: "invalid"
+        status: ""
+    })
+    assert(!bad_resp.valid)
+    assert(bad_resp.errors.len() == 5)
+}
+
+test "test_cli_live_entrypoint" {
+    let args: Vec<str> = ["--version"]
+    provide { std.sys.Host } {
+        let rc = run_cli_args(args.view_of())
+        assert(rc == 0u8)
+    }
+}

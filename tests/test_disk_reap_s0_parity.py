@@ -116,13 +116,18 @@ def test_python_fallback_classifies_all_categories(tmp_path: Path) -> None:
         assert by_name[stale_name]["classification"] == "stale_scratch"
         assert by_name[stale_name]["reap"] is True
 
-    assert narrow_result["reclaimable_bytes"] == (111 + 222 + 333 + 444 + 555 + 33)
-    assert narrow_result["counts"]["stale_scratch"] == 6
-    assert narrow_result["counts"]["protected_worktree"] == 4
+    case_variant_matches = os.path.normcase(str(prot_case_slash)) == os.path.normcase(prot_case_variant)
+    expected_reclaimable = 111 + 222 + 333 + 444 + 555 + 33 + (0 if case_variant_matches else 11)
+    assert narrow_result["reclaimable_bytes"] == expected_reclaimable
+    assert narrow_result["counts"]["stale_scratch"] == (6 if case_variant_matches else 7)
+    assert narrow_result["counts"]["protected_worktree"] == (4 if case_variant_matches else 3)
     assert by_name["pytest-git"]["classification"] == "protected_worktree"
     assert by_name["pytest-prot-exact"]["classification"] == "protected_worktree"
     assert by_name["pytest-prot-child"]["classification"] == "protected_worktree"
-    assert by_name["pytest-prot-case"]["classification"] == "protected_worktree"
+    if case_variant_matches:
+        assert by_name["pytest-prot-case"]["classification"] == "protected_worktree"
+    else:
+        assert by_name["pytest-prot-case"]["classification"] == "stale_scratch"
     assert by_name["pytest-fresh"]["classification"] == "fresh"
     assert by_name["user-archive"]["classification"] == "non_fractalpus"
     assert by_name["pytest-symlink"]["classification"] == "symlink_or_junction"

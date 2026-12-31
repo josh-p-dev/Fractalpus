@@ -1336,10 +1336,20 @@ def dispatch_seat_runtime(action: str, **kwargs: Any) -> dict[str, Any]:
             "action": "list-surfaces",
             "surfaces": sorted(_SURFACE_REGISTRY),
         }
+    if normalized == "validate-hdesk-leases":
+        from fractalpus.ghost_hands.native_hdesk_lease_bridge import validate_hdesk_leases
+
+        now_ms = int(kwargs.get("now_ms", 0))
+        leases = list(kwargs.get("leases") or [])
+        force_python = bool(kwargs.get("force_python", False))
+        return validate_hdesk_leases(now_ms, leases, force_python=force_python)
     return {
         "ok": False,
         "action": normalized,
-        "error": f"Unknown action '{action}'. Supported: probe, status, list-surfaces.",
+        "error": (
+            f"Unknown action '{action}'. "
+            "Supported: probe, status, list-surfaces, validate-hdesk-leases."
+        ),
     }
 
 

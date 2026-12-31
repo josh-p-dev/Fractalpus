@@ -193,3 +193,20 @@ def test_ghost_hands_live_reexport_entrypoint() -> None:
     assert resp["accepted_count"] == 1
     assert resp["rejected_count"] == 4
 
+
+def test_seat_runtime_dispatch_validate_hdesk_leases() -> None:
+    from fractalpus.ghost_hands.seat_runtime import dispatch_seat_runtime
+
+    sample = _sample_leases()
+    resp = dispatch_seat_runtime(
+        "validate-hdesk-leases",
+        now_ms=1000,
+        leases=sample,
+        force_python=True,
+    )
+    assert resp["ok"] is True
+    assert resp["engine"] == ENGINE_NAME
+    assert resp["accepted_count"] == 1
+    assert resp["rejected_count"] == 4
+
+

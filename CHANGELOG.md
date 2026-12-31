@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.28] - 2026-12-31
+
+Patch release shipping 7 merged PRs since `v5.21.27`, completing Pure-Blood Wave 12 (`#6202`), Epic `UH` (`#6790`), and Epic `UI` (`#6794`).
+
+### Added — Pure-Blood Wave 12 (`#6202`)
+- **`airlock_hash_s0` (`#6208`, `#6760`):** Added pure-Blood S0 crate and bridge for capsule airlock hashing.
+
+### Fixed — Epic `UH` (`#6790`) & Epic `UI` (`#6794`): Fail-Closed Validation & Bus Retire Parity
+- **Skill Prefs & Onboarding (`#6791`, `#6820`):** Fail-closed validation in `emergent_interview` and `preference_learner`.
+- **Planner Council Ballots & Graph (`#6792`, `#6818`):** Fail-closed validation on empty ballots and malformed graph edges.
+- **Skills Mesh & Bitemporal Pyramid (`#6793`, `#6816`):** Fail-closed edge hardening for `handoff_auditor` and `bitemporal_pyramid`.
+- **Bus Retire Parity (`#6795`, `#6819`):** Added `--no-worktree-cleanup` parity tests and removed unused `noqa`.
+- **Cascade & Telemetry (`#6797`, `#6817`):** Fail-closed edge hardening for `s2_floor_router` and `telemetry`.
+- **BoN/MaV Race & Verifier (`#6796`, `#6821`):** Fail-closed edge hardening for `tot_evalue_coding_race` and `verifier`.
+
 ## [5.21.27] - 2026-12-31
 
 Patch release shipping 17 merged PRs since `v5.21.26`, completing P0 Epic `UG` (`#6779`), Epics `TV`, `UD`, and `UE`, and Pure-Blood S0 `plan_seal_s0` & `meld_sync_s0`.

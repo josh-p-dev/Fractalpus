@@ -1,5 +1,60 @@
 namespace fractalpus.mcp
 
+priv fn strip_mcp_subcommand_prefix(args: [str]) -> Vec<str> {
+    let n: u64 = args.len()
+    let start: u64 = 0u64
+    if n >= 2u64 && args[0u64] == "mcp" && args[1u64] == "serve" {
+        start = 2u64
+    } else if n >= 1u64 && (args[0u64] == "mcp" || args[0u64] == "serve") {
+        start = 1u64
+    }
+    let out: Vec<str> = Vec.with_capacity(n - start)
+    for i in start..n {
+        out.push(args[i].clone())
+    }
+    out
+}
+
+pub fn parse_profile_arg(args: Vec<str>) -> str {
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--profile" && i + 1u64 < n {
+            let val = args[i + 1u64].trim()
+            if !val.is_empty() {
+                return val
+            }
+            i += 2u64
+            continue
+        }
+        let ab: [u8] = a
+        if ab.len > 10u64
+            && ab[0u64] == 45u8
+            && ab[1u64] == 45u8
+            && ab[2u64] == 112u8
+            && ab[3u64] == 114u8
+            && ab[4u64] == 111u8
+            && ab[5u64] == 102u8
+            && ab[6u64] == 105u8
+            && ab[7u64] == 108u8
+            && ab[8u64] == 101u8
+            && ab[9u64] == 61u8
+        {
+            let val_bytes = std.bytes.Bytes.with_capacity(ab.len - 10u64)
+            for j in 10u64..ab.len {
+                val_bytes.push_byte(ab[j])
+            }
+            let val = (val_bytes.to_str() ?? "").trim()
+            if !val.is_empty() {
+                return val
+            }
+        }
+        i += 1u64
+    }
+    "core8"
+}
+
 priv fn parse_explicit_server_root(args: Vec<str>) -> str {
     let i: u64 = 0u64
     let n: u64 = args.len()
@@ -133,8 +188,9 @@ pub fn run_stdio_server(repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Clock,
 }
 
 pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    if !args.is_empty() {
-        let cmd = args[0u64]
+    let owned = strip_mcp_subcommand_prefix(args)
+    if !owned.is_empty() {
+        let cmd = owned[0u64]
         if cmd == "--version" || cmd == "-V" || cmd == "version" {
             let out = std.bytes.Bytes.new()
             out.push_str("fractalpus-mcp 0.1.0 (blood 0.0.23)\n")
@@ -146,7 +202,7 @@ pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         }
         if cmd == "--help" || cmd == "-h" || cmd == "help" {
             let out = std.bytes.Bytes.new()
-            out.push_str("usage: fractalpus-mcp [--repo-root <path>|--version|--help]\n")
+            out.push_str("usage: fractalpus-mcp [mcp serve|serve] [--profile <core8|full>] [--repo-root <path>|--version|--help]\n")
             match try std.sys.Stdio.write_out(out.view_of()) {
                 .Ok(_) => (),
                 .Err(_) => (),
@@ -154,10 +210,7 @@ pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
             return 0u8
         }
     }
-    let owned: Vec<str> = Vec.with_capacity(args.len())
-    for i in 0u64..args.len() {
-        owned.push(args[i].clone())
-    }
+    let _profile = parse_profile_arg(owned)
     let explicit = parse_explicit_server_root(owned)
     let env_ws = std.sys.Env.var("FRACTALPUS_WORKSPACE_ROOT") ?? ""
     let env_repo = std.sys.Env.var("FRACTALPUS_REPO_ROOT") ?? ""

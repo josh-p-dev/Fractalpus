@@ -580,3 +580,21 @@ test "mcp handles untrusted prototype-pollution and collision-like keys safely" 
         }
     }
 }
+
+// =========================================================================
+// 6. Native CLI subcommand prefix stripping and profile parsing (#7093)
+// =========================================================================
+
+test "mcp cli strips subcommand prefix and parses profile and repo-root" {
+    let full_args = strip_mcp_subcommand_prefix(["mcp", "serve", "--profile", "full", "--repo-root", "/tmp/demo-repo"])
+    assert parse_profile_arg(full_args) == "full"
+    assert parse_explicit_server_root(full_args) == "/tmp/demo-repo"
+
+    let serve_args = strip_mcp_subcommand_prefix(["serve", "--profile=core8", "--repo-root=/tmp/eq-repo"])
+    assert parse_profile_arg(serve_args) == "core8"
+    assert parse_explicit_server_root(serve_args) == "/tmp/eq-repo"
+
+    let direct_args = strip_mcp_subcommand_prefix(["--repo-root", "/tmp/direct-repo"])
+    assert parse_profile_arg(direct_args) == "core8"
+    assert parse_explicit_server_root(direct_args) == "/tmp/direct-repo"
+}

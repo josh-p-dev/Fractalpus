@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.24] - 2026-12-31
+
+Patch release shipping 81 merged commits since `v5.21.23`, delivering the P0 `#5570` C5 ledger/telemetry fixes (`#6641`, `#6652`), Pure-Blood S0 Waves 9 & 13 (`headroom_s0`, `surface_id_s0`, `motif_hash_s0`, `focus_guard_s0`, `hwnd_bounds_s0`, `wasapi_meter_s0`), and broad fail-closed hardening across Autopilot, Bus, Comms, Ghost Hands, RSI, and SmartScripts.
+
+### Fixed — P0 `#5570` C5 Ledger & Telemetry Invariants (`#6619`, `#6620`)
+- **`ledger_bridge.py` (`#6619`, `#6641`):** Enforced symmetric `fractalpus.comms.envelope` redact coalescing, composite `(cap_id, ex_id)` / `(cap_id, rc_id)` deduplication, and `.prev.jsonl` log rotation stitching so `effective <= invoked` holds across live rotated ledgers.
+- **Clean No-Op Telemetry (`#6620`, `#6652`):** Updated `auto_push.py` and `resilience.py` to emit `outcome="noop"` for clean no-op checks instead of inflating failure/effective metrics.
+
+### Added — Pure-Blood S0 Organs (`#6210`, `#6211`, Wave 9 & Wave 13)
+- **Wave 9 & Wave 13 Pure-Blood S0 Crates & Bridges:** Shipped `wasapi_meter_s0` (`#6210`, `#6246`), `hwnd_bounds_s0` (`#6211`, `#6240`), `focus_guard_s0`, `headroom_s0`, `surface_id_s0`, and `motif_hash_s0` into the unified native Blood binary.
+
+### Fixed — Fail-Closed Hardening Across Autopilot, Bus, Comms, Ghost Hands & SmartScripts
+- **Autopilot (`#6604`, `#6653`, `#6605`, `#6644`):** Hardened `adaptive_scheduler`, `ci_triage_v2`, disk/worktree, and fast-boot watchdogs.
+- **Ghost Hands (`#6600`, `#6639`, `#6593`, `#6616`, `#6592`, `#6615`):** Hardened `mosaic_recorder`, `readiness_probe`, `orchestrator`, `safety_walls`, `perception`, and `world_state`.
+- **SmartScripts, Bus & Comms (`#6601`, `#6640`, `#6603`, `#6638`, `#6602`, `#6633`, `#6594`, `#6617`, `#6596`, `#6614`, `#6595`, `#6613`):** Hardened `breakers`, `canary`, `handoff_verifier`, `fleet_resurrection`, `auto_composer`, `capability_index`, `coalescer`, `envelope`, agentic engine path safety, `router`, and `auto_push`.
+
 ## [5.21.23] - 2026-12-31
 
 Patch release shipping 50 merged commits since `v5.21.22` (`c27f8c67..df042ad9`), bringing five Pure-Blood S0 organs live alongside broad fail-closed hardening across RSI, Bus, SmartScripts, Release-Train, Merge-Train, Autopilot, and wheel-smoke CI (`#6449`).

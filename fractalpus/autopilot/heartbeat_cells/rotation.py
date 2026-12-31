@@ -15,6 +15,7 @@ from typing import Any
 from fractalpus.autopilot.multi_repo_hub import resolve_repo_scoped_parent_cid
 from fractalpus.bus.reap_orphans import card_worktree
 from fractalpus.bus_io import file_lock
+from fractalpus.slash_command_format import format_slash_command
 
 from ._common import (
     RED_ROTATION_ALERT_COOLDOWN_SEC,
@@ -763,7 +764,11 @@ class _RotationMixin:
         else:
             ba_fresh = "fresh" if board_audit.get("fresh") else "stale/missing"
 
-        line_1 = f"/goal {goal_directive}" if lvl == "L0" else "/swarm"
+        line_1 = (
+            f"{format_slash_command('goal')} {goal_directive}"
+            if lvl == "L0"
+            else format_slash_command("swarm")
+        )
         md_lines: list[str] = [
             line_1,
             "",

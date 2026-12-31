@@ -7,6 +7,11 @@ import pathlib
 import re
 from typing import Any, Iterator
 
+from fractalpus.slash_command_format import (
+    format_slash_command,
+    parse_leading_slash_command,
+)
+
 from ._shared import (
     ALLOWED_CHILD_MODELS,
     ALLOWED_L0_MODELS,
@@ -49,9 +54,6 @@ _L0_MODEL_EQUIVALENCE_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"gemini-4-neon-high", "gemini-neon-high"}),
 )
 _EXPLICIT_L0_TOKENS: frozenset[str] = frozenset({"0", "l0", "level0", "level-0", "level_0"})
-_LEADING_SLASH_CMD_RE = re.compile(r"^/(?:swarm|goal)(?:[ \t]*$|[ \t]+)", re.IGNORECASE)
-_LEADING_SWARM_RE = re.compile(r"^/swarm(?:[ \t]*$|[ \t]+)", re.IGNORECASE)
-_LEADING_GOAL_RE = re.compile(r"^/goal(?:[ \t]*$|[ \t]+)", re.IGNORECASE)
 _ACTIVE_GOAL_DIRECTIVE_MARKER = "## Active Mission Goal Directive"
 _GOAL_DIRECTIVE_START_RE = re.compile(
     r"<!-- FRACTALPUS:L0_GOAL_DIRECTIVE:START(?:\s+source=([a-z0-9_]+))?\s*-->",
@@ -107,13 +109,14 @@ def _strip_auto_goal_directive_block(body: str) -> tuple[str, bool, str]:
 
 
 def _split_leading_slash_line(text: str) -> tuple[str, str]:
-    """Return ``(first_line, remainder)`` if ``text`` starts with ``/swarm`` or ``/goal``."""
+    """Return ``(first_line, remainder)`` if ``text`` starts with native or legacy ``swarm``/``goal``."""
     stripped = str(text or "").lstrip()
     if not stripped:
         return "", ""
     nl_idx = stripped.find("\n")
     first_line = stripped if nl_idx == -1 else stripped[:nl_idx].rstrip("\r")
-    if not _LEADING_SLASH_CMD_RE.match(first_line):
+    leading_cmd, _ = parse_leading_slash_command(first_line)
+    if leading_cmd not in ("swarm", "goal"):
         return "", str(text or "")
     rest = "" if nl_idx == -1 else stripped[nl_idx + 1 :].lstrip("\r\n")
     return first_line, rest
@@ -345,11 +348,13 @@ def apply_l0_goal_prompt(
     rest = "" if nl_idx == -1 else stripped[nl_idx + 1 :].lstrip("\r\n")
     cleaned_rest, had_generated_block, block_source = _strip_auto_goal_directive_block(rest)
 
+    leading_cmd, existing_after = parse_leading_slash_command(first_line)
+
     if contract is None and not explicit_enabled:
         # If this prompt came from an auto-generated mission handoff whose mission was later
         # deactivated/superseded, strip the stale generated `/goal` line and directive block.
         # Never strip an explicit `--goal` block (`source=explicit_flag`) already prepared for launch.
-        if had_generated_block and block_source != "explicit_flag" and _LEADING_GOAL_RE.match(first_line):
+        if had_generated_block and block_source != "explicit_flag" and leading_cmd == "goal":
             cleaned_out = cleaned_rest
             if cleaned_out and not cleaned_out.endswith("\n"):
                 cleaned_out += "\n"
@@ -372,21 +377,21 @@ def apply_l0_goal_prompt(
         or str(title or "").strip()
         or "Continue active L0 shift mission until Founder stop_condition is met."
     )
+    goal_token = format_slash_command("goal")
 
-    if _LEADING_GOAL_RE.match(first_line):
-        existing_after = first_line[len("/goal") :].strip()
+    if leading_cmd == "goal":
         if explicit_str or had_generated_block or not existing_after:
-            # Reconcile stale auto-generated or explicitly replaced `/goal` line against current mission.
-            line_1 = f"/goal {default_summary}"
+            # Reconcile stale auto-generated or explicitly replaced goal line against current mission.
+            line_1 = f"{goal_token} {default_summary}"
         else:
-            line_1 = f"/goal {existing_after}"
+            line_1 = f"{goal_token} {existing_after}"
         body = cleaned_rest
-    elif _LEADING_SWARM_RE.match(first_line):
-        # L0 never spawns native /swarm workers; replace leading /swarm with real /goal.
-        line_1 = f"/goal {default_summary}"
+    elif leading_cmd == "swarm":
+        # L0 never spawns native swarm workers; replace leading swarm with canonical goal.
+        line_1 = f"{goal_token} {default_summary}"
         body = cleaned_rest
     else:
-        line_1 = f"/goal {default_summary}"
+        line_1 = f"{goal_token} {default_summary}"
         body, _, _ = _strip_auto_goal_directive_block(text.lstrip("\r\n"))
 
     eff_source = "explicit_flag" if (explicit_str or contract is None) else "mission_json"

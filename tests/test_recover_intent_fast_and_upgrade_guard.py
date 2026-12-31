@@ -371,7 +371,19 @@ def test_local_self_upgrade_defers_when_active_shift_present_and_proceeds_when_c
         encoding="utf-8",
     )
 
-    res_deferred = lsu.run_local_self_upgrade(repo, dry_run=False, probe_where=False)
+    # Default behavior hot-swaps live even during active shifts (zero infinite deferral).
+    res_default = lsu.run_local_self_upgrade(repo, dry_run=True, probe_where=False)
+    assert res_default["ok"] is True
+    assert res_default.get("deferred") is not True
+    assert res_default["dry_run"] is True
+
+    # Opt-in defer_if_active=True defers while an active shift is running.
+    res_deferred = lsu.run_local_self_upgrade(
+        repo,
+        dry_run=False,
+        probe_where=False,
+        defer_if_active=True,
+    )
     assert res_deferred["ok"] is True
     assert res_deferred["deferred"] is True
     assert res_deferred["reason"] == "active_shifts_running"
@@ -385,6 +397,7 @@ def test_local_self_upgrade_defers_when_active_shift_present_and_proceeds_when_c
         dry_run=True,
         probe_where=False,
         exclude_cids=("cid-live-l1",),
+        defer_if_active=True,
     )
     assert res_self_excluded["ok"] is True
     assert res_self_excluded.get("deferred") is not True
@@ -395,7 +408,12 @@ def test_local_self_upgrade_defers_when_active_shift_present_and_proceeds_when_c
         json.dumps({"conversation_id": "cid-live-l1", "status": "retired"}),
         encoding="utf-8",
     )
-    res_retired = lsu.run_local_self_upgrade(repo, dry_run=True, probe_where=False)
+    res_retired = lsu.run_local_self_upgrade(
+        repo,
+        dry_run=True,
+        probe_where=False,
+        defer_if_active=True,
+    )
     assert res_retired["ok"] is True
     assert res_retired.get("deferred") is not True
     assert res_retired["dry_run"] is True
@@ -406,7 +424,12 @@ def test_local_self_upgrade_defers_when_active_shift_present_and_proceeds_when_c
         encoding="utf-8",
     )
     monkeypatch.setattr(lsu, "_is_pid_alive_safe", lambda _pid: False)
-    res_dead = lsu.run_local_self_upgrade(repo, dry_run=True, probe_where=False)
+    res_dead = lsu.run_local_self_upgrade(
+        repo,
+        dry_run=True,
+        probe_where=False,
+        defer_if_active=True,
+    )
     assert res_dead["ok"] is True
     assert res_dead.get("deferred") is not True
 
@@ -437,29 +460,36 @@ def test_daemon_supervisor_local_self_upgrade_defers_on_active_shifts(
         subsystems=("local_self_upgrade",),
     )
 
-    called_upgrade = False
+    called_upgrade = 0
 
     def fake_upgrade(**_kw: Any) -> dict[str, Any]:
         nonlocal called_upgrade
-        called_upgrade = True
+        called_upgrade += 1
         return {"ok": True, "status": "upgraded"}
 
     monkeypatch.setattr(lsu, "run_local_self_upgrade", fake_upgrade)
 
-    deferred = sup._run_local_self_upgrade(dry_run=False)
+    # Default hot-swap runs live even with an active L0 shift.
+    live_default = sup._run_local_self_upgrade(dry_run=False)
+    assert called_upgrade == 1
+    assert live_default["ok"] is True
+    assert live_default["status"] == "upgraded"
+
+    # Explicit opt-in defer_if_active=True defers when active shift is present.
+    deferred = sup._run_local_self_upgrade(dry_run=False, defer_if_active=True)
     assert deferred["ok"] is True
     assert deferred["deferred"] is True
     assert deferred["reason"] == "active_shifts_running"
     assert deferred["active_shifts"] == 1
-    assert called_upgrade is False
+    assert called_upgrade == 1
 
-    # Clear active shift -> normal execution path runs.
+    # Clear active shift -> normal execution path runs even with defer_if_active=True.
     card_path.write_text(
         json.dumps({"conversation_id": "cid-active-l0", "status": "completed"}),
         encoding="utf-8",
     )
-    normal = sup._run_local_self_upgrade(dry_run=False)
-    assert called_upgrade is True
+    normal = sup._run_local_self_upgrade(dry_run=False, defer_if_active=True)
+    assert called_upgrade == 2
     assert normal["ok"] is True
     assert normal["status"] == "upgraded"
     assert sys.executable  # sanity

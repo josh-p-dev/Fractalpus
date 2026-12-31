@@ -1369,8 +1369,8 @@ def run_local_main_with_full_sync(
     stage_timings_raw["total_ms"] = round((time.perf_counter() - total_start) * 1000.0, 2)
     stage_timings = normalize_stage_timings(stage_timings_raw)
     receipt = build_activation_receipt(
-        activated_version=target_version,
-        activated_commit_sha=target_sha,
+        activated_version=plugin_json_version if upgrade_deferred else target_version,
+        activated_commit_sha="" if upgrade_deferred else target_sha,
         python_site_packages=python_site_packages,
         plugin_json_version=plugin_json_version,
         native_binary_sha256=native_sha,
@@ -1378,6 +1378,10 @@ def run_local_main_with_full_sync(
         source="local_main",
         stage_timings=stage_timings,
     )
+    if upgrade_deferred:
+        receipt["deferred"] = True
+        receipt["activated"] = False
+        receipt["target_version"] = target_version
     receipt_paths: dict[str, Any] = {}
     write_errors: Any = None
     lockfile_sync: dict[str, Any] = {"ok": True, "updated": False, "reason": "skipped"}

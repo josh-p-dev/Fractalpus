@@ -701,6 +701,91 @@ def _probe_python_interpreter(candidate: str | Path, timeout: float = 5.0) -> st
     return exe
 
 
+def _discover_standard_host_pythons() -> list[str]:
+    """Discover standard host Python installations beyond ``PATH``/``where.exe``."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(path_obj: Path | str) -> None:
+        raw = str(path_obj).strip().strip('"')
+        if not raw:
+            return
+        p = Path(raw)
+        try:
+            if not p.is_file():
+                return
+        except OSError:
+            return
+        key = os.path.normcase(os.path.normpath(str(p)))
+        if key not in seen:
+            seen.add(key)
+            found.append(str(p))
+
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                ["py", "-0p"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                shell=False,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+            if proc.returncode == 0 and proc.stdout:
+                for match in re.finditer(
+                    r"([A-Za-z]:\\[^\r\n\"]+?python\.exe)",
+                    proc.stdout,
+                    re.IGNORECASE,
+                ):
+                    _add(match.group(1).strip())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        prog_files = os.environ.get("PROGRAMFILES", "").strip()
+        user_profile = os.environ.get("USERPROFILE", "").strip()
+        prog_data = os.environ.get("PROGRAMDATA", "").strip()
+
+        scan_patterns: list[tuple[Path, str]] = [
+            (Path("C:/"), "Python3*/python.exe"),
+        ]
+        if local_app:
+            scan_patterns.append((Path(local_app) / "Programs" / "Python", "Python3*/python.exe"))
+        if prog_files:
+            scan_patterns.append((Path(prog_files), "Python3*/python.exe"))
+
+        for base_dir, pattern in scan_patterns:
+            try:
+                if base_dir.is_dir():
+                    for candidate in sorted(base_dir.glob(pattern)):
+                        _add(candidate)
+            except OSError:
+                continue
+
+        conda_bases: list[Path] = [Path("C:/"), Path("C:/tools")]
+        for env_root in (user_profile, local_app, prog_data):
+            if env_root:
+                conda_bases.append(Path(env_root))
+        for base_dir in conda_bases:
+            for conda_name in ("miniconda3", "anaconda3", "Miniforge3", "mambaforge"):
+                _add(base_dir / conda_name / "python.exe")
+    else:
+        for base_dir in (Path("/usr/bin"), Path("/usr/local/bin"), Path("/opt/homebrew/bin")):
+            try:
+                if base_dir.is_dir():
+                    for candidate in sorted(base_dir.glob("python3*")):
+                        if re.fullmatch(r"python3(?:\.\d+)*", candidate.name):
+                            _add(candidate)
+            except OSError:
+                continue
+        home = Path.home()
+        for conda_name in ("miniconda3", "anaconda3", "miniforge3"):
+            _add(home / conda_name / "bin" / "python")
+
+    return found
+
+
 def discover_local_python_interpreters(
     *,
     repo_root: Path | str | None = None,
@@ -728,8 +813,8 @@ def discover_local_python_interpreters(
                 text=True,
                 timeout=5.0,
                 shell=False,
-                creationflags=_NO_WINDOW_FLAGS,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0 and proc.stdout:
                 for line in proc.stdout.splitlines():
@@ -738,6 +823,7 @@ def discover_local_python_interpreters(
                         candidates.append(cleaned)
         except (OSError, subprocess.TimeoutExpired):
             pass
+        candidates.extend(_discover_standard_host_pythons())
 
     discovered: list[str] = []
     seen_canonical: set[str] = set()
@@ -753,6 +839,9 @@ def discover_local_python_interpreters(
         seen_canonical.add(canonical)
         discovered.append(os.path.realpath(resolved_exe))
     return discovered
+
+
+discover_host_python_interpreters = discover_local_python_interpreters
 
 
 def _is_local_tree_newer_than_wheel(repo_root: Path, wheel_path: Path) -> bool:
@@ -2260,9 +2349,55 @@ def _activate_staged_in_place_fallback(
 
 
 _INACTIVE_SHIFT_STATUSES: frozenset[str] = frozenset(
-    {"retired", "archived", "completed", "done", "closed", "failed"}
+    {
+        "retired",
+        "archived",
+        "completed",
+        "done",
+        "closed",
+        "failed",
+        "rotated",
+        "superseded",
+        "cancelled",
+        "canceled",
+        "stopped",
+        "dead",
+        "stale",
+        "expired",
+        "handed_off",
+    }
+)
+_INACTIVE_SHIFT_TIMESTAMP_FIELDS: tuple[str, ...] = (
+    "retired_utc",
+    "archived_utc",
+    "completed_utc",
+    "closed_utc",
+    "ended_utc",
+    "superseded_by",
+)
+_LIVE_SHIFT_TIMESTAMP_FIELDS: tuple[str, ...] = (
+    "heartbeat_utc",
+    "last_heartbeat_utc",
+    "updated_utc",
+    "launch_utc",
+    "created_utc",
 )
 DEFAULT_SHIFT_LOCK_STALE_SECONDS: float = 6 * 3600.0
+
+
+def _parse_iso_timestamp_seconds(raw: Any) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
 def _is_pid_alive_safe(pid: int) -> bool:
@@ -2307,11 +2442,21 @@ def _shift_card_is_live(
         or bool(card.get("archived"))
         or bool(card.get("done"))
         or card.get("active") is False
+        or any(bool(card.get(field)) for field in _INACTIVE_SHIFT_TIMESTAMP_FIELDS)
     ):
         return False
     raw_pid = card.get("pid")
     if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
         return _is_pid_alive_safe(raw_pid)
+    embedded_timestamps = [
+        ts
+        for field in _LIVE_SHIFT_TIMESTAMP_FIELDS
+        if (ts := _parse_iso_timestamp_seconds(card.get(field))) is not None
+    ]
+    if embedded_timestamps:
+        latest_ts = max(embedded_timestamps)
+        if (now_ts - latest_ts) > stale_after_seconds:
+            return False
     lock_candidates = (
         card_path.with_suffix(".lock"),
         card_path.parent / f".{card_path.stem}.lock",
@@ -2324,6 +2469,8 @@ def _shift_card_is_live(
                     return True
             except OSError:
                 continue
+    if embedded_timestamps:
+        return True
     try:
         card_age = now_ts - card_path.stat().st_mtime
     except OSError:
@@ -2356,6 +2503,7 @@ def check_active_shifts_for_upgrade(
     if repo_root is not None:
         root = Path(repo_root).expanduser()
         _add_dir(root / ".ops" / "shifts")
+        _add_dir(root / ".ops" / "shifts" / "active")
         cfg_path = root / ".ops" / "fractalpus.json"
         if cfg_path.is_file():
             try:
@@ -2379,6 +2527,7 @@ def check_active_shifts_for_upgrade(
 
     active_ids: list[str] = []
     seen_ids: set[str] = set()
+    inactive_ids: set[str] = set()
     for sdir in candidate_dirs:
         if not sdir.is_dir():
             continue
@@ -2395,19 +2544,21 @@ def check_active_shifts_for_upgrade(
                 continue
             if not isinstance(card, dict):
                 continue
-            if not _shift_card_is_live(
-                card,
-                card_path,
-                now_ts=now_ts,
-                stale_after_seconds=stale_after_seconds,
-            ):
-                continue
             shift_id = str(
                 card.get("cid")
                 or card.get("conversation_id")
                 or card.get("slot")
                 or ""
             ).strip()
+            if not _shift_card_is_live(
+                card,
+                card_path,
+                now_ts=now_ts,
+                stale_after_seconds=stale_after_seconds,
+            ):
+                if shift_id:
+                    inactive_ids.add(shift_id)
+                continue
             if not shift_id:
                 if not any(k in card for k in ("level", "role", "status")):
                     continue
@@ -2418,6 +2569,7 @@ def check_active_shifts_for_upgrade(
                 seen_ids.add(shift_id)
                 active_ids.append(shift_id)
 
+    active_ids = [sid for sid in active_ids if sid not in inactive_ids]
     return {
         "active_shifts": len(active_ids),
         "active_shift_ids": active_ids,
@@ -2447,6 +2599,7 @@ def run_local_self_upgrade(
     shifts_dirs: Sequence[Path | str] | None = None,
     exclude_cids: Sequence[str] = (),
     force: bool = False,
+    defer_if_active: bool = False,
 ) -> dict[str, Any]:
     """Execute the full canary-shielded local self-upgrade transaction."""
     t0 = time.perf_counter()
@@ -2460,7 +2613,7 @@ def run_local_self_upgrade(
     short_sha = meta["short_sha"]
     version = meta["version"]
 
-    if not force:
+    if defer_if_active and not force:
         shift_state = check_active_shifts_for_upgrade(
             root,
             shifts_dirs=shifts_dirs,
@@ -2906,6 +3059,7 @@ def run_local_self_upgrade_cli(args: argparse.Namespace) -> int:
     rebuild_native = bool(getattr(args, "rebuild_native", False))
     dry_run = bool(getattr(args, "dry_run", False))
     force = bool(getattr(args, "force", False))
+    defer_if_active = bool(getattr(args, "defer_if_active", False))
     as_json = bool(getattr(args, "json", False))
 
     try:
@@ -2917,6 +3071,7 @@ def run_local_self_upgrade_cli(args: argparse.Namespace) -> int:
             rebuild_native=rebuild_native,
             dry_run=dry_run,
             force=force,
+            defer_if_active=defer_if_active,
         )
     except Exception as exc:
         err_payload = {

@@ -150,32 +150,53 @@ def _is_entry_active(entry: dict[str, Any]) -> bool:
     return status not in _INACTIVE_STATUSES
 
 
-def _load_shift_entries(shifts_dir: pathlib.Path) -> list[dict[str, Any]]:
-    """Load shift card and manifest conversation records from ``shifts_dir``."""
+def _load_shift_entries_with_errors(
+    shifts_dir: pathlib.Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Load shift card and manifest conversation records plus any read/parse errors."""
     if not shifts_dir.is_dir():
-        return []
+        return [], []
 
     by_cid: dict[str, dict[str, Any]] = {}
     unnamed: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
 
     candidates: list[pathlib.Path] = []
     try:
         candidates.extend(sorted(shifts_dir.glob("*.json")))
         candidates.extend(sorted(shifts_dir.glob("*/pcp_card.json")))
-    except OSError:
-        return []
+    except OSError as exc:
+        errors.append({"source": str(shifts_dir), "kind": "dir_scan_error", "error": str(exc)})
+        return [], errors
 
     for path in candidates:
         name_lower = path.name.lower()
         data, err = _read_json_dict(path)
         if err is not None or data is None:
+            errors.append({"source": str(path), "kind": "invalid_json", "error": err or "unreadable"})
             continue
 
         if name_lower == "manifest.json" or name_lower.endswith("_manifest.json"):
             conversations = data.get("conversations")
+            if conversations is not None and not isinstance(conversations, list):
+                errors.append(
+                    {
+                        "source": str(path),
+                        "kind": "invalid_manifest",
+                        "error": f"conversations must be a list, got {type(conversations).__name__}",
+                    }
+                )
+                continue
             if isinstance(conversations, list):
-                for item in conversations:
+                for idx, item in enumerate(conversations):
                     if not isinstance(item, dict):
+                        errors.append(
+                            {
+                                "source": str(path),
+                                "kind": "invalid_manifest_item",
+                                "error": f"conversations[{idx}] must be an object, got {type(item).__name__}",
+                            }
+                        )
                         continue
                     cid = str(item.get("conversation_id") or item.get("cid") or "").strip()
                     record = dict(item)
@@ -207,7 +228,13 @@ def _load_shift_entries(shifts_dir: pathlib.Path) -> list[dict[str, Any]]:
         else:
             unnamed.append(record)
 
-    return list(by_cid.values()) + unnamed
+    return list(by_cid.values()) + unnamed, errors
+
+
+def _load_shift_entries(shifts_dir: pathlib.Path) -> list[dict[str, Any]]:
+    """Load shift card and manifest conversation records from ``shifts_dir``."""
+    entries, _ = _load_shift_entries_with_errors(shifts_dir)
+    return entries
 
 
 def _extract_handoff_cids(handoff_data: dict[str, Any] | None) -> set[str]:
@@ -250,20 +277,23 @@ def _check_live_child_cid_accounting(
     *,
     handoff_dir: pathlib.Path,
     entries: list[dict[str, Any]],
+    entry_errors: list[dict[str, str]] | None = None,
 ) -> CheckResult:
     handoff_json_path = handoff_dir / "SHIFT_HANDOFF.json"
     handoff_md_path = handoff_dir / "SHIFT_HANDOFF.md"
 
     handoff_data, json_err = _read_json_dict(handoff_json_path)
     md_text = ""
+    md_err: str | None = None
     if handoff_md_path.is_file():
         try:
             md_text = handoff_md_path.read_text(encoding="utf-8-sig")
-        except OSError:
-            md_text = ""
+        except OSError as exc:
+            md_err = f"unreadable: {exc}"
 
     has_json = handoff_data is not None
     has_md = bool(md_text.strip())
+    corrupt_entries = list(entry_errors or [])
 
     active_children: list[str] = []
     for entry in entries:
@@ -272,6 +302,40 @@ def _check_live_child_cid_accounting(
         cid = str(entry.get("conversation_id") or entry.get("cid") or "").strip()
         if cid:
             active_children.append(cid)
+
+    if corrupt_entries:
+        return CheckResult(
+            check_id="live_child_cid_accounting",
+            passed=False,
+            summary=f"Detected {len(corrupt_entries)} corrupt or unreadable shift entry/manifest file(s).",
+            details={
+                "corrupt_shift_entries": corrupt_entries,
+                "handoff_json_present": has_json,
+                "handoff_md_present": has_md,
+                "active_child_cids": sorted(active_children),
+            },
+            remediation=(
+                "Repair or remove malformed/unreadable shift cards and manifests in "
+                "the shifts directory before rotating the shift."
+            ),
+        )
+
+    if md_err is not None:
+        return CheckResult(
+            check_id="live_child_cid_accounting",
+            passed=False,
+            summary=f"SHIFT_HANDOFF.md is unreadable ({md_err}).",
+            details={
+                "handoff_md_error": md_err,
+                "handoff_json_present": has_json,
+                "handoff_md_present": False,
+                "active_child_cids": sorted(active_children),
+            },
+            remediation=(
+                "Restore readable permissions or regenerate SHIFT_HANDOFF.md "
+                "before rotating the shift."
+            ),
+        )
 
     if json_err is not None and json_err != "missing":
         return CheckResult(
@@ -444,7 +508,11 @@ def _check_current_mission_sync(
     )
 
 
-def _check_zero_zombie_l3_workers(entries: list[dict[str, Any]]) -> CheckResult:
+def _check_zero_zombie_l3_workers(
+    entries: list[dict[str, Any]],
+    entry_errors: list[dict[str, str]] | None = None,
+) -> CheckResult:
+    corrupt_entries = list(entry_errors or [])
     zombies: list[dict[str, str]] = []
     for entry in entries:
         level = str(entry.get("level") or "").strip().upper()
@@ -459,15 +527,24 @@ def _check_zero_zombie_l3_workers(entries: list[dict[str, Any]]) -> CheckResult:
                 }
             )
 
-    if zombies:
+    if zombies or corrupt_entries:
+        parts: list[str] = []
+        if zombies:
+            parts.append(f"Detected {len(zombies)} unretired/zombie L3 worker(s) still active")
+        if corrupt_entries:
+            parts.append(f"Detected {len(corrupt_entries)} corrupt or unreadable shift entry/manifest file(s)")
         return CheckResult(
             check_id="zero_zombie_l3_workers",
             passed=False,
-            summary=f"Detected {len(zombies)} unretired/zombie L3 worker(s) still active.",
-            details={"zombie_l3_workers": zombies},
+            summary="; ".join(parts) + ".",
+            details={
+                "zombie_l3_workers": zombies,
+                "corrupt_shift_entries": corrupt_entries,
+            },
             remediation=(
                 "Retire and archive lingering L3 workers via "
-                "`fractalpus bus retire --conversation-id <cid> --archive` before rotating."
+                "`fractalpus bus retire --conversation-id <cid> --archive` and repair "
+                "any malformed shift cards/manifests before rotating."
             ),
         )
 
@@ -475,7 +552,7 @@ def _check_zero_zombie_l3_workers(entries: list[dict[str, Any]]) -> CheckResult:
         check_id="zero_zombie_l3_workers",
         passed=True,
         summary="Zero zombie or unretired L3 workers in active state.",
-        details={"zombie_l3_workers": []},
+        details={"zombie_l3_workers": [], "corrupt_shift_entries": []},
     )
 
 
@@ -590,26 +667,43 @@ def _check_polling_and_context_budget(
                     )
 
     # 2. Inspect SHIFT_HANDOFF.json for declared active pollers or exhausted context budget.
-    handoff_data, _ = _read_json_dict(handoff_dir / "SHIFT_HANDOFF.json")
+    handoff_data, handoff_json_err = _read_json_dict(handoff_dir / "SHIFT_HANDOFF.json")
+    if handoff_json_err is not None and handoff_json_err != "missing":
+        budget_issues.append(f"SHIFT_HANDOFF.json is invalid or unreadable ({handoff_json_err})")
     if isinstance(handoff_data, dict):
         for key in ("active_pollers", "polling_loops", "watch_pids"):
+            if key not in handoff_data or handoff_data.get(key) is None:
+                continue
             val = handoff_data.get(key)
-            if isinstance(val, list) and val:
+            if not isinstance(val, list):
+                polling_findings.append(
+                    {
+                        "source": "SHIFT_HANDOFF.json",
+                        "kind": f"{key}_invalid_type",
+                        "error": f"expected list, got {type(val).__name__}",
+                    }
+                )
+            elif val:
                 polling_findings.append({"source": "SHIFT_HANDOFF.json", "kind": key, "items": val})
 
-        budget = handoff_data.get("context_budget")
-        if isinstance(budget, dict) and (
-            budget.get("ok") is False
-            or str(budget.get("status") or "").strip().lower()
-            in {
-                "exhausted",
-                "blocked",
-                "critical_overflow",
-            }
-        ):
-            budget_issues.append(
-                f"context_budget status={budget.get('status')!r}, ok={budget.get('ok')!r}"
-            )
+        if "context_budget" in handoff_data and handoff_data.get("context_budget") is not None:
+            budget = handoff_data.get("context_budget")
+            if not isinstance(budget, dict):
+                budget_issues.append(
+                    f"context_budget must be an object, got {type(budget).__name__}"
+                )
+            elif (
+                budget.get("ok") is False
+                or str(budget.get("status") or "").strip().lower()
+                in {
+                    "exhausted",
+                    "blocked",
+                    "critical_overflow",
+                }
+            ):
+                budget_issues.append(
+                    f"context_budget status={budget.get('status')!r}, ok={budget.get('ok')!r}"
+                )
         if handoff_data.get("context_budget_ok") is False:
             budget_issues.append("SHIFT_HANDOFF.json reports context_budget_ok=false")
 
@@ -683,17 +777,21 @@ def verify_shift_handoff(
     )
     ref_now = now_utc or datetime.now(timezone.utc)
 
-    entries = _load_shift_entries(resolved_shifts)
+    entries, entry_errors = _load_shift_entries_with_errors(resolved_shifts)
 
     checks = [
-        _check_live_child_cid_accounting(handoff_dir=resolved_handoff, entries=entries),
+        _check_live_child_cid_accounting(
+            handoff_dir=resolved_handoff,
+            entries=entries,
+            entry_errors=entry_errors,
+        ),
         _check_current_mission_sync(
             repo_root=resolved_repo,
             expected_scope_repo=expected_scope_repo,
             max_current_age_hours=max_current_age_hours,
             now_utc=ref_now,
         ),
-        _check_zero_zombie_l3_workers(entries),
+        _check_zero_zombie_l3_workers(entries, entry_errors=entry_errors),
         _check_zero_dirty_primary_checkout(repo_root=resolved_repo, git_status_fn=git_status_fn),
         _check_polling_and_context_budget(
             repo_root=resolved_repo,
@@ -711,26 +809,41 @@ def verify_shift_handoff(
 
     fidelity_receipt: HandoffFidelityReceipt | None = None
     if arrival_source is not None:
-        fidelity_receipt = verify_handoff_fidelity(
-            outgoing=resolved_handoff / "SHIFT_HANDOFF.json",
-            incoming=arrival_source,
-        )
-        checks.append(
-            CheckResult(
-                check_id="shift_handoff_fidelity",
-                passed=fidelity_receipt.passed,
-                summary=fidelity_receipt.summary,
-                details=fidelity_receipt.to_dict(),
-                remediation=(
-                    ""
-                    if fidelity_receipt.passed
-                    else (
-                        "Restore dropped Epics/PRs, rebind stale parent CIDs to Shift N+1, "
-                        "and preserve all Founder invariants before finalizing rotation."
-                    )
-                ),
+        try:
+            fidelity_receipt = verify_handoff_fidelity(
+                outgoing=resolved_handoff / "SHIFT_HANDOFF.json",
+                incoming=arrival_source,
             )
-        )
+        except (OSError, ValueError, TypeError) as exc:
+            checks.append(
+                CheckResult(
+                    check_id="shift_handoff_fidelity",
+                    passed=False,
+                    summary=f"SHIFT_HANDOFF_ARRIVAL.json verification failed ({exc}).",
+                    details={"error": str(exc)},
+                    remediation=(
+                        "Repair or regenerate SHIFT_HANDOFF_ARRIVAL.json and "
+                        "SHIFT_HANDOFF.json as valid JSON objects before finalizing rotation."
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                CheckResult(
+                    check_id="shift_handoff_fidelity",
+                    passed=fidelity_receipt.passed,
+                    summary=fidelity_receipt.summary,
+                    details=fidelity_receipt.to_dict(),
+                    remediation=(
+                        ""
+                        if fidelity_receipt.passed
+                        else (
+                            "Restore dropped Epics/PRs, rebind stale parent CIDs to Shift N+1, "
+                            "and preserve all Founder invariants before finalizing rotation."
+                        )
+                    ),
+                )
+            )
 
     failing = [c.check_id for c in checks if not c.passed]
     ready = len(failing) == 0

@@ -21,6 +21,7 @@ import base64
 import hashlib
 import io
 import json
+import math
 import os
 import struct
 import sys
@@ -310,21 +311,47 @@ class AxElement:
     readonly: bool = True
 
 
+def _validate_bbox_coord(name: str, value: Any) -> int:
+    """Validate a bounding-box coordinate as a finite, non-boolean number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"bbox coordinate {name!r} must be a finite number, got {type(value).__name__}"
+        )
+    if not math.isfinite(float(value)):
+        raise ValueError(f"bbox coordinate {name!r} must be finite, got {value!r}")
+    return int(value)
+
+
 def _normalize_bbox(raw_bbox: Any) -> tuple[int, int, int, int]:
+    if raw_bbox is None:
+        return (0, 0, 0, 0)
     if isinstance(raw_bbox, dict):
-        x1 = int(raw_bbox.get("x1", raw_bbox.get("left", raw_bbox.get("x", 0))))
-        y1 = int(raw_bbox.get("y1", raw_bbox.get("top", raw_bbox.get("y", 0))))
+        x1 = _validate_bbox_coord(
+            "x1", raw_bbox.get("x1", raw_bbox.get("left", raw_bbox.get("x", 0)))
+        )
+        y1 = _validate_bbox_coord(
+            "y1", raw_bbox.get("y1", raw_bbox.get("top", raw_bbox.get("y", 0)))
+        )
         if "x2" in raw_bbox or "right" in raw_bbox:
-            x2 = int(raw_bbox.get("x2", raw_bbox.get("right", x1)))
+            x2 = _validate_bbox_coord("x2", raw_bbox.get("x2", raw_bbox.get("right", x1)))
         else:
-            x2 = x1 + int(raw_bbox.get("width", raw_bbox.get("w", 0)))
+            x2 = x1 + _validate_bbox_coord(
+                "width", raw_bbox.get("width", raw_bbox.get("w", 0))
+            )
         if "y2" in raw_bbox or "bottom" in raw_bbox:
-            y2 = int(raw_bbox.get("y2", raw_bbox.get("bottom", y1)))
+            y2 = _validate_bbox_coord("y2", raw_bbox.get("y2", raw_bbox.get("bottom", y1)))
         else:
-            y2 = y1 + int(raw_bbox.get("height", raw_bbox.get("h", 0)))
+            y2 = y1 + _validate_bbox_coord(
+                "height", raw_bbox.get("height", raw_bbox.get("h", 0))
+            )
         return (x1, y1, x2, y2)
     if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
-        return (int(raw_bbox[0]), int(raw_bbox[1]), int(raw_bbox[2]), int(raw_bbox[3]))
+        return (
+            _validate_bbox_coord("x1", raw_bbox[0]),
+            _validate_bbox_coord("y1", raw_bbox[1]),
+            _validate_bbox_coord("x2", raw_bbox[2]),
+            _validate_bbox_coord("y2", raw_bbox[3]),
+        )
     return (0, 0, 0, 0)
 
 
@@ -658,6 +685,18 @@ def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, value))
 
 
+def _validate_unit_float(name: str, value: Any) -> float:
+    """Validate a finite, non-boolean number before clamping to [0.0, 1.0]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"{name} must be a finite number, got {type(value).__name__}"
+        )
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return result
+
+
 def unmap_jev_box_to_px(
     box: dict[str, Any],
     content_frame: tuple[float, float, float, float],
@@ -669,10 +708,10 @@ def unmap_jev_box_to_px(
     if fw <= 0.0 or fh <= 0.0 or orig_w <= 0 or orig_h <= 0:
         return (0, 0, 0, 0)
 
-    norm_left = _clamp01((_clamp01(float(box["left"])) - fx) / fw)
-    norm_right = _clamp01((_clamp01(float(box["right"])) - fx) / fw)
-    norm_top = _clamp01((_clamp01(float(box["top"])) - fy) / fh)
-    norm_bottom = _clamp01((_clamp01(float(box["bottom"])) - fy) / fh)
+    norm_left = _clamp01((_clamp01(_validate_unit_float("box.left", box["left"])) - fx) / fw)
+    norm_right = _clamp01((_clamp01(_validate_unit_float("box.right", box["right"])) - fx) / fw)
+    norm_top = _clamp01((_clamp01(_validate_unit_float("box.top", box["top"])) - fy) / fh)
+    norm_bottom = _clamp01((_clamp01(_validate_unit_float("box.bottom", box["bottom"])) - fy) / fh)
 
     if norm_right < norm_left:
         norm_left, norm_right = norm_right, norm_left

@@ -356,7 +356,11 @@ class LeaseRecord:
                 if s and s not in children:
                     children.append(s)
         issue_raw = data.get("issue_number")
-        issue_num = int(issue_raw) if isinstance(issue_raw, int) else None
+        issue_num = (
+            int(issue_raw)
+            if isinstance(issue_raw, int) and not isinstance(issue_raw, bool)
+            else None
+        )
         return cls(
             cid=str(data.get("cid") or "").strip(),
             parent_cid=str(data["parent_cid"]).strip() if data.get("parent_cid") else None,

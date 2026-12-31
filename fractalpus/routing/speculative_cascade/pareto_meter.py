@@ -1,8 +1,10 @@
 """Append-only JSONL Pareto meter for the speculative execution cascade."""
+# cli-only-intentional: reason=Library meter invoked by speculative cascade CLI/SDK callers; live runtime seam wiring tracked separately outside WE-2 file scope. expiry=2027-06-30
 
 from __future__ import annotations
 
 import json
+import math
 import threading
 from collections import defaultdict
 from collections.abc import Sequence
@@ -23,12 +25,18 @@ def compute_pareto_frontier(
     ``q.cost_usd <= p.cost_usd and q.quality_score >= p.quality_score`` with
     at least one strict inequality. Exact ``(cost_usd, quality_score)`` ties
     retain a single deterministic representative ordered by ``entry_id``.
+    Non-finite ``cost_usd`` or ``quality_score`` values are excluded.
     """
-    if not entries:
+    valid = [
+        e
+        for e in entries
+        if math.isfinite(e.cost_usd) and math.isfinite(e.quality_score)
+    ]
+    if not valid:
         return []
 
     ordered = sorted(
-        entries,
+        valid,
         key=lambda e: (e.cost_usd, -e.quality_score, e.entry_id),
     )
     frontier: list[ParetoMeterEntry] = []
@@ -38,6 +46,42 @@ def compute_pareto_frontier(
             frontier.append(entry)
             best_quality = entry.quality_score
     return frontier
+
+
+def compare_hosted_vs_subscription_frontier(
+    entries: Sequence[ParetoMeterEntry],
+) -> dict[str, Any]:
+    """Compare hosted-API vs subscription/local entries on the Pareto frontier.
+
+    Returns deterministic frontier counts, share, and dominated counts with
+    no hidden caps or fabricated scores.
+    """
+    hosted = [e for e in entries if e.hosted_api]
+    non_hosted = [e for e in entries if not e.hosted_api]
+    combined_frontier = compute_pareto_frontier(entries)
+    frontier_ids = {e.entry_id for e in combined_frontier}
+
+    hosted_on_frontier = sum(1 for e in hosted if e.entry_id in frontier_ids)
+    non_hosted_on_frontier = sum(1 for e in non_hosted if e.entry_id in frontier_ids)
+    frontier_size = len(combined_frontier)
+
+    return {
+        "combined_frontier_size": frontier_size,
+        "hosted_api_total": len(hosted),
+        "hosted_api_on_frontier": hosted_on_frontier,
+        "hosted_api_dominated_count": len(hosted) - hosted_on_frontier,
+        "hosted_api_frontier_share": (
+            round(hosted_on_frontier / frontier_size, 4) if frontier_size > 0 else None
+        ),
+        "subscription_or_local_total": len(non_hosted),
+        "subscription_or_local_on_frontier": non_hosted_on_frontier,
+        "subscription_or_local_dominated_count": len(non_hosted) - non_hosted_on_frontier,
+        "subscription_or_local_frontier_share": (
+            round(non_hosted_on_frontier / frontier_size, 4)
+            if frontier_size > 0
+            else None
+        ),
+    }
 
 
 class ParetoMeter:
@@ -179,6 +223,7 @@ class ParetoMeter:
             "downgrade_refusal_count": downgrade_refusal_count,
             "escalation_rate": escalated_count / denom if total_tasks else 0.0,
             "pareto_frontier": pareto_frontier,
+            "hosted_vs_subscription_pareto": compare_hosted_vs_subscription_frontier(loaded),
             "daily_budget_usd": None,
         }
 
@@ -186,5 +231,6 @@ class ParetoMeter:
 __all__ = [
     "DEFAULT_PARETO_METER_PATH",
     "ParetoMeter",
+    "compare_hosted_vs_subscription_frontier",
     "compute_pareto_frontier",
 ]

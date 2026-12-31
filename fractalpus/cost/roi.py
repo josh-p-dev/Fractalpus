@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from collections.abc import Mapping
 from typing import Any
@@ -50,10 +51,13 @@ def _as_int(value: Any) -> int:
 
 
 def _as_float(value: Any) -> float:
+    if value is None or isinstance(value, bool):
+        return 0.0
     try:
-        return float(value or 0.0)
+        parsed = float(value)
     except (TypeError, ValueError):
         return 0.0
+    return parsed if math.isfinite(parsed) else 0.0
 
 
 def _as_mapping(value: Any) -> Mapping[str, Any]:
@@ -310,6 +314,7 @@ def compute_cascade_roi(
     unmetered_tiers: list[str] = []
 
     total_calls = 0
+    unmetered_calls = 0
     realized_spend_usd = 0.0
     cache_savings_usd = 0.0
     input_tokens = 0
@@ -340,6 +345,7 @@ def compute_cascade_roi(
 
         if bool(tier.get("observed", False)) and not bool(tier.get("cost_metered", False)):
             unmetered_tiers.append(tier_key)
+            unmetered_calls += calls
 
     observed = bool(cascade_telemetry.get("observed", False)) and total_calls > 0
 
@@ -360,6 +366,9 @@ def compute_cascade_roi(
                 "tier_calls": {k: 0 for k in tier_keys},
                 "tier_spend_usd": {k: 0.0 for k in tier_keys},
                 "unmetered_tiers": [],
+                "unmetered_calls": 0,
+                "cost_coverage_ratio": None,
+                "cost_per_call_usd": None,
             },
             "counterfactual_baseline": {
                 "description": (
@@ -429,6 +438,15 @@ def compute_cascade_roi(
             "tier_calls": tier_calls,
             "tier_spend_usd": tier_spend_usd,
             "unmetered_tiers": unmetered_tiers,
+            "unmetered_calls": unmetered_calls,
+            "cost_coverage_ratio": (
+                round((total_calls - unmetered_calls) / total_calls, 4)
+                if total_calls > 0
+                else None
+            ),
+            "cost_per_call_usd": (
+                round(realized_spend_usd / total_calls, 6) if total_calls > 0 else None
+            ),
         },
         "counterfactual_baseline": {
             "description": (
@@ -620,6 +638,7 @@ def compute_s0_s1_vs_s2_savings(
 
     baseline = _as_mapping(roi.get("counterfactual_baseline"))
     delta = _as_mapping(roi.get("delta"))
+    measured = _as_mapping(roi.get("measured"))
 
     return {
         "observed": observed,
@@ -631,6 +650,8 @@ def compute_s0_s1_vs_s2_savings(
         "s2_calls": s2_calls,
         "s2_spend_usd": round(s2_spend_usd, 6),
         "s2_tokens": s2_tokens,
+        "unmetered_calls": _as_int(measured.get("unmetered_calls")),
+        "cost_per_call_usd": measured.get("cost_per_call_usd"),
         "baseline_usd": round(_as_float(baseline.get("baseline_usd")), 6),
         "usd_saved": round(_as_float(delta.get("usd_saved")), 6),
         "savings_pct": round(_as_float(delta.get("savings_pct")), 2),

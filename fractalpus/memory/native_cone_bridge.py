@@ -38,6 +38,7 @@ DEFAULT_MAX_CHARS = 8192
 DEFAULT_TOP_K = 5
 
 _ENV_NATIVE_BIN = "FRACTALPUS_MEMORY_CONE_BIN"
+_BIN_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 _EXCLUDED_SCAR_STATUSES: frozenset[str] = frozenset(
     {"retired", "inactive", "archived", "superseded", "revoked"}
 )
@@ -65,6 +66,14 @@ def _is_existing_file(path: Path) -> bool:
 def _file_sha256(path: Path | None) -> str | None:
     if path is None:
         return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    cached = _BIN_SHA256_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     digest = hashlib.sha256()
     try:
         with path.open("rb") as fh:
@@ -72,7 +81,9 @@ def _file_sha256(path: Path | None) -> str | None:
                 digest.update(chunk)
     except OSError:
         return None
-    return digest.hexdigest()
+    hex_digest = digest.hexdigest()
+    _BIN_SHA256_CACHE[cache_key] = hex_digest
+    return hex_digest
 
 
 def _reject_json_constant(value: str) -> Any:
@@ -114,10 +125,16 @@ def resolve_memory_cone_native_bin(
             return candidate
 
     root = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[2]
-    exe_name = "memory_cone.exe" if os.name == "nt" else "memory_cone"
-    default_path = root / "native" / "memory_cone" / "target" / "release" / exe_name
-    if _is_existing_file(default_path):
-        return default_path
+    s0_exe_name = "memory_cone_s0.exe" if os.name == "nt" else "memory_cone_s0"
+    legacy_exe_name = "memory_cone.exe" if os.name == "nt" else "memory_cone"
+    candidates = (
+        root / "fractalpus-native" / "memory_cone_s0" / "target" / "release" / s0_exe_name,
+        root / "fractalpus-native" / "target" / "release" / s0_exe_name,
+        root / "native" / "memory_cone" / "target" / "release" / legacy_exe_name,
+    )
+    for candidate in candidates:
+        if _is_existing_file(candidate):
+            return candidate
     return None
 
 
@@ -597,16 +614,16 @@ def assemble_memory_cone(
             request_payload: dict[str, Any] = {
                 "schema_version": SCHEMA_VERSION,
                 "owned_globs": list(owned_globs),
-                "scars": [dict(s) for s in scars],
-                "pheromones": [dict(p) for p in pheromones],
+                "scars": list(scars),
+                "pheromones": list(pheromones),
                 "now_ts": float(now_ts),
                 "decay_rate": float(decay_rate),
                 "max_chars": int(max_chars),
                 "top_k": int(top_k),
             }
             if btw_notes is not None:
-                request_payload["btw_notes"] = [dict(n) for n in btw_notes]
-            payload_json = json.dumps(request_payload)
+                request_payload["btw_notes"] = list(btw_notes)
+            payload_json = json.dumps(request_payload, separators=(",", ":"))
             parsed, err, native_wall_ms = _invoke_native_stdin_json(
                 [str(resolved)],
                 payload_json,
@@ -637,17 +654,33 @@ def assemble_memory_cone(
                             result["ranked_btw_notes"],
                             {"scars": 0, "pheromones": 0, "btw_notes": 0},
                         )
-                    native_compacted = compact_memory_cone(
-                        block=str(result.get("block") or ""),
-                        now_utc=float(now_ts),
-                        max_tokens=max_tokens,
-                        max_chars=int(max_chars) if max_tokens is not None else None,
-                        header=CONE_HEADER,
-                    )
                     if max_tokens is not None:
+                        native_compacted = compact_memory_cone(
+                            block=str(result.get("block") or ""),
+                            now_utc=float(now_ts),
+                            max_tokens=max_tokens,
+                            max_chars=int(max_chars),
+                            header=CONE_HEADER,
+                        )
                         result["block"] = native_compacted.block
                         result["memory_cone_digest"] = fnv1a_64_hex(native_compacted.block)
-                    result["compaction_receipt"] = native_compacted.receipt.to_dict()
+                        result["compaction_receipt"] = native_compacted.receipt.to_dict()
+                    elif not isinstance(result.get("compaction_receipt"), dict):
+                        block_text = str(result.get("block") or "")
+                        entry_count = len(result.get("ranked_scars", [])) + len(
+                            result.get("ranked_pheromones", [])
+                        )
+                        result["compaction_receipt"] = {
+                            "input_entries": entry_count,
+                            "output_entries": entry_count,
+                            "expired_pruned": 0,
+                            "deduped": 0,
+                            "estimated_tokens_saved": 0,
+                            "critical_retained": 0,
+                            "budget_trimmed": 0,
+                            "input_chars": len(block_text),
+                            "output_chars": len(block_text),
+                        }
                     return _apply_digest_dedup(result, previous_digest)
 
     fb = assemble_memory_cone_python(

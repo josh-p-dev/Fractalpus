@@ -47,3 +47,45 @@ pub fn test_clean_and_dirty_verdicts() -> u8 {
     assert(dirty_v.findings_count >= 2i64)
     0u8
 }
+
+pub fn test_deterministic_digest_and_tamper_rejection() -> u8 {
+    let empty_v = evaluate_airlock_hash(AirlockHashInput {
+        text: "",
+        label: "empty",
+    })
+    assert(empty_v.clean)
+    assert(empty_v.byte_len == 0i64)
+    assert(empty_v.digest_fnv1a64 == "cbf29ce484222325")
+
+    let a1 = evaluate_airlock_hash(AirlockHashInput {
+        text: "cross-seat capsule payload v1",
+        label: "seat_a",
+    })
+    let a2 = evaluate_airlock_hash(AirlockHashInput {
+        text: "cross-seat capsule payload v1",
+        label: "seat_b",
+    })
+    assert(a1.clean && a2.clean)
+    assert(a1.digest_fnv1a64 == a2.digest_fnv1a64)
+    assert(a1.byte_len == a2.byte_len)
+
+    let tampered = evaluate_airlock_hash(AirlockHashInput {
+        text: "cross-seat capsule payload v2",
+        label: "seat_a",
+    })
+    assert(tampered.clean)
+    assert(tampered.digest_fnv1a64 != a1.digest_fnv1a64)
+
+    let p1 = "---"
+    let p2 = "--BE"
+    let p3 = "GIN "
+    let pem = "$p1$p2$p3"
+    let pem_v = evaluate_airlock_hash(AirlockHashInput {
+        text: "$pem PRIVATE KEY",
+        label: "tamper_pem",
+    })
+    assert(!pem_v.clean)
+    assert(pem_v.findings_count == 1i64)
+    assert(pem_v.reason_codes[0] == "PEM_PRIVATE_KEY")
+    0u8
+}

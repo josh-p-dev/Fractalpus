@@ -88,3 +88,57 @@ pub fn test_blocked_partial_and_invalid_verdicts() -> u8 {
     assert(bad_v.reason_codes.len() >= 2)
     0u8
 }
+
+pub fn test_idempotent_meld_sync_merging_and_precedence() -> u8 {
+    let inp = MeldSyncInput {
+        fast_accept: 3i64,
+        semantic_merge: 2i64,
+        quarantine_conflict: 0i64,
+        reject_regression: 0i64,
+        hold_needs_evidence: 0i64,
+        expected_revision: 7i64,
+        current_revision: 7i64,
+        consent_allowed: true,
+    }
+    let first = evaluate_meld_sync(inp)
+    let second = evaluate_meld_sync(inp)
+    assert(first.valid && second.valid)
+    assert(first.status == second.status)
+    assert(first.total_outcomes == second.total_outcomes)
+    assert(first.total_outcomes == 5i64)
+    assert(first.next_revision == second.next_revision)
+    assert(first.next_revision == 8i64)
+    assert(first.reason_codes.len() == second.reason_codes.len())
+
+    // Quarantine takes precedence over partial when consent is allowed
+    let q_prec = evaluate_meld_sync(MeldSyncInput {
+        fast_accept: 1i64,
+        semantic_merge: 1i64,
+        quarantine_conflict: 1i64,
+        reject_regression: 2i64,
+        hold_needs_evidence: 1i64,
+        expected_revision: 4i64,
+        current_revision: 4i64,
+        consent_allowed: true,
+    })
+    assert(q_prec.valid)
+    assert(q_prec.status == "quarantined")
+    assert(q_prec.total_outcomes == 6i64)
+    assert(q_prec.next_revision == 5i64)
+
+    // Invalid revision stays at current_revision
+    let bad_rev = evaluate_meld_sync(MeldSyncInput {
+        fast_accept: 0i64,
+        semantic_merge: 0i64,
+        quarantine_conflict: 0i64,
+        reject_regression: 0i64,
+        hold_needs_evidence: 0i64,
+        expected_revision: 5i64,
+        current_revision: 4i64,
+        consent_allowed: true,
+    })
+    assert(!bad_rev.valid)
+    assert(bad_rev.status == "invalid")
+    assert(bad_rev.next_revision == 4i64)
+    0u8
+}

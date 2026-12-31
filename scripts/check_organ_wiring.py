@@ -3972,7 +3972,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Fail-closed Must-Be-Wired CI gate & Blood-aware organ wiring auditor."
     )
     parser.add_argument("--repo-root", default=".", help="Repository root path.")
-    parser.add_argument("--diff-base", default=None, help="Git ref for diff-scoped PR gate.")
+    parser.add_argument("--diff-base", "--base", default=None, help="Git ref for diff-scoped PR gate.")
     parser.add_argument(
         "--changed-files",
         nargs="*",

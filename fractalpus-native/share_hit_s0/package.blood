@@ -1,0 +1,6 @@
+Package {
+    name: "share_hit_s0"
+    version: "0.1.0"
+    entry: "share_hit_s0.main"
+    caps: [.Env, .Stdio]
+}

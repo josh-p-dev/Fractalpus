@@ -76,6 +76,7 @@ Workspace {
     "motif_hash_s0",
     "hwnd_bounds_s0",
     "wasapi_meter_s0",
+    "share_hit_s0",
   ],
   toolchain: "0.0.23",
 }

@@ -208,6 +208,25 @@ def guard_no_coordinator_serial_churn(
 ) -> dict[str, Any]:
     """Fail if any non-sniper L0/L1/L2 coordinator exceeds step_threshold with <= max_children."""
     t0 = time.perf_counter()
+    if (
+        isinstance(step_threshold, bool)
+        or not isinstance(step_threshold, (int, float))
+        or not math.isfinite(float(step_threshold))
+        or step_threshold < 0
+        or isinstance(max_children, bool)
+        or not isinstance(max_children, (int, float))
+        or not math.isfinite(float(max_children))
+        or max_children < 0
+    ):
+        return {
+            "guard_id": "guard_no_coordinator_serial_churn",
+            "name": "guard_no_coordinator_serial_churn",
+            "mast_code": _ANTI_SERIAL_MAST_CODE,
+            "passed": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            "violations": [{"reason": f"Invalid threshold: step_threshold={step_threshold!r}, max_children={max_children!r}"}],
+            "reason": f"Invalid threshold: step_threshold={step_threshold!r}, max_children={max_children!r}",
+        }
     recs = _extract_wave_records(records)
     _by_cid, children_by_parent = _build_parent_children_graph(recs)
     violations: list[dict[str, Any]] = []
@@ -252,6 +271,21 @@ def guard_min_fanout_or_sniper(
 ) -> dict[str, Any]:
     """Fail on hollow 1->1->1 chains, sequential launch stagger > threshold, or single-lane non-sniper waves."""
     t0 = time.perf_counter()
+    if (
+        isinstance(max_launch_spread_sec, bool)
+        or not isinstance(max_launch_spread_sec, (int, float))
+        or not math.isfinite(float(max_launch_spread_sec))
+        or max_launch_spread_sec < 0
+    ):
+        return {
+            "guard_id": "guard_min_fanout_or_sniper",
+            "name": "guard_min_fanout_or_sniper",
+            "mast_code": _ANTI_SERIAL_MAST_CODE,
+            "passed": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            "violations": [{"reason": f"Invalid max_launch_spread_sec: {max_launch_spread_sec!r}"}],
+            "reason": f"Invalid max_launch_spread_sec: {max_launch_spread_sec!r}",
+        }
     recs = _extract_wave_records(wave)
     _by_cid, children_by_parent = _build_parent_children_graph(recs)
     violations: list[dict[str, Any]] = []
@@ -316,6 +350,21 @@ def guard_l3_atomic_fanout(
 ) -> dict[str, Any]:
     """Fail if a non-sniper L3 builder touches >= min_files with 0 subagents spawned."""
     t0 = time.perf_counter()
+    if (
+        isinstance(min_files, bool)
+        or not isinstance(min_files, (int, float))
+        or not math.isfinite(float(min_files))
+        or min_files < 1
+    ):
+        return {
+            "guard_id": "guard_l3_atomic_fanout",
+            "name": "guard_l3_atomic_fanout",
+            "mast_code": _ANTI_SERIAL_MAST_CODE,
+            "passed": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            "violations": [{"reason": f"Invalid min_files threshold: {min_files!r}"}],
+            "reason": f"Invalid min_files threshold: {min_files!r}",
+        }
     violations: list[dict[str, Any]] = []
     for entry in _extract_wave_records(records):
         if _extract_record_level(entry) != "L3" or _is_sniper_record(entry) or _extract_l3_subagents_count(entry) != 0:
@@ -576,11 +625,15 @@ def run_prepush_guards(
 
 
 def _finding_freq(finding: dict[str, Any]) -> int:
-    """Return integer frequency preserving explicit 0 values (defaulting None/bool to 1)."""
+    """Return integer frequency preserving explicit 0 values (defaulting invalid/None/bool to 1)."""
     raw = finding.get("frequency")
     if raw is None or isinstance(raw, bool):
         return 1
-    return int(raw)
+    try:
+        val = float(raw)
+        return int(val) if math.isfinite(val) else 1
+    except (TypeError, ValueError):
+        return 1
 
 
 def _refresh_epic_aggregates(ep: dict[str, Any], kept_subs: list[dict[str, Any]]) -> None:
@@ -753,6 +806,13 @@ def run_guarded_shadow_rsi_cycle(
     root = Path(repo_root).resolve() if repo_root else resolve_root(None)
     daemon = ShadowRSIDaemon(repo_root=root)
     readiness = daemon.readiness()
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not math.isfinite(float(alpha))
+        or not (0.0 < float(alpha) < 1.0)
+    ):
+        return _shadow_cycle_result("error", False, readiness, error=f"invalid_alpha: {alpha!r}")
     if bundle is None:
         if runs_dir is None:
             return _shadow_cycle_result("skipped_no_bundle", False, readiness, error="missing_bundle_or_runs_dir")

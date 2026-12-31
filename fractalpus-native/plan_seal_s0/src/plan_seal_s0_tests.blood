@@ -53,3 +53,119 @@ pub fn test_valid_and_invalid_seal_verdicts() -> u8 {
     assert(bad_v.reason_codes.len() >= 5)
     0u8
 }
+
+pub fn test_sealed_plan_tamper_rejection() -> u8 {
+    let tampered = evaluate_plan_seal(PlanSealInput {
+        work_id: "vl-3-tamper",
+        expected_hash: "sha256:aaaa1111bbbb2222",
+        computed_hash: "sha256:aaaa1111bbbb2223",
+        council_seat_count: 3i64,
+        required_quorum: 2i64,
+        has_independent_verifier: true,
+        skeptic_verdict: "PASS",
+        force_reject: false,
+    })
+    assert(tampered.ok)
+    assert(!tampered.sealed)
+    assert(tampered.action == "reject")
+    assert(tampered.reason_codes.len() == 1)
+    assert(tampered.reason_codes[0] == "HASH_MISMATCH")
+    0u8
+}
+
+pub fn test_missing_and_corrupt_seal_rejection() -> u8 {
+    let missing_expected = evaluate_plan_seal(PlanSealInput {
+        work_id: "vl-3-missing-exp",
+        expected_hash: "   ",
+        computed_hash: "sha256:abcd",
+        council_seat_count: 2i64,
+        required_quorum: 2i64,
+        has_independent_verifier: true,
+        skeptic_verdict: "APPROVED",
+        force_reject: false,
+    })
+    assert(!missing_expected.sealed)
+    assert(missing_expected.action == "reject")
+    assert(missing_expected.reason_codes.len() == 1)
+    assert(missing_expected.reason_codes[0] == "MISSING_HASH")
+
+    let missing_computed = evaluate_plan_seal(PlanSealInput {
+        work_id: "vl-3-missing-cmp",
+        expected_hash: "sha256:abcd",
+        computed_hash: "",
+        council_seat_count: 2i64,
+        required_quorum: 2i64,
+        has_independent_verifier: true,
+        skeptic_verdict: "APPROVE",
+        force_reject: false,
+    })
+    assert(!missing_computed.sealed)
+    assert(missing_computed.action == "reject")
+    assert(missing_computed.reason_codes[0] == "MISSING_HASH")
+
+    let invalid_quorum = evaluate_plan_seal(PlanSealInput {
+        work_id: "   ",
+        expected_hash: "sha256:abcd",
+        computed_hash: "sha256:abcd",
+        council_seat_count: -1i64,
+        required_quorum: 0i64,
+        has_independent_verifier: true,
+        skeptic_verdict: "PENDING",
+        force_reject: false,
+    })
+    assert(!invalid_quorum.sealed)
+    assert(invalid_quorum.action == "reject")
+    assert(invalid_quorum.reason_codes.len() == 3)
+    0u8
+}
+
+pub fn test_digest_and_seal_stability() -> u8 {
+    let inp1 = PlanSealInput {
+        work_id: "vl-3-stable",
+        expected_hash: "sha256:deadbeef",
+        computed_hash: "sha256:deadbeef",
+        council_seat_count: 3i64,
+        required_quorum: 3i64,
+        has_independent_verifier: true,
+        skeptic_verdict: "  APPROVED  ",
+        force_reject: false,
+    }
+    let inp2 = PlanSealInput {
+        work_id: "vl-3-stable",
+        expected_hash: "sha256:deadbeef",
+        computed_hash: "sha256:deadbeef",
+        council_seat_count: 3i64,
+        required_quorum: 3i64,
+        has_independent_verifier: true,
+        skeptic_verdict: "  APPROVED  ",
+        force_reject: false,
+    }
+    let v1 = evaluate_plan_seal(inp1)
+    let v2 = evaluate_plan_seal(inp2)
+    assert(v1.ok && v2.ok)
+    assert(v1.sealed && v2.sealed)
+    assert(v1.action == v2.action)
+    assert(v1.reason_codes.len() == v2.reason_codes.len())
+    assert(v1.reason_codes[0] == "SEAL_VALID")
+    assert(v2.reason_codes[0] == "SEAL_VALID")
+    assert(v1.backend == "native_blood_s0")
+    0u8
+}
+
+pub fn test_fail_safe_verdict_json_rejects() -> u8 {
+    let raw = fail_safe_verdict_json("MALFORMED_INPUT")
+    let decoded = std.json.decode<PlanSealVerdict>(raw) catch {
+        _ => {
+            assert(false)
+            return 1u8
+        }
+    }
+    assert(!decoded.ok)
+    assert(!decoded.sealed)
+    assert(decoded.action == "reject")
+    assert(decoded.reason_codes.len() == 1)
+    assert(decoded.reason_codes[0] == "MALFORMED_INPUT")
+    assert(decoded.council_seat_count == -1i64)
+    assert(decoded.required_quorum == -1i64)
+    0u8
+}

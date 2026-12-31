@@ -164,6 +164,8 @@ def _run_argv(
     """Run an explicit argv list silently with no shell. Returns (rc, stdout, stderr, err)."""
     if not argv:
         return -1, "", "", "empty command argv"
+    if not _is_finite_number(timeout_sec) or float(timeout_sec) <= 0.0:
+        return -1, "", "", f"timeout_sec must be a finite positive number, got {timeout_sec!r}"
     kwargs: dict[str, Any] = {
         "cwd": str(cwd),
         "capture_output": True,
@@ -279,7 +281,7 @@ def _check_already_graduated(
 
     script_sha = _sha256_text(script_path.read_text(encoding="utf-8"))
     expected_sha = str(manifest.get("script_sha256") or "")
-    if expected_sha and script_sha != expected_sha:
+    if not expected_sha or script_sha != expected_sha:
         return False, version, "", manifest_path, script_path
 
     return True, version, script_sha, manifest_path, script_path
@@ -430,6 +432,8 @@ def shadow_verify_skill(
     timeout_sec: float = 30.0,
 ) -> ShadowVerifyResult:
     """Shadow-verify a compiled skill by executing live commands and compiled script in ``cwd``."""
+    if not _is_finite_number(timeout_sec) or float(timeout_sec) <= 0.0:
+        raise ValueError(f"timeout_sec must be a finite positive number, got {timeout_sec!r}")
     t0 = time.perf_counter_ns()
     store_root = Path(store_dir)
     skill_dir = store_root / skill_id
@@ -459,7 +463,9 @@ def shadow_verify_skill(
     manifest = _safe_read_json(manifest_path) or {}
     expected_sha = str(manifest.get("script_sha256") or "")
     mismatches: list[str] = []
-    if expected_sha and actual_sha != expected_sha:
+    if not expected_sha:
+        mismatches.append("missing script_sha256 in manifest")
+    elif actual_sha != expected_sha:
         mismatches.append(f"script_sha256 mismatch: expected {expected_sha}, got {actual_sha}")
 
     # Run live commands sequentially.
@@ -998,6 +1004,8 @@ def replay_graduated_skill(
     timeout_sec: float = 30.0,
 ) -> ReplayExecutionReceipt:
     """Verify SHA-256 integrity and execute a graduated SmartScript v2 locally at $0 cost."""
+    if not _is_finite_number(timeout_sec) or float(timeout_sec) <= 0.0:
+        raise ValueError(f"timeout_sec must be a finite positive number, got {timeout_sec!r}")
     t0 = time.perf_counter_ns()
     _ = inputs  # reserved for parameterized replay
     store_root = Path(store_dir)
@@ -1433,6 +1441,8 @@ def crystallize_live_trajectories(
     shadow_verifier: Any = None,
 ) -> CrystallizationReport:
     """Autonomously crystallize recurring verified trajectories into ``smartscripts.v2`` skills."""
+    if not _is_finite_number(timeout_sec) or float(timeout_sec) <= 0.0:
+        raise ValueError(f"timeout_sec must be a finite positive number, got {timeout_sec!r}")
     store_root = Path(store_dir)
     store_root.mkdir(parents=True, exist_ok=True)
     repo_p = Path(repo_root)
@@ -1461,7 +1471,18 @@ def crystallize_live_trajectories(
 
         if not verified:
             continue
-        exit_codes = tuple(int(c) for c in raw_exit_codes)
+        if not isinstance(raw_exit_codes, (list, tuple)):
+            continue
+        exit_codes_list: list[int] = []
+        bad_exit_code = False
+        for c in raw_exit_codes:
+            if isinstance(c, bool) or not isinstance(c, int):
+                bad_exit_code = True
+                break
+            exit_codes_list.append(c)
+        if bad_exit_code:
+            continue
+        exit_codes = tuple(exit_codes_list)
         if exit_codes and any(c != 0 for c in exit_codes):
             continue
 

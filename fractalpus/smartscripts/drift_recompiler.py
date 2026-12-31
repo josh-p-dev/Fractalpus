@@ -21,6 +21,7 @@ import copy
 import importlib
 import importlib.util
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -478,6 +479,16 @@ def _normalize_runner_result(
     return 1, f"unexpected shadow_runner return type: {type(raw).__name__}"
 
 
+def _validate_timeout_s(timeout_s: float) -> float:
+    """Validate that a timeout value is a finite positive non-bool number."""
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        raise TypeError(f"timeout_s must be a finite positive number, got {timeout_s!r}")
+    val = float(timeout_s)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"timeout_s must be a finite positive number, got {timeout_s!r}")
+    return val
+
+
 def detect_pack_drift(
     skill_dir: Path | str,
     *,
@@ -488,6 +499,7 @@ def detect_pack_drift(
     timeout_s: float = 30.0,
 ) -> PackDriftReport:
     """Inspect a compiled SmartScript v2 pack and classify any drift."""
+    timeout_s = _validate_timeout_s(timeout_s)
     pack_dir = Path(skill_dir)
     resolved_repo = Path(repo_root) if repo_root is not None else None
     skill_id = pack_dir.name
@@ -896,6 +908,7 @@ def shadow_verify_candidate(
     timeout_s: float = 30.0,
 ) -> ShadowParityResult:
     """Verify 100% SHA-256 integrity and contract parity on a staged candidate."""
+    timeout_s = _validate_timeout_s(timeout_s)
     mismatches: list[str] = []
     sha_ok, sha_msg = candidate.manifest.verify_integrity(candidate.script_path)
     if not sha_ok:
@@ -1154,6 +1167,7 @@ def recompile_drifted_pack(
     timeout_s: float = 30.0,
 ) -> RecompileOutcome:
     """Recompile, shadow-verify, and atomically promote a drifted SmartScript pack."""
+    timeout_s = _validate_timeout_s(timeout_s)
     if provenance not in VALID_PROVENANCES:
         raise ValueError(
             f"Invalid provenance {provenance!r}; expected one of {sorted(VALID_PROVENANCES)}"

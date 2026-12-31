@@ -107,3 +107,216 @@ priv fn test_conflict_cone_s0_entrypoint() -> bool {
 test "conflict_cone_s0 entrypoint direct invocation" {
     assert(test_conflict_cone_s0_entrypoint())
 }
+
+test "conflict cones multi-lane direct glob overlaps" {
+    provide { std.sys.Host } {
+        let resp = analyze_conflict_cones(ConflictConesRequest {
+            op: "conflict_cones"
+            lanes: [
+                LaneFilesInput { lane: "lane-a", matched_files: ["src/common.py", "src/ab.py"] }
+                LaneFilesInput { lane: "lane-b", matched_files: ["src/common.py", "src/ab.py", "src/bc.py"] }
+                LaneFilesInput { lane: "lane-c", matched_files: ["src/common.py", "src/bc.py"] }
+            ]
+            reverse_edges: []
+            max_depth: 1u64
+        })
+        assert(resp.ok)
+        assert(!resp.safe_for_parallel_dispatch)
+        assert(resp.direct_glob_overlaps.len() == 3)
+        assert(resp.direct_glob_overlaps[0].file == "src/ab.py")
+        assert(resp.direct_glob_overlaps[0].lanes.len() == 2)
+        assert(resp.direct_glob_overlaps[1].file == "src/bc.py")
+        assert(resp.direct_glob_overlaps[1].lanes.len() == 2)
+        assert(resp.direct_glob_overlaps[2].file == "src/common.py")
+        assert(resp.direct_glob_overlaps[2].lanes.len() == 3)
+        assert(resp.conflict_pairs.len() == 3)
+        assert(resp.overall_risk_band == "critical")
+        assert(resp.max_risk_score == 100.0)
+    }
+}
+
+test "conflict cones transitive reverse-edge depth boundaries" {
+    provide { std.sys.Host } {
+        let r0 = analyze_conflict_cones(ConflictConesRequest {
+            op: "conflict_cones"
+            lanes: [
+                LaneFilesInput { lane: "lane-0", matched_files: ["src/n0.py"] }
+                LaneFilesInput { lane: "lane-1", matched_files: ["src/n1.py"] }
+                LaneFilesInput { lane: "lane-2", matched_files: ["src/n2.py"] }
+                LaneFilesInput { lane: "lane-3", matched_files: ["src/n3.py"] }
+            ]
+            reverse_edges: [
+                ReverseEdgeInput {
+                    target_file: "src/n0.py"
+                    source_file: "src/n1.py"
+                    symbols: ["S1"]
+                    edge_type: "import"
+                }
+                ReverseEdgeInput {
+                    target_file: "src/n1.py"
+                    source_file: "src/n2.py"
+                    symbols: ["S2"]
+                    edge_type: "import"
+                }
+                ReverseEdgeInput {
+                    target_file: "src/n2.py"
+                    source_file: "src/n3.py"
+                    symbols: ["S3"]
+                    edge_type: "import"
+                }
+            ]
+            max_depth: 0u64
+        })
+        assert(r0.ok)
+        assert(r0.cross_lane_symbol_edges.len() == 0)
+        assert(r0.safe_for_parallel_dispatch)
+
+        let r1 = analyze_conflict_cones(ConflictConesRequest {
+            op: "conflict_cones"
+            lanes: [
+                LaneFilesInput { lane: "lane-0", matched_files: ["src/n0.py"] }
+                LaneFilesInput { lane: "lane-1", matched_files: ["src/n1.py"] }
+                LaneFilesInput { lane: "lane-2", matched_files: ["src/n2.py"] }
+                LaneFilesInput { lane: "lane-3", matched_files: ["src/n3.py"] }
+            ]
+            reverse_edges: [
+                ReverseEdgeInput {
+                    target_file: "src/n0.py"
+                    source_file: "src/n1.py"
+                    symbols: ["S1"]
+                    edge_type: "import"
+                }
+                ReverseEdgeInput {
+                    target_file: "src/n1.py"
+                    source_file: "src/n2.py"
+                    symbols: ["S2"]
+                    edge_type: "import"
+                }
+                ReverseEdgeInput {
+                    target_file: "src/n2.py"
+                    source_file: "src/n3.py"
+                    symbols: ["S3"]
+                    edge_type: "import"
+                }
+            ]
+            max_depth: 1u64
+        })
+        assert(r1.ok)
+        assert(!r1.safe_for_parallel_dispatch)
+        assert(r1.cross_lane_symbol_edges.len() == 3)
+        for i in 0..r1.cross_lane_symbol_edges.len() {
+            assert(r1.cross_lane_symbol_edges[i].depth == 1u64)
+        }
+
+        let r3 = analyze_conflict_cones(ConflictConesRequest {
+            op: "conflict_cones"
+            lanes: [
+                LaneFilesInput { lane: "lane-0", matched_files: ["src/n0.py"] }
+                LaneFilesInput { lane: "lane-1", matched_files: ["src/n1.py"] }
+                LaneFilesInput { lane: "lane-2", matched_files: ["src/n2.py"] }
+                LaneFilesInput { lane: "lane-3", matched_files: ["src/n3.py"] }
+            ]
+            reverse_edges: [
+                ReverseEdgeInput {
+                    target_file: "src/n0.py"
+                    source_file: "src/n1.py"
+                    symbols: ["S1"]
+                    edge_type: "import"
+                }
+                ReverseEdgeInput {
+                    target_file: "src/n1.py"
+                    source_file: "src/n2.py"
+                    symbols: ["S2"]
+                    edge_type: "import"
+                }
+                ReverseEdgeInput {
+                    target_file: "src/n2.py"
+                    source_file: "src/n3.py"
+                    symbols: ["S3"]
+                    edge_type: "import"
+                }
+            ]
+            max_depth: 3u64
+        })
+        assert(r3.ok)
+        assert(!r3.safe_for_parallel_dispatch)
+        assert(r3.cross_lane_symbol_edges.len() == 6)
+        let saw_depth_3 = false
+        for i in 0..r3.cross_lane_symbol_edges.len() {
+            if (r3.cross_lane_symbol_edges[i].depth == 3u64) {
+                saw_depth_3 = true
+            }
+        }
+        assert(saw_depth_3)
+    }
+}
+
+test "score contention empty records" {
+    provide { std.sys.Host } {
+        let resp = score_contention(ScoreContentionRequest {
+            op: "score_contention"
+            records: []
+            top_n: 5u64
+        })
+        assert(resp.ok)
+        assert(resp.scores.len() == 0)
+        assert(resp.top_paths.len() == 0)
+        assert(resp.swarm_parallelism_score == 100u64)
+        assert(resp.parallelism_band == "high")
+        assert(resp.amdahl_serial_fraction_est == 0.0)
+    }
+}
+
+test "score contention top_n truncation and descending order" {
+    provide { std.sys.Host } {
+        let resp = score_contention(ScoreContentionRequest {
+            op: "score_contention"
+            records: [
+                ContentionRecordInput {
+                    path: "src/low.py"
+                    lines: 20u64
+                    definition_count: 1u64
+                    import_fan_in: 0u64
+                    is_dispatch_hub: false
+                    commit_touches: 1u64
+                    co_mod_density: 0.0
+                }
+                ContentionRecordInput {
+                    path: "src/high.py"
+                    lines: 800u64
+                    definition_count: 40u64
+                    import_fan_in: 20u64
+                    is_dispatch_hub: true
+                    commit_touches: 30u64
+                    co_mod_density: 10.0
+                }
+                ContentionRecordInput {
+                    path: "src/mid.py"
+                    lines: 400u64
+                    definition_count: 20u64
+                    import_fan_in: 10u64
+                    is_dispatch_hub: false
+                    commit_touches: 15u64
+                    co_mod_density: 5.0
+                }
+                ContentionRecordInput {
+                    path: "src/tiny.py"
+                    lines: 10u64
+                    definition_count: 1u64
+                    import_fan_in: 0u64
+                    is_dispatch_hub: false
+                    commit_touches: 0u64
+                    co_mod_density: 0.0
+                }
+            ]
+            top_n: 2u64
+        })
+        assert(resp.ok)
+        assert(resp.scores.len() == 4)
+        assert(resp.top_paths.len() == 2)
+        assert(resp.top_paths[0] == "src/high.py")
+        assert(resp.top_paths[1] == "src/mid.py")
+        assert(resp.scores[1].contention_score > resp.scores[2].contention_score)
+        assert(resp.scores[2].contention_score > resp.scores[0].contention_score)
+    }
+}

@@ -700,6 +700,7 @@ def send_conversation_message(
     *,
     timeout: float = 5.0,
     inbox_dir: pathlib.Path | str | None = None,
+    ops_dir: pathlib.Path | str | None = None,
     allow_file_inbox: bool = True,
 ) -> dict[str, Any]:
     """Send a single message to an active conversation via ConversationService.
@@ -722,13 +723,16 @@ def send_conversation_message(
         raise ValueError("message text must be a non-empty string.")
     _warn_non_uuid_cid(clean_cid, context="send_conversation_message")
     try:
+        call_kwargs: dict[str, Any] = {"timeout": timeout}
+        if ops_dir is not None:
+            call_kwargs["ops_dir"] = ops_dir
         resp = ob.call_cs(
             "SendMessage",
             {
                 "conversationId": clean_cid,
                 "message": [{"text": str(text)}],
             },
-            timeout=timeout,
+            **call_kwargs,
         )
     except Exception as exc:
         err_text = str(exc)

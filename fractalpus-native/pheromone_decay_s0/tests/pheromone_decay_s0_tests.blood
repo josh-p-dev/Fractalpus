@@ -1,0 +1,28 @@
+namespace pheromone_decay_s0
+
+fn test_pheromone_decay_s0_cli_entrypoint() {
+    let args_health: Vec<str> = ["health"]
+    let code_health = provide { std.sys.Stdio.Capture } {
+        run_cli_args(args_health.view_of())
+    }
+    assert(code_health == 0u8)
+
+    let payload = "{\"entries\":[{\"id\":\"sig-1\",\"weight\":1.0,\"age_s\":60.0,\"half_life_s\":60.0,\"floor_threshold\":0.1,\"kind\":\"attract\"}]}"
+    let args_eval: Vec<str> = ["eval", payload]
+    let code_eval = provide { std.sys.Stdio.Capture } {
+        run_cli_args(args_eval.view_of())
+    }
+    assert(code_eval == 0u8)
+}
+
+test "pheromone_decay_s0_cli_entrypoint_smoke" {
+    test_pheromone_decay_s0_cli_entrypoint()
+}
+
+test "pheromone_decay_s0_unknown_command" {
+    let args: Vec<str> = ["bogus-cmd"]
+    let code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(args.view_of())
+    }
+    assert(code == 2u8)
+}

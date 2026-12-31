@@ -185,7 +185,7 @@ priv fn read_stdin_text() -> str needs { std.sys.Stdio } {
     }
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
     if args.len() == 0u64 {
         let receipt = HealthReceipt {
             ok: true,
@@ -199,7 +199,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     }
 
     let cmd = args[0u64].trim()
-    if cmd == "health" {
+    if cmd == "health" || cmd == "--version" {
         let receipt = HealthReceipt {
             ok: true,
             package: "pheromone_decay_s0",
@@ -225,6 +225,10 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     let err = make_error_receipt("unknown_command")
     write_stdout_line(std.json.encode(err))
     2u8
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    run_cli_args(args.view_of())
 }
 
 pub fn main() -> u8 {

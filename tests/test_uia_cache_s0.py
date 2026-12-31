@@ -127,3 +127,22 @@ def test_cli_version_and_health(capsys) -> None:
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert "binary_found" in payload
+
+
+def test_live_entrypoint_wiring() -> None:
+    import fractalpus.mcp_server.tools as mcp_tools
+    from fractalpus.world_fabric.freshness_decay import validate_uia_cache_entry
+
+    assert mcp_tools is not None
+    res = validate_uia_cache_entry(
+        "hwnd-live-1",
+        "tree-hash-1",
+        "tree-hash-1",
+        age_ms=50,
+        ttl_ms=5000,
+    )
+    assert res["ok"] is True
+    assert res["verdict"] == "hit"
+    assert res["is_fresh"] is True
+    assert res["cache_key"] == "hwnd-live-1|tree-hash-1"
+

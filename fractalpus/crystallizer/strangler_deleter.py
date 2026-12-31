@@ -119,7 +119,10 @@ def _evaluate_candidate(
         oracle is not None
         and oracle.passed
         and oracle.canonical_equivalence
+        and len(oracle.mismatches) == 0
+        and oracle.exact_matches == oracle.total_vectors
         and oracle.total_vectors >= MIN_VECTORS_FLOOR
+        and math.isfinite(oracle.e_value)
         and oracle.e_value >= effective_threshold
         and oracle.perturbation_consequential
     )
@@ -134,11 +137,13 @@ def _evaluate_candidate(
         return "invoked_zero_without_proven_replacement"
     if oracle is None:
         return "missing_differential_oracle_report"
-    if not oracle.canonical_equivalence:
+    if not oracle.canonical_equivalence or len(oracle.mismatches) != 0:
         return "canonical_equivalence_failed"
     if oracle.total_vectors < MIN_VECTORS_FLOOR:
         return "insufficient_oracle_vectors"
-    if not (oracle.e_value >= effective_threshold):
+    if oracle.exact_matches != oracle.total_vectors:
+        return "exact_match_count_mismatch"
+    if not math.isfinite(oracle.e_value) or not (oracle.e_value >= effective_threshold):
         return "e_value_below_threshold"
     if not oracle.perturbation_consequential:
         return "perturbation_gate_failed"
@@ -503,6 +508,22 @@ def restore_from_rollback_receipt(
     repo_root: Path | str,
 ) -> tuple[str, ...]:
     """Restore retired Python modules from a verified :class:`StranglerRollbackReceipt`."""
+    if receipt.status != "deleted":
+        raise ValueError(
+            f"Cannot restore from non-deleted receipt status: {receipt.status!r}"
+        )
+    expected_rollback_sha256 = _compute_rollback_sha256(
+        receipt.status,
+        receipt.manifest_sha256,
+        receipt.retired_modules,
+        receipt.blocked_paths,
+    )
+    if receipt.rollback_sha256 != expected_rollback_sha256:
+        raise ValueError(
+            f"Rollback receipt digest mismatch: "
+            f"expected {expected_rollback_sha256}, got {receipt.rollback_sha256}"
+        )
+
     root = Path(repo_root).resolve()
     restored: list[str] = []
 

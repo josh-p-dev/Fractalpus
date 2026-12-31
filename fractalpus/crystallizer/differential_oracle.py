@@ -166,7 +166,15 @@ def verify_oracle_receipt(report: DifferentialOracleReport) -> tuple[bool, str]:
         return (False, "canonical_equivalence_failed")
     if report.total_vectors < MIN_VECTORS_FLOOR:
         return (False, "insufficient_oracle_vectors")
-    if report.e_value_passed is not True or report.e_value < MIN_E_VALUE_FLOOR:
+    if report.exact_matches != report.total_vectors:
+        return (False, "exact_match_count_mismatch")
+    if (
+        report.e_value_passed is not True
+        or not math.isfinite(report.e_value)
+        or not math.isfinite(report.e_value_threshold)
+        or report.e_value < MIN_E_VALUE_FLOOR
+        or report.e_value < report.e_value_threshold
+    ):
         return (False, "e_value_below_threshold")
     if report.perturbation_consequential is not True:
         return (False, "perturbation_gate_failed")
@@ -207,6 +215,63 @@ def _normalize_for_canonical_json(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_normalize_for_canonical_json(item) for item in value]
     return value
+
+
+def _find_non_finite_float(
+    value: Any,
+    path: str = "$",
+    _seen: set[int] | None = None,
+) -> str | None:
+    """Return a path descriptor if *value* contains NaN, +Inf, or -Inf."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return f"{path}:nan"
+        if math.isinf(value):
+            return f"{path}:{'+inf' if value > 0 else '-inf'}"
+        return None
+    if isinstance(value, (bool, int, str, bytes, type(None))):
+        return None
+    if _seen is None:
+        _seen = set()
+    obj_id = id(value)
+    if obj_id in _seen:
+        return None
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        _seen.add(obj_id)
+        try:
+            for field in dataclasses.fields(value):
+                found = _find_non_finite_float(
+                    getattr(value, field.name), f"{path}.{field.name}", _seen
+                )
+                if found is not None:
+                    return found
+        finally:
+            _seen.discard(obj_id)
+        return None
+    if isinstance(value, Mapping):
+        _seen.add(obj_id)
+        try:
+            for k, v in value.items():
+                found_k = _find_non_finite_float(k, f"{path}.<key>", _seen)
+                if found_k is not None:
+                    return found_k
+                found_v = _find_non_finite_float(v, f"{path}.{k!s}", _seen)
+                if found_v is not None:
+                    return found_v
+        finally:
+            _seen.discard(obj_id)
+        return None
+    if isinstance(value, (list, tuple, set, frozenset)):
+        _seen.add(obj_id)
+        try:
+            for idx, item in enumerate(value):
+                found = _find_non_finite_float(item, f"{path}[{idx}]", _seen)
+                if found is not None:
+                    return found
+        finally:
+            _seen.discard(obj_id)
+        return None
+    return None
 
 
 def canonical_json_bytes(value: Any) -> str:
@@ -552,10 +617,24 @@ def run_differential_oracle(
                 )
             )
         else:
-            legacy_canon = canonical_json_bytes(legacy_out)
-            cand_canon = canonical_json_bytes(cand_out)
+            legacy_non_finite = _find_non_finite_float(legacy_out)
+            cand_non_finite = _find_non_finite_float(cand_out)
+            legacy_canon = (
+                f"<NON_FINITE:{legacy_non_finite}>"
+                if legacy_non_finite is not None
+                else canonical_json_bytes(legacy_out)
+            )
+            cand_canon = (
+                f"<NON_FINITE:{cand_non_finite}>"
+                if cand_non_finite is not None
+                else canonical_json_bytes(cand_out)
+            )
 
-            if legacy_canon == cand_canon:
+            if (
+                legacy_non_finite is None
+                and cand_non_finite is None
+                and legacy_canon == cand_canon
+            ):
                 exact_matches += 1
             else:
                 mismatches.append(
@@ -575,7 +654,11 @@ def run_differential_oracle(
     ep = SymmetricEProcess(alpha=alpha, p1=0.75)
     ep.update(wins=exact_matches, losses=len(mismatches))
     e_value = float(ep.promotion_e_value)
-    e_value_passed = (e_value >= threshold_f) and (e_value >= MIN_E_VALUE_FLOOR)
+    e_value_passed = (
+        math.isfinite(e_value)
+        and (e_value >= threshold_f)
+        and (e_value >= MIN_E_VALUE_FLOOR)
+    )
 
     subject: SubjectFn = (
         perturbation_subject

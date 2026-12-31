@@ -152,6 +152,7 @@ _ANTI_CRAWLER_TOOLS: frozenset[str] = frozenset({
 
 _TOPOLOGY_TOOLS: frozenset[str] = frozenset({
     "schedule",
+    "send_message",
     "edit_file",
     "write_file",
     "replace_file_content",

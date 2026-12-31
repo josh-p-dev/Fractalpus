@@ -475,9 +475,9 @@ _FORBIDDEN_PATH_PATTERNS: tuple[str, ...] = (
     "*/secrets/*",
     "*credentials*.json",
     ".ops/captures/*",
-    "*.cul-capture.*",
-    "*.cul-capture.png",
-    "*.cul-capture.mp4",
+    "*.gh-capture.*",
+    "*.gh-capture.png",
+    "*.gh-capture.mp4",
     ".netrc",
     "*.aws/credentials",
 )
@@ -509,7 +509,7 @@ def _is_pure_file_deletion(chunk: DiffFileChunk) -> bool:
 
 
 _FORBIDDEN_PATH_RE = re.compile(
-    r"""(?i)(?:(?:open|Path|read_text|read_bytes|load|loads)\s*\([^)]*|/\s*["'][^"']*)(?:\.env(?:\.[A-Za-z0-9._-]+)?\b|\.aws[/\\]credentials|\.ssh[/\\]id_rsa|id_ed25519|secrets\.json|secrets[/\\]|credentials\.json|\.netrc|\.pem\b|\.key\b|\.ops[/\\]captures[/\\]|\.cul-capture\.)"""
+    r"""(?i)(?:(?:open|Path|read_text|read_bytes|load|loads)\s*\([^)]*|/\s*["'][^"']*)(?:\.env(?:\.[A-Za-z0-9._-]+)?\b|\.aws[/\\]credentials|\.ssh[/\\]id_rsa|id_ed25519|secrets\.json|secrets[/\\]|credentials\.json|\.netrc|\.pem\b|\.key\b|\.ops[/\\]captures[/\\]|\.gh-capture\.)"""
 )
 _UNSAFE_EXEC_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (

@@ -18,7 +18,7 @@ use crate::perception::snapshot::{PerceptionError, Rect};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-/// Serializes env-sensitive tests and clears `FRACTALPUS_CUL_KILL_SWITCH`
+/// Serializes env-sensitive tests and clears `FRACTALPUS_GHOST_HANDS_KILL_SWITCH`
 /// for the duration of the guard, restoring the previous value on drop.
 struct KillSwitchEnvGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -28,8 +28,8 @@ struct KillSwitchEnvGuard {
 impl KillSwitchEnvGuard {
     fn clear() -> Self {
         let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_kill_switch = std::env::var("FRACTALPUS_CUL_KILL_SWITCH").ok();
-        std::env::remove_var("FRACTALPUS_CUL_KILL_SWITCH");
+        let prev_kill_switch = std::env::var("FRACTALPUS_GHOST_HANDS_KILL_SWITCH").ok();
+        std::env::remove_var("FRACTALPUS_GHOST_HANDS_KILL_SWITCH");
         Self {
             _lock: lock,
             prev_kill_switch,
@@ -40,8 +40,8 @@ impl KillSwitchEnvGuard {
 impl Drop for KillSwitchEnvGuard {
     fn drop(&mut self) {
         match &self.prev_kill_switch {
-            Some(v) => std::env::set_var("FRACTALPUS_CUL_KILL_SWITCH", v),
-            None => std::env::remove_var("FRACTALPUS_CUL_KILL_SWITCH"),
+            Some(v) => std::env::set_var("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", v),
+            None => std::env::remove_var("FRACTALPUS_GHOST_HANDS_KILL_SWITCH"),
         }
     }
 }

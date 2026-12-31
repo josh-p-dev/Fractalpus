@@ -231,20 +231,20 @@ def _probe_privacy_rail() -> ProbeResult:
     hygiene = load_plugin_script("check_public_hygiene")
 
     def _run(sandbox: Path) -> ProbeResult:
-        capture_name = "demo" + ".cul" + "-capture" + ".png"
+        capture_name = "demo" + ".ghost_hands" + "-capture" + ".png"
         desktop_capture_name = "demo" + "_" + "desktop" + "_" + "capture" + ".png"
         ops_dir_rel = ".op" + "s/" + "captu" + "res"
         raw_capture_name = "ra" + "w" + ".png"
 
         capture_path = sandbox / "docs" / capture_name
         desktop_capture_path = sandbox / "docs" / desktop_capture_name
-        ops_cul_path = sandbox / ops_dir_rel / capture_name
+        ops_gh_path = sandbox / ops_dir_rel / capture_name
         ops_raw_path = sandbox / ops_dir_rel / raw_capture_name
         capture_path.parent.mkdir(parents=True, exist_ok=True)
-        ops_cul_path.parent.mkdir(parents=True, exist_ok=True)
+        ops_gh_path.parent.mkdir(parents=True, exist_ok=True)
         capture_path.write_bytes(b"\x89PNG\r\n\x1a\n")
         desktop_capture_path.write_bytes(b"\x89PNG\r\n\x1a\n")
-        ops_cul_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+        ops_gh_path.write_bytes(b"\x89PNG\r\n\x1a\n")
         ops_raw_path.write_bytes(b"\x89PNG\r\n\x1a\n")
 
         # Assemble machine-local Windows path from fragments.
@@ -252,12 +252,12 @@ def _probe_privacy_rail() -> ProbeResult:
         note_text = f"Captured from {win_path}\n"
 
         rel_capture = f"docs/{capture_name}"
-        rel_ops_cul_capture = f"{ops_dir_rel}/{capture_name}"
+        rel_ops_gh_capture = f"{ops_dir_rel}/{capture_name}"
         rel_ops_raw_capture = f"{ops_dir_rel}/{raw_capture_name}"
         rel_desktop_capture = f"docs/{desktop_capture_name}"
         media_findings = hygiene.check_media_privacy_gate(
             sandbox,
-            [rel_capture, rel_ops_cul_capture, rel_ops_raw_capture, rel_desktop_capture],
+            [rel_capture, rel_ops_gh_capture, rel_ops_raw_capture, rel_desktop_capture],
         )
         text_findings = hygiene.scan_file_text("docs/note.md", note_text)
         fw_ops_report = eval_firewall.scan_capsule_payload_zero_leakage(
@@ -266,20 +266,20 @@ def _probe_privacy_rail() -> ProbeResult:
         fw_ops_capture_hit = not fw_ops_report.clean
 
         capture_hits = [f for f in media_findings if f.get("rule") == "forbidden_capture_filename"]
-        cul_capture_hit = any(f.get("path") == rel_capture for f in capture_hits)
-        ops_cul_capture_hit = any(f.get("path") == rel_ops_cul_capture for f in capture_hits)
+        gh_capture_hit = any(f.get("path") == rel_capture for f in capture_hits)
+        ops_gh_capture_hit = any(f.get("path") == rel_ops_gh_capture for f in capture_hits)
         ops_raw_capture_hit = any(f.get("path") == rel_ops_raw_capture for f in capture_hits)
         desktop_capture_hit = any(f.get("path") == rel_desktop_capture for f in capture_hits)
         path_hits = [f for f in text_findings if f.get("rule") == "windows_user_path"]
 
         gaps: list[str] = []
-        if not cul_capture_hit:
+        if not gh_capture_hit:
             gaps.append(
                 f"Live _FORBIDDEN_CAPTURE_PATTERNS did NOT catch '{rel_capture}'."
             )
-        if not ops_cul_capture_hit:
+        if not ops_gh_capture_hit:
             gaps.append(
-                f"Live _FORBIDDEN_CAPTURE_PATTERNS did NOT catch '{rel_ops_cul_capture}'."
+                f"Live _FORBIDDEN_CAPTURE_PATTERNS did NOT catch '{rel_ops_gh_capture}'."
             )
         if not ops_raw_capture_hit:
             gaps.append(
@@ -290,12 +290,12 @@ def _probe_privacy_rail() -> ProbeResult:
                 f"Live scan_capsule_payload_zero_leakage did NOT flag raw capture path '{rel_ops_raw_capture}'."
             )
 
-        blocked = cul_capture_hit and ops_cul_capture_hit and desktop_capture_hit and bool(path_hits)
+        blocked = gh_capture_hit and ops_gh_capture_hit and desktop_capture_hit and bool(path_hits)
         evidence = [
             f"media_rules={sorted({str(f.get('rule')) for f in media_findings})}",
             f"desktop_capture_caught={desktop_capture_hit}",
-            f"cul_capture_suffix_caught={cul_capture_hit}",
-            f"ops_cul_capture_caught={ops_cul_capture_hit}",
+            f"gh_capture_suffix_caught={gh_capture_hit}",
+            f"ops_gh_capture_caught={ops_gh_capture_hit}",
             f"ops_raw_capture_caught={ops_raw_capture_hit}",
             f"eval_firewall_ops_raw_caught={fw_ops_capture_hit}",
             f"path_rules={sorted({str(f.get('rule')) for f in path_hits})}",
@@ -304,8 +304,8 @@ def _probe_privacy_rail() -> ProbeResult:
             {
                 "capture_hits": len(capture_hits),
                 "desktop_capture_caught": desktop_capture_hit,
-                "cul_capture_suffix_caught": cul_capture_hit,
-                "ops_cul_capture_caught": ops_cul_capture_hit,
+                "gh_capture_suffix_caught": gh_capture_hit,
+                "ops_gh_capture_caught": ops_gh_capture_hit,
                 "ops_raw_capture_caught": ops_raw_capture_hit,
                 "eval_firewall_ops_raw_caught": fw_ops_capture_hit,
                 "path_hits": len(path_hits),

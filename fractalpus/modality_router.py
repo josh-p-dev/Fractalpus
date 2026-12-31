@@ -51,14 +51,14 @@ class ModalityTier(str, Enum):
 
     CLI_API = "cli_api"
     BROWSER_DOM_UIA = "browser_dom_uia"
-    CUL_DIRTY_TILE_VISION = "cul_dirty_tile_vision"
+    GH_DIRTY_TILE_VISION = "gh_dirty_tile_vision"
     SYSTEM2_LLM = "system2_llm"
 
 
 DEFAULT_MODALITY_ORDER: tuple[ModalityTier, ...] = (
     ModalityTier.CLI_API,
     ModalityTier.BROWSER_DOM_UIA,
-    ModalityTier.CUL_DIRTY_TILE_VISION,
+    ModalityTier.GH_DIRTY_TILE_VISION,
     ModalityTier.SYSTEM2_LLM,
 )
 
@@ -98,7 +98,7 @@ DEFAULT_MODALITY_BUDGETS: dict[ModalityTier, ModalityBudget] = {
     ModalityTier.BROWSER_DOM_UIA: ModalityBudget(
         max_latency_ms=50.0, max_cost_units=10.0
     ),
-    ModalityTier.CUL_DIRTY_TILE_VISION: ModalityBudget(
+    ModalityTier.GH_DIRTY_TILE_VISION: ModalityBudget(
         max_latency_ms=250.0, max_cost_units=50.0
     ),
     ModalityTier.SYSTEM2_LLM: ModalityBudget(

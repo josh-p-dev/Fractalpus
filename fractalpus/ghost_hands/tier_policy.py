@@ -49,7 +49,7 @@ class SsrfBlockedError(BlockedOriginError):
     code: str = "ssrf_blocked"
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     *,
     action: str,
     consumer_id: str,
@@ -91,7 +91,7 @@ def _emit_cul_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -105,7 +105,7 @@ def _emit_cul_decision_effect(
 
 
 class ActionTier(str, Enum):
-    """Execution authorization tier for CUL actions."""
+    """Execution authorization tier for Ghost Hands actions."""
 
     TIER_A_AUTONOMOUS = "TIER_A"
     TIER_B_HUMAN_CONFIRM = "TIER_B"
@@ -300,7 +300,7 @@ def fence_web_content_with_telemetry(
         telemetry = base_telemetry
     fenced_text = fence_untrusted_web_content(payload, source_url=url_str)
     clean_url = _sanitize_source_url(url_str)
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="fence_web_content",
         consumer_id="fractalpus.ghost_hands.tier_policy.FencedWebContent",
         activation_mechanism="fence_web_content_with_telemetry",
@@ -516,7 +516,7 @@ def validate_unauthenticated_headers(
         *,
         cause: BaseException | None = None,
     ) -> None:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="validate_unauthenticated_headers",
             consumer_id="fractalpus.ghost_hands.headless_browse",
             activation_mechanism="validate_unauthenticated_headers",
@@ -563,7 +563,7 @@ def validate_unauthenticated_headers(
         try:
             _reject_credential_parameters(parts.query, parts.fragment)
         except AuthCredentialRejectedError:
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="validate_unauthenticated_headers",
                 consumer_id="fractalpus.ghost_hands.headless_browse",
                 activation_mechanism="validate_unauthenticated_headers",
@@ -599,7 +599,7 @@ def validate_unauthenticated_headers(
                         "forbidden_header_value",
                     )
             clean_headers[name] = value
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="validate_unauthenticated_headers",
         consumer_id="fractalpus.ghost_hands.headless_browse",
         activation_mechanism="validate_unauthenticated_headers",
@@ -702,7 +702,7 @@ def validate_headless_browse_url(
         *,
         cause: BaseException | None = None,
     ) -> None:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="validate_headless_browse_url",
             consumer_id="fractalpus.ghost_hands.headless_browse",
             activation_mechanism="validate_headless_browse_url",
@@ -765,7 +765,7 @@ def validate_headless_browse_url(
     try:
         _reject_credential_parameters(parts.query, parts.fragment)
     except AuthCredentialRejectedError:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="validate_headless_browse_url",
             consumer_id="fractalpus.ghost_hands.headless_browse",
             activation_mechanism="validate_headless_browse_url",
@@ -866,7 +866,7 @@ def validate_headless_browse_url(
             try:
                 loopback_grant.consume(host, port)
             except PermissionDeniedError:
-                _emit_cul_decision_effect(
+                _emit_ghost_hands_decision_effect(
                     action="validate_headless_browse_url",
                     consumer_id="fractalpus.ghost_hands.headless_browse",
                     activation_mechanism="validate_headless_browse_url",
@@ -883,7 +883,7 @@ def validate_headless_browse_url(
                     },
                 )
                 raise
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="validate_headless_browse_url",
                 consumer_id="fractalpus.ghost_hands.headless_browse",
                 activation_mechanism="validate_headless_browse_url",
@@ -918,7 +918,7 @@ def validate_headless_browse_url(
                 "non_public_ip",
             )
 
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="validate_headless_browse_url",
         consumer_id="fractalpus.ghost_hands.headless_browse",
         activation_mechanism="validate_headless_browse_url",
@@ -1459,7 +1459,7 @@ class TierPolicy:
                 self._counts["tier_a_allowed"] += 1
             else:
                 self._counts["tier_b_paused"] += 1
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="evaluate_policy",
             consumer_id="fractalpus.ghost_hands.tier_policy.TierPolicy.enforce",
             activation_mechanism="TierPolicy._record_decision",
@@ -1558,7 +1558,7 @@ class TierPolicy:
                     tier=ActionTier.BLOCKED.value,
                     allowed=False,
                     requires_human_handoff=True,
-                    reason=f"CUL kill-switch engaged at {self.kill_switch_path.name}",
+                    reason=f"Ghost Hands kill-switch engaged at {self.kill_switch_path.name}",
                     rule_id="KILL_SWITCH_ENGAGED",
                     action=action_str,
                     target=target_str,

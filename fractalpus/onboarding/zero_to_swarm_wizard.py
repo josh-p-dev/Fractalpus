@@ -69,7 +69,7 @@ _DEFAULT_OPS_GITIGNORE = """# Runtime captures, secrets, and ephemeral local sta
 .env.*
 secrets.json
 captures/
-*.cul-capture.*
+*.gh-capture.*
 *.log
 *.lock
 *.tmp

@@ -27,7 +27,7 @@ from fractalpus.ghost_hands.jev_vision_pyramid import (
     load_png_rgb,
 )
 from fractalpus.ghost_hands.native_bridge import NativeBridge, normalize_origin
-from fractalpus.ghost_hands.native_probe import probe_rust_dxgi_cul
+from fractalpus.ghost_hands.native_probe import probe_rust_dxgi_ghost_hands
 from fractalpus.ghost_hands.privacy_rail import (
     PrivatePathViolationError,
     validate_private_output_dir,
@@ -121,7 +121,7 @@ from fractalpus.ghost_hands.visual_cells.effects import (
     _DEFAULT_ALLOWED_ORIGINS,
     _assert_kill_switch_clear,
     _emit_ab_diff_decision_effect,
-    _emit_cul_decision_effect,
+    _emit_ghost_hands_decision_effect,
     _emit_visual_decision_effect,
     _verify_zero_stealth_consent,
 )

@@ -352,7 +352,7 @@ def _extract_generic_skill_overrides(skill: str, prompt: str, matched: list[str]
         elif re.search(r"\btrack\s+main\b", lower):
             overrides["upgrade_source"] = "track_main"
             matched.append("upgrade_source=track_main")
-    elif skill == "cul" and re.search(r"\bbrowser[- ]only\b", lower):
+    elif skill == "ghost_hands" and re.search(r"\bbrowser[- ]only\b", lower):
         overrides["desktop_isolation"] = "browser_only"
         matched.append("desktop_isolation=browser_only")
 

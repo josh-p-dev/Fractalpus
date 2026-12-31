@@ -60,8 +60,8 @@ _FORBIDDEN_FILE_PATTERNS: tuple[str, ...] = (
     ".env",
     ".env.*",
     "secrets.json",
-    "*.cul-capture.png",
-    "*.cul-capture.mp4",
+    "*.gh-capture.png",
+    "*.gh-capture.mp4",
 )
 
 _SECRET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (

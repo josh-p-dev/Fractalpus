@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from fractalpus.ghost_hands.hdesk_barrier import (
         ForegroundFocusGuard,
-        OrphanHwndHdeskReaper,
+        OrphanHwndHdeskSweeper,
         OrphanReapReport,
     )
 
@@ -177,7 +177,7 @@ class HardwareSeatBroker:
         self._world_state: dict[str, WorldStateEntry] = {}
         self._revision = 0
         self._dispatch_log: list[dict[str, Any]] = []
-        self._reaper: OrphanHwndHdeskReaper | None = None
+        self._reaper: OrphanHwndHdeskSweeper | None = None
         self._state_path = Path(state_path) if state_path is not None else None
         if self._state_path is not None and self._state_path.exists():
             self._load_state_locked()
@@ -294,7 +294,7 @@ class HardwareSeatBroker:
     def reap_leaked_seats(
         self,
         *,
-        reaper: OrphanHwndHdeskReaper | None = None,
+        reaper: OrphanHwndHdeskSweeper | None = None,
         stale_ttl_ms: float | None = None,
         now_ms: int | None = None,
         pid_liveness_probe: Callable[[int], bool] | None = None,
@@ -303,20 +303,20 @@ class HardwareSeatBroker:
     ) -> SeatReapReport:
         """Sweep leaked or abandoned seat leases, reap orphaned OS resources, and reclaim seats."""
         from fractalpus.ghost_hands.hdesk_barrier import (
-            OrphanHwndHdeskReaper,
+            OrphanHwndHdeskSweeper,
             OrphanWindowRecord,
         )
 
         if reaper is not None:
             active_reaper = reaper
         elif pid_liveness_probe is not None or focus_guard is not None:
-            active_reaper = OrphanHwndHdeskReaper(
+            active_reaper = OrphanHwndHdeskSweeper(
                 pid_liveness_probe=pid_liveness_probe,
                 focus_guard=focus_guard,
             )
         else:
             if self._reaper is None:
-                self._reaper = OrphanHwndHdeskReaper()
+                self._reaper = OrphanHwndHdeskSweeper()
             active_reaper = self._reaper
 
         probe = pid_liveness_probe or active_reaper._pid_liveness_probe

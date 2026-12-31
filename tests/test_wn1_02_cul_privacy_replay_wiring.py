@@ -329,12 +329,12 @@ def test_lane_a_native_probe_wiring(ops_dir: Path, tmp_path: Path) -> None:
     skip_ops.mkdir(parents=True, exist_ok=True)
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("FRACTALPUS_OPS_DIR", str(skip_ops))
-        dxgi = native_probe.probe_rust_dxgi_cul(skip_cul_bin=True)
+        dxgi = native_probe.probe_rust_dxgi_ghost_hands(skip_ghost_hands_bin=True)
     assert dxgi.get("available") is False
     _assert_invoked_only(
-        _events_for(skip_ops, organ, "probe_rust_dxgi_cul"),
+        _events_for(skip_ops, organ, "probe_rust_dxgi_ghost_hands"),
         organ_id=organ,
-        action="probe_rust_dxgi_cul",
+        action="probe_rust_dxgi_ghost_hands",
     )
 
 

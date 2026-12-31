@@ -1,7 +1,7 @@
 """Ghost Hands dogfood chaos probes (opaque-black detection, focus/clipboard,
-UIA timeout/fallback, culd crash recovery, and foreground copilot preemption).
+UIA timeout/fallback, daemon crash recovery, and foreground copilot preemption).
 
-Pure Python 3.10+ stdlib module. Uses ``fractalpus.ghost_hands.culd_client.CuldClient``
+Pure Python 3.10+ stdlib module. Uses ``fractalpus.ghost_hands.daemon_client.DaemonClient``
 and ``fractalpus.ghost_hands.autonomic_bootstrap.evaluate_hands_policy``.
 """
 
@@ -18,7 +18,7 @@ import uuid
 from typing import Any
 
 from fractalpus.ghost_hands.autonomic_bootstrap import evaluate_hands_policy
-from fractalpus.ghost_hands.culd_client import CuldClient
+from fractalpus.ghost_hands.daemon_client import DaemonClient
 
 _ORGAN_ID = "fractalpus.ghost_hands.dogfood_chaos_probes"
 _DEFAULT_CONSUMER_ID = "fractalpus.ghost_hands.dogfood_native_gui"
@@ -66,7 +66,7 @@ def _emit_organ_decision_effect(
     try:
         return record_organ_activation(
             _ORGAN_ID,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -546,15 +546,15 @@ def _list_desktops() -> set[str]:
     return desktops
 
 
-def _spawn_and_ping_culd(culd_exe: str, pipe_name: str) -> tuple[subprocess.Popen[Any] | None, bool, str | None]:
+def _spawn_and_ping_daemon(daemon_exe: str, pipe_name: str) -> tuple[subprocess.Popen[Any] | None, bool, str | None]:
     env = os.environ.copy()
-    env["FRACTALPUS_CULD_PIPE"] = pipe_name
+    env["FRACTALPUS_DAEMON_PIPE"] = pipe_name
     try:
         popen_kwargs: dict[str, Any] = {}
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = 0x08000000
         proc = subprocess.Popen(
-            [culd_exe, "--pipe", pipe_name],
+            [daemon_exe, "--pipe", pipe_name],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,
@@ -569,7 +569,7 @@ def _spawn_and_ping_culd(culd_exe: str, pipe_name: str) -> tuple[subprocess.Pope
         if proc.poll() is not None:
             break
         try:
-            with CuldClient(pipe_path=pipe_name) as client:
+            with DaemonClient(pipe_path=pipe_name) as client:
                 ping_ok = bool(client.ping())
             if ping_ok:
                 break
@@ -578,10 +578,10 @@ def _spawn_and_ping_culd(culd_exe: str, pipe_name: str) -> tuple[subprocess.Pope
     return proc, ping_ok, None
 
 
-def probe_culd_crash_recovery(culd_exe: str, kill_switch_path: str) -> dict[str, Any]:
-    """Spawn culd on a unique named pipe, kill its exact PID, verify cleanup, and respawn."""
-    pipe_1 = r"\\.\pipe\fractalpus-culd-chaos-" + uuid.uuid4().hex[:12]
-    pipe_2 = r"\\.\pipe\fractalpus-culd-chaos-" + uuid.uuid4().hex[:12]
+def probe_daemon_crash_recovery(daemon_exe: str, kill_switch_path: str) -> dict[str, Any]:
+    """Spawn daemon on a unique named pipe, kill its exact PID, verify cleanup, and respawn."""
+    pipe_1 = r"\\.\pipe\fractalpus-daemon-chaos-" + uuid.uuid4().hex[:12]
+    pipe_2 = r"\\.\pipe\fractalpus-daemon-chaos-" + uuid.uuid4().hex[:12]
     kill_switch_active = os.path.exists(kill_switch_path)
 
     initial_pid: int | None = None
@@ -598,7 +598,7 @@ def probe_culd_crash_recovery(culd_exe: str, kill_switch_path: str) -> dict[str,
     snap_after = snap_before
 
     try:
-        proc1, initial_ping_ok, err1 = _spawn_and_ping_culd(culd_exe, pipe_1)
+        proc1, initial_ping_ok, err1 = _spawn_and_ping_daemon(daemon_exe, pipe_1)
         if err1:
             error = err1
         if proc1 is not None:
@@ -614,7 +614,7 @@ def probe_culd_crash_recovery(culd_exe: str, kill_switch_path: str) -> dict[str,
             desktops_after_kill = _list_desktops()
             orphan_hdesks = len(desktops_after_kill - desktops_before_spawn)
 
-        proc2, respawn_ping_ok, err2 = _spawn_and_ping_culd(culd_exe, pipe_2)
+        proc2, respawn_ping_ok, err2 = _spawn_and_ping_daemon(daemon_exe, pipe_2)
         if err2 and error is None:
             error = err2
         if proc2 is not None:
@@ -651,12 +651,12 @@ def probe_culd_crash_recovery(culd_exe: str, kill_switch_path: str) -> dict[str,
         and error is None
     )
     _emit_organ_decision_effect(
-        action="probe_culd_crash_recovery",
+        action="probe_daemon_crash_recovery",
         consumer_id=_DEFAULT_CONSUMER_ID,
-        activation_mechanism="fractalpus/ghost_hands/dogfood_chaos_probes.py:probe_culd_crash_recovery",
-        before=f"culd_pid:{initial_pid}",
+        activation_mechanism="fractalpus/ghost_hands/dogfood_chaos_probes.py:probe_daemon_crash_recovery",
+        before=f"daemon_pid:{initial_pid}",
         after=f"respawn_pid:{respawn_pid}:{'ok' if ok else 'failed'}",
-        receipt_id=f"culd_crash:{initial_pid}:{respawn_pid}",
+        receipt_id=f"daemon_crash:{initial_pid}:{respawn_pid}",
         effective=ok,
         crashed=error is not None,
         detail={
@@ -751,7 +751,7 @@ __all__ = [
     "FocusClipboardMonitor",
     "detect_opaque_black_frame",
     "probe_copilot_preemption",
-    "probe_culd_crash_recovery",
+    "probe_daemon_crash_recovery",
     "probe_uia_timeout_and_fallback",
     "run_opaque_black_synthetic_probe",
 ]

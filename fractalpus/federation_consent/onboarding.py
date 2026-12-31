@@ -55,7 +55,7 @@ def _build_question() -> str:
         "ProofCarryingCapsule research packs, reusable $0 SmartScripts, "
         "distilled engineering scars, and #release compatibility alerts "
         "across repos on your machine — with fail-closed secret, API token, "
-        "local-username, and private-capture (*.cul-capture.*) blocking.\n"
+        "local-username, and private-capture (*.gh-capture.*) blocking.\n"
         "How it helps: compounds engineering intelligence across this project "
         "and your other local repos without manual copy-pasting."
     )
@@ -88,7 +88,7 @@ def _build_directive_text(
         "compatibility alerts across projects on this machine.\n"
         f"{capsule_note}"
         "- Fail-closed blocking prevents secrets, API tokens, local usernames, "
-        "and private captures (*.cul-capture.*) from ever leaving a repo.\n"
+        "and private captures (*.gh-capture.*) from ever leaving a repo.\n"
         "\n"
         "How it benefits this project & your other projects:\n"
         "- Compounds intelligence across every repo you build without manual "

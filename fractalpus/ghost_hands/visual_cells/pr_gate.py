@@ -8,13 +8,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fractalpus.ghost_hands.native_probe import probe_rust_dxgi_cul
+from fractalpus.ghost_hands.native_probe import probe_rust_dxgi_ghost_hands
 from fractalpus.ghost_hands.visual_cells.capture_paths import (
     validate_private_capture_path,
 )
 from fractalpus.ghost_hands.visual_cells.effects import (
     _assert_kill_switch_clear,
-    _emit_cul_decision_effect,
+    _emit_ghost_hands_decision_effect,
     _verify_zero_stealth_consent,
 )
 from fractalpus.ghost_hands.visual_cells.image_decode import (
@@ -83,7 +83,7 @@ class VisualPrGate:
                     timestamp_utc=datetime.now(timezone.utc).isoformat(),
                 )
                 receipt.markdown_table = self.format_pr_markdown(receipt)
-                _emit_cul_decision_effect(
+                _emit_ghost_hands_decision_effect(
                     action="run_visual_pr_gate",
                     consumer_id="fractalpus.ghost_hands.visual_pr_gate.run_visual_pr_gate",
                     activation_mechanism="VisualPrGate.verify_pair",
@@ -114,7 +114,7 @@ class VisualPrGate:
                         timestamp_utc=datetime.now(timezone.utc).isoformat(),
                     )
                     receipt.markdown_table = self.format_pr_markdown(receipt)
-                    _emit_cul_decision_effect(
+                    _emit_ghost_hands_decision_effect(
                         action="run_visual_pr_gate",
                         consumer_id="fractalpus.ghost_hands.visual_pr_gate.run_visual_pr_gate",
                         activation_mechanism="VisualPrGate.verify_pair",
@@ -151,7 +151,7 @@ class VisualPrGate:
                 tier0_findings=tier0_findings,
                 ask_pack_fn=ask_pack_fn,
             )
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="run_visual_pr_gate",
                 consumer_id="fractalpus.ghost_hands.visual_pr_gate.run_visual_pr_gate",
                 activation_mechanism="VisualPrGate.verify_pair",
@@ -163,7 +163,7 @@ class VisualPrGate:
             )
             return receipt
         except Exception as exc:
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="run_visual_pr_gate",
                 consumer_id="fractalpus.ghost_hands.visual_pr_gate.run_visual_pr_gate",
                 activation_mechanism="VisualPrGate.verify_pair",
@@ -234,10 +234,10 @@ class VisualPrGate:
         baseline_png: bytes | str | Path,
         *,
         hwnd: str | None = None,
-        cul_cli_bin: str | Path | None = None,
+        ghost_hands_cli_bin: str | Path | None = None,
         screenshot_out: str | Path | None = None,
     ) -> VisualPrReceipt:
-        """Capture live owned-window frame via Rust DXGI ``cul_cli`` and verify."""
+        """Capture live owned-window frame via Rust DXGI ``ghost_hands_cli`` and verify."""
         _assert_kill_switch_clear(self.config.kill_switch_path)
         consent_ok = _verify_zero_stealth_consent()
         raw_b = _read_raw_bytes(baseline_png)
@@ -261,8 +261,8 @@ class VisualPrGate:
         if screenshot_out is not None:
             screenshot_out = validate_private_capture_path(screenshot_out)
 
-        probe = probe_rust_dxgi_cul(
-            cul_bin_path=cul_cli_bin or self.config.cul_cli_bin,
+        probe = probe_rust_dxgi_ghost_hands(
+            ghost_hands_bin_path=ghost_hands_cli_bin or self.config.ghost_hands_cli_bin,
             hwnd=hwnd or self.config.hwnd,
             screenshot_path=screenshot_out,
         )

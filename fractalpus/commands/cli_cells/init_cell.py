@@ -586,7 +586,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         ln.strip() for ln in existing_gi.splitlines() if ln.strip() and not ln.strip().startswith("#")
     }
     gi_additions: list[str] = []
-    for required_pat in (".env", "*.local.json", "*.cul-capture.png", "*.cul-capture.mp4"):
+    for required_pat in (".env", "*.local.json", "*.gh-capture.png", "*.gh-capture.mp4"):
         if required_pat not in gi_entries and required_pat not in existing_gi:
             gi_additions.append(required_pat)
     if ".ops/" not in existing_gi and ".ops/captures/" not in existing_gi:

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from fractalpus.ghost_hands.desktop_matrix import DesktopTier, InputActionKind, detect_desktop_capabilities
-from fractalpus.ghost_hands.errors import AuthGateError, CulError, KillSwitchError, PermissionDeniedError
+from fractalpus.ghost_hands.errors import AuthGateError, GhostHandsError, KillSwitchError, PermissionDeniedError
 from fractalpus.ghost_hands.gta1_grounding_judge import (
     MonitorDpiGeometry,
     RoiNormMilli,
@@ -255,7 +255,7 @@ def check_kill_switch_fail_closed(kill_switch_path: Path, operation: str) -> Non
             details={"kill_switch_path": str(kill_switch_path), "operation": operation},
         ) from exc
     raise KillSwitchError(
-        f"CUL kill switch is engaged; refusing {operation}",
+        f"Ghost Hands kill switch is engaged; refusing {operation}",
         details={"kill_switch_path": str(kill_switch_path), "operation": operation},
     )
 
@@ -396,7 +396,7 @@ def emit_backend_decision_event(
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
     try:
         record_organ_activation(
-            organ_id, phase=f"cul.backends:{action}", invoked=True, effective=is_effective,
+            organ_id, phase=f"ghost_hands.backends:{action}", invoked=True, effective=is_effective,
             provenance=eff_prov, decision_contract=contract, decision_effect=effect,
             detail={"action": action, **(detail or {})}, ops_dir=eff_ops,
         )
@@ -454,7 +454,7 @@ class WindowsNativePlatformBackend:
         return detect_platform(self._platform_override) == "windows" if self._platform_override is not None else sys.platform == "win32"
 
     def _tool_map(self) -> dict[str, bool]:
-        return {"cul_cli": bool(self._which_fn("cul_cli")), "culd": bool(self._which_fn("culd"))}
+        return {"ghost_hands_cli": bool(self._which_fn("ghost_hands_cli")), "daemon": bool(self._which_fn("daemon"))}
 
     def probe_capabilities(self) -> PlatformCapabilityReport:
         is_win = self._effective_win32()
@@ -469,12 +469,12 @@ class WindowsNativePlatformBackend:
             meta["desktop_capabilities"] = caps.to_dict()
         except Exception as exc:
             notes.append(f"desktop_matrix probe skipped: {exc}")
-        has_bin = tools["cul_cli"] or tools["culd"]
-        if not has_bin and meta.get("desktop_capabilities", {}).get("cul_cli_path") and self._which_fn is shutil.which:
-            tools["cul_cli"] = True
+        has_bin = tools["ghost_hands_cli"] or tools["daemon"]
+        if not has_bin and meta.get("desktop_capabilities", {}).get("ghost_hands_cli_path") and self._which_fn is shutil.which:
+            tools["ghost_hands_cli"] = True
             has_bin = True
         if not has_bin:
-            notes.append("cul_cli/culd binaries not found on PATH")
+            notes.append("ghost_hands_cli/daemon binaries not found on PATH")
         return PlatformCapabilityReport(
             platform=self.platform, backend_name=self.backend_name,
             session_type=self._env.get("SESSIONNAME", "win32_interactive" if is_win else "non_windows"),
@@ -492,7 +492,7 @@ class WindowsNativePlatformBackend:
             platform=self.platform, backend_name=self.backend_name,
             root_name="win32_desktop" if target is None else str(target), nodes=(),
             raw_format="stub", captured_utc=utc_now_iso(),
-            notes=("Windows UIA live tree traversal not wired in pure-Python backend; use cul_cli/culd", f"monitor={geom.monitor_id} scale={geom.dpi_scale}"),
+            notes=("Windows UIA live tree traversal not wired in pure-Python backend; use ghost_hands_cli/daemon", f"monitor={geom.monitor_id} scale={geom.dpi_scale}"),
             metadata={"target": target, "dpi_scale": geom.dpi_scale},
         )
 
@@ -505,17 +505,17 @@ class WindowsNativePlatformBackend:
         disp = display_id or "fractalpus_hdesk_0"
         if norm_tier == DesktopTier.WATCHABLE_OS_DESKTOP.value:
             strategy = "virtual_desktop_ivdm"
-            cmd: tuple[str, ...] = ("cul_cli", "desktop", "create", "--tier", norm_tier, "--name", disp)
+            cmd: tuple[str, ...] = ("ghost_hands_cli", "desktop", "create", "--tier", norm_tier, "--name", disp)
             notes = ("Tier-2 watchable OS desktop planned via IVirtualDesktopManager",)
         else:
             strategy = "hdesk_create_desktop_w"
-            cmd = ("cul_cli", "desktop", "create", "--tier", norm_tier, "--name", disp, "--width", str(width_px), "--height", str(height_px))
-            notes = ("Tier-1 isolated Win32 desktop planned via CreateDesktopW / culd lease",)
+            cmd = ("ghost_hands_cli", "desktop", "create", "--tier", norm_tier, "--name", disp, "--width", str(width_px), "--height", str(height_px))
+            notes = ("Tier-1 isolated Win32 desktop planned via CreateDesktopW / daemon lease",)
         return IsolatedSessionPlan(
             platform=self.platform, backend_name=self.backend_name, tier=norm_tier,
             strategy=strategy, display_id=disp, command=cmd,
             env_overrides={"FRACTALPUS_DESKTOP_ID": disp},
-            available=is_win and (tools["cul_cli"] or tools["culd"]), notes=notes,
+            available=is_win and (tools["ghost_hands_cli"] or tools["daemon"]), notes=notes,
         )
 
     def capture_screen(
@@ -526,7 +526,7 @@ class WindowsNativePlatformBackend:
         validated = validate_capture_output(output_path, repo_root=self._repo_root)
         safe_win_id = validate_capture_window_id(window_id)
         geom = monitor or MonitorDpiGeometry()
-        cmd = ["cul_cli", "capture", "--output", str(validated)] + (["--window-id", str(safe_win_id)] if safe_win_id is not None else [])
+        cmd = ["ghost_hands_cli", "capture", "--output", str(validated)] + (["--window-id", str(safe_win_id)] if safe_win_id is not None else [])
         w_px, h_px = (None, None) if safe_win_id is not None else (geom.width_px, geom.height_px)
         if not execute:
             return CaptureReceipt(
@@ -574,7 +574,7 @@ class WindowsNativePlatformBackend:
                 reason="read-only probe action cannot execute via perform_action; use capture_screen() or inspect_accessibility_tree()",
                 metadata={"read_only_probe": True},
             )
-        cmd = ["cul_cli", "input", action_str]
+        cmd = ["ghost_hands_cli", "input", action_str]
         if target:
             cmd.extend(["--target", target])
         if x is not None and y is not None:
@@ -635,7 +635,7 @@ class WindowsNativePlatformBackend:
         ok = all(checks.values()) and not errors
         live_avail = bool(cap_report is not None and cap_report.available)
         contract, effect = emit_backend_decision_event(
-            action="windows.self_test", consumer_id="cul.backends.self_test_consumer",
+            action="windows.self_test", consumer_id="ghost_hands.backends.self_test_consumer",
             activation_mechanism="WindowsNativePlatformBackend.self_test",
             before="untested", after=f"ok:{ok},available:{live_avail}",
             receipt_id=f"selftest:{self.platform}:{self.backend_name}:{ok}",
@@ -681,7 +681,7 @@ def get_platform_backend(
     else:
         backend = MacOsAxScreenCaptureBackend(**kwargs)
     emit_backend_decision_event(
-        action="get_platform_backend", consumer_id="cul.backends.router_consumer",
+        action="get_platform_backend", consumer_id="ghost_hands.backends.router_consumer",
         activation_mechanism="fractalpus.ghost_hands.backends.get_platform_backend",
         before=f"platform_override:{platform_override}",
         after=f"backend:{backend.platform}:{backend.backend_name}",
@@ -696,7 +696,7 @@ def probe_all_backends(**kwargs: Any) -> dict[str, PlatformCapabilityReport]:
     reports = {plat: get_platform_backend(plat, **kwargs).probe_capabilities() for plat in SUPPORTED_PLATFORMS}
     any_avail = any(r.available for r in reports.values())
     emit_backend_decision_event(
-        action="probe_all_backends", consumer_id="cul.backends.probe_consumer",
+        action="probe_all_backends", consumer_id="ghost_hands.backends.probe_consumer",
         activation_mechanism="fractalpus.ghost_hands.backends.probe_all_backends",
         before="unprobed", after=f"probed:{','.join(sorted(reports))},any_available:{any_avail}",
         receipt_id=f"probe_all:{len(reports)}", effective=False,
@@ -711,7 +711,7 @@ def self_test_all_backends(**kwargs: Any) -> dict[str, BackendSelfTestResult]:
     all_ok = all(item.ok for item in results.values())
     all_avail = all(item.capability_report is not None and item.capability_report.available for item in results.values())
     emit_backend_decision_event(
-        action="self_test_all_backends", consumer_id="cul.backends.self_test_consumer",
+        action="self_test_all_backends", consumer_id="ghost_hands.backends.self_test_consumer",
         activation_mechanism="fractalpus.ghost_hands.backends.self_test_all_backends",
         before="untested", after=f"all_ok:{all_ok},all_available:{all_avail}",
         receipt_id=f"self_test_all:{all_ok}", effective=(all_ok and all_avail),
@@ -726,7 +726,7 @@ from fractalpus.ghost_hands.backends.macos_ax_screencapture import MacOsAxScreen
 
 __all__ = [
     "ORGAN_ID", "SUPPORTED_PLATFORMS", "RunnerFn", "WhichFn",
-    "ActionTier", "AuthGateError", "CulError", "DesktopTier", "InputActionKind",
+    "ActionTier", "AuthGateError", "GhostHandsError", "DesktopTier", "InputActionKind",
     "KillSwitchError", "MonitorDpiGeometry", "PermissionDeniedError", "PolicyDecision",
     "PrivatePathViolationError", "RoiNormMilli", "TierPolicy",
     "SubprocessResult", "PlatformCapabilityReport", "AccessibilityNode",

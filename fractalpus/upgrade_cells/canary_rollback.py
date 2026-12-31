@@ -29,7 +29,7 @@ from fractalpus.upgrade_cells.dirty_install_healer import (
 )
 from fractalpus.upgrade_cells.downstream_auto_upgrade import count_active_shifts
 
-DEFAULT_LEGACY_SKILLS: tuple[str, ...] = ("cul",)
+DEFAULT_LEGACY_SKILLS: tuple[str, ...] = ("ghost_hands",)
 DEFAULT_CANARY_PROBES: tuple[str, ...] = (
     "doctor",
     "cli_version",

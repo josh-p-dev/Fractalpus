@@ -1,4 +1,4 @@
-//! `ghost-hands-cli` — scoped CLI for Fractalpus CUL perception, topology, capture,
+//! `ghost-hands-cli` — scoped CLI for Fractalpus Ghost Hands perception, topology, capture,
 //! semantic probe, kill-switch control, and owned-window operator demo.
 //!
 //! Pure `std` + `fractalpus_ghost_hands` (no external JSON/CLI crates).

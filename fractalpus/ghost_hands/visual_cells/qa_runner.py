@@ -52,7 +52,7 @@ def run_visual_qa(
     out_path: str | Path | None = None,
     db_path: str | Path | None = None,
     trace_path: str | Path | None = None,
-    cul_bin: str | Path | None = None,
+    ghost_hands_bin: str | Path | None = None,
     vision_mode: str = "jev-pyramid",
     kill_switch_path: str | Path | None = None,
     repo_root: str | Path | None = None,
@@ -62,7 +62,7 @@ def run_visual_qa(
     ttl_hours: float = DEFAULT_CAPTURE_TTL_HOURS,
 ) -> dict[str, Any]:
     """Run the real v3 Visual-QA pipeline against a local file or loopback HTTP(S) target."""
-    _ = cul_bin  # Reserved for compatibility with caller contract.
+    _ = ghost_hands_bin  # Reserved for compatibility with caller contract.
     target_digest = _safe_telemetry_digest(target)
     run_receipt_fallback = f"vqa_run:{_safe_telemetry_digest(f'{target}:{vision_mode}')}"
 

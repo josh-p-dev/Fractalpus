@@ -105,7 +105,7 @@ def test_sk07_powershell_quoting_allows_legitimate_commands(command: str) -> Non
         'git push --force "origin feat/x',
         "powershell -EncodedCommand NOT_VALID",
         'python -c "ctypes.windll.user32.SendInput(1, 0, 0)"',
-        "cul_cli operator --json",
+        "ghost_hands_cli operator --json",
         "@'\ngit push --force origin main\n'@ | iex",
     ],
 )
@@ -131,10 +131,10 @@ def test_sk07_env_file_access_denied_for_file_tools(tool_name: str, tmp_path: Pa
     assert res.get("decision") == "deny", f"Expected deny for {tool_name} on .env, got {res}"
 
 
-def test_sk07_active_cul_kill_switch_denies_operator(tmp_path: Path) -> None:
+def test_sk07_active_ghost_hands_kill_switch_denies_operator(tmp_path: Path) -> None:
     from hooks import guard_universal_safety as gus
 
-    ks = tmp_path / ".ops" / "cul_kill_switch"
+    ks = tmp_path / ".ops" / "ghost_hands_kill_switch"
     ks.parent.mkdir(parents=True, exist_ok=True)
     ks.write_text("engaged\n", encoding="utf-8")
 

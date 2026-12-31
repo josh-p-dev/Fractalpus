@@ -33,7 +33,7 @@ from fractalpus.ghost_hands.choreographer import (
     _verify_artifact_digest,  # noqa: F401
 )
 from fractalpus.ghost_hands.choreographer import (
-    _emit_swarm_decision_effect as _emit_cul_decision_effect,  # noqa: F401
+    _emit_swarm_decision_effect as _emit_ghost_hands_decision_effect,  # noqa: F401
 )
 
 

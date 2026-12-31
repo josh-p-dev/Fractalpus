@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from fractalpus.ghost_hands.errors import CulError
+from fractalpus.ghost_hands.errors import GhostHandsError
 
 __all__ = [
     "PROTECTED_DESKTOP_NAMES",
@@ -40,7 +40,7 @@ __all__ = [
     "ForegroundFocusGuard",
     "ForegroundFocusProbe",
     "ForegroundSnapshot",
-    "OrphanHwndHdeskReaper",
+    "OrphanHwndHdeskSweeper",
     "OrphanReapReport",
     "OrphanWindowRecord",
     "ReapActionReceipt",
@@ -64,10 +64,10 @@ def _emit_hdesk_barrier_decision_effect(
     detail: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     try:
-        from fractalpus.ghost_hands.choreographer import _emit_cul_decision_effect
+        from fractalpus.ghost_hands.choreographer import _emit_ghost_hands_decision_effect
     except Exception:  # noqa: BLE001
         return None
-    return _emit_cul_decision_effect(
+    return _emit_ghost_hands_decision_effect(
         action=action,
         consumer_id=consumer_id,
         activation_mechanism=activation_mechanism,
@@ -79,19 +79,19 @@ def _emit_hdesk_barrier_decision_effect(
         ops_dir=ops_dir,
         detail=detail,
         organ_id="fractalpus.ghost_hands.hdesk_barrier",
-        phase_prefix="cul_hdesk",
+        phase_prefix="ghost_hands_hdesk",
     )
 
 
-class BarrierTimeoutError(CulError, TimeoutError):
+class BarrierTimeoutError(GhostHandsError, TimeoutError):
     """Raised when a cross-HDESK choreography barrier times out."""
 
 
-class BarrierPoisonedError(CulError):
+class BarrierPoisonedError(GhostHandsError):
     """Raised when a barrier has been poisoned by an abort, failure, or kill switch."""
 
 
-class FocusViolationError(CulError):
+class FocusViolationError(GhostHandsError):
     """Raised fail-closed when unexpected foreground focus theft is detected."""
 
     def __init__(self, receipt: FocusIntegrityReceipt) -> None:
@@ -328,7 +328,7 @@ class ChoreographyBarrier:
             _emit_hdesk_barrier_decision_effect(
                 action="barrier_arrive",
                 consumer_id="fractalpus.ghost_hands.ghost_hands.barrier_consumer",
-                activation_mechanism="fractalpus/cul/ghost_hands.py:_execute_computer_actions",
+                activation_mechanism="fractalpus/ghost_hands/ghost_hands.py:_execute_computer_actions",
                 before=f"waiting:{self.phase.phase_id}",
                 after=f"aborted:{abort_kind}",
                 receipt_id=f"barrier:{self.phase.phase_id}:{lane_id}:abort:{int(time.time() * 1000)}",
@@ -342,7 +342,7 @@ class ChoreographyBarrier:
         _emit_hdesk_barrier_decision_effect(
             action="barrier_arrive",
             consumer_id="fractalpus.ghost_hands.ghost_hands.barrier_consumer",
-            activation_mechanism="fractalpus/cul/ghost_hands.py:_execute_computer_actions",
+            activation_mechanism="fractalpus/ghost_hands/ghost_hands.py:_execute_computer_actions",
             before=f"waiting:{self.phase.phase_id}",
             after=f"cleared:{lane_id}:q{receipt.quorum}/{receipt.expected_count}",
             receipt_id=f"barrier:{self.phase.phase_id}:{lane_id}:{int(receipt.released_at * 1000)}",
@@ -644,7 +644,7 @@ class ForegroundFocusGuard:
         _emit_hdesk_barrier_decision_effect(
             action="focus_verify",
             consumer_id="fractalpus.ghost_hands.ghost_hands.focus_guard_consumer",
-            activation_mechanism="fractalpus/cul/ghost_hands.py:_execute_computer_actions",
+            activation_mechanism="fractalpus/ghost_hands/ghost_hands.py:_execute_computer_actions",
             before=f"baseline:{baseline.hwnd}:{baseline.desktop_name}",
             after=f"observed:{observed.hwnd}:{observed.desktop_name}:{'intact' if receipt.intact else ('restored' if receipt.restored else 'violated')}",
             receipt_id=f"focus:{lane_id or 'global'}:{observed.hwnd}:{int(receipt.checked_at * 1000)}",
@@ -801,7 +801,7 @@ class DeterministicTeardownRegistry:
         self._lock = threading.Lock()
         self._stack: list[_RegisteredResource] = []
         self._last_report: TeardownReport | None = None
-        self._reaper: OrphanHwndHdeskReaper | None = None
+        self._sweeper: OrphanHwndHdeskSweeper | None = None
 
     def register(
         self,
@@ -964,7 +964,7 @@ class DeterministicTeardownRegistry:
         _emit_hdesk_barrier_decision_effect(
             action="teardown_all",
             consumer_id="fractalpus.ghost_hands.ghost_hands.teardown_consumer",
-            activation_mechanism="fractalpus/cul/ghost_hands.py:_execute_computer_actions",
+            activation_mechanism="fractalpus/ghost_hands/ghost_hands.py:_execute_computer_actions",
             before=f"pending:{len(pending)}",
             after=f"closed:{len(entries) - user_tabs_preserved - errors}:preserved:{user_tabs_preserved}:errors:{errors}",
             receipt_id=f"teardown:{reason}:{len(entries)}:{int(report.completed_at * 1000)}",
@@ -988,17 +988,17 @@ class DeterministicTeardownRegistry:
         stale_ttl_ms: float | None = None,
         reason: str = "teardown_orphan_reap",
     ) -> OrphanReapReport:
-        """Sweep orphaned HWNDs and stale HDESK handles using a lazy reaper."""
+        """Sweep orphaned HWNDs and stale HDESK handles using a lazy sweeper."""
         with self._lock:
-            if self._reaper is None:
-                self._reaper = OrphanHwndHdeskReaper(
+            if self._sweeper is None:
+                self._sweeper = OrphanHwndHdeskSweeper(
                     pid_terminator=self._pid_terminator,
                     hdesk_closer=self._hdesk_closer,
                     focus_guard=focus_guard,
                     stale_ttl_ms=stale_ttl_ms,
                 )
-            reaper = self._reaper
-        return reaper.reap_sweep(
+            sweeper = self._sweeper
+        return sweeper.reap_sweep(
             orphan_windows=orphan_windows,
             stale_hdesks=stale_hdesks,
             reason=reason,
@@ -1023,7 +1023,7 @@ class DeterministicTeardownRegistry:
 
 
 # ---------------------------------------------------------------------------
-# 4. Orphan-HWND & Stale-HDESK Reaper
+# 4. Orphan-HWND & Stale-HDESK Sweeper
 # ---------------------------------------------------------------------------
 
 
@@ -1089,7 +1089,7 @@ class OrphanWindowRecord:
 
 @dataclass(frozen=True)
 class ReapActionReceipt:
-    """Verifiable outcome receipt for a single orphan-reaper action."""
+    """Verifiable outcome receipt for a single orphan-sweeper action."""
 
     resource_id: str
     kind: str
@@ -1117,7 +1117,7 @@ class ReapActionReceipt:
 
 @dataclass(frozen=True)
 class OrphanReapReport:
-    """Aggregate report emitted by :class:`OrphanHwndHdeskReaper.reap_sweep`."""
+    """Aggregate report emitted by :class:`OrphanHwndHdeskSweeper.reap_sweep`."""
 
     sweep_id: str
     reason: str
@@ -1151,8 +1151,8 @@ class OrphanReapReport:
         }
 
 
-class OrphanHwndHdeskReaper:
-    """Idempotent, focus-safe reaper for orphaned HWNDs and stale HDESK handles."""
+class OrphanHwndHdeskSweeper:
+    """Idempotent, focus-safe sweeper for orphaned HWNDs and stale HDESK handles."""
 
     def __init__(
         self,
@@ -1445,8 +1445,8 @@ class OrphanHwndHdeskReaper:
             focus_receipt: FocusIntegrityReceipt | None = None
             if self._focus_guard is not None:
                 focus_receipt = self._focus_guard.verify(
-                    lane_id="orphan_reaper",
-                    surface_kind="hdesk_reaper",
+                    lane_id="orphan_sweeper",
+                    surface_kind="hdesk_sweeper",
                 )
 
             completed_at = time.time()
@@ -1466,8 +1466,8 @@ class OrphanHwndHdeskReaper:
 
         _emit_hdesk_barrier_decision_effect(
             action="orphan_reap_sweep",
-            consumer_id="fractalpus.ghost_hands.ghost_hands.orphan_reaper_consumer",
-            activation_mechanism="fractalpus/cul/ghost_hands.py:_execute_computer_actions",
+            consumer_id="fractalpus.ghost_hands.ghost_hands.orphan_sweeper_consumer",
+            activation_mechanism="fractalpus/ghost_hands/ghost_hands.py:_execute_computer_actions",
             before=f"candidates:windows={len(orphan_windows)}:hdesks={len(stale_hdesks)}",
             after=(
                 f"reaped_pids:{len(reaped_pids)}:closed_hdesks:{len(closed_hdesks)}"

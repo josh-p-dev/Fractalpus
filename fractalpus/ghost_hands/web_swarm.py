@@ -1,7 +1,7 @@
 """Parallel multi-tab web swarm orchestrator over one flattened CDP WebSocket.
 
 Slim adapter over ``fractalpus.ghost_hands.browser_executor`` consolidating kill-switch
-enforcement (``.ops/cul_kill_switch``), SSRF/origin validation (``BLOCKED_SSRF``),
+enforcement (``.ops/ghost_hands_kill_switch``), SSRF/origin validation (``BLOCKED_SSRF``),
 the 5 immutable hard walls, ``parse_retry_after`` / AIMD backoff, dynamic live
 RAM-adaptive concurrency (zero invented hard caps), and ``[UNTRUSTED_WEB_CONTENT]``
 prompt-injection fencing.
@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import importlib.util
 import inspect
 import ipaddress
 import itertools
@@ -33,7 +32,7 @@ from fractalpus.ghost_hands.browser_executor import (
     check_kill_switch,
     detect_challenge_wall,
     detect_immutable_wall,
-    emit_cul_decision_effect as _be_emit_cul_decision_effect,
+    emit_ghost_hands_decision_effect as _be_emit_ghost_hands_decision_effect,
     parse_retry_after,
 )
 from fractalpus.ghost_hands.cdp_channel import (
@@ -122,8 +121,8 @@ __all__ = [
 ]
 
 
-def _emit_cul_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
-    return _be_emit_cul_decision_effect("fractalpus.ghost_hands.web_swarm", **kwargs)
+def _emit_ghost_hands_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
+    return _be_emit_ghost_hands_decision_effect("fractalpus.ghost_hands.web_swarm", **kwargs)
 
 
 def _get_os_free_ram_mb() -> int | None:
@@ -196,7 +195,7 @@ class DomainRateLimiter:
                 await self._sleep_fn(wait_s)
                 waited, now = wait_s, float(self._clock_fn())
             self._last_dispatch[bucket] = now
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="domain_rate_limit_wait",
                 consumer_id="fractalpus.ghost_hands.web_swarm.WebSwarmOrchestrator._navigate_with_policy",
                 activation_mechanism="DomainRateLimiter.wait_turn",
@@ -702,7 +701,7 @@ class WebSwarmOrchestrator:
 
     @staticmethod
     def _emit(action: str, consumer: str, mechanism: str, before: str, after: str, receipt: str, *, effective: bool = True, crash_count: int = 0, **detail: Any) -> None:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action=action, consumer_id=consumer, activation_mechanism=mechanism,
             before=before, after=after, receipt_id=receipt, effective=effective,
             crash_count=crash_count, detail=detail,
@@ -1293,7 +1292,7 @@ def render_web_swarm_markdown(report: WebSwarmReport) -> str:
             note = f"{len(r.extracted_text)} chars"
         lines.append(f"| `{r.tab_id}` | `{r.status}` | {r.elapsed_s:.3f} | {r.steps_completed} | {label} | {note} |")
     rendered = "\n".join(lines)
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="render_web_swarm_markdown", consumer_id="fractalpus.ghost_hands.web_swarm.render_web_swarm_markdown",
         activation_mechanism="render_web_swarm_markdown", before=f"report:{report.mode}:{report.tabs_requested}",
         after=f"markdown:{len(rendered)}_chars", receipt_id=f"render-md:{report.mode}:{report.tabs_requested}:{report.tabs_succeeded}",

@@ -6,7 +6,7 @@ Wires together all six shipped Fractalpus engines on real repo/ops inputs:
   3. Modality Router + WAL Workflow Skill Compiler (``modality_router``, ``skill_compiler``)
   4. Zero-Trust Federated Tablets Publisher/Verifier (``federated_tablets``)
   5. Live Shadow-Evolution Cycle (``evolve_engine``)
-  6. Authorized Ghost Hands Session Pool Host Verification (``cul_pool``)
+  6. Authorized Ghost Hands Session Pool Host Verification (``gh_pool``)
 
 Pure Python 3.10+ standard library + internal ``fractalpus.*`` modules only.
 All file writes are confined strictly to ``ops_dir`` (and explicit ``--json-out``)
@@ -44,11 +44,11 @@ from fractalpus.cognitive_profiler import (
     canonical_digest,
     utc_now_iso,
 )
-from fractalpus.cul_pool import (
+from fractalpus.ghost_hands_pool import (
     BACKEND_HEADLESS_BROWSER_CDP,
     BACKEND_LOCAL_DESKTOP_EXCLUSIVE,
     BACKEND_VIRTUAL_DISPLAY_CONTAINER,
-    CulSessionPool,
+    GhostHandsSessionPool,
     ExclusiveLeaseContentionError,
     FencingViolationError,
     HeadlessBrowserCdpDriver,
@@ -1731,17 +1731,17 @@ def _run_stage_shadow_evolution(ops_dir: Path, live_mode: bool) -> EngineStageRe
 
 
 # ---------------------------------------------------------------------------
-# Stage 6: Authorized CUL Session Pool Host Verification
+# Stage 6: Authorized Ghost Hands Session Pool Host Verification
 # ---------------------------------------------------------------------------
 
 
-def _run_stage_cul_pool(ops_dir: Path, live_mode: bool) -> EngineStageReceipt:
+def _run_stage_gh_pool(ops_dir: Path, live_mode: bool) -> EngineStageReceipt:
     t0 = time.perf_counter()
-    cul_dir = ops_dir / "cul"
-    cul_dir.mkdir(parents=True, exist_ok=True)
-    preexisting_sentinel = cul_dir / "kill_switch_sentinel"
-    telemetry_path = cul_dir / "cul_pool_telemetry.jsonl"
-    lock_path = cul_dir / "host_desktop.lock"
+    gh_dir = ops_dir / "ghost_hands"
+    gh_dir.mkdir(parents=True, exist_ok=True)
+    preexisting_sentinel = gh_dir / "kill_switch_sentinel"
+    telemetry_path = gh_dir / "ghost_hands_pool_telemetry.jsonl"
+    lock_path = gh_dir / "host_desktop.lock"
     preexisting_kill_switch_present = preexisting_sentinel.exists()
 
     isolation_checks_passed = 0
@@ -1752,9 +1752,9 @@ def _run_stage_cul_pool(ops_dir: Path, live_mode: bool) -> EngineStageReceipt:
     workers_leased = 0
     simulated_actions = 0
 
-    with tempfile.TemporaryDirectory(prefix="dogfood_ks_", dir=str(cul_dir)) as ks_tmp:
+    with tempfile.TemporaryDirectory(prefix="dogfood_ks_", dir=str(gh_dir)) as ks_tmp:
         kill_switch_path = Path(ks_tmp) / "kill_switch_sentinel"
-        pool = CulSessionPool(
+        pool = GhostHandsSessionPool(
             drivers=[
                 HeadlessBrowserCdpDriver(max_concurrency=4, allow_simulated=True),
                 VirtualDisplayContainerDriver(max_concurrency=4, allow_simulated=True),
@@ -1811,7 +1811,7 @@ def _run_stage_cul_pool(ops_dir: Path, live_mode: bool) -> EngineStageReceipt:
         and kill_switch_active_after_trip
     )
     return EngineStageReceipt(
-        engine_id="cul_pool_host_verification",
+        engine_id="gh_pool_host_verification",
         stage_name="Authorized Ghost Hands Session Pool Host Verification",
         status="ok" if ok else "degraded",
         unit_verified=bool(ok),
@@ -2028,8 +2028,8 @@ _ONBOARD_GHOST_HANDS_KEYS: tuple[str, ...] = (
 _ONBOARD_GITIGNORE_ENTRIES: tuple[str, ...] = (
     ".ops/",
     ".ops/captures/",
-    "*.cul-capture.png",
-    "*.cul-capture.mp4",
+    "*.gh-capture.png",
+    "*.gh-capture.mp4",
 )
 _ONBOARD_CONSUMER_PYPROJECT = (
     '[project]\n'
@@ -2421,8 +2421,8 @@ def _create_sterile_dogfood_repo(repo_dir: Path) -> Path:
     gitignore_content = (
         ".ops/\n"
         ".ops/captures/\n"
-        "*.cul-capture.png\n"
-        "*.cul-capture.mp4\n"
+        "*.gh-capture.png\n"
+        "*.gh-capture.mp4\n"
         "__pycache__/\n"
         ".pytest_cache/\n"
     )
@@ -2703,9 +2703,9 @@ def run_self_host_dogfood_cycle(
             lambda: _run_stage_shadow_evolution(ops_path, live_mode),
         ),
         _run_stage_safely(
-            "cul_pool_host_verification",
+            "gh_pool_host_verification",
             "Authorized Ghost Hands Session Pool Host Verification",
-            lambda: _run_stage_cul_pool(ops_path, live_mode),
+            lambda: _run_stage_gh_pool(ops_path, live_mode),
         ),
     ]
 
@@ -2803,7 +2803,7 @@ def run_self_host_dogfood_cycle(
         "merged": False,
         "notes": (
             "Synthetic, mock, and degraded stages never report live_verified=True. "
-            "CUL built-in drivers execute in isolated control-plane simulated mode "
+            "Ghost Hands built-in drivers execute in isolated control-plane simulated mode "
             "(no physical OS input). Shadow evolution promotes/rejects strictly by "
             "deterministic held-out rubric."
         ),

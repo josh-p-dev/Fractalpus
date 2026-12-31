@@ -119,7 +119,7 @@ mod win_live {
 
         let hinstance = unsafe { GetModuleHandleW(None).expect("GetModuleHandleW failed") };
         let hinstance_raw = hinstance.0 as usize;
-        let class_name = w!("FractalpusCulLiveWin32Proof");
+        let class_name = w!("FractalpusGhostHandsLiveWin32Proof");
 
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
@@ -145,8 +145,8 @@ mod win_live {
                 let hwnd = unsafe {
                     CreateWindowExW(
                         Default::default(),
-                        w!("FractalpusCulLiveWin32Proof"),
-                        w!("Fractalpus CUL Live Proof"),
+                        w!("FractalpusGhostHandsLiveWin32Proof"),
+                        w!("Fractalpus Ghost Hands Live Proof"),
                         WS_OVERLAPPEDWINDOW,
                         CW_USEDEFAULT,
                         CW_USEDEFAULT,

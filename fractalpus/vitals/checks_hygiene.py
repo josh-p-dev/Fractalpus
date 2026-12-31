@@ -1067,7 +1067,7 @@ def _derive_health_state(
     config_keys_check: Mapping[str, Any],
     observer: Mapping[str, Any],
     topology_check: Mapping[str, Any] | None = None,
-    cul_check: Mapping[str, Any] | None = None,
+    gh_check: Mapping[str, Any] | None = None,
 ) -> str:
     """Derive a single canonical health state from ``HEALTH_STATES``."""
     obs_state = str(observer.get("health_state", "no_opportunity"))
@@ -1078,7 +1078,7 @@ def _derive_health_state(
 
     if isinstance(topology_check, Mapping) and topology_check.get("status") == "alarm":
         return "degraded"
-    if isinstance(cul_check, Mapping) and cul_check.get("status") == "alarm":
+    if isinstance(gh_check, Mapping) and gh_check.get("status") == "alarm":
         return "degraded"
 
     astra_map = astra_check if isinstance(astra_check, Mapping) else {}

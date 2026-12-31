@@ -691,29 +691,6 @@ class GhostHandsRuntime:
     # UX Crucible & Bloodshot portable parity runtime
     # ------------------------------------------------------------------
 
-    def run_ux_crucible(
-        self,
-        *,
-        suite: str = "core",
-        seed: int = 0,
-        require_live_organs: bool = False,
-        judge_adapter: Any | None = None,
-        ops_dir: Path | str | None = None,
-    ) -> Any:
-        """Execute the synthetic UX crucible wired to runtime spatial memory and gateway."""
-        raise NotImplementedError("bloodshot_ux_crucible removed in W1-1 Exorcism")
-
-    def run_ux_falsification_gate(
-        self,
-        *,
-        seed: int = 0,
-        require_live_organs: bool = False,
-        judge_adapter: Any | None = None,
-        ops_dir: Path | str | None = None,
-    ) -> Any:
-        """Execute the full adversarial UX falsification gate."""
-        raise NotImplementedError("bloodshot_ux_crucible removed in W1-1 Exorcism")
-
     def query_bloodshot_parity(self, topic: str = "all") -> dict[str, Any]:
         """Query the portable Bloodshot WGSL/MetalRT parity catalog."""
         return bloodshot_query_parity(topic)
@@ -792,10 +769,6 @@ class GhostHandsRuntime:
     def run_fabric_four_axis_proof(self, **kwargs: Any) -> FourAxisProofResult:
         """Run the 4-axis compounding proof benchmark on SharedWorldStateFabric."""
         return run_four_axis_proof(**kwargs)
-
-    def run_showcase(self, **kwargs: Any) -> Any:
-        """Run the multi-domain Founder Showcase orchestrator under one purity chain."""
-        raise NotImplementedError("founder_showcase_orchestrator removed in W1-1 Exorcism")
 
     def status(self) -> dict[str, Any]:
         """Return a structured runtime status snapshot across wired organs."""

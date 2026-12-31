@@ -114,7 +114,7 @@ def _make_isolated_backends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     fake_repo = tmp_path / "fake_repo"
     (fake_repo / ".git").mkdir(parents=True, exist_ok=True)
     common = dict(
-        which_fn=_make_which({"gdbus", "grim", "ydotool", "wtype", "xdotool", "import", "Xvfb", "weston", "screencapture", "osascript", "cul_cli"}),
+        which_fn=_make_which({"gdbus", "grim", "ydotool", "wtype", "xdotool", "import", "Xvfb", "weston", "screencapture", "osascript", "ghost_hands_cli"}),
         kill_switch_path=kill_switch,
         repo_root=fake_repo,
         ops_dir=ops_dir,

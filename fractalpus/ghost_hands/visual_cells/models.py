@@ -55,11 +55,11 @@ class VisualPrGateConfig:
     roi_shift_tolerance_px: int = 4
     paid_budget_usd: float = 0.0
     kill_switch_path: str | Path | None = None
-    cul_cli_bin: str | Path | None = None
+    ghost_hands_cli_bin: str | Path | None = None
     hwnd: str | None = None
     allow_tier3_vlm: bool = False
     dhash_max_hamming: int = 4
-    culd_client: Any | None = None
+    daemon_client: Any | None = None
 
 
 @dataclass(frozen=True)

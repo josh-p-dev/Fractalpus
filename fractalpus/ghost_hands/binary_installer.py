@@ -36,7 +36,7 @@ from typing import Any
 SCHEMA_VERSION = "1.0"
 DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
 WINDOWS_BUNDLE_ASSET = "fractalpus-ghost-hands-windows-x86_64.zip"
-LEGACY_WINDOWS_BUNDLE_ASSET = "fractalpus-cul-windows-x86_64.zip"
+LEGACY_WINDOWS_BUNDLE_ASSET = "fractalpus-ghost_hands-windows-x86_64.zip"
 LINUX_BUNDLE_ASSET = "fractalpus-ghost-hands-linux-x86_64.tar.gz"
 MACOS_ARM64_BUNDLE_ASSET = "fractalpus-ghost-hands-macos-arm64.tar.gz"
 MACOS_X86_64_BUNDLE_ASSET = "fractalpus-ghost-hands-macos-x86_64.tar.gz"
@@ -53,8 +53,8 @@ MACOS_ARM64_STANDALONE_ASSETS: tuple[str, ...] = (
     "ghost-handsd-macos-arm64",
 )
 LEGACY_WINDOWS_STANDALONE_ASSETS: tuple[str, ...] = (
-    "cul_cli-windows-x86_64.exe",
-    "culd-windows-x86_64.exe",
+    "ghost_hands_cli-windows-x86_64.exe",
+    "daemon-windows-x86_64.exe",
 )
 CHECKSUMS_ASSET = "SHA256SUMS.txt"
 EXPECTED_WINDOWS_BINARIES: tuple[str, ...] = ("ghost-hands-cli.exe", "ghost-handsd.exe")
@@ -63,28 +63,28 @@ BINARY_CHECKSUM_ALIASES: dict[str, tuple[str, ...]] = {
     "ghost-hands-cli.exe": (
         "ghost-hands-cli.exe",
         "ghost-hands-cli-windows-x86_64.exe",
-        "cul_cli.exe",
-        "cul_cli-windows-x86_64.exe",
+        "ghost_hands_cli.exe",
+        "ghost_hands_cli-windows-x86_64.exe",
     ),
     "ghost-handsd.exe": (
         "ghost-handsd.exe",
         "ghost-handsd-windows-x86_64.exe",
-        "culd.exe",
-        "culd-windows-x86_64.exe",
+        "ghost-hands-daemon.exe",
+        "daemon-windows-x86_64.exe",
     ),
     "ghost-hands-cli": (
         "ghost-hands-cli",
         "ghost-hands-cli-linux-x86_64",
         "ghost-hands-cli-macos-arm64",
         "ghost-hands-cli-macos-x86_64",
-        "cul_cli",
+        "ghost_hands_cli",
     ),
     "ghost-handsd": (
         "ghost-handsd",
         "ghost-handsd-linux-x86_64",
         "ghost-handsd-macos-arm64",
         "ghost-handsd-macos-x86_64",
-        "culd",
+        "daemon",
     ),
 }
 ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(

@@ -441,7 +441,7 @@ WIRED_ORGAN_MODULES: tuple[str, ...] = tuple(
 
 CORE_ORGAN_IDS: tuple[str, ...] = (
     "auto_transmission",
-    "ghost_hands_cul",
+    "ghost_hands_probe",
     "budget_ledger_privacy",
     "specialization_overlays",
     "portals_skill_reflexes",
@@ -522,7 +522,7 @@ def _ensure_l4_bridge_receipt(
                 fh.write(json.dumps(rec, sort_keys=True) + "\n")
             return {"receipt_path": str(routing_path), "created": True}
 
-        if organ_id == "ghost_hands_cul":
+        if organ_id == "ghost_hands_probe":
             outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
             if outcomes_path.is_file() and outcomes_path.stat().st_size > 0:
                 return None

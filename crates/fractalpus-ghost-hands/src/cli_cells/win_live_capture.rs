@@ -15,7 +15,7 @@ pub(crate) fn run_capture(json: bool, hwnd: HwndArg) -> ExitCode {
     let start = Instant::now();
     match hwnd {
         HwndArg::OwnedDemo => {
-            let win = match OwnedDemoWindow::create(COLOR_BLUE, "Fractalpus CUL Capture Demo") {
+            let win = match OwnedDemoWindow::create(COLOR_BLUE, "Fractalpus Ghost Hands Capture Demo") {
                 Ok(w) => w,
                 Err(err) => {
                     return emit_capture_error(json, "owned-demo", &err);

@@ -65,8 +65,8 @@ GHOST_HANDS_GITIGNORE_PATTERNS: tuple[str, ...] = (
     ".ops/captures/",
     ".ops/*key*",
     ".ops/.*key*",
-    "*.cul-capture.png",
-    "*.cul-capture.mp4",
+    "*.gh-capture.png",
+    "*.gh-capture.mp4",
 )
 
 DEFAULT_GHOST_HANDS_CONFIG: dict[str, Any] = {

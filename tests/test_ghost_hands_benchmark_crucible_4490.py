@@ -10,17 +10,17 @@ from pathlib import Path
 import pytest
 
 from fractalpus.cli import main as cli_main
-from fractalpus.cul.benchmark_crucible.runner import (
+from fractalpus.ghost_hands.benchmark_crucible.runner import (
     PrivacyRailError,
     resolve_repo_root,
     run_benchmark,
     validate_captures_dir,
 )
-from fractalpus.cul.benchmark_crucible.scenarios import (
+from fractalpus.ghost_hands.benchmark_crucible.scenarios import (
     MultiAppFixtureServer,
     list_scenarios,
 )
-from fractalpus.cul.benchmark_crucible.scorecard import (
+from fractalpus.ghost_hands.benchmark_crucible.scorecard import (
     SCHEMA_VERSION,
     anonymize_payload,
     anonymize_text,
@@ -145,7 +145,7 @@ def test_privacy_rail_default_and_rejection(tmp_path: Path) -> None:
     assert not bad_cli_dir.exists()
     rc = cli_main(
         [
-            "cul-benchmark",
+            "gh-benchmark",
             "run",
             "--output-dir",
             str(tmp_path / "cli_out"),
@@ -166,7 +166,7 @@ def test_cli_auto_discovery_and_e2e_run_and_scorecard(
 
     rc = cli_main(
         [
-            "cul-benchmark",
+            "gh-benchmark",
             "run",
             "--output-dir",
             str(out_dir),
@@ -189,7 +189,7 @@ def test_cli_auto_discovery_and_e2e_run_and_scorecard(
     assert md_path.exists()
 
     rc_md = cli_main(
-        ["cul-benchmark", "scorecard", "--input", str(json_path), "--format", "markdown"]
+        ["gh-benchmark", "scorecard", "--input", str(json_path), "--format", "markdown"]
     )
     md_out = capsys.readouterr().out
     assert rc_md == 0
@@ -198,7 +198,7 @@ def test_cli_auto_discovery_and_e2e_run_and_scorecard(
     assert "Isolation" in md_out
 
     rc_json = cli_main(
-        ["cul-benchmark", "scorecard", "--input", str(json_path), "--format", "json"]
+        ["gh-benchmark", "scorecard", "--input", str(json_path), "--format", "json"]
     )
     json_out = json.loads(capsys.readouterr().out)
     assert rc_json == 0
@@ -209,7 +209,7 @@ def test_cli_auto_discovery_and_e2e_run_and_scorecard(
     single_cap = tmp_path / "single_cap"
     rc_single = cli_main(
         [
-            "cul-benchmark",
+            "gh-benchmark",
             "run",
             "--scenario",
             "web-workspace-crud",
@@ -228,7 +228,7 @@ def test_cli_auto_discovery_and_e2e_run_and_scorecard(
     os_cap = tmp_path / "os_cap"
     rc_os = cli_main(
         [
-            "cul-benchmark",
+            "gh-benchmark",
             "run",
             "--scenario",
             "os-subprocess-and-focus-probe",

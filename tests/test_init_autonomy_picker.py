@@ -35,7 +35,7 @@ TOPOLOGY_SLOT_KEYS = (
     "max_parallel_l3_per_l2",
     "max_subagents_per_l3",
 )
-STRICT_SECTIONS = ("autopilot", "auto_upgrade", "release_train", "cul", "topology", "planning")
+STRICT_SECTIONS = ("autopilot", "auto_upgrade", "release_train", "ghost_hands", "topology", "planning")
 
 
 def _load_schema() -> dict[str, Any]:
@@ -137,7 +137,6 @@ def test_all_four_autonomy_presets_and_schema_compliance(
     assert merged["auto_upgrade"]["enabled"] is expected_auto_upgrade
     assert merged["release_train"]["enabled"] is expected_release_train
     assert merged["ghost_hands"]["enabled"] is expected_ghost_hands
-    assert merged["cul"]["enabled"] is expected_ghost_hands
     assert merged["adhoc_interceptor"]["mode"] == expected_adhoc
     assert merged["smartscripts"]["adhoc_interceptor"]["mode"] == expected_adhoc
 
@@ -166,7 +165,6 @@ def test_ultra_aggro_is_completely_unconstrained_fanout_autopilot() -> None:
     assert cfg["auto_upgrade"]["enabled"] is True
     assert cfg["release_train"]["enabled"] is True
     assert cfg["ghost_hands"]["enabled"] is True
-    assert cfg["cul"]["enabled"] is True
     assert cfg["adhoc_interceptor"]["mode"] == "enforce"
     assert cfg["smartscripts"]["adhoc_interceptor"]["mode"] == "enforce"
     assert cfg["smartscripts"]["worktree_sharing"]["enabled"] is True
@@ -201,7 +199,7 @@ def test_apply_autonomy_selection_preserves_existing_nested_keys_and_does_not_mu
         "autopilot": {"enabled": False, "heartbeat_supervisor": False},
         "auto_upgrade": {"enabled": False, "channel": "main"},
         "release_train": {"enabled": False, "max_batch_size": 3},
-        "cul": {"enabled": False, "max_lease_ttl_sec": 900},
+        "ghost_hands": {"enabled": False, "max_lease_ttl_sec": 900},
         "smartscripts": {"other_flag": True, "adhoc_interceptor": {"mode": "advisory", "extra": 1}},
     }
     snapshot = json.dumps(original, sort_keys=True)
@@ -213,7 +211,7 @@ def test_apply_autonomy_selection_preserves_existing_nested_keys_and_does_not_mu
     assert updated["autopilot"]["heartbeat_supervisor"] is False
     assert updated["auto_upgrade"]["channel"] == "main"
     assert updated["release_train"]["max_batch_size"] == 3
-    assert updated["cul"]["max_lease_ttl_sec"] == 900
+    assert updated["ghost_hands"]["max_lease_ttl_sec"] == 900
     assert updated["smartscripts"]["other_flag"] is True
     assert updated["smartscripts"]["adhoc_interceptor"]["extra"] == 1
     assert updated["smartscripts"]["adhoc_interceptor"]["mode"] == "enforce"
@@ -321,7 +319,6 @@ def test_cmd_init_non_interactive_ultra_aggro_via_parser(
     assert cfg["auto_upgrade"]["enabled"] is True
     assert cfg["release_train"]["enabled"] is True
     assert cfg["ghost_hands"]["enabled"] is True
-    assert cfg["cul"]["enabled"] is True
     assert cfg["adhoc_interceptor"]["mode"] == "enforce"
     assert cfg["smartscripts"]["adhoc_interceptor"]["mode"] == "enforce"
     assert cfg["smartscripts"]["worktree_sharing"]["enabled"] is True
@@ -363,7 +360,6 @@ def test_cmd_init_explicit_toggle_overrides_and_negations(
     assert cfg_a["auto_upgrade"]["enabled"] is False
     assert cfg_a["release_train"]["enabled"] is False
     assert cfg_a["ghost_hands"]["enabled"] is False
-    assert cfg_a["cul"]["enabled"] is False
     assert cfg_a["adhoc_interceptor"]["mode"] == "enforce"
     assert cfg_a["smartscripts"]["adhoc_interceptor"]["mode"] == "enforce"
     _validate_cfg_against_schema(cfg_a)
@@ -393,7 +389,6 @@ def test_cmd_init_explicit_toggle_overrides_and_negations(
     assert cfg_b["auto_upgrade"]["enabled"] is True
     assert cfg_b["release_train"]["enabled"] is True
     assert cfg_b["ghost_hands"]["enabled"] is True
-    assert cfg_b["cul"]["enabled"] is True
     assert cfg_b["adhoc_interceptor"]["mode"] == "advisory"
     assert cfg_b["smartscripts"]["adhoc_interceptor"]["mode"] == "advisory"
     _validate_cfg_against_schema(cfg_b)
@@ -432,7 +427,6 @@ def test_cmd_init_interactive_prompts_and_yes_skips_prompts(
     assert cfg_int["auto_upgrade"]["enabled"] is True
     assert cfg_int["release_train"]["enabled"] is False
     assert cfg_int["ghost_hands"]["enabled"] is True
-    assert cfg_int["cul"]["enabled"] is True
     assert cfg_int["adhoc_interceptor"]["mode"] == "off"
     assert cfg_int["smartscripts"]["adhoc_interceptor"]["mode"] == "off"
     _validate_cfg_against_schema(cfg_int)

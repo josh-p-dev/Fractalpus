@@ -4,9 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 pub(crate) const DEFAULT_KILL_SWITCH_PATH: &str = ".ops/ghost_hands_kill_switch";
-pub(crate) const KILL_SWITCH_ENV_VAR: &str = "FRACTALPUS_CUL_KILL_SWITCH";
+pub(crate) const KILL_SWITCH_ENV_VAR: &str = "FRACTALPUS_GHOST_HANDS_KILL_SWITCH";
 pub(crate) const TILE_SIZE: u32 = 32;
-pub(crate) const DEMO_APP_ID: &str = "fractalpus.cul.cli";
+pub(crate) const DEMO_APP_ID: &str = "fractalpus.ghost_hands.cli";
 pub(crate) const DEMO_APP_VERSION: u64 = 1;
 pub(crate) const DEMO_EPOCH: u64 = 1;
 pub(crate) const DEMO_TTL_MS: u64 = 60_000;

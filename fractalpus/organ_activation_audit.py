@@ -143,7 +143,7 @@ def _audit_auto_transmission(
     )
 
 
-def _audit_ghost_hands_cul(
+def _audit_ghost_hands_probe(
     spec: dict[str, Any],
     repo_root: Path,
     package_root: Path,
@@ -152,9 +152,9 @@ def _audit_ghost_hands_cul(
     init_res: dict[str, Any] | None,
     has_prior_waves: bool,
 ) -> dict[str, Any]:
-    from .organ_probes.ghost_hands_cul import audit_ghost_hands_cul
+    from .organ_probes.ghost_hands_probe import audit_ghost_hands
 
-    return audit_ghost_hands_cul(
+    return audit_ghost_hands(
         OrganProbeContext(
             spec=spec,
             repo_root=repo_root,

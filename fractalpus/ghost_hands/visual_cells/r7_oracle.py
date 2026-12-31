@@ -16,7 +16,7 @@ else:
     import fcntl
 
 from fractalpus.ghost_hands.visual_cells.diff_metrics import compute_image_diff_metrics
-from fractalpus.ghost_hands.visual_cells.effects import _emit_cul_decision_effect
+from fractalpus.ghost_hands.visual_cells.effects import _emit_ghost_hands_decision_effect
 from fractalpus.ghost_hands.visual_cells.image_decode import _read_raw_bytes
 from fractalpus.ghost_hands.visual_cells.models import (
     SEMVER_3_0_0,
@@ -149,7 +149,7 @@ def verify_r7_before_after(
     config: VisualPrGateConfig | None = None,
     outcomes_path: str | Path = ".ops/jev_outcomes.jsonl",
     emit_outcome: bool = True,
-    caller_scope: str = "cul.visual_pr_gate",
+    caller_scope: str = "ghost_hands.visual_pr_gate",
 ) -> R7OracleResult:
     """Verify a before/after visual frame pair with fail-closed R7 provenance checks."""
     del ask_pack_fn
@@ -234,7 +234,7 @@ def verify_r7_before_after(
         extra_detail: dict[str, Any] | None = None,
     ) -> R7OracleResult:
         detail = {"verdict": verdict, "reason": reason, **(extra_detail or {})}
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="verify_r7_before_after",
             consumer_id=caller_scope,
             activation_mechanism="verify_r7_before_after",

@@ -41,7 +41,7 @@ JSONL_STREAMS = (
     "routing_ledger.jsonl",
     "cognitive_traces.jsonl",
     "ghost_hands_outcomes.jsonl",
-    "cul_outcomes.jsonl",
+    "ghost_hands_outcomes.jsonl",
     "wire_audit.jsonl",
     "wave8_scars.jsonl",
 )

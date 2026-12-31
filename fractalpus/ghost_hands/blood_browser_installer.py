@@ -132,7 +132,7 @@ def _emit_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance=provenance,
@@ -190,7 +190,7 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
 
 
 def _extract_blood_browser_section(payload: Mapping[str, Any]) -> Mapping[str, Any]:
-    for key in ("ghost_hands", "cul"):
+    for key in ("ghost_hands", "ghost_hands"):
         section_parent = payload.get(key)
         if isinstance(section_parent, Mapping):
             section = section_parent.get("blood_browser")
@@ -674,8 +674,8 @@ def probe_blood_browser_runtime(
         _PROBE_CACHE = (cfg_key, result)
     _emit_decision_effect(
         action="probe_blood_browser_runtime",
-        consumer_id="cul.blood_browser_runtime_consumer",
-        activation_mechanism="fractalpus/cul/blood_browser_installer.py:probe_blood_browser_runtime",
+        consumer_id="ghost_hands.blood_browser_runtime_consumer",
+        activation_mechanism="fractalpus/ghost_hands/blood_browser_installer.py:probe_blood_browser_runtime",
         before="unprobed",
         after=f"{result.backend_kind}:{result.available}:{result.reason}",
         receipt_id=f"bb_probe:{result.backend_kind}:{result.version or 'none'}",
@@ -731,8 +731,8 @@ def install_blood_browser_binary(
         if resolved_platform_key is None:
             _emit_decision_effect(
                 action="install_blood_browser_binary",
-                consumer_id="cul.blood_browser_install_consumer",
-                activation_mechanism="fractalpus/cul/blood_browser_installer.py:install_blood_browser_binary",
+                consumer_id="ghost_hands.blood_browser_install_consumer",
+                activation_mechanism="fractalpus/ghost_hands/blood_browser_installer.py:install_blood_browser_binary",
                 before="uninstalled",
                 after="unsupported_platform",
                 receipt_id=f"bb_install:{plat}:{arch}:unsupported",
@@ -775,8 +775,8 @@ def install_blood_browser_binary(
     if dry_run:
         _emit_decision_effect(
             action="install_blood_browser_binary",
-            consumer_id="cul.blood_browser_install_consumer",
-            activation_mechanism="fractalpus/cul/blood_browser_installer.py:install_blood_browser_binary",
+            consumer_id="ghost_hands.blood_browser_install_consumer",
+            activation_mechanism="fractalpus/ghost_hands/blood_browser_installer.py:install_blood_browser_binary",
             before="uninstalled",
             after=f"dry_run:{resolved['tag']}",
             receipt_id=f"bb_install_dry:{resolved_platform_key}:{resolved['tag']}",
@@ -813,8 +813,8 @@ def install_blood_browser_binary(
         ):
             _emit_decision_effect(
                 action="install_blood_browser_binary",
-                consumer_id="cul.blood_browser_install_consumer",
-                activation_mechanism="fractalpus/cul/blood_browser_installer.py:install_blood_browser_binary",
+                consumer_id="ghost_hands.blood_browser_install_consumer",
+                activation_mechanism="fractalpus/ghost_hands/blood_browser_installer.py:install_blood_browser_binary",
                 before="present",
                 after=f"already_installed:{resolved['tag']}",
                 receipt_id=f"bb_install:{resolved_platform_key}:{resolved['tag']}",
@@ -925,8 +925,8 @@ def install_blood_browser_binary(
 
     _emit_decision_effect(
         action="install_blood_browser_binary",
-        consumer_id="cul.blood_browser_install_consumer",
-        activation_mechanism="fractalpus/cul/blood_browser_installer.py:install_blood_browser_binary",
+        consumer_id="ghost_hands.blood_browser_install_consumer",
+        activation_mechanism="fractalpus/ghost_hands/blood_browser_installer.py:install_blood_browser_binary",
         before="uninstalled",
         after=f"installed:{resolved['tag']}",
         receipt_id=f"bb_install:{resolved_platform_key}:{resolved['tag']}:{binary_sha256[:12]}",

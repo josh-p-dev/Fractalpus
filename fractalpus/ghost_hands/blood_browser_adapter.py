@@ -39,7 +39,7 @@ from fractalpus.ghost_hands.blood_browser_installer import (
 )
 from fractalpus.ghost_hands.browser_executor import (
     _TITLE_RE,
-    emit_cul_decision_effect,
+    emit_ghost_hands_decision_effect,
     parse_retry_after,
 )
 from fractalpus.ghost_hands.errors import KillSwitchError, PermissionDeniedError, TerminalUIError
@@ -265,7 +265,7 @@ def probe_live_cdp_status(
 def _emit_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
     crashed = kwargs.pop("crashed", False)
     kwargs.pop("provenance", None)
-    return emit_cul_decision_effect(
+    return emit_ghost_hands_decision_effect(
         "fractalpus.ghost_hands.blood_browser_adapter", crash_count=1 if crashed else 0, **kwargs
     )
 
@@ -604,8 +604,8 @@ class BloodBrowserMcpClient:
             is_error = bool(result.get("isError", False))
             clean_text, raw_text, images, content_list = _extract_mcp_content(result)
             _emit_decision_effect(
-                action="call_tool", consumer_id="cul.blood_browser_mcp_consumer",
-                activation_mechanism="fractalpus/cul/blood_browser_adapter.py:BloodBrowserMcpClient.call_tool",
+                action="call_tool", consumer_id="ghost_hands.blood_browser_mcp_consumer",
+                activation_mechanism="fractalpus/ghost_hands/blood_browser_adapter.py:BloodBrowserMcpClient.call_tool",
                 before=f"mcp_call:{name}", after=f"ok={not is_error}:is_error={is_error}",
                 receipt_id=f"mcp:{self.sidecar_id or 'stdio'}:{name}", effective=not is_error,
             )
@@ -825,16 +825,16 @@ class BloodBrowserSidecarPool:
             except Exception:
                 self.release(sidecar_id, failed=True)
                 _emit_decision_effect(
-                    action="acquire", consumer_id="cul.blood_browser_pool_consumer",
-                    activation_mechanism="fractalpus/cul/blood_browser_adapter.py:BloodBrowserSidecarPool.acquire",
+                    action="acquire", consumer_id="ghost_hands.blood_browser_pool_consumer",
+                    activation_mechanism="fractalpus/ghost_hands/blood_browser_adapter.py:BloodBrowserSidecarPool.acquire",
                     before="unleased", after="acquire_failed", receipt_id=sidecar_id, effective=False, crashed=True,
                 )
                 raise
 
         out_id, out_client = reused if reused is not None else (sidecar_id, client)
         _emit_decision_effect(
-            action="acquire", consumer_id="cul.blood_browser_pool_consumer",
-            activation_mechanism="fractalpus/cul/blood_browser_adapter.py:BloodBrowserSidecarPool.acquire",
+            action="acquire", consumer_id="ghost_hands.blood_browser_pool_consumer",
+            activation_mechanism="fractalpus/ghost_hands/blood_browser_adapter.py:BloodBrowserSidecarPool.acquire",
             before="unleased", after=f"leased:{out_id}", receipt_id=out_id, effective=True,
         )
         return out_id, out_client
@@ -939,9 +939,9 @@ class BloodBrowserSwarmAdapter:
     def _assert_kill_switch_clear(self) -> None:
         if (
             self._tier_policy.is_kill_switch_engaged()
-            or os.environ.get("FRACTALPUS_CUL_KILL_SWITCH", "").strip() == "1"
+            or os.environ.get("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", "").strip() == "1"
         ):
-            raise KillSwitchError("CUL kill switch is engaged; halting Blood Browser.")
+            raise KillSwitchError("Ghost Hands kill switch is engaged; halting Blood Browser.")
 
     def is_available(self, *, force: bool = False) -> bool:
         """Return True if a runnable Blood Browser backend is currently available."""
@@ -1057,8 +1057,8 @@ class BloodBrowserSwarmAdapter:
     def _emit_fetch_effect(self, res: BloodBrowserFetchResult) -> BloodBrowserFetchResult:
         _emit_decision_effect(
             action="fetch",
-            consumer_id="cul.blood_browser_fetch_consumer",
-            activation_mechanism="fractalpus/cul/blood_browser_adapter.py:BloodBrowserSwarmAdapter.fetch",
+            consumer_id="ghost_hands.blood_browser_fetch_consumer",
+            activation_mechanism="fractalpus/ghost_hands/blood_browser_adapter.py:BloodBrowserSwarmAdapter.fetch",
             before="unfetched",
             after=f"status={res.status_code}:ok={res.ok}:backend={res.backend_kind}",
             receipt_id=res.sidecar_id or f"bb_fetch:{res.status_code}:{res.backend_kind}",

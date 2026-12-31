@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from fractalpus.cul_pool import (
+from fractalpus.ghost_hands_pool import (
     BACKEND_HEADLESS_BROWSER_CDP,
-    CulSessionPool,
+    GhostHandsSessionPool,
     KillSwitchTrippedError,
     validate_synthetic_capture_payload,
 )
@@ -173,7 +173,7 @@ def test_experiential_oracle_catches_simulated_only_and_broken_witness_and_priva
                 surface="ui_runtime",
                 passed=True,
                 simulated=False,
-                reason="captured demo.cul-capture.png",
+                reason="captured demo.gh-capture.png",
             )
         ]
     )
@@ -203,24 +203,24 @@ def test_experiential_oracle_catches_simulated_only_and_broken_witness_and_priva
     assert tampered.manifest_ok is False
 
 
-def test_cul_pool_routes_experiential_oracle_with_privacy_and_kill_switch(
+def test_ghost_hands_pool_routes_experiential_oracle_with_privacy_and_kill_switch(
     tmp_path: Path,
 ) -> None:
-    pool = CulSessionPool(
-        kill_switch_path=tmp_path / "cul_kill_switch",
+    pool = GhostHandsSessionPool(
+        kill_switch_path=tmp_path / "ghost_hands_kill_switch",
         telemetry_path=tmp_path / "cul_telemetry.jsonl",
         allow_simulated=True,
     )
     try:
         bad_ok, _bad_reasons = validate_synthetic_capture_payload(
-            {"capture": "frame.cul-capture.mp4"}
+            {"capture": "frame.gh-capture.mp4"}
         )
         assert bad_ok is False
         with pytest.raises(ValueError, match="hard_privacy_rail_violation"):
             pool.run_experiential_tdd_theater_check(
                 BACKEND_HEADLESS_BROWSER_CDP,
                 "agent-privacy",
-                payload={"capture": "frame.cul-capture.mp4"},
+                payload={"capture": "frame.gh-capture.mp4"},
             )
 
         # Simulated built-in driver is honestly flagged as TDD_THEATER when live execution is required.
@@ -299,7 +299,7 @@ def test_portal_composer_integrates_jev_triage_and_experiential_oracle_end_to_en
     assert "anti-tdd-theater-blocker" in skill_ids
     assert any(c.source == "jev_triage_reflex" for c in reflex.portal_combos)
 
-    pool = CulSessionPool(
+    pool = GhostHandsSessionPool(
         kill_switch_path=tmp_path / "kill",
         telemetry_path=tmp_path / "telemetry.jsonl",
         allow_simulated=False,
@@ -328,12 +328,12 @@ def test_portal_composer_integrates_jev_triage_and_experiential_oracle_end_to_en
 
 
 def test_experiential_oracle_rejects_pass1_edge_cases(tmp_path: Path) -> None:
-    from fractalpus.cul_pool import BACKEND_BLOOD_BROWSER_MCP
+    from fractalpus.ghost_hands_pool import BACKEND_BLOOD_BROWSER_MCP
 
     (tmp_path / ".ops").mkdir()
 
-    # P1-2: compound token `cul_pool` matches UI/runtime surface paths.
-    assert collect_experiential_ui_paths(["fractalpus/cul_pool.py"]) == ("fractalpus/cul_pool.py",)
+    # P1-2: compound token `gh_pool` matches UI/runtime surface paths.
+    assert collect_experiential_ui_paths(["fractalpus/gh_pool.py"]) == ("fractalpus/gh_pool.py",)
 
     # P1-5 & P1-6: malformed bool strings, missing simulated flag, and raw bytes fail closed.
     bad_bool = evaluate_experiential_tdd_theater_oracle(
@@ -349,16 +349,16 @@ def test_experiential_oracle_rejects_pass1_edge_cases(tmp_path: Path) -> None:
     priv_receipt = evaluate_experiential_tdd_theater_oracle(
         [
             ExperientialCheckResult(
-                check_id="secret.cul-capture.png",
+                check_id="secret.gh-capture.png",
                 surface="ui_runtime",
                 passed=True,
                 simulated=False,
-                reason="leaked secret.cul-capture.png",
+                reason="leaked secret.gh-capture.png",
             )
         ]
     )
     assert priv_receipt.verdict == "PRIVACY_VIOLATION"
-    assert "secret.cul-capture.png" not in str(priv_receipt.to_dict())
+    assert "secret.gh-capture.png" not in str(priv_receipt.to_dict())
 
     # P1-1 & P1-2: force_experiential runs on doc-only changes and fails closed on errors/privacy.
     doc_report = {
@@ -373,13 +373,13 @@ def test_experiential_oracle_rejects_pass1_edge_cases(tmp_path: Path) -> None:
         "docs only",
         triage_report=doc_report,
         force_experiential=True,
-        probe_payload={"capture": "bad.cul-capture.png"},
+        probe_payload={"capture": "bad.gh-capture.png"},
     )
     assert priv_gate["gate_passed"] is False
     assert priv_gate["oracle_receipt"]["verdict"] == "PRIVACY_VIOLATION"
 
     # P1-3 & P1-4: abstained blood_browser_mcp (no URL) and mid-probe kill switch never earn PASS.
-    pool = CulSessionPool(
+    pool = GhostHandsSessionPool(
         kill_switch_path=tmp_path / "ks",
         telemetry_path=tmp_path / "tel.jsonl",
         allow_simulated=False,

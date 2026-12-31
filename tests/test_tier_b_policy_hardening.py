@@ -13,15 +13,15 @@ from pathlib import Path
 import pytest
 
 from fractalpus.cli import main as cli_main
-from fractalpus.cul.tier_b_policy.approval_channel import (
+from fractalpus.ghost_hands.tier_b_policy.approval_channel import (
     ApprovalDecision,
     ApprovalRequest,
     TierBApprovalBroker,
     TUIApprovalAdapter,
     VoiceApprovalAdapter,
 )
-from fractalpus.cul.tier_b_policy.audit_log import TierBAuditLog
-from fractalpus.cul.tier_b_policy.policy_engine import (
+from fractalpus.ghost_hands.tier_b_policy.audit_log import TierBAuditLog
+from fractalpus.ghost_hands.tier_b_policy.policy_engine import (
     ActionClass,
     ActionContext,
     PolicyValidationError,
@@ -281,7 +281,7 @@ def test_b3a06_cli_status_and_evaluate_fail_closed_on_broken_policy(
     # status --json
     rc = cli_main(
         [
-            "cul-policy",
+            "gh-policy",
             "status",
             "--policy-file",
             str(missing_policy),
@@ -300,7 +300,7 @@ def test_b3a06_cli_status_and_evaluate_fail_closed_on_broken_policy(
     # status text mode
     rc_text = cli_main(
         [
-            "cul-policy",
+            "gh-policy",
             "status",
             "--policy-file",
             str(missing_policy),
@@ -317,7 +317,7 @@ def test_b3a06_cli_status_and_evaluate_fail_closed_on_broken_policy(
     corrupt_policy.write_text("{not valid json", encoding="utf-8")
     rc_eval = cli_main(
         [
-            "cul-policy",
+            "gh-policy",
             "evaluate",
             "--policy-file",
             str(corrupt_policy),

@@ -92,7 +92,7 @@ def _emit_organ_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             latency_ms=float(latency_ms),
@@ -702,8 +702,8 @@ class ElementStore:
         record = self._run_write(_op)
         _emit_organ_decision_effect(
             action="upsert",
-            consumer_id="cul.element_store.tier0_cache_consumer",
-            activation_mechanism="fractalpus/cul/element_store.py:upsert",
+            consumer_id="ghost_hands.element_store.tier0_cache_consumer",
+            activation_mechanism="fractalpus/ghost_hands/element_store.py:upsert",
             before="element_unindexed",
             after=f"upserted:{record.element_key}",
             receipt_id=f"upsert:{record.id or record.element_key}",
@@ -805,8 +805,8 @@ class ElementStore:
                 )
         _emit_organ_decision_effect(
             action="search",
-            consumer_id="cul.grounding_cascade.element_search_consumer",
-            activation_mechanism="fractalpus/cul/element_store.py:search",
+            consumer_id="ghost_hands.grounding_cascade.element_search_consumer",
+            activation_mechanism="fractalpus/ghost_hands/element_store.py:search",
             before="query_unmatched",
             after=f"hits:{len(hits)}",
             receipt_id=f"search:{len(hits)}",
@@ -847,8 +847,8 @@ class ElementStore:
                 top = candidate
         _emit_organ_decision_effect(
             action="lookup_tier0",
-            consumer_id="cul.grounding_cascade.tier0_consumer",
-            activation_mechanism="fractalpus/cul/element_store.py:lookup_tier0",
+            consumer_id="ghost_hands.grounding_cascade.tier0_consumer",
+            activation_mechanism="fractalpus/ghost_hands/element_store.py:lookup_tier0",
             before="tier0_miss",
             after="tier0_hit" if top is not None else "tier0_miss",
             receipt_id=f"tier0:{top.record.element_key if top is not None else 'miss'}",
@@ -925,8 +925,8 @@ class ElementStore:
         effective = updated > 0
         _emit_organ_decision_effect(
             action="record_failure",
-            consumer_id="cul.element_store.demotion_consumer",
-            activation_mechanism="fractalpus/cul/element_store.py:record_failure",
+            consumer_id="ghost_hands.element_store.demotion_consumer",
+            activation_mechanism="fractalpus/ghost_hands/element_store.py:record_failure",
             before="fail_unrecorded",
             after=f"fail_count:{count}" if effective else "updated:0",
             receipt_id=f"fail:{element_key}:{count}" if effective else f"fail:{element_key}:not_found",
@@ -976,8 +976,8 @@ class ElementStore:
         use_count = self._run_write(_op)
         _emit_organ_decision_effect(
             action="record_success",
-            consumer_id="cul.element_store.confidence_consumer",
-            activation_mechanism="fractalpus/cul/element_store.py:record_success",
+            consumer_id="ghost_hands.element_store.confidence_consumer",
+            activation_mechanism="fractalpus/ghost_hands/element_store.py:record_success",
             before="use_unrecorded",
             after=f"use_count:{use_count}",
             receipt_id=f"success:{element_key}:{use_count}",
@@ -1135,8 +1135,8 @@ class ElementStore:
         anchors = anchors[:limit]
         _emit_organ_decision_effect(
             action="lookup_shared_anchor",
-            consumer_id="cul.grounding_cascade.cross_app_anchor_consumer",
-            activation_mechanism="fractalpus/cul/element_store.py:lookup_shared_anchor",
+            consumer_id="ghost_hands.grounding_cascade.cross_app_anchor_consumer",
+            activation_mechanism="fractalpus/ghost_hands/element_store.py:lookup_shared_anchor",
             before="anchor_unmatched",
             after=f"anchors:{len(anchors)}",
             receipt_id=f"shared_anchor:{len(anchors)}",
@@ -1184,8 +1184,8 @@ class ElementStore:
         reuse_count = self._run_write(_op)
         _emit_organ_decision_effect(
             action="record_shared_reuse",
-            consumer_id="cul.element_store.shared_reuse_consumer",
-            activation_mechanism="fractalpus/cul/element_store.py:record_shared_reuse",
+            consumer_id="ghost_hands.element_store.shared_reuse_consumer",
+            activation_mechanism="fractalpus/ghost_hands/element_store.py:record_shared_reuse",
             before="reuse_unrecorded",
             after=f"shared_reuse_count:{reuse_count}",
             receipt_id=f"shared_reuse:{element_key}:{reuse_count}",

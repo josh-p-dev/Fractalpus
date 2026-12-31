@@ -6,7 +6,7 @@ Covers the frozen M5 Lane B contract:
 2. Real filesystem & CLI equivalence proof via ``DemotionEquivalenceVerifier`` /
    ``verify_demotion_equivalence`` (SHA-256 hashes, directory entries, exit codes,
    structured outputs, postconditions) plus fail-closed mismatch rejection.
-3. ``CulModalityRouter`` demoted CLI/FS short-circuit via ``demotion_handler`` and
+3. ``GhostHandsModalityRouter`` demoted CLI/FS short-circuit via ``demotion_handler`` and
    ``cerebellum_runner``, miss fall-through, Hosted-Jev ``execution_kind`` tagging,
    and strict origin / Tier-B / KillSwitch ordering before any short-circuit.
 4. 100% fail-closed Tier-B quarantine, injection, path traversal, absolute escape,
@@ -49,8 +49,8 @@ from fractalpus.ghost_hands.errors import (
 )
 from fractalpus.ghost_hands.grounding_cascade import EXECUTION_KIND_LOCAL
 from fractalpus.ghost_hands.modality_router import (
-    CulModalityRouter,
-    CulTier,
+    GhostHandsModalityRouter,
+    GhostHandsTier,
 )
 from fractalpus.ghost_hands.native_bridge import NativeBridge
 from fractalpus.ghost_hands.pool_scheduler import PoolScheduler
@@ -601,7 +601,7 @@ def test_equivalence_verifier_fails_closed_on_mismatches(tmp_path: Path) -> None
 
 
 # ---------------------------------------------------------------------------
-# 3. CulModalityRouter Demoted CLI/FS Short-Circuit + Guards
+# 3. GhostHandsModalityRouter Demoted CLI/FS Short-Circuit + Guards
 # ---------------------------------------------------------------------------
 
 
@@ -612,7 +612,7 @@ def test_modality_router_demotion_handler_short_circuits_at_zero_cost(tmp_path: 
     def _demotion(query, origin, route, vh, params):
         return {"playbook_id": "pb-demoted-001", "status": "ok", "query": query}
 
-    router = CulModalityRouter(
+    router = GhostHandsModalityRouter(
         store,
         bridge,
         scheduler,
@@ -625,7 +625,7 @@ def test_modality_router_demotion_handler_short_circuits_at_zero_cost(tmp_path: 
 
     res = router.route("open docs", app_origin="https://app.example.test", route_pattern="/docs")
     assert res.success is True
-    assert res.selected_tier == CulTier.CACHED_LOCATOR
+    assert res.selected_tier == GhostHandsTier.CACHED_LOCATOR
     assert res.stats.attempts == 1
     assert res.stats.estimated_cost_usd == 0.0
     assert res.stats.execution_kind == EXECUTION_KIND_LOCAL
@@ -642,7 +642,7 @@ def test_modality_router_cerebellum_runner_try_route_and_callable(tmp_path: Path
             return {"cerebellum_playbook_id": "pb-try-route-42", "ok": True}
 
     t1_called = False
-    router_obj = CulModalityRouter(
+    router_obj = GhostHandsModalityRouter(
         store,
         bridge,
         scheduler,
@@ -652,7 +652,7 @@ def test_modality_router_cerebellum_runner_try_route_and_callable(tmp_path: Path
     )
     res_obj = router_obj.route("git status", app_origin="https://app.example.test")
     assert res_obj.success is True
-    assert res_obj.selected_tier == CulTier.CACHED_LOCATOR
+    assert res_obj.selected_tier == GhostHandsTier.CACHED_LOCATOR
     assert res_obj.stats.execution_kind == EXECUTION_KIND_LOCAL
     assert res_obj.stats.demoted_to_cli_fs is True
     assert res_obj.stats.cerebellum_playbook_id == "pb-try-route-42"
@@ -663,7 +663,7 @@ def test_modality_router_cerebellum_runner_try_route_and_callable(tmp_path: Path
             return None
         return {"playbook_id": "pb-callable-7", "ok": True}
 
-    router_fn = CulModalityRouter(
+    router_fn = GhostHandsModalityRouter(
         store,
         bridge,
         scheduler,
@@ -678,7 +678,7 @@ def test_modality_router_cerebellum_runner_try_route_and_callable(tmp_path: Path
     # Miss (None) falls through cleanly to Tier 1 A11Y_TREE.
     res_miss = router_fn.route("miss", app_origin="https://app.example.test")
     assert res_miss.success is True
-    assert res_miss.selected_tier == CulTier.A11Y_TREE
+    assert res_miss.selected_tier == GhostHandsTier.A11Y_TREE
     assert res_miss.stats.demoted_to_cli_fs is False
     assert res_miss.stats.execution_kind == EXECUTION_KIND_LOCAL
     assert res_miss.stats.tier1_calls == 1
@@ -689,15 +689,15 @@ def test_modality_router_execution_kind_per_tier_and_hosted_vision(tmp_path: Pat
     store, bridge, scheduler, policy = _make_router_deps(tmp_path)
 
     # Tier 1 local
-    r1 = CulModalityRouter(store, bridge, scheduler, a11y_handler=lambda *a: {"ok": True}, tier_policy=policy)
+    r1 = GhostHandsModalityRouter(store, bridge, scheduler, a11y_handler=lambda *a: {"ok": True}, tier_policy=policy)
     assert r1.route("q", app_origin="https://app.example.test").stats.execution_kind == EXECUTION_KIND_LOCAL
 
     # Tier 2 local
-    r2 = CulModalityRouter(store, bridge, scheduler, dom_handler=lambda *a: {"ok": True}, tier_policy=policy)
+    r2 = GhostHandsModalityRouter(store, bridge, scheduler, dom_handler=lambda *a: {"ok": True}, tier_policy=policy)
     assert r2.route("q", app_origin="https://app.example.test").stats.execution_kind == EXECUTION_KIND_LOCAL
 
     # Tier 3 hosted Vision
-    r3 = CulModalityRouter(
+    r3 = GhostHandsModalityRouter(
         store,
         bridge,
         scheduler,
@@ -707,7 +707,7 @@ def test_modality_router_execution_kind_per_tier_and_hosted_vision(tmp_path: Pat
         tier_policy=policy,
     )
     res3 = r3.route("visual-btn", app_origin="https://app.example.test")
-    assert res3.selected_tier == CulTier.VISION_FALLBACK
+    assert res3.selected_tier == GhostHandsTier.VISION_FALLBACK
     assert res3.stats.execution_kind == HOSTED_JEV_VISION_EXECUTION_KIND
     assert res3.stats.execution_kind == "hosted_api"
 
@@ -726,7 +726,7 @@ def test_modality_router_guards_block_demotion_short_circuit(tmp_path: Path) -> 
             invoked["runner"] += 1
             return {"playbook_id": "should-never-run"}
 
-    router = CulModalityRouter(
+    router = GhostHandsModalityRouter(
         store,
         bridge,
         scheduler,

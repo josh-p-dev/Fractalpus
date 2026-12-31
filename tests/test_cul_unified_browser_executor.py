@@ -327,21 +327,21 @@ def test_public_import_compatibility_smoke() -> None:
     assert callable(dogfood_browser_swarm.run_browser_dogfood_gauntlet)
 
 
-def test_emit_cul_decision_effect_alias_and_export() -> None:
+def test_emit_ghost_hands_decision_effect_alias_and_export() -> None:
     from fractalpus.ghost_hands import browser_executor
     from fractalpus.ghost_hands.browser_executor import (
-        _emit_cul_decision_effect,
-        emit_cul_decision_effect,
+        _emit_ghost_hands_decision_effect,
+        emit_ghost_hands_decision_effect,
     )
 
-    assert emit_cul_decision_effect is _emit_cul_decision_effect
-    assert "emit_cul_decision_effect" in browser_executor.__all__
+    assert emit_ghost_hands_decision_effect is _emit_ghost_hands_decision_effect
+    assert "emit_ghost_hands_decision_effect" in browser_executor.__all__
 
 
-def test_emit_cul_decision_effect_effective_payload(
+def test_emit_ghost_hands_decision_effect_effective_payload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from fractalpus.ghost_hands.browser_executor import _emit_cul_decision_effect
+    from fractalpus.ghost_hands.browser_executor import _emit_ghost_hands_decision_effect
     import fractalpus.octopus_ledger.emitter as ledger_emitter
 
     captured: list[tuple[str, dict[str, Any]]] = []
@@ -353,7 +353,7 @@ def test_emit_cul_decision_effect_effective_payload(
     monkeypatch.setattr(ledger_emitter, "record_organ_activation", _fake_record)
 
     ops_dir = tmp_path / ".ops"
-    result = _emit_cul_decision_effect(
+    result = _emit_ghost_hands_decision_effect(
         "fractalpus.ghost_hands.browser_executor",
         action="test_action",
         consumer_id="test_consumer",
@@ -371,7 +371,7 @@ def test_emit_cul_decision_effect_effective_payload(
     assert len(captured) == 1
     organ_id, call = captured[0]
     assert organ_id == "fractalpus.ghost_hands.browser_executor"
-    assert call["phase"] == "cul:test_action"
+    assert call["phase"] == "ghost_hands:test_action"
     assert call["invoked"] is True
     assert call["effective"] is True
     assert call["detail"] == {"action": "test_action", "k": "v"}
@@ -388,10 +388,10 @@ def test_emit_cul_decision_effect_effective_payload(
     assert effect["behavioral_delta"]["receipt_id"] == "rcpt-1"
 
 
-def test_emit_cul_decision_effect_invoked_and_crash_count(
+def test_emit_ghost_hands_decision_effect_invoked_and_crash_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from fractalpus.ghost_hands.browser_executor import emit_cul_decision_effect
+    from fractalpus.ghost_hands.browser_executor import emit_ghost_hands_decision_effect
     import fractalpus.octopus_ledger.emitter as ledger_emitter
 
     captured: list[tuple[str, dict[str, Any]]] = []
@@ -402,7 +402,7 @@ def test_emit_cul_decision_effect_invoked_and_crash_count(
 
     monkeypatch.setattr(ledger_emitter, "record_organ_activation", _fake_record)
 
-    emit_cul_decision_effect(
+    emit_ghost_hands_decision_effect(
         "fractalpus.ghost_hands.browser_executor",
         action="test_action",
         consumer_id="test_consumer",
@@ -423,10 +423,10 @@ def test_emit_cul_decision_effect_invoked_and_crash_count(
     assert effect["crash_count"] == 1
 
 
-def test_emit_cul_decision_effect_fail_safe_on_error(
+def test_emit_ghost_hands_decision_effect_fail_safe_on_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from fractalpus.ghost_hands.browser_executor import _emit_cul_decision_effect
+    from fractalpus.ghost_hands.browser_executor import _emit_ghost_hands_decision_effect
     import fractalpus.octopus_ledger.emitter as ledger_emitter
 
     def _boom(*args: Any, **kwargs: Any) -> Any:
@@ -434,7 +434,7 @@ def test_emit_cul_decision_effect_fail_safe_on_error(
 
     monkeypatch.setattr(ledger_emitter, "record_organ_activation", _boom)
 
-    result = _emit_cul_decision_effect(
+    result = _emit_ghost_hands_decision_effect(
         "fractalpus.ghost_hands.browser_executor",
         action="test_action",
         consumer_id="test_consumer",

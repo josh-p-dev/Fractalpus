@@ -1,8 +1,8 @@
-"""Cross-platform Python facade for the 3-tier Win32 DesktopMatrix and CUL input.
+"""Cross-platform Python facade for the 3-tier Win32 DesktopMatrix and Ghost Hands input.
 
 Provides typed immutable models, binary discovery, cross-OS capability probing,
 fail-closed kill-switch and Tier-3 arming guards, and dual transport over either
-the persistent ``culd`` JSON-lines v1 RPC daemon or the ``cul_cli`` binary.
+the persistent ``daemon`` JSON-lines v1 RPC daemon or the ``ghost_hands_cli`` binary.
 """
 
 from __future__ import annotations
@@ -20,9 +20,9 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from fractalpus.ghost_hands.culd_client import CuldClient, CuldError
+from fractalpus.ghost_hands.daemon_client import DaemonClient, DaemonError
 from fractalpus.ghost_hands.errors import (
-    CulError,
+    GhostHandsError,
     KillSwitchError,
     PermissionDeniedError,
 )
@@ -46,9 +46,9 @@ _VALID_MOUSE_BUTTONS = frozenset({"left", "right", "middle"})
 _OWNED_DEMO_TARGET = "owned-demo"
 _MAX_DRAG_STEPS = 65_535  # Reason: Rust wire u16::MAX protocol bound; Expiry: review if Rust Drag steps widens beyond u16
 _DEFAULT_KILL_SWITCH_RELATIVE_PATH = Path(".ops/ghost_hands_kill_switch")
-_LEGACY_KILL_SWITCH_RELATIVE_PATH = Path(".ops/cul_kill_switch")
+_LEGACY_KILL_SWITCH_RELATIVE_PATH = Path(".ops/ghost_hands_kill_switch")
 _DEFAULT_PROBE_TIMEOUT_SECONDS = 15
-_CULD_RPC_VERSION = 1
+_DAEMON_RPC_VERSION = 1
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 
@@ -67,7 +67,7 @@ class DesktopTier(str, Enum):
 
 
 class InputActionKind(str, Enum):
-    """Universal input action vocabulary shared with the Rust CUL crate."""
+    """Universal input action vocabulary shared with the Rust Ghost Hands crate."""
 
     MOVE = "move"
     LEFT_CLICK = "left_click"
@@ -314,7 +314,7 @@ class DesktopCapabilities:
     tier3_foreground_copilot: bool
     uia_available: bool
     notes: tuple[str, ...] = ()
-    cul_cli_path: str | None = None
+    ghost_hands_cli_path: str | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.os, "os")
@@ -328,7 +328,7 @@ class DesktopCapabilities:
         for idx, note in enumerate(self.notes):
             if not isinstance(note, str):
                 raise ValueError(f"notes[{idx}] must be a str, got {note!r}")
-        _require_opt_non_empty_str(self.cul_cli_path, "cul_cli_path")
+        _require_opt_non_empty_str(self.ghost_hands_cli_path, "ghost_hands_cli_path")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -339,7 +339,7 @@ class DesktopCapabilities:
             "tier3_foreground_copilot": self.tier3_foreground_copilot,
             "uia_available": self.uia_available,
             "notes": list(self.notes),
-            "cul_cli_path": self.cul_cli_path,
+            "ghost_hands_cli_path": self.ghost_hands_cli_path,
         }
 
     @classmethod
@@ -361,7 +361,7 @@ class DesktopCapabilities:
             ),
             uia_available=_require_bool(mapping["uia_available"], "uia_available"),
             notes=notes,
-            cul_cli_path=mapping.get("cul_cli_path"),
+            ghost_hands_cli_path=mapping.get("ghost_hands_cli_path"),
         )
 
 
@@ -827,14 +827,14 @@ class DesktopActionReceipt:
 _CLI_CANDIDATE_FILENAMES: tuple[str, ...] = (
     "ghost-hands-cli.exe",
     "ghost-hands-cli",
-    "cul_cli.exe",
-    "cul_cli",
+    "ghost_hands_cli.exe",
+    "ghost_hands_cli",
 )
 _DAEMON_CANDIDATE_FILENAMES: tuple[str, ...] = (
     "ghost-handsd.exe",
     "ghost-handsd",
-    "culd.exe",
-    "culd",
+    "ghost-hands-daemon.exe",
+    "daemon",
 )
 _BINARY_WINDOWS_LIVE_CACHE: dict[tuple[str, int, int], bool] = {}
 
@@ -846,23 +846,23 @@ def clear_binary_probe_cache() -> None:
 
 def _binary_env_var_names(name: str) -> tuple[str, ...]:
     base = name[:-4] if name.lower().endswith(".exe") else name
-    if base in {"ghost-hands-cli", "cul_cli"}:
+    if base in {"ghost-hands-cli", "ghost_hands_cli"}:
         return (
             "FRACTALPUS_GHOST_HANDS_CLI_PATH",
             "FRACTALPUS_GHOST_HANDS_BIN",
-            "FRACTALPUS_CUL_CLI_PATH",
-            "FRACTALPUS_CUL_BIN",
+            "FRACTALPUS_GHOST_HANDS_CLI_PATH",
+            "FRACTALPUS_GHOST_HANDS_BIN",
         )
-    if base in {"ghost-handsd", "culd"}:
-        return ("FRACTALPUS_GHOST_HANDSD_PATH", "FRACTALPUS_CULD_PATH")
+    if base in {"ghost-handsd", "daemon"}:
+        return ("FRACTALPUS_GHOST_HANDSD_PATH", "FRACTALPUS_DAEMON_PATH")
     return (f"FRACTALPUS_{base.upper()}_PATH",)
 
 
 def _candidate_filenames(name: str) -> tuple[str, ...]:
     base = name[:-4] if name.lower().endswith(".exe") else name
-    if base in {"cul_cli", "ghost-hands-cli"}:
+    if base in {"ghost_hands_cli", "ghost-hands-cli"}:
         return _CLI_CANDIDATE_FILENAMES
-    if base in {"culd", "ghost-handsd"}:
+    if base in {"daemon", "ghost-handsd"}:
         return _DAEMON_CANDIDATE_FILENAMES
     if name.lower().endswith(".exe"):
         return (name,)
@@ -870,7 +870,7 @@ def _candidate_filenames(name: str) -> tuple[str, ...]:
 
 
 def _probe_binary_windows_live(path: Path, *, timeout: float = 5.0) -> bool:
-    """Probe whether a CUL CLI or daemon binary reports ``windows_live == True``."""
+    """Probe whether a Ghost Hands CLI or daemon binary reports ``windows_live == True``."""
     target = Path(path)
     if not target.is_file():
         return False
@@ -891,7 +891,7 @@ def _probe_binary_windows_live(path: Path, *, timeout: float = 5.0) -> bool:
         return cached
 
     stem_lower = target.stem.lower()
-    if stem_lower in {"ghost-handsd", "culd"}:
+    if stem_lower in {"ghost-handsd", "daemon"}:
         result = False
         for sibling_name in _CLI_CANDIDATE_FILENAMES:
             sibling = target.parent / sibling_name
@@ -929,7 +929,7 @@ def _cargo_target_roots(root: Path) -> list[Path]:
     local_app_data = os.environ.get("LOCALAPPDATA")
     if local_app_data:
         target_roots.append(Path(local_app_data) / "fractalpus-cargo-target")
-    target_roots.append(root / "crates" / "fractalpus-cul" / "target")
+    target_roots.append(root / "crates" / "fractalpus-ghost_hands" / "target")
     return target_roots
 
 
@@ -973,15 +973,15 @@ def _select_cargo_candidate(
     return existing[0][2]
 
 
-def find_cul_binary(
-    name: str = "cul_cli",
+def find_ghost_hands_binary(
+    name: str = "ghost_hands_cli",
     *,
     explicit_path: str | Path | None = None,
     repo_root: str | Path | None = None,
     prefer_freshest: bool = True,
     prefer_windows_live: bool = True,
 ) -> Path | None:
-    """Locate a compiled ``cul_cli`` or ``culd`` binary across standard paths."""
+    """Locate a compiled ``ghost_hands_cli`` or ``daemon`` binary across standard paths."""
     _require_non_empty_str(name, "name")
     if "/" in name or "\\" in name:
         raise ValueError(f"binary name must not contain path separators, got {name!r}")
@@ -1062,16 +1062,16 @@ def find_cul_binary(
     return scored[0][4]
 
 
-def discover_cul_cli(
+def discover_ghost_hands_cli(
     *,
     explicit_path: str | Path | None = None,
     repo_root: str | Path | None = None,
     prefer_freshest: bool = True,
     prefer_windows_live: bool = True,
 ) -> Path | None:
-    """Discover the best available ``ghost-hands-cli`` / ``cul_cli`` binary."""
-    return find_cul_binary(
-        "cul_cli",
+    """Discover the best available ``ghost-hands-cli`` / ``ghost_hands_cli`` binary."""
+    return find_ghost_hands_binary(
+        "ghost_hands_cli",
         explicit_path=explicit_path,
         repo_root=repo_root,
         prefer_freshest=prefer_freshest,
@@ -1079,16 +1079,16 @@ def discover_cul_cli(
     )
 
 
-def discover_culd(
+def discover_daemon(
     *,
     explicit_path: str | Path | None = None,
     repo_root: str | Path | None = None,
     prefer_freshest: bool = True,
     prefer_windows_live: bool = True,
 ) -> Path | None:
-    """Discover the best available ``ghost-handsd`` / ``culd`` daemon binary."""
-    return find_cul_binary(
-        "culd",
+    """Discover the best available ``ghost-handsd`` / ``daemon`` daemon binary."""
+    return find_ghost_hands_binary(
+        "daemon",
         explicit_path=explicit_path,
         repo_root=repo_root,
         prefer_freshest=prefer_freshest,
@@ -1115,7 +1115,7 @@ def compute_binary_sha256(path: str | Path) -> str:
 
 @dataclass(frozen=True)
 class BinaryVerificationReceipt:
-    """Integrity and version probe receipt for a ``cul_cli`` or ``culd`` binary."""
+    """Integrity and version probe receipt for a ``ghost_hands_cli`` or ``daemon`` binary."""
 
     path: str
     ok: bool
@@ -1147,14 +1147,14 @@ class BinaryVerificationReceipt:
         )
 
 
-def verify_cul_binary(
+def verify_ghost_hands_binary(
     path: str | Path,
     *,
     expected_sha256: str | None = None,
     probe_version: bool = True,
     timeout: float = 5.0,
 ) -> BinaryVerificationReceipt:
-    """Verify a CUL binary's existence, optional SHA-256 digest, and ``--version``."""
+    """Verify a Ghost Hands binary's existence, optional SHA-256 digest, and ``--version``."""
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
         raise ValueError(f"timeout must be a positive number (not bool), got {timeout!r}")
 
@@ -1235,7 +1235,7 @@ def verify_cul_binary(
     )
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     *,
     action: str,
     consumer_id: str,
@@ -1278,7 +1278,7 @@ def _emit_cul_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance=provenance,
@@ -1295,7 +1295,7 @@ def _degraded_capabilities(
     plat: str,
     note: str,
     *,
-    cul_cli_path: str | None = None,
+    ghost_hands_cli_path: str | None = None,
 ) -> DesktopCapabilities:
     return DesktopCapabilities(
         os=plat,
@@ -1305,13 +1305,13 @@ def _degraded_capabilities(
         tier3_foreground_copilot=False,
         uia_available=False,
         notes=(_redact_user_paths(note),),
-        cul_cli_path=cul_cli_path,
+        ghost_hands_cli_path=ghost_hands_cli_path,
     )
 
 
 def detect_desktop_capabilities(
     *,
-    cul_cli_path: str | Path | None = None,
+    ghost_hands_cli_path: str | Path | None = None,
     platform_name: str | None = None,
     kill_switch_path: str | Path | None = None,
     transport_runner: Callable[[Sequence[str]], dict[str, Any]] | None = None,
@@ -1321,10 +1321,10 @@ def detect_desktop_capabilities(
     _require_non_empty_str(plat, "platform_name")
 
     def _finish(caps: DesktopCapabilities) -> DesktopCapabilities:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="detect_desktop_capabilities",
-            consumer_id="cul.desktop_matrix.capabilities_consumer",
-            activation_mechanism="fractalpus/cul/desktop_matrix.py:detect_desktop_capabilities",
+            consumer_id="ghost_hands.desktop_matrix.capabilities_consumer",
+            activation_mechanism="fractalpus/ghost_hands/desktop_matrix.py:detect_desktop_capabilities",
             before=f"platform:{plat}",
             after=f"windows_live:{caps.windows_live},t1:{caps.tier1_isolated_hdesk}",
             receipt_id=f"caps:{plat}:{caps.windows_live}",
@@ -1340,12 +1340,12 @@ def detect_desktop_capabilities(
             )
         )
 
-    resolved_cli = find_cul_binary("cul_cli", explicit_path=cul_cli_path)
+    resolved_cli = find_ghost_hands_binary("ghost_hands_cli", explicit_path=ghost_hands_cli_path)
     if transport_runner is not None:
         cli_str = (
             str(resolved_cli)
             if resolved_cli is not None
-            else (str(cul_cli_path) if cul_cli_path is not None else "cul_cli")
+            else (str(ghost_hands_cli_path) if ghost_hands_cli_path is not None else "ghost_hands_cli")
         )
         cmd = [cli_str, "desktop-matrix", "capabilities", "--json"]
         if kill_switch_path is not None:
@@ -1353,19 +1353,19 @@ def detect_desktop_capabilities(
         try:
             data = transport_runner(cmd)
             parsed = DesktopCapabilities.from_dict(data)
-        except (CulError, OSError, ValueError, TypeError, KeyError) as exc:
+        except (GhostHandsError, OSError, ValueError, TypeError, KeyError) as exc:
             return _finish(
                 _degraded_capabilities(
                     plat,
                     f"Failed to probe DesktopMatrix capabilities: {exc}",
-                    cul_cli_path=str(resolved_cli) if resolved_cli is not None else None,
+                    ghost_hands_cli_path=str(resolved_cli) if resolved_cli is not None else None,
                 )
             )
-        if parsed.cul_cli_path is None:
+        if parsed.ghost_hands_cli_path is None:
             preserved = (
                 str(resolved_cli)
                 if resolved_cli is not None
-                else (str(cul_cli_path) if cul_cli_path is not None else None)
+                else (str(ghost_hands_cli_path) if ghost_hands_cli_path is not None else None)
             )
             return _finish(
                 DesktopCapabilities(
@@ -1376,7 +1376,7 @@ def detect_desktop_capabilities(
                     tier3_foreground_copilot=parsed.tier3_foreground_copilot,
                     uia_available=parsed.uia_available,
                     notes=parsed.notes,
-                    cul_cli_path=preserved,
+                    ghost_hands_cli_path=preserved,
                 )
             )
         return _finish(parsed)
@@ -1385,7 +1385,7 @@ def detect_desktop_capabilities(
         return _finish(
             _degraded_capabilities(
                 plat,
-                "cul_cli binary not found; Win32 DesktopMatrix capabilities unavailable.",
+                "ghost_hands_cli binary not found; Win32 DesktopMatrix capabilities unavailable.",
             )
         )
 
@@ -1406,8 +1406,8 @@ def detect_desktop_capabilities(
         return _finish(
             _degraded_capabilities(
                 plat,
-                f"Failed to execute cul_cli capability probe: {exc}",
-                cul_cli_path=str(resolved_cli),
+                f"Failed to execute ghost_hands_cli capability probe: {exc}",
+                ghost_hands_cli_path=str(resolved_cli),
             )
         )
 
@@ -1417,8 +1417,8 @@ def detect_desktop_capabilities(
         return _finish(
             _degraded_capabilities(
                 plat,
-                f"cul_cli capabilities exited with code {proc.returncode}{suffix}",
-                cul_cli_path=str(resolved_cli),
+                f"ghost_hands_cli capabilities exited with code {proc.returncode}{suffix}",
+                ghost_hands_cli_path=str(resolved_cli),
             )
         )
 
@@ -1429,12 +1429,12 @@ def detect_desktop_capabilities(
         return _finish(
             _degraded_capabilities(
                 plat,
-                f"Invalid JSON from cul_cli capabilities probe: {exc}",
-                cul_cli_path=str(resolved_cli),
+                f"Invalid JSON from ghost_hands_cli capabilities probe: {exc}",
+                ghost_hands_cli_path=str(resolved_cli),
             )
         )
 
-    if parsed.cul_cli_path is None:
+    if parsed.ghost_hands_cli_path is None:
         return _finish(
             DesktopCapabilities(
                 os=parsed.os,
@@ -1444,13 +1444,13 @@ def detect_desktop_capabilities(
                 tier3_foreground_copilot=parsed.tier3_foreground_copilot,
                 uia_available=parsed.uia_available,
                 notes=parsed.notes,
-                cul_cli_path=str(resolved_cli),
+                ghost_hands_cli_path=str(resolved_cli),
             )
         )
     return _finish(parsed)
 
 
-def _map_culd_error(op: str, error_text: str) -> CulError:
+def _map_daemon_error(op: str, error_text: str) -> GhostHandsError:
     redacted = _redact_user_paths(error_text)
     lowered = redacted.lower()
     if "kill_switch" in lowered or "kill switch" in lowered:
@@ -1466,13 +1466,13 @@ def _map_culd_error(op: str, error_text: str) -> CulError:
         )
     ):
         return PermissionDeniedError(redacted, details={"op": op})
-    return CulError(redacted, details={"op": op})
+    return GhostHandsError(redacted, details={"op": op})
 
 
 def _resolve_kill_switch_path(kill_switch_path: str | Path | None) -> Path:
     if kill_switch_path is not None:
         return Path(kill_switch_path)
-    env_path = os.environ.get("FRACTALPUS_GHOST_HANDS_KILL_SWITCH") or os.environ.get("FRACTALPUS_CUL_KILL_SWITCH")
+    env_path = os.environ.get("FRACTALPUS_GHOST_HANDS_KILL_SWITCH") or os.environ.get("FRACTALPUS_GHOST_HANDS_KILL_SWITCH")
     if env_path:
         return Path(env_path)
     return _DEFAULT_KILL_SWITCH_RELATIVE_PATH
@@ -1484,11 +1484,11 @@ class DesktopMatrix:
     def __init__(
         self,
         *,
-        cul_cli_path: str | Path | None = None,
-        culd_host: str | None = None,
-        culd_port: int | None = None,
-        culd_pipe_path: str | None = None,
-        culd_client: CuldClient | None = None,
+        ghost_hands_cli_path: str | Path | None = None,
+        daemon_host: str | None = None,
+        daemon_port: int | None = None,
+        daemon_pipe_path: str | None = None,
+        daemon_client: DaemonClient | None = None,
         kill_switch_path: str | Path | None = None,
         transport_runner: Callable[[Sequence[str]], dict[str, Any]] | None = None,
         timeout: float = 30.0,
@@ -1500,7 +1500,7 @@ class DesktopMatrix:
         desktop1_snapshot_fn: Callable[[], Desktop1Snapshot] | None = None,
         enforce_canon_law_1: bool = True,
     ) -> None:
-        self._cul_cli_path = Path(cul_cli_path) if cul_cli_path is not None else None
+        self._ghost_hands_cli_path = Path(ghost_hands_cli_path) if ghost_hands_cli_path is not None else None
         self._repo_root = Path(repo_root) if repo_root is not None else None
         self._transport_runner = transport_runner
         self._timeout = timeout
@@ -1517,22 +1517,22 @@ class DesktopMatrix:
         self.last_yield_telemetry: HumanInputYieldTelemetry | None = None
         self.last_focus_audit: FocusStealAuditResult | None = None
 
-        if culd_client is not None:
-            self._culd_client: CuldClient | None = culd_client
-            self._owns_culd_client = False
-        elif culd_pipe_path is not None or culd_port is not None:
-            host = culd_host if culd_host is not None else "127.0.0.1"
-            port = 0 if culd_port is None else culd_port
-            self._culd_client = CuldClient(
+        if daemon_client is not None:
+            self._daemon_client: DaemonClient | None = daemon_client
+            self._owns_daemon_client = False
+        elif daemon_pipe_path is not None or daemon_port is not None:
+            host = daemon_host if daemon_host is not None else "127.0.0.1"
+            port = 0 if daemon_port is None else daemon_port
+            self._daemon_client = DaemonClient(
                 host=host,
                 port=port,
                 timeout=timeout,
-                pipe_path=culd_pipe_path,
+                pipe_path=daemon_pipe_path,
             )
-            self._owns_culd_client = True
+            self._owns_daemon_client = True
         else:
-            self._culd_client = None
-            self._owns_culd_client = False
+            self._daemon_client = None
+            self._owns_daemon_client = False
 
     def __enter__(self) -> DesktopMatrix:
         return self
@@ -1544,15 +1544,15 @@ class DesktopMatrix:
         if self.kill_switch_path.exists():
             raise KillSwitchError(
                 _redact_user_paths(
-                    f"CUL kill switch active at {self.kill_switch_path}; blocking {operation}"
+                    f"Ghost Hands kill switch active at {self.kill_switch_path}; blocking {operation}"
                 ),
                 details={"operation": operation, "kill_switch_path": str(self.kill_switch_path)},
             )
 
     def _resolve_cli_path(self) -> Path | None:
-        return find_cul_binary(
-            "cul_cli",
-            explicit_path=self._cul_cli_path,
+        return find_ghost_hands_binary(
+            "ghost_hands_cli",
+            explicit_path=self._ghost_hands_cli_path,
             repo_root=self._repo_root,
         )
 
@@ -1561,11 +1561,11 @@ class DesktopMatrix:
         if resolved is not None:
             return str(resolved)
         if self._transport_runner is not None:
-            return str(self._cul_cli_path) if self._cul_cli_path is not None else "cul_cli"
-        raise CulError("cul_cli binary not found")
+            return str(self._ghost_hands_cli_path) if self._ghost_hands_cli_path is not None else "ghost_hands_cli"
+        raise GhostHandsError("ghost_hands_cli binary not found")
 
-    def _require_culd(self, operation: str) -> CuldClient:
-        if self._culd_client is None:
+    def _require_daemon(self, operation: str) -> DaemonClient:
+        if self._daemon_client is None:
             if self._auto_start_daemon and self._transport_runner is None:
                 from fractalpus.ghost_hands.daemon_supervisor import (
                     GhostHandsDaemonError,
@@ -1580,27 +1580,27 @@ class DesktopMatrix:
                 )
                 try:
                     self._daemon_supervisor = supervisor
-                    self._culd_client = supervisor.start()
-                    self._owns_culd_client = True
+                    self._daemon_client = supervisor.start()
+                    self._owns_daemon_client = True
                 except GhostHandsDaemonError as exc:
-                    raise CulError(
+                    raise GhostHandsError(
                         _redact_user_paths(f"{operation} failed to start ghost-handsd: {exc}")
                     ) from exc
             else:
-                raise CulError(f"{operation} requires a persistent culd connection")
-        return self._culd_client
+                raise GhostHandsError(f"{operation} requires a persistent daemon connection")
+        return self._daemon_client
 
-    def _call_culd(self, op: str, params: Mapping[str, Any]) -> dict[str, Any]:
-        client = self._require_culd(op)
+    def _call_daemon(self, op: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        client = self._require_daemon(op)
         if hasattr(client, "call_v1"):
             try:
                 result = client.call_v1(op, dict(params))
-            except CuldError as exc:
-                raise _map_culd_error(op, _redact_user_paths(str(exc))) from exc
+            except DaemonError as exc:
+                raise _map_daemon_error(op, _redact_user_paths(str(exc))) from exc
             if not isinstance(result, dict):
-                raise CulError(
+                raise GhostHandsError(
                     _redact_user_paths(
-                        f"expected dict result from culd for {op}, got {type(result).__name__}"
+                        f"expected dict result from daemon for {op}, got {type(result).__name__}"
                     ),
                     details={"op": op},
                 )
@@ -1609,7 +1609,7 @@ class DesktopMatrix:
         req_id = self._next_rpc_id
         self._next_rpc_id += 1
         envelope = {
-            "v": _CULD_RPC_VERSION,
+            "v": _DAEMON_RPC_VERSION,
             "id": req_id,
             "op": op,
             "params": dict(params),
@@ -1617,43 +1617,43 @@ class DesktopMatrix:
         line = json.dumps(envelope, separators=(",", ":"))
         try:
             raw_reply = client.send_command(line)
-        except CuldError as exc:
-            raise CulError(
-                _redact_user_paths(f"culd transport error for {op}: {exc}"),
+        except DaemonError as exc:
+            raise GhostHandsError(
+                _redact_user_paths(f"daemon transport error for {op}: {exc}"),
                 details={"op": op},
             ) from exc
 
         try:
             reply = json.loads(raw_reply)
         except json.JSONDecodeError as exc:
-            raise CulError(
-                _redact_user_paths(f"invalid JSON reply from culd for {op}: {exc}"),
+            raise GhostHandsError(
+                _redact_user_paths(f"invalid JSON reply from daemon for {op}: {exc}"),
                 details={"op": op},
             ) from exc
 
         if not isinstance(reply, dict):
-            raise CulError(
+            raise GhostHandsError(
                 _redact_user_paths(
-                    f"expected JSON object reply from culd for {op}, got {type(reply).__name__}"
+                    f"expected JSON object reply from daemon for {op}, got {type(reply).__name__}"
                 ),
                 details={"op": op},
             )
         if reply.get("id") != req_id:
-            raise CulError(
+            raise GhostHandsError(
                 _redact_user_paths(
-                    f"mismatched culd reply id for {op}: expected {req_id!r}, got {reply.get('id')!r}"
+                    f"mismatched daemon reply id for {op}: expected {req_id!r}, got {reply.get('id')!r}"
                 ),
                 details={"op": op},
             )
         if reply.get("ok") is not True:
-            error_text = str(reply.get("error") or f"culd op {op!r} failed")
-            raise _map_culd_error(op, _redact_user_paths(error_text))
+            error_text = str(reply.get("error") or f"daemon op {op!r} failed")
+            raise _map_daemon_error(op, _redact_user_paths(error_text))
 
         result = reply.get("result")
         if not isinstance(result, dict):
-            raise CulError(
+            raise GhostHandsError(
                 _redact_user_paths(
-                    f"expected dict result from culd for {op}, got {type(result).__name__}"
+                    f"expected dict result from daemon for {op}, got {type(result).__name__}"
                 ),
                 details={"op": op},
             )
@@ -1663,7 +1663,7 @@ class DesktopMatrix:
         if self._transport_runner is not None:
             data = self._transport_runner(cmd)
             if not isinstance(data, dict):
-                raise CulError(
+                raise GhostHandsError(
                     _redact_user_paths(
                         f"transport_runner returned {type(data).__name__}, expected dict"
                     )
@@ -1680,11 +1680,11 @@ class DesktopMatrix:
                 **_subprocess_creation_kwargs(),
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            raise CulError(_redact_user_paths(f"failed to execute cul_cli: {exc}")) from exc
+            raise GhostHandsError(_redact_user_paths(f"failed to execute ghost_hands_cli: {exc}")) from exc
 
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
-            msg = f"cul_cli exited with code {proc.returncode}"
+            msg = f"ghost_hands_cli exited with code {proc.returncode}"
             if detail:
                 msg = f"{msg}: {detail}"
             msg = _redact_user_paths(msg)
@@ -1693,29 +1693,29 @@ class DesktopMatrix:
                 raise KillSwitchError(msg)
             if "foreground_copilot_not_armed" in lowered or "not_armed" in lowered:
                 raise PermissionDeniedError(msg)
-            raise CulError(msg)
+            raise GhostHandsError(msg)
 
         try:
             payload = json.loads(proc.stdout)
         except json.JSONDecodeError as exc:
-            raise CulError(
-                _redact_user_paths(f"invalid JSON output from cul_cli: {exc}")
+            raise GhostHandsError(
+                _redact_user_paths(f"invalid JSON output from ghost_hands_cli: {exc}")
             ) from exc
         if not isinstance(payload, dict):
-            raise CulError(
+            raise GhostHandsError(
                 _redact_user_paths(
-                    f"expected JSON object from cul_cli, got {type(payload).__name__}"
+                    f"expected JSON object from ghost_hands_cli, got {type(payload).__name__}"
                 )
             )
         return payload
 
     def capabilities(self) -> DesktopCapabilities:
-        """Return runtime capabilities via ``culd`` if attached or ``cul_cli`` probe."""
-        if self._culd_client is not None:
-            result = self._call_culd("desktop_capabilities", {})
+        """Return runtime capabilities via ``daemon`` if attached or ``ghost_hands_cli`` probe."""
+        if self._daemon_client is not None:
+            result = self._call_daemon("desktop_capabilities", {})
             return DesktopCapabilities.from_dict(result)
         return detect_desktop_capabilities(
-            cul_cli_path=self._resolve_cli_path() or self._cul_cli_path,
+            ghost_hands_cli_path=self._resolve_cli_path() or self._ghost_hands_cli_path,
             platform_name=self._platform_name,
             kill_switch_path=self.kill_switch_path,
             transport_runner=self._transport_runner,
@@ -1727,13 +1727,13 @@ class DesktopMatrix:
         reason: str,
         ttl_ms: int = 60_000,
     ) -> DesktopLease:
-        """Create and track a Tier-1 isolated desktop via ``culd``."""
+        """Create and track a Tier-1 isolated desktop via ``daemon``."""
         self._check_kill_switch("create_isolated_desktop")
         _require_non_empty_str(lease_id, "lease_id")
         _require_non_empty_str(reason, "reason")
         _require_int(ttl_ms, "ttl_ms", min_value=1)
 
-        result = self._call_culd(
+        result = self._call_daemon(
             "desktop_create",
             {"lease_id": lease_id, "reason": reason, "ttl_ms": ttl_ms},
         )
@@ -1750,10 +1750,10 @@ class DesktopMatrix:
         )
         if lease.desktop_name not in self._tracked_desktops:
             self._tracked_desktops.append(lease.desktop_name)
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="create_isolated_desktop",
-            consumer_id="cul.desktop_matrix.lease_consumer",
-            activation_mechanism="fractalpus/cul/desktop_matrix.py:DesktopMatrix.create_isolated_desktop",
+            consumer_id="ghost_hands.desktop_matrix.lease_consumer",
+            activation_mechanism="fractalpus/ghost_hands/desktop_matrix.py:DesktopMatrix.create_isolated_desktop",
             before="no_desktop",
             after=f"desktop:{lease.desktop_name}",
             receipt_id=f"lease:{lease.lease_id or lease.desktop_name}",
@@ -1770,7 +1770,7 @@ class DesktopMatrix:
         working_dir: str | None = None,
         wait_for_window_ms: int = 5_000,
     ) -> dict[str, Any]:
-        """Spawn a process inside an isolated desktop via ``culd``."""
+        """Spawn a process inside an isolated desktop via ``daemon``."""
         self._check_kill_switch("spawn_in_desktop")
         _require_non_empty_str(desktop_name, "desktop_name")
         _require_non_empty_str(executable, "executable")
@@ -1786,15 +1786,15 @@ class DesktopMatrix:
         }
         if working_dir is not None:
             params["working_dir"] = working_dir
-        return dict(self._call_culd("desktop_spawn", params))
+        return dict(self._call_daemon("desktop_spawn", params))
 
     def list_desktop_windows(self, desktop_name: str) -> list[DesktopWindow]:
-        """Enumerate top-level windows on an isolated desktop via ``culd``."""
+        """Enumerate top-level windows on an isolated desktop via ``daemon``."""
         _require_non_empty_str(desktop_name, "desktop_name")
-        result = self._call_culd("desktop_windows", {"desktop_name": desktop_name})
+        result = self._call_daemon("desktop_windows", {"desktop_name": desktop_name})
         raw_windows = result.get("windows", ())
         if isinstance(raw_windows, (str, bytes)) or not isinstance(raw_windows, Sequence):
-            raise CulError("desktop_windows result field 'windows' must be a sequence")
+            raise GhostHandsError("desktop_windows result field 'windows' must be a sequence")
         return [DesktopWindow.from_dict(item) for item in raw_windows]
 
     def find_windows(
@@ -1813,7 +1813,7 @@ class DesktopMatrix:
         _require_opt_int(pid, "pid", min_value=1)
 
         if desktop_name is not None:
-            if self._culd_client is not None:
+            if self._daemon_client is not None:
                 windows = self.list_desktop_windows(desktop_name)
             else:
                 cmd = [
@@ -1837,23 +1837,23 @@ class DesktopMatrix:
                 elif isinstance(raw_windows, (str, bytes)) or not isinstance(
                     raw_windows, Sequence
                 ):
-                    raise CulError("windows result field 'windows' must be a sequence")
+                    raise GhostHandsError("windows result field 'windows' must be a sequence")
                 else:
                     windows = [DesktopWindow.from_dict(item) for item in raw_windows]
-        elif self._culd_client is not None:
+        elif self._daemon_client is not None:
             params: dict[str, Any] = {}
             if title_contains is not None:
                 params["title_contains"] = title_contains
             if pid is not None:
                 params["pid"] = pid
-            result = self._call_culd("active_windows", params)
+            result = self._call_daemon("active_windows", params)
             raw_windows = result.get("windows")
             if raw_windows is None:
                 windows = []
             elif isinstance(raw_windows, (str, bytes)) or not isinstance(
                 raw_windows, Sequence
             ):
-                raise CulError(
+                raise GhostHandsError(
                     "active_windows result field 'windows' must be a sequence"
                 )
             else:
@@ -1878,7 +1878,7 @@ class DesktopMatrix:
             elif isinstance(raw_windows, (str, bytes)) or not isinstance(
                 raw_windows, Sequence
             ):
-                raise CulError("windows result field 'windows' must be a sequence")
+                raise GhostHandsError("windows result field 'windows' must be a sequence")
             else:
                 windows = [DesktopWindow.from_dict(item) for item in raw_windows]
 
@@ -1903,12 +1903,12 @@ class DesktopMatrix:
         if output_png_path is not None:
             path_str = _require_non_empty_str(str(output_png_path), "output_png_path")
             params["output_png_path"] = path_str
-        result = self._call_culd("desktop_capture", params)
+        result = self._call_daemon("desktop_capture", params)
         capture = DesktopCapture.from_dict(result)
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="capture_desktop_window",
-            consumer_id="cul.desktop_matrix.capture_consumer",
-            activation_mechanism="fractalpus/cul/desktop_matrix.py:DesktopMatrix.capture_desktop_window",
+            consumer_id="ghost_hands.desktop_matrix.capture_consumer",
+            activation_mechanism="fractalpus/ghost_hands/desktop_matrix.py:DesktopMatrix.capture_desktop_window",
             before=f"hwnd:{hwnd}",
             after=f"captured:{capture.width}x{capture.height}",
             receipt_id=f"cap:{capture.pixel_hash[:12]}",
@@ -1934,12 +1934,12 @@ class DesktopMatrix:
             params["max_elements"] = max_elements
         if timeout_ms is not None:
             params["timeout_ms"] = timeout_ms
-        result = self._call_culd("desktop_uia_probe", params)
+        result = self._call_daemon("desktop_uia_probe", params)
         raw_elements = result.get("elements")
         if raw_elements is None:
             elements: list[UiaElement] = []
         elif isinstance(raw_elements, (str, bytes)) or not isinstance(raw_elements, Sequence):
-            raise CulError("desktop_uia_probe result field 'elements' must be a sequence")
+            raise GhostHandsError("desktop_uia_probe result field 'elements' must be a sequence")
         else:
             elements = [UiaElement.from_dict(item) for item in raw_elements]
         return {
@@ -1969,7 +1969,7 @@ class DesktopMatrix:
         """Close an isolated desktop lease and stop tracking it."""
         self._check_kill_switch("close_desktop")
         _require_non_empty_str(desktop_name, "desktop_name")
-        result = self._call_culd("desktop_close", {"desktop_name": desktop_name})
+        result = self._call_daemon("desktop_close", {"desktop_name": desktop_name})
         self._tracked_desktops = [d for d in self._tracked_desktops if d != desktop_name]
         return dict(result)
 
@@ -1983,7 +1983,7 @@ class DesktopMatrix:
         wait_ms: int = 5_000,
         text: str = "GhostHands",
     ) -> dict[str, Any]:
-        """Execute the ``cul_cli desktop-matrix proof --json`` end-to-end check."""
+        """Execute the ``ghost_hands_cli desktop-matrix proof --json`` end-to-end check."""
         self._check_kill_switch("run_isolated_proof")
         _require_opt_non_empty_str(executable, "executable")
         arg_tuple = _coerce_str_seq(args, "args")
@@ -2014,10 +2014,10 @@ class DesktopMatrix:
         for arg in arg_tuple:
             cmd.extend(["--arg", arg])
         res = dict(self._run_cli(cmd))
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="run_isolated_proof",
-            consumer_id="cul.desktop_matrix.proof_consumer",
-            activation_mechanism="fractalpus/cul/desktop_matrix.py:DesktopMatrix.run_isolated_proof",
+            consumer_id="ghost_hands.desktop_matrix.proof_consumer",
+            activation_mechanism="fractalpus/ghost_hands/desktop_matrix.py:DesktopMatrix.run_isolated_proof",
             before=f"lease:{lease_id}",
             after=f"ok:{bool(res.get('ok'))}",
             receipt_id=f"proof:{lease_id}",
@@ -2028,8 +2028,8 @@ class DesktopMatrix:
     def inspect_watchable_desktop(self, hwnd: int) -> WatchableDesktopStatus:
         """Inspect Tier-2 watchable virtual desktop membership for ``hwnd``."""
         _require_int(hwnd, "hwnd", min_value=1)
-        if self._culd_client is not None:
-            result = self._call_culd("watchable_inspect", {"hwnd": hwnd})
+        if self._daemon_client is not None:
+            result = self._call_daemon("watchable_inspect", {"hwnd": hwnd})
             return WatchableDesktopStatus.from_dict(result)
 
         cmd = [
@@ -2051,9 +2051,9 @@ class DesktopMatrix:
         self._check_kill_switch("move_to_watchable_desktop")
         _require_int(hwnd, "hwnd", min_value=1)
         _require_non_empty_str(desktop_guid, "desktop_guid")
-        if self._culd_client is not None:
+        if self._daemon_client is not None:
             return dict(
-                self._call_culd(
+                self._call_daemon(
                     "watchable_move",
                     {"hwnd": hwnd, "desktop_guid": desktop_guid},
                 )
@@ -2168,7 +2168,7 @@ class DesktopMatrix:
             effective_mode = spec.mode
         elif spec.tier == DesktopTier.FOREGROUND_COPILOT:
             effective_mode = "foreground_copilot"
-        elif spec.desktop_name is not None and self._culd_client is not None:
+        elif spec.desktop_name is not None and self._daemon_client is not None:
             effective_mode = "isolated_desktop"
         else:
             effective_mode = "window_message"
@@ -2207,7 +2207,7 @@ class DesktopMatrix:
         if self._desktop1_snapshot_fn is not None:
             before_snap = self._desktop1_snapshot_fn()
 
-        if self._culd_client is not None:
+        if self._daemon_client is not None:
             params: dict[str, Any] = {
                 "hwnd": spec.hwnd,
                 "action": spec.action.value,
@@ -2238,7 +2238,7 @@ class DesktopMatrix:
                 params["text"] = spec.text
             if spec.button is not None:
                 params["button"] = spec.button
-            result = self._call_culd("input_dispatch", params)
+            result = self._call_daemon("input_dispatch", params)
             if before_snap is not None and self._desktop1_snapshot_fn is not None:
                 after_snap = self._desktop1_snapshot_fn()
                 self.verify_desktop1_focus_invariance(
@@ -2249,10 +2249,10 @@ class DesktopMatrix:
             merged = dict(result)
             merged.setdefault("tier", spec.tier.value)
             receipt = DesktopActionReceipt.from_dict(merged)
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="dispatch_input",
-                consumer_id="cul.desktop_matrix.input_receipt_consumer",
-                activation_mechanism="fractalpus/cul/desktop_matrix.py:DesktopMatrix.dispatch_input",
+                consumer_id="ghost_hands.desktop_matrix.input_receipt_consumer",
+                activation_mechanism="fractalpus/ghost_hands/desktop_matrix.py:DesktopMatrix.dispatch_input",
                 before=f"action:{spec.action.value}",
                 after=f"ok:{receipt.ok},dispatched:{receipt.dispatched}",
                 receipt_id=f"input:{spec.action.value}:{spec.hwnd}",
@@ -2261,7 +2261,7 @@ class DesktopMatrix:
             return receipt
 
         if effective_mode == "isolated_desktop":
-            raise CulError("mode='isolated_desktop' requires a persistent culd connection")
+            raise GhostHandsError("mode='isolated_desktop' requires a persistent daemon connection")
 
         cmd = [
             self._require_cli_str(),
@@ -2312,10 +2312,10 @@ class DesktopMatrix:
         merged = dict(data)
         merged.setdefault("tier", spec.tier.value)
         receipt = DesktopActionReceipt.from_dict(merged)
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="dispatch_input",
-            consumer_id="cul.desktop_matrix.input_receipt_consumer",
-            activation_mechanism="fractalpus/cul/desktop_matrix.py:DesktopMatrix.dispatch_input",
+            consumer_id="ghost_hands.desktop_matrix.input_receipt_consumer",
+            activation_mechanism="fractalpus/ghost_hands/desktop_matrix.py:DesktopMatrix.dispatch_input",
             before=f"action:{spec.action.value}",
             after=f"ok:{receipt.ok},dispatched:{receipt.dispatched}",
             receipt_id=f"input:{spec.action.value}:{spec.hwnd}",
@@ -2331,7 +2331,7 @@ class DesktopMatrix:
         arm_foreground_copilot: bool = False,
         binary: bool = True,
     ) -> dict[str, Any]:
-        """Dispatch a batch of validated input actions directly through ``culd``."""
+        """Dispatch a batch of validated input actions directly through ``daemon``."""
         self._check_kill_switch("dispatch_input_batch")
         _require_non_empty_str(channel, "channel")
         _require_bool(arm_foreground_copilot, "arm_foreground_copilot")
@@ -2384,22 +2384,22 @@ class DesktopMatrix:
                     )
             actions.append(spec.to_dict())
 
-        if self._culd_client is None:
-            raise CulError("dispatch_input_batch requires a persistent culd connection")
+        if self._daemon_client is None:
+            raise GhostHandsError("dispatch_input_batch requires a persistent daemon connection")
 
         try:
-            result = self._culd_client.input_batch(
+            result = self._daemon_client.input_batch(
                 actions,
                 channel=channel,
                 binary=binary,
             )
-        except CuldError as exc:
-            raise _map_culd_error("input_batch", _redact_user_paths(str(exc))) from exc
+        except DaemonError as exc:
+            raise _map_daemon_error("input_batch", _redact_user_paths(str(exc))) from exc
 
         if not isinstance(result, dict):
-            raise CulError(
+            raise GhostHandsError(
                 _redact_user_paths(
-                    f"expected dict result from culd for input_batch, got {type(result).__name__}"
+                    f"expected dict result from daemon for input_batch, got {type(result).__name__}"
                 ),
                 details={"op": "input_batch"},
             )
@@ -2748,18 +2748,18 @@ class DesktopMatrix:
         )
 
     def close(self) -> None:
-        """Best-effort close tracked isolated desktops and any owned ``culd`` client."""
+        """Best-effort close tracked isolated desktops and any owned ``daemon`` client."""
         tracked = list(reversed(self._tracked_desktops))
         self._tracked_desktops.clear()
-        if self._culd_client is not None:
+        if self._daemon_client is not None:
             for desktop_name in tracked:
                 try:
-                    self._call_culd("desktop_close", {"desktop_name": desktop_name})
+                    self._call_daemon("desktop_close", {"desktop_name": desktop_name})
                 except Exception:
                     pass
-        if self._owns_culd_client and self._culd_client is not None:
+        if self._owns_daemon_client and self._daemon_client is not None:
             try:
-                self._culd_client.close()
+                self._daemon_client.close()
             except Exception:
                 pass
         if self._daemon_supervisor is not None:
@@ -2785,11 +2785,11 @@ __all__ = [
     "DesktopActionReceipt",
     "BinaryVerificationReceipt",
     "compute_binary_sha256",
-    "verify_cul_binary",
+    "verify_ghost_hands_binary",
     "clear_binary_probe_cache",
-    "find_cul_binary",
-    "discover_cul_cli",
-    "discover_culd",
+    "find_ghost_hands_binary",
+    "discover_ghost_hands_cli",
+    "discover_daemon",
     "detect_desktop_capabilities",
     "DesktopMatrix",
 ]

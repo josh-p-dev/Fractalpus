@@ -13,7 +13,7 @@ lists, zero doc-count cement, zero duplicated workflow regex gates:
    ``fractalpus/`` (``__init__.py`` present, entrypoint module and package
    sources parse with zero syntax errors, real importability check).
 4. ``zero_secrets_and_ops_leaks``: zero ``.ops/``, ``__pycache__/``, ``.pyc``,
-   ``.env``, ``*.cul-capture.*``, or private key/credential paths in tracked
+   ``.env``, ``*.gh-capture.*``, or private key/credential paths in tracked
    files or the packaged plugin layout.
 """
 
@@ -48,8 +48,8 @@ _FORBIDDEN_SECRET_SUFFIXES: tuple[str, ...] = (
     ".key",
     ".pfx",
     ".p12",
-    ".cul-capture.png",
-    ".cul-capture.mp4",
+    ".gh-capture.png",
+    ".gh-capture.mp4",
 )
 _FORBIDDEN_CACHE_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo")
 
@@ -256,7 +256,7 @@ def _is_forbidden_path(rel_path: str, *, allow_test_fixtures: bool = False) -> s
         or name_low.endswith(".env")
     ) and name_low not in _ALLOWED_ENV_TEMPLATES:
         return "forbidden_env_file"
-    if ".cul-capture." in name_low or any(
+    if ".gh-capture." in name_low or any(
         name_low.endswith(sfx) for sfx in _FORBIDDEN_SECRET_SUFFIXES
     ):
         return "forbidden_secret_or_capture_file"

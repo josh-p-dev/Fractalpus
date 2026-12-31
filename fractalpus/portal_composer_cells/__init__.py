@@ -163,13 +163,13 @@ from fractalpus.portal_composer_cells.organ_probes import (
     _check_jev_configured as _check_jev_configured,
 )
 from fractalpus.portal_composer_cells.organ_probes import (
-    _classify_cul_outcome_row as _classify_cul_outcome_row,
+    _classify_gh_outcome_row as _classify_gh_outcome_row,
 )
 from fractalpus.portal_composer_cells.organ_probes import (
     _discover_browser_binary as _discover_browser_binary,
 )
 from fractalpus.portal_composer_cells.organ_probes import (
-    _discover_cul_binaries as _discover_cul_binaries,
+    _discover_gh_binaries as _discover_gh_binaries,
 )
 from fractalpus.portal_composer_cells.organ_probes import (
     _is_active_overlay as _is_active_overlay,
@@ -273,7 +273,7 @@ __all__ = [
     "_as_graph_dict",
     "_build_arg_parser",
     "_check_jev_configured",
-    "_classify_cul_outcome_row",
+    "_classify_gh_outcome_row",
     "_combos_mentioning",
     "_compute_age_hours",
     "_count_jsonl_nonempty_tail",
@@ -281,7 +281,7 @@ __all__ = [
     "_detect_repo_profile",
     "_discover_auto_composer_catalog",
     "_discover_browser_binary",
-    "_discover_cul_binaries",
+    "_discover_gh_binaries",
     "_format_utc",
     "_get_cached_structural_state",
     "_get_organ_dict",

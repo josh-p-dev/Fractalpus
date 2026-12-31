@@ -360,7 +360,7 @@ fn predict_v1_serialization_and_validation() {
 
 #[test]
 fn export_interop_traces_for_w11_o() {
-    let out_dir = std::env::var_os("CUL_INTEROP_OUT_DIR")
+    let out_dir = std::env::var_os("GHOST_HANDS_INTEROP_OUT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("fractalpus-ghost-hands-interop"));
 

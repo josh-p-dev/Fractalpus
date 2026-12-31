@@ -46,7 +46,7 @@ from fractalpus.quality.deliverable_qa_gate import (
     DeliverableQAReceiptV1,
     _canonical_receipt_digest,
     _check_real_actuation,
-    _load_cul_records,
+    _load_gh_records,
     verify_deliverable_qa,
     verify_receipt_signature,
     write_deliverable_qa_receipt,
@@ -62,7 +62,7 @@ DEFAULT_SMOKE_TIMEOUT_S = 30.0
 _OUTPUT_TAIL_CHARS = 1200
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$", re.IGNORECASE)
-_FAILED_CUL_STATUSES = frozenset({"fail", "failed", "error", "timeout", "timed_out", "aborted", "cancelled"})
+_FAILED_GH_STATUSES = frozenset({"fail", "failed", "error", "timeout", "timed_out", "aborted", "cancelled"})
 
 
 @dataclass
@@ -454,11 +454,11 @@ def _run_smoke_command(
     }, errors
 
 
-def _validate_cul_execution_records(
-    cul_receipt_path: str | Path | None,
-    cul_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+def _validate_gh_execution_records(
+    gh_receipt_path: str | Path | None,
+    gh_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
 ) -> tuple[dict[str, Any], list[str]]:
-    records, source = _load_cul_records(cul_receipt_path, cul_receipt)
+    records, source = _load_gh_records(gh_receipt_path, gh_receipt)
     errors: list[str] = []
 
     if not records:
@@ -478,7 +478,7 @@ def _validate_cul_execution_records(
         if rec.get("ok") is False or rec.get("success") is False:
             explicit_failure = True
         status_val = str(rec.get("status") or "").strip().lower()
-        if status_val in _FAILED_CUL_STATUSES:
+        if status_val in _FAILED_GH_STATUSES:
             explicit_failure = True
         executed_count = int(rec.get("executed_count") or 0)
         paused_b = int(rec.get("paused_tier_b_count") or 0)
@@ -492,12 +492,12 @@ def _validate_cul_execution_records(
     if paused_only and not executed_success:
         errors.append("GHOST_HANDS_PAUSED_ONLY_NOT_EXECUTED")
 
-    # Always force mandatory actuation check when a CUL receipt is supplied.
+    # Always force mandatory actuation check when a Ghost Hands receipt is supplied.
     actuation_detail, actuation_errors = _check_real_actuation(
         kind="ui_or_portal_workflow",
         content_text="",
-        cul_receipt_path=cul_receipt_path,
-        cul_receipt=cul_receipt,
+        gh_receipt_path=gh_receipt_path,
+        gh_receipt=gh_receipt,
     )
     errors.extend(actuation_errors)
     if not executed_success and not errors:
@@ -522,22 +522,22 @@ def _run_stage_2_real_execution(
     repo_root: Path,
     smoke_command: Sequence[str] | str | None,
     smoke_timeout_s: float,
-    cul_receipt_path: str | Path | None,
-    cul_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    gh_receipt_path: str | Path | None,
+    gh_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
 ) -> StageReceipt:
     t0 = time.monotonic()
     errors: list[str] = []
     details: dict[str, Any] = {}
     has_smoke = smoke_command is not None
-    has_cul = cul_receipt_path is not None or cul_receipt is not None
+    has_gh = gh_receipt_path is not None or gh_receipt is not None
 
-    if not has_smoke and not has_cul:
+    if not has_smoke and not has_gh:
         return StageReceipt(
             stage="real_execution_smoke",
             ok=False,
             provenance="missing_proof_fail_closed",
             errors=["MISSING_EXECUTION_PROOF"],
-            details={"smoke_provided": False, "cul_receipt_provided": False},
+            details={"smoke_provided": False, "gh_receipt_provided": False},
             elapsed_ms=int((time.monotonic() - t0) * 1000),
         )
 
@@ -552,10 +552,10 @@ def _run_stage_2_real_execution(
         errors.extend(smoke_errors)
         provenance_parts.append("subprocess_smoke")
 
-    if has_cul:
-        actuation_detail, actuation_errors = _validate_cul_execution_records(
-            cul_receipt_path=cul_receipt_path,
-            cul_receipt=cul_receipt,
+    if has_gh:
+        actuation_detail, actuation_errors = _validate_gh_execution_records(
+            gh_receipt_path=gh_receipt_path,
+            gh_receipt=gh_receipt,
         )
         details["ghost_hands_actuation"] = actuation_detail
         errors.extend(actuation_errors)
@@ -578,8 +578,8 @@ def _run_stage_3_deliverable_qa(
     expected_artifact_sha256: str | None,
     source_path: str | Path | None,
     source_text: str | None,
-    cul_receipt_path: str | Path | None,
-    cul_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    gh_receipt_path: str | Path | None,
+    gh_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
     readback_attestation: Mapping[str, Any] | None,
     readback_attestation_path: str | Path | None,
     attested_sha256: str | None,
@@ -627,8 +627,8 @@ def _run_stage_3_deliverable_qa(
         artifact_path=artifact_path,
         source_path=source_path,
         source_text=source_text,
-        cul_receipt_path=cul_receipt_path,
-        cul_receipt=cul_receipt,
+        gh_receipt_path=gh_receipt_path,
+        gh_receipt=gh_receipt,
         readback_attestation=readback_attestation,
         readback_attestation_path=readback_attestation_path,
         attested_sha256=attested_sha256,
@@ -687,8 +687,8 @@ def run_truth_check_gauntlet(
     allow_s0_without_judge: bool = False,
     smoke_command: Sequence[str] | str | None = None,
     smoke_timeout_s: float = DEFAULT_SMOKE_TIMEOUT_S,
-    cul_receipt_path: str | Path | None = None,
-    cul_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+    gh_receipt_path: str | Path | None = None,
+    gh_receipt: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
     source_path: str | Path | None = None,
     source_text: str | None = None,
     readback_attestation: Mapping[str, Any] | None = None,
@@ -754,8 +754,8 @@ def run_truth_check_gauntlet(
         repo_root=resolved_repo,
         smoke_command=smoke_command,
         smoke_timeout_s=smoke_timeout_s,
-        cul_receipt_path=cul_receipt_path,
-        cul_receipt=cul_receipt,
+        gh_receipt_path=gh_receipt_path,
+        gh_receipt=gh_receipt,
     )
 
     # Stage 3: DeliverableQAGate Full-Content Grounding
@@ -765,8 +765,8 @@ def run_truth_check_gauntlet(
         expected_artifact_sha256=artifact_sha256,
         source_path=source_path,
         source_text=source_text,
-        cul_receipt_path=cul_receipt_path,
-        cul_receipt=cul_receipt,
+        gh_receipt_path=gh_receipt_path,
+        gh_receipt=gh_receipt,
         readback_attestation=readback_attestation,
         readback_attestation_path=readback_attestation_path,
         attested_sha256=attested_sha256,

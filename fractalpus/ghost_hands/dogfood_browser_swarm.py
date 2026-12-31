@@ -17,7 +17,7 @@ from typing import Any
 
 from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
 try:
-    from scripts.cul_dogfood_triage import SEMVER_V3_4_1
+    from scripts.ghost_hands_dogfood_triage import SEMVER_V3_4_1
 except Exception:
     SEMVER_V3_4_1 = "v3.4.1"
 try:
@@ -78,10 +78,10 @@ _POSIX_HOME_PATH_RE = re.compile(
 
 
 def _emit_organ_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
-    from fractalpus.ghost_hands.browser_executor import emit_cul_decision_effect
+    from fractalpus.ghost_hands.browser_executor import emit_ghost_hands_decision_effect
 
     crashed = kwargs.pop("crashed", False)
-    return emit_cul_decision_effect("fractalpus.ghost_hands.dogfood_browser_swarm", crash_count=1 if crashed else 0, **kwargs)
+    return emit_ghost_hands_decision_effect("fractalpus.ghost_hands.dogfood_browser_swarm", crash_count=1 if crashed else 0, **kwargs)
 
 _CAPTCHA_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cf-turnstile", re.compile(r"cf-turnstile", re.IGNORECASE)),
@@ -288,7 +288,7 @@ def write_redacted_defects_jsonl(path: Path, defects: Sequence[Mapping[str, Any]
     target.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     _emit_organ_decision_effect(
         action="write_redacted_defects_jsonl", consumer_id="fractalpus.ghost_hands.dogfood_reporter",
-        activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:write_redacted_defects_jsonl",
+        activation_mechanism="fractalpus/ghost_hands/dogfood_browser_swarm.py:write_redacted_defects_jsonl",
         before=f"raw_defects={len(defects)}", after=f"redacted_written={len(lines)}",
         receipt_id=f"defects_jsonl:{target.name}:{len(lines)}", effective=bool(lines),
         detail={"path": target.name, "count": len(lines)},
@@ -329,7 +329,7 @@ def enforce_ring_buffer_and_ttl(
         _emit_organ_decision_effect(
             action="enforce_ring_buffer_and_ttl",
             consumer_id="fractalpus.ghost_hands.dogfood_browser_swarm:run_browser_dogfood_gauntlet",
-            activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:enforce_ring_buffer_and_ttl",
+            activation_mechanism="fractalpus/ghost_hands/dogfood_browser_swarm.py:enforce_ring_buffer_and_ttl",
             before="missing_root", after="bytes=0", receipt_id=f"ring_buffer:{root.name}:missing",
             effective=False, detail={"max_bytes": cap, "ttl_hours": float(ttl_hours)},
         )
@@ -372,7 +372,7 @@ def enforce_ring_buffer_and_ttl(
     _emit_organ_decision_effect(
         action="enforce_ring_buffer_and_ttl",
         consumer_id="fractalpus.ghost_hands.dogfood_browser_swarm:run_browser_dogfood_gauntlet",
-        activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:enforce_ring_buffer_and_ttl",
+        activation_mechanism="fractalpus/ghost_hands/dogfood_browser_swarm.py:enforce_ring_buffer_and_ttl",
         before=f"bytes={bytes_before}",
         after=f"bytes={bytes_after},ttl={evicted_ttl},lru={evicted_lru},video={video_files_blocked}",
         receipt_id=f"ring_buffer:{root.name}:{bytes_after}",
@@ -394,7 +394,7 @@ def detect_captcha_gate(html_or_text: str) -> dict[str, Any]:
     _emit_organ_decision_effect(
         action="detect_captcha_gate",
         consumer_id="fractalpus.ghost_hands.dogfood_browser_swarm:run_browser_dogfood_gauntlet",
-        activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:detect_captcha_gate",
+        activation_mechanism="fractalpus/ghost_hands/dogfood_browser_swarm.py:detect_captcha_gate",
         before="unscanned_page", after=status, receipt_id=f"captcha_gate:{','.join(matches) or 'clear'}",
         effective=detected, detail={"detected": detected, "signals": matches},
     )
@@ -691,7 +691,7 @@ def run_browser_dogfood_gauntlet(
     )
     _emit_organ_decision_effect(
         action="run_browser_dogfood_gauntlet", consumer_id="fractalpus.ghost_hands.dogfood_reporter",
-        activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:run_browser_dogfood_gauntlet",
+        activation_mechanism="fractalpus/ghost_hands/dogfood_browser_swarm.py:run_browser_dogfood_gauntlet",
         before="gauntlet_pending",
         after=f"tabs_ok={tabs_succeeded},handoff={tabs_handoff_required},failed={tabs_failed}",
         receipt_id=str(manifest_path.name), effective=bool(tabs_total > 0),
@@ -774,7 +774,7 @@ def run_public_surface_audit(
     (resolved_artifacts / "public_surface_audit.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     _emit_organ_decision_effect(
         action="run_public_surface_audit", consumer_id="fractalpus.ghost_hands.dogfood_reporter",
-        activation_mechanism="fractalpus/cul/dogfood_browser_swarm.py:run_public_surface_audit",
+        activation_mechanism="fractalpus/ghost_hands/dogfood_browser_swarm.py:run_public_surface_audit",
         before="audit_pending", after=f"pages={len(pages)},findings={len(findings)},defects={defects_written}",
         receipt_id=f"public_surface:{repo}:{target_version}", effective=bool(pages),
         detail={"repo": repo, "target_version": target_version, "pages": len(pages),

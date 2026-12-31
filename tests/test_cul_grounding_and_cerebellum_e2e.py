@@ -161,16 +161,16 @@ def _build_live_trace(
         lane_id="cli_lane",
         modality="cli",
         action="cli.exec",
-        target="cul_cli",
-        params={"cmd": f"cul_cli status --target {target_arg} --json"},
+        target="ghost_hands_cli",
+        params={"cmd": f"ghost_hands_cli status --target {target_arg} --json"},
         status="SUCCEEDED",
     )
     trace.record_step(
         lane_id="cli_lane",
         modality="cli",
         action="cli.exec",
-        target="cul_cli",
-        params={"cmd": f"cul_cli topology --target {target_arg} --json"},
+        target="ghost_hands_cli",
+        params={"cmd": f"ghost_hands_cli topology --target {target_arg} --json"},
         status="SUCCEEDED",
     )
     return trace
@@ -416,7 +416,7 @@ def test_cerebellum_rejects_synthetic_and_compiles_live_ghost_traces(
 
     # Un-drifted deterministic replay: 100% pass, 0 Jev calls, $0 cost, speedup > 1.
     compiled_inputs = {
-        spec.name: f"cul_cli status --target gamma --json"
+        spec.name: f"ghost_hands_cli status --target gamma --json"
         for spec in compiled_dag.input_schema
     }
     assert "step0_cmd" in compiled_inputs
@@ -501,7 +501,7 @@ def test_cerebellum_drift_fallback_tier1_local_and_tier2_hosted_jev(
 
     # Step 0 triggers Tier 1 local visual recovery ($0, local_zero_cost).
     tier1_inputs = {
-        spec.name: "cul_cli status --target delta --json"
+        spec.name: "ghost_hands_cli status --target delta --json"
         for spec in dag.input_schema
     }
     tier1_receipt = replay_compiled_cerebellum(
@@ -538,7 +538,7 @@ def test_cerebellum_drift_fallback_tier1_local_and_tier2_hosted_jev(
 
     # Step 1 triggers Tier 2 hosted Jev Vision escalation (Tier 0+1 miss).
     tier2_inputs = {
-        spec.name: "cul_cli status --target epsilon --json"
+        spec.name: "ghost_hands_cli status --target epsilon --json"
         for spec in dag.input_schema
     }
     tier2_receipt = replay_compiled_cerebellum(

@@ -52,7 +52,7 @@ def test_readme_clarity_and_release_metadata() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_ghost_hands_cul_no_hype_and_bucket_a_preserved() -> None:
+def test_ghost_hands_probe_no_hype_and_bucket_a_preserved() -> None:
     text = _read_text("docs/GHOST-HANDS.md")
     assert "40,000x" not in text
     assert "CAPTCHA" in text

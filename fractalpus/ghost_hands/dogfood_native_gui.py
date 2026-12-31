@@ -118,7 +118,7 @@ def _emit_organ_decision_effect(
     try:
         return record_organ_activation(
             _ORGAN_ID,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -456,14 +456,14 @@ class PrivateArtifactRingBuffer:
         return removed
 
 
-def _resolve_cul_binaries(
-    cul_cli_exe: Path | str | None = None,
-    culd_exe: Path | str | None = None,
+def _resolve_ghost_hands_binaries(
+    ghost_hands_cli_exe: Path | str | None = None,
+    daemon_exe: Path | str | None = None,
 ) -> tuple[Path, Path]:
     local_app_data = os.environ.get("LOCALAPPDATA", "")
     base_dir = Path(local_app_data) / "fractalpus" / "bin" if local_app_data else Path()
-    cli_path = Path(cul_cli_exe) if cul_cli_exe is not None else base_dir / "cul_cli.exe"
-    daemon_path = Path(culd_exe) if culd_exe is not None else base_dir / "culd.exe"
+    cli_path = Path(ghost_hands_cli_exe) if ghost_hands_cli_exe is not None else base_dir / "ghost_hands_cli.exe"
+    daemon_path = Path(daemon_exe) if daemon_exe is not None else base_dir / "ghost-hands-daemon.exe"
     return cli_path, daemon_path
 
 
@@ -500,8 +500,8 @@ def run_native_gui_gauntlet(
     jev_daily_cap_usd: float | None = DEFAULT_JEV_DAILY_CAP_USD,
     artifact_root: Path | str | None = None,
     kill_switch_path: Path | str | None = None,
-    cul_cli_exe: Path | str | None = None,
-    culd_exe: Path | str | None = None,
+    ghost_hands_cli_exe: Path | str | None = None,
+    daemon_exe: Path | str | None = None,
     min_free_gb: float = DEFAULT_MIN_FREE_GB,
     disk_usage_fn: Callable[[Path], Any] | None = None,
     fixture_names: list[str] | tuple[str, ...] | None = None,
@@ -588,7 +588,7 @@ def run_native_gui_gauntlet(
         return _build_summary(EXIT_DISK_GUARD_FAIL_CLOSED, str(exc))
 
     # 3. Binary resolution
-    cli_path, daemon_path = _resolve_cul_binaries(cul_cli_exe=cul_cli_exe, culd_exe=culd_exe)
+    cli_path, daemon_path = _resolve_ghost_hands_binaries(ghost_hands_cli_exe=ghost_hands_cli_exe, daemon_exe=daemon_exe)
     if not cli_path.exists() or not daemon_path.exists():
         missing = []
         if not cli_path.exists():
@@ -597,7 +597,7 @@ def run_native_gui_gauntlet(
             missing.append(str(daemon_path))
         summary = _build_summary(
             EXIT_MISSING_BINARY_OR_PREREQ,
-            f"Missing required CUL binaries: {', '.join(missing)}",
+            f"Missing required Ghost Hands binaries: {', '.join(missing)}",
         )
         ring.write_json("run_manifest.json", summary)
         return summary
@@ -622,7 +622,7 @@ def run_native_gui_gauntlet(
             fixtures_report.append(
                 {
                     "lane": lane_idx,
-                    "hdesk": f"cul_dogfood_lane_{lane_idx}",
+                    "hdesk": f"ghost_hands_dogfood_lane_{lane_idx}",
                     "fixture": fixture_name,
                     "exe": str(exe_target),
                     "msix_safe": True,
@@ -682,11 +682,11 @@ def run_native_gui_gauntlet(
     }
 
     if crash_probe:
-        crash_res = dogfood_chaos_probes.probe_culd_crash_recovery(daemon_path, ks_path)
-        probes_report["culd_crash_recovery"] = crash_res
+        crash_res = dogfood_chaos_probes.probe_daemon_crash_recovery(daemon_path, ks_path)
+        probes_report["daemon_crash_recovery"] = crash_res
         if _is_breach(crash_res):
             defect = {
-                "kind": "p0_culd_crash_recovery_breach",
+                "kind": "p0_daemon_crash_recovery_breach",
                 "detail": crash_res,
                 "timestamp": time.time(),
             }

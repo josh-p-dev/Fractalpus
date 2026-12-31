@@ -98,7 +98,7 @@ def _is_placeholder_user(username: str) -> bool:
 _PRIVACY_RAIL_CAPTURE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "capture_filename",
-        re.compile(r"\.cul-" + "cap" + r"ture\.[a-z0-9]{2,5}\b", re.IGNORECASE),
+        re.compile(r"\.gh-" + "cap" + r"ture\.[a-z0-9]{2,5}\b", re.IGNORECASE),
     ),
     (
         "ops_captures_path",

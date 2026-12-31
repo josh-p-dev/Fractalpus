@@ -38,7 +38,7 @@ from fractalpus.effective_work import (
 
 PRODUCER_ID = "calibration.conformal_pid_v2"
 DEFAULT_CONSUMER_ID = "verification_ladder_gate"
-_HIGH_RISK_TIERS: frozenset[str] = frozenset({"cul_ui", "core_bus_hooks_security"})
+_HIGH_RISK_TIERS: frozenset[str] = frozenset({"gh_ui", "core_bus_hooks_security"})
 _PLACEHOLDER_CONSUMERS: frozenset[str] = frozenset(
     {"", "none", "n/a", "na", "null", "unknown", "self", "producer", "tbd"}
 )

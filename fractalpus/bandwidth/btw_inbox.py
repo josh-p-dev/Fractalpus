@@ -605,7 +605,7 @@ def collect_pending_decisions(
     # 2. Tier-B Ghost Hands pauses.
     pause_files = [
         ops_dir / "ghost_hands_pauses.jsonl",
-        ops_dir / "cul_pauses.json",
+        ops_dir / "gh_pauses.json",
         ops_dir / "tier_b_pauses.json",
     ]
     for pfile in pause_files:

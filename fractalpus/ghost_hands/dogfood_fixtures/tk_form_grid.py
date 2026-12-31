@@ -12,7 +12,7 @@ from typing import Any
 __all__ = ["build_default_state", "run_form_grid", "main"]
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     *,
     action: str,
     consumer_id: str,
@@ -54,7 +54,7 @@ def _emit_cul_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -85,9 +85,9 @@ def build_default_state(title: str) -> dict[str, Any]:
     }
     if isinstance(title, str) and title.strip():
         clean_title = title.strip()
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="build_default_state",
-            consumer_id="cul.dogfood_native_gui_consumer",
+            consumer_id="ghost_hands.dogfood_native_gui_consumer",
             activation_mechanism="tk_form_grid.build_default_state",
             before="state:uninitialized",
             after=f"state:initialized:{clean_title}",
@@ -96,9 +96,9 @@ def build_default_state(title: str) -> dict[str, Any]:
             detail={"fixture_name": "tk_form_grid", "title": clean_title},
         )
     else:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="build_default_state",
-            consumer_id="cul.dogfood_native_gui_consumer",
+            consumer_id="ghost_hands.dogfood_native_gui_consumer",
             activation_mechanism="tk_form_grid.build_default_state",
             before="state:uninitialized",
             after="state:empty_title",
@@ -296,9 +296,9 @@ def run_form_grid(
         persist()
         root.mainloop()
     except Exception as exc:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="run_form_grid",
-            consumer_id="cul.dogfood_native_gui_consumer",
+            consumer_id="ghost_hands.dogfood_native_gui_consumer",
             activation_mechanism="tk_form_grid.run_form_grid",
             before="form_grid:starting",
             after="form_grid:failed",
@@ -308,9 +308,9 @@ def run_form_grid(
             detail={"fixture_name": "tk_form_grid", "reason": type(exc).__name__},
         )
         raise
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="run_form_grid",
-        consumer_id="cul.dogfood_native_gui_consumer",
+        consumer_id="ghost_hands.dogfood_native_gui_consumer",
         activation_mechanism="tk_form_grid.run_form_grid",
         before="form_grid:starting",
         after="form_grid:completed",

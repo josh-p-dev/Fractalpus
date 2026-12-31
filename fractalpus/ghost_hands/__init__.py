@@ -1,4 +1,4 @@
-"""Computer Use Layer (CUL) package public exports.
+"""Computer Use Layer (Ghost Hands) package public exports.
 
 Includes full-computer actuation and safety primitives (:class:`GhostHands`
 with ``computer_do`` / ``desktop_do`` / ``browse_swarm`` / ``act_universal``
@@ -99,7 +99,7 @@ from fractalpus.ghost_hands.errors import (
     BridgeError,
     BridgeFrameSizeError,
     BudgetExhaustedError,
-    CulError,
+    GhostHandsError,
     KillSwitchError,
     PermissionDeniedError,
     RetryableUIError,
@@ -118,10 +118,10 @@ from fractalpus.ghost_hands.jev_vision_pyramid import (
     make_jev_vision_handler,
 )
 from fractalpus.ghost_hands.modality_router import (
-    CulModalityRouter,
+    GhostHandsModalityRouter,
     CulRouteResult,
-    CulRouteStats,
-    CulTier,
+    GhostHandsRouteStats,
+    GhostHandsTier,
     make_modality_router_adapters,
 )
 from fractalpus.ghost_hands.native_bridge import (
@@ -165,7 +165,7 @@ from fractalpus.ghost_hands.dogfood_chaos_probes import (
     FocusClipboardMonitor,
     detect_opaque_black_frame,
     probe_copilot_preemption,
-    probe_culd_crash_recovery,
+    probe_daemon_crash_recovery,
     probe_uia_timeout_and_fallback,
 )
 from fractalpus.ghost_hands.dogfood_fixtures import (
@@ -221,7 +221,7 @@ from fractalpus.ghost_hands.trajectory_compiler_v2 import (
 
 __all__ = [
     # errors
-    "CulError",
+    "GhostHandsError",
     "RetryableUIError",
     "StaleLocatorError",
     "TransientUIError",
@@ -272,10 +272,10 @@ __all__ = [
     "VisualPyramidResult",
     "make_jev_vision_handler",
     # modality_router
-    "CulTier",
-    "CulRouteStats",
+    "GhostHandsTier",
+    "GhostHandsRouteStats",
     "CulRouteResult",
-    "CulModalityRouter",
+    "GhostHandsModalityRouter",
     "make_modality_router_adapters",
     # tier_policy
     "ActionTier",
@@ -334,7 +334,7 @@ __all__ = [
     "FocusClipboardMonitor",
     "detect_opaque_black_frame",
     "probe_copilot_preemption",
-    "probe_culd_crash_recovery",
+    "probe_daemon_crash_recovery",
     "probe_uia_timeout_and_fallback",
     "FIXTURE_SPECS",
     "assert_safe_non_msix",

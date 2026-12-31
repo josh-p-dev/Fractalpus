@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=pre-existing release_train receipts helper re-checked by deferring top-level CLI import in cleanroom_release_cmd.py (#5694) expiry=2027-03-31
 """Auditable JSON receipt persistence for release train runs."""
 
 from __future__ import annotations

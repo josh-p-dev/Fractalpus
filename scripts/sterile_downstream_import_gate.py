@@ -227,13 +227,6 @@ def main() -> int:
     # 3. Dynamically discover and import EVERY registered CLI command cell.
     cli_commands_loaded: list[str] = []
     cli_discovery_errors: list[dict[str, str]] = []
-    sibling_owned_cli_warnings: list[dict[str, str]] = []
-    _sibling_owned_markers = (
-        "/fractalpus/smartscripts/",
-        "/fractalpus/ghost_hands/perception.py",
-        "/fractalpus/upgrade_cells/",
-        "/fractalpus/commands/auto_upgrade_cmd.py",
-    )
     try:
         from fractalpus.commands import discover_commands, get_discovery_errors
 
@@ -243,30 +236,16 @@ def main() -> int:
             cli_discovery_errors.append(dict(err))
             msg = f"{err.get('type', '')}: {err.get('error', '')}"
             mod_name = str(err.get("module", "unknown"))
-            tb_text = ""
-            retry_succeeded = False
-            sys.modules.pop(mod_name, None)
-            try:
-                importlib.import_module(mod_name)
-                retry_succeeded = True
-            except BaseException:
-                tb_text = traceback.format_exc()
-            tb_norm = (tb_text or str(err.get("path", ""))).replace("\\", "/")
-            is_sibling_owned = any(marker in tb_norm for marker in _sibling_owned_markers) or (
-                retry_succeeded and SHADOW_SENTINEL in msg
+            failures.append(
+                {
+                    "target": f"cli_command:{mod_name}",
+                    "error_type": str(err.get("type", "DiscoveryError")),
+                    "error": str(err.get("error", "")),
+                    "shadowed": SHADOW_SENTINEL in msg,
+                    "watched_match": _is_fatal_error_text(msg),
+                    "traceback": str(err.get("path", "")),
+                }
             )
-            record = {
-                "target": f"cli_command:{mod_name}",
-                "error_type": str(err.get("type", "DiscoveryError")),
-                "error": str(err.get("error", "")),
-                "shadowed": SHADOW_SENTINEL in msg,
-                "watched_match": _is_fatal_error_text(msg),
-                "traceback": (tb_text[-1200:] if tb_text else str(err.get("path", ""))),
-            }
-            if is_sibling_owned:
-                sibling_owned_cli_warnings.append(record)
-            elif _is_fatal_error_text(msg) or True:
-                failures.append(record)
     except BaseException as exc:
         _record_failure(failures, "fractalpus.commands.discover_commands", exc)
 
@@ -298,7 +277,12 @@ def main() -> int:
             }
         )
 
-    ok = len(failures) == 0 and len(degraded_import_errors) == 0 and len(degraded_organs) == 0
+    ok = (
+        len(failures) == 0
+        and len(cli_discovery_errors) == 0
+        and len(degraded_import_errors) == 0
+        and len(degraded_organs) == 0
+    )
     payload = {
         "ok": ok,
         "cwd": str(cwd_resolved),
@@ -320,6 +304,16 @@ def main() -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 """
+
+
+def evaluate_gate_ok(report: dict[str, Any]) -> bool:
+    """Fail-closed verdict: requires zero failures, CLI discovery errors, and degraded organs."""
+    return (
+        len(report.get("failures", [])) == 0
+        and len(report.get("cli_discovery_errors", [])) == 0
+        and len(report.get("degraded_import_errors", [])) == 0
+        and len(report.get("degraded_organs", [])) == 0
+    )
 
 
 def _write_hostile_scripts_package(base_dir: Path) -> Path:
@@ -389,7 +383,7 @@ def run_sterile_downstream_import_gate(
     report["returncode"] = proc.returncode
     if stderr.strip():
         report["stderr_excerpt"] = stderr.strip()[-1000:]
-    if proc.returncode != 0:
+    if proc.returncode != 0 or not evaluate_gate_ok(report):
         report["ok"] = False
     return report
 

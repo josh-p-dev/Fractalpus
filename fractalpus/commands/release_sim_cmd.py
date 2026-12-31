@@ -4,19 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
-from pathlib import Path
 from typing import Any
 
-# Support direct execution via `python fractalpus/commands/release_sim_cmd.py`.
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
 from fractalpus.commands import CommandSpec
-from fractalpus.release_train.autonomous_release_sim import (
-    run_autonomous_release_sim,
-)
 
 
 def _configure_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -59,6 +49,10 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
 
 
 def cmd_release_sim(args: argparse.Namespace) -> int:
+    from fractalpus.release_train.autonomous_release_sim import (
+        run_autonomous_release_sim,
+    )
+
     result = run_autonomous_release_sim(
         from_version=args.from_version,
         to_version=args.to_version,

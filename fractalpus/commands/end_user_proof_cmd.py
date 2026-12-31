@@ -6,13 +6,11 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from fractalpus.commands import CommandSpec
-from fractalpus.release_train.end_user_proof_pack import (
-    DEFAULT_OUTPUT_DIR,
-    run_end_user_proof_pack,
-    verify_end_user_proof_report,
-)
+
+DEFAULT_OUTPUT_DIR = Path(".ops") / "receipts" / "end_user_proof"
 
 
 def _build_parser(prog: str = "fractalpus end-user-proof") -> argparse.ArgumentParser:
@@ -61,6 +59,10 @@ def main(argv: list[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else 0
 
     if args.verify_report:
+        from fractalpus.release_train.end_user_proof_pack import (
+            verify_end_user_proof_report,
+        )
+
         ok, reason = verify_end_user_proof_report(args.verify_report)
         if args.json:
             print(
@@ -80,6 +82,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Report path         : {args.verify_report}")
             print(f"Reason              : {reason}")
         return 0 if ok else 1
+
+    from fractalpus.release_train.end_user_proof_pack import (
+        run_end_user_proof_pack,
+        verify_end_user_proof_report,
+    )
 
     report = run_end_user_proof_pack(
         output_dir=args.output_dir,

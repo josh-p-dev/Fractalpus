@@ -12,14 +12,12 @@ import argparse
 import json
 from typing import Any
 
-from fractalpus.autopilot.hub_scale_crucible import (
-    DEFAULT_MAX_P95_MS,
-    DEFAULT_MAX_RSS_DELTA_MB,
-    DEFAULT_REPO_COUNT,
-    DEFAULT_TICKS,
-    run_hub_scale_crucible,
-)
 from fractalpus.commands import CommandSpec
+
+DEFAULT_REPO_COUNT: int = 20
+DEFAULT_TICKS: int = 3
+DEFAULT_MAX_RSS_DELTA_MB: float = 100.0
+DEFAULT_MAX_P95_MS: float = 500.0
 
 
 def _format_human_summary(report: dict[str, Any]) -> str:
@@ -49,6 +47,8 @@ def _format_human_summary(report: dict[str, Any]) -> str:
 
 
 def cmd_hub_scale(args: argparse.Namespace) -> int:
+    from fractalpus.autopilot.hub_scale_crucible import run_hub_scale_crucible
+
     report = run_hub_scale_crucible(
         repo_count=int(args.repos),
         ticks=int(args.ticks),

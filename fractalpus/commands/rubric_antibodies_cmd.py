@@ -4,34 +4,27 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.immune.negative_ledger_antibodies import (
-    compile_antibodies,
-    evaluate_pre_dispatch,
-    evaluate_pre_pr,
-    load_antibodies,
-    mine_negative_ledger,
-    save_antibodies,
-)
-from fractalpus.jev_cells.rubric_self_optimizer import (
-    RubricSpec,
-    load_observations_jsonl,
-    optimize_rubric,
-)
 
 
 def _load_json_mapping(path: Path) -> dict[str, Any]:
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
-        raise ValueError(f"Expected JSON object in {path}")
+        raise TypeError(f"Expected JSON object in {path}")
     return raw
 
 
 def _run_rubric_optimize(args: argparse.Namespace) -> int:
+    from fractalpus.jev_cells.rubric_self_optimizer import (
+        RubricSpec,
+        load_observations_jsonl,
+        optimize_rubric,
+    )
+
     rubric_path = Path(args.rubric)
     obs_path = Path(args.observations)
     rubric_data = _load_json_mapping(rubric_path)
@@ -62,6 +55,12 @@ def _run_rubric_optimize(args: argparse.Namespace) -> int:
 
 
 def _run_antibodies_compile(args: argparse.Namespace) -> int:
+    from fractalpus.immune.negative_ledger_antibodies import (
+        compile_antibodies,
+        mine_negative_ledger,
+        save_antibodies,
+    )
+
     graveyard = Path(args.graveyard) if getattr(args, "graveyard", None) else None
     neg_ledger = Path(args.negative_ledger) if getattr(args, "negative_ledger", None) else None
     entries, skipped = mine_negative_ledger(
@@ -89,6 +88,12 @@ def _run_antibodies_compile(args: argparse.Namespace) -> int:
 
 
 def _run_antibodies_check(args: argparse.Namespace) -> int:
+    from fractalpus.immune.negative_ledger_antibodies import (
+        evaluate_pre_dispatch,
+        evaluate_pre_pr,
+        load_antibodies,
+    )
+
     antibodies, skipped = load_antibodies(Path(args.antibodies))
     context = _load_json_mapping(Path(args.context))
     stage = getattr(args, "stage", "pre_dispatch") or "pre_dispatch"
@@ -124,7 +129,7 @@ def cmd_rubric_antibodies(args: argparse.Namespace) -> int:
             return _run_antibodies_compile(args)
         if sub == "antibodies-check":
             return _run_antibodies_check(args)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         print(f"rubric-antibodies error: {exc}", file=sys.stderr)
         return 2
     print("Specify a subcommand: rubric-optimize | antibodies-compile | antibodies-check", file=sys.stderr)

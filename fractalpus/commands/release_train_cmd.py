@@ -8,18 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from fractalpus.autopilot.subsystems.release_train import (
-    get_release_train_status,
-    run_release_train_tick,
-    save_release_train_config,
-)
 from fractalpus.commands import CommandSpec
-from fractalpus.release_train.runner import (
-    generate_changelog,
-    get_status,
-    plan_release,
-    run_release,
-)
 
 _UNIFIED_HELP = """\
 usage: fractalpus release-train <subcommand> [options]
@@ -95,8 +84,14 @@ def _handle_status(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
     if args.branch is not None:
+        from fractalpus.release_train.runner import get_status
+
         payload = get_status(Path(args.repo_root), branch=args.branch)
     else:
+        from fractalpus.autopilot.subsystems.release_train import (
+            get_release_train_status,
+        )
+
         payload = get_release_train_status(Path(args.repo_root))
     _emit(payload, args.json)
     return 0
@@ -117,6 +112,8 @@ def _handle_plan(argv: list[str]) -> int:
         help="Run version parity check.",
     )
     args = parser.parse_args(argv)
+    from fractalpus.release_train.runner import plan_release
+
     payload = plan_release(
         Path(args.repo_root),
         branch=args.branch,
@@ -140,6 +137,8 @@ def _handle_changelog(argv: list[str]) -> int:
         help="Emit Markdown formatted changelog.",
     )
     args = parser.parse_args(argv)
+    from fractalpus.release_train.runner import generate_changelog
+
     payload = generate_changelog(Path(args.repo_root), branch=args.branch)
     if args.json:
         _emit(payload, True)
@@ -183,6 +182,8 @@ def _handle_run(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
     execute = bool(args.execute and not args.dry_run)
+    from fractalpus.release_train.runner import run_release
+
     payload = run_release(
         Path(args.repo_root),
         branch=args.branch,
@@ -210,6 +211,10 @@ def _handle_tick(argv: list[str]) -> int:
         help="Bypass enabled/cooldown/threshold gates (still fails closed on dirty tree and CI).",
     )
     args = parser.parse_args(argv)
+    from fractalpus.autopilot.subsystems.release_train import (
+        run_release_train_tick,
+    )
+
     payload = run_release_train_tick(
         Path(args.repo_root),
         dry_run=args.dry_run,
@@ -241,6 +246,10 @@ def _handle_enable(argv: list[str]) -> int:
         help="Cooldown minutes between cuts to prevent tag storms (default: 10).",
     )
     args = parser.parse_args(argv)
+    from fractalpus.autopilot.subsystems.release_train import (
+        save_release_train_config,
+    )
+
     cfg = save_release_train_config(
         Path(args.repo_root),
         {
@@ -259,6 +268,10 @@ def _handle_disable(argv: list[str]) -> int:
     parser = _ReleaseTrainParser(prog="fractalpus release-train disable")
     _add_common_args(parser)
     args = parser.parse_args(argv)
+    from fractalpus.autopilot.subsystems.release_train import (
+        save_release_train_config,
+    )
+
     cfg = save_release_train_config(Path(args.repo_root), {"enabled": False})
     payload = {"ok": True, "action": "disable", "config": cfg}
     _emit(payload, args.json)

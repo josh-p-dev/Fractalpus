@@ -6,7 +6,6 @@ import argparse
 import json
 import sys
 
-from fractalpus.autophagy.entropy_reaper_bot import run_entropy_reaper_bot
 from fractalpus.commands import CommandSpec
 
 
@@ -57,6 +56,8 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
 
 
 def cmd_autophagy_bot(args: argparse.Namespace) -> int:
+    from fractalpus.autophagy.entropy_reaper_bot import run_entropy_reaper_bot
+
     try:
         plan = run_entropy_reaper_bot(
             repo_root=args.repo,

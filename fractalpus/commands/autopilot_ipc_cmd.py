@@ -8,15 +8,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fractalpus.autopilot.blood_ipc_bridge import (
-    compute_dynamic_tick_budget,
-    decode_heartbeat_frame,
-    encode_heartbeat_frame,
-    read_heartbeat_verified,
-    run_ipc_bench,
-    schedule_tick,
-    write_heartbeat_atomic,
-)
 from fractalpus.commands import CommandSpec
 
 
@@ -29,6 +20,16 @@ def _emit(result: dict[str, Any], as_json: bool) -> None:
 
 def cmd_autopilot_ipc(args: argparse.Namespace) -> int:
     """Execute ``fractalpus autopilot-ipc`` subcommands."""
+    from fractalpus.autopilot.blood_ipc_bridge import (
+        compute_dynamic_tick_budget,
+        decode_heartbeat_frame,
+        encode_heartbeat_frame,
+        read_heartbeat_verified,
+        run_ipc_bench,
+        schedule_tick,
+        write_heartbeat_atomic,
+    )
+
     subcmd = getattr(args, "ipc_subcommand", None)
     as_json = bool(getattr(args, "json", False))
     prefer_native = not bool(getattr(args, "no_native", False))

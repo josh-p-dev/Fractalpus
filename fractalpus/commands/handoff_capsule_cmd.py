@@ -9,12 +9,6 @@ import sys
 from typing import Any
 
 from fractalpus.commands import CommandSpec
-from fractalpus.pilots.handoff_capsule.packager import (
-    HandoffCapsuleError,
-    pack_handoff_capsule,
-    unpack_handoff_capsule,
-    verify_handoff_capsule,
-)
 
 
 def _resolve_signing_key(args: argparse.Namespace) -> str | None:
@@ -44,6 +38,11 @@ def _resolve_capsule_path(args: argparse.Namespace) -> str:
 
 
 def _cmd_pack(args: argparse.Namespace) -> int:
+    from fractalpus.pilots.handoff_capsule.packager import (
+        HandoffCapsuleError,
+        pack_handoff_capsule,
+    )
+
     try:
         signing_key = _resolve_signing_key(args)
         result = pack_handoff_capsule(
@@ -79,6 +78,11 @@ def _cmd_pack(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
+    from fractalpus.pilots.handoff_capsule.packager import (
+        HandoffCapsuleError,
+        verify_handoff_capsule,
+    )
+
     try:
         capsule_path = _resolve_capsule_path(args)
         signing_key = _resolve_signing_key(args)
@@ -108,6 +112,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_unpack(args: argparse.Namespace) -> int:
+    from fractalpus.pilots.handoff_capsule.packager import (
+        HandoffCapsuleError,
+        unpack_handoff_capsule,
+    )
+
     try:
         capsule_path = _resolve_capsule_path(args)
         signing_key = _resolve_signing_key(args)

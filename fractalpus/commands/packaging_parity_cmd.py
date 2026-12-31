@@ -7,14 +7,15 @@ import json
 from pathlib import Path
 
 from fractalpus.commands import CommandSpec
-from fractalpus.release_train.packaging_parity_auditor import (
-    audit_packaging_parity,
-    format_parity_report,
-)
 
 
 def cmd_packaging_parity(args: argparse.Namespace) -> int:
     """Execute the zero-drift release packaging parity audit."""
+    from fractalpus.release_train.packaging_parity_auditor import (
+        audit_packaging_parity,
+        format_parity_report,
+    )
+
     repo_root = Path(getattr(args, "repo_root", ".")).resolve()
     wheel_arg = getattr(args, "wheel", None)
     plugin_dir_arg = getattr(args, "plugin_dir", None)

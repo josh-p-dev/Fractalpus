@@ -9,7 +9,7 @@ pub struct HealthReceipt {
     pub crypto_std_used: bool,
 }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 pub struct HeadroomSignalInput {
     pub ram_used_pct: f64,
     pub cpu_used_pct: f64,
@@ -18,7 +18,7 @@ pub struct HeadroomSignalInput {
     pub retry_after_s: f64,
 }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 pub struct PressureBreakdown {
     pub ram_pressure: f64,
     pub cpu_pressure: f64,

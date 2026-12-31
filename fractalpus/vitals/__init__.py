@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from fractalpus.vitals.checks_hygiene import (
+    check_compounding_hooks_unwired,
+    check_plugin_version_drift,
+    check_registry_worktree_hygiene,
+)
+from fractalpus.vitals.checks_topology import check_topology_parallelism
 from fractalpus.vitals.common import (
     ALARM_REMEDIATION_HINTS,
     BOARD_AUDIT_CACHE_RELPATH,
@@ -23,19 +29,30 @@ from fractalpus.vitals.common import (
     get_remediation_hint,
     load_raw_jev_overlay,
 )
+from fractalpus.vitals.degraded_organs_drilldown import (
+    DRILLDOWN_SCHEMA_VERSION,
+    DegradedOrganDiagnostic,
+    collect_degraded_organs_drilldown,
+    format_degraded_organs_json,
+    format_degraded_organs_plain,
+)
+from fractalpus.vitals.foom_receipt_compiler import (
+    DEFAULT_FOOM_HTML_FILENAME,
+    DEFAULT_FOOM_MD_FILENAME,
+    DEFAULT_FOOM_THRESHOLDS,
+    FOOM_RECEIPT_SCHEMA_VERSION,
+    compile_foom_receipt,
+    evaluate_foom_thresholds,
+    render_foom_receipt_markdown,
+    render_foom_scorecard_html,
+)
+from fractalpus.vitals.friction_radar import run_friction_radar
 from fractalpus.vitals.observer import (
     dedup_done_audit_receipts,
     reconcile_observer_events,
     record_eligible_event,
     record_witnessed_event,
 )
-from fractalpus.vitals.checks_topology import check_topology_parallelism
-from fractalpus.vitals.checks_hygiene import (
-    check_compounding_hooks_unwired,
-    check_plugin_version_drift,
-    check_registry_worktree_hygiene,
-)
-from fractalpus.vitals.friction_radar import run_friction_radar
 from fractalpus.vitals.reporting import (
     check_board_drift,
     compute_baseline_diff,
@@ -56,16 +73,6 @@ from fractalpus.vitals.scoreboard_publisher import (
     publish_scoreboard,
     render_scoreboard_markdown,
 )
-from fractalpus.vitals.foom_receipt_compiler import (
-    DEFAULT_FOOM_HTML_FILENAME,
-    DEFAULT_FOOM_MD_FILENAME,
-    DEFAULT_FOOM_THRESHOLDS,
-    FOOM_RECEIPT_SCHEMA_VERSION,
-    compile_foom_receipt,
-    evaluate_foom_thresholds,
-    render_foom_receipt_markdown,
-    render_foom_scorecard_html,
-)
 
 __all__ = [
     "ALARM_REMEDIATION_HINTS",
@@ -76,6 +83,7 @@ __all__ = [
     "DEFAULT_FOOM_MD_FILENAME",
     "DEFAULT_FOOM_THRESHOLDS",
     "DEFAULT_SCOREBOARD_FILENAME",
+    "DRILLDOWN_SCHEMA_VERSION",
     "FOOM_RECEIPT_SCHEMA_VERSION",
     "FRACTALPUS_PKG_DIR",
     "HEALTH_STATES",
@@ -91,11 +99,13 @@ __all__ = [
     "SEMVER_3_0_0",
     "TERMINAL_WITNESS_STAGES",
     "UNMEASURED",
+    "DegradedOrganDiagnostic",
     "check_board_drift",
     "check_compounding_hooks_unwired",
     "check_plugin_version_drift",
     "check_registry_worktree_hygiene",
     "check_topology_parallelism",
+    "collect_degraded_organs_drilldown",
     "collect_scoreboard_metrics",
     "compile_foom_receipt",
     "compute_baseline_diff",
@@ -104,6 +114,8 @@ __all__ = [
     "evaluate_foom_thresholds",
     "filter_report_warnings",
     "format_baseline_diff",
+    "format_degraded_organs_json",
+    "format_degraded_organs_plain",
     "format_vitals_banner",
     "format_vitals_json_summary",
     "format_vitals_markdown",

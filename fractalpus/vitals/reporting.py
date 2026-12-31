@@ -22,6 +22,10 @@ from fractalpus.vitals.common import (
     _read_json_object,
     get_remediation_hint,
 )
+from fractalpus.vitals.degraded_organs_drilldown import (
+    collect_degraded_organs_drilldown,
+    format_degraded_organs_plain,
+)
 
 
 def _emit_reporting_telemetry(
@@ -288,6 +292,10 @@ def format_vitals_banner(
             f"cost_usd={_fmt_proof_val(summary['cost_total_measured_usd'])} "
             f"s0_share={_fmt_proof_val(summary['cost_zero_dollar_s0_share'])}"
         )
+    if ops_dir is not None:
+        drilldown = collect_degraded_organs_drilldown(ops_dir=ops_dir, vitals_report=report)
+        if drilldown:
+            lines.append(format_degraded_organs_plain(drilldown))
     rendered = "\n".join(lines)
     if os.environ.get("FRACTALPUS_OPS_DIR"):
         extra: dict[str, Any] = {"format": "banner", "rendered_len": len(rendered)}

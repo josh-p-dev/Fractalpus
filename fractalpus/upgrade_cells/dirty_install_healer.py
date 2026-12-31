@@ -2192,3 +2192,76 @@ def heal_dirty_install(
         )
         result["receipt"] = receipt
     return result
+
+
+def sweep_stale_tilde_temp_dirs(
+    plugin_root: Path | str,
+    *,
+    dry_run: bool = False,
+    max_retries: int = 3,
+    retry_delay_s: float = 0.05,
+    remove_fn: Callable[[Path], Any] | None = None,
+) -> dict[str, Any]:
+    """Detect and sweep stale ``~*`` temp directories under plugin root and ``skills/``.
+
+    Uses bounded retry via :func:`remove_path_resilient` on transient lock errors
+    (e.g. Windows ``WinError 5/32/33``). Never removes non-tilde live directories,
+    files, or symlinks.
+    """
+    root = Path(plugin_root)
+    scan_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+    for cand in (root, root / "skills"):
+        key = os.path.normcase(str(cand))
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        if cand.is_dir() and not is_link(cand):
+            scan_dirs.append(cand)
+
+    targets: list[Path] = []
+    for base in scan_dirs:
+        try:
+            entries = sorted(base.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.name.startswith("~"):
+                continue
+            try:
+                if entry.is_dir() and not is_link(entry):
+                    targets.append(entry)
+            except OSError:
+                continue
+
+    removed: list[dict[str, Any]] = []
+    skipped_missing: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+
+    if not dry_run:
+        for target in targets:
+            res = remove_path_resilient(
+                target,
+                max_retries=max_retries,
+                retry_delay_s=retry_delay_s,
+                remove_fn=remove_fn,
+            )
+            if res.get("already_missing"):
+                skipped_missing.append(res)
+            elif res.get("removed"):
+                removed.append(res)
+            elif not res.get("ok"):
+                failed.append(res)
+
+    return {
+        "ok": len(failed) == 0,
+        "dry_run": bool(dry_run),
+        "plugin_root": str(root),
+        "scanned_dirs": [str(d) for d in scan_dirs],
+        "found": [str(p) for p in targets],
+        "removed": removed,
+        "skipped_missing": skipped_missing,
+        "failed": failed,
+        "removed_count": len(removed),
+        "failed_count": len(failed),
+    }

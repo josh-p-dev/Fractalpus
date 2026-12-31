@@ -233,9 +233,15 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             and not _is_junction(installed_target)
             and _is_managed_install_target(installed_target)
         ):
+            from fractalpus.upgrade_cells.dirty_install_healer import (
+                sweep_stale_tilde_temp_dirs,
+            )
+
+            pre_tilde_cleanup = sweep_stale_tilde_temp_dirs(installed_target)
             ok_fb, mode_fb, msg_fb = _install_plugin_target(
                 plugin_root, installed_target, "copy", force=True
             )
+            post_tilde_cleanup = sweep_stale_tilde_temp_dirs(installed_target)
             if ok_fb:
                 plugin_report = dict(plugin_report)
                 plugin_report["status"] = "refreshed"
@@ -244,6 +250,12 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 plugin_report["version_after"] = get_ver_fn(installed_target) or get_ver_fn(plugin_root)
                 plugin_report["reason"] = msg_fb
                 plugin_report["win_lock_fallback"] = True
+                plugin_report["tilde_cleanup"] = {
+                    "pre_removed_count": pre_tilde_cleanup["removed_count"],
+                    "post_removed_count": post_tilde_cleanup["removed_count"],
+                    "failed_count": post_tilde_cleanup["failed_count"],
+                    "ok": post_tilde_cleanup["ok"],
+                }
 
     # Ensure installed copy manifests (both Antigravity hooks.json and .codex/hooks.json)
     # are stamped with the absolute resolved Python executable so stripped_path_canary passes.

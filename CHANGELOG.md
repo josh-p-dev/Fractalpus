@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.9] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the emergent `/model-gearing` configurator, completing all 3/3 Portable Packs & Cartridges (`#5656`) and 3/3 Cross-Repo RSI Transfer Proof (`#5609`) milestones, and fixing the P0 autopilot isolated worker `SyntaxError`, native `wire_mesh` auto-repair & `*w` targets, and Ghost Hands reflex precision (8 merged commits since `v5.21.8`, `1aa00bc4..80a6b4cd`).
+
+### Added — Emergent `/model-gearing` & Portable Cartridges (`#5687`, `#5656`, `#5609`)
+- **Emergent `/model-gearing` Configurator (`#5687`, `#5710`):** Interactive `/model-gearing` slash command & emergent configurator for model tiers, effort gearing, and user preferences.
+- **Portable Packs & Cartridges (`#5656` — 3/3 Complete):** Universal multi-browser & workspace triage SmartScripts v2 packs (`#5660`, `#5704`), portable project cartridge packager with fail-closed hygiene & atomic import (`#5661`, `#5705`), and clean-room cartridge verifier & cross-harness compatibility checker (`#5662`, `#5707`).
+- **Cross-Repo RSI Transfer Proof (`#5609` — 3/3 Complete):** Clean-room cross-repo autonomous RSI transfer proof (ASI-F3 `#5613`, `#5703`).
+
+### Fixed — Autopilot Worker, Native `wire_mesh` & Ghost Hands Reflex Precision
+- **P0 Autopilot Isolated Worker SyntaxError (`#5708`, `#5714`):** Fixed `SyntaxError` in `_ISOLATED_SUBSYSTEM_WORKER_CODE` across all enrolled hub repos.
+- **Native `wire_mesh` Auto-Repair & `*w` Targets (`#5695`, `#5709`):** Auto-repair stale dual sums, recover circuit breaker, and support windowless `*w` native targets.
+- **Ghost Hands Reflex Precision (`#5696`, `#5706`):** Context-aware & word-boundary precision for reflex cell and pre-invocation hooks.
+
 ## [5.21.8] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, completing all 3/3 Pure-Blood S0 Engines (`#5646`), Cross-Repo SmartScripts Federation (ASI-F1), Control Room drift auto-recompiler & cross-project headroom broker, speculative pre-merge cumulative integration gate, Swarm Observability SO-2/SO-3, downstream hardening & precision fixes, and Ghost Hands StageA-1 real Win32 `PrintWindow` capture (13 merged commits since `v5.21.7`, `4037d9b0..7dd22d5c`).

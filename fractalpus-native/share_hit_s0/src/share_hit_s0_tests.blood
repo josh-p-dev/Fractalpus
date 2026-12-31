@@ -1,0 +1,32 @@
+namespace share_hit_s0
+
+test "version_and_health_cli" {
+    provide { std.sys.Stdio.Capture } {
+        let ver_code = run_cli_args(["--version"])
+        assert ver_code == 0u8
+        let health_code = run_cli_args(["health"])
+        assert health_code == 0u8
+    }
+}
+
+test "score_share_hit_behavioral" {
+    let res = score_share_hit(ShareHitInput {
+        total_lookups: 10i64,
+        hits: 8i64,
+        stale_read_faults: 1i64,
+        cross_agent_reuse_hits: 5i64,
+        solo_hits: 2i64,
+        active_agents: 4i64,
+        unique_keys: 2i64,
+        total_latency_ms: 20.0,
+        total_cold_latency_ms: 100.0,
+        total_cost_usd: 0.25,
+        total_cold_cost_usd: 1.0,
+        bytes_served: 300i64,
+        cold_baseline_bytes: 1000i64,
+    })
+    assert res.ok
+    assert res.valid_hits == 7i64
+    assert !res.coherency_verified
+    assert res.bytes_saved == 700i64
+}

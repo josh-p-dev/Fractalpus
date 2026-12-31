@@ -346,6 +346,13 @@ priv fn smoke_yield_gate_s0() -> bool needs {} {
     }
 }
 
+priv fn smoke_share_hit_s0() -> bool needs {} {
+    provide { std.sys.Stdio.Capture } {
+        let code = share_hit_s0.run_cli_args(["--version"])
+        code == 0u8
+    }
+}
+
 priv fn sys_ffi_self_check() -> bool needs { AuditedCrypto } {
     let digest = try sha256_bytes(std.bytes.of_str("abc"))
     match digest {
@@ -434,6 +441,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, RawSys, std.sys.C
     if smoke_pheromone_decay_s0() { passed_crates.push("pheromone_decay_s0") }
     if smoke_lease_reap_s0() { passed_crates.push("lease_reap_s0") }
     if smoke_yield_gate_s0() { passed_crates.push("yield_gate_s0") }
+    if smoke_share_hit_s0() { passed_crates.push("share_hit_s0") }
     if smoke_sys_ffi() { passed_crates.push("sys_ffi") }
     if smoke_cli() { passed_crates.push("cli") }
 
@@ -557,6 +565,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, RawSys, std.sys.Clock,
         "pheromone-decay-s0" | "pheromone_decay_s0" => pheromone_decay_s0.run_cli_args(tail.view_of()),
         "lease-reap-s0" | "lease_reap_s0" => lease_reap_s0.run_cli_args(tail.view_of()),
         "yield-gate-s0" | "yield_gate_s0" => yield_gate_s0.run_cli_args(tail.view_of()),
+        "share-hit-s0" | "share_hit_s0" => share_hit_s0.run_cli_args(tail.view_of()),
         "humanizer" => fractalpus_humanizer.run_cli_args(tail.view_of()),
         "podcast" => fractalpus_podcast.run_cli_args(tail.view_of()),
         "intel" => fractalpus_intel.run_cli_args(tail.view_of()),

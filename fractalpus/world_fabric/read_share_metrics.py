@@ -16,6 +16,8 @@ import math
 import threading
 from typing import Any
 
+from fractalpus.world_fabric.native_share_hit_bridge import score_ledger_summary
+
 _WITNESS_SCHEMA_VERSION = "1.0"
 
 
@@ -324,26 +326,32 @@ class ReadShareLedger:
             total = self._total_lookups
             hits = self._hits
             stale = self._stale_read_faults
-            valid_hits = hits - stale
 
-            hit_rate_n = (valid_hits / total) if total > 0 else 0.0
-            hit_rate_1 = (self._solo_hits / total) if total > 0 else 0.0
-            read_share_lift = hit_rate_n - hit_rate_1
-            cross_agent_reuse_ratio = (self._cross_agent_reuse_hits / hits) if hits > 0 else 0.0
-            latency_reduction_pct = (
-                ((self._total_cold_latency_ms - self._total_latency_ms) / self._total_cold_latency_ms)
-                * 100.0
-                if self._total_cold_latency_ms > 0.0
-                else 0.0
+            scored = score_ledger_summary(
+                {
+                    "total_lookups": total,
+                    "hits": hits,
+                    "stale_read_faults": stale,
+                    "cross_agent_reuse_hits": self._cross_agent_reuse_hits,
+                    "solo_hits": self._solo_hits,
+                    "active_agents": len(self._active_agents_order),
+                    "unique_keys": len(self._key_populators),
+                    "total_latency_ms": self._total_latency_ms,
+                    "total_cold_latency_ms": self._total_cold_latency_ms,
+                    "total_cost_usd": self._total_cost_usd,
+                    "total_cold_cost_usd": self._total_cold_cost_usd,
+                    "bytes_served": self._total_bytes_served,
+                    "cold_baseline_bytes": self._total_cold_baseline_bytes,
+                }
             )
-            cost_reduction_pct = (
-                ((self._total_cold_cost_usd - self._total_cost_usd) / self._total_cold_cost_usd)
-                * 100.0
-                if self._total_cold_cost_usd > 0.0
-                else 0.0
-            )
-            coherency_fault_rate = (stale / hits) if hits > 0 else 0.0
-            coherency_verified = stale == 0
+            hit_rate_n = float(scored["hit_rate_n"])
+            hit_rate_1 = float(scored["hit_rate_1"])
+            read_share_lift = float(scored["read_share_lift"])
+            cross_agent_reuse_ratio = float(scored["cross_agent_reuse_ratio"])
+            latency_reduction_pct = float(scored["latency_reduction_pct"])
+            cost_reduction_pct = float(scored["cost_reduction_pct"])
+            coherency_fault_rate = float(scored["coherency_fault_rate"])
+            coherency_verified = bool(scored["coherency_verified"])
 
             active_agents = len(self._active_agents_order)
             unique_keys = len(self._key_populators)

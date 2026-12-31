@@ -22,14 +22,16 @@ from typing import Any
 
 from ._context import (
     _DIRECT_EDIT_TOOLS_LOWER,
+    _extract_caller_id,
     _extract_command_text,
     _extract_target_paths,
+    _get_pcp_engine,
     _hook_envelope,
     _is_command_tool,
 )
 from ._paths import _is_antigravity_brain_artifact_path, _resolve_target_path
 from ._responses import _deny_response
-from ._roles import _resolve_is_chief_of_staff, _resolve_shift_card_dict
+from ._roles import _resolve_is_chief_of_staff
 
 _ENFORCED_LEVELS: frozenset[str] = frozenset({"L2", "L3", "WORKER"})
 
@@ -160,21 +162,42 @@ def _resolve_ws_root(payload: dict[str, Any], event: Any | None = None) -> Path 
 
 
 def _resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
-    """Resolve caller level (normalized uppercase) from payload or shift card."""
+    """Resolve caller level (normalized uppercase) from payload or non-default shift card."""
     raw_level = str(payload.get("level") or "").strip().upper()
     if raw_level:
         return raw_level
     raw_role = str(payload.get("role") or payload.get("composable_role") or "").strip().lower()
     if raw_role == "worker":
         return "WORKER"
-    card = _resolve_shift_card_dict(payload, ws_root)
-    if isinstance(card, dict):
-        card_level = str(card.get("level") or "").strip().upper()
-        if card_level:
-            return card_level
-        card_role = str(card.get("role") or card.get("composable_role") or "").strip().lower()
-        if card_role == "worker":
-            return "WORKER"
+    conv_id = _extract_caller_id(payload)
+    art_dir = payload.get("artifactDirectoryPath")
+    art_path = Path(art_dir) if isinstance(art_dir, str) and art_dir.strip() else None
+    if not conv_id and art_path is None:
+        return ""
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else (str(ws_root) if ws_root else None)
+    ws_paths = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else None
+    try:
+        result = _get_pcp_engine().resolve_shift_card(
+            conversation_id=conv_id,
+            artifact_dir=art_path,
+            cwd=cwd,
+            workspace_paths=ws_paths,
+        )
+        if isinstance(result, tuple):
+            card = result[0] if len(result) > 0 else None
+            source = str(result[1]) if len(result) > 1 else ""
+        else:
+            card = result
+            source = ""
+        if source != "interactive_default" and isinstance(card, dict):
+            card_level = str(card.get("level") or "").strip().upper()
+            if card_level:
+                return card_level
+            card_role = str(card.get("role") or card.get("composable_role") or "").strip().lower()
+            if card_role == "worker":
+                return "WORKER"
+    except Exception:  # noqa: BLE001
+        return ""
     return ""
 
 

@@ -261,7 +261,7 @@ priv fn run_mcp_fast_route(args: [str], json: bool) -> RouteResult needs {} {
         }
         return RouteResult {
             exit_code: 0,
-            stdout: "fractalpus-native mcp 0.1.0 (route=native_dispatch)\n",
+            stdout: "fractalpus-native mcp (route=native_dispatch)\n",
             stderr: "",
         }
     }

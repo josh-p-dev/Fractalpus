@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.bus.lease_broker_bridge import arbitrate_leases, release_leases
+from fractalpus.desktop_pool.native_lease_reap_bridge import reap_leases as _reap_leases
 from fractalpus.desktop_pool.native_seat_sched_bridge import (
     score_and_admit_seat as _score_and_admit_seat_s0,
 )
@@ -101,6 +102,16 @@ def _is_valid_positive_finite(value: Any) -> bool:
 
 def _is_valid_positive_int(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+
+def _clamp_retry_after(value: Any) -> float:
+    """Return a finite non-negative retry-after duration in seconds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds < 0.0:
+        return 0.0
+    return seconds
 
 
 def _default_pid_alive(pid: int) -> bool:
@@ -374,12 +385,45 @@ class SeatPoolScheduler:
         if not math.isfinite(current_now):
             raise ValueError("now must be a finite number")
         with self._lock:
-            stale: list[tuple[SeatLease, str]] = []
+            now_ms = int(current_now * 1000.0)
+            reap_entries: list[dict[str, Any]] = []
+            seats_by_id: dict[str, SeatLease] = {}
             for lease in self._seats.values():
-                if lease.owner_pid is not None and not self._pid_alive_fn(lease.owner_pid):
-                    stale.append((lease, "dead_pid"))
-                elif lease.expires_at is not None and current_now >= lease.expires_at:
-                    stale.append((lease, "expired_lease"))
+                seats_by_id[lease.seat_id] = lease
+                pid_alive = (
+                    True
+                    if lease.owner_pid is None
+                    else bool(self._pid_alive_fn(lease.owner_pid))
+                )
+                expires_at_ms = (
+                    now_ms + 1
+                    if lease.expires_at is None
+                    else int(lease.expires_at * 1000.0)
+                )
+                reap_entries.append(
+                    {
+                        "lease_id": lease.seat_id,
+                        "holder_cid": lease.agent_id,
+                        "pid": lease.owner_pid or 0,
+                        "expires_at_ms": expires_at_ms,
+                        "status": "active",
+                        "pid_alive": pid_alive,
+                    }
+                )
+
+            stale: list[tuple[SeatLease, str]] = []
+            if reap_entries:
+                reap_result = _reap_leases(now_ms, reap_entries)
+                for item in reap_result.get("reap", ()):
+                    seat_id = str(item.get("lease_id", ""))
+                    lease = seats_by_id.get(seat_id)
+                    if lease is None:
+                        continue
+                    raw_reason = str(item.get("reason", ""))
+                    reason = (
+                        "dead_pid" if raw_reason == "dead_pid" else "expired_lease"
+                    )
+                    stale.append((lease, reason))
 
             if not stale:
                 return {
@@ -576,7 +620,7 @@ class SeatPoolScheduler:
                 admitted=False,
                 action=decision.action,
                 reason=decision.reason,
-                retry_after_seconds=decision.retry_after_seconds,
+                retry_after_seconds=_clamp_retry_after(decision.retry_after_seconds),
                 headroom_decision=decision,
             )
 

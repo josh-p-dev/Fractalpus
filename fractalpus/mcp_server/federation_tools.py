@@ -7,6 +7,7 @@ call ``register_federation_tools()`` explicitly to opt in.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -75,6 +76,118 @@ _FED_FORBIDDEN_PATH_PARTS = frozenset(
         ".gnupg",
     }
 )
+
+_CONSENT_BYPASS_KEYS: tuple[str, ...] = (
+    "yes",
+    "force",
+    "auto_approve",
+    "federation_opt_in",
+    "skip_consent",
+)
+
+_BUCKET_A_LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"[A-Za-z]:\\"),
+    re.compile(r"(?i)(?:^|[\s\"'])/Users/[^/\s\"']+"),
+    re.compile(r"(?i)(?:^|[\s\"'])/home/[^/\s\"']+"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+)
+
+
+def _canonical_pack_sha256(payload: Any) -> str:
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _assert_bucket_a_clean(value: Any, *, field_name: str) -> None:
+    text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, ensure_ascii=False)
+    for pattern in _BUCKET_A_LEAK_PATTERNS:
+        if pattern.search(text):
+            raise MCPToolError(
+                f"Outbound share blocked: Bucket-A violation detected in '{field_name}'."
+            )
+
+
+def _fallback_require_verbatim_smartscript_share_consent(
+    *,
+    consent_receipt: Any,
+    source_repo_name: str,
+    target_repo: str,
+    pack_sha256: str,
+) -> dict[str, Any]:
+    """Fail-closed fallback verifier mirroring fractalpus.security.smartscript_share_consent."""
+    if not isinstance(consent_receipt, dict):
+        raise TypeError(
+            "Consent denied: verbatim human-typed consent receipt is required for outbound sharing."
+        )
+    if not isinstance(source_repo_name, str) or not source_repo_name.strip():
+        raise ValueError("Consent denied: source_repo_name must be a non-empty string.")
+    if not isinstance(target_repo, str) or not target_repo.strip():
+        raise ValueError("Consent denied: target_repo must be a non-empty string.")
+    if not isinstance(pack_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", pack_sha256):
+        raise ValueError("Consent denied: pack_sha256 must be a 64-char lowercase hex SHA-256 digest.")
+
+    for bypass_key in _CONSENT_BYPASS_KEYS:
+        if consent_receipt.get(bypass_key):
+            raise ValueError(f"Consent denied: bypass flag '{bypass_key}' is forbidden.")
+
+    receipt_source = consent_receipt.get("source_repo_name")
+    receipt_target = consent_receipt.get("target_repo")
+    receipt_sha = consent_receipt.get("pack_sha256")
+    preview_shown = consent_receipt.get("preview_shown")
+    bucket_a_redacted = consent_receipt.get("bucket_a_redacted")
+    typed_phrase = consent_receipt.get("typed_phrase") or consent_receipt.get("consent_phrase")
+
+    if receipt_source != source_repo_name:
+        raise ValueError(
+            f"Consent denied: receipt source_repo_name {receipt_source!r} does not match {source_repo_name!r}."
+        )
+    if receipt_target != target_repo:
+        raise ValueError(
+            f"Consent denied: receipt target_repo {receipt_target!r} does not match {target_repo!r}."
+        )
+    if receipt_sha != pack_sha256:
+        raise ValueError("Consent denied: receipt pack_sha256 does not match payload digest.")
+    if preview_shown is not True:
+        raise ValueError("Consent denied: preview_shown must be True.")
+    if bucket_a_redacted is not True:
+        raise ValueError("Consent denied: bucket_a_redacted must be True.")
+
+    expected_phrase = f"I CONSENT TO SHARE SMARTSCRIPTS FROM {source_repo_name} TO {target_repo}"
+    if not isinstance(typed_phrase, str) or typed_phrase.strip() != expected_phrase:
+        raise ValueError(
+            f"Consent denied: typed phrase must match exactly '{expected_phrase}'."
+        )
+
+    return consent_receipt
+
+
+def _verify_share_consent(
+    *,
+    consent_receipt: Any,
+    source_repo_name: str,
+    target_repo: str,
+    pack_sha256: str,
+) -> dict[str, Any]:
+    try:
+        from fractalpus.security.smartscript_share_consent import (
+            require_verbatim_smartscript_share_consent,
+        )
+    except ImportError:
+        return _fallback_require_verbatim_smartscript_share_consent(
+            consent_receipt=consent_receipt,
+            source_repo_name=source_repo_name,
+            target_repo=target_repo,
+            pack_sha256=pack_sha256,
+        )
+    return require_verbatim_smartscript_share_consent(
+        consent_receipt=consent_receipt,
+        source_repo_name=source_repo_name,
+        target_repo=target_repo,
+        pack_sha256=pack_sha256,
+    )
 
 
 def _resolve_ops_dir(args: dict[str, Any], repo_root: Path) -> Path:
@@ -289,6 +402,12 @@ def _handle_federation_publish(
     *,
     transport: Any = None,
 ) -> dict[str, Any]:
+    for bypass_key in _CONSENT_BYPASS_KEYS:
+        if bypass_key in args:
+            raise MCPToolError(
+                f"Outbound share blocked: bypass parameter '{bypass_key}' is forbidden."
+            )
+
     upstream_repo = _require_non_empty_str(args, "upstream_repo")
     topic = _require_non_empty_str(args, "topic")
 
@@ -315,6 +434,26 @@ def _handle_federation_publish(
     fallback_to_local_inbox = args.get("fallback_to_local_inbox", False)
     if not isinstance(fallback_to_local_inbox, bool):
         raise MCPToolError("Field 'fallback_to_local_inbox' must be a boolean when provided.")
+
+    consent_receipt = args.get("consent_receipt")
+    raw_target = args.get("target_repo")
+    if raw_target is None and isinstance(consent_receipt, dict):
+        raw_target = consent_receipt.get("target_repo")
+    target_repo = raw_target.strip() if isinstance(raw_target, str) else ""
+
+    _assert_bucket_a_clean(payload, field_name="payload")
+    _assert_bucket_a_clean(message, field_name="message")
+
+    pack_sha256 = _canonical_pack_sha256(payload)
+    try:
+        _verify_share_consent(
+            consent_receipt=consent_receipt,
+            source_repo_name=upstream_repo,
+            target_repo=target_repo,
+            pack_sha256=pack_sha256,
+        )
+    except (ValueError, TypeError, KeyError) as exc:
+        raise MCPToolError(str(exc)) from exc
 
     ops_dir = _resolve_ops_dir(args, repo_root)
 
@@ -453,6 +592,14 @@ _FEDERATION_PUBLISH_SPEC = MCPToolSpec(
             "ops_dir": {
                 "type": "string",
                 "description": "Optional relative path to .ops directory (validated against repo_root).",
+            },
+            "target_repo": {
+                "type": "string",
+                "description": "Exact target repository/hub bound to the verbatim human consent receipt.",
+            },
+            "consent_receipt": {
+                "type": "object",
+                "description": "Mandatory verbatim human-typed consent receipt authorizing outbound sharing.",
             },
         },
         "required": ["upstream_repo", "topic", "payload"],

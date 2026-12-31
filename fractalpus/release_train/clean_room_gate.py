@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -71,6 +72,10 @@ def _invoke_runner(
         return runner(command)
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Non-standard JSON constant rejected: {token}")
+
+
 def _read_receipt(receipt_path: Path | None) -> tuple[dict[str, Any], str | None]:
     """Read and validate a JSON object receipt from ``receipt_path``."""
     if receipt_path is None:
@@ -81,7 +86,7 @@ def _read_receipt(receipt_path: Path | None) -> tuple[dict[str, Any], str | None
         return {}, "clean_room_missing_receipt"
     try:
         raw = receipt_path.read_text(encoding="utf-8")
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
     except (OSError, json.JSONDecodeError, ValueError):
         return {}, "clean_room_invalid_receipt"
     if not isinstance(parsed, dict):
@@ -106,12 +111,9 @@ def _receipt_passed(receipt: dict[str, Any]) -> bool:
 
 def _parse_returncode(proc: Any) -> tuple[int, str | None]:
     raw_rc = getattr(proc, "returncode", None)
-    if isinstance(raw_rc, bool) or raw_rc is None:
+    if isinstance(raw_rc, bool) or not isinstance(raw_rc, int):
         return -1, "clean_room_invalid_returncode"
-    try:
-        return int(raw_rc), None
-    except (TypeError, ValueError):
-        return -1, "clean_room_invalid_returncode"
+    return raw_rc, None
 
 
 def run_clean_room_gate(
@@ -142,7 +144,12 @@ def run_clean_room_gate(
             command=[],
         )
 
-    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0:
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
         return CleanRoomGateResult(
             ok=False,
             reason="clean_room_invalid_timeout",

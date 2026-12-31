@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import pathlib
+import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from fractalpus.bus.retire_cells.attribution import (
@@ -31,15 +33,61 @@ from fractalpus.bus.retire_cells.common import (
     _read_json_dict_safe,
     _utc_now_iso,
 )
-from fractalpus.bus.retire_cells.custody import _transfer_integration_backlog_custody_on_retire
-from fractalpus.bus.retire_cells.decision_effect import _resolve_active_gear, _resolve_retire_wave_id
+from fractalpus.bus.retire_cells.custody import (
+    _transfer_integration_backlog_custody_on_retire,
+)
+from fractalpus.bus.retire_cells.decision_effect import (
+    _resolve_active_gear,
+    _resolve_retire_wave_id,
+)
 from fractalpus.bus.retire_cells.evidence import _extract_verified_outcome_evidence
 from fractalpus.bus.retire_cells.outcome_hooks import (
     _emit_critical_resynthesis_envelope_if_needed,
     _emit_retire_ss31_reopen_witness_hooks,
     _record_active_bai_and_specialist_memory_on_retire,
 )
-from fractalpus.bus.retire_cells.telemetry import _emit_cage_cal_telemetry_on_retire, _run_amortized_speciation_and_evolve
+from fractalpus.bus.retire_cells.telemetry import (
+    _emit_cage_cal_telemetry_on_retire,
+    _run_amortized_speciation_and_evolve,
+)
+
+_DEFERRED_LOCK = threading.Lock()
+_DEFERRED_THREADS: list[threading.Thread] = []
+
+
+def _defer_post_retire_task(fn: Callable[[], Any], *, name: str) -> threading.Thread:
+    """Run a non-critical post-retire task in a daemon thread without blocking retire."""
+
+    def _runner() -> None:
+        try:
+            fn()
+        except Exception:
+            pass
+        finally:
+            cur = threading.current_thread()
+            with _DEFERRED_LOCK:
+                if cur in _DEFERRED_THREADS:
+                    _DEFERRED_THREADS.remove(cur)
+
+    t = threading.Thread(target=_runner, name=name, daemon=True)
+    with _DEFERRED_LOCK:
+        _DEFERRED_THREADS.append(t)
+    t.start()
+    return t
+
+
+def flush_deferred_post_retire_tasks(timeout_s: float = 10.0) -> int:
+    """Join currently tracked deferred post-retire threads (for tests/shutdown)."""
+    with _DEFERRED_LOCK:
+        threads = list(_DEFERRED_THREADS)
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    joined = 0
+    for t in threads:
+        remaining = max(0.0, deadline - time.monotonic())
+        t.join(timeout=remaining)
+        if not t.is_alive():
+            joined += 1
+    return joined
 
 
 def _run_amortized_rsi_closeout(
@@ -60,19 +108,27 @@ def _run_amortized_rsi_closeout(
         or rsi_pending >= _RSI_AMORTIZE_EVERY_N
     )
     if should_run_rsi:
-        try:
-            result["rsi"] = ob._rsi_on_retire_closeout(repo_root=repo_root, ops_dir=target_ops, wave_id=wave_id)
+        def _exec_rsi() -> None:
             try:
-                _atomic_write_json_local(
-                    rsi_stamp_path,
-                    {"last_run_epoch": rsi_now, "last_run_utc": _utc_now_iso(), "retires_since_run": 0},
-                )
-            except Exception:
-                pass
-        except Exception as exc:
-            result["ok"] = False
-            result["rsi_error"] = f"{type(exc).__name__}: {exc}"
-            _log_degraded_hook("rsi_closeout", exc, ops_dir=target_ops)
+                rsi_res = ob._rsi_on_retire_closeout(repo_root=repo_root, ops_dir=target_ops, wave_id=wave_id)
+                result["rsi"] = rsi_res
+                try:
+                    _atomic_write_json_local(
+                        rsi_stamp_path,
+                        {"last_run_epoch": rsi_now, "last_run_utc": _utc_now_iso(), "retires_since_run": 0},
+                    )
+                except Exception:
+                    pass
+            except Exception as exc:
+                result["ok"] = False
+                result["rsi_error"] = f"{type(exc).__name__}: {exc}"
+                _log_degraded_hook("rsi_closeout", exc, ops_dir=target_ops)
+
+        if bool(ctx.get("sync_telemetry", False)):
+            _exec_rsi()
+        else:
+            result["rsi_deferred"] = True
+            _defer_post_retire_task(_exec_rsi, name="bus-retire-rsi-closeout")
     else:
         result["rsi_amortized_skip"] = True
         try:
@@ -108,7 +164,10 @@ def _resolve_stack_and_complexity(
     card: dict[str, Any], ctx: dict[str, Any], owned_globs_val: Any, gear_val: str, repo_root: pathlib.Path,
 ) -> tuple[str, str]:
     try:
-        from fractalpus.routing.thompson_bandit import infer_repo_stack, normalize_complexity_bucket
+        from fractalpus.routing.thompson_bandit import (
+            infer_repo_stack,
+            normalize_complexity_bucket,
+        )
 
         repo_stack_val = str(
             card.get("repo_stack") or ctx.get("repo_stack")
@@ -259,14 +318,22 @@ def _settle_and_record_single_cid(
         "risk_tier": card.get("risk_tier") or ctx.get("risk_tier"),
     }
     if target_ops.exists():
-        try:
-            if _emit_cage_cal_telemetry_on_retire(
-                target_ops=target_ops, cid=cid, card=card, ctx=ctx,
-                passed_flag=evidence["verified_pass"] if evidence["outcome_verified"] else passed_flag,
-            ):
-                result["cage_cal_entries"] += 1
-        except Exception as exc:
-            _log_degraded_hook("cage_cal", exc, ops_dir=target_ops)
+        _cage_passed = evidence["verified_pass"] if evidence["outcome_verified"] else passed_flag
+
+        def _exec_cage_cal() -> None:
+            try:
+                if _emit_cage_cal_telemetry_on_retire(
+                    target_ops=target_ops, cid=cid, card=card, ctx=ctx,
+                    passed_flag=_cage_passed,
+                ):
+                    result["cage_cal_entries"] += 1
+            except Exception as exc:
+                _log_degraded_hook("cage_cal", exc, ops_dir=target_ops)
+
+        if bool(ctx.get("sync_telemetry", False)):
+            _exec_cage_cal()
+        else:
+            _defer_post_retire_task(_exec_cage_cal, name=f"bus-retire-cage-cal-{cid[:8]}")
     return card_dict, shift_record, tier_written
 
 
@@ -275,34 +342,9 @@ def _run_post_retire_tail_hooks(
     cards_by_cid: dict[str, dict[str, Any]], shift_records: list[dict[str, Any]],
     ctx: dict[str, Any], dry_run: bool, result: dict[str, Any],
 ) -> None:
-    if target_ops.exists() and shift_records:
-        try:
-            blame_report = _attribute_and_record_causal_blame_on_retire(
-                target_ops=target_ops, shift_records=shift_records,
-            )
-            result["causal_blame"] = blame_report
-            result["causal_blame_records_emitted"] = blame_report["blame_records_emitted"]
-            result["brier_outcomes_emitted"] = blame_report["brier_outcomes_emitted"]
-        except Exception as exc:
-            _log_degraded_hook("causal_blame", exc, ops_dir=target_ops)
-        if any(r.get("outcome_verified") for r in shift_records):
-            try:
-                result["thompson_updates"] = _update_thompson_bandit_on_retire(
-                    target_ops=target_ops, repo_root=repo_root, shift_records=shift_records,
-                )
-            except Exception as exc:
-                _log_degraded_hook("thompson_bandit", exc, ops_dir=target_ops)
-            try:
-                result["pareto_bandit_updates"] = _update_pareto_bandit_on_retire(
-                    target_ops=target_ops, shift_records=shift_records,
-                )
-            except Exception as exc:
-                _log_degraded_hook("pareto_bandit", exc, ops_dir=target_ops)
-        auto_evolve_ran, speciation_ran = _run_amortized_speciation_and_evolve(
-            repo_root=repo_root, target_ops=target_ops, retired_count=len(shift_records), ctx=ctx,
-        )
-        result["auto_evolve_ran"] = auto_evolve_ran
-        result["speciation_ran"] = speciation_ran
+    sync_telemetry = bool(ctx.get("sync_telemetry", False))
+
+    # Critical custody receipt transfer MUST remain synchronous.
     if target_ops.exists() and cids:
         try:
             custody_res = _transfer_integration_backlog_custody_on_retire(
@@ -314,20 +356,58 @@ def _run_post_retire_tail_hooks(
             result["ok"] = False
             result["backlog_custody_transfer"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             _log_degraded_hook("integration_backlog_custody", exc, ops_dir=target_ops)
-    if not dry_run and not bool(ctx.get("skip_worktree_cleanup", False)) and cids:
-        try:
-            cleanup_report = _cleanup_retired_worktree_pool(
-                repo_root=repo_root, retired_cids=cids, ops_dir=target_ops, dry_run=dry_run,
-            )
-            if cleanup_report is not None:
-                result["worktree_pool_cleanup"] = cleanup_report
-        except Exception as exc:
-            result["worktree_pool_cleanup"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            _log_degraded_hook("worktree_pool_cleanup", exc, ops_dir=target_ops)
-    if not dry_run and cids:
-        try:
-            pruned_count = _prune_retired_card_hints(cids)
-            if pruned_count is not None:
-                result["card_hints_pruned"] = pruned_count
-        except Exception as exc:
-            _log_degraded_hook("card_hints_prune", exc, ops_dir=target_ops)
+
+    def _run_deferred_telemetry() -> None:
+        if target_ops.exists() and shift_records:
+            try:
+                blame_report = _attribute_and_record_causal_blame_on_retire(
+                    target_ops=target_ops, shift_records=shift_records,
+                )
+                result["causal_blame"] = blame_report
+                result["causal_blame_records_emitted"] = blame_report["blame_records_emitted"]
+                result["brier_outcomes_emitted"] = blame_report["brier_outcomes_emitted"]
+            except Exception as exc:
+                _log_degraded_hook("causal_blame", exc, ops_dir=target_ops)
+            if any(r.get("outcome_verified") for r in shift_records):
+                try:
+                    result["thompson_updates"] = _update_thompson_bandit_on_retire(
+                        target_ops=target_ops, repo_root=repo_root, shift_records=shift_records,
+                    )
+                except Exception as exc:
+                    _log_degraded_hook("thompson_bandit", exc, ops_dir=target_ops)
+                try:
+                    result["pareto_bandit_updates"] = _update_pareto_bandit_on_retire(
+                        target_ops=target_ops, shift_records=shift_records,
+                    )
+                except Exception as exc:
+                    _log_degraded_hook("pareto_bandit", exc, ops_dir=target_ops)
+            try:
+                auto_evolve_ran, speciation_ran = _run_amortized_speciation_and_evolve(
+                    repo_root=repo_root, target_ops=target_ops, retired_count=len(shift_records), ctx=ctx,
+                )
+                result["auto_evolve_ran"] = auto_evolve_ran
+                result["speciation_ran"] = speciation_ran
+            except Exception as exc:
+                _log_degraded_hook("speciation_and_evolve", exc, ops_dir=target_ops)
+        if not dry_run and not bool(ctx.get("skip_worktree_cleanup", False)) and cids:
+            try:
+                cleanup_report = _cleanup_retired_worktree_pool(
+                    repo_root=repo_root, retired_cids=cids, ops_dir=target_ops, dry_run=dry_run,
+                )
+                if cleanup_report is not None:
+                    result["worktree_pool_cleanup"] = cleanup_report
+            except Exception as exc:
+                result["worktree_pool_cleanup"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                _log_degraded_hook("worktree_pool_cleanup", exc, ops_dir=target_ops)
+        if not dry_run and cids:
+            try:
+                pruned_count = _prune_retired_card_hints(cids)
+                if pruned_count is not None:
+                    result["card_hints_pruned"] = pruned_count
+            except Exception as exc:
+                _log_degraded_hook("card_hints_prune", exc, ops_dir=target_ops)
+
+    if sync_telemetry:
+        _run_deferred_telemetry()
+    else:
+        _defer_post_retire_task(_run_deferred_telemetry, name="bus-retire-tail-telemetry")

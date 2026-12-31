@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import pathlib
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from fractalpus.bus.retire_cells.common import (
     _finalize_budget_reservation_on_retire,
@@ -72,6 +73,7 @@ def run_post_retire_hooks(
         "cage_cal_entries": 0,
         "auto_evolve_ran": False,
         "speciation_ran": False,
+        "deferred_telemetry": not bool(ctx.get("sync_telemetry", False)),
     }
 
     _run_amortized_rsi_closeout(

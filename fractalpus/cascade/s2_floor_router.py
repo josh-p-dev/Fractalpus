@@ -112,6 +112,149 @@ class ProviderCooldownTracker:
             self._cooldown_until.clear()
 
 
+DEFAULT_HYSTERESIS_ESCALATE_THRESHOLD: int = 2
+DEFAULT_HYSTERESIS_RECOVER_THRESHOLD: int = 3
+DEFAULT_HYSTERESIS_DWELL_SECONDS: float = 30.0
+
+
+class TierHysteresisController:
+    """Thread-safe hysteresis controller preventing rapid tier-flapping.
+
+    - Escalation requires ``escalate_threshold`` consecutive pressure signals.
+    - Recovery (stepping down a tier) requires both ``dwell_seconds`` elapsed
+      since the last transition AND ``recover_threshold`` consecutive healthy
+      signals.
+    - Tier bounds are always derived from the caller's ``num_tiers`` argument
+      (zero invented concurrency/tier caps).
+    """
+
+    def __init__(
+        self,
+        *,
+        escalate_threshold: int = DEFAULT_HYSTERESIS_ESCALATE_THRESHOLD,
+        recover_threshold: int = DEFAULT_HYSTERESIS_RECOVER_THRESHOLD,
+        dwell_seconds: float = DEFAULT_HYSTERESIS_DWELL_SECONDS,
+    ) -> None:
+        if escalate_threshold < 1:
+            raise ValueError("escalate_threshold must be >= 1")
+        if recover_threshold < 1:
+            raise ValueError("recover_threshold must be >= 1")
+        if dwell_seconds < 0.0:
+            raise ValueError("dwell_seconds must be >= 0.0")
+        self._escalate_threshold = int(escalate_threshold)
+        self._recover_threshold = int(recover_threshold)
+        self._dwell_seconds = float(dwell_seconds)
+        self._lock = threading.Lock()
+        self._current_tier_index: int = 0
+        self._consecutive_pressure: int = 0
+        self._consecutive_healthy: int = 0
+        self._last_transition_ts: float = 0.0
+        self._transition_count: int = 0
+
+    def select_tier_index(self, num_tiers: int, now: float | None = None) -> int:
+        if num_tiers < 1:
+            raise ValueError("num_tiers must be >= 1")
+        _ = now
+        with self._lock:
+            return min(self._current_tier_index, num_tiers - 1)
+
+    def record_outcome(
+        self,
+        *,
+        healthy: bool,
+        num_tiers: int,
+        now: float | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        if num_tiers < 1:
+            raise ValueError("num_tiers must be >= 1")
+        current_ts = time.monotonic() if now is None else float(now)
+        max_idx = num_tiers - 1
+        with self._lock:
+            prev_idx = min(self._current_tier_index, max_idx)
+            transitioned = False
+            direction = "none"
+
+            if healthy:
+                self._consecutive_pressure = 0
+                self._consecutive_healthy += 1
+                dwell_elapsed = current_ts - self._last_transition_ts
+                can_recover = (
+                    prev_idx > 0
+                    and dwell_elapsed >= self._dwell_seconds
+                    and self._consecutive_healthy >= self._recover_threshold
+                )
+                if can_recover:
+                    self._current_tier_index = prev_idx - 1
+                    self._last_transition_ts = current_ts
+                    self._consecutive_healthy = 0
+                    self._transition_count += 1
+                    transitioned = True
+                    direction = "recover"
+                else:
+                    self._current_tier_index = prev_idx
+            else:
+                self._consecutive_healthy = 0
+                self._consecutive_pressure += 1
+                can_escalate = (
+                    prev_idx < max_idx
+                    and self._consecutive_pressure >= self._escalate_threshold
+                )
+                if can_escalate:
+                    self._current_tier_index = prev_idx + 1
+                    self._last_transition_ts = current_ts
+                    self._consecutive_pressure = 0
+                    self._transition_count += 1
+                    transitioned = True
+                    direction = "escalate"
+                else:
+                    self._current_tier_index = prev_idx
+
+            dwell_remaining = (
+                max(0.0, self._dwell_seconds - (current_ts - self._last_transition_ts))
+                if self._current_tier_index > 0
+                else 0.0
+            )
+            return {
+                "transitioned": transitioned,
+                "direction": direction,
+                "previous_tier_index": prev_idx,
+                "current_tier_index": self._current_tier_index,
+                "consecutive_pressure": self._consecutive_pressure,
+                "consecutive_healthy": self._consecutive_healthy,
+                "dwell_remaining_s": round(dwell_remaining, 6),
+                "transition_count": self._transition_count,
+                "reason": reason,
+            }
+
+    def snapshot(self, now: float | None = None) -> dict[str, Any]:
+        current_ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            dwell_remaining = (
+                max(0.0, self._dwell_seconds - (current_ts - self._last_transition_ts))
+                if self._current_tier_index > 0
+                else 0.0
+            )
+            return {
+                "current_tier_index": self._current_tier_index,
+                "consecutive_pressure": self._consecutive_pressure,
+                "consecutive_healthy": self._consecutive_healthy,
+                "escalate_threshold": self._escalate_threshold,
+                "recover_threshold": self._recover_threshold,
+                "dwell_seconds": self._dwell_seconds,
+                "dwell_remaining_s": round(dwell_remaining, 6),
+                "transition_count": self._transition_count,
+            }
+
+    def reset(self) -> None:
+        with self._lock:
+            self._current_tier_index = 0
+            self._consecutive_pressure = 0
+            self._consecutive_healthy = 0
+            self._last_transition_ts = 0.0
+            self._transition_count = 0
+
+
 _DEFAULT_COOLDOWN_TRACKER = ProviderCooldownTracker()
 
 
@@ -1098,11 +1241,15 @@ def get_s2_floor_status(repo_root: Path | str | None = None) -> dict[str, Any]:
 __all__ = [
     "DEFAULT_FRONTIER_INPUT_USD_PER_1M",
     "DEFAULT_FRONTIER_OUTPUT_USD_PER_1M",
+    "DEFAULT_HYSTERESIS_DWELL_SECONDS",
+    "DEFAULT_HYSTERESIS_ESCALATE_THRESHOLD",
+    "DEFAULT_HYSTERESIS_RECOVER_THRESHOLD",
     "ROUTING_LEDGER_FILENAME",
     "S2_FLOOR_CACHE_DIRNAME",
     "S2_FLOOR_SYSTEM_ID",
     "ProviderCooldownTracker",
     "S2FloorRouteResult",
+    "TierHysteresisController",
     "compress_tool_log",
     "get_s2_floor_status",
     "parse_retry_after_seconds",

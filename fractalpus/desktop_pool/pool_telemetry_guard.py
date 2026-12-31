@@ -372,6 +372,12 @@ class DesktopPoolTelemetryGuard:
         with self._lock:
             seats = list(self._seats.values())
             events = list(self._focus_events)
+            reclaimed_dead_pid_count = self._reclaimed_dead_pid_count
+            reclaimed_expired_count = self._reclaimed_expired_count
+            last_reclaim_ts = self._last_reclaim_ts
+            fairness_wait_samples = self._fairness_wait_samples
+            fairness_wait_total_seconds = self._fairness_wait_total_seconds
+            fairness_max_wait_seconds = self._fairness_max_wait_seconds
 
         total_seats = len(seats)
         status_counts: dict[str, int] = {}
@@ -418,19 +424,19 @@ class DesktopPoolTelemetryGuard:
             "desktop1_compliant": desktop1_compliant,
             "focus_steal_count": focus_steal_count,
             "human_yield_count": len(yield_events),
-            "reclaimed_dead_pid_count": self._reclaimed_dead_pid_count,
-            "reclaimed_expired_count": self._reclaimed_expired_count,
+            "reclaimed_dead_pid_count": reclaimed_dead_pid_count,
+            "reclaimed_expired_count": reclaimed_expired_count,
             "total_reclaimed_leases": (
-                self._reclaimed_dead_pid_count + self._reclaimed_expired_count
+                reclaimed_dead_pid_count + reclaimed_expired_count
             ),
-            "last_reclaim_ts": self._last_reclaim_ts,
-            "fairness_wait_samples": self._fairness_wait_samples,
+            "last_reclaim_ts": last_reclaim_ts,
+            "fairness_wait_samples": fairness_wait_samples,
             "fairness_avg_wait_seconds": round(
-                self._fairness_wait_total_seconds / self._fairness_wait_samples, 3
+                fairness_wait_total_seconds / fairness_wait_samples, 3
             )
-            if self._fairness_wait_samples > 0
+            if fairness_wait_samples > 0
             else 0.0,
-            "fairness_max_wait_seconds": round(self._fairness_max_wait_seconds, 3),
+            "fairness_max_wait_seconds": round(fairness_max_wait_seconds, 3),
             "alerts": alerts,
             "seats": [seat.to_dict() for seat in seats],
             "human_yield_receipts": [ev.to_dict() for ev in yield_events],

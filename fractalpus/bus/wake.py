@@ -43,6 +43,7 @@ def _discover_active_cards(
     *,
     shifts_dir: str = "",
     repo_root: str = "",
+    errors: list[dict[str, str]] | None = None,
 ) -> list[dict[str, str]]:
     effective_repo = (
         pathlib.Path(repo_root).resolve()
@@ -66,16 +67,24 @@ def _discover_active_cards(
     for sdir in scan_dirs:
         try:
             files = sorted(sdir.glob("*.json"))
-        except OSError:
+        except OSError as exc:
+            if errors is not None:
+                errors.append({"card_file": str(sdir), "error": f"scan_failed: {exc}"})
             continue
         for path in files:
             if not path.is_file() or _is_skip_filename(path.name):
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8-sig"))
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
+                if errors is not None:
+                    errors.append({"card_file": str(path), "error": f"invalid_card: {exc}"})
                 continue
-            if not isinstance(data, dict) or not _is_active_card(data):
+            if not isinstance(data, dict):
+                if errors is not None:
+                    errors.append({"card_file": str(path), "error": "card_not_object"})
+                continue
+            if not _is_active_card(data):
                 continue
             cid = str(data.get("conversation_id") or data.get("cid") or "").strip()
             if not cid or not _UUID_RE.match(cid) or cid in seen_cids:
@@ -106,7 +115,12 @@ def wake_active_conversations(
     ob = resolve_org_bus(org_bus_mod)
     excluded = {str(c).strip() for c in (exclude_cids or ()) if str(c).strip()}
     wake_text = str(message or "").strip() or _DEFAULT_WAKE_MESSAGE
-    targets = _discover_active_cards(shifts_dir=shifts_dir, repo_root=repo_root)
+    discovery_errors: list[dict[str, str]] = []
+    targets = _discover_active_cards(
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
+        errors=discovery_errors,
+    )
 
     woken: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
@@ -122,7 +136,10 @@ def wake_active_conversations(
             continue
         try:
             receipt = ob.send_conversation_message(cid, wake_text)
-            if isinstance(receipt, dict) and receipt.get("sent") is False and not receipt.get("queued"):
+            if isinstance(receipt, dict) and (
+                (receipt.get("sent") is False and not receipt.get("queued"))
+                or receipt.get("ok") is False
+            ):
                 errors.append(
                     {
                         "conversation_id": cid,
@@ -143,6 +160,7 @@ def wake_active_conversations(
         "woken": woken,
         "skipped": skipped,
         "errors": errors,
+        "discovery_errors": discovery_errors,
     }
 
 

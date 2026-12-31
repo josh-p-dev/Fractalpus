@@ -1687,11 +1687,21 @@ def _format_advisory_output(
         summary = st.get("summary") or scope
         parts.append(f"[STIGMERGY {kind} scope={scope}] {summary}")
     combined, _ = _redact_string(" | ".join(parts))
-    return json.dumps({"additionalContext": combined}, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps({"additionalContext": combined}, ensure_ascii=True, separators=(",", ":"))
+
+
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:
     """Strictly fail-open CLI entry point for PreToolUse / PostToolUse hooks."""
+    _ensure_utf8_stdio()
     args = sys.argv[1:] if argv is None else argv
     event_hint = _parse_event_arg(args)
     try:

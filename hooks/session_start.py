@@ -1476,13 +1476,23 @@ def _lazy_optional_organ_refs() -> tuple[Any, Any]:
     return onboarding, None
 
 
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass
+
+
 def main() -> int:
+    _ensure_utf8_stdio()
     if "--self-test" in sys.argv:
         return _run_self_test()
     try:
         payload = _hook_envelope.read_stdin_json()
         response, pending_inbox_writes = _build_session_injection_with_pending(payload)
-        sys.stdout.write(json.dumps(response, ensure_ascii=False))
+        sys.stdout.write(json.dumps(response, ensure_ascii=True))
         sys.stdout.flush()
         if pending_inbox_writes:
             _commit_pending_inbox_writes(pending_inbox_writes)

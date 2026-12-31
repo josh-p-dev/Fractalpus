@@ -68,7 +68,7 @@
     },
     {
       "label": "Elevate to first-principles design",
-      "trigger": "[ambition-max](slashCommand;ambition-max)",
+      "trigger": "[ambitionmaxx](slashCommand;ambitionmaxx)",
       "when": "Audit reveals hollow compliance or second-order design flaws needing a clean redesign."
     },
     {

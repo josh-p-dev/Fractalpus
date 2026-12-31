@@ -1,9 +1,9 @@
 ---
-name: ambition-max
-description: Universal frontier-pushing anti-sandbagging booster backed by @prompt:AmbitionMax, emergent calibration, Box A+Z synthesis, cap eradication, and live end-user verification.
+name: ambitionmaxx
+description: Universal frontier-pushing anti-sandbagging booster backed by @prompt:AmbitionMaxx, emergent calibration, Box A+Z synthesis, cap eradication, and live end-user verification.
 ---
 
-# Ambition Max — Universal Frontier-Pushing Anti-Sandbagging Booster
+# AmbitionMaxx — Universal Frontier-Pushing Anti-Sandbagging Booster
 
 A domain-agnostic ambition and craft amplifier for any software, engineering, or creative repository. It eliminates sandbagging, false trade-offs, and artificial ceilings while keeping every claim grounded in live end-user verification.
 
@@ -19,9 +19,9 @@ A domain-agnostic ambition and craft amplifier for any software, engineering, or
 
 ## Prompt Vault Integration
 
-This skill is backed by the built-in `@prompt:AmbitionMax` preset in `fractalpus/prompts/presets.py`.
+This skill is backed by the built-in `@prompt:AmbitionMaxx` preset in `fractalpus/prompts/presets.py`.
 
-- Compose directly with the Prompt Composition Pipeline: [pcp](slashCommand;pcp) @prompt:AmbitionMax
+- Compose directly with the Prompt Composition Pipeline: [pcp](slashCommand;pcp) @prompt:AmbitionMaxx
 - Combine with reusable prompt packs and project presets via [pp](slashCommand;pp)
 
 ## Workflow
@@ -31,13 +31,13 @@ This skill is backed by the built-in `@prompt:AmbitionMax` preset in `fractalpus
 Use `fractalpus/skill_prefs/emergent_interview.py` with native `ask_question` (zero static menus):
 
 1. Run `inspect_project_context(repo_root)` to read the repository's current state, architecture, and recent work.
-2. Run `generate_emergent_interview(context, skill_name="ambition-max")` to surface high-leverage ambition questions specific to the current target.
+2. Run `generate_emergent_interview(context, skill_name="ambitionmaxx")` to surface high-leverage ambition questions specific to the current target.
 3. Present the interview using `render_ask_question_payload(interview)` via native `ask_question` to calibrate scope, target surface, and acceptance bar.
 4. Finalize the execution spec with `build_parameterized_execution_spec(context, interview, answers)`.
 
-### Step 2: Resolve `@prompt:AmbitionMax` & Bind Ethos
+### Step 2: Resolve `@prompt:AmbitionMaxx` & Bind Ethos
 
-1. Resolve `@prompt:AmbitionMax` from `fractalpus/prompts/presets.py` and bind it to the parameterized execution spec.
+1. Resolve `@prompt:AmbitionMaxx` from `fractalpus/prompts/presets.py` and bind it to the parameterized execution spec.
 2. Audit the current plan or implementation for sandbagging patterns: premature scoping down, silent fallbacks, invented caps, or unverified assumptions.
 
 ### Step 3: Frontier-Pushing Execution & Live Verification
@@ -51,4 +51,4 @@ Use `fractalpus/skill_prefs/emergent_interview.py` with native `ask_question` (z
 - Expand the design space with structured ideation: [brainstorm](slashCommand;brainstorm)
 - Fan out disjoint parallel worktrees to build the upgraded plan: [megaswarm](slashCommand;megaswarm)
 - Stress-test the result for hidden flaws or shortcuts: [anti-monkey-paw](slashCommand;anti-monkey-paw)
-- Compose `@prompt:AmbitionMax` into a custom prompt pipeline: [pcp](slashCommand;pcp) @prompt:AmbitionMax
+- Compose `@prompt:AmbitionMaxx` into a custom prompt pipeline: [pcp](slashCommand;pcp) @prompt:AmbitionMaxx

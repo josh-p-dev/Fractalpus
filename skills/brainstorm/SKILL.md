@@ -46,4 +46,4 @@ Launch 5 parallel read-only scouts simultaneously, each given the parameterized 
 End every session with concrete, clickable 1-tap next steps tailored to the user's chosen breakthrough:
 - Turn the winning breakthrough into a frozen, disjoint GitHub Epic & Sub-Issue roadmap: [mega-plan](slashCommand;mega-plan)
 - Launch parallel multi-agent execution immediately on a well-scoped breakthrough: [megaswarm](slashCommand;megaswarm)
-- Push the top idea even further into an unconstrained frontier-ambition wave: [ambition-max](slashCommand;ambition-max)
+- Push the top idea even further into an unconstrained frontier-ambition wave: [ambitionmaxx](slashCommand;ambitionmaxx)

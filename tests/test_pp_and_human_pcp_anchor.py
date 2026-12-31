@@ -100,7 +100,7 @@ def test_prompt_ref_expansion_and_combine_with_inline(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     prompts_dir = repo / ".ops" / "prompts"
     prompts_dir.mkdir(parents=True)
-    (prompts_dir / "AmbitionMax.md").write_text(
+    (prompts_dir / "AmbitionMaxx.md").write_text(
         "Ship the highest-leverage verified fix with zero fluff.\n",
         encoding="utf-8",
         newline="\n",
@@ -115,10 +115,10 @@ def test_prompt_ref_expansion_and_combine_with_inline(tmp_path: Path) -> None:
     _path, doc = hook.arm_human_pcp_anchor(
         repo_root=repo,
         conversation_id="conv-prompt-ref",
-        prompt_ref="@prompt:ambitionmax",
+        prompt_ref="@prompt:ambitionmaxx",
         inline_text="Stay on branch feat/demo.",
     )
-    assert doc["prompt_ref"] == "ambitionmax"
+    assert doc["prompt_ref"] == "ambitionmaxx"
     resolved = hook.resolve_human_pcp_anchor_text(doc, repo_root=repo)
     assert "Ship the highest-leverage verified fix with zero fluff." in resolved
     assert "Stay on branch feat/demo." in resolved

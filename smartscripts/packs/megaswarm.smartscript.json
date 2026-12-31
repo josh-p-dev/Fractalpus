@@ -69,7 +69,7 @@
     },
     {
       "label": "Escalate quality and frontier ambition",
-      "command": "[ambition-max](slashCommand;ambition-max)"
+      "command": "[ambitionmaxx](slashCommand;ambitionmaxx)"
     }
   ]
 }

@@ -59,7 +59,7 @@
     },
     {
       "label": "Push the top breakthrough to frontier ambition",
-      "trigger": "[ambition-max](slashCommand;ambition-max)"
+      "trigger": "[ambitionmaxx](slashCommand;ambitionmaxx)"
     }
   ]
 }

@@ -34,14 +34,14 @@ QUARTET_SKILLS: tuple[str, ...] = (
     "brainstorm",
     "mega-plan",
     "megaswarm",
-    "ambition-max",
+    "ambitionmaxx",
 )
 
 REQUIRED_HANDOFFS: dict[str, tuple[str, ...]] = {
     "brainstorm": (
         "[mega-plan](slashCommand;mega-plan)",
         "[megaswarm](slashCommand;megaswarm)",
-        "[ambition-max](slashCommand;ambition-max)",
+        "[ambitionmaxx](slashCommand;ambitionmaxx)",
     ),
     "mega-plan": (
         "[megaswarm](slashCommand;megaswarm)",
@@ -51,9 +51,9 @@ REQUIRED_HANDOFFS: dict[str, tuple[str, ...]] = {
     "megaswarm": (
         "[anti-monkey-paw](slashCommand;anti-monkey-paw)",
         "[ship](slashCommand;ship)",
-        "[ambition-max](slashCommand;ambition-max)",
+        "[ambitionmaxx](slashCommand;ambitionmaxx)",
     ),
-    "ambition-max": (
+    "ambitionmaxx": (
         "[brainstorm](slashCommand;brainstorm)",
         "[megaswarm](slashCommand;megaswarm)",
         "[anti-monkey-paw](slashCommand;anti-monkey-paw)",
@@ -62,7 +62,7 @@ REQUIRED_HANDOFFS: dict[str, tuple[str, ...]] = {
 }
 
 BARE_SLASH_CMD_RE = re.compile(
-    r"(?<![\w;/])/(?:brainstorm|mega-plan|megaswarm|ambition-max|ship"
+    r"(?<![\w;/])/(?:brainstorm|mega-plan|megaswarm|ambitionmaxx|ship"
     r"|anti-monkey-paw|pcp|pp|guide|fractalpus-feedback)\b"
 )
 SLASH_COMMAND_LINK_RE = re.compile(r"\[[^\]]+\]\(slashCommand;[a-z0-9-]+\)")
@@ -256,24 +256,24 @@ class TestQuartetSmartScriptPacks:
             )
 
 
-class TestAmbitionMaxPromptResolution:
-    """Exercise live @prompt:AmbitionMax preset lookup and PromptVault resolution."""
+class TestAmbitionMaxxPromptResolution:
+    """Exercise live @prompt:AmbitionMaxx preset lookup and PromptVault resolution."""
 
-    def test_builtin_preset_and_vault_resolve_ambition_max(self, tmp_path: Path) -> None:
-        preset = get_builtin_preset("AmbitionMax")
+    def test_builtin_preset_and_vault_resolve_ambitionmaxx(self, tmp_path: Path) -> None:
+        preset = get_builtin_preset("AmbitionMaxx")
         assert preset is not None
-        assert preset.name == "AmbitionMax"
-        assert "[ambition-max](slashCommand;ambition-max)" in preset.content
+        assert preset.name == "AmbitionMaxx"
+        assert "[ambitionmaxx](slashCommand;ambitionmaxx)" in preset.content
 
         vault = PromptVault(repo_root=tmp_path, global_dir=tmp_path / "global")
-        resolution = vault.resolve_text("Apply @prompt:AmbitionMax")
+        resolution = vault.resolve_text("Apply @prompt:AmbitionMaxx")
 
         assert not resolution.missing
         assert resolution.total_tokens > 0
         assert resolution.expanded_text.strip()
-        assert "@prompt:AmbitionMax" not in resolution.expanded_text
-        assert "[ambition-max](slashCommand;ambition-max)" in resolution.expanded_text
-        assert any(entry.name == "AmbitionMax" for entry in resolution.resolved)
+        assert "@prompt:AmbitionMaxx" not in resolution.expanded_text
+        assert "[ambitionmaxx](slashCommand;ambitionmaxx)" in resolution.expanded_text
+        assert any(entry.name == "AmbitionMaxx" for entry in resolution.resolved)
 
 
 class TestQuartetEmergentInterviewExecution:

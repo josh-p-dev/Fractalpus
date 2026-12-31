@@ -1,7 +1,7 @@
 {
   "schema": "smartscript.v2",
-  "id": "ambition-max",
-  "name": "Ambition Max Universal Frontier-Pushing Booster",
+  "id": "ambitionmaxx",
+  "name": "AmbitionMaxx Universal Frontier-Pushing Booster",
   "standalone_outside_harness": true,
   "runtime": {
     "provider": "openrouter",
@@ -21,11 +21,11 @@
       "id": "stage_2_prompt_resolution_and_ethos_binding",
       "tier": "S0",
       "kind": "prompt_preset_binding",
-      "entrypoint": "fractalpus.prompts.presets:resolve_ambition_max_preset",
+      "entrypoint": "fractalpus.prompts.presets:resolve_ambitionmaxx_preset",
       "depends_on": [
         "stage_1_context_and_emergent_interview"
       ],
-      "description": "Resolve built-in @prompt:AmbitionMax from fractalpus/prompts/presets.py and bind UX-backwards, Box A+Z synthesis, cap eradication, and first-principles research standards to the execution spec."
+      "description": "Resolve built-in @prompt:AmbitionMaxx from fractalpus/prompts/presets.py and bind UX-backwards, Box A+Z synthesis, cap eradication, and first-principles research standards to the execution spec."
     },
     {
       "id": "stage_3_frontier_execution_and_audit_loop",
@@ -62,8 +62,8 @@
       "command": "[anti-monkey-paw](slashCommand;anti-monkey-paw)"
     },
     {
-      "label": "Compose @prompt:AmbitionMax into a prompt pipeline",
-      "command": "[pcp](slashCommand;pcp) @prompt:AmbitionMax"
+      "label": "Compose @prompt:AmbitionMaxx into a prompt pipeline",
+      "command": "[pcp](slashCommand;pcp) @prompt:AmbitionMaxx"
     }
   ]
 }

@@ -45,4 +45,4 @@ Choose the next step when Stage 2 completes or when you want to tighten quality 
 
 - Audit for hidden shortcuts, regressions, or unintended side effects: [anti-monkey-paw](slashCommand;anti-monkey-paw)
 - Package, verify, and ship the landed changes: [ship](slashCommand;ship)
-- Push the next wave to frontier quality and ambition: [ambition-max](slashCommand;ambition-max)
+- Push the next wave to frontier quality and ambition: [ambitionmaxx](slashCommand;ambitionmaxx)

@@ -162,7 +162,7 @@ test "plan_contract clean allow fast path" {
     assert(std.text.contains(out, "\"protected_hit\":false"))
 }
 
-priv fn test_cli_unknown_cmd() fails { std.Malformed } {
+priv fn test_cli_unknown_cmd() {
     provide { std.sys.Stdio.Capture } {
         assert(run_cli_args(["does-not-exist"]) == 2u8)
     }
@@ -170,6 +170,6 @@ priv fn test_cli_unknown_cmd() fails { std.Malformed } {
 
 test "cli unknown command returns exit code 2" {
     provide { std.sys.Host } {
-        test_cli_unknown_cmd()?
+        test_cli_unknown_cmd()
     }
 }

@@ -68,7 +68,7 @@ def _require_finite_float(
     minimum: float | None = None,
 ) -> float:
     if isinstance(value, bool):
-        raise ValueError(f"{name} must be a finite number, not bool")
+        raise ValueError(f"{name} must be a finite number, not bool")  # noqa: TRY004
     try:
         num = float(value)
     except (TypeError, ValueError) as exc:

@@ -314,6 +314,8 @@ class GravityWellChallengeV1:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> GravityWellChallengeV1:
+        if not isinstance(raw, Mapping):
+            raise TypeError("GravityWellChallengeV1.from_dict expects a mapping")
         return cls(
             warning_id=str(raw.get("warning_id", "")),
             impulse_kind=str(raw.get("impulse_kind", "unknown")),
@@ -492,6 +494,8 @@ class GravityWellEngine:
         log_intervention: bool = True,
     ) -> GravityWellDecision:
         """Evaluate ``context`` at the moment of impulse and return a 3-outcome decision."""
+        if not isinstance(context, ImpulseContext):
+            raise TypeError("GravityWellEngine.evaluate expects an ImpulseContext instance")
         t0 = time.perf_counter()
         signals = tuple(detect_impulses(context))
         if not signals:

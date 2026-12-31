@@ -65,6 +65,52 @@ CANONICAL_FRACTALPUS_COMMANDS: frozenset[str] = frozenset(
 _CANONICAL_LINK_RE = re.compile(r"\[[^\]]+\]\(slashCommand;[^)]+\)")
 _URL_RE = re.compile(r"(?:https?|file|ftp)://[^\s)\]>\"'`]+|mailto:[^\s)\]>\"'`]+", re.IGNORECASE)
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+_COMMAND_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_BUCKET_A_PATH_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]|/(?:Users|home)/[^/\s]+|~[\\/])",
+    re.IGNORECASE,
+)
+
+
+def validate_command_slug(cmd: str) -> str:
+    """Validate and normalize a slash-command slug, failing closed on unsafe input."""
+    if not cmd or "\x00" in cmd:
+        raise ValueError(f"Invalid command slug {cmd!r}: empty or contains null byte.")
+    cleaned = cmd.strip().lstrip("/").lower()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ":" in cleaned
+        or _BUCKET_A_PATH_RE.search(cleaned)
+        or not _COMMAND_SLUG_RE.match(cleaned)
+    ):
+        raise ValueError(
+            f"Invalid command slug {cmd!r}: must match [a-z0-9][a-z0-9_-]* "
+            "without traversal, separators, or machine-local paths."
+        )
+    return cleaned
+
+
+def resolve_auto_invoke_target(
+    raw_cmd: str,
+    *,
+    commands: Iterable[str] | None = None,
+    repo_root: str | Path | None = None,
+) -> str:
+    """Deterministically resolve a slash-command target to a canonical slug.
+
+    Fails closed with ``ValueError`` on invalid, traversal, unknown, or ambiguous targets.
+    """
+    slug = validate_command_slug(raw_cmd)
+    if commands is None:
+        known = discover_known_commands(repo_root)
+    else:
+        known = frozenset(validate_command_slug(c) for c in commands if c and c.strip())
+    if slug not in known:
+        raise ValueError(f"Unknown auto-invoke command target: {slug!r}.")
+    return slug
 
 
 @dataclass(frozen=True)
@@ -112,10 +158,12 @@ def discover_known_commands(repo_root: str | Path | None = None) -> frozenset[st
         skills_dir = root / "skills"
         if not skills_dir.is_dir():
             continue
-        for skill_md in skills_dir.glob("*/SKILL.md"):
-            name = skill_md.parent.name.strip().lower()
-            if name:
-                discovered.add(name)
+        for skill_md in sorted(skills_dir.glob("*/SKILL.md"), key=lambda p: p.parent.name.lower()):
+            raw_name = skill_md.parent.name
+            try:
+                discovered.add(validate_command_slug(raw_name))
+            except ValueError:
+                continue
 
     return frozenset(discovered)
 
@@ -273,9 +321,9 @@ def normalize_prompt_auto_invoke(
         known = discover_known_commands(repo_root)
     else:
         known = frozenset(
-            c.strip().lstrip("/").lower()
+            validate_command_slug(c)
             for c in commands
-            if c and c.strip().lstrip("/")
+            if c and c.strip()
         )
 
     if not known:

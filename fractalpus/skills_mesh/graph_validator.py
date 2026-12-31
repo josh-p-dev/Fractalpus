@@ -130,6 +130,8 @@ class SkillGraphValidationReport:
     node_count: int
     edge_count: int
     dangling_edges: list[SkillEdge] = field(default_factory=list)
+    malformed_edges: list[SkillEdge] = field(default_factory=list)
+    duplicate_node_ids: list[str] = field(default_factory=list)
     mismatched_display_edges: list[SkillEdge] = field(default_factory=list)
     builtin_targets: list[str] = field(default_factory=list)
     placeholder_targets: list[str] = field(default_factory=list)
@@ -151,6 +153,8 @@ class SkillGraphValidationReport:
             "node_count": self.node_count,
             "edge_count": self.edge_count,
             "dangling_edges": [edge.to_dict() for edge in self.dangling_edges],
+            "malformed_edges": [edge.to_dict() for edge in self.malformed_edges],
+            "duplicate_node_ids": list(self.duplicate_node_ids),
             "mismatched_display_edges": [edge.to_dict() for edge in self.mismatched_display_edges],
             "builtin_targets": list(self.builtin_targets),
             "placeholder_targets": list(self.placeholder_targets),
@@ -394,12 +398,20 @@ def validate_skill_graph(
     known = set(graph.nodes)
 
     dangling_edges: list[SkillEdge] = []
+    malformed_edges: list[SkillEdge] = []
     mismatched_display_edges: list[SkillEdge] = []
     builtin_targets: set[str] = set()
     placeholder_targets: set[str] = set()
     self_loops: list[SkillEdge] = []
 
     for edge in graph.edges:
+        if (
+            not edge.target
+            or not edge.display_text
+            or any(ch.isspace() for ch in edge.target)
+        ):
+            malformed_edges.append(edge)
+            continue
         if edge.mismatched_display:
             mismatched_display_edges.append(edge)
         if edge.target == edge.source:
@@ -442,12 +454,27 @@ def validate_skill_graph(
         if any(member in visible_set for member in comp)
         and not (len(visible_set) >= 3 and visible_set.issubset(set(comp)))
     ]
-    valid = not dangling_edges and not dead_end_cycles
+    fm_name_to_dirs: dict[str, list[str]] = {}
+    for name in sorted(graph.nodes):
+        fm_name = graph.nodes[name].frontmatter_name
+        if fm_name:
+            fm_name_to_dirs.setdefault(fm_name, []).append(name)
+    duplicate_node_ids = sorted(
+        fm_name for fm_name, dirs in fm_name_to_dirs.items() if len(dirs) > 1
+    )
+
+    valid = (
+        not dangling_edges
+        and not malformed_edges
+        and not duplicate_node_ids
+        and not dead_end_cycles
+    )
 
     summary = (
         f"Skill graph {'VALID' if valid else 'INVALID'}: "
         f"{len(graph.nodes)} skills, {len(graph.edges)} handoff edges, "
-        f"{len(dangling_edges)} dangling edges, {len(dead_end_cycles)} dead-end cycles, "
+        f"{len(dangling_edges)} dangling edges, {len(malformed_edges)} malformed edges, "
+        f"{len(duplicate_node_ids)} duplicate node IDs, {len(dead_end_cycles)} dead-end cycles, "
         f"{len(self_loops)} self-loops, {len(isolated_orphan_skills)} isolated orphans "
         f"({len(root_entrypoint_skills)} root entrypoints)."
     )
@@ -458,6 +485,8 @@ def validate_skill_graph(
         node_count=len(graph.nodes),
         edge_count=len(graph.edges),
         dangling_edges=dangling_edges,
+        malformed_edges=malformed_edges,
+        duplicate_node_ids=duplicate_node_ids,
         mismatched_display_edges=mismatched_display_edges,
         builtin_targets=sorted(builtin_targets),
         placeholder_targets=sorted(placeholder_targets),

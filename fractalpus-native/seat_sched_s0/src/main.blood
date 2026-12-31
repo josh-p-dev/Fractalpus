@@ -1,0 +1,276 @@
+namespace seat_sched_s0
+
+@derive(std.Json, Copy)
+pub struct SeatSchedRequest {
+    pub requested_desktop_index: u64
+    pub hdesk_forbidden: bool
+    pub default_profile_forbidden: bool
+    pub active_seats: u64
+    pub requested_seats: u64
+    pub wait_age_seconds: f64
+    pub ram_used_pct: f64
+    pub cpu_used_pct: f64
+    pub retry_after_ms: u64
+    pub rate_limited: bool
+    pub ram_throttle_pct: f64
+    pub cpu_throttle_pct: f64
+    pub throttle_delay_ms: u64
+}
+
+@derive(std.Json)
+pub struct SeatSchedResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub decision: str
+    pub reason: str
+    pub admitted: bool
+    pub desktop_1_protected: bool
+    pub allocated_desktop_index: u64
+    pub admitted_seats: u64
+    pub recommended_delay_ms: u64
+    pub priority_score: f64
+    pub wait_age_seconds: f64
+    pub ram_used_pct: f64
+    pub cpu_used_pct: f64
+    pub retry_after_ms: u64
+    pub rate_limited: bool
+}
+
+@derive(std.Json)
+pub struct SelfTestResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct ErrorResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub error: str
+}
+
+pub fn score_and_admit_seat(req: SeatSchedRequest) -> SeatSchedResponse needs {} {
+    let wait_age = if (req.wait_age_seconds >= 0.0) { req.wait_age_seconds } else { 0.0 }
+    let priority = wait_age * 1000.0
+    let ram_limit = if (req.ram_throttle_pct > 0.0) { req.ram_throttle_pct } else { 85.0 }
+    let cpu_limit = if (req.cpu_throttle_pct > 0.0) { req.cpu_throttle_pct } else { 85.0 }
+    let base_delay = if (req.throttle_delay_ms > 0u64) { req.throttle_delay_ms } else { 250u64 }
+
+    if (req.hdesk_forbidden || req.requested_desktop_index == 1u64) {
+        return SeatSchedResponse {
+            ok: false,
+            backend: "blood_s0",
+            engine: "seat_sched_s0",
+            decision: "reject",
+            reason: "desktop_1_forbidden",
+            admitted: false,
+            desktop_1_protected: true,
+            allocated_desktop_index: 0u64,
+            admitted_seats: 0u64,
+            recommended_delay_ms: 0u64,
+            priority_score: priority,
+            wait_age_seconds: wait_age,
+            ram_used_pct: req.ram_used_pct,
+            cpu_used_pct: req.cpu_used_pct,
+            retry_after_ms: req.retry_after_ms,
+            rate_limited: req.rate_limited,
+        }
+    }
+
+    if (req.default_profile_forbidden) {
+        return SeatSchedResponse {
+            ok: false,
+            backend: "blood_s0",
+            engine: "seat_sched_s0",
+            decision: "reject",
+            reason: "default_chrome_profile_forbidden",
+            admitted: false,
+            desktop_1_protected: true,
+            allocated_desktop_index: 0u64,
+            admitted_seats: 0u64,
+            recommended_delay_ms: 0u64,
+            priority_score: priority,
+            wait_age_seconds: wait_age,
+            ram_used_pct: req.ram_used_pct,
+            cpu_used_pct: req.cpu_used_pct,
+            retry_after_ms: req.retry_after_ms,
+            rate_limited: req.rate_limited,
+        }
+    }
+
+    if (req.rate_limited || req.retry_after_ms > 0u64) {
+        let delay = if (req.retry_after_ms > 0u64) { req.retry_after_ms } else { base_delay }
+        return SeatSchedResponse {
+            ok: true,
+            backend: "blood_s0",
+            engine: "seat_sched_s0",
+            decision: "backoff",
+            reason: "rate_limited_429",
+            admitted: false,
+            desktop_1_protected: true,
+            allocated_desktop_index: 0u64,
+            admitted_seats: 0u64,
+            recommended_delay_ms: delay,
+            priority_score: priority,
+            wait_age_seconds: wait_age,
+            ram_used_pct: req.ram_used_pct,
+            cpu_used_pct: req.cpu_used_pct,
+            retry_after_ms: req.retry_after_ms,
+            rate_limited: req.rate_limited,
+        }
+    }
+
+    let next_desktop = if (req.requested_desktop_index >= 2u64) {
+        req.requested_desktop_index
+    } else {
+        req.active_seats + 2u64
+    }
+
+    if (req.ram_used_pct >= ram_limit || req.cpu_used_pct >= cpu_limit) {
+        let ram_hot = req.ram_used_pct >= ram_limit
+        let cpu_hot = req.cpu_used_pct >= cpu_limit
+        let reason = if (ram_hot && cpu_hot) {
+            "ram_and_cpu_pressure"
+        } else if (ram_hot) {
+            "ram_pressure"
+        } else {
+            "cpu_pressure"
+        }
+        let critical = req.ram_used_pct >= 95.0 || req.cpu_used_pct >= 95.0
+        let admitted_seats = if (critical || req.requested_seats == 0u64) {
+            0u64
+        } else {
+            let half = req.requested_seats / 2u64
+            if (half == 0u64) { 1u64 } else { half }
+        }
+        let can_admit = !critical && admitted_seats > 0u64 && req.active_seats < admitted_seats
+        let decision = if (critical) { "backoff" } else { "throttle" }
+        let alloc = if (can_admit) { next_desktop } else { 0u64 }
+        return SeatSchedResponse {
+            ok: true,
+            backend: "blood_s0",
+            engine: "seat_sched_s0",
+            decision: decision,
+            reason: reason,
+            admitted: can_admit,
+            desktop_1_protected: true,
+            allocated_desktop_index: alloc,
+            admitted_seats: admitted_seats,
+            recommended_delay_ms: base_delay,
+            priority_score: priority,
+            wait_age_seconds: wait_age,
+            ram_used_pct: req.ram_used_pct,
+            cpu_used_pct: req.cpu_used_pct,
+            retry_after_ms: req.retry_after_ms,
+            rate_limited: req.rate_limited,
+        }
+    }
+
+    let can_admit = req.requested_seats > 0u64
+    let alloc = if (can_admit) { next_desktop } else { 0u64 }
+    SeatSchedResponse {
+        ok: true,
+        backend: "blood_s0",
+        engine: "seat_sched_s0",
+        decision: "admit",
+        reason: "healthy",
+        admitted: can_admit,
+        desktop_1_protected: true,
+        allocated_desktop_index: alloc,
+        admitted_seats: req.requested_seats,
+        recommended_delay_ms: 0u64,
+        priority_score: priority,
+        wait_age_seconds: wait_age,
+        ram_used_pct: req.ram_used_pct,
+        cpu_used_pct: req.cpu_used_pct,
+        retry_after_ms: req.retry_after_ms,
+        rate_limited: req.rate_limited,
+    }
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(ErrorResponse {
+        ok: false,
+        backend: "blood_s0",
+        engine: "seat_sched_s0",
+        error: msg.clone(),
+    })
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.write_out("\n")?
+    1u8
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() > 0u64) {
+        let first = args[0]
+        if (first == "--version" || first == "-V" || first == "version") {
+            std.sys.Stdio.write_out("seat_sched_s0 0.1.0\n")?
+            return 0u8
+        }
+        if (first == "self-test" || first == "self_test") {
+            let out = std.json.encode(SelfTestResponse {
+                ok: true,
+                backend: "blood_s0",
+                engine: "seat_sched_s0",
+                version: "0.1.0",
+            })
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            return 0u8
+        }
+        if (first == "evaluate") {
+            let raw_opt = read_stdin_text()?
+            if (raw_opt is .Some(raw_json)) {
+                let req = std.json.decode<SeatSchedRequest>(raw_json) catch {
+                    std.json.Bad { .. } => return write_err("invalid JSON request")?
+                }
+                let resp = score_and_admit_seat(req)
+                let out = std.json.encode(resp)
+                std.sys.Stdio.write_out(out)?
+                std.sys.Stdio.write_out("\n")?
+                return 0u8
+            } else {
+                return write_err("failed to read stdin")?
+            }
+        }
+        return write_err("unknown command: ${first}")?
+    }
+    write_err("usage: seat_sched_s0 <version|self-test|evaluate>")?
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}
+
+pub fn test_cli_live_entrypoint() {
+    let args = Vec<str>.new()
+    args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let rc = run_cli_args(args.view_of())
+        assert(rc == 0u8)
+    }
+}

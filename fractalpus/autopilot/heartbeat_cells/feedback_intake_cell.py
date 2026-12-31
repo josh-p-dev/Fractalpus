@@ -56,8 +56,10 @@ def run_feedback_intake_tick(
         try:
             sync_res = discussion_sync.sync_discussions(
                 repo_root=root,
+                repo_slug=None,
                 dry_run=dry_run,
                 fetcher=fetcher,
+                auto_comment_intake=False,
             )
         except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError) as exc:
             sync_res = {"ok": False, "error": str(exc)}

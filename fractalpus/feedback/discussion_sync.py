@@ -28,6 +28,12 @@ ORIGIN_DISCUSSION_RE = re.compile(
     r"(?i)\b(?:origin[-_\s]+)?discussion\s*:\s*#(\d+)\b"
 )
 
+RECEIPT_MARKER_RE = re.compile(
+    r"<!--\s*fractalpus:discussion-receipt\s+kind=([^\s>]+)\s+key=([^\s>]+)\s*-->"
+)
+
+_VALID_CLOSE_REASONS = frozenset({"RESOLVED", "OUTDATED", "DUPLICATE"})
+
 _LEAK_CHECKS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("windows_path", re.compile(r"(?i)(?<![A-Za-z0-9])[A-Za-z]:\\")),
     ("macos_home_path", re.compile(r"(?<![A-Za-z0-9_])/Users/[^\s\"'<>|,;()]+")),
@@ -56,6 +62,18 @@ query($owner: String!, $name: String!, $number: Int!) {
       author {
         login
       }
+      comments(first: 100) {
+        nodes {
+          id
+          url
+          body
+          createdAt
+          authorAssociation
+          author {
+            login
+          }
+        }
+      }
     }
   }
 }
@@ -67,6 +85,29 @@ mutation($discussionId: ID!, $body: String!) {
     comment {
       id
       url
+    }
+  }
+}
+""".strip()
+
+_DELETE_DISCUSSION_COMMENT_MUTATION = """
+mutation($commentId: ID!) {
+  deleteDiscussionComment(input: {id: $commentId}) {
+    comment {
+      id
+    }
+  }
+}
+""".strip()
+
+_CLOSE_DISCUSSION_MUTATION = """
+mutation($discussionId: ID!, $reason: DiscussionClosedReason!) {
+  closeDiscussion(input: {discussionId: $discussionId, reason: $reason}) {
+    discussion {
+      id
+      number
+      closed
+      stateReason
     }
   }
 }
@@ -274,8 +315,66 @@ def fetch_discussion_by_number(
     return node if isinstance(node, dict) else None
 
 
+def format_receipt_marker(kind: str, key: str) -> str:
+    """Format an HTML comment idempotency marker for a discussion receipt."""
+    safe_kind = re.sub(r"[\s>]+", "_", str(kind).strip()) or "manual"
+    safe_key = re.sub(r"[\s>]+", "_", str(key).strip()) or "unknown"
+    return f"<!-- fractalpus:discussion-receipt kind={safe_kind} key={safe_key} -->"
+
+
+def _extract_comment_nodes(discussion_node: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(discussion_node, dict):
+        return []
+    comments_obj = discussion_node.get("comments")
+    if not isinstance(comments_obj, dict):
+        return []
+    nodes = comments_obj.get("nodes")
+    if not isinstance(nodes, list):
+        return []
+    return [n for n in nodes if isinstance(n, dict)]
+
+
+def _comment_author_identity(node: dict[str, Any]) -> tuple[str | None, str | None]:
+    author = node.get("author")
+    login = author.get("login") if isinstance(author, dict) else None
+    assoc = node.get("authorAssociation")
+    return (
+        str(login) if isinstance(login, str) else None,
+        str(assoc) if isinstance(assoc, str) else None,
+    )
+
+
+def _find_remote_duplicate_comment(
+    comments: Sequence[dict[str, Any]],
+    *,
+    kind: str,
+    state_key: str,
+    dedup_key: str | None = None,
+) -> dict[str, Any] | None:
+    """Find an existing remote comment matching structured marker or legacy receipt text."""
+    for node in comments:
+        body = str(node.get("body") or "")
+        for match in RECEIPT_MARKER_RE.finditer(body):
+            m_kind, m_key = match.group(1), match.group(2)
+            if m_kind == kind and m_key == state_key:
+                return node
+            if m_key == state_key:
+                return node
+            if dedup_key and m_kind == kind and m_key == dedup_key:
+                return node
+        if kind == "intake" and "Intake acknowledged." in body:
+            return node
+        if (
+            kind == "closeout"
+            and "Resolution Receipt" in body
+            and (not dedup_key or dedup_key in body or state_key in body)
+        ):
+            return node
+    return None
+
+
 def fetch_owner_open_discussions(
-    repo_slug: str | None = DEFAULT_REPO_SLUG,
+    repo_slug: str | None = None,
     *,
     limit: int = 25,
     runner: Any = None,
@@ -312,7 +411,7 @@ def post_discussion_comment(
     body: str,
     kind: str = "manual",
     dedup_key: str | None = None,
-    repo_slug: str = DEFAULT_REPO_SLUG,
+    repo_slug: str | None = None,
     discussion_id: str | None = None,
     author_login: str | None = None,
     author_association: str | None = None,
@@ -322,27 +421,47 @@ def post_discussion_comment(
     """Post an idempotent, Bucket-A-redacted comment to a sole-founder discussion."""
     from fractalpus.feedback.discussion_ingestor import _extract_discussion_fields
 
+    root_path = Path(repo_root).expanduser()
+    resolved_slug = _resolve_repo_slug(repo_slug, root_path)
     disc_num = int(discussion_number)
+    if not resolved_slug:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "missing_repo_slug",
+            "discussion_number": disc_num,
+        }
+
     resolved_id = (discussion_id or "").strip()
     resolved_login = author_login
     resolved_assoc = author_association
+    fetched: dict[str, Any] | None = None
 
-    if resolved_login is None or resolved_assoc is None or (not dry_run and not resolved_id):
-        fetched = fetch_discussion_by_number(repo_slug, disc_num, runner=runner)
-        if fetched is None:
+    need_fetch = (
+        resolved_login is None
+        or resolved_assoc is None
+        or not dry_run
+        or (not dry_run and not resolved_id)
+    )
+    if need_fetch:
+        fetched = fetch_discussion_by_number(resolved_slug, disc_num, runner=runner)
+        if fetched is None and (
+            resolved_login is None or resolved_assoc is None or (not dry_run and not resolved_id)
+        ):
             return {
                 "ok": False,
                 "skipped": True,
                 "reason": "discussion_not_found",
                 "discussion_number": disc_num,
             }
-        fields = _extract_discussion_fields(fetched)
-        if resolved_login is None:
-            resolved_login = fields["author_login"]
-        if resolved_assoc is None:
-            resolved_assoc = fields["author_association"]
-        if not resolved_id:
-            resolved_id = fields["discussion_id"]
+        if fetched is not None:
+            fields = _extract_discussion_fields(fetched)
+            if resolved_login is None:
+                resolved_login = fields["author_login"]
+            if resolved_assoc is None:
+                resolved_assoc = fields["author_association"]
+            if not resolved_id:
+                resolved_id = fields["discussion_id"]
 
     if not is_sole_founder_discussion(resolved_login, resolved_assoc):
         return {
@@ -356,6 +475,9 @@ def post_discussion_comment(
     digest = hashlib.sha256(sanitized_body.encode("utf-8")).hexdigest()[:16]
     key_suffix = dedup_key if dedup_key else digest
     state_key = f"{disc_num}:{kind}:{key_suffix}"
+    marker = format_receipt_marker(kind, state_key)
+    if marker not in sanitized_body:
+        sanitized_body = f"{sanitized_body}\n\n{marker}"
 
     state = load_sync_state(repo_root)
     comments_posted = state["comments_posted"]
@@ -367,6 +489,36 @@ def post_discussion_comment(
             "discussion_number": disc_num,
             "dedup_key": state_key,
             "entry": comments_posted[state_key],
+        }
+
+    remote_comments = _extract_comment_nodes(fetched)
+    remote_dup = _find_remote_duplicate_comment(
+        remote_comments,
+        kind=kind,
+        state_key=state_key,
+        dedup_key=dedup_key,
+    )
+    if remote_dup is not None:
+        entry = {
+            "discussion_number": disc_num,
+            "kind": kind,
+            "dedup_key": state_key,
+            "comment_id": str(remote_dup.get("id") or ""),
+            "comment_url": str(remote_dup.get("url") or ""),
+            "posted_utc": str(remote_dup.get("createdAt") or _utc_now_iso()),
+            "remote_duplicate": True,
+        }
+        state["comments_posted"][state_key] = entry
+        if not dry_run:
+            save_sync_state(repo_root, state)
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "remote_duplicate",
+            "discussion_number": disc_num,
+            "dedup_key": state_key,
+            "comment_id": entry["comment_id"],
+            "comment_url": entry["comment_url"],
         }
 
     if dry_run:
@@ -454,6 +606,297 @@ def post_discussion_comment(
     }
 
 
+def delete_discussion_comment(
+    *,
+    repo_root: str | Path,
+    comment_id: str,
+    repo_slug: str | None = None,
+    author_login: str | None = None,
+    author_association: str | None = None,
+    runner: Any = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Delete a discussion comment strictly when authored by the sole-founder OWNER."""
+    del repo_root, repo_slug
+    cid = str(comment_id or "").strip()
+    if not is_sole_founder_discussion(author_login, author_association):
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "non_owner_rejected",
+            "comment_id": cid,
+        }
+    if not cid:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "missing_comment_id",
+            "comment_id": "",
+        }
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "skipped": False,
+            "comment_id": cid,
+        }
+    cmd = [
+        "gh",
+        "api",
+        "graphql",
+        "-f",
+        f"query={_DELETE_DISCUSSION_COMMENT_MUTATION}",
+        "-F",
+        f"commentId={cid}",
+    ]
+    run_fn = runner if runner is not None else subprocess.run
+    proc = run_fn(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        **windows_silent_subprocess_kwargs(),
+    )
+    if getattr(proc, "returncode", 1) != 0:
+        return {
+            "ok": False,
+            "skipped": False,
+            "reason": "graphql_error",
+            "comment_id": cid,
+        }
+    return {
+        "ok": True,
+        "dry_run": False,
+        "skipped": False,
+        "comment_id": cid,
+    }
+
+
+def deduplicate_discussion_comments(
+    *,
+    repo_root: str | Path,
+    discussion_number: int,
+    repo_slug: str | None = None,
+    runner: Any = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Identify and delete duplicate sole-founder OWNER receipt comments on a discussion."""
+    from fractalpus.feedback.discussion_ingestor import _extract_discussion_fields
+
+    root_path = Path(repo_root).expanduser()
+    resolved_slug = _resolve_repo_slug(repo_slug, root_path)
+    disc_num = int(discussion_number)
+    if not resolved_slug:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "missing_repo_slug",
+            "discussion_number": disc_num,
+            "deleted": [],
+            "kept": [],
+        }
+
+    fetched = fetch_discussion_by_number(resolved_slug, disc_num, runner=runner)
+    if fetched is None:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "discussion_not_found",
+            "discussion_number": disc_num,
+            "deleted": [],
+            "kept": [],
+        }
+    fields = _extract_discussion_fields(fetched)
+    if not is_sole_founder_discussion(
+        fields["author_login"],
+        fields["author_association"],
+    ):
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "non_owner_rejected",
+            "discussion_number": disc_num,
+            "deleted": [],
+            "kept": [],
+        }
+
+    comments = _extract_comment_nodes(fetched)
+    seen_keys: set[str] = set()
+    kept_ids: list[str] = []
+    deleted_results: list[dict[str, Any]] = []
+
+    for node in comments:
+        cid = str(node.get("id") or "").strip()
+        body = str(node.get("body") or "")
+        login, assoc = _comment_author_identity(node)
+        if not is_sole_founder_discussion(login, assoc):
+            if cid:
+                kept_ids.append(cid)
+            continue
+
+        dedup_sig: str | None = None
+        marker_match = RECEIPT_MARKER_RE.search(body)
+        if marker_match is not None:
+            dedup_sig = f"marker:{marker_match.group(1)}:{marker_match.group(2)}"
+        elif "Intake acknowledged." in body:
+            dedup_sig = "legacy:intake"
+        else:
+            normalized = " ".join(body.split())
+            if normalized:
+                dedup_sig = f"body:{hashlib.sha256(normalized.encode('utf-8')).hexdigest()[:16]}"
+
+        if dedup_sig is not None and dedup_sig in seen_keys:
+            res = delete_discussion_comment(
+                repo_root=repo_root,
+                comment_id=cid,
+                repo_slug=resolved_slug,
+                author_login=login,
+                author_association=assoc,
+                runner=runner,
+                dry_run=dry_run,
+            )
+            deleted_results.append(res)
+        else:
+            if dedup_sig is not None:
+                seen_keys.add(dedup_sig)
+            if cid:
+                kept_ids.append(cid)
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "skipped": False,
+        "discussion_number": disc_num,
+        "repo_slug": resolved_slug,
+        "kept": kept_ids,
+        "deleted": deleted_results,
+        "deleted_count": len(deleted_results),
+    }
+
+
+def close_discussion(
+    *,
+    repo_root: str | Path,
+    discussion_number: int,
+    reason: str = "RESOLVED",
+    repo_slug: str | None = None,
+    discussion_id: str | None = None,
+    author_login: str | None = None,
+    author_association: str | None = None,
+    runner: Any = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Close a sole-founder GitHub Discussion via GraphQL (fail-closed)."""
+    from fractalpus.feedback.discussion_ingestor import _extract_discussion_fields
+
+    normalized_reason = str(reason or "RESOLVED").strip().upper()
+    if normalized_reason not in _VALID_CLOSE_REASONS:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "invalid_close_reason",
+            "discussion_number": int(discussion_number),
+        }
+
+    root_path = Path(repo_root).expanduser()
+    resolved_slug = _resolve_repo_slug(repo_slug, root_path)
+    disc_num = int(discussion_number)
+    if not resolved_slug:
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "missing_repo_slug",
+            "discussion_number": disc_num,
+        }
+
+    resolved_id = (discussion_id or "").strip()
+    resolved_login = author_login
+    resolved_assoc = author_association
+    already_closed = False
+
+    if resolved_login is None or resolved_assoc is None or not resolved_id:
+        fetched = fetch_discussion_by_number(resolved_slug, disc_num, runner=runner)
+        if fetched is None:
+            return {
+                "ok": False,
+                "skipped": True,
+                "reason": "discussion_not_found",
+                "discussion_number": disc_num,
+            }
+        already_closed = bool(fetched.get("closed", False))
+        fields = _extract_discussion_fields(fetched)
+        if resolved_login is None:
+            resolved_login = fields["author_login"]
+        if resolved_assoc is None:
+            resolved_assoc = fields["author_association"]
+        if not resolved_id:
+            resolved_id = fields["discussion_id"]
+
+    if not is_sole_founder_discussion(resolved_login, resolved_assoc):
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "non_owner_rejected",
+            "discussion_number": disc_num,
+        }
+
+    if already_closed:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "already_closed",
+            "discussion_number": disc_num,
+            "discussion_id": resolved_id,
+        }
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "skipped": False,
+            "discussion_number": disc_num,
+            "discussion_id": resolved_id,
+            "close_reason": normalized_reason,
+        }
+
+    cmd = [
+        "gh",
+        "api",
+        "graphql",
+        "-f",
+        f"query={_CLOSE_DISCUSSION_MUTATION}",
+        "-F",
+        f"discussionId={resolved_id}",
+        "-F",
+        f"reason={normalized_reason}",
+    ]
+    run_fn = runner if runner is not None else subprocess.run
+    proc = run_fn(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        **windows_silent_subprocess_kwargs(),
+    )
+    if getattr(proc, "returncode", 1) != 0:
+        return {
+            "ok": False,
+            "skipped": False,
+            "reason": "graphql_error",
+            "discussion_number": disc_num,
+            "discussion_id": resolved_id,
+        }
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "skipped": False,
+        "discussion_number": disc_num,
+        "discussion_id": resolved_id,
+        "close_reason": normalized_reason,
+    }
+
+
 def format_intake_comment(
     *,
     epic_number: int | None = None,
@@ -512,7 +955,7 @@ def format_closeout_comment(
 def sync_discussions(
     *,
     repo_root: str | Path,
-    repo_slug: str | None = DEFAULT_REPO_SLUG,
+    repo_slug: str | None = None,
     discussions: Sequence[dict[str, Any]] | None = None,
     fetcher: Any = None,
     runner: Any = None,
@@ -529,6 +972,7 @@ def sync_discussions(
     if discussions is None and fetcher is None and not resolved_slug:
         return {
             "ok": False,
+            "skipped": True,
             "dry_run": bool(dry_run),
             "repo_slug": "",
             "reason": "missing_repo_slug",
@@ -612,13 +1056,18 @@ def sync_discussions(
 __all__ = [
     "DEFAULT_REPO_SLUG",
     "ORIGIN_DISCUSSION_RE",
+    "RECEIPT_MARKER_RE",
     "SCHEMA_VERSION",
     "SYNC_STATE_RELPATH",
+    "close_discussion",
+    "deduplicate_discussion_comments",
+    "delete_discussion_comment",
     "extract_origin_discussion_numbers",
     "fetch_discussion_by_number",
     "fetch_owner_open_discussions",
     "format_closeout_comment",
     "format_intake_comment",
+    "format_receipt_marker",
     "is_sole_founder_discussion",
     "load_sync_state",
     "post_discussion_comment",

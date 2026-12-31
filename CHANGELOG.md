@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.14] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering Pure-Blood S0 `backoff_window_s0` & `inject_filter_s0` (`#5887`, `#5786`), mobile-first emergent skills & stale-skill pruning CI gates (`#5772`, `#5773`), AgentDojo sole-founder spoofing & hidden-injection red-team probes (`#5833`), autopilot tick fault isolation & anomaly telemetry (`#5891`, `#5892`), consolidation auto-retraction receipt validation (`#5895`), immune root-cause fingerprint normalization (`#5893`), desktop-pool FIFO/aging lease fairness & dead-PID reclamation (`#5890`), world-fabric delta compression (`#5881`), epistemic zero-consensus quorum & monotone CRC (`#5859`), budgeted multi-horizon VOI (`#5860`), TierHysteresisController (`#5862`), seeded Thompson routing determinism (`#5863`), architect/planner disjointness gates (`#5839`, `#5817`), Arena v2 digest/Pareto & eval firewall hardening (`#5847`, `#5848`), Federation v2 Bucket-A redaction (`#5818`), Depot v0.5.0 pack federation hardening (`#5883`), streaming O(log N) Merkle verifier (`#5816`), podcast voice previews & RSS hygiene (`#5836`, `#5838`), humanizer anti-slop prose gate (`#5811`), recover-intent drift scoring (`#5810`), reopen-radar dedup & staleness decay (`#5809`), model-gearing `\-plan` preset (`#5815`), calibration/hardware/stigmergic/cost/hooks/MCP/anti-theater/upgrade hardening (`#5857`, `#5858`, `#5882`, `#5894`, `#5884`, `#5853`, `#5856`, `#5845`, `#5830`, `#5831`, `#5835`) (39 merged commits since `v5.21.13`, `4c669eac..095a8c02`).
+
+### Added — Pure-Blood S0, Security, Chaos & Federation (`#5887`, `#5786`, `#5833`, `#5818`, `#5883`, `#5816`)
+- **Pure-Blood S0 `backoff_window_s0` & Bridge (`#5887`, `#5913`):** Added native `backoff_window_s0` engine and Python bridge for scale-ops.
+- **Native `inject_filter_s0` Scanner, Bridge & Probe (`#5786`, `#5821`):** Added native `inject_filter_s0` scanner, Python bridge, and probe.
+- **AgentDojo Red-Team Probes (`#5833`, `#5869`):** Added HG-3 AgentDojo sole-founder spoofing and hidden-injection red-team probes.
+- **Federation v2 Bucket-A Redaction (`#5818`, `#5870`):** Hardened Bucket-A `/root` path and inline token redaction in `federation_v2`.
+- **Depot v0.5.0 Pack Federation Hardening (`#5883`, `#5914`):** Hardened fail-closed SHA-256, signatures, and Bucket-A regex in Depot pack federation.
+- **Streaming Incremental Merkle Verifier (`#5816`, `#5864`):** Added streaming O(log N) tamper-proof incremental Merkle verifier.
+
+### Added — Skills, Podcast, Humanizer & Model Gearing (`#5772`, `#5773`, `#5836`, `#5838`, `#5811`, `#5815`)
+- **14 Mobile-First Emergent Skills (`#5772`, `#5812`):** Shipped 14 personality-preserving mobile-first emergent skills.
+- **Stale-Skill Pruning & Mobile-First CI Gates (`#5773`, `#5938`):** Added stale-skill pruning on upgrade and permanent mobile-first CI gates.
+- **Podcast Voice Previews, Glossary & RSS Hygiene (`#5836`, `#5876`; `#5838`, `#5878`):** Added offline voice preview metadata, wave-wrap summaries, glossary normalization, and RSS feed server hygiene.
+- **Humanizer Anti-Slop Prose Gate (`#5811`, `#5851`):** Added mobile-scannable anti-slop prose gate and profile UX.
+- **Model-Gearing Canonical Preset (`#5815`, `#5850`):** Added canonical `\-plan` `(Recommended)` preset and quote.
+
+### Added — Autopilot, Immune, Consolidation, Desktop Pool & World Fabric (`#5891`, `#5892`, `#5895`, `#5893`, `#5890`, `#5881`)
+- **Autopilot Fault Isolation & Anomaly Telemetry (`#5891`, `#5922`; `#5892`, `#5923`):** Isolated repo tick faults/timeouts with monotonic progress checks and added deterministic tick anomaly telemetry with CAS/mtime PR lease eviction.
+- **Consolidation Auto-Retraction Validation (`#5895`, `#5931`):** Added fail-closed auto-retraction receipt validation and invariant dedup.
+- **Immune Fingerprint Normalization (`#5893`, `#5927`):** Normalized root-cause fingerprints and enforced fail-closed antibody expiry.
+- **Desktop Pool FIFO/Aging Lease Fairness (`#5890`, `#5924`):** Added FIFO/aging lease fairness and zero-leak dead-PID reclamation.
+- **World-Fabric Delta Compression (`#5881`, `#5906`):** Added O(changed-tiles) delta compression, clean freshness import, and bytes-saved telemetry.
+
+### Added — Architect, Planner, Epistemic, VOI, Routing & Telemetry (`#5839`, `#5817`, `#5859`, `#5860`, `#5862`, `#5863`, `#5848`, `#5810`, `#5809`)
+- **Architect & Planner Disjointness Gates (`#5839`, `#5874`; `#5817`, `#5867`):** Added fail-closed file disjointness/hotspot ranking in architect and directory-prefix disjoint ownership gate in `planner_council`.
+- **Epistemic Quorum & Monotone CRC (`#5859`, `#5900`):** Added fail-closed zero-consensus quorum and monotone CRC mode.
+- **Budgeted Multi-Horizon VOI (`#5860`, `#5898`):** Hardened budgeted multi-horizon VOI and token accounting bounds.
+- **Tier Hysteresis Controller (`#5862`, `#5899`):** Added `TierHysteresisController` and bounded zero-subprocess snapshot.
+- **Seeded Thompson Routing (`#5863`, `#5896`):** Enforced seeded Thompson determinism and fail-closed ban policy.
+- **Arena v2 Digest & Pareto Ranking (`#5848`, `#5873`):** Hardened fail-closed digest verification and deterministic Pareto ranking.
+- **Recover-Intent & Reopen-Radar (`#5810`, `#5861`; `#5809`, `#5852`):** Added deterministic intent-drift scoring with MCP parity, live trigger fingerprint dedup, and fail-closed staleness decay.
+
+### Fixed — Calibration, Hardware, Stigmergic, Cost, Hooks, MCP & Upgrade (`#5857`, `#5858`, `#5882`, `#5894`, `#5884`, `#5847`, `#5853`, `#5856`, `#5845`, `#5830`, `#5831`, `#5835`)
+- **Calibration Bounds & FDR (`#5857`, `#5907`; `#5858`, `#5897`):** Hardened Brier tracker, Conformal PID v2 bounds, e-BH wave FDR, and three-outcome bands determinism.
+- **Hardware RAM Exhaustion Fail-Closed (`#5882`, `#5905`):** Failed closed on RAM exhaustion/critical pressure and added zero-cap tests.
+- **Stigmergic Board Decay & Retention (`#5894`, `#5925`):** Hardened fail-closed decay bounds and replay retention.
+- **Cost Config Loader Fallback (`#5884`, `#5917`):** Fell back to `fractalpus.config_loader` when `scripts` is absent.
+- **Arena v2 Eval Firewall (`#5847`, `#5872`):** Hardened fail-closed eval firewall and e-value gate.
+- **Hooks Schema, Sniper Scoping & Guards (`#5853`, `#5877`; `#5830`, `#5868`; `#5831`, `#5865`):** Enforced `PreInvocationHookResult` protojson schema parity, scoped L2 sniper exemption to `sniper_files`/`owned_globs`, and hardened `contract_lock` and `schedule_guard`.
+- **Anti-Theater Autogen Exemption (`#5856`, `#5875`):** Exempted `FRACTALPUS:AUTOGEN` blocks from diff `ssot_shadow_literal`.
+- **MCP SmartScript Runtime Call (`#5845`, `#5871`):** Passed `inputs=` instead of `params=` to `SmartScriptRuntime.run`.
+- **Windows Silent Subprocess Call (`#5835`, `#5866`):** Passed `windows_silent_subprocess_kwargs` in `shadow_eviction` `ps` call.
+
 ## [5.21.13] - 2026-12-31
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering Ghost Hands UIA normalization & `serve-http` seat RPC (`#5509`, `#5510`, `#5512`), Memory Cone Compactor & Pheromone Decay Pruner (`#5763`), live generation activation receipts & Tier-1 canary resilience (`#5800`), doctor plugin shadow backup / wheel parity audit & dry-run-first auto-remediation (`#5762`, `#5761`), RSI scar->PR->merge causal chain collector (`#5801`), zero-TTY greenfield & brownfield onboarding preflight (`#5760`), telemetry compounding velocity & Blood S0 conversion digest (`#5806`), budget settlement rollup Strangler-Fig cell (`#5804`), cost shift-burn rates & counterfactual ROI (`#5805`), native Blood S0 `disk_reap_s0` scratch classifier (`#5787`), and bus retire/ledger truncation fixes (`#5799`) (13 merged commits since `v5.21.12`, `5ffbe3e2..3369c3ef`).

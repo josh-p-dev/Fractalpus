@@ -8,10 +8,12 @@ import math
 import os
 import queue
 import re
+import tempfile
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from fractalpus.merkle_provenance import (
     InclusionProof,
@@ -23,6 +25,7 @@ from fractalpus.specialization.firewall import _check_overlay_boundary_firewall
 from fractalpus.specialization.policy import load_banned_models_from_config
 from fractalpus.topology_ledger import canonical_json_sha256
 
+from . import cartridge_verifier
 from .packager import find_privacy_leaks
 from .schema import (
     CARTRIDGE_MERKLE_SECTIONS,
@@ -32,7 +35,7 @@ from .schema import (
     CartridgeVerificationViolation,
 )
 
-__all__ = ["verify_cartridge", "replay_ast_witnesses", "flush_verifier_telemetry"]
+__all__ = ["flush_verifier_telemetry", "replay_ast_witnesses", "verify_cartridge"]
 
 _TELEMETRY_QUEUE: queue.SimpleQueue[tuple[str, dict[str, Any]]] = queue.SimpleQueue()
 _TELEMETRY_COND = threading.Condition(threading.Lock())
@@ -49,7 +52,7 @@ def _telemetry_worker_loop() -> None:
             from fractalpus.octopus_ledger import emitter as _ledger_emitter
 
             _ledger_emitter.record_organ_activation(organ_id, **kwargs)
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 - telemetry must fail open
             pass
         finally:
             with _TELEMETRY_COND:
@@ -698,6 +701,7 @@ def verify_cartridge(
     max_replay_steps: int = 250,
     trusted_key_ids: Sequence[str] | None = None,
     revoked_key_ids: Sequence[str] | None = None,
+    clean_room: bool = False,
 ) -> CartridgeVerificationResult:
     """Verify a portable domain cartridge fail-closed across all security & integrity checks."""
     t0 = time.perf_counter()
@@ -1042,7 +1046,7 @@ def verify_cartridge(
                                 str(sig_hex).strip(),
                             )
                         )
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - fail closed on verifier errors
                         verified = False
                         violations.append(
                             CartridgeVerificationViolation(
@@ -1138,7 +1142,7 @@ def verify_cartridge(
                 sec_idx = CARTRIDGE_MERKLE_SECTIONS.index(sec_name)
                 try:
                     proof_obj = InclusionProof.from_dict(raw_proof)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - fail closed on malformed proofs
                     m_ok = False
                     violations.append(
                         CartridgeVerificationViolation(
@@ -1385,6 +1389,40 @@ def verify_cartridge(
                             detail=f"{section} safety rail triggered '{label}' on {item_id!r}",
                         )
                     )
+
+    # 7. Cross-harness compatibility & optional clean-room dry-run check
+    for compat_violation in cartridge_verifier.check_cross_harness_compatibility(
+        raw,
+        skip_privacy_scan=True,
+        skip_manifest_digest=True,
+    ):
+        violations.append(
+            CartridgeVerificationViolation(
+                code=str(compat_violation.get("code") or "cross_harness_incompatible"),
+                path=str(compat_violation.get("path") or "$"),
+                detail=str(compat_violation.get("detail") or "Cross-harness compatibility violation"),
+            )
+        )
+    if clean_room:
+        if isinstance(bundle_or_path, (Path, str)) and Path(bundle_or_path).exists():
+            receipt = cartridge_verifier.run_clean_room_compatibility_check(Path(bundle_or_path))
+        else:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_path = Path(tmp_dir) / "cartridge.json"
+                tmp_path.write_text(
+                    json.dumps(raw, sort_keys=True, ensure_ascii=False),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                receipt = cartridge_verifier.run_clean_room_compatibility_check(tmp_path)
+        for cr_violation in receipt.violations:
+            violations.append(
+                CartridgeVerificationViolation(
+                    code=str(cr_violation.get("code") or "clean_room_check_failed"),
+                    path=str(cr_violation.get("path") or "$"),
+                    detail=str(cr_violation.get("detail") or "Clean-room compatibility check failed"),
+                )
+            )
 
     latency_ms = _elapsed_ms()
     if max_verification_ms is not None and latency_ms > float(max_verification_ms):

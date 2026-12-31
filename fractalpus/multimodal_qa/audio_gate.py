@@ -393,12 +393,24 @@ def _analyze_wav_stdlib(
     # BS.1770-4 two-stage gated loudness over weighted per-channel mean-square energy sums.
     integrated_lufs = _compute_gated_lufs(window_energies)
 
+    total_windows = len(window_spans)
+    active_window_ratio = (float(non_silent_windows) / float(total_windows)) if total_windows > 0 else 0.0
+    if window_energies and channels > 0:
+        avg_weighted_energy = sum(window_energies) / float(len(window_energies))
+        norm_weight_sum = sum(channel_weights) if channel_weights else float(channels)
+        mean_sq = avg_weighted_energy / norm_weight_sum if norm_weight_sum > 0.0 else 0.0
+        rms_dbfs = _linear_to_dbfs(math.sqrt(mean_sq) if mean_sq > 0.0 else 0.0)
+    else:
+        rms_dbfs = _SILENCE_FLOOR_DBFS
+
     return {
         "format": "wav",
         "duration_s": _safe_float(duration_s, floor=0.0),
         "sample_rate": sample_rate,
         "channels": channels,
         "peak_dbfs": _safe_float(peak_dbfs, default=_SILENCE_FLOOR_DBFS, floor=_SILENCE_FLOOR_DBFS, ceiling=12.0),
+        "rms_dbfs": _safe_float(rms_dbfs, default=_SILENCE_FLOOR_DBFS, floor=_SILENCE_FLOOR_DBFS, ceiling=12.0),
+        "active_window_ratio": _safe_float(active_window_ratio, default=0.0, precision=6, floor=0.0, ceiling=1.0),
         "clipped_sample_ratio": _safe_float(clipped_ratio, default=0.0, precision=6, floor=0.0, ceiling=1.0),
         "silence_gaps": tuple(silence_gaps),
         "integrated_lufs": _safe_float(
@@ -1100,4 +1112,156 @@ def evaluate_audio_qa(
     )
 
 
-__all__ = ["evaluate_audio_qa"]
+def compute_audio_energy_metrics(
+    path: str | Path,
+    *,
+    silence_threshold_dbfs: float = -45.0,
+    min_rms_dbfs: float = -36.0,
+    min_active_ratio: float = 0.10,
+    max_clipped_ratio: float = 0.001,
+) -> dict[str, Any]:
+    """Fail-closed pure-stdlib audio energy grading gate for WAV assets."""
+    t0 = time.perf_counter()
+    assert_privacy_safe_path(path)
+    asset_ref = scrub_local_path(str(path))
+    audio_path = Path(path)
+
+    if (
+        not _is_finite_number(silence_threshold_dbfs)
+        or not _is_finite_number(min_rms_dbfs)
+        or not _is_finite_number(min_active_ratio)
+        or not (0.0 <= float(min_active_ratio) <= 1.0)
+        or not _is_finite_number(max_clipped_ratio)
+        or not (0.0 <= float(max_clipped_ratio) <= 1.0)
+    ):
+        return {
+            "ok": False,
+            "status": "HOLD",
+            "decision": "hold",
+            "asset_ref": asset_ref,
+            "rms_dbfs": None,
+            "peak_dbfs": None,
+            "active_window_ratio": None,
+            "clipped_sample_ratio": None,
+            "integrated_lufs": None,
+            "duration_s": 0.0,
+            "all_silent": None,
+            "issues": ("invalid_energy_threshold",),
+            "checks": {"load_ok": False},
+            "summary": "HOLD: invalid audio energy threshold.",
+            "latency_ms": _safe_float((time.perf_counter() - t0) * 1000.0, default=0.0, precision=3, floor=0.0),
+        }
+
+    if not audio_path.is_file() or audio_path.stat().st_size == 0:
+        issue = "empty_audio_file" if audio_path.is_file() else "file_not_found"
+        return {
+            "ok": False,
+            "status": "HOLD",
+            "decision": "hold",
+            "asset_ref": asset_ref,
+            "rms_dbfs": None,
+            "peak_dbfs": None,
+            "active_window_ratio": None,
+            "clipped_sample_ratio": None,
+            "integrated_lufs": None,
+            "duration_s": 0.0,
+            "all_silent": None,
+            "issues": (issue,),
+            "checks": {"load_ok": False},
+            "summary": scrub_local_path(f"HOLD: {issue} ({asset_ref})."),
+            "latency_ms": _safe_float((time.perf_counter() - t0) * 1000.0, default=0.0, precision=3, floor=0.0),
+        }
+
+    fmt = _detect_audio_format(audio_path)
+    if fmt != "wav":
+        issue = f"unsupported_audio_format:{fmt}"
+        return {
+            "ok": False,
+            "status": "HOLD",
+            "decision": "hold",
+            "asset_ref": asset_ref,
+            "rms_dbfs": None,
+            "peak_dbfs": None,
+            "active_window_ratio": None,
+            "clipped_sample_ratio": None,
+            "integrated_lufs": None,
+            "duration_s": 0.0,
+            "all_silent": None,
+            "issues": (issue,),
+            "checks": {"load_ok": False},
+            "summary": scrub_local_path(f"HOLD: {issue} ({asset_ref})."),
+            "latency_ms": _safe_float((time.perf_counter() - t0) * 1000.0, default=0.0, precision=3, floor=0.0),
+        }
+
+    try:
+        m = _analyze_wav_stdlib(audio_path, silence_threshold_dbfs=float(silence_threshold_dbfs))
+    except (OSError, wave.Error, EOFError, ValueError, struct.error) as exc:
+        detail = scrub_local_path(str(exc)) or type(exc).__name__
+        return {
+            "ok": False,
+            "status": "HOLD",
+            "decision": "hold",
+            "asset_ref": asset_ref,
+            "rms_dbfs": None,
+            "peak_dbfs": None,
+            "active_window_ratio": None,
+            "clipped_sample_ratio": None,
+            "integrated_lufs": None,
+            "duration_s": 0.0,
+            "all_silent": None,
+            "issues": (f"wav_decode_failed:{detail}",),
+            "checks": {"load_ok": False},
+            "summary": scrub_local_path(f"HOLD: failed to decode WAV asset ({detail})."),
+            "latency_ms": _safe_float((time.perf_counter() - t0) * 1000.0, default=0.0, precision=3, floor=0.0),
+        }
+
+    issues: list[str] = []
+    all_silent = bool(m["all_silent"])
+    rms_ok = float(m["rms_dbfs"]) >= float(min_rms_dbfs)
+    active_ok = float(m["active_window_ratio"]) >= float(min_active_ratio)
+    clip_ok = float(m["clipped_sample_ratio"]) <= float(max_clipped_ratio)
+
+    if all_silent:
+        issues.append("audio_all_silent")
+    if not rms_ok:
+        issues.append(f"rms_below_minimum:{m['rms_dbfs']:.2f}<{float(min_rms_dbfs):.2f}")
+    if not active_ok:
+        issues.append(f"active_ratio_below_minimum:{m['active_window_ratio']:.4f}<{float(min_active_ratio):.4f}")
+    if not clip_ok:
+        issues.append(f"clipping_ratio_exceeded:{m['clipped_sample_ratio']:.6f}>{float(max_clipped_ratio):.6f}")
+
+    ok = len(issues) == 0
+    status: QAStatus = "PASS" if ok else "FAIL"
+    decision: QADecision = "act" if ok else "hold"
+    safe_issues = tuple(scrub_local_path(i) for i in issues)
+    summary = (
+        f"PASS: audio energy ok (rms={m['rms_dbfs']:.2f}dBFS, active={m['active_window_ratio']:.2f})."
+        if ok
+        else f"FAIL: audio energy rejected ({', '.join(safe_issues)})."
+    )
+    return {
+        "ok": ok,
+        "status": status,
+        "decision": decision,
+        "asset_ref": asset_ref,
+        "rms_dbfs": m["rms_dbfs"],
+        "peak_dbfs": m["peak_dbfs"],
+        "active_window_ratio": m["active_window_ratio"],
+        "clipped_sample_ratio": m["clipped_sample_ratio"],
+        "integrated_lufs": m["integrated_lufs"],
+        "duration_s": m["duration_s"],
+        "all_silent": all_silent,
+        "issues": safe_issues,
+        "checks": {
+            "load_ok": True,
+            "not_silent": not all_silent,
+            "rms_ok": rms_ok,
+            "active_ok": active_ok,
+            "clip_ok": clip_ok,
+        },
+        "summary": scrub_local_path(summary),
+        "latency_ms": _safe_float((time.perf_counter() - t0) * 1000.0, default=0.0, precision=3, floor=0.0),
+    }
+
+
+__all__ = ["compute_audio_energy_metrics", "evaluate_audio_qa"]

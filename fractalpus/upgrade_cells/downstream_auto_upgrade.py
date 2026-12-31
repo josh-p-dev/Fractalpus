@@ -2,7 +2,7 @@
 
 Allows downstream repositories consuming Fractalpus releases to opt into
 automatic background upgrades (default ``enabled: false``) with:
-- Repo-over-user config resolution (``.ops/fractalpus.json`` > ``~/.fractalpus/config.json``)
+- Repo-over-user config resolution (``.ops/fractalpus.json`` > ``~/.config/fractalpus/config.json`` > ``~/.fractalpus/config.json``)
 - HTTP ``ETag`` caching honoring ``check_interval_minutes``
 - Semver major-version guard (``allow_major: false`` by default)
 - Cross-process lockfile (``auto_upgrade.lock``) with stale-PID recovery
@@ -91,6 +91,14 @@ def default_user_config_path() -> Path:
     return default_user_state_dir() / "config.json"
 
 
+def default_xdg_config_path() -> Path:
+    return Path.home() / ".config" / "fractalpus" / "config.json"
+
+
+def default_repos_registry_path() -> Path:
+    return Path.home() / ".config" / "fractalpus" / "repos.json"
+
+
 def _read_json_dict(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
@@ -157,12 +165,21 @@ def resolve_auto_upgrade_config(
     *,
     user_config_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Merge default -> user ``~/.fractalpus/config.json`` -> repo ``.ops/fractalpus.json``."""
+    """Merge default -> legacy ``~/.fractalpus/config.json`` -> canonical ``~/.config/fractalpus/config.json`` -> repo ``.ops/fractalpus.json``.
+
+    When *user_config_path* is explicitly provided, only that file is used for the
+    user layer so callers and tests retain deterministic override behavior.
+    """
     merged: dict[str, Any] = dict(DEFAULT_AUTO_UPGRADE_CONFIG)
-    u_path = Path(user_config_path) if user_config_path is not None else default_user_config_path()
-    user_data = _read_json_dict(u_path)
-    if isinstance(user_data.get("auto_upgrade"), dict):
-        merged.update(user_data["auto_upgrade"])
+    if user_config_path is not None:
+        user_data = _read_json_dict(Path(user_config_path))
+        if isinstance(user_data.get("auto_upgrade"), dict):
+            merged.update(user_data["auto_upgrade"])
+    else:
+        for u_path in (default_user_config_path(), default_xdg_config_path()):
+            user_data = _read_json_dict(u_path)
+            if isinstance(user_data.get("auto_upgrade"), dict):
+                merged.update(user_data["auto_upgrade"])
 
     if repo_root is not None:
         r_path = Path(repo_root) / ".ops" / "fractalpus.json"
@@ -171,6 +188,75 @@ def resolve_auto_upgrade_config(
             merged.update(repo_data["auto_upgrade"])
 
     return _normalize_config(merged)
+
+
+def prune_stale_repos_registry(
+    repos_path: Path | str | None = None,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Atomically prune dead/non-existent entries from ``~/.config/fractalpus/repos.json``.
+
+    Missing or malformed registry files are handled safely without raising or
+    mutating disk state. Live entries are preserved untouched.
+    """
+    target = Path(repos_path) if repos_path is not None else default_repos_registry_path()
+    if not target.is_file():
+        return {
+            "ok": True,
+            "path": str(target),
+            "dry_run": bool(dry_run),
+            "pruned": 0,
+            "kept": 0,
+            "removed_paths": [],
+            "reason": "missing_file",
+        }
+    try:
+        data = json.loads(target.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return {
+            "ok": False,
+            "path": str(target),
+            "dry_run": bool(dry_run),
+            "pruned": 0,
+            "kept": 0,
+            "removed_paths": [],
+            "reason": "malformed_json",
+        }
+    if not isinstance(data, dict) or not isinstance(data.get("repos"), list):
+        return {
+            "ok": False,
+            "path": str(target),
+            "dry_run": bool(dry_run),
+            "pruned": 0,
+            "kept": 0,
+            "removed_paths": [],
+            "reason": "invalid_schema",
+        }
+
+    kept: list[Any] = []
+    removed_paths: list[str] = []
+    for entry in data["repos"]:
+        raw_path = entry.get("path") if isinstance(entry, dict) else None
+        if isinstance(raw_path, str) and raw_path.strip() and Path(raw_path).exists():
+            kept.append(entry)
+        else:
+            removed_paths.append(str(raw_path or ""))
+
+    if removed_paths and not dry_run:
+        updated = dict(data)
+        updated["repos"] = kept
+        _atomic_write_json(target, updated)
+
+    return {
+        "ok": True,
+        "path": str(target),
+        "dry_run": bool(dry_run),
+        "pruned": len(removed_paths),
+        "kept": len(kept),
+        "removed_paths": removed_paths,
+        "reason": "pruned" if removed_paths else "clean",
+    }
 
 
 def is_auto_upgrade_enabled(
@@ -1701,8 +1787,10 @@ __all__ = [
     "acquire_lock",
     "compare_semver",
     "count_active_shifts",
+    "default_repos_registry_path",
     "default_user_config_path",
     "default_user_state_dir",
+    "default_xdg_config_path",
     "fetch_latest_github_release",
     "format_status_line",
     "get_installed_version",
@@ -1711,6 +1799,7 @@ __all__ = [
     "is_lock_held",
     "is_self_repo",
     "parse_semver",
+    "prune_stale_repos_registry",
     "read_state",
     "resolve_auto_upgrade_config",
     "resolve_lock_path",

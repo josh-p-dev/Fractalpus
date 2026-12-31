@@ -442,7 +442,7 @@ test "cli_fail_closed_and_negative_ttl" {
         assert(c_dec_short == 1u8)
         assert(std.text.contains(o_dec_short, "\"error\":\"missing_decay_args\""))
 
-        let (c_bad1, o_bad1) = test_cli_capture(["score-signals", "{bad"])
+        let (c_bad1, o_bad1) = test_cli_capture(["score-signals", "123"])
         assert(c_bad1 == 1u8)
         assert(std.text.contains(o_bad1, "\"error\":\"invalid_json\""))
 

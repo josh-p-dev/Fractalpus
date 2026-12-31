@@ -28,7 +28,10 @@ from fractalpus.multimodal_qa.types import (
     scrub_value,
     validate_capture_provenance,
 )
-from fractalpus.multimodal_qa.visual_gate import evaluate_visual_qa
+from fractalpus.multimodal_qa.visual_gate import (
+    evaluate_visual_qa,
+    grade_visual_frame_pair,
+)
 
 _DECISION_RANK: dict[str, int] = {
     "act": 1,
@@ -475,9 +478,70 @@ def run_smartscript_qa_gate(
     }
 
 
+def run_frame_diff_qa_gate(
+    before_path: str | Path,
+    after_path: str | Path,
+    *,
+    provenance: str = "synthetic_render",
+    repo_root: str | Path | None = None,
+    execution_id: str | None = None,
+    ledger_provenance: str = "live_execution",
+    emit_ledger: bool = True,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Run the visual frame-diff QA gate and emit canonical capability ledger events."""
+    clean_prov = validate_capture_provenance(provenance)
+    norm_ledger_prov = _validate_ledger_provenance(ledger_provenance)
+    assert_privacy_safe_path(before_path)
+    assert_privacy_safe_path(after_path)
+
+    exec_id = execution_id or _new_execution_id()
+    parent_event_id: str | None = None
+    if emit_ledger:
+        invoked_evt = _emit_capability_event(
+            repo_root,
+            stage="invoked",
+            capability_id="multimodal_qa.frame_diff",
+            execution_id=exec_id,
+            ledger_provenance=norm_ledger_prov,
+            detail={
+                "before_ref": scrub_local_path(str(before_path)),
+                "after_ref": scrub_local_path(str(after_path)),
+                "capture_provenance": clean_prov,
+            },
+        )
+        raw_parent = invoked_evt.get("event_id")
+        if isinstance(raw_parent, str) and raw_parent:
+            parent_event_id = raw_parent
+
+    result = grade_visual_frame_pair(
+        before_path,
+        after_path,
+        provenance=clean_prov,
+        **kwargs,
+    )
+
+    if emit_ledger:
+        _emit_capability_event(
+            repo_root,
+            stage="effective",
+            capability_id="multimodal_qa.frame_diff",
+            execution_id=exec_id,
+            ledger_provenance=norm_ledger_prov,
+            parent_event_id=parent_event_id,
+            detail={
+                "ok": bool(result.get("ok")),
+                "status": result.get("status"),
+                "decision": result.get("decision"),
+            },
+        )
+    return scrub_value(result)
+
+
 __all__ = [
     "run_visual_qa_gate",
     "run_audio_qa_gate",
+    "run_frame_diff_qa_gate",
     "run_multimodal_qa_gate",
     "run_smartscript_qa_gate",
 ]

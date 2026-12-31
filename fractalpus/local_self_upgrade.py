@@ -28,6 +28,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.fs_atomic import atomic_replace_with_retry
+from fractalpus.fs_atomic import atomic_write_bytes as _fs_atomic_write_bytes
 from fractalpus.hook_isolation_canary import (
     audit_hooks_pure_stdlib,
     run_hook_isolation_canary,
@@ -239,39 +241,40 @@ def _tree_has_nul_text_files(root: Path) -> list[str]:
 
 
 def _atomic_write_bytes(dest: Path, data: bytes, *, make_executable: bool = False) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=str(dest.parent),
-            prefix=f".{dest.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tf:
-            tmp_path = Path(tf.name)
-            tf.write(data)
-            tf.flush()
-            os.fsync(tf.fileno())
-        if make_executable and os.name != "nt":
-            os.chmod(tmp_path, 0o755)
+    if make_executable and os.name != "nt":
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
         try:
-            os.replace(tmp_path, dest)
-        except OSError as replace_exc:
-            if not _is_dir_lock_error(replace_exc):
-                raise
-            # Windows WinError 32: if destination is locked with identical bytes, leave it in place.
-            if dest.is_file() and _sha256_file(dest) == hashlib.sha256(data).hexdigest().lower():
-                return
-            time.sleep(0.05)
-            os.replace(tmp_path, dest)
-        tmp_path = None
-    finally:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=str(dest.parent),
+                prefix=f".{dest.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                tmp_path = Path(tf.name)
+                tf.write(data)
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.chmod(tmp_path, 0o755)
+            atomic_replace_with_retry(tmp_path, dest)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        return
+    try:
+        _fs_atomic_write_bytes(dest, data)
+    except OSError as replace_exc:
+        if not _is_dir_lock_error(replace_exc):
+            raise
+        # Windows WinError 32: if destination is locked with identical bytes, leave it in place.
+        if dest.is_file() and _sha256_file(dest) == hashlib.sha256(data).hexdigest().lower():
+            return
+        raise
 
 
 def _atomic_copy_file(src: Path, dest: Path, *, make_executable: bool = False) -> None:
@@ -293,15 +296,14 @@ def _atomic_copy_file(src: Path, dest: Path, *, make_executable: bool = False) -
         if make_executable and os.name != "nt":
             os.chmod(tmp_path, 0o755)
         try:
-            os.replace(tmp_path, dest)
+            atomic_replace_with_retry(tmp_path, dest)
         except OSError as replace_exc:
             if not _is_dir_lock_error(replace_exc):
                 raise
             # Windows WinError 32: if destination is locked with identical bytes, leave it in place.
             if dest.is_file() and _sha256_file(dest) == _sha256_file(src):
                 return
-            time.sleep(0.05)
-            os.replace(tmp_path, dest)
+            raise
         tmp_path = None
     finally:
         if tmp_path is not None and tmp_path.exists():
@@ -337,27 +339,119 @@ def _run_git(
     raise AssertionError("unreachable")
 
 
-def _read_repo_version(repo_root: Path) -> str:
-    plugin_json = repo_root / "plugin.json"
+def is_fractalpus_source_checkout(repo_root: Path | str | None) -> bool:
+    """Return True if ``repo_root`` is a Fractalpus source checkout (not a downstream consumer repo)."""
+    if repo_root is None:
+        return False
+    root = Path(repo_root)
+    if (root / "fractalpus" / "__init__.py").is_file():
+        pyproject = root / "pyproject.toml"
+        if pyproject.is_file():
+            try:
+                py_text = pyproject.read_text(encoding="utf-8-sig")
+                if re.search(r'(?mi)^\s*name\s*=\s*["\']fractalpus["\']\s*$', py_text):
+                    return True
+            except (OSError, UnicodeDecodeError):
+                pass
+        git_entry = root / ".git"
+        git_config: Path | None = None
+        if git_entry.is_dir():
+            git_config = git_entry / "config"
+        elif git_entry.is_file():
+            try:
+                text = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+                if text.lower().startswith("gitdir:"):
+                    gitdir_raw = text.split(":", 1)[1].strip()
+                    gitdir = Path(gitdir_raw)
+                    if not gitdir.is_absolute():
+                        gitdir = (root / gitdir).resolve()
+                    commondir_file = gitdir / "commondir"
+                    if commondir_file.is_file():
+                        cd_raw = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                        cd_path = Path(cd_raw)
+                        if not cd_path.is_absolute():
+                            cd_path = (gitdir / cd_path).resolve()
+                        git_config = cd_path / "config"
+                    else:
+                        git_config = gitdir / "config"
+            except OSError:
+                git_config = None
+        if git_config is not None and git_config.is_file():
+            try:
+                if "josh-p-dev/fractalpus" in git_config.read_text(
+                    encoding="utf-8", errors="replace"
+                ).lower():
+                    return True
+            except OSError:
+                pass
+    plugin_json = root / "plugin.json"
     if plugin_json.is_file():
         try:
             data = json.loads(plugin_json.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict):
-                ver = str(data.get("version") or "").strip()
-                if ver:
-                    return ver
+                name = str(data.get("name") or "").strip().lower()
+                if name == "fractalpus":
+                    return True
         except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
             pass
-    pyproject = repo_root / "pyproject.toml"
-    if pyproject.is_file():
-        try:
-            text = pyproject.read_text(encoding="utf-8-sig")
-            match = _VERSION_IN_PYPROJECT_RE.search(text)
-            if match:
-                return match.group(1).strip()
-        except (OSError, UnicodeDecodeError):
-            pass
+    return False
+
+
+def _resolve_installed_fractalpus_version() -> str:
+    """Resolve the real activated Fractalpus plugin/package version (never '0.0.0' if known)."""
+    try:
+        plugin_json = _default_plugins_dir() / "fractalpus" / "plugin.json"
+        if plugin_json.is_file():
+            data = json.loads(plugin_json.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                ver = str(data.get("version") or "").strip().lstrip("vV")
+                if ver and ver != "0.0.0":
+                    return ver
+    except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
+        pass
+    try:
+        import fractalpus
+
+        ver = str(getattr(fractalpus, "__version__", "") or "").strip().lstrip("vV")
+        if ver and ver != "0.0.0":
+            return ver
+    except Exception:  # noqa: BLE001, S110
+        pass
+    try:
+        import importlib.metadata
+
+        ver = str(importlib.metadata.version("fractalpus") or "").strip().lstrip("vV")
+        if ver and ver != "0.0.0":
+            return ver
+    except Exception:  # noqa: BLE001, S110
+        pass
     return "0.0.0"
+
+
+def _read_repo_version(repo_root: Path) -> str:
+    if is_fractalpus_source_checkout(repo_root):
+        plugin_json = repo_root / "plugin.json"
+        if plugin_json.is_file():
+            try:
+                data = json.loads(plugin_json.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict):
+                    ver = str(data.get("version") or "").strip().lstrip("vV")
+                    if ver and ver != "0.0.0":
+                        return ver
+            except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
+                pass
+        pyproject = repo_root / "pyproject.toml"
+        if pyproject.is_file():
+            try:
+                text = pyproject.read_text(encoding="utf-8-sig")
+                match = _VERSION_IN_PYPROJECT_RE.search(text)
+                if match:
+                    ver = match.group(1).strip().lstrip("vV")
+                    if ver and ver != "0.0.0":
+                        return ver
+            except (OSError, UnicodeDecodeError):
+                pass
+    return _resolve_installed_fractalpus_version()
 
 
 def _default_plugins_dir() -> Path:
@@ -541,7 +635,10 @@ def verify_local_main(repo_root: Path | str, *, require_main: bool = True) -> di
         raise ValueError(f"Empty HEAD commit SHA in {root}")
 
     status_proc = _run_git(root, "status", "--porcelain")
-    dirty = bool(status_proc.returncode == 0 and status_proc.stdout.strip())
+    raw_dirty = bool(status_proc.returncode == 0 and status_proc.stdout.strip())
+    is_source = is_fractalpus_source_checkout(root)
+    # Downstream consumer repos must never fail on their own dirty application working tree.
+    dirty = raw_dirty if is_source else False
     version = _read_repo_version(root)
     return {
         "repo_root": str(root),
@@ -550,6 +647,8 @@ def verify_local_main(repo_root: Path | str, *, require_main: bool = True) -> di
         "short_sha": merge_commit_sha[:8],
         "version": version,
         "dirty": dirty,
+        "consumer_dirty": raw_dirty if not is_source else False,
+        "is_source_checkout": is_source,
     }
 
 
@@ -2534,7 +2633,7 @@ def _reentrant_plugin_lock(live_plugin: Path, *, timeout_s: float = 30.0):
             try:
                 tmp = lock_meta_path.with_suffix(".json.tmp")
                 tmp.write_text(json.dumps(holder, indent=2) + "\n", encoding="utf-8")
-                os.replace(tmp, lock_meta_path)
+                atomic_replace_with_retry(tmp, lock_meta_path)
             except OSError:
                 pass
             yield lock_meta_path
@@ -2571,7 +2670,7 @@ def _reentrant_plugin_lock(live_plugin: Path, *, timeout_s: float = 30.0):
         try:
             tmp = lock_meta_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, lock_meta_path)
+            atomic_replace_with_retry(tmp, lock_meta_path)
         except OSError:
             pass
         try:
@@ -2648,7 +2747,7 @@ def _stage_immutable_generation(
     tmp_ptr = pointer_path.with_suffix(".json.tmp")
     raw = (json.dumps(pointer_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
     tmp_ptr.write_bytes(raw)
-    os.replace(tmp_ptr, pointer_path)
+    atomic_replace_with_retry(tmp_ptr, pointer_path)
     return {
         "generation_id": gen_id,
         "generation_path": str(gen_dir),
@@ -2958,10 +3057,49 @@ def run_local_self_upgrade(
     live_plugin = target_plugins_dir / "fractalpus"
     final_receipt_path = Path(receipt_path).expanduser().resolve() if receipt_path is not None else (root / _RECEIPT_REL_PATH)
 
-    meta = verify_local_main(root, require_main=require_main)
+    meta = verify_local_main(root, require_main=require_main and is_fractalpus_source_checkout(root))
     merge_sha = meta["merge_commit_sha"]
     short_sha = meta["short_sha"]
     version = meta["version"]
+    is_source_checkout = bool(meta.get("is_source_checkout", True))
+
+    if not is_source_checkout:
+        lockfile_sync: dict[str, Any] = {"ok": True, "updated": False, "reason": "dry_run"}
+        if not dry_run:
+            try:
+                from fractalpus.upgrade_cells.local_main_sync import sync_ops_lockfile
+
+                lockfile_sync = sync_ops_lockfile(
+                    root,
+                    installed_version=version,
+                    commit_sha="",
+                )
+            except Exception as sync_exc:  # noqa: BLE001
+                lockfile_sync = {"ok": False, "updated": False, "error": f"{type(sync_exc).__name__}: {sync_exc}"}
+        return {
+            "schema_version": _SCHEMA_VERSION,
+            "ok": True,
+            "skipped": True,
+            "reason": "downstream_consumer_repo",
+            "skipped_reason": "downstream_consumer_repo",
+            "is_source_checkout": False,
+            "merge_commit_sha": merge_sha,
+            "version": version,
+            "dirty_checkout": False,
+            "consumer_dirty": bool(meta.get("consumer_dirty", False)),
+            "live_swap_utc": _utc_now_iso(),
+            "elapsed_s": round(time.perf_counter() - t0, 3),
+            "interpreters_verified": [],
+            "interpreters_skipped": [],
+            "native_rebuilt": False,
+            "native_sha256": None,
+            "canary_5of5_ok": True,
+            "native_deny_parity_ok": True,
+            "rolled_back": False,
+            "mcp_recycled_pids": [],
+            "lockfile_sync": lockfile_sync,
+            "error": None,
+        }
 
     if defer_if_active and not force:
         shift_state = check_active_shifts_for_upgrade(

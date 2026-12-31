@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.fs_atomic import atomic_write_json as _fs_atomic_write_json
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
@@ -120,29 +121,7 @@ def _read_json_dict_strict(path: Path) -> dict[str, Any]:
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=str(path.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(payload)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(str(tmp_path), str(path))
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    _fs_atomic_write_json(path, data, indent=2, sort_keys=False)
 
 
 def _normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
@@ -364,17 +343,30 @@ def get_installed_version() -> str:
     try:
         import fractalpus
 
-        ver = str(getattr(fractalpus, "__version__", "") or "").strip()
-        if ver:
+        ver = str(getattr(fractalpus, "__version__", "") or "").strip().lstrip("vV")
+        if ver and ver != "0.0.0":
             return ver
+    except Exception:  # noqa: BLE001, S110
+        pass
+    try:
+        plugin_json = Path.home() / ".gemini" / "config" / "plugins" / "fractalpus" / "plugin.json"
+        if plugin_json.is_file():
+            data = json.loads(plugin_json.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                ver = str(data.get("version") or "").strip().lstrip("vV")
+                if ver and ver != "0.0.0":
+                    return ver
     except Exception:  # noqa: BLE001, S110
         pass
     try:
         import importlib.metadata
 
-        return importlib.metadata.version("fractalpus")
-    except Exception:  # noqa: BLE001
-        return "0.0.0"
+        ver = str(importlib.metadata.version("fractalpus") or "").strip().lstrip("vV")
+        if ver and ver != "0.0.0":
+            return ver
+    except Exception:  # noqa: BLE001, S110
+        pass
+    return "0.0.0"
 
 
 def resolve_state_dir(
@@ -940,6 +932,10 @@ def sync_ops_lockfile_version(
     root = Path(repo_root)
     lock_path = root / ".ops" / "fractalpus.lock.json"
     ver = str(installed_version or "").strip().lstrip("vV")
+    if not ver or ver == "0.0.0":
+        resolved = get_installed_version()
+        if resolved and resolved != "0.0.0":
+            ver = resolved
     if not lock_path.is_file():
         if not create_if_missing:
             return {
@@ -951,13 +947,13 @@ def sync_ops_lockfile_version(
                 "version": ver,
                 "plugin_version": ver,
             }
-        if not ver:
+        if not ver or ver == "0.0.0":
             return {
                 "ok": False,
                 "present": False,
                 "updated": False,
                 "path": str(lock_path),
-                "error": "empty_installed_version",
+                "error": "empty_or_unknown_installed_version",
             }
         stamp = _format_utc(_utc_now())
         payload = {
@@ -989,13 +985,13 @@ def sync_ops_lockfile_version(
             "plugin_version": ver,
             "updated_utc": stamp,
         }
-    if not ver:
+    if not ver or ver == "0.0.0":
         return {
             "ok": False,
             "present": True,
             "updated": False,
             "path": str(lock_path),
-            "error": "empty_installed_version",
+            "error": "empty_or_unknown_installed_version",
         }
     try:
         data = _read_json_dict_strict(lock_path)
@@ -1008,11 +1004,14 @@ def sync_ops_lockfile_version(
             "error": str(exc),
         }
     old_ver = data.get("installed_version")
-    if (
-        old_ver == ver
-        and data.get("version") == ver
-        and data.get("plugin_version") == ver
-    ):
+    norm_old = str(old_ver or "").strip().lstrip("vV")
+    version_ok = ("version" not in data) or (
+        str(data.get("version") or "").strip().lstrip("vV") == ver
+    )
+    plugin_version_ok = ("plugin_version" not in data) or (
+        str(data.get("plugin_version") or "").strip().lstrip("vV") == ver
+    )
+    if norm_old == ver and version_ok and plugin_version_ok:
         return {
             "ok": True,
             "present": True,

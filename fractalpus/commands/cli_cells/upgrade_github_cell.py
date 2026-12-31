@@ -46,6 +46,7 @@ from fractalpus.commands.cli_cells._upgrade_helpers import (
     _run_doctor_subprocess,
     _sync_repo_lockfile,
 )
+from fractalpus.fs_atomic import atomic_replace_with_retry, atomic_write_json
 from fractalpus.upgrade_cells.canary_rollback import (
     apply_upgrade_with_canary_rollback,
     verify_artifact_sha256,
@@ -229,12 +230,12 @@ def _install_binary_to_slot(src_bin: Path, dest_dir: Path, bin_name: str) -> tup
         if os.name != "nt":
             os.chmod(tmp_dest, 0o755)
         try:
-            os.replace(str(tmp_dest), str(dest))
+            atomic_replace_with_retry(tmp_dest, dest)
         except PermissionError:
             old_dest = dest_dir / f"{bin_name}.old.{os.getpid()}"
             if dest.exists():
-                os.replace(str(dest), str(old_dest))
-            os.replace(str(tmp_dest), str(dest))
+                atomic_replace_with_retry(dest, old_dest)
+            atomic_replace_with_retry(tmp_dest, dest)
             try:
                 old_dest.unlink(missing_ok=True)
             except OSError:
@@ -537,10 +538,7 @@ def _cleanup_wheel_tmp(wheel_tmp_dir: Any) -> None:
 
 def _write_tx_state(tx_state_path: Path, state: dict[str, Any]) -> None:
     try:
-        tx_state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = tx_state_path.with_suffix(f".tmp.{os.getpid()}")
-        tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-        os.replace(str(tmp_path), str(tx_state_path))
+        atomic_write_json(tx_state_path, state, indent=2, sort_keys=False)
     except OSError:
         pass
 
@@ -972,7 +970,7 @@ def _cmd_upgrade_from_github(args: argparse.Namespace, *, plugins_dir: Path) -> 
                 lock_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp_lock = lock_path.with_suffix(f".rollback.{os.getpid()}")
                 tmp_lock.write_bytes(prior_lock_bytes)
-                os.replace(str(tmp_lock), str(lock_path))
+                atomic_replace_with_retry(tmp_lock, lock_path)
             lock_restored = True
         except OSError as exc:
             lock_restored = False

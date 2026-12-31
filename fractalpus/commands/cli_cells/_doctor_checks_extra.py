@@ -312,22 +312,93 @@ def _check_accelerators(plugin_root: Path, add_check: AddCheckFn) -> dict[str, d
     }
 
 
-def _check_wheel_plugin_parity(plugin_root: Path, plugins_dir: Path, add_check: AddCheckFn) -> None:
-    """Check wheel-vs-plugin version parity and leftover ~-* temp debris."""
+_PIP_DEBRIS_DIR_RE = re.compile(
+    r"^(?:"
+    r"~+ractalpus-.*\.(?:dist-info|egg-info)"
+    r"|~-fractalpus-.*\.(?:dist-info|egg-info)"
+    r"|~[~%\-=+#@!0-9].+"
+    r"|~[^/\\]+\.(?:dist-info|egg-info)"
+    r")$",
+    re.IGNORECASE,
+)
+_SKIP_DEBRIS_WALK_DIRS = frozenset({"__pycache__", ".git"})
+
+
+def _is_pip_debris_dirname(name: str) -> bool:
+    return len(name) >= 2 and name.startswith("~") and _PIP_DEBRIS_DIR_RE.match(name) is not None
+
+
+def _collect_pip_debris(plugins_dir: Path, installed_pkg_dir: Path | None) -> list[str]:
     debris: list[str] = []
+    seen_labels: set[str] = set()
+
+    def _add(label: str) -> None:
+        if label not in seen_labels:
+            seen_labels.add(label)
+            debris.append(label)
+
     if plugins_dir.is_dir():
         try:
-            debris = sorted(p.name for p in plugins_dir.iterdir() if p.name.startswith("~-"))
+            with os.scandir(plugins_dir) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False) and _is_pip_debris_dirname(entry.name):
+                        _add(entry.name)
         except OSError:
-            debris = []
+            pass
 
+    pkg_candidates: list[Path] = []
+    seen_pkg_dirs: set[str] = set()
+    for cand in (installed_pkg_dir, plugins_dir / "fractalpus"):
+        if cand is None:
+            continue
+        key = os.path.normcase(os.path.normpath(str(cand)))
+        if key in seen_pkg_dirs:
+            continue
+        try:
+            if cand.is_dir() and not cand.is_symlink():
+                seen_pkg_dirs.add(key)
+                pkg_candidates.append(cand)
+        except OSError:
+            continue
+
+    for pkg_dir in pkg_candidates:
+        try:
+            for root, dirnames, _filenames in os.walk(pkg_dir, topdown=True, followlinks=False):
+                kept: list[str] = []
+                for dname in dirnames:
+                    if dname in _SKIP_DEBRIS_WALK_DIRS:
+                        continue
+                    dpath = Path(root) / dname
+                    try:
+                        if dpath.is_symlink():
+                            continue
+                    except OSError:
+                        continue
+                    if _is_pip_debris_dirname(dname):
+                        rel = dpath.relative_to(pkg_dir).as_posix()
+                        _add(f"fractalpus/{rel}")
+                        continue
+                    kept.append(dname)
+                dirnames[:] = kept
+        except OSError:
+            continue
+
+    return sorted(debris)
+
+
+def _check_wheel_plugin_parity(plugin_root: Path, plugins_dir: Path, add_check: AddCheckFn) -> None:
+    """Check wheel-vs-plugin version parity and leftover ~* pip temp debris."""
     wheel_ver = ""
+    installed_pkg_dir: Path | None = None
     try:
         import fractalpus as _fp
 
         cand = getattr(_fp, "__version__", None)
         if isinstance(cand, str) and cand.strip():
             wheel_ver = cand.strip()
+        fp_file = getattr(_fp, "__file__", None)
+        if isinstance(fp_file, str) and fp_file:
+            installed_pkg_dir = Path(fp_file).resolve().parent
     except Exception:  # noqa: BLE001
         pass
     if not wheel_ver:
@@ -337,6 +408,8 @@ def _check_wheel_plugin_parity(plugin_root: Path, plugins_dir: Path, add_check: 
             wheel_ver = _im.version("fractalpus").strip()
         except Exception:  # noqa: BLE001
             wheel_ver = ""
+
+    debris = _collect_pip_debris(plugins_dir, installed_pkg_dir)
 
     plugin_ver = _cli_attr("get_plugin_version", get_plugin_version)(plugin_root)
     pyproject_ver = ""
@@ -351,7 +424,7 @@ def _check_wheel_plugin_parity(plugin_root: Path, plugins_dir: Path, add_check: 
 
     parity_errors: list[str] = []
     if debris:
-        parity_errors.append(f"leftover ~-* temp debris in {plugins_dir}: {', '.join(debris)}")
+        parity_errors.append(f"leftover ~* temp debris in {plugins_dir}: {', '.join(debris)}")
     if wheel_ver and plugin_ver and wheel_ver != plugin_ver:
         parity_errors.append(f"wheel={wheel_ver} != plugin.json={plugin_ver}")
     if wheel_ver and pyproject_ver and wheel_ver != pyproject_ver:
@@ -360,7 +433,7 @@ def _check_wheel_plugin_parity(plugin_root: Path, plugins_dir: Path, add_check: 
     if parity_errors:
         add_check("wheel_plugin_parity", "FAIL", "; ".join(parity_errors))
     else:
-        add_check("wheel_plugin_parity", "PASS", f"wheel={wheel_ver or 'unknown'}, plugin={plugin_ver or 'unknown'} (no ~-* debris)")
+        add_check("wheel_plugin_parity", "PASS", f"wheel={wheel_ver or 'unknown'}, plugin={plugin_ver or 'unknown'} (no ~* debris)")
 
 
 def _check_vitals_and_hygiene(repo_dir: Path, add_check: AddCheckFn) -> None:

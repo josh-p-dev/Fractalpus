@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -32,6 +31,7 @@ from fractalpus.commands.cli_cells._upgrade_helpers import (
     _try_prune_cards,
 )
 from fractalpus.commands.cli_cells.upgrade_github_cell import _cmd_upgrade_from_github
+from fractalpus.fs_atomic import atomic_replace_with_retry
 
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
@@ -427,7 +427,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 if cfg_orig_bytes is not None:
                     tmp_rb = cfg_path.with_suffix(".json.rollback.tmp")
                     tmp_rb.write_bytes(cfg_orig_bytes)
-                    os.replace(tmp_rb, cfg_path)
+                    atomic_replace_with_retry(tmp_rb, cfg_path)
                 elif not cfg_existed and cfg_path.is_file():
                     cfg_path.unlink()
             except OSError:

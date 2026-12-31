@@ -55,6 +55,7 @@ Package {
         Dep { name: "lease_reap_s0", source: .Path { path: "../lease_reap_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "yield_gate_s0", source: .Path { path: "../yield_gate_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "tile_cohere_s0", source: .Path { path: "../tile_cohere_s0" }, caps: [.Env, .Stdio] }
+        Dep { name: "play_lint_s0", source: .Path { path: "../play_lint_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "seat_pressure_s0", source: .Path { path: "../seat_pressure_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]

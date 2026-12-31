@@ -92,13 +92,11 @@ class PROriginGateError(PermissionError):
 
 
 def _safe_int(value: Any) -> int:
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int):
+    if type(value) is int:
         return value
-    if isinstance(value, str):
+    if type(value) is str:
         text = value.strip()
-        if text.isdigit():
+        if text.isascii() and text.isdigit():
             try:
                 return int(text)
             except ValueError:
@@ -135,21 +133,21 @@ def _extract_repo_full_name(
 
 def _extract_author_login(pr: Mapping[str, Any]) -> str:
     raw = pr.get("author_login")
-    if isinstance(raw, str) and raw.strip():
-        return raw.strip()
+    if type(raw) is str and raw != "":
+        return raw
     author = pr.get("author")
     if isinstance(author, Mapping):
         login = author.get("login")
-        if isinstance(login, str):
-            return login.strip()
+        if type(login) is str:
+            return login
     return ""
 
 
 def _extract_author_association(pr: Mapping[str, Any]) -> str:
     for key in ("author_association", "authorAssociation"):
         raw = pr.get(key)
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
+        if type(raw) is str and raw != "":
+            return raw
     return ""
 
 
@@ -166,8 +164,8 @@ def _extract_is_cross_repository(pr: Mapping[str, Any]) -> bool | None:
 def _extract_head_sha(pr: Mapping[str, Any]) -> str:
     for key in ("head_sha", "headRefOid"):
         raw = pr.get(key)
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
+        if type(raw) is str and raw != "":
+            return raw
     return ""
 
 
@@ -281,37 +279,49 @@ def _check_single_receipt(
     """
     if is_github_review:
         author = receipt.get("author")
-        approver_login = (
-            str(author.get("login", "")).strip() if isinstance(author, Mapping) else ""
-        )
-        approver_association = str(receipt.get("authorAssociation", "")).strip()
-        is_approved = str(receipt.get("state", "")).strip() == "APPROVED"
+        raw_login = author.get("login") if isinstance(author, Mapping) else None
+        approver_login = raw_login if type(raw_login) is str else ""
+        raw_assoc = receipt.get("authorAssociation")
+        approver_association = raw_assoc if type(raw_assoc) is str else ""
+        raw_state = receipt.get("state")
+        is_approved = type(raw_state) is str and raw_state == "APPROVED"
         receipt_pr_num = pr_number
         commit = receipt.get("commit")
         receipt_sha = ""
         if isinstance(commit, Mapping):
-            receipt_sha = str(commit.get("oid", "")).strip()
+            raw_oid = commit.get("oid")
+            if type(raw_oid) is str:
+                receipt_sha = raw_oid
         if not receipt_sha:
-            receipt_sha = str(
-                receipt.get("commit_oid") or receipt.get("head_sha") or ""
-            ).strip()
+            for key in ("commit_oid", "head_sha"):
+                raw_sha = receipt.get(key)
+                if type(raw_sha) is str and raw_sha:
+                    receipt_sha = raw_sha
+                    break
     else:
-        approver_login = str(
-            receipt.get("approver_login") or receipt.get("author_login") or ""
-        ).strip()
-        approver_association = str(
-            receipt.get("approver_association")
-            or receipt.get("author_association")
-            or receipt.get("authorAssociation")
-            or ""
-        ).strip()
+        raw_login = (
+            receipt.get("approver_login")
+            if "approver_login" in receipt
+            else receipt.get("author_login")
+        )
+        approver_login = raw_login if type(raw_login) is str else ""
+        raw_assoc = None
+        for key in ("approver_association", "author_association", "authorAssociation"):
+            if key in receipt:
+                raw_assoc = receipt.get(key)
+                break
+        approver_association = raw_assoc if type(raw_assoc) is str else ""
+        raw_state = receipt.get("state")
         is_approved = receipt.get("approved") is True or (
-            str(receipt.get("state", "")).strip() == "APPROVED"
+            type(raw_state) is str and raw_state == "APPROVED"
         )
         receipt_pr_num = _safe_int(receipt.get("pr_number"))
-        receipt_sha = str(
-            receipt.get("head_sha") or receipt.get("commit_oid") or ""
-        ).strip()
+        receipt_sha = ""
+        for key in ("head_sha", "commit_oid"):
+            if key in receipt:
+                raw_sha = receipt.get(key)
+                receipt_sha = raw_sha if type(raw_sha) is str else ""
+                break
 
     if approver_login != SOLE_FOUNDER_LOGIN:
         return (False, False, f"{source}:approver_login_not_founder")
@@ -394,10 +404,8 @@ def evaluate_pr_origin_gate(
         ) or DEFAULT_BASE_REPO_FULL_NAME
 
     sha_valid = _is_valid_sha(head_sha)
-    same_repo_names = (
-        head_repo.lower() == base_repo.lower()
-        if (head_repo and base_repo)
-        else True
+    same_repo_names = bool(
+        head_repo and base_repo and head_repo.lower() == base_repo.lower()
     )
 
     is_sole_founder_trusted = (
@@ -425,7 +433,12 @@ def evaluate_pr_origin_gate(
             approval_invalidated_by_sha_change=False,
         )
 
-    effective_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+    if now_utc is not None:
+        effective_now = (
+            now_utc.replace(tzinfo=UTC) if now_utc.tzinfo is None else now_utc
+        ).astimezone(UTC)
+    else:
+        effective_now = datetime.now(UTC)
 
     candidates: list[tuple[Mapping[str, Any], str, bool]] = []
     if isinstance(approval_receipt, Mapping):

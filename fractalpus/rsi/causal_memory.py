@@ -104,6 +104,14 @@ def _emit_rsi_decision_effect(
         return None
 
 
+def _require_nonneg_int(value: Any, name: str, *, min_value: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {type(value).__name__}")
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    return value
+
+
 def _normalize_posix(path: str) -> str:
     cleaned = str(path).strip().replace("\\", "/")
     while cleaned.startswith("./"):
@@ -250,11 +258,15 @@ class CausalNode:
         object.__setattr__(self, "kind", kind)
         object.__setattr__(self, "claim", str(self.claim).strip())
         object.__setattr__(self, "file_scope", _normalize_scope(self.file_scope))
-        object.__setattr__(self, "valid_from_utc", format_utc(parse_utc(self.valid_from_utc)))
+        valid_from_norm = format_utc(parse_utc(self.valid_from_utc))
+        object.__setattr__(self, "valid_from_utc", valid_from_norm)
         if self.valid_until_utc is not None and str(self.valid_until_utc).strip():
-            object.__setattr__(
-                self, "valid_until_utc", format_utc(parse_utc(self.valid_until_utc))
-            )
+            valid_until_norm = format_utc(parse_utc(self.valid_until_utc))
+            if parse_utc(valid_until_norm) < parse_utc(valid_from_norm):
+                raise ValueError(
+                    f"valid_until_utc ({valid_until_norm}) must be >= valid_from_utc ({valid_from_norm})"
+                )
+            object.__setattr__(self, "valid_until_utc", valid_until_norm)
         else:
             object.__setattr__(self, "valid_until_utc", None)
         object.__setattr__(self, "recorded_utc", format_utc(parse_utc(self.recorded_utc)))
@@ -262,8 +274,13 @@ class CausalNode:
         object.__setattr__(self, "supersedes_id", sup or None)
         commit = str(self.proven_on_commit).strip() if self.proven_on_commit else ""
         object.__setattr__(self, "proven_on_commit", commit or None)
-        object.__setattr__(self, "ttl_days", int(self.ttl_days))
-        object.__setattr__(self, "recurrence_count", max(1, int(self.recurrence_count)))
+        object.__setattr__(
+            self, "ttl_days", _require_nonneg_int(self.ttl_days, "ttl_days", min_value=0)
+        )
+        recurrence = _require_nonneg_int(
+            self.recurrence_count, "recurrence_count", min_value=0
+        )
+        object.__setattr__(self, "recurrence_count", max(1, recurrence))
         object.__setattr__(self, "causal_parent_ids", _normalize_ids(self.causal_parent_ids))
         object.__setattr__(self, "receipt_sha256", str(self.receipt_sha256).strip())
         object.__setattr__(self, "metadata", dict(self.metadata) if self.metadata else {})
@@ -289,9 +306,33 @@ class CausalNode:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CausalNode:
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"CausalNode.from_dict expects a Mapping, got {type(data).__name__}"
+            )
+        for req_key in ("node_id", "kind", "valid_from_utc"):
+            if req_key not in data or data[req_key] is None:
+                raise ValueError(f"Missing required field: {req_key}")
         valid_until = data.get("valid_until_utc")
         if valid_until is not None and not str(valid_until).strip():
             valid_until = None
+        ttl_days = (
+            _require_nonneg_int(data["ttl_days"], "ttl_days", min_value=0)
+            if "ttl_days" in data and data["ttl_days"] is not None
+            else DEFAULT_TTL_DAYS
+        )
+        recurrence_count = (
+            _require_nonneg_int(
+                data["recurrence_count"], "recurrence_count", min_value=0
+            )
+            if "recurrence_count" in data
+            else 1
+        )
+        raw_meta = data.get("metadata")
+        if raw_meta is not None and not isinstance(raw_meta, Mapping):
+            raise ValueError(
+                f"metadata must be a Mapping, got {type(raw_meta).__name__}"
+            )
         return cls(
             node_id=str(data["node_id"]),
             kind=str(data["kind"]),
@@ -306,15 +347,11 @@ class CausalNode:
             proven_on_commit=(
                 str(data["proven_on_commit"]) if data.get("proven_on_commit") else None
             ),
-            ttl_days=(
-                int(data["ttl_days"])
-                if data.get("ttl_days") is not None
-                else DEFAULT_TTL_DAYS
-            ),
-            recurrence_count=int(data.get("recurrence_count", 1)),
+            ttl_days=ttl_days,
+            recurrence_count=recurrence_count,
             causal_parent_ids=_normalize_ids(data.get("causal_parent_ids")),
             receipt_sha256=str(data.get("receipt_sha256", "")),
-            metadata=dict(data.get("metadata") or {}),
+            metadata=dict(raw_meta) if raw_meta is not None else {},
         )
 
     def is_expired_at(self, as_of_valid: str | datetime) -> bool:
@@ -358,6 +395,8 @@ class AutophagyCompactionReport:
 
 
 def _graveyard_record_to_node(rec: Mapping[str, Any]) -> CausalNode | None:
+    if not isinstance(rec, Mapping):
+        return None
     node_id = str(rec.get("id") or rec.get("scar_id") or "").strip()
     if not node_id:
         digest = sha256_canonical_json(dict(rec))[:12]
@@ -381,11 +420,20 @@ def _graveyard_record_to_node(rec: Mapping[str, Any]) -> CausalNode | None:
         raw_valid_until = None
 
     ttl_raw = rec.get("ttl_days")
-    ttl_days = int(ttl_raw) if ttl_raw is not None else DEFAULT_TTL_DAYS
-    hit_raw = rec.get("hit_count")
-    if hit_raw is None:
-        hit_raw = rec.get("recurrence_count", 1)
-    recurrence_count = max(1, int(hit_raw))
+    try:
+        ttl_days = (
+            _require_nonneg_int(ttl_raw, "ttl_days", min_value=0)
+            if ttl_raw is not None
+            else DEFAULT_TTL_DAYS
+        )
+        hit_raw = rec.get("hit_count")
+        if hit_raw is None:
+            hit_raw = rec.get("recurrence_count", 1)
+        recurrence_count = max(
+            1, _require_nonneg_int(hit_raw, "recurrence_count", min_value=0)
+        )
+    except ValueError:
+        return None
 
     receipt_sha = str(
         rec.get("falsifying_receipt_sha256")
@@ -473,6 +521,8 @@ class BiTemporalCausalGraph:
 
     def _load_lineage_archive(self) -> None:
         for rec in read_jsonl_safe(self.lineage_path):
+            if not isinstance(rec, Mapping):
+                continue
             if "node_id" not in rec or "kind" not in rec or "valid_from_utc" not in rec:
                 continue
             try:
@@ -483,6 +533,8 @@ class BiTemporalCausalGraph:
 
     def _load_memory(self) -> None:
         for rec in read_jsonl_safe(self.memory_path):
+            if not isinstance(rec, Mapping):
+                continue
             if "node_id" not in rec or "kind" not in rec or "valid_from_utc" not in rec:
                 continue
             try:
@@ -594,6 +646,10 @@ class BiTemporalCausalGraph:
         return [self._nodes[nid] for nid in self._node_order]
 
     def record_node(self, node: CausalNode, *, persist: bool = True) -> CausalNode:
+        if not isinstance(node, CausalNode):
+            raise TypeError(
+                f"record_node expects a CausalNode, got {type(node).__name__}"
+            )
         existing = self._find_matching_active_node(node)
         if existing is not None:
             merged_metadata = dict(existing.metadata)

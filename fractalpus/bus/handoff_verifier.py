@@ -273,6 +273,24 @@ def _check_live_child_cid_accounting(
         if cid:
             active_children.append(cid)
 
+    if json_err is not None and json_err != "missing":
+        return CheckResult(
+            check_id="live_child_cid_accounting",
+            passed=False,
+            summary=f"SHIFT_HANDOFF.json is invalid or unreadable ({json_err}).",
+            details={
+                "handoff_json_error": json_err,
+                "handoff_json_present": False,
+                "handoff_md_present": has_md,
+                "active_child_cids": sorted(active_children),
+                "missing_child_cids": sorted(active_children),
+            },
+            remediation=(
+                "Repair or regenerate SHIFT_HANDOFF.json as a valid JSON object "
+                "containing all active child CIDs before rotating the shift."
+            ),
+        )
+
     if not has_json and not has_md:
         return CheckResult(
             check_id="live_child_cid_accounting",
@@ -541,14 +559,28 @@ def _check_polling_and_context_budget(
                     continue
                 seen_paths.add(resolved)
                 if path.suffix.lower() == ".pid":
-                    pid_txt = path.read_text(encoding="utf-8-sig").strip()
+                    try:
+                        pid_txt = path.read_text(encoding="utf-8-sig").strip()
+                    except (OSError, UnicodeDecodeError) as exc:
+                        polling_findings.append(
+                            {"source": str(path), "kind": "pid_file_unreadable", "error": str(exc)}
+                        )
+                        continue
                     if pid_txt:
                         polling_findings.append(
                             {"source": str(path), "kind": "pid_file", "pid": pid_txt}
                         )
                     continue
                 data, err = _read_json_dict(path)
-                if err is None and data is not None and _is_entry_active(data):
+                if err is not None and err != "missing":
+                    polling_findings.append(
+                        {
+                            "source": str(path),
+                            "kind": "descriptor_invalid",
+                            "error": err,
+                        }
+                    )
+                elif err is None and data is not None and _is_entry_active(data):
                     polling_findings.append(
                         {
                             "source": str(path),

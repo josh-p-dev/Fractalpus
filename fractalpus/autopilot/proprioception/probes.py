@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=pre-existing CLI proprioception probe touched only for bare scripts.* import cleanup (#5625) expiry=2027-06-30
 """Fast, read-only, factual System-0 proprioception probes (<50ms, $0).
 
 All probes:

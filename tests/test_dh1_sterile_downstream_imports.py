@@ -18,50 +18,23 @@ if str(REPO_ROOT) not in sys.path:
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
-IN_SCOPE_FILES: tuple[str, ...] = (
-    # core-fixes
-    "fractalpus/bus_cells/_deps.py",
-    # scripts-imports-a (19 files)
-    "fractalpus/auditor_cells/determinism_collapse_auditor.py",
-    "fractalpus/autopilot/heartbeat_cells/card_state.py",
-    "fractalpus/autopilot/heartbeat_cells/rotation.py",
-    "fractalpus/autopilot/merge_train_v2.py",
-    "fractalpus/autopilot/proprioception/probes.py",
-    "fractalpus/board/gh_portal.py",
-    "fractalpus/cascade/s2_floor_router.py",
-    "fractalpus/commands/cli_cells/contrib_ship_cell.py",
-    "fractalpus/commands/orphan_sweep_cmd.py",
-    "fractalpus/consolidation/full_session_handoff_organ.py",
-    "fractalpus/consolidation/lossless_handoff_compressor.py",
-    "fractalpus/docs_sync/s1_jev_gate.py",
-    "fractalpus/doctor_cells/_common.py",
-    "fractalpus/doctrine/capture.py",
-    "fractalpus/doctrine/gate.py",
-    "fractalpus/epistemic_calibration/dual_blade_scope_scorer.py",
-    "fractalpus/eval/blind_witness_grader.py",
-    "fractalpus/eval/perturbation_sweep.py",
-    "fractalpus/eval/prior_art_gate.py",
-    # scripts-imports-b (19 files)
-    "fractalpus/gh_board.py",
-    "fractalpus/ghost_hands/closed_loop_agent.py",
-    "fractalpus/graveyard_cells/_constants.py",
-    "fractalpus/humanizer/anti_slop_prose_gate.py",
-    "fractalpus/immune/pipeline_core.py",
-    "fractalpus/intel/provider_router.py",
-    "fractalpus/intel/triad.py",
-    "fractalpus/jev_triage_reflex.py",
-    "fractalpus/jev_tuner/calibration.py",
-    "fractalpus/jev_tuner/perturbations.py",
-    "fractalpus/keys_setup.py",
-    "fractalpus/memory_cone_injector.py",
-    "fractalpus/metacognition/gravity_well.py",
-    "fractalpus/planner_council/council.py",
-    "fractalpus/quality/frontier_sandbag_inquisitor.py",
-    "fractalpus/rsi/autonomous_loop_state.py",
-    "fractalpus/rsi/loop.py",
-    "fractalpus/rsi/reflective_mutator.py",
-    "fractalpus/rsi/scar_compiler.py",
+_EXCLUDED_SIBLING_DIRS: frozenset[str] = frozenset(
+    {"_plugin_root", "smartscripts", "upgrade_cells"}
 )
+
+
+def _discover_in_scope_wheel_files() -> list[Path]:
+    """Dynamically discover all non-excluded ``fractalpus/**/*.py`` wheel files."""
+    pkg_dir = REPO_ROOT / "fractalpus"
+    discovered: list[Path] = []
+    for path in sorted(pkg_dir.rglob("*.py")):
+        rel_parts = path.relative_to(pkg_dir).parts
+        if any(part in _EXCLUDED_SIBLING_DIRS for part in rel_parts):
+            continue
+        if rel_parts[0] == "ghost_hands" and path.name != "closed_loop_agent.py":
+            continue
+        discovered.append(path)
+    return discovered
 
 _SHADOW_SENTINEL = "shadowed by downstream repo scripts/!"
 
@@ -236,12 +209,11 @@ def test_critical_modules_survive_hostile_downstream_scripts_shadow() -> None:
 
 
 def test_zero_bare_scripts_imports_in_in_scope_files() -> None:
-    """AST scan verifying zero bare scripts.* imports remain across the 39 in-scope files."""
-    assert len(IN_SCOPE_FILES) == 39
+    """AST scan verifying zero bare scripts.* imports remain across non-excluded wheel files."""
+    discovered = _discover_in_scope_wheel_files()
+    assert len(discovered) > 0
     violations: list[str] = []
-    for rel in IN_SCOPE_FILES:
-        path = REPO_ROOT / rel
-        assert path.is_file(), f"Missing in-scope file: {rel}"
+    for path in discovered:
         violations.extend(_find_bare_scripts_imports(path))
     assert violations == [], (
         "Found bare scripts.* imports in in-scope files:\n"

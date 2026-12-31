@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=pre-existing CLI prior-art gate touched only for bare scripts.* import cleanup (#5625) expiry=2027-06-30
 """Anti-Skim Primary-Source Prior-Art Mechanism Verification Gate.
 
 Pure Python 3.10+ stdlib core (with optional lazy S1 Jev depth check resolved

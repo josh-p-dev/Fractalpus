@@ -108,9 +108,18 @@ def _ensure_index() -> dict[str, str]:
 
 def _load_cell_from_disk(stem: str, full_name: str) -> ModuleType:
     """Load ``fractalpus.auditor_cells.<stem>`` directly from ``_CELLS_DIR``."""
-    cell_path = _CELLS_DIR / f"{stem}.py"
+    cell_path = (_CELLS_DIR / f"{stem}.py").resolve()
     if not cell_path.is_file():
         raise ModuleNotFoundError(f"No module named {full_name!r}", name=full_name)
+    existing = sys.modules.get(full_name)
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", None)
+        if existing_file:
+            try:
+                if pathlib.Path(existing_file).resolve() == cell_path:
+                    return existing
+            except OSError:
+                pass
     spec = importlib.util.spec_from_file_location(full_name, str(cell_path))
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not create module spec for {cell_path}")

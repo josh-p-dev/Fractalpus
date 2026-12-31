@@ -145,15 +145,25 @@ def _compute_file_fingerprint(path: Path, offset: int) -> dict[str, Any]:
     }
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def _needs_reset(path: Path, size: int, inode: int, prev: dict[str, Any] | None) -> bool:
     if not isinstance(prev, dict):
         return True
-    prev_offset = int(prev.get("byte_offset") or 0)
+    raw_offset = prev.get("byte_offset", 0)
+    if not _is_strict_int(raw_offset):
+        return True
+    prev_offset = int(raw_offset)
     if prev_offset <= 0:
         return True
     if size < prev_offset:
         return True
-    prev_inode = int(prev.get("inode") or 0)
+    raw_inode = prev.get("inode", 0)
+    if not _is_strict_int(raw_inode) or raw_inode < 0:
+        return True
+    prev_inode = int(raw_inode)
     if prev_inode != 0 and inode != 0 and prev_inode != inode:
         return True
     head_len = min(HASH_WINDOW_BYTES, prev_offset)
@@ -751,6 +761,15 @@ def harvest_cross_shift_friction(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Harvest and deduplicate cross-shift friction signals into `<ops_dir>/rsi/cross_shift_scars.json`."""
+    if not _is_strict_int(expires_after_waves) or expires_after_waves <= 0:
+        raise ValueError(
+            f"invalid_expires_after_waves: must be a positive int, got {expires_after_waves!r}"
+        )
+    if not _is_strict_int(ttl_days) or ttl_days <= 0:
+        raise ValueError(f"invalid_ttl_days: must be a positive int, got {ttl_days!r}")
+    if wave_index is not None and (not _is_strict_int(wave_index) or wave_index < 0):
+        raise ValueError(f"invalid_wave_index: must be a non-negative int, got {wave_index!r}")
+
     ops_path = Path(ops_dir)
     store_path = ops_path / CROSS_SHIFT_SCARS_REL
     now_dt = datetime.now(timezone.utc)
@@ -983,12 +1002,18 @@ def prune_expired_harvested_scars(
                 prune_reason = "expired_ttl"
             # (c) wave expiry
             elif current_wave_index is not None and expires_after is not None:
-                try:
-                    created_idx = int(scar.get("created_wave_index") or 0)
-                    if int(current_wave_index) - created_idx >= int(expires_after):
-                        prune_reason = "expired_waves"
-                except (TypeError, ValueError):
+                if not _is_strict_int(current_wave_index) or current_wave_index < 0:
+                    raise ValueError(
+                        f"invalid_current_wave_index: must be a non-negative int, got {current_wave_index!r}"
+                    )
+                if not _is_strict_int(expires_after) or expires_after <= 0:
                     prune_reason = "invalid_wave_expiry"
+                else:
+                    raw_created_idx = scar.get("created_wave_index", 0)
+                    if not _is_strict_int(raw_created_idx) or raw_created_idx < 0:
+                        prune_reason = "invalid_wave_expiry"
+                    elif int(current_wave_index) - int(raw_created_idx) >= int(expires_after):
+                        prune_reason = "expired_waves"
 
         if prune_reason is not None:
             pruned_records.append(

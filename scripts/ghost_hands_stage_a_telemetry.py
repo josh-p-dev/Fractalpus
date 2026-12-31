@@ -512,8 +512,11 @@ def _aggregate_run_metrics(
     total_cost = sum(float(r.cost_usd) for r, _ in all_records)
     # Effective per-action wall-clock latency (1 / fleet throughput) avoids
     # GIL double-counting across concurrent Python threads while remaining
-    # identical to mean per-step latency in single-agent and I/O-bound runs.
-    avg_latency_ms = wall_elapsed_ms / total_steps if total_steps else 0.0
+    # identical to mean per-step latency in single-agent runs.
+    if concurrency <= 1:
+        avg_latency_ms = (sum(latencies_ms) / total_steps) if total_steps else 0.0
+    else:
+        avg_latency_ms = (wall_elapsed_ms / total_steps) if total_steps else 0.0
     p95_latency_ms = _percentile_95(latencies_ms)
     avg_cost_usd = total_cost / total_steps if total_steps else 0.0
     gear0_hit_rate = gear0_steps / total_steps if total_steps else 0.0
@@ -653,6 +656,8 @@ def _run_portable_concurrency_level(
     try:
         start_wall = time.perf_counter()
 
+        step_spans: list[tuple[float, float]] = []
+
         def _worker(
             agent_idx: int,
         ) -> tuple[list[tuple[ClosedLoopStepResult, float]], bytes, bytes, float | None, float | None]:
@@ -694,14 +699,16 @@ def _run_portable_concurrency_level(
                 intent: str,
                 obs: ObservationFrame,
             ) -> Mapping[str, Any] | None:
+                raw_rgb, frame_w, frame_h = decode_png_rgb(redacted_png)
+                preprocessed_png = encode_rgb_png(raw_rgb, frame_w, frame_h)
                 frame = CapturedFrame(
-                    png_bytes=redacted_png,
-                    width=_PORTABLE_WIDTH,
-                    height=_PORTABLE_HEIGHT,
+                    png_bytes=preprocessed_png,
+                    width=frame_w,
+                    height=frame_h,
                     seat_id=f"portable-seat-{agent_idx}",
                     surface_kind=hardware_driver,
                     timestamp_ns=time.time_ns(),
-                    frame_sha256=hashlib.sha256(redacted_png).hexdigest(),
+                    frame_sha256=hashlib.sha256(preprocessed_png).hexdigest(),
                     origin_px=obs.window_origin_px,
                     dpi_scale=obs.dpi_scale,
                 )
@@ -740,7 +747,10 @@ def _run_portable_concurrency_level(
                 spec = InputActionSpec(intent=intent, action_type="click")
                 t0 = time.perf_counter()
                 res = agent.step(spec)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                t1 = time.perf_counter()
+                elapsed_ms = (t1 - t0) * 1000.0
+                with lock:
+                    step_spans.append((t0, t1))
                 if after_sample_png is None and res.delta is not None and res.delta.pixel_delta_ratio > 0.0:
                     after_sample_png = seat.render_png()
                     sample_delta = float(res.delta.pixel_delta_ratio)
@@ -764,7 +774,10 @@ def _run_portable_concurrency_level(
                     recs, b_png, a_png, s_delta, s_lat = fut.result()
                     worker_outputs.append((i, recs, b_png, a_png, s_delta, s_lat))
 
-        wall_elapsed_ms = (time.perf_counter() - start_wall) * 1000.0
+        if step_spans:
+            wall_elapsed_ms = (max(t1 for _, t1 in step_spans) - min(t0 for t0, _ in step_spans)) * 1000.0
+        else:
+            wall_elapsed_ms = (time.perf_counter() - start_wall) * 1000.0
         all_records: list[tuple[ClosedLoopStepResult, float]] = []
         for agent_idx, recs, before_sample_png, after_sample_png, sample_delta, sample_lat_ms in worker_outputs:
             all_records.extend(recs)
@@ -1021,6 +1034,8 @@ def _run_live_concurrency_level(
 
         start_wall = time.perf_counter()
 
+        step_spans: list[tuple[float, float]] = []
+
         def _worker(
             agent_idx: int,
         ) -> tuple[list[tuple[ClosedLoopStepResult, float]], bytes, bytes, float | None, float | None]:
@@ -1126,7 +1141,10 @@ def _run_live_concurrency_level(
                     recs, b_png, a_png, s_delta, s_lat = fut.result()
                     worker_outputs.append((i, recs, b_png, a_png, s_delta, s_lat))
 
-        wall_elapsed_ms = (time.perf_counter() - start_wall) * 1000.0
+        if step_spans:
+            wall_elapsed_ms = (max(t1 for _, t1 in step_spans) - min(t0 for t0, _ in step_spans)) * 1000.0
+        else:
+            wall_elapsed_ms = (time.perf_counter() - start_wall) * 1000.0
         all_records: list[tuple[ClosedLoopStepResult, float]] = []
         for agent_idx, recs, before_sample_png, after_sample_png, sample_delta, sample_lat_ms in worker_outputs:
             all_records.extend(recs)

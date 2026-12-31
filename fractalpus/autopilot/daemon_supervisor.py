@@ -202,7 +202,7 @@ ASYNC_BACKGROUND_SUBSYSTEMS: frozenset[str] = frozenset(
 _ISOLATED_SUBSYSTEM_WORKER_CODE: str = (
     "import importlib, json, sys; from pathlib import Path; "
     "from fractalpus.autopilot.daemon_supervisor import install_daemon_silent_subprocess_guard; "
-    "install_daemon_silent_subprocess_guard(); "
+    "install_daemon_silent_subprocess_guard()\n"
     "try:\n"
     "    mod = importlib.import_module(sys.argv[1]);\n"
     "    fn = getattr(mod, sys.argv[2]);\n"

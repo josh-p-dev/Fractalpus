@@ -334,6 +334,30 @@ def _is_card_idle(card: dict[str, Any], live_state: str = "") -> bool:
     return False
 
 
+_MONOTONIC_PROGRESS_FIELDS: tuple[str, ...] = (
+    "step_count",
+    "progress_count",
+    "progress_counter",
+    "stream_seq",
+    "output_bytes",
+    "tokens_generated",
+    "events_count",
+    "tool_calls_count",
+    "last_progress_epoch",
+    "last_stream_epoch",
+)
+
+
+def _extract_monotonic_progress_snapshot(card: dict[str, Any]) -> dict[str, float]:
+    """Extract numeric monotonic progress signals from a lane card."""
+    snapshot: dict[str, float] = {}
+    for field_name in _MONOTONIC_PROGRESS_FIELDS:
+        raw = card.get(field_name)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            snapshot[field_name] = float(raw)
+    return snapshot
+
+
 def _is_card_completed_unarchived(card: dict[str, Any]) -> bool:
     if _card_is_archived(card):
         return False
@@ -537,6 +561,38 @@ class StuckSwarmDetector:
             extra_failover_cids=self.failover_l0_cids,
         )
 
+    def _has_monotonic_progress(
+        self,
+        card: dict[str, Any],
+        lane_state: dict[str, Any],
+        now: float,
+    ) -> bool:
+        """Return True if the lane shows real monotonic progress within the nudge window."""
+        current = _extract_monotonic_progress_snapshot(card)
+        if not current:
+            return False
+
+        prev_raw = lane_state.get("last_progress_snapshot")
+        prev: dict[str, float] = (
+            {str(k): float(v) for k, v in prev_raw.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+            if isinstance(prev_raw, dict)
+            else {}
+        )
+        advanced = any(
+            (key not in prev and val > 0.0) or (key in prev and val > prev[key])
+            for key, val in current.items()
+        )
+        if advanced:
+            lane_state["last_progress_snapshot"] = current
+            lane_state["last_progress_at"] = now
+            lane_state["nudge_count"] = 0
+            lane_state.pop("last_nudged_at", None)
+            lane_state.pop("last_escalated_at", None)
+            return True
+
+        last_progress_at = float(lane_state.get("last_progress_at", 0.0) or 0.0)
+        return bool(last_progress_at > 0.0 and (now - last_progress_at) <= self.nudge_threshold_sec)
+
     def _sweep_stalled_lanes(
         self,
         all_cards_by_cid: dict[str, dict[str, Any]],
@@ -566,14 +622,17 @@ class StuckSwarmDetector:
             if self._has_active_process(worktree):
                 continue
 
-            idle_age = _extract_idle_age_sec(card, now)
-            if idle_age <= self.nudge_threshold_sec:
-                continue
-
             lane_state = lanes_state.setdefault(cid, {})
             if not isinstance(lane_state, dict):
                 lane_state = {}
                 lanes_state[cid] = lane_state
+
+            if self._has_monotonic_progress(card, lane_state, now):
+                continue
+
+            idle_age = _extract_idle_age_sec(card, now)
+            if idle_age <= self.nudge_threshold_sec:
+                continue
 
             nudge_count = int(lane_state.get("nudge_count", 0))
             payload: dict[str, Any] = {

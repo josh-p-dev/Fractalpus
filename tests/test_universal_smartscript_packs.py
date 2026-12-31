@@ -19,6 +19,10 @@ from fractalpus.creative_packs.universal_pack_harness import (
     run_universal_pack,
     validate_universal_pack,
 )
+from fractalpus.smartscripts.creative_packs import (
+    resolve_entrypoint,
+    run_creative_pack,
+)
 from fractalpus.smartscripts.pack_loader import discover_declarative_packs
 
 SHIPPED_PACK_IDS = (
@@ -311,3 +315,37 @@ def test_fail_closed_on_machine_local_path_leak(leaked_path: str) -> None:
     result = validate_universal_pack(sealed)
     assert result["ok"] is False
     assert result["violations"]
+
+
+def test_creative_packs_resolve_entrypoint_and_run_universal_pack() -> None:
+    runner = resolve_entrypoint(
+        "fractalpus.creative_packs.universal_pack_harness:run_universal_pack"
+    )
+    assert runner is run_universal_pack
+
+    resolved_res = runner(
+        "workspace-triage-pack",
+        inputs={"workspace_root": "."},
+        dry_run=True,
+    )
+    assert resolved_res["ok"] is True
+    assert resolved_res["provenance"] == "dry_run"
+    assert resolved_res["pack_id"] == "workspace-triage-pack"
+    assert resolved_res["violations"] == []
+    assert isinstance(resolved_res["stage_trace"], list)
+    assert len(resolved_res["stage_trace"]) > 0
+
+    direct_res = run_creative_pack(
+        "workspace-triage-pack",
+        inputs={"workspace_root": "."},
+        dry_run=True,
+    )
+    assert direct_res["ok"] is True
+    assert direct_res["provenance"] == "dry_run"
+    assert direct_res["pack_id"] == "workspace-triage-pack"
+    assert direct_res["violations"] == []
+    assert isinstance(direct_res["stage_trace"], list)
+    assert len(direct_res["stage_trace"]) > 0
+
+    with pytest.raises(KeyError):
+        run_creative_pack("does-not-exist-universal-pack")

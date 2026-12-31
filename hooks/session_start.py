@@ -638,6 +638,50 @@ def resolve_caller_level(
     return "L0"
 
 
+def _read_untriaged_founder_discussions_banner(ws_root: Path, ops_dir: Path) -> str:
+    """Pure-stdlib helper returning untriaged sole-founder discussion banner, or ''."""
+    intake_dir = ops_dir / "feedback" / "intake"
+    if not intake_dir.is_dir():
+        intake_dir = ws_root / ".ops" / "feedback" / "intake"
+    if not intake_dir.is_dir():
+        return ""
+
+    untriaged: list[tuple[int, str]] = []
+    for card_path in sorted(intake_dir.glob("discussion_*.json")):
+        try:
+            card = json.loads(card_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(card, dict):
+            continue
+        if card.get("trust_tier") != "sole_founder_owner":
+            continue
+        if bool(card.get("triaged", False)) or bool(card.get("closed", False)):
+            continue
+        if card.get("linked_issue") or card.get("linked_epic"):
+            continue
+        raw_num = card.get("discussion_number", 0)
+        try:
+            disc_num = int(raw_num or 0)
+        except (TypeError, ValueError):
+            disc_num = 0
+        title = str(card.get("full_title") or card.get("sanitized_title") or "").strip().replace("\n", " ")[:120]
+        untriaged.append((disc_num, title))
+
+    if not untriaged:
+        return ""
+
+    untriaged.sort(key=lambda item: item[0])
+    shown = untriaged[:5]
+    entries = [f"#{num} ({title})" for num, title in shown]
+    remainder = len(untriaged) - len(shown)
+    suffix = f" (+{remainder} more)" if remainder > 0 else ""
+    return (
+        f"[UNTRIAGED_FOUNDER_DISCUSSIONS] {len(untriaged)} open founder discussion(s) "
+        f"awaiting triage: {', '.join(entries)}{suffix}"
+    )
+
+
 def _build_session_injection_with_pending(
     payload: dict[str, Any],
 ) -> tuple[dict[str, Any], list[tuple[Path, dict[str, Any]]]]:
@@ -734,6 +778,9 @@ def _build_session_injection_with_pending(
         board_drift_banner = format_board_audit_digest(_read_board_audit_cache(ws_root))
         if board_drift_banner:
             header_bits.append(board_drift_banner)
+        founder_intake_banner = _read_untriaged_founder_discussions_banner(ws_root, ops_dir)
+        if founder_intake_banner:
+            header_bits.append(founder_intake_banner)
         if day0_awakening.get("awakened_now"):
             turn1_block = build_turn1_arrival_block(day0_awakening)
             if turn1_block:

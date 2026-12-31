@@ -246,7 +246,7 @@ def _build_card(fields: dict[str, Any]) -> dict[str, Any]:
         d.to_dict() for d in body_result.detections
     ]
 
-    return {
+    card: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "discussion_id": fields["discussion_id"],
         "discussion_number": fields["discussion_number"],
@@ -260,31 +260,58 @@ def _build_card(fields: dict[str, Any]) -> dict[str, Any]:
         "requires_founder_approval": not is_founder,
         "approved_by_founder": is_founder,
         "auto_dispatch_blocked": not is_founder,
-        "raw_body_discarded": True,
+        "raw_body_discarded": not is_founder,
         "sanitized_title": sanitized_title,
         "sanitized_summary": body_result.sanitized_text,
         "firewall_detections": detections,
     }
+    if is_founder:
+        card["full_title"] = fields["title"]
+        card["full_body"] = fields["body"]
+    return card
 
 
 def ingest_discussions(
     *,
     repo_root: str | Path,
-    repo_slug: str = DEFAULT_REPO_SLUG,
+    repo_slug: str | None = None,
     fetcher: Callable[..., list[dict[str, Any]]] | None = None,
     open_issue_titles: Sequence[str] | None = None,
     dry_run: bool = False,
     max_items: int = 25,
     sync_intake_receipts: bool = False,
     comment_runner: Any = None,
+    dispatch_alerts: bool = True,
 ) -> dict[str, Any]:
     """Ingest GitHub Discussions into quarantine or sole-founder intake cards."""
+    from fractalpus.feedback.discussion_sync import _resolve_repo_slug
+
     root = Path(repo_root).expanduser()
+    resolved_slug = _resolve_repo_slug(repo_slug, root)
     feedback_dir = root / ".ops" / "feedback"
     cursor_path = feedback_dir / "intake_cursor.json"
     quarantine_dir = feedback_dir / "quarantine"
     intake_dir = feedback_dir / "intake"
 
+    if not resolved_slug and fetcher is None:
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "no_github_remote",
+            "dry_run": bool(dry_run),
+            "repo_slug": "",
+            "fetched": 0,
+            "ingested_count": 0,
+            "quarantined_count": 0,
+            "deduped_count": 0,
+            "skipped_closed": 0,
+            "ingested": [],
+            "quarantined": [],
+            "cursor_path": str(cursor_path),
+            "intake_receipts": [],
+        }
+
+    effective_slug = resolved_slug or (repo_slug or "")
     cursor = _load_cursor(cursor_path)
     seen_ids: set[str] = set(cursor["seen_ids"])
     seen_numbers: set[int] = set(cursor["seen_numbers"])
@@ -298,14 +325,18 @@ def ingest_discussions(
     scar_keys = _load_active_scar_keys(root)
 
     fetch_fn = fetcher if fetcher is not None else fetch_github_discussions
-    items = list(fetch_fn(repo_slug, limit=max_items) or ())
+    items = list(fetch_fn(effective_slug, limit=max_items) or ())
 
     quarantined: list[dict[str, Any]] = []
     ingested: list[dict[str, Any]] = []
     deduped = 0
+    skipped_closed = 0
 
     for raw_item in items:
         if not isinstance(raw_item, dict):
+            continue
+        if bool(raw_item.get("closed", False)):
+            skipped_closed += 1
             continue
         fields = _extract_discussion_fields(raw_item)
         disc_id = fields["discussion_id"]
@@ -376,7 +407,7 @@ def ingest_discussions(
                     body=body,
                     kind="intake",
                     dedup_key=f"intake:{disc_num}",
-                    repo_slug=repo_slug,
+                    repo_slug=effective_slug,
                     discussion_id=str(card.get("discussion_id") or ""),
                     author_login=str(card.get("author_login") or ""),
                     author_association=str(card.get("author_association") or ""),
@@ -385,18 +416,31 @@ def ingest_discussions(
                 )
             )
 
+    dispatch_result: dict[str, Any] = {}
+    if dispatch_alerts and not dry_run and ingested:
+        try:
+            from fractalpus.feedback.intake_dispatcher import (
+                dispatch_untriaged_intake_alerts,
+            )
+
+            dispatch_result = dispatch_untriaged_intake_alerts(root)
+        except Exception as exc:  # noqa: BLE001
+            dispatch_result = {"ok": False, "error": str(exc)}
+
     return {
         "ok": True,
         "dry_run": bool(dry_run),
-        "repo_slug": repo_slug,
+        "repo_slug": effective_slug,
         "fetched": len(items),
         "ingested_count": len(ingested),
         "quarantined_count": len(quarantined),
         "deduped_count": deduped,
+        "skipped_closed": skipped_closed,
         "ingested": ingested,
         "quarantined": quarantined,
         "cursor_path": str(cursor_path),
         "intake_receipts": receipt_results,
+        "dispatch_alerts": dispatch_result,
     }
 
 

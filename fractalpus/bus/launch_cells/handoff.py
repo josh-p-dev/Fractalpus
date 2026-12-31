@@ -75,9 +75,19 @@ def _try_fast_receipt_handoff(
 
     status = str(loaded_receipt.get("status") or "unknown")
     role = str(loaded_receipt.get("role") or "unknown")
-    slot = str(loaded_receipt.get("slot") or "")
-    deliverable = str(loaded_receipt.get("deliverable_path") or "")
-    completed_utc = str(loaded_receipt.get("completed_utc") or "")
+    slot = (
+        str(loaded_receipt.get("slot") or "").strip()
+        or (source_path.parent.name if source_path is not None else "")
+        or f"cid-{cid[:8]}"
+    )
+    conversation_id = str(loaded_receipt.get("conversation_id") or "").strip() or cid
+    deliverable = (
+        str(loaded_receipt.get("deliverable_path") or "").strip()
+        or (str(source_path.with_name("deliverable.md")) if source_path is not None else "deliverable.md")
+    )
+    completed_utc = str(
+        loaded_receipt.get("completed_utc") or loaded_receipt.get("completed_at_utc") or ""
+    ).strip()
 
     md_lines = [
         f"# Shift Handoff Capsule (Deterministic Receipt — {cid})",
@@ -97,6 +107,7 @@ def _try_fast_receipt_handoff(
     payload = {
         "schema_version": "1.0",
         "outgoing_cid": cid,
+        "conversation_id": conversation_id,
         "source": "deterministic_receipt",
         "receipt_path": str(source_path),
         "status": status,

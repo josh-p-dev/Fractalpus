@@ -286,10 +286,32 @@ def _resolve_active_pack_paths(
         if isinstance(m_data, dict):
             sf = m_data.get("script_filename")
             if isinstance(sf, str) and sf.strip():
-                script_path = pack_dir / sf.strip()
+                candidate_script = pack_dir / sf.strip()
+                try:
+                    resolved_pack = pack_dir.resolve()
+                    resolved_script = candidate_script.resolve()
+                except (OSError, ValueError) as exc:
+                    return (
+                        active_data,
+                        active_version,
+                        manifest_path,
+                        None,
+                        f"failed to resolve script_filename {sf!r}: {exc}",
+                    )
+                if candidate_script.is_symlink() or not resolved_script.is_relative_to(
+                    resolved_pack
+                ):
+                    return (
+                        active_data,
+                        active_version,
+                        manifest_path,
+                        None,
+                        f"script_filename escapes pack_dir or is a symlink: {sf!r}",
+                    )
+                script_path = candidate_script
         if script_path is None and active_version is not None:
             candidate_py = pack_dir / f"v{active_version}.py"
-            if candidate_py.is_file():
+            if candidate_py.is_file() and not candidate_py.is_symlink():
                 script_path = candidate_py
 
     return active_data, active_version, manifest_path, script_path, ""
@@ -748,7 +770,7 @@ def scan_drifted_packs(
         return []
 
     for entry in entries:
-        if not entry.is_dir():
+        if entry.is_symlink() or not entry.is_dir():
             continue
         if not _has_compiled_pack_artifacts(entry):
             continue
@@ -988,7 +1010,12 @@ def _restore_pack_from_backup(skill_dir: Path, backup_dir: Path) -> None:
     backup_names = {p.name for p in backup_dir.iterdir()}
     for child in list(skill_dir.iterdir()):
         if child.name not in backup_names:
-            if child.is_dir():
+            if child.is_symlink():
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+            elif child.is_dir():
                 shutil.rmtree(child, ignore_errors=True)
             else:
                 try:
@@ -1133,7 +1160,24 @@ def recompile_drifted_pack(
         )
 
     resolved_store = Path(store_dir)
+    if (
+        not skill_id
+        or skill_id in {".", ".."}
+        or "/" in skill_id
+        or "\\" in skill_id
+        or Path(skill_id).is_absolute()
+    ):
+        raise ValueError(f"Invalid skill_id (path traversal rejected): {skill_id!r}")
     skill_dir = resolved_store / skill_id
+    try:
+        store_resolved = resolved_store.resolve()
+        skill_resolved = skill_dir.resolve()
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Failed to resolve skill_dir for {skill_id!r}: {exc}") from exc
+    if skill_dir.is_symlink() or not skill_resolved.is_relative_to(store_resolved):
+        raise ValueError(
+            f"skill_id {skill_id!r} escapes store_dir or is a symlink"
+        )
     report = drift_report or detect_pack_drift(
         skill_dir,
         repo_root=repo_root,

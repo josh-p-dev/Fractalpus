@@ -127,3 +127,336 @@ test "cli_health_decay_and_score_signals" {
         assert(std.text.contains(o_score, "\"verdict\":\"attract\""))
     }
 }
+
+test "compute_decay_clamping_and_monotonic_invariants" {
+    // strength < 0.0 -> clamped to 0.0
+    let r_neg_s_zero_dt = compute_decay(-0.5, 10.0, 100.0, 0u64, 10.0, 0.1, 0.5, false)
+    assert(r_neg_s_zero_dt.effective_strength == 0.0)
+    assert(r_neg_s_zero_dt.reason == "zero_dt")
+
+    let r_neg_s_dec = compute_decay(-0.5, 0.0, 100.0, 0u64, 10.0, 0.1, 0.5, false)
+    assert(r_neg_s_dec.effective_strength == 0.0)
+    assert(r_neg_s_dec.reason == "decayed")
+
+    // strength > 1.0 -> clamped to 1.0
+    let r_over_s_zero_dt = compute_decay(2.5, 10.0, 100.0, 0u64, 10.0, 0.1, 0.5, false)
+    assert(r_over_s_zero_dt.effective_strength == 1.0)
+    assert(r_over_s_zero_dt.reason == "zero_dt")
+
+    let r_over_s_dec = compute_decay(5.0, 0.0, 100.0, 0u64, 10.0, 0.0, 0.0, false)
+    assert(r_over_s_dec.effective_strength == 1.0)
+    assert(r_over_s_dec.reason == "decayed")
+
+    // zero decay_lambda -> no decay (stays clamped strength)
+    let r_zero_lam = compute_decay(0.75, 0.0, 100.0, 3u64, 50.0, 0.0, 0.5, false)
+    assert(r_zero_lam.reason == "decayed")
+    assert(approx_eq(r_zero_lam.effective_strength, 0.75, 1e-12))
+
+    // negative decay_lambda and negative reinforce_alpha -> clamped to 0.0
+    let r_neg_lam = compute_decay(0.8, 0.0, 100.0, 0u64, 10.0, -0.5, 0.5, false)
+    assert(r_neg_lam.reason == "decayed")
+    assert(approx_eq(r_neg_lam.effective_strength, 0.8, 1e-12))
+
+    let r_neg_alpha = compute_decay(1.0, 0.0, 100.0, 10u64, 10.0, 0.1, -2.0, false)
+    let expected_no_reinf = std.f64.exp(-1.0)
+    assert(r_neg_alpha.reason == "decayed")
+    assert(approx_eq(r_neg_alpha.effective_strength, expected_no_reinf, 1e-12))
+
+    // high access_count slows decay monotonically vs lower access_count
+    let r_acc_low = compute_decay(1.0, 0.0, 100.0, 0u64, 20.0, 0.1, 1.0, false)
+    let r_acc_mid = compute_decay(1.0, 0.0, 100.0, 5u64, 20.0, 0.1, 1.0, false)
+    let r_acc_high = compute_decay(1.0, 0.0, 100.0, 50u64, 20.0, 0.1, 1.0, false)
+    assert(r_acc_low.effective_strength < r_acc_mid.effective_strength)
+    assert(r_acc_mid.effective_strength < r_acc_high.effective_strength)
+
+    // now < created_at (negative dt) -> treated as zero_dt
+    let r_neg_dt = compute_decay(0.6, 50.0, 100.0, 0u64, 40.0, 0.5, 0.5, false)
+    assert(r_neg_dt.reason == "zero_dt")
+    assert(approx_eq(r_neg_dt.effective_strength, 0.6, 1e-12))
+}
+
+test "score_signals_threshold_filtering" {
+    let sigs: Vec<SignalInput> = [
+        SignalInput {
+            pheromone_id: "zero",
+            kind: "attract",
+            scope: "src/a",
+            created_at: 100.0,
+            ttl_seconds: 60.0,
+            strength: 0.0,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "below",
+            kind: "attract",
+            scope: "src/a",
+            created_at: 100.0,
+            ttl_seconds: 60.0,
+            strength: 0.4999,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "exact",
+            kind: "attract",
+            scope: "src/a",
+            created_at: 100.0,
+            ttl_seconds: 60.0,
+            strength: 0.5,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "exp",
+            kind: "attract",
+            scope: "src/a",
+            created_at: 10.0,
+            ttl_seconds: 50.0,
+            strength: 1.0,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "sup",
+            kind: "attract",
+            scope: "src/a",
+            created_at: 100.0,
+            ttl_seconds: 60.0,
+            strength: 1.0,
+            access_count: 0u64,
+            superseded: true,
+        },
+    ]
+
+    // min_strength = 0.0 includes surviving zero/positive signals (and expired/superseded with eff=0.0)
+    let r_zero = score_signals(100.0, 0.0, 0.0, 0.0, "src/a", sigs.view_of())
+    assert(r_zero.ranked_ids.len() == 5u64)
+
+    // exact boundary: effective_strength == min_strength kept; slightly below dropped; expired & superseded dropped
+    let r_exact = score_signals(100.0, 0.5, 0.0, 0.0, "src/a", sigs.view_of())
+    assert(r_exact.ranked_ids.len() == 1u64)
+    assert(r_exact.ranked_ids[0] == "exact")
+
+    // high min_strength (> 1.0) drops all signals
+    let r_high = score_signals(100.0, 1.01, 0.0, 0.0, "src/a", sigs.view_of())
+    assert(r_high.ranked_ids.len() == 0u64)
+    assert(r_high.scores.len() == 0u64)
+    assert(r_high.scope_arbitration.len() == 0u64)
+}
+
+test "score_signals_conflict_tie_break_and_nested_scopes" {
+    let sigs: Vec<SignalInput> = [
+        // exact attract vs repel tie on src/tie
+        SignalInput {
+            pheromone_id: "t_att",
+            kind: "attract",
+            scope: "src/tie",
+            created_at: 10.0,
+            ttl_seconds: 200.0,
+            strength: 0.6,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "t_rep",
+            kind: "repel",
+            scope: "src/tie",
+            created_at: 20.0,
+            ttl_seconds: 200.0,
+            strength: 0.6,
+            access_count: 0u64,
+            superseded: false,
+        },
+        // superseded signal should be excluded from scope_arbitration
+        SignalInput {
+            pheromone_id: "t_sup",
+            kind: "attract",
+            scope: "src/tie",
+            created_at: 30.0,
+            ttl_seconds: 200.0,
+            strength: 1.0,
+            access_count: 0u64,
+            superseded: true,
+        },
+        // attract + claim (weight 0.5) vs repel exact tie on src/claim_tie
+        SignalInput {
+            pheromone_id: "ct_att",
+            kind: "attract",
+            scope: "src/claim_tie",
+            created_at: 15.0,
+            ttl_seconds: 200.0,
+            strength: 0.4,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "ct_clm",
+            kind: "claim",
+            scope: "src/claim_tie",
+            created_at: 25.0,
+            ttl_seconds: 200.0,
+            strength: 0.8,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "ct_rep",
+            kind: "repel",
+            scope: "src/claim_tie",
+            created_at: 5.0,
+            ttl_seconds: 200.0,
+            strength: 0.8,
+            access_count: 0u64,
+            superseded: false,
+        },
+        // attract + claim tilt positive on src/claim_tilt
+        SignalInput {
+            pheromone_id: "tilt_att",
+            kind: "attract",
+            scope: "src/claim_tilt",
+            created_at: 1.0,
+            ttl_seconds: 200.0,
+            strength: 0.5,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "tilt_clm",
+            kind: "claim",
+            scope: "src/claim_tilt",
+            created_at: 2.0,
+            ttl_seconds: 200.0,
+            strength: 0.6,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "tilt_rep",
+            kind: "repel",
+            scope: "src/claim_tilt",
+            created_at: 3.0,
+            ttl_seconds: 200.0,
+            strength: 0.7,
+            access_count: 0u64,
+            superseded: false,
+        },
+    ]
+
+    let r = score_signals(100.0, 0.1, 0.0, 0.0, "src", sigs.view_of())
+    assert(r.scope_arbitration.len() == 3u64)
+
+    // src/tie: neutral, net == 0.0 (superseded t_sup excluded)
+    assert(r.scope_arbitration[0].scope == "src/tie")
+    assert(approx_eq(r.scope_arbitration[0].net_score, 0.0, 1e-12))
+    assert(r.scope_arbitration[0].verdict == "neutral")
+
+    // src/claim_tie: 0.4 + 0.5*0.8 - 0.8 == 0.0 -> neutral
+    assert(r.scope_arbitration[1].scope == "src/claim_tie")
+    assert(approx_eq(r.scope_arbitration[1].net_score, 0.0, 1e-12))
+    assert(r.scope_arbitration[1].verdict == "neutral")
+
+    // src/claim_tilt: 0.5 + 0.5*0.6 - 0.7 == 0.1 -> attract
+    assert(r.scope_arbitration[2].scope == "src/claim_tilt")
+    assert(approx_eq(r.scope_arbitration[2].net_score, 0.1, 1e-12))
+    assert(r.scope_arbitration[2].verdict == "attract")
+
+    // tie-breaking in ranked_ids by created_at descending when effective_strength is equal
+    // 0.8 signals: ct_clm (25.0) before ct_rep (5.0)
+    assert(r.ranked_ids[0] == "ct_clm")
+    assert(r.ranked_ids[1] == "ct_rep")
+    // 0.6 signals: t_rep (20.0) before t_att (10.0) before tilt_clm (2.0)
+    assert(r.ranked_ids[3] == "t_rep")
+    assert(r.ranked_ids[4] == "t_att")
+    assert(r.ranked_ids[5] == "tilt_clm")
+
+    // nested prefixes scored independently
+    let nested: Vec<SignalInput> = [
+        SignalInput {
+            pheromone_id: "n1",
+            kind: "attract",
+            scope: "src/a",
+            created_at: 100.0,
+            ttl_seconds: 60.0,
+            strength: 0.9,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "n2",
+            kind: "repel",
+            scope: "src/a/sub",
+            created_at: 100.0,
+            ttl_seconds: 60.0,
+            strength: 0.8,
+            access_count: 0u64,
+            superseded: false,
+        },
+        SignalInput {
+            pheromone_id: "n3",
+            kind: "claim",
+            scope: "src/a/sub/leaf",
+            created_at: 100.0,
+            ttl_seconds: 60.0,
+            strength: 0.7,
+            access_count: 0u64,
+            superseded: false,
+        },
+    ]
+    let rn = score_signals(100.0, 0.1, 0.0, 0.0, "src/a/sub", nested.view_of())
+    assert(rn.scope_arbitration.len() == 3u64)
+    assert(rn.scope_arbitration[0].scope == "src/a")
+    assert(rn.scope_arbitration[0].verdict == "attract")
+    assert(rn.scope_arbitration[1].scope == "src/a/sub")
+    assert(rn.scope_arbitration[1].verdict == "repel")
+    assert(rn.scope_arbitration[2].scope == "src/a/sub/leaf")
+    assert(approx_eq(rn.scope_arbitration[2].net_score, 0.35, 1e-12))
+    assert(rn.scope_arbitration[2].verdict == "attract")
+    // cone_match against prefix "src/a/sub": n1 ancestor(1), n2 exact(3), n3 descendant(2)
+    assert(rn.scores[0].cone_match == 1u64)
+    assert(rn.scores[1].cone_match == 3u64)
+    assert(rn.scores[2].cone_match == 2u64)
+}
+
+test "compute_cone_match_edge_cases" {
+    assert(compute_cone_match("src/a", "") == 1u64)
+    assert(compute_cone_match("", "src/a") == 0u64)
+    assert(compute_cone_match("./src\\a/", "/src/a//") == 3u64)
+    assert(compute_cone_match("./src\\a\\sub/", "/src/a") == 2u64)
+    assert(compute_cone_match("src/a", "src/a/sub") == 1u64)
+    assert(compute_cone_match("a/bc", "a/b") == 0u64)
+    assert(compute_cone_match("src/foo_bar", "src/foo") == 0u64)
+}
+
+test "cli_fail_closed_and_negative_ttl" {
+    provide { std.sys.Host } {
+        let (c_empty, o_empty) = test_cli_capture([])
+        assert(c_empty == 1u8)
+        assert(std.text.contains(o_empty, "\"error\":\"missing_subcommand\""))
+
+        let (c_unk, o_unk) = test_cli_capture(["bogus"])
+        assert(c_unk == 1u8)
+        assert(std.text.contains(o_unk, "\"error\":\"unknown_subcommand\""))
+
+        let (c_dec_short, o_dec_short) = test_cli_capture(["decay", "1.0", "0.0"])
+        assert(c_dec_short == 1u8)
+        assert(std.text.contains(o_dec_short, "\"error\":\"missing_decay_args\""))
+
+        let (c_bad1, o_bad1) = test_cli_capture(["score-signals", "123"])
+        assert(c_bad1 == 1u8)
+        assert(std.text.contains(o_bad1, "\"error\":\"invalid_json\""))
+
+        let (c_bad2, o_bad2) = test_cli_capture(["score-signals", "[]"])
+        assert(c_bad2 == 1u8)
+        assert(std.text.contains(o_bad2, "\"error\":\"invalid_json\""))
+
+        let (c_bad3, o_bad3) = test_cli_capture(["score-signals", ""])
+        assert(c_bad3 == 1u8)
+        assert(std.text.contains(o_bad3, "\"error\":\"invalid_json\""))
+
+        let (c_neg_ttl, o_neg_ttl) = test_cli_capture(["decay", "0.9", "10.0", "-1.0", "0", "10.0", "0.1", "0.5", "false"])
+        assert(c_neg_ttl == 0u8)
+        assert(std.text.contains(o_neg_ttl, "\"effective_strength\":0.0"))
+        assert(std.text.contains(o_neg_ttl, "\"reason\":\"expired\""))
+    }
+}

@@ -247,7 +247,14 @@ def test_heartbeat_cell_respects_cadence_and_fails_open(tmp_path: Path) -> None:
     assert degraded["degraded"] is True
     assert degraded["status"] == "failed"
 
-    # Confirm the live heartbeat_supervisor module loads cleanly alongside the cell.
-    assert callable(getattr(heartbeat_supervisor, "run_heartbeat_once", None)) or hasattr(
-        heartbeat_supervisor, "__file__"
+    # Confirm the live heartbeat_supervisor facade discovers and executes the cell.
+    facade_skipped = heartbeat_supervisor.run_depot_refresh_tick(
+        manifest_url="http://127.0.0.1:1/manifest.json",
+        cache_dir=cache_dir,
+        interval_sec=3600.0,
+        now_ts=now,
+        last_run_ts=now - 30.0,
     )
+    assert facade_skipped["ok"] is True
+    assert facade_skipped["skipped"] is True
+    assert facade_skipped["reason"] == "interval_not_elapsed"

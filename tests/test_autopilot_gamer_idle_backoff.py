@@ -143,6 +143,9 @@ class TestGameDetectionAutoPause:
             backoff_schedule=IDLE_BACKOFF_SCHEDULE,
             game_state_probe=lambda: flag["gaming"],
             game_pause_interval=60.0,
+            wall_clock=lambda: 10.0,
+            cpu_clock=lambda: 0.0,
+            rss_sampler=lambda: 50.0,
         )
         assert sched._effective_interval_seconds() == 60.0
         assert sched.is_game_pause_active is True

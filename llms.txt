@@ -1,4 +1,4 @@
-# Fractalpus (`5.21.23`)
+# Fractalpus (`5.21.24`)
 
 > **Multi-level agent organization OS** (*Octopus fractalis agenticus*). **Pragmatic 3-Substrate** stack: pure Python 3.10+ stdlib control plane (`schema_version: "1.0"`) + dual-mode native Blood (`fractalpus-native/`, SHA-256 3-OS binaries with fail-closed Python fallback) + Rust Ghost Hands (`crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x16` DRY PCP context recovery, 3-Layer Anti-Brick Shield, Living MCP Server, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry. **Codex/Astra and Jev are strictly optional/opt-in and never block users without Codex installed.**
 > **Start here:** Run `/fractalpus <goal>` in any normal Antigravity chat to bootstrap a dedicated `[L0]` project lead, or read [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
@@ -6,7 +6,7 @@
 ## Quickstart & Release Wheel
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.23/fractalpus-5.21.23-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.24/fractalpus-5.21.24-py3-none-any.whl
 # Or latest release / git+https://github.com/josh-p-dev/Fractalpus.git: https://github.com/josh-p-dev/Fractalpus/releases/latest
 # Track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -244,14 +244,14 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_
 - **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults to `{}` (QualityMaxx defaults: `l0=gemini-4-neon-xhigh`, `l1=gemini-4-neon-high`, `l2=gemini-4-neon-medium`, `l3=gemini-helium-high`, `l3_subagent`/`worker`/`subagent=gemini-helium-medium`, `peer_sniper=gemini-4-neon-medium`; banned universal: `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`).
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live `v5.21.23` Capabilities & Parity Snapshot
+## Live `v5.21.24` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v5.21.23` · `210` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `47` bundled skills · `83` scripts · `82` native Blood crates (`fractalpus-native/`) · `12` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v5.21.24` · `210` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `47` bundled skills · `83` scripts · `88` native Blood crates (`fractalpus-native/`) · `12` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus coupling-based 1-hop sniper fast path.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
 - **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
-- **`v5.21.23` Highlights (`CHANGELOG.md`):** **Pure-Blood S0 `epoch_stamp_s0` (`#6133`, `#6186`):** Added validator crate and Python bridge. · **Pure-Blood S0 `scar_cluster_s0` (`#6136`, `#6177`):** Added scar clustering crate and bridge. · **Pure-Blood S0 `wal_dedup_s0` (`#6116`, `#6164`):** Added WAL deduplication crate, bridge, and tests.
+- **`v5.21.24` Highlights (`CHANGELOG.md`):** **`ledger_bridge.py` (`#6619`, `#6641`):** Enforced symmetric `fractalpus.comms.envelope` redact coalescing, composite `(cap_id, ex_id)` /… · **Clean No-Op Telemetry (`#6620`, `#6652`):** Updated `auto_push.py` and `resilience.py` to emit `outcome="noop"` for clean no-op checks… · **Wave 9 & Wave 13 Pure-Blood S0 Crates & Bridges:** Shipped `wasapi_meter_s0` (`#6210`, `#6246`), `hwnd_bounds_s0` (`#6211`, `#6240`)…
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->
 

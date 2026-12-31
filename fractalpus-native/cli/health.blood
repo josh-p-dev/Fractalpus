@@ -107,6 +107,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "motif_hash_s0",
         "hwnd_bounds_s0",
         "wasapi_meter_s0",
+        "share_hit_s0",
         "sys_ffi",
         "cli",
         "sniper_scope_s0",

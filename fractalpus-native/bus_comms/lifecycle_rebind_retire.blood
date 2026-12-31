@@ -303,7 +303,6 @@ pub fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std
     let reap_orphans: bool = false
     let dry_run: bool = false
     let force: bool = false
-    let worktree_cleanup: bool = true
     let ops_dir: str = ""
     let shifts_dir: str = ""
     let repo_root: str = "."
@@ -337,9 +336,6 @@ pub fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std
                 i += 1u64
             } else if a == "--force" {
                 force = true
-                i += 1u64
-            } else if a == "--no-worktree-cleanup" {
-                worktree_cleanup = false
                 i += 1u64
             } else if a == "--ops-dir" {
                 ops_dir = next_flag_value(args, i, a)?
@@ -442,13 +438,11 @@ pub fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std
                 for cv in cards {
                     if cv is bus_comms.envelope.JsonVal.Obj(cm) {
                         if bus_comms.envelope.json_get_str(cm, "conversation_id") == cid {
-                            if worktree_cleanup {
-                                let wt = bus_comms.envelope.json_get_str(cm, "worktree_path").trim()
-                                if !wt.is_empty() {
-                                    let can_rm = (try verify_worktree_removal_identity(repo_root, wt, cid, cards)).ok() ?? false
-                                    if can_rm {
-                                        plan_worktrees.push(move wt)
-                                    }
+                            let wt = bus_comms.envelope.json_get_str(cm, "worktree_path").trim()
+                            if !wt.is_empty() {
+                                let can_rm = (try verify_worktree_removal_identity(repo_root, wt, cid, cards)).ok() ?? false
+                                if can_rm {
+                                    plan_worktrees.push(move wt)
                                 }
                             }
                             break
@@ -555,7 +549,7 @@ pub fn verb_retire(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std
                     if unreg_res is .Err(err) {
                         errors.push("unregister_entry failed for $cid: ${err.path}")
                     }
-                    if worktree_cleanup && !wt_path.trim().is_empty() {
+                    if !wt_path.trim().is_empty() {
                         match try remove_worktree_verified(repo_root, wt_path, cid, cards) {
                             .Ok(true) => {
                                 pruned_worktrees += 1u64

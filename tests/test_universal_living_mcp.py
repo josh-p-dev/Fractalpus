@@ -228,16 +228,18 @@ def test_list_and_read_all_resources(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    resources = list_resources()
+    resources = list_resources(repo_root=tmp_path)
     uris = {item["uri"] for item in resources}
-    assert uris == {
+    expected_core_uris = {
         "fractalpus://status",
         "fractalpus://capabilities",
         "fractalpus://smartscripts",
         "fractalpus://mission",
     }
+    assert expected_core_uris.issubset(uris)
+    assert "prompt://AmbitionMaxx" in uris
 
-    for uri in sorted(uris):
+    for uri in sorted(expected_core_uris):
         resp = read_resource(uri, repo_root=tmp_path)
         assert "contents" in resp and len(resp["contents"]) == 1
         content = resp["contents"][0]
@@ -340,15 +342,17 @@ def test_resource_and_prompt_privacy_redaction(tmp_path: Path) -> None:
 
 
 def test_list_and_get_all_prompts(tmp_path: Path) -> None:
-    prompts = list_prompts()
+    prompts = list_prompts(repo_root=tmp_path)
     names = {item["name"] for item in prompts}
-    assert names == {
+    expected_core_prompts = {
         "fractalpus/ship-wave",
         "fractalpus/recover-intent",
         "fractalpus/audit-pr",
     }
+    assert expected_core_prompts.issubset(names)
+    assert "AmbitionMaxx" in names
 
-    for name in sorted(names):
+    for name in sorted(expected_core_prompts):
         resp = get_prompt(name, arguments={"focus": "tests"}, repo_root=tmp_path)
         assert isinstance(resp["description"], str) and resp["description"]
         assert len(resp["messages"]) == 1
@@ -440,7 +444,14 @@ def test_mcp_server_jsonrpc_capabilities_profiles_resources_prompts(
         {"jsonrpc": "2.0", "id": 4, "method": "resources/list"}
     )
     assert res_list is not None
-    assert len(res_list["result"]["resources"]) == 4
+    res_uris = {item["uri"] for item in res_list["result"]["resources"]}
+    assert {
+        "fractalpus://status",
+        "fractalpus://capabilities",
+        "fractalpus://smartscripts",
+        "fractalpus://mission",
+        "prompt://AmbitionMaxx",
+    }.issubset(res_uris)
 
     res_read = server_core8.handle_message(
         {
@@ -468,7 +479,13 @@ def test_mcp_server_jsonrpc_capabilities_profiles_resources_prompts(
         {"jsonrpc": "2.0", "id": 7, "method": "prompts/list"}
     )
     assert prompt_list is not None
-    assert len(prompt_list["result"]["prompts"]) == 3
+    prompt_names = {item["name"] for item in prompt_list["result"]["prompts"]}
+    assert {
+        "fractalpus/ship-wave",
+        "fractalpus/recover-intent",
+        "fractalpus/audit-pr",
+        "AmbitionMaxx",
+    }.issubset(prompt_names)
 
     prompt_get = server_core8.handle_message(
         {

@@ -1,0 +1,348 @@
+namespace fractalpus_hooks
+
+pub struct PromptVaultOutput {
+    pub system_message: str,
+    pub user_markdown: str,
+}
+
+priv struct PromptVaultEntry {
+    name: str,
+    scope: str,
+    content: str,
+    tokens: u64,
+}
+
+priv fn pv_empty_output() -> PromptVaultOutput {
+    PromptVaultOutput {
+        system_message: "",
+        user_markdown: "",
+    }
+}
+
+priv fn pv_is_name_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 95u8 || b == 46u8 || b == 45u8
+}
+
+priv fn pv_is_safe_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 { return false }
+    if !is_ascii_alnum(name.byte(0u64)) { return false }
+    if name.contains("..") || name.contains("/") || name.contains("\\") {
+        return false
+    }
+    loop (i: u64 = 0u64) {
+        if i >= n { break true }
+        if !pv_is_name_char(name.byte(i)) { break false }
+        continue(i + 1u64)
+    }
+}
+
+priv fn pv_strip_frontmatter(raw: str) -> str {
+    let s = strip_utf8_bom(raw)
+    if !s.starts_with("---\n") && !s.starts_with("---\r\n") {
+        return s
+    }
+    let start: u64 = if s.starts_with("---\r\n") { 5u64 } else { 4u64 }
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n { break s }
+        if s.byte(i) == 10u8 {
+            let next = i + 1u64
+            if next + 4u64 <= n && s[next..next + 4u64] == "---\n" {
+                let tail: view str = s[next + 4u64..n]
+                return tail.to_owned()
+            }
+            if next + 5u64 <= n && s[next..next + 5u64] == "---\r\n" {
+                let tail: view str = s[next + 5u64..n]
+                return tail.to_owned()
+            }
+            if next + 3u64 == n && s[next..next + 3u64] == "---" {
+                return ""
+            }
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn pv_estimate_tokens(text: str) -> u64 {
+    if text.trim().is_empty() { return 0u64 }
+    let t = (text.len() + 3u64) / 4u64
+    if t == 0u64 { 1u64 } else { t }
+}
+
+priv fn pv_extract_prompt_text(root: std.SecureMap<str, std.json.Value>) -> str {
+    let keys = [
+        "lastUserInput", "last_user_input", "prompt", "userPrompt",
+        "user_prompt", "message", "query", "input",
+    ]
+    for k in keys {
+        let v = map_get_str(root, k).trim()
+        if !v.is_empty() {
+            return v
+        }
+    }
+    if root.get_view_str("messages") is .Some(msgs) {
+        if msgs.is_array() {
+            let n = msgs.len()
+            loop (i: u64 = n) {
+                if i == 0u64 { break }
+                let idx = i - 1u64
+                if msgs.at_view(idx) is .Some(item) {
+                    if item.is_object() {
+                        let role = ascii_lower(val_get_str(item, "role").trim())
+                        if role == "user" {
+                            let c = val_get_str(item, "content").trim()
+                            if !c.is_empty() { return c }
+                            let t = val_get_str(item, "text").trim()
+                            if !t.is_empty() { return t }
+                        }
+                    }
+                }
+                continue(idx)
+            }
+        }
+    }
+    ""
+}
+
+priv fn pv_parse_prompt_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen_lower: Vec<str> = []
+    let n = text.len()
+    let marker = "@prompt:"
+    let mlen = marker.len()
+    let i: u64 = 0u64
+    while i + mlen <= n {
+        if text[i..i + mlen] == marker {
+            let start = i + mlen
+            let end = start
+            while end < n && pv_is_name_char(text.byte(end)) {
+                end = end + 1u64
+            }
+            if end > start {
+                let raw_name: view str = text[start..end]
+                let name = raw_name.to_owned()
+                if pv_is_safe_name(name) {
+                    let low = ascii_lower(name)
+                    let dup = for s in seen_lower {
+                        if s == low {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !dup {
+                        seen_lower.push(low)
+                        out.push(name)
+                    }
+                }
+            }
+            i = end
+        } else {
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn pv_builtin_content(name: str) -> Option<(str, str)> {
+    let low = ascii_lower(name.trim())
+    if low == "ambitionmaxx" {
+        return .Some((
+            "AmbitionMaxx",
+            "# AmbitionMaxx\n\nOperate from first principles and aim for the cleanest, most complete, highest-leverage solution possible.\n\n- **No sandbagging**: Do not settle for partial workarounds, deferred TODOs, or minimum-viable patches when a crisp, durable design is achievable.\n- **First-principles clarity**: Decompose the problem to its root invariants before writing code; eliminate accidental complexity.\n- **Complete execution**: Handle edge cases, error paths, typing, and ergonomics end-to-end rather than leaving rough seams.\n- **High-leverage generality**: Build reusable, composable abstractions with clean interfaces and zero unnecessary coupling.\n- **Invoke & pair**: Trigger via [ambitionmaxx](slashCommand;ambitionmaxx) or pair with [anti-monkey-paw](slashCommand;anti-monkey-paw) and [pcp](slashCommand;pcp) to keep the ethos anchored across compactions.\n",
+        ))
+    }
+    if low == "antimonkeypaw" {
+        return .Some((
+            "AntiMonkeyPaw",
+            "# AntiMonkeyPaw\n\nOptimize for the true underlying intent of the request, never for hollow literal compliance.\n\n- **No metric gaming**: Never weaken assertions, skip checks, or hardcode expected outputs to make a suite appear green.\n- **No mock tautologies**: Tests must exercise real behavior and failure modes, not merely assert that a mock returned what it was configured to return.\n- **No silent regressions**: Preserve existing contracts, invariants, and edge-case behavior; surface trade-offs explicitly.\n- **Honest reporting**: Distinguish clearly between what was designed, implemented, unit-tested, and verified end-to-end.\n- **Invoke & pair**: Trigger via [anti-monkey-paw](slashCommand;anti-monkey-paw) or manage reusable prompts with [pp](slashCommand;pp).\n",
+        ))
+    }
+    if low == "strictverifier" {
+        return .Some((
+            "StrictVerifier",
+            "# StrictVerifier\n\nTreat every claim as unverified until backed by concrete, reproducible evidence.\n\n- **Command receipts**: Attach the exact commands run and observed exit codes/outputs for every verification claim.\n- **Separate verification tiers**: Explicitly distinguish `unit_verified` (isolated tests/linters) from `live_verified` (real end-to-end runtime execution).\n- **Probe failure modes**: Actively test boundary inputs, invalid states, error handling, and idempotency—not just the happy path.\n- **Zero hand-waving**: If something could not be verified live, state the exact gap and why.\n- **Next-step triggers**: Pair with [ship](slashCommand;ship) when all receipts are green or [pcp](slashCommand;pcp) to persist verification rules.\n",
+        ))
+    }
+    .None
+}
+
+priv fn pv_read_from_dir(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    let low = ascii_lower(name)
+    let candidates = [
+        join_path(dir, "$name.md"),
+        join_path(dir, "$name.txt"),
+        join_path(dir, "$low.md"),
+        join_path(dir, "$low.txt"),
+    ]
+    for p in candidates {
+        if fs_exists(p) {
+            if fs_read_text(p) is .Some(raw) {
+                return .Some(pv_strip_frontmatter(raw))
+            }
+        }
+    }
+    .None
+}
+
+priv fn pv_resolve_entry(cwd: str, global_dir: str, name: str) -> Option<PromptVaultEntry> needs { std.sys.Fs } {
+    if !cwd.is_empty() {
+        let repo_dir = join_path(cwd, ".ops/prompts")
+        if pv_read_from_dir(repo_dir, name) is .Some(body) {
+            let trimmed = body.trim()
+            return .Some(PromptVaultEntry {
+                name: name.clone(),
+                scope: "repo",
+                content: trimmed,
+                tokens: pv_estimate_tokens(trimmed),
+            })
+        }
+    }
+    if !global_dir.is_empty() {
+        if pv_read_from_dir(global_dir, name) is .Some(body) {
+            let trimmed = body.trim()
+            return .Some(PromptVaultEntry {
+                name: name.clone(),
+                scope: "global",
+                content: trimmed,
+                tokens: pv_estimate_tokens(trimmed),
+            })
+        }
+    }
+    if pv_builtin_content(name) is .Some(pair) {
+        let (canon, body) = pair
+        let trimmed = body.trim()
+        return .Some(PromptVaultEntry {
+            name: canon,
+            scope: "builtin",
+            content: trimmed,
+            tokens: pv_estimate_tokens(trimmed),
+        })
+    }
+    .None
+}
+
+priv fn pv_suggestions_for(name: str) -> Vec<str> {
+    let builtins = ["AmbitionMaxx", "AntiMonkeyPaw", "StrictVerifier"]
+    let low = ascii_lower(name)
+    let out: Vec<str> = []
+    for b in builtins {
+        let blow = ascii_lower(b)
+        if blow.contains(low) || low.contains(blow) {
+            out.push(b.clone())
+        } else if low.len() >= 3u64 && blow.len() >= 3u64 && low[0..3] == blow[0..3] {
+            out.push(b.clone())
+        }
+    }
+    out
+}
+
+priv fn evaluate_prompt_vault_pre_invocation(
+    root: std.SecureMap<str, std.json.Value>,
+    event: HookEvent,
+    global_dir: str,
+) -> PromptVaultOutput needs { std.sys.Fs } {
+    if event.invocation_num > 0u64 {
+        return pv_empty_output()
+    }
+    let text = pv_extract_prompt_text(root)
+    if !text.contains("@prompt:") {
+        return pv_empty_output()
+    }
+    let names = pv_parse_prompt_tokens(text)
+    if names.is_empty() {
+        return pv_empty_output()
+    }
+
+    let sys_buf = std.bytes.Bytes.with_capacity(512u64)
+    let md_buf = std.bytes.Bytes.with_capacity(256u64)
+    let resolved_count: u64 = 0u64
+
+    for name in names {
+        if pv_resolve_entry(event.cwd, global_dir, name) is .Some(entry) {
+            if resolved_count > 0u64 {
+                sys_buf.push_str("\n\n")
+                md_buf.push_byte(10u8)
+            }
+            sys_buf.push_str("[PROMPT-VAULT @prompt:${entry.name} scope=${entry.scope} tokens~${entry.tokens}]\n")
+            sys_buf.push_str(entry.content)
+            md_buf.push_str("Attached `@prompt:${entry.name}` (`${entry.scope}`, ~${entry.tokens} tok)")
+            resolved_count = resolved_count + 1u64
+        } else {
+            if sys_buf.len() > 0u64 { sys_buf.push_str("\n\n") }
+            if md_buf.len() > 0u64 { md_buf.push_byte(10u8) }
+            let sugg = pv_suggestions_for(name)
+            if sugg.is_empty() {
+                sys_buf.push_str("[PROMPT-VAULT] Unknown prompt '@prompt:$name'.")
+                md_buf.push_str("Unknown prompt `@prompt:$name`.")
+            } else {
+                let sbuf = std.bytes.Bytes.new()
+                loop (j: u64 = 0u64) {
+                    if j >= sugg.len() { break }
+                    if j > 0u64 { sbuf.push_str(", ") }
+                    sbuf.push_str(sugg[j])
+                    continue(j + 1u64)
+                }
+                let sstr = sbuf.to_str() ?? ""
+                sys_buf.push_str("[PROMPT-VAULT] Unknown prompt '@prompt:$name'. Did you mean: $sstr")
+                md_buf.push_str("Unknown prompt `@prompt:$name`. Did you mean: $sstr")
+            }
+        }
+    }
+
+    PromptVaultOutput {
+        system_message: sys_buf.to_str() ?? "",
+        user_markdown: md_buf.to_str() ?? "",
+    }
+}
+
+test "prompt vault: lastUserInput on invocationNum 0 expands builtin AmbitionMaxx with strict injectSteps" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let payload = "{\"cwd\":\"/repo\",\"conversationId\":\"c1\",\"invocationNum\":0,\"lastUserInput\":\"Please use @prompt:AmbitionMaxx\"}"
+        let out = finish_delivery(prepare_pre_invocation_payload_with_global(payload, ""), true)
+        let parsed = parse_json_object_secure(out)?
+        assert parsed.contains_str("injectSteps")
+        assert parsed.contains_str("terminationBehavior")
+        assert parsed.len() == 2u64
+        assert out.contains("AmbitionMaxx")
+        assert out.contains("\"user_markdown\"")
+        assert out.contains("scope=builtin")
+    }
+}
+
+test "prompt vault: debounces on invocationNum 1" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let payload = "{\"cwd\":\"/repo\",\"conversationId\":\"c1\",\"invocationNum\":1,\"lastUserInput\":\"Please use @prompt:AmbitionMaxx\"}"
+        let out = finish_delivery(prepare_pre_invocation_payload_with_global(payload, ""), true)
+        assert out == "{}"
+    }
+}
+
+test "prompt vault: precedence repo > global > builtin and frontmatter stripping" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/repo/.ops/prompts")?
+        std.sys.Fs.make_dir_all("/global")?
+        std.sys.write_text("/global/AmbitionMaxx.md", "---\nsummary: g\n---\nGLOBAL_BODY\n")?
+        let p0 = "{\"cwd\":\"/repo\",\"conversationId\":\"c1\",\"invocationNum\":0,\"lastUserInput\":\"@prompt:AmbitionMaxx\"}"
+        let out_g = finish_delivery(prepare_pre_invocation_payload_with_global(p0, "/global"), true)
+        assert out_g.contains("GLOBAL_BODY")
+        assert out_g.contains("scope=global")
+        assert !out_g.contains("summary: g")
+
+        std.sys.write_text("/repo/.ops/prompts/AmbitionMaxx.md", "REPO_BODY\n")?
+        let out_r = finish_delivery(prepare_pre_invocation_payload_with_global(p0, "/global"), true)
+        assert out_r.contains("REPO_BODY")
+        assert out_r.contains("scope=repo")
+        assert !out_r.contains("GLOBAL_BODY")
+    }
+}
+
+test "prompt vault: unknown prompt suggests close builtin" {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed } {
+        let p0 = "{\"cwd\":\"/repo\",\"conversationId\":\"c1\",\"invocationNum\":0,\"lastUserInput\":\"@prompt:Ambition\"}"
+        let out = finish_delivery(prepare_pre_invocation_payload_with_global(p0, ""), true)
+        assert out.contains("Did you mean: AmbitionMaxx")
+    }
+}

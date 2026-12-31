@@ -46,6 +46,31 @@ pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     run_cli_args_with_clock(args)
 }
 
+priv fn resolve_global_prompts_dir_from_env() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("FRACTALPUS_PROMPTS_GLOBAL_DIR") {
+        .Some(v) => {
+            let t = v.trim()
+            if !t.is_empty() { return t }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("USERPROFILE") {
+        .Some(v) => {
+            let t = v.trim()
+            if !t.is_empty() { return join_path(t, ".config/fractalpus/prompts") }
+        },
+        .None => (),
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(v) => {
+            let t = v.trim()
+            if !t.is_empty() { return join_path(t, ".config/fractalpus/prompts") }
+        },
+        .None => (),
+    }
+    ""
+}
+
 pub fn run_cli_args_with_env(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let eff_args = if !args.is_empty() && (args[0] == "hook" || args[0] == "hooks") {
         args[1..]
@@ -57,6 +82,10 @@ pub fn run_cli_args_with_env(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.F
     }
     if !eff_args.is_empty() && eff_args[0] == "do-route" {
         return run_do_route_cli(eff_args[1..])
+    }
+    if !eff_args.is_empty() && eff_args[0] == "pre-invocation" {
+        let gdir = resolve_global_prompts_dir_from_env()
+        return run_pre_invocation_with_global(gdir)
     }
     run_cli_args(args)
 }

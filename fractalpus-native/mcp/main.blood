@@ -161,7 +161,18 @@ pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     let explicit = parse_explicit_server_root(owned)
     let env_ws = std.sys.Env.var("FRACTALPUS_WORKSPACE_ROOT") ?? ""
     let env_repo = std.sys.Env.var("FRACTALPUS_REPO_ROOT") ?? ""
+    let env_prompts_global = match std.sys.Env.var("FRACTALPUS_PROMPTS_GLOBAL_DIR") {
+        .Some(v) => v.trim(),
+        .None => match std.sys.Env.var("USERPROFILE") {
+            .Some(u) => if !u.trim().is_empty() { std.path.join(u.trim(), ".config/fractalpus/prompts") } else { "" },
+            .None => match std.sys.Env.var("HOME") {
+                .Some(h) => if !h.trim().is_empty() { std.path.join(h.trim(), ".config/fractalpus/prompts") } else { "" },
+                .None => "",
+            },
+        },
+    }
     let session = McpSession.with_env(explicit, env_ws, env_repo)
+    session.env_prompts_global_dir = env_prompts_global
     run_stdio_server_session(mut session)
 }
 

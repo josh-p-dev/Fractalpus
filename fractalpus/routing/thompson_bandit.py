@@ -120,6 +120,41 @@ from fractalpus.routing.bandit_cells.thompson_core import (
 from fractalpus.specialization.bai_racing import NormalMixtureBAIRacer
 
 
+def _validate_finite_float(
+    value: Any,
+    name: str,
+    *,
+    allow_zero: bool = True,
+    max_value: float | None = None,
+) -> float:
+    """Validate that *value* is a finite non-negative (or positive) real number."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, got bool {value!r}")  # noqa: TRY004
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if allow_zero:
+        if parsed < 0.0:
+            raise ValueError(f"{name} must be >= 0, got {parsed!r}")
+    elif parsed <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {parsed!r}")
+    if max_value is not None and parsed > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {parsed!r}")
+    return parsed
+
+
+def _validate_optional_seed(seed: Any) -> int | None:
+    """Validate an optional integer seed for isolated ``random.Random(seed)``."""
+    if seed is None:
+        return None
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an int or None, got {type(seed).__name__}: {seed!r}")  # noqa: TRY004
+    return seed
+
+
 @dataclass(frozen=True)
 class EmpiricalOutcomeReceipt:
     """Empirical routing outcome receipt for closed-loop bandit updates."""
@@ -138,6 +173,32 @@ class EmpiricalOutcomeReceipt:
     pr_number: int | None = None
     sha: str = ""
     source: str = "empirical_receipt"
+
+    def __post_init__(self) -> None:
+        if self.verified_cost_usd is not None:
+            object.__setattr__(
+                self,
+                "verified_cost_usd",
+                _validate_finite_float(self.verified_cost_usd, "verified_cost_usd"),
+            )
+        if self.latency_ms is not None:
+            object.__setattr__(
+                self,
+                "latency_ms",
+                _validate_finite_float(self.latency_ms, "latency_ms"),
+            )
+        if self.duration_s is not None:
+            object.__setattr__(
+                self,
+                "duration_s",
+                _validate_finite_float(self.duration_s, "duration_s"),
+            )
+        if self.quality_score is not None:
+            object.__setattr__(
+                self,
+                "quality_score",
+                _validate_finite_float(self.quality_score, "quality_score", max_value=1.0),
+            )
 
     def effective_latency_s(self) -> float | None:
         if self.duration_s is not None and math.isfinite(self.duration_s) and self.duration_s >= 0.0:
@@ -228,11 +289,57 @@ class ParetoPosteriorSnapshot:
 class ContextualThompsonBandit(_ContextualThompsonBanditCore):
     """Contextual Thompson Sampling bandit facade preserving module identity."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, seed: int | None = None, **kwargs: Any) -> None:
+        self._default_seed: int | None = _validate_optional_seed(seed)
+        if "prior_alpha" in kwargs:
+            kwargs["prior_alpha"] = _validate_finite_float(
+                kwargs["prior_alpha"], "prior_alpha", allow_zero=False
+            )
+        if "prior_beta" in kwargs:
+            kwargs["prior_beta"] = _validate_finite_float(
+                kwargs["prior_beta"], "prior_beta", allow_zero=False
+            )
+        for non_neg_key in (
+            "cost_floor",
+            "latency_floor",
+            "utility_floor",
+            "cost_weight",
+            "latency_weight",
+        ):
+            if non_neg_key in kwargs:
+                kwargs[non_neg_key] = _validate_finite_float(
+                    kwargs[non_neg_key], non_neg_key, allow_zero=True
+                )
         super().__init__(*args, **kwargs)
         self._ingested_receipt_keys: set[str] = set()
         self._empirical_receipts: dict[str, EmpiricalOutcomeReceipt] = {}
         self._quality_stats: dict[tuple[BanditContextKey, str], list[float]] = {}
+
+    def observe(self, obs: BanditObservation) -> None:
+        if obs.cost_usd is not None:
+            _validate_finite_float(obs.cost_usd, "obs.cost_usd", allow_zero=True)
+        if obs.latency_s is not None:
+            _validate_finite_float(obs.latency_s, "obs.latency_s", allow_zero=True)
+        super().observe(obs)
+
+    def select(self, *args: Any, **kwargs: Any) -> BanditSelection:
+        if "seed" in kwargs:
+            kwargs["seed"] = _validate_optional_seed(kwargs["seed"])
+        elif self._default_seed is not None:
+            kwargs["seed"] = self._default_seed
+        if kwargs.get("cost_weight") is not None:
+            kwargs["cost_weight"] = _validate_finite_float(
+                kwargs["cost_weight"], "cost_weight", allow_zero=True
+            )
+        if kwargs.get("latency_weight") is not None:
+            kwargs["latency_weight"] = _validate_finite_float(
+                kwargs["latency_weight"], "latency_weight", allow_zero=True
+            )
+        if kwargs.get("epistemic_uncertainty") is not None:
+            _validate_finite_float(
+                kwargs["epistemic_uncertainty"], "epistemic_uncertainty", allow_zero=True
+            )
+        return super().select(*args, **kwargs)
 
     def ingest_empirical_receipt(
         self, receipt: EmpiricalOutcomeReceipt | Mapping[str, Any]

@@ -25,7 +25,31 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from fractalpus._paths import load_plugin_script
 from fractalpus.routing._model_slugs import MODEL_SLUG_JEV_1_16_0
+
+_config_loader = load_plugin_script("config_loader")
+
+
+def assert_model_not_banned(
+    model: str | None,
+    *,
+    cfg: Mapping[str, Any] | None = None,
+    context: str = "",
+) -> None:
+    """Raise ``ValueError`` fail-closed if *model* matches the canonical ban policy."""
+    slug = str(model or "").strip()
+    if not slug:
+        return
+    banned, matched = _config_loader.is_model_banned(
+        slug,
+        cfg=dict(cfg) if cfg is not None else None,
+    )
+    if banned:
+        suffix = f" ({context})" if context else ""
+        raise ValueError(
+            f"model {slug!r} is banned by canonical policy (matched {matched!r}){suffix}"
+        )
 from fractalpus.routing.intervention_credit import (
     WarningTrustState,
     apply_intervention_credit_to_bandit,
@@ -166,6 +190,7 @@ class DistilledPromptCache:
         payload: Mapping[str, Any],
     ) -> DistilledPromptCacheEntry:
         """Store *payload* under its content-addressed key and persist if configured."""
+        assert_model_not_banned(model_slug, context="DistilledPromptCache.put")
         cache_key, sys_h, usr_h = self.compute_cache_key(
             model_slug=model_slug,
             system_prompt=system_prompt,
@@ -382,6 +407,7 @@ class _CachingSemanticAdvisorAdapter:
         self.model_slug: str = str(
             getattr(advisor, "model_slug", MODEL_SLUG_JEV_1_16_0) or MODEL_SLUG_JEV_1_16_0
         )
+        assert_model_not_banned(self.model_slug, context="_CachingSemanticAdvisorAdapter")
         self.prompt_cache_hit: bool = False
         self.prompt_cache_key: str | None = None
 
@@ -495,6 +521,10 @@ class CanonicalRouter:
             capacities,
             advisor=advisor_for_route,
         )
+        for attr in ("model_id", "model", "selected_model"):
+            candidate = getattr(decision, attr, None)
+            if isinstance(candidate, str) and candidate.strip():
+                assert_model_not_banned(candidate, context=f"CanonicalRouter.route.{attr}")
         s1_advisor_used = decision.intelligence_source == "semantic_advisor"
         if s1_advisor_used:
             layers.append("S1")
@@ -899,6 +929,7 @@ __all__ = [
     "S1SemanticAdvisorLayer",
     "S2BanditCreditLayer",
     "TopologyRouteResult",
+    "assert_model_not_banned",
     "build_default_router",
     "evaluate_semantic_coupling_route",
 ]

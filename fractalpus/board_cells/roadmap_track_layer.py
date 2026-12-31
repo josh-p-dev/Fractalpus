@@ -16,6 +16,7 @@ import argparse
 import datetime as _dt
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -131,6 +132,16 @@ _PRIORITY_RANK: dict[str, int] = {
     "priority:P1": 1,
     "priority:P2": 2,
 }
+
+
+def _require_finite_timeout(value: float, name: str = "timeout_s") -> float:
+    """Validate that a timeout value is a finite number (rejecting bool, NaN, Inf)."""
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a finite float, got bool")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be a finite float, got {value!r}")
+    return fval
 
 
 def _utc_now_iso() -> str:
@@ -418,6 +429,7 @@ def harvest_organ_wiring_signals(
     timeout_s: float = DEFAULT_HARVESTER_TIMEOUT_S,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Harvest unwired / dormant organ gaps from ``scripts/check_organ_wiring.py --json``."""
+    timeout_s = _require_finite_timeout(timeout_s, "timeout_s")
     script_path = repo_root / "scripts" / "check_organ_wiring.py"
     if runner is None and not script_path.is_file():
         return [], {"status": "skipped", "reason": "check_organ_wiring_missing", "count": 0}
@@ -712,6 +724,7 @@ def harvest_architect_signals(
     timeout_s: float = DEFAULT_HARVESTER_TIMEOUT_S,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Harvest architectural god-files / contention hubs via ``fractalpus.architect``."""
+    timeout_s = _require_finite_timeout(timeout_s, "timeout_s")
 
     def _run_scan() -> Mapping[str, Any]:
         if scanner is not None:
@@ -867,6 +880,15 @@ def deduplicate_candidates(
     combined_overlap_threshold: float = 0.60,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Strictly deduplicate candidates against open + recently closed issues and each other."""
+    for name, val in (
+        ("title_overlap_threshold", title_overlap_threshold),
+        ("combined_overlap_threshold", combined_overlap_threshold),
+    ):
+        if isinstance(val, bool):
+            raise TypeError(f"{name} must be a finite float in [0.0, 1.0], got bool")
+        fval = float(val)
+        if not math.isfinite(fval) or not (0.0 <= fval <= 1.0):
+            raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {val!r}")
     existing_index: list[dict[str, Any]] = []
     for issue in existing_issues:
         if not isinstance(issue, Mapping) or "pull_request" in issue:
@@ -1018,7 +1040,7 @@ def build_replenishment_plan(
         if low_water_mark is not None
         else _read_config_low_water_mark(eff_ops)
     )
-    eff_timeout = max(0.25, float(harvester_timeout_s))
+    eff_timeout = max(0.25, _require_finite_timeout(harvester_timeout_s, "harvester_timeout_s"))
 
     gh_errors: list[str] = []
     need_open = open_issues is None and bool(eff_repo)
@@ -1428,7 +1450,7 @@ def check_and_emit_runway_alert(
                 ],
             )
             try:
-                raw = fut.result(timeout=max(0.05, float(timeout_s)))
+                raw = fut.result(timeout=max(0.05, _require_finite_timeout(timeout_s, "timeout_s")))
             except (FuturesTimeoutError, OSError, subprocess.SubprocessError, ValueError, TypeError, RuntimeError):
                 pool.shutdown(wait=False, cancel_futures=True)
                 return None

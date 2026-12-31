@@ -33,7 +33,10 @@ def _strip_recommended(value: str) -> str:
 
 
 def _normalize_skill_name(skill_name: str) -> str:
-    return skill_name.strip().lower().lstrip("/")
+    cleaned = skill_name.strip().lower().lstrip("/")
+    if cleaned in {"model-gearing", "model_gearing"}:
+        return "model-gearing"
+    return cleaned
 
 
 def _detect_languages(repo_root: Path) -> list[str]:
@@ -1070,6 +1073,15 @@ def generate_emergent_interview(
 ) -> EmergentInterviewPlan:
     """Generate a tailored multi-round interview plan for any Fractalpus skill."""
     normalized = _normalize_skill_name(skill_name)
+    if normalized == "model-gearing":
+        from fractalpus.skill_prefs.model_gearing_interview import (
+            generate_model_gearing_interview,
+        )
+
+        return generate_model_gearing_interview(
+            context,
+            prior_answers=prior_answers,
+        )
     if normalized in _ONBOARDING_SKILLS:
         round1_questions = _build_onboarding_round1_questions(context)
         round1_title = f"Quick setup for '{normalized}' ({context.repo_name})"
@@ -1133,6 +1145,12 @@ def build_parameterized_execution_spec(
 ) -> dict[str, Any]:
     """Build a deterministic, JSON-serializable execution spec from interview answers."""
     normalized = _normalize_skill_name(skill_name)
+    if normalized == "model-gearing":
+        from fractalpus.skill_prefs.model_gearing_interview import (
+            build_model_gearing_execution_spec,
+        )
+
+        return build_model_gearing_execution_spec(context, answers)
     default_depth = (
         "deep"
         if (len(context.languages) > 1 or context.shift_handoffs_count > 0 or context.scar_count >= 3)

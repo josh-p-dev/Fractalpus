@@ -28,14 +28,17 @@ from .subissues import cmd_link
 from .wave_plan import cmd_apply_plan
 
 try:
-    from fractalpus.feedback import discussion_sync
+    from fractalpus.feedback import discussion_closeout_hook, discussion_sync
 except ImportError:
     discussion_sync = None  # type: ignore[assignment]
+    discussion_closeout_hook = None  # type: ignore[assignment]
 
 __all__ = [
     "_build_parser",
+    "cmd_close_discussion",
     "cmd_comment_discussion",
     "cmd_create",
+    "cmd_dedup_discussion",
     "cmd_plan_epic",
     "cmd_sync_discussions",
     "main",
@@ -474,6 +477,73 @@ def cmd_comment_discussion(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_close_discussion(args: argparse.Namespace) -> int:
+    """Post final All Items Shipped receipt and close a GitHub Discussion as RESOLVED."""
+    if discussion_closeout_hook is None:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "discussion_closeout_hook_unavailable",
+                }
+            )
+        )
+        return 0
+    repo_root = pathlib.Path(str(getattr(args, "repo_root", ".") or ".")).expanduser()
+    repo_slug = (getattr(args, "repo", "") or "").strip() or None
+    if not repo_slug and discussion_sync is not None:
+        repo_slug = discussion_sync._resolve_repo_slug(None, repo_root)
+    result = discussion_closeout_hook.handle_release_closeout_discussion(
+        repo_root=repo_root,
+        repo_slug=str(repo_slug or ""),
+        discussion_number=int(args.discussion),
+        release_tag=str(getattr(args, "release", "") or "").strip(),
+        summary=str(getattr(args, "summary", "") or "").strip(),
+        force=bool(getattr(args, "force", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_dedup_discussion(args: argparse.Namespace) -> int:
+    """Deduplicate duplicate bot comments on a GitHub Discussion."""
+    if discussion_sync is None:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "discussion_sync_unavailable",
+                }
+            )
+        )
+        return 0
+    helper = getattr(discussion_sync, "deduplicate_discussion_comments", None)
+    if not callable(helper):
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "helper_unavailable",
+                }
+            )
+        )
+        return 0
+    repo_root = pathlib.Path(str(getattr(args, "repo_root", ".") or ".")).expanduser()
+    repo_slug = (getattr(args, "repo", "") or "").strip() or None
+    result = helper(
+        repo_root=repo_root,
+        discussion_number=int(args.discussion),
+        repo_slug=repo_slug,
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    print(json.dumps(result))
+    return 0
+
+
 def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     if prog is not None:
         resolved_prog: str | None = prog
@@ -819,6 +889,29 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p_cd.add_argument("--dedup-key", default=None, help="Optional idempotency dedup key")
     p_cd.add_argument("--dry-run", action="store_true", default=False, help="Preview comment without mutating GitHub")
     p_cd.set_defaults(func=cmd_comment_discussion)
+
+    p_cld = sub.add_parser(
+        "close-discussion",
+        help="Post final All Items Shipped receipt and close a GitHub Discussion as RESOLVED",
+    )
+    p_cld.add_argument("-R", "--repo", default="", help="Override GitHub repo (owner/name)")
+    p_cld.add_argument("--repo-root", default=".", help="Repository root directory")
+    p_cld.add_argument("--discussion", type=int, required=True, help="GitHub Discussion number")
+    p_cld.add_argument("--release", required=True, help="Release tag (e.g. vX.Y.Z)")
+    p_cld.add_argument("--summary", default="", help="Optional plain-English release summary")
+    p_cld.add_argument("--force", action="store_true", default=False, help="Close even if linked issues check fails")
+    p_cld.add_argument("--dry-run", action="store_true", default=False, help="Preview closeout without mutating GitHub")
+    p_cld.set_defaults(func=cmd_close_discussion)
+
+    p_dd = sub.add_parser(
+        "dedup-discussion",
+        help="Deduplicate duplicate bot comments on a GitHub Discussion",
+    )
+    p_dd.add_argument("-R", "--repo", default="", help="Override GitHub repo (owner/name)")
+    p_dd.add_argument("--repo-root", default=".", help="Repository root directory")
+    p_dd.add_argument("--discussion", type=int, required=True, help="GitHub Discussion number")
+    p_dd.add_argument("--dry-run", action="store_true", default=False, help="Preview dedup without mutating GitHub")
+    p_dd.set_defaults(func=cmd_dedup_discussion)
     return ap
 
 
@@ -836,7 +929,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     handler = (
         func
-        if func in (cmd_create, cmd_plan_epic, cmd_sync_discussions, cmd_comment_discussion)
+        if func
+        in (
+            cmd_create,
+            cmd_plan_epic,
+            cmd_sync_discussions,
+            cmd_comment_discussion,
+            cmd_close_discussion,
+            cmd_dedup_discussion,
+        )
         else _facade_attr(func.__name__, func)
     )
     rc = handler(args)

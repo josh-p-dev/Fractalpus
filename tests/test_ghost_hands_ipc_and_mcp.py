@@ -187,29 +187,29 @@ def test_probe_daemon_version_parses_json_and_fails_safe(
 def test_cleanup_stale_legacy_binaries_only_when_primary_exists(tmp_path: Path) -> None:
     d_absent = tmp_path / "absent_primary"
     d_absent.mkdir()
-    culd_absent = d_absent / "culd.exe"
+    daemon_absent = d_absent / "ghost-hands-daemon.exe"
     cli_absent = d_absent / "ghost_hands_cli.exe"
-    culd_absent.write_bytes(b"legacy-culd")
+    daemon_absent.write_bytes(b"legacy-daemon")
     cli_absent.write_bytes(b"legacy-cli")
 
     removed_absent = cleanup_stale_legacy_binaries(dirs=[d_absent])
     assert removed_absent == []
-    assert culd_absent.is_file()
+    assert daemon_absent.is_file()
     assert cli_absent.is_file()
 
     d_present = tmp_path / "present_primary"
     d_present.mkdir()
     primary = d_present / "ghost-handsd.exe"
-    culd_present = d_present / "culd.exe"
+    daemon_present = d_present / "ghost-hands-daemon.exe"
     cli_present = d_present / "ghost_hands_cli.exe"
     primary.write_bytes(b"primary")
-    culd_present.write_bytes(b"legacy-culd")
+    daemon_present.write_bytes(b"legacy-daemon")
     cli_present.write_bytes(b"legacy-cli")
 
     removed_present = cleanup_stale_legacy_binaries(dirs=[d_present])
     assert len(removed_present) == 2
     assert primary.is_file()
-    assert not culd_present.exists()
+    assert not daemon_present.exists()
     assert not cli_present.exists()
 
 

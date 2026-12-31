@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import io
-from pathlib import Path
 import zipfile
+from pathlib import Path
 
 import pytest
 
 from fractalpus.ghost_hands.binary_installer import (
     CHECKSUMS_ASSET,
+    EXPECTED_WINDOWS_BINARIES,
     RECEIPT_FILENAME,
     WINDOWS_BUNDLE_ASSET,
     ChecksumVerificationError,
@@ -68,7 +69,7 @@ def test_ghost_hands_binary_install_verifies_zip_and_extracted_binary_sha256(tmp
     assert (dest / "ghost-handsd.exe").read_bytes() == culd_bytes
     assert (dest / RECEIPT_FILENAME).is_file()
 
-    status = verify_installed_binaries(dest)
+    status = verify_installed_binaries(dest, expected_names=EXPECTED_WINDOWS_BINARIES)
     assert status["ok"] is True
     assert status["hashes"]["ghost-hands-cli.exe"] == _sha256_hex(cli_bytes)
     assert status["hashes"]["ghost-handsd.exe"] == _sha256_hex(culd_bytes)
@@ -182,7 +183,7 @@ def test_ghost_hands_binary_install_heals_nul_corrupted_binary_without_force(tmp
 
     # Simulate NTFS BugCheck NUL-fill of ghost-handsd.exe with exact same byte size.
     (dest / "ghost-handsd.exe").write_bytes(b"\x00" * len(culd_bytes))
-    assert verify_installed_binaries(dest)["ok"] is False
+    assert verify_installed_binaries(dest, expected_names=EXPECTED_WINDOWS_BINARIES)["ok"] is False
 
     healed = install_ghost_hands_binaries(
         version="v3.7.0",
@@ -195,4 +196,4 @@ def test_ghost_hands_binary_install_heals_nul_corrupted_binary_without_force(tmp
     assert healed["ok"] is True
     assert healed["status"] == "installed"
     assert (dest / "ghost-handsd.exe").read_bytes() == culd_bytes
-    assert verify_installed_binaries(dest)["ok"] is True
+    assert verify_installed_binaries(dest, expected_names=EXPECTED_WINDOWS_BINARIES)["ok"] is True

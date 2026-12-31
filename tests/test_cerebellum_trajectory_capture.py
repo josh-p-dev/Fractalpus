@@ -766,11 +766,14 @@ def test_p1_08_preparation_only_backends_not_verified(
     )
 
     records = _read_jsonl(outcomes_path)
-    assert len(records) >= 1
+    assert len(records) == 2
     assert all(r.get("outcome_verified") is not True for r in records), f"Unexpected records: {records}"
     traj_records = [r for r in records if "action_sequence" in r]
-    assert len(traj_records) == 2, f"Expected browser+desktop local_dispatch trajectories, got: {records}"
+    assert len(traj_records) == 1, f"Expected browser local_dispatch trajectory, got: {records}"
     assert all(r.get("outcome_verified") is False for r in traj_records), f"Unexpected traj records: {traj_records}"
+    desktop_records = [r for r in records if r.get("method") == "desktop_do"]
+    assert len(desktop_records) == 1 and desktop_records[0].get("backend_used") == "unexecuted"
+    assert desktop_records[0].get("executed_count") == 0
 
 
 def test_p1_09_numeric_and_scalar_sensitive_fields_redacted_and_rejected(

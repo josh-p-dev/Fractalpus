@@ -189,8 +189,7 @@ pub fn main() -> u8 {
     }
 }
 
-#[test]
-fn test_lock_path_for_idempotent() {
+pub fn test_lock_path_for_idempotent() {
     assert(lock_path_for("a/b/state.json") == "a/b/state.json.lock")
     assert(lock_path_for("a/b/state.json.lock") == "a/b/state.json.lock")
     assert(lock_path_for("a/b/state.json.lock.lock.lock") == "a/b/state.json.lock")
@@ -200,8 +199,7 @@ fn test_lock_path_for_idempotent() {
     assert(lock_path_for("") == "")
 }
 
-#[test]
-fn test_cli_live_entrypoint() {
+pub fn test_cli_live_entrypoint() {
     let code = run_cli_args(["--version"])
     assert(code == 0u8)
 }

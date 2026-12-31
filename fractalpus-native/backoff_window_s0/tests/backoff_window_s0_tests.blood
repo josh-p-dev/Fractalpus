@@ -178,3 +178,128 @@ test "elevated backpressure latency amplification and max delay clamp" {
         assert(clamped.recommended_scale_factor == 0.25)
     }
 }
+
+pub fn test_backoff_negative_and_zero_clamping() -> u8 {
+    let resp = compute_window(WindowRequest {
+        op: "compute_window"
+        consecutive_failures: 0u64
+        base_delay_seconds: -5.0
+        max_delay_seconds: -1.0
+        retry_after: ""
+        has_retry_after: false
+        now_wall: 0.0
+        ram_pressure: -0.5
+        cpu_pressure: 2.5
+        latency_ratio: -3.0
+        http_429: false
+    })
+    if (!resp.ok) { return 1u8 }
+    if (resp.delay_seconds != 0.0) { return 2u8 }
+    if (resp.pressure_multiplier != 4.0) { return 3u8 }
+    if (resp.pressure_state != "backpressure") { return 4u8 }
+    if (!resp.should_shed) { return 5u8 }
+    if (resp.recommended_scale_factor != 0.25) { return 6u8 }
+    0u8
+}
+
+pub fn test_backoff_retry_after_whitespace_and_empty() -> u8 {
+    let r_empty = compute_retry_after_response("")
+    if (!r_empty.ok || r_empty.parsed || r_empty.delay_seconds != 0.0) { return 1u8 }
+
+    let r_ws = compute_retry_after_response("   \t  ")
+    if (!r_ws.ok || r_ws.parsed || r_ws.delay_seconds != 0.0) { return 2u8 }
+
+    let r_pad = compute_retry_after_response("  3.5  ")
+    if (!r_pad.ok || !r_pad.parsed || r_pad.delay_seconds != 3.5) { return 3u8 }
+
+    let r_zero = compute_retry_after_response("0")
+    if (!r_zero.ok || !r_zero.parsed || r_zero.delay_seconds != 0.0) { return 4u8 }
+
+    let r_invalid = compute_window(WindowRequest {
+        op: "compute_window"
+        consecutive_failures: 2u64
+        base_delay_seconds: 1.0
+        max_delay_seconds: 60.0
+        retry_after: "invalid"
+        has_retry_after: true
+        now_wall: 0.0
+        ram_pressure: 0.0
+        cpu_pressure: 0.0
+        latency_ratio: 1.0
+        http_429: false
+    })
+    if (r_invalid.retry_after_used) { return 5u8 }
+    if (r_invalid.delay_seconds != 2.0) { return 6u8 }
+    0u8
+}
+
+pub fn test_backoff_latency_thresholds_and_http_429_zero_failures() -> u8 {
+    let elev_lat = compute_window(WindowRequest {
+        op: "compute_window"
+        consecutive_failures: 0u64
+        base_delay_seconds: 1.0
+        max_delay_seconds: 60.0
+        retry_after: ""
+        has_retry_after: false
+        now_wall: 0.0
+        ram_pressure: 0.1
+        cpu_pressure: 0.1
+        latency_ratio: 1.8
+        http_429: false
+    })
+    if (elev_lat.pressure_state != "elevated") { return 1u8 }
+    if (elev_lat.pressure_multiplier != 1.0) { return 2u8 }
+    if (elev_lat.recommended_scale_factor != 0.75) { return 3u8 }
+
+    let bp_lat = compute_window(WindowRequest {
+        op: "compute_window"
+        consecutive_failures: 0u64
+        base_delay_seconds: 1.0
+        max_delay_seconds: 60.0
+        retry_after: ""
+        has_retry_after: false
+        now_wall: 0.0
+        ram_pressure: 0.1
+        cpu_pressure: 0.1
+        latency_ratio: 3.0
+        http_429: false
+    })
+    if (bp_lat.pressure_state != "backpressure") { return 4u8 }
+    if (bp_lat.pressure_multiplier != 3.0) { return 5u8 }
+    if (bp_lat.should_shed) { return 6u8 }
+
+    let rate_zero = compute_window(WindowRequest {
+        op: "compute_window"
+        consecutive_failures: 0u64
+        base_delay_seconds: 2.0
+        max_delay_seconds: 60.0
+        retry_after: ""
+        has_retry_after: false
+        now_wall: 0.0
+        ram_pressure: 0.0
+        cpu_pressure: 0.0
+        latency_ratio: 1.0
+        http_429: true
+    })
+    if (rate_zero.delay_seconds != 2.0) { return 7u8 }
+    if (rate_zero.pressure_state != "rate_limited") { return 8u8 }
+    if (!rate_zero.should_shed) { return 9u8 }
+    0u8
+}
+
+pub fn test_backoff_parse_request_defaults_and_whitespace() -> u8 {
+    let ws = parse_request_json("   \n\t ")
+    if (ws is .Some(_)) { return 1u8 }
+
+    let minimal = parse_request_json("{}")
+    if (minimal is .None) { return 2u8 }
+    if (minimal is .Some(req)) {
+        if (req.op != "compute_window") { return 3u8 }
+        if (req.consecutive_failures != 0u64) { return 4u8 }
+        if (req.base_delay_seconds != 1.0) { return 5u8 }
+        if (req.max_delay_seconds != 60.0) { return 6u8 }
+        if (req.has_retry_after) { return 7u8 }
+        if (req.http_429) { return 8u8 }
+    }
+    0u8
+}

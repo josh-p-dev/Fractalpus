@@ -133,3 +133,50 @@ test "cli_health_frame_hook_and_assemble_cone" {
         assert(test_cli_helper(["assemble-cone", "Header", "12", "src/*.py", "a|b"]) == 0u8)
     }
 }
+
+pub fn test_memory_cone_globs_drive_letter_and_nested_dotdot() -> u8 {
+    let rejected = normalize_globs_csv("D:/secret/key, e:\\tmp, a/b/../../c, ../up, .., ./, /, \\")
+    if (rejected.len() != 0u64) { return 1u8 }
+
+    let mixed = normalize_globs_csv("  ./alpha//beta/ , alpha//beta , gamma\\delta.blood  ")
+    if (mixed.len() != 2u64) { return 2u8 }
+    if (mixed[0] != "alpha//beta") { return 3u8 }
+    if (mixed[1] != "gamma/delta.blood") { return 4u8 }
+    0u8
+}
+
+pub fn test_memory_cone_empty_header_and_empty_items() -> u8 {
+    let r = assemble_cone_block("", 0u64, "", " |  | ")
+    if (!r.ok) { return 1u8 }
+    if (r.engine != "blood_s0") { return 2u8 }
+    if (r.truncated) { return 3u8 }
+    if (r.globs.len() != 0u64) { return 4u8 }
+    if (r.block != "") { return 5u8 }
+    if (r.char_count != 0u64) { return 6u8 }
+
+    let only_items = assemble_cone_block("", 0u64, "", "alpha | beta")
+    if (only_items.block != "alpha\nbeta") { return 7u8 }
+    if (only_items.char_count != 10u64) { return 8u8 }
+    0u8
+}
+
+pub fn test_memory_cone_hook_event_rejects_partial_and_case_variants() -> u8 {
+    let r_upper = normalize_hook_event("PREINVOCATION")
+    if (r_upper.ok || r_upper.error != "unsupported_hook_event") { return 1u8 }
+
+    let r_partial = normalize_hook_event("pre")
+    if (r_partial.ok || r_partial.error != "unsupported_hook_event") { return 2u8 }
+
+    let r_valid = normalize_hook_event("\tPostToolUse\n")
+    if (!r_valid.ok || r_valid.event_type != "PostToolUse" || r_valid.phase != "post-tool-use") { return 3u8 }
+    if (!r_valid.preserve_s1_s2_smartscripts) { return 4u8 }
+    0u8
+}
+
+pub fn test_memory_cone_max_chars_zero_never_truncates() -> u8 {
+    let r = assemble_cone_block("Hdr", 0u64, "src/**", "line1 | line2 | line3")
+    if (!r.ok || r.truncated) { return 1u8 }
+    if (r.char_count != r.block.len()) { return 2u8 }
+    if (r.globs.len() != 1u64 || r.globs[0] != "src/**") { return 3u8 }
+    0u8
+}

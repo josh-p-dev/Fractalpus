@@ -297,3 +297,74 @@ test "cli version entrypoint returns zero" {
         test_train_queue_cli_version()
     }
 }
+
+pub fn test_train_queue_glob_edge_cases() -> u8 {
+    if (!globs_overlap("", "")) { return 1u8 }
+    if (globs_overlap("src/a.blood", "")) { return 2u8 }
+    if (!globs_overlap("**", "deep/path/file.py")) { return 3u8 }
+    if (!globs_overlap("src/**/mod.blood", "src/a/b/mod.blood")) { return 4u8 }
+    if (!globs_overlap("src/*.blood", "src/a.blood")) { return 5u8 }
+    if (globs_overlap("src/a.blood", "docs/a.blood")) { return 6u8 }
+    if (!globs_overlap("src\\a.blood", "src/a.blood")) { return 7u8 }
+    0u8
+}
+
+pub fn test_train_queue_order_all_disjoint_single_wave() -> u8 {
+    let req = OrderRequest {
+        prs: [
+            OrderPrInput { pr_number: 30, created_at: "2026-03-01T00:00:00Z", priority: 2, files: ["c/mod.blood"] }
+            OrderPrInput { pr_number: 10, created_at: "2026-03-01T00:00:00Z", priority: 5, files: ["a/mod.blood"] }
+            OrderPrInput { pr_number: 20, created_at: "2026-03-01T00:00:00Z", priority: 5, files: ["b/mod.blood"] }
+        ]
+    }
+    let resp = order_train_queue(req)
+    if (!resp.ok) { return 1u8 }
+    if (resp.waves.len() != 1) { return 2u8 }
+    if (resp.deferred.len() != 0) { return 3u8 }
+    if (resp.selected.len() != 3) { return 4u8 }
+    if (resp.selected[0] != 10 || resp.selected[1] != 20 || resp.selected[2] != 30) { return 5u8 }
+    0u8
+}
+
+pub fn test_train_queue_arbitrate_expired_vs_active_boundary() -> u8 {
+    let req = ArbitrateRequest {
+        now: 100.0
+        active_leases: [
+            ActiveLease {
+                pr_number: 1
+                shard_id: "old"
+                lease_token: "t1"
+                expires_at: 99.9
+                owned_globs: ["x/**"]
+            }
+            ActiveLease {
+                pr_number: 2
+                shard_id: "live"
+                lease_token: "t2"
+                expires_at: 100.1
+                owned_globs: ["y/**"]
+            }
+        ]
+        requests: [
+            LeaseRequest {
+                pr_number: 1
+                shard_id: "new"
+                owned_globs: ["x/a.blood"]
+                priority: 1
+                handoff_from_token: ""
+            }
+            LeaseRequest {
+                pr_number: 2
+                shard_id: "other"
+                owned_globs: ["y/a.blood"]
+                priority: 1
+                handoff_from_token: ""
+            }
+        ]
+    }
+    let resp = arbitrate_leases(req)
+    if (!resp.ok || resp.decisions.len() != 2) { return 1u8 }
+    if (!resp.decisions[0].granted || resp.decisions[0].action != "reclaim_stale") { return 2u8 }
+    if (resp.decisions[1].granted || resp.decisions[1].reason != "already_leased") { return 3u8 }
+    0u8
+}

@@ -196,7 +196,10 @@ def test_easy_mode_presets_preserve_existing_peer_sniper(tmp_path: Path, preset:
         {"gearing_preset": preset, "config_scope": "repo"},
         repo_root=repo,
     )
-    expected_sniper = "gemini-helium-low" if preset == "auto_cruise" else custom_sniper
+    canonical_models = json.loads(
+        (Path(__file__).resolve().parents[1] / "fractalpus.config.json").read_text(encoding="utf-8")
+    )["models"]
+    expected_sniper = canonical_models["peer_sniper"] if preset == "auto_cruise" else custom_sniper
     assert spec["models"]["peer_sniper"] == expected_sniper
 
 

@@ -20,17 +20,6 @@ from fractalpus.skill_prefs.model_gearing_interview import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-EXPECTED_CANONICAL_PRESET: dict[str, str] = {
-    "l0": "gemini-4-neon-high",
-    "l1": "gemini-helium-medium",
-    "l2": "gemini-helium-low",
-    "l3": "gemini-helium-low",
-    "l3_subagent": "gemini-helium-low",
-    "worker": "gemini-helium-low",
-    "subagent": "gemini-helium-low",
-    "peer_sniper": "gemini-helium-low",
-}
-
 
 def _load_config_loader() -> Any:
     path = REPO_ROOT / "scripts" / "config_loader.py"
@@ -41,22 +30,42 @@ def _load_config_loader() -> Any:
     return mod
 
 
+def _expected_canonical_preset(cl: Any) -> dict[str, str]:
+    neon_high = cl.MODEL_SLUG_GEMINI_4_NEON_HIGH
+    helium_medium = cl.MODEL_SLUG_GEMINI_HELIUM_MEDIUM
+    helium_low = cl.MODEL_SLUG_GEMINI_HELIUM_LOW
+    return {
+        "l0": neon_high,
+        "l1": helium_medium,
+        "l2": helium_low,
+        "l3": helium_low,
+        "l3_subagent": helium_low,
+        "worker": helium_low,
+        "subagent": helium_low,
+        "peer_sniper": helium_low,
+    }
+
+
 def _make_context(tmp_path: Path) -> ProjectContext:
     return inspect_project_context(tmp_path)
 
 
 def test_default_config_matches_canonical_20_plan_preset() -> None:
+    cl = _load_config_loader()
+    expected_preset = _expected_canonical_preset(cl)
     cfg = json.loads((REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
     models = cfg["models"]
 
-    for tier, expected in EXPECTED_CANONICAL_PRESET.items():
+    for tier, expected in expected_preset.items():
         assert models[tier] == expected, f"Expected models.{tier}={expected!r}, got {models.get(tier)!r}"
 
-    assert "gemini-helium-low" in models["allowed_peer_sniper_models"]
-    assert models["allowed_peer_sniper_models"][0] == "gemini-helium-low"
+    helium_low = cl.MODEL_SLUG_GEMINI_HELIUM_LOW
+    assert helium_low in models["allowed_peer_sniper_models"]
+    assert models["allowed_peer_sniper_models"][0] == helium_low
 
 
 def test_interview_surfaces_canonical_preset_as_recommended_with_founder_quote(tmp_path: Path) -> None:
+    cl = _load_config_loader()
     plan = generate_model_gearing_interview(_make_context(tmp_path), repo_root=tmp_path)
     assert len(plan.rounds) >= 1
     gearing_q = next(q for q in plan.rounds[0].questions if q.key == "gearing_preset")
@@ -65,13 +74,14 @@ def test_interview_surfaces_canonical_preset_as_recommended_with_founder_quote(t
     assert first_option.startswith("(Recommended) auto_cruise")
     assert "$20" in first_option
     assert FOUNDER_GEARING_QUOTE in first_option
-    assert "gemini-4-neon-high" in first_option
-    assert "gemini-helium-medium" in first_option
-    assert "gemini-helium-low" in first_option
+    assert cl.MODEL_SLUG_GEMINI_4_NEON_HIGH in first_option
+    assert cl.MODEL_SLUG_GEMINI_HELIUM_MEDIUM in first_option
+    assert cl.MODEL_SLUG_GEMINI_HELIUM_LOW in first_option
 
 
 def test_config_loader_no_banned_violations_and_auto_cruise_matches_canonical(tmp_path: Path) -> None:
     cl = _load_config_loader()
+    expected_preset = _expected_canonical_preset(cl)
     cfg = cl.load_config(cwd=tmp_path, plugin_root=REPO_ROOT)
 
     for tier in MODEL_TIER_KEYS:
@@ -85,7 +95,7 @@ def test_config_loader_no_banned_violations_and_auto_cruise_matches_canonical(tm
         repo_root=tmp_path,
     )
     assert spec["preset"] == "auto_cruise"
-    for tier, expected in EXPECTED_CANONICAL_PRESET.items():
+    for tier, expected in expected_preset.items():
         assert spec["models"][tier] == expected, (
             f"auto_cruise drift on tier {tier!r}: expected {expected!r}, got {spec['models'].get(tier)!r}"
         )

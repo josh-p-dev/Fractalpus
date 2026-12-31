@@ -1,0 +1,9 @@
+namespace epoch_stamp_s0_tests
+
+test "test_cli_live_entrypoint_dispatch" {
+    let args: Vec<str> = ["--version"]
+    provide { std.sys.Host } {
+        let rc = epoch_stamp_s0.run_cli_args(args.view_of())
+        assert(rc == 0u8)
+    }
+}

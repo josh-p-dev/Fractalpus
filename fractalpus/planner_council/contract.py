@@ -837,9 +837,38 @@ def default_scope_state_path(repo_root: str | Path, work_id: str) -> Path:
     return Path(repo_root) / DEFAULT_CONTRACTS_REL_DIR / f"scope_{safe_id}.json"
 
 
+def _resolve_lock_timeout_seconds(timeout_seconds: float | None = None) -> float:
+    """Resolve lock timeout from caller arg, env var, or safe default (seconds)."""
+    if timeout_seconds is not None:
+        val = float(timeout_seconds)
+        if val <= 0:
+            raise ValueError(f"lock_timeout_seconds must be positive, got {timeout_seconds!r}")
+        return val
+    env_raw = os.environ.get("FRACTALPUS_PLAN_COUNCIL_LOCK_TIMEOUT_SECONDS", "").strip()
+    if env_raw:
+        try:
+            val = float(env_raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"FRACTALPUS_PLAN_COUNCIL_LOCK_TIMEOUT_SECONDS must be a positive float, got {env_raw!r}"
+            ) from exc
+        if val <= 0:
+            raise ValueError(
+                f"FRACTALPUS_PLAN_COUNCIL_LOCK_TIMEOUT_SECONDS must be a positive float, got {env_raw!r}"
+            )
+        return val
+    return 30.0
+
+
 @contextmanager
-def _interprocess_file_lock(lock_path: Path) -> Iterator[None]:
-    """Cross-platform pure-stdlib exclusive file lock (msvcrt on Windows, fcntl on POSIX)."""
+def _interprocess_file_lock(
+    lock_path: Path,
+    *,
+    timeout_seconds: float | None = None,
+) -> Iterator[None]:
+    """Cross-platform pure-stdlib exclusive file lock with bounded timeout (msvcrt/fcntl)."""
+    eff_timeout = _resolve_lock_timeout_seconds(timeout_seconds)
+    deadline = time.monotonic() + eff_timeout
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
     try:
@@ -849,9 +878,13 @@ def _interprocess_file_lock(lock_path: Path) -> Iterator[None]:
             while True:
                 try:
                     os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break
-                except OSError:
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"interprocess_file_lock_timeout:{lock_path}:timeout_seconds={eff_timeout}"
+                        ) from exc
                     time.sleep(0.01)
             try:
                 yield
@@ -864,7 +897,16 @@ def _interprocess_file_lock(lock_path: Path) -> Iterator[None]:
         else:
             import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"interprocess_file_lock_timeout:{lock_path}:timeout_seconds={eff_timeout}"
+                        ) from exc
+                    time.sleep(0.01)
             try:
                 yield
             finally:
@@ -889,6 +931,7 @@ def record_and_check_scope_touch(
     current_base_sha: str | None = None,
     now_utc: datetime | str | None = None,
     max_fast_path_files: int | None = None,
+    lock_timeout_seconds: float | None = None,
 ) -> ScopeTouchResult:
     """Atomically record cumulative touched paths under lock and enforce PlanContractV1."""
     root = Path(repo_root)
@@ -896,7 +939,7 @@ def record_and_check_scope_touch(
     state_path = default_scope_state_path(root, safe_id)
     lock_path = state_path.with_suffix(".lock")
 
-    with _interprocess_file_lock(lock_path):
+    with _interprocess_file_lock(lock_path, timeout_seconds=lock_timeout_seconds):
         existing_paths: set[str] = set()
         if state_path.is_file():
             try:

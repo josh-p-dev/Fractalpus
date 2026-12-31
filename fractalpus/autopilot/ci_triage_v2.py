@@ -295,9 +295,10 @@ def extract_suspect_files(
 
     if max_files is None:
         return unique_files, 0
-    limit = max(0, int(max_files))
-    bounded = unique_files[:limit]
-    truncated_count = max(0, len(unique_files) - limit)
+    if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 0:
+        raise ValueError(f"max_files must be a non-negative int or None, got {max_files!r}")
+    bounded = unique_files[:max_files]
+    truncated_count = max(0, len(unique_files) - max_files)
     return bounded, truncated_count
 
 
@@ -348,9 +349,8 @@ def compute_mttg_metrics(
         if isinstance(raw_ttg, bool) or not isinstance(raw_ttg, (int, float)):
             continue
         ttg = float(raw_ttg)
-        if not math.isfinite(ttg):
+        if not math.isfinite(ttg) or ttg < 0.0:
             continue
-        ttg = max(0.0, ttg)
         all_durations.append(ttg)
         category = str(entry.get("deterministic_category") or "test_regression")
         by_cat_durations.setdefault(category, []).append(ttg)
@@ -415,9 +415,13 @@ def _extract_jev_family_choice(answer: Any) -> str | None:
             pick = entry["answer"]
         elif isinstance(entry.get("probabilities"), Mapping) and entry["probabilities"]:
             numeric_probs = [
-                (str(k), float(v))
+                (str(k).strip(), float(v))
                 for k, v in entry["probabilities"].items()
-                if isinstance(v, (int, float)) and not isinstance(v, bool)
+                if isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(float(v))
+                and float(v) >= 0.0
+                and str(k).strip() in FAILURE_FAMILIES
             ]
             if numeric_probs:
                 pick = max(numeric_probs, key=lambda kv: kv[1])[0]
@@ -863,6 +867,33 @@ class CITriageSniperV2:
     clock: Callable[[], float] = _now_ts
 
     def __post_init__(self) -> None:
+        if isinstance(self.interval, bool) or not isinstance(self.interval, int) or self.interval <= 0:
+            raise ValueError(f"interval must be a positive int, got {self.interval!r}")
+        if (
+            isinstance(self.log_tail_chars, bool)
+            or not isinstance(self.log_tail_chars, int)
+            or self.log_tail_chars <= 0
+        ):
+            raise ValueError(f"log_tail_chars must be a positive int, got {self.log_tail_chars!r}")
+        if (
+            isinstance(self.deadline_sec, bool)
+            or not isinstance(self.deadline_sec, (int, float))
+            or not math.isfinite(float(self.deadline_sec))
+            or float(self.deadline_sec) <= 0.0
+        ):
+            raise ValueError(f"deadline_sec must be a positive finite float, got {self.deadline_sec!r}")
+        if (
+            isinstance(self.billing_alert_cooldown_sec, bool)
+            or not isinstance(self.billing_alert_cooldown_sec, (int, float))
+            or not math.isfinite(float(self.billing_alert_cooldown_sec))
+            or float(self.billing_alert_cooldown_sec) < 0.0
+        ):
+            raise ValueError(
+                "billing_alert_cooldown_sec must be a non-negative finite float, "
+                f"got {self.billing_alert_cooldown_sec!r}"
+            )
+        self.deadline_sec = float(self.deadline_sec)
+        self.billing_alert_cooldown_sec = float(self.billing_alert_cooldown_sec)
         self.repo_root = Path(self.repo_root).resolve()
         if self.state_path is None:
             self.state_path = self.repo_root / ".ops" / "autopilot" / "ci_triage_state.json"
@@ -1182,9 +1213,15 @@ class CITriageSniperV2:
         assert self.subprocess_runner is not None
 
         t0 = time.monotonic()
-        effective_deadline = max(
-            0.05, float(self.deadline_sec if deadline_sec is None else deadline_sec)
-        )
+        raw_deadline = self.deadline_sec if deadline_sec is None else deadline_sec
+        if (
+            isinstance(raw_deadline, bool)
+            or not isinstance(raw_deadline, (int, float))
+            or not math.isfinite(float(raw_deadline))
+            or float(raw_deadline) <= 0.0
+        ):
+            raise ValueError(f"deadline_sec must be a positive finite float, got {raw_deadline!r}")
+        effective_deadline = max(0.05, float(raw_deadline))
         deadline_mono = t0 + effective_deadline
         reserve = min(1.5, effective_deadline * 0.25)
 
@@ -1377,10 +1414,12 @@ class CITriageSniperV2:
             ):
                 alert_key = "infra_billing_or_quota"
                 prev_alert = infra_alerts.get(alert_key)
+                raw_prev_ts = prev_alert.get("last_alert_ts") if isinstance(prev_alert, dict) else None
                 prev_ts = (
-                    float(prev_alert.get("last_alert_ts", 0.0))
-                    if isinstance(prev_alert, dict)
-                    and isinstance(prev_alert.get("last_alert_ts"), (int, float))
+                    float(raw_prev_ts)
+                    if not isinstance(raw_prev_ts, bool)
+                    and isinstance(raw_prev_ts, (int, float))
+                    and math.isfinite(float(raw_prev_ts))
                     else None
                 )
                 cooldown = max(0.0, float(self.billing_alert_cooldown_sec))
@@ -1620,7 +1659,14 @@ class CITriageSniperV2:
                     resolved_head_sha = str(pr_info["head_sha"])
 
             if resolution is not None:
-                first_failed_ts = float(incident.get("first_failed_ts", now))
+                raw_first_ts = incident.get("first_failed_ts")
+                first_failed_ts = (
+                    float(raw_first_ts)
+                    if not isinstance(raw_first_ts, bool)
+                    and isinstance(raw_first_ts, (int, float))
+                    and math.isfinite(float(raw_first_ts))
+                    else float(now)
+                )
                 ttg = max(0.0, float(now) - first_failed_ts)
                 resolved_entry = {
                     "pr_number": incident.get("pr_number"),

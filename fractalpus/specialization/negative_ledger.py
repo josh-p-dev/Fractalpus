@@ -9,14 +9,17 @@ Pure Python 3.10+ stdlib module with zero external dependencies.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import unicodedata
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import hashlib
-import hmac
-import json
-import os
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +59,63 @@ def _parse_arm_key_fallback(arm_id: str) -> tuple[str, str, str]:
     return (str(arm_id).strip(), "unscoped", "unscoped")
 
 
+def normalize_demotion_key(key: str) -> str:
+    """Normalize a demotion key for deterministic cross-shift deduplication."""
+    nfkc = unicodedata.normalize("NFKC", str(key))
+    cleaned = "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
+    cleaned = re.sub(r"\s*\|\s*", "|", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned.strip().lower()
+
+
+def _validate_finite_float(name: str, value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite float, got bool")  # noqa: TRY004
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite float, got {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be finite, got {parsed!r}")
+    return parsed
+
+
+def _validate_non_empty_reason(reason: Any) -> str:
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("reason must be a non-empty string")
+    return reason.strip()
+
+
+def _parse_utc_timestamp(value: datetime | str) -> datetime:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def is_entry_expired(
+    entry: NegativeLedgerEntryV1 | Mapping[str, Any],
+    *,
+    now_utc: datetime | str | None = None,
+) -> bool:
+    """Return True if an entry has an ``expires_at_utc`` at or before ``now_utc``."""
+    raw_exp = (
+        entry.expires_at_utc
+        if isinstance(entry, NegativeLedgerEntryV1)
+        else entry.get("expires_at_utc")
+        if isinstance(entry, Mapping)
+        else None
+    )
+    if raw_exp is None or not str(raw_exp).strip():
+        return False
+    expires_dt = _parse_utc_timestamp(str(raw_exp))
+    now_dt = _parse_utc_timestamp(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    return now_dt >= expires_dt
+
+
 @dataclass(frozen=True)
 class NegativeLedgerEntryV1:
     """Tamper-evident ledger record for a Placebo-beaten arm demotion."""
@@ -80,9 +140,10 @@ class NegativeLedgerEntryV1:
     previous_status: str = "ACTIVE"
     new_status: str = "ELIMINATED"
     schema_version: str = NEGATIVE_LEDGER_SCHEMA_VERSION
+    expires_at_utc: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "arm_id": self.arm_id,
             "previous_status": self.previous_status,
@@ -104,6 +165,9 @@ class NegativeLedgerEntryV1:
             "ts_utc": self.ts_utc,
             "receipt_sha256": self.receipt_sha256,
         }
+        if self.expires_at_utc is not None:
+            out["expires_at_utc"] = self.expires_at_utc
+        return out
 
     @classmethod
     def create(
@@ -128,7 +192,13 @@ class NegativeLedgerEntryV1:
         new_status: str = "ELIMINATED",
         ts_utc: str | None = None,
         schema_version: str = NEGATIVE_LEDGER_SCHEMA_VERSION,
+        expires_at_utc: str | None = None,
     ) -> NegativeLedgerEntryV1:
+        clean_reason = _validate_non_empty_reason(reason)
+        f_arm_mean = _validate_finite_float("arm_mean", arm_mean)
+        f_arm_width = _validate_finite_float("arm_width", arm_width)
+        f_leader_mean = _validate_finite_float("leader_mean", leader_mean)
+        f_leader_width = _validate_finite_float("leader_width", leader_width)
         parsed_pair, parsed_slot, parsed_fam = _parse_arm_key_fallback(arm_id)
         pair_id = persona_pair_id or parsed_pair
         slot = position_slot or parsed_slot
@@ -141,31 +211,33 @@ class NegativeLedgerEntryV1:
             "previous_status": str(previous_status),
             "new_status": str(new_status),
             "leader_arm_id": str(leader_arm_id),
-            "arm_mean": round(float(arm_mean), 6),
+            "arm_mean": round(f_arm_mean, 6),
             "arm_n": int(arm_n),
-            "arm_width": round(float(arm_width), 6),
-            "leader_mean": round(float(leader_mean), 6),
+            "arm_width": round(f_arm_width, 6),
+            "leader_mean": round(f_leader_mean, 6),
             "leader_n": int(leader_n),
-            "leader_width": round(float(leader_width), 6),
+            "leader_width": round(f_leader_width, 6),
             "beaten_by_placebo": bool(beaten_by_placebo),
             "placebo_arm_id": str(placebo_arm_id) if placebo_arm_id is not None else None,
             "persona_pair_id": str(pair_id),
             "position_slot": str(slot),
             "task_family": str(fam),
             "demotion_key": resolved_key,
-            "reason": str(reason),
+            "reason": clean_reason,
             "ts_utc": ts,
         }
+        if expires_at_utc is not None:
+            body["expires_at_utc"] = str(expires_at_utc)
         digest = _canonical_sha256(body)
         return cls(
             arm_id=str(arm_id),
             leader_arm_id=str(leader_arm_id),
-            arm_mean=float(arm_mean),
+            arm_mean=f_arm_mean,
             arm_n=int(arm_n),
-            arm_width=float(arm_width),
-            leader_mean=float(leader_mean),
+            arm_width=f_arm_width,
+            leader_mean=f_leader_mean,
             leader_n=int(leader_n),
-            leader_width=float(leader_width),
+            leader_width=f_leader_width,
             beaten_by_placebo=bool(beaten_by_placebo),
             placebo_arm_id=str(placebo_arm_id) if placebo_arm_id is not None else None,
             persona_pair_id=str(pair_id),
@@ -174,10 +246,11 @@ class NegativeLedgerEntryV1:
             ts_utc=ts,
             receipt_sha256=digest,
             demotion_key=resolved_key,
-            reason=str(reason),
+            reason=clean_reason,
             previous_status=str(previous_status),
             new_status=str(new_status),
             schema_version=schema_version,
+            expires_at_utc=str(expires_at_utc) if expires_at_utc is not None else None,
         )
 
     @classmethod
@@ -188,6 +261,8 @@ class NegativeLedgerEntryV1:
         placebo_arm_id = str(placebo_raw) if placebo_raw is not None else None
         new_status = str(data.get("new_status", "ELIMINATED"))
         demotion_key = str(data.get("demotion_key") or "")
+        raw_exp = data.get("expires_at_utc")
+        expires_at_utc = str(raw_exp) if raw_exp is not None else None
         return cls(
             arm_id=arm_id,
             leader_arm_id=leader_arm_id,
@@ -209,6 +284,7 @@ class NegativeLedgerEntryV1:
             previous_status=str(data.get("previous_status", "ACTIVE")),
             new_status=new_status,
             schema_version=str(data.get("schema_version", NEGATIVE_LEDGER_SCHEMA_VERSION)),
+            expires_at_utc=expires_at_utc,
         )
 
 
@@ -251,6 +327,15 @@ def verify_negative_ledger_entry(entry: NegativeLedgerEntryV1 | Mapping[str, Any
         return False
     if not str(payload.get("arm_id") or "").strip() or not str(payload.get("leader_arm_id") or "").strip():
         return False
+    if schema == NEGATIVE_LEDGER_SCHEMA_VERSION:
+        raw_reason = payload.get("reason")
+        if not isinstance(raw_reason, str) or not raw_reason.strip():
+            return False
+    for float_field in ("arm_mean", "arm_width", "leader_mean", "leader_width"):
+        try:
+            _validate_finite_float(float_field, payload[float_field])
+        except ValueError:
+            return False
 
     recorded = payload.pop("receipt_sha256", None)
     if not isinstance(recorded, str) or not recorded:
@@ -325,6 +410,7 @@ def append_placebo_demotion(
     task_family: str = "",
     demotion_key: str = "",
     ts_utc: str | None = None,
+    expires_at_utc: str | None = None,
 ) -> NegativeLedgerEntryV1:
     """Append a Placebo-beaten demotion to the negative ledger idempotently."""
     target = Path(path) if path is not None else Path(DEFAULT_NEGATIVE_LEDGER_REL)
@@ -367,12 +453,12 @@ def append_placebo_demotion(
                 entry = NegativeLedgerEntryV1.create(
                     arm_id=r_arm_id,
                     leader_arm_id=r_leader,
-                    arm_mean=float(raw_map.get("arm_mean", arm_mean)),
+                    arm_mean=_validate_finite_float("arm_mean", raw_map.get("arm_mean", arm_mean)),
                     arm_n=int(raw_map.get("arm_n", arm_n)),
-                    arm_width=float(raw_map.get("arm_width", arm_width)),
-                    leader_mean=float(raw_map.get("leader_mean", leader_mean)),
+                    arm_width=_validate_finite_float("arm_width", raw_map.get("arm_width", arm_width)),
+                    leader_mean=_validate_finite_float("leader_mean", raw_map.get("leader_mean", leader_mean)),
                     leader_n=int(raw_map.get("leader_n", leader_n)),
-                    leader_width=float(raw_map.get("leader_width", leader_width)),
+                    leader_width=_validate_finite_float("leader_width", raw_map.get("leader_width", leader_width)),
                     beaten_by_placebo=bool(raw_map.get("beaten_by_placebo", beaten_by_placebo)),
                     placebo_arm_id=r_placebo,
                     persona_pair_id=str(raw_map.get("persona_pair_id") or persona_pair_id),
@@ -383,17 +469,22 @@ def append_placebo_demotion(
                     previous_status=str(raw_map.get("previous_status", "ACTIVE")),
                     new_status=r_new_status,
                     ts_utc=str(raw_map["ts_utc"]) if raw_map.get("ts_utc") else ts_utc,
+                    expires_at_utc=(
+                        str(raw_map["expires_at_utc"])
+                        if raw_map.get("expires_at_utc") is not None
+                        else expires_at_utc
+                    ),
                 )
     else:
         entry = NegativeLedgerEntryV1.create(
             arm_id=arm_id,
             leader_arm_id=leader_arm_id,
-            arm_mean=arm_mean,
+            arm_mean=_validate_finite_float("arm_mean", arm_mean),
             arm_n=arm_n,
-            arm_width=arm_width,
-            leader_mean=leader_mean,
+            arm_width=_validate_finite_float("arm_width", arm_width),
+            leader_mean=_validate_finite_float("leader_mean", leader_mean),
             leader_n=leader_n,
-            leader_width=leader_width,
+            leader_width=_validate_finite_float("leader_width", leader_width),
             beaten_by_placebo=beaten_by_placebo,
             placebo_arm_id=placebo_arm_id,
             persona_pair_id=persona_pair_id,
@@ -402,6 +493,7 @@ def append_placebo_demotion(
             demotion_key=demotion_key,
             reason=reason,
             ts_utc=ts_utc,
+            expires_at_utc=expires_at_utc,
         )
 
     canonical_key = (
@@ -452,7 +544,9 @@ def append_placebo_demotion(
                     ex_sha = existing.get("receipt_sha256")
                     ex_key = existing.get("demotion_key")
                     if (ex_sha and ex_sha == entry.receipt_sha256) or (
-                        ex_key and ex_key == entry.demotion_key
+                        ex_key
+                        and normalize_demotion_key(str(ex_key))
+                        == normalize_demotion_key(entry.demotion_key)
                     ):
                         return NegativeLedgerEntryV1.from_dict(existing)
 
@@ -470,6 +564,8 @@ __all__ = [
     "NEGATIVE_LEDGER_SCHEMA_VERSION",
     "NegativeLedgerEntryV1",
     "append_placebo_demotion",
+    "is_entry_expired",
     "load_negative_ledger",
+    "normalize_demotion_key",
     "verify_negative_ledger_entry",
 ]

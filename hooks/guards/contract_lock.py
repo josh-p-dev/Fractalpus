@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from datetime import datetime, timezone
@@ -11,16 +10,13 @@ from typing import Any
 
 from . import GuardContext, register_guard
 from ._paths import (
-    _candidate_paths,
     _norm_path_key,
     _path_is_within,
     _resolve_target_path,
     _strip_extended_length_prefix,
 )
 from ._responses import _build_contract_lock_deny_message
-from ._topology import _normalize_level
 from .lease_escalation import _deny_with_lease_escalation
-
 
 _SHA256_LINE_RE = re.compile(r"^[0-9a-fA-F]{64}[ \t]+\*?(.+?)\s*$")
 
@@ -74,6 +70,14 @@ def _find_contract_manifests(targets: list[Path], ws_root: Path | None) -> list[
     return found
 
 
+def _normalize_contract_rel(raw: str) -> str:
+    """Normalize a contract path across OS separators while preserving leading dotfiles."""
+    s = _strip_extended_length_prefix(raw).replace("\\", "/").strip()
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+
+
 def _parse_contract_sha256(manifest_path: Path, ws_root: Path | None) -> dict[str, tuple[str, Path]]:
     """Parse `<64-hex>  <relpath>` / `<64-hex> *<relpath>` entries into `{norm_key: (display_rel, manifest_path)}`."""
     pinned: dict[str, tuple[str, Path]] = {}
@@ -96,7 +100,7 @@ def _parse_contract_sha256(manifest_path: Path, ws_root: Path | None) -> dict[st
         m = _SHA256_LINE_RE.match(line)
         if not m:
             continue
-        raw_rel = _strip_extended_length_prefix(m.group(1)).strip()
+        raw_rel = _normalize_contract_rel(m.group(1))
         if not raw_rel:
             continue
         rel_path = Path(raw_rel)
@@ -104,7 +108,7 @@ def _parse_contract_sha256(manifest_path: Path, ws_root: Path | None) -> dict[st
             resolved = rel_path.resolve(strict=False) if rel_path.is_absolute() else (base_dir / rel_path).resolve(strict=False)
         except (OSError, ValueError):
             continue
-        display = raw_rel.lstrip("./")
+        display = raw_rel
         pinned[_norm_path_key(resolved)] = (display, manifest_path)
         if is_root_ops and not rel_path.is_absolute() and not display.lower().startswith(".ops/"):
             alt = (manifest_dir / rel_path).resolve(strict=False)
@@ -123,7 +127,7 @@ def _parse_utc_iso_expiry(raw: Any) -> datetime | None:
     text = raw.strip()
     if not text:
         return None
-    if text.endswith("Z") or text.endswith("z"):
+    if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(text)
@@ -160,11 +164,11 @@ def _token_matches_target(
                 candidates.append(item.strip())
     if not candidates:
         return False
-    disp_norm = _strip_extended_length_prefix(display_rel).strip().lstrip("./").lower()
+    disp_norm = _normalize_contract_rel(display_rel).lower()
     for raw in candidates:
         if raw == "*":
             return True
-        raw_norm = _strip_extended_length_prefix(raw).strip().lstrip("./").lower()
+        raw_norm = _normalize_contract_rel(raw).lower()
         if raw_norm == disp_norm:
             return True
         resolved = _resolve_target_path(raw, ws_root)
@@ -256,7 +260,7 @@ def _check_contract_lock(
 
     for t_key, display_rel, mf_path in matches:
         unlocked = False
-        detail = "corrupt unlock JSON" if saw_corrupt else ""
+        detail = "corrupt unlock JSON" if saw_corrupt else "no matching unlock token for target"
         for tok in tokens:
             if not _token_matches_target(tok, t_key, display_rel, ws_root):
                 continue

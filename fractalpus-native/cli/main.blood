@@ -339,6 +339,13 @@ priv fn smoke_pheromone_decay_s0() -> bool needs {} {
     }
 }
 
+priv fn smoke_freshness_decay_s0() -> bool needs {} {
+    provide { std.sys.Stdio.Capture } {
+        let code = freshness_decay_s0.run_cli_args(["health"])
+        code == 0u8
+    }
+}
+
 priv fn smoke_lease_reap_s0() -> bool needs {} {
     provide { std.sys.Stdio.Capture } {
         let code = lease_reap_s0.run_cli_args(["--version"])
@@ -592,6 +599,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, RawSys, std.sys.C
     if smoke_git_lock_probe_s0() { passed_crates.push("git_lock_probe_s0") }
     if smoke_bus_envelope_lint_s0() { passed_crates.push("bus_envelope_lint_s0") }
     if smoke_pheromone_decay_s0() { passed_crates.push("pheromone_decay_s0") }
+    if smoke_freshness_decay_s0() { passed_crates.push("freshness_decay_s0") }
     if smoke_lease_reap_s0() { passed_crates.push("lease_reap_s0") }
     if smoke_sniper_scope_s0() { passed_crates.push("sniper_scope_s0") }
     if smoke_wal_dedup_s0() { passed_crates.push("wal_dedup_s0") }
@@ -738,6 +746,7 @@ priv fn run_cli(args: [str]) -> u8 needs { AuditedCrypto, RawSys, std.sys.Clock,
         "git-lock-probe-s0" | "git_lock_probe_s0" => git_lock_probe_s0.run_cli_args(tail.view_of()),
         "bus-envelope-lint-s0" | "bus_envelope_lint_s0" => bus_envelope_lint_s0.run_cli_args(tail.view_of()),
         "pheromone-decay-s0" | "pheromone_decay_s0" => pheromone_decay_s0.run_cli_args(tail.view_of()),
+        "freshness-decay-s0" | "freshness_decay_s0" => freshness_decay_s0.run_cli_args(tail.view_of()),
         "lease-reap-s0" | "lease_reap_s0" => lease_reap_s0.run_cli_args(tail.view_of()),
         "sniper-scope-s0" | "sniper_scope_s0" => sniper_scope_s0.run_cli_args(tail.view_of()),
         "wal-dedup-s0" | "wal_dedup_s0" => wal_dedup_s0.run_cli_args(tail.view_of()),

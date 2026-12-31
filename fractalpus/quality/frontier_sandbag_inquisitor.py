@@ -32,6 +32,7 @@ from fractalpus.budget.ledger import OPENROUTER_DEEPSEEK_V41_1214_MODEL
 from fractalpus.intel.openrouter_client import redact_egress_text, resolve_openrouter_key
 from fractalpus.sovereign.ephemeral_mind import EphemeralMindSpec, IndividualCartridge
 from fractalpus.sovereign.hyper_squad_runner import HyperSquadRunner
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "ASTRA_MAX_PASSES_PER_AUDIT",
@@ -991,6 +992,7 @@ def run_frontier_astra_escalation(
                 text=True,
                 timeout=timeout_seconds + 30,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
         except Exception as exc:
             return {

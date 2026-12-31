@@ -8,6 +8,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 from .constants import (
     _ALL_PR_LINT_CONFIGS,
     _ALL_PR_PROTECTED_GATES,
@@ -39,6 +41,7 @@ def _git_show(root: Path, ref: str, relpath: str) -> str | None:
         text=True,
         encoding="utf-8",
         errors="replace",
+        **windows_silent_subprocess_kwargs(),
     )
     return proc.stdout if proc.returncode == 0 else None
 
@@ -69,7 +72,15 @@ def _parse_git_range(git_range: str) -> tuple[str, str | None]:
 
 def _run_git_diff(root: Path, git_range: str, paths: Sequence[str]) -> str:
     cmd = ["git", "-C", str(root), "-c", "core.quotepath=false", "diff", git_range, "--", *paths]
-    return subprocess.run(cmd, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    return subprocess.run(
+        cmd,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **windows_silent_subprocess_kwargs(),
+    ).stdout
 
 
 def _check_git_status_entry(
@@ -468,6 +479,7 @@ def check_all_pr_policy_diff(
         text=True,
         encoding="utf-8",
         errors="replace",
+        **windows_silent_subprocess_kwargs(),
     )
     if ns_proc.returncode != 0:
         raise RuntimeError(f"git diff --name-status failed: {ns_proc.stderr.strip()}")
@@ -596,6 +608,7 @@ def check_git_diff_immutable(
         text=True,
         encoding="utf-8",
         errors="replace",
+        **windows_silent_subprocess_kwargs(),
     )
     if ns_proc.returncode != 0:
         raise RuntimeError(f"git diff --name-status failed: {ns_proc.stderr.strip()}")

@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 GENESIS_HASH = "0" * 64
 DEFAULT_SIGNING_KEY = b"fractalpus-hermetic-release-sim-key-v1"
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
@@ -242,6 +244,7 @@ def _run_git(repo_dir: Path, args: list[str], timeout: int = 15) -> str:
             text=True,
             timeout=timeout,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         raise ReleaseSimError(f"git {' '.join(args)} failed (fail-closed): {exc}") from exc

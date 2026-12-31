@@ -29,6 +29,7 @@ from fractalpus.smartscripts.s2_providers.base import (
     kill_process_tree,
     redact_egress_text,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _SAFE_ENV_KEYS: tuple[str, ...] = (
     "PATH",
@@ -219,6 +220,8 @@ class CustomCliS2Provider(MultimodalS2Provider):
 
             proc: subprocess.Popen[str] | None = None
             try:
+                iso_kwargs = isolated_subprocess_popen_kwargs()
+                iso_flags = int(iso_kwargs.pop("creationflags", 0) or 0)
                 proc = subprocess.Popen(
                     argv,
                     stdout=subprocess.PIPE,
@@ -227,7 +230,8 @@ class CustomCliS2Provider(MultimodalS2Provider):
                     shell=False,
                     env=env,
                     cwd=str(cwd) if cwd is not None else None,
-                    **isolated_subprocess_popen_kwargs(),
+                    **iso_kwargs,
+                    **windows_silent_subprocess_kwargs(iso_flags),
                 )
                 stdout, stderr = proc.communicate(timeout=timeout_s)
             except subprocess.TimeoutExpired as exc:

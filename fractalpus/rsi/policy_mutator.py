@@ -27,6 +27,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 try:
     from fractalpus.causal_replay import DoublyRobustOPE, LoggedTrace
 except ImportError:
@@ -1297,6 +1299,7 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
                 stderr=subprocess.DEVNULL,
                 check=False,
                 timeout=5.0,
+                **windows_silent_subprocess_kwargs(),
             )
         else:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
@@ -1416,9 +1419,11 @@ def _exec_isolated_runner(
     else:
         popen_kwargs["start_new_session"] = True
 
+    existing_flags = int(popen_kwargs.pop("creationflags", 0) or 0)
     proc = subprocess.Popen(
         [sys.executable, "-I", "-c", runner_code],
         **popen_kwargs,
+        **windows_silent_subprocess_kwargs(existing_flags),
     )
     try:
         stdout, stderr = proc.communicate(input=payload, timeout=timeout_s)

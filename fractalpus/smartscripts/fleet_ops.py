@@ -188,8 +188,8 @@ def _run_cmd(
             run_kwargs["env"] = dict(env)
         elif any("anti_theater_guard.py" in str(a) for a in argv):
             run_kwargs["env"] = {**os.environ, "PYTHONPATH": ""}
-        run_kwargs.update(windows_silent_subprocess_kwargs(creationflags=int(run_kwargs.pop("creationflags", 0) or 0)))
-        proc = subprocess.run(argv, **run_kwargs)
+        existing_flags = int(run_kwargs.pop("creationflags", 0) or 0)
+        proc = subprocess.run(argv, **run_kwargs, **windows_silent_subprocess_kwargs(existing_flags))
         return int(proc.returncode), proc.stdout, proc.stderr
     except FileNotFoundError as exc:
         return 127, "", f"command not found: {exc}"

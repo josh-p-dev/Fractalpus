@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.release_train.receipts import _atomic_write_json
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 DEFAULT_OUTPUT_DIR = Path(".ops") / "receipts" / "end_user_proof"
 SCHEMA_VERSION = "1.0"
@@ -326,6 +327,7 @@ def _run_command(
                 text=True,
                 timeout=timeout_seconds,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
         returncode = int(getattr(proc, "returncode", 1))
         stdout = str(getattr(proc, "stdout", "") or "")

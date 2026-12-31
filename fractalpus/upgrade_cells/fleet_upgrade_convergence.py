@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import fractalpus
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "fleet_upgrade_convergence.v1"
 
@@ -250,6 +251,7 @@ def audit_repo_convergence(
                     text=True,
                     timeout=30,
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 returncode = proc.returncode
                 stdout = proc.stdout or ""

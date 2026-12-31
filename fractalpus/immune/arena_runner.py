@@ -41,6 +41,7 @@ from fractalpus.rsi.immutable_rails import (
     check_path_immutable,
     run_self_check,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _ORGAN_ID = "fractalpus.immune.arena_runner"
 _CONSUMER_ID = "fractalpus.immune.verdict_consumer"
@@ -229,6 +230,7 @@ def _run_argv_detailed(
             shell=False,
             check=False,
             timeout=timeout_s,
+            **windows_silent_subprocess_kwargs(),
         )
         elapsed_ms = round((time.monotonic() - start) * 1000.0, 2)
         out = _to_excerpt(proc.stdout)
@@ -272,6 +274,7 @@ def _clone_isolated_sandbox(repo_root: Path, dest: Path) -> None:
         text=True,
         check=False,
         timeout=60,
+        **windows_silent_subprocess_kwargs(),
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git clone failed (exit {proc.returncode}): {proc.stderr.strip()}")
@@ -645,6 +648,7 @@ def _git_stdout_text(arm_path: Path, args: Sequence[str]) -> tuple[int, str]:
         errors="replace",
         check=False,
         timeout=15,
+        **windows_silent_subprocess_kwargs(),
     )
     return proc.returncode, proc.stdout
 

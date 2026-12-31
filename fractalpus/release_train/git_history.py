@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 _CONVENTIONAL_RE = re.compile(
     r"^(?P<type>[a-zA-Z][a-zA-Z0-9_-]*)(?:\((?P<scope>[^)]+)\))?(?P<bang>!)?: (?P<desc>.+)$"
 )
@@ -122,6 +124,7 @@ def _run_git(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[st
         encoding="utf-8",
         errors="replace",
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
 
 

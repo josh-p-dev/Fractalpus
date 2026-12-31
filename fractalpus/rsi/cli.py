@@ -23,6 +23,8 @@ import sys
 from typing import Any, Mapping, Sequence
 import uuid
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 EXIT_OK = 0
 EXIT_FAILURE = 1
 EXIT_BAD_ARGS = 2
@@ -376,6 +378,7 @@ def _load_before_text(repo_root: Path, relpath: str) -> str | None:
             text=True,
             encoding="utf-8",
             errors="replace",
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode == 0:
             return proc.stdout

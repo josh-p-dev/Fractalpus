@@ -9,6 +9,8 @@ import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 SUPPORTED_STACKS: tuple[str, ...] = ("python", "typescript", "rust")
 
 GIT_ENV_STRIP_KEYS: tuple[str, ...] = (
@@ -256,6 +258,7 @@ def verify_git_toplevel_inside(
         check=True,
         capture_output=True,
         text=True,
+        **windows_silent_subprocess_kwargs(),
     )
     raw = result.stdout.strip()
     if not raw:
@@ -280,6 +283,7 @@ def _run_git(
         check=True,
         capture_output=True,
         text=True,
+        **windows_silent_subprocess_kwargs(),
     )
 
 

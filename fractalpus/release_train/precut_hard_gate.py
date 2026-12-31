@@ -41,6 +41,7 @@ from fractalpus.release_train.packaging_parity_auditor import (
     audit_packaging_parity,
     resolve_release_verify_s0_binary,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.wheel_import_bridge import audit_clean_room_imports
 
 SCHEMA_VERSION = "1.0"
@@ -201,6 +202,7 @@ def verify_precut_invariants_s0(
                     errors="replace",
                     timeout=30,
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 if proc.returncode == 0:
                     parsed = json.loads((proc.stdout or "").strip())

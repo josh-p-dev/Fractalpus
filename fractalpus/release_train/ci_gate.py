@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 from .git_history import get_head_sha, resolve_github_repo
 
 
@@ -73,6 +75,7 @@ def check_ci_status(
             encoding="utf-8",
             errors="replace",
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except OSError as exc:
         return CIStatus(

@@ -32,6 +32,8 @@ from typing import Any
 
 import tomllib
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 SCHEMA_VERSION = "1.0"
 SUPPORTED_PROFILES: frozenset[str] = frozenset({"windows", "linux", "macos"})
 VALID_VERIFICATION_TIERS: frozenset[str] = frozenset({"unit_verified", "live_verified"})
@@ -671,6 +673,7 @@ def verify_sterile_subprocess_import(
                 text=True,
                 timeout=timeout_seconds,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
         except subprocess.TimeoutExpired as exc:
             return {

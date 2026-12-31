@@ -12,7 +12,10 @@ import tempfile
 import time
 from typing import Any
 
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.subprocess_utils import (
+    resolve_windowless_fractalpus_cli_cmd,
+    windows_silent_subprocess_kwargs,
+)
 
 DEFAULT_COOLDOWN_SECONDS: float = 900.0
 DEFAULT_STATE_REL_PATH: Path = Path(".ops") / "proprioception_state.json"
@@ -276,7 +279,9 @@ def _default_transport(
     except Exception as inbox_exc:
         try:
             proc = subprocess.run(
-                ["fractalpus", "bus", "send", cid, "--msg", message],
+                resolve_windowless_fractalpus_cli_cmd(
+                    ["fractalpus", "bus", "send", cid, "--msg", message]
+                ),
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -307,7 +312,7 @@ def _default_tidy_runner() -> dict[str, Any]:
     cmd = ["fractalpus", "bus", "tidy"]
     try:
         proc = subprocess.run(
-            cmd,
+            resolve_windowless_fractalpus_cli_cmd(cmd),
             capture_output=True,
             text=True,
             timeout=60,

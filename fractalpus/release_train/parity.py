@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 
 @dataclass(frozen=True)
 class ParityResult:
@@ -78,6 +80,7 @@ def run_parity_check(
         encoding="utf-8",
         errors="replace",
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
 
     parsed: dict[str, Any] = {}

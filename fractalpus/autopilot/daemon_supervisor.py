@@ -69,7 +69,12 @@ from fractalpus.plugin_recovery import (
     plugin_lock,
     quarantine_and_restore,
 )
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.subprocess_utils import (
+    WIN32_CREATE_NEW_CONSOLE,
+    WIN32_CREATE_NO_WINDOW,
+    windows_pythonw_executable,
+    windows_silent_subprocess_kwargs,
+)
 from fractalpus.upgrade_cells.fleet_upgrade_convergence import (
     verify_fleet_convergence,
 )
@@ -175,6 +180,81 @@ ASYNC_BACKGROUND_SUBSYSTEMS: frozenset[str] = frozenset(
         "smartscript_crystallizer",
     }
 )
+
+
+_ORIGINAL_SUBPROCESS_POPEN: Any = None
+
+
+def _apply_silent_popen_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Force CREATE_NO_WINDOW + SW_HIDE on Win32 Popen calls unless opted out."""
+    allow_console_window = bool(kwargs.pop("allow_console_window", False))
+    if allow_console_window or os.environ.get(
+        "FRACTALPUS_DISABLE_DAEMON_SILENT_SUBPROCESS", ""
+    ).strip().lower() in {"1", "true", "yes", "on"}:
+        return kwargs
+    kwargs["creationflags"] = (
+        int(kwargs.get("creationflags", 0) or 0)
+        & ~(WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_CONSOLE)
+    ) | WIN32_CREATE_NO_WINDOW
+    si = kwargs.get("startupinfo")
+    if si is None and hasattr(subprocess, "STARTUPINFO"):
+        si = subprocess.STARTUPINFO()
+    if si is not None:
+        si.dwFlags = int(getattr(si, "dwFlags", 0) or 0) | int(
+            getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+        )
+        si.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
+def install_daemon_silent_subprocess_guard(*, platform: str | None = None) -> bool:
+    """Install a process-wide Win32 ``subprocess.Popen`` guard inside the daemon."""
+    global _ORIGINAL_SUBPROCESS_POPEN
+    if (platform or sys.platform) != "win32":
+        return False
+    if os.environ.get(
+        "FRACTALPUS_DISABLE_DAEMON_SILENT_SUBPROCESS", ""
+    ).strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+    if getattr(subprocess.Popen, "_fractalpus_silent_guard", False):
+        return True
+
+    current_popen = subprocess.Popen
+    _ORIGINAL_SUBPROCESS_POPEN = current_popen
+
+    if isinstance(current_popen, type):
+
+        class _SilentDaemonPopen(current_popen):  # type: ignore[valid-type, misc]
+            _fractalpus_silent_guard = True
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                _apply_silent_popen_kwargs(kwargs)
+                super().__init__(*args, **kwargs)
+
+        subprocess.Popen = _SilentDaemonPopen  # type: ignore[misc]
+    else:
+
+        def _silent_popen_wrapper(*args: Any, **kwargs: Any) -> Any:
+            _apply_silent_popen_kwargs(kwargs)
+            return current_popen(*args, **kwargs)
+
+        _silent_popen_wrapper._fractalpus_silent_guard = True  # type: ignore[attr-defined]
+        subprocess.Popen = _silent_popen_wrapper  # type: ignore[misc]
+
+    return True
+
+
+def uninstall_daemon_silent_subprocess_guard() -> bool:
+    """Restore the original ``subprocess.Popen`` if the silent guard is installed."""
+    global _ORIGINAL_SUBPROCESS_POPEN
+    if _ORIGINAL_SUBPROCESS_POPEN is not None and getattr(
+        subprocess.Popen, "_fractalpus_silent_guard", False
+    ):
+        subprocess.Popen = _ORIGINAL_SUBPROCESS_POPEN
+        _ORIGINAL_SUBPROCESS_POPEN = None
+        return True
+    return False
 
 
 def _resolve_windowless_executable(executable: str | Path) -> str:
@@ -2815,6 +2895,7 @@ class AutopilotDaemonSupervisor:
         max_ticks: int | None = None,
     ) -> list[dict[str, Any]]:
         """Run the supervisor loop until SIGINT/SIGTERM, stop sentinel, or max_ticks."""
+        install_daemon_silent_subprocess_guard()
         self._stop_requested = False
         prev_handlers: dict[int, Any] = {}
 
@@ -2913,7 +2994,7 @@ class AutopilotDaemonSupervisor:
                 pass
 
             cmd = [
-                _resolve_windowless_executable(sys.executable),
+                windows_pythonw_executable(sys.executable),
                 "-m",
                 "fractalpus",
                 "autopilot",
@@ -3199,6 +3280,8 @@ __all__ = [
     "PIDLockInfo",
     "SubsystemReceipt",
     "discover_autopilot_subsystems",
+    "install_daemon_silent_subprocess_guard",
     "is_pid_alive",
     "resolve_preset_subsystems",
+    "uninstall_daemon_silent_subprocess_guard",
 ]

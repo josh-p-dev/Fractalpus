@@ -21,6 +21,8 @@ import re
 import subprocess
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 
 _STATIC_STEP_RE = re.compile(
     r"\b(quarantine|static|hazard|lint|hygiene|format|ruff|mypy|typecheck|borax|anti-theater)\b",
@@ -291,6 +293,7 @@ def fetch_pr_workflow_jobs(repo: str, pr_number: int) -> list[dict[str, Any]]:
             text=True,
             timeout=15,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if pr_proc.returncode != 0:
             return []
@@ -308,6 +311,7 @@ def fetch_pr_workflow_jobs(repo: str, pr_number: int) -> list[dict[str, Any]]:
             text=True,
             timeout=15,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if runs_proc.returncode != 0:
             return []
@@ -323,6 +327,7 @@ def fetch_pr_workflow_jobs(repo: str, pr_number: int) -> list[dict[str, Any]]:
                 text=True,
                 timeout=15,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if jobs_proc.returncode != 0:
                 continue
@@ -393,6 +398,7 @@ def _auto_file_bottleneck_issue(
             text=True,
             timeout=15,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if search_proc.returncode == 0:
             existing = json.loads(search_proc.stdout or "[]")
@@ -421,6 +427,7 @@ def _auto_file_bottleneck_issue(
             text=True,
             timeout=15,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if create_proc.returncode == 0:
             return {

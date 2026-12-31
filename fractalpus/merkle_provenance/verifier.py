@@ -7,9 +7,9 @@ in sub-100ms for hundreds/thousands of entries.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-import json
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +76,23 @@ def _is_valid_sha256_hex(value: Any) -> bool:
 
 def verify_inclusion_proof(proof: InclusionProof) -> VerificationResult:
     """Verify an RFC 6962 O(log N) Merkle inclusion proof offline."""
+    if isinstance(proof.tree_size, bool) or not isinstance(proof.tree_size, int):
+        return VerificationResult(
+            valid=False,
+            reason="tree_size must be an integer",
+            details={"tree_size": proof.tree_size},
+        )
+    if isinstance(proof.seq, bool) or not isinstance(proof.seq, int):
+        return VerificationResult(
+            valid=False,
+            reason="seq must be an integer",
+            details={"seq": proof.seq},
+        )
+    if not isinstance(proof.siblings, (tuple, list)):
+        return VerificationResult(
+            valid=False,
+            reason="siblings must be a tuple or list",
+        )
     if proof.tree_size <= 0:
         return VerificationResult(
             valid=False,
@@ -110,7 +127,14 @@ def verify_inclusion_proof(proof: InclusionProof) -> VerificationResult:
         )
 
     current = proof.leaf_hash
-    for idx, (side, sibling_hex) in enumerate(proof.siblings):
+    for idx, item in enumerate(proof.siblings):
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            return VerificationResult(
+                valid=False,
+                reason=f"invalid sibling entry at step {idx}: expected (side, digest) pair",
+                details={"step": idx},
+            )
+        side, sibling_hex = item
         if not _is_valid_sha256_hex(sibling_hex):
             return VerificationResult(
                 valid=False,
@@ -157,6 +181,22 @@ def verify_consistency_proof(
     first = proof.old_size
     second = proof.new_size
 
+    if (
+        isinstance(first, bool)
+        or not isinstance(first, int)
+        or isinstance(second, bool)
+        or not isinstance(second, int)
+    ):
+        return VerificationResult(
+            valid=False,
+            reason="old_size and new_size must be integers",
+            details={"old_size": first, "new_size": second},
+        )
+    if not isinstance(proof.proof_hashes, (tuple, list)):
+        return VerificationResult(
+            valid=False,
+            reason="proof_hashes must be a tuple or list",
+        )
     if first < 0 or second < 0 or first > second:
         return VerificationResult(
             valid=False,
@@ -304,8 +344,36 @@ def _verify_entry_line(
 
     try:
         obj = json.loads(line_text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        return (
+            None,
+            None,
+            LedgerAuditResult(
+                valid=False,
+                entry_count=expected_seq,
+                merkle_root=frontier.root(),
+                failure_seq=expected_seq,
+                reason=f"corrupt JSONL entry at seq {expected_seq}: {exc}",
+            ),
+        )
+    if not isinstance(obj, dict):
+        return (
+            None,
+            None,
+            LedgerAuditResult(
+                valid=False,
+                entry_count=expected_seq,
+                merkle_root=frontier.root(),
+                failure_seq=expected_seq,
+                reason=(
+                    f"corrupt JSONL entry at seq {expected_seq}: "
+                    f"expected JSON object, got {type(obj).__name__}"
+                ),
+            ),
+        )
+    try:
         entry = LedgerEntry.from_dict(obj)
-    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError) as exc:
         return (
             None,
             None,
@@ -888,7 +956,7 @@ def verify_slsa_bundle(bundle: Mapping[str, Any]) -> VerificationResult:
         try:
             entry = LedgerEntry.from_dict(raw_entry)
             proof = InclusionProof.from_dict(raw_proof)
-        except Exception as exc:
+        except (KeyError, TypeError, ValueError) as exc:
             return VerificationResult(
                 valid=False,
                 reason=f"malformed entry/proof at bundle index {idx}: {exc}",
@@ -980,7 +1048,7 @@ def _verify_release_merkle_bundle(
     if isinstance(bundle, Mapping):
         try:
             parsed = ReleaseMerkleBundle.from_dict(bundle)
-        except Exception as exc:
+        except (KeyError, TypeError, ValueError) as exc:
             return VerificationResult(
                 valid=False,
                 reason=f"malformed release merkle bundle: {exc}",

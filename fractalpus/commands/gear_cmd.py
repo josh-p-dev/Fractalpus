@@ -411,8 +411,11 @@ def cmd_gear_set(args: argparse.Namespace) -> int:
                 except TypeError:
                     validate_fn(g_name)
             except ValueError as exc:
-                print(f"error: {exc}", file=sys.stderr)
-                return 2
+                return _emit_gear_error(
+                    str(exc),
+                    emit_json=bool(getattr(args, "json", False)),
+                    code=2,
+                )
     ledger_path = _resolve_gear_ledger_path(args.repo, target, cfg)
     try:
         receipt = gs.apply_gear_set(
@@ -427,8 +430,11 @@ def cmd_gear_set(args: argparse.Namespace) -> int:
             ledger_path=ledger_path,
         )
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _emit_gear_error(
+            str(exc),
+            emit_json=bool(getattr(args, "json", False)),
+            code=2,
+        )
     cli._atomic_write_json(target, cfg)
     if args.json:
         print(json.dumps(receipt, indent=2, sort_keys=True))
@@ -742,7 +748,18 @@ def _prepare_target_gearing_update(
     cur_gs = dict(cfg.get("gear_state")) if isinstance(cfg.get("gear_state"), dict) else {}
     if isinstance(gs_spec, dict):
         if "auto_transmission" in gs_spec:
-            cur_gs["auto_transmission"] = bool(gs_spec["auto_transmission"])
+            raw_at = gs_spec["auto_transmission"]
+            if isinstance(raw_at, bool):
+                cur_gs["auto_transmission"] = raw_at
+            elif isinstance(raw_at, str) and raw_at.strip().lower() in {"true", "1", "yes", "on"}:
+                cur_gs["auto_transmission"] = True
+            elif isinstance(raw_at, str) and raw_at.strip().lower() in {"false", "0", "no", "off"}:
+                cur_gs["auto_transmission"] = False
+            else:
+                return None, (
+                    2,
+                    f"spec.gear_state.auto_transmission must be a boolean, got {raw_at!r}",
+                )
         for g_key in ("default", "active_gear", "min_gear", "max_gear"):
             if g_key in gs_spec and gs_spec[g_key] is not None:
                 cur_gs[g_key] = str(gs_spec[g_key]).strip().lower()

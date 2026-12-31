@@ -54,6 +54,34 @@ def find_lease_reap_binary(explicit_path: str | Path | None = None) -> Path | No
     return None
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _has_valid_reap_schema(parsed: dict[str, Any]) -> bool:
+    """Validate that a native reap payload matches the python_fallback schema."""
+    reap = parsed.get("reap")
+    keep = parsed.get("keep")
+    reap_count = parsed.get("reap_count")
+    keep_count = parsed.get("keep_count")
+    return (
+        isinstance(parsed.get("ok"), bool)
+        and isinstance(reap, list)
+        and isinstance(keep, list)
+        and isinstance(reap_count, int)
+        and not isinstance(reap_count, bool)
+        and isinstance(keep_count, int)
+        and not isinstance(keep_count, bool)
+        and reap_count == len(reap)
+        and keep_count == len(keep)
+    )
+
+
 def classify_lease_reason(entry: dict[str, Any], now_ms: int) -> str:
     """Deterministically classify a lease as active or a reap reason."""
     status = str(entry.get("status", ""))
@@ -61,7 +89,7 @@ def classify_lease_reason(entry: dict[str, Any], now_ms: int) -> str:
         return "already_released"
     if not bool(entry.get("pid_alive", False)):
         return "dead_pid"
-    if int(entry.get("expires_at_ms", 0)) <= now_ms:
+    if _safe_int(entry.get("expires_at_ms", 0)) <= now_ms:
         return "ttl_expired"
     return "active"
 
@@ -74,8 +102,8 @@ def reap_leases_python(now_ms: int, leases: list[dict[str, Any]]) -> dict[str, A
         entry = {
             "lease_id": str(raw.get("lease_id", "")),
             "holder_cid": str(raw.get("holder_cid", "")),
-            "pid": int(raw.get("pid", 0)),
-            "expires_at_ms": int(raw.get("expires_at_ms", 0)),
+            "pid": _safe_int(raw.get("pid", 0)),
+            "expires_at_ms": _safe_int(raw.get("expires_at_ms", 0)),
             "status": str(raw.get("status", "")),
             "pid_alive": bool(raw.get("pid_alive", False)),
         }
@@ -90,7 +118,7 @@ def reap_leases_python(now_ms: int, leases: list[dict[str, Any]]) -> dict[str, A
         "ok": True,
         "backend": "python_fallback",
         "engine": ENGINE_NAME,
-        "now_ms": int(now_ms),
+        "now_ms": _safe_int(now_ms),
         "reap": reap,
         "keep": keep,
         "reap_count": len(reap),
@@ -157,11 +185,13 @@ def reap_leases(
         binary = find_lease_reap_binary(binary_path)
         if binary is not None:
             try:
-                return _invoke_native(
+                parsed = _invoke_native(
                     binary,
                     ["reap"],
-                    payload={"now_ms": int(now_ms), "leases": leases},
+                    payload={"now_ms": _safe_int(now_ms), "leases": leases},
                 )
+                if _has_valid_reap_schema(parsed):
+                    return parsed
             except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
                 pass
     return reap_leases_python(now_ms, leases)

@@ -829,12 +829,15 @@ def verify_capsule(
         reasons.append(f"Airlock audit failed with {airlock_report.findings_count} finding(s)")
     if cap.hygiene_attestation.get("clean") is not True:
         reasons.append("hygiene_attestation.clean must be True")
-    if cap.hygiene_attestation.get("attestation_sha256") != hygiene_report.digest_sha256:
+    attestation_digest = cap.hygiene_attestation.get("attestation_sha256")
+    if not isinstance(attestation_digest, str) or not _HEX64_RE.match(attestation_digest):
+        reasons.append("hygiene_attestation.attestation_sha256 missing or malformed")
+    elif attestation_digest != hygiene_report.digest_sha256:
         reasons.append("hygiene_attestation.attestation_sha256 mismatch")
-    if (
-        "airlock_audit_sha256" in cap.hygiene_attestation
-        and cap.hygiene_attestation.get("airlock_audit_sha256") != airlock_report.digest_sha256
-    ):
+    airlock_digest = cap.hygiene_attestation.get("airlock_audit_sha256")
+    if not isinstance(airlock_digest, str) or not _HEX64_RE.match(airlock_digest):
+        reasons.append("hygiene_attestation.airlock_audit_sha256 missing or malformed")
+    elif airlock_digest != airlock_report.digest_sha256:
         reasons.append("hygiene_attestation.airlock_audit_sha256 mismatch")
 
     # 6. Section hashes & Merkle root

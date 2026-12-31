@@ -15,6 +15,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -58,7 +59,88 @@ __all__ = [
     "probe_runtime_drift",
     "quarantine_on_repeated_divergence",
     "run_smartscript_canary",
+    "validate_canary_pass_gate",
 ]
+
+
+def _is_finite_number(value: Any) -> bool:
+    """Return True iff ``value`` is a non-bool int/float and finite."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
+def validate_canary_pass_gate(
+    metrics: Mapping[str, Any] | None,
+    *,
+    min_samples: int = 1,
+    min_pass_rate: float = 1.0,
+    max_error_rate: float = 0.0,
+) -> tuple[bool, str]:
+    """Fail-closed validation for canary pass-gate metrics.
+
+    Rejects missing/empty metrics, ``bool``-as-number values, ``NaN``/``Inf``/``-Inf``,
+    missing/empty samples, and out-of-range rates.
+    """
+    if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 1:
+        return False, "invalid_min_samples"
+    if not _is_finite_number(min_pass_rate) or not (0.0 <= float(min_pass_rate) <= 1.0):
+        return False, "invalid_min_pass_rate_threshold"
+    if not _is_finite_number(max_error_rate) or not (0.0 <= float(max_error_rate) <= 1.0):
+        return False, "invalid_max_error_rate_threshold"
+    if not isinstance(metrics, Mapping) or not metrics:
+        return False, "missing_or_empty_metrics"
+
+    for key, value in metrics.items():
+        if isinstance(value, float) and not math.isfinite(value):
+            return False, f"non_finite_metric:{key}"
+
+    if "samples" in metrics:
+        raw_samples = metrics["samples"]
+        if isinstance(raw_samples, bool):
+            return False, "bool_as_number:samples"
+        if isinstance(raw_samples, int):
+            sample_count = raw_samples
+        elif isinstance(raw_samples, Sequence) and not isinstance(raw_samples, (str, bytes)):
+            sample_count = len(raw_samples)
+        else:
+            return False, "invalid_samples_type"
+    elif "sample_count" in metrics:
+        raw_count = metrics["sample_count"]
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+            return False, "invalid_sample_count"
+        sample_count = raw_count
+    else:
+        return False, "missing_samples"
+
+    if sample_count < min_samples:
+        return False, f"insufficient_samples:{sample_count}<{min_samples}"
+
+    if "pass_rate" in metrics:
+        pr = metrics["pass_rate"]
+        if isinstance(pr, bool):
+            return False, "bool_as_number:pass_rate"
+        if not _is_finite_number(pr):
+            return False, "non_finite_or_non_numeric:pass_rate"
+        pr_f = float(pr)
+        if not (0.0 <= pr_f <= 1.0):
+            return False, "out_of_range:pass_rate"
+        if pr_f < float(min_pass_rate):
+            return False, f"pass_rate_below_threshold:{pr_f}<{float(min_pass_rate)}"
+
+    if "error_rate" in metrics:
+        er = metrics["error_rate"]
+        if isinstance(er, bool):
+            return False, "bool_as_number:error_rate"
+        if not _is_finite_number(er):
+            return False, "non_finite_or_non_numeric:error_rate"
+        er_f = float(er)
+        if not (0.0 <= er_f <= 1.0):
+            return False, "out_of_range:error_rate"
+        if er_f > float(max_error_rate):
+            return False, f"error_rate_above_threshold:{er_f}>{float(max_error_rate)}"
+
+    return True, "ok"
 
 
 def _step_index_or_default(step: Any, idx: int) -> int:

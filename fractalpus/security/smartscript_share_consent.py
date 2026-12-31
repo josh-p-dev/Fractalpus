@@ -16,9 +16,11 @@ Immutable P0 Founder Security Contract:
 
 from __future__ import annotations
 
+import hmac
 import os
 import re
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from typing import Any
 
 __all__ = [
@@ -70,6 +72,9 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_FORBIDDEN_RECEIPT_BYPASS_KEYS: frozenset[str] = frozenset(
+    {"yes", "force", "auto_approve", "bypass", "skip_consent", "no_consent"}
+)
 
 
 class SmartScriptShareConsentError(PermissionError):
@@ -85,18 +90,26 @@ def build_required_consent_phrase(source_repo_name: str, target_repo: str) -> st
     return f"I CONSENT TO SHARE SMARTSCRIPTS FROM {src} TO {dst}"
 
 
-def _iter_strings(value: Any) -> list[str]:
+def _iter_strings(value: Any, _seen: set[int] | None = None) -> list[str]:
     found: list[str] = []
     if isinstance(value, str):
         found.append(value)
-    elif isinstance(value, Mapping):
+        return found
+    if _seen is None:
+        _seen = set()
+    obj_id = id(value)
+    if obj_id in _seen:
+        return found
+    if isinstance(value, Mapping):
+        _seen.add(obj_id)
         for k, v in value.items():
             if isinstance(k, str):
                 found.append(k)
-            found.extend(_iter_strings(v))
+            found.extend(_iter_strings(v, _seen))
     elif isinstance(value, (list, tuple, set, frozenset)):
+        _seen.add(obj_id)
         for item in value:
-            found.extend(_iter_strings(item))
+            found.extend(_iter_strings(item, _seen))
     return found
 
 
@@ -152,6 +165,25 @@ def verify_verbatim_smartscript_share_consent(
     if not isinstance(consent_receipt, Mapping):
         return False, "missing_consent_receipt"
 
+    # 2b. Reject explicit bypass fields inside the consent receipt itself.
+    for bypass_key in _FORBIDDEN_RECEIPT_BYPASS_KEYS:
+        if consent_receipt.get(bypass_key):
+            return False, f"bypass_field_rejected:{bypass_key}"
+
+    # 2c. Enforce receipt expiry when expires_utc / expires_at is present.
+    raw_expiry = consent_receipt.get("expires_utc") or consent_receipt.get("expires_at")
+    if raw_expiry is not None:
+        if not isinstance(raw_expiry, str) or not raw_expiry.strip():
+            return False, "invalid_consent_expiry"
+        try:
+            expiry_dt = datetime.fromisoformat(raw_expiry.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return False, "invalid_consent_expiry"
+        if expiry_dt.tzinfo is None:
+            expiry_dt = expiry_dt.replace(tzinfo=timezone.utc)
+        if expiry_dt <= datetime.now(timezone.utc):
+            return False, "consent_receipt_expired"
+
     # 3. Reject boolean-only opt-in bypasses.
     typed_phrase = consent_receipt.get("typed_phrase")
     if not isinstance(typed_phrase, str) or not typed_phrase:
@@ -171,7 +203,12 @@ def verify_verbatim_smartscript_share_consent(
         return False, "source_repo_mismatch"
     if consent_receipt.get("target_repo") != dst:
         return False, "target_repo_mismatch"
-    if consent_receipt.get("pack_sha256") != pack_sha256:
+    receipt_sha = consent_receipt.get("pack_sha256")
+    if (
+        not isinstance(receipt_sha, str)
+        or not _SHA256_HEX_RE.match(receipt_sha)
+        or not hmac.compare_digest(receipt_sha.lower(), pack_sha256.lower())
+    ):
         return False, "pack_sha256_mismatch"
 
     # 5. Exact verbatim typed phrase match.

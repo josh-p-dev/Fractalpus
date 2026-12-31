@@ -8,6 +8,7 @@ recursive scans.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from datetime import datetime, timezone
@@ -216,18 +217,24 @@ def _extract_float(record: dict[str, Any], keys: tuple[str, ...]) -> float | Non
     for key in keys:
         val = record.get(key)
         if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return float(val)
+            result = float(val)
+            if math.isfinite(result):
+                return result
     return None
 
 
 def _compute_before_after(values: list[float]) -> tuple[float | None, float | None, float | None]:
-    if not values:
+    finite_values = [v for v in values if math.isfinite(v)]
+    if not finite_values:
         return None, None, None
-    if len(values) == 1:
-        return None, values[0], None
-    before = values[0]
-    after = values[-1]
-    return before, after, round(after - before, 4)
+    if len(finite_values) == 1:
+        return None, finite_values[0], None
+    before = finite_values[0]
+    after = finite_values[-1]
+    delta = round(after - before, 4)
+    if not math.isfinite(delta):
+        return before, after, None
+    return before, after, delta
 
 
 def _metric_autopilot_latency(ops_dir: Path) -> dict[str, Any]:
@@ -309,11 +316,12 @@ def _metric_smartscript_hit_rate(ops_dir: Path) -> dict[str, Any]:
         if rate is not None:
             if 0.0 <= rate <= 1.0 and "hit_rate_pct" not in rec and "zero_cost_hit_rate_pct" not in rec:
                 rate *= 100.0
-            rates.append(round(rate, 2))
+            if 0.0 <= rate <= 100.0:
+                rates.append(round(rate, 2))
             continue
         hits = _extract_float(rec, ("hits", "zero_cost_hits"))
         total = _extract_float(rec, ("total", "requests", "invocations"))
-        if hits is not None and total is not None and total > 0:
+        if hits is not None and total is not None and total > 0 and 0.0 <= hits <= total:
             rates.append(round((hits / total) * 100.0, 2))
             continue
         if _is_smartscript_exec_receipt(rec):
@@ -426,7 +434,12 @@ def _metric_four_system_cost_roi(ops_dir: Path) -> dict[str, Any]:
             savings_usd = round(sav, 4)
         for key in breakdown:
             val = rec.get(key)
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+                and val >= 0
+            ):
                 breakdown[key] += int(val)
         tier_key = _TIER_TO_BREAKDOWN.get(str(rec.get("tier", "")).strip().lower())
         if tier_key is not None and not _is_dry_run_receipt(rec):
@@ -669,7 +682,7 @@ def _metric_worktree_hygiene(common_dir: Path | None, ops_dir: Path) -> dict[str
     stale_history: list[float] = []
     for rec in history_records:
         val = _extract_float(rec, ("stale_worktrees", "prunable_worktrees"))
-        if val is not None:
+        if val is not None and val >= 0:
             stale_history.append(val)
 
     before: float | None = stale_history[0] if stale_history else None
@@ -691,7 +704,7 @@ def _metric_organ_activations(ops_dir: Path) -> dict[str, Any]:
     counts: list[float] = []
     for rec in records:
         val = _extract_float(rec, ("activated_count", "organs_active", "count"))
-        if val is not None:
+        if val is not None and val >= 0:
             counts.append(val)
 
     if not counts:
@@ -746,7 +759,8 @@ def _metric_live_desktop_proof_pass_rate(ops_dir: Path) -> dict[str, Any]:
         if rate is not None:
             if 0.0 <= rate <= 1.0 and "pass_rate_pct" not in rec:
                 rate *= 100.0
-            rates.append(round(rate, 2))
+            if 0.0 <= rate <= 100.0:
+                rates.append(round(rate, 2))
             continue
         if isinstance(rec.get("passed"), bool):
             total += 1
@@ -899,7 +913,10 @@ def _parse_iso_timestamp(raw: Any) -> float | None:
     if isinstance(raw, bool) or raw is None:
         return None
     if isinstance(raw, (int, float)):
-        return float(raw)
+        ts = float(raw)
+        if not math.isfinite(ts) or ts < 0.0:
+            return None
+        return ts
     if not isinstance(raw, str):
         return None
     text = raw.strip()
@@ -973,14 +990,20 @@ def _collect_velocity_metrics(
         missing_fields.append("velocity.scars_cured")
 
     positive_window = window_hours is not None and window_hours > 0
+    raw_prs_per_hour = (
+        prs_merged / window_hours if positive_window and prs_merged is not None else None
+    )
     prs_per_hour = (
-        round(prs_merged / window_hours, 4)
-        if positive_window and prs_merged is not None
+        round(raw_prs_per_hour, 4)
+        if raw_prs_per_hour is not None and math.isfinite(raw_prs_per_hour)
         else None
     )
+    raw_scar_velocity = (
+        scars_cured / window_hours if positive_window and scars_cured is not None else None
+    )
     scar_cure_velocity_per_hour = (
-        round(scars_cured / window_hours, 4)
-        if positive_window and scars_cured is not None
+        round(raw_scar_velocity, 4)
+        if raw_scar_velocity is not None and math.isfinite(raw_scar_velocity)
         else None
     )
 

@@ -7,6 +7,7 @@ plus environment-derived standard Windows install locations.
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import sys
@@ -16,11 +17,25 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "ReadinessValidationResult",
     "WindowsReadinessSnapshot",
     "find_gh_cli",
     "probe_cpu_load",
     "probe_windows_readiness",
+    "validate_readiness_snapshot",
 ]
+
+
+@dataclass(frozen=True)
+class ReadinessValidationResult:
+    """Result of fail-closed validation on a readiness snapshot."""
+
+    ok: bool
+    reasons: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dictionary representation."""
+        return {"ok": self.ok, "reasons": list(self.reasons)}
 
 
 @dataclass(frozen=True)
@@ -56,12 +71,12 @@ def probe_cpu_load() -> tuple[float, str]:
         except OSError:
             pass
         else:
-            if load_1m >= 0.0:
+            if math.isfinite(load_1m) and load_1m >= 0.0:
                 return (round(load_1m, 4), "os.getloadavg")
 
     if sys.platform == "win32":
         win_load = _probe_windows_idle_load()
-        if win_load is not None:
+        if win_load is not None and math.isfinite(win_load) and win_load >= 0.0:
             return (round(win_load, 4), "windows.GetSystemTimes")
 
     return (0.0, "fallback.unavailable")
@@ -193,3 +208,69 @@ def probe_windows_readiness(
         yield_gate_ready=yield_gate_ok,
         focus_guard_ready=focus_guard_ok,
     )
+
+
+def validate_readiness_snapshot(
+    snapshot: WindowsReadinessSnapshot | Mapping[str, Any],
+    *,
+    now_ns: int | None = None,
+    max_age_ns: int | None = None,
+) -> ReadinessValidationResult:
+    """Validate a readiness snapshot fail-closed without performing any mutations."""
+    if isinstance(snapshot, WindowsReadinessSnapshot):
+        data: Mapping[str, Any] = snapshot.to_dict()
+    elif isinstance(snapshot, Mapping):
+        if not snapshot:
+            return ReadinessValidationResult(ok=False, reasons=("empty_snapshot",))
+        data = snapshot
+    else:
+        return ReadinessValidationResult(ok=False, reasons=("invalid_snapshot_type",))
+
+    reasons: list[str] = []
+
+    platform_val = data.get("platform")
+    if not isinstance(platform_val, str) or not platform_val.strip():
+        reasons.append("invalid_platform")
+
+    cpu_count = data.get("cpu_count")
+    if isinstance(cpu_count, bool) or not isinstance(cpu_count, int) or cpu_count < 1:
+        reasons.append("invalid_cpu_count")
+
+    cpu_load = data.get("cpu_load_1m")
+    if (
+        isinstance(cpu_load, bool)
+        or not isinstance(cpu_load, (int, float))
+        or not math.isfinite(float(cpu_load))
+        or float(cpu_load) < 0.0
+    ):
+        reasons.append("invalid_cpu_load_1m")
+
+    load_source = data.get("cpu_load_source")
+    if not isinstance(load_source, str) or not load_source.strip():
+        reasons.append("invalid_cpu_load_source")
+
+    gh_available = data.get("gh_cli_available")
+    if not isinstance(gh_available, bool):
+        reasons.append("invalid_gh_cli_available")
+    elif gh_available:
+        gh_path = data.get("gh_cli_path")
+        if not isinstance(gh_path, str) or not gh_path.strip():
+            reasons.append("missing_gh_cli_path")
+
+    if not isinstance(data.get("orchestrator_exportable"), bool):
+        reasons.append("invalid_orchestrator_exportable")
+
+    if "yield_gate_ready" in data and not isinstance(data.get("yield_gate_ready"), bool):
+        reasons.append("invalid_yield_gate_ready")
+
+    if "timestamp_ns" in data:
+        ts = data.get("timestamp_ns")
+        if isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
+            reasons.append("invalid_timestamp_ns")
+        elif now_ns is not None:
+            if ts > now_ns:
+                reasons.append("future_timestamp")
+            elif max_age_ns is not None and max_age_ns >= 0 and (now_ns - ts) > max_age_ns:
+                reasons.append("stale_timestamp")
+
+    return ReadinessValidationResult(ok=not reasons, reasons=tuple(reasons))

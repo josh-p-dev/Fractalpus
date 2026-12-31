@@ -40,6 +40,7 @@ Workspace {
     "cli_doctor_fast",
     "bus_status_fast",
     "dirty_tile_s0",
+    "dirty_hash_s0",
     "proc_hygiene_s0",
     "input_lease_arbiter",
     "memory_cone_s0",
@@ -60,6 +61,9 @@ Workspace {
     "lease_reap_s0",
     "yield_gate_s0",
     "focus_guard_s0",
+    "tile_cohere_s0",
+    "play_lint_s0",
+    "seat_pressure_s0",
   ],
   toolchain: "0.0.23",
 }

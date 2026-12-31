@@ -134,3 +134,24 @@ def test_cli_evaluate_and_env_override_fallback(
     assert out["ok"] is True
     assert out["decision"] == "admit"
     assert out["allocated_desktop_index"] == 2
+
+
+def test_seat_pool_scheduler_live_entrypoint_delegation() -> None:
+    from fractalpus.desktop_pool.seat_scheduler import SeatPoolScheduler
+
+    scheduler = SeatPoolScheduler()
+    admitted = scheduler.score_seat_admission(
+        requested_seats=4,
+        wait_age_seconds=5.0,
+        ram_used_pct=30.0,
+        cpu_used_pct=20.0,
+    )
+    assert admitted["ok"] is True
+    assert admitted["admitted"] is True
+    assert admitted["engine"] == "seat_sched_s0"
+    assert admitted["allocated_desktop_index"] == 2
+
+    blocked = scheduler.score_seat_admission(requested_desktop_index=1)
+    assert blocked["ok"] is False
+    assert blocked["reason"] == "desktop_1_forbidden"
+

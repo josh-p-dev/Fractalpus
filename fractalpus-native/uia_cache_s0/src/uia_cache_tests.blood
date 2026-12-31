@@ -37,6 +37,222 @@ test "uia_cache_hit_and_stale" {
     assert stale.verdict == "stale"
 }
 
+test "uia_cache_ttl_and_age_boundaries" {
+    let at_ttl = evaluate_uia_cache(UiaCacheInput {
+        window_id: "win",
+        tree_hash: "hash",
+        cached_tree_hash: "hash",
+        age_ms: 1000i64,
+        ttl_ms: 1000i64,
+        focus_changed: false,
+        geometry_changed: false,
+    })
+    assert at_ttl.ok
+    assert !at_ttl.is_fresh
+    assert at_ttl.verdict == "stale"
+    assert at_ttl.reason_codes.len() == 1
+    assert at_ttl.reason_codes[0] == "TTL_EXPIRED"
+
+    let just_before_ttl = evaluate_uia_cache(UiaCacheInput {
+        window_id: "win",
+        tree_hash: "hash",
+        cached_tree_hash: "hash",
+        age_ms: 999i64,
+        ttl_ms: 1000i64,
+        focus_changed: false,
+        geometry_changed: false,
+    })
+    assert just_before_ttl.ok
+    assert just_before_ttl.is_fresh
+    assert just_before_ttl.verdict == "hit"
+    assert just_before_ttl.reason_codes.len() == 1
+    assert just_before_ttl.reason_codes[0] == "FRESH"
+
+    let default_ttl_hit = evaluate_uia_cache(UiaCacheInput {
+        window_id: "win",
+        tree_hash: "hash",
+        cached_tree_hash: "hash",
+        age_ms: 4999i64,
+        ttl_ms: 0i64,
+        focus_changed: false,
+        geometry_changed: false,
+    })
+    assert default_ttl_hit.ok
+    assert default_ttl_hit.is_fresh
+    assert default_ttl_hit.verdict == "hit"
+    assert default_ttl_hit.reason_codes.len() == 1
+    assert default_ttl_hit.reason_codes[0] == "FRESH"
+
+    let default_ttl_expired = evaluate_uia_cache(UiaCacheInput {
+        window_id: "win",
+        tree_hash: "hash",
+        cached_tree_hash: "hash",
+        age_ms: 5000i64,
+        ttl_ms: -10i64,
+        focus_changed: false,
+        geometry_changed: false,
+    })
+    assert default_ttl_expired.ok
+    assert !default_ttl_expired.is_fresh
+    assert default_ttl_expired.verdict == "stale"
+    assert default_ttl_expired.reason_codes.len() == 1
+    assert default_ttl_expired.reason_codes[0] == "TTL_EXPIRED"
+
+    let neg_age = evaluate_uia_cache(UiaCacheInput {
+        window_id: "win",
+        tree_hash: "hash",
+        cached_tree_hash: "hash",
+        age_ms: -1i64,
+        ttl_ms: 5000i64,
+        focus_changed: false,
+        geometry_changed: false,
+    })
+    assert neg_age.ok
+    assert !neg_age.is_fresh
+    assert neg_age.verdict == "stale"
+    assert neg_age.reason_codes.len() == 1
+    assert neg_age.reason_codes[0] == "NEGATIVE_AGE"
+}
+
+test "uia_cache_stale_epoch_and_combined_reasons" {
+    let hash_mismatch = evaluate_uia_cache(UiaCacheInput {
+        window_id: "win",
+        tree_hash: "h2",
+        cached_tree_hash: "h1",
+        age_ms: 10i64,
+        ttl_ms: 5000i64,
+        focus_changed: false,
+        geometry_changed: false,
+    })
+    assert hash_mismatch.ok
+    assert !hash_mismatch.is_fresh
+    assert hash_mismatch.verdict == "stale"
+    assert hash_mismatch.reason_codes.len() == 1
+    assert hash_mismatch.reason_codes[0] == "TREE_HASH_MISMATCH"
+
+    let focus_only = evaluate_uia_cache(UiaCacheInput {
+        window_id: "win",
+        tree_hash: "h1",
+        cached_tree_hash: "h1",
+        age_ms: 10i64,
+        ttl_ms: 5000i64,
+        focus_changed: true,
+        geometry_changed: false,
+    })
+    assert focus_only.ok
+    assert !focus_only.is_fresh
+    assert focus_only.verdict == "stale"
+    assert focus_only.reason_codes.len() == 1
+    assert focus_only.reason_codes[0] == "FOCUS_CHANGED"
+
+    let geom_only = evaluate_uia_cache(UiaCacheInput {
+        window_id: "win",
+        tree_hash: "h1",
+        cached_tree_hash: "h1",
+        age_ms: 10i64,
+        ttl_ms: 5000i64,
+        focus_changed: false,
+        geometry_changed: true,
+    })
+    assert geom_only.ok
+    assert !geom_only.is_fresh
+    assert geom_only.verdict == "stale"
+    assert geom_only.reason_codes.len() == 1
+    assert geom_only.reason_codes[0] == "GEOMETRY_CHANGED"
+
+    let combined = evaluate_uia_cache(UiaCacheInput {
+        window_id: "win",
+        tree_hash: "h2",
+        cached_tree_hash: "h1",
+        age_ms: 6000i64,
+        ttl_ms: 5000i64,
+        focus_changed: true,
+        geometry_changed: true,
+    })
+    assert combined.ok
+    assert !combined.is_fresh
+    assert combined.verdict == "stale"
+    assert combined.reason_codes.len() == 4
+    assert combined.reason_codes[0] == "TREE_HASH_MISMATCH"
+    assert combined.reason_codes[1] == "FOCUS_CHANGED"
+    assert combined.reason_codes[2] == "GEOMETRY_CHANGED"
+    assert combined.reason_codes[3] == "TTL_EXPIRED"
+}
+
+test "uia_cache_hit_miss_accounting" {
+    let empty_win = evaluate_uia_cache(UiaCacheInput {
+        window_id: "   ",
+        tree_hash: "hash",
+        cached_tree_hash: "hash",
+        age_ms: 10i64,
+        ttl_ms: 5000i64,
+        focus_changed: false,
+        geometry_changed: false,
+    })
+    assert empty_win.ok
+    assert !empty_win.is_fresh
+    assert empty_win.verdict == "miss"
+    assert empty_win.reason_codes.len() == 1
+    assert empty_win.reason_codes[0] == "INVALID_KEY"
+
+    let empty_hash = evaluate_uia_cache(UiaCacheInput {
+        window_id: "win",
+        tree_hash: "",
+        cached_tree_hash: "hash",
+        age_ms: 10i64,
+        ttl_ms: 5000i64,
+        focus_changed: false,
+        geometry_changed: false,
+    })
+    assert empty_hash.ok
+    assert !empty_hash.is_fresh
+    assert empty_hash.verdict == "miss"
+    assert empty_hash.reason_codes.len() == 1
+    assert empty_hash.reason_codes[0] == "INVALID_KEY"
+
+    let cache_miss = evaluate_uia_cache(UiaCacheInput {
+        window_id: "win",
+        tree_hash: "hash",
+        cached_tree_hash: "   ",
+        age_ms: 10i64,
+        ttl_ms: 5000i64,
+        focus_changed: false,
+        geometry_changed: false,
+    })
+    assert cache_miss.ok
+    assert !cache_miss.is_fresh
+    assert cache_miss.verdict == "miss"
+    assert cache_miss.reason_codes.len() == 1
+    assert cache_miss.reason_codes[0] == "CACHE_MISS"
+
+    let fresh_hit = evaluate_uia_cache(UiaCacheInput {
+        window_id: "win",
+        tree_hash: "hash",
+        cached_tree_hash: "hash",
+        age_ms: 10i64,
+        ttl_ms: 5000i64,
+        focus_changed: false,
+        geometry_changed: false,
+    })
+    assert fresh_hit.ok
+    assert fresh_hit.is_fresh
+    assert fresh_hit.verdict == "hit"
+    assert fresh_hit.cache_key == "win|hash"
+    assert fresh_hit.reason_codes.len() == 1
+    assert fresh_hit.reason_codes[0] == "FRESH"
+}
+
+test "uia_cache_cli_empty_unknown_and_health" {
+    provide { std.sys.Stdio.Capture } {
+        let code_empty = run_cli_args([])
+        assert code_empty == 0u8
+        let code_unknown = run_cli_args(["bogus"])
+        assert code_unknown == 2u8
+        let code_health = run_cli_args(["health"])
+        assert code_health == 0u8
+    }
+}
+
 pub fn test_uia_cache_s0_live_entrypoint() -> u8 needs { std.sys.Stdio } {
     run_cli_args(["--version"])
 }

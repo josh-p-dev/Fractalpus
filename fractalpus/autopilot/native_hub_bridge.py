@@ -13,6 +13,7 @@ import ctypes
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
@@ -25,7 +26,12 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 SCHEMA_VERSION = "1.0"
 NATIVE_BACKEND = "native_blood_s0"
 FALLBACK_BACKEND = "python_fallback"
+NATIVE_DAEMON_ENGINE = "native_blood"
+PYTHON_FALLBACK_ENGINE = "python_fallback"
 ENV_HUB_BIN = "FRACTALPUS_AUTOPILOT_HUB_BIN"
+ENV_NATIVE_DAEMON_BIN = "FRACTALPUS_NATIVE_DAEMON_BIN"
+ENV_PYTHON_HUB = "FRACTALPUS_AUTOPILOT_PYTHON_HUB"
+DEFAULT_HUB_POLL_INTERVAL_SEC = 5.0
 _SHA256_CHUNK_SIZE = 65536
 
 _RETIRED_SHIFT_STATUSES: frozenset[str] = frozenset(
@@ -100,6 +106,313 @@ def resolve_autopilot_hub_bin(
     exe_name = "autopilot_hub.exe" if os.name == "nt" else "autopilot_hub"
     candidate = root / "native" / "autopilot_hub" / "target" / "release" / exe_name
     return candidate if _is_existing_file(candidate) else None
+
+
+def is_python_hub_opt_out(python_hub: bool = False) -> bool:
+    """Return True if the caller explicitly opted out of the native Blood daemon."""
+    if python_hub:
+        return True
+    raw = os.environ.get(ENV_PYTHON_HUB, "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def resolve_native_daemon_bin(
+    native_bin: str | Path | None = None,
+    repo_root: str | Path | None = None,
+) -> Path | None:
+    """Resolve the native Blood daemon binary (``fractalpus-nativew.exe`` / ``fractalpus-native``).
+
+    Resolution order:
+    1. Explicit ``native_bin`` argument (fail-closed: returns ``None`` if missing).
+    2. ``FRACTALPUS_NATIVE_DAEMON_BIN`` environment variable override.
+    3. ``<repo_root>/fractalpus-native/target/release/<bin>``.
+    4. ``PATH`` lookup via ``shutil.which``.
+    """
+    if native_bin is not None:
+        candidate = Path(native_bin).expanduser()
+        return candidate if _is_existing_file(candidate) else None
+
+    env_raw = os.environ.get(ENV_NATIVE_DAEMON_BIN, "").strip()
+    if env_raw:
+        candidate = Path(env_raw).expanduser()
+        return candidate if _is_existing_file(candidate) else None
+
+    root = (
+        Path(repo_root).expanduser().resolve()
+        if repo_root is not None
+        else Path(__file__).resolve().parents[2]
+    )
+    exe_names = (
+        ("fractalpus-nativew.exe", "fractalpus-native.exe")
+        if os.name == "nt"
+        else ("fractalpus-native",)
+    )
+    release_dir = root / "fractalpus-native" / "target" / "release"
+    for name in exe_names:
+        candidate = release_dir / name
+        if _is_existing_file(candidate):
+            return candidate
+    for name in exe_names:
+        found = shutil.which(name)
+        if found:
+            candidate = Path(found)
+            if _is_existing_file(candidate):
+                return candidate
+    return None
+
+
+def probe_native_hub_run_support(
+    binary_path: Path,
+    *,
+    timeout_sec: float = 2.0,
+) -> tuple[bool, str | None]:
+    """Probe whether ``binary_path`` supports ``autopilot hub-run``."""
+    try:
+        proc = subprocess.run(
+            [str(binary_path), "autopilot", "hub-run", "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(0.1, float(timeout_sec)),
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return False, "probe_timeout"
+    except OSError as exc:
+        return False, f"probe_os_error:{type(exc).__name__}"
+
+    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
+    if "unknown_subcommand" in combined or "unrecognized" in combined:
+        return False, "unsupported_subcommand"
+    if proc.returncode != 0:
+        return False, f"probe_nonzero_exit:{proc.returncode}"
+    return True, None
+
+
+def select_hub_daemon_engine(
+    *,
+    python_hub: bool = False,
+    native_bin: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    timeout_sec: float = 2.0,
+) -> dict[str, Any]:
+    """Select native Blood daemon vs Python fallback with an explicit receipt."""
+    spawn_kwargs = windows_silent_subprocess_kwargs()
+    if is_python_hub_opt_out(python_hub):
+        return {
+            "engine": PYTHON_FALLBACK_ENGINE,
+            "used_native": False,
+            "binary_path": None,
+            "fallback_reason": "python_hub_opt_out",
+            "spawn_kwargs": spawn_kwargs,
+        }
+
+    resolved = resolve_native_daemon_bin(native_bin=native_bin, repo_root=repo_root)
+    if resolved is None:
+        return {
+            "engine": PYTHON_FALLBACK_ENGINE,
+            "used_native": False,
+            "binary_path": None,
+            "fallback_reason": "binary_not_found",
+            "spawn_kwargs": spawn_kwargs,
+        }
+
+    supported, probe_err = probe_native_hub_run_support(resolved, timeout_sec=timeout_sec)
+    if not supported:
+        return {
+            "engine": PYTHON_FALLBACK_ENGINE,
+            "used_native": False,
+            "binary_path": str(resolved),
+            "fallback_reason": probe_err or "unsupported_subcommand",
+            "spawn_kwargs": spawn_kwargs,
+        }
+
+    return {
+        "engine": NATIVE_DAEMON_ENGINE,
+        "used_native": True,
+        "binary_path": str(resolved),
+        "fallback_reason": None,
+        "spawn_kwargs": spawn_kwargs,
+    }
+
+
+def start_preferred_hub_daemon(
+    *,
+    state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+    poll_interval: float = DEFAULT_HUB_POLL_INTERVAL_SEC,
+    wait_timeout: float = 0.5,
+    python_hub: bool = False,
+    native_bin: str | Path | None = None,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Start the multi-repo hub daemon, preferring native Blood with safe Python fallback."""
+    eff_interval = max(0.05, float(poll_interval))
+    selection = select_hub_daemon_engine(
+        python_hub=python_hub,
+        native_bin=native_bin,
+        repo_root=repo_root,
+    )
+    if selection["used_native"] and selection["binary_path"]:
+        from fractalpus.autopilot.cross_os_proc import (
+            inspect_pid_lock,
+            reclaim_stale_lockfile,
+        )
+        from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
+            spawn_detached_autopilot,
+        )
+        from fractalpus.autopilot.multi_repo_hub import resolve_hub_paths
+
+        paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
+        paths["dir"].mkdir(parents=True, exist_ok=True)
+        pid_check = reclaim_stale_lockfile(paths["pid"])
+        if pid_check.get("active_pid") is not None:
+            existing_data = (pid_check.get("inspection") or {}).get("data") or {}
+            return {
+                "ok": True,
+                "already_running": True,
+                "background": True,
+                "detached": True,
+                "hub_mode": True,
+                "hub_pid": int(pid_check["active_pid"]),
+                "pid": int(pid_check["active_pid"]),
+                "status": "running",
+                "started_utc": str(existing_data.get("started_utc") or ""),
+                "pid_path": str(paths["pid"]),
+                "state_path": str(paths["state"]),
+                "log_path": str(paths["log"]),
+                "engine": NATIVE_DAEMON_ENGINE,
+                "used_native": True,
+                "binary_path": selection["binary_path"],
+                "fallback_reason": None,
+            }
+
+        try:
+            paths["stop"].unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        cmd = [
+            str(selection["binary_path"]),
+            "autopilot",
+            "hub-run",
+            "--hub-state",
+            str(paths["state"]),
+            "--interval",
+            str(eff_interval),
+        ]
+        pkg_root = Path(__file__).resolve().parents[2]
+        proc, spawn_telemetry = spawn_detached_autopilot(
+            cmd, cwd=pkg_root, silent_no_window=True
+        )
+        deadline = time.monotonic() + max(0.05, float(wait_timeout))
+        winning_pid: int | None = None
+        while time.monotonic() < deadline:
+            check = inspect_pid_lock(paths["pid"])
+            if check.is_active and check.pid is not None:
+                winning_pid = int(check.pid)
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+
+        exit_code = proc.poll()
+        if winning_pid is not None or exit_code is None:
+            final_pid = winning_pid if winning_pid is not None else int(proc.pid)
+            return {
+                "ok": True,
+                "already_running": winning_pid is not None and winning_pid != int(proc.pid),
+                "background": True,
+                "detached": True,
+                "hub_mode": True,
+                "hub_pid": final_pid,
+                "pid": final_pid,
+                "status": "running",
+                "pid_path": str(paths["pid"]),
+                "state_path": str(paths["state"]),
+                "log_path": str(paths["log"]),
+                "engine": NATIVE_DAEMON_ENGINE,
+                "used_native": True,
+                "binary_path": selection["binary_path"],
+                "fallback_reason": None,
+                **spawn_telemetry,
+            }
+        # Native process exited unexpectedly; record explicit fallback reason.
+        fallback_reason = f"native_exit:{exit_code}"
+    else:
+        fallback_reason = str(selection.get("fallback_reason") or "binary_not_found")
+
+    from fractalpus.autopilot.multi_repo_hub import start_hub_daemon
+
+    py_result = start_hub_daemon(
+        state_path=state_path,
+        hub_dir=hub_dir,
+        poll_interval=eff_interval,
+        wait_timeout=wait_timeout,
+    )
+    return {
+        **py_result,
+        "engine": PYTHON_FALLBACK_ENGINE,
+        "used_native": False,
+        "binary_path": selection.get("binary_path"),
+        "fallback_reason": fallback_reason,
+    }
+
+
+def benchmark_daemon_resources(
+    *,
+    native_rss_mb: float | None = None,
+    python_rss_mb: float | None = None,
+    native_cpu_pct: float | None = None,
+    python_cpu_pct: float | None = None,
+    sample_pid: int | None = None,
+) -> dict[str, Any]:
+    """Compare native Blood daemon RSS/CPU against Python baseline.
+
+    Target thresholds: ``>20x`` RAM reduction and ``<0.1%`` idle CPU.
+    """
+    sampled_rss_mb: float | None = None
+    sampled_cpu_pct: float | None = None
+    if sample_pid is not None:
+        try:
+            import psutil  # type: ignore[import-untyped]
+
+            proc = psutil.Process(int(sample_pid))
+            sampled_rss_mb = round(proc.memory_info().rss / (1024 * 1024), 3)
+            sampled_cpu_pct = round(float(proc.cpu_percent(interval=0.0)), 3)
+        except (ImportError, OSError, ValueError, RuntimeError):
+            if int(sample_pid) == os.getpid():
+                sampled_rss_mb = round(float(get_process_rss_mb()), 3)
+
+    ram_ratio: float | None = None
+    if (
+        native_rss_mb is not None
+        and python_rss_mb is not None
+        and float(native_rss_mb) > 0.0
+    ):
+        ram_ratio = round(float(python_rss_mb) / float(native_rss_mb), 2)
+
+    meets_ram_target = bool(ram_ratio is not None and ram_ratio >= 20.0)
+    meets_cpu_target = bool(
+        native_cpu_pct is not None and float(native_cpu_pct) < 0.1
+    )
+    honesty_status = "measured" if ram_ratio is not None else "incomplete"
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "honesty_status": honesty_status,
+        "native_rss_mb": native_rss_mb,
+        "python_rss_mb": python_rss_mb,
+        "ram_ratio": ram_ratio,
+        "meets_ram_target_20x": meets_ram_target,
+        "native_cpu_pct": native_cpu_pct,
+        "python_cpu_pct": python_cpu_pct,
+        "meets_cpu_target_idle": meets_cpu_target,
+        "sample_pid": sample_pid,
+        "sampled_rss_mb": sampled_rss_mb,
+        "sampled_cpu_pct": sampled_cpu_pct,
+    }
 
 
 def collect_machine_telemetry(
@@ -777,12 +1090,23 @@ def run_hub_tick(
 
 
 __all__ = [
+    "DEFAULT_HUB_POLL_INTERVAL_SEC",
     "ENV_HUB_BIN",
+    "ENV_NATIVE_DAEMON_BIN",
+    "ENV_PYTHON_HUB",
     "FALLBACK_BACKEND",
     "NATIVE_BACKEND",
+    "NATIVE_DAEMON_ENGINE",
+    "PYTHON_FALLBACK_ENGINE",
     "SCHEMA_VERSION",
+    "benchmark_daemon_resources",
     "collect_machine_telemetry",
     "evaluate_pressure_leases",
+    "is_python_hub_opt_out",
+    "probe_native_hub_run_support",
     "resolve_autopilot_hub_bin",
+    "resolve_native_daemon_bin",
     "run_hub_tick",
+    "select_hub_daemon_engine",
+    "start_preferred_hub_daemon",
 ]

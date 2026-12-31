@@ -179,10 +179,8 @@ def cmd_autopilot_start(args: argparse.Namespace) -> int:
         AutopilotDaemonSupervisor,
         resolve_preset_subsystems,
     )
-    from fractalpus.autopilot.multi_repo_hub import (
-        enroll_repo,
-        start_hub_daemon,
-    )
+    from fractalpus.autopilot.multi_repo_hub import enroll_repo
+    from fractalpus.autopilot.native_hub_bridge import start_preferred_hub_daemon
 
     repo_dir = _resolve_repo(args.repo)
     raw_subsystems = _parse_subsystems_arg(getattr(args, "subsystems", None))
@@ -213,7 +211,10 @@ def cmd_autopilot_start(args: argparse.Namespace) -> int:
             shifts_dir=shifts_dir,
             force_merge_train=force_merge_train,
         )
-        hub_result = start_hub_daemon(poll_interval=min(0.25, max(0.05, float(args.interval))))
+        hub_result = start_preferred_hub_daemon(
+            poll_interval=max(0.05, float(args.interval)),
+            python_hub=bool(getattr(args, "python_hub", False)),
+        )
         result = {
             **hub_result,
             "repo_dir": str(repo_dir),
@@ -278,9 +279,16 @@ def cmd_autopilot_start(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result, indent=2))
     else:
+        engine_info = f" engine={result.get('engine')}" if result.get("engine") else ""
+        fallback_info = (
+            f" fallback_reason={result.get('fallback_reason')}"
+            if result.get("fallback_reason")
+            else ""
+        )
         print(
             f"[autopilot start] status={result.get('status')} pid={result.get('pid')} "
-            f"hub_mode={result.get('hub_mode', False)} already_running={result.get('already_running', False)}"
+            f"hub_mode={result.get('hub_mode', False)}{engine_info}{fallback_info} "
+            f"already_running={result.get('already_running', False)}"
         )
     return 0 if result.get("ok", True) else 1
 
@@ -349,6 +357,11 @@ def cmd_autopilot_status(args: argparse.Namespace) -> int:
     result["hub_pid"] = hub_info.get("hub_pid")
     result["hub_alive"] = bool(hub_info.get("hub_alive"))
     result["hub_rss_mb"] = hub_info.get("hub_rss_mb")
+    result["hub_engine"] = hub_info.get("engine") or (
+        "python_fallback" if hub_info.get("hub_alive") else None
+    )
+    if hub_info.get("hub_cpu_pct") is not None:
+        result["hub_cpu_pct"] = hub_info.get("hub_cpu_pct")
     result["enrolled_repos_count"] = int(hub_info.get("enrolled_repos_count") or 0)
     if all_repos:
         result["enrolled_repos"] = hub_info.get("enrolled_repos") or []
@@ -364,6 +377,7 @@ def cmd_autopilot_status(args: argparse.Namespace) -> int:
         print(
             f"[autopilot status] status={result.get('status')} pid={result.get('pid')} "
             f"alive={result.get('alive')} hub_mode={result.get('hub_mode')} "
+            f"engine={result.get('hub_engine')} rss_mb={result.get('hub_rss_mb')} "
             f"enrolled_repos={result.get('enrolled_repos_count')} "
             f"ticks={result.get('tick_count')} tick_latency_ms={result.get('tick_latency_ms')}"
         )
@@ -375,7 +389,7 @@ def cmd_autopilot_hub_run(args: argparse.Namespace) -> int:
 
     hub = MultiRepoAutopilotHub(
         state_path=getattr(args, "hub_state", None),
-        poll_interval=float(getattr(args, "interval", 0.25)),
+        poll_interval=float(getattr(args, "interval", 5.0)),
     )
     result = hub.run_forever(max_cycles=getattr(args, "max_cycles", None))
     if getattr(args, "json", False):
@@ -567,6 +581,12 @@ def register_parser(
         default=False,
         help="Run a standalone single-repo daemon instead of enrolling in the shared multi-repo hub.",
     )
+    p_start.add_argument(
+        "--python-hub",
+        action="store_true",
+        default=False,
+        help="Opt out of the native Blood daemon and force the Python hub daemon.",
+    )
     p_start.set_defaults(autopilot_func=cmd_autopilot_start)
 
     p_stop = auto_sub.add_parser(
@@ -610,7 +630,7 @@ def register_parser(
         help=argparse.SUPPRESS,
     )
     p_hub.add_argument("--hub-state", default=None, help="Override hub state JSON path.")
-    p_hub.add_argument("--interval", type=float, default=0.25, help="Hub poll interval in seconds.")
+    p_hub.add_argument("--interval", type=float, default=5.0, help="Hub poll interval in seconds.")
     p_hub.add_argument("--max-cycles", type=int, default=None, help="Optional maximum hub loop cycles.")
     p_hub.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
     p_hub.set_defaults(autopilot_func=cmd_autopilot_hub_run)

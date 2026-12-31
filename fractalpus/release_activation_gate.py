@@ -782,6 +782,26 @@ def verify_live_release(
             str(receipt.get("activated_commit_sha") or "").strip() if receipt_found else ""
         ),
         "native_binary_sha256": receipt_sha,
+        "generation_state": (
+            str(receipt.get("generation_state") or "").strip() if receipt_found else ""
+        ),
+        "serving_pid": (
+            receipt.get("serving_pid") if receipt_found else None
+        ),
+        "loaded_generation": (
+            receipt.get("loaded_generation") if receipt_found else None
+        ),
+        "target_generation": (
+            receipt.get("target_generation") if receipt_found else None
+        ),
+        "prior_generation_digest": (
+            str(receipt.get("prior_generation_digest") or "").strip()
+            if receipt_found
+            else ""
+        ),
+        "tier1_canary_ok": (
+            receipt.get("tier1_canary_ok") if receipt_found else None
+        ),
         "error": receipt_error,
     }
     if receipt_error:

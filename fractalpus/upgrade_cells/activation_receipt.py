@@ -411,6 +411,12 @@ def build_activation_receipt(
     activated_utc: str | None = None,
     source: str = "upgrade",
     stage_timings: dict[str, Any] | None = None,
+    generation_state: str | None = None,
+    serving_pid: int | None = None,
+    loaded_generation: str | int | None = None,
+    target_generation: str | int | None = None,
+    prior_generation_digest: str | None = None,
+    tier1_canary_ok: bool | None = None,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a normalized live-release activation receipt dictionary."""
@@ -446,6 +452,21 @@ def build_activation_receipt(
         "canary_ms": normalized_timings["canary_ms"],
         "total_ms": normalized_timings["total_ms"],
     }
+    if generation_state is not None:
+        receipt["generation_state"] = str(generation_state).strip()
+    if serving_pid is not None and not isinstance(serving_pid, bool):
+        try:
+            receipt["serving_pid"] = int(serving_pid)
+        except (TypeError, ValueError):
+            pass
+    if loaded_generation is not None and not isinstance(loaded_generation, bool):
+        receipt["loaded_generation"] = loaded_generation
+    if target_generation is not None and not isinstance(target_generation, bool):
+        receipt["target_generation"] = target_generation
+    if prior_generation_digest is not None:
+        receipt["prior_generation_digest"] = str(prior_generation_digest).strip()
+    if tier1_canary_ok is not None:
+        receipt["tier1_canary_ok"] = bool(tier1_canary_ok)
     if extra:
         for key, value in extra.items():
             if key not in receipt:

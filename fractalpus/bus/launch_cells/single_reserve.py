@@ -36,10 +36,10 @@ def reserve_launch_one_registry(
     if reg_path is not None:
         now_dt = datetime.now(timezone.utc)
         with ob._manifest_file_lock(reg_path):
-            if reg_path.is_file():
+            try:
                 loaded = json.loads(reg_path.read_text(encoding="utf-8-sig"))
                 reg = loaded if isinstance(loaded, dict) else {"project_id": proj_id, "conversations": []}
-            else:
+            except FileNotFoundError:
                 reg = {"project_id": proj_id, "conversations": []}
             if not reg.get("project_id") and proj_id:
                 reg["project_id"] = proj_id

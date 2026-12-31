@@ -80,19 +80,23 @@ def _archive_retired_card_files(
         eff_retired_fields.update(retired_fields)
     lease_mgr = LeaseManager(eff_ops_dir, shifts_dir=sdir)
     moved: list[str] = []
+    moved_set: set[str] = set()
+    seen_cids: set[str] = set()
     for raw_cid in cids:
         cid = str(raw_cid or "").strip()
-        if not cid:
+        if not cid or cid in seen_cids:
             continue
+        seen_cids.add(cid)
         try:
-            if lease_mgr.has_active_lease(cid) and lease_mgr.get_lease(cid) is not None:
+            if lease_mgr.get_lease(cid) is not None:
                 receipt = lease_mgr.release_lease(
                     cid,
                     cascade=cascade,
                     retired_fields=eff_retired_fields,
                 )
                 for archived in receipt.get("archived_cards", []):
-                    if archived not in moved:
+                    if archived not in moved_set:
+                        moved_set.add(archived)
                         moved.append(archived)
                 for err in receipt.get("errors") or ():
                     if isinstance(err, Mapping):
@@ -110,8 +114,11 @@ def _archive_retired_card_files(
                 cid,
                 retired_fields=eff_retired_fields,
             )
-            if dst is not None and str(dst) not in moved:
-                moved.append(str(dst))
+            if dst is not None:
+                dst_str = str(dst)
+                if dst_str not in moved_set:
+                    moved_set.add(dst_str)
+                    moved.append(dst_str)
         except (OSError, ValueError) as exc:
             _log_degraded_hook("self_cleaning_lease_archive", exc, ops_dir=eff_ops_dir)
             continue

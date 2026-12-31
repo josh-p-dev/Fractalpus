@@ -42,6 +42,8 @@ _PLUGIN_ROOT = _HOOKS_DIR.parent
 _MODULE_CACHE: dict[str, Any] = {}
 _NATIVE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 _NATIVE_CAPABILITY_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_STDERR_DEDUP_CACHE: dict[str, float] = {}
+_STDERR_DEDUP_COOLDOWN_S: float = 300.0
 
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -174,6 +176,21 @@ def _get_envelope() -> Any:
     return _load_sibling_module("_hook_envelope")
 
 
+def _should_emit_stderr(dedup_key: str, *, now: float | None = None) -> bool:
+    """Rate-limit repeated stderr diagnostics per key across calls and hook subprocesses."""
+    if _is_truthy_env("FRACTALPUS_NATIVE_DEBUG"):
+        return True
+    ts = time.time() if now is None else now
+    last = _STDERR_DEDUP_CACHE.get(dedup_key)
+    if last is not None and (ts - last) < _STDERR_DEDUP_COOLDOWN_S:
+        return False
+    _STDERR_DEDUP_CACHE[dedup_key] = ts
+    if len(_STDERR_DEDUP_CACHE) > 128:
+        _STDERR_DEDUP_CACHE.clear()
+        _STDERR_DEDUP_CACHE[dedup_key] = ts
+    return True
+
+
 def _log_stderr(prefix: str, detail: str) -> None:
     try:
         try:
@@ -181,6 +198,9 @@ def _log_stderr(prefix: str, detail: str) -> None:
         except Exception:
             redacted = str(detail)[:220]
         clean = " ".join(redacted.splitlines()).strip()
+        dedup_key = f"{prefix}:{clean}"
+        if not _should_emit_stderr(dedup_key):
+            return
         sys.stderr.write(f"[native_cutover] {prefix}: {clean}\n")
         sys.stderr.flush()
     except Exception:

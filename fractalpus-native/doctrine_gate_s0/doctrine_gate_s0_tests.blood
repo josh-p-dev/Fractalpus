@@ -219,3 +219,91 @@ test "capture_validate accepts valid candidates and rejects invalid ones" {
     assert(r.contradictions[0].reason == "conflicting_polarity")
     assert(r.contradictions[1].reason == "duplicate_doctrine_id")
 }
+
+test "cli exits deterministically and fails closed on unknown subcommand" {
+    provide { std.sys.Stdio.Capture } {
+        let rc_health = run_cli_args(["health"])
+        assert(rc_health == 0u8)
+
+        let rc_default = run_cli_args([])
+        assert(rc_default == 0u8)
+
+        let rc_unknown = run_cli_args(["__unknown_subcmd__"])
+        assert(rc_unknown == 1u8)
+    }
+}
+
+test "evaluate handles empty rule list and exact expiry boundary" {
+    let empty_r = evaluate_rules(EvaluateRequest {
+        now_epoch_s: 1000
+        rules: []
+    })
+    assert(empty_r.ok)
+    assert(empty_r.total_rules == 0)
+    assert(empty_r.active_count == 0)
+    assert(empty_r.expired_count == 0)
+    assert(empty_r.contradiction_count == 0)
+
+    let boundary_r = evaluate_rules(EvaluateRequest {
+        now_epoch_s: 1000
+        rules: [
+            RuleInput {
+                doctrine_id: "at-boundary"
+                slug: "at-boundary"
+                title: "At boundary"
+                status: "active"
+                severity: "high"
+                reason: "Boundary test"
+                expires_epoch_s: 1000
+                has_expiry: true
+                constituent_channel: "ci"
+                polarity: "require"
+                scope_key: "b1"
+            }
+            RuleInput {
+                doctrine_id: "past-boundary"
+                slug: "past-boundary"
+                title: "Past boundary"
+                status: "active"
+                severity: "high"
+                reason: "Just after now"
+                expires_epoch_s: 1001
+                has_expiry: true
+                constituent_channel: "ci"
+                polarity: "require"
+                scope_key: "b2"
+            }
+        ]
+    })
+    assert(boundary_r.expired_count == 1)
+    assert(boundary_r.expired_ids[0] == "at-boundary")
+    assert(boundary_r.active_count == 1)
+    assert(boundary_r.active_ids[0] == "past-boundary")
+}
+
+test "capture_validate fails closed on malformed candidate with no reason or armor" {
+    let r = capture_validate(CaptureValidateRequest {
+        now_epoch_s: 1000
+        existing_rules: []
+        candidates: [
+            CandidateInput {
+                index: 42
+                doctrine_id: ""
+                reason: ""
+                expires_epoch_s: 0
+                has_expiry: false
+                polarity: ""
+                scope_key: "   "
+                has_generator_reasoning: false
+                flattening_modes_count: 0
+                has_constituent_channel: false
+                forbidden_fields_count: 2
+            }
+        ]
+    })
+    assert(r.ok)
+    assert(r.valid_indices.len() == 0)
+    assert(r.rejected_indices.len() == 1)
+    assert(r.rejected_indices[0] == 42)
+    assert(r.errors.len() >= 3)
+}

@@ -4140,7 +4140,7 @@ test "lifecycle retire --no-worktree-cleanup preserves worktree in dry-run and r
         assert card_after.contains("\"retired\"")
     }
 
-    #[test]
+    @test
     fn test_launch_one_accepts_auto_role_layer_flag() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, RawSys, std.sys.Process, std.sys.Random, std.sys.Stdio } {
         let rc: u8 = 255u8
         let err_out = ""

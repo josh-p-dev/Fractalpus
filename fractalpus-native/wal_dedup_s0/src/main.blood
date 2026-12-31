@@ -172,7 +172,7 @@ priv fn write_err(code: str, msg: str) -> u8 needs { std.sys.Stdio } fails { std
         ok: false
         backend: "native_blood_s0"
         error: msg.clone()
-        error_code: code
+        error_code: code.clone()
     })
     std.sys.Stdio.write_out(out)?
     std.sys.Stdio.write_out("\n")?

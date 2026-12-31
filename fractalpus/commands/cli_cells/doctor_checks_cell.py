@@ -51,6 +51,14 @@ def _run_tool_version(cmd: list[str]) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def _normalize_lock_version(raw: Any) -> str:
+    """Normalize a version string by stripping whitespace and a leading v/V before a digit."""
+    text = str(raw or "").strip()
+    if len(text) >= 2 and text[0] in ("v", "V") and text[1].isdigit():
+        return text[1:]
+    return text
+
+
 def _lazy_plugin_detect_fn(name: str) -> Any:
     def _fallback(*args: Any, **kwargs: Any) -> Any:
         from fractalpus.commands.cli_cells import _plugin_detect
@@ -273,36 +281,61 @@ def _run_doctor_checks(repo_dir: Path, plugins_dir: Path) -> dict[str, Any]:
         except Exception as exc:
             add_check("config_lock_sync", "FAIL", f"invalid JSON in config or lockfile: {exc}")
         else:
-            cfg_sv = str(sync_cfg.get("schema_version") or "").strip()
-            lock_sv = str(sync_lock.get("schema_version") or "").strip()
-            lock_ver = str(sync_lock.get("installed_version") or "").strip()
-            plugin_ver = get_ver(plugin_root)
-            if cfg_sv and lock_sv and cfg_sv != lock_sv:
+            if not isinstance(sync_cfg, dict) or not isinstance(sync_lock, dict):
+                bad_parts: list[str] = []
+                if not isinstance(sync_cfg, dict):
+                    bad_parts.append(f"fractalpus.json ({type(sync_cfg).__name__})")
+                if not isinstance(sync_lock, dict):
+                    bad_parts.append(f"fractalpus.lock.json ({type(sync_lock).__name__})")
                 add_check(
                     "config_lock_sync",
                     "FAIL",
-                    f"schema_version mismatch: fractalpus.json={cfg_sv} vs fractalpus.lock.json={lock_sv}",
-                )
-            elif lock_ver and plugin_ver and lock_ver != plugin_ver:
-                add_check(
-                    "config_lock_sync",
-                    "WARN",
-                    f"version drift: lockfile {sync_lock_path} installed_version={lock_ver} vs plugin={plugin_ver}; "
-                    f"run 'fractalpus upgrade --repo \"{repo_dir}\"' to sync",
+                    f"expected JSON object in {', '.join(bad_parts)}",
                 )
             else:
-                add_check(
-                    "config_lock_sync",
-                    "PASS",
-                    f"config and lockfile synced (schema={cfg_sv or 'unset'}, version={lock_ver or plugin_ver})",
-                )
+                cfg_sv = str(sync_cfg.get("schema_version") or "").strip()
+                lock_sv = str(sync_lock.get("schema_version") or "").strip()
+                lock_ver_raw = str(sync_lock.get("installed_version") or "").strip()
+                lock_plugin_ver_raw = str(sync_lock.get("plugin_version") or "").strip()
+                plugin_ver_raw = str(get_ver(plugin_root) or "").strip()
+                lock_ver = _normalize_lock_version(lock_ver_raw)
+                lock_plugin_ver = _normalize_lock_version(lock_plugin_ver_raw)
+                plugin_ver = _normalize_lock_version(plugin_ver_raw)
+                drift_parts: list[str] = []
+                if lock_ver and plugin_ver and lock_ver != plugin_ver:
+                    drift_parts.append(f"installed_version={lock_ver_raw} vs plugin={plugin_ver_raw}")
+                if lock_plugin_ver and plugin_ver and lock_plugin_ver != plugin_ver:
+                    drift_parts.append(f"plugin_version={lock_plugin_ver_raw} vs plugin={plugin_ver_raw}")
+                if cfg_sv and lock_sv and cfg_sv != lock_sv:
+                    add_check(
+                        "config_lock_sync",
+                        "FAIL",
+                        f"schema_version mismatch: fractalpus.json={cfg_sv} vs fractalpus.lock.json={lock_sv}",
+                    )
+                elif drift_parts:
+                    add_check(
+                        "config_lock_sync",
+                        "WARN",
+                        f"version drift: lockfile {sync_lock_path} {', '.join(drift_parts)}; "
+                        f"run 'fractalpus doctor --fix --repo \"{repo_dir}\"' or "
+                        f"'fractalpus upgrade --repo \"{repo_dir}\"' to sync",
+                    )
+                else:
+                    add_check(
+                        "config_lock_sync",
+                        "PASS",
+                        f"config and lockfile synced (schema={cfg_sv or 'unset'}, "
+                        f"version={lock_ver or lock_plugin_ver or plugin_ver})",
+                    )
     elif has_sync_cfg != has_sync_lock:
         present_path = sync_cfg_path if has_sync_cfg else sync_lock_path
         missing_path = sync_lock_path if has_sync_cfg else sync_cfg_path
         add_check(
             "config_lock_sync",
             "WARN",
-            f"only {present_path} exists ({missing_path} missing); run 'fractalpus upgrade --repo \"{repo_dir}\"' to sync",
+            f"only {present_path} exists ({missing_path} missing); "
+            f"run 'fractalpus doctor --fix --repo \"{repo_dir}\"' or "
+            f"'fractalpus upgrade --repo \"{repo_dir}\"' to sync",
         )
 
     # 2c. Duplicate / legacy / corrupt plugin detection (WARN only during cutover)
@@ -507,11 +540,34 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if fix_mode:
         plugin_root = _cli_attr("find_plugin_root", find_plugin_root)()
         if (repo_dir / ".ops").is_dir():
-            lock_path, lockfile_written = _lazy_plugin_detect_fn("_sync_repo_lockfile")(repo_dir, plugin_root)
+            lock_candidate = repo_dir / ".ops" / "fractalpus.lock.json"
+            extra_fields: dict[str, Any] | None = None
+            if lock_candidate.is_file():
+                try:
+                    existing_lock = _read_json(lock_candidate)
+                except (OSError, ValueError):
+                    existing_lock = None
+                if isinstance(existing_lock, dict) and "plugin_version" in existing_lock:
+                    plugin_ver_raw = str(
+                        _cli_attr("get_plugin_version", get_plugin_version)(plugin_root) or ""
+                    ).strip()
+                    existing_pv_raw = str(existing_lock.get("plugin_version") or "").strip()
+                    if (
+                        plugin_ver_raw
+                        and _normalize_lock_version(existing_pv_raw) != _normalize_lock_version(plugin_ver_raw)
+                    ):
+                        extra_fields = {"plugin_version": plugin_ver_raw}
+            sync_fn = _lazy_plugin_detect_fn("_sync_repo_lockfile")
+            if extra_fields:
+                lock_path, lockfile_written = sync_fn(repo_dir, plugin_root, extra_fields=extra_fields)
+            else:
+                lock_path, lockfile_written = sync_fn(repo_dir, plugin_root)
             if lockfile_written:
-                fixed_actions.append(
-                    f"synced {lock_path} installed_version={_read_json(lock_path).get('installed_version', '')}"
-                )
+                synced_lock = _read_json(lock_path)
+                synced_parts = [f"installed_version={synced_lock.get('installed_version', '')}"]
+                if extra_fields:
+                    synced_parts.append(f"plugin_version={synced_lock.get('plugin_version', '')}")
+                fixed_actions.append(f"synced {lock_path} {' '.join(synced_parts)}")
         if plugins_dir.is_dir():
             from fractalpus.plugin_recovery import evict_shadow_plugin_dirs
 

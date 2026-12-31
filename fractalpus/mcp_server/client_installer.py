@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "fractalpus"
+NATIVE_BINARY_BASENAME = "fractalpus-native"
 VALID_PROFILES: tuple[str, ...] = ("core8", "full")
 SUPPORTED_CLIENTS: tuple[str, ...] = (
     "claude-desktop",
@@ -135,15 +136,51 @@ def _validate_client(client: str) -> str:
     return client
 
 
-def build_server_entry(client: str, profile: str = "core8") -> dict[str, Any]:
+def native_binary_name(*, platform_name: str | None = None) -> str:
+    """Return the platform-specific native MCP server binary name."""
+    plat = (platform_name or sys.platform).lower()
+    if plat == "win32":
+        return f"{NATIVE_BINARY_BASENAME}.exe"
+    return NATIVE_BINARY_BASENAME
+
+
+def resolve_mcp_server_command(
+    *,
+    prefer_native: bool = True,
+    native_binary: str | Path | None = None,
+    platform_name: str | None = None,
+) -> str:
+    """Resolve the MCP server executable command (native-first with Python fallback)."""
+    if not prefer_native:
+        return SERVER_NAME
+    if native_binary is not None:
+        raw = str(native_binary).strip()
+        if raw:
+            return raw
+    return native_binary_name(platform_name=platform_name)
+
+
+def build_server_entry(
+    client: str,
+    profile: str = "core8",
+    *,
+    prefer_native: bool = True,
+    native_binary: str | Path | None = None,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
     """Build the secret-free MCP server entry for ``fractalpus``."""
     _validate_profile(profile)
+    command = resolve_mcp_server_command(
+        prefer_native=prefer_native,
+        native_binary=native_binary,
+        platform_name=platform_name,
+    )
     args = ["mcp", "serve", "--profile", profile]
     if client == "zed":
-        return {"command": {"path": SERVER_NAME, "args": args}}
+        return {"command": {"path": command, "args": args}}
     if client == "vscode":
-        return {"type": "stdio", "command": SERVER_NAME, "args": args}
-    return {"command": SERVER_NAME, "args": args}
+        return {"type": "stdio", "command": command, "args": args}
+    return {"command": command, "args": args}
 
 
 def _create_backup(config_path: Path) -> Path:
@@ -204,10 +241,23 @@ def _apply_client_change(
     profile: str,
     dry_run: bool,
     uninstall: bool,
+    prefer_native: bool = True,
+    native_binary: str | Path | None = None,
+    platform_name: str | None = None,
 ) -> dict[str, Any]:
     config_path = spec.config_path
     server_key = spec.server_key
-    entry = None if uninstall else build_server_entry(spec.name, profile)
+    entry = (
+        None
+        if uninstall
+        else build_server_entry(
+            spec.name,
+            profile,
+            prefer_native=prefer_native,
+            native_binary=native_binary,
+            platform_name=platform_name,
+        )
+    )
 
     result: dict[str, Any] = {
         "client": spec.name,
@@ -284,6 +334,8 @@ def install_mcp_client(
     platform_name: str | None = None,
     home: Path | None = None,
     env: Mapping[str, str] | None = None,
+    prefer_native: bool = True,
+    native_binary: str | Path | None = None,
 ) -> dict[str, Any]:
     """Install or uninstall the Fractalpus MCP server in client config files.
 
@@ -327,6 +379,9 @@ def install_mcp_client(
             profile=profile,
             dry_run=dry_run,
             uninstall=uninstall,
+            prefer_native=prefer_native,
+            native_binary=native_binary,
+            platform_name=platform_name,
         )
         if str(item["status"]).startswith("error:"):
             ok = False

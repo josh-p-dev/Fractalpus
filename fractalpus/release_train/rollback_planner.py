@@ -149,7 +149,7 @@ def _normalize_shas(bad_shas: str | Sequence[str]) -> tuple[str, ...]:
             )
         sha = raw.strip()
         if not sha:
-            continue
+            raise ValueError("Commit SHA entry cannot be empty or whitespace.")
         if not _SHA_RE.match(sha):
             raise ValueError(
                 f"Invalid commit SHA {sha!r}: expected 7-40 hexadecimal characters."
@@ -242,6 +242,28 @@ def find_destructive_violations(plan: RollbackPlan) -> list[str]:
         )
     if not plan.bad_shas:
         violations.append("bad_shas is required and cannot be empty.")
+    else:
+        seen_shas: set[str] = set()
+        for raw_sha in plan.bad_shas:
+            if not isinstance(raw_sha, str):
+                violations.append(
+                    f"bad_shas entry {raw_sha!r} must be a string."
+                )
+                continue
+            sha = raw_sha.strip()
+            if not sha:
+                violations.append("bad_shas entry cannot be empty or whitespace.")
+                continue
+            if not _SHA_RE.match(sha):
+                violations.append(
+                    f"bad_shas entry {raw_sha!r} is not a valid 7-40 hex commit SHA."
+                )
+                continue
+            lowered = sha.lower()
+            if lowered in seen_shas:
+                violations.append(f"bad_shas contains duplicate commit SHA {lowered!r}.")
+            else:
+                seen_shas.add(lowered)
     if not plan.steps:
         violations.append("rollback plan must contain at least one step.")
     seen_indices: set[int] = set()

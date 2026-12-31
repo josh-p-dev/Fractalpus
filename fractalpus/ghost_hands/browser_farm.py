@@ -589,6 +589,16 @@ class BrowserFarm:
                     raise CanonLawViolationError(
                         f"Forbidden remote-debugging flag rejected: {arg}"
                     )
+            if low_arg == "--user-data-dir" or low_arg.startswith("--user-data-dir="):
+                self._record_violation(
+                    lease_id=lease_id,
+                    reason="forbidden_profile_override_flag",
+                    action_type="launch_browser",
+                    detail=arg,
+                )
+                raise CanonLawViolationError(
+                    f"Forbidden profile override flag rejected: {arg}"
+                )
 
         resolved_binary = _find_browser_binary(binary_path)
         if resolved_binary is None:
@@ -791,32 +801,33 @@ class BrowserFarm:
             raise BrowserFarmError(f"Unknown browser profile lease: {lease_id}")
 
         terminated_pid: int | None = None
-        proc = self._processes.pop(lease_id, None)
-        if proc is not None:
-            terminated_pid = int(proc.pid)
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3.0)
-                except (OSError, subprocess.SubprocessError):
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-
         cleaned_dir = False
-        if cleanup_dir:
-            profile_path = Path(lease.user_data_dir)
-            if profile_path.exists():
-                shutil.rmtree(profile_path, ignore_errors=True)
-                cleaned_dir = not profile_path.exists()
-
         was_active = lease.active
-        lease.active = False
-        lease.pid = None
-        if was_active:
-            self._total_released += 1
+        try:
+            proc = self._processes.pop(lease_id, None)
+            if proc is not None:
+                terminated_pid = int(proc.pid)
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=3.0)
+                    except (OSError, subprocess.SubprocessError):
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+
+            if cleanup_dir:
+                profile_path = Path(lease.user_data_dir)
+                if profile_path.exists():
+                    shutil.rmtree(profile_path, ignore_errors=True)
+                    cleaned_dir = not profile_path.exists()
+        finally:
+            lease.active = False
+            lease.pid = None
+            if was_active:
+                self._total_released += 1
 
         return {
             "ok": True,

@@ -120,3 +120,61 @@ test "json request parsing" {
         assert(empty is .None)
     }
 }
+
+test "elevated backpressure latency amplification and max delay clamp" {
+    provide { std.sys.Host } {
+        let elev = compute_window(WindowRequest {
+            op: "compute_window"
+            consecutive_failures: 0u64
+            base_delay_seconds: 1.0
+            max_delay_seconds: 60.0
+            retry_after: ""
+            has_retry_after: false
+            now_wall: 0.0
+            ram_pressure: 0.55
+            cpu_pressure: 0.2
+            latency_ratio: 1.0
+            http_429: false
+        })
+        assert(elev.pressure_multiplier == 1.5)
+        assert(elev.pressure_state == "elevated")
+        assert(!elev.should_shed)
+        assert(elev.recommended_scale_factor == 0.75)
+
+        let bp = compute_window(WindowRequest {
+            op: "compute_window"
+            consecutive_failures: 0u64
+            base_delay_seconds: 1.0
+            max_delay_seconds: 60.0
+            retry_after: ""
+            has_retry_after: false
+            now_wall: 0.0
+            ram_pressure: 0.85
+            cpu_pressure: 0.1
+            latency_ratio: 1.0
+            http_429: false
+        })
+        assert(bp.pressure_multiplier == 2.0)
+        assert(bp.pressure_state == "backpressure")
+        assert(!bp.should_shed)
+        assert(bp.recommended_scale_factor == 0.5)
+
+        let clamped = compute_window(WindowRequest {
+            op: "compute_window"
+            consecutive_failures: 10u64
+            base_delay_seconds: 2.0
+            max_delay_seconds: 15.0
+            retry_after: ""
+            has_retry_after: false
+            now_wall: 0.0
+            ram_pressure: 0.1
+            cpu_pressure: 0.1
+            latency_ratio: 5.0
+            http_429: true
+        })
+        assert(clamped.delay_seconds == 15.0)
+        assert(clamped.pressure_multiplier == 4.0)
+        assert(clamped.should_shed)
+        assert(clamped.recommended_scale_factor == 0.25)
+    }
+}

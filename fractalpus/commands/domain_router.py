@@ -1042,6 +1042,32 @@ class UnifiedHelpArgumentParser(argparse.ArgumentParser):
         return super().format_help()
 
 
+def try_front_door_native_dispatch(
+    raw_argv: list[str],
+    *,
+    repo_root: str | os.PathLike[str] | None = None,
+    install_root: str | os.PathLike[str] | None = None,
+    ledger_path: str | os.PathLike[str] | None = None,
+    timeout_s: float = 5.0,
+) -> dict[str, Any] | None:
+    """Resolve nested domain routes and attempt native-first front-door CLI dispatch."""
+    resolved_argv, _hint = resolve_domain_argv(raw_argv)
+    from fractalpus.native_cutover.dispatcher import (
+        dispatch_front_door_cli,
+        resolve_front_door_native_command,
+    )
+
+    if resolve_front_door_native_command(resolved_argv) is None:
+        return None
+    return dispatch_front_door_cli(
+        resolved_argv,
+        repo_root=repo_root,
+        install_root=install_root,
+        ledger_path=ledger_path,
+        timeout_s=timeout_s,
+    )
+
+
 __all__ = [
     "COMMAND_SPEC",
     "DEPRECATION_HINTS_ENV",
@@ -1064,4 +1090,5 @@ __all__ = [
     "maybe_emit_deprecation_hint",
     "register_config_parser",
     "resolve_domain_argv",
+    "try_front_door_native_dispatch",
 ]

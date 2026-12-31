@@ -105,13 +105,24 @@ pub fn resolve_dag_topo(req: DagTopoRequest) -> DagTopoResponse needs { std.sys.
 
     for i in 0..n {
         let node = req.nodes[i]
+        let seen_deps: std.SecureMap<str, bool> = std.SecureMap.new() catch {
+            std.sys.IoError { .. } => return dag_topo_err(req.plan_id, "RNG_ERROR", "failed to initialize secure map")
+        }
         for dep in node.depends_on {
+            let trimmed_dep = dep.trim()
+            if (trimmed_dep.is_empty()) {
+                return dag_topo_err(req.plan_id, "EMPTY_DEPENDENCY_ID", "node ${node.id} has empty dependency id")
+            }
             let dep_idx = id_to_idx.get(dep) catch {
                 NotFound { .. } => return dag_topo_err(req.plan_id, "MISSING_DEPENDENCY", "node ${node.id} depends on missing node $dep")
             }
             if (dep_idx == i) {
                 return dag_topo_err(req.plan_id, "CYCLE_DETECTED", "node ${node.id} depends on itself")
             }
+            if (seen_deps.contains(dep)) {
+                continue
+            }
+            seen_deps.insert(dep.clone(), true)
             let cur_in = indegree[i]
             indegree[i] = cur_in + 1
             dependents[dep_idx].push(i)

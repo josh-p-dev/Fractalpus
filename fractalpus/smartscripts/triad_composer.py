@@ -141,6 +141,10 @@ class TriadCascadeReceipt:
     tier_latency_ms: dict[str, float] = field(
         default_factory=lambda: {"S0": 0.0, "S1": 0.0, "S2": 0.0}
     )
+    tier_cost_usd: dict[str, float] = field(
+        default_factory=lambda: {"S0": 0.0, "S1": 0.0, "S2": 0.0}
+    )
+    escalation_path: list[str] = field(default_factory=list)
     estimated_cost_usd: float = 0.0
     s1_model: str | None = None
     s2_model: str | None = None
@@ -164,6 +168,10 @@ class TriadCascadeReceipt:
             "tier_latency_ms": {
                 k: round(float(v), 4) for k, v in self.tier_latency_ms.items()
             },
+            "tier_cost_usd": {
+                k: float(v) for k, v in self.tier_cost_usd.items()
+            },
+            "escalation_path": list(self.escalation_path),
             "estimated_cost_usd": float(self.estimated_cost_usd),
             "s1_model": self.s1_model,
             "s2_model": self.s2_model,
@@ -769,6 +777,7 @@ class TriadComposerEngine:
         traces: list[TriadStepTrace] = []
         namespaces: dict[str, Any] = {}
         tier_latency: dict[str, float] = {"S0": 0.0, "S1": 0.0, "S2": 0.0}
+        tier_cost: dict[str, float] = {"S0": 0.0, "S1": 0.0, "S2": 0.0}
         estimated_cost_usd = 0.0
         s0_used = False
         s1_used = False
@@ -799,6 +808,11 @@ class TriadComposerEngine:
                 traces.append(trace)
                 tier_latency["S0"] += trace.latency_ms
                 estimated_cost_usd += child_cost
+                if child_receipt is not None:
+                    for _t in ("S0", "S1", "S2"):
+                        tier_cost[_t] += float(child_receipt.tier_cost_usd.get(_t, 0.0))
+                else:
+                    tier_cost["S0"] += float(child_cost)
                 if trace.sha256_verified:
                     all_sha_verified = True
                 if child_receipt is not None:
@@ -834,6 +848,7 @@ class TriadComposerEngine:
                     )
                     traces.append(trace)
                     tier_latency["S1"] += trace.latency_ms
+                    tier_cost["S1"] += float(step_cost)
                     estimated_cost_usd += step_cost
                     if tri_state is not None:
                         s1_tri_state = tri_state
@@ -855,6 +870,7 @@ class TriadComposerEngine:
                 )
                 traces.append(trace)
                 tier_latency["S1"] += trace.latency_ms
+                tier_cost["S1"] += float(step_cost)
                 estimated_cost_usd += step_cost
                 s1_tri_state = tri_state
 
@@ -874,6 +890,7 @@ class TriadComposerEngine:
                     )
                     traces.append(trace)
                     tier_latency["S2"] += trace.latency_ms
+                    tier_cost["S2"] += float(step_cost)
                     estimated_cost_usd += step_cost
             else:
                 s2_used = True
@@ -892,10 +909,16 @@ class TriadComposerEngine:
                 )
                 traces.append(trace)
                 tier_latency["S2"] += trace.latency_ms
+                tier_cost["S2"] += float(step_cost)
                 estimated_cost_usd += step_cost
 
         def _build_receipt(early_exit_tier: str) -> TriadCascadeReceipt:
             total_ms = (time.perf_counter() - t_start) * 1000.0
+            escalation_path = [
+                tier
+                for tier, used in (("S0", s0_used), ("S1", s1_used), ("S2", s2_used))
+                if used
+            ]
             return TriadCascadeReceipt(
                 skill_id=skill_id,
                 s0_used=s0_used,
@@ -905,6 +928,8 @@ class TriadComposerEngine:
                 early_exit_tier=early_exit_tier,
                 total_latency_ms=total_ms,
                 tier_latency_ms=tier_latency,
+                tier_cost_usd=tier_cost,
+                escalation_path=escalation_path,
                 estimated_cost_usd=estimated_cost_usd,
                 s1_model=s1_model,
                 s2_model=s2_model,

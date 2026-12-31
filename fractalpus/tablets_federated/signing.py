@@ -9,9 +9,9 @@ Pure Python 3.10+ stdlib + internal Fractalpus imports. ``python -I`` safe.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-import hashlib
 from typing import Any
 
 from fractalpus.proof_carrying_capsules import (
@@ -32,7 +32,6 @@ from fractalpus.tablets_federated.schema import (
     validate_tablet_budget,
 )
 from fractalpus.tablets_federated.scrubber import (
-    TabletHygieneError,
     TabletHygieneReport,
     assert_tablet_clean,
     scan_tablet_hygiene,
@@ -47,6 +46,22 @@ __all__ = [
     "to_proof_carrying_capsule",
     "verify_tablet_capsule",
 ]
+
+
+_HEX_DIGITS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_valid_hex(value: Any, *, exact_len: int | None = None) -> bool:
+    """Return True iff *value* is a non-empty, even-length hex string without prefixes."""
+    if not isinstance(value, str) or not value or value != value.strip():
+        return False
+    if value.lower().startswith(("0x", "sha256:")):
+        return False
+    if exact_len is not None and len(value) != exact_len:
+        return False
+    if len(value) % 2 != 0:
+        return False
+    return all(ch in _HEX_DIGITS for ch in value)
 
 
 class TabletSigningError(ValueError):
@@ -179,7 +194,19 @@ class TabletKeyring:
 
     def verify(self, scheme: str, key_id: str, payload: bytes, sig_hex: str) -> bool:
         """Verify *sig_hex* over *payload* using the underlying ``CapsuleKeyring``."""
-        return self._capsule_keyring.verify(scheme, key_id, payload, sig_hex)
+        if (
+            not isinstance(scheme, str)
+            or not scheme.strip()
+            or not isinstance(key_id, str)
+            or not key_id.strip()
+            or not isinstance(payload, bytes)
+            or not _is_valid_hex(sig_hex)
+        ):
+            return False
+        try:
+            return bool(self._capsule_keyring.verify(scheme, key_id, payload, sig_hex))
+        except Exception:  # noqa: BLE001 - fail closed on verifier error
+            return False
 
 
 def sign_tablet_capsule(
@@ -340,6 +367,15 @@ def verify_tablet_capsule(
         )
 
     # 3. Re-parse embedded tablet (enforces strict < MAX_TABLET_BYTES and tablet_id).
+    if not isinstance(parsed.tablet, Mapping):
+        return _reject(
+            "invalid_tablet:tablet_must_be_mapping",
+            capsule_id=parsed.capsule_id,
+            tablet_id=parsed.tablet_id,
+            signature_scheme=parsed.signature_scheme
+            if isinstance(parsed.signature_scheme, str)
+            else "",
+        )
     try:
         tablet = DomainPackTablet.from_dict(parsed.tablet)
         budget_bytes = tablet.byte_size()
@@ -417,7 +453,15 @@ def verify_tablet_capsule(
             )
 
     # 6. Allowed signature scheme check.
-    parsed_scheme = str(parsed.signature_scheme).strip().lower()
+    if not isinstance(parsed.signature_scheme, str) or not parsed.signature_scheme.strip():
+        return _reject(
+            "disallowed_signature_scheme",
+            capsule_id=parsed.capsule_id,
+            tablet_id=tablet.tablet_id,
+            signature_scheme="",
+            budget_bytes=budget_bytes,
+        )
+    parsed_scheme = parsed.signature_scheme.strip().lower()
     allowed_schemes = {str(s).strip().lower() for s in trust_policy.allowed_schemes}
     if parsed_scheme not in allowed_schemes:
         return _reject(
@@ -440,9 +484,26 @@ def verify_tablet_capsule(
                 budget_bytes=budget_bytes,
             )
     else:
-        alg = str(parsed.signature.get("algorithm", "")).strip().lower()
-        key_id = str(parsed.signature.get("key_id", "")).strip()
-        sig_hex = str(parsed.signature.get("sig_hex", ""))
+        if not isinstance(parsed.signature, Mapping):
+            return _reject(
+                "invalid_signature_envelope",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                budget_bytes=budget_bytes,
+            )
+        raw_alg = parsed.signature.get("algorithm")
+        raw_key_id = parsed.signature.get("key_id")
+        raw_sig_hex = parsed.signature.get("sig_hex")
+        if not isinstance(raw_alg, str) or not raw_alg.strip():
+            return _reject(
+                "signature_scheme_mismatch",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                budget_bytes=budget_bytes,
+            )
+        alg = raw_alg.strip().lower()
         if alg != parsed_scheme:
             return _reject(
                 "signature_scheme_mismatch",
@@ -451,7 +512,7 @@ def verify_tablet_capsule(
                 signature_scheme=parsed.signature_scheme,
                 budget_bytes=budget_bytes,
             )
-        if not key_id:
+        if not isinstance(raw_key_id, str) or not raw_key_id.strip():
             return _reject(
                 "missing_key_id",
                 capsule_id=parsed.capsule_id,
@@ -459,6 +520,16 @@ def verify_tablet_capsule(
                 signature_scheme=parsed.signature_scheme,
                 budget_bytes=budget_bytes,
             )
+        key_id = raw_key_id.strip()
+        if not _is_valid_hex(raw_sig_hex):
+            return _reject(
+                "malformed_signature",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                budget_bytes=budget_bytes,
+            )
+        sig_hex = raw_sig_hex
         if key_id in trust_policy.revoked_key_ids:
             return _reject(
                 "key_revoked",
@@ -483,7 +554,11 @@ def verify_tablet_capsule(
                 signature_scheme=parsed.signature_scheme,
                 budget_bytes=budget_bytes,
             )
-        if not keyring.verify(alg, key_id, parsed.signing_bytes(), sig_hex):
+        try:
+            verified = keyring.verify(alg, key_id, parsed.signing_bytes(), sig_hex)
+        except Exception:  # noqa: BLE001 - fail closed on verifier error
+            verified = False
+        if not verified:
             return _reject(
                 "invalid_signature",
                 capsule_id=parsed.capsule_id,
@@ -509,8 +584,18 @@ def verify_tablet_capsule(
             budget_bytes=budget_bytes,
         )
     if "tablet_sha256" in cert:
+        cert_sha = cert.get("tablet_sha256")
+        if not _is_valid_hex(cert_sha, exact_len=64):
+            return _reject(
+                "malformed_proof_certificate_digest",
+                capsule_id=parsed.capsule_id,
+                tablet_id=tablet.tablet_id,
+                signature_scheme=parsed.signature_scheme,
+                signature_valid=sig_valid,
+                budget_bytes=budget_bytes,
+            )
         expected_tablet_sha = hashlib.sha256(tablet.canonical_bytes()).hexdigest()
-        if str(cert.get("tablet_sha256")) != expected_tablet_sha:
+        if cert_sha.lower() != expected_tablet_sha.lower():
             return _reject(
                 "proof_certificate_digest_mismatch",
                 capsule_id=parsed.capsule_id,
@@ -560,6 +645,16 @@ def verify_tablet_capsule(
             hygiene_clean=False,
             budget_bytes=budget_bytes,
         )
+    if not _is_valid_hex(parsed.leakage_attestation_digest, exact_len=64):
+        return _reject(
+            "malformed_leakage_digest",
+            capsule_id=parsed.capsule_id,
+            tablet_id=tablet.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+            signature_valid=sig_valid,
+            hygiene_clean=True,
+            budget_bytes=budget_bytes,
+        )
     if parsed.leakage_attestation_digest != tablet_report.digest_sha256:
         return _reject(
             "leakage_digest_mismatch",
@@ -591,8 +686,5 @@ def to_proof_carrying_capsule(capsule: SignedTabletCapsule) -> ProofCarryingCaps
         raise TabletSigningError(
             f"capsule must be a SignedTabletCapsule, got {type(capsule).__name__}"
         )
-    try:
-        assert_tablet_clean(capsule.tablet)
-    except TabletHygieneError:
-        raise
+    assert_tablet_clean(capsule.tablet)
     return ProofCarryingCapsule.from_dict(capsule.to_proof_capsule_dict())

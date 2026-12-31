@@ -213,10 +213,10 @@ pub fn validate_private_output_path(raw: &str) -> Result<PathBuf, String> {
         }
     }
 
-    // Explicit defense-in-depth check for `.cul-capture.` artifacts (already covered
+    // Explicit defense-in-depth check for `.ghost-hands-capture.` artifacts (already covered
     // by the ancestor walk above, kept explicit for contract clarity).
     if let Some(name) = candidate.file_name().and_then(|n| n.to_str()) {
-        if name.contains(".cul-capture.") && is_inside_git_repo_or_worktree(&candidate) {
+        if name.contains(".ghost-hands-capture.") && is_inside_git_repo_or_worktree(&candidate) {
             return Err("privacy_violation:inside_git_repo_or_worktree".into());
         }
     }
@@ -945,7 +945,7 @@ mod tests {
         // Regular .git directory
         let repo_dir = base.join("repo");
         fs::create_dir_all(repo_dir.join(".git")).unwrap();
-        let nested_capture = repo_dir.join("sub").join("shot.cul-capture.png");
+        let nested_capture = repo_dir.join("sub").join("shot.ghost-hands-capture.png");
         assert!(is_inside_git_repo_or_worktree(&nested_capture));
         assert_eq!(
             validate_private_output_path(nested_capture.to_str().unwrap()).unwrap_err(),
@@ -963,7 +963,7 @@ mod tests {
         let wt_dir = base.join("worktree");
         fs::create_dir_all(&wt_dir).unwrap();
         fs::write(wt_dir.join(".git"), "gitdir: /somewhere/else\n").unwrap();
-        let wt_capture = wt_dir.join("sub").join("frame.cul-capture.png");
+        let wt_capture = wt_dir.join("sub").join("frame.ghost-hands-capture.png");
         assert!(is_inside_git_repo_or_worktree(&wt_capture));
         assert_eq!(
             validate_private_output_path(wt_capture.to_str().unwrap()).unwrap_err(),
@@ -1218,7 +1218,7 @@ mod tests {
         let base = make_temp_dir("tb_privacy");
         let repo_dir = base.join("repo");
         fs::create_dir_all(repo_dir.join(".git")).unwrap();
-        let bad_path = repo_dir.join("out.cul-capture.png");
+        let bad_path = repo_dir.join("out.ghost-hands-capture.png");
 
         assert_eq!(
             engine

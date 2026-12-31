@@ -243,6 +243,7 @@ def _probe_cli_binary(cli_path: Path, *, timeout_sec: float = 5.0) -> tuple[bool
             text=True,
             timeout=timeout_sec,
             check=False,
+            creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
         )
     except OSError as exc:
         return (False, None, f"ghost-hands-cli failed to execute ({type(exc).__name__}: {exc})")
@@ -1921,33 +1922,12 @@ def run_heavy_app_crucible(
     ``live_verified=True`` without an observed ``live_os_app`` state delta.
     """
     if hardware_live:
-        from fractalpus.ghost_hands.crucibles.hardware_heavy_app_crucible import (
-            run_hardware_heavy_app_crucible,
-        )
-
-        kwargs: dict[str, Any] = {
-            "repo_root": repo_root,
-            "output_dir": output_dir,
-            "require_all_apps": require_all_apps,
-        }
-        if drivers is not None:
-            kwargs["apps"] = tuple(drivers)
-        report = run_hardware_heavy_app_crucible(**kwargs)
-        if claim_live_verified:
-            enforce_honesty_ladder(
-                report["execution_mode"],
-                live_verified=True,
-                os_app_state_delta=bool(report.get("os_app_state_delta")),
-            )
-        return report
+        raise RuntimeError("hardware_heavy_app_crucible removed in W1-1 Exorcism")
 
     t0 = time.perf_counter()
     timestamp_utc = _utc_now_iso()
-
-    from fractalpus.ghost_hands import heavy_app_drivers as _had
-
-    raw_rows = _had.run_heavy_app_crucible_checks(drivers=drivers)
-    results = [HeavyAppCrucibleResult(**row) for row in raw_rows]
+    results: list[HeavyAppCrucibleResult] = []
+    raise RuntimeError("heavy_app_drivers removed in W1-1 Exorcism")
 
     execution_mode = EXECUTION_MODE_PROTOCOL_LOOPBACK
     os_app_state_delta = False

@@ -23,7 +23,7 @@ def cmd_deliverable_qa(args: argparse.Namespace) -> int:
             kind=str(getattr(args, "kind")),
             artifact_path=str(getattr(args, "artifact")),
             source_path=getattr(args, "source", None),
-            cul_receipt_path=getattr(args, "cul_receipt", None),
+            gh_receipt_path=getattr(args, "gh_receipt", None),
             readback_attestation_path=getattr(args, "readback_attestation", None),
             attested_sha256=getattr(args, "attested_sha256", None),
             reviewer=getattr(args, "reviewer", None),
@@ -99,7 +99,7 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     )
     p_verify.add_argument("--artifact", required=True, help="Artifact file or episode directory.")
     p_verify.add_argument("--source", default=None, help="Optional source briefing/ground-truth file.")
-    p_verify.add_argument("--cul-receipt", dest="cul_receipt", default=None, help="GhostHands JSON or JSONL receipt.")
+    p_verify.add_argument("--gh-receipt", dest="gh_receipt", default=None, help="GhostHands JSON or JSONL receipt.")
     p_verify.add_argument(
         "--readback-attestation",
         dest="readback_attestation",

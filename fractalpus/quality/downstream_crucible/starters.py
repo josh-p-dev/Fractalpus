@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Starter repository generators for the Downstream Transfer Crucible."""
 
 from __future__ import annotations
@@ -8,6 +9,8 @@ import subprocess
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SUPPORTED_STACKS: tuple[str, ...] = ("python", "typescript", "rust")
 
@@ -256,6 +259,7 @@ def verify_git_toplevel_inside(
         check=True,
         capture_output=True,
         text=True,
+        **windows_silent_subprocess_kwargs(),
     )
     raw = result.stdout.strip()
     if not raw:
@@ -280,6 +284,7 @@ def _run_git(
         check=True,
         capture_output=True,
         text=True,
+        **windows_silent_subprocess_kwargs(),
     )
 
 

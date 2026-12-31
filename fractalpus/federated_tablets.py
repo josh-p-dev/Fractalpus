@@ -205,8 +205,8 @@ _RFC1918_IP_RE = re.compile(
 )
 
 # Hard Privacy Rail regexes assembled dynamically to keep public hygiene clean.
-_CUL_CAPTURE_RE = re.compile(
-    r"\." + "cul" + "-" + "capture" + r"\.[A-Za-z0-9]{1,10}\b",
+_GH_CAPTURE_RE = re.compile(
+    r"\." + "ghost_hands" + "-" + "capture" + r"\.[A-Za-z0-9]{1,10}\b",
     re.IGNORECASE,
 )
 _OPS_CAPTURES_PATH_RE = re.compile(
@@ -697,7 +697,7 @@ def _scan_text(
             )
             break
 
-    if _CUL_CAPTURE_RE.search(text):
+    if _GH_CAPTURE_RE.search(text):
         violations.append(
             HygieneViolation(
                 code="hard_privacy_rail_capture_file",

@@ -106,7 +106,7 @@ def run_cli_visual_qa(
     out_path: str | Path | None = None,
     db_path: str | Path | None = None,
     trace_path: str | Path | None = None,
-    cul_bin: str | Path | None = None,
+    ghost_hands_bin: str | Path | None = None,
     vision_mode: str = "jev-pyramid",
     kill_switch_path: str | Path | None = None,
     repo_root: str | Path | None = None,
@@ -119,7 +119,7 @@ def run_cli_visual_qa(
         out_path=out_path,
         db_path=db_path,
         trace_path=trace_path,
-        cul_bin=cul_bin,
+        ghost_hands_bin=ghost_hands_bin,
         vision_mode=vision_mode,
         kill_switch_path=kill_switch_path,
         repo_root=repo_root,
@@ -141,7 +141,7 @@ def run_cli_auto_pr_visual_reflex(
     strict: bool = False,
     ask_pack_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Run the Auto-CUL Visual PR Gate + optional Jev-1.16.0 vision reflex."""
+    """Run the Auto-Ghost Hands Visual PR Gate + optional Jev-1.16.0 vision reflex."""
     if screenshots_dir is not None:
         screenshots_dir = validate_private_output_dir(
             screenshots_dir,

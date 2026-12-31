@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Migrated during W1-2 Ghost Hands package consolidation; unified in Wave 2 expiry=2027-06-30
 """Multi-tab CDP counterfactual UI verification harness.
 
 Runs 10 isolated Target UI HTML/DOM variants (2 clean negative controls and
@@ -452,7 +453,7 @@ def _emit_counterfactual_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -494,7 +495,7 @@ def evaluate_variant_dom_defects(html: str, cdp_categories: Sequence[str] = ()) 
     digest = hashlib.sha256(f"{len(html)}:{','.join(categories)}".encode("utf-8")).hexdigest()[:16]
     _emit_counterfactual_decision_effect(
         action="evaluate_variant_dom_defects",
-        consumer_id="cul.counterfactual.dom_defect_consumer",
+        consumer_id="ghost_hands.counterfactual.dom_defect_consumer",
         activation_mechanism="fractalpus.ghost_hands.counterfactual_harness:evaluate_variant_dom_defects",
         before="unscanned_html",
         after="defects_found" if categories else "clean",
@@ -920,7 +921,7 @@ def run_counterfactual_harness(
         )
         _emit_counterfactual_decision_effect(
             action="run_counterfactual_harness",
-            consumer_id="cul.counterfactual.harness_consumer",
+            consumer_id="ghost_hands.counterfactual.harness_consumer",
             activation_mechanism="fractalpus.ghost_hands.counterfactual_harness:run_counterfactual_harness",
             before="requested",
             after="rejected_untrusted_daemon_url",
@@ -942,7 +943,7 @@ def run_counterfactual_harness(
         )
         _emit_counterfactual_decision_effect(
             action="run_counterfactual_harness",
-            consumer_id="cul.counterfactual.harness_consumer",
+            consumer_id="ghost_hands.counterfactual.harness_consumer",
             activation_mechanism="fractalpus.ghost_hands.counterfactual_harness:run_counterfactual_harness",
             before="requested",
             after="aborted_kill_switch",
@@ -988,7 +989,7 @@ def run_counterfactual_harness(
                 )
                 _emit_counterfactual_decision_effect(
                     action="run_counterfactual_harness",
-                    consumer_id="cul.counterfactual.harness_consumer",
+                    consumer_id="ghost_hands.counterfactual.harness_consumer",
                     activation_mechanism="fractalpus.ghost_hands.counterfactual_harness:run_counterfactual_harness",
                     before="sequential_completed",
                     after="aborted_kill_switch",
@@ -1021,7 +1022,7 @@ def run_counterfactual_harness(
             )
             _emit_counterfactual_decision_effect(
                 action="run_counterfactual_harness",
-                consumer_id="cul.counterfactual.harness_consumer",
+                consumer_id="ghost_hands.counterfactual.harness_consumer",
                 activation_mechanism="fractalpus.ghost_hands.counterfactual_harness:run_counterfactual_harness",
                 before="sequential_completed",
                 after="aborted_kill_switch",
@@ -1124,7 +1125,7 @@ def run_counterfactual_harness(
     ).hexdigest()[:16]
     _emit_counterfactual_decision_effect(
         action="run_counterfactual_harness",
-        consumer_id="cul.counterfactual.harness_consumer",
+        consumer_id="ghost_hands.counterfactual.harness_consumer",
         activation_mechanism="fractalpus.ghost_hands.counterfactual_harness:run_counterfactual_harness",
         before="unverified",
         after="ok" if overall_ok else "defects_or_errors",
@@ -1601,7 +1602,7 @@ def score_counterfactual_ab_regression(
     )
     _emit_counterfactual_decision_effect(
         action="score_counterfactual_ab_regression",
-        consumer_id="cul.counterfactual.ab_regression_consumer",
+        consumer_id="ghost_hands.counterfactual.ab_regression_consumer",
         activation_mechanism="fractalpus.ghost_hands.counterfactual_harness:score_counterfactual_ab_regression",
         before="unscored",
         after="pass" if ok else "regressed",
@@ -1619,7 +1620,7 @@ def score_counterfactual_ab_regression(
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="fractalpus cul counterfactual",
+        prog="fractalpus ghost_hands counterfactual",
         description="Run the 10-variant CDP counterfactual UI verification harness.",
     )
     parser.add_argument(

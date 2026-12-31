@@ -35,7 +35,7 @@ pub(crate) fn run_operator_demo(json: bool, kill_switch_path: &Path) -> ExitCode
         return ExitCode::from(2);
     }
 
-    let win = match OwnedDemoWindow::create(COLOR_BLUE, "Fractalpus CUL Operator Demo") {
+    let win = match OwnedDemoWindow::create(COLOR_BLUE, "Fractalpus Ghost Hands Operator Demo") {
         Ok(w) => w,
         Err(err) => {
             if json {

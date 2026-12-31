@@ -670,16 +670,16 @@ def _check_compiled_code_guards(repo_root: Path) -> dict[str, Any]:
         }
 
 
-def _check_cul_outcomes(
+def _check_gh_outcomes(
     root: Path,
     ops_dir: Path,
-    cul_cfg: Mapping[str, Any],
+    gh_cfg: Mapping[str, Any],
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     """Summarize Ghost Hands outcome JSONL telemetry without emitting false alarms."""
-    enabled = bool(cul_cfg.get("enabled") is True)
-    outcomes_rel = str(cul_cfg.get("outcomes_log_path") or ".ops/ghost_hands_outcomes.jsonl").strip() or ".ops/ghost_hands_outcomes.jsonl"
-    if outcomes_rel == ".ops/ghost_hands_outcomes.jsonl" and not (root / outcomes_rel).is_file() and (root / ".ops/cul_outcomes.jsonl").is_file():
-        outcomes_rel = ".ops/cul_outcomes.jsonl"
+    enabled = bool(gh_cfg.get("enabled") is True)
+    outcomes_rel = str(gh_cfg.get("outcomes_log_path") or ".ops/ghost_hands_outcomes.jsonl").strip() or ".ops/ghost_hands_outcomes.jsonl"
+    if outcomes_rel == ".ops/ghost_hands_outcomes.jsonl" and not (root / outcomes_rel).is_file() and (root / ".ops/ghost_hands_outcomes.jsonl").is_file():
+        outcomes_rel = ".ops/ghost_hands_outcomes.jsonl"
     outcomes_path = Path(outcomes_rel)
     if not outcomes_path.is_absolute():
         outcomes_path = root / outcomes_path
@@ -737,7 +737,7 @@ def _check_cul_outcomes(
         status = "alarm"
         alarms.append(
             {
-                "code": "CUL_ALL_ABSTAINED" if abstention_count == count else "CUL_NO_LIVE_SUCCESS",
+                "code": "GH_ALL_ABSTAINED" if abstention_count == count else "GH_NO_LIVE_SUCCESS",
                 "severity": "alarm",
                 "detail": (
                     f"Ghost Hands outcomes log has {count} row(s) but 0 non-abstained live successes "
@@ -750,23 +750,23 @@ def _check_cul_outcomes(
         "enabled": enabled,
         "outcomes_log_path": outcomes_rel,
         "outcomes_log_exists": exists,
-        "cul_outcomes_count": count,
-        "cul_live_success_count": non_abstained_success_count,
-        "cul_task_success_rate": task_success_rate,
-        "cul_action_latency_ms_p50": latency_p50,
-        "cul_dirty_rect_hit_rate": dirty_rect_hit_rate,
-        "cul_preemption_count": preemption_count,
-        "cul_abstention_rate": abstention_rate,
+        "gh_outcomes_count": count,
+        "gh_live_success_count": non_abstained_success_count,
+        "gh_task_success_rate": task_success_rate,
+        "gh_action_latency_ms_p50": latency_p50,
+        "gh_dirty_rect_hit_rate": dirty_rect_hit_rate,
+        "gh_preemption_count": preemption_count,
+        "gh_abstention_rate": abstention_rate,
     }
     _emit_core_check_telemetry(
-        check_name="cul_outcomes",
+        check_name="gh_outcomes",
         status=status,
         effective=count > 0,
         ops_dir=ops_dir,
         detail={
             "enabled": enabled,
-            "cul_outcomes_count": count,
-            "cul_live_success_count": non_abstained_success_count,
+            "gh_outcomes_count": count,
+            "gh_live_success_count": non_abstained_success_count,
         },
     )
     return result, alarms

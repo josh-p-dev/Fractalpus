@@ -25,7 +25,7 @@ __all__ = [
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 _DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _TRAVERSAL_SPLIT_RE = re.compile(r"[\\/]+")
-_CUL_CAPTURE_SUBSTRING = ".cul-capture."
+_GHOST_HANDS_CAPTURE_SUBSTRING = ".ghost-hands-capture."
 
 
 class PrivatePathViolationError(ValueError):
@@ -108,10 +108,10 @@ def _is_reparse_or_symlink(path: Path) -> bool:
     return False
 
 
-def _is_cul_capture_name(raw: str) -> bool:
-    """Return True if the path basename matches ``*.cul-capture.*``."""
+def _is_ghost_hands_capture_name(raw: str) -> bool:
+    """Return True if the path basename matches ``*.ghost-hands-capture.*``."""
     name = Path(raw).name.lower()
-    return _CUL_CAPTURE_SUBSTRING in name
+    return _GHOST_HANDS_CAPTURE_SUBSTRING in name
 
 
 def _candidate_forms(path: str | Path) -> tuple[Path, Path, Path]:
@@ -238,24 +238,24 @@ def _validate_private_path(
 
     logical, resolved, real = _candidate_forms(expanded)
     forbidden_roots = _collect_forbidden_roots(repo_root)
-    cul_capture = _is_cul_capture_name(expanded)
+    ghost_hands_capture = _is_ghost_hands_capture_name(expanded)
 
     _check_reparse_components(logical, forbidden_roots, is_capture=is_capture)
 
     for candidate in (logical, resolved, real):
         for base in forbidden_roots:
             if _is_same_or_relative(candidate, base):
-                if cul_capture:
+                if ghost_hands_capture:
                     raise PrivatePathViolationError(
-                        f"*.cul-capture.* files are strictly forbidden inside repo_root ({base}): {candidate}"
+                        f"*.ghost-hands-capture.* files are strictly forbidden inside repo_root ({base}): {candidate}"
                     )
                 raise PrivatePathViolationError(
                     f"{label} must not be inside repo_root ({base}): {candidate}"
                 )
         if is_inside_git_repo_or_worktree(candidate):
-            if cul_capture:
+            if ghost_hands_capture:
                 raise PrivatePathViolationError(
-                    f"*.cul-capture.* files are strictly forbidden inside a git repository or worktree: {candidate}"
+                    f"*.ghost-hands-capture.* files are strictly forbidden inside a git repository or worktree: {candidate}"
                 )
             raise PrivatePathViolationError(
                 f"{label} must not be inside a git repository or worktree: {candidate}"
@@ -267,7 +267,7 @@ def _validate_private_path(
     return resolved
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     *,
     action: str,
     consumer_id: str,
@@ -309,7 +309,7 @@ def _emit_cul_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -337,9 +337,9 @@ def validate_private_output_dir(
             is_capture=False,
         )
     except PrivatePathViolationError:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="validate_private_output_dir",
-            consumer_id="cul.hard_privacy_rail_consumer",
+            consumer_id="ghost_hands.hard_privacy_rail_consumer",
             activation_mechanism="privacy_rail.validate_private_output_dir",
             before="unvalidated_output_dir",
             after="rejected_private_path_violation",
@@ -348,9 +348,9 @@ def validate_private_output_dir(
             detail={"verdict": "rejected"},
         )
         raise
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="validate_private_output_dir",
-        consumer_id="cul.hard_privacy_rail_consumer",
+        consumer_id="ghost_hands.hard_privacy_rail_consumer",
         activation_mechanism="privacy_rail.validate_private_output_dir",
         before="unvalidated_output_dir",
         after="validated_private_output_dir",
@@ -366,7 +366,7 @@ def validate_private_capture_path(
     *,
     repo_root: str | Path | None = None,
 ) -> Path:
-    """Validate that a capture file path (including ``*.cul-capture.*``) stays outside git."""
+    """Validate that a capture file path (including ``*.ghost-hands-capture.*``) stays outside git."""
     try:
         resolved = _validate_private_path(
             path,
@@ -382,9 +382,9 @@ def validate_private_capture_path(
             is_capture=False,
         )
     except PrivatePathViolationError:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="validate_private_capture_path",
-            consumer_id="cul.hard_privacy_rail_consumer",
+            consumer_id="ghost_hands.hard_privacy_rail_consumer",
             activation_mechanism="privacy_rail.validate_private_capture_path",
             before="unvalidated_capture_path",
             after="rejected_private_path_violation",
@@ -393,9 +393,9 @@ def validate_private_capture_path(
             detail={"verdict": "rejected"},
         )
         raise
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="validate_private_capture_path",
-        consumer_id="cul.hard_privacy_rail_consumer",
+        consumer_id="ghost_hands.hard_privacy_rail_consumer",
         activation_mechanism="privacy_rail.validate_private_capture_path",
         before="unvalidated_capture_path",
         after="validated_private_capture_path",

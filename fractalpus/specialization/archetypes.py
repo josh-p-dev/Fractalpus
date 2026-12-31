@@ -115,7 +115,7 @@ BUILTIN_SPECIALIST_ARCHETYPES: tuple[SpecialistArchetypeV1, ...] = (
         ),
     ),
     SpecialistArchetypeV1(
-        archetype_id="browser_e2e_cul",
+        archetype_id="browser_e2e_gh",
         display_name="Browser E2E & User-Journey Verifier",
         default_base_role="verifier",
         compatible_base_roles=CORE_WORKFLOW_ROLES,

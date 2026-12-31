@@ -47,6 +47,8 @@ import sys
 import time
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 SCHEMA_VERSION = "DeterminismCollapseReportV1"
 DETERMINISM_COLLAPSE_KIND = "DETERMINISM_COLLAPSE"
 SEVERITIES: tuple[str, ...] = ("critical", "high", "medium", "low")
@@ -961,6 +963,7 @@ def _safe_git_log(repo_root: Path, rel_path: str | None = None, limit: int = 5) 
             text=True,
             timeout=5,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode != 0:
             return f"git_log_unavailable: exit={proc.returncode}"

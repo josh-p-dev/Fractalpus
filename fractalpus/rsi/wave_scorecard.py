@@ -44,6 +44,8 @@ import tempfile
 import time
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 try:
     from fractalpus.effective_work import (
         is_live_event as _ew_is_live_event,
@@ -360,6 +362,7 @@ def _git_merged_pr_count(repo_root: str | Path | None, *, limit: int = 200) -> i
             text=True,
             timeout=10,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return 0
@@ -394,6 +397,7 @@ def _git_commit_utc(
                 text=True,
                 timeout=10,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0:
                 dt = _parse_iso_utc(proc.stdout.strip())

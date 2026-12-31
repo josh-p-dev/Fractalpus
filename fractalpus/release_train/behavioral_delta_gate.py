@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Fail-closed behavioral-delta verification gate for release cuts."""
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 from .receipts import (
     load_latest_behavioral_delta_receipt,
@@ -70,6 +73,7 @@ def _default_command_runner(
             errors="replace",
             timeout=timeout_seconds,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except (OSError, subprocess.SubprocessError) as exc:

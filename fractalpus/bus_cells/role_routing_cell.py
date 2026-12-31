@@ -9,6 +9,8 @@ import re
 import time
 from typing import Any
 
+from fractalpus.slash_command_format import parse_leading_slash_command
+
 from ._shared import (
     CHEAP_WORKER_ROLES,
     _PCP_ENGINE_ROLE_FALLBACKS,
@@ -340,7 +342,6 @@ _L0_CARBON_MODEL_EQUIVALENTS: frozenset[str] = frozenset({
     "orchestrator_carbon_high",
     "orchestrator · carbon high",
 })
-_DRY_SLASH_CMD_RE = re.compile(r"^/(?:swarm|goal)(?:[ \t]*$|[ \t]+)", re.IGNORECASE)
 
 
 def validate_child_model(
@@ -969,7 +970,8 @@ def build_dry_role_prompt(
     body = brief_text.strip()
     first_nl = body.find("\n")
     first_line = body if first_nl == -1 else body[:first_nl].rstrip("\r")
-    if _DRY_SLASH_CMD_RE.match(first_line):
+    leading_cmd, _ = parse_leading_slash_command(first_line)
+    if leading_cmd in ("swarm", "goal"):
         if first_nl == -1:
             return f"{first_line}\n\n{header}\n"
         rest = body[first_nl + 1 :].lstrip()

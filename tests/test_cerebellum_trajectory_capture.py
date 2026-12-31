@@ -23,14 +23,14 @@ from fractalpus.ghost_hands.browser_executor import (
 from fractalpus.ghost_hands.cerebellum_daemon import (
     DAEMON_STATE_FILENAME,
     CerebellumDistillerDaemon,
-    append_cul_outcome_record,
-    build_cul_trajectory_record,
+    append_ghost_hands_outcome_record,
+    build_ghost_hands_trajectory_record,
     outcome_record_to_trajectory,
     redact_sensitive_payload,
 )
 from fractalpus.ghost_hands.ghost_hands import GhostHands, GhostHandsConfig
 from fractalpus.ghost_hands.tier_policy import SignedLoopbackGrant, TierPolicy
-from fractalpus.ghost_hands.trace_validator import validate_cul_trajectory_record
+from fractalpus.ghost_hands.trace_validator import validate_ghost_hands_trajectory_record
 
 
 class _LoopbackPageHandler(http.server.BaseHTTPRequestHandler):
@@ -145,7 +145,7 @@ def test_loopback_flows_capture_ingest_idempotent_and_distill(
     records = _read_jsonl(outcomes_path)
     assert len(records) == 3
     for rec in records:
-        verdict = validate_cul_trajectory_record(rec)
+        verdict = validate_ghost_hands_trajectory_record(rec)
         assert verdict["valid"] is True, f"Invalid trajectory record: {verdict}"
         assert rec["surface"] == "browser"
         assert isinstance(rec["action_sequence"], list) and len(rec["action_sequence"]) >= 1
@@ -185,9 +185,9 @@ def test_trajectory_capture_redacts_secrets_images_and_host_paths(tmp_path: Path
     fake_api_key = "sk" + "-" + "syntheticKey123456"
     fake_pat = "ghp" + "_" + "syntheticTok1234567890"
     fake_pwd = "synthetic" + "-secret-pwd"
-    fake_win_path = "C:\\Us" + "ers\\Alice\\shot.cul-capture.png"
+    fake_win_path = "C:\\Us" + "ers\\Alice\\shot.ghost-hands-capture.png"
     fake_linux_path = "/ho" + "me/bob/notes.txt"
-    raw_rec = build_cul_trajectory_record(
+    raw_rec = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="privacy.check",
         action_sequence=[
@@ -214,7 +214,7 @@ def test_trajectory_capture_redacts_secrets_images_and_host_paths(tmp_path: Path
         outcome_verified=True,
         inputs={"token": fake_pat},
     )
-    persisted = append_cul_outcome_record(outcomes_path, raw_rec)
+    persisted = append_ghost_hands_outcome_record(outcomes_path, raw_rec)
     raw_text = outcomes_path.read_text(encoding="utf-8")
 
     for forbidden in (
@@ -222,14 +222,14 @@ def test_trajectory_capture_redacts_secrets_images_and_host_paths(tmp_path: Path
         fake_pwd,
         fake_pat,
         "data:image/png",
-        ".cul-capture.png",
+        ".ghost-hands-capture.png",
         "Alice",
         "/ho" + "me/bob",
         "rawbytes",
     ):
         assert forbidden not in raw_text, f"Leaked forbidden substring: {forbidden!r}"
 
-    verdict = validate_cul_trajectory_record(persisted)
+    verdict = validate_ghost_hands_trajectory_record(persisted)
     assert verdict["valid"] is True, verdict
 
 
@@ -239,9 +239,9 @@ def test_tier_b_and_bucket_a_excluded_from_autonomous_compilation(tmp_path: Path
     cerebellum_dir = ops_dir / "cerebellum"
 
     for idx in range(2):
-        append_cul_outcome_record(
+        append_ghost_hands_outcome_record(
             outcomes_path,
-            build_cul_trajectory_record(
+            build_ghost_hands_trajectory_record(
                 surface="browser",
                 workflow_name="sensitive.checkout",
                 trajectory_id=f"tierb-{idx}",
@@ -252,9 +252,9 @@ def test_tier_b_and_bucket_a_excluded_from_autonomous_compilation(tmp_path: Path
             ),
         )
     for idx in range(2):
-        append_cul_outcome_record(
+        append_ghost_hands_outcome_record(
             outcomes_path,
-            build_cul_trajectory_record(
+            build_ghost_hands_trajectory_record(
                 surface="desktop",
                 workflow_name="bucket_a.private",
                 trajectory_id=f"bucketa-{idx}",
@@ -305,7 +305,7 @@ def test_ghost_hands_desktop_flow_emits_verified_trajectory(
     rec = records[0]
     assert rec["surface"] == "desktop"
     assert rec["outcome_verified"] is True
-    assert validate_cul_trajectory_record(rec)["valid"] is True
+    assert validate_ghost_hands_trajectory_record(rec)["valid"] is True
 
 
 def test_trace_validator_rejects_missing_fields_and_unredacted_privacy_leaks() -> None:
@@ -316,7 +316,7 @@ def test_trace_validator_rejects_missing_fields_and_unredacted_privacy_leaks() -
         "dom_or_ax_anchors": [],
         "outcome_verified": True,
     }
-    assert validate_cul_trajectory_record(bad_surface)["valid"] is False
+    assert validate_ghost_hands_trajectory_record(bad_surface)["valid"] is False
 
     empty_actions = {
         "trajectory_id": "t-2",
@@ -325,7 +325,7 @@ def test_trace_validator_rejects_missing_fields_and_unredacted_privacy_leaks() -
         "dom_or_ax_anchors": [],
         "outcome_verified": True,
     }
-    assert validate_cul_trajectory_record(empty_actions)["valid"] is False
+    assert validate_ghost_hands_trajectory_record(empty_actions)["valid"] is False
 
     fake_sk = "sk" + "-" + "abc123456789"
     leaked_key = {
@@ -335,7 +335,7 @@ def test_trace_validator_rejects_missing_fields_and_unredacted_privacy_leaks() -
         "dom_or_ax_anchors": [],
         "outcome_verified": True,
     }
-    assert validate_cul_trajectory_record(leaked_key)["valid"] is False
+    assert validate_ghost_hands_trajectory_record(leaked_key)["valid"] is False
 
     leaked_image = {
         "trajectory_id": "t-4",
@@ -344,7 +344,7 @@ def test_trace_validator_rejects_missing_fields_and_unredacted_privacy_leaks() -
         "dom_or_ax_anchors": [],
         "outcome_verified": True,
     }
-    assert validate_cul_trajectory_record(leaked_image)["valid"] is False
+    assert validate_ghost_hands_trajectory_record(leaked_image)["valid"] is False
 
     leaked_home = {
         "trajectory_id": "t-5",
@@ -353,7 +353,7 @@ def test_trace_validator_rejects_missing_fields_and_unredacted_privacy_leaks() -
         "dom_or_ax_anchors": [],
         "outcome_verified": True,
     }
-    assert validate_cul_trajectory_record(leaked_home)["valid"] is False
+    assert validate_ghost_hands_trajectory_record(leaked_home)["valid"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +373,7 @@ def test_p1_01_strict_bool_verification_rejects_non_bools_and_tracks_malformed(
             "dom_or_ax_anchors": [],
             "outcome_verified": bad_val,
         }
-        assert validate_cul_trajectory_record(rec)["valid"] is False
+        assert validate_ghost_hands_trajectory_record(rec)["valid"] is False
         assert outcome_record_to_trajectory(rec) is None
 
         legacy_rec = {
@@ -390,9 +390,9 @@ def test_p1_01_strict_bool_verification_rejects_non_bools_and_tracks_malformed(
     outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
     for idx in range(2):
-        append_cul_outcome_record(
+        append_ghost_hands_outcome_record(
             outcomes_path,
-            build_cul_trajectory_record(
+            build_ghost_hands_trajectory_record(
                 surface="browser",
                 workflow_name="failed.flow",
                 trajectory_id=f"fail-{idx}",
@@ -530,7 +530,7 @@ def test_p1_03_ghost_hands_single_canonical_enriched_record(
     assert len(tids) == len(set(tids))
     assert rec.get("metadata", {}).get("is_local_or_staging") is True
     assert isinstance(rec.get("dom_or_ax_anchors"), (list, dict))
-    assert validate_cul_trajectory_record(rec)["valid"] is True
+    assert validate_ghost_hands_trajectory_record(rec)["valid"] is True
 
 
 def test_p1_04_failed_recorder_write_leaves_cursor_and_id_uncommitted(
@@ -542,7 +542,7 @@ def test_p1_04_failed_recorder_write_leaves_cursor_and_id_uncommitted(
     outcomes_path = ops_dir / "ghost_hands_outcomes.jsonl"
     cerebellum_dir = ops_dir / "cerebellum"
 
-    rec = build_cul_trajectory_record(
+    rec = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="retry.write",
         trajectory_id="retry-id-001",
@@ -550,7 +550,7 @@ def test_p1_04_failed_recorder_write_leaves_cursor_and_id_uncommitted(
         dom_or_ax_anchors=[{"url_pattern": "https://example.local"}],
         outcome_verified=True,
     )
-    append_cul_outcome_record(outcomes_path, rec)
+    append_ghost_hands_outcome_record(outcomes_path, rec)
 
     daemon = CerebellumDistillerDaemon(
         state_dir=cerebellum_dir,
@@ -597,7 +597,7 @@ def test_p1_05_malformed_latency_row_isolated_valid_row_ingested(tmp_path: Path)
         "outcome_verified": True,
         "latency_ms": "N/A",
     }
-    good_row = build_cul_trajectory_record(
+    good_row = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="valid.after.bad",
         trajectory_id="good-after-bad-1",
@@ -766,11 +766,14 @@ def test_p1_08_preparation_only_backends_not_verified(
     )
 
     records = _read_jsonl(outcomes_path)
-    assert len(records) >= 1
+    assert len(records) == 2
     assert all(r.get("outcome_verified") is not True for r in records), f"Unexpected records: {records}"
     traj_records = [r for r in records if "action_sequence" in r]
-    assert len(traj_records) == 2, f"Expected browser+desktop local_dispatch trajectories, got: {records}"
+    assert len(traj_records) == 1, f"Expected browser local_dispatch trajectory, got: {records}"
     assert all(r.get("outcome_verified") is False for r in traj_records), f"Unexpected traj records: {traj_records}"
+    desktop_records = [r for r in records if r.get("method") == "desktop_do"]
+    assert len(desktop_records) == 1 and desktop_records[0].get("backend_used") == "unexecuted"
+    assert desktop_records[0].get("executed_count") == 0
 
 
 def test_p1_09_numeric_and_scalar_sensitive_fields_redacted_and_rejected(
@@ -808,12 +811,12 @@ def test_p1_09_numeric_and_scalar_sensitive_fields_redacted_and_rejected(
             "dom_or_ax_anchors": [],
             "outcome_verified": True,
         }
-        verdict = validate_cul_trajectory_record(bad_rec)
+        verdict = validate_ghost_hands_trajectory_record(bad_rec)
         assert verdict["valid"] is False, f"Validator failed to reject {key}={val!r}"
 
-    # Serialized JSONL output via append_cul_outcome_record must not leak values.
+    # Serialized JSONL output via append_ghost_hands_outcome_record must not leak values.
     outcomes_path = tmp_path / ".ops" / "ghost_hands_outcomes.jsonl"
-    rec = build_cul_trajectory_record(
+    rec = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="redact.scalars",
         trajectory_id="redact-scalars-1",
@@ -821,11 +824,11 @@ def test_p1_09_numeric_and_scalar_sensitive_fields_redacted_and_rejected(
         dom_or_ax_anchors=[],
         outcome_verified=True,
     )
-    persisted = append_cul_outcome_record(outcomes_path, rec)
+    persisted = append_ghost_hands_outcome_record(outcomes_path, rec)
     raw_text = outcomes_path.read_text(encoding="utf-8")
     for leak in ("4321", "123456789", "4111222233334444", "secret-password", "raw-token-bytes", "3.14159"):
         assert leak not in raw_text, f"Leaked scalar sensitive value: {leak!r}"
-    assert validate_cul_trajectory_record(persisted)["valid"] is True
+    assert validate_ghost_hands_trajectory_record(persisted)["valid"] is True
 
 
 def test_p2_10_partial_jsonl_write_not_skipped(tmp_path: Path) -> None:
@@ -835,7 +838,7 @@ def test_p2_10_partial_jsonl_write_not_skipped(tmp_path: Path) -> None:
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
-    rec1 = build_cul_trajectory_record(
+    rec1 = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="partial.flow",
         trajectory_id="partial-1",
@@ -843,7 +846,7 @@ def test_p2_10_partial_jsonl_write_not_skipped(tmp_path: Path) -> None:
         dom_or_ax_anchors=[{"url_pattern": "https://example.local/1"}],
         outcome_verified=True,
     )
-    rec2 = build_cul_trajectory_record(
+    rec2 = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="partial.flow",
         trajectory_id="partial-2",
@@ -881,14 +884,14 @@ def test_p2_11_same_second_executions_have_distinct_ids_and_explicit_id_retained
     tmp_path: Path,
 ) -> None:
     """P2 #11: independent same-second calls generate distinct cul-<16 hex> IDs; explicit ID kept."""
-    r1 = build_cul_trajectory_record(
+    r1 = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="dup.check",
         action_sequence=[{"action": "click", "params": {}, "succeeded": True}],
         dom_or_ax_anchors=[],
         outcome_verified=True,
     )
-    r2 = build_cul_trajectory_record(
+    r2 = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="dup.check",
         action_sequence=[{"action": "click", "params": {}, "succeeded": True}],
@@ -897,11 +900,11 @@ def test_p2_11_same_second_executions_have_distinct_ids_and_explicit_id_retained
     )
     id1, id2 = r1["trajectory_id"], r2["trajectory_id"]
     assert id1 != id2
-    assert id1.startswith("cul-") and len(id1) == 20
-    assert id2.startswith("cul-") and len(id2) == 20
+    assert id1.startswith("ghost_hands-") and len(id1) == 28
+    assert id2.startswith("ghost_hands-") and len(id2) == 28
 
     outcomes_path = tmp_path / ".ops" / "ghost_hands_outcomes.jsonl"
-    explicit = build_cul_trajectory_record(
+    explicit = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="dup.check",
         trajectory_id="explicit-retry-id",
@@ -909,7 +912,7 @@ def test_p2_11_same_second_executions_have_distinct_ids_and_explicit_id_retained
         dom_or_ax_anchors=[],
         outcome_verified=True,
     )
-    persisted = append_cul_outcome_record(outcomes_path, explicit)
+    persisted = append_ghost_hands_outcome_record(outcomes_path, explicit)
     assert persisted["trajectory_id"] == "explicit-retry-id"
 
 
@@ -946,7 +949,7 @@ def test_p2_12_fully_paused_ghost_hands_emits_no_invalid_v1_record(
         "dom_or_ax_anchors": [],
         "outcome_verified": True,
     }
-    assert validate_cul_trajectory_record(empty_v1)["valid"] is False
+    assert validate_ghost_hands_trajectory_record(empty_v1)["valid"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -1053,7 +1056,7 @@ def test_r2_p1_03_string_false_succeeded_rejected_and_zero_playbooks(tmp_path: P
             "dom_or_ax_anchors": [{"url_pattern": "https://example.local"}],
             "outcome_verified": True,
         }
-        assert validate_cul_trajectory_record(rec)["valid"] is False
+        assert validate_ghost_hands_trajectory_record(rec)["valid"] is False
         records.append(rec)
 
     outcomes_path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
@@ -1076,7 +1079,7 @@ def test_r2_p1_04_nested_tier_b_and_bucket_a_quarantined(tmp_path: Path) -> None
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
-    rec = build_cul_trajectory_record(
+    rec = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="nested.tierb.flow",
         trajectory_id="r2-nested-tierb-1",
@@ -1092,7 +1095,7 @@ def test_r2_p1_04_nested_tier_b_and_bucket_a_quarantined(tmp_path: Path) -> None
         outcome_verified=True,
         metadata={"nested": {"tier": "TIER_B"}},
     )
-    append_cul_outcome_record(outcomes_path, rec)
+    append_ghost_hands_outcome_record(outcomes_path, rec)
 
     daemon = CerebellumDistillerDaemon(
         state_dir=cerebellum_dir,
@@ -1112,7 +1115,7 @@ def test_r2_p1_05_concurrent_distillation_no_duplicate_support(tmp_path: Path) -
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
-    rec = build_cul_trajectory_record(
+    rec = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="concurrent.dedup",
         trajectory_id="r2-concurrent-001",
@@ -1120,7 +1123,7 @@ def test_r2_p1_05_concurrent_distillation_no_duplicate_support(tmp_path: Path) -
         dom_or_ax_anchors=[{"url_pattern": "https://example.local/c"}],
         outcome_verified=True,
     )
-    append_cul_outcome_record(outcomes_path, rec)
+    append_ghost_hands_outcome_record(outcomes_path, rec)
 
     daemon = CerebellumDistillerDaemon(
         state_dir=cerebellum_dir,
@@ -1164,7 +1167,7 @@ def test_r2_p1_06_malformed_legacy_steps_does_not_stall_ingestion(tmp_path: Path
         "steps": [{"action": "bogus"}],
         "verified": True,
     }
-    good_rec = build_cul_trajectory_record(
+    good_rec = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="valid.after.legacy",
         trajectory_id="r2-good-after-legacy-1",
@@ -1322,7 +1325,7 @@ def test_r2_p2_10_same_length_file_replacement_resets_cursor(tmp_path: Path) -> 
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
-    rec1 = build_cul_trajectory_record(
+    rec1 = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="replace.flow",
         trajectory_id="same-len-id-0001",
@@ -1330,7 +1333,7 @@ def test_r2_p2_10_same_length_file_replacement_resets_cursor(tmp_path: Path) -> 
         dom_or_ax_anchors=[{"url_pattern": "https://example.local/a"}],
         outcome_verified=True,
     )
-    rec2 = build_cul_trajectory_record(
+    rec2 = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="replace.flow",
         trajectory_id="same-len-id-0002",
@@ -1359,7 +1362,7 @@ def test_r2_p2_10_same_length_file_replacement_resets_cursor(tmp_path: Path) -> 
 
 
 def test_r2_p2_11_validator_rejects_nested_list_and_dict_secrets() -> None:
-    """R2 P2 #11: validate_cul_trajectory_record rejects password: ['plain value'] and pin: {'value': 1234}."""
+    """R2 P2 #11: validate_ghost_hands_trajectory_record rejects password: ['plain value'] and pin: {'value': 1234}."""
     for params in ({"password": ["plain value"]}, {"pin": {"value": 1234}}):
         bad_rec = {
             "trajectory_id": "r2-nested-secret",
@@ -1368,7 +1371,7 @@ def test_r2_p2_11_validator_rejects_nested_list_and_dict_secrets() -> None:
             "dom_or_ax_anchors": [],
             "outcome_verified": True,
         }
-        verdict = validate_cul_trajectory_record(bad_rec)
+        verdict = validate_ghost_hands_trajectory_record(bad_rec)
         assert verdict["valid"] is False, f"Validator failed to reject nested secret: {params!r}"
 
 
@@ -1424,8 +1427,8 @@ def test_r3_p1_01_browser_executor_preserves_quarantine_markers(
 
 
 def test_r3_p1_02_build_record_preserves_step_level_quarantine_markers() -> None:
-    """R3 P1 #2: build_cul_trajectory_record preserves step-level quarantine markers and propagates quarantine."""
-    rec = build_cul_trajectory_record(
+    """R3 P1 #2: build_ghost_hands_trajectory_record preserves step-level quarantine markers and propagates quarantine."""
+    rec = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="r3.step.quarantine",
         trajectory_id="r3-step-q-1",
@@ -1453,9 +1456,9 @@ def test_r3_p1_02_build_record_preserves_step_level_quarantine_markers() -> None
 
 
 def test_r3_p1_03_build_record_rejects_string_false_outcome_verified() -> None:
-    """R3 P1 #3: build_cul_trajectory_record(..., outcome_verified='false') raises ValueError."""
+    """R3 P1 #3: build_ghost_hands_trajectory_record(..., outcome_verified='false') raises ValueError."""
     with pytest.raises(ValueError, match="outcome_verified"):
-        build_cul_trajectory_record(
+        build_ghost_hands_trajectory_record(
             surface="browser",
             workflow_name="r3.strict.bool",
             trajectory_id="r3-strict-bool-1",
@@ -1625,7 +1628,7 @@ def test_r3_p1_09_two_daemon_instances_concurrent_no_duplicate_append(tmp_path: 
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
-    rec = build_cul_trajectory_record(
+    rec = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="r3.two.daemons",
         trajectory_id="r3-two-daemons-001",
@@ -1633,7 +1636,7 @@ def test_r3_p1_09_two_daemon_instances_concurrent_no_duplicate_append(tmp_path: 
         dom_or_ax_anchors=[{"url_pattern": "https://example.local/two"}],
         outcome_verified=True,
     )
-    append_cul_outcome_record(outcomes_path, rec)
+    append_ghost_hands_outcome_record(outcomes_path, rec)
 
     daemon_a = CerebellumDistillerDaemon(
         state_dir=cerebellum_dir,
@@ -2134,7 +2137,7 @@ def test_r4_07_browser_click_negative_evidence_forces_unverified(
 def test_r4_08_sensitive_redacted_flag_and_payload_preserved(tmp_path: Path) -> None:
     """R4 #8: sensitive_redacted=True preserved on steps and params/outputs redacted before persistence."""
     outcomes_path = tmp_path / ".ops" / "ghost_hands_outcomes.jsonl"
-    rec = build_cul_trajectory_record(
+    rec = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="r4.sensitive.flag",
         trajectory_id="r4-sensitive-1",
@@ -2150,7 +2153,7 @@ def test_r4_08_sensitive_redacted_flag_and_payload_preserved(tmp_path: Path) -> 
         dom_or_ax_anchors=[{"url_pattern": "https://example.local/login"}],
         outcome_verified=True,
     )
-    persisted = append_cul_outcome_record(outcomes_path, rec)
+    persisted = append_ghost_hands_outcome_record(outcomes_path, rec)
     raw = outcomes_path.read_text(encoding="utf-8")
     assert "super-secret-value" not in raw
     assert "tok-secret-value" not in raw
@@ -2179,7 +2182,7 @@ def test_r4_09_daemon_recognizes_tier_b_quarantined_without_metadata(tmp_path: P
             "dom_or_ax_anchors": [{"url_pattern": "https://example.local/q"}],
             "outcome_verified": True,
         }
-        append_cul_outcome_record(outcomes_path, rec)
+        append_ghost_hands_outcome_record(outcomes_path, rec)
 
     daemon = CerebellumDistillerDaemon(
         state_dir=cerebellum_dir,
@@ -2208,7 +2211,7 @@ def test_r4_10_contradictory_verification_flags_rejected() -> None:
             "dom_or_ax_anchors": [{"url_pattern": "https://example.local/c"}],
             **flags,
         }
-        assert validate_cul_trajectory_record(rec)["valid"] is False
+        assert validate_ghost_hands_trajectory_record(rec)["valid"] is False
         assert outcome_record_to_trajectory(rec) is None
 
 
@@ -2219,7 +2222,7 @@ def test_r4_11_concurrent_daemons_monotonic_cursor_and_counts(tmp_path: Path) ->
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
-    rec1 = build_cul_trajectory_record(
+    rec1 = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="r4.mono",
         trajectory_id="r4-mono-1",
@@ -2227,7 +2230,7 @@ def test_r4_11_concurrent_daemons_monotonic_cursor_and_counts(tmp_path: Path) ->
         dom_or_ax_anchors=[{"url_pattern": "https://example.local/1"}],
         outcome_verified=True,
     )
-    append_cul_outcome_record(outcomes_path, rec1)
+    append_ghost_hands_outcome_record(outcomes_path, rec1)
 
     daemon_a = CerebellumDistillerDaemon(
         state_dir=cerebellum_dir,
@@ -2243,7 +2246,7 @@ def test_r4_11_concurrent_daemons_monotonic_cursor_and_counts(tmp_path: Path) ->
     )
     daemon_a.run_distillation_cycle()
 
-    rec2 = build_cul_trajectory_record(
+    rec2 = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="r4.mono",
         trajectory_id="r4-mono-2",
@@ -2251,7 +2254,7 @@ def test_r4_11_concurrent_daemons_monotonic_cursor_and_counts(tmp_path: Path) ->
         dom_or_ax_anchors=[{"url_pattern": "https://example.local/2"}],
         outcome_verified=True,
     )
-    append_cul_outcome_record(outcomes_path, rec2)
+    append_ghost_hands_outcome_record(outcomes_path, rec2)
 
     barrier = threading.Barrier(2)
     errors: list[BaseException] = []
@@ -2630,7 +2633,7 @@ def test_p1_07_daemon_same_inode_truncation_resets_cursor(tmp_path: Path) -> Non
     ops_dir.mkdir(parents=True, exist_ok=True)
 
     def _make_rec(tid: str) -> dict[str, Any]:
-        return build_cul_trajectory_record(
+        return build_ghost_hands_trajectory_record(
             surface="browser",
             workflow_name="p1.trunc",
             trajectory_id=tid,
@@ -2639,7 +2642,7 @@ def test_p1_07_daemon_same_inode_truncation_resets_cursor(tmp_path: Path) -> Non
             outcome_verified=True,
         )
 
-    append_cul_outcome_record(outcomes_path, _make_rec("p1-trunc-1"))
+    append_ghost_hands_outcome_record(outcomes_path, _make_rec("p1-trunc-1"))
     daemon = CerebellumDistillerDaemon(
         state_dir=cerebellum_dir,
         repo_root=tmp_path,
@@ -2677,7 +2680,7 @@ def test_p1_08_concurrent_distillation_cycles_no_deadlock(tmp_path: Path) -> Non
     ops_dir.mkdir(parents=True, exist_ok=True)
 
     for idx in range(3):
-        rec = build_cul_trajectory_record(
+        rec = build_ghost_hands_trajectory_record(
             surface="browser",
             workflow_name="p1.concurrent",
             trajectory_id=f"p1-conc-{idx}",
@@ -2685,7 +2688,7 @@ def test_p1_08_concurrent_distillation_cycles_no_deadlock(tmp_path: Path) -> Non
             dom_or_ax_anchors=[{"url_pattern": f"https://example.local/{idx}"}],
             outcome_verified=True,
         )
-        append_cul_outcome_record(outcomes_path, rec)
+        append_ghost_hands_outcome_record(outcomes_path, rec)
 
     daemons = [
         CerebellumDistillerDaemon(
@@ -2722,7 +2725,7 @@ def test_p1_09_recorder_oserror_aborts_ingestion_without_advancing_cursor(tmp_pa
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
-    rec = build_cul_trajectory_record(
+    rec = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="p1.oserror",
         trajectory_id="p1-oserr-1",
@@ -2730,7 +2733,7 @@ def test_p1_09_recorder_oserror_aborts_ingestion_without_advancing_cursor(tmp_pa
         dom_or_ax_anchors=[{"url_pattern": "https://example.local/oserr"}],
         outcome_verified=True,
     )
-    append_cul_outcome_record(outcomes_path, rec)
+    append_ghost_hands_outcome_record(outcomes_path, rec)
 
     class _FailingRecorder:
         def load_trajectories(self, *, raise_on_error: bool = False) -> list[Any]:
@@ -2769,7 +2772,7 @@ def test_p1_10_structured_otp_fields_rejected_and_redacted() -> None:
             "dom_or_ax_anchors": [{"url_pattern": "https://example.local/login"}],
             "outcome_verified": True,
         }
-        res = validate_cul_trajectory_record(rec)
+        res = validate_ghost_hands_trajectory_record(rec)
         assert res["valid"] is False
 
 
@@ -2799,7 +2802,7 @@ def test_p1_11_dry_run_and_failed_steps_rejected_and_unverified() -> None:
             "dom_or_ax_anchors": [{"url_pattern": "https://example.local/ok"}],
         }
         rec.update(overrides)
-        assert validate_cul_trajectory_record(rec)["valid"] is False
+        assert validate_ghost_hands_trajectory_record(rec)["valid"] is False
         traj = outcome_record_to_trajectory(rec)
         assert traj is None or traj.outcome_verified is False
 
@@ -2813,7 +2816,7 @@ def test_p1_cure_01_sensitive_url_query_and_fragment_params_scrubbed_and_rejecte
         assert secret not in dumped
     assert "safe=ok" in dumped
 
-    rec = build_cul_trajectory_record(
+    rec = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="cure.url.redact",
         trajectory_id="cure-p1-01-built",
@@ -2824,7 +2827,7 @@ def test_p1_cure_01_sensitive_url_query_and_fragment_params_scrubbed_and_rejecte
     rec_dump = json.dumps(rec)
     for secret in ("123456", "987654", "tok999", "sess888"):
         assert secret not in rec_dump
-    assert validate_cul_trajectory_record(rec)["valid"] is True
+    assert validate_ghost_hands_trajectory_record(rec)["valid"] is True
 
     raw_unredacted = {
         "schema_version": "cul_trajectory.v1",
@@ -2835,14 +2838,14 @@ def test_p1_cure_01_sensitive_url_query_and_fragment_params_scrubbed_and_rejecte
         "dom_or_ax_anchors": [{"url_pattern": dirty_url}],
         "outcome_verified": True,
     }
-    res = validate_cul_trajectory_record(raw_unredacted)
+    res = validate_ghost_hands_trajectory_record(raw_unredacted)
     assert res["valid"] is False
     assert any("unredacted_sensitive_url_param" in e for e in res["errors"])
 
 
 def test_p1_cure_02_sensitive_redacted_step_scrubs_dom_or_ax_anchors() -> None:
     """Cure P1 #2: sensitive_redacted=True steps never retain private desktop/DOM anchors."""
-    rec = build_cul_trajectory_record(
+    rec = build_ghost_hands_trajectory_record(
         surface="desktop",
         workflow_name="cure.sensitive.anchor",
         trajectory_id="cure-p1-02-anchor",
@@ -3015,10 +3018,10 @@ def test_p1_cure_05_step_outputs_dry_run_undispatched_rejected_and_unverified(tm
             "dom_or_ax_anchors": [{"url_pattern": "https://example.local/submit"}],
             "outcome_verified": True,
         }
-        assert validate_cul_trajectory_record(rec)["valid"] is False
+        assert validate_ghost_hands_trajectory_record(rec)["valid"] is False
         traj = outcome_record_to_trajectory(rec)
         assert traj is None or traj.verified is False
-        append_cul_outcome_record(outcomes_path, rec)
+        append_ghost_hands_outcome_record(outcomes_path, rec)
 
     daemon = CerebellumDistillerDaemon(
         state_dir=cerebellum_dir,
@@ -3046,7 +3049,7 @@ def test_p1_cure_06_os_file_lock_no_stale_theft_and_dedup_support(tmp_path: Path
     cerebellum_dir = ops_dir / "cerebellum"
     ops_dir.mkdir(parents=True, exist_ok=True)
 
-    rec = build_cul_trajectory_record(
+    rec = build_ghost_hands_trajectory_record(
         surface="browser",
         workflow_name="cure.dedup.support",
         trajectory_id="cure-p1-06-dup-id",

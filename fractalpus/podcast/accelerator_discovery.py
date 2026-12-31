@@ -478,16 +478,25 @@ def run_probe_subprocess(
         "encoding": "utf-8",
         "errors": "replace",
         "timeout": timeout,
-        **windows_silent_subprocess_kwargs(),
     }
     if use_macos_env and sys.platform == "darwin":
         kwargs["env"] = build_subprocess_env()
     try:
-        return subprocess.run(cmd, check=False, **kwargs)
+        return subprocess.run(
+            cmd,
+            check=False,
+            **kwargs,
+            **windows_silent_subprocess_kwargs(),
+        )
     except TypeError as exc:
         if "env" in kwargs and "multiple values for keyword argument 'env'" in str(exc):
             kwargs.pop("env", None)
-            return subprocess.run(cmd, check=False, **kwargs)
+            return subprocess.run(
+                cmd,
+                check=False,
+                **kwargs,
+                **windows_silent_subprocess_kwargs(),
+            )
         raise
 
 

@@ -774,15 +774,15 @@ class TestFencingTelemetryPrivacyAndKillSwitch:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         adapter_env = BloodBrowserSwarmAdapter()
-        monkeypatch.setenv("FRACTALPUS_CUL_KILL_SWITCH", "1")
+        monkeypatch.setenv("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", "1")
         try:
             with pytest.raises(KillSwitchError):
                 adapter_env.fetch("https://example.com/")
         finally:
             adapter_env.close()
 
-        monkeypatch.delenv("FRACTALPUS_CUL_KILL_SWITCH", raising=False)
-        ks_file = tmp_path / ".ops" / "cul_kill_switch"
+        monkeypatch.delenv("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", raising=False)
+        ks_file = tmp_path / ".ops" / "ghost_hands_kill_switch"
         ks_file.parent.mkdir(parents=True, exist_ok=True)
         ks_file.write_text("STOP", encoding="utf-8")
         policy = TierPolicy(repo_root=tmp_path, kill_switch_path=ks_file)

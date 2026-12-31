@@ -59,7 +59,6 @@ from fractalpus.ghost_hands import (  # noqa: E402
     visual_pr_gate,
     visual_qa_runner,
     web_swarm,
-    zero_axtree_gauntlet,
 )
 from fractalpus.ghost_hands.dogfood_fixtures import (  # noqa: E402
     tk_form_grid,
@@ -330,12 +329,12 @@ def test_lane_a_native_probe_wiring(ops_dir: Path, tmp_path: Path) -> None:
     skip_ops.mkdir(parents=True, exist_ok=True)
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("FRACTALPUS_OPS_DIR", str(skip_ops))
-        dxgi = native_probe.probe_rust_dxgi_cul(skip_cul_bin=True)
+        dxgi = native_probe.probe_rust_dxgi_ghost_hands(skip_ghost_hands_bin=True)
     assert dxgi.get("available") is False
     _assert_invoked_only(
-        _events_for(skip_ops, organ, "probe_rust_dxgi_cul"),
+        _events_for(skip_ops, organ, "probe_rust_dxgi_ghost_hands"),
         organ_id=organ,
-        action="probe_rust_dxgi_cul",
+        action="probe_rust_dxgi_ghost_hands",
     )
 
 
@@ -847,31 +846,6 @@ def test_lane_c_som_zoom_grounder_wiring(ops_dir: Path, tmp_path: Path) -> None:
     )
 
 
-def test_lane_c_zero_axtree_gauntlet_wiring(ops_dir: Path, tmp_path: Path) -> None:
-    organ = "fractalpus.ghost_hands.zero_axtree_gauntlet"
-    art_dir = tmp_path / "gauntlet_artifacts"
-    art_dir.mkdir(parents=True, exist_ok=True)
-    resolved = zero_axtree_gauntlet.assert_private_artifacts_dir(art_dir)
-    assert resolved == art_dir.resolve()
-    _assert_paired_effective(
-        _events_for(ops_dir, organ, "assert_private_artifacts_dir"),
-        organ_id=organ,
-        action="assert_private_artifacts_dir",
-    )
-
-    bad_ops = tmp_path / "ops_gauntlet_bad"
-    bad_ops.mkdir(parents=True, exist_ok=True)
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("FRACTALPUS_OPS_DIR", str(bad_ops))
-        with pytest.raises(ValueError):
-            zero_axtree_gauntlet.assert_private_artifacts_dir(_REPO_ROOT / "bad_artifacts")
-    _assert_invoked_only(
-        _events_for(bad_ops, organ, "assert_private_artifacts_dir"),
-        organ_id=organ,
-        action="assert_private_artifacts_dir",
-    )
-
-
 # ---------------------------------------------------------------------------
 # Cross-cutting: Fail-open resilience, Active scar cures, Zero invented caps
 # ---------------------------------------------------------------------------
@@ -1249,33 +1223,3 @@ def test_p1_trace_validator_nonempty_roundtrip_and_corrupted_transition(
         organ_id=organ,
         action="validate_trace_v1",
     )
-
-
-def test_p1_zero_axtree_gauntlet_execution_mode_and_credit(
-    ops_dir: Path, tmp_path: Path
-) -> None:
-    organ = "fractalpus.ghost_hands.zero_axtree_gauntlet"
-    art_dir = tmp_path / "gauntlet_exec_mode_artifacts"
-    art_dir.mkdir(parents=True, exist_ok=True)
-    gauntlet = zero_axtree_gauntlet.ZeroAxTreeGauntlet(
-        mode=zero_axtree_gauntlet.PROVENANCE_SYNTHETIC_HEADLESS,
-        defects_jsonl=tmp_path / "defects.jsonl",
-        artifacts_dir=art_dir,
-    )
-    report = gauntlet.run(scenarios=("os_modal_bleed_chaos",))
-    assert report.execution_mode == zero_axtree_gauntlet.EXECUTION_MODE_SIMULATED_IN_MEMORY
-    assert report.live_verified is False
-
-    events = _events_for(ops_dir, organ, "run_gauntlet")
-    _assert_invoked_only(
-        events,
-        organ_id=organ,
-        action="run_gauntlet",
-    )
-    for ev in events:
-        detail = ev.get("detail") or {}
-        assert "execution_mode" in detail
-        assert "provenance" not in detail
-    serialized = json.dumps(events)
-    assert "conflicting_provenance" not in serialized
-    assert "noncanonical_provenance" not in serialized

@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Core runner for the Fractalpus downstream transfer crucible."""
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from fractalpus.bus.merkle_s0 import verify_lanes_disjoint_s0
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.upgrade_cells.canary_rollback import (
     apply_upgrade_with_canary_rollback,
     verify_release_artifacts,
@@ -219,6 +221,7 @@ def _run_cmd(
         errors="replace",
         timeout=timeout_seconds,
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
 
 

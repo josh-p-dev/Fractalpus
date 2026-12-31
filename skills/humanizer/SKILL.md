@@ -4,7 +4,7 @@ description: Translate dense engineering jargon into plain human language, exten
 disable-slash-command: true
 ---
 
-# `/humanizer` — Investigative Composed Yin-Yang Humanizer
+# `[humanizer](slashCommand;humanizer)` — Investigative Composed Yin-Yang Humanizer
 
 Turn live repositories, engineering receipts, and status briefings into sharp, zero-slop human narrative and dyadic scripts via `fractalpus humanizer` (`investigative-humanizer-portal`, `smartscript.v2`).
 

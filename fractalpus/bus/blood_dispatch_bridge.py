@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 _ENV_BIN_VAR = "FRACTALPUS_BUS_DISPATCH_BIN"
 _ROUTER_ENV_BIN_VAR = "FRACTALPUS_BUS_ROUTER_S0_BIN"
 _ESTIMATED_BYTES_PER_MESSAGE = 4096
@@ -177,6 +179,7 @@ def _invoke_native(
             text=True,
             timeout=timeout_s,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"native_exec_error: {type(exc).__name__}: {exc}"

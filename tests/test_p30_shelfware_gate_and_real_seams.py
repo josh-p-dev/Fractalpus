@@ -111,7 +111,6 @@ def test_phase_27_28_engines_wired_into_real_seams() -> None:
         "fractalpus.ghost_hands.fabric_four_axis_proof",
         "fractalpus.ghost_hands.live_headroom_controller",
         "fractalpus.ghost_hands.continuous_purity_monitor",
-        "fractalpus.ghost_hands.founder_showcase_orchestrator",
     )
     for organ_id in ghost_hands_engines:
         assert organ_id in gh_runtime.WIRED_ORGAN_IDS
@@ -119,7 +118,6 @@ def test_phase_27_28_engines_wired_into_real_seams() -> None:
     assert callable(gh_runtime.probe_host_headroom)
     assert callable(gh_runtime.run_four_axis_proof)
     assert callable(gh_runtime.sample_live_telemetry)
-    assert callable(gh_runtime.run_founder_showcase)
     assert callable(gh_runtime.ContinuousPurityMonitor)
     assert callable(gh_runtime.LiveFleetScheduler)
     assert callable(gh_runtime.LiveHeadroomController)

@@ -1,6 +1,6 @@
 """Native Windows Isolated Desktop (HDESK) Studio Bridge.
 
-Provides a wheel-pure, stdlib-only (plus ``CulError``) bridge for:
+Provides a wheel-pure, stdlib-only (plus ``GhostHandsError``) bridge for:
 1. Canon Law 1 enforcement: permits read-only perception and genuine OS hardware
    input while rejecting headless/scripting/UI-click bypasses.
 2. Sub-14.2us Human-Input Yield Preemption Gate (``[scar-2e3d776bb389]``):
@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Self
 
-from fractalpus.ghost_hands.errors import CulError
+from fractalpus.ghost_hands.errors import GhostHandsError
 
 IS_WINDOWS: bool = sys.platform == "win32"
 HUMAN_YIELD_BUDGET_US: float = 14.2
@@ -60,9 +60,9 @@ CANON_LAW_1_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\bWM_SETTEXT\b", re.IGNORECASE),
     ),
     (
-        "blender_bpy_or_headless_bypass",
+        "dcc_bpy_or_headless_bypass",
         re.compile(
-            r"(?:\bbpy\b|\bblender\b[^\n]*(?:\s--background\b|\s-b(?:\s|$)))",
+            r"(?:\bbpy\b|\bdcc\b[^\n]*(?:\s--background\b|\s-b(?:\s|$)))",
             re.IGNORECASE,
         ),
     ),
@@ -71,8 +71,8 @@ CANON_LAW_1_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\bfluidsynth\b", re.IGNORECASE),
     ),
     (
-        "reaper_renderproject_bypass",
-        re.compile(r"(?:\breaper\b[^\n]*)?-renderproject\b", re.IGNORECASE),
+        "daw_renderproject_bypass",
+        re.compile(r"-renderproject\b", re.IGNORECASE),
     ),
     (
         "cdp_runtime_evaluate_bypass",
@@ -94,7 +94,7 @@ CANON_LAW_1_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # ---------------------------------------------------------------------------
 
 
-class StudioBridgeError(CulError):
+class StudioBridgeError(GhostHandsError):
     """Base exception for Windows HDESK Studio Bridge errors."""
 
     code: str = "studio_bridge_error"

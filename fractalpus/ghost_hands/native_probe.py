@@ -38,8 +38,8 @@ from fractalpus.federated_tablets import (
 
 __all__ = [
     "resolve_ghost_hands_cli_binary",
-    "resolve_cul_cli_binary",
-    "probe_rust_dxgi_cul",
+    "resolve_ghost_hands_cli_binary",
+    "probe_rust_dxgi_ghost_hands",
     "probe_native_bridge_roundtrip",
     "mint_and_verify_wave_tablets",
     "run_pr_verify_qa",
@@ -47,7 +47,7 @@ __all__ = [
 ]
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     *,
     action: str,
     consumer_id: str,
@@ -89,7 +89,7 @@ def _emit_cul_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -105,14 +105,14 @@ def _emit_cul_decision_effect(
 def _wave_tablet_specs(*, qa_passed: bool = True) -> list[dict[str, Any]]:
     return [
         {
-            "filename": "w17_cul_sse_bridge.json",
+            "filename": "w17_ghost_hands_sse_bridge.json",
             "artifact_type": "knowledge_tablet",
-            "reason": "Capture verified CUL SSE streaming and loopback header-guard contract.",
+            "reason": "Capture verified Ghost Hands SSE streaming and loopback header-guard contract.",
             "expiry_utc": "2027-06-30T00:00:00Z",
-            "scope_tags": ("wave17", "cul", "sse"),
+            "scope_tags": ("wave17", "ghost_hands", "sse"),
             "payload": {
-                "rule_id": "w17_cul_sse_bridge",
-                "statement": "CUL UI bridge streams live telemetry over /api/events with strict loopback Host/Origin enforcement.",
+                "rule_id": "w17_ghost_hands_sse_bridge",
+                "statement": "Ghost Hands UI bridge streams live telemetry over /api/events with strict loopback Host/Origin enforcement.",
                 "mechanism": "Server validates peer loopback IP, Host header, and optional Origin header before streaming text/event-stream frames.",
                 "counterexamples": [
                     "External Host or Origin header returns HTTP 403.",
@@ -120,22 +120,22 @@ def _wave_tablet_specs(*, qa_passed: bool = True) -> list[dict[str, Any]]:
                 ],
                 "verifier_suite": [
                     {
-                        "name": "cul_sse_loopback_probe",
+                        "name": "ghost_hands_sse_loopback_probe",
                         "command": "python -m fractalpus.ghost_hands.native_probe",
                         "expected": "http_200_sse_and_403_security_probes",
                     }
                 ],
-                "domain_tags": ["cul", "sse", "security"],
+                "domain_tags": ["ghost_hands", "sse", "security"],
             },
         },
         {
-            "filename": "w18_cul_bm25f_visual_qa.json",
+            "filename": "w18_ghost_hands_bm25f_visual_qa.json",
             "artifact_type": "knowledge_tablet",
-            "reason": "Capture verified DOM extraction and ElementStore BM25F retrieval pipeline for CUL visual QA.",
+            "reason": "Capture verified DOM extraction and ElementStore BM25F retrieval pipeline for Ghost Hands visual QA.",
             "expiry_utc": "2027-06-30T00:00:00Z",
-            "scope_tags": ("wave18", "cul", "bm25f"),
+            "scope_tags": ("wave18", "ghost_hands", "bm25f"),
             "payload": {
-                "rule_id": "w18_cul_bm25f_visual_qa",
+                "rule_id": "w18_ghost_hands_bm25f_visual_qa",
                 "statement": "HTML controls and panels index deterministically into ElementStore for BM25F query verification.",
                 "mechanism": "HTMLParser skips script/style blocks and extracts unique element_key, role_tag, attrs, visible_text, and CSS locator dicts.",
                 "counterexamples": [
@@ -144,12 +144,12 @@ def _wave_tablet_specs(*, qa_passed: bool = True) -> list[dict[str, Any]]:
                 ],
                 "verifier_suite": [
                     {
-                        "name": "cul_element_store_bridge_tests",
-                        "command": "pytest -q tests/test_cul_element_store_bridge.py",
+                        "name": "ghost_hands_element_store_bridge_tests",
+                        "command": "pytest -q tests/test_ghost_hands_element_store_bridge.py",
                         "expected": "exit_0",
                     }
                 ],
-                "domain_tags": ["cul", "bm25f", "qa"],
+                "domain_tags": ["ghost_hands", "bm25f", "qa"],
             },
         },
         {
@@ -157,7 +157,7 @@ def _wave_tablet_specs(*, qa_passed: bool = True) -> list[dict[str, Any]]:
             "artifact_type": "eval_receipt",
             "reason": "Record signed eval receipt schema for Wave 18 native probe dogfood verification.",
             "expiry_utc": "2027-06-30T00:00:00Z",
-            "scope_tags": ("wave18", "dogfood", "cul"),
+            "scope_tags": ("wave18", "dogfood", "ghost_hands"),
             "payload": {
                 "benchmark_id": "w18_dogfood_singularity_loop",
                 "manifest_sha256": hashlib.sha256(b"w18_dogfood_singularity_loop_v1").hexdigest(),
@@ -225,9 +225,9 @@ def mint_and_verify_wave_tablets(
 
         all_verified = verified_count == len(results) and len(results) >= 3
     except Exception as exc:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="mint_and_verify_wave_tablets",
-            consumer_id="cul.native_probe_consumer",
+            consumer_id="ghost_hands.native_probe_consumer",
             activation_mechanism="native_probe.mint_and_verify_wave_tablets",
             before="unminted_tablets",
             after=f"failed:{type(exc).__name__}",
@@ -238,9 +238,9 @@ def mint_and_verify_wave_tablets(
         raise
 
     if all_verified:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="mint_and_verify_wave_tablets",
-            consumer_id="cul.native_probe_consumer",
+            consumer_id="ghost_hands.native_probe_consumer",
             activation_mechanism="native_probe.mint_and_verify_wave_tablets",
             before="unminted_tablets",
             after=f"verified_tablets:{verified_count}",
@@ -249,9 +249,9 @@ def mint_and_verify_wave_tablets(
             detail={"signed_bundles_verified": verified_count},
         )
     else:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="mint_and_verify_wave_tablets",
-            consumer_id="cul.native_probe_consumer",
+            consumer_id="ghost_hands.native_probe_consumer",
             activation_mechanism="native_probe.mint_and_verify_wave_tablets",
             before="unminted_tablets",
             after=f"incomplete_tablets:{verified_count}",
@@ -271,18 +271,18 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
-def resolve_cul_cli_binary(
-    cul_bin_path: str | Path | None = None,
+def resolve_ghost_hands_cli_binary(
+    ghost_hands_bin_path: str | Path | None = None,
     *,
     repo_root: str | Path | None = None,
 ) -> Path | None:
     """Resolve the Rust DXGI ``ghost-hands-cli`` binary path without hardcoding machine paths.
 
     Checks ``ghost-hands-cli(.exe)`` first with silent internal fallback to legacy
-    ``cul_cli(.exe)``.
+    ``ghost_hands_cli(.exe)``.
     """
-    if cul_bin_path is not None:
-        explicit = str(cul_bin_path).strip()
+    if ghost_hands_bin_path is not None:
+        explicit = str(ghost_hands_bin_path).strip()
         if explicit:
             candidate = Path(explicit).expanduser()
             return candidate if candidate.is_file() else None
@@ -290,8 +290,8 @@ def resolve_cul_cli_binary(
     for env_key in (
         "FRACTALPUS_GHOST_HANDS_BIN",
         "GHOST_HANDS_CLI_BIN",
-        "FRACTALPUS_CUL_BIN",
-        "CUL_CLI_BIN",
+        "FRACTALPUS_GHOST_HANDS_BIN",
+        "GHOST_HANDS_CLI_BIN",
     ):
         env_val = os.environ.get(env_key, "").strip()
         if env_val:
@@ -305,9 +305,9 @@ def resolve_cul_cli_binary(
         else ("ghost-hands", "ghost-hands-cli", "ghost-hands.exe", "ghost-hands-cli.exe")
     )
     legacy_exe_names = (
-        ("cul_cli.exe", "cul_cli")
+        ("ghost_hands_cli.exe", "ghost_hands_cli")
         if _is_windows()
-        else ("cul_cli", "cul_cli.exe")
+        else ("ghost_hands_cli", "ghost_hands_cli.exe")
     )
     if repo_root is not None:
         root: Path | None = Path(repo_root).expanduser()
@@ -323,14 +323,14 @@ def resolve_cul_cli_binary(
         for profile in ("release", "debug"):
             search_dirs.append(root / "target" / profile)
             search_dirs.append(root / "crates" / "fractalpus-ghost-hands" / "target" / profile)
-            search_dirs.append(root / "crates" / "fractalpus-cul" / "target" / profile)
+            search_dirs.append(root / "crates" / "fractalpus-ghost_hands" / "target" / profile)
 
     modern_which = (
         ("ghost-hands", "ghost-hands.exe", "ghost-hands-cli", "ghost-hands-cli.exe")
         if _is_windows()
         else ("ghost-hands", "ghost-hands-cli")
     )
-    legacy_which = ("cul_cli", "cul_cli.exe") if _is_windows() else ("cul_cli",)
+    legacy_which = ("ghost_hands_cli", "ghost_hands_cli.exe") if _is_windows() else ("ghost_hands_cli",)
 
     for exe_names, which_names in (
         (modern_exe_names, modern_which),
@@ -350,7 +350,7 @@ def resolve_cul_cli_binary(
     return None
 
 
-resolve_ghost_hands_cli_binary = resolve_cul_cli_binary
+resolve_ghost_hands_cli_binary = resolve_ghost_hands_cli_binary
 
 
 def _parse_json_object(raw: str) -> dict[str, Any] | None:
@@ -364,16 +364,16 @@ def _parse_json_object(raw: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def probe_rust_dxgi_cul(
+def probe_rust_dxgi_ghost_hands(
     *,
-    cul_bin_path: str | Path | None = None,
+    ghost_hands_bin_path: str | Path | None = None,
     hwnd: str | None = None,
     timeout: float = 10.0,
-    skip_cul_bin: bool = False,
+    skip_ghost_hands_bin: bool = False,
     screenshot_path: str | Path | None = None,
     repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Probe the Rust DXGI ``cul_cli`` binary with ``status`` and ``capture`` subcommands."""
+    """Probe the Rust DXGI ``ghost_hands_cli`` binary with ``status`` and ``capture`` subcommands."""
 
     def _finish(res: dict[str, Any]) -> dict[str, Any]:
         screenshot_ok = True
@@ -394,10 +394,10 @@ def probe_rust_dxgi_cul(
             and res.get("kill_switch_engaged") is not True
         )
         if is_effective:
-            _emit_cul_decision_effect(
-                action="probe_rust_dxgi_cul",
-                consumer_id="cul.native_probe_consumer",
-                activation_mechanism="native_probe.probe_rust_dxgi_cul",
+            _emit_ghost_hands_decision_effect(
+                action="probe_rust_dxgi_ghost_hands",
+                consumer_id="ghost_hands.native_probe_consumer",
+                activation_mechanism="native_probe.probe_rust_dxgi_ghost_hands",
                 before="dxgi_probe_pending",
                 after="dxgi_capture_verified",
                 receipt_id=f"dxgi_probe:{res.get('capture_backend') or 'ok'}",
@@ -406,10 +406,10 @@ def probe_rust_dxgi_cul(
             )
         else:
             reason = res.get("reason") or "unavailable"
-            _emit_cul_decision_effect(
-                action="probe_rust_dxgi_cul",
-                consumer_id="cul.native_probe_consumer",
-                activation_mechanism="native_probe.probe_rust_dxgi_cul",
+            _emit_ghost_hands_decision_effect(
+                action="probe_rust_dxgi_ghost_hands",
+                consumer_id="ghost_hands.native_probe_consumer",
+                activation_mechanism="native_probe.probe_rust_dxgi_ghost_hands",
                 before="dxgi_probe_pending",
                 after=f"degraded:{reason}",
                 receipt_id=f"dxgi_probe:degraded:{reason}",
@@ -422,7 +422,7 @@ def probe_rust_dxgi_cul(
             )
         return res
 
-    if skip_cul_bin:
+    if skip_ghost_hands_bin:
         return _finish(
             {
                 "available": False,
@@ -436,12 +436,12 @@ def probe_rust_dxgi_cul(
             }
         )
 
-    bin_path = resolve_cul_cli_binary(cul_bin_path, repo_root=repo_root)
+    bin_path = resolve_ghost_hands_cli_binary(ghost_hands_bin_path, repo_root=repo_root)
     if bin_path is None:
         return _finish(
             {
                 "available": False,
-                "reason": "cul_cli_not_found",
+                "reason": "ghost_hands_cli_not_found",
                 "status_exit_code": None,
                 "capture_exit_code": None,
                 "capture_bytes": None,
@@ -614,9 +614,9 @@ def probe_native_bridge_roundtrip(origin: str = "http://127.0.0.1") -> dict[str,
         decoded = decode_frame(io.BytesIO(frame))
         passed = decoded == payload
     except Exception as exc:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="probe_native_bridge_roundtrip",
-            consumer_id="cul.native_probe_consumer",
+            consumer_id="ghost_hands.native_probe_consumer",
             activation_mechanism="native_probe.probe_native_bridge_roundtrip",
             before="roundtrip_pending",
             after=f"failed:{type(exc).__name__}",
@@ -627,9 +627,9 @@ def probe_native_bridge_roundtrip(origin: str = "http://127.0.0.1") -> dict[str,
         raise
 
     if passed:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="probe_native_bridge_roundtrip",
-            consumer_id="cul.native_probe_consumer",
+            consumer_id="ghost_hands.native_probe_consumer",
             activation_mechanism="native_probe.probe_native_bridge_roundtrip",
             before="roundtrip_pending",
             after=f"roundtrip_passed:{len(frame)}B",
@@ -637,9 +637,9 @@ def probe_native_bridge_roundtrip(origin: str = "http://127.0.0.1") -> dict[str,
             effective=True,
         )
     else:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="probe_native_bridge_roundtrip",
-            consumer_id="cul.native_probe_consumer",
+            consumer_id="ghost_hands.native_probe_consumer",
             activation_mechanism="native_probe.probe_native_bridge_roundtrip",
             before="roundtrip_pending",
             after="roundtrip_mismatch",
@@ -660,7 +660,7 @@ def run_pr_verify_qa(
     baseline: Any,
     candidate: Any,
     *,
-    cul_bin_path: str | Path | None = None,
+    ghost_hands_bin_path: str | Path | None = None,
     hwnd: str | None = None,
     timeout: float = 5.0,
     screenshot_path: str | Path | None = None,
@@ -675,10 +675,10 @@ def run_pr_verify_qa(
         gate = VisualPrGate(config=config)
         _assert_kill_switch_clear(gate.config.kill_switch_path)
         dxgi_probe: dict[str, Any] | None = None
-        if cul_bin_path is not None or hwnd is not None:
+        if ghost_hands_bin_path is not None or hwnd is not None:
             mode = "live_dxgi"
-            dxgi_probe = probe_rust_dxgi_cul(
-                cul_bin_path=str(cul_bin_path) if cul_bin_path is not None else None,
+            dxgi_probe = probe_rust_dxgi_ghost_hands(
+                ghost_hands_bin_path=str(ghost_hands_bin_path) if ghost_hands_bin_path is not None else None,
                 hwnd=hwnd,
                 timeout=timeout,
                 screenshot_path=str(screenshot_path) if screenshot_path is not None else None,
@@ -688,9 +688,9 @@ def run_pr_verify_qa(
                 or dxgi_probe.get("kill_switch_engaged") is True
                 or dxgi_probe.get("abstained") is True
             ):
-                _emit_cul_decision_effect(
+                _emit_ghost_hands_decision_effect(
                     action="run_pr_verify_qa",
-                    consumer_id="cul.native_probe_consumer",
+                    consumer_id="ghost_hands.native_probe_consumer",
                     activation_mechanism="native_probe.run_pr_verify_qa",
                     before=f"pr_verify:{mode}:pending",
                     after=f"pr_verify:{mode}:FAIL",
@@ -723,9 +723,9 @@ def run_pr_verify_qa(
             dxgi_probe=dxgi_probe,
         )
     except Exception:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="run_pr_verify_qa",
-            consumer_id="cul.native_probe_consumer",
+            consumer_id="ghost_hands.native_probe_consumer",
             activation_mechanism="native_probe.run_pr_verify_qa",
             before=f"pr_verify:{mode}:pending",
             after=f"pr_verify:{mode}:FAIL",
@@ -737,9 +737,9 @@ def run_pr_verify_qa(
         raise
 
     if receipt.verdict == "PASS":
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="run_pr_verify_qa",
-            consumer_id="cul.native_probe_consumer",
+            consumer_id="ghost_hands.native_probe_consumer",
             activation_mechanism="native_probe.run_pr_verify_qa",
             before=f"pr_verify:{mode}:pending",
             after=f"pr_verify:{mode}:PASS",
@@ -748,9 +748,9 @@ def run_pr_verify_qa(
             detail={"mode": mode, "verdict": "PASS"},
         )
     else:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="run_pr_verify_qa",
-            consumer_id="cul.native_probe_consumer",
+            consumer_id="ghost_hands.native_probe_consumer",
             activation_mechanism="native_probe.run_pr_verify_qa",
             before=f"pr_verify:{mode}:pending",
             after=f"pr_verify:{mode}:FAIL",
@@ -778,9 +778,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--pr-verify", action="store_true", help="Run VisualPrGate PR verification.")
     parser.add_argument("--baseline", default="", help="Baseline frame/SVG path for --pr-verify.")
     parser.add_argument("--candidate", default="", help="Candidate frame/SVG path for --pr-verify.")
-    parser.add_argument("--cul-bin", default="", help="Explicit path to Rust DXGI ghost-hands-cli binary.")
+    parser.add_argument("--ghost_hands-bin", default="", help="Explicit path to Rust DXGI ghost-hands-cli binary.")
     parser.add_argument("--hwnd", default="", help="Optional window HWND for ghost-hands-cli capture probe.")
-    parser.add_argument("--skip-cul-bin", action="store_true", help="Skip Rust DXGI ghost-hands-cli probing.")
+    parser.add_argument("--skip-ghost_hands-bin", action="store_true", help="Skip Rust DXGI ghost-hands-cli probing.")
     parser.add_argument("--timeout", type=float, default=5.0, help="Subprocess probe timeout in seconds.")
     parser.add_argument("--screenshot-out", default="", help="Optional screenshot PNG path for size measurement.")
     parser.add_argument("--tablets-dir", default="", help="Directory to export and verify Wave 17/18 signed tablets.")
@@ -798,26 +798,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         pr_res = run_pr_verify_qa(
             args.baseline,
             args.candidate,
-            cul_bin_path=None if args.skip_cul_bin else (args.cul_bin or None),
-            hwnd=None if args.skip_cul_bin else (args.hwnd or None),
+            ghost_hands_bin_path=None if args.skip_ghost_hands_bin else (args.ghost_hands_bin or None),
+            hwnd=None if args.skip_ghost_hands_bin else (args.hwnd or None),
             timeout=args.timeout,
             screenshot_path=args.screenshot_out or None,
         )
         report["pr_verify"] = pr_res
         report["passed"] = report["passed"] and bool(pr_res.get("passed"))
 
-    if (args.cul_bin or args.hwnd or args.receipt_out) and not args.skip_cul_bin:
+    if (args.ghost_hands_bin or args.hwnd or args.receipt_out) and not args.skip_ghost_hands_bin:
         if args.pr_verify and isinstance(report.get("pr_verify"), dict) and "dxgi_probe" in report["pr_verify"]:
-            cul_res = report["pr_verify"]["dxgi_probe"]
+            ghost_hands_res = report["pr_verify"]["dxgi_probe"]
         else:
-            cul_res = probe_rust_dxgi_cul(
-                cul_bin_path=args.cul_bin or None,
+            ghost_hands_res = probe_rust_dxgi_ghost_hands(
+                ghost_hands_bin_path=args.ghost_hands_bin or None,
                 hwnd=args.hwnd or None,
                 timeout=args.timeout,
-                skip_cul_bin=args.skip_cul_bin,
+                skip_ghost_hands_bin=args.skip_ghost_hands_bin,
                 screenshot_path=args.screenshot_out or None,
             )
-        report["rust_dxgi_cul"] = cul_res
+        report["rust_dxgi_ghost_hands"] = ghost_hands_res
 
     if not args.pr_verify and not args.tablets_dir:
         bridge_res = probe_native_bridge_roundtrip()

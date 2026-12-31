@@ -240,8 +240,8 @@ def compare_tab_snapshots(
     except Exception:
         _emit_ab_diff_decision_effect(
             action="compare_tab_snapshots",
-            consumer_id="cul.ab_diff.verdict_consumer",
-            activation_mechanism="fractalpus/cul/ab_diff_runner.py:compare_tab_snapshots",
+            consumer_id="ghost_hands.ab_diff.verdict_consumer",
+            activation_mechanism="fractalpus/ghost_hands/ab_diff_runner.py:compare_tab_snapshots",
             before="uncompared_snapshots",
             after="comparison_error",
             receipt_id=hashlib.sha256(
@@ -257,8 +257,8 @@ def compare_tab_snapshots(
     ).hexdigest()[:12]
     _emit_ab_diff_decision_effect(
         action="compare_tab_snapshots",
-        consumer_id="cul.ab_diff.verdict_consumer",
-        activation_mechanism="fractalpus/cul/ab_diff_runner.py:compare_tab_snapshots",
+        consumer_id="ghost_hands.ab_diff.verdict_consumer",
+        activation_mechanism="fractalpus/ghost_hands/ab_diff_runner.py:compare_tab_snapshots",
         before="uncompared_snapshots",
         after=f"verdict:{final_verdict}",
         receipt_id=f"ab_diff:{digest}",

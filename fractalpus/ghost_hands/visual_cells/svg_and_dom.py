@@ -8,7 +8,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from fractalpus.ghost_hands.visual_cells.effects import _emit_cul_decision_effect
+from fractalpus.ghost_hands.visual_cells.effects import _emit_ghost_hands_decision_effect
 
 
 def _parse_color_hex(color_str: str | None, default: tuple[int, int, int] = (255, 255, 255)) -> tuple[int, int, int]:
@@ -36,7 +36,7 @@ def check_svg_structural_invariants(svg_text: str) -> tuple[bool, list[str]]:
     findings: list[str] = []
     svg_digest = hashlib.sha256((svg_text or "").encode("utf-8", errors="replace")).hexdigest()[:16]
     def _emit_svg(before: str, after: str, ok: bool, count: int, crash: int = 0, extra: dict[str, Any] | None = None) -> None:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="check_svg_structural_invariants",
             consumer_id="fractalpus.ghost_hands.visual_pr_gate.VisualPrGate",
             activation_mechanism="check_svg_structural_invariants",
@@ -205,7 +205,7 @@ def diff_html_snapshots(baseline_html: str, candidate_html: str) -> tuple[bool, 
     snap_digest = hashlib.sha256(
         (baseline_html + "\x00" + candidate_html).encode("utf-8", errors="replace")
     ).hexdigest()[:16]
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="diff_html_snapshots",
         consumer_id="fractalpus.ghost_hands.visual_pr_gate.VisualPrGate",
         activation_mechanism="diff_html_snapshots",

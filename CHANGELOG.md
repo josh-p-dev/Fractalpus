@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.2] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the P0 Zero-Popup Windows Native Cure for Blood `fractalpus-nativew.exe` (1 merged commit since `v5.21.1`, `1a3d5b31..77d48146`).
+
+### Fixed — P0 Windows Native Zero-Popup Cure
+- **P0 Zero-Popup Windows Native Cure (`#5547`, `#5558`):** Replaced `cmd.exe` shell execution in Blood native `fractalpus-nativew.exe` with Win32 `fp_sys_run_silent` (`CreateProcessW` + `CREATE_NO_WINDOW`), eliminating Windows Terminal / console focus-steal popups from Autopilot Hub.
+
+## [5.21.1] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering L3/Sniper lifecycle & orphan zombie hygiene, commit-SHA-fresh local upgrade & wheel parity verification, faster release CI artifact uploads, native Antigravity auto-invoke docs, and 10 upgraded emergent human-facing skills (5 merged commits since `v5.21.0`, `683bdc34..727b56a1`).
+
+### Fixed — Lifecycle, Local Upgrade & Release CI
+- **Lifecycle & Zombie Hygiene (`#5550`, `#5554`):** Guaranteed L3/Sniper auto-archive and added retired orphan zombie sweeper.
+- **Local Upgrade & Wheel Parity (`#5551`, `#5555`):** Forced commit-SHA-fresh wheel reinstall and fail-closed `site-packages` verification in `fractalpus upgrade --local-main`.
+- **Fast Release CI (`#5553`, `#5556`):** Added 3-minute artifact upload timeouts and exact unified-CLI reuse diff in `.github/workflows/release.yml`.
+
+### Added — Emergent Skills & Auto-Invoke Docs
+- **Emergent Skills & Auto-Invoke Docs (`#5540`, `#5549`, `#5529`, `#5557`):** Standardized full Antigravity `[cmd](slashCommand;cmd)` auto-invoke syntax across docs & living-docs sync and upgraded 10 emergent human-facing skills with interviews and contextual handoff graphs.
+
+## [5.21.0] - 2026-12-31
+
+Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 Windows host & autopilot reliability cures, emergent adaptive feedback & full README rework, Prompt Vault / Feature Compass / native `[cmd](slashCommand;cmd)` UX, emergent Swarm & Ambition Quartet + quality/delivery SmartScripts packs, Ghost Hands W1-1 exorcism, and Pure-Blood S0 expansion (33 merged commits since `v5.20.1`, `adcea1c0..cb9c2fce`).
+
+### Fixed — P0 Host & Autopilot Reliability
+- **`#5520` (`#5517`):** Added single-flight L0 rotation lock, repo-scoped `parent_cid`, and Windows `WinError 5`/`32` atomic write retry in autopilot.
+- **`#5537` (`#5532`):** Eliminated flashing console windows and focus steal from the autopilot hub with 90 Python `CREATE_NO_WINDOW` fixes and `pythonw.exe` hub launch.
+- **`#5499` (`#5495`):** Broke circular import between podcast and humanizer via lazy anti-slop gate import.
+
+### Added — Feedback & Docs
+- **`#5519` (`#5514`):** Shipped emergent adaptive skill interview engine, consent-gated collector, and fail-closed 3-tier redactor.
+- **`#5531` (`#5515`):** Added `/fractalpus-feedback` & `/submit-feedback` skills, SmartScript pack, and fail-closed submitter.
+- **`#5533` (`#5516`):** Completed full README rework, downstream feedback prompt, and living docs sync.
+
+### Added — Prompt Vault, Compass & PCP
+- **`#5536`:** Shipped PV-1 Prompt Vault engine, universal presets, CLI cell, and `@prompt:` auto-resolver hook.
+- **`#5534` (`#5525`):** Added self-aware feature compass (`<250`-token session injection) and `/guide` navigator.
+- **`#5535` (`#5524`):** Added human-facing `/pp` & `/pcp` skills and native post-compaction anchor.
+- **`#5542`, `#5543` (`#5541`), `#5546` (`#5539`):** Standardized native Antigravity `[cmd](slashCommand;cmd)` auto-invoke syntax across skills, PCP, bus SSOT (`slash_command_format`), and CI syntax gate.
+
+### Added — Emergent Skills & SmartScripts Packs
+- **`#5544` (`#5527`), `#5548`:** Added Swarm & Ambition Quartet (`/brainstorm`, `/mega-plan`, `/megaswarm`, `/ambitionmaxx`) skills, `smartscript.v2` packs, and tests.
+- **`#5545` (`#5528`):** Added emergent quality & delivery duo skills and SmartScripts packs.
+
+### Added & Fixed — Ghost Hands, Pure-Blood S0 & Core Hardening
+- **`#5521` (`#5502`), `#5494` (`#5376`):** Exorcised app-macro scripts, synthetic gauntlets, and app Dockerfiles (W1-1); fixed Blender Render modal dismissal and gated `distinct_frame_count>=12`.
+- **`#5498` (`#5463`), `#5475` (`#5421`), `#5488` (`#5453`), `#5487` (`#5448`), `#5476` (`#5433`):** Added Pure-Blood S0 AST conflict-cone & contention radar, squad speciation & role-chemistry router, multi-stack detector & build-adapter classifier, doctrine capture & Reason+Expiry gate, and `contract_verify_s0` verifier.
+- **`#5497`, `#5500`, `#5496`, `#5484`, `#5481`, `#5486`, `#5485`, `#5482`, `#5480`, `#5479`, `#5467`:** Hardened CI failure healer, content-addressed depot store, triad intel router, dynamic `*_s0` Blood parity benchmarks, nightly RSI loop, feature_bench ROI scorer, Crucible Gen-4 holdout guard, distill-mind & reopen-ideas pilots, GitHub bot deduplication, bi-temporal research pyramid, and hosted `jev-1.16.0` calibration tuner.
+
 ## [5.20.1] - 2026-12-30
 
 Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 Windows `--from-github` upgrade & windowless binary cures, Pure-Blood S0 expansion, Ghost Hands multi-seat studio & browser farm upgrades, and autonomic brain, docs-sync, onboarding & governance improvements (26 merged PRs since `v5.20.0`, `a439051d..77175758`).

@@ -424,12 +424,12 @@ _RAW_CATALOG_SPECS: tuple[_CatalogSpec, ...] = (
         is_specialist_overlay=True,
     ),
     _CatalogSpec(
-        squad_id="browser-e2e-cul-squad",
+        squad_id="browser-e2e-gh-squad",
         display_name="Browser E2E & Ghost Hands Squad",
-        domain_signature="browser-e2e-cul",
+        domain_signature="browser-e2e-ghost_hands",
         base_role="verifier",
-        archetype_id="browser_e2e_cul",
-        overlay_id="speciated-browser-e2e-cul-v1",
+        archetype_id="browser_e2e_gh",
+        overlay_id="speciated-browser-e2e-gh-v1",
         instructions_delta=(
             "Author deterministic Playwright and browser end-to-end tests using "
             "stable role or test-id locators instead of flaky sleeps. Capture "
@@ -445,7 +445,7 @@ _RAW_CATALOG_SPECS: tuple[_CatalogSpec, ...] = (
         path_tokens=("e2e", "playwright", "browser", "ghost_hands", "selenium", "cypress"),
         title_tokens=("playwright", "browser", "e2e", "ghost_hands", "end-to-end", "selenium", "cypress"),
         stack_tokens=("playwright", "cypress", "browser"),
-        task_families=("browser_e2e_cul", "e2e", "browser_testing"),
+        task_families=("browser_e2e_gh", "e2e", "browser_testing"),
         is_specialist_overlay=True,
     ),
     _CatalogSpec(

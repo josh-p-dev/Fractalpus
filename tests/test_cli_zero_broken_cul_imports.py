@@ -22,7 +22,7 @@ def test_hands_cmd_has_no_deleted_cul_module_imports() -> None:
 
 
 def test_hands_cmd_defect_handler_resolves_ghost_hands_defect_ticket(capsys) -> None:
-    rc = hands_cmd.cmd_cul_defect(argparse.Namespace(json=True))
+    rc = hands_cmd.cmd_gh_defect(argparse.Namespace(json=True))
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True

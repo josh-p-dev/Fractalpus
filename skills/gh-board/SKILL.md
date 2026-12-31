@@ -4,16 +4,16 @@ description: GitHub Epics, native Sub-Issues, labels (level:L0..L3), and ticket 
 disable-slash-command: true
 ---
 
-# `/gh-board` — Epics, Sub-Issues & Portfolio Tracking
+# `[gh-board](slashCommand;gh-board)` — Epics, Sub-Issues & Portfolio Tracking
 
-Single source of truth across `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native /swarm Atomic Workers & Subagents` (plus 1-hop `fractalpus bus launch-sniper` for isolated single-subsystem or safe disjoint fixes). Shared rules: `pcp/base.md`, `rules/AGENTS.md`.
+Single source of truth across `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native [swarm](slashCommand;swarm) Atomic Workers & Subagents` (plus 1-hop `fractalpus bus launch-sniper` for isolated single-subsystem or safe disjoint fixes). Shared rules: `pcp/base.md`, `rules/AGENTS.md`.
 - **L0:** Milestones, decision gates (`type:decision`, `status:blocked-decision`), and portfolio Mega-Epics (`type:mega-epic`).
 - **L1:** Epics (`type:epic`, `level:L1`) + native Sub-Issues (`addSubIssue`).
 - **L2:** Tickets (`level:L2`, `priority:P0..P2`, `status:ready->in-progress->in-review`).
 - **L3 (Mode A):** Inherits parent Epic/Issue (or scoped `level:L3` Sub-Issue); no redundant sub-sub-issues.
 
 ## Holistic Cross-Organism Composition
-- **3-Gear Scrubbed Intake (`/gh-portal`):** Never hand-author un-scrubbed bulk tickets. Pipe raw wave friction or sanitized `/recover-intent` blueprints through `fractalpus gh-portal plan` (Blood S0 scrubber + hosted `jev-1.16.0` S1 dedup/atomicity + uncapped OpenRouter `:floor` S2 planner) and `fractalpus gh-portal mint-epic --dry-run --json` before mutating GitHub.
+- **3-Gear Scrubbed Intake (`[gh-portal](slashCommand;gh-portal)`):** Never hand-author un-scrubbed bulk tickets. Pipe raw wave friction or sanitized `[recover-intent](slashCommand;recover-intent)` blueprints through `fractalpus gh-portal plan` (Blood S0 scrubber + hosted `jev-1.16.0` S1 dedup/atomicity + uncapped OpenRouter `:floor` S2 planner) and `fractalpus gh-portal mint-epic --dry-run --json` before mutating GitHub.
 - **Disjoint AST Slicing (`fractalpus architect cones` + `wave_compile`):** Verify zero overlapping AST symbol cones across sibling sub-issues before launching `#unlimited` parallel lanes (governed strictly by AST disjointness and hardware/429 backpressure — never invented `MAX_WORKERS` or slot caps).
 - **Autonomic Brain — Zero Babysitting (Rev 82) & Sharded `@cos-1..@cos-N` Merge-Train Closeout (`fractalpus ship-sharded`):** `fractalpus autopilot` + sharded `@cos-1..@cos-N` lanes autonomically route `#pr-ready` events across exclusive PR leases (`fractalpus ship-sharded route --pr <N> --json`), run shard verification (`fractalpus ship-sharded verify --pr <N> --shard @cos-1 --execute --json`), transition issues (`ready -> in-progress -> in-review -> closed` with verified PR URLs + exact head SHAs), and surface drift via `.ops/board_audit_cache.json` with zero manual babysitting.
 

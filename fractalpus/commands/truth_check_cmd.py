@@ -57,7 +57,7 @@ def cmd_truth_check(args: argparse.Namespace) -> int:
             allow_s0_without_judge=bool(getattr(args, "allow_s0_without_judge", False)),
             smoke_command=getattr(args, "smoke_cmd", None),
             smoke_timeout_s=float(getattr(args, "smoke_timeout", DEFAULT_SMOKE_TIMEOUT_S)),
-            cul_receipt_path=getattr(args, "cul_receipt", None),
+            gh_receipt_path=getattr(args, "gh_receipt", None),
             source_path=getattr(args, "source", None),
             readback_attestation_path=getattr(args, "readback_attestation", None),
             attested_sha256=getattr(args, "attested_sha256", None),
@@ -184,7 +184,7 @@ def register_parser(
         default=DEFAULT_SMOKE_TIMEOUT_S,
         help=f"Timeout in seconds for --smoke-cmd (default: {DEFAULT_SMOKE_TIMEOUT_S}).",
     )
-    p_run.add_argument("--cul-receipt", default=None, help="Ghost Hands JSON or JSONL receipt path.")
+    p_run.add_argument("--gh-receipt", default=None, help="Ghost Hands JSON or JSONL receipt path.")
     p_run.add_argument("--source", default=None, help="Optional source briefing/ground-truth file.")
     p_run.add_argument(
         "--readback-attestation",

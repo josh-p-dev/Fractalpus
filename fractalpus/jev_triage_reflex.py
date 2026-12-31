@@ -1617,7 +1617,7 @@ _EXPERIENTIAL_UI_TOKENS: tuple[str, ...] = (
     "component",
     "view",
     "template",
-    "cul_pool",
+    "gh_pool",
 )
 
 

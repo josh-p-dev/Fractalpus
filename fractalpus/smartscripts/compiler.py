@@ -68,7 +68,7 @@ _DEFAULT_DEOPT_POLICY: dict[str, Any] = {
     "max_consecutive_failures": 3,
     "rollback_to_previous": True,
 }
-_DEFAULT_CUL_FALLBACK_TIERS: list[str] = [
+_DEFAULT_GH_FALLBACK_TIERS: list[str] = [
     "tier1_direct_api",
     "tier2_dom_accessibility",
     "tier3_vision_fallback",
@@ -190,7 +190,7 @@ class SmartScriptStep:
     retry_backoff_s: float = 0.25
     optional: bool = False
     when: SkillCondition | None = None
-    cul_fallback_tiers: list[str] = field(default_factory=list)
+    gh_fallback_tiers: list[str] = field(default_factory=list)
     avg_latency_ms: float = 0.0
     avg_tokens_used: int = 0
 
@@ -207,7 +207,7 @@ class SmartScriptStep:
             "retry_backoff_s": float(self.retry_backoff_s),
             "optional": bool(self.optional),
             "when": self.when.to_dict() if self.when is not None else None,
-            "cul_fallback_tiers": [str(t) for t in self.cul_fallback_tiers],
+            "gh_fallback_tiers": [str(t) for t in self.gh_fallback_tiers],
             "avg_latency_ms": float(self.avg_latency_ms),
             "avg_tokens_used": int(self.avg_tokens_used),
         }
@@ -235,7 +235,7 @@ class SmartScriptStep:
             retry_backoff_s=float(data.get("retry_backoff_s", 0.25)),
             optional=bool(data.get("optional", False)),
             when=when,
-            cul_fallback_tiers=[str(t) for t in data.get("cul_fallback_tiers") or []],
+            gh_fallback_tiers=[str(t) for t in data.get("gh_fallback_tiers") or []],
             avg_latency_ms=float(data.get("avg_latency_ms", 0.0)),
             avg_tokens_used=int(data.get("avg_tokens_used", 0)),
         )
@@ -482,13 +482,13 @@ def generate_script_source(
     steps = [s.to_dict() for s in manifest.steps]
     postconditions = [c.to_dict() for c in manifest.postconditions]
 
-    cul_tiers: list[str] = []
+    gh_tiers: list[str] = []
     for step in manifest.steps:
-        for tier in step.cul_fallback_tiers:
-            if tier not in cul_tiers:
-                cul_tiers.append(tier)
-    if not cul_tiers:
-        cul_tiers = list(_DEFAULT_CUL_FALLBACK_TIERS)
+        for tier in step.gh_fallback_tiers:
+            if tier not in gh_tiers:
+                gh_tiers.append(tier)
+    if not gh_tiers:
+        gh_tiers = list(_DEFAULT_GH_FALLBACK_TIERS)
 
     default_store_dir = str(store_dir) if store_dir is not None else None
     lines = [
@@ -510,7 +510,7 @@ def generate_script_source(
         f"PRECONDITIONS: list[dict[str, Any]] = {pprint.pformat(preconditions, sort_dicts=True)}",
         f"STEPS: list[dict[str, Any]] = {pprint.pformat(steps, sort_dicts=True)}",
         f"POSTCONDITIONS: list[dict[str, Any]] = {pprint.pformat(postconditions, sort_dicts=True)}",
-        f"CUL_FALLBACK_TIERS: list[str] = {pprint.pformat(cul_tiers)}",
+        f"GH_FALLBACK_TIERS: list[str] = {pprint.pformat(gh_tiers)}",
         "",
         "",
         "def run(",
@@ -1231,7 +1231,7 @@ class SmartScriptCompiler:
             )
             step_kind = str(getattr(ref, "step_kind", getattr(ref, "modality", "shell")))
             modality = str(getattr(ref, "modality", step_kind))
-            cul_tiers = list(_DEFAULT_CUL_FALLBACK_TIERS) if step_kind == "cul_action" else []
+            gh_tiers = list(_DEFAULT_GH_FALLBACK_TIERS) if step_kind == "gh_action" else []
 
             retry_max = max(int(getattr(s, "retry_max", 0)) for s in present_steps)
             retry_backoff_s = max(float(getattr(s, "retry_backoff_s", 0.25)) for s in present_steps)
@@ -1247,7 +1247,7 @@ class SmartScriptCompiler:
                 retry_backoff_s=retry_backoff_s,
                 optional=optional,
                 when=when_cond,
-                cul_fallback_tiers=cul_tiers,
+                gh_fallback_tiers=gh_tiers,
                 avg_latency_ms=avg_latency,
                 avg_tokens_used=avg_tokens,
             )
@@ -1271,7 +1271,7 @@ class SmartScriptCompiler:
             )
             step_kind = str(getattr(ref, "step_kind", getattr(ref, "modality", "shell")))
             modality = str(getattr(ref, "modality", step_kind))
-            cul_tiers = list(_DEFAULT_CUL_FALLBACK_TIERS) if step_kind == "cul_action" else []
+            gh_tiers = list(_DEFAULT_GH_FALLBACK_TIERS) if step_kind == "gh_action" else []
             retry_max = max(int(getattr(s, "retry_max", 0)) for s in present_steps)
             retry_backoff_s = max(float(getattr(s, "retry_backoff_s", 0.25)) for s in present_steps)
             opt_compiled = SmartScriptStep(
@@ -1286,7 +1286,7 @@ class SmartScriptCompiler:
                 retry_backoff_s=retry_backoff_s,
                 optional=True,
                 when=when_cond,
-                cul_fallback_tiers=cul_tiers,
+                gh_fallback_tiers=gh_tiers,
                 avg_latency_ms=avg_latency,
                 avg_tokens_used=avg_tokens,
             )

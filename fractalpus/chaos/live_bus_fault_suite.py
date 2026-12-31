@@ -68,6 +68,7 @@ from fractalpus.merkle_provenance.verifier import (
     verify_inclusion_proof,
     verify_ledger_file,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -699,6 +700,7 @@ def _run_stalled_worker_heartbeat_rescue(
         [sys.executable, "-c", "import time; time.sleep(30)"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        **windows_silent_subprocess_kwargs(),
     )
     child_pid = proc.pid
     reaped_cleanly = False
@@ -1142,6 +1144,7 @@ def _git(repo_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
 
 

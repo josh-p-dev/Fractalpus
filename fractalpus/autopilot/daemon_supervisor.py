@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import atexit
 import dataclasses
+import errno
 import json
 import logging
 import os
+import random
 import signal
 import subprocess
 import sys
@@ -34,7 +36,6 @@ from fractalpus.autopilot.cross_os_proc import (
     CrashRestartPolicy,
     ProcessIdentity,
     SupervisorSelfHealer,
-    atomic_write_lockfile,
     build_pid_lock_payload,
     get_process_identity,
     inspect_pid_lock,
@@ -68,7 +69,12 @@ from fractalpus.plugin_recovery import (
     plugin_lock,
     quarantine_and_restore,
 )
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.subprocess_utils import (
+    WIN32_CREATE_NEW_CONSOLE,
+    WIN32_CREATE_NO_WINDOW,
+    windows_pythonw_executable,
+    windows_silent_subprocess_kwargs,
+)
 from fractalpus.upgrade_cells.fleet_upgrade_convergence import (
     verify_fleet_convergence,
 )
@@ -174,6 +180,81 @@ ASYNC_BACKGROUND_SUBSYSTEMS: frozenset[str] = frozenset(
         "smartscript_crystallizer",
     }
 )
+
+
+_ORIGINAL_SUBPROCESS_POPEN: Any = None
+
+
+def _apply_silent_popen_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Force CREATE_NO_WINDOW + SW_HIDE on Win32 Popen calls unless opted out."""
+    allow_console_window = bool(kwargs.pop("allow_console_window", False))
+    if allow_console_window or os.environ.get(
+        "FRACTALPUS_DISABLE_DAEMON_SILENT_SUBPROCESS", ""
+    ).strip().lower() in {"1", "true", "yes", "on"}:
+        return kwargs
+    kwargs["creationflags"] = (
+        int(kwargs.get("creationflags", 0) or 0)
+        & ~(WIN32_DETACHED_PROCESS | WIN32_CREATE_NEW_CONSOLE)
+    ) | WIN32_CREATE_NO_WINDOW
+    si = kwargs.get("startupinfo")
+    if si is None and hasattr(subprocess, "STARTUPINFO"):
+        si = subprocess.STARTUPINFO()
+    if si is not None:
+        si.dwFlags = int(getattr(si, "dwFlags", 0) or 0) | int(
+            getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+        )
+        si.wShowWindow = int(getattr(subprocess, "SW_HIDE", 0))
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
+def install_daemon_silent_subprocess_guard(*, platform: str | None = None) -> bool:
+    """Install a process-wide Win32 ``subprocess.Popen`` guard inside the daemon."""
+    global _ORIGINAL_SUBPROCESS_POPEN
+    if (platform or sys.platform) != "win32":
+        return False
+    if os.environ.get(
+        "FRACTALPUS_DISABLE_DAEMON_SILENT_SUBPROCESS", ""
+    ).strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+    if getattr(subprocess.Popen, "_fractalpus_silent_guard", False):
+        return True
+
+    current_popen = subprocess.Popen
+    _ORIGINAL_SUBPROCESS_POPEN = current_popen
+
+    if isinstance(current_popen, type):
+
+        class _SilentDaemonPopen(current_popen):  # type: ignore[valid-type, misc]
+            _fractalpus_silent_guard = True
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                _apply_silent_popen_kwargs(kwargs)
+                super().__init__(*args, **kwargs)
+
+        subprocess.Popen = _SilentDaemonPopen  # type: ignore[misc]
+    else:
+
+        def _silent_popen_wrapper(*args: Any, **kwargs: Any) -> Any:
+            _apply_silent_popen_kwargs(kwargs)
+            return current_popen(*args, **kwargs)
+
+        _silent_popen_wrapper._fractalpus_silent_guard = True  # type: ignore[attr-defined]
+        subprocess.Popen = _silent_popen_wrapper  # type: ignore[misc]
+
+    return True
+
+
+def uninstall_daemon_silent_subprocess_guard() -> bool:
+    """Restore the original ``subprocess.Popen`` if the silent guard is installed."""
+    global _ORIGINAL_SUBPROCESS_POPEN
+    if _ORIGINAL_SUBPROCESS_POPEN is not None and getattr(
+        subprocess.Popen, "_fractalpus_silent_guard", False
+    ):
+        subprocess.Popen = _ORIGINAL_SUBPROCESS_POPEN
+        _ORIGINAL_SUBPROCESS_POPEN = None
+        return True
+    return False
 
 
 def _resolve_windowless_executable(executable: str | Path) -> str:
@@ -376,9 +457,62 @@ def _utc_iso(ts: float | None = None) -> str:
     return utc_iso(ts if ts is not None else _now_ts())
 
 
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Path:
-    """Atomically write JSON via temp file in same directory + fsync + os.replace."""
-    return atomic_write_lockfile(path, payload)
+def _is_transient_windows_replace_error(exc: OSError) -> bool:
+    """Return True if ``exc`` is a transient Windows file-replace lock error."""
+    if isinstance(exc, PermissionError):
+        return True
+    winerror = getattr(exc, "winerror", None)
+    if winerror in (5, 32, 33):
+        return True
+    return exc.errno in (errno.EACCES, errno.EBUSY)
+
+
+def _atomic_write_json(
+    path: Path,
+    payload: Mapping[str, Any],
+    *,
+    max_retries: int = 6,
+    base_delay_sec: float = 0.02,
+    max_delay_sec: float = 0.5,
+    replace_fn: Callable[[str | Path, str | Path], Any] | None = None,
+    sleep_fn: Callable[[float], Any] | None = None,
+) -> Path:
+    """Atomically write JSON via same-dir temp file + fsync + bounded retry os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    do_replace = replace_fn or os.replace
+    do_sleep = sleep_fn or time.sleep
+    replaced = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(serialized)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        attempts = max(0, int(max_retries))
+        for attempt in range(attempts + 1):
+            try:
+                do_replace(tmp_path, path)
+                replaced = True
+                return path
+            except OSError as exc:
+                if not _is_transient_windows_replace_error(exc) or attempt >= attempts:
+                    raise
+                delay = min(max_delay_sec, base_delay_sec * (2**attempt))
+                jittered_delay = delay * random.uniform(0.5, 1.0)
+                do_sleep(jittered_delay)
+        return path
+    finally:
+        if not replaced:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -1094,6 +1228,23 @@ class AutopilotDaemonSupervisor:
                         "skipped": True,
                         "error": f"{type(exc).__name__}: {exc}",
                     }
+            try:
+                from fractalpus.bus.tidy import reap_retired_bus_orphans
+
+                retired_receipt = reap_retired_bus_orphans(
+                    repo_root=str(self.repo_dir),
+                    shifts_dir=str(self.shifts_dir),
+                    dry_run=dry_run,
+                )
+                if isinstance(result, dict):
+                    result["retired_orphan_sweep"] = retired_receipt
+            except Exception as exc:  # noqa: BLE001 - fail-open periodic sweep boundary
+                if isinstance(result, dict):
+                    result["retired_orphan_sweep"] = {
+                        "ok": False,
+                        "skipped": True,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
         return result
 
     def _run_stigmergic_reaper(self, *, dry_run: bool) -> dict[str, Any]:
@@ -1268,7 +1419,12 @@ class AutopilotDaemonSupervisor:
             }
         return {"status": "ok", "returncode": 0}
 
-    def _run_local_self_upgrade(self, *, dry_run: bool) -> dict[str, Any]:
+    def _run_local_self_upgrade(
+        self,
+        *,
+        dry_run: bool,
+        defer_if_active: bool = False,
+    ) -> dict[str, Any]:
         if dry_run:
             return {"dry_run": True, "status": "dry_run_fast_path"}
         now_ts = self._clock()
@@ -1289,25 +1445,28 @@ class AutopilotDaemonSupervisor:
                 "status": "skipped",
                 "reason": "not_a_git_repository",
             }
-        try:
-            from fractalpus.local_self_upgrade import check_active_shifts_for_upgrade
+        if defer_if_active or bool(getattr(self, "defer_upgrade_if_active", False)):
+            try:
+                from fractalpus.local_self_upgrade import (
+                    check_active_shifts_for_upgrade,
+                )
 
-            shift_state = check_active_shifts_for_upgrade(
-                self.repo_dir,
-                shifts_dirs=(self.shifts_dir,) if self.shifts_dir is not None else None,
-            )
-            active_count = int(shift_state.get("active_shifts") or 0)
-            if active_count > 0:
-                return {
-                    "ok": True,
-                    "deferred": True,
-                    "status": "deferred_active_shifts",
-                    "reason": "active_shifts_running",
-                    "active_shifts": active_count,
-                    "active_shift_ids": list(shift_state.get("active_shift_ids") or ()),
-                }
-        except Exception as exc:  # noqa: BLE001 - fail-open shift probe
-            logging.getLogger(__name__).debug("active shift probe skipped: %s", exc)
+                shift_state = check_active_shifts_for_upgrade(
+                    self.repo_dir,
+                    shifts_dirs=(self.shifts_dir,) if self.shifts_dir is not None else None,
+                )
+                active_count = int(shift_state.get("active_shifts") or 0)
+                if active_count > 0:
+                    return {
+                        "ok": True,
+                        "deferred": True,
+                        "status": "deferred_active_shifts",
+                        "reason": "active_shifts_running",
+                        "active_shifts": active_count,
+                        "active_shift_ids": list(shift_state.get("active_shift_ids") or ()),
+                    }
+            except Exception as exc:  # noqa: BLE001 - fail-open shift probe
+                logging.getLogger(__name__).debug("active shift probe skipped: %s", exc)
         state = getattr(_CURRENT_IN_FLIGHT_STATE, "state", None)
         if isinstance(state, dict):
             code = (
@@ -2761,6 +2920,7 @@ class AutopilotDaemonSupervisor:
         max_ticks: int | None = None,
     ) -> list[dict[str, Any]]:
         """Run the supervisor loop until SIGINT/SIGTERM, stop sentinel, or max_ticks."""
+        install_daemon_silent_subprocess_guard()
         self._stop_requested = False
         prev_handlers: dict[int, Any] = {}
 
@@ -2859,7 +3019,7 @@ class AutopilotDaemonSupervisor:
                 pass
 
             cmd = [
-                _resolve_windowless_executable(sys.executable),
+                windows_pythonw_executable(sys.executable),
                 "-m",
                 "fractalpus",
                 "autopilot",
@@ -3145,6 +3305,8 @@ __all__ = [
     "PIDLockInfo",
     "SubsystemReceipt",
     "discover_autopilot_subsystems",
+    "install_daemon_silent_subprocess_guard",
     "is_pid_alive",
     "resolve_preset_subsystems",
+    "uninstall_daemon_silent_subprocess_guard",
 ]

@@ -7,7 +7,7 @@ import pytest
 from fractalpus.ghost_hands.blood_browser_adapter import BloodBrowserFetchResult, EscalationReason
 from fractalpus.ghost_hands.element_store import ElementStore
 from fractalpus.ghost_hands.errors import AuthGateError, PermissionDeniedError
-from fractalpus.ghost_hands.modality_router import CulModalityRouter
+from fractalpus.ghost_hands.modality_router import GhostHandsModalityRouter
 from fractalpus.ghost_hands.native_bridge import NativeBridge
 from fractalpus.ghost_hands.pool_scheduler import PoolScheduler
 from fractalpus.ghost_hands.tier_policy import SsrfBlockedError, fence_web_content_with_telemetry
@@ -18,7 +18,7 @@ PAGE = {"ok": True, "url": ORIGIN, "status_code": 200, "markdown": "# Introducti
 
 @pytest.fixture
 def router(tmp_path):
-    return CulModalityRouter(
+    return GhostHandsModalityRouter(
         ElementStore(tmp_path / "elements.db"),
         NativeBridge(allowed_origins=(ORIGIN,)),
         PoolScheduler(tmp_path / "pool.db", tier0_2_slots=2, tier3_vision_slots=1),

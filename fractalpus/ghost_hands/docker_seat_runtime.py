@@ -96,8 +96,6 @@ def verify_asset_magic_bytes(path: Path) -> dict[str, Any]:
         detected = "png"
     elif header.startswith((b"PK\x03\x04", b"PK\x05\x06")):
         detected = "zip"
-    elif header.startswith(b"BLENDER"):
-        detected = "blend"
     elif header.startswith((b"#?RADIANCE", b"#?RGBE")):
         detected = "hdr"
     elif header.startswith(b"\x76\x2f\x31\x01"):

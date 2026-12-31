@@ -61,58 +61,58 @@ def _record_has_overlay_injection(obj: Any) -> bool:
     return False
 
 
-def _discover_cul_binaries(repo_root: Path, ops_dir: Path) -> dict[str, Any]:
-    """Discover cul_cli / culd presence without spawning subprocesses."""
+def _discover_gh_binaries(repo_root: Path, ops_dir: Path) -> dict[str, Any]:
+    """Discover gh_cli / gh_daemon presence without spawning subprocesses."""
     suffix = ".exe" if os.name == "nt" else ""
-    found_cul_cli: str | None = None
-    found_culd: str | None = None
+    found_gh_cli: str | None = None
+    found_gh_daemon: str | None = None
 
     candidates_cli: list[Path] = []
-    candidates_culd: list[Path] = []
+    candidates_gh_daemon: list[Path] = []
 
     local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
     if local_appdata:
         bin_dir = Path(local_appdata) / "fractalpus" / "bin"
-        candidates_cli.append(bin_dir / f"cul_cli{suffix}")
-        candidates_culd.append(bin_dir / f"culd{suffix}")
+        candidates_cli.append(bin_dir / f"gh_cli{suffix}")
+        candidates_gh_daemon.append(bin_dir / f"gh_daemon{suffix}")
         if suffix:
-            candidates_cli.append(bin_dir / "cul_cli")
-            candidates_culd.append(bin_dir / "culd")
+            candidates_cli.append(bin_dir / "gh_cli")
+            candidates_gh_daemon.append(bin_dir / "gh_daemon")
 
-    release_dir = repo_root / "rust" / "cul" / "target" / "release"
-    candidates_cli.append(release_dir / f"cul_cli{suffix}")
-    candidates_culd.append(release_dir / f"culd{suffix}")
+    release_dir = repo_root / "rust" / "ghost_hands" / "target" / "release"
+    candidates_cli.append(release_dir / f"gh_cli{suffix}")
+    candidates_gh_daemon.append(release_dir / f"gh_daemon{suffix}")
 
     for cand in candidates_cli:
         try:
             if cand.is_file():
-                found_cul_cli = _sanitize_path_text(str(cand), repo_root=repo_root, ops_dir=ops_dir)
+                found_gh_cli = _sanitize_path_text(str(cand), repo_root=repo_root, ops_dir=ops_dir)
                 break
         except OSError:
             continue
 
-    for cand in candidates_culd:
+    for cand in candidates_gh_daemon:
         try:
             if cand.is_file():
-                found_culd = _sanitize_path_text(str(cand), repo_root=repo_root, ops_dir=ops_dir)
+                found_gh_daemon = _sanitize_path_text(str(cand), repo_root=repo_root, ops_dir=ops_dir)
                 break
         except OSError:
             continue
 
-    if found_cul_cli is None:
-        w = shutil.which("cul_cli")
+    if found_gh_cli is None:
+        w = shutil.which("gh_cli")
         if w:
-            found_cul_cli = _sanitize_path_text(w, repo_root=repo_root, ops_dir=ops_dir)
-    if found_culd is None:
-        w = shutil.which("culd")
+            found_gh_cli = _sanitize_path_text(w, repo_root=repo_root, ops_dir=ops_dir)
+    if found_gh_daemon is None:
+        w = shutil.which("gh_daemon")
         if w:
-            found_culd = _sanitize_path_text(w, repo_root=repo_root, ops_dir=ops_dir)
+            found_gh_daemon = _sanitize_path_text(w, repo_root=repo_root, ops_dir=ops_dir)
 
     return {
-        "cul_cli_available": found_cul_cli is not None,
-        "culd_available": found_culd is not None,
-        "cul_cli_label": found_cul_cli,
-        "culd_label": found_culd,
+        "gh_cli_available": found_gh_cli is not None,
+        "gh_daemon_available": found_gh_daemon is not None,
+        "gh_cli_label": found_gh_cli,
+        "gh_daemon_label": found_gh_daemon,
     }
 
 
@@ -148,8 +148,8 @@ def _discover_browser_binary(repo_root: Path, ops_dir: Path) -> dict[str, Any]:
     return {"browser_available": False, "binary_label": None}
 
 
-def _classify_cul_outcome_row(row: Mapping[str, Any]) -> str | None:
-    """Classify a single cul_outcomes.jsonl row into 'browser', 'desktop', or None."""
+def _classify_gh_outcome_row(row: Mapping[str, Any]) -> str | None:
+    """Classify a single ghost_hands_outcomes.jsonl row into 'browser', 'desktop', or None."""
     blob_parts = [
         str(row.get(k, "")).lower()
         for k in ("backend", "command", "surface", "channel", "modality", "engine")

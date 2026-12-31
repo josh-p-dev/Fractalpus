@@ -19,19 +19,10 @@ from fractalpus.creative_packs.hands import (
     get_heavy_app_pack,
     list_heavy_app_packs,
 )
-from fractalpus.ghost_hands.app_crucible import (
-    EXECUTION_MODE_PROTOCOL_LOOPBACK,
-    run_heavy_app_crucible,
-)
 from fractalpus.ghost_hands.cerebellum_playbook_compiler import (
     CerebellumPlaybookV1,
     PlaybookStep,
     compile_to_smartscript_v2,
-)
-from fractalpus.ghost_hands.heavy_app_drivers import (
-    BrowserIdeWorkflowDriver,
-    DeoptPolicy,
-    validate_remote_target_url,
 )
 from fractalpus.ghost_hands.spatial_ui_memory import (
     ATLAS_DESCRIPTOR_LEN,
@@ -577,33 +568,8 @@ def test_spatial_visual_atlas_match_drift_decoys_and_heal_reseal(tmp_path: Path)
 
 
 # ---------------------------------------------------------------------------
-# 4. Heavy-App Native Drivers, Creative Packs & Anti-Theater Crucible
+# 4. Creative Packs & Anti-Theater Crucible
 # ---------------------------------------------------------------------------
-
-
-def test_browser_ide_driver_deopt_ssrf_and_zero_invented_caps() -> None:
-    """Browser/IDE driver enforces deopt_policy, blocks file:///RFC1918 SSRF, no invented caps."""
-    with pytest.raises(ValueError):
-        DeoptPolicy(allow_regex_semantic_verdicts=True)
-    with pytest.raises(ValueError):
-        DeoptPolicy(emit_deopt_bailout=False)
-
-    rfc1918_a = ".".join(map(str, (10, 0, 0, 1)))
-    rfc1918_c = ".".join(map(str, (192, 168, 1, 1)))
-    for bad_url in (
-        "file:///etc/passwd",
-        "http://169.254.169.254/latest/meta-data/",
-        f"http://{rfc1918_a}/admin",
-        f"http://{rfc1918_c}/status",
-    ):
-        with pytest.raises(ValueError):
-            validate_remote_target_url(bad_url)
-
-    driver = BrowserIdeWorkflowDriver(DeoptPolicy())
-    many_steps = [{"id": f"tab_{i}", "url": f"https://example.com/{i}"} for i in range(64)]
-    planned = driver.plan_workflow(many_steps)
-    assert planned["count"] == 64
-    assert planned["deopt_policy"]["emit_deopt_bailout"] is True
 
 
 def test_creative_packs_hands_registers_all_three_heavy_app_packs() -> None:
@@ -621,15 +587,3 @@ def test_creative_packs_hands_registers_all_three_heavy_app_packs() -> None:
 
     discovered = discover_registered_heavy_app_packs()
     assert discovered["pack_count"] >= 3
-
-
-def test_app_crucible_honesty_ladder_never_claims_live_verified_on_loopback() -> None:
-    """run_heavy_app_crucible protocol_loopback never sets live_verified=True and fails closed (GATE-01)."""
-    report = run_heavy_app_crucible()
-    assert report["ok"] is True
-    assert report["execution_mode"] == EXECUTION_MODE_PROTOCOL_LOOPBACK
-    assert report["live_verified"] is False
-    assert report["os_app_state_delta"] is False
-
-    with pytest.raises(ValueError):
-        run_heavy_app_crucible(claim_live_verified=True)

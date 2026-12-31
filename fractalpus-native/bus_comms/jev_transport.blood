@@ -569,7 +569,7 @@ pub fn process_curl_output(
     }
 }
 
-pub layer ExternalHttps.OsCurl: ExternalHttps needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub layer ExternalHttps.OsCurl: ExternalHttps needs { RawSys, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn post_json(req: HttpsPostRequest) -> HttpsPostResponse fails { JevError } {
         validate_jev_endpoint_url(req.endpoint_url)?
         if has_ctrl_bytes(req.api_key) {
@@ -580,44 +580,30 @@ pub layer ExternalHttps.OsCurl: ExternalHttps needs { std.sys.Process, std.sys.F
         let argv = build_curl_argv(clamped_timeout)
         let cfg = build_curl_stdin_config(req.endpoint_url, req.api_key, req.json_body)
 
-        let cmd = std.sys.Command {
-            program: move curl_bin,
-            args: move argv,
-            cwd: "",
-            env: .None,
-            stdout: std.sys.Stream.Capture,
-            stderr: std.sys.Stream.Capture,
-            timeout_ns: (clamped_timeout + 5u64) * 1_000_000_000u64,
-            raw_win_args: .None,
-        }
-
-        let child = std.sys.spawn_stdin(cmd) catch {
-            e => fail JevError.Transport {
+        let out = try {
+            run_silent(curl_bin, argv.view_of(), "", cfg, (clamped_timeout + 5u64) * 1000u64)?
+        } catch {
+            SysFfiError.NullByte => fail JevError.Transport {
                 status_code: 0u16,
-                message: redact_secrets("curl spawn failed: ${e.path}", req.api_key),
-            }
-        }
-
-        let cfg_bytes = std.bytes.Bytes.with_capacity(cfg.len())
-        cfg_bytes.push_str(cfg)
-        let write_res: Result<(), std.sys.IoError> = try std.sys.PipeChild.write_all(mut child, cfg_bytes.view_of())
-        if write_res is .Err(_) {
-            std.sys.PipeChild.abort(move child)
-            fail JevError.Transport {
+                message: redact_secrets("curl spawn failed: null byte", req.api_key),
+            },
+            SysFfiError.InvalidInput(msg) => fail JevError.Transport {
                 status_code: 0u16,
-                message: redact_secrets("curl stdin config write failed", req.api_key),
-            }
-        }
-        std.sys.PipeChild.close_stdin(mut child)
-
-        let out = std.sys.PipeChild.close(move child) catch {
-            e => fail JevError.Transport {
+                message: redact_secrets("curl spawn failed: $msg", req.api_key),
+            },
+            SysFfiError.OsError { op, code } => fail JevError.Transport {
                 status_code: 0u16,
-                message: redact_secrets("curl process wait failed: ${e.path}", req.api_key),
-            }
+                message: redact_secrets("curl spawn failed ($op: $code)", req.api_key),
+            },
         }
 
-        process_curl_output(out.status, out.timed_out, out.stdout, out.stderr, req.api_key, clamped_timeout)?
+        let exit_status = if out.exit_code >= 0i32 && out.exit_code <= 255i32 {
+            std.sys.Exit.Code { code: out.exit_code.to_u8() }
+        } else {
+            std.sys.Exit.Unknown
+        }
+
+        process_curl_output(exit_status, out.timed_out, out.stdout, out.stderr, req.api_key, clamped_timeout)?
     }
 }
 

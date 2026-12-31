@@ -1,0 +1,69 @@
+{
+  "schema": "smartscript.v2",
+  "id": "ambitionmaxx",
+  "name": "AmbitionMaxx Universal Frontier-Pushing Booster",
+  "standalone_outside_harness": true,
+  "runtime": {
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "offline_fallback": "blood_s0_deterministic"
+  },
+  "stages": [
+    {
+      "id": "stage_1_context_and_emergent_interview",
+      "tier": "S0+S2_embedded",
+      "kind": "emergent_interview",
+      "entrypoint": "fractalpus.skill_prefs.emergent_interview:build_parameterized_execution_spec",
+      "depends_on": [],
+      "description": "Inspect live repository context via inspect_project_context and calibrate scope and target bar via generate_emergent_interview, render_ask_question_payload, and native ask_question with zero static menus."
+    },
+    {
+      "id": "stage_2_prompt_resolution_and_ethos_binding",
+      "tier": "S0",
+      "kind": "prompt_preset_binding",
+      "entrypoint": "fractalpus.prompts.presets:resolve_ambitionmaxx_preset",
+      "depends_on": [
+        "stage_1_context_and_emergent_interview"
+      ],
+      "description": "Resolve built-in @prompt:AmbitionMaxx from fractalpus/prompts/presets.py and bind UX-backwards, Box A+Z synthesis, cap eradication, and first-principles research standards to the execution spec."
+    },
+    {
+      "id": "stage_3_frontier_execution_and_audit_loop",
+      "tier": "S2_embedded",
+      "kind": "anti_sandbagging_execution",
+      "entrypoint": "fractalpus.ambition.executor:run_frontier_loop",
+      "depends_on": [
+        "stage_2_prompt_resolution_and_ethos_binding"
+      ],
+      "description": "Execute first-principles research and Box A+Z implementation to improve quality, speed, cost efficiency, security, and UX simultaneously without invented static caps."
+    },
+    {
+      "id": "stage_4_live_verification_and_handoffs",
+      "tier": "S0",
+      "kind": "live_verification_gate",
+      "entrypoint": "fractalpus.ambition.verify:verify_live_and_emit_handoffs",
+      "depends_on": [
+        "stage_3_frontier_execution_and_audit_loop"
+      ],
+      "description": "Enforce live end-user verification with command receipts (unit_verified != live_verified) and emit contextual 1-tap handoff triggers."
+    }
+  ],
+  "next_steps": [
+    {
+      "label": "Explore higher-leverage ideas with structured brainstorming",
+      "command": "[brainstorm](slashCommand;brainstorm)"
+    },
+    {
+      "label": "Fan out disjoint parallel worktrees for the upgraded plan",
+      "command": "[megaswarm](slashCommand;megaswarm)"
+    },
+    {
+      "label": "Audit for shortcuts, regressions, or unintended side effects",
+      "command": "[anti-monkey-paw](slashCommand;anti-monkey-paw)"
+    },
+    {
+      "label": "Compose @prompt:AmbitionMaxx into a prompt pipeline",
+      "command": "[pcp](slashCommand;pcp) @prompt:AmbitionMaxx"
+    }
+  ]
+}

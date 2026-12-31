@@ -865,10 +865,10 @@ class SelfHealingEngine:
             return None
         step = failure_ctx.failed_step
         step_modality_raw = str(step.modality or "").strip().lower()
-        if step.step_kind != "cul_action" and step_modality_raw not in {
+        if step.step_kind != "gh_action" and step_modality_raw not in {
             "desktop",
             "browser",
-            "cul",
+            "ghost_hands",
         }:
             return None
 

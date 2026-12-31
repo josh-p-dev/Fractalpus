@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Migrated during W1-2 Ghost Hands package consolidation; unified in Wave 2 expiry=2027-06-30
 """Public-showcase airlock gate for Fractalpus artifacts and telemetry bundles.
 
 Enforces four fail-closed detection categories using pure Python stdlib only:
@@ -361,7 +362,7 @@ def _is_binary_media_magic(header: bytes) -> bool:
 
 def _is_capture_path(file_path: Path, rel_posix: str) -> bool:
     name = file_path.name
-    if ".cul-capture." in name.lower():
+    if ".gh-capture." in name.lower():
         return True
     if _CAPTURE_FILENAME_RE.search(name):
         return True

@@ -3,20 +3,23 @@ name: status
 description: Check overall health, active work, open PRs, blockers, background daemons, and disk or worktree hygiene in one plain-English summary.
 ---
 
-# `/status` — One-Tap Repository & Health Dashboard
+# [status](slashCommand;status) — One-Tap Repository & Health Dashboard
 
-Run a fast, read-only check of Fractalpus and the current repository, then report a short, plain-English summary. Never modify files or stop running processes during `/status`.
+Run a fast, read-only check of Fractalpus and the current repository, then report a short, plain-English summary. Never modify files or stop running processes during [status](slashCommand;status).
 
-## 0. First-Run Mini-Onboarding & Durable Preferences
+## 0. Context Inspection, Emergent Interview & Durable Preferences
 
 1. Check saved preferences and parse any natural-language request:
    ```bash
    fractalpus skill-config get status --repo-root . --json
    fractalpus skill-config parse-nl status --prompt "<user text>" --repo-root . --json
    ```
-2. On first run (`onboarded == false`) or when the user asks to reconfigure, run **1 crisp round** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
-   - **Summary depth:** `(Recommended) Crisp dashboard (4 sections: Health, Active Work, Blockers, Hygiene)` | `Ultra-short one-liner (pass/fail + blockers only)` | `Detailed diagnostics (include full doctor & worktree details)`
-3. Persist choices durably:
+2. Inspect live repository context and run an emergent adaptive interview (zero static menus) using `fractalpus/skill_prefs/emergent_interview.py`:
+   - Call `inspect_project_context` to gather live repo topology, dirty worktree signals, open PR indicators, and `.ops/` state.
+   - When `onboarded == false` or the user asks to reconfigure reporting depth/focus, call `generate_emergent_interview` to synthesize only the high-signal question(s) grounded in live repo state (for example: crisp 4-section dashboard vs. one-liner vs. deep doctor/worktree diagnostics).
+   - Call `render_ask_question_payload` and present the adaptive choices via Antigravity's native **`ask_question`** tool.
+   - Call `build_parameterized_execution_spec` to lock the selected diagnostic scope into an executable spec.
+3. Persist durable defaults when onboarding or reconfiguring:
    ```bash
    fractalpus skill-config set status --scope repo --mark-onboarded --json-patch '<json>'
    ```
@@ -55,4 +58,13 @@ Present a crisp, scannable summary with these four sections — keep it concise 
 1. **Overall Health** — Pass/warn/fail from `fractalpus status` and `fractalpus doctor`, current installed version, and whether any background daemon (`fractalpus autopilot status`) is running or idle.
 2. **Active Work** — Current branch, uncommitted changes from `git status`, active worktrees, and open PRs (number, title, draft/CI state if visible).
 3. **Blockers** — Any failing checks, stale daemon lock, missing auth/CLI tools, merge conflicts, or version drift. Say "None" if clear.
-4. **Disk & Worktree Hygiene** — Free disk space (flag if below 10 GB), count of extra worktrees, and whether any old worktrees look ready to clean up (recommend `git worktree remove <path>` — never delete them automatically during `/status`).
+4. **Disk & Worktree Hygiene** — Free disk space (flag if below 10 GB), count of extra worktrees, and whether any old worktrees look ready to clean up (recommend `git worktree remove <path>` — never delete them automatically during [status](slashCommand;status)).
+
+## 1-Tap Contextual Handoffs
+Offer only the next steps relevant to what the dashboard surfaced using native auto-invoke syntax:
+- [upgrade](slashCommand;upgrade) — Fix version drift, stale MCP processes, or split-brain Python installs flagged by `doctor`.
+- [setup-keys](slashCommand;setup-keys) — Configure missing OpenRouter or hosted `jev-1.16.0` keys if key checks reported unconfigured.
+- [ship](slashCommand;ship) — Verify, review, and merge ready local branch changes or open PRs.
+- [exorcise](slashCommand;exorcise) — Hunt and eliminate persistent blockers, flaky checks, or architectural debt surfaced in the dashboard.
+- [guide](slashCommand;guide) — Get a guided walkthrough of the best Fractalpus workflow for your next move.
+- [megaswarm](slashCommand;megaswarm) — Dispatch parallel multi-agent execution when the repo is clean and ready for a new wave.

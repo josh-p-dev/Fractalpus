@@ -39,6 +39,8 @@ import time
 from typing import Any
 import zipfile
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 SCHEMA_VERSION = "1.0"
 FORBIDDEN_DOWNSTREAM_LEAKS: tuple[str, ...] = (
     "D:\\Fractalpus",
@@ -386,6 +388,7 @@ def _check_stack_adaptive_profiler(repo_root: Path, tmp_root: Path) -> dict[str,
                 text=True,
                 timeout=30,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             sub_leaks = _find_forbidden_leaks(proc.stdout)
             subprocess_evidence = {
@@ -1028,8 +1031,8 @@ _AIRLOCK_LOCAL_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 _AIRLOCK_PRIVATE_CAPTURE_SUFFIXES: tuple[str, ...] = (
-    ".cul-capture.png",
-    ".cul-capture.mp4",
+    ".gh-capture.png",
+    ".gh-capture.mp4",
 )
 _AIRLOCK_INTERNAL_LEAK_TOKENS: tuple[str, ...] = (
     "scripts/org_bus.py",
@@ -1049,6 +1052,7 @@ def _run_git_cmd(repo_dir: Path, args: Sequence[str]) -> subprocess.CompletedPro
         errors="replace",
         timeout=30,
         check=False,
+        **windows_silent_subprocess_kwargs(),
     )
 
 
@@ -1511,6 +1515,7 @@ def verify_downstream_pr_readiness(
             text=True,
             timeout=120,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         tests_ok = test_proc.returncode == 0
         if not tests_ok:

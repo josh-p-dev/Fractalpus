@@ -93,10 +93,10 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _LEGACY_KEY_RENAMES: dict[str, str] = {
-    "cul_cli_path": "native_cli_path",
-    "culd_path": "daemon_path",
-    "cul_cli_available": "native_cli_available",
-    "culd_available": "daemon_available",
+    "gh_cli_path": "native_cli_path",
+    "gh_daemon_path": "daemon_path",
+    "gh_cli_available": "native_cli_available",
+    "gh_daemon_available": "daemon_available",
 }
 
 _IMMUTABLE_WALL_RULES: frozenset[str] = frozenset(
@@ -215,11 +215,9 @@ def _redact_secrets(text: str) -> str:
         return str(out)
     for pat, repl in _SECRET_PATTERNS:
         out = pat.sub(repl, out)
-    # Remove any legacy prefix from prose/hints returned by upstream helpers.
-    out = re.sub(r"\bCUL\b", "Ghost Hands", out)
-    out = re.sub(r"\bculd\b", "ghost_hands_daemon", out, flags=re.IGNORECASE)
-    out = re.sub(r"\bcul_cli\b", "ghost_hands_cli", out, flags=re.IGNORECASE)
-    out = re.sub(r"\bcul\b", "ghost_hands", out, flags=re.IGNORECASE)
+    # Normalize daemon/cli prefixes in prose/hints returned by upstream helpers.
+    out = re.sub(r"\bgh_daemon\b", "ghost_hands_daemon", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bgh_cli\b", "ghost_hands_cli", out, flags=re.IGNORECASE)
     return out
 
 
@@ -232,10 +230,9 @@ def _sanitize_payload(value: Any) -> Any:
         for k, v in value.items():
             key_str = str(k)
             key_str = _LEGACY_KEY_RENAMES.get(key_str, key_str)
-            if re.search(r"(?:^|_)cul(?:_|$)", key_str, flags=re.IGNORECASE):
-                key_str = re.sub(r"\bcul\b", "ghost_hands", key_str, flags=re.IGNORECASE)
-                key_str = re.sub(r"(?<=_)cul(?=_|$)", "ghost_hands", key_str, flags=re.IGNORECASE)
-                key_str = re.sub(r"^cul(?=_)", "ghost_hands", key_str, flags=re.IGNORECASE)
+            if re.search(r"(?:^|_)ghost_hands(?:_|$)", key_str, flags=re.IGNORECASE):
+                key_str = re.sub(r"(?<=_)ghost_hands(?=_|$)", "ghost_hands", key_str, flags=re.IGNORECASE)
+                key_str = re.sub(r"^ghost_hands(?=_)", "ghost_hands", key_str, flags=re.IGNORECASE)
             cleaned[key_str] = _sanitize_payload(v)
         return cleaned
     if isinstance(value, (list, tuple)):
@@ -563,8 +560,8 @@ def _handle_status(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     browser_raw = raw_probe.get("browser") if isinstance(raw_probe.get("browser"), dict) else {}
     authority_raw = raw_probe.get("authority") if isinstance(raw_probe.get("authority"), dict) else {}
 
-    native_cli_avail = bool(desktop_raw.get("native_cli_available") or desktop_raw.get("cul_cli_available"))
-    daemon_avail = bool(desktop_raw.get("daemon_available") or desktop_raw.get("culd_available"))
+    native_cli_avail = bool(desktop_raw.get("native_cli_available") or desktop_raw.get("gh_cli_available"))
+    daemon_avail = bool(desktop_raw.get("daemon_available") or desktop_raw.get("gh_daemon_available"))
     native_backend_avail = bool(
         desktop_raw.get("native_backend_available") or native_cli_avail or daemon_avail
     )
@@ -574,8 +571,8 @@ def _handle_status(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
         "native_cli_available": native_cli_avail,
         "daemon_available": daemon_avail,
         "native_backend_available": native_backend_avail,
-        "native_cli_path": desktop_raw.get("native_cli_path") or desktop_raw.get("cul_cli_path"),
-        "daemon_path": desktop_raw.get("daemon_path") or desktop_raw.get("culd_path"),
+        "native_cli_path": desktop_raw.get("native_cli_path") or desktop_raw.get("gh_cli_path"),
+        "daemon_path": desktop_raw.get("daemon_path") or desktop_raw.get("gh_daemon_path"),
         "tiers": list(desktop_raw.get("tiers") or VALID_DESKTOP_TIERS),
         "platform": desktop_raw.get("platform"),
     }

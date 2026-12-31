@@ -21,6 +21,7 @@ from fractalpus.auditor_cells.anti_fossilization_jev import (
     judge_anti_fossilization_diff,
 )
 from fractalpus.auditor_cells.config_and_io import _read_text_safe
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _CELLULAR_HASH_COMMENT_SUFFIXES: frozenset[str] = frozenset({
     ".py", ".sh", ".bash", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".rb",
@@ -168,6 +169,7 @@ def audit_cellular_taste_diff(
             capture_output=True,
             text=True,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except OSError as exc:
         return _cellular_taste_error(root, diff_base, f"Failed to run git diff: {exc}")
@@ -199,6 +201,7 @@ def audit_cellular_taste_diff(
                 capture_output=True,
                 text=True,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
         except OSError as exc:
             return _cellular_taste_error(root, diff_base, f"Failed to run git diff -U0: {exc}")
@@ -244,6 +247,7 @@ def audit_cellular_taste_diff(
                     capture_output=True,
                     text=True,
                     check=False,
+                    **windows_silent_subprocess_kwargs(),
                 )
                 if show_proc.returncode == 0:
                     base_loc = len(show_proc.stdout.splitlines())

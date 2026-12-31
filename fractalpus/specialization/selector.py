@@ -63,7 +63,7 @@ __all__ = [
 
 MAX_ATTACHED_OVERLAYS: int = 3
 
-_STALE_CUL_OVERLAY_RE = re.compile(r"(?:^|[-_:])cul(?:$|[-_:])", re.IGNORECASE)
+_STALE_GH_OVERLAY_RE = re.compile(r"(?:^|[-_:])ghost_hands(?:$|[-_:])", re.IGNORECASE)
 
 _GENERIC_OVERLAY_KEYWORDS: frozenset[str] = frozenset({
     "general",
@@ -158,9 +158,9 @@ def _is_overlay_active(overlay: Mapping[str, Any]) -> bool:
     return True
 
 
-def _is_stale_cul_overlay_id(overlay_id: str) -> bool:
-    """Return True for obsolete legacy ``cul-*`` overlay identifiers."""
-    return bool(_STALE_CUL_OVERLAY_RE.search(str(overlay_id or "").strip()))
+def _is_stale_gh_overlay_id(overlay_id: str) -> bool:
+    """Return True for obsolete legacy ``gh-*`` overlay identifiers."""
+    return bool(_STALE_GH_OVERLAY_RE.search(str(overlay_id or "").strip()))
 
 
 def _overlay_specificity_score(
@@ -275,7 +275,7 @@ def _enrich_candidates_with_overlays(
 ) -> tuple[list[dict[str, Any]], list[bool]]:
     """Enrich candidates lacking ``overlay_ids`` with top-K domain-matched ACTIVE overlays.
 
-    Filters out stale/obsolete ``cul-*`` overlay IDs, ranks candidates by domain
+    Filters out stale/obsolete ``gh-*`` overlay IDs, ranks candidates by domain
     specificity, and caps attached overlays at ``max_overlays`` (default 3).
     Returns ``(enriched_candidates, has_matching_active_overlay_flags)``.
     """
@@ -318,7 +318,7 @@ def _enrich_candidates_with_overlays(
                 ov_id = _extract_overlay_id(ov)
                 if not ov_id or ov_id in seen_ids:
                     continue
-                if _is_stale_cul_overlay_id(ov_id):
+                if _is_stale_gh_overlay_id(ov_id):
                     continue
                 if _extract_overlay_role(ov) != cand_role:
                     continue

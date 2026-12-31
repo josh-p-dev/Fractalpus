@@ -166,7 +166,7 @@ from fractalpus.vitals.checks_core import (  # noqa: F401
     _check_borax_stub_audit,
     _check_compiled_code_guards,
     _check_config_keys,
-    _check_cul_outcomes,
+    _check_gh_outcomes,
     _check_jev_live,
     _check_showcase_sync,
     _count_jev_live_receipts,
@@ -416,7 +416,7 @@ def run_fast_vitals(
             "guards", lambda: _check_compiled_code_guards(root), guard_inputs, root,
         ),
     )
-    _launch("cul_outcomes", lambda: _check_cul_outcomes(root, ops_dir, cul_cfg))
+    _launch("gh_outcomes", lambda: _check_gh_outcomes(root, ops_dir, cul_cfg))
     _launch(
         "plugin_version_drift",
         lambda: check_plugin_version_drift(
@@ -535,15 +535,15 @@ def run_fast_vitals(
     alarms.extend(jev_calibration_alarms)
     compiled_guards_check = _unpack_dict("compiled_code_guards")
     alarms.extend(compiled_guards_check.get("alarms", []))
-    cul_check, cul_alarms = _unpack_pair("cul_outcomes")
-    if "cul_outcomes" not in results:
-        cul_check.setdefault("cul_outcomes_count", 0)
-        cul_check.setdefault("cul_task_success_rate", None)
-        cul_check.setdefault("cul_action_latency_ms_p50", None)
-        cul_check.setdefault("cul_dirty_rect_hit_rate", None)
-        cul_check.setdefault("cul_preemption_count", 0)
-        cul_check.setdefault("cul_abstention_rate", None)
-    alarms.extend(cul_alarms)
+    gh_check, gh_alarms = _unpack_pair("gh_outcomes")
+    if "gh_outcomes" not in results:
+        gh_check.setdefault("gh_outcomes_count", 0)
+        gh_check.setdefault("gh_task_success_rate", None)
+        gh_check.setdefault("gh_action_latency_ms_p50", None)
+        gh_check.setdefault("gh_dirty_rect_hit_rate", None)
+        gh_check.setdefault("gh_preemption_count", 0)
+        gh_check.setdefault("gh_abstention_rate", None)
+    alarms.extend(gh_alarms)
     plugin_version_check = _unpack_dict("plugin_version_drift")
     alarms.extend(plugin_version_check.get("alarms", []))
     compounding_hooks_check = _unpack_dict("compounding_hooks_unwired")
@@ -606,7 +606,7 @@ def run_fast_vitals(
         config_keys_check=config_keys_check,
         observer=observer,
         topology_check=topo_check,
-        cul_check=cul_check,
+        cul_check=gh_check,
     )
     remediation_hints: dict[str, str] = {}
     enriched_alarms: list[dict[str, str]] = []
@@ -634,7 +634,7 @@ def run_fast_vitals(
             "backlog_queue": backlog_check,
             "compiled_code_guards": compiled_guards_check,
             "topology_parallelism": topo_check,
-            "cul_outcomes": cul_check,
+            "gh_outcomes": gh_check,
             "plugin_version_drift": plugin_version_check,
             "compounding_hooks_unwired": compounding_hooks_check,
             "borax_stub_audit": borax_stub_audit_check,
@@ -645,13 +645,13 @@ def run_fast_vitals(
         "jev_calibration": jev_calibration_check,
         "borax_stub_audit": borax_stub_audit_check,
         "organ_activation": organ_activation_check,
-        "cul": cul_check,
-        "cul_outcomes_count": cul_check["cul_outcomes_count"],
-        "cul_task_success_rate": cul_check["cul_task_success_rate"],
-        "cul_action_latency_ms_p50": cul_check["cul_action_latency_ms_p50"],
-        "cul_dirty_rect_hit_rate": cul_check["cul_dirty_rect_hit_rate"],
-        "cul_preemption_count": cul_check["cul_preemption_count"],
-        "cul_abstention_rate": cul_check["cul_abstention_rate"],
+        "ghost_hands": gh_check,
+        "gh_outcomes_count": gh_check.get("gh_outcomes_count", 0),
+        "gh_task_success_rate": gh_check.get("gh_task_success_rate"),
+        "gh_action_latency_ms_p50": gh_check.get("gh_action_latency_ms_p50"),
+        "gh_dirty_rect_hit_rate": gh_check.get("gh_dirty_rect_hit_rate"),
+        "gh_preemption_count": gh_check.get("gh_preemption_count", 0),
+        "gh_abstention_rate": gh_check.get("gh_abstention_rate"),
         "causal_chain": observer["causal_chain"],
         "traffic_counts": observer["traffic_counts"],
         "observer": observer,

@@ -300,7 +300,7 @@ def _allowlisted_reason_code(reason: str | None) -> str:
     return "grounding_miss"
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     *,
     action: str,
     consumer_id: str,
@@ -342,7 +342,7 @@ def _emit_cul_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -397,7 +397,7 @@ def compute_zoom_crop_bbox(
         y0 = max(0, min(fh - crop_h, y0))
         result = (x0, y0, crop_w, crop_h)
     except Exception as exc:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="compute_zoom_crop_bbox",
             consumer_id="fractalpus.ghost_hands.som_zoom_grounder.SomZoomGrounder.ground",
             activation_mechanism="zoom_crop_bbox_computation",
@@ -410,7 +410,7 @@ def compute_zoom_crop_bbox(
         raise
 
     valid_bbox = raw_fw > 0 and raw_fh > 0 and raw_bw > 0 and raw_bh > 0
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="compute_zoom_crop_bbox",
         consumer_id="fractalpus.ghost_hands.som_zoom_grounder.SomZoomGrounder.ground",
         activation_mechanism="zoom_crop_bbox_computation",
@@ -682,7 +682,7 @@ def build_som_overlay(
 
         overlay_png = encode_png_rgb(width, height, bytes(canvas))
     except Exception as exc:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="build_som_overlay",
             consumer_id="fractalpus.ghost_hands.som_zoom_grounder.SomZoomGrounder.ground",
             activation_mechanism="som_overlay_rendering",
@@ -700,7 +700,7 @@ def build_som_overlay(
         and bool(overlay_png)
         and all(c.bbox_px[2] > 0 and c.bbox_px[3] > 0 for c in candidates)
     )
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="build_som_overlay",
         consumer_id="fractalpus.ghost_hands.som_zoom_grounder.SomZoomGrounder.ground",
         activation_mechanism="som_overlay_rendering",
@@ -865,7 +865,7 @@ def _default_hosted_jev_client(
         model=model_id,
         assets=assets,
         enable_images=True,
-        caller_scope="cul.som_zoom_grounder",
+        caller_scope="ghost_hands.som_zoom_grounder",
         capture_provenance=capture_provenance,
     )
     ans = getattr(decision, "answer", None)
@@ -1185,7 +1185,7 @@ class SomZoomGrounder:
                 miss_reason = fallback_reason or "no_som_candidates"
                 query_digest = _safe_query_digest(query)
                 reason_code = _allowlisted_reason_code(miss_reason)
-                _emit_cul_decision_effect(
+                _emit_ghost_hands_decision_effect(
                     action="ground",
                     consumer_id="fractalpus.ghost_hands.grounding_cascade",
                     activation_mechanism="som_zoom_grounding",
@@ -1335,7 +1335,7 @@ class SomZoomGrounder:
             click_xy = _bbox_center(best_bbox)
             roi_norm_milli = bbox_to_roi_norm_milli(best_bbox, (frame_w, frame_h))
             query_digest = _safe_query_digest(query)
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="ground",
                 consumer_id="fractalpus.ghost_hands.grounding_cascade",
                 activation_mechanism="som_zoom_grounding",
@@ -1375,7 +1375,7 @@ class SomZoomGrounder:
             )
         except Exception as exc:
             query_digest = _safe_query_digest(query)
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="ground",
                 consumer_id="fractalpus.ghost_hands.grounding_cascade",
                 activation_mechanism="som_zoom_grounding",

@@ -109,8 +109,8 @@ def collect_boot_dashboard_state(
 
     # 4. Ghost Hands
     gh_sec = eff_cfg.get("ghost_hands") if isinstance(eff_cfg.get("ghost_hands"), Mapping) else {}
-    cul_sec = eff_cfg.get("cul") if isinstance(eff_cfg.get("cul"), Mapping) else {}
-    ghost_hands_on = bool(gh_sec.get("enabled") is True or cul_sec.get("enabled") is True)
+    gh_sec = eff_cfg.get("ghost_hands") if isinstance(eff_cfg.get("ghost_hands"), Mapping) else {}
+    ghost_hands_on = bool(gh_sec.get("enabled") is True or gh_sec.get("enabled") is True)
 
     # 5. Autopilot
     ap_sec = eff_cfg.get("autopilot") if isinstance(eff_cfg.get("autopilot"), Mapping) else {}

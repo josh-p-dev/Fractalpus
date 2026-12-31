@@ -52,7 +52,7 @@ def test_readme_clarity_and_release_metadata() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_ghost_hands_cul_no_hype_and_bucket_a_preserved() -> None:
+def test_ghost_hands_probe_no_hype_and_bucket_a_preserved() -> None:
     text = _read_text("docs/GHOST-HANDS.md")
     assert "40,000x" not in text
     assert "CAPTCHA" in text
@@ -148,12 +148,12 @@ def test_prompt_skill_ssot_invariants() -> None:
     assert m is not None, "Missing SLASH_COMMANDS autogen block in rules/AGENTS.md"
     slash_block = m.group(1)
     for skill_name in user_invocable:
-        assert f"`/{skill_name}`" in slash_block, (
-            f"User-invocable skill /{skill_name} missing from rules/AGENTS.md slash commands"
+        assert f"[{skill_name}](slashCommand;{skill_name})" in slash_block, (
+            f"User-invocable skill [{skill_name}](slashCommand;{skill_name}) missing from rules/AGENTS.md slash commands"
         )
     for hidden_name in hidden_skills:
-        assert f"`/{hidden_name}`" not in slash_block, (
-            f"Hidden skill /{hidden_name} leaked into rules/AGENTS.md slash commands"
+        assert f"[{hidden_name}](slashCommand;{hidden_name})" not in slash_block, (
+            f"Hidden skill [{hidden_name}](slashCommand;{hidden_name}) leaked into rules/AGENTS.md slash commands"
         )
 
     peer_reviewer = _read_text("skills/peer-reviewer/SKILL.md")

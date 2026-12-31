@@ -1,4 +1,4 @@
-"""Fail-closed Standing Authority Envelope & immutable hard-wall enforcement for CUL."""
+"""Fail-closed Standing Authority Envelope & immutable hard-wall enforcement for Ghost Hands."""
 
 from __future__ import annotations
 

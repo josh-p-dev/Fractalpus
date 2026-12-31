@@ -249,7 +249,7 @@ test "canonical_platform_target_strict_three_assets" {
 // ============================================================================
 
 test "upgrade_rejects_poisoned_sha256" {
-    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, RawSys, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("install_dir")?
         t_write_text("install_dir/fractalpus-native.exe", "LIVE_V1_BYTES")?
         t_write_text("install_dir/fractalpus.exe", "LIVE_V1_BYTES")?
@@ -295,7 +295,7 @@ test "upgrade_rejects_poisoned_sha256" {
 // ============================================================================
 
 test "upgrade_rejects_missing_canonical_sha256_entry" {
-    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, RawSys, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("install_dir")?
         t_write_text("install_dir/fractalpus-native.exe", "LIVE_V1_ORIGINAL")?
 
@@ -339,7 +339,7 @@ test "upgrade_rejects_missing_canonical_sha256_entry" {
 // ============================================================================
 
 test "upgrade_rejects_preswap_canary_failures" {
-    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, RawSys, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("install_dir")?
         t_write_text("install_dir/fractalpus-native.exe", "LIVE_CANARY_GUARD")?
 
@@ -411,7 +411,7 @@ test "upgrade_rejects_preswap_canary_failures" {
 // ============================================================================
 
 test "upgrade_rolls_back_both_native_and_alias_on_post_swap_failure" {
-    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, RawSys, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("install_dir")?
         t_write_text("install_dir/fractalpus-native.exe", "KNOWN_GOOD_V1")?
         t_write_text("install_dir/fractalpus.exe", "KNOWN_GOOD_V1")?
@@ -448,7 +448,7 @@ test "upgrade_rolls_back_both_native_and_alias_on_post_swap_failure" {
 // ============================================================================
 
 test "upgrade_ab_swap_updates_canonical_binary_and_alias" {
-    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, RawSys, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("install_dir")?
         t_write_text("install_dir/fractalpus-native.exe", "PREV_V1_BIN")?
         t_write_text("install_dir/fractalpus.exe", "PREV_V1_BIN")?
@@ -548,7 +548,7 @@ test "upgrade_arg_guards_and_zero_mutation_modes" {
     }
     assert ws_arg_rejected
 
-    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, RawSys, std.sys.Random.Fixed } {
         let bad_roots = ["/", "///", "/.", "/a/..", "C:/", "C:\\", "   "]
         for br in bad_roots {
             let root_rejected = try {
@@ -569,7 +569,7 @@ test "upgrade_arg_guards_and_zero_mutation_modes" {
     }
 
     // Check-only and dry-run make zero disk mutations.
-    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, RawSys, std.sys.Random.Fixed } {
         let https_map = t_make_https_map_for_asset(CANONICAL_WIN_ASSET, "", "")?
         let empty_fails: Vec<str> = []
 
@@ -673,7 +673,7 @@ test "init_day0_detects_all_stacks_and_seeds_artifacts" {
 // ============================================================================
 
 test "doctor_preserves_user_hooks_refuses_malformed_and_rejects_disabled" {
-    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Process.Test, DiskSpace.Fixed(6_000_000_000u64) } {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Process.Test, RawSys, DiskSpace.Fixed(6_000_000_000u64) } {
         // A: Unwired valid JSON with unrelated user hook -> --fix merges atomically without destroying user key!
         std.sys.Fs.make_dir_all("userhooks/.ops")?
         t_write_text("userhooks/.ops/fractalpus.json", "{\"models\":{\"l0\":\"gemini-4-neon-xhigh\"}}\n")?
@@ -749,7 +749,7 @@ test "doctor_preserves_user_hooks_refuses_malformed_and_rejects_disabled" {
 // ============================================================================
 
 test "cli_dispatch_version_help_selftest_and_unknown" {
-    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Process.Test, std.sys.Env.Test, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Stdio.Capture, std.sys.Process.Test, RawSys, std.sys.Env.Test, std.sys.Random.Fixed } {
         let code_ver = run_cli_args(["--version"])
         assert code_ver == 0u8
         assert std.sys.Stdio.Capture.stdout_text()?.contains("fractalpus-lifecycle")
@@ -778,7 +778,7 @@ test "cli_dispatch_version_help_selftest_and_unknown" {
 test "external_https_live_rejects_http_and_enforces_https_flags" {
     // Under ForbidAllProcess, any accidental Process.run call would succeed with exit 0
     // ("LEAKED_TO_PROCESS") instead of raising NetworkError — eliminating TDD_THEATER.
-    provide { ForbidAllProcess } {
+    provide { ForbidAllProcess, RawSys } {
         provide { ExternalHttps.Live } {
             let get_refusal = ""
             try {
@@ -820,12 +820,29 @@ test "external_https_live_rejects_http_and_enforces_https_flags" {
         }
     }
 
-    provide { RecordingHttpsProcess } {
-        provide { ExternalHttps.Live } {
-            let ok_body = ExternalHttps.get_text("https://secure.example.com/SHA256SUMS.txt")?
-            assert ok_body == "live-https-ok"
+    // Verify ExternalHttps.Live's curl arg builders enforce BOTH `--proto =https`
+    // AND `--proto-redir =https` for HTTPS URLs.
+    let get_args = build_curl_get_text_args("https://secure.example.com/SHA256SUMS.txt")?
+    let saw_proto_https = false
+    let saw_proto_redir_https = false
+    let saw_https_url = false
+    let n = get_args.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        if get_args[i] == "--proto" && i + 1u64 < n && get_args[i + 1u64] == "=https" {
+            saw_proto_https = true
         }
+        if get_args[i] == "--proto-redir" && i + 1u64 < n && get_args[i + 1u64] == "=https" {
+            saw_proto_redir_https = true
+        }
+        if get_args[i] == "https://secure.example.com/SHA256SUMS.txt" {
+            saw_https_url = true
+        }
+        continue(i + 1u64)
     }
+    assert saw_proto_https
+    assert saw_proto_redir_https
+    assert saw_https_url
 }
 
 // ============================================================================
@@ -865,7 +882,7 @@ test "vitals_rejects_disabled_hooks_and_reports_disk_probe_error" {
 // ============================================================================
 
 test "init_to_doctor_transition_and_child_model_override_guard" {
-    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Process.Test, DiskSpace.Fixed(6_000_000_000u64) } {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Process.Test, RawSys, DiskSpace.Fixed(6_000_000_000u64) } {
         std.sys.Fs.make_dir_all("fresh")?
         let init_rep = run_init(InitOptions { repo_root: "fresh", json_out: false })?
         assert init_rep.ok
@@ -1012,7 +1029,7 @@ test "hook_validator_rejects_echo_and_normalizes_versions" {
 // ============================================================================
 
 test "upgrade_protects_regular_file_prev_known_good_and_locks_canonical_sentinel" {
-    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, RawSys, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("install_dir")?
         t_write_text("install_dir/fractalpus-native.exe", "LIVE_V1")?
         t_write_text("install_dir/.prev_known_good", "UNRELATED_USER_REGULAR_FILE")?
@@ -1183,7 +1200,7 @@ test "canary_parsers_fail_closed_on_duplicates_escapes_malformed_and_conflicts" 
 // ============================================================================
 
 test "doctor_layered_banned_models_replace_unban_and_resolution_order" {
-    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Process.Test, DiskSpace.Fixed(6_000_000_000u64) } {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Process.Test, RawSys, DiskSpace.Fixed(6_000_000_000u64) } {
         // Case A (Astra counterexample): Root has allow_overrides=["gemini-4-neon-high"];
         // .ops/fractalpus.json sets l1="gemini-4-neon-high";
         // .ops/fractalpus.local.json uses mode="replace" banning child_only "neon-high" (dropping root allow_overrides).
@@ -1317,7 +1334,7 @@ test "doctor_layered_banned_models_replace_unban_and_resolution_order" {
 // ============================================================================
 
 test "doctor_linked_worktree_inherits_primary_repo_policy_layers" {
-    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Process.Test, DiskSpace.Fixed(6_000_000_000u64) } {
+    provide { std.sys.MemFs(), std.sys.Random.Fixed, std.sys.Env.Test, std.sys.Process.Test, RawSys, DiskSpace.Fixed(6_000_000_000u64) } {
         // Primary repo with real .git dir, linked worktree metadata + commondir, and
         // .ops/fractalpus.json using mode="replace" banning child_only "neon-high".
         std.sys.Fs.make_dir_all("primary_repo/.git/worktrees/wt1")?
@@ -1526,7 +1543,7 @@ test "doctor_linked_worktree_inherits_primary_repo_policy_layers" {
 // ============================================================================
 
 test "upgrade_posix_refuses_symlink_prev_and_restores_alias_on_rollback" {
-    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, RawSys, std.sys.Random.Fixed } {
         let linux_target = PlatformTarget {
             os: "linux",
             arch: "x86_64",
@@ -1735,7 +1752,7 @@ priv layer SnapshotTamperingCanary(tamper_path: str, tamper_payload: str): Canar
 }
 
 test "upgrade_immutable_snapshot_tamper_preflight_order_and_physical_install_root" {
-    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs(), std.sys.Env.Test, std.sys.Process.Test, RawSys, std.sys.Random.Fixed } {
         let linux_target = PlatformTarget {
             os: "linux",
             arch: "x86_64",

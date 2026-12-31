@@ -5,7 +5,7 @@ types and Bucket-A sanitizers to:
 - Publish sanitized scars, operational heuristics, and signed ``smartscript-depot/0.4.0``
   skill packs from Repo A into a federated hub store.
 - Enforce strict secret, PII, and machine-local path redaction plus hard rejection
-  of desktop/browser capture artifacts (``*.cul-capture.png``, ``*.cul-capture.mp4``,
+  of desktop/browser capture artifacts (``*.gh-capture.png``, ``*.gh-capture.mp4``,
   ``.ops/captures/``, or raw image/video binary blobs).
 - Pull and cryptographically verify packs into Repo B with tamper-evident SHA-256
   content digests and HMAC/SHA-256 signatures.
@@ -57,7 +57,7 @@ _HEX64_CHARS = frozenset("0123456789abcdef")
 
 # Hard-rejected desktop/browser capture patterns & binary signatures
 _CAPTURE_PATH_RE = re.compile(
-    r"(?:\.ops[\\/]captures|\.cul-capture\.(?:png|mp4|jpg|jpeg|webp|webm)|\.cul-capture\.)",
+    r"(?:\.ops[\\/]captures|\.gh-capture\.(?:png|mp4|jpg|jpeg|webp|webm)|\.gh-capture\.)",
     re.IGNORECASE,
 )
 _CAPTURE_KEY_HINTS: frozenset[str] = frozenset(
@@ -1382,7 +1382,7 @@ class CrossRepoCompoundingHub:
                     "kind": "heuristic",
                     "name": "illegal-capture-pack",
                     "summary": "Should be rejected",
-                    "payload": {"artifact": ".ops/captures/desktop.cul-capture.png"},
+                    "payload": {"artifact": ".ops/captures/desktop.gh-capture.png"},
                 },
                 redact=True,
                 signing_key=signing_key,

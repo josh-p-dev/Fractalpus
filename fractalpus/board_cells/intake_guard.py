@@ -119,7 +119,7 @@ _HOME_PATH_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
 _PRIVATE_VAULT_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "private_capture_path",
-        re.compile(r"(?i)(?:\.ops[/\\]captures[/\\]|[^\s\"'`<>|]*\.cul-capture\.(?:png|mp4)\b)"),
+        re.compile(r"(?i)(?:\.ops[/\\]captures[/\\]|[^\s\"'`<>|]*\.gh-capture\.(?:png|mp4)\b)"),
         "[REDACTED_PRIVATE_CAPTURE]",
     ),
     (

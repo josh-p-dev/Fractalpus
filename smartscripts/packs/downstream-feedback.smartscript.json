@@ -1,0 +1,45 @@
+{
+  "schema": "smartscript.v2",
+  "id": "downstream-feedback",
+  "name": "Downstream Project Feedback Gatherer & Redactor (Local-Only Draft)",
+  "standalone_outside_harness": true,
+  "runtime": {
+    "provider": "openrouter",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "offline_fallback": "blood_s0_deterministic"
+  },
+  "stages": [
+    {
+      "id": "stage_1_context_and_interview",
+      "tier": "S0+S2_embedded",
+      "kind": "readonly_context_inspection",
+      "entrypoint": "fractalpus.feedback.interview:build_interview_context",
+      "depends_on": [],
+      "description": "Inspect local project context (.ops/ scars, telemetry, SmartScripts, CLI/upgrade version) to ground the adaptive interview."
+    },
+    {
+      "id": "stage_2_parallel_feedback_gather",
+      "tier": "S0+S2_embedded",
+      "kind": "readonly_parallel_gather",
+      "entrypoint": "fractalpus.feedback.gather:gather_feedback_evidence",
+      "depends_on": ["stage_1_context_and_interview"],
+      "description": "Read-only parallel fan-out across .ops/ scars, friction/hook telemetry, SmartScripts, upgrade/CLI ergonomics, and project-specific pain points using user-selected gearing."
+    },
+    {
+      "id": "stage_3_redact_and_verify",
+      "tier": "S0",
+      "kind": "deterministic_redaction_gate",
+      "entrypoint": "fractalpus.feedback.redactor:redact_and_verify",
+      "depends_on": ["stage_2_parallel_feedback_gather"],
+      "description": "Deterministic automatic redaction (standard|strict|paranoid plus custom terms) and fail-closed verify_redacted() leak check."
+    },
+    {
+      "id": "stage_4_save_local_draft",
+      "tier": "S0",
+      "kind": "local_draft_persistence",
+      "entrypoint": "fractalpus.feedback.draft:save_local_draft",
+      "depends_on": ["stage_3_redact_and_verify"],
+      "description": "Persist redacted report and audit receipt locally under gitignored .ops/feedback/<timestamp>_feedback.md. Public submission is intentionally separate and gated by /submit-feedback plus verbatim typed consent."
+    }
+  ]
+}

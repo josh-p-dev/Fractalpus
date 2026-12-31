@@ -683,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn cul1_rejected_drag_start_releases_ownership_and_unblocks_other_agent() {
+    fn gh1_rejected_drag_start_releases_ownership_and_unblocks_other_agent() {
         let key_a = obj_key("rec-a");
 
         // Case 1: fixture returns Err(...)
@@ -746,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn cul1_rejected_followup_drag_preserves_established_drag() {
+    fn gh1_rejected_followup_drag_preserves_established_drag() {
         let key_a = obj_key("rec-a");
         let mut arb = setup_arbiter();
         let mut ok_fixture = StubFixture {
@@ -802,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn cul2_delayed_release_all_for_a_does_not_clear_drag_on_b() {
+    fn gh2_delayed_release_all_for_a_does_not_clear_drag_on_b() {
         let key_a = obj_key("rec-a");
         let key_b = obj_key("rec-b");
         let mut arb = setup_arbiter();
@@ -843,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn cul2_release_all_for_epoch_ignores_stale_same_object_epoch() {
+    fn gh2_release_all_for_epoch_ignores_stale_same_object_epoch() {
         let key_a = obj_key("rec-a");
         let mut arb = setup_arbiter();
 

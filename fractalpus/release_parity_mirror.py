@@ -13,7 +13,7 @@ lists, zero doc-count cement, zero duplicated workflow regex gates:
    ``fractalpus/`` (``__init__.py`` present, entrypoint module and package
    sources parse with zero syntax errors, real importability check).
 4. ``zero_secrets_and_ops_leaks``: zero ``.ops/``, ``__pycache__/``, ``.pyc``,
-   ``.env``, ``*.cul-capture.*``, or private key/credential paths in tracked
+   ``.env``, ``*.gh-capture.*``, or private key/credential paths in tracked
    files or the packaged plugin layout.
 """
 
@@ -31,6 +31,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 SCHEMA_VERSION = "1.0"
 _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 _REQUIRED_SCRIPT_KEY = "fractalpus"
@@ -46,8 +48,8 @@ _FORBIDDEN_SECRET_SUFFIXES: tuple[str, ...] = (
     ".key",
     ".pfx",
     ".p12",
-    ".cul-capture.png",
-    ".cul-capture.mp4",
+    ".gh-capture.png",
+    ".gh-capture.mp4",
 )
 _FORBIDDEN_CACHE_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo")
 
@@ -254,7 +256,7 @@ def _is_forbidden_path(rel_path: str, *, allow_test_fixtures: bool = False) -> s
         or name_low.endswith(".env")
     ) and name_low not in _ALLOWED_ENV_TEMPLATES:
         return "forbidden_env_file"
-    if ".cul-capture." in name_low or any(
+    if ".gh-capture." in name_low or any(
         name_low.endswith(sfx) for sfx in _FORBIDDEN_SECRET_SUFFIXES
     ):
         return "forbidden_secret_or_capture_file"
@@ -465,6 +467,7 @@ def _collect_package_check_files(repo_root: Path, pkg_dir: Path) -> list[Path]:
             errors="replace",
             timeout=5,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         if proc.returncode == 0:
             for line in proc.stdout.splitlines():
@@ -555,6 +558,7 @@ def _check_build_backend(repo_root: Path) -> tuple[list[str], dict[str, Any]]:
             errors="replace",
             timeout=15,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         errors.append(f"PEP 517 build-backend probe failed to execute: {exc}")
@@ -652,6 +656,7 @@ def _check_package_importability_and_layout(repo_root: Path) -> ParityCheckResul
                 errors="replace",
                 timeout=60,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             evidence["import_probe_rc"] = import_probe.returncode
             if import_probe.returncode != 0:
@@ -705,6 +710,7 @@ def _check_zero_secrets_and_ops_leaks(repo_root: Path) -> ParityCheckResult:
                 errors="replace",
                 timeout=10,
                 check=False,
+                **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0:
                 tracked = [line.strip() for line in proc.stdout.splitlines() if line.strip()]

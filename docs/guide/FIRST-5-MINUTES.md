@@ -48,19 +48,19 @@ fractalpus doctor
 Open any chat in your workspace and type:
 
 ```text
-/fractalpus
+[fractalpus](slashCommand;fractalpus)
 ```
 
 Fractalpus spins up a dedicated, pinned **`[L0]` project lead** for your repository. Give it a real goal (e.g., *"Audit our API error handling and open clean PRs for the top 3 gaps"*). It will inspect the repo, plan the work, fan out isolated parallel lanes, and report back with verifiable command receipts.
 
 ---
 
-## Minute 3–4: Listen to Your Codebase with `/podcast`
+## Minute 3–4: Listen to Your Codebase with `[podcast](slashCommand;podcast)`
 
 Don't want to read 400 lines of git logs and PR diffs? Type:
 
 ```text
-/podcast
+[podcast](slashCommand;podcast)
 ```
 
 On your first run, a quick multiple-choice prompt lets you pick your preferred format (solo 5-min memo, 2-host banter, or 3-host panel) and voice engine (local `$0` Kokoro / OS-Native, paid cloud TTS, or `$0` script-only). Within minutes you get mastered audio, show notes, and a grounded transcript.
@@ -73,7 +73,7 @@ See [PODCAST-STUDIO.md](PODCAST-STUDIO.md) for natural-language prompts and TTS 
 
 Once the basics feel natural, unlock the rest of the toolkit whenever you need it:
 
-- **`/setup-keys`** — Securely configure optional API keys (OpenRouter, Jev, Gemini/OpenAI/ElevenLabs TTS) without ever echoing secrets to your terminal or git.
-- **`/ghost_hands`** — Ghost Hands desktop & parallel browser automation (pauses automatically for logins, MFA, CAPTCHAs, and payments; captures stay strictly local).
-- **`/exorcise`** — Brownfield repository cleanup that separates real safety invariants from outdated cruft and archives before pruning.
-- **`/smartscripts`** — Compile repeated multi-step workflows into fast, reusable declarative packs.
+- **`[setup-keys](slashCommand;setup-keys)`** — Securely configure optional API keys (OpenRouter, Jev, Gemini/OpenAI/ElevenLabs TTS) without ever echoing secrets to your terminal or git.
+- **`[ghost_hands](slashCommand;ghost_hands)`** — Ghost Hands desktop & parallel browser automation (pauses automatically for logins, MFA, CAPTCHAs, and payments; captures stay strictly local).
+- **`[exorcise](slashCommand;exorcise)`** — Brownfield repository cleanup that separates real safety invariants from outdated cruft and archives before pruning.
+- **`[smartscripts](slashCommand;smartscripts)`** — Compile repeated multi-step workflows into fast, reusable declarative packs.

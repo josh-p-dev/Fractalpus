@@ -123,7 +123,7 @@ def _is_auto_upgrade_hook_enabled(repo_root: Path | str | None = None, **kwargs:
     return is_auto_upgrade_enabled(repo_root, **kwargs)
 
 
-def _resolve_cul_target_tag(
+def _resolve_gh_target_tag(
     *,
     ref: str | None,
     payload: dict[str, Any] | None,
@@ -152,7 +152,7 @@ def _resolve_cul_target_tag(
     return "latest"
 
 
-def _refresh_cul_binaries(
+def _refresh_gh_binaries(
     *,
     args: argparse.Namespace,
     payload: dict[str, Any] | None,
@@ -162,19 +162,19 @@ def _refresh_cul_binaries(
 
     Never raises or aborts a completed wheel/plugin upgrade.
     """
-    if getattr(args, "skip_cul_binaries", False):
-        return {"cul_binaries_refresh": "skipped_flag"}
+    if getattr(args, "skip_gh_binaries", False):
+        return {"gh_binaries_refresh": "skipped_flag"}
 
     from fractalpus.ghost_hands import binary_installer
 
     support = binary_installer.resolve_platform_support()
     if not support.get("supported"):
         return {
-            "cul_binaries_refresh": "skipped_non_windows",
-            "cul_binaries_reason": str(support.get("reason") or "unsupported platform"),
+            "gh_binaries_refresh": "skipped_non_windows",
+            "gh_binaries_reason": str(support.get("reason") or "unsupported platform"),
         }
 
-    target_tag = _resolve_cul_target_tag(
+    target_tag = _resolve_gh_target_tag(
         ref=getattr(args, "ref", None),
         payload=payload,
         cli=cli,
@@ -187,32 +187,32 @@ def _refresh_cul_binaries(
         )
     except Exception as exc:
         return {
-            "cul_binaries_refresh": "warn_offline_fallback",
-            "cul_binaries_tag": target_tag,
-            "cul_binaries_warning": str(exc),
+            "gh_binaries_refresh": "warn_offline_fallback",
+            "gh_binaries_tag": target_tag,
+            "gh_binaries_warning": str(exc),
         }
 
     if not isinstance(result, dict):
         return {
-            "cul_binaries_refresh": "warn_offline_fallback",
-            "cul_binaries_tag": target_tag,
-            "cul_binaries_warning": "binary installer returned non-mapping result",
+            "gh_binaries_refresh": "warn_offline_fallback",
+            "gh_binaries_tag": target_tag,
+            "gh_binaries_warning": "binary installer returned non-mapping result",
         }
     if result.get("supported") is False or result.get("status") == "unsupported_platform":
         return {
-            "cul_binaries_refresh": "skipped_non_windows",
-            "cul_binaries_reason": str(result.get("reason") or "unsupported platform"),
+            "gh_binaries_refresh": "skipped_non_windows",
+            "gh_binaries_reason": str(result.get("reason") or "unsupported platform"),
         }
     if not result.get("ok"):
         return {
-            "cul_binaries_refresh": "warn_offline_fallback",
-            "cul_binaries_tag": target_tag,
-            "cul_binaries_warning": str(result.get("error") or result.get("status") or "install failed"),
+            "gh_binaries_refresh": "warn_offline_fallback",
+            "gh_binaries_tag": target_tag,
+            "gh_binaries_warning": str(result.get("error") or result.get("status") or "install failed"),
         }
 
     return {
-        "cul_binaries_refresh": "refreshed",
-        "cul_binaries_tag": str(result.get("tag") or target_tag),
+        "gh_binaries_refresh": "refreshed",
+        "gh_binaries_tag": str(result.get("tag") or target_tag),
     }
 
 
@@ -235,7 +235,7 @@ def _resolve_native_target_tag(
     try:
         from fractalpus.ghost_hands import binary_installer
 
-        resolved = _resolve_cul_target_tag(
+        resolved = _resolve_gh_target_tag(
             ref=ref,
             payload=payload,
             cli=cli,
@@ -504,7 +504,7 @@ def _format_native_refresh_line(info: dict[str, Any]) -> str:
     return f"  native_bin: [{status}]{suffix}"
 
 
-def _should_refresh_cul_binaries(args: argparse.Namespace) -> bool:
+def _should_refresh_gh_binaries(args: argparse.Namespace) -> bool:
     """Return True when ``args`` represents a live GitHub/release upgrade invocation."""
     if getattr(args, "dry_run", False) or getattr(args, "check", False):
         return False
@@ -515,14 +515,14 @@ def _should_refresh_cul_binaries(args: argparse.Namespace) -> bool:
     )
 
 
-def _format_cul_refresh_line(info: dict[str, Any]) -> str:
-    status = str(info.get("cul_binaries_refresh") or "")
-    tag = str(info.get("cul_binaries_tag") or "").strip()
-    detail = str(info.get("cul_binaries_warning") or info.get("cul_binaries_reason") or "").strip()
+def _format_gh_refresh_line(info: dict[str, Any]) -> str:
+    status = str(info.get("gh_binaries_refresh") or "")
+    tag = str(info.get("gh_binaries_tag") or "").strip()
+    detail = str(info.get("gh_binaries_warning") or info.get("gh_binaries_reason") or "").strip()
     suffix = f" {tag}" if tag else ""
     if detail:
         suffix = f"{suffix} ({detail})" if suffix else f" {detail}"
-    return f"  cul_bin  : [{status}]{suffix}"
+    return f"  gh_bin  : [{status}]{suffix}"
 
 
 def _should_run_day0_awakening(args: argparse.Namespace) -> bool:
@@ -1430,7 +1430,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
 
     cli = get_cli_module()
     dry_run = bool(getattr(args, "dry_run", False))
-    should_refresh = _should_refresh_cul_binaries(args)
+    should_refresh = _should_refresh_gh_binaries(args)
     should_awaken = _should_run_day0_awakening(args)
     should_verify_gate = (
         bool(getattr(args, "verify_live_release", False))
@@ -1671,8 +1671,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         if should_refresh:
             payload["no_deps_fast_path"] = no_deps_fast_path
             t_sync_start = time.perf_counter()
-            cul_info = _refresh_cul_binaries(args=effective_args, payload=payload, cli=cli)
-            payload.update(cul_info)
+            gh_info = _refresh_gh_binaries(args=effective_args, payload=payload, cli=cli)
+            payload.update(gh_info)
             native_info = _refresh_native_blood_binaries(args=effective_args, payload=payload, cli=cli)
             payload.update(native_info)
             should_finalize_activation = (
@@ -1737,8 +1737,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         rc = int(cli.cmd_upgrade(effective_args))
     if rc == 0:
         if should_refresh:
-            cul_info = _refresh_cul_binaries(args=effective_args, payload=None, cli=cli)
-            print(_format_cul_refresh_line(cul_info))
+            gh_info = _refresh_gh_binaries(args=effective_args, payload=None, cli=cli)
+            print(_format_gh_refresh_line(gh_info))
             native_info = _refresh_native_blood_binaries(args=effective_args, payload=None, cli=cli)
             print(_format_native_refresh_line(native_info))
             should_finalize_activation = (
@@ -1831,7 +1831,7 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         help="Allow `upgrade --latest` to install a release older than the currently installed version.",
     )
     p_upgrade.add_argument(
-        "--skip-cul-binaries",
+        "--skip-gh-binaries",
         action="store_true",
         help="Skip auto-refreshing Windows Ghost Hands binaries (ghost-hands-cli.exe/ghost-handsd.exe) after a GitHub upgrade.",
     )
@@ -1849,6 +1849,11 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         "--repo-root",
         default=None,
         help="Local repository checkout root for --local-main (defaults to --repo or cwd).",
+    )
+    p_upgrade.add_argument(
+        "--skip-wheel",
+        action="store_true",
+        help="Skip building/installing the local Python wheel during --local-main.",
     )
     p_upgrade.add_argument(
         "--skip-native",

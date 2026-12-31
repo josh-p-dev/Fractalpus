@@ -952,7 +952,7 @@ def _make_upgrade_args(**overrides: object) -> object:
         "latest": False,
         "check": False,
         "dry_run": False,
-        "skip_cul_binaries": False,
+        "skip_gh_binaries": False,
         "skip_native_binaries": True,
         "no_smartscripts": True,
         "ref": "v3.5.0",
@@ -992,7 +992,7 @@ def _fake_cli_emitting(payload: dict[str, object], rc: int = 0) -> object:
     )
 
 
-def test_upgrade_from_github_refreshes_cul_binaries_with_target_tag(
+def test_upgrade_from_github_refreshes_ghost_hands_binaries_with_target_tag(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -1019,8 +1019,8 @@ def test_upgrade_from_github_refreshes_cul_binaries_with_target_tag(
     assert rc == 0
     assert calls == [{"version": "v3.5.0", "force": True}]
     out = json.loads(capsys.readouterr().out)
-    assert out["cul_binaries_refresh"] == "refreshed"
-    assert out["cul_binaries_tag"] == "v3.5.0"
+    assert out["gh_binaries_refresh"] == "refreshed"
+    assert out["gh_binaries_tag"] == "v3.5.0"
 
 
 def test_upgrade_from_github_branch_ref_uses_installed_version_tag(
@@ -1050,8 +1050,8 @@ def test_upgrade_from_github_branch_ref_uses_installed_version_tag(
     assert rc == 0
     assert calls == [{"version": "v3.5.0", "force": True}]
     out = json.loads(capsys.readouterr().out)
-    assert out["cul_binaries_refresh"] == "refreshed"
-    assert out["cul_binaries_tag"] == "v3.5.0"
+    assert out["gh_binaries_refresh"] == "refreshed"
+    assert out["gh_binaries_tag"] == "v3.5.0"
 
 
 def test_upgrade_from_github_warns_offline_without_aborting(
@@ -1078,8 +1078,8 @@ def test_upgrade_from_github_warns_offline_without_aborting(
     rc = upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0"))
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["cul_binaries_refresh"] == "warn_offline_fallback"
-    assert "network unreachable" in out["cul_binaries_warning"]
+    assert out["gh_binaries_refresh"] == "warn_offline_fallback"
+    assert "network unreachable" in out["gh_binaries_warning"]
 
 
 def test_upgrade_cul_refresh_skips_non_windows_and_flags(
@@ -1112,14 +1112,14 @@ def test_upgrade_cul_refresh_skips_non_windows_and_flags(
 
     # Non-Windows skips cleanly
     assert upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0")) == 0
-    assert json.loads(capsys.readouterr().out)["cul_binaries_refresh"] == "skipped_non_windows"
+    assert json.loads(capsys.readouterr().out)["gh_binaries_refresh"] == "skipped_non_windows"
 
-    # --skip-cul-binaries skips cleanly
-    assert upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0", skip_cul_binaries=True)) == 0
-    assert json.loads(capsys.readouterr().out)["cul_binaries_refresh"] == "skipped_flag"
+    # --skip-gh-binaries skips cleanly
+    assert upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0", skip_gh_binaries=True)) == 0
+    assert json.loads(capsys.readouterr().out)["gh_binaries_refresh"] == "skipped_flag"
 
     # --dry-run does not attempt refresh
     assert upgrade_cmd.cmd_upgrade(_make_upgrade_args(ref="v3.5.0", dry_run=True)) == 0
     dry_out = json.loads(capsys.readouterr().out)
-    assert "cul_binaries_refresh" not in dry_out
+    assert "gh_binaries_refresh" not in dry_out
     assert called is False

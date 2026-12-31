@@ -14,7 +14,7 @@ SUPPORTED_SKILLS: tuple[str, ...] = (
     "setup-keys",
     "recover-intent",
     "exorcise",
-    "cul",
+    "ghost_hands",
     "smartscripts",
 )
 
@@ -604,8 +604,8 @@ SKILL_SCHEMAS: dict[str, dict[str, Any]] = {
             }
         ],
     },
-    "cul": {
-        "skill": "cul",
+    "ghost_hands": {
+        "skill": "ghost_hands",
         "title": "Ghost Hands Preferences",
         "description": "Configure desktop isolation, browser mode, and visual grounding.",
         "defaults": {

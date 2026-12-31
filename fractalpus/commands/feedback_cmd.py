@@ -1,0 +1,281 @@
+"""Cellular CLI command: ``fractalpus feedback`` (interview, draft, verify, list, submit)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from fractalpus.commands import CommandSpec
+from fractalpus.feedback.submitter import (
+    DEFAULT_TARGET_REPO,
+    ConsentError,
+    RedactionLeakError,
+    SubmissionError,
+    submit_feedback,
+    verify_redacted,
+)
+
+_UNIFIED_HELP = """\
+usage: fractalpus feedback <subcommand> [options]
+
+Collect, redact, verify, and submit downstream feedback to Fractalpus.
+
+subcommands:
+  interview   Run the emergent skill-preference interview.
+  draft       Generate a redacted feedback draft under .ops/.
+  verify      Verify a feedback draft passes fail-closed redaction checks.
+  list        List existing feedback drafts under .ops/.
+  submit      Submit a verified feedback draft with explicit consent.
+
+Run `fractalpus feedback <subcommand> --help` for subcommand options.
+"""
+
+
+def _get_interview_module() -> Any | None:
+    try:
+        from fractalpus.skill_prefs import emergent_interview  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return emergent_interview
+
+
+def _get_collector_module() -> Any | None:
+    try:
+        from fractalpus.feedback import collector  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return collector
+
+
+def _emit(payload: dict[str, Any], *, as_json: bool, text: str) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(text)
+
+
+def _cmd_interview(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo_root).resolve()
+    mod = _get_interview_module()
+    if mod is None:
+        msg = "Emergent interview module (fractalpus.skill_prefs.emergent_interview) is not available."
+        _emit({"status": "unavailable", "message": msg}, as_json=args.json, text=msg)
+        return 1
+
+    fn = getattr(mod, "run_interview", None) or getattr(mod, "build_interview", None)
+    if not callable(fn):
+        msg = "Emergent interview module does not expose a runnable interview entrypoint."
+        _emit({"status": "unavailable", "message": msg}, as_json=args.json, text=msg)
+        return 1
+
+    result = fn(repo_root)
+    payload = result.to_dict() if hasattr(result, "to_dict") else result
+    if isinstance(payload, dict):
+        _emit(payload, as_json=args.json, text=json.dumps(payload, indent=2))
+    else:
+        _emit({"result": payload}, as_json=args.json, text=str(payload))
+    return 0
+
+
+def _cmd_draft(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo_root).resolve()
+    mod = _get_collector_module()
+    if mod is None:
+        msg = "Feedback collector module (fractalpus.feedback.collector) is not available."
+        _emit({"status": "unavailable", "message": msg}, as_json=args.json, text=msg)
+        return 1
+
+    fn = getattr(mod, "create_draft", None) or getattr(mod, "draft_feedback", None)
+    if not callable(fn):
+        msg = "Feedback collector module does not expose a draft entrypoint."
+        _emit({"status": "unavailable", "message": msg}, as_json=args.json, text=msg)
+        return 1
+
+    result = fn(
+        repo_root=repo_root,
+        depth=args.depth,
+        tier=args.tier,
+        specs_level=args.specs_level,
+        custom_terms=args.custom_term or None,
+        focus=args.focus or None,
+        title=args.title,
+    )
+    payload = result.to_dict() if hasattr(result, "to_dict") else {"draft": str(result)}
+    _emit(payload, as_json=args.json, text=json.dumps(payload, indent=2))
+    return 0
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    draft_path = Path(args.file)
+    if not draft_path.is_file():
+        msg = f"Feedback draft not found: {draft_path}"
+        _emit({"passed": False, "error": msg}, as_json=args.json, text=msg)
+        return 2
+
+    text = draft_path.read_text(encoding="utf-8")
+    verification = verify_redacted(text, tier=args.tier, custom_terms=args.custom_term or None)
+    passed = bool(getattr(verification, "passed", False))
+    findings = list(getattr(verification, "findings", None) or [])
+    payload = {
+        "file": str(draft_path),
+        "tier": args.tier,
+        "passed": passed,
+        "findings": findings,
+    }
+    summary = (
+        f"PASS: {draft_path} passed redaction verification (tier={args.tier})."
+        if passed
+        else f"FAIL: {draft_path} failed redaction verification ({', '.join(str(f) for f in findings)})."
+    )
+    _emit(payload, as_json=args.json, text=summary)
+    return 0 if passed else 1
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo_root).resolve()
+    mod = _get_collector_module()
+    drafts: list[str] = []
+    if mod is not None and callable(getattr(mod, "list_drafts", None)):
+        items = mod.list_drafts(repo_root)
+        drafts = [str(item) for item in items]
+    else:
+        ops_dir = repo_root / ".ops" / "feedback"
+        if ops_dir.is_dir():
+            drafts = sorted(str(p) for p in ops_dir.glob("*.md"))
+
+    payload = {"repo_root": str(repo_root), "drafts": drafts}
+    text = "\n".join(drafts) if drafts else "No feedback drafts found."
+    _emit(payload, as_json=args.json, text=text)
+    return 0
+
+
+def _cmd_submit(args: argparse.Namespace) -> int:
+    try:
+        receipt = submit_feedback(
+            Path(args.file),
+            consent_phrase=args.consent_phrase,
+            repo=args.repo,
+            tier=args.tier,
+            custom_terms=args.custom_term or None,
+            title=args.title,
+            dry_run=bool(args.dry_run),
+        )
+    except (ConsentError, RedactionLeakError) as exc:
+        _emit(
+            {"status": "error", "error": str(exc)},
+            as_json=args.json,
+            text=f"Error: {exc}",
+        )
+        return 2
+    except (FileNotFoundError, SubmissionError) as exc:
+        _emit(
+            {"status": "error", "error": str(exc)},
+            as_json=args.json,
+            text=f"Error: {exc}",
+        )
+        return 1
+
+    payload = receipt.to_dict()
+    if receipt.dry_run:
+        summary = f"DRY RUN: {receipt.title!r} ready for {receipt.repo}."
+    else:
+        summary = f"SUBMITTED ({receipt.channel}): {receipt.url or receipt.title}"
+    _emit(payload, as_json=args.json, text=summary)
+    return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fractalpus feedback",
+        description="Collect, redact, verify, and submit downstream feedback.",
+    )
+    sub = parser.add_subparsers(dest="feedback_subcommand")
+
+    p_interview = sub.add_parser("interview", help="Run the emergent skill-preference interview.")
+    p_interview.add_argument("--repo-root", default=".", help="Repository root path.")
+    p_interview.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_interview.set_defaults(_handler=_cmd_interview)
+
+    p_draft = sub.add_parser("draft", help="Generate a redacted feedback draft.")
+    p_draft.add_argument("--repo-root", default=".", help="Repository root path.")
+    p_draft.add_argument("--depth", default="standard", help="Draft depth.")
+    p_draft.add_argument("--tier", default="standard", help="Redaction tier.")
+    p_draft.add_argument("--specs-level", default="summary", help="Spec inclusion level.")
+    p_draft.add_argument("--custom-term", action="append", help="Custom term to redact (repeatable).")
+    p_draft.add_argument("--focus", action="append", help="Focus topic (repeatable).")
+    p_draft.add_argument("--title", default=None, help="Explicit feedback title.")
+    p_draft.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_draft.set_defaults(_handler=_cmd_draft)
+
+    p_verify = sub.add_parser("verify", help="Verify a feedback draft passes redaction checks.")
+    p_verify.add_argument("--file", required=True, help="Path to feedback draft markdown file.")
+    p_verify.add_argument("--tier", default="standard", help="Redaction tier.")
+    p_verify.add_argument("--custom-term", action="append", help="Custom term to check (repeatable).")
+    p_verify.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_verify.set_defaults(_handler=_cmd_verify)
+
+    p_list = sub.add_parser("list", help="List feedback drafts under .ops/.")
+    p_list.add_argument("--repo-root", default=".", help="Repository root path.")
+    p_list.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_list.set_defaults(_handler=_cmd_list)
+
+    p_submit = sub.add_parser("submit", help="Submit a verified feedback draft to GitHub.")
+    p_submit.add_argument("--file", required=True, help="Path to feedback draft markdown file.")
+    p_submit.add_argument("--consent-phrase", default=None, help="Exact required consent phrase.")
+    p_submit.add_argument("--repo", default=DEFAULT_TARGET_REPO, help="Target GitHub repository.")
+    p_submit.add_argument("--tier", default="standard", help="Redaction tier.")
+    p_submit.add_argument("--custom-term", action="append", help="Custom term to check (repeatable).")
+    p_submit.add_argument("--title", default=None, help="Explicit feedback title.")
+    p_submit.add_argument("--dry-run", action="store_true", help="Validate without submitting.")
+    p_submit.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_submit.set_defaults(_handler=_cmd_submit)
+
+    return parser
+
+
+def _dispatch_feedback(forwarded: list[str]) -> int:
+    if not forwarded or forwarded[0] in ("-h", "--help"):
+        print(_UNIFIED_HELP, end="")
+        return 0
+
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(forwarded)
+    except SystemExit as exc:
+        code = exc.code
+        return int(code) if isinstance(code, int) else 1
+
+    handler = getattr(args, "_handler", None)
+    if handler is None:
+        print(_UNIFIED_HELP, end="", file=sys.stderr)
+        return 2
+    return int(handler(args))
+
+
+def cmd_feedback(args: argparse.Namespace) -> int:
+    return _dispatch_feedback(list(getattr(args, "feedback_args", []) or []))
+
+
+def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> argparse.ArgumentParser:
+    p_feedback = subparsers.add_parser(
+        "feedback",
+        add_help=False,
+        help="Collect, redact, verify, and submit downstream feedback.",
+    )
+    p_feedback.add_argument("feedback_args", nargs=argparse.REMAINDER)
+    p_feedback.set_defaults(func=cmd_feedback)
+    return p_feedback
+
+
+COMMAND_SPEC = CommandSpec(
+    name="feedback",
+    help="Collect, redact, verify, and submit downstream feedback.",
+    register_parser=register_parser,
+    handler=cmd_feedback,
+    passthrough=True,
+    dispatch=_dispatch_feedback,
+    group="feedback",
+)

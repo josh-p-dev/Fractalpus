@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Canon Law 1 Visual Recovery / De-Optimization Loop.
 
 Combines :class:`PixelAssertionGate`, :class:`ModalInterruptDetector`, and

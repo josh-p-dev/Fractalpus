@@ -86,7 +86,7 @@ def test_static_anti_overfitting_gate_catches_violations_and_passes_crucible() -
         ("import bpy\n", "CANON_LAW_1_BPY"),
         ("msg = WM_SETTEXT\n", "CANON_LAW_1_WM_SETTEXT"),
         ('cdp.send("Runtime.evaluate", expr="1+1")\n', "CANON_LAW_1_CDP_EVAL"),
-        ('cmd = "reaper -renderproject song.rpp"\n', "CANON_LAW_1_REAPER_RENDER"),
+        ('cmd = "daw -renderproject song.rpp"\n', "CANON_LAW_1_CLI_RENDER"),
     ]
     for snippet, expected_code in canon_samples:
         rep = audit_source_for_overfitting(snippet, target="canon.py")

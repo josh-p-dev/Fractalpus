@@ -14,13 +14,13 @@ pub(crate) fn is_help_request(args: &[String]) -> bool {
 }
 
 pub(crate) fn help_text() -> &'static str {
-    "ghost-hands-cli 0.1.0 — Fractalpus CUL perception, topology, capture, desktop-matrix, and input CLI
+    "ghost-hands-cli 0.1.0 — Fractalpus Ghost Hands perception, topology, capture, desktop-matrix, and input CLI
 
 USAGE:
     ghost-hands-cli <SUBCOMMAND> [OPTIONS]
 
 SUBCOMMANDS:
-    status          Check CUL runtime and kill-switch status
+    status          Check Ghost Hands runtime and kill-switch status
     topology        Query display/monitor topology
     capture         Capture a window surface (--hwnd owned-demo|<id>)
     probe           Run semantic probe (--text <text> [--hwnd <id>] [--simulate])

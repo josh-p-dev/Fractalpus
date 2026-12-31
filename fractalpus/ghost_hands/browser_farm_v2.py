@@ -101,12 +101,12 @@ except ImportError:
     TierAffinityCache = None  # type: ignore[assignment,misc]
 
 
-def _emit_cul_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
-    from fractalpus.ghost_hands.browser_executor import emit_cul_decision_effect
+def _emit_ghost_hands_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
+    from fractalpus.ghost_hands.browser_executor import emit_ghost_hands_decision_effect
 
     crashed = kwargs.pop("crashed", False)
     kwargs.pop("provenance", None)
-    return emit_cul_decision_effect("fractalpus.ghost_hands.browser_farm_v2", crash_count=1 if crashed else 0, **kwargs)
+    return emit_ghost_hands_decision_effect("fractalpus.ghost_hands.browser_farm_v2", crash_count=1 if crashed else 0, **kwargs)
 
 
 def _origin_of(url: str) -> str:
@@ -245,10 +245,10 @@ class DynamicFarmGovernor:
             state.last_retry_after_s = delay
             state.cooldown_until = max(state.cooldown_until, self._clock() + delay)
             new_window, backoff_count = state.aimd_window, state.backoff_count
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="record_429",
-            consumer_id="cul.browser_farm_v2.backpressure_consumer",
-            activation_mechanism="fractalpus/cul/browser_farm_v2.py:DynamicFarmGovernor.record_429",
+            consumer_id="ghost_hands.browser_farm_v2.backpressure_consumer",
+            activation_mechanism="fractalpus/ghost_hands/browser_farm_v2.py:DynamicFarmGovernor.record_429",
             before=f"window:{base_window}",
             after=f"window:{new_window},delay_s:{delay:.3f}",
             receipt_id=f"429:{origin}:{backoff_count}",
@@ -384,10 +384,10 @@ class TabHandoffState:
                 self._on_handoff(event)
             except Exception as exc:
                 logger.warning("on_handoff callback raised for job %s: %s", job_id, exc)
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="pause_tab",
-            consumer_id="cul.browser_farm_v2.handoff_consumer",
-            activation_mechanism="fractalpus/cul/browser_farm_v2.py:TabHandoffState.pause_tab",
+            consumer_id="ghost_hands.browser_farm_v2.handoff_consumer",
+            activation_mechanism="fractalpus/ghost_hands/browser_farm_v2.py:TabHandoffState.pause_tab",
             before="running",
             after=f"paused:{rule_id}",
             receipt_id=f"handoff:{job_id}",
@@ -975,7 +975,7 @@ class TieredBrowserFarmBackend:
 
     def _validate_destination(self, job: TabJob) -> None:
         if self._policy.is_kill_switch_engaged() or _be_is_kill_switch_engaged():
-            raise KillSwitchError("CUL kill switch is engaged; halting browser farm.")
+            raise KillSwitchError("Ghost Hands kill switch is engaged; halting browser farm.")
         headers = (job.context or {}).get("headers")
         if headers is not None and not isinstance(headers, Mapping):
             raise AuthCredentialRejectedError("Expected a mapping of browser request headers.")
@@ -1026,10 +1026,10 @@ class TieredBrowserFarmBackend:
 
     async def execute_tab(self, job: TabJob) -> TabFetchOutcome:
         def _emit(outcome: TabFetchOutcome) -> TabFetchOutcome:
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="execute_tab",
-                consumer_id="cul.browser_farm_v2.tiered_router_consumer",
-                activation_mechanism="fractalpus/cul/browser_farm_v2.py:TieredBrowserFarmBackend.execute_tab",
+                consumer_id="ghost_hands.browser_farm_v2.tiered_router_consumer",
+                activation_mechanism="fractalpus/ghost_hands/browser_farm_v2.py:TieredBrowserFarmBackend.execute_tab",
                 before=f"job:{job.job_id}",
                 after=self._last_route_by_job[job.job_id],
                 receipt_id=f"route:{job.job_id}:{outcome.http_status}",
@@ -1074,7 +1074,7 @@ class TieredBrowserFarmBackend:
         self._affinity_cache.record(origin, "/", tier="tier01", reason=norm_reason)
         self._tier01_hits += 1
         self._last_route_by_job[job.job_id] = "tier01"
-        merged_headers["x-cul-engine-tier"] = str(getattr(result, "engine_tier", "") or "blood_tier0")
+        merged_headers["x-ghost_hands-engine-tier"] = str(getattr(result, "engine_tier", "") or "blood_tier0")
         return _emit(TabFetchOutcome(
             target_id=f"blood-{getattr(result, 'shard_id', None) or job.job_id}",
             http_status=http_status, title=str(getattr(result, "title", "") or ""), body=body_text, headers=merged_headers,
@@ -1450,10 +1450,10 @@ class HyperParallelBrowserFarmV2:
         completed_count = sum(1 for r in final_results if r.status == TAB_STATUS_COMPLETED)
         paused_count = sum(1 for r in final_results if r.status == TAB_STATUS_PAUSED_FOR_HUMAN_HANDOFF)
         failed_count = sum(1 for r in final_results if r.status == TAB_STATUS_FAILED)
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="run_batch",
-            consumer_id="cul.browser_farm_v2.run_report_consumer",
-            activation_mechanism="fractalpus/cul/browser_farm_v2.py:HyperParallelBrowserFarmV2.run_batch",
+            consumer_id="ghost_hands.browser_farm_v2.run_report_consumer",
+            activation_mechanism="fractalpus/ghost_hands/browser_farm_v2.py:HyperParallelBrowserFarmV2.run_batch",
             before=f"pending:{len(jobs)}",
             after=f"completed:{completed_count},paused:{paused_count},failed:{failed_count}",
             receipt_id=run_id,

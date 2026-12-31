@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Hosted-Jev modal / popup / focus-shift interrupt detector.
 
 Applies ``#000000`` privacy redaction via :func:`redact_png_regions` before

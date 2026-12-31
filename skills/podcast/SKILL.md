@@ -2,40 +2,33 @@
 name: podcast
 description: >-
   Turn any repo, git history, swarm run, or topic into a zero-slop multi-host
-  podcast or voice memo via modular SmartScripts and local or cloud TTS — with
-  interactive first-run setup.
+  podcast or voice memo via modular SmartScripts and local or cloud TTS — driven
+  by an emergent context-grounded interview via emergent_interview and
+  ask_question.
 ---
 
-# `/podcast` — Zero-Slop Multi-Host Podcast & Voice Memo Studio
+# [podcast](slashCommand;podcast) — Zero-Slop Multi-Host Podcast & Voice Memo Studio
 
 Turn any repository, git history, active swarm wave, or custom topic into a crisp, zero-slop multi-host podcast or solo voice memo — powered by the modular 6-stage `podcast-studio` SmartScript and local (`$0` Kokoro-82M / OS voice) or cloud (Gemini 3.8 Multi-Speaker, OpenAI, ElevenLabs) TTS.
 
-## 1. First-Run Mini-Onboarding & Durable Preferences
+## 1. Context Inspection, Emergent Interview & Durable Preferences
+
+> **Zero Static Menus Rule:** Never dump a fixed multi-round questionnaire. Inspect the live repository, recent commits, active `.ops/` waves, and available TTS engines first, then ask only the high-signal questions that matter for this episode.
 
 1. **Check saved preferences & parse natural-language overrides:**
    ```bash
    fractalpus skill-config get podcast --repo-root . --json
    fractalpus skill-config parse-nl podcast --prompt "<user text>" --repo-root . --json
    ```
-   *(If the CLI is older or uninitialized, fall back gracefully to asking the user directly.)*
+   *(If the CLI is older or uninitialized, fall back gracefully to the emergent interview.)*
 
-2. **Interactive mini-onboarding via native Antigravity `ask_question` UI:**
-   - Trigger when `onboarded == false`, when the user runs bare `/podcast` with no durable config yet, or when the user asks to `"configure"` / `"change settings"`.
-   - Fetch the tailored onboarding plan (automatically skipping any knob the user already specified in their prompt):
-     ```bash
-     fractalpus skill-config onboard-plan podcast --prompt "<user text>" --repo-root . --json
-     ```
-   - Present **2–3 crisp rounds** using Antigravity's native **`ask_question`** multiple-choice UI (recommended option first; users can always pick Antigravity's built-in `"Other"` write-in option for custom hosts, lengths, or topics):
-     - **Round 1 — Format, Scope & Length:**
-       - **Host format & count:** `(Recommended) 2-host banter duo (Maya & Leo)` | `Solo voice memo (1 host)` | `3-host panel (strategist + skeptic + builder)` | `4-host deep roundtable`
-       - **Episode length:** `(Recommended) Commute (10–15 min)` | `Quick voice memo (3–5 min)` | `Deep dive (25–45 min)` | `Full marathon (45–60 min)`
-       - **Episode scope:** `(Recommended) Recent commits, PRs & what changed` | `Whole repo walkthrough & architecture` | `Latest swarm wave / active work recap` | `Specific files, issue, or custom topic`
-     - **Round 2 — Tone, Depth & Audio Engine:**
-       - **Tone & vibe:** `(Recommended) Sharp engineering banter` | `Crisp executive briefing` | `Skeptical deep-dive` | `Brutal honesty roast` | `Calm late-night walk`
-       - **Technical depth:** `(Recommended) Staff engineer` | `Founder / high-level (zero code jargon)` | `Deep systems / internals` | `Mixed (plain intro -> deep dive)`
-       - **Audio / TTS engine:** `(Recommended) Auto-detect best local or cloud TTS` | `Local Kokoro-82M GPU/CPU ($0 local)` | `Cloud Gemini 3.8 Multi-Speaker TTS` | `Cloud OpenAI or ElevenLabs TTS` | `Local OS voice ($0, zero setup)` | `Script & show notes only (no audio)`
-     - **Round 3 — Save Durable Defaults:**
-       - **Preference scope:** `(Recommended) Save as default for this repository (.ops/skill_prefs.json)` | `Save globally for all my repositories` | `Use once for this episode only`
+2. **Run the Emergent Adaptive Interview (`ask_question`):**
+   - Trigger when `onboarded == false`, when the user runs bare [podcast](slashCommand;podcast) with no durable config yet, when key episode choices are ambiguous, or when the user asks to `"configure"` / `"change settings"`.
+   - Use `fractalpus/skill_prefs/emergent_interview.py`:
+     1. Call `inspect_project_context` (alongside `fractalpus podcast probe-tts --json`) to ground options in actual recent commits, active swarm waves, repo topology, and live local/cloud TTS availability.
+     2. Call `generate_emergent_interview` with the inspected context and any parsed natural-language overrides so already-specified knobs are skipped and remaining choices (host count/format, episode length, scope, tone, technical depth, TTS engine, and preference scope) are tailored to what is actually present.
+     3. Call `render_ask_question_payload` and present the crisp choices via native `ask_question` (users can always pick `"Other"` for custom hosts, lengths, or topics).
+     4. Call `build_parameterized_execution_spec` to lock the chosen episode parameters into an executable production spec.
    - Persist answers durably (unless "Use once" was chosen):
      ```bash
      fractalpus skill-config set podcast --scope repo --mark-onboarded --json-patch '<json>'
@@ -44,7 +37,7 @@ Turn any repository, git history, active swarm wave, or custom topic into a cris
 
 3. **Natural-language overrides & reconfiguration on repeat runs:**
    - Once onboarded, repeat runs use saved defaults immediately without nagging.
-   - One-off natural-language requests (e.g. `"/podcast 5-min solo voice memo on today's git log"` or `"/podcast 3 hosts, brutal honesty, 15-25 min, Gemini cloud TTS, cover this week's commits"`) apply cleanly for that episode only.
+   - One-off natural-language requests (e.g. `"[podcast](slashCommand;podcast) 5-min solo voice memo on today's git log"` or `"[podcast](slashCommand;podcast) 3 hosts, brutal honesty, 15-25 min, Gemini cloud TTS, cover this week's commits"`) apply cleanly for that episode only.
    - Saying `"make my default 3 hosts and Gemini TTS"` updates durable config via `fractalpus skill-config set podcast --scope repo --json-patch '<json>'`.
 
 ## 2. Inspect Available TTS Engines & Modular SmartScript
@@ -97,3 +90,11 @@ fractalpus podcast produce --topic "<topic>" --out-dir .ops/podcasts/<slug> --re
 When production completes, present:
 - Direct clickable links to the rendered audio file (`.wav` / `.mp3`), `episode_script.md`, and `show_notes.md`.
 - An honest **TTS & QA provenance receipt** stating clearly whether audio was rendered locally at `$0` (Kokoro-82M / OS voice), via a paid cloud API (Gemini / OpenAI / ElevenLabs), or skipped (`--no-render`). Never claim audio was rendered or verified without a real file and QA receipt.
+
+## 1-Tap Contextual Handoffs
+Offer only the next steps relevant to the episode outcome using native auto-invoke syntax:
+- [smartscripts](slashCommand;smartscripts) — Inspect, customize, or compose reusable SmartScript stages like `podcast-studio`.
+- [setup-keys](slashCommand;setup-keys) — Configure cloud TTS API keys (Gemini, OpenAI, ElevenLabs) echo-free if needed.
+- [brainstorm](slashCommand;brainstorm) — Turn insights surfaced in the episode into a Box A+Z divergent ideation swarm.
+- [ship](slashCommand;ship) — Ship the underlying repo changes covered in the episode through verify -> PR -> merge.
+- [fractalpus-feedback](slashCommand;fractalpus-feedback) — Log local-only feedback on script quality, pacing, or TTS output.

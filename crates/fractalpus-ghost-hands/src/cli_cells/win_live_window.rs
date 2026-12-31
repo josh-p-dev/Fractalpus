@@ -55,7 +55,7 @@ pub(crate) struct OwnedDemoWindow {
 impl OwnedDemoWindow {
     pub(crate) fn create(initial_color: u32, title: &str) -> Result<Self, String> {
         let seq = CLASS_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let class_name = format!("FractalpusCulDemo_{}_{}", std::process::id(), seq);
+        let class_name = format!("FractalpusGhostHandsDemo_{}_{}", std::process::id(), seq);
         let class_name_w: Vec<u16> = class_name.encode_utf16().chain(Some(0)).collect();
         let title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
 
@@ -312,7 +312,7 @@ pub(crate) fn backend_kind_str(kind: CaptureBackendKind) -> &'static str {
 }
 
 pub(crate) fn capture_owned_demo_once(tile_index: &mut DirtyTileIndex) -> Result<(bool, usize), String> {
-    let win = OwnedDemoWindow::create(COLOR_BLUE, "Fractalpus CUL Probe Demo")?;
+    let win = OwnedDemoWindow::create(COLOR_BLUE, "Fractalpus Ghost Hands Probe Demo")?;
     let mut source = WinDxgiDuplicationSource::new_for_hwnd("owned-demo", win.hwnd_isize(), 1)
         .map_err(|e| e.to_string())?;
     let frame = source.capture_pixels().map_err(|e| e.to_string())?;

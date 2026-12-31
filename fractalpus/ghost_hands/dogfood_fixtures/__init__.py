@@ -22,7 +22,7 @@ _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     *,
     action: str,
     consumer_id: str,
@@ -64,7 +64,7 @@ def _emit_cul_decision_effect(
     try:
         return record_organ_activation(
             organ_id,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             provenance="live_execution",
@@ -134,9 +134,9 @@ def assert_safe_non_msix(exe_path: str) -> None:
     """Raise ValueError if exe_path is a banned MSIX stub or reparse point."""
     blocked, reason_code, reason = _classify_msix_or_reparse_stub(exe_path)
     if blocked:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="assert_safe_non_msix",
-            consumer_id="cul.dogfood_native_gui_consumer",
+            consumer_id="ghost_hands.dogfood_native_gui_consumer",
             activation_mechanism="dogfood_fixtures.assert_safe_non_msix",
             before="exe_unverified",
             after="blocked:msix_or_reparse",
@@ -148,9 +148,9 @@ def assert_safe_non_msix(exe_path: str) -> None:
             },
         )
         raise ValueError(reason)
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="assert_safe_non_msix",
-        consumer_id="cul.dogfood_native_gui_consumer",
+        consumer_id="ghost_hands.dogfood_native_gui_consumer",
         activation_mechanism="dogfood_fixtures.assert_safe_non_msix",
         before="exe_unverified",
         after="allowed:non_msix",
@@ -195,9 +195,9 @@ FIXTURE_SPECS: dict[str, dict[str, Any]] = {
 def resolve_fixture_contract(name: str, *, mode: str = "dual") -> dict[str, Any]:
     """Resolve and enrich the named dogfood fixture contract using sibling builders."""
     if name not in FIXTURE_SPECS:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="resolve_fixture_contract",
-            consumer_id="cul.dogfood_native_gui_consumer",
+            consumer_id="ghost_hands.dogfood_native_gui_consumer",
             activation_mechanism="dogfood_fixtures.resolve_fixture_contract",
             before=f"fixture_name:{name}:unresolved",
             after="rejected:unknown_fixture",
@@ -214,9 +214,9 @@ def resolve_fixture_contract(name: str, *, mode: str = "dual") -> dict[str, Any]
         try:
             contract["modal_bleed_spec"] = build_modal_bleed_spec(mode=mode)
         except ValueError:
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="resolve_fixture_contract",
-                consumer_id="cul.dogfood_native_gui_consumer",
+                consumer_id="ghost_hands.dogfood_native_gui_consumer",
                 activation_mechanism="dogfood_fixtures.resolve_fixture_contract",
                 before=f"fixture_name:{name}:unresolved",
                 after="rejected:invalid_mode",
@@ -234,9 +234,9 @@ def resolve_fixture_contract(name: str, *, mode: str = "dual") -> dict[str, Any]
         contract["oracle_probe_hit"] = hit_test_target(DEFAULT_TARGETS, cx, cy)
         contract["canvas_targets"] = copy.deepcopy(DEFAULT_TARGETS)
 
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="resolve_fixture_contract",
-        consumer_id="cul.dogfood_native_gui_consumer",
+        consumer_id="ghost_hands.dogfood_native_gui_consumer",
         activation_mechanism="dogfood_fixtures.resolve_fixture_contract",
         before=f"fixture_name:{name}:unresolved",
         after=f"fixture_contract:{name}:resolved",
@@ -271,9 +271,9 @@ def _extract_mode_arg(extra_args: list[str] | None) -> str:
 def launch_fixture_command(name: str, extra_args: list[str] | None = None) -> list[str]:
     """Validate and return the argv list to launch the named dogfood fixture."""
     if name not in FIXTURE_SPECS:
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="launch_fixture_command",
-            consumer_id="cul.dogfood_native_gui_consumer",
+            consumer_id="ghost_hands.dogfood_native_gui_consumer",
             activation_mechanism="dogfood_fixtures.launch_fixture_command",
             before=f"fixture_name:{name}:unlaunched",
             after="rejected:unknown_fixture",
@@ -289,9 +289,9 @@ def launch_fixture_command(name: str, extra_args: list[str] | None = None) -> li
         assert_safe_non_msix(exe)
     except ValueError:
         _blocked, reason_code, _msg = _classify_msix_or_reparse_stub(exe)
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="launch_fixture_command",
-            consumer_id="cul.dogfood_native_gui_consumer",
+            consumer_id="ghost_hands.dogfood_native_gui_consumer",
             activation_mechanism="dogfood_fixtures.launch_fixture_command",
             before=f"fixture_name:{name}:unlaunched",
             after="rejected:unsafe_exe",
@@ -311,9 +311,9 @@ def launch_fixture_command(name: str, extra_args: list[str] | None = None) -> li
         try:
             bleed_spec = build_modal_bleed_spec(mode=mode)
         except ValueError:
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="launch_fixture_command",
-                consumer_id="cul.dogfood_native_gui_consumer",
+                consumer_id="ghost_hands.dogfood_native_gui_consumer",
                 activation_mechanism="dogfood_fixtures.launch_fixture_command",
                 before=f"fixture_name:{name}:unlaunched",
                 after="rejected:invalid_mode",
@@ -329,9 +329,9 @@ def launch_fixture_command(name: str, extra_args: list[str] | None = None) -> li
     launch_detail: dict[str, Any] = {"fixture_name": name, "argc": len(cmd)}
     if bleed_mode is not None:
         launch_detail["mode"] = bleed_mode
-    _emit_cul_decision_effect(
+    _emit_ghost_hands_decision_effect(
         action="launch_fixture_command",
-        consumer_id="cul.dogfood_native_gui_consumer",
+        consumer_id="ghost_hands.dogfood_native_gui_consumer",
         activation_mechanism="dogfood_fixtures.launch_fixture_command",
         before=f"fixture_name:{name}:unlaunched",
         after=f"argv:{len(cmd)}_tokens",

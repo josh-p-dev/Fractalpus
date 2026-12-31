@@ -654,7 +654,7 @@ def _emit_gta1_decision_effect(
         "schema_version": "DecisionContractV1",
         "producer_id": ORGAN_ID,
         "identified_consumer": consumer_id,
-        "activation_mechanism": f"fractalpus/cul/gta1_grounding_judge.py:{action}",
+        "activation_mechanism": f"fractalpus/ghost_hands/gta1_grounding_judge.py:{action}",
         "default_on": True,
     }
     effect = {
@@ -676,7 +676,7 @@ def _emit_gta1_decision_effect(
         eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
         record_organ_activation(
             ORGAN_ID,
-            phase=f"cul:{action}",
+            phase=f"ghost_hands:{action}",
             invoked=True,
             effective=bool(effective),
             latency_ms=float(latency_ms),
@@ -716,7 +716,7 @@ def _default_hosted_jev_transport(
         base_url=endpoint,
         assets=assets or {},
         enable_images=bool(assets),
-        caller_scope="cul.gta1_grounding_judge",
+        caller_scope="ghost_hands.gta1_grounding_judge",
         capture_provenance=capture_provenance,
     )
     ans = getattr(decision, "answer", None)
@@ -817,7 +817,7 @@ def _hold_result(
 ) -> Gta1JudgeResult:
     contract, effect = _emit_gta1_decision_effect(
         action="judge_candidates_gta1",
-        consumer_id="cul.grounding_cascade.gta1_consumer",
+        consumer_id="ghost_hands.grounding_cascade.gta1_consumer",
         before="candidates_unjudged",
         after=f"hold:{reason}",
         receipt_id=jev_call_id or f"gta1:hold:{reason}",
@@ -1163,7 +1163,7 @@ def judge_candidates_gta1(
     effective = outcome == OUTCOME_ACT
     contract, effect = _emit_gta1_decision_effect(
         action="judge_candidates_gta1",
-        consumer_id="cul.grounding_cascade.gta1_consumer",
+        consumer_id="ghost_hands.grounding_cascade.gta1_consumer",
         before=f"candidates:{len(top_k_candidates)}",
         after=f"{outcome}:{selected_id or 'none'}",
         receipt_id=call_id,

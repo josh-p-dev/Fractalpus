@@ -22,26 +22,26 @@ from fractalpus.commands import CommandSpec, register_command
 from fractalpus.commands._shared import get_cli_module
 
 # ---------------------------------------------------------------------------
-# CUL constants
+# Ghost Hands constants
 # ---------------------------------------------------------------------------
 
-_CUL_BUILD_HINT = (
+_GH_BUILD_HINT = (
     "cargo build --manifest-path crates/fractalpus-ghost-hands/Cargo.toml "
     "--release --features windows_live --bin ghost-hands-cli"
 )
-_CUL_TELEMETRY_COMMANDS = frozenset({"operator", "capture", "probe", "topology"})
-_CUL_KILL_SWITCH_GATED_COMMANDS = frozenset({"operator", "capture", "probe", "topology"})
-_CUL_LIVE_COMMANDS = frozenset({"operator", "capture", "probe", "topology"})
-_CUL_KILL_SWITCH_ENV_VAR = "FRACTALPUS_CUL_KILL_SWITCH"
-_CUL_KILL_SWITCH_TRUE_VALUES = frozenset({"1", "true", "TRUE"})
-_CUL_CULD_ADDR_ENV_VAR = "FRACTALPUS_CULD_ADDR"
+_GH_TELEMETRY_COMMANDS = frozenset({"operator", "capture", "probe", "topology"})
+_GH_KILL_SWITCH_GATED_COMMANDS = frozenset({"operator", "capture", "probe", "topology"})
+_GH_LIVE_COMMANDS = frozenset({"operator", "capture", "probe", "topology"})
+_GH_KILL_SWITCH_ENV_VAR = "FRACTALPUS_GHOST_HANDS_KILL_SWITCH"
+_GH_KILL_SWITCH_TRUE_VALUES = frozenset({"1", "true", "TRUE"})
+_GH_DAEMON_ADDR_ENV_VAR = "FRACTALPUS_GHOST_HANDS_DAEMON_ADDR"
 
 
 # ---------------------------------------------------------------------------
-# CUL helpers
+# Ghost Hands helpers
 # ---------------------------------------------------------------------------
 
-def _cul_discover_repo_root(start: Path) -> Path:
+def _gh_discover_repo_root(start: Path) -> Path:
     cli = get_cli_module()
     plugin_root = cli.find_plugin_root()
     config_loader = cli._load_script_module("config_loader", plugin_root=plugin_root)
@@ -60,20 +60,20 @@ def _cul_discover_repo_root(start: Path) -> Path:
     return start
 
 
-def _cul_is_kill_switch_engaged(ks_path: Path) -> bool:
-    for env_key in ("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", _CUL_KILL_SWITCH_ENV_VAR):
-        if os.environ.get(env_key, "") in _CUL_KILL_SWITCH_TRUE_VALUES:
+def _gh_is_kill_switch_engaged(ks_path: Path) -> bool:
+    for env_key in ("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", _GH_KILL_SWITCH_ENV_VAR):
+        if os.environ.get(env_key, "") in _GH_KILL_SWITCH_TRUE_VALUES:
             return True
     if ks_path.exists():
         return True
     if ks_path.name == "ghost_hands_kill_switch":
-        legacy = ks_path.with_name("cul_kill_switch")
+        legacy = ks_path.with_name("ghost_hands_kill_switch")
         if legacy.exists():
             return True
     return False
 
 
-def _cul_parse_hwnd_int(raw: str) -> int | None:
+def _gh_parse_hwnd_int(raw: str) -> int | None:
     s = raw.strip().lower()
     try:
         if s.startswith("0x"):
@@ -83,13 +83,13 @@ def _cul_parse_hwnd_int(raw: str) -> int | None:
         return None
 
 
-def _cul_hwnd_is_allowlisted(raw_hwnd: str, allowlist: list[str]) -> bool:
+def _gh_hwnd_is_allowlisted(raw_hwnd: str, allowlist: list[str]) -> bool:
     norm = raw_hwnd.strip().lower()
     if not norm:
         return False
     if norm == "owned-demo":
         return True
-    norm_int = _cul_parse_hwnd_int(norm)
+    norm_int = _gh_parse_hwnd_int(norm)
     for entry in allowlist:
         cand = str(entry).strip().lower()
         if not cand:
@@ -97,13 +97,13 @@ def _cul_hwnd_is_allowlisted(raw_hwnd: str, allowlist: list[str]) -> bool:
         if cand == norm:
             return True
         if norm_int is not None:
-            cand_int = _cul_parse_hwnd_int(cand)
+            cand_int = _gh_parse_hwnd_int(cand)
             if cand_int is not None and cand_int == norm_int:
                 return True
     return False
 
 
-def _cul_get_caller_tier() -> str | None:
+def _gh_get_caller_tier() -> str | None:
     for env_key in ("FRACTALPUS_LEVEL", "PCP_LEVEL"):
         val = os.environ.get(env_key, "").strip().upper()
         if val:
@@ -111,12 +111,12 @@ def _cul_get_caller_tier() -> str | None:
     return None
 
 
-def _cul_check_authorization(
+def _gh_check_authorization(
     args: argparse.Namespace,
     ctx: dict[str, Any],
     command: str,
 ) -> str | None:
-    if command not in _CUL_LIVE_COMMANDS:
+    if command not in _GH_LIVE_COMMANDS:
         return None
     if not ctx.get("enabled", False):
         return "ghost_hands_disabled"
@@ -124,7 +124,7 @@ def _cul_check_authorization(
     allowed_tiers = [str(t).strip().upper() for t in ctx.get("allowed_tiers", []) if str(t).strip()]
     if not allowed_tiers:
         return "tier_not_allowed"
-    caller_tier = _cul_get_caller_tier()
+    caller_tier = _gh_get_caller_tier()
     if caller_tier is not None and caller_tier not in allowed_tiers:
         return "tier_not_allowed"
 
@@ -133,42 +133,42 @@ def _cul_check_authorization(
 
     if command == "capture":
         target = str(raw_hwnd if raw_hwnd is not None else "owned-demo")
-        if not _cul_hwnd_is_allowlisted(target, hwnd_allowlist):
+        if not _gh_hwnd_is_allowlisted(target, hwnd_allowlist):
             return "target_not_allowlisted"
     elif command == "operator":
         owned_demo = bool(getattr(args, "owned_window_demo", False))
         if raw_hwnd is not None:
-            if not _cul_hwnd_is_allowlisted(str(raw_hwnd), hwnd_allowlist):
+            if not _gh_hwnd_is_allowlisted(str(raw_hwnd), hwnd_allowlist):
                 return "target_not_allowlisted"
         elif not owned_demo:
             return "target_not_allowlisted"
     elif command == "probe":
-        if raw_hwnd is not None and not _cul_hwnd_is_allowlisted(str(raw_hwnd), hwnd_allowlist):
+        if raw_hwnd is not None and not _gh_hwnd_is_allowlisted(str(raw_hwnd), hwnd_allowlist):
             return "target_not_allowlisted"
 
     return None
 
 
-def _cul_utc_now_iso() -> str:
+def _gh_utc_now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _cul_resolve_path(raw: str, repo_root: Path) -> Path:
+def _gh_resolve_path(raw: str, repo_root: Path) -> Path:
     p = Path(raw).expanduser()
     if p.is_absolute():
         return p
     return repo_root / p
 
 
-def _cul_load_context(args: argparse.Namespace) -> dict[str, Any]:
+def _gh_load_context(args: argparse.Namespace) -> dict[str, Any]:
     cli = get_cli_module()
-    raw_repo = getattr(args, "cul_repo_root", None)
+    raw_repo = getattr(args, "gh_repo_root", None)
     repo_root = (
         Path(raw_repo).expanduser().resolve()
         if raw_repo
-        else _cul_discover_repo_root(Path.cwd().resolve())
+        else _gh_discover_repo_root(Path.cwd().resolve())
     )
-    raw_cfg = getattr(args, "cul_config", None)
+    raw_cfg = getattr(args, "gh_config", None)
     cfg_path = Path(raw_cfg).expanduser().resolve() if raw_cfg else None
 
     loaded = cli._try_load_config_module(repo_dir=repo_root, config_path=cfg_path)
@@ -179,7 +179,7 @@ def _cul_load_context(args: argparse.Namespace) -> dict[str, Any]:
     fallback_root = cli._FALLBACK_DEFAULT_CONFIG
     defaults = dict(
         fallback_root.get("ghost_hands")
-        or fallback_root.get("cul")
+        or fallback_root.get("ghost_hands")
         or {
             "enabled": True,
             "kill_switch_path": ".ops/ghost_hands_kill_switch",
@@ -190,60 +190,60 @@ def _cul_load_context(args: argparse.Namespace) -> dict[str, Any]:
             "outcomes_log_path": ".ops/ghost_hands_outcomes.jsonl",
         }
     )
-    raw_cul = (
+    raw_gh = (
         (
             (loaded.get("ghost_hands") if isinstance(loaded.get("ghost_hands"), dict) else None)
-            or (loaded.get("cul") if isinstance(loaded.get("cul"), dict) else None)
+            or (loaded.get("ghost_hands") if isinstance(loaded.get("ghost_hands"), dict) else None)
         )
         if isinstance(loaded, dict)
         else None
     )
-    cul_cfg = cli._deep_merge(defaults, raw_cul) if isinstance(raw_cul, dict) else defaults
+    gh_cfg = cli._deep_merge(defaults, raw_gh) if isinstance(raw_gh, dict) else defaults
 
-    ks_override = getattr(args, "cul_kill_switch_path", None)
-    ks_raw = str(ks_override) if ks_override else str(cul_cfg.get("kill_switch_path") or defaults["kill_switch_path"])
-    ks_path = _cul_resolve_path(ks_raw, repo_root)
+    ks_override = getattr(args, "ghost_hands_kill_switch_path", None)
+    ks_raw = str(ks_override) if ks_override else str(gh_cfg.get("kill_switch_path") or defaults["kill_switch_path"])
+    ks_path = _gh_resolve_path(ks_raw, repo_root)
 
-    ol_override = getattr(args, "cul_outcomes_log", None)
-    ol_raw = str(ol_override) if ol_override else str(cul_cfg.get("outcomes_log_path") or defaults["outcomes_log_path"])
-    ol_path = _cul_resolve_path(ol_raw, repo_root)
+    ol_override = getattr(args, "gh_outcomes_log", None)
+    ol_raw = str(ol_override) if ol_override else str(gh_cfg.get("outcomes_log_path") or defaults["outcomes_log_path"])
+    ol_path = _gh_resolve_path(ol_raw, repo_root)
 
-    allowed_tiers_raw = cul_cfg.get("allowed_tiers")
+    allowed_tiers_raw = gh_cfg.get("allowed_tiers")
     allowed_tiers = [str(x) for x in allowed_tiers_raw] if isinstance(allowed_tiers_raw, list) else list(defaults["allowed_tiers"])
-    hwnd_raw = cul_cfg.get("hwnd_allowlist")
+    hwnd_raw = gh_cfg.get("hwnd_allowlist")
     hwnd_allowlist = [str(x) for x in hwnd_raw] if isinstance(hwnd_raw, list) else []
-    proc_raw = cul_cfg.get("process_allowlist")
+    proc_raw = gh_cfg.get("process_allowlist")
     process_allowlist = [str(x) for x in proc_raw] if isinstance(proc_raw, list) else []
     try:
-        max_lease_ttl_sec = int(cul_cfg.get("max_lease_ttl_sec", defaults["max_lease_ttl_sec"]))
+        max_lease_ttl_sec = int(gh_cfg.get("max_lease_ttl_sec", defaults["max_lease_ttl_sec"]))
     except (TypeError, ValueError):
         max_lease_ttl_sec = int(defaults["max_lease_ttl_sec"])
 
-    raw_culd_addr = getattr(args, "cul_culd_addr", None)
-    if not raw_culd_addr:
-        raw_culd_addr = os.environ.get(_CUL_CULD_ADDR_ENV_VAR, "").strip() or None
+    raw_gh_daemon_addr = getattr(args, "gh_gh_daemon_addr", None)
+    if not raw_gh_daemon_addr:
+        raw_gh_daemon_addr = os.environ.get(_GH_DAEMON_ADDR_ENV_VAR, "").strip() or None
 
     return {
         "repo_root": repo_root,
-        "enabled": bool(cul_cfg.get("enabled", False)),
+        "enabled": bool(gh_cfg.get("enabled", False)),
         "allowed_tiers": allowed_tiers,
         "max_lease_ttl_sec": max_lease_ttl_sec,
         "hwnd_allowlist": hwnd_allowlist,
         "process_allowlist": process_allowlist,
         "kill_switch_path": ks_path,
         "outcomes_log_path": ol_path,
-        "as_json": bool(getattr(args, "cul_json", False)),
-        "culd_addr_raw": str(raw_culd_addr).strip() if raw_culd_addr else None,
+        "as_json": bool(getattr(args, "gh_json", False)),
+        "gh_daemon_addr_raw": str(raw_gh_daemon_addr).strip() if raw_gh_daemon_addr else None,
     }
 
 
-def _cul_resolve_binary(repo_root: Path) -> Path | None:
-    from fractalpus.ghost_hands.native_probe import resolve_cul_cli_binary
+def _gh_resolve_binary(repo_root: Path) -> Path | None:
+    from fractalpus.ghost_hands.native_probe import resolve_ghost_hands_cli_binary
 
-    return resolve_cul_cli_binary(repo_root=repo_root)
+    return resolve_ghost_hands_cli_binary(repo_root=repo_root)
 
 
-def _cul_parse_culd_addr(raw: str) -> tuple[str, int] | None:
+def _gh_parse_daemon_addr(raw: str) -> tuple[str, int] | None:
     """Parse ``host:port`` (including ``[ipv6]:port``) into ``(host, port)`` or ``None``."""
     text = str(raw or "").strip()
     if not text or ":" not in text:
@@ -263,14 +263,14 @@ def _cul_parse_culd_addr(raw: str) -> tuple[str, int] | None:
     return (host, port)
 
 
-def _cul_probe_culd(host: str, port: int, *, timeout: float = 0.5) -> dict[str, Any]:
-    """Probe ``culd`` via persistent loopback client (``PING`` + ``STATUS``)."""
+def _gh_probe_daemon(host: str, port: int, *, timeout: float = 0.5) -> dict[str, Any]:
+    """Probe ``gh_daemon`` via persistent loopback client (``PING`` + ``STATUS``)."""
     cli = get_cli_module()
     try:
-        mod = cli._import_fractalpus_module("ghost_hands.culd_client")
-        client_cls = getattr(mod, "CuldClient")
+        mod = cli._import_fractalpus_module("ghost_hands.gh_daemon_client")
+        client_cls = getattr(mod, "DaemonClient")
     except (ImportError, AttributeError):
-        from fractalpus.ghost_hands.culd_client import CuldClient as client_cls  # type: ignore[no-redef]
+        from fractalpus.ghost_hands.daemon_client import DaemonClient as client_cls  # type: ignore[no-redef]
     with client_cls(host=host, port=port, timeout=timeout) as client:
         client.ping()
         status = client.status()
@@ -281,14 +281,14 @@ def _cul_probe_culd(host: str, port: int, *, timeout: float = 0.5) -> dict[str, 
     }
 
 
-def _cul_append_outcome(outcomes_path: Path, record: dict[str, Any]) -> None:
+def _gh_append_outcome(outcomes_path: Path, record: dict[str, Any]) -> None:
     outcomes_path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, ensure_ascii=False) + "\n"
     with outcomes_path.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(line)
 
 
-def _cul_build_outcome_record(
+def _gh_build_outcome_record(
     command: str,
     payload: dict[str, Any],
     *,
@@ -301,7 +301,7 @@ def _cul_build_outcome_record(
         latency = float(raw_latency)
 
     record: dict[str, Any] = {
-        "timestamp_utc": str(payload.get("timestamp_utc") or _cul_utc_now_iso()),
+        "timestamp_utc": str(payload.get("timestamp_utc") or _gh_utc_now_iso()),
         "command": str(payload.get("command") or command),
         "backend": str(payload.get("backend") or "unknown"),
         "task_success": bool(payload.get("task_success") is True),
@@ -318,9 +318,9 @@ def _cul_build_outcome_record(
         "dirty_tiles_count",
         "ok",
         "exit_code",
-        "culd_keepalive",
-        "culd_fallback",
-        "culd_error",
+        "gh_daemon_keepalive",
+        "gh_daemon_fallback",
+        "gh_daemon_error",
     ):
         if key in payload:
             record[key] = payload[key]
@@ -329,7 +329,7 @@ def _cul_build_outcome_record(
     return record
 
 
-def _cul_parse_json_stdout(stdout_text: str) -> dict[str, Any] | None:
+def _gh_parse_json_stdout(stdout_text: str) -> dict[str, Any] | None:
     stripped = stdout_text.strip()
     if not stripped:
         return None
@@ -352,7 +352,7 @@ def _cul_parse_json_stdout(stdout_text: str) -> dict[str, Any] | None:
     return None
 
 
-def _cul_median(values: list[float]) -> float | None:
+def _gh_median(values: list[float]) -> float | None:
     if not values:
         return None
     ordered = sorted(values)
@@ -363,17 +363,17 @@ def _cul_median(values: list[float]) -> float | None:
     return (ordered[mid - 1] + ordered[mid]) / 2.0
 
 
-def cmd_cul_kill_switch(args: argparse.Namespace) -> int:
+def cmd_ghost_hands_kill_switch(args: argparse.Namespace) -> int:
     cli = get_cli_module()
-    ctx = _cul_load_context(args)
+    ctx = _gh_load_context(args)
     ks_path: Path = ctx["kill_switch_path"]
     action = str(args.action)
     if action == "engage":
         ks_path.parent.mkdir(parents=True, exist_ok=True)
-        cli._atomic_write_text(ks_path, _cul_utc_now_iso() + "\n")
+        cli._atomic_write_text(ks_path, _gh_utc_now_iso() + "\n")
     elif action == "clear":
         ks_path.unlink(missing_ok=True)
-    engaged = _cul_is_kill_switch_engaged(ks_path)
+    engaged = _gh_is_kill_switch_engaged(ks_path)
     payload = {
         "command": "kill-switch",
         "action": action,
@@ -385,8 +385,8 @@ def cmd_cul_kill_switch(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_cul_auth(args: argparse.Namespace) -> int:
-    ctx = _cul_load_context(args)
+def cmd_gh_auth(args: argparse.Namespace) -> int:
+    ctx = _gh_load_context(args)
     ks_path: Path = ctx["kill_switch_path"]
     payload = {
         "command": "auth",
@@ -397,7 +397,7 @@ def cmd_cul_auth(args: argparse.Namespace) -> int:
         "hwnd_allowlist": ctx["hwnd_allowlist"],
         "process_allowlist": ctx["process_allowlist"],
         "kill_switch_path": str(ks_path),
-        "kill_switch_engaged": _cul_is_kill_switch_engaged(ks_path),
+        "kill_switch_engaged": _gh_is_kill_switch_engaged(ks_path),
         "outcomes_log_path": str(ctx["outcomes_log_path"]),
     }
     if ctx["as_json"]:
@@ -410,8 +410,8 @@ def cmd_cul_auth(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_cul_replay(args: argparse.Namespace) -> int:
-    ctx = _cul_load_context(args)
+def cmd_gh_replay(args: argparse.Namespace) -> int:
+    ctx = _gh_load_context(args)
     ol_path: Path = ctx["outcomes_log_path"]
     limit = int(getattr(args, "limit", 20))
     records: list[dict[str, Any]] = []
@@ -443,7 +443,7 @@ def cmd_cul_replay(args: argparse.Namespace) -> int:
         for v in (r.get("action_latency_ms"),)
         if not isinstance(v, bool) and isinstance(v, (int, float))
     ]
-    med_lat = _cul_median(latencies)
+    med_lat = _gh_median(latencies)
     summary = {
         "count": count,
         "success_count": success_count,
@@ -479,7 +479,7 @@ def cmd_cul_replay(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cul_status_is_unhealthy(parsed: dict[str, Any]) -> bool:
+def _gh_status_is_unhealthy(parsed: dict[str, Any]) -> bool:
     return (
         parsed.get("ok") is False
         or parsed.get("kill_switch_engaged") is True
@@ -490,16 +490,16 @@ def _cul_status_is_unhealthy(parsed: dict[str, Any]) -> bool:
     )
 
 
-def _cul_run_native(args: argparse.Namespace, command: str) -> int:
+def _gh_run_native(args: argparse.Namespace, command: str) -> int:
     cli = get_cli_module()
     _subproc = getattr(cli, "subprocess", subprocess)
-    ctx = _cul_load_context(args)
+    ctx = _gh_load_context(args)
     ks_path: Path = ctx["kill_switch_path"]
     ol_path: Path = ctx["outcomes_log_path"]
     as_json: bool = ctx["as_json"]
 
-    # Kill-switch pre-check BEFORE locating or invoking cul_cli.
-    if command in _CUL_KILL_SWITCH_GATED_COMMANDS and _cul_is_kill_switch_engaged(ks_path):
+    # Kill-switch pre-check BEFORE locating or invoking gh_cli.
+    if command in _GH_KILL_SWITCH_GATED_COMMANDS and _gh_is_kill_switch_engaged(ks_path):
         receipt = {
             "command": command,
             "ok": False,
@@ -511,12 +511,12 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
             "abstained": True,
             "reason": "kill_switch_engaged",
         }
-        _cul_append_outcome(ol_path, _cul_build_outcome_record(command, receipt, exit_code=2))
+        _gh_append_outcome(ol_path, _gh_build_outcome_record(command, receipt, exit_code=2))
         print(json.dumps(receipt))
         return 2
 
-    # Authorization policy pre-check BEFORE locating or invoking cul_cli.
-    auth_reason = _cul_check_authorization(args, ctx, command)
+    # Authorization policy pre-check BEFORE locating or invoking gh_cli.
+    auth_reason = _gh_check_authorization(args, ctx, command)
     if auth_reason is not None:
         receipt = {
             "command": command,
@@ -529,49 +529,49 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
             "abstained": True,
             "reason": auth_reason,
         }
-        if command in _CUL_TELEMETRY_COMMANDS:
-            _cul_append_outcome(ol_path, _cul_build_outcome_record(command, receipt, exit_code=2))
+        if command in _GH_TELEMETRY_COMMANDS:
+            _gh_append_outcome(ol_path, _gh_build_outcome_record(command, receipt, exit_code=2))
         print(json.dumps(receipt))
         return 2
 
-    # Opt-in culd daemon keep-alive probe (runs ONLY after kill-switch + authorization pass).
-    culd_addr_raw: str | None = ctx.get("culd_addr_raw")
-    culd_meta: dict[str, Any] = {}
-    if culd_addr_raw:
-        parsed_addr = _cul_parse_culd_addr(culd_addr_raw)
+    # Opt-in gh_daemon daemon keep-alive probe (runs ONLY after kill-switch + authorization pass).
+    gh_daemon_addr_raw: str | None = ctx.get("gh_daemon_addr_raw")
+    gh_daemon_meta: dict[str, Any] = {}
+    if gh_daemon_addr_raw:
+        parsed_addr = _gh_parse_daemon_addr(gh_daemon_addr_raw)
         if parsed_addr is None:
-            culd_meta = {"culd_fallback": True, "culd_error": f"invalid_culd_addr:{culd_addr_raw}"}
+            gh_daemon_meta = {"gh_daemon_fallback": True, "gh_daemon_error": f"invalid_gh_daemon_addr:{gh_daemon_addr_raw}"}
         else:
             try:
-                probe = _cul_probe_culd(parsed_addr[0], parsed_addr[1])
+                probe = _gh_probe_daemon(parsed_addr[0], parsed_addr[1])
                 if command == "status":
-                    culd_meta = {"culd": probe}
-                elif command in _CUL_LIVE_COMMANDS:
-                    culd_meta = {"culd_keepalive": True, "culd_status": probe["status"]}
+                    gh_daemon_meta = {"gh_daemon": probe}
+                elif command in _GH_LIVE_COMMANDS:
+                    gh_daemon_meta = {"gh_daemon_keepalive": True, "gh_daemon_status": probe["status"]}
             except Exception as exc:
-                culd_meta = {"culd_fallback": True, "culd_error": str(exc)}
+                gh_daemon_meta = {"gh_daemon_fallback": True, "gh_daemon_error": str(exc)}
 
-    cul_bin = _cul_resolve_binary(ctx["repo_root"])
-    if cul_bin is None:
-        if command == "status" and culd_meta.get("culd", {}).get("connected") is True:
+    gh_bin = _gh_resolve_binary(ctx["repo_root"])
+    if gh_bin is None:
+        if command == "status" and gh_daemon_meta.get("gh_daemon", {}).get("connected") is True:
             receipt: dict[str, Any] = {
                 "command": command,
                 "ok": True,
-                "backend": "culd",
+                "backend": "gh_daemon",
                 "task_success": True,
                 "action_latency_ms": 0.0,
                 "dirty_rect_hit": False,
                 "preempted": False,
                 "abstained": False,
-                "reason": "cul_cli_not_found",
-                "build_hint": _CUL_BUILD_HINT,
+                "reason": "gh_cli_not_found",
+                "build_hint": _GH_BUILD_HINT,
             }
-            receipt.update(culd_meta)
+            receipt.update(gh_daemon_meta)
             if as_json:
                 print(json.dumps(receipt))
             else:
-                culd_info = culd_meta["culd"]
-                print(f"status: healthy (ghost-handsd connected at {culd_info['addr']}; ghost-hands-cli not found)")
+                gh_daemon_info = gh_daemon_meta["gh_daemon"]
+                print(f"status: healthy (ghost-handsd connected at {gh_daemon_info['addr']}; ghost-hands-cli not found)")
             return 0
         receipt = {
             "command": command,
@@ -582,17 +582,17 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
             "dirty_rect_hit": False,
             "preempted": False,
             "abstained": True,
-            "reason": "cul_cli_not_found",
-            "build_hint": _CUL_BUILD_HINT,
+            "reason": "gh_cli_not_found",
+            "build_hint": _GH_BUILD_HINT,
         }
-        if culd_meta:
-            receipt.update(culd_meta)
-        if command in _CUL_TELEMETRY_COMMANDS:
-            _cul_append_outcome(ol_path, _cul_build_outcome_record(command, receipt, exit_code=2))
+        if gh_daemon_meta:
+            receipt.update(gh_daemon_meta)
+        if command in _GH_TELEMETRY_COMMANDS:
+            _gh_append_outcome(ol_path, _gh_build_outcome_record(command, receipt, exit_code=2))
         if as_json:
             print(json.dumps(receipt))
         else:
-            print(f"error: ghost-hands-cli binary not found. Build with: {_CUL_BUILD_HINT}", file=sys.stderr)
+            print(f"error: ghost-hands-cli binary not found. Build with: {_GH_BUILD_HINT}", file=sys.stderr)
         return 2
 
     cmd_args: list[str]
@@ -624,7 +624,7 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
     else:
         raise ValueError(f"Unsupported Ghost Hands command: {command}")
 
-    argv = [sys.executable, str(cul_bin), *cmd_args] if cul_bin.suffix.lower() == ".py" else [str(cul_bin), *cmd_args]
+    argv = [sys.executable, str(gh_bin), *cmd_args] if gh_bin.suffix.lower() == ".py" else [str(gh_bin), *cmd_args]
 
     run_kwargs: dict[str, Any] = {
         "shell": False,
@@ -640,7 +640,7 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
     try:
         proc = _subproc.run(argv, **run_kwargs)
     except (OSError, _subproc.TimeoutExpired) as exc:
-        reason = "cul_cli_timeout" if isinstance(exc, _subproc.TimeoutExpired) else "cul_cli_exec_error"
+        reason = "gh_cli_timeout" if isinstance(exc, _subproc.TimeoutExpired) else "gh_cli_exec_error"
         receipt = {
             "command": command,
             "ok": False,
@@ -653,19 +653,19 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
             "reason": reason,
             "error": str(exc),
         }
-        if command in _CUL_TELEMETRY_COMMANDS:
-            _cul_append_outcome(ol_path, _cul_build_outcome_record(command, receipt, exit_code=2))
+        if command in _GH_TELEMETRY_COMMANDS:
+            _gh_append_outcome(ol_path, _gh_build_outcome_record(command, receipt, exit_code=2))
         print(json.dumps(receipt))
         return 2
 
     stdout_text = proc.stdout or ""
     if command == "status":
-        parsed = _cul_parse_json_stdout(stdout_text)
-        unhealthy = parsed is not None and _cul_status_is_unhealthy(parsed)
-        if culd_meta and parsed is not None:
-            parsed.update(culd_meta)
+        parsed = _gh_parse_json_stdout(stdout_text)
+        unhealthy = parsed is not None and _gh_status_is_unhealthy(parsed)
+        if gh_daemon_meta and parsed is not None:
+            parsed.update(gh_daemon_meta)
         if as_json:
-            if culd_meta and parsed is not None:
+            if gh_daemon_meta and parsed is not None:
                 print(json.dumps(parsed))
             elif stdout_text:
                 sys.stdout.write(stdout_text if stdout_text.endswith("\n") else stdout_text + "\n")
@@ -676,10 +676,10 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
             for key in ("available", "kill_switch_engaged", "enabled", "ready", "reason"):
                 if key in parsed and parsed[key] is not None and not isinstance(parsed[key], (dict, list)):
                     print(f"  {key}: {parsed[key]}")
-            if culd_meta.get("culd", {}).get("connected") is True:
-                print(f"  ghost_handsd: connected ({culd_meta['culd']['addr']})")
-            elif culd_meta.get("culd_fallback"):
-                print(f"  ghost_handsd: fallback ({culd_meta.get('culd_error', '')})")
+            if gh_daemon_meta.get("gh_daemon", {}).get("connected") is True:
+                print(f"  ghost_handsd: connected ({gh_daemon_meta['gh_daemon']['addr']})")
+            elif gh_daemon_meta.get("gh_daemon_fallback"):
+                print(f"  ghost_handsd: fallback ({gh_daemon_meta.get('gh_daemon_error', '')})")
         else:
             if stdout_text:
                 sys.stdout.write(stdout_text if stdout_text.endswith("\n") else stdout_text + "\n")
@@ -690,8 +690,8 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
         if unhealthy:
             return 1
         return 0
-    if command in _CUL_TELEMETRY_COMMANDS:
-        parsed = _cul_parse_json_stdout(stdout_text)
+    if command in _GH_TELEMETRY_COMMANDS:
+        parsed = _gh_parse_json_stdout(stdout_text)
         if parsed is None:
             receipt = {
                 "command": command,
@@ -702,20 +702,20 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
                 "dirty_rect_hit": False,
                 "preempted": False,
                 "abstained": True,
-                "reason": "cul_cli_invalid_json",
+                "reason": "gh_cli_invalid_json",
                 "exit_code": proc.returncode,
             }
-            if culd_meta:
-                receipt.update(culd_meta)
-            _cul_append_outcome(ol_path, _cul_build_outcome_record(command, receipt, exit_code=2))
+            if gh_daemon_meta:
+                receipt.update(gh_daemon_meta)
+            _gh_append_outcome(ol_path, _gh_build_outcome_record(command, receipt, exit_code=2))
             if proc.stderr:
                 sys.stderr.write(proc.stderr)
             print(json.dumps(receipt))
             return 2
-        if culd_meta:
-            parsed.update(culd_meta)
-        _cul_append_outcome(ol_path, _cul_build_outcome_record(command, parsed, exit_code=proc.returncode))
-        if culd_meta:
+        if gh_daemon_meta:
+            parsed.update(gh_daemon_meta)
+        _gh_append_outcome(ol_path, _gh_build_outcome_record(command, parsed, exit_code=proc.returncode))
+        if gh_daemon_meta:
             print(json.dumps(parsed))
         elif stdout_text:
             sys.stdout.write(stdout_text if stdout_text.endswith("\n") else stdout_text + "\n")
@@ -731,9 +731,6 @@ def _cul_run_native(args: argparse.Namespace, command: str) -> int:
 def _ghost_hands_organ_catalog() -> list[dict[str, Any]]:
     """Return availability catalog for extended Ghost Hands organ modules."""
     from fractalpus.ghost_hands.crucible_leaderboard import LeaderboardEntry
-    from fractalpus.ghost_hands.crucibles.creative_canvas_mission import (
-        ParallelChromeCDPMissionReceipt,
-    )
     from fractalpus.ghost_hands.crucibles.productivity_mission import (
         ProductivityMissionConfig,
     )
@@ -745,32 +742,27 @@ def _ghost_hands_organ_catalog() -> list[dict[str, Any]]:
     )
     from fractalpus.ghost_hands.hardware_seat_broker import SeatPlane
     from fractalpus.ghost_hands.optical_sieve import ContactSheetBuilder
-    from fractalpus.ghost_hands.parallel_asset_browser import AssetRequest
     from fractalpus.ghost_hands.selector_migrator import SelectorDriftFinding
     from fractalpus.ghost_hands.shared_world_state import SharedWorldStateFabric
     from fractalpus.ghost_hands.smartscript_compiler import (
         GhostHandsSmartScriptCompiler,
     )
     from fractalpus.ghost_hands.speculative_executor import ConflictDecision
-    from fractalpus.ghost_hands.studio_pipeline import PipelineCycleError
     from fractalpus.ghost_hands.tier_b_ux import TierBApprovalPrompt
     from fractalpus.ghost_hands.universal_apps import UniversalAppRegistry
     from fractalpus.ghost_hands.window_isolation_guard import WindowIsolationError
 
     symbols: tuple[tuple[str, Any], ...] = (
         ("crucible_leaderboard", LeaderboardEntry),
-        ("crucibles.creative_canvas_mission", ParallelChromeCDPMissionReceipt),
         ("crucibles.productivity_mission", ProductivityMissionConfig),
         ("crucibles.superlinear_100x_crucible", SuperlinearCrucibleConfig),
         ("crucibles.visual_drift_recovery", VisualDriftCrucibleReceipt),
         ("hardware_seat_broker", SeatPlane),
         ("optical_sieve", ContactSheetBuilder),
-        ("parallel_asset_browser", AssetRequest),
         ("selector_migrator", SelectorDriftFinding),
         ("shared_world_state", SharedWorldStateFabric),
         ("smartscript_compiler", GhostHandsSmartScriptCompiler),
         ("speculative_executor", ConflictDecision),
-        ("studio_pipeline", PipelineCycleError),
         ("tier_b_ux", TierBApprovalPrompt),
         ("universal_apps", UniversalAppRegistry),
         ("window_isolation_guard", WindowIsolationError),
@@ -785,27 +777,27 @@ def _ghost_hands_organ_catalog() -> list[dict[str, Any]]:
     ]
 
 
-def cmd_cul_status(args: argparse.Namespace) -> int:
-    return _cul_run_native(args, "status")
+def cmd_gh_status(args: argparse.Namespace) -> int:
+    return _gh_run_native(args, "status")
 
 
-def cmd_cul_topology(args: argparse.Namespace) -> int:
-    return _cul_run_native(args, "topology")
+def cmd_gh_topology(args: argparse.Namespace) -> int:
+    return _gh_run_native(args, "topology")
 
 
-def cmd_cul_capture(args: argparse.Namespace) -> int:
-    return _cul_run_native(args, "capture")
+def cmd_gh_capture(args: argparse.Namespace) -> int:
+    return _gh_run_native(args, "capture")
 
 
-def cmd_cul_probe(args: argparse.Namespace) -> int:
-    return _cul_run_native(args, "probe")
+def cmd_gh_probe(args: argparse.Namespace) -> int:
+    return _gh_run_native(args, "probe")
 
 
-def cmd_cul_operator(args: argparse.Namespace) -> int:
-    return _cul_run_native(args, "operator")
+def cmd_gh_operator(args: argparse.Namespace) -> int:
+    return _gh_run_native(args, "operator")
 
 
-def _cul_emit_error(command: str, exc: Exception, as_json: bool) -> int:
+def _gh_emit_error(command: str, exc: Exception, as_json: bool) -> int:
     if as_json:
         payload: dict[str, Any] = {
             "ok": False,
@@ -826,7 +818,7 @@ def _assert_kill_switch_clear(kill_switch_path: str | Path | None = None) -> Non
     """Fail-closed Ghost Hands kill-switch check (env var + sentinel file)."""
     from fractalpus.ghost_hands.errors import KillSwitchError
 
-    for env_key in ("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", "FRACTALPUS_CUL_KILL_SWITCH"):
+    for env_key in ("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", "FRACTALPUS_GHOST_HANDS_KILL_SWITCH"):
         env_val = os.environ.get(env_key, "").strip().lower()
         if env_val in {"1", "true", "yes", "on", "engaged"}:
             raise KillSwitchError(f"{env_key} is engaged")
@@ -834,14 +826,14 @@ def _assert_kill_switch_clear(kill_switch_path: str | Path | None = None) -> Non
     if kill_switch_path is not None:
         candidates.append(Path(kill_switch_path))
     candidates.append(Path(".ops/ghost_hands_kill_switch"))
-    candidates.append(Path(".ops/cul_kill_switch"))
+    candidates.append(Path(".ops/ghost_hands_kill_switch"))
     for path in candidates:
         if path.exists():
             raise KillSwitchError(f"Kill-switch sentinel file present: {path}")
 
 
-def cmd_cul_visual_qa(args: argparse.Namespace) -> int:
-    ctx = _cul_load_context(args)
+def cmd_gh_visual_qa(args: argparse.Namespace) -> int:
+    ctx = _gh_load_context(args)
     as_json = bool(ctx.get("as_json", False))
     trace_path = getattr(args, "trace_out", None) or ctx["outcomes_log_path"]
     vision_mode = getattr(args, "vision_mode", "jev-pyramid") or "jev-pyramid"
@@ -854,13 +846,13 @@ def cmd_cul_visual_qa(args: argparse.Namespace) -> int:
             out_path=getattr(args, "out", None),
             db_path=getattr(args, "db", None),
             trace_path=trace_path,
-            cul_bin=getattr(args, "cul_bin", None),
+            gh_bin=getattr(args, "gh_bin", None),
             vision_mode=vision_mode,
             kill_switch_path=ctx["kill_switch_path"],
             repo_root=ctx.get("repo_root"),
         )
     except Exception as exc:
-        return _cul_emit_error("visual-qa", exc, as_json)
+        return _gh_emit_error("visual-qa", exc, as_json)
 
     if as_json:
         print(json.dumps(result, indent=2, sort_keys=True))
@@ -876,20 +868,20 @@ def cmd_cul_visual_qa(args: argparse.Namespace) -> int:
     return 0 if bool(result.get("ok")) else 1
 
 
-def cmd_cul_find(args: argparse.Namespace) -> int:
-    ctx = _cul_load_context(args)
+def cmd_gh_find(args: argparse.Namespace) -> int:
+    ctx = _gh_load_context(args)
     as_json = bool(ctx.get("as_json", False))
     try:
         from fractalpus.ghost_hands.jev_vision_pyramid import JevVisualPyramid
     except Exception as exc:
-        return _cul_emit_error("find", exc, as_json)
+        return _gh_emit_error("find", exc, as_json)
 
     try:
         pyramid = JevVisualPyramid()
         result = pyramid.find_target(args.image, args.query)
         payload = result.to_dict() if hasattr(result, "to_dict") else vars(result)
     except Exception as exc:
-        return _cul_emit_error("find", exc, as_json)
+        return _gh_emit_error("find", exc, as_json)
 
     if as_json:
         print(json.dumps(payload, indent=2, sort_keys=True, default=str))
@@ -903,17 +895,17 @@ def cmd_cul_find(args: argparse.Namespace) -> int:
     return 0 if payload.get("found", payload.get("ok", True)) else 1
 
 
-def cmd_cul_index(args: argparse.Namespace) -> int:
-    ctx = _cul_load_context(args)
+def cmd_gh_index(args: argparse.Namespace) -> int:
+    ctx = _gh_load_context(args)
     as_json = bool(ctx.get("as_json", False))
     try:
         raise RuntimeError("Legacy element index engine was removed in v3; use `fractalpus.ghost_hands.element_store`.")
     except Exception as exc:
-        return _cul_emit_error("index", exc, as_json)
+        return _gh_emit_error("index", exc, as_json)
 
 
-def cmd_cul_pool(args: argparse.Namespace) -> int:
-    ctx = _cul_load_context(args)
+def cmd_gh_pool(args: argparse.Namespace) -> int:
+    ctx = _gh_load_context(args)
     as_json = bool(ctx.get("as_json", False))
     try:
         raw_tasks = str(args.tasks)
@@ -923,16 +915,16 @@ def cmd_cul_pool(args: argparse.Namespace) -> int:
         if not isinstance(tasks, list) or not all(isinstance(item, dict) for item in tasks):
             raise ValueError("--tasks must be a JSON array of objects (or path to a JSON file containing one).")
     except Exception as exc:
-        return _cul_emit_error("pool", exc, as_json)
+        return _gh_emit_error("pool", exc, as_json)
 
     try:
-        raise RuntimeError("Legacy pool batch runner was removed in v3; use `fractalpus.cul_pool`.")
+        raise RuntimeError("Legacy pool batch runner was removed in v3; use `fractalpus.ghost_hands_pool`.")
     except Exception as exc:
-        return _cul_emit_error("pool", exc, as_json)
+        return _gh_emit_error("pool", exc, as_json)
 
 
-def cmd_cul_dispatch(args: argparse.Namespace) -> int:
-    ctx = _cul_load_context(args)
+def cmd_gh_dispatch(args: argparse.Namespace) -> int:
+    ctx = _gh_load_context(args)
     as_json = bool(ctx.get("as_json", False))
     try:
         from fractalpus.ghost_hands.element_store import ElementStore
@@ -943,7 +935,7 @@ def cmd_cul_dispatch(args: argparse.Namespace) -> int:
             load_fixture_dispatcher,
         )
     except Exception as exc:
-        return _cul_emit_error("dispatch", exc, as_json)
+        return _gh_emit_error("dispatch", exc, as_json)
 
     store = None
     try:
@@ -974,7 +966,7 @@ def cmd_cul_dispatch(args: argparse.Namespace) -> int:
             unlabelled=bool(args.unlabelled),
         )
     except Exception as exc:
-        return _cul_emit_error("dispatch", exc, as_json)
+        return _gh_emit_error("dispatch", exc, as_json)
     finally:
         if store is not None:
             store.close()
@@ -992,16 +984,16 @@ def cmd_cul_dispatch(args: argparse.Namespace) -> int:
     return 0 if receipt.ok else 1
 
 
-def cmd_cul_hunt(args: argparse.Namespace) -> int:
-    ctx = _cul_load_context(args)
+def cmd_gh_hunt(args: argparse.Namespace) -> int:
+    ctx = _gh_load_context(args)
     as_json = bool(ctx.get("as_json", False))
     try:
         raise RuntimeError("Legacy visual hunt engine was removed in v3; use `fractalpus hands validate-trace`.")
     except Exception as exc:
-        return _cul_emit_error("hunt", exc, as_json)
+        return _gh_emit_error("hunt", exc, as_json)
 
 
-def cmd_cul_counterfactual(args: argparse.Namespace) -> int:
+def cmd_gh_counterfactual(args: argparse.Namespace) -> int:
     try:
         from fractalpus.ghost_hands.counterfactual_harness import main as counterfactual_main
     except Exception as exc:
@@ -1017,7 +1009,7 @@ def cmd_cul_counterfactual(args: argparse.Namespace) -> int:
     return int(counterfactual_main(argv))
 
 
-def cmd_cul_ab_diff(args: argparse.Namespace) -> int:
+def cmd_gh_ab_diff(args: argparse.Namespace) -> int:
     try:
         from fractalpus.ghost_hands.ab_diff_runner import main as ab_diff_main
     except Exception as exc:
@@ -1042,7 +1034,7 @@ def cmd_cul_ab_diff(args: argparse.Namespace) -> int:
     return int(ab_diff_main(argv))
 
 
-def cmd_cul_validate_trace(args: argparse.Namespace) -> int:
+def cmd_gh_validate_trace(args: argparse.Namespace) -> int:
     from fractalpus.ghost_hands.trace_validator import serialize_trace_v1, validate_trace_v1
 
     path = Path(args.trace_path)
@@ -1064,17 +1056,17 @@ def cmd_cul_validate_trace(args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
-def cmd_cul_scout(args: argparse.Namespace) -> int:
+def cmd_gh_scout(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     return cli._dispatch_script_main(
         "ghost_hands_research_scout",
-        list(getattr(args, "cul_extra_args", []) or []),
+        list(getattr(args, "gh_extra_args", []) or []),
         prog_label="fractalpus hands scout",
         pass_argv=True,
     )
 
 
-def cmd_cul_defect(args: argparse.Namespace) -> int:
+def cmd_gh_defect(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     dt_mod = cli._import_fractalpus_module("ghost_hands.defect_ticket")
     payload = {
@@ -1088,7 +1080,7 @@ def cmd_cul_defect(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_cul_visual_gate(args: argparse.Namespace) -> int:
+def cmd_gh_visual_gate(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     vg_mod = cli._import_fractalpus_module("ghost_hands.visual_pr_gate")
     payload = {
@@ -1101,7 +1093,7 @@ def cmd_cul_visual_gate(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_cul_cdp(args: argparse.Namespace) -> int:
+def cmd_gh_cdp(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     cdp_mod = cli._import_fractalpus_module("ghost_hands.cdp_channel")
     payload = {
@@ -1114,7 +1106,7 @@ def cmd_cul_cdp(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_cul_modality(args: argparse.Namespace) -> int:
+def cmd_gh_modality(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     mr_mod = cli._import_fractalpus_module("modality_router")
     payload = {
@@ -1127,7 +1119,7 @@ def cmd_cul_modality(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_cul_review_ux(args: argparse.Namespace) -> int:
+def cmd_gh_review_ux(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     vg_mod = cli._import_fractalpus_module("ghost_hands.visual_pr_gate")
     dt_mod = cli._import_fractalpus_module("ghost_hands.defect_ticket")
@@ -1153,7 +1145,7 @@ def cmd_cul_review_ux(args: argparse.Namespace) -> int:
     return 0
 
 
-def _emit_cul_frame_io_error(
+def _emit_gh_frame_io_error(
     args: argparse.Namespace,
     cmd_name: str,
     path: str | Path,
@@ -1172,7 +1164,7 @@ def _emit_cul_frame_io_error(
     return 1
 
 
-def cmd_cul_check_frames(args: argparse.Namespace) -> int:
+def cmd_gh_check_frames(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     jvp_mod = cli._import_fractalpus_module("ghost_hands.jev_vision_pyramid")
     prev_path = getattr(args, "prev", None)
@@ -1181,7 +1173,7 @@ def cmd_cul_check_frames(args: argparse.Namespace) -> int:
     if prev_path and curr_path:
         for candidate in (prev_path, curr_path):
             if not Path(candidate).is_file():
-                return _emit_cul_frame_io_error(
+                return _emit_gh_frame_io_error(
                     args,
                     "check-frames",
                     candidate,
@@ -1194,7 +1186,7 @@ def cmd_cul_check_frames(args: argparse.Namespace) -> int:
                 dhash_max_hamming=threshold,
             )
         except OSError as exc:
-            return _emit_cul_frame_io_error(args, "check-frames", prev_path, exc)
+            return _emit_gh_frame_io_error(args, "check-frames", prev_path, exc)
         payload: dict[str, Any] = {
             "ok": True,
             "short_circuit": short_circuit,
@@ -1214,7 +1206,7 @@ def cmd_cul_check_frames(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_cul_compare(args: argparse.Namespace) -> int:
+def cmd_gh_compare(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     jvp_mod = cli._import_fractalpus_module("ghost_hands.jev_vision_pyramid")
     frame_a = getattr(args, "frame_a", None)
@@ -1223,7 +1215,7 @@ def cmd_cul_compare(args: argparse.Namespace) -> int:
     if frame_a and frame_b:
         for candidate in (frame_a, frame_b):
             if not Path(candidate).is_file():
-                return _emit_cul_frame_io_error(
+                return _emit_gh_frame_io_error(
                     args,
                     "compare",
                     candidate,
@@ -1239,7 +1231,7 @@ def cmd_cul_compare(args: argparse.Namespace) -> int:
                 dhash_max_hamming=threshold,
             )
         except OSError as exc:
-            return _emit_cul_frame_io_error(args, "compare", frame_a, exc)
+            return _emit_gh_frame_io_error(args, "compare", frame_a, exc)
         payload: dict[str, Any] = {
             "ok": True,
             "frame_a": str(frame_a),
@@ -1262,7 +1254,7 @@ def cmd_cul_compare(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_cul_digest(args: argparse.Namespace) -> int:
+def cmd_gh_digest(args: argparse.Namespace) -> int:
     cli = get_cli_module()
     tv_mod = cli._import_fractalpus_module("ghost_hands.trace_validator")
     dt_mod = cli._import_fractalpus_module("ghost_hands.defect_ticket")
@@ -1295,21 +1287,21 @@ def cmd_cul_digest(args: argparse.Namespace) -> int:
 # Ghost Hands passthrough & parser registration
 # ---------------------------------------------------------------------------
 
-_CUL_PASSTHROUGH_DISPATCH = {
-    "scout": cmd_cul_scout,
+_GH_PASSTHROUGH_DISPATCH = {
+    "scout": cmd_gh_scout,
 }
 
 
-def dispatch_cul_passthrough(argv: list[str]) -> int | None:
+def dispatch_gh_passthrough(argv: list[str]) -> int | None:
     """Dispatch Ghost Hands passthrough subcommands (``scout``).
 
     Accepts either ``["hands", "<subcmd>", ...]`` or ``["ghost-hands", "<subcmd>", ...]`` or ``["<subcmd>", ...]`` and
     returns the integer exit code when handled, or ``None`` otherwise.
     """
-    if len(argv) >= 2 and argv[0] in ("hands", "ghost-hands") and argv[1] in _CUL_PASSTHROUGH_DISPATCH:
-        return int(_CUL_PASSTHROUGH_DISPATCH[argv[1]](argparse.Namespace(cul_extra_args=list(argv[2:]))))
-    if len(argv) >= 1 and argv[0] in _CUL_PASSTHROUGH_DISPATCH:
-        return int(_CUL_PASSTHROUGH_DISPATCH[argv[0]](argparse.Namespace(cul_extra_args=list(argv[1:]))))
+    if len(argv) >= 2 and argv[0] in ("hands", "ghost-hands") and argv[1] in _GH_PASSTHROUGH_DISPATCH:
+        return int(_GH_PASSTHROUGH_DISPATCH[argv[1]](argparse.Namespace(gh_extra_args=list(argv[2:]))))
+    if len(argv) >= 1 and argv[0] in _GH_PASSTHROUGH_DISPATCH:
+        return int(_GH_PASSTHROUGH_DISPATCH[argv[0]](argparse.Namespace(gh_extra_args=list(argv[1:]))))
     return None
 
 
@@ -1318,28 +1310,28 @@ def register_extended_hands_parser(
     *,
     command_name: str = "hands",
 ) -> argparse.ArgumentParser:
-    def _add_cul_common_args(
+    def _add_gh_common_args(
         target: argparse.ArgumentParser,
         *,
         suppress_defaults: bool,
         include_path_alias: bool = False,
     ) -> None:
         dflt = argparse.SUPPRESS if suppress_defaults else None
-        target.add_argument("--repo-root", dest="cul_repo_root", default=dflt, help="Repository root for resolving config and relative paths.")
-        target.add_argument("--config", dest="cul_config", default=dflt, help="Explicit config JSON path.")
-        target.add_argument("--json", dest="cul_json", action="store_true", default=dflt, help="Output JSON.")
+        target.add_argument("--repo-root", dest="gh_repo_root", default=dflt, help="Repository root for resolving config and relative paths.")
+        target.add_argument("--config", dest="gh_config", default=dflt, help="Explicit config JSON path.")
+        target.add_argument("--json", dest="gh_json", action="store_true", default=dflt, help="Output JSON.")
         if include_path_alias:
-            target.add_argument("--kill-switch-path", "--path", dest="cul_kill_switch_path", default=dflt, help="Override kill-switch sentinel path.")
+            target.add_argument("--kill-switch-path", "--path", dest="ghost_hands_kill_switch_path", default=dflt, help="Override kill-switch sentinel path.")
         else:
-            target.add_argument("--kill-switch-path", dest="cul_kill_switch_path", default=dflt, help="Override kill-switch sentinel path.")
-        target.add_argument("--outcomes-log", dest="cul_outcomes_log", default=dflt, help="Override Ghost Hands outcomes JSONL log path.")
-        target.add_argument("--culd-addr", dest="cul_culd_addr", default=dflt, help="Optional ghost-handsd daemon loopback address (host:port) for keep-alive probing (env: FRACTALPUS_CULD_ADDR).")
+            target.add_argument("--kill-switch-path", dest="ghost_hands_kill_switch_path", default=dflt, help="Override kill-switch sentinel path.")
+        target.add_argument("--outcomes-log", dest="gh_outcomes_log", default=dflt, help="Override Ghost Hands outcomes JSONL log path.")
+        target.add_argument("--gh_daemon-addr", dest="gh_gh_daemon_addr", default=dflt, help="Optional ghost-handsd daemon loopback address (host:port) for keep-alive probing (env: FRACTALPUS_GHOST_HANDS_DAEMON_ADDR).")
 
-    p_cul = sub.add_parser(command_name, help="Desktop/window Ghost Hands operator, capture, probe, topology, replay, auth, and kill-switch.")
-    _add_cul_common_args(p_cul, suppress_defaults=False)
-    cul_sub = p_cul.add_subparsers(dest="cul_command", required=True)
+    p_gh = sub.add_parser(command_name, help="Desktop/window Ghost Hands operator, capture, probe, topology, replay, auth, and kill-switch.")
+    _add_gh_common_args(p_gh, suppress_defaults=False)
+    gh_sub = p_gh.add_subparsers(dest="gh_command", required=True)
 
-    p_cul_status = cul_sub.add_parser(
+    p_gh_status = gh_sub.add_parser(
         "status",
         help="Query ghost-hands-cli backend and kill-switch status.",
         description="Query ghost-hands-cli backend and kill-switch status (read-only inspection).",
@@ -1352,276 +1344,276 @@ def register_extended_hands_parser(
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    _add_cul_common_args(p_cul_status, suppress_defaults=True)
-    p_cul_status.set_defaults(func=cmd_cul_status)
+    _add_gh_common_args(p_gh_status, suppress_defaults=True)
+    p_gh_status.set_defaults(func=cmd_gh_status)
 
-    p_cul_topology = cul_sub.add_parser("topology", help="Inspect Ghost Hands window/display topology.")
-    _add_cul_common_args(p_cul_topology, suppress_defaults=True)
-    p_cul_topology.set_defaults(func=cmd_cul_topology)
+    p_gh_topology = gh_sub.add_parser("topology", help="Inspect Ghost Hands window/display topology.")
+    _add_gh_common_args(p_gh_topology, suppress_defaults=True)
+    p_gh_topology.set_defaults(func=cmd_gh_topology)
 
-    p_cul_capture = cul_sub.add_parser("capture", help="Capture a target window via ghost-hands-cli (gated by kill-switch).")
-    _add_cul_common_args(p_cul_capture, suppress_defaults=True)
-    p_cul_capture.add_argument("--hwnd", default="owned-demo", help="Target window handle or alias (default: owned-demo).")
-    p_cul_capture.set_defaults(func=cmd_cul_capture)
+    p_gh_capture = gh_sub.add_parser("capture", help="Capture a target window via ghost-hands-cli (gated by kill-switch).")
+    _add_gh_common_args(p_gh_capture, suppress_defaults=True)
+    p_gh_capture.add_argument("--hwnd", default="owned-demo", help="Target window handle or alias (default: owned-demo).")
+    p_gh_capture.set_defaults(func=cmd_gh_capture)
 
-    p_cul_probe = cul_sub.add_parser("probe", help="Probe text/UI state via ghost-hands-cli.")
-    _add_cul_common_args(p_cul_probe, suppress_defaults=True)
-    p_cul_probe.add_argument("--text", required=True, help="Probe text query.")
-    p_cul_probe.add_argument("--hwnd", default=None, help="Optional target window handle or alias.")
-    p_cul_probe.set_defaults(func=cmd_cul_probe)
+    p_gh_probe = gh_sub.add_parser("probe", help="Probe text/UI state via ghost-hands-cli.")
+    _add_gh_common_args(p_gh_probe, suppress_defaults=True)
+    p_gh_probe.add_argument("--text", required=True, help="Probe text query.")
+    p_gh_probe.add_argument("--hwnd", default=None, help="Optional target window handle or alias.")
+    p_gh_probe.set_defaults(func=cmd_gh_probe)
 
-    p_cul_operator = cul_sub.add_parser("operator", help="Run Ghost Hands operator action via ghost-hands-cli (gated by kill-switch).")
-    _add_cul_common_args(p_cul_operator, suppress_defaults=True)
-    p_cul_operator.add_argument("--owned-window-demo", dest="owned_window_demo", action="store_true", help="Run the owned-window demo mode.")
-    p_cul_operator.add_argument("--hwnd", default=None, help="Optional target window handle or alias.")
-    p_cul_operator.add_argument("extra_args", nargs=argparse.REMAINDER, help="Additional arguments forwarded to ghost-hands-cli operator.")
-    p_cul_operator.set_defaults(func=cmd_cul_operator)
+    p_gh_operator = gh_sub.add_parser("operator", help="Run Ghost Hands operator action via ghost-hands-cli (gated by kill-switch).")
+    _add_gh_common_args(p_gh_operator, suppress_defaults=True)
+    p_gh_operator.add_argument("--owned-window-demo", dest="owned_window_demo", action="store_true", help="Run the owned-window demo mode.")
+    p_gh_operator.add_argument("--hwnd", default=None, help="Optional target window handle or alias.")
+    p_gh_operator.add_argument("extra_args", nargs=argparse.REMAINDER, help="Additional arguments forwarded to ghost-hands-cli operator.")
+    p_gh_operator.set_defaults(func=cmd_gh_operator)
 
-    p_cul_replay = cul_sub.add_parser("replay", help="Replay and summarize Ghost Hands outcomes JSONL telemetry.")
-    _add_cul_common_args(p_cul_replay, suppress_defaults=True)
-    p_cul_replay.add_argument("--limit", type=int, default=20, help="Number of trailing entries to return (<=0 for all; default: 20).")
-    p_cul_replay.set_defaults(func=cmd_cul_replay)
+    p_gh_replay = gh_sub.add_parser("replay", help="Replay and summarize Ghost Hands outcomes JSONL telemetry.")
+    _add_gh_common_args(p_gh_replay, suppress_defaults=True)
+    p_gh_replay.add_argument("--limit", type=int, default=20, help="Number of trailing entries to return (<=0 for all; default: 20).")
+    p_gh_replay.set_defaults(func=cmd_gh_replay)
 
-    p_cul_auth = cul_sub.add_parser("auth", help="Report effective Ghost Hands authorization policy.")
-    _add_cul_common_args(p_cul_auth, suppress_defaults=True)
-    p_cul_auth.set_defaults(func=cmd_cul_auth)
+    p_gh_auth = gh_sub.add_parser("auth", help="Report effective Ghost Hands authorization policy.")
+    _add_gh_common_args(p_gh_auth, suppress_defaults=True)
+    p_gh_auth.set_defaults(func=cmd_gh_auth)
 
-    p_cul_ks = cul_sub.add_parser("kill-switch", help="Inspect, engage, or clear the Ghost Hands kill-switch sentinel.")
-    _add_cul_common_args(p_cul_ks, suppress_defaults=True, include_path_alias=True)
-    p_cul_ks.add_argument("action", choices=("status", "engage", "clear"), help="Kill-switch action.")
-    p_cul_ks.set_defaults(func=cmd_cul_kill_switch)
+    p_gh_ks = gh_sub.add_parser("kill-switch", help="Inspect, engage, or clear the Ghost Hands kill-switch sentinel.")
+    _add_gh_common_args(p_gh_ks, suppress_defaults=True, include_path_alias=True)
+    p_gh_ks.add_argument("action", choices=("status", "engage", "clear"), help="Kill-switch action.")
+    p_gh_ks.set_defaults(func=cmd_ghost_hands_kill_switch)
 
-    p_cul_visual_qa = cul_sub.add_parser("visual-qa", help="Run Ghost Hands visual QA against an HTML file or localhost URL.")
-    _add_cul_common_args(p_cul_visual_qa, suppress_defaults=True)
-    p_cul_visual_qa.add_argument("--target", required=True, help="HTML file path or localhost URL.")
-    p_cul_visual_qa.add_argument("--out", default=None, help="Optional receipt JSON output path.")
-    p_cul_visual_qa.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
-    p_cul_visual_qa.add_argument("--trace-out", dest="trace_out", default=None, help="Optional trace output path.")
-    p_cul_visual_qa.add_argument("--cul-bin", dest="cul_bin", default=None, help="Optional ghost-hands-cli binary override.")
-    p_cul_visual_qa.add_argument(
+    p_gh_visual_qa = gh_sub.add_parser("visual-qa", help="Run Ghost Hands visual QA against an HTML file or localhost URL.")
+    _add_gh_common_args(p_gh_visual_qa, suppress_defaults=True)
+    p_gh_visual_qa.add_argument("--target", required=True, help="HTML file path or localhost URL.")
+    p_gh_visual_qa.add_argument("--out", default=None, help="Optional receipt JSON output path.")
+    p_gh_visual_qa.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
+    p_gh_visual_qa.add_argument("--trace-out", dest="trace_out", default=None, help="Optional trace output path.")
+    p_gh_visual_qa.add_argument("--gh-bin", dest="gh_bin", default=None, help="Optional ghost-hands-cli binary override.")
+    p_gh_visual_qa.add_argument(
         "--vision-mode",
         dest="vision_mode",
         default="jev-pyramid",
         choices=["jev-pyramid", "dom-only"],
         help="Vision pipeline mode (default: jev-pyramid).",
     )
-    p_cul_visual_qa.set_defaults(func=cmd_cul_visual_qa)
+    p_gh_visual_qa.set_defaults(func=cmd_gh_visual_qa)
 
-    p_cul_find = cul_sub.add_parser("find", help="Locate a UI target inside an image using JevVisualPyramid.")
-    _add_cul_common_args(p_cul_find, suppress_defaults=True)
-    p_cul_find.add_argument("--image", required=True, help="Path to screenshot or UI image.")
-    p_cul_find.add_argument("--query", required=True, help="Target UI element description or query.")
-    p_cul_find.set_defaults(func=cmd_cul_find)
+    p_gh_find = gh_sub.add_parser("find", help="Locate a UI target inside an image using JevVisualPyramid.")
+    _add_gh_common_args(p_gh_find, suppress_defaults=True)
+    p_gh_find.add_argument("--image", required=True, help="Path to screenshot or UI image.")
+    p_gh_find.add_argument("--query", required=True, help="Target UI element description or query.")
+    p_gh_find.set_defaults(func=cmd_gh_find)
 
-    p_cul_index = cul_sub.add_parser("index", help="Index and BM25-query UI elements via the Ghost Hands element store.")
-    _add_cul_common_args(p_cul_index, suppress_defaults=True)
-    p_cul_index.add_argument("--source", required=True, help="Source HTML path or localhost URL.")
-    p_cul_index.add_argument("--query", required=True, help="BM25 query string.")
-    p_cul_index.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
-    p_cul_index.add_argument("--limit", type=int, default=10, help="Maximum number of results (default: 10).")
-    p_cul_index.set_defaults(func=cmd_cul_index)
+    p_gh_index = gh_sub.add_parser("index", help="Index and BM25-query UI elements via the Ghost Hands element store.")
+    _add_gh_common_args(p_gh_index, suppress_defaults=True)
+    p_gh_index.add_argument("--source", required=True, help="Source HTML path or localhost URL.")
+    p_gh_index.add_argument("--query", required=True, help="BM25 query string.")
+    p_gh_index.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
+    p_gh_index.add_argument("--limit", type=int, default=10, help="Maximum number of results (default: 10).")
+    p_gh_index.set_defaults(func=cmd_gh_index)
 
-    p_cul_pool = cul_sub.add_parser("pool", help="Run a batch of Ghost Hands tasks across a worker pool.")
-    _add_cul_common_args(p_cul_pool, suppress_defaults=True)
-    p_cul_pool.add_argument("--workers", type=int, required=True, help="Number of pool workers.")
-    p_cul_pool.add_argument("--tasks", required=True, help="JSON array string or path to a JSON file of task objects.")
-    p_cul_pool.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
-    p_cul_pool.set_defaults(func=cmd_cul_pool)
+    p_gh_pool = gh_sub.add_parser("pool", help="Run a batch of Ghost Hands tasks across a worker pool.")
+    _add_gh_common_args(p_gh_pool, suppress_defaults=True)
+    p_gh_pool.add_argument("--workers", type=int, required=True, help="Number of pool workers.")
+    p_gh_pool.add_argument("--tasks", required=True, help="JSON array string or path to a JSON file of task objects.")
+    p_gh_pool.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
+    p_gh_pool.set_defaults(func=cmd_gh_pool)
 
-    p_cul_dispatch = cul_sub.add_parser(
+    p_gh_dispatch = gh_sub.add_parser(
         "dispatch",
         help="Dispatch a UI action via hybrid A11y -> CDP -> UIA -> Jev dirty-tile fallback.",
     )
-    _add_cul_common_args(p_cul_dispatch, suppress_defaults=True)
-    p_cul_dispatch.add_argument("--tab", required=True, help="Target tab identifier.")
-    p_cul_dispatch.add_argument("--target", required=True, help="Target selector (e.g. role:name).")
-    p_cul_dispatch.add_argument("--origin", default="http://127.0.0.1", help="Allowed origin URL.")
-    p_cul_dispatch.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
-    p_cul_dispatch.add_argument("--fixture", default=None, help="Optional offline JSON fixture path.")
-    p_cul_dispatch.add_argument(
+    _add_gh_common_args(p_gh_dispatch, suppress_defaults=True)
+    p_gh_dispatch.add_argument("--tab", required=True, help="Target tab identifier.")
+    p_gh_dispatch.add_argument("--target", required=True, help="Target selector (e.g. role:name).")
+    p_gh_dispatch.add_argument("--origin", default="http://127.0.0.1", help="Allowed origin URL.")
+    p_gh_dispatch.add_argument("--db", default=None, help="Optional element store SQLite DB path.")
+    p_gh_dispatch.add_argument("--fixture", default=None, help="Optional offline JSON fixture path.")
+    p_gh_dispatch.add_argument(
         "--cdp-url",
         default=None,
         help="Live Chrome/CDP debugging HTTP endpoint URL (env: FRACTALPUS_CDP_URL, default: http://127.0.0.1:9222).",
     )
-    p_cul_dispatch.add_argument("--force-vision", action="store_true", help="Force Jev dirty-tile vision fallback.")
-    p_cul_dispatch.add_argument("--occluded", action="store_true", help="Signal that the target is occluded.")
-    p_cul_dispatch.add_argument("--canvas", action="store_true", help="Signal that the target is inside a canvas.")
-    p_cul_dispatch.add_argument("--unlabelled", action="store_true", help="Signal that the target is unlabelled.")
-    p_cul_dispatch.set_defaults(func=cmd_cul_dispatch)
+    p_gh_dispatch.add_argument("--force-vision", action="store_true", help="Force Jev dirty-tile vision fallback.")
+    p_gh_dispatch.add_argument("--occluded", action="store_true", help="Signal that the target is occluded.")
+    p_gh_dispatch.add_argument("--canvas", action="store_true", help="Signal that the target is inside a canvas.")
+    p_gh_dispatch.add_argument("--unlabelled", action="store_true", help="Signal that the target is unlabelled.")
+    p_gh_dispatch.set_defaults(func=cmd_gh_dispatch)
 
-    p_cul_hunt = cul_sub.add_parser(
+    p_gh_hunt = gh_sub.add_parser(
         "hunt",
         help="Closed-loop visual bug-hunt with anti-cheat golden-baseline firewall (S5).",
     )
-    _add_cul_common_args(p_cul_hunt, suppress_defaults=True)
-    p_cul_hunt.add_argument("--url", default="", help="Loopback target URL (e.g. http://127.0.0.1:8080).")
-    p_cul_hunt.add_argument("--out", required=True, help="Output directory for defects JSON, PNGs, and receipts.")
-    p_cul_hunt.add_argument(
+    _add_gh_common_args(p_gh_hunt, suppress_defaults=True)
+    p_gh_hunt.add_argument("--url", default="", help="Loopback target URL (e.g. http://127.0.0.1:8080).")
+    p_gh_hunt.add_argument("--out", required=True, help="Output directory for defects JSON, PNGs, and receipts.")
+    p_gh_hunt.add_argument(
         "--verify-locked",
         dest="verify_locked",
         action="store_true",
         help="Lock golden baselines/tests via eval_firewall SHA-256 manifest.",
     )
-    p_cul_hunt.add_argument(
+    p_gh_hunt.add_argument(
         "--golden",
         action="append",
         default=[],
         help="Path (file or directory) to pin and lock as golden baseline/test.",
     )
-    p_cul_hunt.add_argument("--fixture", default=None, help="Optional offline HTML fixture path.")
-    p_cul_hunt.add_argument(
+    p_gh_hunt.add_argument("--fixture", default=None, help="Optional offline HTML fixture path.")
+    p_gh_hunt.add_argument(
         "--test-mutation",
         dest="test_mutation",
         action="append",
         default=[],
         help="Optional candidate mutation path to verify firewall blocking.",
     )
-    p_cul_hunt.set_defaults(func=cmd_cul_hunt)
+    p_gh_hunt.set_defaults(func=cmd_gh_hunt)
 
-    p_cul_counterfactual = cul_sub.add_parser(
+    p_gh_counterfactual = gh_sub.add_parser(
         "counterfactual",
         help="Run the 10-variant CDP counterfactual UI verification harness.",
     )
-    p_cul_counterfactual.add_argument(
+    p_gh_counterfactual.add_argument(
         "--rubric-path",
         dest="rubric_path",
         default=None,
         help="Optional external JSON rubric path for blind scoring.",
     )
-    p_cul_counterfactual.add_argument(
+    p_gh_counterfactual.add_argument(
         "--output",
         dest="output",
         default=None,
         help="Optional path to write the JSON receipt.",
     )
-    p_cul_counterfactual.add_argument(
+    p_gh_counterfactual.add_argument(
         "--mode",
         choices=("sequential", "parallel", "both"),
         default="both",
         help="Execution mode (default: both).",
     )
-    p_cul_counterfactual.add_argument(
+    p_gh_counterfactual.add_argument(
         "--headless",
         dest="headless",
         action="store_true",
         default=True,
         help="Run Chromium headless (default: True).",
     )
-    p_cul_counterfactual.add_argument(
+    p_gh_counterfactual.add_argument(
         "--no-headless",
         dest="headless",
         action="store_false",
         help="Run Chromium off-screen instead of headless.",
     )
-    p_cul_counterfactual.set_defaults(func=cmd_cul_counterfactual)
+    p_gh_counterfactual.set_defaults(func=cmd_gh_counterfactual)
 
-    p_cul_ab_diff = cul_sub.add_parser(
+    p_gh_ab_diff = gh_sub.add_parser(
         "ab-diff",
         help="Run a parallel 2-tab CDP A/B visual and behavioral diff.",
     )
-    p_cul_ab_diff.add_argument(
+    p_gh_ab_diff.add_argument(
         "--baseline-url",
         dest="baseline_url",
         required=True,
         help="Baseline URL for tab A.",
     )
-    p_cul_ab_diff.add_argument(
+    p_gh_ab_diff.add_argument(
         "--candidate-url",
         dest="candidate_url",
         required=True,
         help="Candidate URL for tab B.",
     )
-    p_cul_ab_diff.add_argument(
+    p_gh_ab_diff.add_argument(
         "--assertions-path",
         "--rubric-path",
         dest="assertions_path",
         default=None,
         help="Optional blind CoS assertions JSON path (alias: --rubric-path).",
     )
-    p_cul_ab_diff.add_argument(
+    p_gh_ab_diff.add_argument(
         "--journey-path",
         dest="journey_path",
         default=None,
         help="Optional semantic journey JSON path.",
     )
-    p_cul_ab_diff.add_argument(
+    p_gh_ab_diff.add_argument(
         "--output",
         dest="output",
         default=None,
         help="Optional path to write the JSON receipt.",
     )
-    p_cul_ab_diff.add_argument(
+    p_gh_ab_diff.add_argument(
         "--headless",
         dest="headless",
         action="store_true",
         default=True,
         help="Run Chromium headless (default: True).",
     )
-    p_cul_ab_diff.add_argument(
+    p_gh_ab_diff.add_argument(
         "--no-headless",
         dest="headless",
         action="store_false",
         help="Run Chromium off-screen instead of headless.",
     )
-    p_cul_ab_diff.add_argument(
+    p_gh_ab_diff.add_argument(
         "--json",
         action="store_true",
         default=False,
         help="Emit receipt JSON to stdout.",
     )
-    p_cul_ab_diff.set_defaults(func=cmd_cul_ab_diff)
+    p_gh_ab_diff.set_defaults(func=cmd_gh_ab_diff)
 
-    p_cul_vtrace = cul_sub.add_parser("validate-trace", help="Validate a Ghost Hands v1 trace JSONL file.")
-    p_cul_vtrace.add_argument("trace_path", help="Path to trace JSONL file.")
-    p_cul_vtrace.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_cul_vtrace.set_defaults(func=cmd_cul_validate_trace)
+    p_gh_vtrace = gh_sub.add_parser("validate-trace", help="Validate a Ghost Hands v1 trace JSONL file.")
+    p_gh_vtrace.add_argument("trace_path", help="Path to trace JSONL file.")
+    p_gh_vtrace.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_gh_vtrace.set_defaults(func=cmd_gh_validate_trace)
 
-    p_cul_scout = cul_sub.add_parser("scout", add_help=False, help="Forward commands to scripts/ghost_hands_research_scout.py.")
-    p_cul_scout.add_argument("cul_extra_args", nargs=argparse.REMAINDER)
-    p_cul_scout.set_defaults(func=cmd_cul_scout)
+    p_gh_scout = gh_sub.add_parser("scout", add_help=False, help="Forward commands to scripts/ghost_hands_research_scout.py.")
+    p_gh_scout.add_argument("gh_extra_args", nargs=argparse.REMAINDER)
+    p_gh_scout.set_defaults(func=cmd_gh_scout)
 
-    p_cul_defect = cul_sub.add_parser("defect", help="Inspect Ghost Hands defect ticket schema via fractalpus.ghost_hands.defect_ticket.")
-    p_cul_defect.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_cul_defect.set_defaults(func=cmd_cul_defect)
+    p_gh_defect = gh_sub.add_parser("defect", help="Inspect Ghost Hands defect ticket schema via fractalpus.ghost_hands.defect_ticket.")
+    p_gh_defect.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_gh_defect.set_defaults(func=cmd_gh_defect)
 
-    p_cul_vgate = cul_sub.add_parser("visual-gate", help="Inspect Ghost Hands visual PR gate via fractalpus.ghost_hands.visual_pr_gate.")
-    p_cul_vgate.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_cul_vgate.set_defaults(func=cmd_cul_visual_gate)
+    p_gh_vgate = gh_sub.add_parser("visual-gate", help="Inspect Ghost Hands visual PR gate via fractalpus.ghost_hands.visual_pr_gate.")
+    p_gh_vgate.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_gh_vgate.set_defaults(func=cmd_gh_visual_gate)
 
-    p_cul_cdp = cul_sub.add_parser("cdp", help="Inspect Ghost Hands CDP channel via fractalpus.ghost_hands.cdp_channel.")
-    p_cul_cdp.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_cul_cdp.set_defaults(func=cmd_cul_cdp)
+    p_gh_cdp = gh_sub.add_parser("cdp", help="Inspect Ghost Hands CDP channel via fractalpus.ghost_hands.cdp_channel.")
+    p_gh_cdp.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_gh_cdp.set_defaults(func=cmd_gh_cdp)
 
-    p_cul_modality = cul_sub.add_parser("modality", help="Inspect modality router via fractalpus.modality_router.")
-    p_cul_modality.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_cul_modality.set_defaults(func=cmd_cul_modality)
+    p_gh_modality = gh_sub.add_parser("modality", help="Inspect modality router via fractalpus.modality_router.")
+    p_gh_modality.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_gh_modality.set_defaults(func=cmd_gh_modality)
 
-    p_cul_review_ux = cul_sub.add_parser("review-ux", help="Run UX/visual PR diff review via fractalpus.ghost_hands.visual_pr_gate and defect_ticket.")
-    p_cul_review_ux.add_argument("--before", default=None, help="Optional baseline image path.")
-    p_cul_review_ux.add_argument("--after", default=None, help="Optional candidate image path.")
-    p_cul_review_ux.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_cul_review_ux.set_defaults(func=cmd_cul_review_ux)
+    p_gh_review_ux = gh_sub.add_parser("review-ux", help="Run UX/visual PR diff review via fractalpus.ghost_hands.visual_pr_gate and defect_ticket.")
+    p_gh_review_ux.add_argument("--before", default=None, help="Optional baseline image path.")
+    p_gh_review_ux.add_argument("--after", default=None, help="Optional candidate image path.")
+    p_gh_review_ux.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_gh_review_ux.set_defaults(func=cmd_gh_review_ux)
 
-    p_cul_check_frames = cul_sub.add_parser("check-frames", help="Check whether two PNG frames can short-circuit via dHash.")
-    p_cul_check_frames.add_argument("--prev", default=None, help="Optional previous PNG frame path.")
-    p_cul_check_frames.add_argument("--curr", default=None, help="Optional current PNG frame path.")
-    p_cul_check_frames.add_argument("--threshold", type=int, default=4, help="Maximum dHash Hamming distance for short-circuit (default: 4).")
-    p_cul_check_frames.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_cul_check_frames.set_defaults(func=cmd_cul_check_frames)
+    p_gh_check_frames = gh_sub.add_parser("check-frames", help="Check whether two PNG frames can short-circuit via dHash.")
+    p_gh_check_frames.add_argument("--prev", default=None, help="Optional previous PNG frame path.")
+    p_gh_check_frames.add_argument("--curr", default=None, help="Optional current PNG frame path.")
+    p_gh_check_frames.add_argument("--threshold", type=int, default=4, help="Maximum dHash Hamming distance for short-circuit (default: 4).")
+    p_gh_check_frames.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_gh_check_frames.set_defaults(func=cmd_gh_check_frames)
 
-    p_cul_compare = cul_sub.add_parser("compare", help="Compare two PNG frames with 64-bit dHash and Hamming distance.")
-    p_cul_compare.add_argument("--frame-a", dest="frame_a", default=None, help="Optional first PNG frame path.")
-    p_cul_compare.add_argument("--frame-b", dest="frame_b", default=None, help="Optional second PNG frame path.")
-    p_cul_compare.add_argument("--threshold", type=int, default=4, help="Maximum dHash Hamming distance for near-match (default: 4).")
-    p_cul_compare.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_cul_compare.set_defaults(func=cmd_cul_compare)
+    p_gh_compare = gh_sub.add_parser("compare", help="Compare two PNG frames with 64-bit dHash and Hamming distance.")
+    p_gh_compare.add_argument("--frame-a", dest="frame_a", default=None, help="Optional first PNG frame path.")
+    p_gh_compare.add_argument("--frame-b", dest="frame_b", default=None, help="Optional second PNG frame path.")
+    p_gh_compare.add_argument("--threshold", type=int, default=4, help="Maximum dHash Hamming distance for near-match (default: 4).")
+    p_gh_compare.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_gh_compare.set_defaults(func=cmd_gh_compare)
 
-    p_cul_digest = cul_sub.add_parser("digest", help="Digest and validate Ghost Hands v1 trace NDJSON or defect ticket schema.")
-    p_cul_digest.add_argument("--trace", default=None, help="Optional path to a Ghost Hands v1 trace NDJSON file.")
-    p_cul_digest.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_cul_digest.set_defaults(func=cmd_cul_digest)
+    p_gh_digest = gh_sub.add_parser("digest", help="Digest and validate Ghost Hands v1 trace NDJSON or defect ticket schema.")
+    p_gh_digest.add_argument("--trace", default=None, help="Optional path to a Ghost Hands v1 trace NDJSON file.")
+    p_gh_digest.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_gh_digest.set_defaults(func=cmd_gh_digest)
 
-    return p_cul
+    return p_gh
 
 
 # ---------------------------------------------------------------------------
@@ -1687,17 +1679,17 @@ _HANDS_PATH_FIELDS = (
     "launch_shortcut",
     "ghost_hands_cli_path",
     "ghost_handsd_path",
-    "cul_cli_path",
-    "culd_path",
+    "gh_cli_path",
+    "gh_daemon_path",
     "binary_path",
     "kill_switch_path",
 )
 
 _LEGACY_HANDS_KEY_RENAMES = (
-    ("cul_cli_path", "ghost_hands_cli_path"),
-    ("culd_path", "ghost_handsd_path"),
-    ("cul_cli_available", "ghost_hands_cli_available"),
-    ("culd_available", "ghost_handsd_available"),
+    ("gh_cli_path", "ghost_hands_cli_path"),
+    ("gh_daemon_path", "ghost_handsd_path"),
+    ("gh_cli_available", "ghost_hands_cli_available"),
+    ("gh_daemon_available", "ghost_handsd_available"),
 )
 
 
@@ -1776,27 +1768,27 @@ def _format_hands_human(subcmd: str, payload: dict[str, Any]) -> str:
             desktop = {}
         raw_tiers = desktop.get("tiers") if desktop.get("tiers") is not None else payload.get("tiers")
 
-        gh_cli_avail = desktop.get("ghost_hands_cli_available", desktop.get("cul_cli_available"))
-        gh_cli_path = desktop.get("ghost_hands_cli_path", desktop.get("cul_cli_path"))
+        gh_cli_avail = desktop.get("ghost_hands_cli_available", desktop.get("gh_cli_available"))
+        gh_cli_path = desktop.get("ghost_hands_cli_path", desktop.get("gh_cli_path"))
         if gh_cli_avail is not None:
             gh_cli_str = f"{bool(gh_cli_avail)} ({gh_cli_path})" if gh_cli_path else str(bool(gh_cli_avail))
         else:
             gh_cli_str = str(
                 desktop.get(
                     "ghost_hands_cli",
-                    desktop.get("cul_cli", payload.get("ghost_hands_cli", payload.get("cul_cli", "unknown"))),
+                    desktop.get("gh_cli", payload.get("ghost_hands_cli", payload.get("gh_cli", "unknown"))),
                 )
             )
 
-        ghd_avail = desktop.get("ghost_handsd_available", desktop.get("culd_available"))
-        ghd_path = desktop.get("ghost_handsd_path", desktop.get("culd_path"))
+        ghd_avail = desktop.get("ghost_handsd_available", desktop.get("gh_daemon_available"))
+        ghd_path = desktop.get("ghost_handsd_path", desktop.get("gh_daemon_path"))
         if ghd_avail is not None:
             ghd_str = f"{bool(ghd_avail)} ({ghd_path})" if ghd_path else str(bool(ghd_avail))
         else:
             ghd_str = str(
                 desktop.get(
                     "ghost_handsd",
-                    desktop.get("culd", payload.get("ghost_handsd", payload.get("culd", "unknown"))),
+                    desktop.get("gh_daemon", payload.get("ghost_handsd", payload.get("gh_daemon", "unknown"))),
                 )
             )
 
@@ -1857,7 +1849,7 @@ def _format_hands_human(subcmd: str, payload: dict[str, Any]) -> str:
         lines.append("Kill-Switch & Tier A/B Policy:")
         if authority:
             for k, v in authority.items():
-                val_str = str(v).replace("cul_kill_switch", "ghost_hands_kill_switch").replace("cul_outcomes", "ghost_hands_outcomes")
+                val_str = str(v).replace("ghost_hands_kill_switch", "ghost_hands_kill_switch").replace("gh_outcomes", "ghost_hands_outcomes")
                 lines.append(f"  {k:20s}: {val_str}")
         else:
             lines.append(f"  kill_switch_engaged : {bool(payload.get('kill_switch_engaged', False))}")
@@ -2002,26 +1994,11 @@ def cmd_hands(args: argparse.Namespace) -> int:
 
     if subcmd in WATCH_SUBCOMMANDS:
         return dispatch_hands_watch(args)
-    if subcmd in ("gauntlet", "chaos-probes", "facade"):
-        if subcmd == "gauntlet":
-            from fractalpus.ghost_hands.axis_b_gauntlet import run_axis_b_gauntlet
-
-            payload = run_axis_b_gauntlet(
-                args.output_dir,
-                repo_root=args.repo,
-                chrome_tabs=args.chrome_tabs,
-                culd_bin=args.daemon_bin,
-                run_live_chrome=not args.no_live_chrome,
-                live_jev=bool(args.live_jev),
-            )
-            if not isinstance(payload, dict):
-                payload = {"ok": bool(payload), "result": payload}
-            payload = _normalize_hands_status_keys(payload)
-            exit_code = 0 if payload.get("ok") else 1
-        elif subcmd == "chaos-probes":
+    if subcmd in ("chaos-probes", "facade"):
+        if subcmd == "chaos-probes":
             from fractalpus.ghost_hands.dogfood_chaos_probes import (
                 probe_copilot_preemption,
-                probe_culd_crash_recovery,
+                probe_gh_daemon_crash_recovery,
                 probe_uia_timeout_and_fallback,
                 run_opaque_black_synthetic_probe,
             )
@@ -2039,7 +2016,7 @@ def cmd_hands(args: argparse.Namespace) -> int:
                 ks_path = args.kill_switch_path or str(
                     Path(args.repo).resolve() / ".ops" / "ghost_hands_kill_switch"
                 )
-                probes["daemon_crash_recovery"] = probe_culd_crash_recovery(
+                probes["daemon_crash_recovery"] = probe_gh_daemon_crash_recovery(
                     args.daemon_exe,
                     ks_path,
                 )
@@ -2288,19 +2265,6 @@ def _register_hands_subparser(
     p_hands_policy.add_argument("--json", action="store_true")
     p_hands_policy.set_defaults(func=cmd_hands)
 
-    p_hands_gauntlet = hands_sub.add_parser(
-        "gauntlet",
-        help="Run the Ghost Hands Axis-B gauntlet verification harness.",
-    )
-    p_hands_gauntlet.add_argument("--output-dir", required=True)
-    p_hands_gauntlet.add_argument("--chrome-tabs", type=int, default=6)
-    p_hands_gauntlet.add_argument("--no-live-chrome", action="store_true")
-    p_hands_gauntlet.add_argument("--daemon-bin", default=None)
-    p_hands_gauntlet.add_argument("--live-jev", action="store_true")
-    p_hands_gauntlet.add_argument("--repo", default=".")
-    p_hands_gauntlet.add_argument("--json", action="store_true")
-    p_hands_gauntlet.set_defaults(func=cmd_hands)
-
     p_hands_chaos = hands_sub.add_parser(
         "chaos-probes",
         help="Run Ghost Hands dogfood chaos probes (preemption, UIA timeout, opaque black, optional daemon crash recovery).",
@@ -2348,18 +2312,14 @@ def _register_hands_subparser(
 
     register_prove_live_subparser(hands_sub)
 
-    from fractalpus.commands.hands_studio_cmd import register_studio_subparser
-
-    register_studio_subparser(hands_sub)
-
     # Mount extended Ghost Hands subcommands (visual-gate, review-ux, topology,
     # operator, probe, replay, auth, kill-switch, etc.) from register_extended_hands_parser
     # without colliding with core subcommands already registered above.
     _tmp_root = argparse.ArgumentParser(add_help=False)
     _tmp_sub = _tmp_root.add_subparsers(dest="_tmp_cmd")
-    _tmp_cul = register_extended_hands_parser(_tmp_sub, command_name=command_name)
+    _tmp_gh = register_extended_hands_parser(_tmp_sub, command_name=command_name)
     _ext_action = next(
-        (act for act in _tmp_cul._actions if isinstance(act, argparse._SubParsersAction)),
+        (act for act in _tmp_gh._actions if isinstance(act, argparse._SubParsersAction)),
         None,
     )
     if _ext_action is not None:
@@ -2384,7 +2344,7 @@ def _register_hands_subparser(
 
 
 # ---------------------------------------------------------------------------
-# Cross-platform Ghost Hands Backends (formerly cul_backends_cmd.py)
+# Cross-platform Ghost Hands Backends (formerly gh_backends_cmd.py)
 # ---------------------------------------------------------------------------
 
 _BACKENDS_ORGAN_ID = "fractalpus.commands.hands_cmd"
@@ -2576,62 +2536,62 @@ register_command(
 )
 
 BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
-    # CUL constants
-    "_CUL_BUILD_HINT",
-    "_CUL_TELEMETRY_COMMANDS",
-    "_CUL_KILL_SWITCH_GATED_COMMANDS",
-    "_CUL_LIVE_COMMANDS",
-    "_CUL_KILL_SWITCH_ENV_VAR",
-    "_CUL_KILL_SWITCH_TRUE_VALUES",
-    "_CUL_CULD_ADDR_ENV_VAR",
-    # CUL helpers & handlers
-    "_cul_discover_repo_root",
-    "_cul_is_kill_switch_engaged",
-    "_cul_parse_hwnd_int",
-    "_cul_hwnd_is_allowlisted",
-    "_cul_get_caller_tier",
-    "_cul_check_authorization",
-    "_cul_utc_now_iso",
-    "_cul_resolve_path",
-    "_cul_load_context",
-    "_cul_resolve_binary",
-    "_cul_parse_culd_addr",
-    "_cul_probe_culd",
-    "_cul_append_outcome",
-    "_cul_build_outcome_record",
-    "_cul_parse_json_stdout",
-    "_cul_median",
-    "cmd_cul_kill_switch",
-    "cmd_cul_auth",
-    "cmd_cul_replay",
-    "_cul_status_is_unhealthy",
-    "_cul_run_native",
-    "cmd_cul_status",
-    "cmd_cul_topology",
-    "cmd_cul_capture",
-    "cmd_cul_probe",
-    "cmd_cul_operator",
-    "_cul_emit_error",
+    # Ghost Hands constants
+    "_GH_BUILD_HINT",
+    "_GH_TELEMETRY_COMMANDS",
+    "_GH_KILL_SWITCH_GATED_COMMANDS",
+    "_GH_LIVE_COMMANDS",
+    "_GH_KILL_SWITCH_ENV_VAR",
+    "_GH_KILL_SWITCH_TRUE_VALUES",
+    "_GH_DAEMON_ADDR_ENV_VAR",
+    # Ghost Hands helpers & handlers
+    "_gh_discover_repo_root",
+    "_gh_is_kill_switch_engaged",
+    "_gh_parse_hwnd_int",
+    "_gh_hwnd_is_allowlisted",
+    "_gh_get_caller_tier",
+    "_gh_check_authorization",
+    "_gh_utc_now_iso",
+    "_gh_resolve_path",
+    "_gh_load_context",
+    "_gh_resolve_binary",
+    "_gh_parse_daemon_addr",
+    "_gh_probe_daemon",
+    "_gh_append_outcome",
+    "_gh_build_outcome_record",
+    "_gh_parse_json_stdout",
+    "_gh_median",
+    "cmd_ghost_hands_kill_switch",
+    "cmd_gh_auth",
+    "cmd_gh_replay",
+    "_gh_status_is_unhealthy",
+    "_gh_run_native",
+    "cmd_gh_status",
+    "cmd_gh_topology",
+    "cmd_gh_capture",
+    "cmd_gh_probe",
+    "cmd_gh_operator",
+    "_gh_emit_error",
     "_assert_kill_switch_clear",
-    "cmd_cul_visual_qa",
-    "cmd_cul_find",
-    "cmd_cul_index",
-    "cmd_cul_pool",
-    "cmd_cul_dispatch",
-    "cmd_cul_hunt",
-    "cmd_cul_counterfactual",
-    "cmd_cul_ab_diff",
-    "cmd_cul_validate_trace",
-    "cmd_cul_scout",
-    "cmd_cul_defect",
-    "cmd_cul_visual_gate",
-    "cmd_cul_cdp",
-    "cmd_cul_modality",
-    "cmd_cul_review_ux",
-    "_emit_cul_frame_io_error",
-    "cmd_cul_check_frames",
-    "cmd_cul_compare",
-    "cmd_cul_digest",
+    "cmd_gh_visual_qa",
+    "cmd_gh_find",
+    "cmd_gh_index",
+    "cmd_gh_pool",
+    "cmd_gh_dispatch",
+    "cmd_gh_hunt",
+    "cmd_gh_counterfactual",
+    "cmd_gh_ab_diff",
+    "cmd_gh_validate_trace",
+    "cmd_gh_scout",
+    "cmd_gh_defect",
+    "cmd_gh_visual_gate",
+    "cmd_gh_cdp",
+    "cmd_gh_modality",
+    "cmd_gh_review_ux",
+    "_emit_gh_frame_io_error",
+    "cmd_gh_check_frames",
+    "cmd_gh_compare",
+    "cmd_gh_digest",
     # Ghost Hands constants, helpers, handler & subparser
     "_load_autonomic_bootstrap",
     "_hands_is_policy_paused_or_blocked",

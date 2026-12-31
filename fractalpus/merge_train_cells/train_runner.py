@@ -13,7 +13,7 @@ from typing import Any
 from ._common import EvalResult, _facade_attr
 
 __all__ = [
-    "_bisect_culprits",
+    "_bisect_ghprits",
     "_extract_pr_numbers",
     "_load_prs_json",
     "_record_merge_train_closed_loop_outcomes",
@@ -74,7 +74,7 @@ def _record_merge_train_closed_loop_outcomes(
     return summary
 
 
-def _bisect_culprits(
+def _bisect_ghprits(
     branches: list[str],
     eval_fn: Callable[[list[str]], EvalResult],
 ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
@@ -201,7 +201,7 @@ def run_merge_train(
         "_default_astra_audit_result", _aj_default_astra_audit_result
     )
     evaluate_subset_fn = _facade_attr("_evaluate_subset", _se_evaluate_subset)
-    bisect_culprits_fn = _facade_attr("_bisect_culprits", _bisect_culprits)
+    bisect_ghprits_fn = _facade_attr("_bisect_ghprits", _bisect_ghprits)
     cleanup_wt_and_ref_fn = _facade_attr("_cleanup_worktree_and_ref", _ge_cleanup_worktree_and_ref)
     count_leaks_fn = _facade_attr("_count_leaks", _cc_count_leaks)
 
@@ -394,7 +394,7 @@ def run_merge_train(
                 receipt["bisect_steps"] = 0
                 receipt["error_summary"] = f"{batch_res.error_summary}; unresolved batch attribution"
             else:
-                culprits, clean, trace = bisect_culprits_fn(branch_list, eval_subset)
+                culprits, clean, trace = bisect_ghprits_fn(branch_list, eval_subset)
                 receipt["culprit_branches"] = culprits
                 receipt["clean_branches"] = clean
                 receipt["bisect_trace"] = trace

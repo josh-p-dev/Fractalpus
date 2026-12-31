@@ -834,7 +834,7 @@ _HARD_WALL_PATTERNS: tuple[tuple[HardWallType, re.Pattern[str]], ...] = (
         re.compile(
             r"(?:\b(?:api[\s_-]?key|secret|access[\s_-]?token|private[\s_-]?key|"
             r"credentials|ssn|social[\s_-]?security|passport)\b|"
-            r"\.env\b|\.ops[/\\]captures|cul-capture\.)",
+            r"\.env\b|\.ops[/\\]captures|ghost-hands-capture\.)",
             re.IGNORECASE,
         ),
     ),

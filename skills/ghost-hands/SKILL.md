@@ -9,7 +9,7 @@ triggers: ["ghost-hands", "hands", "desktop-actuation", "visual-qa"]
 cli_verb: "fractalpus hands"
 ---
 
-# /ghost-hands — Ghost Hands (Desktop & Parallel Browser Control)
+# [ghost-hands](slashCommand;ghost-hands) — Ghost Hands (Desktop & Parallel Browser Control)
 
 Automate real desktop applications and parallel Chrome/Edge browser tabs through **Ghost Hands** (`fractalpus/ghost_hands`, `crates/fractalpus-ghost-hands`, and `scripts/ghost_hands_*.py`). Safe observation, testing, and navigation run autonomously; execution pauses immediately on login, MFA, CAPTCHA, KYC, payment, or secret-access walls. All captures stay local and excluded from git.
 
@@ -17,18 +17,19 @@ CLI alias: `fractalpus hands` (or `fractalpus ghost-hands`).
 
 Full architecture reference: `docs/GHOST-HANDS.md`.
 
-## 0. First-Run Mini-Onboarding & Durable Preferences
+## 0. Context Inspection, Emergent Interview & Durable Preferences
 
 1. Check saved preferences and parse any natural-language request:
    ```bash
    fractalpus skill-config get ghost-hands --repo-root . --json
    fractalpus skill-config parse-nl ghost-hands --prompt "<user text>" --repo-root . --json
    ```
-2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
-   - **Desktop isolation tier:** `(Recommended) isolated_hdesk (silent background desktop, zero focus theft)` | `watchable_vd (watchable virtual desktop via Win+Ctrl+Right)` | `foreground_copilot (main desktop with instant physical preemption)`
-   - **Browser mode:** `(Recommended) auto_dual (attach to Chrome/Edge CDP or fall back to persistent swarm)` | `attach_user (attach to open Chrome/Edge on 127.0.0.1:9222)` | `persistent_swarm (separate headed Chrome profile)`
-   - **Visual grounding:** `(Recommended) Auto (UIA/DOM first -> pixel diff -> hosted jev-1.16.0 if keyed)` | `Local-only (UIA/DOM + pixel diff, no cloud vision)`
-3. Persist choices durably:
+2. Inspect live environment context and run an emergent adaptive interview (zero static menus) using `fractalpus/skill_prefs/emergent_interview.py`:
+   - Call `inspect_project_context` to detect live OS capabilities, display/CDP availability (`127.0.0.1:9222`), Jev/OpenRouter key presence, and `.ops/` state.
+   - When `onboarded == false`, key execution parameters are unspecified, or the user asks to reconfigure, call `generate_emergent_interview` to synthesize only the high-signal questions grounded in live context (for example: desktop isolation tier, browser attach vs. persistent swarm mode, and visual grounding strategy).
+   - Call `render_ask_question_payload` and present the adaptive choices via Antigravity's native **`ask_question`** tool.
+   - Call `build_parameterized_execution_spec` to lock the selected runtime parameters into an executable spec.
+3. Persist durable defaults when onboarding or reconfiguring:
    ```bash
    fractalpus skill-config set ghost-hands --scope repo --mark-onboarded --json-patch '<json>'
    ```
@@ -140,3 +141,12 @@ Policy module: `fractalpus/ghost_hands/tier_policy.py` (`TierPolicy`).
 | `ghost_hands.outcomes_log_path` | `".ops/ghost_hands_outcomes.jsonl"` | Append-only action outcome log. |
 
 Logs: `.ops/ghost_hands_outcomes.jsonl` (action receipts) and `.ops/jev_receipts.jsonl` (hash-chained hosted Jev receipts).
+
+## 1-Tap Contextual Handoffs
+Offer only the next steps relevant to the outcome using native auto-invoke syntax:
+- [setup-keys](slashCommand;setup-keys) — Configure hosted `jev-1.16.0` Vision or OpenRouter keys for visual grounding and synthesis.
+- [smartscripts](slashCommand;smartscripts) — Record and compile a recurring Ghost Hands browser or desktop check into a reusable SmartScript.
+- [anti-monkey-paw](slashCommand;anti-monkey-paw) — Audit visual QA captures and receipts for silent fallbacks or unverified claims.
+- [ship](slashCommand;ship) — Package verified UI/browser fixes into a PR and stream-merge to `main`.
+- [status](slashCommand;status) — Check overall repository health, active worktrees, and `.ops/` state.
+- [fractalpus-feedback](slashCommand;fractalpus-feedback) — Log local-only Ghost Hands friction or workflow improvement notes.

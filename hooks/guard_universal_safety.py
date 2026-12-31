@@ -144,6 +144,7 @@ _DESTRUCTIVE_OR_WRAPPER_CMDS = frozenset({
     "iex",
     "invoke-expression",
     "ghost-hands-cli",
+    "ghost_hands_cli",
     "cul_cli",
     "fractalpus",
 })
@@ -696,7 +697,7 @@ def _detect_cul_target(tokens: list[str]) -> tuple[str, str, list[str]] | None:
     if not rem:
         return None
     head = _cmd_basename(rem[0])
-    if head in ("ghost-hands-cli", "cul_cli"):
+    if head in ("ghost-hands-cli", "ghost_hands_cli", "cul_cli"):
         subcmd, sub_rest = _extract_subcommand(rem[1:])
         return (head, subcmd, rem[1:] if not subcmd else sub_rest)
     if head == "fractalpus":
@@ -736,7 +737,7 @@ def _check_cul_safety(text: str, cwd: str | None, cfg: dict[str, Any] | None = N
         kind, subcmd, rest = target
 
         # Rule B: Direct unguarded `ghost-hands-cli operator` / legacy `cul_cli operator` bypass without `--owned-window-demo`.
-        if kind in ("ghost-hands-cli", "cul_cli") and subcmd == "operator":
+        if kind in ("ghost-hands-cli", "ghost_hands_cli", "cul_cli") and subcmd == "operator":
             has_demo = any(
                 _strip_outer_quotes(tok) == "--owned-window-demo"
                 or _strip_outer_quotes(tok).startswith("--owned-window-demo=")

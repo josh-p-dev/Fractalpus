@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
 TRANSFER_SCHEMA_VERSION = "smartscript.v2.transfer"
 SMARTSCRIPT_V2_SCHEMA = "smartscript.v2"
 DEFAULT_STORE_RELPATH = ".ops/smartscripts"
@@ -562,6 +564,7 @@ def _default_step_runner(pack: dict[str, Any], target_root: Path) -> dict[str, A
             capture_output=True,
             text=True,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         return {
             "ok": proc.returncode == 0,
@@ -580,6 +583,7 @@ def _default_step_runner(pack: dict[str, Any], target_root: Path) -> dict[str, A
             capture_output=True,
             text=True,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         return {
             "ok": proc.returncode == 0,
@@ -598,6 +602,7 @@ def _default_step_runner(pack: dict[str, Any], target_root: Path) -> dict[str, A
             capture_output=True,
             text=True,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
         return {
             "ok": proc.returncode == 0,

@@ -950,23 +950,18 @@ priv fn doc_check_config_banned_models(repo_root: str) -> DoctorCheck needs { st
 
 // --- Check 2: external_clis ---
 
-priv fn doc_probe_cli_version(program: str) -> bool needs { std.sys.Process } {
-    let base: std.sys.Command = std.sys.command(program)
-    let argv: Vec<str> = ["--version"]
-    let cmd = std.sys.Command {
-        args: argv,
-        ..base
-    }
+priv fn doc_probe_cli_version(program: str) -> bool needs { std.sys.Process, RawSys } {
     try {
-        let _out = std.sys.Process.run(cmd)?
-        true
+        let out = run_silent(program, ["--version"], "", "", 0u64)?
+        out.exit_code == 0i32 && !out.timed_out
     } catch {
-        std.sys.IoError { .. } => false,
-        std.sys.Nonzero { .. } => false,
+        SysFfiError.NullByte
+        | SysFfiError.InvalidInput(_)
+        | SysFfiError.OsError { .. } => false,
     }
 }
 
-priv fn doc_check_external_clis(run_cli_probes: bool) -> DoctorCheck needs { std.sys.Process } {
+priv fn doc_check_external_clis(run_cli_probes: bool) -> DoctorCheck needs { std.sys.Process, RawSys } {
     if !run_cli_probes {
         return doc_make_check("external_clis", "pass", "skipped (offline/vm)", false)
     }
@@ -1541,7 +1536,7 @@ pub fn parse_doctor_args(args: [str]) -> DoctorOptions fails { LifecycleError } 
     }
 }
 
-pub fn run_doctor(opts: DoctorOptions) -> DoctorReport needs { std.sys.Fs, std.sys.Process, std.sys.Random, DiskSpace } {
+pub fn run_doctor(opts: DoctorOptions) -> DoctorReport needs { std.sys.Fs, std.sys.Process, RawSys, std.sys.Random, DiskSpace } {
     // Fail closed if repo_root cannot be physically resolved (e.g., symlink loop or missing
     // intermediate before '..') so diagnostics and --fix repairs are NEVER redirected.
     let phys_repo = match doc_resolve_path_physical_strict(opts.repo_root) {
@@ -1661,7 +1656,7 @@ pub fn format_doctor_report(report: DoctorReport, json_out: bool) -> str {
     out
 }
 
-pub fn run_doctor_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Random, DiskSpace } {
+pub fn run_doctor_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, RawSys, std.sys.Random, DiskSpace } {
     let opts = try {
         parse_doctor_args(args)?
     } catch {

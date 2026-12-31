@@ -102,7 +102,7 @@ def test_pr_eligibility_filters_green_draft_conflict_pending_failed_and_safety_r
     assert secret_pr.reason == "safety_rail_violation"
     assert secret_pr.escalate is True
 
-    capture_pr = evaluate_pr_eligibility(_make_pr(8, files=["docs/demo.cul-capture.png"]))
+    capture_pr = evaluate_pr_eligibility(_make_pr(8, files=["docs/demo.gh-capture.png"]))
     assert capture_pr.eligible is False
     assert capture_pr.reason == "safety_rail_violation"
     assert capture_pr.escalate is True

@@ -1042,3 +1042,32 @@ int32_t fp_sys_sha256_file(
     to_hex_lower(digest, out_hex);
     return 0;
 }
+
+int32_t fp_sys_run_silent(
+    const uint8_t *prog_ptr, size_t prog_len,
+    const uint8_t *args_ptr, size_t args_len, uint32_t argc,
+    const uint8_t *cwd_ptr, size_t cwd_len,
+    const uint8_t *stdin_ptr, size_t stdin_len,
+    uint64_t timeout_ms,
+    uint8_t *out_stdout, size_t out_stdout_cap,
+    uint64_t *out_stdout_len, size_t out_stdout_len_cap,
+    uint8_t *out_stderr, size_t out_stderr_cap,
+    uint64_t *out_stderr_len, size_t out_stderr_len_cap,
+    int32_t *out_exit_code, size_t out_exit_code_len,
+    uint32_t *out_timed_out, size_t out_timed_out_len,
+    int64_t *out_err, size_t out_err_len
+) {
+    (void)prog_ptr; (void)prog_len;
+    (void)args_ptr; (void)args_len; (void)argc;
+    (void)cwd_ptr; (void)cwd_len;
+    (void)stdin_ptr; (void)stdin_len;
+    (void)timeout_ms;
+    (void)out_stdout; (void)out_stdout_cap;
+    (void)out_stderr; (void)out_stderr_cap;
+    if (out_stdout_len && out_stdout_len_cap >= 1) *out_stdout_len = 0;
+    if (out_stderr_len && out_stderr_len_cap >= 1) *out_stderr_len = 0;
+    if (out_exit_code && out_exit_code_len >= 1) *out_exit_code = -1;
+    if (out_timed_out && out_timed_out_len >= 1) *out_timed_out = 0;
+    if (out_err && out_err_len >= 1) *out_err = ENOSYS;
+    return -1;
+}

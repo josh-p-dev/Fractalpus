@@ -22,13 +22,6 @@ from typing import Any
 from fractalpus.bloodshot_runtime import audit_path as bloodshot_audit_path
 from fractalpus.bloodshot_runtime import dispatch_python as bloodshot_dispatch_python
 from fractalpus.bloodshot_runtime import query_parity as bloodshot_query_parity
-from fractalpus.ghost_hands.bloodshot_ux_crucible import (
-    CrucibleReport,
-    SyntheticUIScene,
-    SyntheticWidget,
-    run_crucible_suite,
-    run_falsification_gate,
-)
 from fractalpus.ghost_hands.cerebellum_playbook_compiler import (
     CerebellumPlaybookV1,
     ReplayOutcome,
@@ -54,10 +47,6 @@ from fractalpus.ghost_hands.delta_verifier import (
 from fractalpus.ghost_hands.fabric_four_axis_proof import (
     FourAxisProofResult,
     run_four_axis_proof,
-)
-from fractalpus.ghost_hands.founder_showcase_orchestrator import (
-    FounderShowcaseManifest,
-    run_founder_showcase,
 )
 from fractalpus.ghost_hands.handoff_queue import HandoffQueue
 from fractalpus.ghost_hands.live_fleet_scheduler import (
@@ -122,13 +111,11 @@ __all__ = [
 
 WIRED_ORGAN_IDS: tuple[str, ...] = (
     "fractalpus.bloodshot_runtime",
-    "fractalpus.ghost_hands.bloodshot_ux_crucible",
     "fractalpus.ghost_hands.cerebellum_playbook_compiler",
     "fractalpus.ghost_hands.closed_loop_agent",
     "fractalpus.ghost_hands.continuous_purity_monitor",
     "fractalpus.ghost_hands.delta_verifier",
     "fractalpus.ghost_hands.fabric_four_axis_proof",
-    "fractalpus.ghost_hands.founder_showcase_orchestrator",
     "fractalpus.ghost_hands.live_fleet_scheduler",
     "fractalpus.ghost_hands.live_headroom_controller",
     "fractalpus.ghost_hands.menu_hotkey_discovery",
@@ -153,7 +140,7 @@ class _RuntimeSpatialMemoryAdapter:
     def __init__(self, graph: SpatialUIMemoryGraph) -> None:
         self._graph = graph
 
-    def observe_scene(self, scene: SyntheticUIScene) -> None:
+    def observe_scene(self, scene: Any) -> None:
         elements = [
             {
                 "semantic_object_id": w.semantic_object_id,
@@ -174,7 +161,7 @@ class _RuntimeSpatialMemoryAdapter:
 
     def resolve_target(
         self,
-        scene: SyntheticUIScene,
+        scene: Any,
         semantic_object_id: str,
     ) -> tuple[tuple[int, int, int, int] | None, float]:
         res = self._graph.query_anchor(
@@ -204,8 +191,8 @@ class _RuntimeActionGatewayAdapter:
 
     def check_pre_action(
         self,
-        scene: SyntheticUIScene,
-        widget: SyntheticWidget,
+        scene: Any,
+        widget: Any,
         *,
         expected_layout_version: int,
         expected_frame_hash: str,
@@ -704,44 +691,6 @@ class GhostHandsRuntime:
     # UX Crucible & Bloodshot portable parity runtime
     # ------------------------------------------------------------------
 
-    def run_ux_crucible(
-        self,
-        *,
-        suite: str = "core",
-        seed: int = 0,
-        require_live_organs: bool = False,
-        judge_adapter: Any | None = None,
-        ops_dir: Path | str | None = None,
-    ) -> CrucibleReport:
-        """Execute the synthetic UX crucible wired to runtime spatial memory and gateway."""
-        return run_crucible_suite(
-            suite=suite,
-            seed=seed,
-            require_live_organs=require_live_organs,
-            spatial_adapter=_RuntimeSpatialMemoryAdapter(self.spatial_memory),
-            gateway_adapter=_RuntimeActionGatewayAdapter(self.action_gateway),
-            judge_adapter=judge_adapter,
-            ops_dir=ops_dir,
-        )
-
-    def run_ux_falsification_gate(
-        self,
-        *,
-        seed: int = 0,
-        require_live_organs: bool = False,
-        judge_adapter: Any | None = None,
-        ops_dir: Path | str | None = None,
-    ) -> CrucibleReport:
-        """Execute the full adversarial UX falsification gate."""
-        return run_falsification_gate(
-            seed=seed,
-            require_live_organs=require_live_organs,
-            spatial_adapter=_RuntimeSpatialMemoryAdapter(self.spatial_memory),
-            gateway_adapter=_RuntimeActionGatewayAdapter(self.action_gateway),
-            judge_adapter=judge_adapter,
-            ops_dir=ops_dir,
-        )
-
     def query_bloodshot_parity(self, topic: str = "all") -> dict[str, Any]:
         """Query the portable Bloodshot WGSL/MetalRT parity catalog."""
         return bloodshot_query_parity(topic)
@@ -820,10 +769,6 @@ class GhostHandsRuntime:
     def run_fabric_four_axis_proof(self, **kwargs: Any) -> FourAxisProofResult:
         """Run the 4-axis compounding proof benchmark on SharedWorldStateFabric."""
         return run_four_axis_proof(**kwargs)
-
-    def run_showcase(self, **kwargs: Any) -> FounderShowcaseManifest:
-        """Run the multi-domain Founder Showcase orchestrator under one purity chain."""
-        return run_founder_showcase(**kwargs)
 
     def status(self) -> dict[str, Any]:
         """Return a structured runtime status snapshot across wired organs."""

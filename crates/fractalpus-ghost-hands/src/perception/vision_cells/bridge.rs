@@ -193,7 +193,7 @@ impl JevBridgeVisionClient {
     }
 
     pub(super) fn is_kill_switch_active(&self) -> bool {
-        if let Ok(val) = std::env::var("FRACTALPUS_CUL_KILL_SWITCH") {
+        if let Ok(val) = std::env::var("FRACTALPUS_GHOST_HANDS_KILL_SWITCH") {
             let norm = val.trim().to_ascii_lowercase();
             if matches!(norm.as_str(), "1" | "true" | "yes" | "on") {
                 return true;

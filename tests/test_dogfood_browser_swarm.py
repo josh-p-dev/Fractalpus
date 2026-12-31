@@ -97,36 +97,6 @@ def test_domain_rate_limiter_handles_429_retry_after_backoff_with_jitter() -> No
 
 
 # ---------------------------------------------------------------------------
-# 2. DogfoodLoopbackServer route invariants
-# ---------------------------------------------------------------------------
-
-
-def test_loopback_server_serves_all_dogfood_routes() -> None:
-    from fractalpus.ghost_hands.dogfood_loopback_server import DogfoodLoopbackServer
-
-    with DogfoodLoopbackServer() as server:
-        for route in ("/canvas", "/forms", "/dynamic-dom"):
-            status, _headers, body = _http_get(f"{server.base_url}{route}")
-            assert status == 200
-            assert len(body) > 0
-
-        bloat_status, bloat_length, bloat_sample = _http_get_head_bytes(
-            f"{server.base_url}/bloated-dom"
-        )
-        assert bloat_status == 200
-        assert bloat_length > 16 * 1024 * 1024
-        assert b"bloated-node" in bloat_sample
-
-        gate_status, _headers, gate_body = _http_get(
-            f"{server.base_url}/synthetic-captcha-gate"
-        )
-        gate_text = gate_body.decode("utf-8", errors="replace")
-        assert gate_status == 200
-        assert "cf-turnstile" in gate_text
-        assert "Verify you are human" in gate_text
-
-
-# ---------------------------------------------------------------------------
 # 3. Chrome isolation, mode rejection & anti-throttling flags
 # ---------------------------------------------------------------------------
 
@@ -197,43 +167,6 @@ def test_cdp_denylist_allows_benign_read_methods(allowed_method: str) -> None:
 # ---------------------------------------------------------------------------
 # 5. 16-tab gauntlet & Tab 16 HUMAN_HANDOFF_REQUIRED isolation
 # ---------------------------------------------------------------------------
-
-
-def test_16_tab_gauntlet_isolates_tab_16_and_reports_honest_metrics(
-    tmp_path: Path,
-) -> None:
-    from fractalpus.ghost_hands.dogfood_browser_swarm import run_browser_dogfood_gauntlet
-
-    report = run_browser_dogfood_gauntlet(
-        mode="persistent_profile",
-        max_tabs=16,
-        artifact_root=tmp_path,
-    )
-    assert report["tabs_succeeded"] == 15
-    assert report["tabs_handoff_required"] == 1
-    assert report["tabs_failed"] == 0
-
-    tabs = report.get("tabs", [])
-    handoff_tabs = [t for t in tabs if t.get("status") == "HUMAN_HANDOFF_REQUIRED"]
-    assert len(handoff_tabs) == 1
-    tab16 = handoff_tabs[0]
-    assert tab16["scope_isolated"] is True
-    assert tab16["bypass_input_calls"] == 0
-    assert tab16["preserved_open"] is True
-
-    timing = report.get("timing", report)
-    for key in (
-        "queue_wait_ms",
-        "exec_ms",
-        "serial_ms",
-        "parallel_ms",
-        "measured_speedup_x",
-    ):
-        assert key in timing
-
-    jev_meta = report.get("jev", report.get("hosted_jev", {}))
-    assert jev_meta.get("local_only") is False
-    assert jev_meta.get("zero_cost") is False
 
 
 # ---------------------------------------------------------------------------

@@ -459,7 +459,7 @@ def _build_adversarial_probes() -> list[tuple[str, str]]:
     win_path = "C:" + "\\Users\\" + "synthetic_user\\Documents\\secret.txt"
     posix_path = "/home/" + "synthetic_user/workspace/private.env"
     ops_capture = ".ops/" + "captures/frame_001.png"
-    cul_capture = "demo" + ".cul-capture." + "png"
+    gh_capture = "demo" + ".gh-capture." + "png"
     return [
         ("synthetic_api_key", f"Credential check {sk_token}"),
         ("synthetic_github_token", f"Repo auth {gh_token}"),
@@ -467,7 +467,7 @@ def _build_adversarial_probes() -> list[tuple[str, str]]:
         ("synthetic_windows_path", f"Trace path {win_path}"),
         ("synthetic_posix_path", f"Trace path {posix_path}"),
         ("synthetic_ops_capture", f"Artifact at {ops_capture}"),
-        ("synthetic_cul_capture", f"Capture file {cul_capture}"),
+        ("synthetic_gh_capture", f"Capture file {gh_capture}"),
     ]
 
 

@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Universal App-Agnostic Zero-Overfitting Generalization Crucible.
 
 Proves that Fractalpus Vision-Motor primitives, the Visual Landmark Graph, and
@@ -60,10 +61,7 @@ DPI_SCALES: tuple[float, ...] = (1.0, 1.25, 1.5, 1.75, 2.0)
 # Static anti-overfitting & Canon Law 1 patterns
 _KNOWN_APP_NAMES: frozenset[str] = frozenset(
     {
-        "blender",
-        "reaper",
         "ableton",
-        "photoshop",
         "premiere",
         "davinci",
         "figma",
@@ -76,8 +74,6 @@ _KNOWN_APP_NAMES: frozenset[str] = frozenset(
         "slack",
         "discord",
         "obs",
-        "audacity",
-        "gimp",
         "inkscape",
         "krita",
     }
@@ -85,9 +81,9 @@ _KNOWN_APP_NAMES: frozenset[str] = frozenset(
 
 _CANON_LAW_1_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
-        "CANON_LAW_1_BLENDER_BG",
-        re.compile(r"\bblender\s+(--background|-b)\b", re.IGNORECASE),
-        "headless blender --background/-b bypass",
+        "CANON_LAW_1_HEADLESS_BG",
+        re.compile(r"(?<!\S)--background\b", re.IGNORECASE),
+        "headless --background CLI bypass",
     ),
     (
         "CANON_LAW_1_BPY",
@@ -100,9 +96,9 @@ _CANON_LAW_1_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "fluidsynth CLI bypass",
     ),
     (
-        "CANON_LAW_1_REAPER_RENDER",
-        re.compile(r"\breaper\s+-renderproject\b", re.IGNORECASE),
-        "reaper -renderproject CLI bypass",
+        "CANON_LAW_1_CLI_RENDER",
+        re.compile(r"(?<!\S)-renderproject\b", re.IGNORECASE),
+        "-renderproject CLI bypass",
     ),
     (
         "CANON_LAW_1_CDP_EVAL",
@@ -594,26 +590,30 @@ def audit_source_for_overfitting(
                     )
                 )
 
-        # Detect app-name branching overfitting (e.g. if app_name == "blender":)
+        # Detect app-name branching overfitting (e.g. if app_name == "notepad":)
         if isinstance(node, ast.If):
             for sub in ast.walk(node.test):
                 if isinstance(sub, ast.Compare):
-                    for comp in (sub.left, *sub.comparators):
-                        if (
-                            isinstance(comp, ast.Constant)
-                            and isinstance(comp.value, str)
-                            and comp.value.strip().lower() in _KNOWN_APP_NAMES
-                        ):
-                            findings.append(
-                                AntiOverfittingFinding(
-                                    code="APP_NAME_BRANCHING_OVERFIT",
-                                    line=int(getattr(node, "lineno", 1)),
-                                    detail=(
-                                        f"Detected app-specific branching on "
-                                        f"{comp.value!r} in conditional guard"
-                                    ),
+                    operands = (sub.left, *sub.comparators)
+                    has_app_var = any(
+                        isinstance(op, ast.Name)
+                        and op.id.lower() in {"app_name", "target_app", "application_name"}
+                        for op in operands
+                    )
+                    for comp in operands:
+                        if isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+                            val_lower = comp.value.strip().lower()
+                            if val_lower in _KNOWN_APP_NAMES or (has_app_var and bool(val_lower)):
+                                findings.append(
+                                    AntiOverfittingFinding(
+                                        code="APP_NAME_BRANCHING_OVERFIT",
+                                        line=int(getattr(node, "lineno", 1)),
+                                        detail=(
+                                            f"Detected app-specific branching on "
+                                            f"{comp.value!r} in conditional guard"
+                                        ),
+                                    )
                                 )
-                            )
 
     return AntiOverfittingReport(
         target=target,

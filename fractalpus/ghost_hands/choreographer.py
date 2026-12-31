@@ -76,7 +76,7 @@ from fractalpus.ghost_hands.element_store import (
     SharedElementAnchor,
     compute_semantic_fingerprint,
 )
-from fractalpus.ghost_hands.errors import CulError, TerminalUIError
+from fractalpus.ghost_hands.errors import GhostHandsError, TerminalUIError
 from fractalpus.ghost_hands.jev_vision_pyramid import redact_png_regions
 from fractalpus.ghost_hands.pool_scheduler import (
     ClipboardLease,
@@ -367,7 +367,7 @@ def validate_capture_spec(
     )
 
 
-def _emit_cul_decision_effect(
+def _emit_ghost_hands_decision_effect(
     *,
     action: str,
     consumer_id: str,
@@ -382,7 +382,7 @@ def _emit_cul_decision_effect(
     ops_dir: Path | str | None = None,
     detail: dict[str, Any] | None = None,
     organ_id: str = "fractalpus.ghost_hands.choreographer",
-    phase_prefix: str = "cul",
+    phase_prefix: str = "ghost_hands",
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
@@ -428,7 +428,7 @@ def _emit_cul_decision_effect(
 
 def _emit_swarm_decision_effect(**kwargs: Any) -> dict[str, Any] | None:
     kwargs.setdefault("organ_id", "fractalpus.ghost_hands.swarm_choreographer")
-    return _emit_cul_decision_effect(**kwargs)
+    return _emit_ghost_hands_decision_effect(**kwargs)
 
 
 def _emit_graph_validate(
@@ -446,7 +446,7 @@ def _emit_graph_validate(
     )
 
 
-class ChoreographyError(CulError):
+class ChoreographyError(GhostHandsError):
     """Base error for multi-app swarm choreography failures."""
 
     code: str = "choreography_error"
@@ -513,20 +513,20 @@ class CanonLawViolationError(ChoreographyError):
 
 BANNED_HOLLOWING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        "blender_headless_python",
+        "headless_3d_python",
         re.compile(
-            r"\bblender\b[^\n]*(?:--background|-b)\b[^\n]*(?:--python|-P)\b",
+            r"\b(?:3d_app|dcc)\b[^\n]*(?:--background|-b)\b[^\n]*(?:--python|-P)\b",
             re.IGNORECASE,
         ),
     ),
     (
-        "blender_bpy_bypass",
+        "dcc_bpy_bypass",
         re.compile(r"\bimport\s+bpy\b|\bbpy\.[a-zA-Z_]|\bbpy\b", re.IGNORECASE),
     ),
     ("fluidsynth_cli", re.compile(r"\bfluidsynth\b", re.IGNORECASE)),
     (
-        "reaper_cli_render",
-        re.compile(r"\breaper\b[^\n]*-renderproject\b", re.IGNORECASE),
+        "daw_cli_render",
+        re.compile(r"\b(?:daw|audio_app)\b[^\n]*-renderproject\b", re.IGNORECASE),
     ),
     ("wm_settext_injection", re.compile(r"\bWM_SETTEXT\b", re.IGNORECASE)),
     ("cdp_runtime_evaluate", re.compile(r"\bRuntime\.evaluate\b", re.IGNORECASE)),
@@ -3504,10 +3504,10 @@ class MultiAppChoreographer:
             )
             has_coords = raw_bbox is not None or raw_center is not None
         grounded_ok = bool(hit and has_coords)
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="resolve_step_grounding",
-            consumer_id="cul.choreographer.grounding_consumer",
-            activation_mechanism="fractalpus/cul/choreographer.py:MultiAppChoreographer.resolve_step_grounding",
+            consumer_id="ghost_hands.choreographer.grounding_consumer",
+            activation_mechanism="fractalpus/ghost_hands/choreographer.py:MultiAppChoreographer.resolve_step_grounding",
             before=f"ungrounded:{type(target).__name__}",
             after=f"grounded:{tier_used}" if grounded_ok else "grounded:miss",
             receipt_id=f"ground:{tier_used}" if grounded_ok else f"ground:miss:{tier_used}",
@@ -3575,10 +3575,10 @@ class MultiAppChoreographer:
                 ).to_dict()
             if raise_on_kill_switch:
                 raise KillSwitchError("Kill switch engaged before choreography run")
-            _emit_cul_decision_effect(
+            _emit_ghost_hands_decision_effect(
                 action="run",
-                consumer_id="cul.choreographer.plan_report_consumer",
-                activation_mechanism="fractalpus/cul/choreographer.py:MultiAppChoreographer.run",
+                consumer_id="ghost_hands.choreographer.plan_report_consumer",
+                activation_mechanism="fractalpus/ghost_hands/choreographer.py:MultiAppChoreographer.run",
                 before=f"plan:{plan.plan_id}:lanes:{len(plan.lanes)}",
                 after="status:HALTED_KILL_SWITCH",
                 receipt_id=run_id,
@@ -4022,10 +4022,10 @@ class MultiAppChoreographer:
         else:
             overall = "SUCCEEDED"
 
-        _emit_cul_decision_effect(
+        _emit_ghost_hands_decision_effect(
             action="run",
-            consumer_id="cul.choreographer.plan_report_consumer",
-            activation_mechanism="fractalpus/cul/choreographer.py:MultiAppChoreographer.run",
+            consumer_id="ghost_hands.choreographer.plan_report_consumer",
+            activation_mechanism="fractalpus/ghost_hands/choreographer.py:MultiAppChoreographer.run",
             before=f"plan:{plan.plan_id}:lanes:{len(plan.lanes)}",
             after=f"status:{overall}:completed:{len(results)}",
             receipt_id=run_id,

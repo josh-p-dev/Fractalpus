@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=p0-zero-flash-touched-legacy expiry=2027-06-30
 """Hermetic Autonomous Micro-Release & Downstream Auto-Upgrade E2E Simulator.
 
 Implements Lane P8-4 (Issue #4898, Epic #4894):
@@ -26,6 +27,8 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 GENESIS_HASH = "0" * 64
 DEFAULT_SIGNING_KEY = b"fractalpus-hermetic-release-sim-key-v1"
@@ -242,6 +245,7 @@ def _run_git(repo_dir: Path, args: list[str], timeout: int = 15) -> str:
             text=True,
             timeout=timeout,
             check=False,
+            **windows_silent_subprocess_kwargs(),
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         raise ReleaseSimError(f"git {' '.join(args)} failed (fail-closed): {exc}") from exc

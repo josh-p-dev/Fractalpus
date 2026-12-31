@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import json
 import os
-from pathlib import Path
+import re
 import tempfile
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from .harvester_docs import (
@@ -14,16 +15,45 @@ from .harvester_docs import (
     _prune_empty_markdown_headings,
 )
 from .models import (
-    CompostResult,
+    _MARKDOWN_HEADING_RE,
     DEFAULT_ARCHIVE_REL_DIR,
     EVALUATION_MODE_HARVEST_ONLY,
-    ExorcismAssessment,
     SCHEMA_VERSION,
-    _MARKDOWN_HEADING_RE,
+    CompostResult,
+    ExorcismAssessment,
     _sha256_bytes,
     _utc_timestamp_slug,
     emit_exorcist_decision_effect,
 )
+
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _normalize_safe_rel_path(raw_path: Any) -> str:
+    """Validate and normalize a repository-relative POSIX path."""
+    if not isinstance(raw_path, str) or not raw_path:
+        raise ValueError(f"Expected non-empty relative path string, got {raw_path!r}")
+    if "\x00" in raw_path:
+        raise ValueError(f"Path contains null byte: {raw_path!r}")
+    if raw_path.startswith(("/", "\\")):
+        raise ValueError(f"Absolute path not allowed: {raw_path!r}")
+    if _WINDOWS_DRIVE_RE.match(raw_path):
+        raise ValueError(f"Windows drive path not allowed: {raw_path!r}")
+    parts = [part for part in re.split(r"[/\\]+", raw_path) if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        raise ValueError(f"Invalid or escaping relative path: {raw_path!r}")
+    return "/".join(parts)
+
+
+def _parse_line_range(item: Mapping[str, Any]) -> tuple[int, int]:
+    """Validate and return an inclusive 1-based (start_line, end_line) range."""
+    start_raw = item.get("start_line", 1)
+    if not isinstance(start_raw, int) or isinstance(start_raw, bool) or start_raw < 1:
+        raise ValueError(f"Invalid start_line: {start_raw!r}")
+    end_raw = item.get("end_line", start_raw)
+    if not isinstance(end_raw, int) or isinstance(end_raw, bool) or end_raw < start_raw:
+        raise ValueError(f"Invalid end_line: {end_raw!r} for start_line={start_raw!r}")
+    return start_raw, end_raw
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -115,25 +145,29 @@ def apply_lossless_compost(
     protected_by_file: dict[str, list[dict[str, Any]]] = {}
     protected_lines_by_file: dict[str, set[int]] = {}
     for item in assessment.bucket_a_protected_invariants:
-        rel = str(item["path"]).replace("\\", "/")
-        protected_by_file.setdefault(rel, []).append(item)
+        if not isinstance(item, Mapping):
+            raise TypeError(
+                f"Malformed Bucket A protected invariant entry: expected mapping, got {type(item).__name__}"
+            )
+        rel = _normalize_safe_rel_path(item.get("path"))
+        start_ln, end_ln = _parse_line_range(item)
+        protected_by_file.setdefault(rel, []).append(dict(item))
         line_set = protected_lines_by_file.setdefault(rel, set())
-        start_ln = int(item.get("start_line", 1))
-        end_ln = int(item.get("end_line", start_ln))
         for ln in range(start_ln, end_ln + 1):
             line_set.add(ln)
 
-    targets_by_file: dict[str, list[dict[str, Any]]] = {}
+    targets_by_file: dict[str, list[tuple[dict[str, Any], int, int]]] = {}
     for item in assessment.bucket_b_challenge_questions:
-        if not item.get("compost_candidate"):
+        if not isinstance(item, Mapping) or not item.get("compost_candidate"):
             continue
         jid = str(item.get("judgment_id", ""))
         if confirmed_set is not None and jid not in confirmed_set:
             continue
-        rel = str(item["path"]).replace("\\", "/")
+        rel = _normalize_safe_rel_path(item.get("path"))
+        start_ln, end_ln = _parse_line_range(item)
         if not include_non_rule_docs and not _is_compostable_rule_doc(rel):
             continue
-        targets_by_file.setdefault(rel, []).append(item)
+        targets_by_file.setdefault(rel, []).append((dict(item), start_ln, end_ln))
 
     if not targets_by_file:
         result = CompostResult(
@@ -203,9 +237,7 @@ def apply_lossless_compost(
                 break
         remove_lines: set[int] = set()
         composted_units = 0
-        for item in targets_by_file[rel]:
-            start_ln = int(item.get("start_line", 1))
-            end_ln = int(item.get("end_line", start_ln))
+        for _item, start_ln, end_ln in targets_by_file[rel]:
             candidate_range = set(range(start_ln, end_ln + 1)) - prot_lines
             if candidate_range:
                 remove_lines.update(candidate_range)
@@ -225,11 +257,10 @@ def apply_lossless_compost(
         new_bytes = "".join(new_lines).encode("utf-8")
         planned_new_bytes[rel] = new_bytes
 
-        arch_dest = run_archive_dir / rel
         archived_records.append(
             {
                 "original_path": rel,
-                "archive_path": str(arch_dest),
+                "archive_path": f"{ts}/{rel}",
                 "sha256": _sha256_bytes(raw_bytes),
                 "byte_size": len(raw_bytes),
             }
@@ -305,7 +336,7 @@ def apply_lossless_compost(
 
     manifest_payload = {
         "schema_version": SCHEMA_VERSION,
-        "repo_root": str(root),
+        "repo_label": root.name,
         "timestamp": ts,
         "evaluation_mode": assessment.evaluation_mode,
         "archived_files": archived_records,

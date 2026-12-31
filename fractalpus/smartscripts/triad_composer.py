@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import importlib
 import json
+import math
 import os
 import re
 import sys
@@ -351,6 +352,15 @@ def _step_tier(step: Mapping[str, Any]) -> str:
     return "S0"
 
 
+def _validate_probability_threshold(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TriadComposerError(f"{name} must be a finite number in [0.0, 1.0]")
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+        raise TriadComposerError(f"{name} must be a finite number in [0.0, 1.0], got {value!r}")
+    return fval
+
+
 def _output_signals_ambiguity(
     output: Any,
     confidence_threshold: float,
@@ -362,11 +372,12 @@ def _output_signals_ambiguity(
     if output.get("force_s1") is True or output.get("escalate") is True:
         return True
     conf = output.get("confidence")
-    return bool(
-        isinstance(conf, (int, float))
-        and not isinstance(conf, bool)
-        and float(conf) < confidence_threshold
-    )
+    if isinstance(conf, (int, float)) and not isinstance(conf, bool):
+        fconf = float(conf)
+        if not math.isfinite(fconf):
+            return True
+        return fconf < confidence_threshold
+    return False
 
 
 def _default_openrouter_s2_call(
@@ -609,7 +620,9 @@ class TriadComposerEngine:
         python_callables: Mapping[str, Callable[..., Any]] | None = None,
     ) -> None:
         self.pack_dirs = tuple(Path(p) for p in pack_dirs) if pack_dirs else None
-        self.max_depth = int(max_depth)
+        if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
+            raise ValueError(f"max_depth must be a non-negative integer, got {max_depth!r}")
+        self.max_depth = max_depth
         self.require_sha256 = bool(require_sha256)
         self._jev_ask_fn = jev_ask_fn
         self._s2_client = s2_client
@@ -709,14 +722,29 @@ class TriadComposerEngine:
         run_inputs: dict[str, Any] = dict(inputs or {})
         triad_meta = manifest.get("triad_meta") if isinstance(manifest.get("triad_meta"), Mapping) else {}
         early_exit_enabled = bool(triad_meta.get("early_exit_enabled", True))
-        s0_conf_threshold = float(triad_meta.get("s0_confidence_threshold", 0.80))
-        act_threshold = float(triad_meta.get("s1_act_threshold", 0.80))
-        hold_threshold = float(triad_meta.get("s1_hold_threshold", 0.40))
+        s0_conf_threshold = _validate_probability_threshold(
+            "s0_confidence_threshold", triad_meta.get("s0_confidence_threshold", 0.80)
+        )
+        act_threshold = _validate_probability_threshold(
+            "s1_act_threshold", triad_meta.get("s1_act_threshold", 0.80)
+        )
+        hold_threshold = _validate_probability_threshold(
+            "s1_hold_threshold", triad_meta.get("s1_hold_threshold", 0.40)
+        )
 
         steps_raw = manifest.get("steps")
-        steps: list[Mapping[str, Any]] = [
-            s for s in steps_raw if isinstance(s, Mapping)
-        ] if isinstance(steps_raw, list) else []
+        if steps_raw is None:
+            steps: list[Mapping[str, Any]] = []
+        elif not isinstance(steps_raw, list):
+            raise TriadComposerError(f"SmartScript 'steps' must be a list for {skill_id!r}")
+        else:
+            steps = []
+            for idx, item in enumerate(steps_raw):
+                if not isinstance(item, Mapping):
+                    raise TriadComposerError(
+                        f"SmartScript step[{idx}] must be a mapping for {skill_id!r}"
+                    )
+                steps.append(item)
 
         s0_steps = [s for s in steps if _step_tier(s) == "S0"]
         s1_steps = [s for s in steps if _step_tier(s) == "S1"]
@@ -948,11 +976,16 @@ class TriadComposerEngine:
         out_ns = step.get("output_namespace")
         sub_ref = step.get("sub_smartscript")
 
+        raw_bindings = step.get("input_bindings")
+        if raw_bindings is not None and not isinstance(raw_bindings, Mapping):
+            raise TriadComposerError(
+                f"Step {step_id!r} input_bindings must be a mapping"
+            )
         if step_kind == "sub_smartscript" or sub_ref:
             child_ref = str(sub_ref)
             child_expected_sha = step.get("expected_sha256")
             bound_inputs = _bind_step_inputs(
-                step.get("input_bindings") if isinstance(step.get("input_bindings"), Mapping) else None,
+                raw_bindings,
                 run_inputs,
                 namespaces,
             )
@@ -985,7 +1018,7 @@ class TriadComposerEngine:
 
         # Python callable / deterministic S0 step
         bound_inputs = _bind_step_inputs(
-            step.get("input_bindings") if isinstance(step.get("input_bindings"), Mapping) else None,
+            raw_bindings,
             run_inputs,
             namespaces,
         )

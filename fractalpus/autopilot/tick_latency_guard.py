@@ -196,13 +196,27 @@ class TickLatencyGuard:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.default_budget_ms = float(default_budget_ms)
-        self.subsystem_budgets: dict[str, float] = {
-            k: float(v) for k, v in (subsystem_budgets or {}).items()
-        }
+        if not math.isfinite(self.default_budget_ms) or self.default_budget_ms <= 0.0:
+            raise ValueError("default_budget_ms must be a finite float > 0.0")
+        self.subsystem_budgets: dict[str, float] = {}
+        for k, v in (subsystem_budgets or {}).items():
+            budget = float(v)
+            if not math.isfinite(budget) or budget <= 0.0:
+                raise ValueError(f"subsystem_budgets[{k!r}] must be a finite float > 0.0")
+            self.subsystem_budgets[k] = budget
         self.failure_threshold = max(1, int(failure_threshold))
-        self.cooldown_s = max(0.0, float(cooldown_s))
-        self.max_cooldown_s = max(self.cooldown_s, float(max_cooldown_s))
-        self.stale_threshold_ms = max(self.default_budget_ms, float(stale_threshold_ms))
+        raw_cooldown = float(cooldown_s)
+        if not math.isfinite(raw_cooldown) or raw_cooldown < 0.0:
+            raise ValueError("cooldown_s must be a finite float >= 0.0")
+        self.cooldown_s = raw_cooldown
+        raw_max_cooldown = float(max_cooldown_s)
+        if not math.isfinite(raw_max_cooldown) or raw_max_cooldown < 0.0:
+            raise ValueError("max_cooldown_s must be a finite float >= 0.0")
+        self.max_cooldown_s = max(self.cooldown_s, raw_max_cooldown)
+        raw_stale = float(stale_threshold_ms)
+        if not math.isfinite(raw_stale) or raw_stale <= 0.0:
+            raise ValueError("stale_threshold_ms must be a finite float > 0.0")
+        self.stale_threshold_ms = max(self.default_budget_ms, raw_stale)
         self.history_size = max(1, int(history_size))
         self._clock = clock
         self._lock = threading.Lock()
@@ -264,6 +278,8 @@ class TickLatencyGuard:
     ) -> TickExecutionResult:
         """Execute a subsystem tick inside a bounded daemon thread with circuit breaking."""
         effective_budget_ms = self.budget_for(subsystem) if budget_ms is None else float(budget_ms)
+        if not math.isfinite(effective_budget_ms) or effective_budget_ms <= 0.0:
+            raise ValueError("budget_ms must be a finite float > 0.0")
         now = self._clock()
 
         with self._lock:
@@ -448,7 +464,11 @@ class TickLatencyGuard:
     ) -> str:
         """Record an externally observed tick latency (e.g. from persisted telemetry)."""
         eff_budget = self.budget_for(subsystem) if budget_ms is None else float(budget_ms)
+        if not math.isfinite(eff_budget) or eff_budget <= 0.0:
+            raise ValueError("budget_ms must be a finite float > 0.0")
         eff_stale = self.stale_threshold_ms if stale_threshold_ms is None else float(stale_threshold_ms)
+        if not math.isfinite(eff_stale) or eff_stale <= 0.0:
+            raise ValueError("stale_threshold_ms must be a finite float > 0.0")
         classification = classify_latency(
             elapsed_ms,
             budget_ms=eff_budget,
@@ -457,7 +477,8 @@ class TickLatencyGuard:
         now = self._clock()
         with self._lock:
             state = self._get_state(subsystem)
-            state.last_ms = round(elapsed_ms, 3)
+            if math.isfinite(elapsed_ms) and elapsed_ms >= 0.0:
+                state.last_ms = round(elapsed_ms, 3)
             state.last_classification = classification
             if classification == CLASS_STALE_POST_RESTART:
                 state.stale_count += 1
@@ -530,7 +551,9 @@ def _extract_numeric(data: dict[str, Any], *keys: str) -> float | None:
     for key in keys:
         value = data.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return float(value)
+            parsed = float(value)
+            if math.isfinite(parsed):
+                return parsed
     return None
 
 

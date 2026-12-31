@@ -1,0 +1,785 @@
+"""Deterministic Memory Cone Compactor & Pheromone Decay Pruner.
+
+Pure Python 3.10+ stdlib implementation for compacting PreInvocation memory
+cones:
+1. Canonical deduplication of identical or equivalent ``[repel:...]`` and
+   ``[scar:...]`` entries (preserving highest severity, score, and recency).
+2. Explicit Reason+Expiry TTL pruning (``expires_at_utc``, ``expiry_utc``,
+   ``expires_at``, ``expiry``, ``ttl_seconds``, ``ttl_s``) while always
+   retaining active (non-expired) critical/P0 guardrails.
+3. Severity & recency ranking with optional caller-supplied ``max_tokens`` /
+   ``max_chars`` budgets.
+4. Structured ``CompactionReceipt`` emission for Honesty Ladder verification.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+DEFAULT_CHARS_PER_TOKEN: float = 4.0
+
+_SEVERITY_RANK: dict[str, int] = {
+    "critical": 4,
+    "p0": 4,
+    "sev0": 4,
+    "blocker": 4,
+    "fatal": 4,
+    "urgent": 3,
+    "high": 3,
+    "p1": 3,
+    "sev1": 3,
+    "medium": 2,
+    "normal": 2,
+    "moderate": 2,
+    "p2": 2,
+    "sev2": 2,
+    "low": 1,
+    "p3": 1,
+    "sev3": 1,
+    "info": 0,
+}
+
+_CRITICAL_LABELS: frozenset[str] = frozenset(
+    {"critical", "p0", "sev0", "blocker", "fatal", "guardrail", "p0-guardrail"}
+)
+_EXPIRY_KEYS: tuple[str, ...] = ("expires_at_utc", "expiry_utc", "expires_at", "expiry")
+_TTL_KEYS: tuple[str, ...] = ("ttl_seconds", "ttl_s", "ttl")
+_TIMESTAMP_KEYS: tuple[str, ...] = (
+    "updated_at_utc",
+    "updated_at",
+    "created_at_utc",
+    "created_at",
+    "deposited_at_utc",
+    "deposited_at",
+    "timestamp_utc",
+    "timestamp",
+)
+_PHEROMONE_KINDS: frozenset[str] = frozenset(
+    {"repel", "attract", "info", "warn", "warning", "pheromone"}
+)
+
+_CONE_LINE_RE = re.compile(r"^\[(?P<tag>[^\]:]+)(?::(?P<target>[^\]]*))?\]\s*(?P<body>.*)$")
+_WHITESPACE_RE = re.compile(r"\s+")
+_CRITICAL_TEXT_RE = re.compile(
+    r"(?i)(?:\b(?:p0|sev0|critical\s+guardrail)\b|\[(?:p0|critical)\b)"
+)
+_INLINE_EXPIRY_RE = re.compile(
+    r"(?i)(?:expires_at_utc|expiry_utc|expires_at|expires)\s*[:=]\s*([0-9T:\-+Z.]+)"
+)
+
+
+@dataclass(frozen=True)
+class CompactionReceipt:
+    """Structured receipt documenting memory-cone compaction work."""
+
+    input_entries: int
+    output_entries: int
+    expired_pruned: int
+    deduped: int
+    estimated_tokens_saved: int
+    critical_retained: int
+    budget_trimmed: int = 0
+    input_chars: int = 0
+    output_chars: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "input_entries": self.input_entries,
+            "output_entries": self.output_entries,
+            "expired_pruned": self.expired_pruned,
+            "deduped": self.deduped,
+            "estimated_tokens_saved": self.estimated_tokens_saved,
+            "critical_retained": self.critical_retained,
+            "budget_trimmed": self.budget_trimmed,
+            "input_chars": self.input_chars,
+            "output_chars": self.output_chars,
+        }
+
+
+@dataclass(frozen=True)
+class CompactionResult:
+    """Result returned by :func:`compact_memory_cone`."""
+
+    entries: tuple[dict[str, Any], ...]
+    lines: tuple[str, ...]
+    block: str
+    receipt: CompactionReceipt
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entries": [dict(entry) for entry in self.entries],
+            "lines": list(self.lines),
+            "block": self.block,
+            "receipt": self.receipt.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class ConeRecordsCompaction:
+    """Structured compaction result for separated scar & pheromone lists."""
+
+    scars: list[dict[str, Any]]
+    pheromones: list[dict[str, Any]]
+    scars_deduped: int
+    pheromones_deduped: int
+    receipt: CompactionReceipt
+
+
+def estimate_tokens(
+    text: str,
+    *,
+    chars_per_token: float = DEFAULT_CHARS_PER_TOKEN,
+) -> int:
+    """Deterministically estimate token count from UTF-8 character length."""
+    if not text:
+        return 0
+    ratio = float(chars_per_token)
+    if not math.isfinite(ratio) or ratio <= 0.0:
+        ratio = DEFAULT_CHARS_PER_TOKEN
+    return max(1, math.ceil(len(text) / ratio))
+
+
+def parse_utc_timestamp(value: Any) -> float | None:
+    """Parse an ISO-8601 UTC string, datetime, or epoch number into POSIX seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).timestamp()
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            num = float(raw)
+            if math.isfinite(num):
+                return num
+        except ValueError:
+            pass
+        iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        try:
+            dt = datetime.fromisoformat(iso)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).timestamp()
+    return None
+
+
+def _resolve_now_ts(now_utc: datetime | float | str | None) -> float:
+    parsed = parse_utc_timestamp(now_utc)
+    if parsed is not None:
+        return parsed
+    return datetime.now(timezone.utc).timestamp()
+
+
+def _normalize_text(text: str) -> str:
+    collapsed = _WHITESPACE_RE.sub(" ", text.strip().lower())
+    return collapsed.rstrip(".,;:!?")
+
+
+def _normalize_scope(raw: str) -> str:
+    norm = raw.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/").lower()
+
+
+def _extract_severity_rank(entry: Mapping[str, Any]) -> int:
+    best = 0
+    if entry.get("critical") is True:
+        best = max(best, _SEVERITY_RANK["critical"])
+    for key in ("severity", "priority", "level", "tier"):
+        raw = entry.get(key)
+        if isinstance(raw, str):
+            best = max(best, _SEVERITY_RANK.get(raw.strip().lower(), 0))
+    for key in ("tags", "labels"):
+        raw = entry.get(key)
+        if isinstance(raw, (list, tuple, set, frozenset)):
+            for item in raw:
+                if isinstance(item, str):
+                    lbl = item.strip().lower()
+                    if lbl in _CRITICAL_LABELS:
+                        best = max(best, _SEVERITY_RANK["critical"])
+                    else:
+                        best = max(best, _SEVERITY_RANK.get(lbl, 0))
+        elif isinstance(raw, str):
+            for part in raw.split(","):
+                lbl = part.strip().lower()
+                if lbl in _CRITICAL_LABELS:
+                    best = max(best, _SEVERITY_RANK["critical"])
+    if best == 0 and is_critical_entry(entry):
+        best = _SEVERITY_RANK["critical"]
+    return best
+
+
+def is_critical_entry(entry: Mapping[str, Any] | str) -> bool:
+    """Return True when an entry represents a critical / P0 guardrail."""
+    if isinstance(entry, str):
+        return bool(_CRITICAL_TEXT_RE.search(entry))
+    if entry.get("critical") is True:
+        return True
+    for key in ("severity", "priority", "level", "tier"):
+        raw = entry.get(key)
+        if isinstance(raw, str) and raw.strip().lower() in _CRITICAL_LABELS:
+            return True
+    kind = str(entry.get("kind") or "").strip().lower()
+    if kind in {"guardrail", "p0_guardrail", "critical_guardrail"}:
+        return True
+    for key in ("tags", "labels"):
+        raw = entry.get(key)
+        if isinstance(raw, (list, tuple, set, frozenset)):
+            if any(isinstance(item, str) and item.strip().lower() in _CRITICAL_LABELS for item in raw):
+                return True
+        elif isinstance(raw, str) and any(
+            part.strip().lower() in _CRITICAL_LABELS for part in raw.split(",")
+        ):
+            return True
+    rec_id = str(entry.get("record_id") or entry.get("id") or "").strip().lower()
+    if rec_id.startswith(("p0-", "p0:", "critical-", "critical:")):
+        return True
+    for key in ("summary", "reason", "title", "note", "text", "raw_line"):
+        val = entry.get(key)
+        if isinstance(val, str) and _CRITICAL_TEXT_RE.search(val):
+            return True
+    return False
+
+
+def _extract_entry_timestamp(entry: Mapping[str, Any]) -> float:
+    for key in _TIMESTAMP_KEYS:
+        ts = parse_utc_timestamp(entry.get(key))
+        if ts is not None:
+            return ts
+    return 0.0
+
+
+def _extract_entry_score(entry: Mapping[str, Any]) -> float:
+    for key in ("effective_strength", "score", "strength", "weight"):
+        raw = entry.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val):
+                return val
+    return 0.0
+
+
+def is_entry_expired(
+    entry: Mapping[str, Any] | str,
+    *,
+    now_utc: datetime | float | str | None = None,
+) -> bool:
+    """Return True when an entry's Reason+Expiry TTL metadata is expired."""
+    now_ts = _resolve_now_ts(now_utc)
+    if isinstance(entry, str):
+        match = _INLINE_EXPIRY_RE.search(entry)
+        if not match:
+            return False
+        exp_ts = parse_utc_timestamp(match.group(1))
+        return exp_ts is not None and now_ts >= exp_ts
+
+    for key in _EXPIRY_KEYS:
+        if key in entry and entry[key] is not None:
+            exp_ts = parse_utc_timestamp(entry[key])
+            if exp_ts is not None:
+                return now_ts >= exp_ts
+
+    for key in _TTL_KEYS:
+        raw_ttl = entry.get(key)
+        if raw_ttl is None or isinstance(raw_ttl, bool):
+            continue
+        try:
+            ttl_val = float(raw_ttl)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(ttl_val):
+            continue
+        if ttl_val <= 0.0:
+            return True
+        base_ts: float | None = None
+        for ts_key in _TIMESTAMP_KEYS:
+            parsed = parse_utc_timestamp(entry.get(ts_key))
+            if parsed is not None:
+                base_ts = parsed
+                break
+        if base_ts is not None:
+            return (now_ts - base_ts) >= ttl_val
+
+    for text_key in ("raw_line", "reason", "summary"):
+        raw_text = entry.get(text_key)
+        if isinstance(raw_text, str):
+            match = _INLINE_EXPIRY_RE.search(raw_text)
+            if match:
+                exp_ts = parse_utc_timestamp(match.group(1))
+                if exp_ts is not None:
+                    return now_ts >= exp_ts
+
+    return False
+
+
+def _detect_entry_kind(entry: Mapping[str, Any], default_kind: str = "scar") -> str:
+    raw_kind = str(entry.get("kind") or "").strip().lower()
+    if raw_kind:
+        return raw_kind
+    if "record_id" in entry or "summary" in entry or "trust_tier" in entry:
+        return "scar"
+    if "key" in entry or "strength" in entry or "deposited_at" in entry:
+        return "repel"
+    if "note" in entry:
+        return "btw"
+    return default_kind
+
+
+def _parse_cone_line(line: str) -> dict[str, Any]:
+    stripped = line.strip()
+    match = _CONE_LINE_RE.match(stripped)
+    if not match:
+        return {
+            "kind": "note",
+            "scope": "",
+            "summary": stripped,
+            "raw_line": stripped,
+        }
+    tag = match.group("tag").strip().lower()
+    target = (match.group("target") or "").strip()
+    body = match.group("body").strip()
+    if tag == "scar":
+        return {
+            "kind": "scar",
+            "record_id": target,
+            "scope": "",
+            "summary": body,
+            "raw_line": stripped,
+        }
+    if tag in _PHEROMONE_KINDS:
+        return {
+            "kind": tag,
+            "scope": target,
+            "key": target,
+            "reason": body,
+            "raw_line": stripped,
+        }
+    if tag == "btw":
+        return {
+            "kind": "btw",
+            "scope": target,
+            "note": body,
+            "raw_line": stripped,
+        }
+    return {
+        "kind": tag,
+        "scope": target,
+        "summary": body,
+        "raw_line": stripped,
+    }
+
+
+def _render_entry_line(entry: Mapping[str, Any]) -> str:
+    kind = _detect_entry_kind(entry)
+    if kind == "scar":
+        rec_id = str(entry.get("record_id") or entry.get("id") or "").strip()
+        summary = str(entry.get("summary") or entry.get("title") or entry.get("reason") or "").strip()
+        if rec_id:
+            return f"[scar:{rec_id}] {summary}".rstrip()
+        scope = str(entry.get("scope") or entry.get("path") or "").strip()
+        if scope:
+            return f"[scar:{scope}] {summary}".rstrip()
+        return f"[scar] {summary}".rstrip()
+    if kind in _PHEROMONE_KINDS:
+        scope = str(entry.get("scope") or entry.get("key") or "").strip()
+        reason = str(entry.get("reason") or entry.get("summary") or entry.get("key") or "").strip()
+        if scope:
+            return f"[{kind}:{scope}] {reason}".rstrip()
+        return f"[{kind}] {reason}".rstrip()
+    if kind == "btw":
+        priority = str(entry.get("priority") or "normal").strip().lower()
+        target = str(entry.get("target") or entry.get("scope") or "").strip()
+        note = str(entry.get("note") or entry.get("text") or entry.get("summary") or "").strip()
+        if target:
+            return f"[btw:{priority}:{target}] {note}".rstrip()
+        return f"[btw:{priority}] {note}".rstrip()
+    raw_line = entry.get("raw_line")
+    if isinstance(raw_line, str) and raw_line.strip():
+        return raw_line.strip()
+    scope = str(entry.get("scope") or entry.get("record_id") or entry.get("key") or "").strip()
+    body = str(entry.get("summary") or entry.get("reason") or entry.get("note") or "").strip()
+    if scope:
+        return f"[{kind}:{scope}] {body}".rstrip()
+    return f"[{kind}] {body}".rstrip()
+
+
+def _entry_dedup_keys(entry: Mapping[str, Any], *, kind_override: str | None = None) -> list[tuple[str, ...]]:
+    kind = kind_override or _detect_entry_kind(entry)
+    keys: list[tuple[str, ...]] = []
+    if kind == "scar":
+        rec_id = str(entry.get("record_id") or entry.get("id") or "").strip().lower()
+        scope = _normalize_scope(str(entry.get("scope") or entry.get("path") or entry.get("file_path") or ""))
+        summary = _normalize_text(str(entry.get("summary") or entry.get("title") or ""))
+        if rec_id:
+            keys.append(("scar", "id", rec_id))
+        if summary:
+            keys.append(("scar", "content", scope, summary))
+        if not keys:
+            keys.append(("scar", "raw", _normalize_text(_render_entry_line(entry))))
+        return keys
+
+    if kind in _PHEROMONE_KINDS:
+        scope = _normalize_scope(str(entry.get("scope") or entry.get("key") or ""))
+        key = _normalize_scope(str(entry.get("key") or ""))
+        reason = _normalize_text(str(entry.get("reason") or entry.get("summary") or ""))
+        if key:
+            keys.append((kind, "key", scope, key))
+        if reason:
+            keys.append((kind, "content", scope, reason))
+        if not keys:
+            keys.append((kind, "raw", _normalize_text(_render_entry_line(entry))))
+        return keys
+
+    scope = _normalize_scope(str(entry.get("scope") or entry.get("target") or ""))
+    body = _normalize_text(str(entry.get("note") or entry.get("summary") or entry.get("reason") or ""))
+    keys.append((kind, scope, body))
+    return keys
+
+
+def _entry_rank_tuple(entry: Mapping[str, Any], index: int) -> tuple[Any, ...]:
+    critical_flag = 1 if is_critical_entry(entry) else 0
+    sev = _extract_severity_rank(entry)
+    score = _extract_entry_score(entry)
+    ts = _extract_entry_timestamp(entry)
+    return (-critical_flag, -sev, -score, -ts, index)
+
+
+def _merge_entries(
+    first: dict[str, Any],
+    first_rank: tuple[Any, ...],
+    second: dict[str, Any],
+    second_rank: tuple[Any, ...],
+) -> tuple[dict[str, Any], tuple[Any, ...]]:
+    if second_rank < first_rank:
+        winner, loser, best_rank = dict(second), first, second_rank
+    else:
+        winner, loser, best_rank = dict(first), second, first_rank
+
+    if is_critical_entry(loser) and not is_critical_entry(winner):
+        winner["critical"] = True
+        if "severity" not in winner and "severity" in loser:
+            winner["severity"] = loser["severity"]
+        best_rank = (-1, min(first_rank[1], second_rank[1]), best_rank[2], best_rank[3], best_rank[4])
+
+    for meta_key in ("source", "shift_id", "author", "provenance", "reason", "expires_at_utc", "expiry_utc"):
+        if (meta_key not in winner or winner[meta_key] in (None, "")) and loser.get(meta_key) not in (None, ""):
+            winner[meta_key] = loser[meta_key]
+    return winner, best_rank
+
+
+def _dedup_entry_list(
+    entries: Sequence[dict[str, Any]],
+    *,
+    kind_override: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Deduplicate entries using canonical keys, preserving highest severity/score/recency."""
+    slots: list[dict[str, Any] | None] = []
+    slot_ranks: list[tuple[Any, ...]] = []
+    key_to_slot: dict[tuple[str, ...], int] = {}
+    deduped = 0
+
+    for idx, entry in enumerate(entries):
+        cand_keys = _entry_dedup_keys(entry, kind_override=kind_override)
+        cand_rank = _entry_rank_tuple(entry, idx)
+        matched_slot: int | None = None
+        for k in cand_keys:
+            if k in key_to_slot:
+                matched_slot = key_to_slot[k]
+                break
+
+        if matched_slot is None:
+            slot_idx = len(slots)
+            slots.append(dict(entry))
+            slot_ranks.append(cand_rank)
+            for k in cand_keys:
+                key_to_slot[k] = slot_idx
+        else:
+            deduped += 1
+            existing = slots[matched_slot]
+            assert existing is not None
+            merged, merged_rank = _merge_entries(existing, slot_ranks[matched_slot], entry, cand_rank)
+            slots[matched_slot] = merged
+            slot_ranks[matched_slot] = merged_rank
+            for k in cand_keys:
+                key_to_slot[k] = matched_slot
+
+    retained = [item for item in slots if item is not None]
+    return retained, deduped
+
+
+def _effective_char_budget(
+    *,
+    max_tokens: int | None,
+    max_chars: int | None,
+    chars_per_token: float,
+) -> int | None:
+    limits: list[int] = []
+    if max_chars is not None:
+        limits.append(max(0, int(max_chars)))
+    if max_tokens is not None:
+        ratio = float(chars_per_token)
+        if not math.isfinite(ratio) or ratio <= 0.0:
+            ratio = DEFAULT_CHARS_PER_TOKEN
+        limits.append(max(0, math.floor(max(0, int(max_tokens)) * ratio)))
+    return min(limits) if limits else None
+
+
+def compact_cone_records(
+    *,
+    scars: Sequence[Mapping[str, Any]],
+    pheromones: Sequence[Mapping[str, Any]],
+    now_ts: float | None = None,
+    now_utc: datetime | float | str | None = None,
+    max_tokens: int | None = None,
+    max_chars: int | None = None,
+    chars_per_token: float = DEFAULT_CHARS_PER_TOKEN,
+) -> ConeRecordsCompaction:
+    """Compact separated scar and pheromone record collections.
+
+    Performs Reason+Expiry TTL pruning and canonical deduplication while
+    preserving active (non-expired) critical/P0 guardrails and returning a
+    structured :class:`CompactionReceipt`.
+    """
+    resolved_now: datetime | float | str | None = now_utc if now_utc is not None else now_ts
+    input_scars = [dict(s) for s in scars]
+    input_pheromones = [dict(p) for p in pheromones]
+    input_entries = len(input_scars) + len(input_pheromones)
+
+    input_rendered = "\n".join(
+        [_render_entry_line(p) for p in input_pheromones]
+        + [_render_entry_line(s) for s in input_scars]
+    )
+    input_chars = len(input_rendered)
+
+    expired_pruned = 0
+    live_scars: list[dict[str, Any]] = []
+    for sc in input_scars:
+        if is_entry_expired(sc, now_utc=resolved_now):
+            expired_pruned += 1
+            continue
+        live_scars.append(sc)
+
+    live_pheromones: list[dict[str, Any]] = []
+    for ph in input_pheromones:
+        if is_entry_expired(ph, now_utc=resolved_now):
+            expired_pruned += 1
+            continue
+        live_pheromones.append(ph)
+
+    deduped_scars, scars_deduped = _dedup_entry_list(live_scars, kind_override="scar")
+    deduped_pheromones, pheromones_deduped = _dedup_entry_list(live_pheromones)
+
+    budget_trimmed = 0
+    char_budget = _effective_char_budget(
+        max_tokens=max_tokens,
+        max_chars=max_chars,
+        chars_per_token=chars_per_token,
+    )
+    if char_budget is not None:
+        tagged: list[tuple[str, dict[str, Any], int]] = []
+        for idx, ph in enumerate(deduped_pheromones):
+            tagged.append(("pheromone", ph, idx))
+        for idx, sc in enumerate(deduped_scars):
+            tagged.append(("scar", sc, len(deduped_pheromones) + idx))
+
+        tagged.sort(key=lambda item: _entry_rank_tuple(item[1], item[2]))
+
+        kept_pheromones: list[dict[str, Any]] = []
+        kept_scars: list[dict[str, Any]] = []
+        used_chars = 0
+        for bucket, entry, _ in tagged:
+            line = _render_entry_line(entry)
+            addition = len(line) + (1 if used_chars > 0 else 0)
+            critical = is_critical_entry(entry)
+            if critical or (used_chars + addition <= char_budget):
+                used_chars += addition
+                if bucket == "pheromone":
+                    kept_pheromones.append(entry)
+                else:
+                    kept_scars.append(entry)
+            else:
+                budget_trimmed += 1
+
+        deduped_pheromones = kept_pheromones
+        deduped_scars = kept_scars
+
+    output_rendered = "\n".join(
+        [_render_entry_line(p) for p in deduped_pheromones]
+        + [_render_entry_line(s) for s in deduped_scars]
+    )
+    output_chars = len(output_rendered)
+    tokens_saved = max(
+        0,
+        estimate_tokens(input_rendered, chars_per_token=chars_per_token)
+        - estimate_tokens(output_rendered, chars_per_token=chars_per_token),
+    )
+    critical_retained = sum(1 for s in deduped_scars if is_critical_entry(s)) + sum(
+        1 for p in deduped_pheromones if is_critical_entry(p)
+    )
+    receipt = CompactionReceipt(
+        input_entries=input_entries,
+        output_entries=len(deduped_scars) + len(deduped_pheromones),
+        expired_pruned=expired_pruned,
+        deduped=scars_deduped + pheromones_deduped,
+        estimated_tokens_saved=tokens_saved,
+        critical_retained=critical_retained,
+        budget_trimmed=budget_trimmed,
+        input_chars=input_chars,
+        output_chars=output_chars,
+    )
+    return ConeRecordsCompaction(
+        scars=deduped_scars,
+        pheromones=deduped_pheromones,
+        scars_deduped=scars_deduped,
+        pheromones_deduped=pheromones_deduped,
+        receipt=receipt,
+    )
+
+
+def compact_memory_cone(
+    entries: Sequence[Mapping[str, Any] | str] | None = None,
+    *,
+    block: str | None = None,
+    now_utc: datetime | float | str | None = None,
+    max_tokens: int | None = None,
+    max_chars: int | None = None,
+    header: str | None = None,
+    chars_per_token: float = DEFAULT_CHARS_PER_TOKEN,
+) -> CompactionResult:
+    """Compact memory-cone entries or a rendered cone block deterministically.
+
+    Accepts either structured ``entries`` (mappings or rendered ``[repel:...]``
+    / ``[scar:...]`` lines) or a raw ``block`` string. Prunes expired entries
+    via Reason+Expiry TTL metadata, deduplicates canonically equivalent entries,
+    ranks by severity and recency, enforces optional ``max_tokens`` /
+    ``max_chars`` budgets while always retaining active critical/P0 guardrails,
+    and returns a :class:`CompactionResult` with a :class:`CompactionReceipt`.
+    """
+    normalized_inputs: list[dict[str, Any]] = []
+    detected_header = header
+
+    if block is not None:
+        for raw_line in block.splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            if detected_header is None and stripped.startswith("[Cone Memory"):
+                detected_header = stripped
+                continue
+            if detected_header is not None and stripped == detected_header:
+                continue
+            normalized_inputs.append(_parse_cone_line(stripped))
+
+    if entries is not None:
+        for item in entries:
+            if isinstance(item, str):
+                stripped = item.strip()
+                if not stripped:
+                    continue
+                if detected_header is None and stripped.startswith("[Cone Memory"):
+                    detected_header = stripped
+                    continue
+                normalized_inputs.append(_parse_cone_line(stripped))
+            elif isinstance(item, Mapping):
+                normalized_inputs.append(dict(item))
+
+    input_entries_count = len(normalized_inputs)
+    input_lines = [_render_entry_line(entry) for entry in normalized_inputs]
+    input_text = "\n".join(
+        ([detected_header] if detected_header else []) + input_lines
+    )
+    input_chars = len(input_text)
+
+    # 1. Reason+Expiry TTL pruning.
+    expired_pruned = 0
+    live_entries: list[dict[str, Any]] = []
+    for entry in normalized_inputs:
+        if is_entry_expired(entry, now_utc=now_utc):
+            expired_pruned += 1
+            continue
+        live_entries.append(entry)
+
+    # 2. Canonical deduplication (preserving highest severity, score, recency).
+    deduped_entries, deduped_count = _dedup_entry_list(live_entries)
+
+    # 3. Deterministic ranking by critical -> severity -> score -> recency.
+    indexed = list(enumerate(deduped_entries))
+    indexed.sort(key=lambda pair: _entry_rank_tuple(pair[1], pair[0]))
+    ranked_entries = [entry for _, entry in indexed]
+
+    # 4. Budget enforcement (never dropping active critical/P0 guardrails).
+    char_budget = _effective_char_budget(
+        max_tokens=max_tokens,
+        max_chars=max_chars,
+        chars_per_token=chars_per_token,
+    )
+    kept_entries: list[dict[str, Any]] = []
+    kept_lines: list[str] = []
+    budget_trimmed = 0
+
+    used_chars = len(detected_header) if detected_header else 0
+    for entry in ranked_entries:
+        line = _render_entry_line(entry)
+        addition = len(line) + (1 if used_chars > 0 else 0)
+        critical = is_critical_entry(entry)
+        if char_budget is None or critical or (used_chars + addition <= char_budget):
+            kept_entries.append(entry)
+            kept_lines.append(line)
+            used_chars += addition
+        else:
+            budget_trimmed += 1
+
+    output_parts = ([detected_header] if detected_header else []) + kept_lines
+    output_block = "\n".join(output_parts)
+    output_chars = len(output_block)
+    tokens_saved = max(
+        0,
+        estimate_tokens(input_text, chars_per_token=chars_per_token)
+        - estimate_tokens(output_block, chars_per_token=chars_per_token),
+    )
+    critical_retained = sum(1 for entry in kept_entries if is_critical_entry(entry))
+
+    receipt = CompactionReceipt(
+        input_entries=input_entries_count,
+        output_entries=len(kept_entries),
+        expired_pruned=expired_pruned,
+        deduped=deduped_count,
+        estimated_tokens_saved=tokens_saved,
+        critical_retained=critical_retained,
+        budget_trimmed=budget_trimmed,
+        input_chars=input_chars,
+        output_chars=output_chars,
+    )
+    return CompactionResult(
+        entries=tuple(kept_entries),
+        lines=tuple(kept_lines),
+        block=output_block,
+        receipt=receipt,
+    )
+
+
+__all__ = [
+    "DEFAULT_CHARS_PER_TOKEN",
+    "CompactionReceipt",
+    "CompactionResult",
+    "ConeRecordsCompaction",
+    "compact_cone_records",
+    "compact_memory_cone",
+    "estimate_tokens",
+    "is_critical_entry",
+    "is_entry_expired",
+    "parse_utc_timestamp",
+]

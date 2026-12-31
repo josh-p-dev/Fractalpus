@@ -1,0 +1,218 @@
+namespace read_share_metrics_s0
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub ok: bool
+    pub crate: str
+    pub version: str
+    pub capabilities: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct ReadShareMetricsInput {
+    pub total_lookups: i64
+    pub hits: i64
+    pub stale_read_faults: i64
+    pub cross_agent_reuse_hits: i64
+    pub solo_hits: i64
+    pub active_agents: i64
+    pub unique_keys: i64
+    pub total_latency_ms: f64
+    pub total_cold_latency_ms: f64
+    pub total_cost_usd: f64
+    pub total_cold_cost_usd: f64
+    pub bytes_served: i64
+    pub cold_baseline_bytes: i64
+}
+
+@derive(std.Json)
+priv struct ReadShareMetricsResult {
+    pub ok: bool
+    pub backend: str
+    pub valid_hits: i64
+    pub hit_rate_n: f64
+    pub hit_rate_1: f64
+    pub read_share_lift: f64
+    pub cross_agent_reuse_ratio: f64
+    pub fan_out_multiplier: f64
+    pub latency_reduction_pct: f64
+    pub cost_reduction_pct: f64
+    pub coherency_fault_rate: f64
+    pub coherency_verified: bool
+    pub bytes_saved: i64
+}
+
+priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf)? > 0) {}
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv fn safe_div(num: f64, den: f64) -> f64 {
+    if den > 0.0 {
+        num / den
+    } else {
+        0.0
+    }
+}
+
+priv fn clamp_ratio(val: f64, low: f64, high: f64) -> f64 {
+    if val != val {
+        0.0
+    } else if val < low {
+        low
+    } else if val > high {
+        high
+    } else {
+        val
+    }
+}
+
+priv fn score_read_share_metrics(inp: ReadShareMetricsInput) -> ReadShareMetricsResult {
+    let total = if inp.total_lookups > 0i64 { inp.total_lookups } else { 0i64 }
+    let hits = if inp.hits > 0i64 { inp.hits } else { 0i64 }
+    let stale = if inp.stale_read_faults > 0i64 { inp.stale_read_faults } else { 0i64 }
+    let reuse = if inp.cross_agent_reuse_hits > 0i64 { inp.cross_agent_reuse_hits } else { 0i64 }
+    let solo = if inp.solo_hits > 0i64 { inp.solo_hits } else { 0i64 }
+    let unique = if inp.unique_keys > 0i64 { inp.unique_keys } else { 0i64 }
+
+    let raw_valid = hits - stale
+    let valid_hits = if raw_valid > 0i64 { raw_valid } else { 0i64 }
+
+    let total_f = total.to_f64()
+    let hits_f = hits.to_f64()
+    let valid_f = valid_hits.to_f64()
+    let stale_f = stale.to_f64()
+    let reuse_f = reuse.to_f64()
+    let solo_f = solo.to_f64()
+    let unique_f = unique.to_f64()
+
+    let hit_rate_n = clamp_ratio(safe_div(valid_f, total_f), 0.0, 1.0)
+    let hit_rate_1 = clamp_ratio(safe_div(solo_f, total_f), 0.0, 1.0)
+    let read_share_lift = clamp_ratio(hit_rate_n - hit_rate_1, -1.0, 1.0)
+    let cross_agent_reuse_ratio = clamp_ratio(safe_div(reuse_f, hits_f), 0.0, 1.0)
+    let fan_out_multiplier = if unique > 0i64 { 1.0 + (reuse_f / unique_f) } else { 1.0 }
+
+    let latency_reduction_pct = if inp.total_cold_latency_ms > 0.0 {
+        ((inp.total_cold_latency_ms - inp.total_latency_ms) / inp.total_cold_latency_ms) * 100.0
+    } else {
+        0.0
+    }
+    let cost_reduction_pct = if inp.total_cold_cost_usd > 0.0 {
+        ((inp.total_cold_cost_usd - inp.total_cost_usd) / inp.total_cold_cost_usd) * 100.0
+    } else {
+        0.0
+    }
+    let coherency_fault_rate = clamp_ratio(safe_div(stale_f, hits_f), 0.0, 1.0)
+    let coherency_verified = stale == 0i64
+    let bytes_served = if inp.bytes_served > 0i64 { inp.bytes_served } else { 0i64 }
+    let cold_bytes = if inp.cold_baseline_bytes > 0i64 { inp.cold_baseline_bytes } else { 0i64 }
+    let raw_saved = cold_bytes - bytes_served
+    let bytes_saved = if raw_saved > 0i64 { raw_saved } else { 0i64 }
+
+    ReadShareMetricsResult {
+        ok: true,
+        backend: "native_blood_s0",
+        valid_hits: valid_hits,
+        hit_rate_n: hit_rate_n,
+        hit_rate_1: hit_rate_1,
+        read_share_lift: read_share_lift,
+        cross_agent_reuse_ratio: cross_agent_reuse_ratio,
+        fan_out_multiplier: fan_out_multiplier,
+        latency_reduction_pct: latency_reduction_pct,
+        cost_reduction_pct: cost_reduction_pct,
+        coherency_fault_rate: coherency_fault_rate,
+        coherency_verified: coherency_verified,
+        bytes_saved: bytes_saved,
+    }
+}
+
+priv fn fail_json(code: str) -> str {
+    std.json.encode(ErrorResponse {
+        ok: false,
+        error: code.clone(),
+    })
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.write_out("usage: read_share_metrics_s0 <--version|health|--health|score>\n")?
+        return 0u8
+    }
+
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("read_share_metrics_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if cmd == "health" || cmd == "--health" {
+        let out = std.json.encode(HealthResponse {
+            ok: true,
+            crate: "read_share_metrics_s0",
+            version: "0.1.0",
+            capabilities: ["read_share_metrics_score"],
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if cmd == "score" {
+        let raw_opt = read_stdin_text()?
+        if raw_opt is .Some(raw_json) {
+            if raw_json.trim().is_empty() {
+                let out = fail_json("EMPTY_INPUT")
+                std.sys.Stdio.write_out("$out\n")?
+                return 1u8
+            }
+            let parsed = std.json.decode<ReadShareMetricsInput>(raw_json) catch {
+                _ => {
+                    let out = fail_json("MALFORMED_INPUT")
+                    std.sys.Stdio.write_out("$out\n")?
+                    return 1u8
+                }
+            }
+            let out = std.json.encode(score_read_share_metrics(parsed))
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            let out = fail_json("STDIN_READ_ERROR")
+            std.sys.Stdio.write_out("$out\n")?
+            1u8
+        }
+    } else {
+        let out = fail_json("unknown_command")
+        std.sys.Stdio.write_out("$out\n")?
+        2u8
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn test_cli_live_entrypoint() -> u8 needs { std.sys.Stdio } {
+    let args: Vec<str> = Vec.new()
+    args.push("--version")
+    run_cli_args(args.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

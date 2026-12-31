@@ -16,6 +16,9 @@ import math
 import threading
 from typing import Any
 
+from fractalpus.world_fabric.native_read_share_metrics_bridge import (
+    score_ledger_summary as _score_read_share_metrics,
+)
 from fractalpus.world_fabric.native_share_hit_bridge import score_ledger_summary
 
 _WITNESS_SCHEMA_VERSION = "1.0"
@@ -379,23 +382,24 @@ class ReadShareLedger:
             hits = self._hits
             stale = self._stale_read_faults
 
-            scored = score_ledger_summary(
-                {
-                    "total_lookups": total,
-                    "hits": hits,
-                    "stale_read_faults": stale,
-                    "cross_agent_reuse_hits": self._cross_agent_reuse_hits,
-                    "solo_hits": self._solo_hits,
-                    "active_agents": len(self._active_agents_order),
-                    "unique_keys": len(self._key_populators),
-                    "total_latency_ms": self._total_latency_ms,
-                    "total_cold_latency_ms": self._total_cold_latency_ms,
-                    "total_cost_usd": self._total_cost_usd,
-                    "total_cold_cost_usd": self._total_cold_cost_usd,
-                    "bytes_served": self._total_bytes_served,
-                    "cold_baseline_bytes": self._total_cold_baseline_bytes,
-                }
-            )
+            summary_payload = {
+                "total_lookups": total,
+                "hits": hits,
+                "stale_read_faults": stale,
+                "cross_agent_reuse_hits": self._cross_agent_reuse_hits,
+                "solo_hits": self._solo_hits,
+                "active_agents": len(self._active_agents_order),
+                "unique_keys": len(self._key_populators),
+                "total_latency_ms": self._total_latency_ms,
+                "total_cold_latency_ms": self._total_cold_latency_ms,
+                "total_cost_usd": self._total_cost_usd,
+                "total_cold_cost_usd": self._total_cold_cost_usd,
+                "bytes_served": self._total_bytes_served,
+                "cold_baseline_bytes": self._total_cold_baseline_bytes,
+            }
+            scored = _score_read_share_metrics(summary_payload)
+            if not isinstance(scored, dict) or scored.get("ok") is not True:
+                scored = score_ledger_summary(summary_payload)
             hit_rate_n = _clamp_ratio(float(scored["hit_rate_n"]))
             hit_rate_1 = _clamp_ratio(float(scored["hit_rate_1"]))
             read_share_lift = _clamp_ratio(float(scored["read_share_lift"]), low=-1.0, high=1.0)

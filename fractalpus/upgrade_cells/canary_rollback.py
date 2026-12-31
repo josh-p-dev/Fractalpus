@@ -1562,6 +1562,171 @@ def recycle_stale_mcp_before_swap(
     }
 
 
+def run_live_contract_canary_probe(
+    repo_root: Path | str | None = None,
+    *,
+    timeout_seconds: float = 5.0,
+) -> dict[str, Any]:
+    """Run W1-4 <5s ``live_contract_canaries`` probe and return a structured result."""
+    import time
+
+    start = time.monotonic()
+    try:
+        from fractalpus.crucibles.live_contract_canaries import (
+            run_live_contract_canaries,
+        )
+
+        root = Path(repo_root).resolve() if repo_root is not None else Path.cwd()
+        raw = run_live_contract_canaries(repo_root=root, timeout_seconds=timeout_seconds)
+        elapsed = time.monotonic() - start
+        timed_out = elapsed > timeout_seconds
+        if isinstance(raw, dict):
+            ok = bool(raw.get("ok", False)) and not timed_out
+            error = str(raw.get("error") or "")
+            if timed_out and not error:
+                error = f"live_contract_canary_timeout:{elapsed:.2f}s>{timeout_seconds:.2f}s"
+            return {
+                "ok": ok,
+                "elapsed_seconds": round(elapsed, 4),
+                "timed_out": timed_out,
+                "error": error,
+                "detail": raw,
+            }
+        ok = bool(raw) and not timed_out
+        return {
+            "ok": ok,
+            "elapsed_seconds": round(elapsed, 4),
+            "timed_out": timed_out,
+            "error": "" if ok else "live_contract_canary_failed",
+            "detail": {"raw": raw},
+        }
+    except Exception as exc:  # noqa: BLE001
+        elapsed = time.monotonic() - start
+        return {
+            "ok": False,
+            "elapsed_seconds": round(elapsed, 4),
+            "timed_out": elapsed > timeout_seconds,
+            "error": f"live_contract_canary_error:{type(exc).__name__}: {exc}",
+            "detail": {},
+        }
+
+
+def sync_atomic_sha256sums_for_cut(
+    target_dir: Path | str,
+    *,
+    binary_path: Path | str | None = None,
+    extra_dirs: Sequence[Path | str] | None = None,
+) -> dict[str, Any]:
+    """Run W1-1 atomic SHA256SUMS sync via ``local_main_sync`` / ``native_cutover.manifest``."""
+    target = Path(target_dir)
+    synced: list[str] = []
+    errors: list[str] = []
+    detail: dict[str, Any] = {}
+
+    if binary_path is not None:
+        try:
+            from fractalpus.upgrade_cells.local_main_sync import (
+                sync_windows_native_sha256sums,
+            )
+
+            res = sync_windows_native_sha256sums(Path(binary_path))
+            detail["windows_native_sync"] = res
+            synced.append(str(binary_path))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"sync_windows_native_sha256sums_failed:{type(exc).__name__}: {exc}")
+
+    try:
+        from fractalpus.native_cutover.manifest import refresh_dual_sha256sums
+
+        dirs = [target, *(Path(d) for d in (extra_dirs or ()))]
+        for d in dirs:
+            if d.is_dir():
+                res = refresh_dual_sha256sums(d)
+                detail[str(d)] = res
+                synced.append(str(d))
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"refresh_dual_sha256sums_failed:{type(exc).__name__}: {exc}")
+
+    ok = len(errors) == 0
+    return {
+        "ok": ok,
+        "synced": synced,
+        "error": "; ".join(errors),
+        "detail": detail,
+    }
+
+
+def rollback_generation_byte_for_byte(
+    backup_dir: Path | str,
+    live_dir: Path | str,
+    *,
+    manifest_backups: Mapping[Path | str, Path | str] | None = None,
+    reason: str = "",
+    receipt_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Atomically roll back *live_dir* and optional manifest files byte-for-byte."""
+    live = Path(live_dir)
+    bkp = Path(backup_dir)
+    rb_res = restore_install_backup(bkp, live)
+    manifests_restored: list[str] = []
+    manifest_errors: list[str] = []
+
+    if manifest_backups:
+        for raw_live_m, raw_bkp_m in manifest_backups.items():
+            live_m = Path(raw_live_m)
+            bkp_m = Path(raw_bkp_m)
+            if not bkp_m.is_file():
+                manifest_errors.append(f"manifest_backup_missing:{bkp_m}")
+                continue
+            try:
+                live_m.parent.mkdir(parents=True, exist_ok=True)
+                data = bkp_m.read_bytes()
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{live_m.name}.",
+                    suffix=".rb.tmp",
+                    dir=str(live_m.parent),
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(data)
+                        fh.flush()
+                        try:
+                            os.fsync(fh.fileno())
+                        except OSError:
+                            pass
+                    os.replace(str(tmp_path), str(live_m))
+                except BaseException:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+                manifests_restored.append(str(live_m))
+            except Exception as exc:  # noqa: BLE001
+                manifest_errors.append(
+                    f"manifest_restore_failed:{live_m}:{type(exc).__name__}: {exc}"
+                )
+
+    ok = bool(rb_res.get("ok")) and len(manifest_errors) == 0
+    errors: list[str] = []
+    if rb_res.get("error"):
+        errors.append(str(rb_res["error"]))
+    errors.extend(manifest_errors)
+
+    receipt: dict[str, Any] = {
+        "ok": ok,
+        "rolled_back": ok,
+        "reason": reason,
+        "live_dir": str(live),
+        "backup_dir": str(bkp),
+        "manifests_restored": manifests_restored,
+        "manifest_errors": manifest_errors,
+        "error": "; ".join(errors),
+        "timestamp_utc": _utc_now_iso(),
+    }
+    if receipt_path is not None:
+        write_upgrade_receipt(receipt_path, receipt)
+    return receipt
+
+
 __all__ = [
     "DEFAULT_CANARY_PROBES",
     "DEFAULT_LEGACY_SKILLS",
@@ -1574,8 +1739,11 @@ __all__ = [
     "recycle_stale_mcp_before_swap",
     "resolve_plugin_backup_root",
     "restore_install_backup",
+    "rollback_generation_byte_for_byte",
     "run_five_point_canary",
+    "run_live_contract_canary_probe",
     "safe_extract_zip",
+    "sync_atomic_sha256sums_for_cut",
     "verify_artifact_sha256",
     "verify_receipt_chain",
     "verify_release_artifacts",

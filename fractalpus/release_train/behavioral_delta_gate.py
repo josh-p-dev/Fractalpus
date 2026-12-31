@@ -24,6 +24,86 @@ from .receipts import (
 CommandRunner = Callable[[Sequence[str], Path, float], tuple[int, str, str]]
 
 _REGRESSION_STATUSES = {"fail", "failed", "error", "regression", "stale", "missing"}
+MAX_REGRESSION_RATIO = 0.25
+_HIGHER_IS_BETTER_METRICS = ("verified", "passed")
+_LOWER_IS_BETTER_METRICS = ("failed", "missing", "errors", "latency_ms")
+
+
+def evaluate_behavioral_regression(
+    current_metrics: dict[str, Any],
+    baseline_metrics: dict[str, Any] | None = None,
+    *,
+    max_regression_ratio: float = MAX_REGRESSION_RATIO,
+) -> dict[str, Any]:
+    """Flag any behavioral regression strictly exceeding ``max_regression_ratio`` (default 25%)."""
+    if not baseline_metrics or not isinstance(baseline_metrics, dict):
+        return {
+            "ok": True,
+            "regression_exceeded": False,
+            "max_regression_ratio": max_regression_ratio,
+            "flagged_metrics": [],
+            "deltas": {},
+        }
+
+    flagged: list[dict[str, Any]] = []
+    deltas: dict[str, float] = {}
+
+    for key in _HIGHER_IS_BETTER_METRICS:
+        cur = current_metrics.get(key)
+        base = baseline_metrics.get(key)
+        if (
+            isinstance(cur, (int, float))
+            and not isinstance(cur, bool)
+            and isinstance(base, (int, float))
+            and not isinstance(base, bool)
+            and base > 0
+        ):
+            ratio = (base - cur) / float(base)
+            deltas[key] = round(ratio, 4)
+            if ratio > max_regression_ratio:
+                flagged.append(
+                    {
+                        "metric": key,
+                        "direction": "higher_is_better",
+                        "baseline": base,
+                        "current": cur,
+                        "regression_ratio": round(ratio, 4),
+                    }
+                )
+
+    for key in _LOWER_IS_BETTER_METRICS:
+        cur = current_metrics.get(key)
+        base = baseline_metrics.get(key)
+        if (
+            isinstance(cur, (int, float))
+            and not isinstance(cur, bool)
+            and isinstance(base, (int, float))
+            and not isinstance(base, bool)
+        ):
+            if base > 0:
+                ratio = (cur - base) / float(base)
+            else:
+                ratio = float(cur) if cur > 0 else 0.0
+            deltas[key] = round(ratio, 4)
+            if ratio > max_regression_ratio:
+                flagged.append(
+                    {
+                        "metric": key,
+                        "direction": "lower_is_better",
+                        "baseline": base,
+                        "current": cur,
+                        "regression_ratio": round(ratio, 4),
+                    }
+                )
+
+    exceeded = len(flagged) > 0
+    return {
+        "ok": not exceeded,
+        "regression_exceeded": exceeded,
+        "max_regression_ratio": max_regression_ratio,
+        "flagged_metrics": flagged,
+        "deltas": deltas,
+    }
 _BARE_HANDLE_RE = re.compile(r"(?<![A-Za-z0-9._%+-])@[A-Za-z][A-Za-z0-9_-]*")
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 

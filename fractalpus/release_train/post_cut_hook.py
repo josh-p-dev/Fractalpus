@@ -51,6 +51,15 @@ def run_post_cut_verification(
     canary_cmd: Sequence[str] | None = None,
     no_deps: bool = False,
     receipt_dir: str | Path | None = None,
+    run_live_canaries: bool = False,
+    canary_timeout_seconds: float = 5.0,
+    sync_sums_dir: Path | str | None = None,
+    behavioral_baseline: dict[str, Any] | None = None,
+    behavioral_current: dict[str, Any] | None = None,
+    max_regression_ratio: float = 0.25,
+    rollback_live_dir: Path | str | None = None,
+    rollback_backup_dir: Path | str | None = None,
+    manifest_backups: dict[Path | str, Path | str] | None = None,
 ) -> dict[str, Any]:
     """Run fail-closed post-cut verification and persist a structured JSON receipt.
 
@@ -59,6 +68,10 @@ def run_post_cut_verification(
       dry-run or local-wheel self-verification.
     - ``github_release`` mode (when ``local_wheel_path`` is ``None``), verifying
       a published GitHub release asset and its ``SHA256SUMS`` manifest.
+
+    Optionally executes W1-4 ``<5s`` live contract canaries, W1-1 atomic
+    ``SHA256SUMS`` sync, ``>25%`` behavioral regression gating, and automatic
+    byte-for-byte rollback on any failure.
     """
     root = Path(repo_root).resolve()
     mode = "local_wheel" if local_wheel_path is not None else "github_release"
@@ -69,6 +82,10 @@ def run_post_cut_verification(
     ok = False
     receipt_dict: dict[str, Any] | None = None
     error = ""
+    live_contract_canary: dict[str, Any] | None = None
+    sums_sync: dict[str, Any] | None = None
+    behavioral_regression: dict[str, Any] | None = None
+    rollback_receipt: dict[str, Any] | None = None
 
     try:
         if local_wheel_path is not None:
@@ -109,6 +126,60 @@ def run_post_cut_verification(
         ok = False
         error = f"Post-cut verification raised {type(exc).__name__}: {exc}"
 
+    if ok and run_live_canaries:
+        from fractalpus.upgrade_cells.canary_rollback import (
+            run_live_contract_canary_probe,
+        )
+
+        live_contract_canary = run_live_contract_canary_probe(
+            root,
+            timeout_seconds=canary_timeout_seconds,
+        )
+        if not live_contract_canary.get("ok"):
+            ok = False
+            canary_err = str(live_contract_canary.get("error") or "live_contract_canary_failed")
+            error = f"{error}; {canary_err}" if error else canary_err
+
+    if ok and sync_sums_dir is not None:
+        from fractalpus.upgrade_cells.canary_rollback import (
+            sync_atomic_sha256sums_for_cut,
+        )
+
+        sums_sync = sync_atomic_sha256sums_for_cut(sync_sums_dir)
+        if not sums_sync.get("ok"):
+            ok = False
+            sync_err = str(sums_sync.get("error") or "atomic_sums_sync_failed")
+            error = f"{error}; {sync_err}" if error else sync_err
+
+    if behavioral_current is not None and behavioral_baseline is not None:
+        from fractalpus.release_train.behavioral_delta_gate import (
+            evaluate_behavioral_regression,
+        )
+
+        behavioral_regression = evaluate_behavioral_regression(
+            behavioral_current,
+            behavioral_baseline,
+            max_regression_ratio=max_regression_ratio,
+        )
+        if behavioral_regression.get("regression_exceeded"):
+            ok = False
+            reg_err = (
+                f"behavioral_regression_exceeded:>{int(max_regression_ratio * 100)}%"
+            )
+            error = f"{error}; {reg_err}" if error else reg_err
+
+    if not ok and rollback_live_dir is not None and rollback_backup_dir is not None:
+        from fractalpus.upgrade_cells.canary_rollback import (
+            rollback_generation_byte_for_byte,
+        )
+
+        rollback_receipt = rollback_generation_byte_for_byte(
+            rollback_backup_dir,
+            rollback_live_dir,
+            manifest_backups=manifest_backups,
+            reason=error or "post_cut_verification_failed",
+        )
+
     safe_tag = _sanitize_tag(release_tag)
     target_dir = root / (receipt_dir or DEFAULT_RECEIPT_DIR)
     target_path = target_dir / f"post_cut_verify_{safe_tag}.json"
@@ -121,6 +192,10 @@ def run_post_cut_verification(
         "receipt_path": str(target_path),
         "error": error,
         "timestamp_utc": timestamp_utc,
+        "live_contract_canary": live_contract_canary,
+        "sums_sync": sums_sync,
+        "behavioral_regression": behavioral_regression,
+        "rollback": rollback_receipt,
     }
 
     try:

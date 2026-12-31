@@ -138,6 +138,8 @@ def find_gh_cli(
     env: Mapping[str, str] | None = None,
 ) -> str | None:
     """Locate the ``gh`` CLI executable on ``PATH`` or standard install dirs."""
+    if path_override is not None and "\x00" in path_override:
+        return None
     found = shutil.which("gh", path=path_override)
     if found:
         return found
@@ -263,14 +265,29 @@ def validate_readiness_snapshot(
     if "yield_gate_ready" in data and not isinstance(data.get("yield_gate_ready"), bool):
         reasons.append("invalid_yield_gate_ready")
 
+    if "focus_guard_ready" in data and not isinstance(data.get("focus_guard_ready"), bool):
+        reasons.append("invalid_focus_guard_ready")
+
+    if now_ns is not None and (isinstance(now_ns, bool) or not isinstance(now_ns, int) or now_ns < 0):
+        reasons.append("invalid_now_ns")
+
+    if max_age_ns is not None and (isinstance(max_age_ns, bool) or not isinstance(max_age_ns, int) or max_age_ns < 0):
+        reasons.append("invalid_max_age_ns")
+
     if "timestamp_ns" in data:
         ts = data.get("timestamp_ns")
         if isinstance(ts, bool) or not isinstance(ts, int) or ts <= 0:
             reasons.append("invalid_timestamp_ns")
-        elif now_ns is not None:
+        elif now_ns is not None and not isinstance(now_ns, bool) and isinstance(now_ns, int) and now_ns >= 0:
             if ts > now_ns:
                 reasons.append("future_timestamp")
-            elif max_age_ns is not None and max_age_ns >= 0 and (now_ns - ts) > max_age_ns:
+            elif (
+                max_age_ns is not None
+                and not isinstance(max_age_ns, bool)
+                and isinstance(max_age_ns, int)
+                and max_age_ns >= 0
+                and (now_ns - ts) > max_age_ns
+            ):
                 reasons.append("stale_timestamp")
 
     return ReadinessValidationResult(ok=not reasons, reasons=tuple(reasons))

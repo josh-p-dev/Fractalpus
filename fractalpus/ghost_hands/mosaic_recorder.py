@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import io
 import math
@@ -132,8 +133,8 @@ def validate_capture_output_path(
     Refuses tracked repository directories, the repository root itself, and any path
     outside the two allowed zones.
     """
-    if not str(path).strip():
-        raise PrivacyRailError("Capture output path must not be empty.")
+    if path is None or not str(path).strip() or "\x00" in str(path):
+        raise PrivacyRailError("Capture output path must not be empty or contain null bytes.")
 
     resolved = Path(path).expanduser().resolve()
     resolved_repo = (
@@ -186,7 +187,14 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
 
 def encode_rgb_png(rgb_bytes: bytes, width: int, height: int) -> bytes:
     """Encode raw 8-bit RGB bytes into a valid PNG byte stream."""
-    if width <= 0 or height <= 0:
+    if (
+        isinstance(width, bool)
+        or not isinstance(width, int)
+        or isinstance(height, bool)
+        or not isinstance(height, int)
+        or width <= 0
+        or height <= 0
+    ):
         raise MosaicRecorderError(f"Invalid PNG dimensions: {width}x{height}")
     expected = width * height * 3
     if len(rgb_bytes) != expected:
@@ -457,10 +465,30 @@ def composite_mosaic_frame(
         raise MosaicRecorderError("At least one SeatFrameInput is required to composite a mosaic.")
 
     cfg = config or MosaicConfig()
-    if cfg.tile_width <= 0 or cfg.tile_height <= 0:
-        raise MosaicRecorderError("MosaicConfig tile_width and tile_height must be positive.")
-    if cfg.border_px < 0:
-        raise MosaicRecorderError("MosaicConfig border_px must be non-negative.")
+    if (
+        isinstance(cfg.tile_width, bool)
+        or not isinstance(cfg.tile_width, int)
+        or isinstance(cfg.tile_height, bool)
+        or not isinstance(cfg.tile_height, int)
+        or cfg.tile_width <= 0
+        or cfg.tile_height <= 0
+    ):
+        raise MosaicRecorderError("MosaicConfig tile_width and tile_height must be positive integers.")
+    if isinstance(cfg.border_px, bool) or not isinstance(cfg.border_px, int) or cfg.border_px < 0:
+        raise MosaicRecorderError("MosaicConfig border_px must be a non-negative integer.")
+    if isinstance(cfg.hud_height, bool) or not isinstance(cfg.hud_height, int) or cfg.hud_height < 0:
+        raise MosaicRecorderError("MosaicConfig hud_height must be a non-negative integer.")
+    if isinstance(cfg.fps, bool) or not isinstance(cfg.fps, int) or cfg.fps <= 0:
+        raise MosaicRecorderError("MosaicConfig fps must be a positive integer.")
+    for rgb_name, rgb_val in (("background_rgb", cfg.background_rgb), ("border_rgb", cfg.border_rgb)):
+        if (
+            not isinstance(rgb_val, (tuple, list))
+            or len(rgb_val) != 3
+            or any(isinstance(c, bool) or not isinstance(c, int) or not (0 <= c <= 255) for c in rgb_val)
+        ):
+            raise MosaicRecorderError(
+                f"MosaicConfig {rgb_name} must be a 3-tuple of ints in [0, 255], got {rgb_val!r}."
+            )
 
     cols, rows = compute_mosaic_grid(len(frames))
     border = cfg.border_px
@@ -638,7 +666,9 @@ class MosaicRecorder:
             raise MosaicRecorderError("Cannot finalize MP4: no frames have been recorded.")
 
         validated.parent.mkdir(parents=True, exist_ok=True)
-        fps = max(1, int(self._config.fps))
+        if isinstance(self._config.fps, bool) or not isinstance(self._config.fps, int) or self._config.fps <= 0:
+            raise MosaicRecorderError(f"MosaicConfig fps must be a positive integer, got {self._config.fps!r}.")
+        fps = self._config.fps
         ffmpeg_exe = shutil.which("ffmpeg")
         encoder = "fallback_container"
         ffmpeg_available = False
@@ -726,25 +756,48 @@ class MosaicRecorder:
         }
 
 
+def _parse_non_negative_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise MosaicRecorderError(f"{field_name} must be a non-negative integer, got {value!r}")
+    return value
+
+
+def _parse_non_negative_finite_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise MosaicRecorderError(f"{field_name} must be a finite non-negative number, got {value!r}")
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise MosaicRecorderError(f"{field_name} must be a finite non-negative number, got {value!r}")
+    return parsed
+
+
 def _coerce_seat_frame(item: SeatFrameInput | Mapping[str, Any]) -> SeatFrameInput:
     if isinstance(item, SeatFrameInput):
         return item
+    if not isinstance(item, Mapping):
+        raise MosaicRecorderError(f"Seat frame entry must be a SeatFrameInput or mapping, got {type(item).__name__}")
     png_bytes = item.get("png_bytes")
     if png_bytes is None and item.get("png_b64"):
-        png_bytes = base64.b64decode(str(item["png_b64"]))
+        try:
+            png_bytes = base64.b64decode(str(item["png_b64"]), validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise MosaicRecorderError(f"Invalid base64 in png_b64: {exc}") from exc
     rgb_bytes = item.get("rgb_bytes")
     if rgb_bytes is None and item.get("rgb_b64"):
-        rgb_bytes = base64.b64decode(str(item["rgb_b64"]))
+        try:
+            rgb_bytes = base64.b64decode(str(item["rgb_b64"]), validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise MosaicRecorderError(f"Invalid base64 in rgb_b64: {exc}") from exc
     return SeatFrameInput(
         seat_id=str(item.get("seat_id", "")),
         label=str(item.get("label", "")),
         png_bytes=png_bytes,
         rgb_bytes=rgb_bytes,
-        width=int(item.get("width", 0)),
-        height=int(item.get("height", 0)),
+        width=_parse_non_negative_int(item.get("width", 0), "width"),
+        height=_parse_non_negative_int(item.get("height", 0), "height"),
         gear=str(item.get("gear", "G0")),
-        cache_hit_rate=float(item.get("cache_hit_rate", 0.0)),
-        latency_ms=float(item.get("latency_ms", 0.0)),
+        cache_hit_rate=_parse_non_negative_finite_float(item.get("cache_hit_rate", 0.0), "cache_hit_rate"),
+        latency_ms=_parse_non_negative_finite_float(item.get("latency_ms", 0.0), "latency_ms"),
         timestamp_utc=str(item.get("timestamp_utc", "")),
     )
 
@@ -756,6 +809,8 @@ def dispatch_mosaic_recorder(
     recorder: MosaicRecorder | None = None,
 ) -> dict[str, Any]:
     """Dispatch high-level mosaic recorder actions."""
+    if payload is not None and not isinstance(payload, Mapping):
+        raise MosaicRecorderError(f"payload must be a mapping or None, got {type(payload).__name__}")
     data = payload or {}
     active = recorder or MosaicRecorder(repo_root=data.get("repo_root"))
     act = (action or "").strip().lower()
@@ -764,7 +819,7 @@ def dispatch_mosaic_recorder(
         return {"ok": True, "action": "status", "status": active.status()}
 
     if act == "layout":
-        seat_count = int(data.get("seat_count", 0))
+        seat_count = data.get("seat_count", 0)
         cols, rows = compute_mosaic_grid(seat_count)
         return {
             "ok": True,
@@ -784,6 +839,8 @@ def dispatch_mosaic_recorder(
 
     if act == "record_frame":
         raw_frames = data.get("seat_frames", data.get("frames", []))
+        if not isinstance(raw_frames, Sequence) or isinstance(raw_frames, (str, bytes, bytearray)):
+            raise MosaicRecorderError("seat_frames must be a sequence of seat frame inputs.")
         coerced = [_coerce_seat_frame(item) for item in raw_frames]
         meta = active.record_frame(coerced)
         return {"ok": True, "action": "record_frame", **meta}

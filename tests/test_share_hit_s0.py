@@ -112,3 +112,18 @@ def test_windows_create_no_window_constant_defined() -> None:
         check=True,
     )
     assert json.loads(proc.stdout)["has_flag"] is True
+
+
+def test_read_share_ledger_summarize_scaling_uses_bridge() -> None:
+    from fractalpus.world_fabric.read_share_metrics import ReadShareLedger
+
+    ledger = ReadShareLedger()
+    ledger.record_lookup("agent-a", "k1", hit=False, latency_ms=10.0, cold_baseline_latency_ms=10.0)
+    ledger.record_lookup("agent-b", "k1", hit=True, latency_ms=1.0, cold_baseline_latency_ms=10.0)
+    summary = ledger.summarize_scaling()
+    assert summary.total_lookups == 2
+    assert summary.hits == 1
+    assert summary.cross_agent_reuse_hits == 1
+    assert summary.coherency_verified is True
+    assert math.isclose(summary.hit_rate_n, 0.5)
+

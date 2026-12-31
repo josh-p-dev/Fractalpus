@@ -22,6 +22,8 @@ Then ask **one** crisp, repo-grounded 3-question `ask_question` interview (skip 
 2. **Feature Toggles:** Confirm repo-relevant toggles — for example, [ghost-hands](slashCommand;ghost-hands) browser/desktop automation, background autopilot, or airgap privacy mode.
 3. **Repo Extras:** Confirm whether to auto-profile the detected stack (`--auto`), install Codex hooks (`--codex-hooks`), or apply custom parallelism limits.
 
+> *Agent execution:* Ground and render this interview with `fractalpus.skill_prefs.emergent_interview` (`inspect_project_context` -> `generate_emergent_interview` -> `render_ask_question_payload` -> `build_parameterized_execution_spec` via `ask_question`).
+
 ## 2. Run Non-Interactive Setup Immediately
 
 Agents run in non-TTY shells — **never** run `--interactive` commands. Pass the user's choices directly to `fractalpus init`:

@@ -22,6 +22,8 @@ Ask **one** crisp, repo-grounded 3-question `ask_question` interview (skip any q
 2. **Autonomy Profile (if `.ops/fractalpus.json` is missing):** Offer `balanced` *(recommended — unlimited parallelism, Ghost Hands on, safe defaults)*, `careful` *(conservative 2-slot parallelism)*, `high` *(adds background autopilot)*, or `ultra-aggro` *(full overdrive)*.
 3. **Launch Preferences:** Confirm any repo-relevant extras (for example, enabling [ghost-hands](slashCommand;ghost-hands) for web/desktop UI work, or archiving this bootstrap chat once `[L0]` is running).
 
+> *Agent execution:* Ground and render this interview with `fractalpus.skill_prefs.emergent_interview` (`inspect_project_context` -> `generate_emergent_interview` -> `render_ask_question_payload` -> `build_parameterized_execution_spec` via `ask_question`).
+
 ## 2. Non-Interactive Repo Setup (If Needed)
 
 Agents run in non-TTY shells — **never** run `--interactive` commands.

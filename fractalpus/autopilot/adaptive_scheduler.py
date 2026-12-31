@@ -14,6 +14,7 @@ Provides:
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import random
 import signal
@@ -150,21 +151,26 @@ class AdaptiveSchedulerConfig:
 
     def __post_init__(self) -> None:
         schedule = tuple(float(v) for v in self.backoff_schedule)
-        if not schedule or any(v <= 0.0 for v in schedule):
-            raise ValueError("backoff_schedule must be a non-empty sequence of positive floats")
+        if not schedule or any((not math.isfinite(v)) or v <= 0.0 for v in schedule):
+            raise ValueError("backoff_schedule must be a non-empty sequence of positive finite floats")
         object.__setattr__(self, "backoff_schedule", schedule)
 
-        clamped_jitter = min(max(float(self.jitter_ratio), 0.0), MAX_JITTER_RATIO)
+        raw_jitter = float(self.jitter_ratio)
+        if not math.isfinite(raw_jitter):
+            raise ValueError("jitter_ratio must be a finite float")
+        clamped_jitter = min(max(raw_jitter, 0.0), MAX_JITTER_RATIO)
         object.__setattr__(self, "jitter_ratio", clamped_jitter)
 
-        if self.cpu_budget_pct <= 0.0:
-            raise ValueError("cpu_budget_pct must be > 0.0")
-        if self.rss_soft_limit_mb is not None and self.rss_soft_limit_mb <= 0.0:
-            raise ValueError("rss_soft_limit_mb must be > 0.0 or None")
-        if self.max_throttle_factor < 1.0:
-            raise ValueError("max_throttle_factor must be >= 1.0")
-        if self.watch_poll_interval <= 0.0:
-            raise ValueError("watch_poll_interval must be > 0.0")
+        if not math.isfinite(self.cpu_budget_pct) or self.cpu_budget_pct <= 0.0:
+            raise ValueError("cpu_budget_pct must be a finite float > 0.0")
+        if self.rss_soft_limit_mb is not None and (
+            not math.isfinite(self.rss_soft_limit_mb) or self.rss_soft_limit_mb <= 0.0
+        ):
+            raise ValueError("rss_soft_limit_mb must be a finite float > 0.0 or None")
+        if not math.isfinite(self.max_throttle_factor) or self.max_throttle_factor < 1.0:
+            raise ValueError("max_throttle_factor must be a finite float >= 1.0")
+        if not math.isfinite(self.watch_poll_interval) or self.watch_poll_interval <= 0.0:
+            raise ValueError("watch_poll_interval must be a finite float > 0.0")
 
         normalized_paths = tuple(Path(p) for p in self.watch_paths)
         object.__setattr__(self, "watch_paths", normalized_paths)
@@ -419,12 +425,17 @@ class AdaptiveScheduler:
         wall_delta = now_wall - self._last_wall
         cpu_delta = now_cpu - self._last_cpu
 
-        if wall_delta > 0.0:
-            self._cpu_pct = max(0.0, (cpu_delta / wall_delta) * 100.0)
+        if math.isfinite(wall_delta) and math.isfinite(cpu_delta) and wall_delta > 0.0:
+            cpu_pct = (cpu_delta / wall_delta) * 100.0
+            self._cpu_pct = max(0.0, cpu_pct) if math.isfinite(cpu_pct) else 0.0
             self._last_wall = now_wall
             self._last_cpu = now_cpu
 
-        self._rss_mb = self._rss_sampler()
+        raw_rss = self._rss_sampler()
+        if raw_rss is not None and (not math.isfinite(raw_rss) or raw_rss < 0.0):
+            self._rss_mb = None
+        else:
+            self._rss_mb = raw_rss
 
         factor = 1.0
         if self._cpu_pct > self.config.cpu_budget_pct:
@@ -652,7 +663,10 @@ class AdaptiveScheduler:
         if timeout is None:
             target_timeout = self._effective_interval_seconds()
         else:
-            target_timeout = max(0.0, float(timeout))
+            raw_timeout = float(timeout)
+            if not math.isfinite(raw_timeout):
+                raise ValueError(f"timeout must be a finite float, got {timeout!r}")
+            target_timeout = max(0.0, raw_timeout)
 
         with self._lock:
             if self._stopped:

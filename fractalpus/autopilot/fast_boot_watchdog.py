@@ -9,6 +9,7 @@ or file activity past the configured stall threshold.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections.abc import Iterable, Mapping
@@ -99,13 +100,15 @@ def _parse_timestamp(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        ts = float(value)
+        return ts if math.isfinite(ts) else None
     if isinstance(value, str):
         text = value.strip()
         if not text:
             return None
         try:
-            return float(text)
+            ts = float(text)
+            return ts if math.isfinite(ts) else None
         except ValueError:
             pass
         iso = text[:-1] + "+00:00" if text.endswith("Z") else text
@@ -115,7 +118,8 @@ def _parse_timestamp(value: Any) -> float | None:
             return None
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+        ts = dt.timestamp()
+        return ts if math.isfinite(ts) else None
     return None
 
 

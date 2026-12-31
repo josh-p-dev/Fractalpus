@@ -177,16 +177,46 @@ class CapabilityEntry:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.capability_id = str(self.capability_id).strip()
-        self.name = str(self.name).strip() or self.capability_id
-        self.intent = str(self.intent)
-        self.schema_version = str(self.schema_version)
-        self.version = int(self.version)
-        self.sha256 = str(self.sha256).strip().lower()
-        self.artifact_path = str(self.artifact_path) if self.artifact_path is not None else None
+        if not isinstance(self.capability_id, str) or not self.capability_id.strip():
+            raise CapabilityIndexError("capability_id must be a non-empty string")
+        self.capability_id = self.capability_id.strip()
+
+        if not isinstance(self.name, str):
+            raise CapabilityIndexError("name must be a string")
+        self.name = self.name.strip() or self.capability_id
+
+        if not isinstance(self.intent, str):
+            raise CapabilityIndexError("intent must be a string")
+        self.intent = self.intent
+
+        if not isinstance(self.schema_version, str) or self.schema_version != SMARTSCRIPT_V2_SCHEMA:
+            raise CapabilityIndexError(
+                f"Unsupported schema_version {self.schema_version!r}; "
+                f"expected {SMARTSCRIPT_V2_SCHEMA!r}"
+            )
+
+        if isinstance(self.version, bool) or not isinstance(self.version, int) or self.version < 1:
+            raise CapabilityIndexError(f"version must be a positive integer, got {self.version!r}")
+
+        if not isinstance(self.sha256, str):
+            raise CapabilityIndexError("sha256 must be a 64-character lowercase hex string")
+        self.sha256 = self.sha256.strip().lower()
+        if not _SHA256_HEX_RE.match(self.sha256):
+            raise CapabilityIndexError(
+                f"sha256 must be a 64-character hex digest, got {self.sha256!r}"
+            )
+
+        if self.artifact_path is not None and not isinstance(self.artifact_path, str):
+            raise CapabilityIndexError("artifact_path must be a string or None")
+        self.artifact_path = self.artifact_path if self.artifact_path is not None else None
+
         self.tags = _normalize_tags(self.tags)
+        if not isinstance(self.promoted_utc, str):
+            raise CapabilityIndexError("promoted_utc must be a string")
         if not self.promoted_utc:
             self.promoted_utc = _utc_now_iso()
+        if self.metadata is not None and not isinstance(self.metadata, Mapping):
+            raise CapabilityIndexError("metadata must be a mapping")
         self.metadata = dict(self.metadata) if self.metadata is not None else {}
 
     def to_dict(self) -> dict[str, Any]:
@@ -207,26 +237,83 @@ class CapabilityEntry:
     def from_dict(cls, data: Mapping[str, Any]) -> CapabilityEntry:
         if not isinstance(data, Mapping):
             raise CapabilityIndexError("CapabilityEntry data must be a mapping")
+
+        if "capability_id" not in data:
+            raise CapabilityIndexError("CapabilityEntry missing required field 'capability_id'")
+        raw_cid = data["capability_id"]
+        if not isinstance(raw_cid, str) or not raw_cid.strip():
+            raise CapabilityIndexError("CapabilityEntry 'capability_id' must be a non-empty string")
+
+        if "sha256" not in data:
+            raise CapabilityIndexError("CapabilityEntry missing required field 'sha256'")
+        raw_sha256 = data["sha256"]
+        if not isinstance(raw_sha256, str) or not _SHA256_HEX_RE.match(raw_sha256.strip().lower()):
+            raise CapabilityIndexError(
+                f"CapabilityEntry 'sha256' must be a 64-character hex digest, got {raw_sha256!r}"
+            )
+
+        raw_name = data.get("name")
+        if raw_name is None:
+            resolved_name = raw_cid.strip()
+        elif isinstance(raw_name, str):
+            resolved_name = raw_name.strip() or raw_cid.strip()
+        else:
+            raise CapabilityIndexError("CapabilityEntry 'name' must be a string")
+
+        raw_intent = data.get("intent", "")
+        if not isinstance(raw_intent, str):
+            raise CapabilityIndexError("CapabilityEntry 'intent' must be a string")
+
+        raw_schema = data.get("schema_version", SMARTSCRIPT_V2_SCHEMA)
+        if not isinstance(raw_schema, str) or raw_schema != SMARTSCRIPT_V2_SCHEMA:
+            raise CapabilityIndexError(
+                f"Unsupported schema_version {raw_schema!r}; expected {SMARTSCRIPT_V2_SCHEMA!r}"
+            )
+
+        raw_version = data.get("version", 1)
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int) or raw_version < 1:
+            raise CapabilityIndexError(
+                f"CapabilityEntry 'version' must be a positive integer, got {raw_version!r}"
+            )
+
+        raw_artifact_path = data.get("artifact_path")
+        if raw_artifact_path is not None and not isinstance(raw_artifact_path, str):
+            raise CapabilityIndexError("CapabilityEntry 'artifact_path' must be a string or None")
+
         raw_tags = data.get("tags", ())
-        tags_seq: Sequence[str] = (
-            tuple(str(t) for t in raw_tags)
-            if isinstance(raw_tags, (list, tuple, set, frozenset))
-            else ()
-        )
+        if raw_tags is None:
+            tags_seq: Sequence[str] = ()
+        elif isinstance(raw_tags, (list, tuple, set, frozenset)):
+            if not all(isinstance(t, str) for t in raw_tags):
+                raise CapabilityIndexError("CapabilityEntry 'tags' entries must be strings")
+            tags_seq = tuple(raw_tags)
+        else:
+            raise CapabilityIndexError(
+                "CapabilityEntry 'tags' must be a list, tuple, set, or frozenset"
+            )
+
         raw_meta = data.get("metadata", {})
-        meta_dict = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+        if raw_meta is None:
+            meta_dict: dict[str, Any] = {}
+        elif isinstance(raw_meta, Mapping):
+            meta_dict = dict(raw_meta)
+        else:
+            raise CapabilityIndexError("CapabilityEntry 'metadata' must be a mapping")
+
+        raw_promoted = data.get("promoted_utc", "")
+        if not isinstance(raw_promoted, str):
+            raise CapabilityIndexError("CapabilityEntry 'promoted_utc' must be a string")
+
         return cls(
-            capability_id=str(data["capability_id"]),
-            name=str(data.get("name") or data["capability_id"]),
-            intent=str(data.get("intent", "")),
-            schema_version=str(data.get("schema_version", SMARTSCRIPT_V2_SCHEMA)),
-            version=int(data.get("version", 1)),
-            sha256=str(data["sha256"]),
-            artifact_path=(
-                str(data["artifact_path"]) if data.get("artifact_path") is not None else None
-            ),
+            capability_id=raw_cid,
+            name=resolved_name,
+            intent=raw_intent,
+            schema_version=raw_schema,
+            version=raw_version,
+            sha256=raw_sha256,
+            artifact_path=raw_artifact_path,
             tags=tags_seq,
-            promoted_utc=str(data.get("promoted_utc", "")),
+            promoted_utc=raw_promoted,
             metadata=meta_dict,
         )
 
@@ -270,10 +357,20 @@ class CapabilityIndex:
         if isinstance(raw_entries, Mapping):
             for key, item in raw_entries.items():
                 entry = CapabilityEntry.from_dict(item)
-                self._entries[str(key)] = entry
+                key_str = str(key).strip()
+                if key_str != entry.capability_id:
+                    raise CapabilityIndexError(
+                        f"Capability index key mismatch: key={key!r}, "
+                        f"entry.capability_id={entry.capability_id!r}"
+                    )
+                self._entries[key_str] = entry
         elif isinstance(raw_entries, list):
             for item in raw_entries:
                 entry = CapabilityEntry.from_dict(item)
+                if entry.capability_id in self._entries:
+                    raise CapabilityIndexError(
+                        f"Duplicate capability_id {entry.capability_id!r} in index entries list"
+                    )
                 self._entries[entry.capability_id] = entry
         else:
             raise CapabilityIndexError("Capability index 'entries' must be a mapping or list")
@@ -334,9 +431,9 @@ class CapabilityIndex:
 
         existing = self._entries.get(resolved_id)
         if version is not None:
-            next_version = int(version)
-            if next_version < 1:
-                raise CapabilityIndexError(f"version must be >= 1, got {next_version}")
+            if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+                raise CapabilityIndexError(f"version must be a positive integer, got {version!r}")
+            next_version = version
         elif existing is not None:
             next_version = existing.version + 1
         else:
@@ -366,9 +463,19 @@ class CapabilityIndex:
 
         raw_pack_tags = pack.get("tags", ())
         combined_tags: list[str] = []
-        if isinstance(raw_pack_tags, (list, tuple, set, frozenset)):
-            combined_tags.extend(str(t) for t in raw_pack_tags)
-        combined_tags.extend(str(t) for t in tags)
+        if raw_pack_tags is not None:
+            if not isinstance(raw_pack_tags, (list, tuple, set, frozenset)):
+                raise CapabilityIndexError(
+                    "pack 'tags' must be a list, tuple, set, or frozenset"
+                )
+            if not all(isinstance(t, str) for t in raw_pack_tags):
+                raise CapabilityIndexError("pack 'tags' entries must be strings")
+            combined_tags.extend(raw_pack_tags)
+        if not isinstance(tags, (list, tuple, set, frozenset)):
+            raise CapabilityIndexError("tags must be a list, tuple, set, or frozenset")
+        if not all(isinstance(t, str) for t in tags):
+            raise CapabilityIndexError("tags entries must be strings")
+        combined_tags.extend(tags)
 
         entry = CapabilityEntry(
             capability_id=resolved_id,

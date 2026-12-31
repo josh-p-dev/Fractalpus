@@ -8,6 +8,7 @@ installed wheel's ``share/fractalpus/smartscripts/packs`` data directory.
 from __future__ import annotations
 
 import copy
+import graphlib
 import hashlib
 import hmac
 import importlib.metadata
@@ -48,8 +49,36 @@ PACK_MANIFEST_SUFFIX = ".smartscript.json"
 SUPPORTED_SCHEMA_VERSIONS: frozenset[str] = frozenset({"smartscript.v2", "smartscript.v2.1"})
 _HEX_LOWER = frozenset("0123456789abcdef")
 _SEAL_S0_ENV_VAR = "FRACTALPUS_SMARTSCRIPT_SEAL_S0_BIN"
+_PATH_FIELD_NAMES: frozenset[str] = frozenset(
+    {"path", "file", "script", "script_path", "entrypoint_path", "ref_file", "manifest_path"}
+)
 
 _CACHE: dict[Path, dict[str, Any]] = {}
+
+
+def _validate_safe_relpath(raw: str, *, label: str = "path") -> str | None:
+    """Return an error string if *raw* is malformed, absolute, contains null bytes, or traverses via ``..``."""
+    if not isinstance(raw, str) or not raw.strip():
+        return f"{label} must be a non-empty string"
+    if "\x00" in raw:
+        return f"{label} must not contain null bytes"
+    if raw.startswith(("/", "\\")):
+        return f"{label} must be a relative path, not absolute: {raw!r}"
+    # Reject Windows drive-letter absolute paths (e.g. C:\foo or C:/foo)
+    if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":":
+        return f"{label} must be a relative path, not absolute: {raw!r}"
+    parts = raw.replace("\\", "/").split("/")
+    if any(part == ".." for part in parts):
+        return f"{label} must not contain path traversal ('..'): {raw!r}"
+    return None
+
+
+def _is_within_root(candidate: Path, root: Path) -> bool:
+    """Return ``True`` if *candidate* resolves strictly inside or equal to *root*."""
+    try:
+        return candidate.resolve().is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
 
 
 def _candidate_packs_entries() -> tuple[tuple[Path, str], ...]:
@@ -168,8 +197,14 @@ def discover_declarative_packs(category: str | None = None) -> dict[str, Path]:
     are discovered.
     """
     base = get_packs_dir()
+    base_resolved = base.resolve()
     if category is not None:
+        err = _validate_safe_relpath(category, label="category")
+        if err:
+            raise ValueError(f"Invalid pack category: {err}")
         target = base / category
+        if not _is_within_root(target, base_resolved):
+            raise ValueError(f"Pack category escapes packs root: {category!r}")
         if not target.is_dir():
             return {}
         paths = sorted(target.glob(f"*{PACK_MANIFEST_SUFFIX}"))
@@ -177,14 +212,25 @@ def discover_declarative_packs(category: str | None = None) -> dict[str, Path]:
         paths = sorted(base.rglob(f"*{PACK_MANIFEST_SUFFIX}"))
     discovered: dict[str, Path] = {}
     for path in paths:
+        if not _is_within_root(path, base_resolved):
+            raise ValueError(f"Pack manifest path escapes packs root: {path}")
         if not path.is_file():
             continue
-        discovered[_manifest_id(path)] = path
+        pack_id = _manifest_id(path)
+        if pack_id in discovered:
+            raise ValueError(
+                f"Duplicate declarative SmartScript pack id {pack_id!r}: {discovered[pack_id]} and {path}"
+            )
+        discovered[pack_id] = path
     return discovered
 
 
 def load_declarative_pack(pack_id: str, *, category: str | None = None) -> dict[str, Any]:
     """Load and return a deep copy of a single declarative pack manifest."""
+    if not isinstance(pack_id, str) or not pack_id.strip():
+        raise ValueError("pack_id must be a non-empty string")
+    if "\x00" in pack_id or "/" in pack_id or "\\" in pack_id or ".." in pack_id:
+        raise ValueError(f"Invalid pack_id containing forbidden path characters: {pack_id!r}")
     discovered = discover_declarative_packs(category=category)
     path = discovered.get(pack_id)
     if path is None:
@@ -378,6 +424,26 @@ def validate_pack_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
             "error": f"unsupported schema_version {version!r}; supported: {supported}",
             "schema_version": version,
         }
+    if version == "smartscript.v2":
+        for key in ("steps", "nodes"):
+            raw_entries = manifest.get(key)
+            if raw_entries is None:
+                continue
+            if not isinstance(raw_entries, (list, tuple)):
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_SCHEMA",
+                    "error": f"{key} must be a list or tuple",
+                    "schema_version": version,
+                }
+            for idx, item in enumerate(raw_entries):
+                if not isinstance(item, Mapping):
+                    return {
+                        "ok": False,
+                        "error_code": "INVALID_SCHEMA",
+                        "error": f"{key}[{idx}] must be an object",
+                        "schema_version": version,
+                    }
     if version == "smartscript.v2.1":
         if not _extract_pack_id(manifest):
             return {
@@ -413,6 +479,92 @@ def validate_pack_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
                     "ok": False,
                     "error_code": "INVALID_SCHEMA",
                     "error": f"step/node at index {idx} requires a non-empty action/id/name/kind",
+                    "schema_version": version,
+                }
+    entries_for_dag = manifest.get("steps") if isinstance(manifest.get("steps"), (list, tuple)) else manifest.get("nodes")
+    if isinstance(entries_for_dag, (list, tuple)) and entries_for_dag:
+        node_ids: set[str] = set()
+        for idx, item in enumerate(entries_for_dag):
+            if not isinstance(item, Mapping):
+                return {
+                    "ok": False,
+                    "error_code": "INVALID_SCHEMA",
+                    "error": f"step/node at index {idx} must be an object",
+                    "schema_version": version,
+                }
+            for pfield in _PATH_FIELD_NAMES:
+                if pfield in item and item[pfield] is not None:
+                    pval = item[pfield]
+                    if not isinstance(pval, str):
+                        return {
+                            "ok": False,
+                            "error_code": "INVALID_SCHEMA",
+                            "error": f"step/node[{idx}].{pfield} must be a string",
+                            "schema_version": version,
+                        }
+                    perr = _validate_safe_relpath(pval, label=f"step/node[{idx}].{pfield}")
+                    if perr:
+                        return {
+                            "ok": False,
+                            "error_code": "PATH_TRAVERSAL",
+                            "error": perr,
+                            "schema_version": version,
+                        }
+            nid = str(item.get("id") or item.get("node_id") or "").strip()
+            if nid:
+                if nid in node_ids:
+                    return {
+                        "ok": False,
+                        "error_code": "DUPLICATE_NODE_ID",
+                        "error": f"duplicate step/node id {nid!r}",
+                        "schema_version": version,
+                    }
+                node_ids.add(nid)
+        if node_ids:
+            sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
+            for item in entries_for_dag:
+                if not isinstance(item, Mapping):
+                    continue
+                nid = str(item.get("id") or item.get("node_id") or "").strip()
+                if not nid:
+                    continue
+                deps_raw = item.get("depends_on")
+                if deps_raw is None:
+                    sorter.add(nid)
+                    continue
+                if not isinstance(deps_raw, (list, tuple)) or any(not isinstance(d, str) for d in deps_raw):
+                    return {
+                        "ok": False,
+                        "error_code": "INVALID_SCHEMA",
+                        "error": f"step/node {nid!r} depends_on must be a list of strings",
+                        "schema_version": version,
+                    }
+                deps: list[str] = []
+                for raw_d in deps_raw:
+                    dep = raw_d.strip()
+                    if not dep:
+                        return {
+                            "ok": False,
+                            "error_code": "INVALID_SCHEMA",
+                            "error": f"step/node {nid!r} depends_on contains an empty string",
+                            "schema_version": version,
+                        }
+                    if dep not in node_ids:
+                        return {
+                            "ok": False,
+                            "error_code": "DANGLING_DEPENDENCY",
+                            "error": f"step/node {nid!r} depends_on unknown node {dep!r}",
+                            "schema_version": version,
+                        }
+                    deps.append(dep)
+                sorter.add(nid, *deps)
+            try:
+                list(sorter.static_order())
+            except graphlib.CycleError as exc:
+                return {
+                    "ok": False,
+                    "error_code": "CYCLE_DETECTED",
+                    "error": f"dependency cycle detected in pack manifest: {exc}",
                     "schema_version": version,
                 }
     return {"ok": True, "error_code": "", "error": "", "schema_version": version}
@@ -539,6 +691,14 @@ def dispatch_replay_envelope(
 ) -> dict[str, Any]:
     """Verify a pack manifest and emit a deterministic replay envelope digest (fail-closed)."""
     pack_id = _extract_pack_id(manifest)
+    schema_check = validate_pack_manifest(manifest)
+    if not schema_check["ok"]:
+        return _seal_error_result(
+            action="replay",
+            pack_id=pack_id,
+            error_code=str(schema_check["error_code"]),
+            error=str(schema_check["error"]),
+        )
     digest = expected_sha256 if expected_sha256 is not None else manifest.get("seal_sha256")
     if not isinstance(digest, str) or not digest:
         return _seal_error_result(

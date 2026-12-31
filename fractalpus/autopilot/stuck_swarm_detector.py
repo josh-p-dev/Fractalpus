@@ -15,6 +15,7 @@ Covers three operational failure families:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -348,6 +349,19 @@ _MONOTONIC_PROGRESS_FIELDS: tuple[str, ...] = (
 )
 
 
+def _cooldown_active(last_ts: Any, now: float, cooldown_sec: float) -> bool:
+    """Return True when a cooldown timestamp is active, without freezing on backward clock skew."""
+    try:
+        last_f = float(last_ts or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(last_f) or last_f <= 0.0:
+        return False
+    if now < last_f:
+        return False
+    return (now - last_f) < cooldown_sec
+
+
 def _extract_monotonic_progress_snapshot(card: dict[str, Any]) -> dict[str, float]:
     """Extract numeric monotonic progress signals from a lane card."""
     snapshot: dict[str, float] = {}
@@ -356,6 +370,31 @@ def _extract_monotonic_progress_snapshot(card: dict[str, Any]) -> dict[str, floa
         if isinstance(raw, (int, float)) and not isinstance(raw, bool):
             snapshot[field_name] = float(raw)
     return snapshot
+
+
+def _has_completed_done_json(card: dict[str, Any]) -> bool:
+    """Return True if a completed DONE.json sentinel exists for this card or worktree."""
+    if _latest_done_sentinel_ts(card) > 0.0:
+        return True
+    candidate_paths: list[Path] = []
+    explicit_path = card.get("done_json_path")
+    if explicit_path:
+        candidate_paths.append(Path(str(explicit_path)))
+    worktree = card_worktree(card)
+    if worktree:
+        wt_path = Path(str(worktree))
+        candidate_paths.append(wt_path / "DONE.json")
+        candidate_paths.append(wt_path / ".ops" / "DONE.json")
+    for path in candidate_paths:
+        try:
+            if not path.is_file():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return True
+        except (OSError, json.JSONDecodeError):
+            continue
+    return False
 
 
 def _is_card_completed_unarchived(card: dict[str, Any]) -> bool:
@@ -384,6 +423,7 @@ class StuckSwarmDetector:
         l0_target_resolver: Callable[[dict[str, dict[str, Any]]], list[str]] | None = None,
         active_process_checker: Callable[[str | Path | None], bool] | None = None,
         live_state_checker: Callable[[str], str] | None = None,
+        merged_pr_checker: Callable[[dict[str, Any]], bool] | None = None,
         failover_l0_cids: list[str] | tuple[str, ...] | None = None,
         nudge_threshold_sec: float = 120.0,
         escalate_threshold_sec: float = 240.0,
@@ -415,6 +455,7 @@ class StuckSwarmDetector:
         self.l0_target_resolver = l0_target_resolver
         self.active_process_checker = active_process_checker
         self.live_state_checker = live_state_checker
+        self.merged_pr_checker = merged_pr_checker
         self.failover_l0_cids = tuple(str(c).strip() for c in (failover_l0_cids or ()) if str(c).strip())
         self.nudge_threshold_sec = float(nudge_threshold_sec)
         self.escalate_threshold_sec = float(escalate_threshold_sec)
@@ -478,6 +519,20 @@ class StuckSwarmDetector:
         try:
             return bool(self.active_process_checker(worktree))
         except Exception:
+            return False
+
+    def _has_merged_pr(self, card: dict[str, Any]) -> bool:
+        if card.get("pr_merged") is True or card.get("merged") is True:
+            return True
+        if str(card.get("pr_state") or "").strip().upper() == "MERGED":
+            return True
+        if card.get("merged_at"):
+            return True
+        if self.merged_pr_checker is None:
+            return False
+        try:
+            return bool(self.merged_pr_checker(card))
+        except Exception:  # noqa: BLE001
             return False
 
     def _deliver_bus_message(
@@ -590,8 +645,16 @@ class StuckSwarmDetector:
             lane_state.pop("last_escalated_at", None)
             return True
 
-        last_progress_at = float(lane_state.get("last_progress_at", 0.0) or 0.0)
-        return bool(last_progress_at > 0.0 and (now - last_progress_at) <= self.nudge_threshold_sec)
+        try:
+            last_progress_at = float(lane_state.get("last_progress_at", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(last_progress_at) or last_progress_at <= 0.0:
+            return False
+        if now < last_progress_at:
+            lane_state["last_progress_at"] = now
+            return True
+        return (now - last_progress_at) <= self.nudge_threshold_sec
 
     def _sweep_stalled_lanes(
         self,
@@ -611,7 +674,7 @@ class StuckSwarmDetector:
                 continue
             if _is_card_inactive(card) or _card_is_archived(card):
                 continue
-            if _latest_done_sentinel_ts(card) > 0.0:
+            if _has_completed_done_json(card) or self._has_merged_pr(card):
                 continue
 
             live_state = self._check_live_state(cid)
@@ -648,8 +711,7 @@ class StuckSwarmDetector:
             }
 
             if idle_age > self.escalate_threshold_sec:
-                last_esc = float(lane_state.get("last_escalated_at", 0.0) or 0.0)
-                if last_esc > 0.0 and (now - last_esc) < self.escalate_cooldown_sec:
+                if _cooldown_active(lane_state.get("last_escalated_at"), now, self.escalate_cooldown_sec):
                     continue
                 parent_cid = str(
                     card.get("parent_cid") or card.get("parent_conversation_id") or ""
@@ -678,8 +740,7 @@ class StuckSwarmDetector:
                 )
                 continue
 
-            last_nudge = float(lane_state.get("last_nudged_at", 0.0) or 0.0)
-            if last_nudge > 0.0 and (now - last_nudge) < self.nudge_cooldown_sec:
+            if _cooldown_active(lane_state.get("last_nudged_at"), now, self.nudge_cooldown_sec):
                 continue
             nudge_count += 1
             payload["nudge_count"] = nudge_count
@@ -709,8 +770,7 @@ class StuckSwarmDetector:
         now: float,
     ) -> dict[str, Any] | None:
         cos_alerts: dict[str, Any] = state["cos_alerts"]
-        last_sent = float(cos_alerts.get(trigger_key, 0.0) or 0.0)
-        if last_sent > 0.0 and (now - last_sent) < self.cos_alert_cooldown_sec:
+        if _cooldown_active(cos_alerts.get(trigger_key), now, self.cos_alert_cooldown_sec):
             return None
 
         full_payload = {
@@ -795,7 +855,7 @@ class StuckSwarmDetector:
                 continue
             if _is_card_inactive(card) or _card_is_archived(card):
                 continue
-            if _latest_done_sentinel_ts(card) > 0.0:
+            if _has_completed_done_json(card) or self._has_merged_pr(card):
                 continue
 
             live_state = self._check_live_state(cid)
@@ -803,6 +863,13 @@ class StuckSwarmDetector:
                 continue
             worktree = card_worktree(card)
             if self._has_active_process(worktree):
+                continue
+
+            lane_state = state["lanes"].setdefault(cid, {})
+            if not isinstance(lane_state, dict):
+                lane_state = {}
+                state["lanes"][cid] = lane_state
+            if self._has_monotonic_progress(card, lane_state, now):
                 continue
 
             idle_age = _extract_idle_age_sec(card, now)

@@ -182,6 +182,9 @@ def _write_cold_start_shift_card(
     workspace_root: pathlib.Path | str | None = None,
     shifts_dir: str = "",
     no_central_index: bool = False,
+    sniper: bool = False,
+    owned_globs: list[str] | tuple[str, ...] | None = None,
+    **extra_card_fields: Any,
 ) -> list[pathlib.Path]:
     """Write a minimal shift card to `<shifts_dir>/active/<cid>.json` immediately after CreateConversation.
 
@@ -216,10 +219,21 @@ def _write_cold_start_shift_card(
         "parent_conversation_id": str(parent_conversation_id or "").strip(),
         "status": "active",
         "cold_start": True,
+        "sniper": bool(sniper),
         "launch_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     if workspace_root:
         card["workspace_root"] = str(workspace_root)
+    if owned_globs is not None:
+        card["owned_globs"] = [str(g) for g in owned_globs]
+    for extra_key, extra_val in extra_card_fields.items():
+        if extra_val is None or extra_key in card:
+            continue
+        try:
+            json.dumps(extra_val)
+        except (TypeError, ValueError):
+            continue
+        card[extra_key] = extra_val
     written: list[pathlib.Path] = []
     seen: set[str] = set()
     atomic_write = getattr(ob, "_atomic_write_json", None)

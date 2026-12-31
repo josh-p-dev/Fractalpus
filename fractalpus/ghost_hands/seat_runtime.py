@@ -20,12 +20,14 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Self
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -1143,11 +1145,31 @@ _SURFACE_REGISTRY: dict[str, type[SeatSurface]] = {
 }
 
 
+@dataclass
+class SeatLease:
+    """Tracks ownership and liveness metadata for an active seat surface."""
+
+    seat_id: str
+    owner_id: str
+    surface_kind: str
+    acquired_at_ns: int
+    last_heartbeat_ns: int
+    ttl_seconds: float | None = None
+
+
 class SeatRuntimeManager:
     """Manages active isolated seat surfaces without artificial static seat caps."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._seats: dict[str, SeatSurface] = {}
+        self._leases: dict[str, SeatLease] = {}
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.release_all()
 
     def create_seat(self, surface_kind: str, **kwargs: Any) -> SeatSurface:
         cls = _SURFACE_REGISTRY.get(surface_kind)
@@ -1156,27 +1178,133 @@ class SeatRuntimeManager:
                 f"Unknown surface_kind '{surface_kind}'. Supported: {sorted(_SURFACE_REGISTRY)}."
             )
         seat = cls(**kwargs)
-        self._seats[seat.seat_id] = seat
+        now_ns = time.time_ns()
+        with self._lock:
+            self._seats[seat.seat_id] = seat
+            self._leases[seat.seat_id] = SeatLease(
+                seat_id=seat.seat_id,
+                owner_id="default",
+                surface_kind=seat.surface_kind,
+                acquired_at_ns=now_ns,
+                last_heartbeat_ns=now_ns,
+                ttl_seconds=None,
+            )
         return seat
 
+    def acquire_lease(
+        self,
+        surface_kind: str,
+        *,
+        owner_id: str = "default",
+        ttl_seconds: float | None = None,
+        **kwargs: Any,
+    ) -> SeatSurface:
+        """Create a seat and bind it to an explicit lease for stale/orphan cleanup."""
+        seat = self.create_seat(surface_kind, **kwargs)
+        now_ns = time.time_ns()
+        with self._lock:
+            self._leases[seat.seat_id] = SeatLease(
+                seat_id=seat.seat_id,
+                owner_id=owner_id,
+                surface_kind=seat.surface_kind,
+                acquired_at_ns=now_ns,
+                last_heartbeat_ns=now_ns,
+                ttl_seconds=float(ttl_seconds) if ttl_seconds is not None else None,
+            )
+        return seat
+
+    def heartbeat_lease(self, seat_id: str, *, now_ns: int | None = None) -> bool:
+        """Refresh the heartbeat timestamp for an active seat lease."""
+        with self._lock:
+            lease = self._leases.get(seat_id)
+            if lease is None:
+                return False
+            lease.last_heartbeat_ns = time.time_ns() if now_ns is None else int(now_ns)
+            return True
+
+    def get_lease(self, seat_id: str) -> SeatLease | None:
+        with self._lock:
+            return self._leases.get(seat_id)
+
     def get_seat(self, seat_id: str) -> SeatSurface | None:
-        return self._seats.get(seat_id)
+        with self._lock:
+            return self._seats.get(seat_id)
 
     def list_seats(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "seat_id": seat.seat_id,
-                "surface_kind": seat.surface_kind,
-            }
-            for seat in self._seats.values()
-        ]
+        with self._lock:
+            return [
+                {
+                    "seat_id": seat.seat_id,
+                    "surface_kind": seat.surface_kind,
+                }
+                for seat in self._seats.values()
+            ]
 
     def release_seat(self, seat_id: str) -> bool:
-        seat = self._seats.pop(seat_id, None)
+        with self._lock:
+            seat = self._seats.pop(seat_id, None)
+            self._leases.pop(seat_id, None)
         if seat is None:
             return False
-        seat.close()
+        try:
+            seat.close()
+        except Exception as exc:  # noqa: BLE001 — cleanup must not leak or block other releases
+            _ = exc
         return True
+
+    def cleanup_stale_leases(
+        self,
+        max_idle_seconds: float | None = None,
+        *,
+        now_ns: int | None = None,
+    ) -> list[str]:
+        """Release and close any leases whose TTL or max_idle_seconds has expired."""
+        current_ns = time.time_ns() if now_ns is None else int(now_ns)
+        expired_ids: list[str] = []
+        with self._lock:
+            for seat_id, lease in list(self._leases.items()):
+                effective_ttl = lease.ttl_seconds if lease.ttl_seconds is not None else max_idle_seconds
+                if effective_ttl is None:
+                    continue
+                idle_seconds = (current_ns - lease.last_heartbeat_ns) / 1_000_000_000.0
+                if idle_seconds >= effective_ttl:
+                    expired_ids.append(seat_id)
+        released: list[str] = []
+        for seat_id in expired_ids:
+            if self.release_seat(seat_id):
+                released.append(seat_id)
+        return released
+
+    def release_all(self) -> int:
+        """Safely close and release all active seats and leases."""
+        with self._lock:
+            seat_ids = list(self._seats.keys())
+        released = 0
+        for seat_id in seat_ids:
+            if self.release_seat(seat_id):
+                released += 1
+        return released
+
+    @contextmanager
+    def lease(
+        self,
+        surface_kind: str,
+        *,
+        owner_id: str = "default",
+        ttl_seconds: float | None = None,
+        **kwargs: Any,
+    ) -> Iterator[SeatSurface]:
+        """Context manager guaranteeing seat release on normal exit or exception."""
+        seat = self.acquire_lease(
+            surface_kind,
+            owner_id=owner_id,
+            ttl_seconds=ttl_seconds,
+            **kwargs,
+        )
+        try:
+            yield seat
+        finally:
+            self.release_seat(seat.seat_id)
 
     def probe_system_headroom(self) -> SystemHeadroom:
         return probe_system_headroom()
@@ -1208,10 +1336,22 @@ def dispatch_seat_runtime(action: str, **kwargs: Any) -> dict[str, Any]:
             "action": "list-surfaces",
             "surfaces": sorted(_SURFACE_REGISTRY),
         }
+    if normalized == "validate-hdesk-leases":
+        from fractalpus.ghost_hands.native_hdesk_lease_bridge import (
+            validate_hdesk_leases,
+        )
+
+        now_ms = int(kwargs.get("now_ms", 0))
+        leases = list(kwargs.get("leases") or [])
+        force_python = bool(kwargs.get("force_python", False))
+        return validate_hdesk_leases(now_ms, leases, force_python=force_python)
     return {
         "ok": False,
         "action": normalized,
-        "error": f"Unknown action '{action}'. Supported: probe, status, list-surfaces.",
+        "error": (
+            f"Unknown action '{action}'. "
+            "Supported: probe, status, list-surfaces, validate-hdesk-leases."
+        ),
     }
 
 

@@ -59,6 +59,14 @@ def _normalize_bbox(
     raise TypeError(f"Unsupported bounding box type: {type(bbox).__name__}")
 
 
+def _is_valid_epoch(value: Any) -> bool:
+    """Return True iff *value* is a finite, non-negative numeric epoch (not bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    fval = float(value)
+    return math.isfinite(fval) and fval >= 0.0
+
+
 def _sanitize_name(name: str) -> str:
     cleaned = _SAFE_NAME_RE.sub("_", name.strip()).strip("._-")
     if not cleaned:
@@ -127,10 +135,17 @@ class WorldStateEntry:
     stale: bool = False
 
     def is_expired(self, now: float | None = None) -> bool:
+        """Return True if entry is expired or carries corrupted/invalid epoch timestamps."""
+        if not _is_valid_epoch(self.created_at) or not _is_valid_epoch(self.updated_at):
+            return True
         if self.expires_at is None:
             return False
+        if not _is_valid_epoch(self.expires_at):
+            return True
         ts = time.time() if now is None else now
-        return ts >= self.expires_at
+        if not _is_valid_epoch(ts):
+            return True
+        return float(ts) >= float(self.expires_at)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -272,6 +287,18 @@ class WorldStateFabric:
     def _load_index(self) -> None:
         rows = self._conn.execute("SELECT * FROM world_state_entries").fetchall()
         for row in rows:
+            try:
+                created_at = float(row["created_at"])
+                updated_at = float(row["updated_at"])
+                expires_at = (
+                    float(row["expires_at"]) if row["expires_at"] is not None else None
+                )
+            except (TypeError, ValueError):
+                continue
+            if not _is_valid_epoch(created_at) or not _is_valid_epoch(updated_at):
+                continue
+            if expires_at is not None and not _is_valid_epoch(expires_at):
+                continue
             bbox_raw = json.loads(row["target_bbox"])
             entry = WorldStateEntry(
                 surface_key=row["surface_key"],
@@ -289,11 +316,9 @@ class WorldStateFabric:
                 pixel_delta=float(row["pixel_delta"]),
                 frame_hash=row["frame_hash"],
                 metadata=json.loads(row["metadata"]),
-                created_at=float(row["created_at"]),
-                updated_at=float(row["updated_at"]),
-                expires_at=(
-                    float(row["expires_at"]) if row["expires_at"] is not None else None
-                ),
+                created_at=created_at,
+                updated_at=updated_at,
+                expires_at=expires_at,
                 hits=int(row["hits"]),
                 stale=bool(row["stale"]),
             )
@@ -377,8 +402,17 @@ class WorldStateFabric:
             invalid = False
             if entry is not None and (
                 entry.stale
+                or not _is_valid_epoch(entry.created_at)
+                or not _is_valid_epoch(entry.updated_at)
+                or (entry.expires_at is not None and not _is_valid_epoch(entry.expires_at))
                 or entry.is_expired(now)
-                or (max_age_s is not None and (now - entry.updated_at) > max_age_s)
+                or (
+                    max_age_s is not None
+                    and (
+                        not _is_valid_epoch(max_age_s)
+                        or (now - entry.updated_at) > max_age_s
+                    )
+                )
                 or (
                     frame_hash is not None
                     and entry.frame_hash is not None
@@ -598,8 +632,12 @@ class WorldStateFabric:
             )
             p95_ms = _percentile_95(self._lookup_latencies_ms)
             if self._index:
-                ages = [max(0.0, now - e.updated_at) for e in self._index.values()]
-                freshness_age_s = sum(ages) / len(ages)
+                ages = [
+                    max(0.0, now - e.updated_at)
+                    for e in self._index.values()
+                    if _is_valid_epoch(e.updated_at)
+                ]
+                freshness_age_s = sum(ages) / len(ages) if ages else 0.0
             else:
                 freshness_age_s = 0.0
             cost_saved = hits * self._estimated_hosted_cost_usd

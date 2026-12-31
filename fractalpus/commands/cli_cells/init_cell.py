@@ -91,8 +91,8 @@ _OPS_GITIGNORE_ENTRIES: tuple[str, ...] = (
 _GIT_INFO_EXCLUDE_ENTRIES: tuple[str, ...] = (
     ".ops/",
     "worktrees/",
-    "*.cul-capture.png",
-    "*.cul-capture.mp4",
+    "*.ghost-hands-capture.png",
+    "*.ghost-hands-capture.mp4",
     "*.gh-capture.png",
     "*.gh-capture.mp4",
     "*.local.json",

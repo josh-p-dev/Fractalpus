@@ -56,8 +56,211 @@ pub fn test_cli_live_entrypoint() {
     }
 }
 
+pub fn test_wasapi_meter_s0_per_seat_isolation() {
+    let target_pids = Vec<u64>.new()
+    target_pids.push(101u64)
+    target_pids.push(102u64)
+
+    let samples = Vec<wasapi_meter_s0.MeterSample>.new()
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 101u64,
+        session_id: "seat-a-main",
+        peak: 0.65,
+        muted: false,
+        channel: "seat-a",
+        timestamp_ms: 990i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 201u64,
+        session_id: "seat-b-leak-1",
+        peak: 0.15,
+        muted: false,
+        channel: "seat-b",
+        timestamp_ms: 995i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 201u64,
+        session_id: "seat-b-leak-2",
+        peak: 0.30,
+        muted: false,
+        channel: "seat-b",
+        timestamp_ms: 996i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 202u64,
+        session_id: "seat-c-muted",
+        peak: 0.80,
+        muted: true,
+        channel: "seat-c",
+        timestamp_ms: 995i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 203u64,
+        session_id: "seat-d-inactive",
+        peak: 0.80,
+        muted: false,
+        channel: "seat-d",
+        timestamp_ms: 995i64,
+        state: "inactive",
+    })
+
+    let resp = wasapi_meter_s0.validate_meters(wasapi_meter_s0.MeterRequest {
+        now_ms: 1000i64,
+        stale_after_ms: 500i64,
+        noise_floor: 0.01,
+        target_pids: target_pids,
+        samples: samples,
+    })
+    assert(resp.ok)
+    assert(resp.active_session_count == 4u64)
+    assert(resp.leak_pids.len() == 1u64)
+    assert(resp.leak_pids[0] == 201u64)
+    assert(resp.invalid_pids.is_empty())
+    assert(resp.stale_count == 0u64)
+    assert(!resp.isolation_ok)
+}
+
+pub fn test_wasapi_meter_s0_silence_and_clipping_boundaries() {
+    let target_pids = Vec<u64>.new()
+    target_pids.push(10u64)
+
+    let samples = Vec<wasapi_meter_s0.MeterSample>.new()
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 11u64,
+        session_id: "silence-zero",
+        peak: 0.0,
+        muted: false,
+        channel: "seat-1",
+        timestamp_ms: 1000i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 12u64,
+        session_id: "at-noise-floor",
+        peak: 0.01,
+        muted: false,
+        channel: "seat-2",
+        timestamp_ms: 1000i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 10u64,
+        session_id: "below-clip",
+        peak: 0.989,
+        muted: false,
+        channel: "seat-0",
+        timestamp_ms: 1000i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 13u64,
+        session_id: "at-clip-threshold",
+        peak: 0.99,
+        muted: true,
+        channel: "seat-3",
+        timestamp_ms: 1000i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 14u64,
+        session_id: "at-unity-peak",
+        peak: 1.0,
+        muted: true,
+        channel: "seat-4",
+        timestamp_ms: 1000i64,
+        state: "active",
+    })
+
+    let resp = wasapi_meter_s0.validate_meters(wasapi_meter_s0.MeterRequest {
+        now_ms: 1000i64,
+        stale_after_ms: 500i64,
+        noise_floor: 0.01,
+        target_pids: target_pids,
+        samples: samples,
+    })
+    assert(resp.ok)
+    assert(resp.leak_pids.is_empty())
+    assert(resp.invalid_pids.is_empty())
+    assert(resp.clipping_pids.len() == 2u64)
+    assert(resp.clipping_pids[0] == 13u64)
+    assert(resp.clipping_pids[1] == 14u64)
+    assert(resp.max_peak == 1.0)
+    assert(resp.isolation_ok)
+}
+
+pub fn test_wasapi_meter_s0_fail_closed_invalid_ids_and_cmd() {
+    let target_pids = Vec<u64>.new()
+    target_pids.push(10u64)
+
+    let samples = Vec<wasapi_meter_s0.MeterSample>.new()
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 501u64,
+        session_id: "neg-peak",
+        peak: -0.05,
+        muted: false,
+        channel: "seat-x",
+        timestamp_ms: 1000i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 501u64,
+        session_id: "over-unity-dup",
+        peak: 1.01,
+        muted: false,
+        channel: "seat-x",
+        timestamp_ms: 1000i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 502u64,
+        session_id: "nan-peak",
+        peak: 0.0 / 0.0,
+        muted: false,
+        channel: "seat-y",
+        timestamp_ms: 1000i64,
+        state: "active",
+    })
+
+    let resp = wasapi_meter_s0.validate_meters(wasapi_meter_s0.MeterRequest {
+        now_ms: 1000i64,
+        stale_after_ms: 500i64,
+        noise_floor: 0.01,
+        target_pids: target_pids,
+        samples: samples,
+    })
+    assert(resp.ok)
+    assert(resp.invalid_pids.len() == 2u64)
+    assert(resp.invalid_pids[0] == 501u64)
+    assert(resp.invalid_pids[1] == 502u64)
+    assert(resp.clipping_pids.is_empty())
+    assert(!resp.isolation_ok)
+
+    let bad_args = Vec<str>.new()
+    bad_args.push("bogus-cmd")
+    provide { std.sys.Stdio.Capture } {
+        let code = wasapi_meter_s0.run_cli_args(bad_args.view_of())
+        assert(code == 1u8)
+    }
+}
+
 test "wasapi_meter_s0 clean isolation" {
     test_wasapi_meter_s0_clean_isolation()
+}
+
+test "wasapi_meter_s0 per-seat endpoint isolation" {
+    test_wasapi_meter_s0_per_seat_isolation()
+}
+
+test "wasapi_meter_s0 silence and clipping boundaries" {
+    test_wasapi_meter_s0_silence_and_clipping_boundaries()
+}
+
+test "wasapi_meter_s0 fail-closed invalid ids and cmd" {
+    test_wasapi_meter_s0_fail_closed_invalid_ids_and_cmd()
 }
 
 test "wasapi_meter_s0 cli live entrypoint" {

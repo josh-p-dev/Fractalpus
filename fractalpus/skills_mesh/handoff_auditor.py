@@ -227,6 +227,8 @@ def _unquote_yaml_scalar(raw: str) -> str:
 
 def _parse_skill_frontmatter(text: str) -> _SkillFrontmatter:
     """Parse optional YAML frontmatter (``--- ... ---``) from a SKILL.md string."""
+    if not isinstance(text, str):
+        raise TypeError(f"text must be a str, got {type(text).__name__}")
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return _SkillFrontmatter(present=False)
@@ -314,6 +316,8 @@ def audit_skill_descriptions(
     max_prefix_chars: int = MOBILE_FIRST_DESCRIPTION_MAX_CHARS,
 ) -> list[HandoffFinding]:
     """Validate mobile-first YAML ``description`` rules on visible SKILL.md files."""
+    if isinstance(max_prefix_chars, bool) or not isinstance(max_prefix_chars, int) or max_prefix_chars <= 0:
+        raise ValueError(f"max_prefix_chars must be a positive int, got {max_prefix_chars!r}")
     root = (repo_root or Path.cwd()).expanduser().resolve()
     skills_dir = root / "skills"
     if not skills_dir.is_dir():
@@ -500,6 +504,8 @@ def audit_handoffs(
 ) -> HandoffAuditReport:
     """Audit Dual-Surface handoff links and ``*maxx`` naming across a repository."""
     root = (repo_root or Path.cwd()).expanduser().resolve()
+    if repo_root is not None and not root.is_dir():
+        raise ValueError(f"repo_root must be an existing directory: {root}")
     targets = _collect_target_files(root)
     findings: list[HandoffFinding] = []
 

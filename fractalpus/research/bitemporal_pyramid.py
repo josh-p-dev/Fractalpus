@@ -91,8 +91,11 @@ def load_pyramid_records(path: str | Path) -> list[dict[str, Any]]:
             if not stripped:
                 continue
             item = json.loads(stripped)
-            if isinstance(item, dict):
-                records.append(item)
+            if not isinstance(item, dict):
+                raise ValueError(  # noqa: TRY004
+                    f"Expected JSON object in pyramid JSONL, got {type(item).__name__}"
+                )
+            records.append(item)
     return records
 
 
@@ -179,8 +182,11 @@ def _extract_drift_verdict(answer: Any) -> tuple[bool, float | None]:
         for key in ("material_drift", "is_material_drift"):
             if key in answer and isinstance(answer[key], bool):
                 is_material = answer[key]
-        if "drift_score" in answer and isinstance(answer["drift_score"], (int, float)):
-            drift_score = float(answer["drift_score"])
+        if "drift_score" in answer and isinstance(answer["drift_score"], (int, float)) and not isinstance(answer["drift_score"], bool):
+            val = float(answer["drift_score"])
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite drift_score: {answer['drift_score']!r}")
+            drift_score = val
         for list_key in ("answers", "results", "items"):
             val = answer.get(list_key)
             if isinstance(val, list):
@@ -196,7 +202,10 @@ def _extract_drift_verdict(answer: Any) -> tuple[bool, float | None]:
         if "score" in q_id or isinstance(item.get("score"), (int, float)):
             raw_score = item.get("score", val)
             if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
-                drift_score = float(raw_score)
+                score_val = float(raw_score)
+                if not math.isfinite(score_val):
+                    raise ValueError(f"Non-finite drift_score: {raw_score!r}")
+                drift_score = score_val
         if "material" in q_id or "drift" in q_id or isinstance(val, bool):
             if isinstance(val, bool):
                 is_material = val
@@ -354,6 +363,14 @@ def refresh_pyramid(
     estimated cost, and antibody links.
     """
     from fractalpus.research import _research_decision
+
+    if (
+        isinstance(budget_usd, bool)
+        or not isinstance(budget_usd, (int, float))
+        or not math.isfinite(float(budget_usd))
+        or float(budget_usd) < 0
+    ):
+        raise ValueError(f"budget_usd must be a finite number >= 0, got {budget_usd!r}")
 
     with _research_decision(
         __name__, "bus_pre_dispatch", "bitemporal_pyramid.refresh_prior_art_claims",
@@ -623,6 +640,13 @@ class BiTemporalRecord:
     def __post_init__(self) -> None:
         if not self.t_tx_ingested:
             object.__setattr__(self, "t_tx_ingested", self.t_valid)
+        if self.t_invalid is not None:
+            valid_ts = _parse_timestamp(self.t_valid)
+            invalid_ts = _parse_timestamp(self.t_invalid)
+            if valid_ts is not None and invalid_ts is not None and invalid_ts < valid_ts:
+                raise ValueError(
+                    "Inverted bi-temporal interval: t_invalid must be >= t_valid"
+                )
         object.__setattr__(self, "parent_record_ids", tuple(self.parent_record_ids))
         object.__setattr__(self, "entities", tuple(self.entities))
         object.__setattr__(self, "tags", tuple(self.tags))
@@ -791,6 +815,22 @@ class PPRRecallResult:
     score: float
     hop_distance: int
     matched_entities: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.score, bool)
+            or not isinstance(self.score, (int, float))
+            or not math.isfinite(float(self.score))
+        ):
+            raise ValueError(f"score must be a finite number, got {self.score!r}")
+        if (
+            isinstance(self.hop_distance, bool)
+            or not isinstance(self.hop_distance, int)
+            or self.hop_distance < 0
+        ):
+            raise ValueError(
+                f"hop_distance must be a non-negative int, got {self.hop_distance!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1055,8 +1095,24 @@ class BiTemporalHypergraph:
         tol: float = 1e-6,
     ) -> list[PPRRecallResult]:
         """Run Personalized PageRank on active edges, raising RuntimeError on nonconvergence."""
-        if hops < 1:
-            raise ValueError(f"hops must be >= 1, got {hops}")
+        if isinstance(hops, bool) or not isinstance(hops, int) or hops < 1:
+            raise ValueError(f"hops must be an int >= 1, got {hops!r}")
+        if (
+            isinstance(damping, bool)
+            or not isinstance(damping, (int, float))
+            or not math.isfinite(float(damping))
+            or not (0.0 < float(damping) < 1.0)
+        ):
+            raise ValueError(f"damping must be a finite number in (0, 1), got {damping!r}")
+        if isinstance(max_iter, bool) or not isinstance(max_iter, int) or max_iter < 1:
+            raise ValueError(f"max_iter must be an int >= 1, got {max_iter!r}")
+        if (
+            isinstance(tol, bool)
+            or not isinstance(tol, (int, float))
+            or not math.isfinite(float(tol))
+            or float(tol) <= 0.0
+        ):
+            raise ValueError(f"tol must be a finite number > 0, got {tol!r}")
         if top_k <= 0:
             return []
 

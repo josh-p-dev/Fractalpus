@@ -312,6 +312,16 @@ def parse_observation_row(row: Mapping[str, Any]) -> CalibrationObservation | No
     )
 
 
+_LEDGER_LOAD_CACHE: dict[
+    str,
+    tuple[int, int, tuple[CalibrationObservation, ...], int, int, int],
+] = {}
+_CALIBRATION_REPORT_CACHE: dict[
+    tuple[Any, ...],
+    tuple[int, int, CalibrationReport],
+] = {}
+
+
 def load_calibration_observations(
     path: Path | str,
 ) -> tuple[list[CalibrationObservation], int, int, int]:
@@ -322,6 +332,19 @@ def load_calibration_observations(
     ledger = Path(path)
     if not ledger.exists():
         return [], 0, 0, 0
+
+    try:
+        st = ledger.stat()
+        stat_key = (st.st_mtime_ns, st.st_size)
+        cache_key = str(ledger.resolve())
+    except OSError:
+        stat_key = None
+        cache_key = ""
+
+    if stat_key is not None:
+        cached = _LEDGER_LOAD_CACHE.get(cache_key)
+        if cached is not None and cached[0] == stat_key[0] and cached[1] == stat_key[1]:
+            return list(cached[2]), cached[3], cached[4], cached[5]
 
     observations: list[CalibrationObservation] = []
     total_rows = 0
@@ -346,6 +369,16 @@ def load_calibration_observations(
             skipped_rows += 1
             continue
         observations.append(obs)
+
+    if stat_key is not None:
+        _LEDGER_LOAD_CACHE[cache_key] = (
+            stat_key[0],
+            stat_key[1],
+            tuple(observations),
+            total_rows,
+            malformed_rows,
+            skipped_rows,
+        )
 
     return observations, total_rows, malformed_rows, skipped_rows
 
@@ -453,8 +486,9 @@ def evaluate_observations(
         )
 
     arm_state: dict[str, dict[str, Any]] = {}
-    bin_preds: list[list[float]] = [[] for _ in range(n_bins)]
-    bin_outcomes: list[list[float]] = [[] for _ in range(n_bins)]
+    bin_counts: list[int] = [0] * n_bins
+    bin_conf_sums: list[float] = [0.0] * n_bins
+    bin_acc_sums: list[float] = [0.0] * n_bins
 
     total_brier = 0.0
     total_conf = 0.0
@@ -509,8 +543,9 @@ def evaluate_observations(
         total_cost += obs.cost_usd
 
         bin_idx = min(n_bins - 1, int(p_hat * n_bins))
-        bin_preds[bin_idx].append(p_hat)
-        bin_outcomes[bin_idx].append(y)
+        bin_counts[bin_idx] += 1
+        bin_conf_sums[bin_idx] += p_hat
+        bin_acc_sums[bin_idx] += y
 
         state["trials"] += 1
         state["successes"] += 1 if obs.passed else 0
@@ -528,7 +563,7 @@ def evaluate_observations(
     bins: list[CalibrationBin] = []
     ece = 0.0
     for idx in range(n_bins):
-        count = len(bin_preds[idx])
+        count = bin_counts[idx]
         lower = idx / n_bins
         upper = (idx + 1) / n_bins
         if count == 0:
@@ -544,8 +579,8 @@ def evaluate_observations(
                 )
             )
             continue
-        avg_conf = sum(bin_preds[idx]) / count
-        emp_acc = sum(bin_outcomes[idx]) / count
+        avg_conf = bin_conf_sums[idx] / count
+        emp_acc = bin_acc_sums[idx] / count
         gap = abs(avg_conf - emp_acc)
         ece += (count / n_obs) * gap
         bins.append(
@@ -685,10 +720,32 @@ def evaluate_calibration(
 ) -> CalibrationReport:
     """Evaluate closed-loop Thompson posterior calibration from a JSONL ledger."""
     resolved = resolve_routing_ledger_path(ops_dir, ledger_path=ledger_path)
+    report_key: tuple[Any, ...] | None = None
+    stat_key: tuple[int, int] | None = None
+    try:
+        st = Path(resolved).stat()
+        stat_key = (st.st_mtime_ns, st.st_size)
+        report_key = (
+            str(Path(resolved).resolve()),
+            bool(replay_mode),
+            num_bins,
+            min_samples,
+            float(prior_alpha),
+            float(prior_beta),
+            float(ece_threshold),
+            float(brier_threshold),
+        )
+        cached = _CALIBRATION_REPORT_CACHE.get(report_key)
+        if cached is not None and cached[0] == stat_key[0] and cached[1] == stat_key[1]:
+            return cached[2]
+    except OSError:
+        report_key = None
+        stat_key = None
+
     observations, total_rows, malformed_rows, skipped_rows = (
         load_calibration_observations(resolved)
     )
-    return evaluate_observations(
+    report = evaluate_observations(
         observations,
         ledger_path=str(resolved),
         replay_mode=replay_mode,
@@ -702,6 +759,9 @@ def evaluate_calibration(
         ece_threshold=ece_threshold,
         brier_threshold=brier_threshold,
     )
+    if report_key is not None and stat_key is not None:
+        _CALIBRATION_REPORT_CACHE[report_key] = (stat_key[0], stat_key[1], report)
+    return report
 
 
 def _fmt_opt(value: float | None, precision: int = 4, prefix: str = "") -> str:

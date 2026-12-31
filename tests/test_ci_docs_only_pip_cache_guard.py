@@ -7,7 +7,10 @@ import re
 from pathlib import Path
 from typing import Any
 
-import yaml
+try:
+    import yaml
+except ModuleNotFoundError:
+    yaml = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
@@ -84,9 +87,141 @@ def eval_gha_expression(expr: str, *, event_name: str, ci_path: str) -> Any:
     return _eval_gha_node(tree.body, context)
 
 
+def _unquote_yaml_scalar(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def _parse_fast_gate_steps_stdlib(text: str) -> list[dict[str, Any]]:
+    """Minimal stdlib parser for `jobs.fast-gate.steps` when PyYAML is absent."""
+    lines = text.splitlines()
+    n = len(lines)
+    i = 0
+
+    def _indent(line: str) -> int:
+        return len(line) - len(line.lstrip(" "))
+
+    # Locate top-level `jobs:` -> `fast-gate:` -> `steps:`
+    in_jobs = False
+    jobs_indent = -1
+    in_fast_gate = False
+    fast_gate_indent = -1
+    steps_indent = -1
+    while i < n:
+        raw = lines[i]
+        stripped = raw.strip()
+        i += 1
+        if not stripped or stripped.startswith("#"):
+            continue
+        ind = _indent(raw)
+        if not in_jobs:
+            if stripped == "jobs:":
+                in_jobs = True
+                jobs_indent = ind
+            continue
+        if ind <= jobs_indent:
+            break
+        if not in_fast_gate:
+            if stripped == "fast-gate:":
+                in_fast_gate = True
+                fast_gate_indent = ind
+            continue
+        if ind <= fast_gate_indent:
+            break
+        if stripped == "steps:":
+            steps_indent = ind
+            break
+
+    if steps_indent < 0:
+        raise KeyError("Could not locate jobs.fast-gate.steps in ci.yml")
+
+    steps: list[dict[str, Any]] = []
+    current_step: dict[str, Any] | None = None
+    item_indent = -1
+
+    while i < n:
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        ind = _indent(raw)
+        if ind <= steps_indent:
+            break
+
+        if stripped.startswith("- ") and (item_indent < 0 or ind == item_indent):
+            item_indent = ind
+            current_step = {}
+            steps.append(current_step)
+            rest = stripped[2:].strip()
+            key_indent = ind + 2
+            i += 1
+            if ":" in rest:
+                k, v = rest.split(":", 1)
+                current_step[k.strip()] = _unquote_yaml_scalar(v)
+            continue
+
+        if current_step is None:
+            i += 1
+            continue
+
+        key_indent = ind
+        if ":" not in stripped:
+            i += 1
+            continue
+        k, v = stripped.split(":", 1)
+        key = k.strip()
+        val = v.strip()
+        i += 1
+
+        if val in ("|", "|-", "|+", ">", ">-", ">+"):
+            block_lines: list[str] = []
+            block_indent: int | None = None
+            while i < n:
+                braw = lines[i]
+                bstripped = braw.strip()
+                if not bstripped:
+                    block_lines.append("")
+                    i += 1
+                    continue
+                bind = _indent(braw)
+                if bind <= key_indent:
+                    break
+                if block_indent is None:
+                    block_indent = bind
+                block_lines.append(braw[block_indent:])
+                i += 1
+            current_step[key] = "\n".join(block_lines).rstrip("\n")
+        elif val == "":
+            nested: dict[str, str] = {}
+            while i < n:
+                nraw = lines[i]
+                nstripped = nraw.strip()
+                if not nstripped or nstripped.startswith("#"):
+                    i += 1
+                    continue
+                nind = _indent(nraw)
+                if nind <= key_indent:
+                    break
+                if ":" in nstripped:
+                    nk, nv = nstripped.split(":", 1)
+                    nested[nk.strip()] = _unquote_yaml_scalar(nv)
+                i += 1
+            current_step[key] = nested
+        else:
+            current_step[key] = _unquote_yaml_scalar(val)
+
+    return steps
+
+
 def _load_fast_gate_steps() -> list[dict[str, Any]]:
-    workflow = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))
-    return workflow["jobs"]["fast-gate"]["steps"]
+    text = CI_WORKFLOW.read_text(encoding="utf-8")
+    if yaml is not None:
+        workflow = yaml.safe_load(text)
+        return workflow["jobs"]["fast-gate"]["steps"]
+    return _parse_fast_gate_steps_stdlib(text)
 
 
 def test_scope_step_runs_before_setup_python_with_python3() -> None:

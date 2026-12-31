@@ -53,12 +53,6 @@ jobs:
             git fetch --no-tags --unshallow || true
           fi
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-
       - name: Classify PR scope (direct stem-match, zero transitive explosion)
         id: scope
         if: github.event_name == 'pull_request'
@@ -69,7 +63,7 @@ jobs:
           set -euo pipefail
           TMP_OUT="${RUNNER_TEMP:-/tmp}/ci-router-output.txt"
           rm -f "$TMP_OUT"
-          python -B scripts/ci_router.py --select-tests --direct-pr --base "origin/${BASE_REF}" --head "${HEAD_SHA}" --github-output "$TMP_OUT" --github-summary
+          python3 -B scripts/ci_router.py --select-tests --direct-pr --base "origin/${BASE_REF}" --head "${HEAD_SHA}" --github-output "$TMP_OUT" --github-summary
           cat "$TMP_OUT" >> "$GITHUB_OUTPUT"
           if [ -n "$(git diff --name-only "origin/${BASE_REF}...HEAD" -- 'hooks/' || true)" ]; then
             echo "hooks_changed=true" >> "$GITHUB_OUTPUT"
@@ -96,6 +90,12 @@ jobs:
           else
             echo "subpkg_py_changed=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: ${{ (github.event_name != 'pull_request' || steps.scope.outputs.ci_path != 'docs_only') && 'pip' || '' }}
 
       - name: Run docs-only fast check (skip pip install & pytest)
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path == 'docs_only'

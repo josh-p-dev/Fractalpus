@@ -2,26 +2,31 @@
 name: recover-intent
 description: >-
   Harvest repo-scoped prompt history and compare it against live code to
-  recover original project goals, gaps, and repeated friction points.
+  recover original project goals, gaps, and repeated friction points — tailored
+  via emergent_interview and ask_question.
 autonomic_hooks: ["session_start", "brownfield_detect", "pre_dispatch"]
 triggers: ["recover-intent", "brownfield", "prompt-archaeology", "intent-audit"]
 cli_verb: "fractalpus recover-intent"
 ---
 
-# `[recover-intent](slashCommand;recover-intent)` — Recover Original Project Goals
+# [recover-intent](slashCommand;recover-intent) — Recover Original Project Goals
 
 Mine repo-scoped prompt history from local coding tools (Antigravity, Claude Code, Codex CLI) and check it against live wired code to find dropped goals, stubbed features, and recurring friction — while keeping raw prompts strictly private and local.
 
-## 0. First-Run Mini-Onboarding & Durable Preferences
+## 0. Context Inspection, Emergent Interview & Durable Preferences
+
+> **Zero Static Menus Rule:** Never present a static audit menu. Inspect the live repository and local history signals first, then ask only the high-signal questions needed to scope the recovery run.
 
 1. Check saved preferences and parse any natural-language request:
    ```bash
    fractalpus skill-config get recover-intent --repo-root . --json
    fractalpus skill-config parse-nl recover-intent --prompt "<user text>" --repo-root . --json
    ```
-2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
-   - **Prompt history scope:** `(Recommended) Auto-detect all local coding tools for this repo (--sources auto)` | `Antigravity local history only` | `Docs & git history only (skip prompt corpus)`
-   - **Audit depth:** `(Recommended) Full audit + gap report (detect -> harvest -> audit)` | `Quick detect only (check if unmined history exists)` | `Full audit + ready-to-run execution plan`
+2. Run the emergent adaptive interview via `fractalpus/skill_prefs/emergent_interview.py`:
+   - Call `inspect_project_context` to detect live repo topology, existing `.ops/intent_archaeology/` artifacts, git history, and prior agent rule files.
+   - On first run (`onboarded == false`), when scope or depth is ambiguous, or when the user asks to reconfigure, call `generate_emergent_interview` with the inspected context to produce only the relevant questions (for example: local coding tool sources vs. docs/git-only, detect-only vs. full audit + gap report vs. audit + execution plan).
+   - Call `render_ask_question_payload` and present the choices via native `ask_question` (with `"Other"` write-in support).
+   - Call `build_parameterized_execution_spec` to freeze the selected harvest and audit parameters into an executable spec.
 3. Persist choices durably:
    ```bash
    fractalpus skill-config set recover-intent --scope repo --mark-onboarded --json-patch '<json>'
@@ -98,4 +103,13 @@ Planning runs the public airgap gate before writing `.ops/intent_archaeology/ACT
   ```bash
   fractalpus recover-intent run --repo-root . --audit-json .ops/intent_archaeology/audit_report.json --parent-cid <CID> --execute --json
   ```
-- **Verify live behavior:** Use `[ghost-hands](slashCommand;ghost-hands)` for interactive UI/browser flows (captures stay private under `.ops/captures/`), run `fractalpus deliverable-qa verify` when sealing deliverables, and re-run `fractalpus recover-intent audit` to confirm targeted gaps are now `REALIZED_LIVE`.
+- **Verify live behavior:** Use [ghost-hands](slashCommand;ghost-hands) for interactive UI/browser flows (captures stay private under `.ops/captures/`), run `fractalpus deliverable-qa verify` when sealing deliverables, and re-run `fractalpus recover-intent audit` to confirm targeted gaps are now `REALIZED_LIVE`.
+
+## 1-Tap Contextual Handoffs
+Offer only the next steps relevant to the gap report using native auto-invoke syntax:
+- [exorcise](slashCommand;exorcise) — Audit stale rules, invented caps, and dead scaffolding surfaced alongside the recovered intent.
+- [mega-plan](slashCommand;mega-plan) — Convert confirmed `DROPPED` and `HOLLOWED_OUT` gaps into a frozen, disjoint GitHub Epic & Sub-Issue roadmap.
+- [megaswarm](slashCommand;megaswarm) — Launch parallel disjoint lanes immediately to close the highest-leverage gaps.
+- [anti-monkey-paw](slashCommand;anti-monkey-paw) — Verify that `HOLLOWED_OUT` items aren't masked by reward-hacking or silent mocks.
+- [smartscripts](slashCommand;smartscripts) — Package fixes for `REPEATED_FRICTION` loops into reusable deterministic SmartScripts.
+- [ghost-hands](slashCommand;ghost-hands) — Run live browser or desktop verification on recovered interactive user flows.

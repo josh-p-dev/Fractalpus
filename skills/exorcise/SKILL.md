@@ -2,26 +2,31 @@
 name: exorcise
 description: >-
   Audit an existing repository to separate real safety invariants from outdated
-  cruft or unnecessary rules, archive safely before pruning, and plan cleanups.
+  cruft or unnecessary rules, archive safely before pruning, and plan cleanups —
+  calibrated via emergent_interview and ask_question.
 autonomic_hooks: ["session_start", "brownfield_detect"]
 triggers: ["exorcise", "brownfield-rescue", "compost-cruft", "unhollow"]
 cli_verb: "fractalpus exorcise"
 ---
 
-# `[exorcise](slashCommand;exorcise)` — Brownfield Repository Audit & Safe Cleanup
+# [exorcise](slashCommand;exorcise) — Brownfield Repository Audit & Safe Cleanup
 
 Audit any existing repository (Python, Blood, JS/TS, Rust, Go) to separate real engineering/safety invariants from stale AI-generated rules, dead caps, or unused scaffolding — always archiving originals safely before changing anything.
 
-## 0. First-Run Mini-Onboarding & Durable Preferences
+## 0. Context Inspection, Emergent Interview & Durable Preferences
+
+> **Zero Static Menus Rule:** Never present a canned audit menu. Inspect the repository's actual instruction docs, language stack, and cruft signals first, then ask only the high-signal questions needed to calibrate the audit.
 
 1. Check saved preferences and parse any natural-language request:
    ```bash
    fractalpus skill-config get exorcise --repo-root . --json
    fractalpus skill-config parse-nl exorcise --prompt "<user text>" --repo-root . --json
    ```
-2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
-   - **Audit intensity:** `(Recommended) Safe audit & Bucket A/B/C report (confirm every cleanup)` | `Hyper-aggressive de-sandbagging (flag all invented caps, mock-tautologies & dead scaffolding)` | `Non-destructive modularization plan only (--modularize --dry-run)`
-   - **Archive tag:** `(Recommended) Auto-timestamped archive under .ops/exorcism_archive/` | `Custom archive label (use Other write-in)`
+2. Run the emergent adaptive interview via `fractalpus/skill_prefs/emergent_interview.py`:
+   - Call `inspect_project_context` to gather live repo stack, instruction files (`CLAUDE.md`, `.cursorrules`, `GEMINI.md`, `AGENTS.md`), oversized modules, and `.ops/exorcism/` state.
+   - On first run (`onboarded == false`), when audit intensity or targets are unspecified, or when the user asks to reconfigure, call `generate_emergent_interview` with the inspected context to synthesize only the relevant questions (for example: safe Bucket A/B/C audit vs. aggressive de-sandbagging vs. `--modularize --dry-run` plan, and archive labeling).
+   - Call `render_ask_question_payload` and present the choices via native `ask_question` (with `"Other"` write-in support).
+   - Call `build_parameterized_execution_spec` to lock the audit scope, intensity, and archive strategy into an executable spec.
 3. Persist choices durably:
    ```bash
    fractalpus skill-config set exorcise --scope repo --mark-onboarded --json-patch '<json>'
@@ -40,7 +45,7 @@ Audit any existing repository (Python, Blood, JS/TS, Rust, Go) to separate real 
 
 ### 1. Recover Original Goals First (Optional)
 
-Run **`[recover-intent](slashCommand;recover-intent)`** first if this repository has prior agent rules or prompt history (`CLAUDE.md`, `.cursorrules`, `GEMINI.md`), so cleanup decisions stay anchored to original project goals.
+Run [recover-intent](slashCommand;recover-intent) first if this repository has prior agent rules or prompt history (`CLAUDE.md`, `.cursorrules`, `GEMINI.md`), so cleanup decisions stay anchored to original project goals.
 
 ### 2. Harvest Facts & Inspect Code Structure
 
@@ -103,3 +108,11 @@ fractalpus exorcise --repo . --modularize --dry-run --json
 ```
 
 Optional flags: `--modularize-top-n N` (default `3`), `--modularize-target <path>`.
+
+## 1-Tap Contextual Handoffs
+Offer only the next steps relevant to the exorcism report using native auto-invoke syntax:
+- [recover-intent](slashCommand;recover-intent) — Anchor cleanup decisions against original repo-scoped prompt history before pruning.
+- [anti-monkey-paw](slashCommand;anti-monkey-paw) — Deep-audit suspect test theater, silent mocks, or reward-hacking flagged in Bucket B.
+- [mega-plan](slashCommand;mega-plan) — Turn large Bucket C rescue or `--modularize` plans into a disjoint GitHub Epic & Sub-Issue roadmap.
+- [megaswarm](slashCommand;megaswarm) — Execute approved disjoint Bucket C cleanup lanes in parallel.
+- [ship](slashCommand;ship) — Verify, peer-review, and merge approved cleanup changes cleanly into `main`.

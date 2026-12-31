@@ -1,24 +1,29 @@
 ---
 name: init-org
 description: >-
-  Set up Fractalpus in any repository with an interactive autonomy profile
+  Set up Fractalpus in any repository with a repo-grounded emergent interview
+  via emergent_interview and ask_question, configuring autonomy profiles
   (careful, balanced, high, ultra-aggro) and per-feature toggles.
 ---
 
-# `[init-org](slashCommand;init-org)` — Interactive Repository Setup
+# [init-org](slashCommand;init-org) — Interactive Repository Setup
 
 Initialize Fractalpus in the current repository with a clean `git status`, a chosen autonomy profile, per-feature toggles, and safe local-only capture defaults.
 
-## 0. First-Run Mini-Onboarding & Durable Preferences
+## 0. Context Inspection, Emergent Interview & Durable Preferences
+
+> **Zero Static Menus Rule:** Never dump a fixed onboarding questionnaire. Inspect the repository's live stack, existing `.ops/` or agent rule files, and git state first, then ask only the high-signal setup questions relevant to this repo.
 
 1. Check saved preferences and parse any natural-language request:
    ```bash
    fractalpus skill-config get init-org --repo-root . --json
    fractalpus skill-config parse-nl init-org --prompt "<user text>" --repo-root . --json
    ```
-2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
-   - **Autonomy profile:** `(Recommended) balanced (unlimited parallelism, Ghost Hands ON, autopilot OFF)` | `careful (conservative 2 slots, all background automation OFF)` | `high (unlimited parallelism, autopilot ON, Ghost Hands ON)` | `ultra-aggro (overdrive, autopilot + auto-upgrade + release-train ON)`
-   - **Feature toggles (multi-select):** `(Recommended) Ghost Hands browser/desktop automation` | `Background autopilot rescue & merge` | `Background auto-upgrade (downstream repos)` | `Continuous release train` | `Airgap privacy mode`
+2. Run the emergent adaptive interview via `fractalpus/skill_prefs/emergent_interview.py`:
+   - Call `inspect_project_context` to profile the repository stack (Python, Rust, TypeScript, Godot, Blood, etc.), detect existing `.ops/fractalpus.json` or legacy agent configs, and check CI/GitHub surfaces.
+   - On first run (`onboarded == false`), when key setup choices aren't specified, or when the user asks to reconfigure, call `generate_emergent_interview` with the inspected context to synthesize only the relevant questions (autonomy profile, feature toggles such as Ghost Hands, autopilot, auto-upgrade, release train, airgap mode, and Codex hooks).
+   - Call `render_ask_question_payload` and present the choices via native `ask_question` (with `"Other"` write-in support).
+   - Call `build_parameterized_execution_spec` to lock the selected profile and toggle flags into an executable `fractalpus init` spec.
 3. Persist choices durably:
    ```bash
    fractalpus skill-config set init-org --scope repo --mark-onboarded --json-patch '<json>'
@@ -97,9 +102,17 @@ python -B -m fractalpus.polyglot_onboard --repo . --interactive
 
 When `ghost_hands` is enabled (`balanced`, `high`, `ultra-aggro`), browser and desktop automation run autonomously for safe observation and testing, while pausing automatically for logins, MFA, CAPTCHAs, payments, or destructive actions. Screenshots and recordings stay local and excluded from git (`.ops/`, `.ops/captures/`, `*.ghost-hands-capture.png`, `*.ghost-hands-capture.mp4`).
 
-## 5. Optional Next Steps
+## 5. Verification & Post-Setup Notes
 
-- **API keys (`[setup-keys](slashCommand;setup-keys)`):** Configure OpenRouter (`deepseek/deepseek-v4.1-flash-1214:floor`) and the hosted Jev System-1 endpoint (`jev-1.16.0`) echo-free. Hosted Jev is a paid API; only local deterministic tools run offline at `$0`.
-- **Existing repos (`[recover-intent](slashCommand;recover-intent)` and `[exorcise](slashCommand;exorcise)`):** If this repo has prior agent rules or history (`CLAUDE.md`, `.cursorrules`, `GEMINI.md`), recover original goals and audit for cruft before starting large refactors.
-- **Auto-upgrades (downstream repos only):** Opt in with `fractalpus auto-upgrade enable --interval-minutes 15` (or `--global`).
 - **Verify setup:** Run `fractalpus status`, `fractalpus doctor --fix`, `fractalpus capabilities --verify-live`, and `fractalpus playbook status --json`.
+- **Auto-upgrades (downstream repos only):** Opt in with `fractalpus auto-upgrade enable --interval-minutes 15` (or `--global`).
+- **Hosted Jev Honesty:** Hosted Jev (`jev-1.16.0`) is a paid API; only local deterministic tools run offline at `$0`.
+
+## 1-Tap Contextual Handoffs
+Offer only the next steps relevant to the initialized repository using native auto-invoke syntax:
+- [setup-keys](slashCommand;setup-keys) — Configure OpenRouter (`deepseek/deepseek-v4.1-flash-1214:floor`) and hosted Jev (`jev-1.16.0`) API keys echo-free.
+- [fractalpus](slashCommand;fractalpus) — Launch a dedicated pinned `[L0]` project lead now that the repo is initialized.
+- [recover-intent](slashCommand;recover-intent) — Recover original project goals from local prompt history if this is a brownfield repo.
+- [exorcise](slashCommand;exorcise) — Audit prior agent rules (`CLAUDE.md`, `.cursorrules`, `GEMINI.md`) and dead scaffolding before large refactors.
+- [status](slashCommand;status) — Inspect live repository, `.ops/` state, and health checks.
+- [guide](slashCommand;guide) — Explore all available Fractalpus skills and workflows.

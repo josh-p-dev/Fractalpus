@@ -1,0 +1,33 @@
+namespace uia_cache_s0
+
+#[test]
+fn test_uia_cache_cli_version_and_health() -> bool {
+    provide { std.sys.Stdio.Capture } {
+        let code_v = run_cli_args(["--version"])
+        let code_h = run_cli_args(["--health"])
+        code_v == 0u8 && code_h == 0u8
+    }
+}
+
+#[test]
+fn test_uia_cache_hit_and_stale() -> bool {
+    let hit = evaluate_uia_cache(UiaCacheInput {
+        window_id: "hwnd-1",
+        tree_hash: "h1",
+        cached_tree_hash: "h1",
+        age_ms: 100i64,
+        ttl_ms: 5000i64,
+        focus_changed: false,
+        geometry_changed: false,
+    })
+    let stale = evaluate_uia_cache(UiaCacheInput {
+        window_id: "hwnd-1",
+        tree_hash: "h2",
+        cached_tree_hash: "h1",
+        age_ms: 100i64,
+        ttl_ms: 5000i64,
+        focus_changed: true,
+        geometry_changed: false,
+    })
+    hit.ok && hit.is_fresh && hit.verdict == "hit" && stale.ok && !stale.is_fresh && stale.verdict == "stale"
+}

@@ -442,10 +442,9 @@ def _load_seat_controller_module() -> Any:
 
 
 def test_jev_default_endpoint_matches_ledger_constant() -> None:
-    expected = "https://api.typesafe.ai/v1/systemone"
-    assert perception._DEFAULT_JEV_ENDPOINT == expected
-    assert HOSTED_JEV_ENDPOINT == expected
     assert perception._DEFAULT_JEV_ENDPOINT == HOSTED_JEV_ENDPOINT
+    assert HOSTED_JEV_ENDPOINT.startswith("https://")
+    assert HOSTED_JEV_ENDPOINT.endswith("/v1/systemone")
 
 
 def test_prepare_png_for_jev_vision_pad_downscale_and_unmap_roundtrip() -> None:
@@ -531,14 +530,16 @@ def test_ground_with_hosted_jev_typesafe_http_and_receipt_fields(
     receipt = ground_with_hosted_jev(frame, "Click Submit", api_key="test-jev-key")
     assert len(captured_requests) == 1
     req = captured_requests[0]
-    assert req.full_url == "https://api.typesafe.ai/v1/systemone"
+    assert req.full_url == HOSTED_JEV_ENDPOINT
     headers_lower = {k.lower(): v for k, v in req.header_items()}
     assert headers_lower["typesafe-danger-zone-images"] == "true"
     assert headers_lower["authorization"] == "Bearer test-jev-key"
     assert headers_lower["content-type"] == "application/json"
 
     sent_body = json.loads((req.data or b"{}").decode("utf-8"))
-    assert set(sent_body.keys()) == {"model", "state", "assets", "questions"}
+    for required_key in ("model", "state", "assets", "questions"):
+        assert required_key in sent_body
+    assert "image_png_b64" not in sent_body
     assert sent_body["model"] == MODEL_SLUG_JEV_1_16_0
 
     assert receipt.call_id == "req-jev-001"

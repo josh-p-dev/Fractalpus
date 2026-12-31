@@ -116,11 +116,16 @@ def test_multipack_export_verify_import_roundtrip(tmp_path: Path) -> None:
     assert export_receipt.paths_normalized == 2
     assert bundle_path.is_file()
 
-    # Bundle must store <REPO_ROOT> placeholders, never raw repo_a path.
+    # Bundle must store canonical POSIX <REPO_ROOT>/... placeholders, never raw repo_a path or backslashes.
     bundle_text = bundle_path.read_text(encoding="utf-8")
     assert REPO_ROOT_PLACEHOLDER in bundle_text
     assert str(repo_a) not in bundle_text
     assert str(repo_a).replace("\\", "/") not in bundle_text
+    bundle_loaded = json.loads(bundle_text)
+    packs_by_id = {entry["pack_id"]: entry["pack"] for entry in bundle_loaded["packs"]}
+    assert packs_by_id["lint_check"]["target_file"] == f"{REPO_ROOT_PLACEHOLDER}/src/app.py"
+    assert packs_by_id["smoke_test"]["target_win"] == f"{REPO_ROOT_PLACEHOLDER}/tests/smoke.py"
+    assert "\\" not in packs_by_id["smoke_test"]["target_win"]
 
     verify_receipt = verify_federation_bundle(
         bundle_path,

@@ -43,6 +43,7 @@ FEDERATION_META_KEY = "_federation"
 
 _SAFE_PACK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_REPO_ROOT_REF_RE = re.compile(re.escape(REPO_ROOT_PLACEHOLDER) + r"([^\s\"'<>|*?`]+)?")
 _SEMVER_RE = re.compile(
     r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
 )
@@ -268,6 +269,27 @@ def _build_repo_root_variants(repo_root: Path | str | None) -> list[str]:
     return variants
 
 
+def _normalize_repo_root_separators(value: Any) -> Any:
+    if isinstance(value, str):
+        if REPO_ROOT_PLACEHOLDER not in value:
+            return value
+
+        def _fix_sep(match: re.Match[str]) -> str:
+            suffix = match.group(1) or ""
+            if not suffix:
+                return REPO_ROOT_PLACEHOLDER
+            return REPO_ROOT_PLACEHOLDER + suffix.replace("\\", "/")
+
+        return _REPO_ROOT_REF_RE.sub(_fix_sep, value)
+    if isinstance(value, Mapping):
+        return {str(k): _normalize_repo_root_separators(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_repo_root_separators(item) for item in value]
+    if isinstance(value, tuple):
+        return [_normalize_repo_root_separators(item) for item in value]
+    return value
+
+
 def _normalize_repo_paths_only(
     value: Any,
     repo_variants: Sequence[str],
@@ -279,7 +301,7 @@ def _normalize_repo_paths_only(
             if variant in result:
                 counters["paths_normalized"] += result.count(variant)
                 result = result.replace(variant, REPO_ROOT_PLACEHOLDER)
-        return result
+        return _normalize_repo_root_separators(result)
     if isinstance(value, Mapping):
         return {str(k): _normalize_repo_paths_only(v, repo_variants, counters) for k, v in value.items()}
     if isinstance(value, list):
@@ -356,8 +378,6 @@ def _materialize_repo_paths(value: Any, dest_root_resolved: Path) -> Any:
         if REPO_ROOT_PLACEHOLDER not in value:
             return value
         # Verify every <REPO_ROOT> reference stays contained inside dest_root_resolved.
-        pattern = re.compile(re.escape(REPO_ROOT_PLACEHOLDER) + r"([^\s\"'<>|*?`]+)?")
-
         def _replace(match: re.Match[str]) -> str:
             suffix = match.group(1) or ""
             if not suffix:
@@ -367,14 +387,17 @@ def _materialize_repo_paths(value: Any, dest_root_resolved: Path) -> Any:
                 raise FederationIntegrityError(
                     f"path_traversal_in_repo_root_ref:{match.group(0)!r}"
                 )
-            candidate = (dest_root_resolved / cleaned_suffix).resolve()
+            parts = [part for part in cleaned_suffix.replace("\\", "/").split("/") if part]
+            candidate = (
+                dest_root_resolved.joinpath(*parts) if parts else dest_root_resolved
+            ).resolve()
             if not candidate.is_relative_to(dest_root_resolved):
                 raise FederationIntegrityError(
                     f"path_escape_outside_dest_repo:{match.group(0)!r}"
                 )
             return str(candidate)
 
-        return pattern.sub(_replace, value)
+        return _REPO_ROOT_REF_RE.sub(_replace, value)
     if isinstance(value, Mapping):
         return {str(k): _materialize_repo_paths(v, dest_root_resolved) for k, v in value.items()}
     if isinstance(value, list):
@@ -426,6 +449,7 @@ def sanitize_federation_pack(
     """
     stripped = _strip_federation_meta(pack)
     sanitized, counters = sanitize_pack_payload(stripped, repo_root=source_repo)
+    sanitized = _normalize_repo_root_separators(sanitized)
     leaks = _detect_federation_leaks(sanitized)
     if leaks:
         raise FederationLeakError(

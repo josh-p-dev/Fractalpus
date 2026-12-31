@@ -348,43 +348,38 @@ def test_cli_entrypoints(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> 
     assert delta_out["changed_ratio"] == pytest.approx(0.25)
 
 
-def test_gh_seat_runtime_cmd_spec_and_dispatch(
-    capsys: pytest.CaptureFixture[str], tmp_path: Path
-) -> None:
-    import argparse
+def test_ghost_hands_seat_perception_organ_dispatch(tmp_path: Path) -> None:
+    from fractalpus.mcp_server.gen3_organs import ghost_hands_seat_perception_organ
 
-    from fractalpus.commands import discover_commands
+    assert ghost_hands_seat_perception_organ.ORGAN_META["name"] == "ghost_hands_seat_perception"
 
-    discovered = discover_commands()
-    assert "gh-seat-runtime" in discovered
-    spec = discovered["gh-seat-runtime"]
-    assert spec.name == "gh-seat-runtime"
-    assert spec.group == "ghost_hands"
-
-    root = argparse.ArgumentParser()
-    sub = root.add_subparsers(dest="cmd", required=True)
-    spec.register_parser(sub)
-
-    args_status = root.parse_args(["gh-seat-runtime", "status"])
-    assert args_status.func(args_status) == 0
-    status_out = json.loads(capsys.readouterr().out)
+    status_out = ghost_hands_seat_perception_organ.handle({"action": "status"}, REPO_ROOT)
     assert status_out["ok"] is True
+    assert status_out["organ"] == "ghost_hands_seat_perception"
     assert status_out["action"] == "status"
+    assert isinstance(status_out["active_seats"], list)
 
-    args_p = root.parse_args(["gh-seat-runtime", "perception-status"])
-    assert args_p.func(args_p) == 0
-    p_out = json.loads(capsys.readouterr().out)
+    probe_out = ghost_hands_seat_perception_organ.handle({"action": "probe"}, REPO_ROOT)
+    assert probe_out["ok"] is True
+    assert probe_out["action"] == "probe"
+
+    p_out = ghost_hands_seat_perception_organ.handle({"action": "perception-status"}, REPO_ROOT)
     assert p_out["ok"] is True
+    assert p_out["organ"] == "ghost_hands_seat_perception"
     assert p_out["model"] == MODEL_SLUG_JEV_1_16_0
 
     before = tmp_path / "b.png"
     after = tmp_path / "a.png"
     before.write_bytes(_make_solid_png(4, 4, (0, 0, 0, 255)))
     after.write_bytes(_make_mutated_png(4, 4, (0, 0, 0, 255), (0, 0, 2, 2), (255, 255, 255, 255)))
-    args_delta = root.parse_args(["gh-seat-runtime", "pixel-delta", str(before), str(after)])
-    assert args_delta.func(args_delta) == 0
-    delta_out = json.loads(capsys.readouterr().out)
+    delta_out = ghost_hands_seat_perception_organ.handle(
+        {"action": "pixel-delta", "before": str(before), "after": str(after)},
+        REPO_ROOT,
+    )
+    assert delta_out["ok"] is True
     assert delta_out["changed_pixels"] == 4
+    assert delta_out["total_pixels"] == 16
+    assert delta_out["changed_ratio"] == pytest.approx(0.25)
 
 
 def test_ground_with_hosted_jev_endpoint_resolution(monkeypatch: pytest.MonkeyPatch) -> None:

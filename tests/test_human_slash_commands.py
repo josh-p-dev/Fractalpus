@@ -205,7 +205,7 @@ def test_visible_skill_descriptions_obey_mobile_first_contract() -> None:
 def test_live_skill_mesh_has_zero_dangling_links_and_zero_visible_orphans() -> None:
     graph_report = validate_skill_graph(REPO_ROOT)
     assert graph_report.dangling_edges == []
-    assert graph_report.dead_end_cycles == []
+    assert graph_report.visible_dead_end_cycles == []
     assert graph_report.isolated_visible_orphans == []
 
     mesh_report = validate_visible_skill_mesh(
@@ -291,7 +291,7 @@ def test_synthetic_canonical_invariants_and_visible_mesh_gate(tmp_path: Path) ->
 
     clean_graph = validate_skill_graph(clean_root)
     assert clean_graph.dangling_edges == []
-    assert clean_graph.dead_end_cycles == []
+    assert clean_graph.visible_dead_end_cycles == []
     assert clean_graph.isolated_visible_orphans == []
 
     clean_mesh = validate_visible_skill_mesh(
@@ -376,3 +376,79 @@ def test_synthetic_canonical_invariants_and_visible_mesh_gate(tmp_path: Path) ->
     assert broken_mesh["ok"] is False
     assert broken_mesh["graph_report"]["dangling_edges"]
     assert broken_mesh["graph_report"]["isolated_visible_orphans"]
+
+
+def test_visible_dead_end_cycles_distinguishes_full_mesh_and_hidden_cycles(tmp_path: Path) -> None:
+    # Full 100%-connected visible mesh + hidden internal mutual ref -> PASS
+    healthy_root = tmp_path / "healthy"
+    ordered = sorted(EXPECTED_VISIBLE_HUMAN_SKILLS)
+    for idx, name in enumerate(ordered):
+        nxt = ordered[(idx + 1) % len(ordered)]
+        _write_skill(
+            healthy_root,
+            name,
+            description=f"Run {name} workflow cleanly (Fractalpus)",
+            body=f"# {name}\n\nNext: [{nxt}](slashCommand;{nxt})\n",
+        )
+    _write_skill(
+        healthy_root,
+        "smartscripts",
+        description="Internal smartscripts helper (Fractalpus)",
+        hidden=True,
+    )
+    _write_skill(
+        healthy_root,
+        "internal-a",
+        hidden=True,
+        body="# internal-a\n\nSee [internal-b](slashCommand;internal-b)\n",
+    )
+    _write_skill(
+        healthy_root,
+        "internal-b",
+        hidden=True,
+        body="# internal-b\n\nSee [internal-a](slashCommand;internal-a)\n",
+    )
+
+    healthy_report = validate_skill_graph(healthy_root)
+    assert healthy_report.visible_dead_end_cycles == []
+    assert ["internal-a", "internal-b"] in healthy_report.dead_end_cycles
+
+    healthy_mesh = validate_visible_skill_mesh(
+        healthy_root,
+        expected_visible_skills=EXPECTED_VISIBLE_HUMAN_SKILLS,
+    )
+    assert healthy_mesh["ok"] is True, healthy_mesh["violations"]
+
+    # Trapped visible sub-cycle (trap-a <-> trap-b) detached from main visible mesh -> FAIL
+    trapped_root = tmp_path / "trapped"
+    for idx, name in enumerate(ordered):
+        nxt = ordered[(idx + 1) % len(ordered)]
+        _write_skill(
+            trapped_root,
+            name,
+            description=f"Run {name} workflow cleanly (Fractalpus)",
+            body=f"# {name}\n\nNext: [{nxt}](slashCommand;{nxt})\n",
+        )
+    _write_skill(trapped_root, "smartscripts", hidden=True)
+    _write_skill(
+        trapped_root,
+        "trap-a",
+        description="Trapped visible skill A (Fractalpus)",
+        body="# trap-a\n\nSee [trap-b](slashCommand;trap-b)\n",
+    )
+    _write_skill(
+        trapped_root,
+        "trap-b",
+        description="Trapped visible skill B (Fractalpus)",
+        body="# trap-b\n\nSee [trap-a](slashCommand;trap-a)\n",
+    )
+
+    trapped_report = validate_skill_graph(trapped_root)
+    assert ["trap-a", "trap-b"] in trapped_report.visible_dead_end_cycles
+
+    trapped_mesh = validate_visible_skill_mesh(
+        trapped_root,
+        expected_visible_skills=EXPECTED_VISIBLE_HUMAN_SKILLS | {"trap-a", "trap-b"},
+    )
+    assert trapped_mesh["ok"] is False
+    assert any("visible_dead_end_cycles" in v for v in trapped_mesh["violations"])

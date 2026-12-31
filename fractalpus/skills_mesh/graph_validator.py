@@ -138,6 +138,7 @@ class SkillGraphValidationReport:
     root_entrypoint_skills: list[str] = field(default_factory=list)
     isolated_orphan_skills: list[str] = field(default_factory=list)
     dead_end_cycles: list[list[str]] = field(default_factory=list)
+    visible_dead_end_cycles: list[list[str]] = field(default_factory=list)
     visible_skills: list[str] = field(default_factory=list)
     hidden_skills: list[str] = field(default_factory=list)
     isolated_visible_orphans: list[str] = field(default_factory=list)
@@ -158,6 +159,7 @@ class SkillGraphValidationReport:
             "root_entrypoint_skills": list(self.root_entrypoint_skills),
             "isolated_orphan_skills": list(self.isolated_orphan_skills),
             "dead_end_cycles": [list(cycle) for cycle in self.dead_end_cycles],
+            "visible_dead_end_cycles": [list(cycle) for cycle in self.visible_dead_end_cycles],
             "visible_skills": list(self.visible_skills),
             "hidden_skills": list(self.hidden_skills),
             "isolated_visible_orphans": list(self.isolated_visible_orphans),
@@ -433,6 +435,13 @@ def validate_skill_graph(
                     isolated_visible_orphans.append(name)
 
     dead_end_cycles = _find_dead_end_cycles(graph)
+    visible_set = set(visible_skills)
+    visible_dead_end_cycles = [
+        comp
+        for comp in dead_end_cycles
+        if any(member in visible_set for member in comp)
+        and not (len(visible_set) >= 3 and visible_set.issubset(set(comp)))
+    ]
     valid = not dangling_edges and not dead_end_cycles
 
     summary = (
@@ -457,6 +466,7 @@ def validate_skill_graph(
         root_entrypoint_skills=root_entrypoint_skills,
         isolated_orphan_skills=isolated_orphan_skills,
         dead_end_cycles=dead_end_cycles,
+        visible_dead_end_cycles=visible_dead_end_cycles,
         visible_skills=visible_skills,
         hidden_skills=hidden_skills,
         isolated_visible_orphans=isolated_visible_orphans,
@@ -477,8 +487,8 @@ def validate_visible_skill_mesh(
 
     if report.dangling_edges:
         violations.append(f"dangling_edges: {len(report.dangling_edges)} found")
-    if report.dead_end_cycles:
-        violations.append(f"dead_end_cycles: {report.dead_end_cycles}")
+    if report.visible_dead_end_cycles:
+        violations.append(f"visible_dead_end_cycles: {report.visible_dead_end_cycles}")
     if report.isolated_visible_orphans:
         violations.append(f"isolated_visible_orphans: {report.isolated_visible_orphans}")
 

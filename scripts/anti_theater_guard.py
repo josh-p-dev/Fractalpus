@@ -1111,6 +1111,50 @@ def scan_source(source: str, rel_path: str = "<memory>") -> list[dict[str, Any]]
     return findings
 
 
+def _is_skipped_worktree_path(rel_path: str) -> bool:
+    """Return True if path lives inside a nested ``.ops/worktrees/`` checkout."""
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.startswith(".ops/worktrees/") or "/.ops/worktrees/" in norm
+
+
+def _resolve_git_changed_files(repo_root: Path, base_ref: str = "origin/main") -> list[str]:
+    """Return sorted deduplicated ``.py`` paths changed vs ``base_ref``, staged, or untracked."""
+    commands = (
+        ["git", "diff", "--name-only", "--diff-filter=ACMR", base_ref],
+        ["git", "diff", "--name-only", "--cached", "--diff-filter=ACMR"],
+        ["git", "ls-files", "--others", "--exclude-standard"],
+    )
+    found: set[str] = set()
+    for cmd in commands:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode != 0:
+            continue
+        for raw in proc.stdout.splitlines():
+            rel = raw.strip().replace("\\", "/")
+            if not rel or not rel.endswith(".py"):
+                continue
+            if _is_skipped_worktree_path(rel):
+                continue
+            if (repo_root / rel).is_file():
+                found.add(rel)
+    return sorted(found)
+
+
 def _normalize_scoped_files(
     repo_root: Path,
     files: Sequence[str],
@@ -1129,6 +1173,8 @@ def _normalize_scoped_files(
         if not resolved.is_file() or resolved.suffix.lower() != ".py":
             continue
         rel_path = rel.as_posix()
+        if _is_skipped_worktree_path(rel_path):
+            continue
         unique[rel_path] = resolved
 
     prod_entries: list[tuple[str, Path]] = []
@@ -1352,7 +1398,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Explicit list of file paths to AST-scan instead of walking the repository.",
     )
+    parser.add_argument(
+        "--changed-files",
+        nargs="*",
+        action="extend",
+        default=None,
+        help="Incremental list of changed file paths to AST-scan (skips embedded organ wiring).",
+    )
+    parser.add_argument(
+        "--git-diff",
+        action="store_true",
+        help="Scan .py files changed vs --base (plus staged and untracked), skipping .ops/worktrees/.",
+    )
+    parser.add_argument(
+        "--base",
+        default=None,
+        help="Git ref for --git-diff (defaults to origin/main).",
+    )
     args = parser.parse_args(argv)
+
+    repo_path = Path(args.repo_root)
+    explicit_files: list[str] | None = None
+    if args.files is not None or args.changed_files is not None or args.git_diff:
+        combined: list[str] = []
+        if args.files:
+            combined.extend(args.files)
+        if args.changed_files:
+            combined.extend(args.changed_files)
+        if args.git_diff:
+            git_base = args.base or args.diff_base or "origin/main"
+            combined.extend(_resolve_git_changed_files(repo_path, base_ref=git_base))
+        explicit_files = combined
 
     tdd_report: dict[str, Any] | None = None
     if args.include_tests:
@@ -1365,11 +1441,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        tdd_report = scan_tdd_slop_guard(Path(args.repo_root), strict=args.strict)
+        tdd_report = scan_tdd_slop_guard(repo_path, strict=args.strict)
 
-    report = scan_repo(Path(args.repo_root), files=args.files)
+    report = scan_repo(repo_path, files=explicit_files)
     if args.diff_base:
-        diff_report = scan_diff(Path(args.repo_root), args.diff_base)
+        diff_report = scan_diff(repo_path, args.diff_base)
         report["diff_base"] = args.diff_base
         if diff_report.get("warning"):
             report["diff_warning"] = diff_report["warning"]
@@ -1379,9 +1455,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if tdd_report is not None:
         report["tdd_slop_guard"] = tdd_report
 
+    incremental_only = (args.changed_files is not None or args.git_diff) and not args.diff_base
     wiring_report: dict[str, Any] | None = None
-    if (args.strict or args.diff_base) and not args.skip_organ_wiring:
-        repo_path = Path(args.repo_root)
+    if (args.strict or args.diff_base) and not args.skip_organ_wiring and not incremental_only:
         must_enforce_wiring = bool(args.diff_base) or _is_git_repo(repo_path)
         if must_enforce_wiring:
             wiring_base = _resolve_wiring_diff_base(repo_path, args.diff_base)

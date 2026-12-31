@@ -2,31 +2,35 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 import copy
-from dataclasses import dataclass, field
 import hashlib
+import math
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
-from fractalpus.smartscripts.trajectory_cerebellum import CerebellumError, TrajectoryStep
+from fractalpus.smartscripts.trajectory_cerebellum import (
+    CerebellumError,
+    TrajectoryStep,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 from .constants import (
-    EXECUTION_KIND_LOCAL,
     _EXTERNAL_POST_RE,
     _LOGIN_CREDENTIAL_RE,
     _SECRET_PATTERN_SPECS,
+    EXECUTION_KIND_LOCAL,
     _facade_attr,
 )
 from .demotion_compiler import ActionSpaceDemotionCompiler
-from .demotion_rules import DemotionMatch, _FORBIDDEN_FS_PATH_RE
+from .demotion_rules import _FORBIDDEN_FS_PATH_RE, DemotionMatch
 from .safety_motifs import (
     _evaluate_step_postconditions,
     _step_text_blob,
@@ -114,8 +118,19 @@ class DemotionEquivalenceReceipt:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DemotionEquivalenceReceipt:
+        raw_equivalent = data.get("equivalent", False)
+        if not isinstance(raw_equivalent, bool):
+            raise ValueError(f"equivalent must be a bool, got {type(raw_equivalent).__name__}")
+        raw_postconditions = data.get("postconditions_passed", False)
+        if not isinstance(raw_postconditions, bool):
+            raise ValueError(
+                f"postconditions_passed must be a bool, got {type(raw_postconditions).__name__}"
+            )
+        elapsed_ms = float(data.get("elapsed_ms", 0.0))
+        if not math.isfinite(elapsed_ms) or elapsed_ms < 0.0:
+            raise ValueError(f"elapsed_ms must be finite and non-negative, got {elapsed_ms!r}")
         return cls(
-            equivalent=bool(data.get("equivalent", False)),
+            equivalent=raw_equivalent,
             execution_kind=str(data.get("execution_kind", EXECUTION_KIND_LOCAL)),
             workspace_dir=str(data.get("workspace_dir", "")),
             gui_steps_count=int(data.get("gui_steps_count", 0)),
@@ -128,10 +143,10 @@ class DemotionEquivalenceReceipt:
             demoted_exit_codes=[int(c) for c in (data.get("demoted_exit_codes") or [])],
             gui_outputs=copy.deepcopy(list(data.get("gui_outputs") or [])),
             demoted_outputs=copy.deepcopy(list(data.get("demoted_outputs") or [])),
-            postconditions_passed=bool(data.get("postconditions_passed", True)),
+            postconditions_passed=raw_postconditions,
             blocked_reasons=[str(r) for r in (data.get("blocked_reasons") or [])],
             mismatches=[str(m) for m in (data.get("mismatches") or [])],
-            elapsed_ms=float(data.get("elapsed_ms", 0.0)),
+            elapsed_ms=elapsed_ms,
         )
 
 
@@ -422,6 +437,15 @@ def _default_safe_step_executor(step: TrajectoryStep, ws: Path) -> dict[str, Any
     return {"exit_code": 0, "ok": True, "skipped_gui_step": True}
 
 
+def _coerce_exit_code(raw: Mapping[str, Any]) -> int:
+    if "exit_code" in raw:
+        val = raw["exit_code"]
+        if isinstance(val, bool):
+            raise ValueError("exit_code must be an int, not bool")
+        return int(val)
+    return 0 if raw.get("ok", True) else 1
+
+
 def _execute_gui_sequence_default(
     steps: Sequence[TrajectoryStep],
     ws: Path,
@@ -449,7 +473,7 @@ def _execute_gui_sequence_default(
         else:
             res = _default_safe_step_executor(step, ws)
             idx += 1
-        ec = int(res.get("exit_code", 0 if res.get("ok", True) else 1))
+        ec = _coerce_exit_code(res)
         exit_codes.append(ec)
         cleaned = _strip_ephemeral_output(res)
         if not res.get("skipped_gui_step"):
@@ -476,6 +500,18 @@ class DemotionEquivalenceVerifier:
         t0 = time.perf_counter()
         ws_path = Path(workspace_dir) if workspace_dir is not None else None
         ws_str = str(ws_path) if ws_path is not None else ""
+
+        if not gui_steps or not demoted_steps:
+            return DemotionEquivalenceReceipt(
+                equivalent=False,
+                execution_kind=EXECUTION_KIND_LOCAL,
+                workspace_dir=ws_str,
+                gui_steps_count=len(gui_steps),
+                demoted_steps_count=len(demoted_steps),
+                postconditions_passed=False,
+                blocked_reasons=["empty_evidence:missing_steps"],
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            )
 
         # 1. Fail-closed safety checks BEFORE touching any workspace or executing anything.
         blocked_reasons: list[str] = []
@@ -516,7 +552,7 @@ class DemotionEquivalenceVerifier:
             if gui_executor is not None:
                 for step in gui_steps:
                     raw = dict(gui_executor(step, gui_ws))
-                    gui_exit_codes.append(int(raw.get("exit_code", 0 if raw.get("ok", True) else 1)))
+                    gui_exit_codes.append(_coerce_exit_code(raw))
                     if not raw.get("skipped_gui_step"):
                         gui_outputs.append(_strip_ephemeral_output(raw))
                     if step.postconditions:
@@ -532,7 +568,7 @@ class DemotionEquivalenceVerifier:
             exec_dem = demoted_executor or _default_safe_step_executor
             for step in demoted_steps:
                 raw = dict(exec_dem(step, dem_ws))
-                dem_exit_codes.append(int(raw.get("exit_code", 0 if raw.get("ok", True) else 1)))
+                dem_exit_codes.append(_coerce_exit_code(raw))
                 if not raw.get("skipped_gui_step"):
                     dem_outputs.append(_strip_ephemeral_output(raw))
                 if step.postconditions:
@@ -604,11 +640,11 @@ def verify_demotion_equivalence(
 
 
 __all__ = [
-    "DemotionEquivalenceReceipt",
-    "DemotionEquivalenceVerifier",
     "_EQ_DESTRUCTIVE_CMD_RE",
     "_EQ_EPHEMERAL_OUTPUT_KEYS",
     "_EQ_SHELL_INJECTION_RE",
+    "DemotionEquivalenceReceipt",
+    "DemotionEquivalenceVerifier",
     "_check_path_in_workspace",
     "_check_step_equivalence_safety",
     "_default_safe_step_executor",

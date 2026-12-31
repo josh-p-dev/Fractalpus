@@ -238,6 +238,15 @@ class DesktopPoolFabricSyncBridge:
             else _require_non_negative_finite(cost_usd, "cost_usd")
         )
 
+        freshness_entry = CachedGroundingEntry(
+            entry_id=box_id,
+            label=label,
+            base_confidence=resolved_confidence,
+            source=source,
+            cached_at=ts,
+            metadata=merged_metadata,
+        )
+
         with self._lock:
             entry = self._index.register_box(
                 box_id,
@@ -247,27 +256,31 @@ class DesktopPoolFabricSyncBridge:
                 confidence=resolved_confidence,
                 metadata=merged_metadata,
             )
+            prev_freshness = self._freshness_entries.get(box_id)
+            was_evicted = box_id in self._evicted_box_ids
             self._evicted_box_ids.discard(box_id)
-            self._freshness_entries[box_id] = CachedGroundingEntry(
-                entry_id=box_id,
-                label=label,
-                base_confidence=resolved_confidence,
-                source=source,
-                cached_at=ts,
-                metadata=merged_metadata,
-            )
-            self._ledger.record_lookup(
-                seat_id,
-                box_id,
-                hit=False,
-                write_back=True,
-                latency_ms=write_latency,
-                cost_usd=write_cost,
-                cold_baseline_latency_ms=self._cold_baseline_latency_ms,
-                cold_baseline_cost_usd=self._cold_baseline_cost_usd,
-                entry_version=entry.frame_version,
-                current_version=entry.frame_version,
-            )
+            self._freshness_entries[box_id] = freshness_entry
+            try:
+                self._ledger.record_lookup(
+                    seat_id,
+                    box_id,
+                    hit=False,
+                    write_back=True,
+                    latency_ms=write_latency,
+                    cost_usd=write_cost,
+                    cold_baseline_latency_ms=self._cold_baseline_latency_ms,
+                    cold_baseline_cost_usd=self._cold_baseline_cost_usd,
+                    entry_version=entry.frame_version,
+                    current_version=entry.frame_version,
+                )
+            except BaseException:
+                if prev_freshness is None:
+                    self._freshness_entries.pop(box_id, None)
+                else:
+                    self._freshness_entries[box_id] = prev_freshness
+                if was_evicted:
+                    self._evicted_box_ids.add(box_id)
+                raise
             return entry
 
     write_grounding = publish_grounding
@@ -350,19 +363,28 @@ class DesktopPoolFabricSyncBridge:
             )
 
             if decision.decision == DECISION_EVICT_STALE:
+                prev_freshness = self._freshness_entries.pop(box_id, None)
+                was_evicted = box_id in self._evicted_box_ids
                 self._evicted_box_ids.add(box_id)
-                self._freshness_entries.pop(box_id, None)
                 self._evicted_stale_count += 1
-                receipt = self._ledger.record_lookup(
-                    seat_id,
-                    box_id,
-                    hit=False,
-                    write_back=False,
-                    latency_ms=resolved_miss_latency,
-                    cost_usd=self._cold_baseline_cost_usd,
-                    cold_baseline_latency_ms=self._cold_baseline_latency_ms,
-                    cold_baseline_cost_usd=self._cold_baseline_cost_usd,
-                )
+                try:
+                    receipt = self._ledger.record_lookup(
+                        seat_id,
+                        box_id,
+                        hit=False,
+                        write_back=False,
+                        latency_ms=resolved_miss_latency,
+                        cost_usd=self._cold_baseline_cost_usd,
+                        cold_baseline_latency_ms=self._cold_baseline_latency_ms,
+                        cold_baseline_cost_usd=self._cold_baseline_cost_usd,
+                    )
+                except BaseException:
+                    if prev_freshness is not None:
+                        self._freshness_entries[box_id] = prev_freshness
+                    if not was_evicted:
+                        self._evicted_box_ids.discard(box_id)
+                    self._evicted_stale_count -= 1
+                    raise
                 return SeatGroundingLookupResult(
                     seat_id=seat_id,
                     box_id=box_id,

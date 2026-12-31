@@ -175,3 +175,25 @@ def test_collect_lock_candidates_handles_linked_gitdir(tmp_path: Path) -> None:
     assert len(cands) == 1
     assert cands[0]["lock_name"] == "config.lock"
     assert cands[0]["scope"] == "main"
+
+
+def test_heal_git_locks_wires_native_probe_bridge(tmp_path: Path) -> None:
+    from fractalpus.scale_ops.git_lock_healer import heal_git_locks
+
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    lock = git_dir / "index.lock"
+    lock.write_text("", encoding="utf-8")
+    os.utime(lock, (100.0, 100.0))
+
+    report = heal_git_locks(
+        tmp_path,
+        stale_after_seconds=120.0,
+        dry_run=False,
+        live_git_pids_fn=list,
+        now_fn=lambda: 1000.0,
+    )
+    assert report.removed_count == 1
+    assert report.error_count == 0
+    assert not lock.exists()
+    assert "[probe=python_fallback]" in report.receipts[0].reason

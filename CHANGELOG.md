@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.30] - 2026-12-31
+
+Patch release shipping 13 merged PRs since `v5.21.29`, completing P0 Discussion Close-Loop Epics `UV` (`#6894`) and `UW` (`#6895`) alongside Pure-Blood S0 World-Fabric/Seat-Scheduler organs (`UL`, `UN`, `UR`, `UT`).
+
+### Fixed — P0 Epic `UV` (`#6894`): Zero-Spam Discussion Intake, Dedup & `RESOLVED` Auto-Close
+- **Remote Dedup & Owner GraphQL Helpers (`#6896`, `#6921`):** Killed cross-repo discussion spam with remote dedup and owner-level GraphQL helpers (`delete_discussion_comment` / dedup).
+- **Full Sole-Founder Body Preservation & Intake Dispatch (`#6898`, `#6920`):** Preserved full sole-founder feedback body and wired intake dispatch.
+- **Progress/Fix Comments & `RESOLVED` Auto-Close (`#6899`, `#6912`):** Added automatic progress/fix discussion comments and `fractalpus board close-discussion` `RESOLVED` auto-close.
+
+### Added — P0 Epic `UW` (`#6895`): Downstream Feedback Fixes (`#5758`, `#5999`, `#6005`)
+- **CLI `--json` Parity & `wake --all-active` (`#6900`, `#6914`):** Uniform `--json` parity on `bus`/`feedback` commands and `wake --all-active` E2E verification.
+- **Telemetry Blind Spots & Windows Fallback (`#6901`, `#6917`):** Fixed `#5999` telemetry blind spots, Windows `loadavg` fallback, and PS5.1 hygiene.
+- **Scar-to-PR Proposer & Live-vs-Historical Split (`#6902`, `#6916`):** Auto-prioritized scar-to-PR proposer and live-vs-historical degraded status split.
+
+### Added — Pure-Blood S0 Organs, World-Fabric & Desktop Pool (`UL`, `UN`, `UR`, `UT`)
+- **Pure-Blood S0 Organs (`#6835`, `#6836`, `#6862`, `#6869`, `#6871`, `#6891`):** Added `read_share_metrics_s0` and `seat_sched_s0` crates + stdlib bridges, and hardened `disk_reap_s0` candidate scoring parity.
+- **World-Fabric, Desktop Pool & Ghost Hands (`#6826`, `#6876`–`#6878`, `#6911`, `#6913`, `#6915`, `#6922`):** Hardened native bridge contracts, epoch rejection, fallback telemetry, HDESK lease isolation, scheduler backpressure/lease reap parity, and Python/Blood flag parity tests.
+
 ## [5.21.29] - 2026-12-31
 
 Patch release shipping 27 merged PRs since `v5.21.28` across Epics `UJ`, `UK`, `UM`, `UO`, `UP`, `UQ`, and `US` (live `SessionStart` / `PreToolUse` / `doctor` parity fixes, Blood S0 organs, World-Fabric scaling receipts, and Ghost Hands Canon Law 1 hardening).

@@ -25,6 +25,8 @@ from typing import Any
 from fractalpus.metacognition.impulse_sensor import (
     ImpulseContext,
     ImpulseSignal,
+    _as_str_tuple,
+    _safe_latency_ms,
     detect_impulses,
 )
 from fractalpus.metacognition.intervention_bridge import (
@@ -91,8 +93,16 @@ def _normalize_s1_verdict(raw: Mapping[str, Any] | str) -> tuple[str, str]:
         candidate = raw.strip().upper()
         rationale = ""
     elif isinstance(raw, Mapping):
-        candidate = str(raw.get("verdict") or raw.get("outcome") or raw.get("decision") or "").strip().upper()
-        rationale = str(raw.get("rationale") or raw.get("reason") or "").strip()
+        raw_verdict = raw.get("verdict")
+        if raw_verdict is None:
+            raw_verdict = raw.get("outcome")
+        if raw_verdict is None:
+            raw_verdict = raw.get("decision")
+        candidate = raw_verdict.strip().upper() if isinstance(raw_verdict, str) else ""
+        raw_rationale = raw.get("rationale")
+        if raw_rationale is None:
+            raw_rationale = raw.get("reason")
+        rationale = raw_rationale.strip() if isinstance(raw_rationale, str) else ""
     else:
         return ("CANNOT_TELL", "unrecognized_s1_output")
 
@@ -316,14 +326,16 @@ class GravityWellChallengeV1:
     def from_dict(cls, raw: Mapping[str, Any]) -> GravityWellChallengeV1:
         if not isinstance(raw, Mapping):
             raise TypeError("GravityWellChallengeV1.from_dict expects a mapping")
+        raw_req = raw.get("required_decisions")
+        req_decisions = _as_str_tuple(raw_req) if isinstance(raw_req, Sequence) and not isinstance(raw_req, (str, bytes)) else ()
         return cls(
             warning_id=str(raw.get("warning_id", "")),
             impulse_kind=str(raw.get("impulse_kind", "unknown")),
             action_target=str(raw.get("action_target", "")),
-            violated_standing_orders=tuple(str(x) for x in raw.get("violated_standing_orders", ())),
-            untouched_upstream_steps=tuple(str(x) for x in raw.get("untouched_upstream_steps", ())),
-            suggested_organs=tuple(str(x) for x in raw.get("suggested_organs", ())),
-            required_decisions=tuple(str(x) for x in raw.get("required_decisions", VALID_PIVOT_DECISIONS)),
+            violated_standing_orders=_as_str_tuple(raw.get("violated_standing_orders")),
+            untouched_upstream_steps=_as_str_tuple(raw.get("untouched_upstream_steps")),
+            suggested_organs=_as_str_tuple(raw.get("suggested_organs")),
+            required_decisions=req_decisions or VALID_PIVOT_DECISIONS,
             rationale=str(raw.get("rationale", "")),
             s2_critique=str(raw.get("s2_critique", "")),
             corrective_trajectory=str(raw.get("corrective_trajectory", "")),
@@ -359,7 +371,7 @@ class GravityWellDecision:
             "escalation_prompt": self.escalation_prompt,
             "s1_source": self.s1_source,
             "s2_source": self.s2_source,
-            "latency_ms": round(self.latency_ms, 4),
+            "latency_ms": round(_safe_latency_ms(self.latency_ms), 4),
         }
 
 
@@ -674,6 +686,17 @@ def evaluate_impulse_hook(
 ) -> dict[str, Any]:
     """<2ms fast-path hook bridge failing CLOSED on missing/corrupt contract or error."""
     try:
+        if not isinstance(event, Mapping):
+            return {
+                "decision": "act",
+                "s1_verdict": "FAIL",
+                "allowed": False,
+                "reason": "gravity_well_hook_error",
+                "error": "gravity_well_hook_error: event must be a mapping",
+                "impulse_signals": [],
+                "challenge": None,
+                "escalation_prompt": "[GravityWell Fail-Closed] Hook verification error: event must be a mapping",
+            }
         effective_contract = contract_path
         if effective_contract is None and isinstance(event, Mapping):
             raw_cp = event.get("contract_path") or event.get("plan_contract_path")

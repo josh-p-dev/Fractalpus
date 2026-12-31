@@ -419,56 +419,7 @@ def read_resource(uri: str, *, repo_root: Path | None = None) -> dict[str, Any]:
 # MCP Prompts
 # ---------------------------------------------------------------------------
 
-PROMPT_DEFINITIONS: tuple[dict[str, Any], ...] = (
-    {
-        "name": "fractalpus/ship-wave",
-        "description": "Coordinate a Fractalpus feature wave from branch to verified PR.",
-        "arguments": [
-            {
-                "name": "goal",
-                "description": "Target objective for this wave.",
-                "required": False,
-            },
-            {
-                "name": "branch",
-                "description": "Feature branch name for the wave.",
-                "required": False,
-            },
-            {
-                "name": "issue",
-                "description": "Related GitHub issue number or reference.",
-                "required": False,
-            },
-        ],
-    },
-    {
-        "name": "fractalpus/recover-intent",
-        "description": "Reconstruct active mission state, branch context, and next actions.",
-        "arguments": [
-            {
-                "name": "focus",
-                "description": "Optional subsystem or task area to focus recovery on.",
-                "required": False,
-            },
-        ],
-    },
-    {
-        "name": "fractalpus/audit-pr",
-        "description": "Perform a concise, evidence-based audit of a pull request.",
-        "arguments": [
-            {
-                "name": "pr_number",
-                "description": "Pull request number to audit.",
-                "required": False,
-            },
-            {
-                "name": "focus",
-                "description": "Optional review focus (e.g., security, tests, scope).",
-                "required": False,
-            },
-        ],
-    },
-)
+PROMPT_DEFINITIONS: tuple[dict[str, Any], ...] = ()
 
 
 def list_prompts(*, repo_root: Path | None = None) -> list[dict[str, Any]]:
@@ -499,61 +450,15 @@ def get_prompt(
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Render a reusable MCP prompt by name with strict sanitization."""
-    args = arguments or {}
+    del arguments
     root = _resolve_repo_root(repo_root)
-
-    if name == "fractalpus/ship-wave":
-        goal = str(args.get("goal") or "Deliver the next scoped improvement cleanly.")
-        branch = str(args.get("branch") or _get_git_branch(root) or "<feature-branch>")
-        issue = str(args.get("issue") or "N/A")
-        description = "Coordinate a Fractalpus feature wave from branch to verified PR."
-        prompt_text = (
-            f"Ship wave on branch `{branch}` (issue: {issue}).\n"
-            f"Goal: {goal}\n\n"
-            "Checklist:\n"
-            "1. Confirm disjoint file ownership and clean working tree.\n"
-            "2. Implement changes in small, typed, well-scoped edits.\n"
-            "3. Run lint and targeted tests with command receipts.\n"
-            "4. Never commit secrets, tokens, or local capture paths.\n"
-            "5. Open PR, request independent review, and verify CI before merge."
-        )
-    elif name == "fractalpus/recover-intent":
-        focus = str(args.get("focus") or "overall repository state")
-        branch = _get_git_branch(root) or "unknown"
-        mission_info = _read_mission_payload(root)
-        mission_state = "active" if mission_info["active"] else "none"
-        description = (
-            "Reconstruct active mission state, branch context, and next actions."
-        )
-        prompt_text = (
-            f"Recover intent for focus: {focus}.\n"
-            f"Current branch: `{branch}` | Active mission: {mission_state}.\n\n"
-            "Steps:\n"
-            "1. Read `fractalpus://status` and `fractalpus://mission`.\n"
-            "2. Check recent commits and uncommitted diffs.\n"
-            "3. Summarize what is Intended, Implemented, Tested, Merged, and Verified Live.\n"
-            "4. Propose the single smallest concrete next action."
-        )
-    elif name == "fractalpus/audit-pr":
-        pr_number = str(args.get("pr_number") or "<pr-number>")
-        focus = str(args.get("focus") or "correctness, tests, scope, and privacy")
-        description = "Perform a concise, evidence-based audit of a pull request."
-        prompt_text = (
-            f"Audit PR #{pr_number} with focus on: {focus}.\n\n"
-            "Audit criteria:\n"
-            "1. Verify diff stays minimal and matches stated scope.\n"
-            "2. Check for secrets, credentials, local user paths, or capture artifacts.\n"
-            "3. Confirm tests and lint checks actually ran and passed.\n"
-            "4. Flag any unverified claims on the Honesty Ladder."
-        )
-    else:
-        lookup_name = _strip_prompt_prefix(name)
-        vault = _load_prompt_vault(root)
-        entry = vault.get(lookup_name) if (vault is not None and lookup_name) else None
-        if entry is None:
-            raise MCPPromptError(f"Unknown MCP prompt name: {name}")
-        description = getattr(entry, "summary", "") or f"PromptVault prompt: {entry.name}"
-        prompt_text = str(getattr(entry, "content", "") or "")
+    lookup_name = _strip_prompt_prefix(name)
+    vault = _load_prompt_vault(root)
+    entry = vault.get(lookup_name) if (vault is not None and lookup_name) else None
+    if entry is None:
+        raise MCPPromptError(f"Unknown MCP prompt name: {name}")
+    description = getattr(entry, "summary", "") or f"PromptVault prompt: {entry.name}"
+    prompt_text = str(getattr(entry, "content", "") or "")
 
     return {
         "description": sanitize_text(description),

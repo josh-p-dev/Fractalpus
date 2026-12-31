@@ -75,6 +75,7 @@ Package {
         Dep { name: "tile_coherence_s0", source: .Path { path: "../tile_coherence_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "plan_seal_s0", source: .Path { path: "../plan_seal_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "meld_sync_s0", source: .Path { path: "../meld_sync_s0" }, caps: [.Env, .Stdio] }
+        Dep { name: "airlock_hash_s0", source: .Path { path: "../airlock_hash_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

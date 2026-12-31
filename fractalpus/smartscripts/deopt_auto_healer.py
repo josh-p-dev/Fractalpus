@@ -41,6 +41,7 @@ __all__ = [
     "detect_degraded_smartscripts",
     "diagnose_deopt",
     "promote_smartscript_active",
+    "record_shadow_failure_and_maybe_quarantine",
     "shadow_verify_preconditions",
     "synthesize_repair_plan",
 ]
@@ -542,6 +543,86 @@ def shadow_verify_preconditions(
             "remaining": remaining_ephemeral,
         }
     return True, {"clean_worktree": len(status_lines) == 0, "remaining_lines": status_lines}
+
+
+def record_shadow_failure_and_maybe_quarantine(
+    store_dir: Path,
+    skill_id: str,
+    *,
+    shadow_details: Mapping[str, Any],
+    failure_threshold: int = 2,
+) -> dict[str, Any]:
+    """Record a shadow verification failure and quarantine fail-closed on repeated failure."""
+    skill_dir = store_dir / skill_id
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    threshold = max(1, int(failure_threshold))
+    now = _utc_now_iso()
+    receipt_path = skill_dir / "exec_receipts.jsonl"
+
+    with _health_lock(skill_dir):
+        health = _read_state_file(skill_dir / "health.json")
+        prev_count = int(health.get("shadow_failure_count") or 0)
+        new_count = prev_count + 1
+        should_quarantine = new_count >= threshold
+        health.update(
+            {
+                "skill_id": skill_id,
+                "shadow_failure_count": new_count,
+                "last_shadow_failure_utc": now,
+                "last_error": str(shadow_details.get("error") or "shadow_verification_failed"),
+            }
+        )
+        if should_quarantine:
+            reason = f"shadow_verification_failure_threshold_reached({new_count})"
+            health.update(
+                {
+                    "health_state": "quarantined",
+                    "skill_status": "quarantined",
+                    "quarantined": True,
+                    "degraded": True,
+                    "quarantine_reason": reason,
+                    "quarantined_utc": now,
+                }
+            )
+            active_path = skill_dir / "active.json"
+            active = _read_state_file(active_path)
+            active.update(
+                {
+                    "skill_id": skill_id,
+                    "health_state": "quarantined",
+                    "skill_status": "quarantined",
+                    "status": "quarantined",
+                    "quarantined": True,
+                    "degraded": True,
+                    "quarantine_reason": reason,
+                    "quarantined_utc": now,
+                }
+            )
+            _atomic_write_json(active_path, active)
+        _atomic_write_json(skill_dir / "health.json", health)
+
+        atomic_append_jsonl(
+            receipt_path,
+            {
+                "schema_version": "1.0",
+                "event": (
+                    "smartscript.quarantined_fail_closed"
+                    if should_quarantine
+                    else "smartscript.shadow_verification_failed"
+                ),
+                "skill_id": skill_id,
+                "ts_utc": now,
+                "shadow_failure_count": new_count,
+                "failure_threshold": threshold,
+                "quarantined": should_quarantine,
+                "shadow_details": dict(shadow_details),
+            },
+        )
+    return {
+        "quarantined": should_quarantine,
+        "shadow_failure_count": new_count,
+        "receipt_path": str(receipt_path),
+    }
 
 
 def promote_smartscript_active(

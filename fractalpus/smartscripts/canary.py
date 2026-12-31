@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 from collections.abc import Mapping, Sequence
@@ -50,9 +51,12 @@ from fractalpus.smartscripts.runtime_cells.store import (
 __all__ = [
     "CanaryDriftReceipt",
     "CanarySkillReport",
+    "ShadowDiffReceipt",
     "SmartScriptCanary",
+    "compare_shadow_vs_baseline",
     "emit_drift_receipt",
     "probe_runtime_drift",
+    "quarantine_on_repeated_divergence",
     "run_smartscript_canary",
 ]
 
@@ -139,6 +143,266 @@ class CanaryDriftReceipt:
             "schema_version": self.schema_version,
             "details": copy.deepcopy(self.details),
         }
+
+
+@dataclass(frozen=True)
+class ShadowDiffReceipt:
+    """Deterministic shadow-vs-baseline diff receipt."""
+
+    skill_id: str
+    matched: bool
+    divergence_kind: str = "none"
+    diffs: tuple[dict[str, Any], ...] = ()
+    baseline_sha256: str = ""
+    shadow_sha256: str = ""
+    timestamp_utc: str = ""
+    schema_version: str = "1.0"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "skill_id": self.skill_id,
+            "matched": self.matched,
+            "divergence_kind": self.divergence_kind,
+            "diffs": [copy.deepcopy(d) for d in self.diffs],
+            "baseline_sha256": self.baseline_sha256,
+            "shadow_sha256": self.shadow_sha256,
+            "timestamp_utc": self.timestamp_utc,
+            "schema_version": self.schema_version,
+        }
+
+
+def _canonical_sha256(value: Any) -> str:
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _diff_values(baseline: Any, shadow: Any, path: str = "$") -> list[dict[str, Any]]:
+    """Deterministically compare two JSON-like values and return sorted path-level diffs."""
+    diffs: list[dict[str, Any]] = []
+    # Guard bool vs int because isinstance(True, int) is True and True == 1 in Python.
+    if isinstance(baseline, bool) != isinstance(shadow, bool):
+        diffs.append(
+            {
+                "path": path,
+                "kind": "type_mismatch",
+                "baseline": baseline,
+                "shadow": shadow,
+            }
+        )
+        return diffs
+
+    if isinstance(baseline, Mapping) and isinstance(shadow, Mapping):
+        all_keys = sorted(set(baseline.keys()) | set(shadow.keys()), key=str)
+        for key in all_keys:
+            child_path = f"{path}.{key}"
+            in_base = key in baseline
+            in_shadow = key in shadow
+            if in_base and not in_shadow:
+                diffs.append(
+                    {
+                        "path": child_path,
+                        "kind": "missing_key",
+                        "baseline": baseline[key],
+                        "shadow": None,
+                    }
+                )
+            elif in_shadow and not in_base:
+                diffs.append(
+                    {
+                        "path": child_path,
+                        "kind": "extra_key",
+                        "baseline": None,
+                        "shadow": shadow[key],
+                    }
+                )
+            else:
+                diffs.extend(_diff_values(baseline[key], shadow[key], child_path))
+        return diffs
+
+    if isinstance(baseline, list) and isinstance(shadow, list):
+        if len(baseline) != len(shadow):
+            diffs.append(
+                {
+                    "path": path,
+                    "kind": "length_mismatch",
+                    "baseline": len(baseline),
+                    "shadow": len(shadow),
+                }
+            )
+        for idx in range(min(len(baseline), len(shadow))):
+            diffs.extend(_diff_values(baseline[idx], shadow[idx], f"{path}[{idx}]"))
+        return diffs
+
+    if type(baseline) is not type(shadow):
+        diffs.append(
+            {
+                "path": path,
+                "kind": "type_mismatch",
+                "baseline": baseline,
+                "shadow": shadow,
+            }
+        )
+        return diffs
+
+    if baseline != shadow:
+        diffs.append(
+            {
+                "path": path,
+                "kind": "value_mismatch",
+                "baseline": baseline,
+                "shadow": shadow,
+            }
+        )
+    return diffs
+
+
+def compare_shadow_vs_baseline(
+    skill_id: str,
+    baseline_output: Any,
+    shadow_output: Any,
+    *,
+    required_keys: Sequence[str] | None = None,
+) -> ShadowDiffReceipt:
+    """Deterministically compare shadow output against baseline output and optional schema keys."""
+    diffs: list[dict[str, Any]] = []
+    schema_missing = False
+    if required_keys:
+        if not isinstance(shadow_output, Mapping):
+            schema_missing = True
+            diffs.append(
+                {
+                    "path": "$",
+                    "kind": "schema_mismatch",
+                    "baseline": sorted(str(k) for k in required_keys),
+                    "shadow": type(shadow_output).__name__,
+                }
+            )
+        else:
+            for key in sorted(str(k) for k in required_keys):
+                if key not in shadow_output:
+                    schema_missing = True
+                    diffs.append(
+                        {
+                            "path": f"$.{key}",
+                            "kind": "schema_mismatch",
+                            "baseline": "<required>",
+                            "shadow": None,
+                        }
+                    )
+
+    value_diffs = _diff_values(baseline_output, shadow_output)
+    all_diffs = sorted(
+        [*diffs, *value_diffs],
+        key=lambda d: (str(d.get("path", "")), str(d.get("kind", ""))),
+    )
+    if not all_diffs:
+        divergence_kind = "none"
+    elif schema_missing:
+        divergence_kind = "schema_mismatch"
+    elif any(d.get("kind") == "type_mismatch" for d in all_diffs):
+        divergence_kind = "type_mismatch"
+    else:
+        divergence_kind = "output_mismatch"
+
+    return ShadowDiffReceipt(
+        skill_id=skill_id,
+        matched=len(all_diffs) == 0,
+        divergence_kind=divergence_kind,
+        diffs=tuple(all_diffs),
+        baseline_sha256=_canonical_sha256(baseline_output),
+        shadow_sha256=_canonical_sha256(shadow_output),
+        timestamp_utc=_utc_now_iso(),
+    )
+
+
+def quarantine_on_repeated_divergence(
+    skill_id: str,
+    receipt: ShadowDiffReceipt,
+    *,
+    store_dir: Path | str,
+    divergence_threshold: int = 2,
+) -> dict[str, Any]:
+    """Track shadow-vs-baseline divergence and quarantine fail-closed on repeated mismatch."""
+    store_path = Path(store_dir)
+    sdir = store_path / skill_id
+    sdir.mkdir(parents=True, exist_ok=True)
+    threshold = max(1, int(divergence_threshold))
+    now = _utc_now_iso()
+    receipt_path: Path | None = None
+
+    with _health_lock(sdir):
+        health = _read_state_file(sdir / "health.json")
+        if receipt.matched:
+            health.update(
+                {
+                    "skill_id": skill_id,
+                    "shadow_divergence_count": 0,
+                    "last_shadow_match_utc": now,
+                }
+            )
+            _atomic_write_json(sdir / "health.json", health)
+            return {
+                "quarantined": False,
+                "divergence_count": 0,
+                "receipt_path": None,
+            }
+
+        prev_count = int(health.get("shadow_divergence_count") or 0)
+        new_count = prev_count + 1
+        should_quarantine = new_count >= threshold
+        health.update(
+            {
+                "skill_id": skill_id,
+                "shadow_divergence_count": new_count,
+                "last_shadow_divergence_utc": now,
+                "last_shadow_divergence_kind": receipt.divergence_kind,
+            }
+        )
+        if should_quarantine:
+            reason = f"shadow_divergence_threshold_reached({new_count})"
+            health.update(
+                {
+                    "health_state": "quarantined",
+                    "quarantined": True,
+                    "degraded": True,
+                    "quarantine_reason": reason,
+                    "quarantined_utc": now,
+                }
+            )
+            active_path = sdir / "active.json"
+            active = _read_state_file(active_path)
+            active.update(
+                {
+                    "skill_id": skill_id,
+                    "health_state": "quarantined",
+                    "quarantined": True,
+                    "degraded": True,
+                    "quarantine_reason": reason,
+                    "quarantined_utc": now,
+                }
+            )
+            _atomic_write_json(active_path, active)
+        _atomic_write_json(sdir / "health.json", health)
+
+    drift_receipt = CanaryDriftReceipt(
+        skill_id=skill_id,
+        drifted=True,
+        drift_kind="shadow_divergence",
+        severity="critical" if should_quarantine else "warning",
+        recommended_action="quarantine" if should_quarantine else "deopt_fallback",
+        breaker_state="demoted" if should_quarantine else "open",
+        reason=f"shadow_vs_baseline_{receipt.divergence_kind} (count={new_count}/{threshold})",
+        timestamp_utc=now,
+        details=receipt.to_dict(),
+    )
+    receipt_path = emit_drift_receipt(drift_receipt, store_dir=store_path)
+    return {
+        "quarantined": should_quarantine,
+        "divergence_count": new_count,
+        "receipt_path": str(receipt_path) if receipt_path is not None else None,
+    }
 
 
 def emit_drift_receipt(

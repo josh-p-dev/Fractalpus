@@ -8,6 +8,9 @@ disable-slash-command: true
 
 # `upgrade` — Check, Upgrade & Verify Fractalpus
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run update-and-verify`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 > **Hidden legacy skill:** Use [update](slashCommand;update) instead. Kept for hook and agent references.
 
 Keep Fractalpus up to date with automatic rollback protection, checksum verification, multi-Python sync, and post-upgrade health checks.
@@ -26,7 +29,7 @@ Keep Fractalpus up to date with automatic rollback protection, checksum verifica
    - Call `build_parameterized_execution_spec` to lock the selected upgrade plan into an executable spec.
 3. Persist durable defaults when onboarding or reconfiguring:
    ```bash
-   fractalpus skill-config set upgrade --scope repo --mark-onboarded --json-patch '<json>'
+   fractalpus skill-config set upgrade --scope repo --mark-onboarded --set key=value
    ```
    *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
 

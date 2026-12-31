@@ -6,6 +6,9 @@ disable-slash-command: true
 
 # Fractalpus Feedback (`fractalpus-feedback`)
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run feedback-collect`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 > **Hidden legacy skill:** Use [feedback](slashCommand;feedback) instead. Kept for hook and agent references.
 
 Collect structured, actionable feedback from this project to help improve Fractalpus — **100% locally first, zero automatic external submission**.

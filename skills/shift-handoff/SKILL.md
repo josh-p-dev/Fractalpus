@@ -11,6 +11,9 @@ disable-slash-command: true
 
 # `[shift-handoff](slashCommand;shift-handoff)` — Autonomic 4-Tier (`L0..L3`) Pre-Compaction Shift Rotation
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Shared rules (Honesty Ladder, Bucket-A safety, human supremacy): `pcp/base.md`, `rules/AGENTS.md`.
 
 ## 1. Pre-Compaction Watermarks (`shift_budgets.*` SSOT)

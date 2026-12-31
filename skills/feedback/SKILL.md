@@ -5,6 +5,9 @@ description: Draft redacted feedback locally and publish only with consent. (Fra
 
 # [feedback](slashCommand;feedback) — Local Redacted Feedback Draft & Consent-Gated Submit
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run feedback-collect`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Collect structured, actionable Fractalpus feedback from this repository **100% locally first** in `.ops/feedback/`, run deterministic fail-closed redaction verification, and publish publicly to `josh-p-dev/Fractalpus` **only after** you type the exact verbatim consent phrase.
 
 ## 0. Live Repo & Learned Prefs Inspection First
@@ -29,7 +32,7 @@ Drive an emergent multi-round adaptive **`ask_question`** interview via `fractal
 
 Persist non-secret preferences if desired:
 ```bash
-fractalpus skill-config set feedback --scope repo --mark-onboarded --json-patch '<json>'
+fractalpus skill-config set feedback --scope repo --mark-onboarded --set key=value
 ```
 
 ## 2. Gather Evidence Read-Only (`downstream-feedback` SmartScript)

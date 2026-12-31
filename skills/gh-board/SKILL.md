@@ -6,6 +6,9 @@ disable-slash-command: true
 
 # `[gh-board](slashCommand;gh-board)` — Epics, Sub-Issues & Portfolio Tracking
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Single source of truth across `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native [swarm](slashCommand;swarm) Atomic Workers & Subagents` (plus 1-hop `fractalpus bus launch-sniper` for isolated single-subsystem or safe disjoint fixes). Shared rules: `pcp/base.md`, `rules/AGENTS.md`.
 - **L0:** Milestones, decision gates (`type:decision`, `status:blocked-decision`), and portfolio Mega-Epics (`type:mega-epic`).
 - **L1:** Epics (`type:epic`, `level:L1`) + native Sub-Issues (`addSubIssue`).

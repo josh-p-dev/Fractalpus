@@ -5,6 +5,9 @@ description: Brainstorm ideas, recover intent, or build a GitHub roadmap. (Fract
 
 # [plan](slashCommand;plan) — Brainstorm, Recover Intent & Build Disjoint Roadmaps
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 One unified planning hub that adapts to where your project is right now:
 - **Brainstorm (Box A+Z):** Divergent 5-lens ideation swarm with adversarial falsification.
 - **Recover Intent (Brownfield):** Mine local repo-scoped prompt history against live code to surface dropped goals, hollowed-out stubs, and repeated friction.
@@ -25,7 +28,7 @@ Use `fractalpus/skill_prefs/emergent_interview.py` and `preference_learner` (`in
 - Clarify core outcome, non-negotiable constraints, and desired ambition horizon.
 - Lock answers with `build_parameterized_execution_spec` and persist durable preferences:
   ```bash
-  fractalpus skill-config set plan --scope repo --mark-onboarded --json-patch '<json>'
+  fractalpus skill-config set plan --scope repo --mark-onboarded --set key=value
   ```
 
 ---

@@ -6,6 +6,9 @@ disable-slash-command: true
 
 # `[ops-delegate](slashCommand;ops-delegate)` — Coordinator Delegation to Sharded CoS Pool
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 Keep `L0`–`L2` coordinators razor-thin by **autonomously** offloading bulk/mechanical ops (**Rev-82 Autonomic Brain — Zero Babysitting**: trigger CoS delegation, `<180s` self-upgrade, SmartScripts, `reopen_radar`, blind-witness QA handoffs, and BAI closeout automatically without waiting for human slash-command prompts) to the **sharded multi-LLM `chief_of_staff` pool (`@cos-1..@cos-N`, `#unlimited` / zero slot caps)** across `L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native [swarm](slashCommand;swarm) Atomic Workers & Subagents`. Shared rules: `pcp/base.md`, `rules/AGENTS.md`, `[chief-of-staff](slashCommand;chief-of-staff)`.
 
 ## 1. Delegate vs. Keep

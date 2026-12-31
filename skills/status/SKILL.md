@@ -6,6 +6,9 @@ disable-slash-command: true
 
 # `status` — One-Tap Repository & Health Dashboard
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 > **Hidden legacy skill:** Use [swarm-status](slashCommand;swarm-status) instead. Kept for hook and agent references.
 
 Run a fast, read-only check of Fractalpus and the current repository, then report a short, plain-English summary. Never modify files or stop running processes during `status`.
@@ -24,7 +27,7 @@ Run a fast, read-only check of Fractalpus and the current repository, then repor
    - Call `build_parameterized_execution_spec` to lock the selected diagnostic scope into an executable spec.
 3. Persist durable defaults when onboarding or reconfiguring:
    ```bash
-   fractalpus skill-config set status --scope repo --mark-onboarded --json-patch '<json>'
+   fractalpus skill-config set status --scope repo --mark-onboarded --set key=value
    ```
    *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
 
@@ -65,7 +68,7 @@ Present a crisp, scannable summary with these four sections — keep it in plain
 
 ## Advanced / Power-User Options
 - **Verbose / Debug Diagnostics:** Add `--json` to `fractalpus status` or `fractalpus doctor`, or run `python -B -m fractalpus.cli <command>` if `fractalpus` is not on `PATH`.
-- **Customize Saved Defaults:** Re-run `fractalpus skill-config set status --scope repo --mark-onboarded --json-patch '<json>'` to switch your default view between the 4-section dashboard, a one-liner, or deep worktree diagnostics.
+- **Customize Saved Defaults:** Re-run `fractalpus skill-config set status --scope repo --mark-onboarded --set key=value` to switch your default view between the 4-section dashboard, a one-liner, or deep worktree diagnostics.
 
 ## 1-Tap Contextual Handoffs
 Offer only the next steps relevant to what the dashboard surfaced using native auto-invoke syntax:

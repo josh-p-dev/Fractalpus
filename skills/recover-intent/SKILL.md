@@ -12,6 +12,9 @@ disable-slash-command: true
 
 # `recover-intent` — Recover Original Project Goals
 
+## Delegate-By-Level (Fractalpus-Native)
+- **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
+
 > **Hidden legacy skill:** Use [plan](slashCommand;plan) instead. Kept for hook and agent references.
 
 Mine repo-scoped prompt history from local coding tools (Antigravity, Claude Code, Codex CLI) and check it against live wired code to find dropped goals, stubbed features, and recurring friction — while keeping raw prompts strictly private and local.
@@ -32,7 +35,7 @@ Mine repo-scoped prompt history from local coding tools (Antigravity, Claude Cod
    - Call `build_parameterized_execution_spec` to freeze the selected harvest and audit parameters into an executable spec.
 3. Persist choices durably:
    ```bash
-   fractalpus skill-config set recover-intent --scope repo --mark-onboarded --json-patch '<json>'
+   fractalpus skill-config set recover-intent --scope repo --mark-onboarded --set key=value
    ```
    *(On repeat runs, apply saved defaults seamlessly and honor one-off natural-language overrides without nagging.)*
 

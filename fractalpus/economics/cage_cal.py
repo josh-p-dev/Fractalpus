@@ -134,14 +134,26 @@ def _emit_cage_cal_decision_effect(
 
 
 def _clamp(value: float, low: float = 0.0, high: float = 1.0) -> float:
-    if not math.isfinite(value):
-        return low
-    return max(low, min(high, float(value)))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"Expected a finite float, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"Expected a finite float, got {value!r}")
+    return max(low, min(high, fval))
+
+
+def _validate_finite_non_negative(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite non-negative float, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative float, got {value!r}")
+    return fval
 
 
 def _apply_calibrator(calibrator: Any, prob: float) -> float:
     """Apply an optional post-hoc calibrator to a probability in ``[0.0, 1.0]``."""
-    clamped = _clamp(prob, 0.0, 1.0)
+    clamped = _validate_probability("prob", prob)
     if calibrator is None:
         return clamped
     if hasattr(calibrator, "calibrate_one"):
@@ -264,6 +276,8 @@ class AuditObservation:
     audit_propensity: float
 
     def __post_init__(self) -> None:
+        if not isinstance(self.item_id, str) or not self.item_id.strip():
+            raise ValueError("item_id must be a non-empty string")
         _validate_probability("predicted_prob", self.predicted_prob)
         if (
             isinstance(self.audit_propensity, bool)
@@ -413,6 +427,7 @@ def debias_communication_graph(
         ``(prob: float) -> float``) applied to each voter's final entry in
         ``calibrated_probabilities``.
     """
+    _validate_probability("sycophancy_threshold", sycophancy_threshold)
     if not voters:
         _emit_cage_cal_decision_effect(
             action="debias_communication_graph",
@@ -817,12 +832,17 @@ def compute_clarke_pivot_scores(
     loss plus a quadratic confidence-inflation penalty when a voter reports
     overconfident wrong predictions.
     """
+    _validate_finite_non_negative("inflation_penalty_scale", inflation_penalty_scale)
     if not voters:
         return {}
 
-    eff_weights = (
-        dict(weights) if weights is not None else {v.voter_id: 1.0 for v in voters}
-    )
+    if weights is not None:
+        eff_weights = {
+            vid: _validate_finite_non_negative(f"weights[{vid!r}]", w)
+            for vid, w in weights.items()
+        }
+    else:
+        eff_weights = {v.voter_id: 1.0 for v in voters}
     u_all = _collective_brier_utility(voters, outcome_choice, eff_weights)
     scores: dict[str, ClarkePivotScore] = {}
 
@@ -865,9 +885,15 @@ def evaluate_apsm_round(
     propensity_clip: float = 0.05,
 ) -> APSMReport:
     """Evaluate a full APSM audited pivot scoring round."""
-    eff_weights = (
-        dict(weights) if weights is not None else {v.voter_id: 1.0 for v in voters}
-    )
+    if not isinstance(outcome_choice, str) or not outcome_choice.strip():
+        raise ValueError("outcome_choice must be a non-empty string")
+    if weights is not None:
+        eff_weights = {
+            vid: _validate_finite_non_negative(f"weights[{vid!r}]", w)
+            for vid, w in weights.items()
+        }
+    else:
+        eff_weights = {v.voter_id: 1.0 for v in voters}
     observations = [
         AuditObservation(
             item_id=v.voter_id,
@@ -936,6 +962,8 @@ def extract_debiased_round_probabilities(
     use_jev: bool = False,
 ) -> list[tuple[float, bool]]:
     """Extract ``(raw_debiased_prob, outcome_correct)`` pairs across ledger entries."""
+    if isinstance(min_calibration_rounds, bool) or min_calibration_rounds < 0:
+        raise ValueError("min_calibration_rounds must be a non-negative integer")
     with economics_provenance_scope("synthetic_test"):
         pairs: list[tuple[float, bool]] = []
         for entry in entries:
@@ -968,6 +996,8 @@ def replay_debate_ledger(
     ``TemperatureCalibrator`` is fit only on prior rounds ``0 .. t-1`` once
     ``len(past_probs) >= min_calibration_rounds``.
     """
+    if isinstance(min_calibration_rounds, bool) or min_calibration_rounds < 0:
+        raise ValueError("min_calibration_rounds must be a non-negative integer")
     with economics_provenance_scope("synthetic_test"):
         if not entries:
             return ECEReplayReport(

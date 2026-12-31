@@ -1,9 +1,12 @@
 ---
 name: submit-feedback
 description: Verify a reviewed .ops/feedback/ draft is cleanly redacted and, only after explicit verbatim typed consent, submit it publicly to josh-p-dev/Fractalpus.
+disable-slash-command: true
 ---
 
-# Submit Feedback (`[submit-feedback](slashCommand;submit-feedback)`)
+# Submit Feedback (`submit-feedback`)
+
+> **Hidden legacy skill:** Use [feedback](slashCommand;feedback) instead. Kept for hook and agent references.
 
 Publish a **user-reviewed**, **verified-redacted** feedback draft from `.ops/feedback/` to `josh-p-dev/Fractalpus` — gated behind a fail-closed leak check and a **hard verbatim typed-consent gate**.
 

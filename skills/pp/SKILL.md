@@ -1,11 +1,14 @@
 ---
 name: pp
 description: Prepare & save reusable prompts to the Prompt Vault (@prompt:<Name>) with Antigravity-native auto-invoke links, optional natural-language refinement, folder import, and an interactive bare /pp browser/editor.
+disable-slash-command: true
 ---
 
-# `[pp](slashCommand;pp)` — Prepare & Save Reusable Prompt (`@prompt:<Name>`)
+# `pp` — Prepare & Save Reusable Prompt (`@prompt:<Name>`)
 
-Save verbatim prompts, refined intents, or entire local prompt folders into the **Prompt Vault** so they are immediately available across conversations, [pcp](slashCommand;pcp) post-compaction anchors, and agent workflows via `@prompt:<Name>`.
+> **Hidden legacy skill:** Use [prompts](slashCommand;prompts) instead. Kept for hook and agent references.
+
+Save verbatim prompts, refined intents, or entire local prompt folders into the **Prompt Vault** so they are immediately available across conversations, [prompts](slashCommand;prompts) post-compaction anchors, and agent workflows via `@prompt:<Name>`.
 
 > **Encoding:** All Prompt Vault markdown/text files and skill documents are stored as **BOM-less UTF-8 with `\n` (LF) line endings** (no `\r\n`, no UTF-8 BOM).
 

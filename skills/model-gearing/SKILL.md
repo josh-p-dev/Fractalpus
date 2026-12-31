@@ -4,9 +4,12 @@ description: >-
   Interactively configure Fractalpus model tiers, automatic gear shifting,
   gear envelopes, and banned-model safety rules with easy 1-tap presets or
   custom per-tier tuning and reversible dry-run diffs.
+disable-slash-command: true
 ---
 
-# [model-gearing](slashCommand;model-gearing) — Easy Model Tiers & Gear Shifting
+# `model-gearing` — Easy Model Tiers & Gear Shifting
+
+> **Hidden legacy skill:** Use [setup](slashCommand;setup) instead. Kept for hook and agent references.
 
 Tune which models power each Fractalpus tier, turn automatic gear shifting on or off, set your allowed gear envelope (`eco`, `cruise`, `high`, `overdrive`), and review every change as a plain-English before/after diff before anything is written.
 
@@ -89,8 +92,8 @@ fractalpus gear apply-spec --spec-file .ops/model_gearing_spec.json --scope all_
 - **Fail-Closed Bans:** Never bypass banned-model rules or write invalid gear envelopes. Universal and environment bans (`FRACTALPUS_BANNED_MODELS`) always win.
 
 ## 1-Tap Contextual Handoffs
-- [status](slashCommand;status) — Verify effective model tiers and overall org health after applying changes.
+- [swarm-status](slashCommand;swarm-status) — Verify effective model tiers and overall org health after applying changes.
 - [megaswarm](slashCommand;megaswarm) — Put your new gearing profile to work across parallel disjoint workstreams.
-- [setup-keys](slashCommand;setup-keys) — Configure or verify optional OpenRouter and Jev API keys.
+- [setup](slashCommand;setup) — Configure or verify optional OpenRouter and Jev API keys.
 - [ambitionmaxx](slashCommand;ambitionmaxx) — Push hard architectural work with your updated gearing envelope.
 - [guide](slashCommand;guide) — Discover the next best Fractalpus workflow for this repository.

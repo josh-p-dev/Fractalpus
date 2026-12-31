@@ -46,7 +46,9 @@ def test_readme_clarity_and_release_metadata() -> None:
         text,
     )
     # Dual-Surface Slash Command Law: README.md must have zero broken GitHub slashCommand links
-    assert "](slashCommand;" not in text
+    # outside copy-paste prompt fenced code blocks (which carry Antigravity auto-invoke links).
+    outside_fences = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    assert "](slashCommand;" not in outside_fences
 
 
 # ---------------------------------------------------------------------------

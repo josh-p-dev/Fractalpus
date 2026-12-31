@@ -70,13 +70,12 @@ After Step 1 finishes, start a fresh chat and pick the level that fits your task
 **Everyday Workflow:**
 
 ```text
-[brainstorm](slashCommand;brainstorm) <explore high-leverage ideas first>
-[mega-plan](slashCommand;mega-plan) <interview repo & lock disjoint Epic plan>
+[plan](slashCommand;plan) <interview repo & lock disjoint Epic plan>
 [megaswarm](slashCommand;megaswarm) <build & verify slices in parallel>
 [anti-monkey-paw](slashCommand;anti-monkey-paw) <hostile audit for shortcuts>
-[ship](slashCommand;ship) <verify live, release cleanly, fast-forward main>
 [guide](slashCommand;guide) <inspect live repo & recommend the next command>
-[status](slashCommand;status) <plain-English health, active work & blockers>
+[swarm-status](slashCommand;swarm-status) <health, active work & blockers>
+[update](slashCommand;update) <upgrade cleanly & verify doctor passes>
 ```
 
 **Power-User & Tokenmaxxer:**
@@ -84,8 +83,8 @@ After Step 1 finishes, start a fresh chat and pick the level that fits your task
 ```text
 [ambitionmaxx](slashCommand;ambitionmaxx) <engage max-ambition standards>
 [exorcise](slashCommand;exorcise) <audit repo & purge cruft, stubs, dead rules>
-[pp](slashCommand;pp) <browse, inject, or save reusable Prompt Vault entries>
-[pcp](slashCommand;pcp) @prompt:AmbitionMaxx <pin ethos across shift handoffs>
+[prompts](slashCommand;prompts) <browse, inject, or pin Prompt Vault entries>
+[setup](slashCommand;setup) <configure org, autonomy profile & optional keys>
 ```
 
 <details>
@@ -99,21 +98,17 @@ After Step 1 finishes, start a fresh chat and pick the level that fits your task
 
 Do NOT jump straight into coding. Run the full 4-phase loop on this repo:
 1. Phase 1 — Recover Intent & Repo Truth: Run
-   [recover-intent](slashCommand;recover-intent) (plus optional
    [exorcise](slashCommand;exorcise) to purge legacy cruft, dead stubs, and
-   artificial caps) and fan out parallel read-only scouts to map what works
+   artificial caps, and fan out parallel read-only scouts to map what works
    end-to-end vs. what is broken.
-2. Phase 2 — Brainstorm & Frozen Plan: Run
-   [brainstorm](slashCommand;brainstorm) for frontier unlocks, then
-   [mega-plan](slashCommand;mega-plan) to lock a strictly disjoint GitHub Epic
-   & Sub-Issue plan.
+2. Phase 2 — Frozen Plan: Run [plan](slashCommand;plan) to explore frontier
+   unlocks and lock a strictly disjoint GitHub Epic & Sub-Issue plan.
 3. Phase 3 — Parallel Execution: Run [megaswarm](slashCommand;megaswarm) to
    build and verify every slice in parallel worktrees and stream-merge green
    PRs, rotating shifts cleanly.
-4. Phase 4 — Hostile Audit & Ship: Run
-   [anti-monkey-paw](slashCommand;anti-monkey-paw) and
-   [ship](slashCommand;ship) until verified live. Pause only for logins, MFA,
-   CAPTCHAs, payments, or major pivots.
+4. Phase 4 — Hostile Audit & Release: Run
+   [anti-monkey-paw](slashCommand;anti-monkey-paw) and verify live until
+   cleanly merged. Pause only for logins, MFA, CAPTCHAs, payments, or pivots.
 ```
 
 **New Project (Greenfield — Idea to Shipped Product):**
@@ -123,15 +118,13 @@ Do NOT jump straight into coding. Run the full 4-phase loop on this repo:
 @prompt:AmbitionMaxx
 
 Let's take my new project idea from scratch to a shipped product:
-1. Run [brainstorm](slashCommand;brainstorm) to explore high-leverage unlocks
-   and architecture trade-offs.
-2. Run [mega-plan](slashCommand;mega-plan) to lock my exact vision and
-   definition of "done" into a strictly disjoint GitHub Epic & Sub-Issue
-   roadmap.
-3. Run [megaswarm](slashCommand;megaswarm) to build and verify every slice
+1. Run [plan](slashCommand;plan) to explore high-leverage unlocks and lock my
+   exact vision and definition of "done" into a strictly disjoint GitHub Epic
+   & Sub-Issue roadmap.
+2. Run [megaswarm](slashCommand;megaswarm) to build and verify every slice
    end-to-end in parallel worktrees (branch -> PR -> green CI -> stream-merge).
-4. Run [anti-monkey-paw](slashCommand;anti-monkey-paw) for a hostile quality
-   audit and [ship](slashCommand;ship) the result.
+3. Run [anti-monkey-paw](slashCommand;anti-monkey-paw) for a hostile quality
+   audit and verify live before closing out.
 ```
 
 **Optional Addendum — Tokenmaxxer / Ultra-Aggro Gearing:**
@@ -140,7 +133,7 @@ Let's take my new project idea from scratch to a shipped product:
 Use `--autonomy ultra-aggro` (`overdrive` gear, `#unlimited` disjoint parallel
 fan-out, autopilot ON, auto-upgrade ON, release train ON, Ghost Hands ON) and
 place worktrees on a high-free-space drive if needed. Anchor our ethos across
-compactions and shift handoffs with [pcp](slashCommand;pcp)
+compactions and shift handoffs with [prompts](slashCommand;prompts)
 @prompt:AmbitionMaxx. Never invent artificial worker, tab, or concurrency caps
 — govern fan-out strictly by disjoint file ownership and real backpressure.
 ```
@@ -188,6 +181,18 @@ fractalpus catalog                  # browse 50+ executable SmartScripts across 
 
 > **Upgrade anytime:** `fractalpus upgrade --from-github --ref main --auto-upgrade` (or `--latest` for the newest release wheel). Continuous micro-releases ship cleanly to every downstream repo.
 
+### Model Gearing — `(Recommended)` `$20`-Plan Default Preset
+
+> *"It's not the size of the model that counts, it's how you use it... if you have a wicked smahht brain in charge."* — Josh Peterson
+
+The canonical `(Recommended)` default preset keeps frontier capacity at `L0` and runs high-leverage parallel execution cheaply — ideal for users on the `$20` plan. Tune or preview dry-run diffs anytime with `/setup` (`fractalpus gear`):
+
+| Tier / Role | Model (resolved from `fractalpus.config.json` / `.ops/fractalpus.json`) |
+| :--- | :--- |
+| `L0` | High-tier coordinator (`models.l0` — inspect via `fractalpus models status`) |
+| `L1` | Balanced lead (`models.l1` — inspect via `fractalpus models status`) |
+| `L2`, `L3`, `l3_subagent`, `worker`, `subagent`, `peer_sniper` | Fast eco-tier (`models.l2` / `models.l3` / `models.worker` — inspect via `fractalpus models status`) |
+
 ---
 
 ## How It Works
@@ -206,7 +211,7 @@ L0 Project Lead (strategy & ground-truth)
    - **System-1 (Optional Hosted `jev-1.16.0`):** Fast calibrated visual grounding, triage, and semantic classification.
    - **System-2 (Optional DeepSeek V4.1-1214 `:floor`):** Low-cost structured planning and synthesis.
    - **Multi-Tier Antigravity & Codex Swarms:** Frontier models plan, review, and verify while faster models execute disjoint slices in parallel.
-3. **Emergent Adaptive Human-Facing Skills:** Interactive skills (`/fractalpus`, `/init-org`, `/podcast`, `/fractalpus-feedback`, `/exorcise`) inspect your real repository context first, then generate tailored multi-round `ask_question` prompts instead of rigid boilerplate forms.
+3. **Emergent Adaptive Human-Facing Skills:** Interactive skills (`/fractalpus`, `/setup`, `/podcast`, `/feedback`, `/exorcise`) inspect your real repository context first, then generate tailored multi-round `ask_question` prompts instead of rigid boilerplate forms.
 4. **Lossless Shift Handoffs & Continuous Micro-Releases:** Fresh sessions pick up cleanly from structured handoffs before context decays, and `fractalpus upgrade` keeps downstream repos current with zero friction.
 5. **Safety & Honesty Rails:** Every change lands through feature branches, PRs, and green CI with zero committed secrets and real end-to-end verification.
 
@@ -216,34 +221,27 @@ L0 Project Lead (strategy & ground-truth)
 
 Every command adapts to your live project context and saves durable preferences via `fractalpus skill-config`. Featured highlights:
 
-- **Prompt Vault (`@prompt:AmbitionMaxx`, `/pp`, `/pcp`):** Inject curated frontier prompts or pin durable ethos/role context across compactions and shift handoffs.
+- **Prompt Vault (`@prompt:AmbitionMaxx`, `/prompts`):** Inject curated frontier prompts or pin durable ethos/role context across compactions and shift handoffs.
 - **Self-Aware Feature Compass (`/guide`):** Inspects your live repository and recommends the exact Fractalpus skill, workflow, or organ for what you are trying to do next.
 - **Podcast Studio (`/podcast`):** Turns your repo, git history, or swarm run into a multi-host podcast or voice memo via modular SmartScripts and pluggable Local/Cloud TTS (Kokoro, OS native, Gemini, OpenAI, ElevenLabs).
-- **Privacy-Safe Feedback (`/fractalpus-feedback` + `/submit-feedback`):** Makes sharing redacted downstream feedback effortless and 100% opt-in.
+- **Privacy-Safe Feedback (`/feedback`):** Makes sharing redacted downstream feedback effortless and 100% opt-in.
 
 | Command | What It Does |
 | :--- | :--- |
 | `/fractalpus` | Start a dedicated pinned `[L0]` project lead from any normal chat (handles setup, intent recovery, alignment, and parallel fan-out) |
 | `/ambitionmaxx` | Engage maximum-ambition frontier engineering ethos and de-sandbagged execution standards |
-| `/brainstorm` | Explore high-leverage ideas, frontier unlocks, and architectural trade-offs before locking a plan |
-| `/mega-plan` | Run an emergent adaptive repo interview + parallel read-only scouts + cross-family `@skeptic` falsification + frozen strictly disjoint GitHub Epic & Sub-Issues |
+| `/plan` | Run an emergent adaptive repo interview + parallel read-only scouts + cross-family `@skeptic` falsification + frozen strictly disjoint GitHub Epic & Sub-Issues |
 | `/megaswarm` | Execute a frozen plan with 0%-overlap proof, `#unlimited` disjoint parallel worktrees, and stream-merge of green PRs |
 | `/anti-monkey-paw` | Run a hostile audit to catch shortcuts, mock-tautologies, and subtle regressions before shipping |
-| `/ship` | Run end-to-end verification, land green PRs, release cleanly, and fast-forward `main` |
 | `/guide` | Self-aware feature compass that inspects your live repo and surfaces the right Fractalpus command or workflow |
-| `/pp` | Browse, inject, or save reusable Prompt Vault entries (e.g. `@prompt:AmbitionMaxx`) |
-| `/pcp` | Pin and re-anchor Persistent Context Prompts (`@prompt:AmbitionMaxx`, role frames, ethos) across compactions and shift handoffs |
-| `/recover-intent` | Recover original project goals from repo history and map real gaps against live code |
+| `/prompts` | Browse, inject, save, or pin reusable Prompt Vault entries (`@prompt:AmbitionMaxx`, role frames, ethos) across compactions and shift handoffs |
 | `/exorcise` | Audit a repository to separate real safety invariants from outdated cruft, artificial caps, and dead rules |
 | `/ghost-hands` | Control desktop apps or parallel browsers with Hybrid Read / Hardware Write Ghost Hands (auto-pauses for logins, MFA, CAPTCHAs, payments, or destructive actions) |
 | `/podcast` | Turn your repo, git history, swarm run, or topic into a multi-host podcast or voice memo via modular SmartScripts + Local/Cloud TTS |
-| `/smartscripts` | Create, inspect, and run SHA-256-sealed reusable deterministic + AI SmartScripts v2 workflows |
-| `/init-org` | Set up Fractalpus in a repository with an autonomy profile and feature toggles |
-| `/status` | One-tap plain-English health, active work, open PRs, blockers, and disk/worktree summary |
-| `/upgrade` | Check your installed version, upgrade cleanly, and verify `fractalpus doctor` passes |
-| `/setup-keys` | Configure optional OpenRouter and Jev API keys securely without echoing secrets |
-| `/fractalpus-feedback` | Run an emergent adaptive feedback interview, collect optional OS/system specs, and write a redacted local draft + Redaction Audit preview under `.ops/feedback/` (zero external sends) |
-| `/submit-feedback` | Review a local `.ops/feedback/` draft and, only after you type the exact verbatim consent phrase, post it publicly to `josh-p-dev/Fractalpus` GitHub Discussions (with automatic Issue fallback) |
+| `/setup` | Set up Fractalpus in a repository with an autonomy profile, feature toggles, and optional API keys |
+| `/swarm-status` | One-tap plain-English health, active work, open PRs, blockers, and disk/worktree summary |
+| `/update` | Check your installed version, upgrade cleanly, and verify `fractalpus doctor` passes |
+| `/feedback` | Run an emergent adaptive feedback interview, write a redacted local draft + Redaction Audit preview under `.ops/feedback/`, and optionally post publicly after explicit verbatim consent |
 
 ---
 
@@ -269,19 +267,19 @@ Full details: [`docs/GHOST-HANDS.md`](docs/GHOST-HANDS.md) · [`docs/OSS-SECURIT
 
 **Help Make Fractalpus Better for Everyone!**
 
-We genuinely love hearing how Fractalpus behaves in your real-world repositories — what flew, what snagged, what felt magical, and what we should fix next. Because real projects contain private code, internal names, and secrets, we built **`/fractalpus-feedback`** and **`/submit-feedback`** so sharing actionable feedback is effortless, strictly private by default, and 100% under your control:
+We genuinely love hearing how Fractalpus behaves in your real-world repositories — what flew, what snagged, what felt magical, and what we should fix next. Because real projects contain private code, internal names, and secrets, we built **`/feedback`** so sharing actionable feedback is effortless, strictly private by default, and 100% under your control:
 
-1. **Run `/fractalpus-feedback`** — Starts an emergent adaptive interview tailored to your project. You choose the depth, gearing, focus areas, redaction strictness, and whether to include effortless Fractalpus version + OS/system specs. Everything is written locally to `.ops/feedback/` alongside a clear **Redaction Audit** preview (zero external sends!).
+1. **Run `/feedback`** — Starts an emergent adaptive interview tailored to your project. You choose the depth, gearing, focus areas, redaction strictness, and whether to include effortless Fractalpus version + OS/system specs. Everything is written locally to `.ops/feedback/` alongside a clear **Redaction Audit** preview (zero external sends!).
 2. **Review & optionally edit the local draft** — Open the redacted markdown draft in `.ops/feedback/`, verify that zero private IP, PII, tokens, or repo secrets remain, and tweak anything you want.
-3. **Run `/submit-feedback`** — When you are completely happy with the draft, run `/submit-feedback` and type the exact verbatim consent phrase:
+3. **Approve & submit via `/feedback`** — When you are completely happy with the draft, confirm submission and type the exact verbatim consent phrase:
    `I consent to public submission of this feedback.`
    Fractalpus posts your approved draft publicly to `josh-p-dev/Fractalpus` GitHub Discussions (with an automatic labeled GitHub Issue fallback if Discussions are disabled).
 
 **Copy-Paste Downstream L0 Prompt (paste directly into your Fractalpus `[L0]` project chat):**
 
 ```text
-Run [fractalpus-feedback](slashCommand;fractalpus-feedback) in this repository
-to help improve Fractalpus upstream (`josh-p-dev/Fractalpus`).
+Run [feedback](slashCommand;feedback) in this repository to help improve
+Fractalpus upstream (`josh-p-dev/Fractalpus`).
 
 1. Run an emergent adaptive feedback interview with me — let me choose depth,
    gearing, focus areas (wins, friction, bugs, feature ideas), and redaction
@@ -292,11 +290,10 @@ to help improve Fractalpus upstream (`josh-p-dev/Fractalpus`).
    usernames, PII, and secrets, and write the draft + Redaction Audit preview
    locally under `.ops/feedback/` with ZERO external network sends.
 4. Pause and show me the local draft so I can review or edit it myself.
-5. Only when I am ready, hand off to
-   [submit-feedback](slashCommand;submit-feedback) and wait for me to type the
-   exact verbatim consent phrase
-   (`I consent to public submission of this feedback.`) before posting to
-   `josh-p-dev/Fractalpus` GitHub Discussions (or labeled Issue fallback).
+5. Only when I am ready to submit, wait for me to type the exact verbatim
+   consent phrase (`I consent to public submission of this feedback.`) before
+   posting to `josh-p-dev/Fractalpus` GitHub Discussions (or labeled Issue
+   fallback).
 ```
 
 ---
@@ -324,31 +321,32 @@ to help improve Fractalpus upstream (`josh-p-dev/Fractalpus`).
 | :--- | :--- | :--- |
 | **Version** | `v5.21.13` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `210` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
-| **Bundled Skills** | `40` (`22` human `/` commands) | `skills/*/SKILL.md` |
+| **Bundled Skills** | `46` (`14` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
 | **Live Scripts** | `81` | `scripts/*.py` |
-| **Core Python Modules** | `1566` | `fractalpus/**/*.py` |
-| **Native Blood Crates** | `59` | `fractalpus-native/*/package.blood` |
-| **Registered Organ Probes** | `10` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
-| **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-xhigh` · L1 `gemini-helium-high` · L2 `gemini-helium-medium` · L3 `gemini-helium-medium` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
+| **Core Python Modules** | `1570` | `fractalpus/**/*.py` |
+| **Native Blood Crates** | `61` | `fractalpus-native/*/package.blood` |
+| **Registered Organ Probes** | `12` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
+| **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
 | **Shift Budgets (Turns)** | L0 `150/175` · L1–L3 `150/175` | `fractalpus.config.json` (`shift_budgets`) |
 | **Gear & Auto-Transmission** | `cruise` (`auto_transmission: true`) | `fractalpus.config.json` (`gear_state`) |
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · coupling-based 1-hop sniper | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 40 skills · 59 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 46 skills · 61 Blood crates)</summary>
 
-- **Native Blood Crates (59):** `architect` · `autopilot` · `autopilot_fast_ticks` · `autopilot_ipc` · `budget_ledger_s0` · `bus` · `bus_comms` · `bus_compact_s0` · `bus_dispatch` · `bus_router_s0` · `bus_status_fast`
+- **Native Blood Crates (61):** `architect` · `autopilot` · `autopilot_fast_ticks` · `autopilot_ipc` · `budget_ledger_s0` · `bus` · `bus_comms` · `bus_compact_s0` · `bus_dispatch` · `bus_router_s0` · `bus_status_fast`
   `cli` · `cli_doctor_fast` · `conflict_cone_s0` · `contract_verify_s0` · `cutover_oracle_s0` · `dirty_tile_s0` · `disjoint_glob_s0` · `disk_reap_s0` · `doctrine_gate_s0` · `hook_policy_s0` · `hooks` · `humanizer`
-  `input_lease_arbiter` · `intel` · `kernel` · `lease_broker_s0` · `lifecycle` · `mcp` · `memory` · `memory_cone_s0` · `multi_repo_hub_s0` · `octopus_brain` · `oracle_rsi` · `podcast` · `proc_hygiene_s0`
-  `prompt_scan_s0` · `quality_gates` · `release_verify_s0` · `scar_dedup_s0` · `seat_fabric_s0` · `shift_card_scan_s0` · `skill_route_s0` · `smartscript_dag_s0` · `smartscript_match_s0` · `smartscript_runner`
-  `smartscript_seal_s0` · `smartscript_verify_s0` · `smartscripts` · `squad_spec_s0` · `stack_detect_s0` · `stigmergy_s0` · `sys_ffi` · `train_queue_s0` · `wire_mesh` · `worktree_diff_s0` · `world_delta_index_s0`
-  `world_ring_shm` · `world_state_delta_s0`
+  `inject_filter_s0` · `input_lease_arbiter` · `intel` · `kernel` · `lease_broker_s0` · `lifecycle` · `mcp` · `memory` · `memory_cone_s0` · `multi_repo_hub_s0` · `octopus_brain` · `oracle_rsi` · `podcast`
+  `proc_hygiene_s0` · `prompt_scan_s0` · `quality_gates` · `release_verify_s0` · `scar_dedup_s0` · `seat_fabric_s0` · `shift_card_scan_s0` · `skill_lint_s0` · `skill_route_s0` · `smartscript_dag_s0`
+  `smartscript_match_s0` · `smartscript_runner` · `smartscript_seal_s0` · `smartscript_verify_s0` · `smartscripts` · `squad_spec_s0` · `stack_detect_s0` · `stigmergy_s0` · `sys_ffi` · `train_queue_s0` · `wire_mesh`
+  `worktree_diff_s0` · `world_delta_index_s0` · `world_ring_shm` · `world_state_delta_s0`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
-- **Skills (40):** `/ambitionmaxx` · `/anti-monkey-paw` · `/astra-sniper` · `/blood` · `/borax-party` · `/brainstorm` · `/chief-of-staff` · `/exorcise` · `/fractalpus` · `/fractalpus-feedback` · `/gh-board`
-  `/gh-portal` · `/ghost-hands` · `/guide` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3` · `/mega-plan` · `/megaswarm` · `/model-gearing` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/podcast`
-  `/pp` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/ship` · `/smartscripts` · `/status` · `/submit-feedback` · `/upgrade`
+- **Skills (46):** `/ambitionmaxx` · `/anti-monkey-paw` · `/astra-sniper` · `/blood` · `/borax-party` · `/brainstorm` · `/chief-of-staff` · `/exorcise` · `/feedback` · `/fractalpus` · `/fractalpus-feedback` · `/gh-board`
+  `/gh-portal` · `/ghost-hands` · `/guide` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3` · `/mega-plan` · `/megaswarm` · `/model-gearing` · `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/plan`
+  `/podcast` · `/pp` · `/prompts` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/ship` · `/smartscripts` · `/status` · `/submit-feedback`
+  `/swarm-status` · `/update` · `/upgrade`
 
 </details>
 

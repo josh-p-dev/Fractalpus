@@ -1,9 +1,12 @@
 ---
 name: brainstorm
 description: Divergent Box A+Z brainstorming swarm grounded in an emergent repo interview, 5 parallel scout lenses, adversarial falsification, and 1-tap handoffs to planning and execution.
+disable-slash-command: true
 ---
 
 # Brainstorm — Divergent Box A+Z Synthesis Swarm
+
+> **Hidden legacy skill:** Use [plan](slashCommand;plan) instead. Kept for hook and agent references.
 
 ## Purpose
 Run a repo-grounded, unconstrained divergent ideation swarm that surfaces high-leverage **Box A+Z** breakthroughs (combining seemingly opposing strengths without compromise) across any software, engineering, or creative repository. Every breakthrough is stress-tested against falsification criteria and paired with concrete trade-offs and 1-tap handoffs.
@@ -45,7 +48,7 @@ Launch 5 parallel read-only scouts simultaneously, each given the parameterized 
 
 ### Phase 4: Contextual 1-Tap Handoffs
 End every session with concrete, clickable 1-tap next steps tailored to the user's chosen breakthrough:
-- Turn the winning breakthrough into a frozen, disjoint GitHub Epic & Sub-Issue roadmap: [mega-plan](slashCommand;mega-plan)
+- Turn the winning breakthrough into a frozen, disjoint GitHub Epic & Sub-Issue roadmap: [plan](slashCommand;plan)
 - Launch parallel multi-agent execution immediately on a well-scoped breakthrough: [megaswarm](slashCommand;megaswarm)
 - Push the top idea even further into an unconstrained frontier-ambition wave: [ambitionmaxx](slashCommand;ambitionmaxx)
 

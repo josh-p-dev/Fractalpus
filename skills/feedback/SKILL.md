@@ -1,0 +1,91 @@
+---
+name: feedback
+description: Draft redacted feedback locally and publish only with consent. (Fractalpus)
+---
+
+# [feedback](slashCommand;feedback) — Local Redacted Feedback Draft & Consent-Gated Submit
+
+Collect structured, actionable Fractalpus feedback from this repository **100% locally first** in `.ops/feedback/`, run deterministic fail-closed redaction verification, and publish publicly to `josh-p-dev/Fractalpus` **only after** you type the exact verbatim consent phrase.
+
+## 0. Live Repo & Learned Prefs Inspection First
+
+Before asking a single question, inspect real project state and `.ops/skill_prefs.json`:
+
+```bash
+fractalpus feedback interview --json
+fractalpus skill-config get feedback --repo-root . --json
+```
+
+Use the returned context (recent `.ops/` scars, friction/hook telemetry, SmartScripts usage, upgrade/CLI version, and repo signals) to ground every follow-up question in what actually happened in this repository.
+
+## 1. Emergent Adaptive Interview (`ask_question`)
+
+Drive an emergent multi-round adaptive **`ask_question`** interview via `fractalpus/skill_prefs/emergent_interview.py` and `preference_learner` with `(Recommended)` defaults derived from live repo signals:
+1. **Audit depth:** `quick` pulse vs. `standard` audit `(Recommended)` vs. `deep` multi-shift archaeology.
+2. **Gearing / model tier** for parallel read-only investigators.
+3. **Focus areas:** friction, bugs/issues, UX suggestions, and *"what would make your life easier and more powerful?"*
+4. **Redaction strictness:** `standard` | `strict` `(Recommended)` | `paranoid`, plus any optional custom terms, client names, or hostnames to scrub.
+5. **Explicit OS & system specs consent:** `none` `(Recommended)` | `os_only` | `full_specs`.
+
+Persist non-secret preferences if desired:
+```bash
+fractalpus skill-config set feedback --scope repo --mark-onboarded --json-patch '<json>'
+```
+
+## 2. Gather Evidence Read-Only (`downstream-feedback` SmartScript)
+
+Execute the modular `downstream-feedback` SmartScript (`smartscripts/packs/downstream-feedback.smartscript.json`) read-only across `.ops/` scars, friction/hook telemetry, SmartScripts ergonomics, upgrade/CLI ergonomics, and project pain points.
+
+## 3. Redact, Save Draft Locally & Preview (Zero External Sends)
+
+Generate and save the redacted draft under the gitignored `.ops/feedback/` directory:
+
+```bash
+fractalpus feedback draft --depth <depth> --redaction <standard|strict|paranoid> --specs <none|os_only|full_specs> --output .ops/feedback/<timestamp>_feedback.md
+```
+
+Display BOTH for the user to inspect:
+1. **Full Redaction Audit Receipt** (categories scrubbed, counts, strictness level, and specs level included).
+2. **Full Report Preview** (the exact redacted contents saved at `.ops/feedback/<timestamp>_feedback.md`).
+
+Nothing has been sent externally yet.
+
+## 4. Fail-Closed Redaction Verification
+
+When the user is ready to publish a reviewed draft from `.ops/feedback/`, re-run deterministic fail-closed verification:
+
+```bash
+fractalpus feedback verify --file <path>
+```
+
+**Fail-closed rule:** If ANY leak is detected, **STOP immediately**. Report only the leak **category** and **line number** — NEVER echo raw secret values or matched sensitive text. Do not proceed until verification passes cleanly.
+
+## 5. Public Visibility Disclosure & HARD Typed-Consent Gate
+
+Explain clearly that submitting posts this exact redacted report **publicly** on `josh-p-dev/Fractalpus` (GitHub Discussions when enabled, or a labeled GitHub Issue otherwise). Anyone on the internet can read, index, and comment on it.
+
+**HARD VERBATIM TYPED-CONSENT GATE (NOT a button click!):**
+Instruct the user to type the **exact verbatim phrase** in chat:
+
+```text
+I consent to public submission of this feedback.
+```
+
+- **Critical invariant:** NEVER use `ask_question` multiple-choice buttons to bypass or simulate typed consent. Do not accept paraphrases, `"yes"`, or partial matches.
+
+## 6. Submit & Return Public URL Receipt
+
+**Only after** the user types the exact verbatim phrase `I consent to public submission of this feedback.`, invoke:
+
+```bash
+fractalpus feedback submit --file <path> --consent-phrase "I consent to public submission of this feedback."
+```
+
+Return the clickable public URL receipt (Discussion or Issue URL) emitted by the command.
+
+## 1-Tap Handoffs
+
+- [swarm-status](slashCommand;swarm-status) — Check live health, open PRs, blockers, and disk status.
+- [update](slashCommand;update) — Upgrade to the latest release or repair an installation.
+- [setup](slashCommand;setup) — Adjust repo config, API keys, model presets, or gear limits.
+- [guide](slashCommand;guide) — Explore all available Fractalpus workflows.

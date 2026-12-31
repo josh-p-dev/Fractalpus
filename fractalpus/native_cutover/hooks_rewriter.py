@@ -974,7 +974,7 @@ def _probe_native_version(exe: Path) -> str:
     output = (proc.stdout or "").strip()
     if not output:
         return ""
-    # Expect formats like "fractalpus-native 5.21.34" or "v5.21.34".
+    # Extract a SemVer token from stdout (e.g. "<exe> <MAJOR>.<MINOR>.<PATCH>").
     match = re.search(r"\bv?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.]+)?)\b", output)
     return match.group(1) if match else ""
 

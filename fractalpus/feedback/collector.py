@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -55,17 +56,72 @@ def _detect_install_channel(repo_root: Path) -> str:
     return "unknown"
 
 
+def _get_plugin_root() -> Path | None:
+    try:
+        from fractalpus._paths import get_plugin_root
+
+        return get_plugin_root()
+    except (ImportError, OSError):
+        return None
+
+
+def _count_skills(repo_root: Path) -> int:
+    candidates: list[Path] = [
+        repo_root / "skills",
+        repo_root / ".ops" / "skills",
+    ]
+    plugin_root = _get_plugin_root()
+    if plugin_root is not None:
+        candidates.append(plugin_root / "skills")
+    if getattr(fractalpus, "__file__", None):
+        candidates.append(Path(fractalpus.__file__).resolve().parent.parent / "skills")
+
+    seen_dirs: set[Path] = set()
+    seen_skills: set[Path] = set()
+    for sdir in candidates:
+        try:
+            resolved_dir = sdir.resolve()
+        except OSError:
+            continue
+        if resolved_dir in seen_dirs or not resolved_dir.is_dir():
+            continue
+        seen_dirs.add(resolved_dir)
+        try:
+            for p in resolved_dir.iterdir():
+                if p.is_dir() and not p.name.startswith("."):
+                    seen_skills.add(p.resolve())
+        except OSError:
+            pass
+    return len(seen_skills)
+
+
 def _detect_native_binary_status(repo_root: Path) -> str:
-    candidates = (
+    candidates: list[Path] = [
         repo_root / "native" / "target" / "release",
         repo_root / "fractalpus" / "_native",
         repo_root / ".ops" / "native",
-    )
+    ]
+    if getattr(fractalpus, "__file__", None):
+        candidates.append(Path(fractalpus.__file__).resolve().parent / "_native")
+    plugin_root = _get_plugin_root()
+    if plugin_root is not None:
+        candidates.append(plugin_root / "native" / "target" / "release")
+        candidates.append(plugin_root / "fractalpus" / "_native")
+
+    seen: set[Path] = set()
     for directory in candidates:
-        if directory.is_dir():
-            for ext in ("fractalpus-native*.exe", "*.exe", "*.dll", "*.so", "*.dylib", "*.pyd"):
-                if any(directory.glob(ext)):
-                    return "available"
+        try:
+            resolved = directory.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        for ext in ("fractalpus-native*.exe", "*.exe", "*.dll", "*.so", "*.dylib", "*.pyd"):
+            if any(resolved.glob(ext)):
+                return "available"
+    if shutil.which("fractalpus-native"):
+        return "available"
     return "python-fallback"
 
 
@@ -81,15 +137,16 @@ def _count_files(directory: Path, pattern: str = "*") -> int:
 def _count_smartscript_files(repo_root: Path) -> int:
     root = Path(repo_root)
     seen: set[Path] = set()
-    ops_ss = root / ".ops" / "smartscripts"
-    if ops_ss.is_dir():
+    ops_packs_dir = root / ".ops" / "smartscripts" / "packs"
+    if ops_packs_dir.is_dir():
         try:
-            for p in ops_ss.rglob("*"):
+            for p in ops_packs_dir.iterdir():
+                if _is_forbidden_path(p):
+                    continue
                 if (
                     p.is_file()
-                    and p.suffix.lower() in {".py", ".sh", ".json"}
-                    and not _is_forbidden_path(p)
-                ):
+                    and p.suffix.lower() in {".py", ".sh", ".json", ".yaml", ".yml"}
+                ) or (p.is_dir() and not p.name.startswith(".")):
                     seen.add(p.resolve())
         except OSError:
             pass
@@ -168,14 +225,7 @@ def collect_runtime_metadata(repo_root: Path) -> dict[str, Any]:
     )
 
     smartscripts_count = _count_smartscript_files(root)
-    skills_dir = root / "skills"
-    ops_skills_dir = root / ".ops" / "skills"
-    skills_count = 0
-    for sdir in (skills_dir, ops_skills_dir):
-        if sdir.is_dir():
-            skills_count += sum(
-                1 for p in sdir.iterdir() if p.is_dir() and not p.name.startswith(".")
-            )
+    skills_count = _count_skills(root)
 
     return {
         "fractalpus_version": _detect_fractalpus_version(root),
@@ -509,7 +559,7 @@ def collect_ops_signals(repo_root: Path, *, depth: str = "standard") -> dict[str
     shifts_count = len(shifts_paths)
 
     result["shifts_count"] = shifts_count
-    result["shift_handoffs_count"] = handoffs_count + shifts_count
+    result["shift_handoffs_count"] = handoffs_count
     if is_deep:
         result["deep_synthesis"] = synthesize_deep_feedback(root, ops_signals=result)
     return result

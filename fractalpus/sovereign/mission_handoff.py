@@ -7,11 +7,11 @@ cross-harness semantic equivalence checks.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-import hashlib
-import json
 from pathlib import Path
 from typing import Any
 
@@ -78,7 +78,7 @@ class ChecksummedMissionHandoff:
     def from_dict(cls, data: Mapping[str, Any]) -> ChecksummedMissionHandoff:
         raw_mission = data.get("mission")
         if not isinstance(raw_mission, Mapping):
-            raise ValueError("ChecksummedMissionHandoff requires a 'mission' mapping")
+            raise TypeError("ChecksummedMissionHandoff requires a 'mission' mapping")
         raw_rev = raw_mission.get("revision")
         revision = (
             int(raw_rev)
@@ -202,16 +202,80 @@ def write_handoff_packet(packet: ChecksummedMissionHandoff, path: Path) -> Path:
     return target
 
 
+def validate_mission_status_contract(
+    mission_data: Mapping[str, Any] | None,
+    *,
+    expected_scope_repo: str | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed validation of a mission status contract.
+
+    Requires:
+      - ``status == "active"``
+      - ``superseded_by is None``
+      - matching ``scope_repo`` when ``expected_scope_repo`` is provided
+    """
+    if not isinstance(mission_data, Mapping):
+        return False, "mission contract missing or not a JSON object"
+    status = str(mission_data.get("status") or "").strip().lower()
+    if status != "active":
+        return False, f"mission status is {status!r}; expected 'active'"
+    superseded_by = mission_data.get("superseded_by")
+    if superseded_by is not None:
+        return (
+            False,
+            f"mission is superseded by {superseded_by!r}; expected superseded_by to be null",
+        )
+    if expected_scope_repo is not None:
+        actual_repo = str(mission_data.get("scope_repo") or "").strip()
+        expected_repo = expected_scope_repo.strip()
+        if not actual_repo:
+            return (
+                False,
+                f"mission missing scope_repo; expected {expected_repo!r}",
+            )
+        if actual_repo.lower() != expected_repo.lower():
+            return (
+                False,
+                f"mission scope_repo mismatch: got {actual_repo!r}, expected {expected_repo!r}",
+            )
+    return True, "ok"
+
+
 def read_and_verify_handoff(
     path: Path,
+    *,
+    expected_scope_repo: str | None = None,
+    require_active_mission: bool = False,
 ) -> tuple[ChecksummedMissionHandoff, bool, str]:
-    """Read a handoff packet from disk and verify its SHA-256 checksum."""
+    """Read a handoff packet from disk, verify its checksum, and optionally enforce mission contract."""
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(raw, Mapping):
-        raise ValueError(f"Handoff file {path} must contain a JSON object")
+        raise TypeError(f"Handoff file {path} must contain a JSON object")
     packet = ChecksummedMissionHandoff.from_dict(raw)
     ok, reason = verify_handoff_checksum(packet)
-    return packet, ok, reason
+    if not ok:
+        return packet, False, reason
+    if require_active_mission or expected_scope_repo is not None:
+        contract: Mapping[str, Any] | None = None
+        embedded = packet.metadata.get("mission_contract")
+        if isinstance(embedded, Mapping):
+            contract = embedded
+        elif packet.mission.mission_path:
+            mission_file = Path(packet.mission.mission_path)
+            if mission_file.is_file():
+                try:
+                    loaded = json.loads(mission_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    return packet, False, f"failed to read mission contract: {exc}"
+                if isinstance(loaded, Mapping):
+                    contract = loaded
+        contract_ok, contract_reason = validate_mission_status_contract(
+            contract,
+            expected_scope_repo=expected_scope_repo,
+        )
+        if not contract_ok:
+            return packet, False, contract_reason
+    return packet, True, "ok"
 
 
 def check_cross_harness_equivalence(
@@ -252,6 +316,7 @@ __all__ = [
     "check_cross_harness_equivalence",
     "compute_handoff_sha256",
     "read_and_verify_handoff",
+    "validate_mission_status_contract",
     "verify_handoff_checksum",
     "write_handoff_packet",
 ]

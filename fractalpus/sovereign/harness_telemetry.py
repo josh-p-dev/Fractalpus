@@ -90,7 +90,11 @@ def _redact_value(value: Any) -> Any:
         return sanitized
     if isinstance(value, (list, tuple)):
         return [_redact_value(item) for item in value]
-    if isinstance(value, (bool, int, float)) or value is None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else 0.0
+    if isinstance(value, int) or value is None:
         return value
     return redact_egress_payload(str(value)).redacted_text
 
@@ -147,7 +151,7 @@ class HarnessTelemetryEvent:
             event_type=str(data["event_type"]),  # type: ignore[arg-type]
             substrate_id=str(data["substrate_id"]),
             timestamp_utc=str(data.get("timestamp_utc") or ""),
-            latency_ms=float(data.get("latency_ms", 0.0)),
+            latency_ms=max(0.0, _coerce_float(data.get("latency_ms", 0.0), 0.0)),
             ok=bool(data.get("ok", False)),
             reason=str(data.get("reason") or ""),
             metadata=meta,
@@ -303,7 +307,7 @@ def normalize_harness_telemetry_payload(
         latency_raw = payload.get("total_blood_latency_ms")
         if latency_raw is None:
             latency_raw = payload.get("latency_ms", 0.0)
-        latency_ms = _coerce_float(latency_raw, 0.0)
+        latency_ms = max(0.0, _coerce_float(latency_raw, 0.0))
         raw_reason = str(payload.get("verdict") or payload.get("reason") or ("PASS" if ok else "FAIL"))
         event_type: HarnessTelemetryEventType = "parity_gate"
         raw_meta: dict[str, Any] = {}
@@ -325,7 +329,7 @@ def normalize_harness_telemetry_payload(
             latency_raw = payload.get("elapsed_ms")
         if latency_raw is None:
             latency_raw = payload.get("latency_ms", 0.0)
-        latency_ms = _coerce_float(latency_raw, 0.0)
+        latency_ms = max(0.0, _coerce_float(latency_raw, 0.0))
         raw_reason = str(payload.get("error") or payload.get("message") or payload.get("reason") or "")
         event_type = _normalize_event_type(payload.get("event") or payload.get("kind"), ok=ok)
         details = payload.get("details")
@@ -347,9 +351,9 @@ def normalize_harness_telemetry_payload(
         else:
             ok = bool(payload.get("ok", True))
         if payload.get("latency_ms") is not None:
-            latency_ms = _coerce_float(payload.get("latency_ms"), 0.0)
+            latency_ms = max(0.0, _coerce_float(payload.get("latency_ms"), 0.0))
         elif payload.get("duration_s") is not None:
-            latency_ms = round(_coerce_float(payload.get("duration_s"), 0.0) * 1000.0, 3)
+            latency_ms = max(0.0, round(_coerce_float(payload.get("duration_s"), 0.0) * 1000.0, 3))
         else:
             latency_ms = 0.0
         raw_reason = str(payload.get("summary") or payload.get("reason") or status_str or "")
@@ -366,7 +370,7 @@ def normalize_harness_telemetry_payload(
     else:
         source_format = "antigravity"
         ok = bool(payload.get("ok", True))
-        latency_ms = _coerce_float(payload.get("latency_ms"), 0.0)
+        latency_ms = max(0.0, _coerce_float(payload.get("latency_ms"), 0.0))
         raw_reason = str(payload.get("reason") or "")
         event_type = _normalize_event_type(payload.get("event_type"), ok=ok)
         raw_meta = dict(payload["metadata"]) if isinstance(payload.get("metadata"), Mapping) else {}
@@ -391,6 +395,7 @@ def normalize_harness_telemetry_payload(
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
+            allow_nan=False,
         ).encode("utf-8")
     ).hexdigest()
 
@@ -435,7 +440,7 @@ class HarnessTelemetryLogger:
             event_type=event.event_type,
             substrate_id=event.substrate_id,
             timestamp_utc=event.timestamp_utc or utc_now_iso(),
-            latency_ms=float(event.latency_ms),
+            latency_ms=max(0.0, _coerce_float(event.latency_ms, 0.0)),
             ok=bool(event.ok),
             reason=redacted_reason,
             metadata=redacted_meta if isinstance(redacted_meta, dict) else {},
@@ -444,7 +449,7 @@ class HarnessTelemetryLogger:
     def record(self, event: HarnessTelemetryEvent) -> HarnessTelemetryEvent:
         """Redact and append a telemetry event to the JSONL log."""
         safe_event = self._sanitize_event(event)
-        line = json.dumps(safe_event.to_dict(), sort_keys=True, ensure_ascii=True)
+        line = json.dumps(safe_event.to_dict(), sort_keys=True, ensure_ascii=True, allow_nan=False)
         with self._lock:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             with self._path.open("a", encoding="utf-8") as fh:

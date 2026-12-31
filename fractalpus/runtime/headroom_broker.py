@@ -28,7 +28,6 @@ from fractalpus.runtime.host_smoothness_governor import (
     DEFAULT_SAMPLE_INTERVAL_SECONDS,
     sample_os_headroom,
 )
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 # ---------------------------------------------------------------------------
 # Default Thresholds & Broker Configuration
@@ -185,6 +184,8 @@ def sample_gpu_headroom(timeout_seconds: float = 2.0) -> GpuHeadroomReading | No
     nvidia_smi = shutil.which("nvidia-smi")
     if not nvidia_smi:
         return None
+
+    from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
     try:
         proc = subprocess.run(

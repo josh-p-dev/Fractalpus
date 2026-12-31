@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import inspect
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,6 +30,7 @@ from fractalpus.runtime.headroom_broker import (
     evaluate_headroom_decision,
     sample_machine_headroom,
 )
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 
 def _make_sample(
@@ -394,3 +397,57 @@ def test_host_governor_cli_broker_and_default_check_regression(
     assert "ram_pct" in check_payload
     assert "source" in check_payload
     assert check_exit == (0 if check_payload["admitted"] else 1)
+
+
+def test_no_circular_import_from_subprocess_utils() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import fractalpus.subprocess_utils; "
+                "import fractalpus.runtime; "
+                "import fractalpus.runtime.headroom_broker; "
+                "import fractalpus.effective_work"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=str(repo_root),
+        **windows_silent_subprocess_kwargs(),
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"
+
+
+def test_runtime_package_lazy_headroom_broker_exports() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    script = (
+        "import sys\n"
+        "import fractalpus.runtime as rt\n"
+        "assert 'fractalpus.runtime.headroom_broker' not in sys.modules, "
+        "'headroom_broker was eagerly imported'\n"
+        "from fractalpus.runtime import ("
+        "CrossProjectHeadroomBroker, HeadroomBroker, sample_machine_headroom"
+        ")\n"
+        "assert 'fractalpus.runtime.headroom_broker' in sys.modules\n"
+        "assert CrossProjectHeadroomBroker is rt.CrossProjectHeadroomBroker\n"
+        "assert HeadroomBroker is rt.HeadroomBroker\n"
+        "assert sample_machine_headroom is rt.sample_machine_headroom\n"
+        "try:\n"
+        "    getattr(rt, 'nonexistent_runtime_attr')\n"
+        "except AttributeError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('Expected AttributeError for unknown attribute')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=str(repo_root),
+        **windows_silent_subprocess_kwargs(),
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"

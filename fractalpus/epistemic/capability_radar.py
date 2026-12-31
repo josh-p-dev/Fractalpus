@@ -113,7 +113,14 @@ class CapabilityBroadcastCard:
     extra_metrics: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "measured_latency_ms", float(self.measured_latency_ms))
+        if not isinstance(self.capability_id, str) or not self.capability_id.strip():
+            raise ValueError("CapabilityBroadcastCard.capability_id must be a non-empty string")
+        latency = float(self.measured_latency_ms)
+        if not math.isfinite(latency) or latency < 0.0:
+            raise ValueError(
+                f"CapabilityBroadcastCard.measured_latency_ms must be finite and >= 0, got {self.measured_latency_ms!r}"
+            )
+        object.__setattr__(self, "measured_latency_ms", latency)
         object.__setattr__(
             self,
             "affected_domains",
@@ -303,6 +310,12 @@ class ConsequenceChainRecord:
     sla_seconds: float = 180.0
 
     def __post_init__(self) -> None:
+        sla = float(self.sla_seconds)
+        if not math.isfinite(sla) or sla <= 0.0:
+            raise ValueError(
+                f"ConsequenceChainRecord.sla_seconds must be finite and > 0, got {self.sla_seconds!r}"
+            )
+        object.__setattr__(self, "sla_seconds", sla)
         # Recompute on replay too, so old contradictory verdicts cannot earn credit.
         published = _chain_timestamp(self.published_utc)
         installed = _chain_timestamp(self.installed_utc)
@@ -420,7 +433,10 @@ class ConsequenceLedger:
 
     def __init__(self, ledger_path: Path, sla_seconds: float = 180.0) -> None:
         self.ledger_path = Path(ledger_path)
-        self.sla_seconds = float(sla_seconds)
+        sla = float(sla_seconds)
+        if not math.isfinite(sla) or sla <= 0.0:
+            raise ValueError(f"ConsequenceLedger.sla_seconds must be finite and > 0, got {sla_seconds!r}")
+        self.sla_seconds = sla
         self._records: list[ConsequenceChainRecord] = []
         self.reload()
 
@@ -433,7 +449,10 @@ class ConsequenceLedger:
                 stripped = line.strip()
                 if not stripped:
                     continue
-                self._records.append(ConsequenceChainRecord.from_dict(json.loads(stripped)))
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, dict):
+                    raise ValueError(f"Expected JSON object in consequence ledger line, got {type(parsed).__name__}")
+                self._records.append(ConsequenceChainRecord.from_dict(parsed))
 
     def record_chain(
         self,
@@ -606,7 +625,10 @@ class CapabilityRadar:
                 stripped = raw_line.strip()
                 if not stripped:
                     continue
-                self._index_card(CapabilityBroadcastCard.from_dict(json.loads(stripped)))
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, dict):
+                    raise ValueError(f"Expected JSON object in radar log line, got {type(parsed).__name__}")
+                self._index_card(CapabilityBroadcastCard.from_dict(parsed))
 
         self._last_mtime_ns = st.st_mtime_ns
         self._last_size = st.st_size
@@ -657,12 +679,15 @@ class CapabilityRadar:
 
         Returns ``(pings, elapsed_ms)``. Unrelated lanes receive ``[]``.
         """
+        ttl = float(ping_ttl_seconds)
+        if not math.isfinite(ttl) or ttl <= 0.0:
+            raise ValueError(f"ping_ttl_seconds must be finite and > 0, got {ping_ttl_seconds!r}")
         t0 = time.perf_counter()
         self._sync()
 
         ref_dt = parse_utc(now_utc if now_utc is not None else utc_now_iso())
         emitted_iso = ref_dt.isoformat().replace("+00:00", "Z")
-        expiry_iso = (ref_dt + timedelta(seconds=ping_ttl_seconds)).isoformat().replace(
+        expiry_iso = (ref_dt + timedelta(seconds=ttl)).isoformat().replace(
             "+00:00", "Z"
         )
 

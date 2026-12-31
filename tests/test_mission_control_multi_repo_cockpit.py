@@ -212,3 +212,110 @@ def test_cockpit_server_multi_repo_endpoint(tmp_path: Path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_lag_metrics_and_malformed_heartbeat_timestamps(tmp_path: Path) -> None:
+    fresh = tmp_path / "fresh-lag"
+    stale = tmp_path / "stale-lag"
+    bad_ts = tmp_path / "bad-ts"
+
+    _write_json(
+        fresh / ".ops" / "autopilot_daemon.json",
+        {
+            "status": "healthy",
+            "tick_count": 10,
+            "tick_latency_ms": 12.5,
+            "last_tick_utc": "2020-01-01T00:00:00Z",
+        },
+    )
+    _write_json(
+        stale / ".ops" / "autopilot_daemon.json",
+        {
+            "status": "healthy",
+            "tick_count": 20,
+            "tick_latency_ms": 250.0,
+            "last_tick_utc": "2025-01-01T00:00:00+00:00",
+        },
+    )
+    _write_json(
+        bad_ts / ".ops" / "autopilot_daemon.json",
+        {
+            "status": "healthy",
+            "tick_count": 5,
+            "last_tick_utc": "not-a-timestamp",
+        },
+    )
+
+    snapshot = collect_multi_repo_cockpit([fresh, stale, bad_ts])
+    by_name = {repo["repo_name"]: repo for repo in snapshot["repos"]}
+
+    assert by_name["fresh-lag"]["last_tick_age_s"] is not None
+    assert by_name["fresh-lag"]["last_tick_age_s"] > 0
+    assert by_name["stale-lag"]["last_tick_age_s"] is not None
+    assert by_name["fresh-lag"]["last_tick_age_s"] > by_name["stale-lag"]["last_tick_age_s"]
+    assert by_name["bad-ts"]["last_tick_age_s"] is None
+
+    totals = snapshot["totals"]
+    assert totals["max_tick_latency_ms"] == 250.0
+    assert totals["max_tick_age_s"] == by_name["fresh-lag"]["last_tick_age_s"]
+
+
+def test_organs_health_degraded_and_sanitization_strips_paths_and_lane_tags(tmp_path: Path) -> None:
+    repo = tmp_path / "sanitized-app"
+    shift_uuid = "11111111-aaaa-bbbb-cccc-222222222222"
+    win_prefix = "C:" + "\\Users\\example\\secret.json"
+    posix_prefix = "/home/" + "alice/project/state.json"
+    tilde_prefix = "~/private/" + "token.txt"
+
+    _write_json(
+        repo / ".ops" / "organs_health.json",
+        {
+            "ghost_hands": {
+                "status": "degraded",
+                "reason": (
+                    f"[L2 builder] cid={shift_uuid} failed reading "
+                    f"{win_prefix} {posix_prefix} {tilde_prefix}"
+                ),
+            }
+        },
+    )
+
+    snapshot = collect_multi_repo_cockpit([repo])
+    repo_entry = snapshot["repos"][0]
+    assert repo_entry["status"] == "degraded"
+    assert len(repo_entry["degraded_organ_alerts"]) == 1
+
+    plain = render_multi_repo_cockpit_plain(snapshot)
+    assert "ghost_hands" in plain
+    assert _UUID_PATTERN.search(plain) is None
+    assert "cid=" not in plain.lower()
+    assert "[L2" not in plain
+    assert win_prefix not in plain
+    assert posix_prefix not in plain
+    assert tilde_prefix not in plain
+
+
+def test_unreachable_repo_oserror_does_not_stall_sibling_repos(
+    tmp_path: Path, monkeypatch
+) -> None:
+    healthy = tmp_path / "healthy-sibling"
+    unreachable = tmp_path / "unreachable-mount"
+    _build_healthy_repo(healthy, "33333333-4444-5555-6666-777777777777")
+
+    orig_is_dir = Path.is_dir
+
+    def _flaky_is_dir(self: Path) -> bool:
+        if self.name == "unreachable-mount":
+            raise OSError("permission denied")
+        return orig_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", _flaky_is_dir)
+
+    snapshot = collect_multi_repo_cockpit([healthy, unreachable])
+    assert snapshot["totals"]["enrolled_repos"] == 2
+    assert snapshot["totals"]["healthy_repos"] == 1
+    assert snapshot["totals"]["degraded_repos"] == 1
+    by_name = {repo["repo_name"]: repo for repo in snapshot["repos"]}
+    assert by_name["healthy-sibling"]["status"] == "healthy"
+    assert by_name["unreachable-mount"]["exists"] is False
+    assert by_name["unreachable-mount"]["status"] == "degraded"

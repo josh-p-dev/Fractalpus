@@ -6,6 +6,7 @@ import json
 import math  # noqa: F401
 import os
 import pathlib
+import random
 import re
 import threading
 import time
@@ -80,6 +81,45 @@ def _atomic_write_json(path: pathlib.Path, obj: Any) -> None:
     _shared_dep("org_bus_supervisor")._atomic_write_json(path, obj)
 
 
+def lock_path_for(target: pathlib.Path | str) -> pathlib.Path:
+    """Return the canonical idempotent lock file path for ``target``.
+
+    Strips trailing ``.lock`` suffixes so calling
+    ``lock_path_for(lock_path_for(p)) == lock_path_for(p)`` and callers never
+    create ``*.lock.lock`` double-locks.
+    """
+    resolved = pathlib.Path(target).resolve()
+    name = resolved.name
+    while name.endswith(".lock"):
+        name = name[: -len(".lock")]
+    if not name:
+        name = "state"
+    stem = name if name.startswith(".") else f".{name}"
+    return resolved.parent / f"{stem}.lock"
+
+
+def replace_with_retry(
+    src: pathlib.Path | str,
+    dst: pathlib.Path | str,
+    *,
+    max_attempts: int = 8,
+    base_delay_s: float = 0.01,
+) -> None:
+    """Atomically replace ``dst`` with ``src``, retrying transient Windows sharing errors."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            retryable = isinstance(exc, PermissionError) or winerror in (5, 32)
+            if not retryable or attempt + 1 >= attempts:
+                raise
+            delay = base_delay_s * (2 ** min(attempt, 5)) + random.uniform(0.0, base_delay_s)
+            time.sleep(delay)
+
+
 def _get_manifest_thread_lock(lock_path: pathlib.Path) -> threading.Lock:
     key = os.path.normcase(os.path.abspath(str(lock_path)))
     with _MANIFEST_THREAD_LOCKS_GUARD:
@@ -100,7 +140,7 @@ def _manifest_file_lock(
     """Cross-process + intra-process exclusive advisory lock for manifest RMW writes."""
     resolved = pathlib.Path(manifest_path).resolve()
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = resolved.parent / f".{resolved.name}.lock"
+    lock_path = lock_path_for(resolved)
     tlock = _get_manifest_thread_lock(lock_path)
     deadline = time.monotonic() + max(0.05, float(timeout))
     with tlock, lock_path.open("a+b") as fh:

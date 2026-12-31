@@ -87,7 +87,7 @@ def publish_cs_endpoint(
                 _PUBLISHED_ENDPOINT_CACHE[cache_key] = (addr, csrf, time.monotonic())
             return False
         ep_path.parent.mkdir(parents=True, exist_ok=True)
-        with _manifest_file_lock(ep_path.with_suffix(".lock")):
+        with _manifest_file_lock(ep_path):
             check_mono = time.monotonic()
             with _PUBLISHED_CACHE_LOCK:
                 cached = _PUBLISHED_ENDPOINT_CACHE.get(cache_key)

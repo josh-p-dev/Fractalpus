@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.ghost_hands.readiness_probe import probe_cpu_load
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
@@ -288,17 +289,15 @@ def probe_browser_headroom(per_browser_ram_mb: float = 256.0) -> HeadroomSnapsho
         if win_mem is not None:
             free_ram_mb, total_ram_mb = win_mem
             source = "windows_global_memory_status_ex"
+            load_1m, _load_source = probe_cpu_load()
+            cpu_load_pct = round((load_1m / cpu_count) * 100.0, 2)
         else:
             linux_mem = _probe_proc_meminfo()
             if linux_mem is not None:
                 free_ram_mb, total_ram_mb = linux_mem
                 source = "linux_proc_meminfo"
-                if hasattr(os, "getloadavg"):
-                    try:
-                        load_1m = os.getloadavg()[0]
-                        cpu_load_pct = round((load_1m / cpu_count) * 100.0, 2)
-                    except OSError:
-                        cpu_load_pct = 0.0
+                load_1m, _load_source = probe_cpu_load()
+                cpu_load_pct = round((load_1m / cpu_count) * 100.0, 2)
 
     if free_ram_mb is None or total_ram_mb is None:
         free_ram_mb = 2048.0

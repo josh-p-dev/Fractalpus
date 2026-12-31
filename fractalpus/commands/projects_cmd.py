@@ -362,11 +362,30 @@ def _cmd_transfer_swarm(args: argparse.Namespace) -> int:
     return _emit_result(result, as_json=bool(getattr(args, "json", False)), human_formatter=_format_transfer_human)
 
 
+def _cmd_health(args: argparse.Namespace) -> int:
+    from fractalpus.projects.multi_repo_health_snapshot import (
+        collect_multi_repo_health_snapshot,
+        format_multi_repo_health_snapshot,
+    )
+
+    result = collect_multi_repo_health_snapshot(
+        workspace_paths=args.repos or None,
+        expected_version=args.expected_version,
+        stale_lock_age_seconds=args.stale_lock_age,
+        include_discovered=bool(args.discover),
+    )
+    return _emit_result(
+        result,
+        as_json=bool(getattr(args, "json", False)),
+        human_formatter=format_multi_repo_health_snapshot,
+    )
+
+
 def cmd_projects(args: argparse.Namespace) -> int:
     sub_func = getattr(args, "projects_func", None)
     if callable(sub_func):
         return int(sub_func(args))
-    print("Usage: fractalpus projects {discover,bootstrap,launch,transfer-swarm,mailbox} ...")
+    print("Usage: fractalpus projects {discover,bootstrap,launch,transfer-swarm,mailbox,health} ...")
     return 1
 
 
@@ -491,6 +510,37 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
     _add_key_args(p_mb_verify)
     p_mb_verify.add_argument("--json", action="store_true", help="Output JSON.")
     p_mb_verify.set_defaults(func=cmd_projects, projects_func=_cmd_mailbox, mailbox_func=_cmd_mailbox_verify)
+
+    p_health = proj_sub.add_parser(
+        "health",
+        help="Collect a read-only multi-repo workspace health snapshot.",
+    )
+    p_health.add_argument(
+        "--repo",
+        "--repos",
+        action="append",
+        default=[],
+        dest="repos",
+        help="Workspace repository path to inspect (repeatable).",
+    )
+    p_health.add_argument(
+        "--expected-version",
+        default=None,
+        help="Expected fractalpus plugin/wheel version for skew detection.",
+    )
+    p_health.add_argument(
+        "--stale-lock-age",
+        type=float,
+        default=900.0,
+        help="Age threshold in seconds for flagging stale lockfiles (default: 900.0).",
+    )
+    p_health.add_argument(
+        "--discover",
+        action="store_true",
+        help="Include workspaces discovered via ConversationService.",
+    )
+    p_health.add_argument("--json", action="store_true", help="Output JSON.")
+    p_health.set_defaults(func=cmd_projects, projects_func=_cmd_health)
 
     return p_projects
 

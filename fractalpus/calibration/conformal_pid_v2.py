@@ -598,7 +598,13 @@ class ConformalPIDController:
         i_term = cfg.k_i * self._r_i(cfg, new_integral)
         d_term = cfg.k_d * d_err
 
-        q_after = _clip(q_before + p_term + i_term + d_term, cfg.q_min, cfg.q_max)
+        raw_q_after = q_before + p_term + i_term + d_term
+        if not math.isfinite(raw_q_after):
+            raise ValueError(
+                f"PID quantile update produced non-finite value {raw_q_after!r} "
+                f"(q_before={q_before!r}, p={p_term!r}, i={i_term!r}, d={d_term!r})"
+            )
+        q_after = _clip(raw_q_after, cfg.q_min, cfg.q_max)
 
         state.q = q_after
         state.integral_err = new_integral
@@ -676,7 +682,13 @@ class ConformalPIDController:
             return None
         q = state.q if threshold is None else _validate_finite(threshold, "threshold")
         loss_sum = sum(loss for score, loss in state.history if score > q)
-        return (loss_sum + cfg.max_loss) / ((n + 1) * cfg.max_loss)
+        bound = (loss_sum + cfg.max_loss) / ((n + 1) * cfg.max_loss)
+        if not math.isfinite(bound):
+            raise ValueError(
+                f"CRC empirical risk bound is non-finite: {bound!r} "
+                f"(loss_sum={loss_sum!r}, n={n}, max_loss={cfg.max_loss!r})"
+            )
+        return bound
 
     def crc_threshold_for(self, risk_tier: str) -> float | None:
         """Return smallest threshold in ``[q_min, q_max]`` achieving CRC bound <= alpha_target, else None."""

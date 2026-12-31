@@ -269,54 +269,104 @@ def _extract_python_symbols(source: str) -> list[str]:
     return symbols
 
 
-def _is_git_repo(repo_root: Path) -> bool:
+def _resolve_timeout_seconds(
+    explicit: float | None,
+    env_var: str,
+    default: float,
+) -> float:
+    """Resolve a positive timeout in seconds from caller arg, env var, or default."""
+    if explicit is not None:
+        val = float(explicit)
+        if val <= 0:
+            raise ValueError(f"timeout_seconds must be positive, got {explicit!r}")
+        return val
+    raw_env = os.environ.get(env_var, "").strip()
+    if raw_env:
+        try:
+            val = float(raw_env)
+        except ValueError as exc:
+            raise ValueError(f"{env_var} must be a positive float, got {raw_env!r}") from exc
+        if val <= 0:
+            raise ValueError(f"{env_var} must be a positive float, got {raw_env!r}")
+        return val
+    return float(default)
+
+
+def _is_git_repo(repo_root: Path, *, timeout_seconds: float | None = None) -> bool:
     """Return True if repo_root is inside a git worktree."""
+    eff_timeout = _resolve_timeout_seconds(
+        timeout_seconds,
+        "FRACTALPUS_PLAN_COUNCIL_GIT_TIMEOUT_SECONDS",
+        5.0,
+    )
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "--is-inside-work-tree"],
             capture_output=True,
             text=True,
             check=False,
-            timeout=5,
+            timeout=eff_timeout,
             **windows_silent_subprocess_kwargs(),
         )
         return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
-def _has_git_commit(repo_root: Path, base_sha: str | None) -> bool:
+def _has_git_commit(
+    repo_root: Path,
+    base_sha: str | None,
+    *,
+    timeout_seconds: float | None = None,
+) -> bool:
     """Return True if base_sha resolves to a real commit object in repo_root."""
     if not base_sha or not re.fullmatch(r"[0-9a-fA-F]{7,64}", base_sha.strip()):
         return False
+    eff_timeout = _resolve_timeout_seconds(
+        timeout_seconds,
+        "FRACTALPUS_PLAN_COUNCIL_GIT_TIMEOUT_SECONDS",
+        5.0,
+    )
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_root), "cat-file", "-e", f"{base_sha.strip()}^{{commit}}"],
             capture_output=True,
             check=False,
-            timeout=5,
+            timeout=eff_timeout,
             **windows_silent_subprocess_kwargs(),
         )
         return proc.returncode == 0
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
-def _read_grounding_bytes(repo_root: Path, rel_posix: str, resolved: Path, base_sha: str | None) -> bytes | None:
+def _read_grounding_bytes(
+    repo_root: Path,
+    rel_posix: str,
+    resolved: Path,
+    base_sha: str | None,
+    *,
+    timeout_seconds: float | None = None,
+) -> bytes | None:
     """Read file bytes at base_sha when available in git, falling back to working tree."""
     if base_sha:
+        eff_timeout = _resolve_timeout_seconds(
+            timeout_seconds,
+            "FRACTALPUS_PLAN_COUNCIL_GIT_TIMEOUT_SECONDS",
+            10.0,
+        )
         try:
             proc = subprocess.run(
                 ["git", "-C", str(repo_root), "show", f"{base_sha}:./{rel_posix}"],
                 capture_output=True,
                 check=False,
-                timeout=10,
+                timeout=eff_timeout,
                 **windows_silent_subprocess_kwargs(),
             )
             if proc.returncode == 0:
                 return proc.stdout
             return None
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             return None
     try:
         return resolved.read_bytes()
@@ -661,10 +711,16 @@ class PlannerCouncilEngine:
         openrouter_client: OpenRouterClient | None = None,
         model: str | None = None,
         allow_live_clients: str | bool = "auto",
+        llm_timeout_seconds: float | None = None,
+        astra_timeout_seconds: float | None = None,
+        git_timeout_seconds: float | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.model = model or _resolve_default_model()
         self.allow_live_clients = allow_live_clients
+        self.llm_timeout_seconds = llm_timeout_seconds
+        self.astra_timeout_seconds = astra_timeout_seconds
+        self.git_timeout_seconds = git_timeout_seconds
         self._llm_runner = llm_runner
         self._astra_runner = astra_runner
         self._openrouter_client = openrouter_client
@@ -672,10 +728,16 @@ class PlannerCouncilEngine:
     def _default_llm_runner(self, seat: str, system_prompt: str, user_prompt: str) -> dict[str, Any]:
         if self.allow_live_clients is False:
             raise RuntimeError(f"live_llm_disabled_for_seat:{seat}")
+        llm_timeout = _resolve_timeout_seconds(
+            self.llm_timeout_seconds,
+            "FRACTALPUS_PLAN_COUNCIL_LLM_TIMEOUT_SECONDS",
+            120.0,
+        )
         client = self._openrouter_client or OpenRouterClient(
             daily_budget_usd=None,
             auto_provider_routing=True,
             fail_open=True,
+            timeout_s=llm_timeout,
         )
         messages = [
             {"role": "system", "content": system_prompt},
@@ -710,6 +772,11 @@ class PlannerCouncilEngine:
                     f"invoke_astra_portable.py not found in package root or {self.repo_root / 'scripts'}"
                 ],
             }
+        astra_timeout = _resolve_timeout_seconds(
+            self.astra_timeout_seconds,
+            "FRACTALPUS_PLAN_COUNCIL_ASTRA_TIMEOUT_SECONDS",
+            120.0,
+        )
         prompt = (
             "Red-team this proposed PlanContractV1 covering core/hooks/bus/security rails. "
             "Identify P0 flaws, scope-laundering vectors, or bypass paths. "
@@ -718,8 +785,7 @@ class PlannerCouncilEngine:
         )
         with tempfile.TemporaryDirectory(prefix="plan_council_astra_") as tmp_dir:
             out_path = Path(tmp_dir) / "astra_redteam.json"
-            proc = subprocess.run(
-                [
+            astra_cmd = [
                     sys.executable,
                     "-B",
                     str(script_path),
@@ -731,14 +797,21 @@ class PlannerCouncilEngine:
                     prompt,
                     "--output",
                     str(out_path),
-                ],
-                cwd=str(self.repo_root),
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=300,
-                **windows_silent_subprocess_kwargs(),
-            )
+            ]
+            try:
+                proc = subprocess.run(
+                    astra_cmd,
+                    cwd=str(self.repo_root),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=astra_timeout,
+                    **windows_silent_subprocess_kwargs(),
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError(
+                    f"astra_redteam_timeout:timeout_seconds={astra_timeout}"
+                ) from exc
             if proc.returncode != 0 or not out_path.is_file():
                 err_detail = proc.stderr.strip()[:240]
                 if not err_detail and proc.stdout.strip():

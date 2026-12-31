@@ -11,6 +11,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import math
 import os
 import random
 import shlex
@@ -58,6 +59,25 @@ STALE_LOCK_STATUSES: frozenset[str] = frozenset(
         "pid_reused_repo_mismatch",
     }
 )
+
+
+def _require_finite_float(
+    value: Any,
+    name: str,
+    *,
+    minimum: float | None = None,
+) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, not bool")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if minimum is not None and num < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {num!r}")
+    return num
 
 
 def utc_iso(ts: float | None = None) -> str:
@@ -132,18 +152,16 @@ class CrashRestartPolicy:
     create_time_tolerance_sec: float = DEFAULT_CREATE_TIME_TOLERANCE_SEC
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "base_backoff_sec", max(0.0, float(self.base_backoff_sec)))
-        object.__setattr__(
-            self,
-            "max_backoff_sec",
-            max(float(self.base_backoff_sec), float(self.max_backoff_sec)),
+        base = _require_finite_float(self.base_backoff_sec, "base_backoff_sec", minimum=0.0)
+        max_b = _require_finite_float(self.max_backoff_sec, "max_backoff_sec", minimum=0.0)
+        mult = _require_finite_float(self.backoff_multiplier, "backoff_multiplier", minimum=1.0)
+        tol = _require_finite_float(
+            self.create_time_tolerance_sec, "create_time_tolerance_sec", minimum=0.0
         )
-        object.__setattr__(self, "backoff_multiplier", max(1.0, float(self.backoff_multiplier)))
-        object.__setattr__(
-            self,
-            "create_time_tolerance_sec",
-            max(0.0, float(self.create_time_tolerance_sec)),
-        )
+        object.__setattr__(self, "base_backoff_sec", base)
+        object.__setattr__(self, "max_backoff_sec", max(base, max_b))
+        object.__setattr__(self, "backoff_multiplier", mult)
+        object.__setattr__(self, "create_time_tolerance_sec", tol)
 
     def backoff_for_attempt(self, consecutive_restarts: int) -> float:
         """Compute bounded backoff: ``min(max, base * multiplier**(attempt - 1))``."""
@@ -341,6 +359,8 @@ def atomic_write_lockfile(
     ``EBUSY`` errors on ``os.replace`` with bounded exponential backoff and jitter,
     falling back to direct truncate-and-write if all retries are exhausted.
     """
+    clean_base_delay = _require_finite_float(base_delay_sec, "base_delay_sec", minimum=0.0)
+    clean_max_delay = _require_finite_float(max_delay_sec, "max_delay_sec", minimum=0.0)
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
@@ -367,7 +387,7 @@ def atomic_write_lockfile(
                 if not _is_transient_lock_error(exc):
                     raise
                 if attempt < max_retries:
-                    delay = min(max_delay_sec, base_delay_sec * (2**attempt)) * random.uniform(
+                    delay = min(clean_max_delay, clean_base_delay * (2**attempt)) * random.uniform(
                         0.75, 1.25
                     )
                     sleeper(delay)
@@ -654,9 +674,10 @@ def interprocess_file_lock(
     Uses ``msvcrt.locking`` on Windows and ``fcntl.flock`` on POSIX. Never
     unlinks the mutex file on exit so concurrent waiters share the same inode.
     """
+    clean_timeout = _require_finite_float(timeout_sec, "timeout_sec", minimum=0.0)
     path = Path(lock_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    deadline = time.monotonic() + clean_timeout
 
     with path.open("a+b") as fh:
         fd = fh.fileno()
@@ -725,6 +746,9 @@ def verify_process_ownership(
     Returns ``(True, "verified")`` on match, or ``(False, reason)`` when
     identity cannot be verified or contradicts lock/repo expectations.
     """
+    clean_tol = _require_finite_float(
+        create_time_tolerance_sec, "create_time_tolerance_sec", minimum=0.0
+    )
     id_fn = identity_fn or get_process_identity
     live_identity = id_fn(pid)
     if live_identity is None:
@@ -736,10 +760,11 @@ def verify_process_ownership(
     if isinstance(lock_create_time, (int, float)) and not isinstance(lock_create_time, bool):
         if live_identity.create_time is None:
             return (False, "ownership_unknown")
-        if (
-            abs(float(live_identity.create_time) - float(lock_create_time))
-            > float(create_time_tolerance_sec)
+        if not math.isfinite(float(lock_create_time)) or not math.isfinite(
+            float(live_identity.create_time)
         ):
+            return (False, "ownership_unknown")
+        if abs(float(live_identity.create_time) - float(lock_create_time)) > clean_tol:
             return (False, "pid_reused_create_time_mismatch")
 
     exp_repo = _normalize_repo_dir(expected_repo_dir) if expected_repo_dir is not None else ""
@@ -791,6 +816,9 @@ def inspect_pid_lock(
     Safety invariant: never kills any process and never marks an active daemon
     stale unless liveness or process identity clearly contradicts the lockfile.
     """
+    clean_tol = _require_finite_float(
+        create_time_tolerance_sec, "create_time_tolerance_sec", minimum=0.0
+    )
     path = Path(pid_path)
     alive_fn = pid_alive_fn or is_pid_alive
     id_fn = identity_fn or get_process_identity
@@ -857,8 +885,11 @@ def inspect_pid_lock(
         and not isinstance(lock_create_time, bool)
         and live_identity is not None
         and live_identity.create_time is not None
-        and abs(float(live_identity.create_time) - float(lock_create_time))
-        > float(create_time_tolerance_sec)
+        and (
+            not math.isfinite(float(lock_create_time))
+            or not math.isfinite(float(live_identity.create_time))
+            or abs(float(live_identity.create_time) - float(lock_create_time)) > clean_tol
+        )
     ):
         return PIDLockInspection(
             status="pid_reused_create_time_mismatch",
@@ -1034,7 +1065,7 @@ class SupervisorSelfHealer:
     ) -> dict[str, Any]:
         """Verify lock health, reclaim stale locks atomically, and restart with bounded backoff."""
         path = Path(pid_path)
-        now = float(self._clock())
+        now = _require_finite_float(self._clock(), "clock()")
         reclaim = reclaim_stale_lockfile(
             path,
             expected_markers=expected_markers,

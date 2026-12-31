@@ -919,7 +919,7 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                             key = _sniper_edit_tracking_key(raw_t, ws_root, payload) or norm_target
                             if key not in edited_files:
                                 edited_files.append(key)
-                        if len(edited_files) > sniper_max_files:
+                        if sniper_max_files is not None and len(edited_files) > sniper_max_files:
                             return False, (
                                 f"HARD BLOCK: Sniper L1 edit cap exceeded ({len(edited_files)} > {sniper_max_files} files). "
                                 "Delegate via `fractalpus bus launch-one --level L2`."
@@ -981,7 +981,7 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                         key = _sniper_edit_tracking_key(raw_t, ws_root, payload) or norm_target
                         if key not in edited_files:
                             edited_files.append(key)
-                    if len(edited_files) > sniper_max_files:
+                    if sniper_max_files is not None and len(edited_files) > sniper_max_files:
                         return False, (
                             f"HARD BLOCK: Sniper L2 edit cap exceeded ({len(edited_files)} > {sniper_max_files} files). "
                             "Delegate via `fractalpus bus launch-one --level L3`."
@@ -1039,7 +1039,7 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
             if (
                 allowed_sniper_globs
                 and product_targets
-                and len(product_targets) <= sniper_max_files
+                and (sniper_max_files is None or len(product_targets) <= sniper_max_files)
                 and all(
                     _is_target_in_declared_sniper_files(
                         raw_target,
@@ -1086,6 +1086,64 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
             _modify_l2_state(payload, _inc_l3_sub)
         elif is_direct_edit and extracted_targets:
             allowed_globs = list(topo.get("allowed_coordinator_edit_globs") or [])
+            l3_is_sniper, l3_sniper_files = _resolve_sniper_context(payload, ws_root)
+            if l3_is_sniper:
+                l3_sniper_target_pairs: list[tuple[str, str]] = []
+                for target in extracted_targets:
+                    if is_allowed_coordinator_path(target, allowed_globs, ws_root):
+                        continue
+                    if _is_sniper_closeout_artifact(target, ws_root, payload):
+                        continue
+                    cands = _candidate_paths(target, ws_root)
+                    norm_target = cands[0] if cands else _strip_extended_length_prefix(target).strip()
+                    if norm_target:
+                        l3_sniper_target_pairs.append((target, norm_target))
+                if not l3_sniper_target_pairs:
+                    return _allow_response(harness)
+                card = _resolve_shift_card_dict(payload, ws_root)
+                raw_globs = payload.get("owned_globs")
+                if not isinstance(raw_globs, list) and isinstance(card, dict):
+                    raw_globs = card.get("owned_globs")
+                declared_scope: list[str] = list(l3_sniper_files)
+                for g in raw_globs or []:
+                    if isinstance(g, str) and g.strip() and g.strip() not in declared_scope:
+                        declared_scope.append(g.strip())
+                if not declared_scope:
+                    return _deny_response(
+                        f"HARD BLOCK: Direct L3 sniper edit '{l3_sniper_target_pairs[0][1]}' denied "
+                        "(missing/empty declared sniper_files/owned_globs).",
+                        harness,
+                    )
+                for raw_target, norm_target in l3_sniper_target_pairs:
+                    if not _is_target_in_declared_sniper_files(
+                        raw_target,
+                        declared_scope,
+                        ws_root,
+                        payload=payload,
+                        allow_globs=True,
+                    ):
+                        return _deny_response(
+                            f"HARD BLOCK: Direct L3 sniper edit '{norm_target}' is outside declared "
+                            "sniper_files/owned_globs.",
+                            harness,
+                        )
+
+                def _track_l3_sniper_edit(st: dict[str, Any]) -> tuple[bool, None]:
+                    edited_files = [
+                        _sniper_edit_tracking_key(str(f), ws_root, payload)
+                        for f in (st.get("edited_files") or [])
+                        if f
+                    ]
+                    for raw_t, norm_target in l3_sniper_target_pairs:
+                        key = _sniper_edit_tracking_key(raw_t, ws_root, payload) or norm_target
+                        if key not in edited_files:
+                            edited_files.append(key)
+                    st["edited_files"] = edited_files
+                    return True, None
+
+                _modify_l2_state(payload, _track_l3_sniper_edit)
+                return _allow_response(harness)
+
             l3_product_targets: list[str] = []
             for target in extracted_targets:
                 if is_allowed_coordinator_path(target, allowed_globs, ws_root):
@@ -1189,7 +1247,7 @@ def check_edits_swarm_and_l2_delegation(ctx: GuardContext) -> dict[str, Any] | N
                             bucket = _classify_concern_bucket(key)
                             if bucket and bucket not in concern_buckets:
                                 concern_buckets.append(bucket)
-                        if len(edited_files) > effective_cap:
+                        if effective_cap is not None and len(edited_files) > effective_cap:
                             return False, (
                                 f"HARD BLOCK: Sniper L2 edit cap exceeded ({len(edited_files)} > {effective_cap} files). "
                                 "Delegate via `fractalpus bus launch-one --level L3`."

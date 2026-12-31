@@ -101,12 +101,17 @@ def validate_manifest_snapshot_candidates(
                 ) from exc
         cand_entry["status"] = "reserving"
         if not str(cand_entry.get("level") or "").strip():
-            inf_lvl, _ = ob._infer_level_and_role(
-                slot=str(cand_entry.get("slot") or ""),
-                tags=list(cand_entry.get("tags") or []),
-                title=str(cand_entry.get("title") or ""),
-            )
-            cand_entry["level"] = ob._format_level_display(ob.normalize_bus_level(inf_lvl))
+            if cand_entry.get("sniper"):
+                cand_entry["level"] = "L3"
+            else:
+                inf_lvl, _ = ob._infer_level_and_role(
+                    slot=str(cand_entry.get("slot") or ""),
+                    tags=list(cand_entry.get("tags") or []),
+                    title=str(cand_entry.get("title") or ""),
+                )
+                cand_entry["level"] = ob._format_level_display(ob.normalize_bus_level(inf_lvl))
+        if cand_entry.get("sniper") and not str(cand_entry.get("role") or "").strip():
+            cand_entry["role"] = "builder"
         if not str(cand_entry.get("parent_conversation_id") or cand_entry.get("parent_cid") or "").strip():
             snap_pcid = str(
                 cli_parent_cid
@@ -198,10 +203,10 @@ def prepare_manifest_lanes_outside_lock(
             sfiles = ob.validate_sniper_scope(list(entry.get("sniper_files") or []))
             entry["sniper_files"] = sfiles
             entry["owned_globs"] = list(dict.fromkeys(list(entry.get("owned_globs") or []) + sfiles))
-            if not entry.get("level"):
-                norm_bus_lvl = "l2"
-                pcp_level = "L2"
-            if not entry.get("role"):
+            if not str(entry.get("level") or "").strip():
+                norm_bus_lvl = "l3"
+                pcp_level = "L3"
+            if not str(entry.get("role") or "").strip():
                 pcp_role = "builder"
         elif entry.get("owned_globs"):
             try:

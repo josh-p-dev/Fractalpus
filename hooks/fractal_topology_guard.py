@@ -268,6 +268,17 @@ def _resolve_effective_caller_level(payload: dict[str, Any], ws_root: Path | Non
     return "L0"
 
 
+def _parse_optional_positive_int(raw: Any) -> int | None:
+    """Parse an optional positive int cap; ``None``, ``bool``, non-numeric, or ``<= 0`` means unlimited."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
 def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Route `PreToolUse` and `PreInvocation` hook payloads through registered guard cells."""
     ws_root = _resolve_workspace_root(payload)
@@ -282,7 +293,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     fanout_law = topo.get("fanout_law") or {}
     law_val = str(fanout_law.get(level, "")).strip().lower()
     l2_mode = str(topo.get("l2_enforce_mode", "nudge")).lower()
-    sniper_max_files = int(topo.get("sniper_max_files", 10))
+    sniper_max_files = _parse_optional_positive_int(topo.get("sniper_max_files", None))
 
     if tool_name is not None:
         if not tool_name:

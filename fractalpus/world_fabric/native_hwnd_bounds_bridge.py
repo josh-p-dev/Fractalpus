@@ -76,10 +76,17 @@ def _normalize_payload(payload: dict[str, Any]) -> dict[str, int]:
     }
 
 
-def _fail_safe_error(code: str, *, backend: str = "stdlib_fallback") -> dict[str, Any]:
+def _fail_safe_error(
+    code: str,
+    *,
+    backend: str = "stdlib_fallback",
+    fallback_reason: str | None = None,
+) -> dict[str, Any]:
     return {
         "ok": False,
         "backend": backend,
+        "read_only": True,
+        "fallback_reason": fallback_reason,
         "error": code,
     }
 
@@ -184,6 +191,29 @@ def canonicalize_hwnd_bounds_stdlib(
 
     if is_offscreen:
         flags.append("OFFSCREEN")
+    raw_cache_epoch = payload.get("cache_epoch")
+    raw_frame_epoch = payload.get("frame_epoch")
+    is_stale_epoch = False
+    if raw_cache_epoch is not None or raw_frame_epoch is not None:
+        try:
+            cache_epoch = int(raw_cache_epoch) if raw_cache_epoch is not None else None
+            frame_epoch = int(raw_frame_epoch) if raw_frame_epoch is not None else None
+        except (TypeError, ValueError):
+            return _fail_safe_error("MALFORMED_INPUT")
+        if (cache_epoch is not None and cache_epoch < 0) or (
+            frame_epoch is not None and frame_epoch < 0
+        ):
+            flags.append("INVALID_EPOCH")
+            is_stale_epoch = True
+        elif cache_epoch is None or frame_epoch is None:
+            flags.append("EPOCH_MISMATCH")
+            is_stale_epoch = True
+        elif cache_epoch > frame_epoch:
+            flags.append("OUT_OF_ORDER_EPOCH")
+            is_stale_epoch = True
+        elif cache_epoch < frame_epoch:
+            flags.append("STALE_EPOCH")
+            is_stale_epoch = True
     if not flags:
         flags.append("OK")
 
@@ -193,6 +223,8 @@ def canonicalize_hwnd_bounds_stdlib(
     return {
         "ok": True,
         "backend": "stdlib_fallback",
+        "read_only": True,
+        "fallback_reason": None,
         "dpi": eff_dpi,
         "dpi_scale_pct": dpi_scale_pct,
         "physical_left": inp["left"],
@@ -221,8 +253,15 @@ def canonicalize_hwnd_bounds_stdlib(
         "is_minimized": is_minimized,
         "is_offscreen": is_offscreen,
         "is_inverted": is_inverted,
+        "is_stale_epoch": is_stale_epoch,
         "flags": flags,
     }
+
+
+def _with_fallback_reason(result: dict[str, Any], reason: str) -> dict[str, Any]:
+    result["fallback_reason"] = reason
+    result["read_only"] = True
+    return result
 
 
 def canonicalize_hwnd_bounds(
@@ -238,7 +277,7 @@ def canonicalize_hwnd_bounds(
     """
     bin_path = find_hwnd_bounds_binary(binary_path)
     if bin_path is None:
-        return canonicalize_hwnd_bounds_stdlib(raw_input)
+        return _with_fallback_reason(canonicalize_hwnd_bounds_stdlib(raw_input), "binary_not_found")
 
     if isinstance(raw_input, dict):
         try:
@@ -264,19 +303,21 @@ def canonicalize_hwnd_bounds(
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return canonicalize_hwnd_bounds_stdlib(raw_input)
+        return _with_fallback_reason(canonicalize_hwnd_bounds_stdlib(raw_input), "subprocess_error")
 
     stdout = (proc.stdout or "").strip()
     if not stdout:
-        return canonicalize_hwnd_bounds_stdlib(raw_input)
+        return _with_fallback_reason(canonicalize_hwnd_bounds_stdlib(raw_input), "empty_stdout")
 
     try:
         result = json.loads(stdout)
     except json.JSONDecodeError:
-        return canonicalize_hwnd_bounds_stdlib(raw_input)
+        return _with_fallback_reason(canonicalize_hwnd_bounds_stdlib(raw_input), "invalid_json")
 
-    if not isinstance(result, dict):
-        return canonicalize_hwnd_bounds_stdlib(raw_input)
+    if not isinstance(result, dict) or "ok" not in result:
+        return _with_fallback_reason(canonicalize_hwnd_bounds_stdlib(raw_input), "invalid_schema")
+    result.setdefault("read_only", True)
+    result.setdefault("fallback_reason", None)
     return result
 
 

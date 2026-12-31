@@ -6,6 +6,7 @@ imports stay fast (<5ms) with zero circular imports across:
 - ``null_work_probe``: Live Null-Work Counterexample Gate
 - ``reopen_triggers``: Decision Reopen-Trigger Registry & cross-language probes
 - ``capability_radar``: Stigmergic Capability Radar & consequence-chain ledger
+- ``handoff_fidelity_verifier``: Lossless Shift-Handoff Fidelity Verifier
 - ``p3_trial_harness``: Prediction P3 randomized A/B trial harness
 - ``gen_crucible``: Five-arm generational crucible & judge qualification
 - ``policy_tournament``: Speculative policy replay, flat-lease & extinction tracker
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
         arrival_tablets,
         capability_radar,
         gen_crucible,
+        handoff_fidelity_verifier,
         null_work_probe,
         p3_trial_harness,
         policy_tournament,
@@ -60,6 +62,12 @@ if TYPE_CHECKING:
         compute_clustered_ci,
         compute_sequential_e_value,
         default_calibration_suite,
+    )
+    from fractalpus.epistemic.handoff_fidelity_verifier import (
+        FidelityFinding,
+        HandoffFidelityReceipt,
+        load_handoff_state,
+        verify_handoff_fidelity,
     )
     from fractalpus.epistemic.null_work_probe import (
         probe_custom_runtime,
@@ -112,6 +120,7 @@ _SUBMODULES = frozenset(
         "arrival_tablets",
         "capability_radar",
         "gen_crucible",
+        "handoff_fidelity_verifier",
         "null_work_probe",
         "p3_trial_harness",
         "policy_tournament",
@@ -149,6 +158,11 @@ _EXPORT_MAP: dict[str, str] = {
     "ConsequenceChainRecord": "capability_radar",
     "ConsequenceLedger": "capability_radar",
     "RadarPing": "capability_radar",
+    # handoff_fidelity_verifier
+    "FidelityFinding": "handoff_fidelity_verifier",
+    "HandoffFidelityReceipt": "handoff_fidelity_verifier",
+    "load_handoff_state": "handoff_fidelity_verifier",
+    "verify_handoff_fidelity": "handoff_fidelity_verifier",
     # p3_trial_harness
     "ARMS": "p3_trial_harness",
     "ArmSummary": "p3_trial_harness",

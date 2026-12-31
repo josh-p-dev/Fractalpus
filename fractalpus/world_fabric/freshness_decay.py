@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -584,3 +585,100 @@ def evaluate_entry_freshness_native(
         now_ts=now_ts,
         prefer_native=prefer_native,
     )
+
+
+class FreshnessBoundedGroundingCache:
+    """Thread-safe cache for reusing freshness-bounded grounding decisions."""
+
+    def __init__(self, policy: FreshnessPolicy | None = None) -> None:
+        self._policy = policy if policy is not None else FreshnessPolicy()
+        self._lock = threading.RLock()
+        self._entries: dict[
+            str, tuple[CachedGroundingEntry, FreshnessSignals | None]
+        ] = {}
+        self._memo: dict[str, tuple[tuple[Any, ...], FreshnessDecision]] = {}
+        self._hits = 0
+        self._misses = 0
+        self._recomputations = 0
+        self._evictions = 0
+        self._invalidations = 0
+
+    def put(
+        self,
+        entry: CachedGroundingEntry,
+        signals: FreshnessSignals | None = None,
+    ) -> None:
+        """Store a grounding entry and optional signals, clearing any stale memo."""
+        with self._lock:
+            self._entries[entry.entry_id] = (entry, signals)
+            self._memo.pop(entry.entry_id, None)
+
+    def get_or_evaluate(
+        self,
+        entry_id: str,
+        *,
+        signals: FreshnessSignals | None = None,
+        now_ts: float | None = None,
+    ) -> FreshnessDecision | None:
+        """Return a memoized or freshly evaluated ``FreshnessDecision`` for ``entry_id``."""
+        with self._lock:
+            item = self._entries.get(entry_id)
+            if item is None:
+                self._misses += 1
+                return None
+            entry, stored_signals = item
+            sig = (
+                signals
+                if signals is not None
+                else (stored_signals if stored_signals is not None else FreshnessSignals())
+            )
+            memo_key = (
+                entry.cached_at,
+                entry.base_confidence,
+                entry.source,
+                sig.pixel_delta_magnitude,
+                sig.focus_transitions,
+                sig.input_mutations,
+                sig.elapsed_seconds,
+                now_ts,
+            )
+            cached = self._memo.get(entry_id)
+            if cached is not None and cached[0] == memo_key:
+                self._hits += 1
+                return cached[1]
+            decision = self._policy.evaluate(entry, sig, now_ts=now_ts)
+            self._recomputations += 1
+            if decision.decision == DECISION_EVICT_STALE:
+                self._evictions += 1
+            self._memo[entry_id] = (memo_key, decision)
+            return decision
+
+    def invalidate(self, entry_id: str) -> bool:
+        """Remove an entry and its memoized decision if present."""
+        with self._lock:
+            removed = self._entries.pop(entry_id, None) is not None
+            self._memo.pop(entry_id, None)
+            if removed:
+                self._invalidations += 1
+            return removed
+
+    def clear(self) -> None:
+        """Clear all stored entries and memoized decisions."""
+        with self._lock:
+            self._entries.clear()
+            self._memo.clear()
+
+    def snapshot_stats(self) -> dict[str, int | float]:
+        """Return a snapshot of cache hit/miss and evaluation counters."""
+        with self._lock:
+            total_lookups = self._hits + self._misses
+            hit_rate = (self._hits / total_lookups) if total_lookups > 0 else 0.0
+            return {
+                "hits": self._hits,
+                "misses": self._misses,
+                "recomputations": self._recomputations,
+                "evictions": self._evictions,
+                "invalidations": self._invalidations,
+                "cached_entries": len(self._entries),
+                "hit_rate": hit_rate,
+            }

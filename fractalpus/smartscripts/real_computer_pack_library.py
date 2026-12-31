@@ -449,9 +449,30 @@ def validate_canon_law_1_step_purity(
     for idx, raw_step in enumerate(steps):
         if isinstance(raw_step, SmartScriptStep):
             step_index = raw_step.step_index
-            step_kind = str(raw_step.step_kind or "").strip().lower()
-            modality = str(raw_step.modality or "").strip().lower()
-            action = str(raw_step.action or "")
+            raw_step_kind = raw_step.step_kind
+            if raw_step_kind is not None and not isinstance(raw_step_kind, str):
+                violations.append(
+                    f"step[{step_index}]: step_kind must be a str, got {type(raw_step_kind).__name__}"
+                )
+                step_kind = ""
+            else:
+                step_kind = (raw_step_kind or "").strip().lower()
+            raw_modality = raw_step.modality
+            if raw_modality is not None and not isinstance(raw_modality, str):
+                violations.append(
+                    f"step[{step_index}]: modality must be a str, got {type(raw_modality).__name__}"
+                )
+                modality = ""
+            else:
+                modality = (raw_modality or "").strip().lower()
+            raw_action = raw_step.action
+            if not isinstance(raw_action, str) or not raw_action.strip():
+                violations.append(
+                    f"step[{step_index}]: action must be a non-empty string"
+                )
+                action = ""
+            else:
+                action = raw_action
             if isinstance(raw_step.params, dict):
                 params: dict[str, Any] = raw_step.params
             else:
@@ -468,9 +489,30 @@ def validate_canon_law_1_step_purity(
                 step_index = idx
             else:
                 step_index = raw_idx
-            step_kind = str(raw_step.get("step_kind", "")).strip().lower()
-            modality = str(raw_step.get("modality", "")).strip().lower()
-            action = str(raw_step.get("action", ""))
+            raw_step_kind = raw_step.get("step_kind")
+            if raw_step_kind is not None and not isinstance(raw_step_kind, str):
+                violations.append(
+                    f"step[{step_index}]: step_kind must be a str, got {type(raw_step_kind).__name__}"
+                )
+                step_kind = ""
+            else:
+                step_kind = (raw_step_kind or "").strip().lower()
+            raw_modality = raw_step.get("modality")
+            if raw_modality is not None and not isinstance(raw_modality, str):
+                violations.append(
+                    f"step[{step_index}]: modality must be a str, got {type(raw_modality).__name__}"
+                )
+                modality = ""
+            else:
+                modality = (raw_modality or "").strip().lower()
+            raw_action = raw_step.get("action")
+            if not isinstance(raw_action, str) or not raw_action.strip():
+                violations.append(
+                    f"step[{step_index}]: action must be a non-empty string"
+                )
+                action = ""
+            else:
+                action = raw_action
             raw_params = raw_step.get("params", {})
             if isinstance(raw_params, dict):
                 params = raw_params
@@ -479,6 +521,16 @@ def validate_canon_law_1_step_purity(
                     f"step[{step_index}]: params must be a dict, got {type(raw_params).__name__}"
                 )
                 params = {}
+            dict_non_finite: list[str] = []
+            _find_non_finite_paths(
+                {k: v for k, v in raw_step.items() if k != "params"},
+                f"step[{step_index}]",
+                dict_non_finite,
+            )
+            if dict_non_finite:
+                violations.append(
+                    f"step[{step_index}]: non-finite numeric value(s): {', '.join(dict_non_finite)}"
+                )
         else:
             violations.append(f"step[{idx}]: unsupported step type {type(raw_step).__name__}")
             continue
@@ -649,7 +701,10 @@ def _atomic_write_text(path: Path, text: str) -> Path:
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> Path:
-    return _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    return _atomic_write_text(
+        path,
+        json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n",
+    )
 
 
 # ---------------------------------------------------------------------------

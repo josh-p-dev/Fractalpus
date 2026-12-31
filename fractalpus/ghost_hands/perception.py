@@ -82,10 +82,12 @@ _JEV_INPUT_USD_PER_1M = 0.021
 __all__ = [
     "AxElement",
     "FrameValidationResult",
+    "GroundingBroadcastPacket",
     "JevGroundingReceipt",
     "PixelDeltaResult",
     "SomAnnotationResult",
     "SomMark",
+    "broadcast_grounding_to_world_state",
     "build_som_index",
     "capture_normalized_frame",
     "compute_pixel_delta",
@@ -94,7 +96,9 @@ __all__ = [
     "encode_png",
     "extract_readonly_ax_elements",
     "ground_with_hosted_jev",
+    "lookup_reusable_grounding",
     "main",
+    "pack_grounding_elements",
     "prepare_png_for_jev_vision",
     "redact_sensitive_regions",
     "unmap_jev_box_to_px",
@@ -1106,6 +1110,107 @@ def ground_with_hosted_jev(
         cost_usd=cost_usd,
         noul_probability=noul_probability,
         target_bbox_px=target_bbox_px,
+    )
+
+
+@dataclass(frozen=True)
+class GroundingBroadcastPacket:
+    """Packed read-only UIA/Jev Vision grounding snapshot broadcast to concurrent seats."""
+
+    surface_key: str
+    frame_sha256: str
+    source_gear: str
+    elements: tuple[dict[str, Any], ...]
+    confidence: float
+    pixel_delta: float = 0.0
+    model: str = MODEL_SLUG_JEV_1_16_0
+
+
+def pack_grounding_elements(
+    ax_elements: Sequence[AxElement] = (),
+    jev_receipt: JevGroundingReceipt | None = None,
+) -> list[dict[str, Any]]:
+    """Pack read-only AX elements and/or a Jev Vision receipt bbox for broadcast."""
+    packed: list[dict[str, Any]] = []
+    for elem in ax_elements:
+        packed.append(
+            {
+                "kind": "ax",
+                "element_id": elem.element_id,
+                "role": elem.role,
+                "name": elem.name,
+                "bbox": list(elem.bbox),
+                "read_only": True,
+            }
+        )
+    if jev_receipt is not None and jev_receipt.target_bbox_px is not None:
+        packed.append(
+            {
+                "kind": "jev_vision",
+                "model": jev_receipt.model,
+                "target_mark_id": jev_receipt.target_mark_id,
+                "bbox": list(jev_receipt.target_bbox_px),
+                "confidence": jev_receipt.confidence,
+                "frame_sha256": jev_receipt.frame_sha256,
+                "read_only": True,
+            }
+        )
+    return packed
+
+
+def broadcast_grounding_to_world_state(
+    world_state: Any,
+    surface_key: str,
+    frame: CapturedFrame,
+    *,
+    ax_elements: Sequence[AxElement] = (),
+    jev_receipt: JevGroundingReceipt | None = None,
+    agent_id: str = "default",
+    pixel_delta: float = 0.0,
+    ttl_s: float | None = None,
+) -> GroundingBroadcastPacket:
+    """Pack and broadcast read-only grounding to a shared WorldStateFabric."""
+    packed = pack_grounding_elements(ax_elements=ax_elements, jev_receipt=jev_receipt)
+    source_gear = "jev_vision" if jev_receipt is not None else "uia_readonly"
+    confidence = jev_receipt.confidence if jev_receipt is not None else 1.0
+    world_state.broadcast_grounding_snapshot(
+        surface_key,
+        frame.frame_sha256,
+        packed,
+        agent_id=agent_id,
+        source_gear=source_gear,
+        confidence=confidence,
+        pixel_delta=pixel_delta,
+        metadata={"model": MODEL_SLUG_JEV_1_16_0},
+        ttl_s=ttl_s,
+    )
+    return GroundingBroadcastPacket(
+        surface_key=surface_key,
+        frame_sha256=frame.frame_sha256,
+        source_gear=source_gear,
+        elements=tuple(packed),
+        confidence=confidence,
+        pixel_delta=pixel_delta,
+        model=MODEL_SLUG_JEV_1_16_0,
+    )
+
+
+def lookup_reusable_grounding(
+    world_state: Any,
+    surface_key: str,
+    frame_sha256: str | None = None,
+    *,
+    agent_id: str = "default",
+    max_age_s: float | None = None,
+    max_pixel_delta: float | None = None,
+) -> dict[str, Any] | None:
+    """Look up a fresh packed grounding snapshot from a shared WorldStateFabric."""
+    return world_state.lookup_grounding_snapshot(
+        surface_key,
+        frame_hash=frame_sha256,
+        agent_id=agent_id,
+        max_age_s=max_age_s,
+        max_pixel_delta=max_pixel_delta,
     )
 
 

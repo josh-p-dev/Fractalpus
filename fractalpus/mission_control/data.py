@@ -8,6 +8,7 @@ Never hangs when optional external binaries (e.g., ``gh``) or sibling modules
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -27,17 +28,40 @@ _MAX_TAIL_READ_BYTES = 256 * 1024  # 256 KiB fast tail bound for large JSONL led
 _DEFAULT_SUBPROCESS_TIMEOUT_S = 12.0
 
 
+def _safe_nonneg_int(value: Any, default: int = 0) -> int:
+    """Return a non-negative integer, or ``default`` for bool/non-finite/malformed values."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value if value >= 0 else default
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0:
+            return default
+        return int(value)
+    return default
+
+
+def _safe_finite_float(value: Any) -> float | None:
+    """Return a finite float, or ``None`` for bool/NaN/Inf/malformed values."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed = float(value)
+    return parsed if math.isfinite(parsed) else None
+
+
 def _resolve_gh_timeout_s(timeout_s: float | None = None) -> float:
     """Resolve ``gh`` subprocess timeout from parameter, env var, or default."""
     if timeout_s is not None:
-        return float(timeout_s)
+        parsed_param = _safe_finite_float(timeout_s)
+        if parsed_param is not None and parsed_param > 0:
+            return parsed_param
     raw = os.environ.get("FRACTALPUS_MC_GH_TIMEOUT_S", "").strip()
     if raw:
         try:
             parsed = float(raw)
         except ValueError:
             parsed = 0.0
-        if parsed > 0:
+        if math.isfinite(parsed) and parsed > 0:
             return parsed
     return _DEFAULT_SUBPROCESS_TIMEOUT_S
 
@@ -879,17 +903,19 @@ def collect_substrates_status(repo_root: Path | str | None = None) -> dict[str, 
             cost_val = row.get("spend_usd")
         if cost_val is None:
             cost_val = row.get("cost_usd_est")
-        if isinstance(cost_val, (int, float)):
-            spend_usd += float(cost_val)
+        cost_num = _safe_finite_float(cost_val)
+        if cost_num is not None:
+            spend_usd += cost_num
         if "cache_hit" in row:
             cache_total += 1
             if bool(row.get("cache_hit")):
                 cache_hits += 1
-        elif isinstance(row.get("cache_hit_rate"), (int, float)):
+        elif (rate_num := _safe_finite_float(row.get("cache_hit_rate"))) is not None:
             cache_total += 1
-            cache_hits += float(row["cache_hit_rate"])
-        if isinstance(row.get("mind_count"), int):
-            mind_count += row["mind_count"]
+            cache_hits += rate_num
+        mc_val = row.get("mind_count")
+        if isinstance(mc_val, int) and not isinstance(mc_val, bool) and mc_val >= 0:
+            mind_count += mc_val
         elif isinstance(row.get("minds"), list):
             mind_count += len(row["minds"])
         runs.append(
@@ -897,7 +923,7 @@ def collect_substrates_status(repo_root: Path | str | None = None) -> dict[str, 
                 "id": str(row.get("run_id") or row.get("id") or row.get("squad_id") or ""),
                 "model": model,
                 "status": str(row.get("status") or row.get("state") or "recorded"),
-                "cost_usd": round(float(cost_val), 6) if isinstance(cost_val, (int, float)) else 0.0,
+                "cost_usd": round(cost_num, 6) if cost_num is not None else 0.0,
                 "source": source_label,
                 "timestamp": str(row.get("ts_utc") or row.get("timestamp") or row.get("created_utc") or ""),
             }
@@ -1101,9 +1127,9 @@ def collect_backlog_runway(repo_root: Path | str | None = None) -> dict[str, Any
 
     if isinstance(audit, dict):
         observed = True
-        total_findings = int(audit.get("total_findings") or 0)
-        stale_in_progress = int(audit.get("stale_in_progress") or 0)
-        starved_epics = int(audit.get("starved_mega_epics") or 0)
+        total_findings = _safe_nonneg_int(audit.get("total_findings"))
+        stale_in_progress = _safe_nonneg_int(audit.get("stale_in_progress"))
+        starved_epics = _safe_nonneg_int(audit.get("starved_mega_epics"))
         updated_utc = str(audit.get("generated_at") or "")
 
     if isinstance(mega_epics, dict):
@@ -1261,11 +1287,12 @@ def collect_autopilot_health(repo_root: Path | str | None = None) -> dict[str, A
         raw_latency = state["tick_cells"].get("elapsed_ms")
 
     tick_latency_ms: float | None = None
-    if isinstance(raw_latency, (int, float)) and not isinstance(raw_latency, bool) and raw_latency >= 0:
-        tick_latency_ms = round(float(raw_latency), 1)
+    latency_num = _safe_finite_float(raw_latency)
+    if latency_num is not None and latency_num >= 0:
+        tick_latency_ms = round(latency_num, 1)
 
     tick_count_raw = state.get("tick_count")
-    tick_count = int(tick_count_raw) if isinstance(tick_count_raw, int) and not isinstance(tick_count_raw, bool) else 0
+    tick_count = tick_count_raw if isinstance(tick_count_raw, int) and not isinstance(tick_count_raw, bool) and tick_count_raw >= 0 else 0
     last_tick_utc = str(state.get("last_tick_utc") or "").strip()
     errors_raw = state.get("last_errors")
     error_count = len(errors_raw) if isinstance(errors_raw, list) else 0
@@ -1329,11 +1356,12 @@ def collect_cost_savings_roi(repo_root: Path | str | None = None) -> dict[str, A
             spend = row.get("cost_usd_est")
         if spend is None:
             spend = row.get("spend_usd")
-        if isinstance(spend, (int, float)) and not isinstance(spend, bool):
-            realized_spend_usd += float(spend)
-        saved = row.get("cache_savings_usd")
-        if isinstance(saved, (int, float)) and not isinstance(saved, bool):
-            cache_savings_usd += float(saved)
+        spend_num = _safe_finite_float(spend)
+        if spend_num is not None:
+            realized_spend_usd += spend_num
+        saved_num = _safe_finite_float(row.get("cache_savings_usd"))
+        if saved_num is not None:
+            cache_savings_usd += saved_num
 
     # 1. Local zero-cost capability ledger (skip paired 'invoked' rows to avoid double-counting)
     cap_path = ops_dir / "capability_ledger.jsonl"
@@ -1566,8 +1594,9 @@ def format_plain_english_event(category: str, payload: dict[str, Any]) -> str:
         )
         duration_ms = data.get("duration_ms") or data.get("elapsed_ms")
         dur_part = ""
-        if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool) and duration_ms >= 0:
-            dur_part = f" in {float(duration_ms):.0f} ms"
+        dur_num = _safe_finite_float(duration_ms)
+        if dur_num is not None and dur_num >= 0:
+            dur_part = f" in {dur_num:.0f} ms"
         if name:
             headline = f"Zero-cost local automation '{name}' completed{dur_part} at $0."
         else:
@@ -1583,10 +1612,10 @@ def format_plain_english_event(category: str, payload: dict[str, Any]) -> str:
         else:
             headline = f"Ghost Hands is running autonomously on a {surface} seat."
     elif cat == "summary":
-        agents = int(data.get("agents") or 0)
-        epics = int(data.get("epics") or 0)
-        s0 = int(data.get("s0_speedups") or 0)
-        gh = int(data.get("ghost_hands_seats") or 0)
+        agents = _safe_nonneg_int(data.get("agents"))
+        epics = _safe_nonneg_int(data.get("epics"))
+        s0 = _safe_nonneg_int(data.get("s0_speedups"))
+        gh = _safe_nonneg_int(data.get("ghost_hands_seats"))
         headline = (
             f"Live mission status: {agents} active agent(s), {epics} goal area(s), "
             f"{s0} zero-cost speedup(s), and {gh} Ghost Hands seat(s)."
@@ -1875,9 +1904,9 @@ class LiveMissionFeed:
 
         data, changed = self._read_json_cached(self._board_audit_str)
         if changed and isinstance(data, dict):
-            stale = int(data.get("stale_in_progress") or 0)
-            starved = int(data.get("starved_mega_epics") or 0)
-            total = int(data.get("total_findings") or 0)
+            stale = _safe_nonneg_int(data.get("stale_in_progress"))
+            starved = _safe_nonneg_int(data.get("starved_mega_epics"))
+            total = _safe_nonneg_int(data.get("total_findings"))
             status = "needs_attention" if (stale > 0 or starved > 0) else "healthy"
             record = {
                 "title": "Backlog runway",

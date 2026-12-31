@@ -11,6 +11,7 @@ and zero invented seat/concurrency caps.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -118,6 +119,44 @@ class BridgeCompoundingMetrics:
         }
 
 
+def _require_non_negative_finite(value: Any, name: str) -> float:
+    """Validate that *value* is a finite non-negative number (rejecting booleans)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number")  # noqa: TRY004
+    result = float(value)
+    if not math.isfinite(result) or result < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number")
+    return result
+
+
+def _require_confidence(value: Any, name: str = "confidence") -> float:
+    """Validate that *value* is a finite float in [0.0, 1.0] (rejecting booleans)."""
+    result = _require_non_negative_finite(value, name)
+    if result > 1.0:
+        raise ValueError(f"{name} must be in [0.0, 1.0], got {value!r}")
+    return result
+
+
+def _require_positive_int(value: Any, name: str) -> int:
+    """Validate that *value* is a positive integer (rejecting booleans)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive int, got {value!r}")
+    return value
+
+
+def _safe_metadata_cached_at(metadata: Any) -> float:
+    """Extract a finite non-negative cached_at timestamp from metadata, defaulting to 0.0."""
+    if not isinstance(metadata, dict):
+        return 0.0
+    raw_value = metadata.get("cached_at", 0.0)
+    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+        return 0.0
+    resolved = float(raw_value)
+    if not math.isfinite(resolved) or resolved < 0.0:
+        return 0.0
+    return resolved
+
+
 class DesktopPoolFabricSyncBridge:
     """Thread-safe multi-seat World-Fabric cache bridge for Desktop Pool."""
 
@@ -133,8 +172,12 @@ class DesktopPoolFabricSyncBridge:
         self._index = DirtyTileIndex(tile_size=tile_size)
         self._policy = freshness_policy if freshness_policy is not None else FreshnessPolicy()
         self._ledger = ReadShareLedger()
-        self._cold_baseline_latency_ms = float(cold_baseline_latency_ms)
-        self._cold_baseline_cost_usd = float(cold_baseline_cost_usd)
+        self._cold_baseline_latency_ms = _require_non_negative_finite(
+            cold_baseline_latency_ms, "cold_baseline_latency_ms"
+        )
+        self._cold_baseline_cost_usd = _require_non_negative_finite(
+            cold_baseline_cost_usd, "cold_baseline_cost_usd"
+        )
 
         self._freshness_entries: dict[str, CachedGroundingEntry] = {}
         self._evicted_box_ids: set[str] = set()
@@ -169,16 +212,31 @@ class DesktopPoolFabricSyncBridge:
         """Write back a verified visual/UIA grounding box from a seat into the shared cache."""
         if not isinstance(seat_id, str) or not seat_id.strip():
             raise ValueError(f"seat_id must be a non-empty string, got {seat_id!r}")
+        if not isinstance(box_id, str) or not box_id.strip():
+            raise ValueError(f"box_id must be a non-empty string, got {box_id!r}")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError(f"metadata must be a dict or None, got {type(metadata).__name__}")
 
-        ts = time.time() if cached_at is None else float(cached_at)
+        resolved_confidence = _require_confidence(confidence, "confidence")
+        ts = (
+            time.time()
+            if cached_at is None
+            else _require_non_negative_finite(cached_at, "cached_at")
+        )
         merged_metadata: dict[str, Any] = dict(metadata) if metadata is not None else {}
         merged_metadata["seat_id"] = seat_id
         merged_metadata["cached_at"] = ts
 
         write_latency = (
-            self._cold_baseline_latency_ms if latency_ms is None else float(latency_ms)
+            self._cold_baseline_latency_ms
+            if latency_ms is None
+            else _require_non_negative_finite(latency_ms, "latency_ms")
         )
-        write_cost = self._cold_baseline_cost_usd if cost_usd is None else float(cost_usd)
+        write_cost = (
+            self._cold_baseline_cost_usd
+            if cost_usd is None
+            else _require_non_negative_finite(cost_usd, "cost_usd")
+        )
 
         with self._lock:
             entry = self._index.register_box(
@@ -186,14 +244,14 @@ class DesktopPoolFabricSyncBridge:
                 bbox,
                 source=source,
                 label=label,
-                confidence=confidence,
+                confidence=resolved_confidence,
                 metadata=merged_metadata,
             )
             self._evicted_box_ids.discard(box_id)
             self._freshness_entries[box_id] = CachedGroundingEntry(
                 entry_id=box_id,
                 label=label,
-                base_confidence=confidence,
+                base_confidence=resolved_confidence,
                 source=source,
                 cached_at=ts,
                 metadata=merged_metadata,
@@ -230,10 +288,16 @@ class DesktopPoolFabricSyncBridge:
         if not isinstance(box_id, str) or not box_id.strip():
             raise ValueError(f"box_id must be a non-empty string, got {box_id!r}")
 
+        resolved_hit_latency = _require_non_negative_finite(hit_latency_ms, "hit_latency_ms")
         resolved_miss_latency = (
             self._cold_baseline_latency_ms
             if miss_latency_ms is None
-            else float(miss_latency_ms)
+            else _require_non_negative_finite(miss_latency_ms, "miss_latency_ms")
+        )
+        resolved_now_ts = (
+            time.time()
+            if now_ts is None
+            else _require_non_negative_finite(now_ts, "now_ts")
         )
 
         with self._lock:
@@ -272,16 +336,17 @@ class DesktopPoolFabricSyncBridge:
                     label=raw_entry.label,
                     base_confidence=raw_entry.confidence,
                     source=raw_entry.source,
-                    cached_at=float(raw_entry.metadata.get("cached_at", 0.0)),
-                    metadata=dict(raw_entry.metadata),
+                    cached_at=_safe_metadata_cached_at(raw_entry.metadata),
+                    metadata=dict(raw_entry.metadata)
+                    if isinstance(raw_entry.metadata, dict)
+                    else {},
                 )
                 self._freshness_entries[box_id] = freshness_entry
 
-            eval_ts = time.time() if now_ts is None else float(now_ts)
             decision = self._policy.evaluate(
                 freshness_entry,
                 signals=signals,
-                now_ts=eval_ts,
+                now_ts=resolved_now_ts,
             )
 
             if decision.decision == DECISION_EVICT_STALE:
@@ -313,7 +378,7 @@ class DesktopPoolFabricSyncBridge:
                 box_id,
                 hit=True,
                 write_back=False,
-                latency_ms=float(hit_latency_ms),
+                latency_ms=resolved_hit_latency,
                 cost_usd=0.0,
                 cold_baseline_latency_ms=self._cold_baseline_latency_ms,
                 cold_baseline_cost_usd=self._cold_baseline_cost_usd,
@@ -360,12 +425,19 @@ class DesktopPoolFabricSyncBridge:
         frame_id: str | None = None,
     ) -> FrameDiffResult:
         """Ingest a raw frame buffer, invalidating only boxes on dirty tiles."""
+        if not isinstance(frame_bytes, (bytes, bytearray)):
+            raise ValueError(  # noqa: TRY004
+                f"frame_bytes must be bytes or bytearray, got {type(frame_bytes).__name__}"
+            )
+        resolved_width = _require_positive_int(width, "width")
+        resolved_height = _require_positive_int(height, "height")
+        resolved_channels = _require_positive_int(channels, "channels")
         with self._lock:
             result = self._index.update_frame(
                 frame_bytes,
-                width,
-                height,
-                channels=channels,
+                resolved_width,
+                resolved_height,
+                channels=resolved_channels,
                 frame_id=frame_id,
             )
             for box_id in result.invalidated_box_ids:
@@ -400,6 +472,8 @@ class DesktopPoolFabricSyncBridge:
 
     def canonicalize_surface(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Canonicalize a read-only surface identity and dirty regions via surface_id_s0."""
+        if not isinstance(payload, dict):
+            raise ValueError(f"payload must be a dict, got {type(payload).__name__}")  # noqa: TRY004
         return canonicalize_surface_id(payload)
 
     def surface_id_health(self) -> dict[str, Any]:

@@ -57,6 +57,8 @@ class RepoSnapshot:
         return [p for p in self.rel_files if p.lower().endswith(norm)]
 
     def read_manifest(self, rel_path: str, max_bytes: int = 65536) -> str:
+        if max_bytes <= 0 or "\x00" in rel_path:
+            return ""
         normalized = rel_path.replace("\\", "/").lstrip("./")
         if not normalized or ".." in normalized.split("/"):
             return ""
@@ -138,6 +140,8 @@ def register_stack_adapter(
     priority: int = 100,
 ) -> Callable[[Callable[[RepoSnapshot], StackDetection | None]], Callable[[RepoSnapshot], StackDetection | None]]:
     """Decorator to self-register a stack adapter cell into the global registry."""
+    if not isinstance(stack_id, str) or not stack_id.strip():
+        raise ValueError("stack_id must be a non-empty string")
 
     def _decorator(
         fn: Callable[[RepoSnapshot], StackDetection | None],
@@ -395,6 +399,8 @@ def detect_registered_stacks(
     allow_blood_s0: bool = True,
 ) -> list[StackDetection]:
     """Dispatch the discovered registry once against the session's shared snapshot."""
+    if not isinstance(snapshot, RepoSnapshot):
+        raise TypeError(f"Expected RepoSnapshot, got {type(snapshot).__name__}")
     s0_map, s0_receipt = run_blood_stack_detect_s0(
         snapshot, allow_blood_s0=allow_blood_s0
     )
@@ -404,7 +410,7 @@ def detect_registered_stacks(
             match = s0_map.get(adapter.stack_id)
         else:
             match = adapter.detect(snapshot)
-        if match is not None:
+        if isinstance(match, StackDetection):
             detections.append(match)
 
     detected_ids = [match.stack_id for match in detections]
@@ -453,7 +459,7 @@ def _detect_js_pm(snapshot: RepoSnapshot) -> str:
 
 def _parse_package_json(snapshot: RepoSnapshot, rel_path: str = "package.json") -> dict[str, Any]:
     raw = snapshot.read_manifest(rel_path)
-    if not raw:
+    if not raw or not raw.strip():
         return {}
     try:
         parsed = json.loads(raw)

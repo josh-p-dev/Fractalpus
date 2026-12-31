@@ -482,10 +482,13 @@ class DesktopPoolTelemetryGuard:
         force_python: bool = False,
     ) -> dict[str, Any]:
         """Validate per-process WASAPI audio-meter snapshots via ``wasapi_meter_s0``."""
+        resolved_now_ms = _require_non_negative_int(now_ms, "now_ms")
+        resolved_stale_after_ms = _require_non_negative_int(stale_after_ms, "stale_after_ms")
+        resolved_noise_floor = _require_non_negative_finite(noise_floor, "noise_floor")
         return _validate_wasapi_meters(
-            now_ms=now_ms,
-            stale_after_ms=stale_after_ms,
-            noise_floor=noise_floor,
+            now_ms=resolved_now_ms,
+            stale_after_ms=resolved_stale_after_ms,
+            noise_floor=resolved_noise_floor,
             target_pids=target_pids,
             samples=samples,
             force_python=force_python,

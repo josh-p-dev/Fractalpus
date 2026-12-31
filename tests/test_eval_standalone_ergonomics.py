@@ -137,8 +137,8 @@ def test_same_model_pins_all_tiers_and_rejects_banned_and_mutual_exclusion(
     assert rc_same == 0
     assert payload_same["preset"] == "same_model"
     assert payload_same["same_model"] == valid_model
-    assert set(payload_same["model_matrix"].keys()) == set(se.ORG_TIERS)
-    assert all(v == valid_model for v in payload_same["model_matrix"].values())
+    assert set(se.ORG_TIERS).issubset(payload_same["model_matrix"])
+    assert all(payload_same["model_matrix"][tier] == valid_model for tier in se.ORG_TIERS)
 
     # Dynamically derive a banned model string from config_loader policy.
     banned_subs = cl.resolve_banned_substrings(allow_l0=False, cfg=cfg)

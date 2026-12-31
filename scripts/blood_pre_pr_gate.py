@@ -17,20 +17,24 @@ Catches the 6 recurring Pass-1 Astra defect classes:
    without also handling Windows `\\` / `..\\` separators.
 6. `blood_lint_warning` — optional `blood lint` / `blood check` diagnostics when
    the `blood` binary is available on PATH.
+7. `non_canonical_blood_test_syntax` — accidental Rust `#[test]` attributes or
+   non-canonical `pub fn test_*() -> u8` declarations in `.blood` files instead
+   of canonical `@test` or `test "..." { ... }` syntax.
 """
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
-from typing import Any, Sequence
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
 
 _WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
@@ -110,6 +114,12 @@ _PATH_HELPER_FN_RE = re.compile(
 _POSIX_TRAVERSAL_CHECK_RE = re.compile(r"""(?:"\.\./"|'\.\./'|"/"|'/'|contains\s*\(\s*"\.\./")""")
 _WIN_SEP_HANDLING_RE = re.compile(r"""(?:\\\\|'\s*\\\\\s*'|"\.\.\\\\"|is_sep|path_sep|replace\s*\(\s*"\\\\")""")
 
+# 7. Non-canonical Blood test syntax (`#[test]` or `pub fn test_*() -> u8`)
+_RUST_TEST_ATTR_RE = re.compile(r"(?<!\w)#\[\s*test\s*\]")
+_NON_CANONICAL_PUB_TEST_U8_RE = re.compile(
+    r"\bpub\s+fn\s+test_\w*\s*\([^)]*\)\s*->\s*u8\b"
+)
+
 
 @dataclass(frozen=True)
 class GateFinding:
@@ -149,7 +159,7 @@ def _is_test_file(rel_path: str) -> bool:
 
 def _is_comment_line(line: str) -> bool:
     s = line.strip()
-    return s.startswith("//") or s.startswith("/*") or s.startswith("*")
+    return s.startswith(("//", "/*", "*"))
 
 
 def _strip_comments_preserve_lines(text: str, *, mask_strings: bool = False) -> str:
@@ -256,6 +266,38 @@ def _scan_file_content(rel_path: str, content: str) -> list[GateFinding]:
                 )
             )
 
+        # 7. Non-canonical Blood test syntax (`#[test]` or `pub fn test_*() -> u8`)
+        if ext == ".blood":
+            masked_line = test_lines[idx - 1] if idx - 1 < len(test_lines) else code_line
+            if _RUST_TEST_ATTR_RE.search(masked_line):
+                _add(
+                    GateFinding(
+                        rule_id="non_canonical_blood_test_syntax",
+                        severity="error",
+                        file=rel_path,
+                        line=idx,
+                        message="Accidental Rust `#[test]` attribute detected in `.blood` file",
+                        remediation=(
+                            "Replace `#[test]` with canonical Blood `@test` or "
+                            '`test "name" { ... }` syntax.'
+                        ),
+                    )
+                )
+            if _NON_CANONICAL_PUB_TEST_U8_RE.search(masked_line):
+                _add(
+                    GateFinding(
+                        rule_id="non_canonical_blood_test_syntax",
+                        severity="error",
+                        file=rel_path,
+                        line=idx,
+                        message="Non-canonical `pub fn test_*() -> u8` declaration detected in `.blood` file",
+                        remediation=(
+                            "Use canonical Blood `@test` or `test \"name\" { ... }` with real "
+                            "assertions instead of returning a `u8` status code."
+                        ),
+                    )
+                )
+
     # 2. Silent unknown-verb fallthrough in CLI / hooks dispatchers (single & multiline)
     if is_dispatch and not is_test:
         for match in _SILENT_FALLTHROUGH_RE.finditer(code_no_comments):
@@ -357,7 +399,7 @@ def _discover_changed_files(repo_root: Path, base_ref: str) -> tuple[list[str], 
             check=False,
             creationflags=_WIN32_NO_WINDOW,
         )
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         errors.append(
             GateFinding(
                 rule_id="git_discovery_error",
@@ -401,7 +443,7 @@ def _discover_changed_files(repo_root: Path, base_ref: str) -> tuple[list[str], 
                 check=False,
                 creationflags=_WIN32_NO_WINDOW,
             )
-        except Exception as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             errors.append(
                 GateFinding(
                     rule_id="git_discovery_error",
@@ -509,7 +551,7 @@ def _run_optional_blood_lint(
                     check=False,
                     creationflags=_WIN32_NO_WINDOW,
                 )
-            except Exception as exc:
+            except (OSError, subprocess.SubprocessError) as exc:
                 findings.append(
                     GateFinding(
                         rule_id="blood_lint_warning",

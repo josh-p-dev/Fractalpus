@@ -30,6 +30,10 @@ from fractalpus.rsi.autonomous_loop_state import (
     DEFAULT_LOOP_STATE_REL_PATH,
     RSILoopStateV1,
 )
+from fractalpus.rsi.causal_chain_collector import (
+    collect_real_scar_causal_chains,
+    mark_evidence_ids_consumed,
+)
 from fractalpus.rsi.proof_receipt import (
     DEFAULT_REQUIRED_WINDOW_SECONDS,
     evaluate_proof_bundle,
@@ -200,9 +204,20 @@ def _build_live_activation_evidence(
         or live.get("observed_upgrade_epoch_sha256")
         or ""
     )
+    observed_live_digest = str(live.get("observed_upgrade_epoch_sha256") or "")
     prior_digest = (
-        prior.get("upgrade_epoch_sha256")
+        epoch.get("prior_upgrade_epoch_sha256")
+        or epoch.get("prior_generation_digest")
+        or epoch.get("previous_upgrade_epoch_sha256")
+        or prior.get("upgrade_epoch_sha256")
         or prior.get("observed_upgrade_epoch_sha256")
+        or live.get("prior_upgrade_epoch_sha256")
+        or live.get("prior_generation_digest")
+        or (
+            observed_live_digest
+            if observed_live_digest and observed_live_digest != str(generation_digest)
+            else ""
+        )
         or ""
     )
     release_tag = (
@@ -299,6 +314,40 @@ def evaluate_existing_proof(
             snapshot = _build_delta_snapshot(ledger_summary)
             paired_delta = {"before": snapshot, "after": snapshot}
 
+        collected = collect_real_scar_causal_chains(
+            root,
+            ops_dir=eff_ops,
+            mark_consumed=False,
+        )
+        collected_scars = (
+            list(collected.get("scars", []))
+            if isinstance(collected.get("scars"), list)
+            else []
+        )
+        collected_consumed = (
+            list(collected.get("previously_consumed_evidence_ids", []))
+            if isinstance(collected.get("previously_consumed_evidence_ids"), list)
+            else []
+        )
+        run_state_scars = (
+            list(run_state.get("scars", []))
+            if isinstance(run_state.get("scars"), list)
+            else []
+        )
+        run_state_consumed = (
+            list(run_state.get("previously_consumed_evidence_ids", []))
+            if isinstance(run_state.get("previously_consumed_evidence_ids"), list)
+            else []
+        )
+        merged_scars = run_state_scars if run_state_scars else collected_scars
+        merged_consumed = sorted(
+            {
+                str(eid).strip()
+                for eid in (*run_state_consumed, *collected_consumed)
+                if str(eid).strip()
+            }
+        )
+
         bundle = {
             "run_id": run_id,
             "elapsed_seconds": elapsed_seconds,
@@ -312,14 +361,8 @@ def evaluate_existing_proof(
                 "interruptions": interruptions,
                 "restarts": restarts,
             },
-            "scars": list(run_state.get("scars", []))
-            if isinstance(run_state.get("scars"), list)
-            else [],
-            "previously_consumed_evidence_ids": list(
-                run_state.get("previously_consumed_evidence_ids", [])
-            )
-            if isinstance(run_state.get("previously_consumed_evidence_ids"), list)
-            else [],
+            "scars": merged_scars,
+            "previously_consumed_evidence_ids": merged_consumed,
             "live_activation": live_activation,
             "paired_delta": paired_delta,
             "loop_state": loop_state,
@@ -443,6 +486,22 @@ def run_live_proof_crucible(
         "after": after_snapshot,
     }
 
+    collected = collect_real_scar_causal_chains(
+        root,
+        ops_dir=eff_ops,
+        mark_consumed=False,
+    )
+    collected_scars = (
+        list(collected.get("scars", []))
+        if isinstance(collected.get("scars"), list)
+        else []
+    )
+    collected_consumed = (
+        list(collected.get("previously_consumed_evidence_ids", []))
+        if isinstance(collected.get("previously_consumed_evidence_ids"), list)
+        else []
+    )
+
     bundle: dict[str, Any] = {
         "run_id": run_id,
         "elapsed_seconds": elapsed_s,
@@ -456,8 +515,8 @@ def run_live_proof_crucible(
             "interruptions": interruptions,
             "restarts": restarts,
         },
-        "scars": [],
-        "previously_consumed_evidence_ids": [],
+        "scars": collected_scars,
+        "previously_consumed_evidence_ids": collected_consumed,
         "live_activation": live_activation,
         "paired_delta": paired_delta,
         "loop_state": loop_state,
@@ -476,6 +535,8 @@ def run_live_proof_crucible(
             "heartbeat_count": len(heartbeats),
             "interruptions": interruptions,
             "restarts": restarts,
+            "scars": collected_scars,
+            "previously_consumed_evidence_ids": collected_consumed,
             "live_activation": live_activation,
             "paired_delta": paired_delta,
         },
@@ -486,6 +547,30 @@ def run_live_proof_crucible(
         required_window_seconds=required_window_seconds,
     )
     if write_receipts:
+        conditions = receipt.get("conditions")
+        c2_passed = (
+            isinstance(conditions, Mapping)
+            and isinstance(conditions.get("condition_2_distinct_real_scars"), Mapping)
+            and bool(conditions["condition_2_distinct_real_scars"].get("passed"))
+        )
+        c3_passed = (
+            isinstance(conditions, Mapping)
+            and isinstance(conditions.get("condition_3_causal_receipts"), Mapping)
+            and bool(conditions["condition_3_causal_receipts"].get("passed"))
+        )
+        if receipt.get("verdict") == "PROVEN" or (c2_passed and c3_passed):
+            qualifying_ids = [
+                str(s.get("evidence_id") or "").strip()
+                for s in collected_scars
+                if isinstance(s, Mapping) and str(s.get("evidence_id") or "").strip()
+            ]
+            if qualifying_ids:
+                mark_evidence_ids_consumed(
+                    root,
+                    qualifying_ids,
+                    ops_dir=eff_ops,
+                    run_id=run_id,
+                )
         receipt_paths = persist_proof_receipt(root, receipt, ops_dir=eff_ops)
         receipt["receipt_paths"] = receipt_paths
     return receipt

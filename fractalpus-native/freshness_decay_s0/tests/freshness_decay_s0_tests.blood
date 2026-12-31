@@ -1,0 +1,28 @@
+namespace freshness_decay_s0
+
+fn test_freshness_decay_s0_cli_entrypoint() {
+    let args_health: Vec<str> = ["health"]
+    let code_health = provide { std.sys.Stdio.Capture } {
+        run_cli_args(args_health.view_of())
+    }
+    assert(code_health == 0u8)
+
+    let payload = "{\"base_confidence\":0.98,\"source_weight\":1.0,\"elapsed_seconds\":0.0,\"half_life_seconds\":30.0,\"pixel_delta_magnitude\":0.0,\"pixel_decay_rate\":2.0,\"focus_transitions\":0,\"focus_decay_rate\":0.35,\"input_mutations\":0,\"input_decay_rate\":0.55,\"fresh_threshold\":0.78,\"verify_threshold\":0.42,\"pixel_evict_threshold\":0.45,\"pixel_verify_threshold\":0.02,\"focus_evict_threshold\":3,\"input_evict_threshold\":2}"
+    let args_eval: Vec<str> = ["eval", payload]
+    let code_eval = provide { std.sys.Stdio.Capture } {
+        run_cli_args(args_eval.view_of())
+    }
+    assert(code_eval == 0u8)
+}
+
+test "freshness_decay_s0_cli_entrypoint_smoke" {
+    test_freshness_decay_s0_cli_entrypoint()
+}
+
+test "freshness_decay_s0_unknown_command" {
+    let args: Vec<str> = ["bogus-cmd"]
+    let code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(args.view_of())
+    }
+    assert(code == 2u8)
+}

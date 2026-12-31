@@ -1,0 +1,438 @@
+namespace freshness_decay_s0
+
+@derive(std.Json)
+pub struct HealthReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub engine: str,
+    pub unsafe_used: bool,
+    pub crypto_std_used: bool,
+}
+
+@derive(std.Json)
+pub struct FreshnessEvalInput {
+    pub base_confidence: f64,
+    pub source_weight: f64,
+    pub elapsed_seconds: f64,
+    pub half_life_seconds: f64,
+    pub pixel_delta_magnitude: f64,
+    pub pixel_decay_rate: f64,
+    pub focus_transitions: u64,
+    pub focus_decay_rate: f64,
+    pub input_mutations: u64,
+    pub input_decay_rate: f64,
+    pub fresh_threshold: f64,
+    pub verify_threshold: f64,
+    pub pixel_evict_threshold: f64,
+    pub pixel_verify_threshold: f64,
+    pub focus_evict_threshold: u64,
+    pub input_evict_threshold: u64,
+}
+
+@derive(std.Json)
+pub struct FreshnessEvalReceipt {
+    pub ok: bool,
+    pub backend: str,
+    pub decision: str,
+    pub effective_confidence: f64,
+    pub base_confidence: f64,
+    pub source_weight: f64,
+    pub age_factor: f64,
+    pub pixel_penalty: f64,
+    pub focus_penalty: f64,
+    pub input_penalty: f64,
+    pub elapsed_seconds: f64,
+    pub reason: str,
+    pub error: str,
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let out = "$line\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout_write_failed"),
+    }
+}
+
+priv fn is_finite(x: f64) -> bool {
+    !std.f64.is_nan(x) && !std.f64.is_infinite(x)
+}
+
+priv fn clamp01(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0
+    }
+    if x > 1.0 {
+        return 1.0
+    }
+    x
+}
+
+priv fn make_error_receipt(msg: str) -> FreshnessEvalReceipt {
+    FreshnessEvalReceipt {
+        ok: false,
+        backend: "blood_s0",
+        decision: "",
+        effective_confidence: 0.0,
+        base_confidence: 0.0,
+        source_weight: 0.0,
+        age_factor: 0.0,
+        pixel_penalty: 0.0,
+        focus_penalty: 0.0,
+        input_penalty: 0.0,
+        elapsed_seconds: 0.0,
+        reason: "",
+        error: msg.clone(),
+    }
+}
+
+priv fn join_reasons(parts: Vec<str>) -> str {
+    let out = ""
+    let n = parts.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i == 0u64 {
+            out = parts[i].clone()
+        } else {
+            out = "$out,$(parts[i])"
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn evaluate_freshness(inp: FreshnessEvalInput) -> FreshnessEvalReceipt {
+    if !is_finite(inp.base_confidence)
+        || !is_finite(inp.source_weight)
+        || !is_finite(inp.elapsed_seconds)
+        || !is_finite(inp.half_life_seconds)
+        || !is_finite(inp.pixel_delta_magnitude)
+        || !is_finite(inp.pixel_decay_rate)
+        || !is_finite(inp.focus_decay_rate)
+        || !is_finite(inp.input_decay_rate)
+        || !is_finite(inp.fresh_threshold)
+        || !is_finite(inp.verify_threshold)
+        || !is_finite(inp.pixel_evict_threshold)
+        || !is_finite(inp.pixel_verify_threshold)
+    {
+        return make_error_receipt("non_finite_numeric_field")
+    }
+    if inp.half_life_seconds <= 0.0 {
+        return make_error_receipt("invalid_half_life")
+    }
+    if inp.elapsed_seconds < 0.0 {
+        return make_error_receipt("negative_elapsed_seconds")
+    }
+    if inp.pixel_decay_rate < 0.0 || inp.focus_decay_rate < 0.0 || inp.input_decay_rate < 0.0 {
+        return make_error_receipt("negative_decay_rate")
+    }
+
+    let base_confidence = clamp01(inp.base_confidence)
+    let source_weight = clamp01(inp.source_weight)
+    let pixel_delta = clamp01(inp.pixel_delta_magnitude)
+    let fresh_threshold = clamp01(inp.fresh_threshold)
+    let verify_threshold = clamp01(inp.verify_threshold)
+    let pixel_evict_threshold = clamp01(inp.pixel_evict_threshold)
+    let pixel_verify_threshold = clamp01(inp.pixel_verify_threshold)
+
+    if fresh_threshold < verify_threshold {
+        return make_error_receipt("fresh_below_verify_threshold")
+    }
+    if pixel_evict_threshold < pixel_verify_threshold {
+        return make_error_receipt("pixel_evict_below_verify_threshold")
+    }
+
+    let ln2 = 0.6931471805599453
+    let age_factor = if inp.elapsed_seconds <= 0.0 {
+        1.0
+    } else {
+        std.f64.exp(-(ln2 * inp.elapsed_seconds) / inp.half_life_seconds)
+    }
+
+    let pixel_factor = std.f64.exp(-inp.pixel_decay_rate * pixel_delta)
+    let pixel_penalty = clamp01(1.0 - pixel_factor)
+
+    let focus_f = inp.focus_transitions as f64
+    let focus_factor = std.f64.exp(-inp.focus_decay_rate * focus_f)
+    let focus_penalty = clamp01(1.0 - focus_factor)
+
+    let input_f = inp.input_mutations as f64
+    let input_factor = std.f64.exp(-inp.input_decay_rate * input_f)
+    let input_penalty = clamp01(1.0 - input_factor)
+
+    let effective_confidence = clamp01(
+        base_confidence
+            * source_weight
+            * age_factor
+            * (1.0 - pixel_penalty)
+            * (1.0 - focus_penalty)
+            * (1.0 - input_penalty)
+    )
+
+    let evict_reasons: Vec<str> = []
+    if pixel_delta >= pixel_evict_threshold {
+        evict_reasons.push("pixel_delta_evict_threshold")
+    }
+    if inp.focus_transitions >= inp.focus_evict_threshold {
+        evict_reasons.push("focus_evict_threshold")
+    }
+    if inp.input_mutations >= inp.input_evict_threshold {
+        evict_reasons.push("input_evict_threshold")
+    }
+    if effective_confidence < verify_threshold {
+        evict_reasons.push("below_verify_threshold")
+    }
+
+    let decision = ""
+    let reason = ""
+    if evict_reasons.len() > 0u64 {
+        decision = "evict_stale"
+        reason = join_reasons(evict_reasons)
+    } else if effective_confidence >= fresh_threshold
+        && pixel_delta < pixel_verify_threshold
+        && inp.focus_transitions == 0u64
+        && inp.input_mutations == 0u64
+    {
+        decision = "hit_fresh"
+        reason = "fresh_and_stable"
+    } else {
+        decision = "verify_gear1"
+        let verify_reasons: Vec<str> = []
+        if pixel_delta >= pixel_verify_threshold {
+            verify_reasons.push("pixel_perturbation")
+        }
+        if inp.focus_transitions > 0u64 {
+            verify_reasons.push("focus_transition")
+        }
+        if inp.input_mutations > 0u64 {
+            verify_reasons.push("input_mutation")
+        }
+        if effective_confidence < fresh_threshold {
+            verify_reasons.push("below_fresh_threshold")
+        }
+        reason = if verify_reasons.len() > 0u64 {
+            join_reasons(verify_reasons)
+        } else {
+            "verify_recommended"
+        }
+    }
+
+    FreshnessEvalReceipt {
+        ok: true,
+        backend: "blood_s0",
+        decision: decision,
+        effective_confidence: effective_confidence,
+        base_confidence: base_confidence,
+        source_weight: source_weight,
+        age_factor: age_factor,
+        pixel_penalty: pixel_penalty,
+        focus_penalty: focus_penalty,
+        input_penalty: input_penalty,
+        elapsed_seconds: inp.elapsed_seconds,
+        reason: reason,
+        error: "",
+    }
+}
+
+pub fn evaluate_freshness_json(raw_json: str) -> FreshnessEvalReceipt {
+    let decoded = try {
+        std.json.decode<FreshnessEvalInput>(raw_json)?
+    } catch {
+        std.json.Bad { .. } => return make_error_receipt("malformed_json"),
+    }
+    evaluate_freshness(decoded)
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        std.sys.Stdio.read_in(mut buf)?
+        std.text.from_utf8_slice(buf.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stdin_read_failed")
+            ""
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("stdin_invalid_utf8")
+            ""
+        },
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 0u64 {
+        let receipt = HealthReceipt {
+            ok: true,
+            package: "freshness_decay_s0",
+            engine: "blood_s0",
+            unsafe_used: false,
+            crypto_std_used: false,
+        }
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
+    }
+
+    let cmd = args[0u64].trim()
+    if cmd == "health" || cmd == "--version" {
+        let receipt = HealthReceipt {
+            ok: true,
+            package: "freshness_decay_s0",
+            engine: "blood_s0",
+            unsafe_used: false,
+            crypto_std_used: false,
+        }
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
+    }
+
+    if cmd == "eval" || cmd == "score" {
+        let raw = if args.len() > 1u64 {
+            args[1u64].clone()
+        } else {
+            read_stdin_text()
+        }
+        let receipt = evaluate_freshness_json(raw)
+        write_stdout_line(std.json.encode(receipt))
+        return if receipt.ok { 0u8 } else { 2u8 }
+    }
+
+    let err = make_error_receipt("unknown_command")
+    write_stdout_line(std.json.encode(err))
+    2u8
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    run_cli_args(args.view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}
+
+test "test_hit_fresh" {
+    let inp = FreshnessEvalInput {
+        base_confidence: 0.98,
+        source_weight: 1.0,
+        elapsed_seconds: 0.0,
+        half_life_seconds: 30.0,
+        pixel_delta_magnitude: 0.0,
+        pixel_decay_rate: 2.0,
+        focus_transitions: 0u64,
+        focus_decay_rate: 0.35,
+        input_mutations: 0u64,
+        input_decay_rate: 0.55,
+        fresh_threshold: 0.78,
+        verify_threshold: 0.42,
+        pixel_evict_threshold: 0.45,
+        pixel_verify_threshold: 0.02,
+        focus_evict_threshold: 3u64,
+        input_evict_threshold: 2u64,
+    }
+    let receipt = evaluate_freshness(inp)
+    assert(receipt.ok)
+    assert(receipt.decision == "hit_fresh")
+    assert(receipt.reason == "fresh_and_stable")
+    assert(std.f64.abs(receipt.age_factor - 1.0) < 1e-9)
+    assert(std.f64.abs(receipt.effective_confidence - 0.98) < 1e-9)
+}
+
+test "test_half_life_and_verify_gear1" {
+    let inp = FreshnessEvalInput {
+        base_confidence: 1.0,
+        source_weight: 1.0,
+        elapsed_seconds: 30.0,
+        half_life_seconds: 30.0,
+        pixel_delta_magnitude: 0.0,
+        pixel_decay_rate: 2.0,
+        focus_transitions: 0u64,
+        focus_decay_rate: 0.35,
+        input_mutations: 0u64,
+        input_decay_rate: 0.55,
+        fresh_threshold: 0.78,
+        verify_threshold: 0.42,
+        pixel_evict_threshold: 0.45,
+        pixel_verify_threshold: 0.02,
+        focus_evict_threshold: 3u64,
+        input_evict_threshold: 2u64,
+    }
+    let receipt = evaluate_freshness(inp)
+    assert(receipt.ok)
+    assert(std.f64.abs(receipt.age_factor - 0.5) < 1e-9)
+    assert(std.f64.abs(receipt.effective_confidence - 0.5) < 1e-9)
+    assert(receipt.decision == "verify_gear1")
+}
+
+test "test_evict_stale" {
+    let inp = FreshnessEvalInput {
+        base_confidence: 0.95,
+        source_weight: 1.0,
+        elapsed_seconds: 1.0,
+        half_life_seconds: 30.0,
+        pixel_delta_magnitude: 0.6,
+        pixel_decay_rate: 2.0,
+        focus_transitions: 0u64,
+        focus_decay_rate: 0.35,
+        input_mutations: 0u64,
+        input_decay_rate: 0.55,
+        fresh_threshold: 0.78,
+        verify_threshold: 0.42,
+        pixel_evict_threshold: 0.45,
+        pixel_verify_threshold: 0.02,
+        focus_evict_threshold: 3u64,
+        input_evict_threshold: 2u64,
+    }
+    let receipt = evaluate_freshness(inp)
+    assert(receipt.ok)
+    assert(receipt.decision == "evict_stale")
+}
+
+test "test_invalid_inputs_rejected" {
+    let bad_hl = FreshnessEvalInput {
+        base_confidence: 0.9,
+        source_weight: 1.0,
+        elapsed_seconds: 0.0,
+        half_life_seconds: 0.0,
+        pixel_delta_magnitude: 0.0,
+        pixel_decay_rate: 2.0,
+        focus_transitions: 0u64,
+        focus_decay_rate: 0.35,
+        input_mutations: 0u64,
+        input_decay_rate: 0.55,
+        fresh_threshold: 0.78,
+        verify_threshold: 0.42,
+        pixel_evict_threshold: 0.45,
+        pixel_verify_threshold: 0.02,
+        focus_evict_threshold: 3u64,
+        input_evict_threshold: 2u64,
+    }
+    let r1 = evaluate_freshness(bad_hl)
+    assert(!r1.ok)
+    assert(r1.error == "invalid_half_life")
+
+    let bad_thresh = FreshnessEvalInput {
+        base_confidence: 0.9,
+        source_weight: 1.0,
+        elapsed_seconds: 0.0,
+        half_life_seconds: 30.0,
+        pixel_delta_magnitude: 0.0,
+        pixel_decay_rate: 2.0,
+        focus_transitions: 0u64,
+        focus_decay_rate: 0.35,
+        input_mutations: 0u64,
+        input_decay_rate: 0.55,
+        fresh_threshold: 0.3,
+        verify_threshold: 0.5,
+        pixel_evict_threshold: 0.45,
+        pixel_verify_threshold: 0.02,
+        focus_evict_threshold: 3u64,
+        input_evict_threshold: 2u64,
+    }
+    let r2 = evaluate_freshness(bad_thresh)
+    assert(!r2.ok)
+    assert(r2.error == "fresh_below_verify_threshold")
+}

@@ -8,21 +8,23 @@ triggers: ["smartscripts", "hunt-smartscripts", "compose-now", "auto-composer"]
 cli_verb: "fractalpus smartscripts"
 ---
 
-# `[smartscripts](slashCommand;smartscripts)` — Reusable Workflows (`smartscript.v2`)
+# [smartscripts](slashCommand;smartscripts) — Reusable Workflows (`smartscript.v2`)
 
 Record, compile, shadow-verify, inspect, and run fast, SHA-256-sealed reusable workflows powered by **SmartScripts v2** (`fractalpus smartscripts`). Workflows combine deterministic local steps (`$0`, fast), optional hosted **`jev-1.16.0`** decision gates (`https://api.typesafe.ai/v1/systemone`, paid API — never local or `$0`), and optional OpenRouter `:floor` synthesis (`deepseek/deepseek-v4.1-flash-1214:floor`, `provider.sort="price"`).
 
-## 0. First-Run Mini-Onboarding & Durable Preferences
+## 0. Context Inspection, Emergent Interview & Durable Preferences
 
 1. Check saved preferences and parse any natural-language request:
    ```bash
    fractalpus skill-config get smartscripts --repo-root . --json
    fractalpus skill-config parse-nl smartscripts --prompt "<user text>" --repo-root . --json
    ```
-2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
-   - **Workflow action:** `(Recommended) List, inspect & run existing SmartScripts` | `Record & compile a new live SmartScript` | `Run store health check (doctor)`
-   - **Promotion tier default:** `(Recommended) Repo-local (.ops/smartscripts/)` | `Local cross-project (~/.smartscript-depot/packs/)` | `Preview graduation PR (dry-run)`
-3. Persist choices durably:
+2. Inspect live repository context and run an emergent adaptive interview (zero static menus) using `fractalpus/skill_prefs/emergent_interview.py`:
+   - Call `inspect_project_context` to detect existing `.ops/smartscripts/` packs, active recording sessions, git status, and key/store health.
+   - When `onboarded == false`, the target workflow action or promotion scope is ambiguous, or the user asks to reconfigure, call `generate_emergent_interview` to synthesize only the high-signal questions grounded in live store state (for example: record/compile vs. inspect/run vs. doctor, and repo-local vs. cross-project promotion tier).
+   - Call `render_ask_question_payload` and present the adaptive choices via Antigravity's native **`ask_question`** tool.
+   - Call `build_parameterized_execution_spec` to lock the selected workflow plan into an executable spec.
+3. Persist durable defaults when onboarding or reconfiguring:
    ```bash
    fractalpus skill-config set smartscripts --scope repo --mark-onboarded --json-patch '<json>'
    ```
@@ -76,7 +78,7 @@ fractalpus smartscripts graduate <SKILL_ID> --dry-run --json
 
 ## 3. Flagship Showcase: `podcast-studio`
 
-See **`smartscripts/packs/podcast-studio.smartscript.json`** — our flagship 6-stage modular SmartScript powering `[podcast](slashCommand;podcast)` (`stage_1_research_swarm` -> `stage_2_humanizer_showrunner` -> `stage_3_anti_slop_gate` -> `stage_4_cuesheet_compile` -> `stage_5_tts_render` -> `stage_6_master_and_qa`):
+See **`smartscripts/packs/podcast-studio.smartscript.json`** — our flagship 6-stage modular SmartScript powering [podcast](slashCommand;podcast) (`stage_1_research_swarm` -> `stage_2_humanizer_showrunner` -> `stage_3_anti_slop_gate` -> `stage_4_cuesheet_compile` -> `stage_5_tts_render` -> `stage_6_master_and_qa`):
 
 ```bash
 fractalpus podcast smartscript --show --json
@@ -89,3 +91,12 @@ fractalpus jev-craft lint --input pack.json --json
 fractalpus perturbation audit --repo . --json
 fractalpus deliverable-qa verify --kind <kind> --artifact <path> --out .ops/qa_receipt.json --json
 ```
+
+## 1-Tap Contextual Handoffs
+Offer only the next steps relevant to the outcome using native auto-invoke syntax:
+- [podcast](slashCommand;podcast) — Run the flagship 6-stage `podcast-studio` SmartScript end-to-end.
+- [ghost-hands](slashCommand;ghost-hands) — Pair desktop or parallel browser automation with a compiled SmartScript workflow.
+- [setup-keys](slashCommand;setup-keys) — Configure hosted `jev-1.16.0` or OpenRouter `:floor` keys for decision gates and synthesis steps.
+- [anti-monkey-paw](slashCommand;anti-monkey-paw) — Audit compiled SmartScript receipts and shadow-verification results for silent fallbacks.
+- [ship](slashCommand;ship) — Graduate a verified SmartScript pack via PR and stream-merge to `main`.
+- [fractalpus-feedback](slashCommand;fractalpus-feedback) — Capture local-only SmartScripts friction or workflow improvement ideas.

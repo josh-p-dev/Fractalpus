@@ -698,7 +698,7 @@ priv fn _dt_run_loopback_client(ready_file: str) -> _DtLoopbackResult needs { st
 }
 
 test "run_rpc_server_with_services loopback slowloris timeout frame_too_large and clean shutdown" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32 } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32, RawSys } {
         let td = std.r#test.TempDir.with_prefix("fp_autopilot_test_loopback") catch {
             std.sys.IoError { .. } => { assert false; return }
         }
@@ -765,7 +765,7 @@ test "run_rpc_server_with_services loopback slowloris timeout frame_too_large an
 }
 
 test "live daemon refuses service overrides and commits only to its configured subscription store" {
-    provide { std.sys.Host, Win32Kernel32 } {
+    provide { std.sys.Host, Win32Kernel32, RawSys } {
         let td = std.r#test.TempDir.with_prefix("fp_service_scope") catch { _ => { assert false; return } }
         defer { let _ = try std.r#test.TempDir.close(move td) }
         let base = td.path()

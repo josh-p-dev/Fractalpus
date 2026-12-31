@@ -850,23 +850,20 @@ priv fn ciw_parse_head_sha_json(raw_json: str) -> str needs { std.sys.Random } f
     sha
 }
 
-priv fn ciw_fetch_pr_head_sha(repo: str, safe_pr: str) -> str needs { std.sys.Process, std.sys.Random } fails { CiWatchError } {
+priv fn ciw_fetch_pr_head_sha(repo: str, safe_pr: str) -> str needs { RawSys, std.sys.Process, std.sys.Random } fails { CiWatchError } {
     ciw_validate_repo(repo)?
     let clean_repo = ciw_trim_ascii(repo)
-    let sha_cmd = std.sys.command("gh")
-    sha_cmd.args.push("pr")
-    sha_cmd.args.push("view")
-    sha_cmd.args.push(safe_pr.clone())
-    sha_cmd.args.push("--json")
-    sha_cmd.args.push("headRefOid")
-    sha_cmd.args.push("-R")
-    sha_cmd.args.push(clean_repo)
-    sha_cmd.timeout_ns = 15_000_000_000
+    let sha_args: Vec<str> = ["pr", "view", safe_pr.clone(), "--json", "headRefOid", "-R", clean_repo]
     let sha_out = try {
-        std.sys.Process.run(sha_cmd)?
+        run_silent("gh", sha_args.view_of(), "", "", 15_000u64)?
     } catch {
-        std.sys.IoError { .. } => fail CiWatchError.ProbeFailed { msg: "failed to spawn gh pr view for headRefOid" },
-        std.sys.Nonzero { output } => fail CiWatchError.ProbeFailed { msg: std.text.concat("gh pr view failed: ", output.stderr) },
+        _ => fail CiWatchError.ProbeFailed { msg: "failed to spawn gh pr view for headRefOid" },
+    }
+    if sha_out.timed_out {
+        fail CiWatchError.ProbeFailed { msg: "gh pr view timed out" }
+    }
+    if sha_out.exit_code != 0 {
+        fail CiWatchError.ProbeFailed { msg: std.text.concat("gh pr view failed: ", sha_out.stderr) }
     }
     ciw_parse_head_sha_json(sha_out.stdout)?
 }
@@ -883,7 +880,7 @@ pub service GhWatcher {
     fn check_release_tag(repo: str, tag: str) -> ReleaseProbeResult fails { CiWatchError }
 }
 
-pub layer GhWatcher.Live: GhWatcher needs { std.sys.Process, std.sys.Random } {
+pub layer GhWatcher.Live: GhWatcher needs { RawSys, std.sys.Process, std.sys.Random } {
     fn check_pr_ci(repo: str, pr_number: str) -> CiProbeResult fails { CiWatchError } {
         let safe_pr = ciw_sanitize_pr_number(pr_number)?
         ciw_validate_repo(repo)?
@@ -894,32 +891,25 @@ pub layer GhWatcher.Live: GhWatcher needs { std.sys.Process, std.sys.Random } {
 
         // Check PR checks; gh exits nonzero (1 or 8) when checks fail or are pending,
         // while still emitting valid JSON on stdout.
-        let checks_cmd = std.sys.command("gh")
-        checks_cmd.args.push("pr")
-        checks_cmd.args.push("checks")
-        checks_cmd.args.push(safe_pr.clone())
-        checks_cmd.args.push("--json")
-        checks_cmd.args.push("name,state,bucket,workflow")
-        checks_cmd.args.push("-R")
-        checks_cmd.args.push(clean_repo.clone())
-        checks_cmd.timeout_ns = 20_000_000_000
+        let checks_args: Vec<str> = ["pr", "checks", safe_pr.clone(), "--json", "name,state,bucket,workflow", "-R", clean_repo.clone()]
 
-        let (checks_stdout, checks_failed) = try {
-            let out = std.sys.Process.run(checks_cmd)?
-            (out.stdout, false)
+        let out = try {
+            run_silent("gh", checks_args.view_of(), "", "", 20_000u64)?
         } catch {
-            std.sys.Nonzero { output } => {
-                let expected_exit = match output.status {
-                    .Code { code } => code == 1 || code == 8,
-                    _ => false,
-                }
-                if expected_exit && ciw_trim_ascii(output.stdout) != "" {
-                    (output.stdout, true)
-                } else {
-                    fail CiWatchError.ProbeFailed { msg: std.text.concat("gh pr checks failed: ", output.stderr) }
-                }
-            },
-            std.sys.IoError { .. } => fail CiWatchError.ProbeFailed { msg: "failed to spawn gh pr checks" },
+            _ => fail CiWatchError.ProbeFailed { msg: "failed to spawn gh pr checks" },
+        }
+        if out.timed_out {
+            fail CiWatchError.ProbeFailed { msg: "gh pr checks timed out" }
+        }
+        let (checks_stdout, checks_failed) = if out.exit_code == 0 {
+            (out.stdout, false)
+        } else {
+            let expected_exit = out.exit_code == 1 || out.exit_code == 8
+            if expected_exit && ciw_trim_ascii(out.stdout) != "" {
+                (out.stdout, true)
+            } else {
+                fail CiWatchError.ProbeFailed { msg: std.text.concat("gh pr checks failed: ", out.stderr) }
+            }
         }
 
         // Revalidate headRefOid AFTER fetching checks to avoid attributing stale checks to a new head.
@@ -931,31 +921,31 @@ pub layer GhWatcher.Live: GhWatcher needs { std.sys.Process, std.sys.Random } {
         let safe_tag = ciw_sanitize_tag(tag)?
         ciw_validate_repo(repo)?
 
-        let cmd = std.sys.command("gh")
-        cmd.args = ciw_release_args(repo, safe_tag)?
-        cmd.timeout_ns = 20_000_000_000
+        let args = ciw_release_args(repo, safe_tag)?
 
-        let stdout = try {
-            let out = std.sys.Process.run(cmd)?
-            out.stdout
+        let out = try {
+            run_silent("gh", args.view_of(), "", "", 20_000u64)?
         } catch {
-            std.sys.Nonzero { output } => {
-                let err_lower = ciw_ascii_lower(output.stderr)
-                if ciw_contains_bytes(err_lower, "not found") {
-                    return ReleaseProbeResult {
-                        published: false,
-                        is_draft: false,
-                        asset_count: 0,
-                        url: "",
-                        tag: safe_tag,
-                    }
+            _ => fail CiWatchError.ProbeFailed { msg: "failed to spawn gh release view" },
+        }
+        if out.timed_out {
+            fail CiWatchError.ProbeFailed { msg: "gh release view timed out" }
+        }
+        if out.exit_code != 0 {
+            let err_lower = ciw_ascii_lower(out.stderr)
+            if ciw_contains_bytes(err_lower, "not found") {
+                return ReleaseProbeResult {
+                    published: false,
+                    is_draft: false,
+                    asset_count: 0,
+                    url: "",
+                    tag: safe_tag,
                 }
-                fail CiWatchError.ProbeFailed { msg: std.text.concat("gh release view failed: ", output.stderr) }
-            },
-            std.sys.IoError { .. } => fail CiWatchError.ProbeFailed { msg: "failed to spawn gh release view" },
+            }
+            fail CiWatchError.ProbeFailed { msg: std.text.concat("gh release view failed: ", out.stderr) }
         }
 
-        ciw_parse_release_json(stdout, safe_tag)?
+        ciw_parse_release_json(out.stdout, safe_tag)?
     }
 }
 

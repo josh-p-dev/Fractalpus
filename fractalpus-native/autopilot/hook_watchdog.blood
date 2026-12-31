@@ -18,31 +18,15 @@ priv fn is_timeout_error_msg(msg: str) -> bool {
         || contains_ascii_ci(msg, "timeout")
 }
 
-pub layer HookCanaryRunner.Host: HookCanaryRunner needs { std.sys.Process } {
+pub layer HookCanaryRunner.Host: HookCanaryRunner needs { RawSys, std.sys.Process } {
     fn run_isolation_canary(binary_path: str) -> CanaryExecResult fails { AutopilotError } {
         if binary_path.is_empty() {
             fail AutopilotError.SpawnFailed { msg: "empty hook binary path" }
         }
-        let cmd = std.sys.command(binary_path)
-        cmd.args = ["hooks", "isolation-canary", "--strict", "--json"]
-        cmd.stdout = .Capture
-        cmd.stderr = .Capture
-        cmd.timeout_ns = 15_000_000_000
+        let args: Vec<str> = ["hooks", "isolation-canary", "--strict", "--json"]
         let out = try {
-            std.sys.Process.run(cmd)?
+            run_silent(binary_path, args.view_of(), "", "", 15_000u64)?
         } catch {
-            std.sys.Nonzero { output } => {
-                let code: i32 = match output.status {
-                    .Code { code } => code.to_i32(),
-                    .Signal { number } => 128 + number.to_i32(),
-                    .Unknown => -1,
-                }
-                return CanaryExecResult {
-                    exit_code: code,
-                    stdout: output.stdout,
-                    stderr: output.stderr,
-                }
-            },
             e => {
                 let emsg = "${e}"
                 if is_timeout_error_msg(emsg) {
@@ -51,28 +35,52 @@ pub layer HookCanaryRunner.Host: HookCanaryRunner needs { std.sys.Process } {
                 fail AutopilotError.SpawnFailed { msg: "isolation-canary run failed: ${emsg}" }
             },
         }
-        let exit_code: i32 = match out.status {
-            .Code { code } => code.to_i32(),
-            .Signal { number } => 128 + number.to_i32(),
-            .Unknown => -1,
+        if out.timed_out {
+            fail AutopilotError.SpawnFailed { msg: "canary_timeout: isolation-canary timed out" }
         }
         CanaryExecResult {
-            exit_code,
+            exit_code: out.exit_code,
             stdout: out.stdout,
             stderr: out.stderr,
         }
     }
 
     fn run_pre_tool_use(binary_path: str, stdin_json: str) -> CanaryExecResult fails { AutopilotError } {
-        let cmd = std.sys.command(binary_path)
-        cmd.args = ["hooks", "pre-tool-use"]
-        run_piped_canary(cmd, stdin_json, 15_000_000_000u64)?
+        if binary_path.is_empty() {
+            fail AutopilotError.SpawnFailed { msg: "empty hook binary path" }
+        }
+        let args: Vec<str> = ["hooks", "pre-tool-use"]
+        let out = try {
+            run_silent(binary_path, args.view_of(), "", stdin_json, 15_000u64)?
+        } catch {
+            e => {
+                let emsg = "${e}"
+                if is_timeout_error_msg(emsg) {
+                    fail AutopilotError.SpawnFailed { msg: "canary_timeout: pre-tool-use timed out: ${emsg}" }
+                }
+                fail AutopilotError.SpawnFailed { msg: "pre-tool-use run failed: ${emsg}" }
+            },
+        }
+        if out.timed_out {
+            fail AutopilotError.SpawnFailed { msg: "canary_timeout: pre-tool-use timed out" }
+        }
+        CanaryExecResult {
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
     }
 }
 
-priv fn run_piped_canary(cmd: std.sys.Command, stdin_json: str, timeout_ns: u64) -> CanaryExecResult needs { std.sys.Process } fails { AutopilotError } {
-        let child = try {
-            std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+priv fn run_piped_canary(cmd: std.sys.Command, stdin_json: str, timeout_ns: u64) -> CanaryExecResult needs { RawSys, std.sys.Process } fails { AutopilotError } {
+        let timeout_ms = if timeout_ns == 0u64 {
+            0u64
+        } else {
+            let ms = timeout_ns / 1_000_000u64
+            if ms == 0u64 { 1u64 } else { ms }
+        }
+        let out = try {
+            run_silent(cmd.program, cmd.args.view_of(), cmd.cwd, stdin_json, timeout_ms)?
         } catch {
             e => {
                 let emsg = "${e}"
@@ -82,55 +90,11 @@ priv fn run_piped_canary(cmd: std.sys.Command, stdin_json: str, timeout_ns: u64)
                 fail AutopilotError.SpawnFailed { msg: "spawn_io failed: ${emsg}" }
             },
         }
-        let stdin_bytes = std.bytes.of_str(stdin_json)
-        let write_err = ""
-        if stdin_bytes.len() > 0 {
-            try {
-                child.write_all(stdin_bytes.view_of())?
-            } catch {
-                e => {
-                    write_err = "${e}"
-                },
-            }
-        }
-        child.close_stdin()
-        if write_err != "" {
-            child.abort()
-            if is_timeout_error_msg(write_err) {
-                fail AutopilotError.SpawnFailed { msg: "canary_timeout: pre-tool-use stdin timed out: ${write_err}" }
-            }
-            fail AutopilotError.SpawnFailed { msg: "failed writing canary stdin: ${write_err}" }
-        }
-        // spawn_io returns a live child. Bound its lifetime explicitly before
-        // collecting output because close() itself has no timeout argument.
-        let status = child.wait_within(timeout_ns) catch {
-            e => {
-                child.abort()
-                fail AutopilotError.SpawnFailed { msg: "pre-tool-use wait failed: ${e}" }
-            },
-        }
-        if status is .None {
-            child.abort()
+        if out.timed_out {
             fail AutopilotError.SpawnFailed { msg: "canary_timeout: pre-tool-use wait timed out" }
         }
-        let out = try {
-            child.close()?
-        } catch {
-            e => {
-                let emsg = "${e}"
-                if is_timeout_error_msg(emsg) {
-                    fail AutopilotError.SpawnFailed { msg: "canary_timeout: pre-tool-use close timed out: ${emsg}" }
-                }
-                fail AutopilotError.SpawnFailed { msg: "child close failed: ${emsg}" }
-            },
-        }
-        let exit_code: i32 = match out.status {
-            .Code { code } => code.to_i32(),
-            .Signal { number } => 128 + number.to_i32(),
-            .Unknown => -1,
-        }
         CanaryExecResult {
-            exit_code,
+            exit_code: out.exit_code,
             stdout: out.stdout,
             stderr: out.stderr,
         }

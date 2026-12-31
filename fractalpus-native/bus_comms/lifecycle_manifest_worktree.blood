@@ -329,30 +329,33 @@ pub fn validate_disjoint_manifest_outputs(lanes: Vec<LaneSpec>) needs { std.sys.
 // 6. Argv-Only Git Worktree Helpers (Identity-Verified, ZERO shell interpolation)
 // ============================================================================
 
-pub fn run_git_argv(repo_root: str, git_args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { BusError } {
-    let cmd = std.sys.command("git")
-    cmd.args = git_args.clone()
-    if !repo_root.trim().is_empty() {
-        cmd.cwd = repo_root.trim()
-    }
-    try {
-        std.sys.Process.run(cmd)?
+pub fn run_git_argv(repo_root: str, git_args: Vec<str>) -> SilentExecOutput needs { RawSys, std.sys.Process } fails { BusError } {
+    let cwd = repo_root.trim()
+    let out = try {
+        run_silent("git", git_args.view_of(), cwd, "", 60_000u64)?
     } catch {
-        std.sys.IoError { path, .. } => {
-            fail BusError.ProcessFailed { detail: "git spawn failed: $path" }
+        SysFfiError.NullByte => {
+            fail BusError.ProcessFailed { detail: "git spawn failed: null byte in args" }
         },
-        std.sys.Nonzero { output } => {
-            let detail = if !output.stderr.trim().is_empty() {
-                output.stderr.trim()
-            } else {
-                output.stdout.trim()
-            }
-            fail BusError.ProcessFailed { detail: "git exited nonzero: $detail" }
+        SysFfiError.InvalidInput(msg) => {
+            fail BusError.ProcessFailed { detail: "git spawn failed: $msg" }
+        },
+        SysFfiError.OsError { op, code } => {
+            fail BusError.ProcessFailed { detail: "git spawn failed ($op: $code)" }
         },
     }
+    if out.timed_out || out.exit_code != 0i32 {
+        let detail = if !out.stderr.trim().is_empty() {
+            out.stderr.trim()
+        } else {
+            out.stdout.trim()
+        }
+        fail BusError.ProcessFailed { detail: "git exited nonzero: $detail" }
+    }
+    out
 }
 
-pub fn list_registered_worktrees(repo_root: str) -> Vec<str> needs { std.sys.Process } fails { BusError } {
+pub fn list_registered_worktrees(repo_root: str) -> Vec<str> needs { RawSys, std.sys.Process } fails { BusError } {
     let out = run_git_argv(repo_root, ["worktree", "list", "--porcelain"])?
     let paths: Vec<str> = []
     for ln in out.stdout.lines() {
@@ -417,7 +420,7 @@ priv fn canonicalize_worktree_path(repo_root: str, raw_wt: str) -> str needs { s
     (try std.path.resolve(joined)).ok() ?? joined
 }
 
-pub fn maybe_create_worktree(lane: LaneSpec) -> str needs { DiskSpace, std.sys.Fs, std.sys.Process } fails { BusError } {
+pub fn maybe_create_worktree(lane: LaneSpec) -> str needs { RawSys, DiskSpace, std.sys.Fs, std.sys.Process } fails { BusError } {
     if !lane.use_worktree_pool && lane.worktree_path.trim().is_empty() {
         return ""
     }
@@ -478,7 +481,7 @@ pub fn maybe_create_worktree(lane: LaneSpec) -> str needs { DiskSpace, std.sys.F
 priv fn find_registered_secondary_worktree(
     registered: Vec<str>,
     wt_norm: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+) -> Option<str> needs { RawSys, std.sys.Fs, std.sys.Process } {
     for idx in 1u64..registered.len() {
         let reg_path = registered[idx].clone()
         let reg_norm = canonical_git_path_key(reg_path)
@@ -501,7 +504,7 @@ pub fn resolve_verified_worktree_removal_target(
     wt_path: str,
     expected_cid: str,
     cards: Vec<bus_comms.envelope.JsonVal>,
-) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
+) -> Option<str> needs { RawSys, std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
     let trimmed = wt_path.trim()
     if trimmed.is_empty() || trimmed.starts_with("-") {
         return .None
@@ -559,7 +562,7 @@ pub fn verify_worktree_removal_identity(
     wt_path: str,
     expected_cid: str,
     cards: Vec<bus_comms.envelope.JsonVal>,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
+) -> bool needs { RawSys, std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
     resolve_verified_worktree_removal_target(repo_root, wt_path, expected_cid, cards)?.is_some()
 }
 
@@ -570,7 +573,7 @@ priv fn remove_worktree_verified(
     wt_path: str,
     expected_cid: str,
     cards: Vec<bus_comms.envelope.JsonVal>,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
+) -> bool needs { RawSys, std.sys.Fs, std.sys.Process, std.sys.Random } fails { BusError } {
     let .Some(target_wt) = resolve_verified_worktree_removal_target(repo_root, wt_path, expected_cid, cards)? else {
         return false
     }

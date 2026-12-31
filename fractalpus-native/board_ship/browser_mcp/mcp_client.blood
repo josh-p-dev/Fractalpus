@@ -222,7 +222,7 @@ pub fn execute_guarded_fetch(
         opts.mcp_args.clone()
     }
 
-    let cmd = std.sys.Command {
+    let cmd = std.sys.Command { // blood-no-window: allow(interactive-stdio-mcp-pipe)
         program: effective_cmd,
         args: effective_args,
         cwd: ".",
@@ -242,7 +242,7 @@ pub fn execute_guarded_fetch(
     }
 
     let call = build_tools_call_request(effective_tool, opts.url, pin, header_res)
-    let child = std.sys.spawn_io(cmd, spawn_opts)?
+    let child = std.sys.spawn_io(cmd, spawn_opts)? // blood-no-window: allow(interactive-stdio-mcp-pipe)
     let .Some(res) = do_mcp_exchange(move child, call) else { return rpc_error() }
     if !verified_destination(res, opts.url, pin) {
         return blocked(opts.url, "unverified_destination_or_redirect")

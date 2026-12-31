@@ -116,40 +116,46 @@ priv fn parse_first_u64_digits(s: str) -> Option<u64> {
     parsed
 }
 
-priv fn probe_windows_free_bytes(path: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { BusError } {
+priv fn probe_windows_free_bytes(path: str) -> u64 needs { RawSys, std.sys.Fs, std.sys.Process } fails { BusError } {
     let .Some(letter) = extract_windows_drive_letter(path) else {
         fail BusError.IoFailed { detail: "cannot determine Windows drive root for free-space probe: $path" }
     }
     // `letter` is strictly a single validated uppercase ASCII alpha character (`A`..`Z`).
-    let ps_cmd = std.sys.command("powershell")
-    ps_cmd.args = [
+    let ps_args: Vec<str> = [
         "-NoProfile",
         "-NonInteractive",
         "-Command",
         "[System.IO.DriveInfo]::new('$letter').AvailableFreeSpace",
     ]
-    let ps_opt: Option<std.sys.Output> = try std.sys.Process.run(ps_cmd)
+    let ps_opt: Option<SilentExecOutput> = try run_silent("powershell", ps_args.view_of(), "", "", 10_000u64)
     if ps_opt is .Some(out) {
-        let trimmed = out.stdout.trim()
-        let parsed: Option<u64> = try std.num.parse_u64(trimmed)
-        if parsed is .Some(bytes) {
-            return bytes
+        if out.exit_code == 0i32 && !out.timed_out {
+            let trimmed = out.stdout.trim()
+            let parsed: Option<u64> = try std.num.parse_u64(trimmed)
+            if parsed is .Some(bytes) {
+                return bytes
+            }
         }
     }
 
     // Fallback to native `fsutil volume diskfree <X>:\`
-    let fs_cmd = std.sys.command("fsutil")
-    fs_cmd.args = ["volume", "diskfree", "$letter:\\"]
+    let fs_args: Vec<str> = ["volume", "diskfree", "$letter:\\"]
     let fs_out = try {
-        std.sys.Process.run(fs_cmd)?
+        run_silent("fsutil", fs_args.view_of(), "", "", 10_000u64)?
     } catch {
-        std.sys.IoError { path: ep, .. } => {
-            fail BusError.IoFailed { detail: "Windows free-space probe failed for $path ($ep)" }
+        SysFfiError.NullByte => {
+            fail BusError.IoFailed { detail: "Windows free-space probe failed for $path (null byte)" }
         },
-        std.sys.Nonzero { output } => {
-            let msg = if !output.stderr.trim().is_empty() { output.stderr.trim() } else { output.stdout.trim() }
-            fail BusError.IoFailed { detail: "Windows free-space probe exited nonzero for $path: $msg" }
+        SysFfiError.InvalidInput(msg) => {
+            fail BusError.IoFailed { detail: "Windows free-space probe failed for $path ($msg)" }
         },
+        SysFfiError.OsError { op, code } => {
+            fail BusError.IoFailed { detail: "Windows free-space probe failed for $path ($op: $code)" }
+        },
+    }
+    if fs_out.timed_out || fs_out.exit_code != 0i32 {
+        let msg = if !fs_out.stderr.trim().is_empty() { fs_out.stderr.trim() } else { fs_out.stdout.trim() }
+        fail BusError.IoFailed { detail: "Windows free-space probe exited nonzero for $path: $msg" }
     }
     for ln in fs_out.stdout.lines() {
         if (try ln.find(":")) is .Ok(colon) {
@@ -203,20 +209,25 @@ priv fn find_existing_ancestor(path: str) -> str needs { std.sys.Fs } {
     "."
 }
 
-priv fn probe_unix_free_bytes(path: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { BusError } {
+priv fn probe_unix_free_bytes(path: str) -> u64 needs { RawSys, std.sys.Fs, std.sys.Process } fails { BusError } {
     let probe_path = find_existing_ancestor(path)
-    let cmd = std.sys.command("df")
-    cmd.args = ["-Pk", probe_path.clone()]
+    let df_args: Vec<str> = ["-Pk", probe_path.clone()]
     let out = try {
-        std.sys.Process.run(cmd)?
+        run_silent("df", df_args.view_of(), "", "", 10_000u64)?
     } catch {
-        std.sys.IoError { path: ep, .. } => {
-            fail BusError.IoFailed { detail: "df free-space probe failed for $path ($ep)" }
+        SysFfiError.NullByte => {
+            fail BusError.IoFailed { detail: "df free-space probe failed for $path (null byte)" }
         },
-        std.sys.Nonzero { output } => {
-            let msg = if !output.stderr.trim().is_empty() { output.stderr.trim() } else { output.stdout.trim() }
-            fail BusError.IoFailed { detail: "df exited nonzero for $path: $msg" }
+        SysFfiError.InvalidInput(msg) => {
+            fail BusError.IoFailed { detail: "df free-space probe failed for $path ($msg)" }
         },
+        SysFfiError.OsError { op, code } => {
+            fail BusError.IoFailed { detail: "df free-space probe failed for $path ($op: $code)" }
+        },
+    }
+    if out.timed_out || out.exit_code != 0i32 {
+        let msg = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+        fail BusError.IoFailed { detail: "df exited nonzero for $path: $msg" }
     }
     let lines = out.stdout.trim().lines()
     if lines.len() < 2u64 {
@@ -236,7 +247,7 @@ priv fn probe_unix_free_bytes(path: str) -> u64 needs { std.sys.Fs, std.sys.Proc
 
 /// Real OS free-space probing layer (`df -Pk` on Unix/macOS; PowerShell DriveInfo / `fsutil` on Windows).
 /// Fails explicitly with `BusError.IoFailed` when free space cannot be probed.
-pub layer DiskSpace.Default: DiskSpace needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub layer DiskSpace.Default: DiskSpace needs { RawSys, std.sys.Env, std.sys.Fs, std.sys.Process } {
     fn free_bytes(path: str) -> u64 fails { BusError } {
         let trimmed = path.trim()
         if trimmed.is_empty() {
@@ -428,7 +439,7 @@ pub fn normalize_drive_key(p: str) -> str {
     slice.to_owned()
 }
 
-pub fn canonical_git_path_key(p: str) -> str needs { std.sys.Fs, std.sys.Process } {
+pub fn canonical_git_path_key(p: str) -> str needs { RawSys, std.sys.Fs, std.sys.Process } {
     let trimmed = strip_windows_verbatim_prefix(p)
     if trimmed.is_empty() {
         return ""
@@ -702,6 +713,7 @@ pub fn read_config_project_id(ops_dir: str, repo_root: str) -> str needs { std.s
 
 /// Dispatches all 9 `fractalpus bus` lifecycle verbs.
 pub fn cmd_bus_lifecycle(args: Vec<str>) -> u8 needs {
+    RawSys,
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,

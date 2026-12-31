@@ -12,7 +12,7 @@ priv fn _wht_contains(haystack: str, needle: str) -> bool {
     }
 }
 
-priv fn _wht_git(args: [str], cwd: str) needs { std.sys.Process } {
+priv fn _wht_git(args: [str], cwd: str) needs { RawSys, std.sys.Process } {
     let res = wh_run_git(args, cwd)
     match res {
         .Some((code, _)) => assert code == 0,
@@ -20,7 +20,7 @@ priv fn _wht_git(args: [str], cwd: str) needs { std.sys.Process } {
     }
 }
 
-priv fn _wht_init_repo(repo_dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn _wht_init_repo(repo_dir: str) needs { std.sys.Fs, RawSys, std.sys.Process } fails { std.sys.IoError } {
     let _ = try std.sys.Fs.make_dir_all(repo_dir)
     _wht_git(["init", "-b", "main"], repo_dir)
     _wht_git(["config", "user.email", "test@fractalpus.local"], repo_dir)
@@ -42,7 +42,7 @@ test "wh path normalization handles slashes case spaces and dot segments" {
 }
 
 test "wh shift discovery collects active paths slots branches and skips retired" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("fp_wh_shifts") catch {
             std.sys.IoError { .. } => { assert false; return }
         }
@@ -98,7 +98,7 @@ test "wh shift discovery collects active paths slots branches and skips retired"
 }
 
 test "wh real git repo classifies protected reasons and stale merged candidates" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("fp_wh_git") catch {
             std.sys.IoError { .. } => { assert false; return }
         }
@@ -211,7 +211,7 @@ test "wh real git repo classifies protected reasons and stale merged candidates"
 }
 
 test "wh protected_branch and dry_run tick do not mutate inbox or state" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32 } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32, RawSys } {
         let td = std.r#test.TempDir.with_prefix("fp_wh_tick") catch {
             std.sys.IoError { .. } => { assert false; return }
         }
@@ -275,7 +275,7 @@ priv fn _wht_push_u16_be(mut buf: Vec<u8>, v: u16) {
 }
 
 test "wh DIRC v2 index dirty checker detects clean untracked and gitignore fallback" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, RawSys } {
         let td = std.r#test.TempDir.with_prefix("fp_wh_dirc") catch {
             std.sys.IoError { .. } => { assert false; return }
         }

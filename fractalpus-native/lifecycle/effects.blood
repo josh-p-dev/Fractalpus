@@ -132,11 +132,16 @@ priv fn eff_exit_is_zero(exit: std.sys.Exit) -> bool {
     }
 }
 
-priv fn eff_make_cmd(program: str, move args: Vec<str>) -> std.sys.Command {
-    let cmd: std.sys.Command = std.sys.command(program)
-    cmd.args = args
-    cmd.timeout_ns = DEFAULT_TIMEOUT_NS
-    cmd
+priv fn eff_timeout_ms() -> u64 {
+    DEFAULT_TIMEOUT_NS / 1_000_000u64
+}
+
+priv fn eff_sys_ffi_err_msg(err: SysFfiError) -> str {
+    match err {
+        SysFfiError.NullByte => "null byte in argument",
+        SysFfiError.InvalidInput(msg) => msg.clone(),
+        SysFfiError.OsError { op, code } => "$op os error ($code)",
+    }
 }
 
 /// Escapes `s` as the inner content of a JSON string (without surrounding quotes)
@@ -295,13 +300,15 @@ pub fn detect_os_name() -> str {
 }
 
 /// Returns `"windows"`, `"macos"`, or `"linux"` using `uname -s` on POSIX so macOS selects `shasum`.
-pub fn detect_os_name_live() -> str needs { std.sys.Process } {
+pub fn detect_os_name_live() -> str needs { std.sys.Process, RawSys } {
     match std.path.host_flavor() {
         .Windows => "windows",
         .Posix => {
-            let args_s: Vec<str> = ["-s"]
             try {
-                let out_s = std.sys.Process.run(eff_make_cmd("uname", move args_s))?
+                let out_s = run_silent("uname", ["-s"], "", "", eff_timeout_ms())?
+                if out_s.exit_code != 0i32 || out_s.timed_out {
+                    return "linux"
+                }
                 let low = eff_to_lower_ascii(out_s.stdout.trim())
                 if low == "darwin" || low == "macos" {
                     "macos"
@@ -309,8 +316,9 @@ pub fn detect_os_name_live() -> str needs { std.sys.Process } {
                     "linux"
                 }
             } catch {
-                std.sys.Nonzero { .. } => "linux",
-                std.sys.IoError { .. } => "linux",
+                SysFfiError.NullByte
+                | SysFfiError.InvalidInput(_)
+                | SysFfiError.OsError { .. } => "linux",
             }
         },
     }
@@ -379,7 +387,7 @@ pub fn canonical_platform_target(os_name: str, arch: str) -> PlatformTarget fail
 
 /// Detects the live host OS and CPU architecture via environment (Windows) or `uname -s`/`uname -m` (POSIX),
 /// returning one of the 3 canonical release targets or failing closed on unsupported hosts.
-pub fn detect_host_target() -> PlatformTarget needs { std.sys.Env, std.sys.Process } fails { LifecycleError } {
+pub fn detect_host_target() -> PlatformTarget needs { std.sys.Env, std.sys.Process, RawSys } fails { LifecycleError } {
     match std.path.host_flavor() {
         .Windows => {
             let raw_arch: str = match std.sys.Env.var("PROCESSOR_ARCHITEW6432") {
@@ -392,27 +400,29 @@ pub fn detect_host_target() -> PlatformTarget needs { std.sys.Env, std.sys.Proce
             canonical_platform_target("windows", raw_arch)?
         },
         .Posix => {
-            let args_s: Vec<str> = ["-s"]
-            let out_s: std.sys.Output = try {
-                std.sys.Process.run(eff_make_cmd("uname", move args_s))?
+            let out_s: SilentExecOutput = try {
+                run_silent("uname", ["-s"], "", "", eff_timeout_ms())?
             } catch {
-                std.sys.Nonzero { output } => fail LifecycleError.ConfigError {
-                    msg: "uname -s failed: $(output.stderr)",
-                },
-                std.sys.IoError { kind, path: err_path } => fail LifecycleError.ConfigError {
-                    msg: "uname -s io error ($kind) on $err_path",
+                err => fail LifecycleError.ConfigError {
+                    msg: "uname -s io error: $(eff_sys_ffi_err_msg(err))",
                 },
             }
-            let args_m: Vec<str> = ["-m"]
-            let out_m: std.sys.Output = try {
-                std.sys.Process.run(eff_make_cmd("uname", move args_m))?
+            if out_s.exit_code != 0i32 || out_s.timed_out {
+                fail LifecycleError.ConfigError {
+                    msg: "uname -s failed: $(out_s.stderr)",
+                }
+            }
+            let out_m: SilentExecOutput = try {
+                run_silent("uname", ["-m"], "", "", eff_timeout_ms())?
             } catch {
-                std.sys.Nonzero { output } => fail LifecycleError.ConfigError {
-                    msg: "uname -m failed: $(output.stderr)",
+                err => fail LifecycleError.ConfigError {
+                    msg: "uname -m io error: $(eff_sys_ffi_err_msg(err))",
                 },
-                std.sys.IoError { kind, path: err_path } => fail LifecycleError.ConfigError {
-                    msg: "uname -m io error ($kind) on $err_path",
-                },
+            }
+            if out_m.exit_code != 0i32 || out_m.timed_out {
+                fail LifecycleError.ConfigError {
+                    msg: "uname -m failed: $(out_m.stderr)",
+                }
             }
             canonical_platform_target(out_s.stdout.trim(), out_m.stdout.trim())?
         },
@@ -423,7 +433,7 @@ pub service PlatformProvider {
     fn target() -> PlatformTarget fails { LifecycleError };
 }
 
-pub layer PlatformProvider.Live: PlatformProvider needs { std.sys.Env, std.sys.Process } {
+pub layer PlatformProvider.Live: PlatformProvider needs { std.sys.Env, std.sys.Process, RawSys } {
     fn target() -> PlatformTarget fails { LifecycleError } {
         detect_host_target()?
     }
@@ -458,7 +468,7 @@ pub fn format_posix_mode_octal(mode: u16) -> str {
 
 /// Sets executable permission bits on POSIX after digest verification or during rollback.
 /// No-op on Windows. If `mode_hint == 0`, defaults to `0755`.
-pub fn apply_posix_mode(path: str, mode_hint: u16) needs { std.sys.Process } fails { LifecycleError } {
+pub fn apply_posix_mode(path: str, mode_hint: u16) needs { std.sys.Process, RawSys } fails { LifecycleError } {
     if std.path.host_flavor() is .Windows {
         return ()
     }
@@ -469,17 +479,19 @@ pub fn apply_posix_mode(path: str, mode_hint: u16) needs { std.sys.Process } fai
     }
     let octal: str = format_posix_mode_octal(effective_mode)
     let args: Vec<str> = [octal, path.clone()]
-    let _out: std.sys.Output = try {
-        std.sys.Process.run(eff_make_cmd("chmod", move args))?
+    let out: SilentExecOutput = try {
+        run_silent("chmod", args.view_of(), "", "", eff_timeout_ms())?
     } catch {
-        std.sys.Nonzero { output } => fail LifecycleError.IoError {
+        err => fail LifecycleError.IoError {
             path: path.clone(),
-            msg: "chmod failed: $(output.stderr)",
+            msg: "chmod io error: $(eff_sys_ffi_err_msg(err))",
         },
-        std.sys.IoError { kind, path: err_path } => fail LifecycleError.IoError {
-            path: err_path,
-            msg: "chmod io error ($kind)",
-        },
+    }
+    if out.exit_code != 0i32 || out.timed_out {
+        fail LifecycleError.IoError {
+            path: path.clone(),
+            msg: "chmod failed: $(out.stderr)",
+        }
     }
 }
 
@@ -1373,56 +1385,24 @@ priv fn run_with_stdin_payload_bytes(
     program: str,
     move args: Vec<str>,
     stdin_payload: str,
-) -> RawExecOutput needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = eff_make_cmd(program, move args)
-    let child = std.sys.spawn_stdin(cmd)?
-    let write_res: Option<std.sys.IoError> = try {
-        std.sys.PipeChild.write_all(mut child, std.bytes.of_str(stdin_payload).view_of())?
-        .None
+) -> RawExecOutput needs { std.sys.Process, RawSys } fails { std.sys.IoError } {
+    let stdin_bytes: Vec<u8> = std.bytes.of_str(stdin_payload)
+    let out: SilentExecBytesOutput = try {
+        run_silent_bytes(program, args.view_of(), "", stdin_bytes.view_of(), eff_timeout_ms())?
     } catch {
-        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+        _ => fail std.sys.io(std.sys.IoKind.Other { code: 1i32 }, program),
     }
-    if write_res is .Some(err) {
-        std.sys.PipeChild.abort(move child)
-        fail err
-    }
-    std.sys.PipeChild.close_stdin(mut child)
-
-    let out_buf = std.bytes.Bytes.new()
-    let truncated = false
     let max_bytes: u64 = 1_048_576u64
-    let read_err: Option<std.sys.IoError> = try {
-        loop {
-            let nread = std.sys.PipeChild.read_some(mut child, mut out_buf)?
-            if nread == 0u64 {
-                break
-            }
-            if out_buf.len() > max_bytes {
-                truncated = true
-                break
-            }
-        }
-        .None
-    } catch {
-        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }),
+    let truncated: bool = out.timed_out || out.stdout.len() > max_bytes
+    let status: std.sys.Exit = if !truncated && out.exit_code == 0i32 {
+        std.sys.Exit.Code { code: 0u8 }
+    } else {
+        std.sys.Exit.Code { code: 1u8 }
     }
-    if read_err is .Some(err) {
-        std.sys.PipeChild.abort(move child)
-        fail err
-    }
-    if truncated {
-        std.sys.PipeChild.abort(move child)
-        return RawExecOutput {
-            status: std.sys.Exit.Code { code: 1u8 },
-            stdout: std.bytes.Bytes.into_vec(move out_buf),
-            truncated: true,
-        }
-    }
-    let status = std.sys.PipeChild.close_exit(move child)?
     RawExecOutput {
         status,
-        stdout: std.bytes.Bytes.into_vec(move out_buf),
-        truncated: false,
+        stdout: out.stdout,
+        truncated,
     }
 }
 
@@ -1434,39 +1414,46 @@ pub service AuditedCrypto {
     fn sha256_file(path: str) -> str fails { LifecycleError };
 }
 
-pub layer AuditedCrypto.Live: AuditedCrypto needs { std.sys.Process } {
+pub layer AuditedCrypto.Live: AuditedCrypto needs { std.sys.Process, RawSys } {
     fn sha256_file(path: str) -> str fails { LifecycleError } {
         let os_name: str = detect_os_name_live()
-        let cmd: std.sys.Command = if os_name == "windows" {
-            let args: Vec<str> = Vec.with_capacity(3u64)
-            args.push("-hashfile")
-            args.push(path.clone())
-            args.push("SHA256")
-            eff_make_cmd("certutil.exe", move args)
+        let prog: str = if os_name == "windows" {
+            "certutil.exe"
         } else if os_name == "macos" {
-            let args: Vec<str> = Vec.with_capacity(3u64)
-            args.push("-a")
-            args.push("256")
-            args.push(path.clone())
-            eff_make_cmd("shasum", move args)
+            "shasum"
         } else {
-            let args: Vec<str> = Vec.with_capacity(1u64)
-            args.push(path.clone())
-            eff_make_cmd("sha256sum", move args)
+            "sha256sum"
         }
-        let output: std.sys.Output = try {
-            std.sys.Process.run(cmd)?
+        let args: Vec<str> = if os_name == "windows" {
+            let a: Vec<str> = Vec.with_capacity(3u64)
+            a.push("-hashfile")
+            a.push(path.clone())
+            a.push("SHA256")
+            a
+        } else if os_name == "macos" {
+            let a: Vec<str> = Vec.with_capacity(3u64)
+            a.push("-a")
+            a.push("256")
+            a.push(path.clone())
+            a
+        } else {
+            let a: Vec<str> = Vec.with_capacity(1u64)
+            a.push(path.clone())
+            a
+        }
+        let output: SilentExecOutput = try {
+            run_silent(prog, args.view_of(), "", "", eff_timeout_ms())?
         } catch {
-            std.sys.Nonzero { output } => {
+            err => {
                 fail LifecycleError.CryptoError {
-                    msg: "sha256 command failed for $path: $(output.stderr)",
+                    msg: "sha256 command io error for $path: $(eff_sys_ffi_err_msg(err))",
                 }
             },
-            std.sys.IoError { kind, path: err_path } => {
-                fail LifecycleError.CryptoError {
-                    msg: "sha256 command io error ($kind) on $err_path",
-                }
-            },
+        }
+        if output.exit_code != 0i32 || output.timed_out {
+            fail LifecycleError.CryptoError {
+                msg: "sha256 command failed for $path: $(output.stderr)",
+            }
         }
         let parsed: Option<str> = if os_name == "windows" {
             extract_certutil_sha256(output.stdout)
@@ -1503,36 +1490,37 @@ pub service DiskSpace {
     fn free_bytes(path: str) -> u64 fails { LifecycleError };
 }
 
-pub layer DiskSpace.Live: DiskSpace needs { std.sys.Process } {
+pub layer DiskSpace.Live: DiskSpace needs { std.sys.Process, RawSys } {
     fn free_bytes(path: str) -> u64 fails { LifecycleError } {
         let os_name: str = detect_os_name()
-        let cmd: std.sys.Command = if os_name == "windows" {
-            let args: Vec<str> = Vec.with_capacity(3u64)
-            args.push("volume")
-            args.push("diskfree")
-            args.push(path.clone())
-            eff_make_cmd("fsutil.exe", move args)
+        let prog: str = if os_name == "windows" { "fsutil.exe" } else { "df" }
+        let args: Vec<str> = if os_name == "windows" {
+            let a: Vec<str> = Vec.with_capacity(3u64)
+            a.push("volume")
+            a.push("diskfree")
+            a.push(path.clone())
+            a
         } else {
-            let args: Vec<str> = Vec.with_capacity(2u64)
-            args.push("-Pk")
-            args.push(path.clone())
-            eff_make_cmd("df", move args)
+            let a: Vec<str> = Vec.with_capacity(2u64)
+            a.push("-Pk")
+            a.push(path.clone())
+            a
         }
-        let output: std.sys.Output = try {
-            std.sys.Process.run(cmd)?
+        let output: SilentExecOutput = try {
+            run_silent(prog, args.view_of(), "", "", eff_timeout_ms())?
         } catch {
-            std.sys.Nonzero { output } => {
+            err => {
                 fail LifecycleError.IoError {
                     path: path.clone(),
-                    msg: "disk free command failed: $(output.stderr)",
+                    msg: "disk free command io error: $(eff_sys_ffi_err_msg(err))",
                 }
             },
-            std.sys.IoError { kind, path: err_path } => {
-                fail LifecycleError.IoError {
-                    path: err_path,
-                    msg: "disk free command io error ($kind)",
-                }
-            },
+        }
+        if output.exit_code != 0i32 || output.timed_out {
+            fail LifecycleError.IoError {
+                path: path.clone(),
+                msg: "disk free command failed: $(output.stderr)",
+            }
         }
         let parsed: Option<u64> = if os_name == "windows" {
             parse_fsutil_free_bytes(output.stdout)
@@ -1574,85 +1562,95 @@ pub service ExternalHttps {
     fn download_file(url: str, dest_path: str) -> u64 fails { LifecycleError };
 }
 
-pub layer ExternalHttps.Live: ExternalHttps needs { std.sys.Process } {
+pub fn build_curl_get_text_args(url: str) -> Vec<str> fails { LifecycleError } {
+    if !url.starts_with("https://") {
+        fail LifecycleError.NetworkError {
+            url: url.clone(),
+            msg: "refused non-HTTPS URL",
+        }
+    }
+    let args: Vec<str> = Vec.with_capacity(11u64)
+    args.push("--fail")
+    args.push("--location")
+    args.push("--proto")
+    args.push("=https")
+    args.push("--proto-redir")
+    args.push("=https")
+    args.push("--silent")
+    args.push("--show-error")
+    args.push("--max-time")
+    args.push("30")
+    args.push(url.clone())
+    args
+}
+
+pub fn build_curl_download_args(url: str, dest_path: str) -> Vec<str> fails { LifecycleError } {
+    if !url.starts_with("https://") {
+        fail LifecycleError.NetworkError {
+            url: url.clone(),
+            msg: "refused non-HTTPS URL",
+        }
+    }
+    let args: Vec<str> = Vec.with_capacity(15u64)
+    args.push("--fail")
+    args.push("--location")
+    args.push("--proto")
+    args.push("=https")
+    args.push("--proto-redir")
+    args.push("=https")
+    args.push("--silent")
+    args.push("--show-error")
+    args.push("--max-time")
+    args.push("30")
+    args.push("-w")
+    args.push("%{size_download}")
+    args.push("-o")
+    args.push(dest_path.clone())
+    args.push(url.clone())
+    args
+}
+
+pub layer ExternalHttps.Live: ExternalHttps needs { std.sys.Process, RawSys } {
     fn get_text(url: str) -> str fails { LifecycleError } {
-        if !url.starts_with("https://") {
+        let args: Vec<str> = build_curl_get_text_args(url)?
+        let prog: str = if detect_os_name() == "windows" { "curl.exe" } else { "curl" }
+        let output: SilentExecOutput = try {
+            run_silent(prog, args.view_of(), "", "", eff_timeout_ms())?
+        } catch {
+            err => {
+                fail LifecycleError.NetworkError {
+                    url: url.clone(),
+                    msg: "curl io error: $(eff_sys_ffi_err_msg(err))",
+                }
+            },
+        }
+        if output.exit_code != 0i32 || output.timed_out {
             fail LifecycleError.NetworkError {
                 url: url.clone(),
-                msg: "refused non-HTTPS URL",
+                msg: "curl failed: $(output.stderr)",
             }
-        }
-        let prog: str = if detect_os_name() == "windows" { "curl.exe" } else { "curl" }
-        let args: Vec<str> = Vec.with_capacity(11u64)
-        args.push("--fail")
-        args.push("--location")
-        args.push("--proto")
-        args.push("=https")
-        args.push("--proto-redir")
-        args.push("=https")
-        args.push("--silent")
-        args.push("--show-error")
-        args.push("--max-time")
-        args.push("30")
-        args.push(url.clone())
-        let output: std.sys.Output = try {
-            std.sys.Process.run(eff_make_cmd(prog, move args))?
-        } catch {
-            std.sys.Nonzero { output } => {
-                fail LifecycleError.NetworkError {
-                    url: url.clone(),
-                    msg: "curl failed: $(output.stderr)",
-                }
-            },
-            std.sys.IoError { kind, path: err_path } => {
-                fail LifecycleError.NetworkError {
-                    url: url.clone(),
-                    msg: "curl io error ($kind) on $err_path",
-                }
-            },
         }
         output.stdout
     }
 
     fn download_file(url: str, dest_path: str) -> u64 fails { LifecycleError } {
-        if !url.starts_with("https://") {
+        let args: Vec<str> = build_curl_download_args(url, dest_path)?
+        let prog: str = if detect_os_name() == "windows" { "curl.exe" } else { "curl" }
+        let output: SilentExecOutput = try {
+            run_silent(prog, args.view_of(), "", "", eff_timeout_ms())?
+        } catch {
+            err => {
+                fail LifecycleError.NetworkError {
+                    url: url.clone(),
+                    msg: "curl download io error: $(eff_sys_ffi_err_msg(err))",
+                }
+            },
+        }
+        if output.exit_code != 0i32 || output.timed_out {
             fail LifecycleError.NetworkError {
                 url: url.clone(),
-                msg: "refused non-HTTPS URL",
+                msg: "curl download failed: $(output.stderr)",
             }
-        }
-        let prog: str = if detect_os_name() == "windows" { "curl.exe" } else { "curl" }
-        let args: Vec<str> = Vec.with_capacity(15u64)
-        args.push("--fail")
-        args.push("--location")
-        args.push("--proto")
-        args.push("=https")
-        args.push("--proto-redir")
-        args.push("=https")
-        args.push("--silent")
-        args.push("--show-error")
-        args.push("--max-time")
-        args.push("30")
-        args.push("-w")
-        args.push("%{size_download}")
-        args.push("-o")
-        args.push(dest_path.clone())
-        args.push(url.clone())
-        let output: std.sys.Output = try {
-            std.sys.Process.run(eff_make_cmd(prog, move args))?
-        } catch {
-            std.sys.Nonzero { output } => {
-                fail LifecycleError.NetworkError {
-                    url: url.clone(),
-                    msg: "curl download failed: $(output.stderr)",
-                }
-            },
-            std.sys.IoError { kind, path: err_path } => {
-                fail LifecycleError.NetworkError {
-                    url: url.clone(),
-                    msg: "curl download io error ($kind) on $err_path",
-                }
-            },
         }
         eff_parse_u64_digits(output.stdout.trim()) ?? 0u64
     }
@@ -1716,24 +1714,24 @@ pub service CanaryRunner {
     fn read_version(bin_path: str) -> Option<str> fails { LifecycleError };
 }
 
-pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Random } {
+pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, RawSys, std.sys.Random } {
     fn run_self_test(bin_path: str) -> bool fails { LifecycleError } {
         let args: Vec<str> = Vec.with_capacity(2u64)
         args.push("self-test")
         args.push("--json")
-        let output: std.sys.BytesOutput = try {
-            std.sys.run_bytes(eff_make_cmd(bin_path, move args), 0u64)?
+        let empty_stdin: Vec<u8> = Vec.new()
+        let output: SilentExecBytesOutput = try {
+            run_silent_bytes(bin_path, args.view_of(), "", empty_stdin.view_of(), eff_timeout_ms())?
         } catch {
-            std.sys.IoError { kind, path: err_path } => {
+            err => {
                 fail LifecycleError.CanaryFailed {
                     check: "self-test",
-                    msg: "io error ($kind) on $err_path",
+                    msg: "io error: $(eff_sys_ffi_err_msg(err))",
                 }
             },
         }
-        !output.truncated
-            && !output.timed_out
-            && eff_exit_is_zero(output.status)
+        !output.timed_out
+            && output.exit_code == 0i32
             && parse_self_test_ok_json_bytes(output.stdout.view_of())
     }
 
@@ -1823,30 +1821,29 @@ pub layer CanaryRunner.Live: CanaryRunner needs { std.sys.Process, std.sys.Rando
         let args: Vec<str> = Vec.with_capacity(2u64)
         args.push("doctor")
         args.push("--json")
-        let output: std.sys.BytesOutput = try {
-            std.sys.run_bytes(eff_make_cmd(bin_path, move args), 0u64)?
+        let empty_stdin: Vec<u8> = Vec.new()
+        let output: SilentExecBytesOutput = try {
+            run_silent_bytes(bin_path, args.view_of(), "", empty_stdin.view_of(), eff_timeout_ms())?
         } catch {
-            std.sys.IoError { kind, path: err_path } => {
+            err => {
                 fail LifecycleError.CanaryFailed {
                     check: "doctor",
-                    msg: "io error ($kind) on $err_path",
+                    msg: "io error: $(eff_sys_ffi_err_msg(err))",
                 }
             },
         }
-        !output.truncated
-            && !output.timed_out
-            && eff_exit_is_zero(output.status)
+        !output.timed_out
+            && output.exit_code == 0i32
             && parse_self_test_ok_json_bytes(output.stdout.view_of())
     }
 
     fn read_version(bin_path: str) -> Option<str> fails { LifecycleError } {
-        let args: Vec<str> = ["--version"]
-        let output: std.sys.Output = try {
-            std.sys.Process.run_status(eff_make_cmd(bin_path, move args))?
+        let output: SilentExecOutput = try {
+            run_silent(bin_path, ["--version"], "", "", eff_timeout_ms())?
         } catch {
-            std.sys.IoError { .. } => return .None,
+            SysFfiError.NullByte | SysFfiError.InvalidInput(_) | SysFfiError.OsError { .. } => return .None,
         }
-        if !eff_exit_is_zero(output.status) {
+        if output.exit_code != 0i32 || output.timed_out {
             return .None
         }
         let first = output.stdout.trim()

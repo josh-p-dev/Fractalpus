@@ -5,21 +5,23 @@ description: >-
   release, fix broken multi-Python or stale MCP installs, and verify doctor passes.
 ---
 
-# `[upgrade](slashCommand;upgrade)` — Check, Upgrade & Verify Fractalpus
+# [upgrade](slashCommand;upgrade) — Check, Upgrade & Verify Fractalpus
 
 Keep Fractalpus up to date with automatic rollback protection, checksum verification, multi-Python sync, and post-upgrade health checks.
 
-## 0. First-Run Mini-Onboarding & Durable Preferences
+## 0. Context Inspection, Emergent Interview & Durable Preferences
 
 1. Check saved preferences and parse any natural-language request:
    ```bash
    fractalpus skill-config get upgrade --repo-root . --json
    fractalpus skill-config parse-nl upgrade --prompt "<user text>" --repo-root . --json
    ```
-2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
-   - **Upgrade channel:** `(Recommended) Latest GitHub release (stable tags)` | `Track main branch (--ref main)` | `Local main checkout (--local-main)`
-   - **Install mode & auto-upgrade:** `(Recommended) Copy mode (--mode copy), manual upgrades` | `Symlink mode, manual upgrades` | `Enable background auto-upgrade (downstream repos only)`
-3. Persist choices durably:
+2. Inspect live installation context and run an emergent adaptive interview (zero static menus) using `fractalpus/skill_prefs/emergent_interview.py`:
+   - Call `inspect_project_context` to detect installed Fractalpus version, repo vs. downstream checkout, multi-Python/split-brain signals, and native binary state.
+   - When `onboarded == false`, the upgrade source/mode is unspecified, or the user asks to reconfigure, call `generate_emergent_interview` to synthesize only the high-signal questions grounded in live install state (for example: GitHub release vs. `main` vs. `--local-main`, copy vs. symlink mode, and optional background auto-upgrade).
+   - Call `render_ask_question_payload` and present the adaptive choices via Antigravity's native **`ask_question`** tool.
+   - Call `build_parameterized_execution_spec` to lock the selected upgrade plan into an executable spec.
+3. Persist durable defaults when onboarding or reconfiguring:
    ```bash
    fractalpus skill-config set upgrade --scope repo --mark-onboarded --json-patch '<json>'
    ```
@@ -105,3 +107,12 @@ If `fractalpus` is not on `PATH`, run `python -B -m fractalpus.cli <command>`.
 - Any release asset or native binary failing SHA-256 verification is blocked (`blocked_checksum_mismatch`).
 - Stale MCP processes are recycled strictly by exact numeric PID — never wildcard process kills.
 - Always run `fractalpus doctor` after upgrading to confirm all Python interpreters and plugin files match the target version.
+
+## 1-Tap Contextual Handoffs
+Offer only the next steps relevant to the outcome using native auto-invoke syntax:
+- [status](slashCommand;status) — Run a full read-only health, worktree, and PR dashboard check after upgrading.
+- [setup-keys](slashCommand;setup-keys) — Verify or refresh OpenRouter and hosted `jev-1.16.0` API keys on the upgraded version.
+- [guide](slashCommand;guide) — Explore newly upgraded Fractalpus capabilities and pick your next workflow.
+- [init-org](slashCommand;init-org) — Initialize or refresh repository org scaffolding (`AGENTS.md`, `.ops/`) if this is a newly onboarded repo.
+- [fractalpus-feedback](slashCommand;fractalpus-feedback) — Log local-only upgrade friction or regression notes.
+- [submit-feedback](slashCommand;submit-feedback) — File a clean upstream issue if an upgrade or rescue step hit a reproducible bug.

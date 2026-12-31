@@ -53,9 +53,9 @@ pub struct PingReceipt {
 
 priv fn keep<T>(_v: T) {}
 
-// CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW | DETACHED_PROCESS.
+// CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW (without conflicting DETACHED_PROCESS).
 // A job that denies breakaway cannot guarantee independent daemon lifetime.
-pub const WIN32_BREAKAWAY_FLAGS: u32 = 0x09000008u32
+pub const WIN32_BREAKAWAY_FLAGS: u32 = 0x09000000u32
 
 @repr(C)
 priv struct WinStartupInfoW {
@@ -133,7 +133,7 @@ priv fn win32_zero_startup_info() -> WinStartupInfoW {
         dw_x_count_chars: 0u32,
         dw_y_count_chars: 0u32,
         dw_fill_attribute: 0u32,
-        dw_flags: 0u32,
+        dw_flags: 0x00000001u32,
         w_show_window: 0u16,
         cb_reserved2: 0u16,
         _pad1: 0u32,
@@ -589,7 +589,7 @@ pub layer DetachedProcess.Host: DetachedProcess needs { std.sys.Process, Win32Ke
         if std.os.target() is .Windows {
             return win32_spawn_breakaway_impl(program, cmd_args, cwd)?
         }
-        let cmd = std.sys.command(program)
+        let cmd = std.sys.command(program) // blood-no-window: allow(posix-only fallback after Windows early return)
         cmd.args = cmd_args
         cmd.cwd = cwd.clone()
         cmd.stdout = .Null
@@ -605,7 +605,7 @@ pub layer DetachedProcess.Host: DetachedProcess needs { std.sys.Process, Win32Ke
         }
 
         let child = try {
-            std.sys.spawn_io(cmd, options)?
+            std.sys.spawn_io(cmd, options)? // blood-no-window: allow(posix-only fallback after Windows early return)
         } catch {
             e => fail .SpawnFailed { msg: "spawn_io failed: $e" },
         }
@@ -633,12 +633,12 @@ pub layer DiskSpace.Host: DiskSpace needs { std.sys.Process, Win32Kernel32 } {
         // POSIX / non-Windows: argv-only `df -Pk <path>`.
         let operand = if path.starts_with("-") { "./$path" } else { path.clone() }
         let args: Vec<str> = ["-Pk", operand]
-        let cmd = std.sys.command("df")
+        let cmd = std.sys.command("df") // blood-no-window: allow(posix-only fallback after Windows early return)
         cmd.args = args
         cmd.stdout = .Capture
         cmd.stderr = .Capture
         let out = try {
-            std.sys.Process.run(cmd)?
+            std.sys.Process.run(cmd)? // blood-no-window: allow(posix-only fallback after Windows early return)
         } catch {
             std.sys.Nonzero { .. } => fail .DiskQueryFailed { msg: "df exited nonzero" },
             e => fail .DiskQueryFailed { msg: "df failed: $e" },

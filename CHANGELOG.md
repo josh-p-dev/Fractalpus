@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.2] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering the P0 Zero-Popup Windows Native Cure for Blood `fractalpus-nativew.exe` (1 merged commit since `v5.21.1`, `1a3d5b31..77d48146`).
+
+### Fixed — P0 Windows Native Zero-Popup Cure
+- **P0 Zero-Popup Windows Native Cure (`#5547`, `#5558`):** Replaced `cmd.exe` shell execution in Blood native `fractalpus-nativew.exe` with Win32 `fp_sys_run_silent` (`CreateProcessW` + `CREATE_NO_WINDOW`), eliminating Windows Terminal / console focus-steal popups from Autopilot Hub.
+
+## [5.21.1] - 2026-12-31
+
+Patch release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering L3/Sniper lifecycle & orphan zombie hygiene, commit-SHA-fresh local upgrade & wheel parity verification, faster release CI artifact uploads, native Antigravity auto-invoke docs, and 10 upgraded emergent human-facing skills (5 merged commits since `v5.21.0`, `683bdc34..727b56a1`).
+
+### Fixed — Lifecycle, Local Upgrade & Release CI
+- **Lifecycle & Zombie Hygiene (`#5550`, `#5554`):** Guaranteed L3/Sniper auto-archive and added retired orphan zombie sweeper.
+- **Local Upgrade & Wheel Parity (`#5551`, `#5555`):** Forced commit-SHA-fresh wheel reinstall and fail-closed `site-packages` verification in `fractalpus upgrade --local-main`.
+- **Fast Release CI (`#5553`, `#5556`):** Added 3-minute artifact upload timeouts and exact unified-CLI reuse diff in `.github/workflows/release.yml`.
+
+### Added — Emergent Skills & Auto-Invoke Docs
+- **Emergent Skills & Auto-Invoke Docs (`#5540`, `#5549`, `#5529`, `#5557`):** Standardized full Antigravity `[cmd](slashCommand;cmd)` auto-invoke syntax across docs & living-docs sync and upgraded 10 emergent human-facing skills with interviews and contextual handoff graphs.
+
 ## [5.21.0] - 2026-12-31
 
 Milestone minor release shipping under the zero-bypass Monotonic Ratchet Release Gate, delivering P0 Windows host & autopilot reliability cures, emergent adaptive feedback & full README rework, Prompt Vault / Feature Compass / native `[cmd](slashCommand;cmd)` UX, emergent Swarm & Ambition Quartet + quality/delivery SmartScripts packs, Ghost Hands W1-1 exorcism, and Pure-Blood S0 expansion (33 merged commits since `v5.20.1`, `adcea1c0..cb9c2fce`).

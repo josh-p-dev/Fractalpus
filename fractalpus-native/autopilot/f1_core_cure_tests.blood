@@ -258,7 +258,7 @@ priv fn _f1_delayed_write_ready(ready_file: str, content: str, delay_ms: i64) ne
 // 1. P1 #1: CLI dispatch
 // =========================================================================
 test "f1 p1-1 cli dispatch version unknown start watch and red-scan" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32 } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32, RawSys } {
         let td = std.r#test.TempDir.with_prefix("fp_f1_cli") catch {
             std.sys.IoError { .. } => { assert false; return }
         }
@@ -591,7 +591,8 @@ test "f1 p1-3 dead child timeout and stale ready file rejected" {
 // 4. P1 #4: Windows breakaway flags & real detached spawn marker smoke test
 // =========================================================================
 test "f1 p1-4 win32 breakaway flags and windows detached spawn smoke" {
-    assert WIN32_BREAKAWAY_FLAGS == 0x09000008u32
+    assert WIN32_BREAKAWAY_FLAGS == 0x09000000u32
+    assert (WIN32_BREAKAWAY_FLAGS & 0x00000008u32) == 0u32
 
     if std.os.target() is .Windows {
         provide { std.sys.Host, Win32Kernel32 } {
@@ -835,7 +836,7 @@ priv fn _f1_run_polish_client(ready_file: str, db_path: str, lock_path: str) -> 
 }
 
 test "f1 p1-5 server polish pipelined near-limit frame and split multibyte utf8" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32 } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32, RawSys } {
         let td = std.r#test.TempDir.with_prefix("fp_f1_srvpolish") catch {
             std.sys.IoError { .. } => { assert false; return }
         }
@@ -1031,7 +1032,7 @@ priv fn _f1_stall_ping_client(
 }
 
 test "f1 p1-1 live ping succeeds under 500ms while ci watcher worker is stalled" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32 } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Win32Kernel32, RawSys } {
         let td = std.r#test.TempDir.with_prefix("fp_f1_ci_stall") catch {
             std.sys.IoError { .. } => { assert false; return }
         }

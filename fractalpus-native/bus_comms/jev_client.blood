@@ -610,7 +610,7 @@ pub fn cmd_jev_with_https(
     2u8
 }
 
-pub fn cmd_jev(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+pub fn cmd_jev(args: Vec<str>) -> u8 needs { RawSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     provide { ExternalHttps.OsCurl } {
         cmd_jev_with_https(args)
     }

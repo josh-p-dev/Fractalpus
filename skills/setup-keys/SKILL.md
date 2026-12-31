@@ -5,23 +5,25 @@ description: >-
   your terminal, shell history, or git.
 ---
 
-# `[setup-keys](slashCommand;setup-keys)` — Secure Local API Key Setup
+# [setup-keys](slashCommand;setup-keys) — Secure Local API Key Setup
 
 Store API keys for **OpenRouter** (`deepseek/deepseek-v4.1-flash-1214:floor`) and **Jev** (`jev-1.16.0`) safely on Windows, macOS, and Linux. Keys are entered echo-free via Python's `getpass.getpass()` and are never printed to chat, logs, or git.
 
 Once saved, Fractalpus automatically uses them for fast triage, routing, verification, and synthesis — and falls back cleanly without crashing if you work offline or unkeyed.
 
-## 0. First-Run Mini-Onboarding & Durable Preferences
+## 0. Context Inspection, Emergent Interview & Durable Preferences
 
 1. Check saved preferences and parse any natural-language request:
    ```bash
    fractalpus skill-config get setup-keys --repo-root . --json
    fractalpus skill-config parse-nl setup-keys --prompt "<user text>" --repo-root . --json
    ```
-2. On first run (`onboarded == false`), when key choices aren't specified, or when the user asks to reconfigure, run **1–2 crisp rounds** of Antigravity's native **`ask_question`** multiple-choice UI (write-ins supported via Antigravity's built-in `"Other"` option):
-   - **Providers to configure (multi-select):** `(Recommended) OpenRouter (DeepSeek :floor synthesis)` | `Hosted Jev (jev-1.16.0 System-1 triage)` | `Offline / unkeyed (dismiss nudges)`
-   - **Storage scope:** `(Recommended) Global local store (~/.fractalpus/secrets.json)` | `Repo-local untracked keyfiles (.ops/)` | `Windows user environment (HKCU\Environment)`
-3. Persist choices durably (never storing raw secrets in `skill_prefs.json`!):
+2. Inspect live key/environment context and run an emergent adaptive interview (zero static menus) using `fractalpus/skill_prefs/emergent_interview.py`:
+   - Call `inspect_project_context` to detect OS platform, existing key presence (boolean/source only—never secret values), and `.ops/` configuration.
+   - When `onboarded == false`, provider/storage choices are unspecified, or the user asks to reconfigure, call `generate_emergent_interview` to synthesize only the high-signal questions grounded in live environment state (for example: OpenRouter and/or hosted `jev-1.16.0` vs. offline/unkeyed mode, and preferred local storage scope).
+   - Call `render_ask_question_payload` and present the adaptive choices via Antigravity's native **`ask_question`** tool.
+   - Call `build_parameterized_execution_spec` to lock the selected key-setup plan into an executable spec.
+3. Persist durable non-secret defaults when onboarding or reconfiguring (never storing raw secrets in `skill_prefs.json`!):
    ```bash
    fractalpus skill-config set setup-keys --scope repo --mark-onboarded --json-patch '<json>'
    ```
@@ -85,3 +87,11 @@ Both providers check the same locations in order:
 - Never log or commit `~/.fractalpus/secrets.json`, `.ops/fractalpus.local.json`, or `.ops/*key*` files.
 - Remove stored keys anytime with `fractalpus keys clear --all` (or `--openrouter` / `--jev`).
 - Extended guide: [JEV-SETUP.md](../../docs/guide/JEV-SETUP.md).
+
+## 1-Tap Contextual Handoffs
+Offer only the next steps relevant to the outcome using native auto-invoke syntax:
+- [status](slashCommand;status) — Confirm live health, capabilities, and `doctor` status after configuring keys.
+- [ghost-hands](slashCommand;ghost-hands) — Put hosted `jev-1.16.0` visual grounding and OpenRouter synthesis to work on real desktop/browser tasks.
+- [smartscripts](slashCommand;smartscripts) — Build or run reusable workflows with optional hosted `jev-1.16.0` decision gates and `:floor` synthesis.
+- [guide](slashCommand;guide) — Choose your next Fractalpus workflow now that keys and routing are configured.
+- [fractalpus-feedback](slashCommand;fractalpus-feedback) — Log local-only key setup or routing friction notes.

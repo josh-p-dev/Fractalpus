@@ -13,7 +13,7 @@ pub enum SysFfiError {
     OsError { op: str, code: i64 },
 }
 
-pub extern service RawSys {
+pub shareable extern service RawSys {
     fn spawn_breakaway(
         prog: [u8],
         args_packed: [u8],
@@ -40,6 +40,22 @@ pub extern service RawSys {
         mut out_hex: [u8],
         mut out_err: [i64],
     ) -> i32 = "fp_sys_sha256_file"
+
+    fn run_silent(
+        prog: [u8],
+        args_packed: [u8],
+        argc: u32,
+        cwd: [u8],
+        stdin_data: [u8],
+        timeout_ms: u64,
+        mut out_stdout: [u8],
+        mut out_stdout_len: [u64],
+        mut out_stderr: [u8],
+        mut out_stderr_len: [u64],
+        mut out_exit_code: [i32],
+        mut out_timed_out: [u32],
+        mut out_err: [i64],
+    ) -> i32 = "fp_sys_run_silent"
 }
 
 pub service DetachedProcess {
@@ -220,4 +236,148 @@ pub fn sha256_bytes(data: [u8]) -> str needs { AuditedCrypto } fails { SysFfiErr
 /// Convenience helper for callers that need `AuditedCrypto`.
 pub fn sha256_file(path: str) -> str needs { AuditedCrypto } fails { SysFfiError } {
     AuditedCrypto.sha256_file(path)?
+}
+
+pub struct SilentExecOutput {
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+}
+
+pub struct SilentExecBytesOutput {
+    pub exit_code: i32
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+    pub timed_out: bool
+}
+
+priv fn truncate_bytes(src: [u8], n: u64) -> Vec<u8> {
+    let limit = if n < src.len() { n } else { src.len() }
+    let out: Vec<u8> = Vec.with_capacity(limit)
+    for i in 0..limit {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn bytes_to_str_lossy(data: [u8]) -> str {
+    std.text.from_utf8_lossy(data)
+}
+
+priv fn exit_to_i32(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128i32 + number.to_i32()
+        .Unknown => -1i32
+    }
+}
+
+/// Run a child process silently (Win32 `CREATE_NO_WINDOW` + `SW_HIDE` on Windows;
+/// `std.sys.Process` on POSIX), returning raw stdout/stderr bytes.
+pub fn run_silent_bytes(
+    program: str,
+    args: [str],
+    cwd: str,
+    stdin_bytes: [u8],
+    timeout_ms: u64,
+) -> SilentExecBytesOutput needs { RawSys, std.sys.Process } fails { SysFfiError } {
+    validate_non_empty_no_nul(program, "program")?
+    validate_optional_no_nul(cwd)?
+    if args.len() > std.u32.MAX.to_u64() {
+        fail SysFfiError.InvalidInput("argument count exceeds u32 max")
+    }
+    if std.os.target() is .Windows {
+        let packed = pack_args(args)?
+        let prog_bytes = std.bytes.of_str(program)
+        let cwd_bytes = std.bytes.of_str(cwd)
+        let out_stdout: Vec<u8> = Vec.filled(2097152, 0)
+        let out_stdout_len: Vec<u64> = Vec.filled(1, 0)
+        let out_stderr: Vec<u8> = Vec.filled(524288, 0)
+        let out_stderr_len: Vec<u64> = Vec.filled(1, 0)
+        let out_exit_code: Vec<i32> = Vec.filled(1, -1)
+        let out_timed_out: Vec<u32> = Vec.filled(1, 0)
+        let out_err: Vec<i64> = Vec.filled(1, 0)
+        let rc = RawSys.run_silent(
+            prog_bytes,
+            packed,
+            args.len().to_u32(),
+            cwd_bytes,
+            stdin_bytes,
+            timeout_ms,
+            mut out_stdout,
+            mut out_stdout_len,
+            mut out_stderr,
+            mut out_stderr_len,
+            mut out_exit_code,
+            mut out_timed_out,
+            mut out_err,
+        )
+        if rc != 0 {
+            fail SysFfiError.OsError { op: "run_silent", code: out_err[0] }
+        }
+        return SilentExecBytesOutput {
+            exit_code: out_exit_code[0],
+            stdout: truncate_bytes(out_stdout, out_stdout_len[0]),
+            stderr: truncate_bytes(out_stderr, out_stderr_len[0]),
+            timed_out: out_timed_out[0] != 0,
+        }
+    }
+    // POSIX path: delegate to std.sys.Process
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    if !cwd.is_empty() {
+        cmd.cwd = cwd.clone()
+    }
+    if timeout_ms > 0 {
+        cmd.timeout_ns = timeout_ms * 1000000u64
+    }
+    if stdin_bytes.is_empty() {
+        let out = std.sys.Process.run_status(cmd) catch {
+            e => fail SysFfiError.InvalidInput("run_silent posix failed: $e")
+        }
+        return SilentExecBytesOutput {
+            exit_code: exit_to_i32(out.status),
+            stdout: std.bytes.of_str(out.stdout),
+            stderr: std.bytes.of_str(out.stderr),
+            timed_out: out.timed_out,
+        }
+    }
+    let child = std.sys.spawn_stdin(cmd) catch {
+        e => fail SysFfiError.InvalidInput("run_silent posix spawn_stdin failed: $e")
+    }
+    let write_res = try child.write_all(stdin_bytes)
+    if write_res is .Err(e) {
+        std.sys.PipeChild.abort(move child)
+        fail SysFfiError.InvalidInput("run_silent posix write_all failed: $e")
+    }
+    let out = std.sys.PipeChild.close(move child) catch {
+        e => fail SysFfiError.InvalidInput("run_silent posix close failed: $e")
+    }
+    SilentExecBytesOutput {
+        exit_code: exit_to_i32(out.status),
+        stdout: std.bytes.of_str(out.stdout),
+        stderr: std.bytes.of_str(out.stderr),
+        timed_out: out.timed_out,
+    }
+}
+
+/// Run a child process silently (Win32 `CREATE_NO_WINDOW` + `SW_HIDE` on Windows;
+/// `std.sys.Process` on POSIX), returning UTF-8 stdout/stderr strings.
+pub fn run_silent(
+    program: str,
+    args: [str],
+    cwd: str,
+    stdin_str: str,
+    timeout_ms: u64,
+) -> SilentExecOutput needs { RawSys, std.sys.Process } fails { SysFfiError } {
+    let raw = run_silent_bytes(program, args, cwd, std.bytes.of_str(stdin_str), timeout_ms)?
+    SilentExecOutput {
+        exit_code: raw.exit_code,
+        stdout: bytes_to_str_lossy(raw.stdout),
+        stderr: bytes_to_str_lossy(raw.stderr),
+        timed_out: raw.timed_out,
+    }
 }

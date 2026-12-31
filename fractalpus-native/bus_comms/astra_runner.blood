@@ -1472,7 +1472,7 @@ pub service CodexRunner {
     ) -> CodexExecOutcome fails { AstraError };
 }
 
-pub layer CodexRunner.Live: CodexRunner needs { std.sys.Process, std.sys.Clock } {
+pub layer CodexRunner.Live: CodexRunner needs { RawSys, std.sys.Process, std.sys.Clock } {
     fn run_codex(
         exe: str,
         argv: Vec<str>,
@@ -1481,72 +1481,41 @@ pub layer CodexRunner.Live: CodexRunner needs { std.sys.Process, std.sys.Clock }
         timeout_secs: u64,
     ) -> CodexExecOutcome fails { AstraError } {
         let t0_ns = std.sys.Clock.now()
-        let cmd = std.sys.command(exe)
         // argv[0] is the executable path; pass argv[1..] as process arguments.
+        let proc_args: Vec<str> = []
         let i: u64 = 1u64
         while i < argv.len() {
-            std.sys.arg(mut cmd, argv[i])
+            proc_args.push(argv[i].clone())
             i += 1u64
         }
-        if !cwd.trim().is_empty() {
-            std.sys.in_dir(mut cmd, cwd)
-        }
-        if timeout_secs > 0u64 {
-            std.sys.timeout(mut cmd, timeout_secs * 1000000000u64)
-        }
+        let eff_cwd = cwd.trim()
+        let timeout_ms = timeout_secs * 1000u64
 
-        let child = std.sys.spawn_stdin(cmd) catch {
-            ioe => fail AstraError.ProcessFailure { detail: ioe.path.clone() },
-        }
-
-        if !stdin_prompt.is_empty() {
-            let in_bytes = std.bytes.Bytes.with_capacity(stdin_prompt.len())
-            in_bytes.push_str(stdin_prompt)
-            match try std.sys.PipeChild.write_all(mut child, in_bytes.view_of()) {
-                .Ok(_) => (),
-                .Err(ioe) => {
-                    std.sys.PipeChild.abort(move child)
-                    fail AstraError.ProcessFailure { detail: "stdin write failed: ${ioe.path}" }
-                },
-            }
-        }
-        std.sys.PipeChild.close_stdin(mut child)
-
-        let out_res = try std.sys.PipeChild.close(move child)
+        let out_res = try run_silent(exe, proc_args.view_of(), eff_cwd, stdin_prompt, timeout_ms)
         let elapsed_ns = std.sys.Clock.now() - t0_ns
-        let elapsed_ms_fallback = elapsed_ns / 1000000u64
+        let elapsed_ms = elapsed_ns / 1000000u64
 
         match out_res {
             .Ok(out) => {
-                let exit_code: i32 = match out.status {
-                    std.sys.Exit.Code { code } => code.to_i32(),
-                    std.sys.Exit.Signal { number } => 128i32 + number.to_i32(),
-                    std.sys.Exit.Unknown => 1i32,
-                }
-                let final_ms = if out.elapsed_ms > 0u64 { out.elapsed_ms } else { elapsed_ms_fallback }
                 let err_opt: Option<str> = if out.timed_out { .Some("timeout") } else { .None }
-                let final_code = if out.timed_out { 124i32 } else { exit_code }
+                let final_code = if out.timed_out { 124i32 } else { out.exit_code }
                 CodexExecOutcome {
                     exit_code: final_code,
                     stdout: out.stdout,
                     stderr: out.stderr,
                     timed_out: out.timed_out,
-                    elapsed_ms: final_ms,
+                    elapsed_ms: elapsed_ms,
                     error: err_opt,
                 }
             },
-            .Err(ioe) => {
-                if ioe.kind == std.sys.IoKind.TimedOut {
-                    return CodexExecOutcome {
-                        exit_code: 124i32,
-                        stdout: "",
-                        stderr: "",
-                        timed_out: true,
-                        elapsed_ms: elapsed_ms_fallback,
-                        error: .Some("timeout"),
-                    }
-                }
-                fail AstraError.ProcessFailure { detail: std.sys.IoKind.message(ioe.kind) }
+            .Err(SysFfiError.NullByte) => {
+                fail AstraError.ProcessFailure { detail: "null byte in codex arguments" }
+            },
+            .Err(SysFfiError.InvalidInput(msg)) => {
+                fail AstraError.ProcessFailure { detail: msg }
+            },
+            .Err(SysFfiError.OsError { op, code }) => {
+                fail AstraError.ProcessFailure { detail: "codex spawn failed ($op: $code)" }
             },
         }
     }
@@ -2176,7 +2145,7 @@ pub fn run_astra_with_runner(
 
 pub fn cmd_astra(
     args: Vec<str>,
-) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+) -> u8 needs { RawSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     provide { CodexRunner.Live } {
         match try run_astra_with_runner(args) {
             .Ok(receipt) => {
@@ -2311,11 +2280,11 @@ priv fn create_codex_subprocess_fixture(
         body.push_str("}\n")
         write_dummy_file(src_path, body.to_str() ?? "")?
         let cc = find_windows_clang()
-        let cc_cmd = std.sys.command(cc)
+        let cc_cmd = std.sys.command(cc) // blood-no-window: allow(test-fixture-helper)
         std.sys.arg(mut cc_cmd, src_path)
         std.sys.arg(mut cc_cmd, "-o")
         std.sys.arg(mut cc_cmd, exe_path)
-        let _ = std.sys.Process.run(cc_cmd)?
+        let _ = std.sys.Process.run(cc_cmd)? // blood-no-window: allow(test-fixture-helper)
         return exe_path
     }
 
@@ -2358,10 +2327,10 @@ priv fn create_codex_subprocess_fixture(
         body.push_str("exit ${exit_code}\n")
     }
     write_dummy_file(script_path, body.to_str() ?? "")?
-    let chmod_cmd = std.sys.command("chmod")
+    let chmod_cmd = std.sys.command("chmod") // blood-no-window: allow(test-fixture-helper)
     std.sys.arg(mut chmod_cmd, "+x")
     std.sys.arg(mut chmod_cmd, script_path)
-    let _ = std.sys.Process.run(chmod_cmd)?
+    let _ = std.sys.Process.run(chmod_cmd)? // blood-no-window: allow(test-fixture-helper)
     script_path
 }
 
@@ -2734,7 +2703,7 @@ test "honest_capability_ledger_and_dry_run" {
 }
 
 test "audit_mode_base_uncommitted_prompt_and_fail_closed_empty" {
-    provide { std.sys.Host, CodexRunner.Live } {
+    provide { std.sys.Host, RawSys, CodexRunner.Live } {
         let td = std.r#test.TempDir.with_prefix("astra-audit-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -2799,7 +2768,7 @@ test "audit_mode_base_uncommitted_prompt_and_fail_closed_empty" {
 }
 
 test "single_absolute_path_resolution_relative_cwd_and_out" {
-    provide { std.sys.Host, CodexRunner.Live } {
+    provide { std.sys.Host, RawSys, CodexRunner.Live } {
         let td = std.r#test.TempDir.with_prefix("astra-rel-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -2848,7 +2817,7 @@ test "single_absolute_path_resolution_relative_cwd_and_out" {
 }
 
 test "live_subprocess_ok_and_failure" {
-    provide { std.sys.Host, CodexRunner.Live } {
+    provide { std.sys.Host, RawSys, CodexRunner.Live } {
         let td = std.r#test.TempDir.with_prefix("astra-live-ok-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -2884,7 +2853,7 @@ test "live_subprocess_ok_and_failure" {
         assert(ledger_text.contains("\"effective\":1"))
     }
 
-    provide { std.sys.Host, CodexRunner.Live } {
+    provide { std.sys.Host, RawSys, CodexRunner.Live } {
         let td = std.r#test.TempDir.with_prefix("astra-live-fail-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()
@@ -3136,7 +3105,7 @@ test "capability_ledger_matches_vitals_parser_contract" {
 }
 
 test "context_files_forwarded_and_review_images_rejected" {
-    provide { std.sys.Host, CodexRunner.Live } {
+    provide { std.sys.Host, RawSys, CodexRunner.Live } {
         let td = std.r#test.TempDir.with_prefix("astra-ctx-")?
         defer { std.r#test.TempDir.close_quiet(move td) }
         let root = td.path()

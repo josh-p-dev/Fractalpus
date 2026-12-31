@@ -393,7 +393,7 @@ pub fn handle_rpc_line_with_context(
     pid: i32,
     bound_port: u16,
     line: str,
-) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, Win32Kernel32 } {
+) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, Win32Kernel32, RawSys } {
     let req = try {
         std.json.decode_secure_map<std.json.Value>(line)?
     } catch {
@@ -582,7 +582,7 @@ priv fn serve_client(
     svc: DaemonServiceConfig,
     pid: i32,
     bound_port: u16,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, Win32Kernel32 } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, Win32Kernel32, RawSys } {
     defer std.sys.Net.close_quiet(move client)
 
     let nb_res = try std.sys.Net.set_nonblocking(client, true)
@@ -788,7 +788,7 @@ priv fn _try_dispatch_scheduled_tick(
     }
 }
 
-priv fn _run_default_ci_tick(ci_cfg: CiWatcherConfig, ci_env: CiWatcherEnvSnapshot, tick_now: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random } {
+priv fn _run_default_ci_tick(ci_cfg: CiWatcherConfig, ci_env: CiWatcherEnvSnapshot, tick_now: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, RawSys } {
     try {
         provide { GhWatcher.Live, ConnectRpcNudge.LoopbackWithEnv(ci_env) } {
             let _ = run_ci_watcher_tick_with_env(ci_cfg, tick_now, ci_env.bus_directory)?
@@ -839,7 +839,7 @@ priv fn _run_ci_stall_probe(ci_cfg: CiWatcherConfig, sleep_ms: i64) needs { std.
 priv fn run_rpc_server_with_ci_mode(
     svc: DaemonServiceConfig,
     ci_mode: CiWorkerMode,
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, Win32Kernel32 } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, Win32Kernel32, RawSys } {
     let cfg = svc.base.clone()
     cfg.db_path = canonicalize_daemon_path("", cfg.db_path)
     cfg.lock_path = canonicalize_daemon_path("", cfg.lock_path)
@@ -1256,12 +1256,12 @@ priv fn run_rpc_server_with_ci_mode(
 
 pub fn run_rpc_server_with_services(
     svc: DaemonServiceConfig,
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, Win32Kernel32 } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, Win32Kernel32, RawSys } {
     run_rpc_server_with_ci_mode(svc, CiWorkerMode.Live)
 }
 
 pub fn run_rpc_server(
     cfg: DaemonConfig,
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, Win32Kernel32 } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks, Win32Kernel32, RawSys } {
     run_rpc_server_with_services(default_service_config(cfg))
 }

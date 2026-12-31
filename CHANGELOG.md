@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.32] - 2026-12-31
+
+Patch release shipping 21 merged PRs since `v5.21.31`, including P0 Shift 35 RSI cures (`VF #6966`, 3/3), `UZ-3` clean `PreToolUse` stdout (`#7006`), `VE`/`VH`/`VI` SmartScripts & Ghost Hands contracts, Pure-Blood S0 suites (`VG`, `VD`), and `VJ-3`/`VK-2`/`VK-3` world-state scaling.
+
+### Fixed — P0 Shift 35 RSI Cures & PreToolUse Protojson Hygiene (`VF`, `UZ-3`)
+- **Discussion Cache Pruning (`#6969`, `#7038`):** Prune closed and `RESOLVED` discussions from the local untriaged discussion cache so `SessionStart` stops emitting stale `[UNTRIAGED_FOUNDER_DISCUSSIONS]`.
+- **Recursive `~*` Pip Debris Warning & Purge Tests (`#6970`, `#7036`):** Warn on locked `~*` pip debris during upgrade and add recursive purge regression tests.
+- **Sniper Linked-Worktree Parity (`#6968`, `#7032`):** Add sniper L2 linked-worktree parity regression tests in hooks.
+- **Clean Antigravity `PreToolUse` Stdout (`#6929`, `#7006`):** Strip non-protojson fields from Antigravity `PreToolUse` stdout responses.
+- **SmartScripts Loop Breakers (`#6958`, `#6995`):** Add content-hash cooldown loop breakers and tail capture.
+- **Lexicographic Tie-Breaking & `--base` Alias (`#6954`, `#6985`):** Break `match_command_blood_s0` ties lexicographically and add `--base` CLI alias.
+
+### Added — Native CLI, SmartScripts & Ghost Hands (`VE`, `VH`, `VI`, `VJ-3`, `VK-2`, `VK-3`)
+- **Native CLI `board close` Parity (`#6953`, `#6993`):** Add `board close` subcommand parity in native CLI.
+- **Monotonic Epoch Gating & Superlinear Compounding (`#6989`, `#7015`):** Add monotonic epoch gating and superlinear compounding E2E in `ghost_hands`.
+- **Multi-App Per-Seat Safety & Mosaic Control-Room (`#6994`, `#7022`, `#7021`):** Verify multi-app per-seat Tier B pause, Canon Law 1 isolation, readiness, mosaic privacy, and control-room stream E2E.
+- **SmartScripts Determinism, Hygiene & Canon Law 1 (`#6975`, `#6977`, `#6978`, `#6980`, `#6981`, `#6982`, `#6999`, `#7003`, `#7007`, `#7008`, `#7011`, `#7012`):** Harden triad cost metadata, taste compiler determinism, autoroute gating, deterministic DAG ordering, Bucket-A host-path hygiene, runtime/subplaybook isolation, compounding/fleet healer contracts, desktop-pool backpressure, and Canon Law 1 packs.
+
+### Added — Pure-Blood S0 Parity & Tamper Coverage (`VD`, `VG`)
+- **Pure-Blood S0 Expansion (`#6955`, `#6971`, `#6972`, `#6973`, `#6990`, `#6997`, `#6998`, `#7004`, `#7005`, `#7035`):** Expand parity, tamper, fail-closed, scope, and latency coverage for `lease_broker_s0`, `conflict_cone_s0`, `sniper_scope_s0`, `disjoint_glob_s0`, `diff_scope_s0`, `worktree_diff_s0`, `plan_seal_s0`, and `doctrine_gate_s0`.
+
 ## [5.21.31] - 2026-12-31
 
 Patch release shipping 18 merged PRs since `v5.21.30`, including the P0 `DiscussionCloseReason!` GraphQL fix (`#6964`), full Epics `VA` (`#6925`, 3/3) and `VB` (`#6934`, 3/3), `UZ-1`/`UZ-2`, `VC-2` (`#6963`), and `VE` (`#6976`).

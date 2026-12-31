@@ -12,6 +12,7 @@ import dataclasses
 import errno
 import json
 import logging
+import math
 import os
 import random
 import signal
@@ -437,6 +438,19 @@ def _parse_valid_pid(value: Any) -> int | None:
     return pid
 
 
+def _require_finite_float(name: str, value: Any, *, min_value: float = 0.0) -> float:
+    """Validate that ``value`` is a finite real number and clamp to ``min_value``."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")  # noqa: TRY004
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return max(min_value, parsed)
+
+
 def _terminate_process_tree(proc: Any) -> bool:
     """Force-terminate a child subprocess (and its process tree on Windows) and reap it."""
     if proc is None:
@@ -742,7 +756,9 @@ class AutopilotDaemonSupervisor:
         re_exec_spawn_fn: Callable[..., Any] | None = None,
     ) -> None:
         self.repo_dir = Path(repo_dir).expanduser().resolve() if repo_dir else Path.cwd().resolve()
-        self.interval_seconds = max(0.05, float(interval_seconds))
+        self.interval_seconds = _require_finite_float(
+            "interval_seconds", interval_seconds, min_value=0.05
+        )
         self.force_merge_train = bool(force_merge_train)
         self.defer_upgrade_if_active: bool = bool(defer_upgrade_if_active)
         self._re_exec_spawn_fn: Callable[..., Any] | None = re_exec_spawn_fn
@@ -877,30 +893,55 @@ class AutopilotDaemonSupervisor:
             )
         self.cadences: dict[str, float] = dict(DEFAULT_SUBSYSTEM_CADENCES)
         for _name, _spec in self._discovered_subsystems.items():
-            self.cadences.setdefault(_name, max(0.0, float(_spec["cadence_sec"])))
+            self.cadences.setdefault(
+                _name,
+                _require_finite_float(
+                    f"cadences[{_name!r}]", _spec["cadence_sec"], min_value=0.0
+                ),
+            )
         if cadences:
             for k, v in cadences.items():
                 if k in self.cadences:
-                    self.cadences[k] = max(0.0, float(v))
-        self.subsystem_timeout_seconds: float = max(0.05, float(subsystem_timeout_seconds))
+                    self.cadences[k] = _require_finite_float(
+                        f"cadences[{k!r}]", v, min_value=0.0
+                    )
+        self.subsystem_timeout_seconds: float = _require_finite_float(
+            "subsystem_timeout_seconds", subsystem_timeout_seconds, min_value=0.05
+        )
         self.subsystem_timeouts: dict[str, float] = {
             **DEFAULT_SUBSYSTEM_TIMEOUTS,
             **{
-                _name: max(0.05, float(_spec["timeout_sec"]))
+                _name: _require_finite_float(
+                    f"subsystem_timeouts[{_name!r}]", _spec["timeout_sec"], min_value=0.05
+                )
                 for _name, _spec in self._discovered_subsystems.items()
                 if _name not in DEFAULT_SUBSYSTEM_TIMEOUTS
             },
-            **{k: max(0.05, float(v)) for k, v in (subsystem_timeouts or {}).items()},
+            **{
+                k: _require_finite_float(
+                    f"subsystem_timeouts[{k!r}]", v, min_value=0.05
+                )
+                for k, v in (subsystem_timeouts or {}).items()
+            },
         }
         self.subsystem_lease_ttl_seconds: float | None = (
-            max(0.05, float(subsystem_lease_ttl_seconds))
+            _require_finite_float(
+                "subsystem_lease_ttl_seconds", subsystem_lease_ttl_seconds, min_value=0.05
+            )
             if subsystem_lease_ttl_seconds is not None
             else None
         )
         self.subsystem_lease_ttls: dict[str, float] = {
-            k: max(0.05, float(v)) for k, v in (subsystem_lease_ttls or {}).items()
+            k: _require_finite_float(
+                f"subsystem_lease_ttls[{k!r}]", v, min_value=0.05
+            )
+            for k, v in (subsystem_lease_ttls or {}).items()
         }
-        self.local_upgrade_debounce_seconds: float = max(0.0, float(local_upgrade_debounce_seconds))
+        self.local_upgrade_debounce_seconds: float = _require_finite_float(
+            "local_upgrade_debounce_seconds",
+            local_upgrade_debounce_seconds,
+            min_value=0.0,
+        )
 
         self._started_utc: str = _utc_iso(self._clock())
         self._tick_count: int = 0
@@ -1205,9 +1246,17 @@ class AutopilotDaemonSupervisor:
         gov = self.governor.evaluate()
         can_spawn = bool(gov.get("can_spawn", True))
         retry_after_sec = float(gov.get("retry_after_sec", 0.0) or 0.0)
+        if not math.isfinite(retry_after_sec) or retry_after_sec < 0.0:
+            retry_after_sec = 0.0
         free_ram_gb = float(gov.get("free_ram_gb", 0.0) or 0.0)
+        if not math.isfinite(free_ram_gb):
+            free_ram_gb = 0.0
         min_ram_gb = float(gov.get("min_ram_headroom_gb", self.governor.min_ram_headroom_gb))
+        if not math.isfinite(min_ram_gb):
+            min_ram_gb = float(self.governor.min_ram_headroom_gb)
         cpu_percent = float(gov.get("cpu_percent", 0.0) or 0.0)
+        if not math.isfinite(cpu_percent):
+            cpu_percent = 0.0
         reason = str(gov.get("reason") or "headroom_available")
 
         throttled = False
@@ -3396,10 +3445,11 @@ class AutopilotDaemonSupervisor:
                 bp = tick_res.get("backpressure") or {}
                 sleep_sec = self.interval_seconds
                 idle_backoff = float(bp.get("idle_backoff_sec", 0.0) or 0.0)
-                if idle_backoff > 0.0:
+                if math.isfinite(idle_backoff) and idle_backoff > 0.0:
                     sleep_sec = max(sleep_sec, idle_backoff)
-                if bp.get("throttled") and float(bp.get("backoff_sec", 0.0) or 0.0) > 0.0:
-                    sleep_sec = max(sleep_sec, float(bp["backoff_sec"]))
+                backoff_sec = float(bp.get("backoff_sec", 0.0) or 0.0)
+                if bp.get("throttled") and math.isfinite(backoff_sec) and backoff_sec > 0.0:
+                    sleep_sec = max(sleep_sec, backoff_sec)
                 self._sleep(sleep_sec)
         finally:
             for sig, prev in prev_handlers.items():

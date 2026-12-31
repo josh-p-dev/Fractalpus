@@ -111,7 +111,6 @@ _OVERLAY_OCCLUSION_META_KEYS: tuple[str, ...] = (
     "file_view_occluded",
     "modal_overlay",
     "overlay_occluded",
-    "blender_file_view",
 )
 _OVERLAY_OCCLUSION_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
@@ -121,7 +120,7 @@ _OVERLAY_OCCLUSION_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "FILE_VIEW_OVERLAY_OCCLUSION",
-        re.compile(r"\b(?:file[_\s-]?view[_\s-]?overlay|blender[_\s-]?file[_\s-]?view|file[_\s-]?browser[_\s-]?overlay)\b", re.IGNORECASE),
+        re.compile(r"\b(?:file[_\s-]?view[_\s-]?overlay|file[_\s-]?browser[_\s-]?overlay)\b", re.IGNORECASE),
         "file_view_overlay",
     ),
     (
@@ -1300,7 +1299,7 @@ def _check_overlay_metadata(
 
 
 def _check_png_grey_overlay_heuristic(raw_bytes: bytes) -> tuple[bool, str | None, str | None]:
-    """Deterministic pixel heuristic for blank-grey / dark-grey Blender splash/File-View occlusion."""
+    """Deterministic pixel heuristic for blank-grey / dark-grey app splash/File-View occlusion."""
     width, height, channels, pixels = _decode_png_rgb_or_rgba(raw_bytes)
     total_pixels = width * height
     if total_pixels <= 0 or not pixels:

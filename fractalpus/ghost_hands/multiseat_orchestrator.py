@@ -2,7 +2,7 @@
 """Multi-Seat Workflow DAG Orchestrator for Ghost Hands (P12-1 / Issue #4945).
 
 Coordinates parallel isolated Docker XTest/uinput seats across heterogeneous roles
-(browser, blender/creative, audio_daw/audio) with:
+(browser, creative, audio_daw/audio) with:
 - Dependency DAG scheduling, cycle detection, and dynamic headroom-governed fan-out
   (zero invented concurrency caps).
 - One shared ``SharedWorldStateFabric`` for cross-seat resource leases and atlas state.
@@ -73,7 +73,6 @@ GENESIS_HASH = "0" * 64
 VALID_SEAT_ROLES: frozenset[str] = frozenset(
     {
         "browser",
-        "blender",
         "creative",
         "audio_daw",
         "audio",
@@ -770,7 +769,7 @@ def _default_seat_executor(
 
 
 def default_multiseat_workflow(workflow_id: str = "default-multiseat-dag") -> WorkflowDAG:
-    """Built-in 3-seat Browser + Blender + Audio DAW workflow DAG."""
+    """Built-in 3-seat Browser + Creative + Audio DAW workflow DAG."""
     browser_seat = SeatSpec(
         seat_id="seat-browser-1",
         role="browser",
@@ -779,12 +778,12 @@ def default_multiseat_workflow(workflow_id: str = "default-multiseat-dag") -> Wo
         container_namespace="gh-seat-browser-1",
         input_backend="xdotool_xtest",
     )
-    blender_seat = SeatSpec(
-        seat_id="seat-blender-1",
-        role="blender",
+    creative_seat = SeatSpec(
+        seat_id="seat-creative-1",
+        role="creative",
         display=":102",
-        desktop_id="seat-blender-1",
-        container_namespace="gh-seat-blender-1",
+        desktop_id="seat-creative-1",
+        container_namespace="gh-seat-creative-1",
         input_backend="uinput",
     )
     audio_seat = SeatSpec(
@@ -806,11 +805,11 @@ def default_multiseat_workflow(workflow_id: str = "default-multiseat-dag") -> Wo
                 atlas_publish_key="assets/cc0_manifest",
             ),
             WorkflowNode(
-                node_id="blender_scene_build",
-                seat=blender_seat,
+                node_id="creative_scene_build",
+                seat=creative_seat,
                 depends_on=(),
-                action_summary="Build 3D scene in Blender GUI via isolated XTest/uinput seat",
-                atlas_publish_key="scene/blender_stage",
+                action_summary="Build 3D scene in creative GUI via isolated XTest/uinput seat",
+                atlas_publish_key="scene/creative_stage",
             ),
             WorkflowNode(
                 node_id="audio_daw_mix",
@@ -821,10 +820,10 @@ def default_multiseat_workflow(workflow_id: str = "default-multiseat-dag") -> Wo
             ),
             WorkflowNode(
                 node_id="creative_final_composite",
-                seat=blender_seat,
-                depends_on=("browser_cc0_fetch", "blender_scene_build", "audio_daw_mix"),
+                seat=creative_seat,
+                depends_on=("browser_cc0_fetch", "creative_scene_build", "audio_daw_mix"),
                 action_summary="Composite final scene referencing shared atlas outputs",
-                atlas_consume_keys=("assets/cc0_manifest", "scene/blender_stage", "audio/daw_mix"),
+                atlas_consume_keys=("assets/cc0_manifest", "scene/creative_stage", "audio/daw_mix"),
                 atlas_publish_key="deliverable/final_composite",
             ),
         ),

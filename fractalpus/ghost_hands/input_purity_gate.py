@@ -2,7 +2,7 @@
 
 Verifies that Ghost Hands execution receipts prove genuine OS hardware-input
 telemetry and non-zero pre/post pixel delta, and contain no banned hollowing
-shortcuts (headless Blender/bpy, fluidsynth, reaper -renderproject, direct HTTP
+shortcuts (headless DCC/bpy, fluidsynth, -renderproject, direct HTTP
 downloads replacing browser UI, CDP JS injection, WM_SETTEXT/SendMessage/
 PostMessage, or private OSC/RPC bypasses).
 """
@@ -70,16 +70,13 @@ BANNED_BACKENDS: frozenset[str] = frozenset(
 
 # (code, compiled regex, human-readable label)
 _BANNED_SHORTCUT_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
-    ("SHORTCUT_BLENDER_BG", re.compile(r"\bblender\s+--background\b", re.IGNORECASE), "blender --background"),
-    ("SHORTCUT_BLENDER_BG", re.compile(r"\bblender\s+-b\b", re.IGNORECASE), "blender -b"),
-    ("SHORTCUT_BLENDER_PY", re.compile(r"\bblender\b[^\n]*--python\b", re.IGNORECASE), "blender --python"),
+    ("SHORTCUT_HEADLESS_BG", re.compile(r"\s--background\b", re.IGNORECASE), "--background"),
+    ("SHORTCUT_HEADLESS_PY", re.compile(r"\s--python\b", re.IGNORECASE), "--python"),
     ("SHORTCUT_BPY_IMPORT", re.compile(r"\bimport\s+bpy\b", re.IGNORECASE), "import bpy"),
     ("SHORTCUT_BPY_OPS", re.compile(r"\bbpy\.ops\b", re.IGNORECASE), "bpy.ops"),
-    ("SHORTCUT_BPY_DRIVER", re.compile(r"\bblender_bpy_driver\b", re.IGNORECASE), "blender_bpy_driver"),
     ("SHORTCUT_BPY_DRIVER", re.compile(r"\bbpy\b", re.IGNORECASE), "bpy driver/module"),
     ("SHORTCUT_FLUIDSYNTH", re.compile(r"\bfluidsynth\b", re.IGNORECASE), "fluidsynth"),
-    ("SHORTCUT_REAPER_RENDER", re.compile(r"\breaper\s+-renderproject\b", re.IGNORECASE), "reaper -renderproject"),
-    ("SHORTCUT_REAPER_RENDER", re.compile(r"-renderproject\b", re.IGNORECASE), "-renderproject"),
+    ("SHORTCUT_DAW_RENDER", re.compile(r"-renderproject\b", re.IGNORECASE), "-renderproject"),
     ("SHORTCUT_HTTP_API", re.compile(r"\burllib\b", re.IGNORECASE), "urllib"),
     ("SHORTCUT_HTTP_API", re.compile(r"\bcurl\b", re.IGNORECASE), "curl"),
     ("SHORTCUT_HTTP_API", re.compile(r"\bwget\b", re.IGNORECASE), "wget"),

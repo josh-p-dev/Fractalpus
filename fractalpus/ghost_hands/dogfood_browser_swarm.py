@@ -36,7 +36,6 @@ from fractalpus.ghost_hands.cdp_channel import (
     is_cdp_method_denied,
     redact_cdp_tokens,
 )
-from fractalpus.ghost_hands.dogfood_loopback_server import DogfoodLoopbackServer
 from fractalpus.ghost_hands.dogfood_rate_limiter import (
     DEFAULT_DOMAIN_RULES,
     DomainRateLimiter,
@@ -248,6 +247,7 @@ def count_lingering_dogfood_chrome_pids(profile_dir: Path) -> int:
             text=True,
             timeout=5.0,
             check=False,
+            creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
         )
         if proc.returncode != 0 or not proc.stdout:
             return 0
@@ -495,7 +495,7 @@ def run_browser_dogfood_gauntlet(
     artifact_root: Path | str | None = None,
     audit_public_surface: bool = False,
     rate_limiter: DomainRateLimiter | None = None,
-    loopback_server: DogfoodLoopbackServer | None = None,
+    loopback_server: Any = None,
     http_fetcher: Callable[..., Any] | None = None,
     chrome_executable: str | None = None,
     simulated_jev_cost_usd: float = 0.0,
@@ -526,7 +526,9 @@ def run_browser_dogfood_gauntlet(
     resolved_chrome = chrome_executable if chrome_executable is not None else find_chromium_executable()
 
     owns_loopback = loopback_server is None
-    server = loopback_server if loopback_server is not None else DogfoodLoopbackServer()
+    if loopback_server is None:
+        raise RuntimeError("dogfood_loopback_server removed in W1-1 Exorcism; pass an explicit loopback_server")
+    server = loopback_server
     if owns_loopback:
         server.start()
 

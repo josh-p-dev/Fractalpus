@@ -7,29 +7,6 @@ and fail-closed :class:`TierPolicy`).
 
 from __future__ import annotations
 
-from fractalpus.ghost_hands.bloodshot_ux_crucible import (
-    ActionGatewayAdapter,
-    CrucibleReport,
-    FIVE_REQUIRED_HARD_WALLS,
-    InvariantCheckResult,
-    SpatialMemoryAdapter,
-    SyntheticUIScene,
-    SyntheticVideoSequence,
-    SyntheticWidget,
-    UXJudgeAdapter,
-    VALID_PERTURBATIONS,
-    VALID_SUITES,
-    VALID_TEMPORAL_MODES,
-    apply_adversarial_perturbation,
-    compute_ece,
-    compute_iou_milli,
-    encode_png_rgb,
-    generate_synthetic_scene,
-    generate_temporal_sequence,
-    perturb_future_frames_with_noise,
-    run_crucible_suite,
-    run_falsification_gate,
-)
 from fractalpus.ghost_hands.choreographer import (
     ChoreographyLaneSpec,
     ChoreographyPlan,
@@ -204,7 +181,6 @@ from fractalpus.ghost_hands.dogfood_fixtures.win32_modal_bleed import (
     run_modal_bleed,
 )
 from fractalpus.ghost_hands.dogfood_fixtures.zero_uia_canvas import hit_test_target
-from fractalpus.ghost_hands.dogfood_loopback_server import DogfoodLoopbackServer
 from fractalpus.ghost_hands.dogfood_native_gui import (
     BudgetLedger,
     PrivateArtifactRingBuffer,
@@ -369,7 +345,6 @@ __all__ = [
     "run_form_grid",
     "run_modal_bleed",
     "hit_test_target",
-    "DogfoodLoopbackServer",
     "BudgetLedger",
     "PrivateArtifactRingBuffer",
     "run_native_gui_gauntlet",
@@ -400,12 +375,11 @@ __all__ = [
     "GhostTraceV2",
     "ChoreographyPlanReport",
     "MultiAppChoreographer",
-    # privacy_rail & axis_b_gauntlet
+    # privacy_rail
     "PrivatePathViolationError",
     "is_inside_git_repo_or_worktree",
     "validate_private_output_dir",
     "validate_private_capture_path",
-    "run_axis_b_gauntlet",
     # spatial_ui_memory
     "ALLOWED_VISION_PROVENANCES",
     "VALID_MODALITIES",
@@ -418,28 +392,6 @@ __all__ = [
     "ActionGatewayDecision",
     "SpatialUIMemoryGraph",
     "ActionGateway",
-    # bloodshot_ux_crucible
-    "ActionGatewayAdapter",
-    "CrucibleReport",
-    "FIVE_REQUIRED_HARD_WALLS",
-    "InvariantCheckResult",
-    "SpatialMemoryAdapter",
-    "SyntheticUIScene",
-    "SyntheticVideoSequence",
-    "SyntheticWidget",
-    "UXJudgeAdapter",
-    "VALID_PERTURBATIONS",
-    "VALID_SUITES",
-    "VALID_TEMPORAL_MODES",
-    "apply_adversarial_perturbation",
-    "compute_ece",
-    "compute_iou_milli",
-    "encode_png_rgb",
-    "generate_synthetic_scene",
-    "generate_temporal_sequence",
-    "perturb_future_frames_with_noise",
-    "run_crucible_suite",
-    "run_falsification_gate",
     # trajectory compiler v2
     "CompiledSmartScriptV2",
     "ReplayParityReceipt",
@@ -464,10 +416,6 @@ def get_ghost_hands_runtime(
 
 
 def __getattr__(name: str) -> object:
-    if name == "run_axis_b_gauntlet":
-        from fractalpus.ghost_hands.axis_b_gauntlet import run_axis_b_gauntlet
-
-        return run_axis_b_gauntlet
     if name == "GhostHandsRuntime":
         from fractalpus.ghost_hands.runtime import GhostHandsRuntime
 

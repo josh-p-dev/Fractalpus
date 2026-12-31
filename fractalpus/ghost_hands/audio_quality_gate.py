@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Read-only WAV spectral & structural audio quality gate for Ghost Hands.
 
 Inspects PCM WAV files (8-bit unsigned, 16/24/32-bit signed, mono or stereo)

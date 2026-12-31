@@ -22,7 +22,6 @@ from fractalpus.ghost_hands.mosaic_pip_v2 import (
     resolve_airlocked_capture_path,
     validate_no_external_upload,
 )
-from fractalpus.ghost_hands.studio_pipeline import StudioPipeline, StudioStage
 from fractalpus.ghost_hands.watch_server import WatchServer
 
 
@@ -44,23 +43,6 @@ def _http_request(
             return int(resp.status), resp.read()
     except urllib.error.HTTPError as exc:
         return int(exc.code), exc.read()
-
-
-class _PreviewRenderAdapter:
-    """Minimal real StageAdapter returning preview PNG bytes for visual_render."""
-
-    def __init__(self, frame_bytes: bytes) -> None:
-        self.adapter_id = "test:preview_visual_render"
-        self.role = "visual_render"
-        self._frame_bytes = frame_bytes
-
-    def execute(self, stage: StudioStage, context: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "stage_id": stage.stage_id,
-            "adapter_id": self.adapter_id,
-            "status": "ok",
-            "preview_frame_bytes": self._frame_bytes,
-        }
 
 
 # ---------------------------------------------------------------------------
@@ -249,37 +231,4 @@ def test_multi_seat_feed_frame_deltas_sse_and_aimd_gpu_backpressure(
     assert aimd.current_target_fps() < 6.0
 
 
-# ---------------------------------------------------------------------------
-# 5. Live StudioPipeline + WatchServer + MosaicPipControlCenter integration
-# ---------------------------------------------------------------------------
 
-
-def test_studio_pipeline_live_watch_server_integration(tmp_path: Path) -> None:
-    preview_bytes = b"\x89PNG\r\n\x1a\nFAKEFRAME"
-    with WatchServer(host="127.0.0.1", port=0, repo_root=tmp_path) as server:
-        pipeline = StudioPipeline(
-            watch_server=server,
-            repo_root=tmp_path,
-            seat_id="studio-seat-1",
-            seat_kind="hdesk",
-        )
-        pipeline.register_adapter(_PreviewRenderAdapter(preview_bytes), role="visual_render")
-
-        receipts, _ = pipeline.run()
-        assert len(receipts) > 0
-
-        status, body = _http_request(
-            f"{server.base_url}/api/v2/mission-control/feed",
-            headers={"Authorization": f"Bearer {server.token}"},
-        )
-        assert status == 200
-        feed = json.loads(body.decode("utf-8"))
-        seats_by_id = {seat["seat_id"]: seat for seat in feed["seats"]}
-        assert "studio-seat-1" in seats_by_id
-        assert seats_by_id["studio-seat-1"]["seat_kind"] == "hdesk"
-        assert seats_by_id["studio-seat-1"]["frame_delta_count"] >= 1
-
-        saved = pipeline.mission_control.save_stage_capture("keyframe.png", b"data")
-        airlock_root = (tmp_path / ".ops" / "captures").resolve()
-        assert saved.is_relative_to(airlock_root)
-        assert saved.read_bytes() == b"data"

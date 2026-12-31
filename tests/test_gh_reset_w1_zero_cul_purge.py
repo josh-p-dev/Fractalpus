@@ -15,17 +15,7 @@ LEGACY_CUL_TOKEN_RE = re.compile(
     r"\bCUL\b|\bculd\b|\bCulError\b|\bcul_cli_path\b|FRACTALPUS_CUL|fractalpus\.cul"
 )
 
-# W1-1 deleted/quarantined app-macro & gauntlet files excluded from W1-2 scope.
-_W1_1_EXCLUDED_NAME_RE = re.compile(
-    r"^(?:real_(?:blender|daw)_|studio_|founder_showcase|hands_studio_cmd"
-    r"|dogfood_loopback_server|screenspot_bench_cmd"
-    r"|gh_(?:browser_farm|founder_showcase|gauntlet|multiseat_crucible|real_blender|real_daw_showcase|real_images)_cmd)"
-    r"|(?:crucible|gauntlet|world_fabric_bench)"
-)
-
 EXCLUDED_PATH_SEGMENTS = (
-    "/crucibles/",
-    "/heavy_app_drivers/",
     "/target/",
     "/__pycache__/",
 )
@@ -33,9 +23,7 @@ EXCLUDED_PATH_SEGMENTS = (
 
 def _is_w1_1_excluded(path: Path) -> bool:
     rel = path.relative_to(REPO_ROOT).as_posix()
-    if any(seg in f"/{rel}" for seg in EXCLUDED_PATH_SEGMENTS):
-        return True
-    return bool(_W1_1_EXCLUDED_NAME_RE.search(path.name))
+    return any(seg in f"/{rel}" for seg in EXCLUDED_PATH_SEGMENTS)
 
 
 def _scan_legacy_tokens(root_dir: Path, suffixes: tuple[str, ...]) -> list[str]:

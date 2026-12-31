@@ -20,7 +20,6 @@ import wave
 import zlib
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -39,10 +38,6 @@ from fractalpus.ghost_hands.multimodal_critic import (
 from fractalpus.ghost_hands.purity_auditor import (
     audit_capture_bundle,
     seal_receipt_chain,
-)
-from fractalpus.ghost_hands.studio_hardware_workflow import (
-    StudioWorkflowStep,
-    run_studio_hardware_workflow,
 )
 
 try:
@@ -454,86 +449,4 @@ def test_cross_family_model_routing_and_zero_invented_caps(tmp_path: Path) -> No
         assert "cap" not in lowered
 
 
-# ---------------------------------------------------------------------------
-# 3. Live end-to-end seam: studio_hardware_workflow -> purity_auditor -> critic
-# ---------------------------------------------------------------------------
 
-
-def _synthetic_binary_detector(apps: Sequence[str]) -> dict[str, Any]:
-    return {
-        app_id: SimpleNamespace(
-            app_id=app_id,
-            installed=True,
-            binary_path=f"/opt/studio/{app_id}",
-            executable_path=f"/opt/studio/{app_id}",
-        )
-        for app_id in apps
-    }
-
-
-def test_studio_workflow_end_to_end_passes_with_genuine_artifacts(tmp_path: Path) -> None:
-    captures = _make_captures_dir(tmp_path)
-    valid_wav = _write_valid_tone_wav(captures / "studio_tone.wav")
-    step_counter = {"n": 0}
-
-    def _step_executor(step: StudioWorkflowStep, _info: Any) -> dict[str, Any]:
-        step_counter["n"] += 1
-        n = step_counter["n"]
-        return {
-            "before_png": _make_textured_png_bytes(seed=n * 10 + 1),
-            "after_png": _make_textured_png_bytes(seed=n * 10 + 2),
-            "audio_clip_path": str(valid_wav),
-            "wm_class": "Blender.Blender",
-            "live_verified": True,
-        }
-
-    result = run_studio_hardware_workflow(
-        apps=("chrome", "blender"),
-        plane="desktop2_windows",
-        isolated=True,
-        repo_root=tmp_path,
-        binary_detector=_synthetic_binary_detector,
-        step_executor=_step_executor,
-    )
-
-    assert result["ok"] is True
-    assert result["purity_audit"] is not None
-    assert result["purity_audit"]["ok"] is True
-    assert result["purity_audit"]["exit_code"] == 0
-    assert len(result["purity_audit"]["multimodal_critic_verdicts"]) >= 1
-
-
-@pytest.mark.parametrize("failure_mode", ["tkinter", "silent_wav"])
-def test_studio_workflow_end_to_end_fails_closed_on_hollow_artifacts(
-    tmp_path: Path,
-    failure_mode: str,
-) -> None:
-    captures = _make_captures_dir(tmp_path)
-    silent_wav = _write_silent_wav(captures / "studio_silent.wav")
-    valid_wav = _write_valid_tone_wav(captures / "studio_valid.wav")
-    step_counter = {"n": 0}
-
-    def _step_executor(step: StudioWorkflowStep, _info: Any) -> dict[str, Any]:
-        step_counter["n"] += 1
-        n = step_counter["n"]
-        return {
-            "before_png": _make_textured_png_bytes(seed=n * 10 + 1),
-            "after_png": _make_textured_png_bytes(seed=n * 10 + 2),
-            "audio_clip_path": str(silent_wav if failure_mode == "silent_wav" else valid_wav),
-            "wm_class": "Tk" if failure_mode == "tkinter" else "Blender.Blender",
-            "live_verified": True,
-        }
-
-    result = run_studio_hardware_workflow(
-        apps=("chrome", "blender"),
-        plane="desktop2_windows",
-        isolated=True,
-        repo_root=tmp_path,
-        binary_detector=_synthetic_binary_detector,
-        step_executor=_step_executor,
-    )
-
-    assert result["ok"] is False
-    assert result["purity_audit"] is not None
-    assert result["purity_audit"]["ok"] is False
-    assert result["purity_audit"]["exit_code"] == INPUT_PURITY_EXIT_CODE == 3

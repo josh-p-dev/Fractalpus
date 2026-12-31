@@ -247,7 +247,7 @@ _BROWSER_GOAL_PATTERNS = re.compile(
 )
 _DESKTOP_GOAL_PATTERNS = re.compile(
     r"(\bdesktop\b|\bapp\b|\bwindow\b|\bgui\b|\bide\b|\bcanvas\b|\bhdesk\b|\bvirtual\s+desktop\b|"
-    r"\bmouse\b|\bkeyboard\b|\bclick\b|\bnotepad\b|\bblender\b|\bphotoshop\b|\bfigma\b|"
+    r"\bmouse\b|\bkeyboard\b|\bclick\b|\bnotepad\b|\bfigma\b|"
     r"\bvscode\b|\bvs\s+code\b|\bexplorer\b|\bfinder\b|\bshortcut\b)",
     re.IGNORECASE,
 )

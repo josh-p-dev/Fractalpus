@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Live Private-Chrome CC0 Hardware-Input Download Proof (Issue #4931).
 
 Provides a fail-closed, hash-chained receipt recorder, privacy-safe capture

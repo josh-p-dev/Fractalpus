@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=w1_1_exorcism_scrub_pending_w2_runtime_wiring expiry=2027-02-28
 """Hybrid Browser + Native Desktop Proof-Bundle Demo Crucible.
 
 Drives a real isolated Chromium/Edge browser via CDP across two tabs on a local
@@ -105,10 +106,7 @@ def discover_installed_apps_and_bridges() -> dict[str, Any]:
         "chromium": _find_any(("chromium", "chromium-browser")),
     }
     creative_media = {
-        "blender": _find_any(("blender",), ("Blender Foundation/Blender/blender.exe",)),
-        "reaper": _find_any(("reaper",), ("REAPER (x64)/reaper.exe", "REAPER/reaper.exe")),
         "ffmpeg": _find_any(("ffmpeg",)),
-        "gimp": _find_any(("gimp", "gimp-2.10"), ("GIMP 2/bin/gimp-2.10.exe",)),
     }
     dev_shell = {
         "vscode": _find_any(("code",), ("Programs/Microsoft VS Code/Code.exe",)),
@@ -416,6 +414,7 @@ def capture_hwnd_png(
                 text=True,
                 timeout=float(timeout_sec),
                 check=False,
+                creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
             )
             if proc.returncode == 0 and _is_image_non_blank(out):
                 w, h, _ = _decode_png_rgba(out)
@@ -894,6 +893,7 @@ def run_hybrid_browser_desktop_demo(config: HybridDemoConfig | None = None) -> d
             browser_cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
         )
 
         # Wait for DevToolsActivePort written by Chromium
@@ -961,6 +961,7 @@ def run_hybrid_browser_desktop_demo(config: HybridDemoConfig | None = None) -> d
             [sys.executable, "-c", _TK_EDITOR_SCRIPT, str(tk_state_dir)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
         )
         ready_file = tk_state_dir / "ready.json"
         tk_deadline = time.monotonic() + 10.0

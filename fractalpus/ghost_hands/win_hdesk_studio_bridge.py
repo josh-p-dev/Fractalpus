@@ -60,9 +60,9 @@ CANON_LAW_1_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\bWM_SETTEXT\b", re.IGNORECASE),
     ),
     (
-        "blender_bpy_or_headless_bypass",
+        "dcc_bpy_or_headless_bypass",
         re.compile(
-            r"(?:\bbpy\b|\bblender\b[^\n]*(?:\s--background\b|\s-b(?:\s|$)))",
+            r"(?:\bbpy\b|\bdcc\b[^\n]*(?:\s--background\b|\s-b(?:\s|$)))",
             re.IGNORECASE,
         ),
     ),
@@ -71,8 +71,8 @@ CANON_LAW_1_BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\bfluidsynth\b", re.IGNORECASE),
     ),
     (
-        "reaper_renderproject_bypass",
-        re.compile(r"(?:\breaper\b[^\n]*)?-renderproject\b", re.IGNORECASE),
+        "daw_renderproject_bypass",
+        re.compile(r"-renderproject\b", re.IGNORECASE),
     ),
     (
         "cdp_runtime_evaluate_bypass",

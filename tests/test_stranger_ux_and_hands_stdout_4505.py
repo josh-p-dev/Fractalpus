@@ -6,65 +6,16 @@
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import sys
-from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import pytest
 
 from fractalpus.ghost_hands.autonomic_bootstrap import _discover_cul_binaries
-from fractalpus.ghost_hands.dogfood_loopback_server import (
-    DogfoodLoopbackServer,
-    _LoopbackHTTPServer,
-)
 from fractalpus.ghost_hands.native_probe import resolve_cul_cli_binary
 from fractalpus.status_reader import read_status
-
-# ---------------------------------------------------------------------------
-# 1. DogfoodLoopbackServer swallows benign client-disconnect errors cleanly
-# ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize(
-    "exc_cls",
-    [ConnectionResetError, BrokenPipeError, ConnectionAbortedError],
-)
-def test_loopback_server_handle_error_swallows_benign_disconnects(
-    exc_cls: type[OSError],
-) -> None:
-    """handle_error must swallow benign client disconnects with zero stderr/stdout leakage."""
-    with DogfoodLoopbackServer() as server:
-        http_server = server._server
-        assert isinstance(http_server, _LoopbackHTTPServer)
-
-        out_buf = io.StringIO()
-        err_buf = io.StringIO()
-        with redirect_stdout(out_buf), redirect_stderr(err_buf):
-            try:
-                raise exc_cls("simulated WinError 10054 peer reset")
-            except OSError:
-                http_server.handle_error(request=None, client_address=("127.0.0.1", 54321))
-
-        assert out_buf.getvalue() == ""
-        assert err_buf.getvalue() == ""
-
-
-def test_loopback_server_handle_error_preserves_unexpected_errors() -> None:
-    """Non-disconnect exceptions still delegate to BaseServer.handle_error."""
-    with DogfoodLoopbackServer() as server:
-        http_server = server._server
-        assert isinstance(http_server, _LoopbackHTTPServer)
-
-        err_buf = io.StringIO()
-        with redirect_stderr(err_buf):
-            try:
-                raise RuntimeError("unexpected server bug")
-            except RuntimeError:
-                http_server.handle_error(request=None, client_address=("127.0.0.1", 54321))
-
-        assert "RuntimeError: unexpected server bug" in err_buf.getvalue()
 
 
 # ---------------------------------------------------------------------------

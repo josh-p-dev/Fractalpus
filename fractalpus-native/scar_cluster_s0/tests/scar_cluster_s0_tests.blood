@@ -93,3 +93,58 @@ test "scar_cluster_s0_empty_and_edge_inputs" {
     assert(resp_noise.noise_filtered == 2u64)
     assert(resp_noise.cluster_count == 0u64)
 }
+
+test "scar_cluster_s0_normalize_boundaries" {
+    assert(normalize_error_signature("0x") == "<n>x")
+    assert(normalize_error_signature("0X") == "<n>x")
+    assert(normalize_error_signature("0XDEADBEEF") == "<hex>")
+    assert(normalize_error_signature("0xAbCd1234") == "<hex>")
+    assert(normalize_error_signature("  \t Error   at\r\n0x1a2B\t\tline  42 \n ") == "error at <hex> line <n>")
+    assert(normalize_error_signature("C:\\repo\\src\\main.blood:123:45") == "c:/repo/src/main.blood:<n>:<n>")
+    assert(normalize_error_signature("pid=99999999999999999999 timeout=30") == "pid=<n> timeout=<n>")
+    assert(normalize_error_signature("only   spaces   here") == "only spaces here")
+}
+
+test "scar_cluster_s0_noise_boundaries" {
+    assert(is_prose_noise("   # indented heading with error"))
+    assert(is_prose_noise("  > quoted exception line"))
+    assert(is_prose_noise("  --- divider with failed"))
+    assert(is_prose_noise("12345678901"))
+    assert(is_prose_noise("123456789012"))
+    assert(!is_prose_noise("ERROR"))
+    assert(!is_prose_noise("EXIT=1"))
+    assert(!is_prose_noise("NOT FOUND"))
+    assert(!is_prose_noise("ASSERT"))
+}
+
+test "scar_cluster_s0_cluster_id_and_signature_precedence" {
+    let items: Vec<ScarInput> = [
+        ScarInput { id: "   ", text: "Error code 1 in worker", file: "", error_signature: "" },
+        ScarInput { id: "k2", text: "Error code 2 in worker", file: "", error_signature: "   " },
+        ScarInput { id: "k3", text: "# looks like noise", file: "", error_signature: "Error code 3 in worker" },
+    ]
+    let resp = cluster_scars(items)
+    assert(resp.ok)
+    assert(resp.total_input == 3u64)
+    assert(resp.noise_filtered == 0u64)
+    assert(resp.cluster_count == 1u64)
+    assert(resp.clusters[0].count == 3u64)
+    assert(resp.clusters[0].ids.len() == 2u64)
+    assert(resp.clusters[0].ids[0] == "k2")
+    assert(resp.clusters[0].ids[1] == "k3")
+}
+
+test "scar_cluster_s0_cli_aliases_and_fail_closed" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let v1: Vec<str> = ["-V"]
+            assert(run_cli_args(v1.view_of()) == 0u8)
+
+            let v2: Vec<str> = ["version"]
+            assert(run_cli_args(v2.view_of()) == 0u8)
+
+            let missing: Vec<str> = ["--input", "__nonexistent_scar_cluster_s0_file__.json"]
+            assert(run_cli_args(missing.view_of()) == 1u8)
+        }
+    }
+}

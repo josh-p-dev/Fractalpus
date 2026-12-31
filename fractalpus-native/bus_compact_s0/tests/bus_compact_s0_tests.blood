@@ -246,3 +246,157 @@ test "malformed request JSON fails closed and empty jsonl is deterministic" {
         assert(empty_res.compacted_jsonl == "")
     }
 }
+
+test "bom-only input and empty json object coalescing" {
+    provide { std.sys.Host } {
+        let bom_only = std.bytes.Bytes.new()
+        bom_only.push_byte(0xEFu8)
+        bom_only.push_byte(0xBBu8)
+        bom_only.push_byte(0xBFu8)
+        bom_only.push_byte(0xEFu8)
+        bom_only.push_byte(0xBBu8)
+        bom_only.push_byte(0xBFu8)
+        let bom_str = match (try bom_only.to_str()) {
+            .Ok(s) => s
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(strip_bom(bom_str) == "")
+        let bom_res = match (compact_jsonl(bom_str, .None, true)) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(bom_res.input_events == 0)
+        assert(bom_res.output_events == 0)
+        assert(bom_res.malformed_lines == 0)
+        assert(bom_res.compacted_jsonl == "")
+
+        let empty_objs = "{}\n{}\n"
+        let obj_res = match (compact_jsonl(empty_objs, .None, true)) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(obj_res.input_events == 2)
+        assert(obj_res.output_events == 1)
+        assert(obj_res.coalesced_events == 1)
+        assert(obj_res.preserved_terminals == 0)
+        assert(obj_res.compacted_jsonl == "{}")
+    }
+}
+
+test "sender and topic fallback precedence and custom terminal kinds override" {
+    provide { std.sys.Host } {
+        let j = """
+            {"cid":"c1","type":"hb","seq":1}
+            {"agent":"c1","event_type":"hb","seq":2}
+            {"from":"c1","channel":"hb","seq":3}
+            {"sender":"c1","topic":"hb","seq":4}
+            {"sender":"w1","topic":"hb","kind":"custom_stop","seq":5}
+            {"sender":"w1","topic":"hb","kind":"DONE","seq":6}
+            """
+        let overrides: Vec<str> = ["  CUSTOM_STOP  "]
+        let res = match (compact_jsonl(j, .Some(overrides), true)) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(res.input_events == 6)
+        assert(res.output_events == 3)
+        assert(res.coalesced_events == 3)
+        assert(res.preserved_terminals == 1)
+        assert(res.compacted_jsonl.contains("\"seq\":4"))
+        assert(res.compacted_jsonl.contains("\"seq\":5"))
+        assert(res.compacted_jsonl.contains("\"seq\":6"))
+        assert(!res.compacted_jsonl.contains("\"seq\":1"))
+
+        let empty_kinds: Vec<str> = []
+        let j2 = """
+            {"sender":"w1","topic":"t","kind":"DONE","seq":1}
+            {"sender":"w1","topic":"t","kind":"DONE","seq":2}
+            {"sender":"w1","topic":"t","message":"[handoff_ack]","seq":3}
+            """
+        let res2 = match (compact_jsonl(j2, .Some(empty_kinds), true)) {
+            .Ok(r) => r
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(res2.input_events == 3)
+        assert(res2.output_events == 2)
+        assert(res2.preserved_terminals == 1)
+        assert(!res2.compacted_jsonl.contains("\"seq\":1"))
+        assert(res2.compacted_jsonl.contains("\"seq\":2"))
+        assert(res2.compacted_jsonl.contains("\"seq\":3"))
+    }
+}
+
+test "unicode surrogate pairs and strict rejection of malformed json escapes" {
+    provide { std.sys.Host } {
+        let valid = "{\"sender\":\"w\\uD83D\\uDE00\",\"topic\":\"hb\",\"seq\":1}\n{\"sender\":\"w\\uD83D\\uDE00\",\"topic\":\"hb\",\"seq\":2}"
+        let r = match (compact_jsonl(valid, .None, true)) {
+            .Ok(v) => v
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(r.input_events == 2)
+        assert(r.output_events == 1)
+        assert(r.coalesced_events == 1)
+        assert(r.compacted_jsonl.contains("\"seq\":2"))
+
+        // Lone high surrogate, lone low surrogate, bad escape, trailing garbage
+        assert(compact_jsonl("{\"sender\":\"\\uD83D\",\"topic\":\"hb\"}", .None, true) is .Err(_))
+        assert(compact_jsonl("{\"sender\":\"\\uDE00\",\"topic\":\"hb\"}", .None, true) is .Err(_))
+        assert(compact_jsonl("{\"sender\":\"\\q\",\"topic\":\"hb\"}", .None, true) is .Err(_))
+        assert(compact_jsonl("{\"sender\":\"a\"} trailing", .None, true) is .Err(_))
+        assert(compact_jsonl("{\"sender\":\"a\",\"num\":1.}", .None, true) is .Err(_))
+    }
+}
+
+test "parse_request_json fail-closed boundary cases and cli error exit" {
+    provide { std.sys.Host } {
+        assert(parse_request_json("{\"op\":\"compact\"} extra") is .None)
+        assert(parse_request_json("{\"op\":\"compact\",\"strict\":\"true\"}") is .None)
+        assert(parse_request_json("{\"op\":\"compact\",\"jsonl\":123}") is .None)
+        assert(parse_request_json("{\"op\":\"compact\",\"events\":\"bad\"}") is .None)
+        assert(parse_request_json("{\"op\":\"compact\",\"terminal_kinds\":[1]}") is .None)
+        assert(parse_request_json("{\"op\":\"compact\",\"events\":[1,") is .None)
+        assert(parse_request_json("{\"op\":\"compact\",\"num\":01}") is .None)
+
+        let req_opt = parse_request_json("{\"op\":\"compact\",\"jsonl\":\"\",\"events\":[{\"sender\":\"a\",\"topic\":\"hb\",\"seq\":1},{\"sender\":\"a\",\"topic\":\"hb\",\"seq\":2}]}")
+        let req = match (req_opt) {
+            .Some(r) => r
+            .None => {
+                assert(false)
+                return
+            }
+        }
+        let cr = match (compact_request(req)) {
+            .Ok(v) => v
+            .Err(_) => {
+                assert(false)
+                return
+            }
+        }
+        assert(cr.input_events == 2)
+        assert(cr.output_events == 1)
+        assert(cr.coalesced_events == 1)
+
+        let v_args: Vec<str> = ["-V"]
+        assert(run_cli_args(v_args.view_of()) == 0u8)
+        let missing_args: Vec<str> = ["--input", "definitely_missing_bus_compact_input_99999.json"]
+        assert(run_cli_args(missing_args.view_of()) == 1u8)
+    }
+}

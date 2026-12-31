@@ -87,13 +87,18 @@ priv fn parse_u64_digits(s: str) -> Option<u64> {
         return .None
     }
     let val: u64 = 0
+    let max_u64: u64 = 18446744073709551615u64
     let i: u64 = 0
     while (i < s.len()) {
         let b = s.byte(i)
         if (!is_ascii_digit(b)) {
             return .None
         }
-        val = val * 10 + (b - 48u8).to_u64()
+        let digit: u64 = (b - 48u8).to_u64()
+        if (val > (max_u64 - digit) / 10u64) {
+            return .None
+        }
+        val = val * 10u64 + digit
         i += 1
     }
     .Some(val)

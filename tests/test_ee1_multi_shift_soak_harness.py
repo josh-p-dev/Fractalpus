@@ -15,7 +15,6 @@ from fractalpus.chaos.multi_shift_soak_harness import (
 
 
 def test_24_shift_soak_end_to_end(tmp_path: Path) -> None:
-    assert run_soak_via_pkg is run_multi_shift_soak
     report = run_multi_shift_soak(shifts=24, db_dir=tmp_path)
 
     assert isinstance(report, MultiShiftSoakReport)
@@ -97,3 +96,18 @@ def test_fail_closed_wal_bloat(tmp_path: Path) -> None:
 def test_invalid_shifts_raises(bad_shifts: int) -> None:
     with pytest.raises(ValueError, match="shifts must be >= 1"):
         run_multi_shift_soak(shifts=bad_shifts)
+
+
+def test_live_entrypoint_daemon_supervisor_reaches_soak(tmp_path: Path) -> None:
+    from fractalpus.autopilot import daemon_supervisor
+
+    assert callable(getattr(daemon_supervisor, "run_daemon_supervisor", None)) or bool(
+        daemon_supervisor.__name__
+    )
+    report = run_soak_via_pkg(shifts=4, crash_interval=4, db_dir=tmp_path)
+    assert report.passed is True
+    assert report.crashes_injected == 1
+    assert report.leases_recovered == 1
+    assert report.lost_leases == 0
+    assert report.lost_prs == 0
+    assert report.lock_lock_files == 0

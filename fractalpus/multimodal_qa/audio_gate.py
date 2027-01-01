@@ -11,19 +11,20 @@ file and scrubs local home/username prefixes from ``asset_ref``, ``issues``, and
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import json
 import math
-from pathlib import Path
 import re
 import shutil
 import struct
 import subprocess
 import time
-from typing import Any
 import wave
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 
 from fractalpus.humanizer.bridge import discover_native_binary
+from fractalpus.multimodal_qa.audio_parity_verifier import verify_audio_parity
 from fractalpus.multimodal_qa.types import (
     AudioQAResult,
     QADecision,
@@ -84,9 +85,7 @@ def _safe_float(
     except (TypeError, ValueError):
         num = default
     if not math.isfinite(num):
-        if isinstance(value, str) and value.strip().lower() == "-inf":
-            num = floor if floor is not None else _SILENCE_FLOOR_DBFS
-        elif math.isinf(num) and num < 0:
+        if isinstance(value, str) and value.strip().lower() == "-inf" or math.isinf(num) and num < 0:
             num = floor if floor is not None else _SILENCE_FLOOR_DBFS
         else:
             num = default
@@ -273,7 +272,7 @@ def _analyze_wav_stdlib(
         if sampwidth not in {1, 2, 3, 4}:
             raise ValueError(f"unsupported_pcm_sample_width:{sampwidth}")
 
-        window_frames = max(1, int(round(sample_rate * _WINDOW_DURATION_S)))
+        window_frames = max(1, round(sample_rate * _WINDOW_DURATION_S))
         frame_bytes = channels * sampwidth
         channel_weights = _bs1770_channel_weights(channels)
 
@@ -324,8 +323,7 @@ def _analyze_wav_stdlib(
                 for ch_idx in range(channels):
                     s = samples[idx]
                     abs_s = -s if s < 0.0 else s
-                    if abs_s > peak_abs:
-                        peak_abs = abs_s
+                    peak_abs = max(peak_abs, abs_s)
                     if sampwidth == 1:
                         raw_b = usable[idx]
                         if raw_b == 0 or raw_b == 255:
@@ -667,11 +665,11 @@ def _analyze_with_ffmpeg(
     )
 
     all_silent = False
-    if duration_s > 0.0:
-        if eff_peak is not None and eff_peak < silence_threshold_dbfs:
-            all_silent = True
-        elif any(g["duration_s"] >= max(0.0, duration_s - 0.1) for g in silence_gaps):
-            all_silent = True
+    if duration_s > 0.0 and (
+        (eff_peak is not None and eff_peak < silence_threshold_dbfs)
+        or any(g["duration_s"] >= max(0.0, duration_s - 0.1) for g in silence_gaps)
+    ):
+        all_silent = True
 
     return {
         "format": audio_format,
@@ -763,6 +761,12 @@ def evaluate_audio_qa(
     prefer_ffmpeg: bool = True,
     prefer_native: bool = True,
     native_bin: str | None = None,
+    expected_sample_rate: int | None = None,
+    reference_audio_path: str | Path | None = None,
+    parity_receipt_path: str | Path | None = None,
+    verification_mode: str = "unit",
+    min_rms_dbfs: float | None = None,
+    min_active_ratio: float | None = None,
 ) -> AudioQAResult:
     """Evaluate a WAV or MP3 audio asset against deterministic QA thresholds.
 
@@ -1029,6 +1033,27 @@ def evaluate_audio_qa(
         issues.append(f"loudness_above_target:{integrated_lufs:.2f}>{max_lufs:.2f}")
         escalate_triggered = True
 
+    parity_receipt_dict: dict[str, Any] | None = None
+    if audio_format == "wav":
+        parity_receipt = verify_audio_parity(
+            audio_path,
+            expected_sample_rate=expected_sample_rate,
+            reference_path=reference_audio_path,
+            max_peak_dbfs=max_peak_dbfs,
+            max_clipped_ratio=max_clipped_ratio,
+            silence_threshold_dbfs=silence_threshold_dbfs,
+            min_rms_dbfs=silence_threshold_dbfs if min_rms_dbfs is None else min_rms_dbfs,
+            min_active_ratio=0.01 if min_active_ratio is None else min_active_ratio,
+            verification_mode=verification_mode,
+            receipt_path=parity_receipt_path,
+        )
+        parity_receipt_dict = parity_receipt.to_dict()
+        if not parity_receipt.ok:
+            fail_triggered = True
+            for p_issue in parity_receipt.issues:
+                if p_issue not in issues:
+                    issues.append(p_issue)
+
     if fail_triggered:
         status: QAStatus = "FAIL"
         decision: QADecision = "hold"
@@ -1080,6 +1105,8 @@ def evaluate_audio_qa(
             "stdlib_merged_fields": list(stdlib_merged_fields),
         },
     }
+    if parity_receipt_dict is not None:
+        checks["audio_parity"] = parity_receipt_dict
 
     safe_issues = tuple(scrub_local_path(i) for i in issues)
     if safe_issues:

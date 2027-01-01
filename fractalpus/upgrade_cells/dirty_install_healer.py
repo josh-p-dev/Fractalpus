@@ -1093,7 +1093,7 @@ def reconcile_ops_lockfile(
         if dry_run:
             yield
             return
-        sibling = path.with_name(path.name + ".lock")
+        sibling = path if path.name.lower().endswith(".lock") else path.with_name(path.name + ".lock")
         sibling.parent.mkdir(parents=True, exist_ok=True)
         fh = open(sibling, "a+b")
         try:

@@ -16,6 +16,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.world_fabric.dirty_region_hash_cache import DirtyRegionHashCache
+
 ENGINE_NAME = "dirty_hash_s0"
 BACKEND_NATIVE = "blood_s0"
 BACKEND_PYTHON = "python_fallback"
@@ -194,7 +196,7 @@ def compute_dirty_hash_delta(
 
 
 def apply_dirty_hash_delta_to_cache(
-    cache: Any,
+    cache: DirtyRegionHashCache | Any,
     previous: Sequence[Mapping[str, Any]],
     current: Sequence[Mapping[str, Any]],
     *,
@@ -255,8 +257,11 @@ def apply_dirty_hash_delta_to_cache(
         if isinstance(invalidation, Mapping)
         else len(to_invalidate)
     )
-    stats_fn = getattr(cache, "stats", None)
-    cache_stats = stats_fn() if callable(stats_fn) else None
+    if isinstance(cache, DirtyRegionHashCache):
+        cache_stats = cache.stats()
+    else:
+        stats_fn = getattr(cache, "stats", None)
+        cache_stats = stats_fn() if callable(stats_fn) else None
 
     return {
         "ok": True,

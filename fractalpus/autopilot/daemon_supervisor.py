@@ -54,6 +54,7 @@ from fractalpus.autopilot.heartbeat_supervisor import (
     resolve_default_shifts_dir,
 )
 from fractalpus.autopilot.merge_train_v2 import MergeTrainDaemonV2
+from fractalpus.autopilot.os_backpressure_wave_governor import evaluate_wave_admission
 from fractalpus.autopilot.subsystems import discover_autopilot_subsystems
 from fractalpus.autopilot.subsystems.constitution_evolve import (
     run_constitution_evolve_tick,
@@ -1346,6 +1347,15 @@ class AutopilotDaemonSupervisor:
             else:
                 backoff_sec = round(max(1.0, self.interval_seconds), 3)
 
+        wave_admission = evaluate_wave_admission(
+            free_ram_gb=free_ram_gb,
+            min_ram_headroom_gb=min_ram_gb,
+            cpu_percent=cpu_percent,
+            cpu_pause_threshold=float(self.governor.cpu_pause_threshold),
+            retry_after_sec=retry_after_sec,
+            active_slots=int(gov.get("active_worktrees", 0) or 0),
+            base_backoff_sec=max(1.0, float(self.interval_seconds)),
+        )
         return {
             "throttled": throttled,
             "backoff_sec": backoff_sec,
@@ -1357,6 +1367,7 @@ class AutopilotDaemonSupervisor:
             "cpu_percent": cpu_percent,
             "active_worktrees": gov.get("active_worktrees", 0),
             "retry_after_sec": retry_after_sec,
+            "wave_admission": wave_admission,
         }
 
     # ------------------------------------------------------------------

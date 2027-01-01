@@ -203,7 +203,7 @@ def test_pre_dispatch_context_smartscripts_cheat_card_and_empty_degradation(
     )
 
     cheat_lines = [
-        line for line in bound_prompt.splitlines() if line.startswith("SmartScripts ($0):")
+        line for line in bound_prompt.splitlines() if line.startswith("3-Gear SmartScripts")
     ]
     assert len(cheat_lines) == 1
     cheat_line = cheat_lines[0]
@@ -232,7 +232,7 @@ def test_pre_dispatch_context_smartscripts_cheat_card_and_empty_degradation(
         ops_dir=empty_repo / ".ops",
         no_auto_overlay=True,
     )
-    assert "SmartScripts ($0):" not in empty_prompt
+    assert "3-Gear SmartScripts" not in empty_prompt
     assert "smartscripts_cheat_card_count" not in empty_meta
 
 

@@ -531,6 +531,141 @@ def generate_multi_repo_hub_telemetry(
     }
 
 
+def generate_smartscript_adoption_cockpit(
+    repo_root: Path | str,
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate a live 3-Gear SmartScript adoption cockpit receipt from `.ops/` state.
+
+    Reports S0/S1/S2 tier mix, adoption %, Pareto token/USD uplift,
+    missed-SmartScript count, and newly crystallized SmartScripts honestly.
+    Missing or unmeasured dimensions are explicitly zeroed / ``None`` with
+    ``status="UNMEASURED"``.
+    """
+    root = Path(repo_root).resolve()
+    now = _utc_now(now_utc)
+    ops_dir = root / ".ops"
+
+    tier_mix: dict[str, int] = {"S0": 0, "S1": 0, "S2": 0}
+    total_events = 0
+    missed_count = 0
+    crystallized_names: set[str] = set()
+    token_uplift_sum = 0.0
+    usd_uplift_sum = 0.0
+    has_token_uplift = False
+    has_usd_uplift = False
+    measured = False
+
+    receipt_path = ops_dir / "smartscript_adoption_receipt.json"
+    if receipt_path.is_file():
+        try:
+            raw = json.loads(receipt_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            raw = None
+        if isinstance(raw, Mapping):
+            measured = True
+            raw_mix = raw.get("tier_mix")
+            if isinstance(raw_mix, Mapping):
+                for gear in ("S0", "S1", "S2"):
+                    val = raw_mix.get(gear)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        tier_mix[gear] = int(val)
+            raw_missed = raw.get("missed_smartscript_count")
+            if isinstance(raw_missed, (int, float)) and not isinstance(raw_missed, bool):
+                missed_count = int(raw_missed)
+            raw_names = raw.get("newly_crystallized_names")
+            if isinstance(raw_names, list):
+                for name in raw_names:
+                    if isinstance(name, str) and name.strip():
+                        crystallized_names.add(name.strip())
+            raw_tok = raw.get("pareto_token_uplift")
+            if isinstance(raw_tok, (int, float)) and not isinstance(raw_tok, bool):
+                token_uplift_sum = float(raw_tok)
+                has_token_uplift = True
+            raw_usd = raw.get("pareto_usd_uplift")
+            if isinstance(raw_usd, (int, float)) and not isinstance(raw_usd, bool):
+                usd_uplift_sum = float(raw_usd)
+                has_usd_uplift = True
+
+    ledger_path = ops_dir / "capability_ledger.jsonl"
+    if ledger_path.is_file():
+        try:
+            lines = ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(row, Mapping):
+                continue
+            total_events += 1
+            raw_gear = row.get("gear") or row.get("tier") or row.get("smartscript_tier")
+            if isinstance(raw_gear, str):
+                gear_key = raw_gear.strip().upper()
+                if gear_key in tier_mix:
+                    tier_mix[gear_key] += 1
+                    measured = True
+            event_name = str(row.get("event") or "").strip().lower()
+            state_name = str(row.get("state") or "").strip().lower()
+            if (
+                row.get("missed_smartscript") is True
+                or event_name in {"missed_smartscript", "smartscript_missed"}
+                or state_name == "missed_smartscript"
+            ):
+                missed_count += 1
+                measured = True
+            if (
+                row.get("newly_crystallized") is True
+                or event_name in {"smartscript_crystallized", "crystallized_smartscript"}
+            ):
+                name = (
+                    row.get("smartscript_name")
+                    or row.get("capability_id")
+                    or row.get("organ")
+                    or row.get("name")
+                )
+                if isinstance(name, str) and name.strip():
+                    crystallized_names.add(name.strip())
+                    measured = True
+            row_tok = row.get("pareto_token_uplift")
+            if isinstance(row_tok, (int, float)) and not isinstance(row_tok, bool):
+                token_uplift_sum += float(row_tok)
+                has_token_uplift = True
+                measured = True
+            row_usd = row.get("pareto_usd_uplift")
+            if isinstance(row_usd, (int, float)) and not isinstance(row_usd, bool):
+                usd_uplift_sum += float(row_usd)
+                has_usd_uplift = True
+                measured = True
+
+    tier_total = tier_mix["S0"] + tier_mix["S1"] + tier_mix["S2"]
+    denom = max(total_events, tier_total)
+    adoption_pct: float | None = (
+        round((tier_total / denom) * 100.0, 2) if (measured and denom > 0) else None
+    )
+    sorted_names = sorted(crystallized_names)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_utc": now.isoformat(),
+        "status": "MEASURED" if measured else "UNMEASURED",
+        "adoption_pct": adoption_pct,
+        "tier_mix": tier_mix,
+        "pareto_token_uplift": round(token_uplift_sum, 3) if has_token_uplift else None,
+        "pareto_usd_uplift": round(usd_uplift_sum, 6) if has_usd_uplift else None,
+        "missed_smartscript_count": missed_count,
+        "newly_crystallized_count": len(sorted_names),
+        "newly_crystallized_names": sorted_names,
+        "total_events": total_events,
+    }
+
+
 def verify_zero_unavailable_cells(hud_payload: Mapping[str, Any]) -> dict[str, Any]:
     """Verify that 0 cells in ``organism-hud --json`` report ``status == 'unavailable'``."""
     unavailable: list[str] = []
@@ -599,6 +734,10 @@ def refresh_live_hud_receipts(
         root,
         now_utc=now,
     )
+    adoption_receipt = generate_smartscript_adoption_cockpit(
+        root,
+        now_utc=now,
+    )
 
     organ_path = atomic_write_json(ops_dir / "organ_activation_audit.json", organ_receipt)
     orphan_path = atomic_write_json(ops_dir / "orphan_sweep_audit.json", orphan_receipt)
@@ -610,6 +749,10 @@ def refresh_live_hud_receipts(
     hub_telemetry_path = atomic_write_json(
         ops_dir / "multi_repo_hub_telemetry.json",
         hub_telemetry_receipt,
+    )
+    adoption_path = atomic_write_json(
+        ops_dir / "smartscript_adoption_cockpit.json",
+        adoption_receipt,
     )
 
     if ensure_ledgers:
@@ -631,9 +774,11 @@ def refresh_live_hud_receipts(
             "depot_parity": str(depot_path),
             "multiseat": str(multiseat_path),
             "multi_repo_hub_telemetry": str(hub_telemetry_path),
+            "smartscript_adoption_cockpit": str(adoption_path),
             "live_hud_snapshot": str(snapshot_path),
         },
         "multi_repo_hub_telemetry": hub_telemetry_receipt,
+        "smartscript_adoption_cockpit": adoption_receipt,
         "snapshot": snapshot_dict,
     }
 

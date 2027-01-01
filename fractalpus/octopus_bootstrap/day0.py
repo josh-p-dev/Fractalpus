@@ -1316,7 +1316,7 @@ def awaken_repo_day0(
     architect_summary = _run_architect_scan(root, rel_files, remaining_s)
     arch_ms = (time.perf_counter() - t0) * 1000.0
 
-    # 4. Idempotent $0 SmartScript seeding
+    # 4. Idempotent 3-Gear SmartScript seeding
     t0 = time.perf_counter()
     seeded, preserved = _seed_smartscripts(root, detected_stacks)
     seed_ms = (time.perf_counter() - t0) * 1000.0

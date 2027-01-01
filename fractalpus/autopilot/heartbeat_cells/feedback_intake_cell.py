@@ -76,7 +76,15 @@ def run_feedback_intake_tick(
     return result
 
 
+def get_discussion_intake_subsystem_spec() -> dict[str, Any]:
+    """Return the drop-in autopilot SUBSYSTEM_SPEC for discussion intake."""
+    from fractalpus.autopilot.subsystems.discussion_intake import SUBSYSTEM_SPEC
+
+    return SUBSYSTEM_SPEC
+
+
 __all__ = [
     "DEFAULT_FEEDBACK_INTAKE_INTERVAL_SEC",
+    "get_discussion_intake_subsystem_spec",
     "run_feedback_intake_tick",
 ]

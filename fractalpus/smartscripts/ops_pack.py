@@ -55,6 +55,7 @@ from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 __all__ = [
     "OPS_SMARTSCRIPT_IDS",
     "RELEASE_LIVE_VERIFY_CHECKLIST",
+    "SELF_HEAL_AND_VERIFY_CHECKLIST",
     "list_ops_pack_specs",
     "resolve_repo_slug",
     "run_audit_bundle_verify",
@@ -71,6 +72,7 @@ __all__ = [
     "run_overdrive_fresh_repo_check",
     "run_podcast_compile",
     "run_release_live_verify",
+    "run_self_heal_and_verify",
     "run_setup_and_heal",
     "run_shift_hygiene_reaper",
     "run_sniper_pr_open",
@@ -91,6 +93,7 @@ OPS_SMARTSCRIPT_IDS: tuple[str, ...] = (
     "blood-effect-precheck",
     "live-hooks-zero-python-check",
     "release-live-verify",
+    "self-heal-and-verify",
     *SKILL_OPS_SMARTSCRIPT_IDS,
 )
 
@@ -101,6 +104,13 @@ RELEASE_LIVE_VERIFY_CHECKLIST: tuple[str, ...] = (
     "hooks_json_zero_python_native_direct",
     "autopilot_hub_pid_ram_engine_check",
     "language_server_log_tail_check",
+)
+
+SELF_HEAL_AND_VERIFY_CHECKLIST: tuple[str, ...] = (
+    "doctor",
+    "shadow-check",
+    "smartscripts_parity",
+    "worktree_hygiene",
 )
 
 _S2_FLOOR_MODEL = "deepseek/deepseek-v4.1-flash-1214:floor"
@@ -1753,6 +1763,76 @@ def run_release_live_verify(
     )
 
 
+def run_self_heal_and_verify(
+    *,
+    repo_root: Path | str = ".",
+    dry_run: bool = True,
+    use_jev: bool = False,
+    runner: RunnerFn | None = None,
+    jev_fn: Callable[..., Any] | None = None,
+    s2_fn: Callable[..., Any] | None = None,
+    checks_override: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """3-Gear (S0+S1+S2) composable $0 self-heal and verify ops SmartScript."""
+    root = Path(repo_root)
+
+    def _run_step_cmd(argv: list[str]) -> dict[str, Any]:
+        rc, stdout, stderr = _call_runner(runner, argv, cwd=root)
+        return {
+            "checked": True,
+            "status": "ok" if rc == 0 else "fail",
+            "exit_code": rc,
+            "stdout": stdout.strip()[:400],
+            "stderr": stderr.strip()[:400],
+        }
+
+    def _probe() -> dict[str, Any]:
+        checks: dict[str, dict[str, Any]] = {}
+        if dry_run:
+            for item in SELF_HEAL_AND_VERIFY_CHECKLIST:
+                checks[item] = {"checked": False, "status": "dry_run"}
+        else:
+            step_commands: dict[str, list[str]] = {
+                "doctor": ["fractalpus", "doctor"],
+                "shadow-check": ["fractalpus", "smartscripts", "doctor"],
+                "smartscripts_parity": ["fractalpus", "smartscripts", "list"],
+                "worktree_hygiene": ["git", "status", "--porcelain"],
+            }
+            for item in SELF_HEAL_AND_VERIFY_CHECKLIST:
+                if checks_override and item in checks_override:
+                    continue
+                checks[item] = _run_step_cmd(step_commands[item])
+
+        if checks_override:
+            for item, payload in checks_override.items():
+                checks[item] = dict(payload)
+
+        failing = [
+            name
+            for name, entry in checks.items()
+            if str(entry.get("status", "")).lower() not in ("ok", "dry_run")
+            or entry.get("healthy") is False
+        ]
+        healthy = len(failing) == 0
+        return {
+            "healthy": healthy,
+            "failing_checks": failing,
+            "checklist": list(SELF_HEAL_AND_VERIFY_CHECKLIST),
+            "checks": checks,
+        }
+
+    return _run_3gear_ops_smartscript(
+        skill_id="self-heal-and-verify",
+        s0_probe=_probe,
+        s1_outcomes=("healthy", "warn", "escalate"),
+        s1_instructions="Score self-heal verification anomalies and drift risk.",
+        use_jev=use_jev,
+        jev_fn=jev_fn,
+        s2_fn=s2_fn,
+        dry_run=dry_run,
+    )
+
+
 def run_ops_pack_skill(skill_id: str, **kwargs: Any) -> dict[str, Any]:
     """Dispatch an ops SmartScript by ``skill_id``."""
     dispatch = {
@@ -1769,6 +1849,7 @@ def run_ops_pack_skill(skill_id: str, **kwargs: Any) -> dict[str, Any]:
         "blood-effect-precheck": run_blood_effect_precheck,
         "live-hooks-zero-python-check": run_live_hooks_zero_python_check,
         "release-live-verify": run_release_live_verify,
+        "self-heal-and-verify": run_self_heal_and_verify,
         **SKILL_OPS_DISPATCH,
     }
     fn = dispatch.get(skill_id)

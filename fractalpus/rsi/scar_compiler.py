@@ -21,6 +21,12 @@ from fractalpus.memory_cone_injector import CANONICAL_UNVERIFIED_TRUST_TIER
 from fractalpus.merkle_provenance.native_digest_bridge import digest_text
 from fractalpus.rsi.native_scar_cluster_bridge import cluster_scars
 from fractalpus.rsi.scar_dedup_bridge import dedup_scars
+from fractalpus.rsi.scar_preflight_synthesizer import (
+    PreflightCheckSpec,
+    ScarPreflightSynthesisReport,
+    evaluate_preflight_checks,
+    synthesize_preflight_checks,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "1.0"
@@ -2811,3 +2817,32 @@ def distill_cross_shift_scars(
         "active_rules_count": active_rules_count,
         "active_guards_count": active_guards_count,
     }
+
+
+def compile_preflight_checks(
+    scars: Sequence[Any],
+    *,
+    min_occurrences: int = 2,
+    expiry_days: int = 30,
+    output_path: Path | str | None = None,
+    now: datetime | str | None = None,
+) -> ScarPreflightSynthesisReport:
+    """Compile recurring scars into deduplicated, expiring preflight checks."""
+    return synthesize_preflight_checks(
+        scars,
+        min_occurrences=min_occurrences,
+        expiry_days=expiry_days,
+        output_path=output_path,
+        now=now,
+    )
+
+
+def evaluate_compiled_preflight_checks(
+    specs: Sequence[PreflightCheckSpec | Mapping[str, Any]],
+    target_text_or_path: str | Path,
+    *,
+    now: datetime | str | None = None,
+) -> list[dict[str, Any]]:
+    """Evaluate active compiled preflight checks against target text or a file."""
+    return evaluate_preflight_checks(specs, target_text_or_path, now=now)
+

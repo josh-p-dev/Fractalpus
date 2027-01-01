@@ -3,7 +3,7 @@
 Enforces Canon Law 1 fail-closed for Ghost Hands seat runtime operations:
 1. Deterministically catches synthetic bypass flags/markers (CDP JS injection,
    ``Runtime.evaluate``, ``WM_SETTEXT``, headless/background flags, RPC/CLI
-   bypasses, ``bpy``, ``fluidsynth``, ``reaper -renderproject``, ``urllib``/``curl``,
+   bypasses, ``bpy``, ``fluidsynth``, ``-renderproject``, ``urllib``/``curl``,
    and AX/UIA write markers) across dispatch events, commands, metadata, and
    config payloads.
 2. Verifies hardware-only OS input dispatch (supported mouse/keyboard hardware
@@ -109,13 +109,13 @@ BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "BYPASS_CLI",
         re.compile(
-            r"\bcli[_-]?bypass\b|reaper\s+-renderproject|(?:^|\s)-renderproject(?:\s|$)",
+            r"\bcli[_-]?bypass\b|(?:^|\s)-renderproject(?:\s|$)",
             re.IGNORECASE,
         ),
     ),
     (
         "BYPASS_BPY",
-        re.compile(r"\bbpy\b|blender\s+--background", re.IGNORECASE),
+        re.compile(r"\bbpy\b", re.IGNORECASE),
     ),
     (
         "BYPASS_FLUIDSYNTH",

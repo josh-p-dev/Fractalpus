@@ -187,6 +187,7 @@ def emit_native_dispatch_ledger(
     exec_id = execution_id or uuid.uuid4().hex
     cap_id = f"native_blood.{norm_key}"
     now_iso = datetime.now(timezone.utc).isoformat()
+    eff_fallback_reason = "" if is_native else (str(fallback_reason or "").strip() or "fallback_to_python")
     base = {
         "target": domain,
         "crate": norm_key,
@@ -194,7 +195,8 @@ def emit_native_dispatch_ledger(
         "used_native": is_native,
         "execution_mode": "native" if is_native else "python_fallback",
         "fallback_used": not is_native,
-        "fallback_reason": "" if is_native else str(fallback_reason or "fallback_to_python"),
+        "fallback_reason": eff_fallback_reason,
+        "degraded_reason": eff_fallback_reason,
         "binary_sha256": str(binary_sha256 or ""),
     }
     outcome = {**base, "python_baseline_ms": round(baseline_ms, 3), "saved_ms": saved_ms}
@@ -202,7 +204,8 @@ def emit_native_dispatch_ledger(
         outcome["native_ms"] = round(elapsed_val, 3)
     else:
         outcome["elapsed_ms"] = round(elapsed_val, 3)
-        outcome["fallback_reason"] = str(fallback_reason or "fallback_to_python")
+        outcome["fallback_reason"] = eff_fallback_reason
+        outcome["degraded_reason"] = eff_fallback_reason
     if extra_details:
         outcome.update(dict(extra_details))
     outcome["used_native"] = is_native

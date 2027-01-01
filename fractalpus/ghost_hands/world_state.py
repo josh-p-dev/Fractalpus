@@ -20,6 +20,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.ghost_hands.studio_world_state_sync import (
+    StudioWorldStateSync,
+    SyncReceipt,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _TRACKED_SOURCE_DIRS = frozenset(
@@ -865,6 +869,31 @@ class WorldStateFabric:
             "epoch": entry.epoch,
             "reused": True,
         }
+
+    def sync_studio_observations(
+        self,
+        sync: StudioWorldStateSync,
+        *,
+        surface_id: str | None = None,
+        now_ms: int | None = None,
+        agent_id: str = "studio_sync",
+    ) -> SyncReceipt:
+        """Opt-in bridge syncing validated read-only studio observations into this store."""
+        if not isinstance(sync, StudioWorldStateSync):
+            raise TypeError(
+                f"sync must be a StudioWorldStateSync, got {type(sync).__name__}"
+            )
+        receipt = sync.sync_to_world_state(
+            self,
+            surface_id=surface_id,
+            now_ms=now_ms,
+            agent_id=agent_id,
+        )
+        if not isinstance(receipt, SyncReceipt):
+            raise TypeError(
+                f"sync_to_world_state must return a SyncReceipt, got {type(receipt).__name__}"
+            )
+        return receipt
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""

@@ -15,8 +15,6 @@ import ast
 import contextlib
 import hashlib
 import json
-import math
-import posixpath
 import re
 import time
 from collections import defaultdict
@@ -57,6 +55,45 @@ from fractalpus.effective_work import (
 from fractalpus.rsi.immutable_rails import (
     ImmutableRailViolation,
     check_path_immutable,
+)
+from fractalpus.strangler_cells.reflex_and_autophagy_helpers import (
+    canonical_rank as _sh_canonical_rank,
+)
+from fractalpus.strangler_cells.reflex_and_autophagy_helpers import (
+    compute_deduped_savings as _sh_compute_deduped_savings,
+)
+from fractalpus.strangler_cells.reflex_and_autophagy_helpers import (
+    estimate_tokens as _sh_estimate_tokens,
+)
+from fractalpus.strangler_cells.reflex_and_autophagy_helpers import (
+    extract_inline_reason as _sh_extract_inline_reason,
+)
+from fractalpus.strangler_cells.reflex_and_autophagy_helpers import (
+    finite_float as _sh_finite_float,
+)
+from fractalpus.strangler_cells.reflex_and_autophagy_helpers import (
+    iter_prose_lines as _sh_iter_prose_lines,
+)
+from fractalpus.strangler_cells.reflex_and_autophagy_helpers import (
+    normalize_artifact_identity as _sh_normalize_artifact_identity,
+)
+from fractalpus.strangler_cells.reflex_and_autophagy_helpers import (
+    normalize_rule_text as _sh_normalize_rule_text,
+)
+from fractalpus.strangler_cells.reflex_and_autophagy_helpers import (
+    parse_expiry_datetime as _sh_parse_expiry_datetime,
+)
+from fractalpus.strangler_cells.reflex_and_autophagy_helpers import (
+    parse_semver as _sh_parse_semver,
+)
+from fractalpus.strangler_cells.reflex_and_autophagy_helpers import (
+    sanitize_comparative_evidence as _sh_sanitize_comparative_evidence,
+)
+from fractalpus.strangler_cells.reflex_and_autophagy_helpers import (
+    strip_yaml_scalar as _sh_strip_yaml_scalar,
+)
+from fractalpus.strangler_cells.reflex_and_autophagy_helpers import (
+    utc_now_iso as _sh_utc_now_iso,
 )
 
 SCHEMA_VERSION = "1.0"
@@ -285,12 +322,7 @@ _GATE_RULE_SPECS: tuple[_GateRuleSpec, ...] = (
 
 
 def _utc_now_iso() -> str:
-    return (
-        datetime.now(timezone.utc)
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
+    return _sh_utc_now_iso()
 
 
 def _validate_repo_root(repo_root: Path | str) -> Path:
@@ -303,13 +335,7 @@ def _validate_repo_root(repo_root: Path | str) -> Path:
 
 
 def _finite_float(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        num = float(value)
-    except OverflowError:
-        return None
-    return num if math.isfinite(num) else None
+    return _sh_finite_float(value)
 
 
 def _is_path_immutable_safe(path: str | None, repo_root: Path | str | None) -> tuple[bool, str]:
@@ -336,25 +362,15 @@ def _rel_posix(path: Path, root: Path) -> str:
 
 
 def _parse_semver(version: str) -> tuple[int, int, int] | None:
-    m = _SEMVER_RE.match(version.strip())
-    if not m:
-        return None
-    major = int(m.group(1))
-    minor = int(m.group(2))
-    patch = int(m.group(3)) if m.group(3) is not None else 0
-    return (major, minor, patch)
+    return _sh_parse_semver(version, _SEMVER_RE)
 
 
 def _normalize_rule_text(text: str) -> str:
-    cleaned = _MARKDOWN_DECOR_RE.sub("", text.strip().lower())
-    cleaned = cleaned.replace("\u2014", " ").replace("\u2013", " ").replace("\u2019", "'")
-    cleaned = _PUNCT_WS_RE.sub(" ", cleaned)
-    return _MULTI_WS_RE.sub(" ", cleaned).strip()
+    return _sh_normalize_rule_text(text, _MARKDOWN_DECOR_RE, _PUNCT_WS_RE, _MULTI_WS_RE)
 
 
 def _canonical_rank(rel_path: str) -> tuple[int, str]:
-    top = rel_path.split("/", 1)[0].lower()
-    return (_CANONICAL_DIR_RANK.get(top, 3), rel_path.lower())
+    return _sh_canonical_rank(rel_path, _CANONICAL_DIR_RANK)
 
 
 def _iter_markdown_files(root: Path, scan_dirs: Sequence[str]) -> list[Path]:
@@ -381,39 +397,7 @@ def _iter_markdown_files(root: Path, scan_dirs: Sequence[str]) -> list[Path]:
 
 def _iter_prose_lines(text: str) -> list[tuple[int, str]]:
     """Return ``(1-based line_no, raw_line)`` excluding YAML frontmatter and code fences."""
-    lines = text.splitlines()
-    out: list[tuple[int, str]] = []
-    idx = 0
-    if lines and lines[0].strip() == "---":
-        end_fm = -1
-        for j in range(1, len(lines)):
-            if lines[j].strip() == "---":
-                end_fm = j
-                break
-        if end_fm != -1:
-            idx = end_fm + 1
-
-    in_fence = False
-    fence_char = ""
-    while idx < len(lines):
-        raw = lines[idx]
-        stripped = raw.strip()
-        if not in_fence and stripped.startswith(("```", "~~~")):
-            in_fence = True
-            fence_char = stripped[:3]
-            idx += 1
-            continue
-        if in_fence:
-            if stripped.startswith(fence_char):
-                in_fence = False
-                fence_char = ""
-            idx += 1
-            continue
-        cleaned = _HTML_COMMENT_RE.sub("", raw)
-        if cleaned.strip():
-            out.append((idx + 1, cleaned))
-        idx += 1
-    return out
+    return _sh_iter_prose_lines(text, _HTML_COMMENT_RE)
 
 
 def _make_finding_id(prefix: str, payload: Mapping[str, Any]) -> str:
@@ -527,9 +511,7 @@ class SessionStartBudgetReport:
 
 def estimate_tokens(text: str) -> int:
     """Estimate token count using conservative chars/4 heuristic."""
-    if not text or not text.strip():
-        return 0
-    return max(1, (len(text) + 3) // 4)
+    return _sh_estimate_tokens(text)
 
 
 _LAST_S0_RECEIPTS: dict[str, dict[str, Any]] = {}
@@ -623,82 +605,20 @@ def detect_canonical_version(repo_root: Path | str) -> str:
 
 
 def _normalize_artifact_identity(value: str, repo_root: Path | str | None) -> str:
-    raw = str(value or "").strip().replace("\\", "/")
-    if not raw:
-        return ""
-    while "//" in raw:
-        raw = raw.replace("//", "/")
-    while raw.startswith("./"):
-        raw = raw[2:]
-    norm_posix = posixpath.normpath(raw)
-    if norm_posix == ".":
-        return ""
-    if repo_root is not None:
-        try:
-            root_resolved = Path(repo_root).resolve()
-            cand = Path(raw)
-            cand_resolved = (
-                cand.resolve() if cand.is_absolute() else (root_resolved / cand).resolve()
-            )
-            try:
-                norm_posix = cand_resolved.relative_to(root_resolved).as_posix()
-            except ValueError:
-                norm_posix = cand_resolved.as_posix()
-        except (OSError, ValueError):
-            pass
-    return norm_posix.lower()
+    return _sh_normalize_artifact_identity(value, repo_root)
 
 
 def _sanitize_comparative_evidence(
     comparative_evidence: Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
     """Validate standalone comparative evidence, rejecting unevaluated or non-live payloads."""
-    if not isinstance(comparative_evidence, Mapping):
-        return None
-    if (
-        comparative_evidence.get("evaluated") is False
-        or comparative_evidence.get("comparative_evaluated") is False
-    ):
-        return None
-
-    def _has_non_live_flag(mapping: Mapping[str, Any]) -> bool:
-        return any(mapping.get(flag) for flag in _NON_LIVE_FLAGS)
-
-    def _has_non_live_provenance(mapping: Mapping[str, Any]) -> bool:
-        for key in ("provenance", "source"):
-            if key in mapping and mapping.get(key) is not None:
-                val = mapping.get(key)
-                if normalize_provenance(val, default=PROVENANCE_SYNTHETIC) != PROVENANCE_LIVE:
-                    return True
-        return False
-
-    def _clean_container(mapping: Mapping[str, Any]) -> tuple[dict[str, Any] | None, bool]:
-        if _has_non_live_flag(mapping) or _has_non_live_provenance(mapping):
-            return (None, True)
-        cleaned = dict(mapping)
-        for comp_key in ("comparative_evaluation", "comparative_eval"):
-            if comp_key not in cleaned:
-                continue
-            nested = cleaned[comp_key]
-            if not isinstance(nested, Mapping):
-                continue
-            if _has_non_live_flag(nested) or _has_non_live_provenance(nested):
-                return (None, True)
-            if nested.get("evaluated") is False:
-                cleaned.pop(comp_key, None)
-        return (cleaned, False)
-
-    top_clean, rejected = _clean_container(comparative_evidence)
-    if rejected or top_clean is None:
-        return None
-    for nested_key in ("detail", "provenance"):
-        nested_val = top_clean.get(nested_key)
-        if isinstance(nested_val, Mapping):
-            sub_clean, sub_rejected = _clean_container(nested_val)
-            if sub_rejected or sub_clean is None:
-                return None
-            top_clean[nested_key] = sub_clean
-    return top_clean
+    return _sh_sanitize_comparative_evidence(
+        comparative_evidence,
+        non_live_flags=_NON_LIVE_FLAGS,
+        normalize_provenance_fn=normalize_provenance,
+        provenance_synthetic=PROVENANCE_SYNTHETIC,
+        provenance_live=PROVENANCE_LIVE,
+    )
 
 
 def classify_pillar4_retirement(
@@ -1563,60 +1483,21 @@ def scan_gate_backed_prose_reminders(
 
 
 def _strip_yaml_scalar(raw: str) -> str:
-    val = raw.strip()
-    if not val:
-        return ""
-    if (val[0] in {"'", '"'}) and len(val) >= 2 and val[-1] == val[0]:
-        return val[1:-1].strip()
-    if " #" in val:
-        val = val.split(" #", 1)[0].strip()
-    return val.strip("\"' ")
+    return _sh_strip_yaml_scalar(raw)
 
 
 def _parse_expiry_datetime(raw: str) -> datetime | None:
     """Parse an ISO-8601 date or timestamp into a UTC datetime, or return None."""
-    cleaned = raw.strip().strip("\"'`()[]<>,;.")
-    if not cleaned:
-        return None
-    if cleaned.lower() in _PERMANENT_EXPIRY_MARKERS:
-        return None
-    m_date = _ISO_DATE_ONLY_RE.match(cleaned)
-    if m_date:
-        try:
-            return datetime(
-                int(m_date.group(1)),
-                int(m_date.group(2)),
-                int(m_date.group(3)),
-                0,
-                0,
-                0,
-                tzinfo=timezone.utc,
-            )
-        except ValueError:
-            return None
-    m_dt = _ISO_DATETIME_RE.match(cleaned)
-    if m_dt:
-        iso_str = m_dt.group(1)
-        if iso_str.endswith(("Z", "z")):
-            iso_str = iso_str[:-1] + "+00:00"
-        try:
-            parsed = datetime.fromisoformat(iso_str)
-        except ValueError:
-            return None
-        if parsed.tzinfo is None:
-            return parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
-    return None
+    return _sh_parse_expiry_datetime(
+        raw,
+        permanent_expiry_markers=_PERMANENT_EXPIRY_MARKERS,
+        iso_date_only_re=_ISO_DATE_ONLY_RE,
+        iso_datetime_re=_ISO_DATETIME_RE,
+    )
 
 
 def _extract_inline_reason(line: str) -> str:
-    m_re = _INLINE_REASON_PLUS_EXPIRY_RE.search(line)
-    if m_re:
-        return m_re.group(1).strip(" \t\"'`()[]")
-    m_r = _INLINE_REASON_RE.search(line)
-    if m_r:
-        return m_r.group(1).strip(" \t\"'`()[]")
-    return ""
+    return _sh_extract_inline_reason(line, _INLINE_REASON_PLUS_EXPIRY_RE, _INLINE_REASON_RE)
 
 
 def scan_expired_reason_expiry_rules(
@@ -1854,25 +1735,7 @@ def _compute_deduped_savings(
     findings: Sequence[PromptAuditFinding],
 ) -> tuple[int, int, int]:
     """Compute (lines, chars, tokens) saved without double-counting overlapping source lines."""
-    line_chars: dict[tuple[str, int], float] = {}
-    line_tokens: dict[tuple[str, int], float] = {}
-    for f in findings:
-        start = min(f.line_start, f.line_end)
-        end = max(f.line_start, f.line_end)
-        span = max(1, end - start + 1)
-        per_chars = f.estimated_chars / span
-        per_tokens = f.estimated_tokens_saved / span
-        for ln in range(start, end + 1):
-            key = (f.path, ln)
-            if per_chars > line_chars.get(key, 0.0):
-                line_chars[key] = per_chars
-            if per_tokens > line_tokens.get(key, 0.0):
-                line_tokens[key] = per_tokens
-    return (
-        len(line_chars),
-        round(sum(line_chars.values())),
-        round(sum(line_tokens.values())),
-    )
+    return _sh_compute_deduped_savings(findings)
 
 
 def _resolve_consumer_decision_delta(

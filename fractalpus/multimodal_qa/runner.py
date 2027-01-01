@@ -8,17 +8,21 @@ fail-closed aggregation plus privacy-safe path scrubbing.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-import uuid
 
 from fractalpus.capability_discovery import record_capability_event
 from fractalpus.multimodal_qa.audio_gate import evaluate_audio_qa
+from fractalpus.multimodal_qa.live_pixel_audio_harness import (
+    SeatCaptureInput,
+    run_live_pixel_audio_harness,
+)
 from fractalpus.multimodal_qa.types import (
-    AudioQAResult,
     LEDGER_PROVENANCES,
+    AudioQAResult,
     MultimodalQAReceipt,
     QADecision,
     QAStatus,
@@ -538,10 +542,61 @@ def run_frame_diff_qa_gate(
     return scrub_value(result)
 
 
+def run_live_pixel_audio_harness_gate(
+    seats: list[SeatCaptureInput] | tuple[SeatCaptureInput, ...],
+    *,
+    require_live: bool = True,
+    repo_root: str | Path | None = None,
+    execution_id: str | None = None,
+    ledger_provenance: str = "live_execution",
+    emit_ledger: bool = True,
+) -> dict[str, Any]:
+    """Run the live pixel + WASAPI audio verification harness gate and emit ledger events."""
+    norm_ledger_prov = _validate_ledger_provenance(ledger_provenance)
+    exec_id = execution_id or _new_execution_id()
+    parent_event_id: str | None = None
+
+    if emit_ledger:
+        invoked_evt = _emit_capability_event(
+            repo_root,
+            stage="invoked",
+            capability_id="multimodal_qa.live_pixel_audio_harness",
+            execution_id=exec_id,
+            ledger_provenance=norm_ledger_prov,
+            detail={
+                "seat_count": len(seats),
+                "require_live": bool(require_live),
+            },
+        )
+        raw_parent = invoked_evt.get("event_id")
+        if isinstance(raw_parent, str) and raw_parent:
+            parent_event_id = raw_parent
+
+    result = run_live_pixel_audio_harness(seats, require_live=require_live)
+
+    if emit_ledger:
+        _emit_capability_event(
+            repo_root,
+            stage="effective",
+            capability_id="multimodal_qa.live_pixel_audio_harness",
+            execution_id=exec_id,
+            ledger_provenance=norm_ledger_prov,
+            parent_event_id=parent_event_id,
+            detail={
+                "ok": bool(result.get("ok")),
+                "status": result.get("status"),
+                "decision": result.get("decision"),
+                "seat_count": result.get("seat_count"),
+            },
+        )
+    return scrub_value(result)
+
+
 __all__ = [
-    "run_visual_qa_gate",
     "run_audio_qa_gate",
     "run_frame_diff_qa_gate",
+    "run_live_pixel_audio_harness_gate",
     "run_multimodal_qa_gate",
     "run_smartscript_qa_gate",
+    "run_visual_qa_gate",
 ]

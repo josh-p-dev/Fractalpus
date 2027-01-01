@@ -11,7 +11,7 @@ plain-English reports.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -134,6 +134,7 @@ class LiveProofSnapshot:
     honesty_verdict: str
     parse_warnings: list[str] = field(default_factory=list)
     plain_english_summary: str = ""
+    live_seat_snapshot: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -526,6 +527,8 @@ def observe_live_rsi_proof(
     repo_root: Path | str,
     *,
     proof_dir: Path | str | None = None,
+    seat_proof_dir: Path | str | None = None,
+    seat_receipts: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Observe RSI proof receipts under ``.ops/rsi/`` (or ``proof_dir``) read-only."""
     root = Path(repo_root).resolve()
@@ -611,4 +614,12 @@ def observe_live_rsi_proof(
     )
     payload = snapshot.to_dict()
     payload["plain_english_summary"] = render_plain_english_report(payload)
+    if seat_proof_dir is not None or seat_receipts is not None:
+        from fractalpus.rsi_cockpit.live_seat_observer import observe_live_seat_receipts
+
+        seat_snapshot = observe_live_seat_receipts(
+            seat_receipts,
+            seat_proof_dir=seat_proof_dir,
+        )
+        payload["live_seat_snapshot"] = seat_snapshot.to_dict()
     return payload

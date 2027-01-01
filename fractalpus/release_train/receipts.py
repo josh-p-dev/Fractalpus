@@ -229,3 +229,38 @@ def record_clean_micro_release(
     }
     _atomic_write_json(state_path, updated)
     return updated
+
+
+def write_stream_batch_receipt(
+    repo_root: Path,
+    payload: dict[str, Any],
+    *,
+    receipt_dir: str = ".ops/release_train",
+    prefix: str = "stream_batch",
+    require_chain_continuity: bool = False,
+) -> Path:
+    """Delegate to `stream_batch_receipt.write_stream_batch_receipt` (deferred import)."""
+    from fractalpus.release_train.stream_batch_receipt import (
+        write_stream_batch_receipt as _write_stream_batch_receipt,
+    )
+
+    return _write_stream_batch_receipt(
+        repo_root,
+        payload,
+        receipt_dir=receipt_dir,
+        prefix=prefix,
+        require_chain_continuity=require_chain_continuity,
+    )
+
+
+def load_latest_stream_batch_receipt(
+    repo_root: Path,
+    *,
+    receipt_dir: str = ".ops/release_train",
+) -> dict[str, Any] | None:
+    """Delegate to `stream_batch_receipt.load_latest_stream_batch_receipt` (deferred import)."""
+    from fractalpus.release_train.stream_batch_receipt import (
+        load_latest_stream_batch_receipt as _load_latest_stream_batch_receipt,
+    )
+
+    return _load_latest_stream_batch_receipt(repo_root, receipt_dir=receipt_dir)

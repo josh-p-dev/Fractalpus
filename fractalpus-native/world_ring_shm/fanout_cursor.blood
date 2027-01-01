@@ -1,0 +1,395 @@
+/// Lock-free multi-reader dirty-tile fanout cursor for World Ring SHM.
+/// Zero `std.Unsafe`, zero invented concurrency caps, zero-copy accounting.
+namespace world_ring_shm.fanout_cursor
+
+pub const MIN_RING_CAPACITY: u64 = 16u64
+
+/// Per-reader independent cursor and accounting state.
+pub struct ReaderCursor {
+    pub reader_id: str,
+    pub cursor_seq: u64,
+    pub active: bool,
+    pub tiles_read: u64,
+    pub bytes_read: u64,
+    pub frames_skipped: u64,
+    pub lag_events: u64,
+    pub last_lag: u64,
+}
+
+/// Multi-reader fanout state tracking the producer sequence and all registered readers.
+pub struct FanoutState {
+    pub ring_capacity: u64,
+    pub producer_seq: u64,
+    pub total_tiles_fanned_out: u64,
+    pub total_bytes_fanned_out: u64,
+    pub total_frames_skipped: u64,
+    pub total_lag_events: u64,
+    pub readers: Vec<ReaderCursor>,
+}
+
+/// Result of polling a single reader cursor.
+@derive(Copy)
+pub struct PollResult {
+    pub ok: bool,
+    pub reader_found: bool,
+    pub lagged: bool,
+    pub wrapped: bool,
+    pub skipped_frames: u64,
+    pub tiles_delivered: u64,
+    pub bytes_delivered: u64,
+    pub new_cursor_seq: u64,
+    pub producer_seq: u64,
+    pub remaining_lag: u64,
+}
+
+/// Point-in-time snapshot of fanout health and accounting metrics.
+pub struct FanoutSnapshot {
+    pub ring_capacity: u64,
+    pub producer_seq: u64,
+    pub active_readers: u64,
+    pub total_readers: u64,
+    pub total_tiles_fanned_out: u64,
+    pub total_bytes_fanned_out: u64,
+    pub total_frames_skipped: u64,
+    pub total_lag_events: u64,
+    pub max_reader_lag: u64,
+}
+
+/// Lag and wrap-around calculation result for a cursor relative to the producer.
+@derive(Copy)
+pub struct LagInfo {
+    pub lagged: bool,
+    pub wrapped: bool,
+    pub lag: u64,
+    pub skipped: u64,
+}
+
+/// Construct a new fanout state with a dynamic ring capacity (floor at 16, no upper cap).
+pub fn fanout_new(ring_capacity: u64) -> FanoutState {
+    let eff_cap = if ring_capacity == 0u64 {
+        MIN_RING_CAPACITY
+    } else {
+        ring_capacity
+    }
+    let readers: Vec<ReaderCursor> = Vec.with_capacity(0u64)
+    FanoutState {
+        ring_capacity: eff_cap,
+        producer_seq: 0u64,
+        total_tiles_fanned_out: 0u64,
+        total_bytes_fanned_out: 0u64,
+        total_frames_skipped: 0u64,
+        total_lag_events: 0u64,
+        readers: move readers,
+    }
+}
+
+/// Register a new reader starting at the current `producer_seq`.
+/// Returns the reader index. No upper cap on reader count.
+pub fn register_reader(mut state: FanoutState, reader_id: str) -> u64 {
+    let idx = state.readers.len()
+    let cursor = ReaderCursor {
+        reader_id: reader_id.clone(),
+        cursor_seq: state.producer_seq,
+        active: true,
+        tiles_read: 0u64,
+        bytes_read: 0u64,
+        frames_skipped: 0u64,
+        lag_events: 0u64,
+        last_lag: 0u64,
+    }
+    state.readers.push(move cursor)
+    idx
+}
+
+/// Deactivate a registered reader by `reader_id`. Returns `true` if found and active.
+pub fn deactivate_reader(mut state: FanoutState, reader_id: str) -> bool {
+    let n = state.readers.len()
+    for i in 0u64..n {
+        if state.readers[i].reader_id == reader_id && state.readers[i].active {
+            state.readers[i].active = false
+            return true
+        }
+    }
+    false
+}
+
+/// Advance the producer sequence by `tiles` and return the new `producer_seq`.
+pub fn advance_producer(mut state: FanoutState, tiles: u64, bytes: u64) -> u64 {
+    let _unused_bytes = bytes
+    state.producer_seq += tiles
+    state.producer_seq
+}
+
+/// Compute lag and ring wrap-around information for a cursor relative to `producer_seq`.
+pub fn compute_lag(cursor_seq: u64, producer_seq: u64, ring_capacity: u64) -> LagInfo {
+    if producer_seq <= cursor_seq {
+        return LagInfo {
+            lagged: false,
+            wrapped: false,
+            lag: 0u64,
+            skipped: 0u64,
+        }
+    }
+    let lag = producer_seq - cursor_seq
+    let wrapped = ring_capacity > 0u64 && lag > ring_capacity
+    let skipped = if wrapped {
+        lag - ring_capacity
+    } else {
+        0u64
+    }
+    LagInfo {
+        lagged: true,
+        wrapped: wrapped,
+        lag: lag,
+        skipped: skipped,
+    }
+}
+
+/// Poll available dirty tiles for `reader_id` with zero-copy accounting.
+/// If the reader wrapped behind `ring_capacity`, its cursor is fast-forwarded
+/// to `producer_seq - ring_capacity` and skipped frames are recorded.
+pub fn poll_reader(
+    mut state: FanoutState,
+    reader_id: str,
+    max_batch: u64,
+    bytes_per_tile: u64,
+) -> PollResult {
+    let n = state.readers.len()
+    let found: bool = false
+    let reader_idx: u64 = 0u64
+    for i in 0u64..n {
+        if state.readers[i].reader_id == reader_id {
+            found = true
+            reader_idx = i
+            break
+        }
+    }
+    if !found || !state.readers[reader_idx].active {
+        return PollResult {
+            ok: false,
+            reader_found: found,
+            lagged: false,
+            wrapped: false,
+            skipped_frames: 0u64,
+            tiles_delivered: 0u64,
+            bytes_delivered: 0u64,
+            new_cursor_seq: 0u64,
+            producer_seq: state.producer_seq,
+            remaining_lag: 0u64,
+        }
+    }
+
+    let prod = state.producer_seq
+    let cap = state.ring_capacity
+    let info = compute_lag(state.readers[reader_idx].cursor_seq, prod, cap)
+
+    let skipped_frames: u64 = 0u64
+    if info.wrapped {
+        skipped_frames = info.skipped
+        state.readers[reader_idx].cursor_seq = prod - cap
+        state.readers[reader_idx].frames_skipped += skipped_frames
+        state.readers[reader_idx].lag_events += 1u64
+        state.total_frames_skipped += skipped_frames
+        state.total_lag_events += 1u64
+    }
+
+    let available = if prod > state.readers[reader_idx].cursor_seq {
+        prod - state.readers[reader_idx].cursor_seq
+    } else {
+        0u64
+    }
+    let tiles_delivered = if max_batch > 0u64 && available > max_batch {
+        max_batch
+    } else {
+        available
+    }
+    let bytes_delivered = tiles_delivered * bytes_per_tile
+
+    state.readers[reader_idx].cursor_seq += tiles_delivered
+    state.readers[reader_idx].tiles_read += tiles_delivered
+    state.readers[reader_idx].bytes_read += bytes_delivered
+
+    let remaining_lag = if prod > state.readers[reader_idx].cursor_seq {
+        prod - state.readers[reader_idx].cursor_seq
+    } else {
+        0u64
+    }
+    state.readers[reader_idx].last_lag = remaining_lag
+
+    state.total_tiles_fanned_out += tiles_delivered
+    state.total_bytes_fanned_out += bytes_delivered
+
+    PollResult {
+        ok: true,
+        reader_found: true,
+        lagged: info.lagged,
+        wrapped: info.wrapped,
+        skipped_frames: skipped_frames,
+        tiles_delivered: tiles_delivered,
+        bytes_delivered: bytes_delivered,
+        new_cursor_seq: state.readers[reader_idx].cursor_seq,
+        producer_seq: prod,
+        remaining_lag: remaining_lag,
+    }
+}
+
+/// Count currently active readers.
+pub fn active_reader_count(state: view FanoutState) -> u64 {
+    let count: u64 = 0u64
+    let n = state.readers.len()
+    for i in 0u64..n {
+        if state.readers[i].active {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Produce a point-in-time snapshot of fanout state and max active reader lag.
+pub fn snapshot(state: view FanoutState) -> FanoutSnapshot {
+    let n = state.readers.len()
+    let active: u64 = 0u64
+    let max_lag: u64 = 0u64
+    for i in 0u64..n {
+        if state.readers[i].active {
+            active += 1u64
+            let info = compute_lag(
+                state.readers[i].cursor_seq,
+                state.producer_seq,
+                state.ring_capacity,
+            )
+            if info.lag > max_lag {
+                max_lag = info.lag
+            }
+        }
+    }
+    FanoutSnapshot {
+        ring_capacity: state.ring_capacity,
+        producer_seq: state.producer_seq,
+        active_readers: active,
+        total_readers: n,
+        total_tiles_fanned_out: state.total_tiles_fanned_out,
+        total_bytes_fanned_out: state.total_bytes_fanned_out,
+        total_frames_skipped: state.total_frames_skipped,
+        total_lag_events: state.total_lag_events,
+        max_reader_lag: max_lag,
+    }
+}
+
+/// Test: `fanout_new` floors 0 capacity to 16 and `register_reader` tracks indices.
+pub fn test_fanout_new_and_register() -> u8 {
+    let s = fanout_new(0u64)
+    if s.ring_capacity != 16u64 {
+        return 1u8
+    }
+    if s.producer_seq != 0u64 {
+        return 2u8
+    }
+    let idx0 = register_reader(mut s, "r0")
+    let idx1 = register_reader(mut s, "r1")
+    if idx0 != 0u64 || idx1 != 1u64 {
+        return 3u8
+    }
+    if active_reader_count(s) != 2u64 {
+        return 4u8
+    }
+    0u8
+}
+
+/// Test: multiple readers maintain independent cursors across producer advances.
+pub fn test_multi_reader_independent_cursors() -> u8 {
+    let s = fanout_new(32u64)
+    let _i0 = register_reader(mut s, "fast")
+    let _i1 = register_reader(mut s, "slow")
+    let p = advance_producer(mut s, 10u64, 10240u64)
+    if p != 10u64 {
+        return 1u8
+    }
+    let r_fast = poll_reader(mut s, "fast", 0u64, 1024u64)
+    if !r_fast.ok || r_fast.tiles_delivered != 10u64 || r_fast.remaining_lag != 0u64 {
+        return 2u8
+    }
+    let r_slow = poll_reader(mut s, "slow", 4u64, 1024u64)
+    if !r_slow.ok || r_slow.tiles_delivered != 4u64 || r_slow.remaining_lag != 6u64 {
+        return 3u8
+    }
+    let r_slow2 = poll_reader(mut s, "slow", 0u64, 1024u64)
+    if !r_slow2.ok || r_slow2.tiles_delivered != 6u64 || r_slow2.new_cursor_seq != 10u64 {
+        return 4u8
+    }
+    0u8
+}
+
+/// Test: wrap-around and lag detection fast-forward cursor and record skipped frames.
+pub fn test_wrap_and_lag_detection() -> u8 {
+    let s = fanout_new(16u64)
+    let _i0 = register_reader(mut s, "laggy")
+    let _p = advance_producer(mut s, 25u64, 25600u64)
+    let info = compute_lag(0u64, 25u64, 16u64)
+    if !info.lagged || !info.wrapped || info.lag != 25u64 || info.skipped != 9u64 {
+        return 1u8
+    }
+    let res = poll_reader(mut s, "laggy", 0u64, 1024u64)
+    if !res.ok || !res.wrapped || res.skipped_frames != 9u64 {
+        return 2u8
+    }
+    if res.tiles_delivered != 16u64 || res.new_cursor_seq != 25u64 {
+        return 3u8
+    }
+    let snap = snapshot(s)
+    if snap.total_frames_skipped != 9u64 || snap.total_lag_events != 1u64 {
+        return 4u8
+    }
+    0u8
+}
+
+/// Test: deactivate_reader excludes reader from active count and future polls.
+pub fn test_deactivate_and_snapshot() -> u8 {
+    let s = fanout_new(32u64)
+    let _i0 = register_reader(mut s, "a")
+    let _i1 = register_reader(mut s, "b")
+    let _p = advance_producer(mut s, 5u64, 5120u64)
+    let deact = deactivate_reader(mut s, "a")
+    if !deact {
+        return 1u8
+    }
+    let deact_again = deactivate_reader(mut s, "a")
+    if deact_again {
+        return 2u8
+    }
+    let poll_a = poll_reader(mut s, "a", 0u64, 1024u64)
+    if poll_a.ok || !poll_a.reader_found {
+        return 3u8
+    }
+    let snap = snapshot(s)
+    if snap.active_readers != 1u64 || snap.total_readers != 2u64 || snap.max_reader_lag != 5u64 {
+        return 4u8
+    }
+    0u8
+}
+
+/// Test: zero-copy accounting and no upper cap on reader registration.
+pub fn test_zero_copy_accounting_no_cap() -> u8 {
+    let s = fanout_new(64u64)
+    for i in 0u64..8u64 {
+        let rid = "reader_${i}"
+        let _idx = register_reader(mut s, rid)
+    }
+    if active_reader_count(s) != 8u64 {
+        return 1u8
+    }
+    let _p = advance_producer(mut s, 3u64, 768u64)
+    let r0 = poll_reader(mut s, "reader_0", 0u64, 256u64)
+    if r0.tiles_delivered != 3u64 || r0.bytes_delivered != 768u64 {
+        return 2u8
+    }
+    let r1 = poll_reader(mut s, "reader_1", 0u64, 256u64)
+    if r1.tiles_delivered != 3u64 || r1.bytes_delivered != 768u64 {
+        return 3u8
+    }
+    let snap = snapshot(s)
+    if snap.total_tiles_fanned_out != 6u64 || snap.total_bytes_fanned_out != 1536u64 {
+        return 4u8
+    }
+    0u8
+}

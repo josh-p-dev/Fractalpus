@@ -42,6 +42,13 @@ from .capability_playbook_generator import (
     render_capability_playbook,
     sync_capability_playbook,
 )
+from .first_run_auto_repair import (
+    FirstRunRepairReport,
+    diagnose_python_shim_skew,
+    repair_plugin_links,
+    run_first_run_auto_repair,
+    strip_ops_json_boms,
+)
 from .greenfield_preflight import (
     DEFAULT_API_KEY_PROVIDERS,
     PREFLIGHT_SCHEMA_VERSION,
@@ -68,6 +75,7 @@ __all__ = [
     "PLAYBOOK_REL_PATH",
     "PREFLIGHT_SCHEMA_VERSION",
     "PROFILE_CAPABILITY_BUNDLES",
+    "FirstRunRepairReport",
     "PolyglotStackDetection",
     "RepoFileIndex",
     "StackAdapterCell",
@@ -80,6 +88,7 @@ __all__ = [
     "collect_live_capability_metadata",
     "detect_local_organ_signals",
     "detect_polyglot_stacks",
+    "diagnose_python_shim_skew",
     "discover_stack_adapters",
     "format_capability_migration_summary",
     "format_consent_switchboard_text",
@@ -99,10 +108,13 @@ __all__ = [
     "render_boot_dashboard",
     "render_capability_playbook",
     "render_greenfield_preflight_summary",
+    "repair_plugin_links",
     "run_auto_consent_seam",
+    "run_first_run_auto_repair",
     "run_greenfield_preflight",
     "run_interactive_consent_switchboard",
     "run_non_destructive_capability_migration",
+    "strip_ops_json_boms",
     "sync_capability_playbook",
     "sync_playbook_safe",
     "unlock_all_organs",

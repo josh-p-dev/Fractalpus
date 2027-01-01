@@ -96,7 +96,6 @@ from fractalpus.smartscripts.jev_s1_adapter import (
 from fractalpus.smartscripts.native_executor_bridge import (
     NATIVE_BACKEND as _NATIVE_BLOOD_BACKEND,
 )
-from fractalpus.smartscripts.native_executor_bridge import execute_smartscript_v2_dag
 from fractalpus.smartscripts.native_portal_bridge import (
     ParityReceipt,
     PortalStepReceipt,
@@ -107,6 +106,21 @@ from fractalpus.smartscripts.parallel_fanout_executor import (
     HeadroomSample,
     compute_dynamic_fanout_width,
     execute_parallel_fanout_wave,
+)
+from fractalpus.smartscripts.s0_dag_bridge import (
+    RUNTIME_ENGINE_FALLBACK,
+    RUNTIME_ENGINE_NATIVE,
+    S0DagExecutionReceipt,
+    S0DagNode,
+    S0DagNodeReceipt,
+    S0DagValidationError,
+    build_s0_workflow_from_plan,
+    dispatch_s0_node,
+    execute_plan_via_s0_bridge,
+    execute_s0_dag,
+    resolve_s0_runtime_binary,
+    topological_sort_s0_dag,
+    verify_s0_dag_parity,
 )
 from fractalpus.smartscripts.trajectory_cerebellum import (
     CerebellumError,
@@ -242,6 +256,8 @@ __all__ = [
     "HAS_SMARTSCRIPT_DEPOT_LEDGER",
     "HAS_SMARTSCRIPT_DEPOT_VISUALIZE",
     "OPENROUTER_CHAT_COMPLETIONS_URL",
+    "RUNTIME_ENGINE_FALLBACK",
+    "RUNTIME_ENGINE_NATIVE",
     "SMARTSCRIPT_DEPOT_VERSION",
     "BreakerTrippedError",
     "DagExecutionError",
@@ -249,6 +265,10 @@ __all__ = [
     "HeadroomSample",
     "HybridDagExecutor",
     "NodeExecutionReceipt",
+    "S0DagExecutionReceipt",
+    "S0DagNode",
+    "S0DagNodeReceipt",
+    "S0DagValidationError",
     "SmartScriptDagReceipt",
     "SubPlaybookCache",
     "SubPlaybookComposer",
@@ -261,15 +281,19 @@ __all__ = [
     "TierBBlockedError",
     "apply_output_namespace",
     "bind_parameters",
+    "build_s0_workflow_from_plan",
     "compose_dag_smartscript",
     "compute_acyclic_depth",
     "compute_dynamic_fanout_width",
     "compute_execution_waves",
     "detect_call_graph_cycles",
+    "dispatch_s0_node",
     "estimate_embedded_s2_cost_usd",
     "execute_dag_wave_with_backpressure",
     "execute_depot_manifest",
     "execute_parallel_fanout_wave",
+    "execute_plan_via_s0_bridge",
+    "execute_s0_dag",
     "execute_step",
     "execute_step_once",
     "get_skill_status",
@@ -279,16 +303,19 @@ __all__ = [
     "render_dag_ascii",
     "render_dag_mermaid",
     "render_step_params",
+    "resolve_s0_runtime_binary",
     "retire_skill",
     "run_canary_recovery",
     "run_skill",
     "run_speculative_pair",
     "run_speculative_race",
     "shadow_verify_skill",
+    "topological_sort_s0_dag",
     "update_capability_index",
     "validate_contract_values",
     "validate_inputs",
     "verify_deterministic_replay",
+    "verify_s0_dag_parity",
 ]
 
 EMBEDDED_S2_INPUT_USD_PER_1M: float = 0.02
@@ -1610,32 +1637,10 @@ class HybridDagExecutor:
         """Attempt default-ON native ``.blood`` DAG execution; return bridge result or ``None``."""
         if not self.prefer_native or not self._plan_is_native_compatible(plan):
             return None
-        steps: list[dict[str, Any]] = []
-        for node in plan.nodes:
-            spec = dict(node.spec)
-            step: dict[str, Any] = {
-                "id": node.id,
-                "depends_on": list(node.depends_on),
-            }
-            if node.kind in {"command", "native_command"} or spec.get("argv") or spec.get("command_argv"):
-                step["kind"] = "command"
-                step["argv"] = list(spec.get("argv") or spec.get("command_argv") or [])
-            else:
-                step["kind"] = "pure_transform"
-                for k in ("op", "transform", "template", "value", "input", "values", "args", "sep", "path"):
-                    if k in spec:
-                        step[k] = spec[k]
-            steps.append(step)
-        workflow = {
-            "schema_version": "smartscript.v2",
-            "workflow_id": str(plan.plan_id),
-            "input_schema": [],
-            "steps": steps,
-        }
-        raw_inputs = dict(context["inputs"]) if isinstance((context or {}).get("inputs"), Mapping) else dict(context or {})
-        return execute_smartscript_v2_dag(
-            workflow,
-            raw_inputs,
+        return execute_plan_via_s0_bridge(
+            plan,
+            context=context,
+            callables=self.callables,
             dry_run=self.dry_run,
             prefer_native=True,
             native_bin=self.native_bin,

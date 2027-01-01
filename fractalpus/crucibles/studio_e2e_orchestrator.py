@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from fractalpus.crucibles.render_provenance_verifier import verify_render_provenance
 from fractalpus.crucibles.studio_hardware_verifier import (
     StudioRunEvidence,
     verify_studio_run,
@@ -180,6 +181,7 @@ def orchestrate_studio_e2e(
     runner: Callable[[StudioSeatSpec, GearStep], Mapping[str, Any]] | None = None,
     session_id: str = "",
     require_live: bool = False,
+    require_render_provenance: bool = False,
 ) -> StudioE2EResult:
     """Orchestrate a multi-seat studio E2E session with 4-gear steps and Honesty Ladder receipts."""
     eff_session_id = session_id.strip() or f"studio-e2e-{uuid.uuid4().hex[:12]}"
@@ -250,10 +252,32 @@ def orchestrate_studio_e2e(
             step_detail = str(raw.get("detail") or "executed via runner")
             hw_used = bool(raw.get("used_hardware_input", step.used_hardware_input))
         else:
+            raw = {}
             step_ok = True
             step_kind = "unit_verified"
             step_detail = "dry-run unit_verified (no live runner attached)"
             hw_used = step.used_hardware_input
+
+        if runner is not None and "render_provenance" in raw:
+            prov_result = verify_render_provenance(
+                raw["render_provenance"],
+                artifact_bytes=raw.get("artifact_bytes"),
+                artifact_path=raw.get("artifact_path"),
+                expected_session_id=eff_session_id,
+                expected_seat_id=seat.seat_id,
+                extra_banned_shortcuts=CANON_LAW_1_BANNED_SHORTCUTS,
+            )
+            if not prov_result.ok:
+                step_ok = False
+                step_kind = "unit_verified"
+                rejected_shortcuts.extend(prov_result.rejected_shortcuts)
+                step_detail = f"render_provenance_failed: {'; '.join(prov_result.reasons)}"
+        elif require_render_provenance:
+            step_ok = False
+            step_kind = "unit_verified"
+            step_detail = (
+                "fail-closed: require_render_provenance=True but step omitted render_provenance"
+            )
 
         if step_kind not in VALID_HONESTY_TIERS:
             step_ok = False

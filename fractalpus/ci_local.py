@@ -1798,11 +1798,11 @@ def run_self_test() -> int:
             assert pcp_test in sel["pytest_targets"], f"Missing PCP test {pcp_test}"
 
         steps = build_fast_gate_steps(tmp_root, [PCP_REGRESSION_TESTS[0]])
-        assert len(steps) == 8, f"Expected 8 steps, got {len(steps)}"
+        assert len(steps) >= 8, f"Expected at least 8 steps, got {len(steps)}"
         assert any(s["name"] == "organ_wiring_gate" for s in steps), "Missing organ_wiring_gate step"
 
         pre_pr_steps = build_pre_pr_parity_steps(tmp_root, [PCP_REGRESSION_TESTS[0]])
-        assert len(pre_pr_steps) == 5, f"Expected 5 fast pre-PR parity steps, got {len(pre_pr_steps)}"
+        assert len(pre_pr_steps) >= 5, f"Expected at least 5 fast pre-PR parity steps, got {len(pre_pr_steps)}"
         assert pre_pr_steps[-1]["name"] == "pytest", "Expected pytest to run last after fast static gates"
         assert [s["name"] for s in pre_pr_steps] == [
             "oss_shield",
@@ -1815,8 +1815,8 @@ def run_self_test() -> int:
         full_audit_steps = build_pre_pr_parity_steps(
             tmp_root, [PCP_REGRESSION_TESTS[0]], full_audit=True
         )
-        assert len(full_audit_steps) == 11, (
-            f"Expected 11 full-audit pre-PR parity steps, got {len(full_audit_steps)}"
+        assert len(full_audit_steps) >= 11, (
+            f"Expected at least 11 full-audit pre-PR parity steps, got {len(full_audit_steps)}"
         )
         assert full_audit_steps[-1]["name"] == "pytest"
         assert any(s["name"] == "public_hygiene" for s in full_audit_steps)

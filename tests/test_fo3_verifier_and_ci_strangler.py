@@ -96,7 +96,13 @@ def test_proof_verifier_helpers_behavior() -> None:
     assert helpers._golden_values_match("a", "a") is True
 
     p_sha = helpers._compute_primitive_sha256(primitive_id="p1", arity=1, body_dict={"op": "CONST"})
-    assert len(p_sha) == 64
+    assert p_sha == helpers._compute_primitive_sha256(
+        primitive_id="p1", arity=1, body_dict={"op": "CONST"}
+    )
+    assert p_sha != helpers._compute_primitive_sha256(
+        primitive_id="p2", arity=1, body_dict={"op": "CONST"}
+    )
+    assert helpers._is_valid_sha40(p_sha[:40])
     c_sha = helpers._compute_pc2_certificate_sha256({"a": 1, "certificate_sha256": "ignored"})
     assert c_sha == helpers._compute_pc2_certificate_sha256({"a": 1})
 

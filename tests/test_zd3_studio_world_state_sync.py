@@ -7,6 +7,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 import pytest
+
 from fractalpus.ghost_hands.studio_world_state_sync import (
     HARDWARE_INPUT_CHANNELS,
     READONLY_PERCEPTION_SOURCES,
@@ -15,7 +16,6 @@ from fractalpus.ghost_hands.studio_world_state_sync import (
     StudioWorldStateSync,
     SyncReceipt,
 )
-
 from fractalpus.ghost_hands.world_state import SharedWorldState, WorldStateFabric
 
 

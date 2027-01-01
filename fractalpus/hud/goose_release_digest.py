@@ -283,6 +283,7 @@ class GooseReleaseDigestV1:
     highlights: list[str] = field(default_factory=list)
     checks: list[dict[str, str]] = field(default_factory=list)
     digest_markdown: str = ""
+    scale_readiness: dict[str, Any] | None = None
 
     def render_markdown(self) -> str:
         """Return the scrubbed plain-English markdown digest."""
@@ -305,6 +306,8 @@ class GooseReleaseDigestV1:
             "checks": [dict(c) for c in self.checks],
             "digest_markdown": self.digest_markdown,
         }
+        if self.scale_readiness is not None:
+            raw["scale_readiness"] = dict(self.scale_readiness)
         return _scrub_value(raw, known_usernames=())
 
 
@@ -334,6 +337,7 @@ def _render_markdown(
     highlights: Sequence[str],
     checks: Sequence[Mapping[str, str]],
     known_usernames: Sequence[str],
+    scale_readiness_markdown: str = "",
 ) -> str:
     lines: list[str] = [
         f"# {status_headline}",
@@ -361,6 +365,10 @@ def _render_markdown(
             plain_status = _STATUS_PLAIN.get(check["status"], "not checked yet")
             lines.append(f"- **{check['label']}** ({plain_status}): {check['detail']}")
 
+    if scale_readiness_markdown:
+        lines.append("")
+        lines.append(scale_readiness_markdown)
+
     body = "\n".join(lines)
     # Defense-in-depth scrub on rendered markdown.
     return "\n".join(
@@ -376,6 +384,7 @@ def build_goose_release_digest(
     census: Mapping[str, Any],
     *,
     known_usernames: Sequence[str] = (),
+    scale_readiness: Any = None,
 ) -> GooseReleaseDigestV1:
     """Validate release + census inputs and build a zero-UUID, zero-ETA digest."""
     raw_tag, raw_headline, raw_highlights = _validate_release(release)
@@ -416,6 +425,28 @@ def build_goose_release_digest(
     # Touch timezone.utc explicitly for consistent UTC metadata helpers if extended.
     _ = datetime.now(timezone.utc)
 
+    scale_readiness_dict: dict[str, Any] | None = None
+    scale_readiness_markdown = ""
+    if scale_readiness is not None:
+        from fractalpus.hud.scale_readiness_scorecard import (
+            ScaleReadinessScorecardV1,
+            build_scale_readiness_scorecard,
+        )
+
+        if isinstance(scale_readiness, ScaleReadinessScorecardV1):
+            scorecard = scale_readiness
+        elif isinstance(scale_readiness, Mapping):
+            scorecard = build_scale_readiness_scorecard(
+                scale_readiness,
+                known_usernames=known_usernames,
+            )
+        else:
+            raise InvalidReceiptError(
+                "scale_readiness must be a ScaleReadinessScorecardV1 or mapping"
+            )
+        scale_readiness_dict = scorecard.to_dict()
+        scale_readiness_markdown = scorecard.render_markdown()
+
     digest_markdown = _render_markdown(
         tag=tag,
         status_headline=status_headline,
@@ -428,6 +459,7 @@ def build_goose_release_digest(
         highlights=highlights,
         checks=clean_checks,
         known_usernames=known_usernames,
+        scale_readiness_markdown=scale_readiness_markdown,
     )
 
     return GooseReleaseDigestV1(
@@ -444,4 +476,5 @@ def build_goose_release_digest(
         highlights=highlights,
         checks=clean_checks,
         digest_markdown=digest_markdown,
+        scale_readiness=scale_readiness_dict,
     )

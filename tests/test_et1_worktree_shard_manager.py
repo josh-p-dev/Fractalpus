@@ -20,16 +20,17 @@ from fractalpus.scale_ops.worktree_shard_manager import (
 
 
 def test_allocate_500_synthetic_slots_even_deterministic_collision_free(tmp_path: Path) -> None:
-    mgr = WorktreeShardManager(tmp_path / "pool", shard_count=16)
+    shard_count = 16
+    mgr = WorktreeShardManager(tmp_path / "pool", shard_count=shard_count)
     allocations_a = [mgr.allocate_slot(f"worker-slot-{i:04d}") for i in range(500)]
     allocations_b = [mgr.allocate_slot(f"worker-slot-{i:04d}") for i in range(500)]
 
     assert allocations_a == allocations_b
-    assert len({a.worktree_path for a in allocations_a}) == 500
-    assert len({a.slot_key for a in allocations_a}) == 500
+    assert len({a.worktree_path for a in allocations_a}) == len(allocations_a)
+    assert len({a.slot_key for a in allocations_a}) == len(allocations_a)
 
     counts = Counter(a.shard_id for a in allocations_a)
-    assert len(counts) == 16
+    assert len(counts) == shard_count
     assert min(counts.values()) >= 15
     assert max(counts.values()) <= 50
 

@@ -378,7 +378,7 @@ def test_single_dispatch_passes_epic_and_ticket_issue(
 
     def _fake_create_full_conversation(**kw: Any) -> tuple[dict[str, Any], str]:
         captured_rpc.update(kw)
-        return {"id": "conv-8266"}, str(kw.get("model") or "gemini-helium-medium")
+        return {"id": "conv-8266"}, str(kw.get("model") or "test-model")
 
     fake_ob = types.SimpleNamespace(
         normalize_task_family=lambda epic: "feat",
@@ -424,7 +424,7 @@ def test_single_dispatch_passes_epic_and_ticket_issue(
         "raw_issue": 8266,
         "is_no_gh": False,
         "parent_issue_val": 8254,
-        "resolved_model": "gemini-helium-medium",
+        "resolved_model": "test-model",
         "launch_dispatch_policy": "",
         "l0_goal_meta": None,
         "raw_goal_arg": False,

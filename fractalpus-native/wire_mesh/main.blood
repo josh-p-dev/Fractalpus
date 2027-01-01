@@ -5,6 +5,11 @@ namespace wire_mesh
 
 priv const VERSION_STR: str = "fractalpus-wire-mesh 0.1.0 (blood 0.0.23)"
 
+priv fn _wire_backpressure_ring_smoke() -> bool {
+    let s = wire_mesh.backpressure_ring.initial_state()
+    wire_mesh.backpressure_ring.should_admit(s)
+}
+
 priv fn usage_str() -> str {
     "usage: fractalpus-wire-mesh <command> [args]\ncommands:\n  fwp3-validate <frame>\n  fwp3-decode <frame>\n  fwp3-encode <op> <repo_id> <topic> <delta_seq> [payload_json]\n  quorum-eval [--min-voters N] [--quorum-ratio F] [--require-diverse-models] [--bft] [--vote id|family|choice|weight ...]  (or JSON on stdin)\n  route --tier <L0..L4> --gear <eco|cruise|high|overdrive> --files <N> --subsystems <N> [--model <slug>] [--allow-system2-fallback] [--shared-contracts] [--risk-high] [--sniper-max-files <N>]\n  ledger-append <path> <organ> <status> <tokens_saved_est> <ms_saved> <timestamp_utc> <detail> [rotate_bytes]\n  ledger-rollup <path>\n  ledger-bench <path> <iterations>\n  version | --version | -V | --help | -h"
 }

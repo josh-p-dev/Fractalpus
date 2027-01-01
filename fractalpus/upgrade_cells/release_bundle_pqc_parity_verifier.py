@@ -1,5 +1,7 @@
 """Fail-closed release asset bundle wheel/sdist & SHA-384 manifest parity verifier.
 
+# cli-only-intentional: reason=hp3-9350-scoped-to-3-disjoint-files-wire-into-release-train-in-followup expiry=2027-02-01
+
 Issue #9350 (Epic #9343 — Wave-30 Epic HP).
 
 Pure Python 3.10+ stdlib ONLY (zero third-party runtime dependencies).

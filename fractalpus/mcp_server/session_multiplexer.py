@@ -225,6 +225,7 @@ class SessionMultiplexer:
 class _MultiplexedLoopbackHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 256
 
     def __init__(
         self,
@@ -276,6 +277,7 @@ def _make_multiplexed_handler() -> type[BaseHTTPRequestHandler]:
                 self.send_header(SESSION_HEADER, session_id)
             self.end_headers()
             self.wfile.write(body)
+            self.wfile.flush()
 
         def _check_origin(self) -> bool:
             origin = self.headers.get("Origin")
@@ -353,6 +355,7 @@ def _make_multiplexed_handler() -> type[BaseHTTPRequestHandler]:
                 self.send_header(SESSION_HEADER, session.session_id)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+                self.wfile.flush()
                 return
 
             self._send_json(

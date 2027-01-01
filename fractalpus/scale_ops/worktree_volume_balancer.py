@@ -15,6 +15,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from fractalpus.scale_ops.branch_and_worktree_gc import (
+    BranchGCPlan,
+    WorktreeLeakCandidate,
+    plan_branch_and_worktree_gc,
+)
+
 _DEFAULT_DISK_FLOOR_MB = 2048.0
 
 
@@ -179,10 +185,41 @@ def plan_disk_floor_reclaim(
     )
 
 
+def plan_volume_and_branch_gc(
+    worktrees: Sequence[WorktreeEntry],
+    volumes: Sequence[VolumeSnapshot],
+    candidates: Sequence[WorktreeLeakCandidate],
+    *,
+    disk_floor_mb: float = _DEFAULT_DISK_FLOOR_MB,
+    target_volume: str | None = None,
+    protected_branches: Sequence[str] = (),
+    min_idle_seconds: float | None = None,
+    now_utc: datetime | str | None = None,
+) -> tuple[VolumeBalancePlan, BranchGCPlan]:
+    """Compose disk-floor worktree reclamation with safe branch/worktree GC."""
+    volume_plan = plan_disk_floor_reclaim(
+        worktrees,
+        volumes,
+        disk_floor_mb=disk_floor_mb,
+        target_volume=target_volume,
+    )
+    gc_plan = plan_branch_and_worktree_gc(
+        candidates,
+        protected_branches=protected_branches,
+        min_idle_seconds=min_idle_seconds,
+        now_utc=now_utc,
+    )
+    return volume_plan, gc_plan
+
+
 __all__ = [
+    "BranchGCPlan",
     "VolumeBalancePlan",
     "VolumeSnapshot",
     "WorktreeEntry",
+    "WorktreeLeakCandidate",
+    "plan_branch_and_worktree_gc",
     "plan_disk_floor_reclaim",
+    "plan_volume_and_branch_gc",
     "select_target_volume",
 ]

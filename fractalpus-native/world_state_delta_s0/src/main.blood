@@ -79,6 +79,15 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random
             std.sys.Stdio.write_out(out)?
             std.sys.Stdio.write_out("\n")?
             if (resp.ok) { 0u8 } else { 1u8 }
+        } else if (op_req.op == "change_mask") {
+            let req = std.json.decode<ChangeMaskRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON", "failed to decode change_mask request")?
+            }
+            let resp = build_change_mask(req.prev_tiles.view_of(), req.curr_tiles.view_of())
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.ok) { 0u8 } else { 1u8 }
         } else if (op_req.op == "frame_delta_lookup") {
             let req = std.json.decode<FrameDeltaLookupRequest>(raw_json) catch {
                 std.json.Bad { .. } => return write_err("INVALID_JSON", "failed to decode frame_delta_lookup request")?

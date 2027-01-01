@@ -1,9 +1,11 @@
 """Pure-stdlib PreToolUse guard cell protecting the primary root checkout.
 
-Blocks L2, L3, and worker agents from switching branches (`git checkout -b/-B/<branch>`,
-`git switch ...`) or directly editing source files inside the primary root checkout
-(where `.git` is a directory). Linked worktrees (where `.git` is a file, or paths under
-`.worktrees/` / `worktrees/`), `.ops/` runtime state, read-only git commands,
+Blocks non-exempt callers (L2, L3, workers, non-`chief_of_staff` L1, and
+unresolved/empty caller levels — failing closed) from switching branches
+(`git checkout -b/-B/<branch>`, `git switch ...`) or directly editing source
+files inside the primary root checkout (where `.git` is a directory). Linked
+worktrees (where `.git` is a file, or paths under `.worktrees/` / `worktrees/`),
+`.ops/` runtime state, Antigravity brain artifacts, read-only git commands,
 `git worktree add/list/remove`, L0, and L1 `chief_of_staff` ops remain allowed.
 
 Every denial includes a crisp copy-pasteable `git worktree add` fix hint.
@@ -32,8 +34,6 @@ from ._context import (
 from ._paths import _is_antigravity_brain_artifact_path, _resolve_target_path
 from ._responses import _deny_response
 from ._roles import _resolve_is_chief_of_staff
-
-_ENFORCED_LEVELS: frozenset[str] = frozenset({"L2", "L3", "WORKER"})
 
 _WORKTREE_DIR_SEGMENTS: frozenset[str] = frozenset({".worktrees", "worktrees"})
 
@@ -202,12 +202,14 @@ def _resolve_caller_level(payload: dict[str, Any], ws_root: Path | None) -> str:
 
 
 def _is_exempt_caller(payload: dict[str, Any], ws_root: Path | None, level: str) -> bool:
-    """Return True if caller is exempt from root-checkout protection."""
+    """Return True only for L0 or L1 `chief_of_staff`; fail closed otherwise.
+
+    Unresolved/empty caller levels and non-`chief_of_staff` L1 callers are not
+    exempt and remain protected by root-checkout enforcement.
+    """
     if level == "L0":
         return True
-    if level == "L1" and _resolve_is_chief_of_staff(payload, ws_root):
-        return True
-    return level not in _ENFORCED_LEVELS
+    return bool(level == "L1" and _resolve_is_chief_of_staff(payload, ws_root))
 
 
 def _is_in_worktree_segment(path: Path) -> bool:
@@ -358,7 +360,13 @@ def evaluate_pre_tool_use(
     payload: dict[str, Any],
     event: Any | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a PreToolUse payload and block root-checkout mutations for L2/L3/worker."""
+    """Evaluate a PreToolUse payload and block root-checkout mutations for non-exempt callers.
+
+    Fails closed for unresolved/empty caller levels and non-`chief_of_staff` L1
+    callers. L0, L1 `chief_of_staff`, linked worktrees, `.ops/` runtime files,
+    Antigravity brain artifacts, read-only git commands, and
+    `git worktree add/list/remove` remain allowed.
+    """
     if not isinstance(payload, dict) or not payload:
         return {}
 

@@ -12,6 +12,7 @@ SS-09..SS-11 compliant decision contract:
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import time
@@ -763,3 +764,180 @@ def evaluate_impulse_hook(
             "challenge": None,
             "escalation_prompt": f"[GravityWell Fail-Closed] Hook verification error: {exc}",
         }
+
+
+def _normalize_rel_path(raw: str) -> str:
+    """Normalize a path string to POSIX-style relative form for glob matching."""
+    norm = raw.strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _extract_subsystem(rel_path: str) -> str:
+    """Derive a coarse top-level subsystem label from a normalized path."""
+    parts = [p for p in _normalize_rel_path(rel_path).split("/") if p]
+    if not parts:
+        return ""
+    if len(parts) >= 2 and parts[0] in {"fractalpus", "src", "packages"}:
+        return f"{parts[0]}/{parts[1]}"
+    return parts[0]
+
+
+def _make_gate_verdict(
+    *,
+    verdict: str,
+    reason_code: str,
+    remediation: str,
+    t0: float,
+    drifted_paths: Sequence[str] = (),
+    subsystems: Sequence[str] = (),
+    plan_path: str = "",
+    coupled: bool = False,
+) -> dict[str, Any]:
+    return {
+        "verdict": verdict,
+        "allowed": verdict != "BLOCK",
+        "reason_code": reason_code,
+        "remediation": remediation,
+        "latency_ms": round(_safe_latency_ms((time.perf_counter() - t0) * 1000.0), 4),
+        "source": "evaluate_gravity_well_gate",
+        "drifted_paths": list(drifted_paths),
+        "subsystems": list(subsystems),
+        "plan_path": plan_path,
+        "coupled": coupled,
+    }
+
+
+def _validate_plan_artifact(plan_ref: str, repo_root: Path | None) -> tuple[bool, str]:
+    """Fail-closed check that a supplied plan/contract path exists and parses cleanly."""
+    candidate = Path(plan_ref)
+    if not candidate.is_absolute() and repo_root is not None:
+        candidate = repo_root / candidate
+    if not candidate.exists() or not candidate.is_file():
+        return False, f"Plan artifact not found or not a file: {plan_ref}"
+    try:
+        content = candidate.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return False, f"Plan artifact unreadable ({plan_ref}): {exc}"
+    if not content.strip():
+        return False, f"Plan artifact is empty: {plan_ref}"
+    if candidate.suffix.lower() == ".json":
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError as exc:
+            return False, f"Plan artifact contains invalid JSON ({plan_ref}): {exc}"
+        if not isinstance(parsed, (dict, list)):
+            return False, f"Plan artifact JSON must be an object or array: {plan_ref}"
+    return True, ""
+
+
+def evaluate_gravity_well_gate(context: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Deterministic ``<5ms`` fail-closed planning gravity well gate.
+
+    Checks active plan/contract binding, owned-glob adherence, and coupling risk
+    without arbitrary file-count thresholds (3-Pillar Law).
+    """
+    t0 = time.perf_counter()
+    if not isinstance(context, Mapping):
+        return _make_gate_verdict(
+            verdict="BLOCK",
+            reason_code="invalid_context",
+            remediation="Provide a mapping context to evaluate_gravity_well_gate().",
+            t0=t0,
+        )
+
+    repo_root_raw = context.get("repo_root")
+    repo_root = Path(str(repo_root_raw)) if repo_root_raw else None
+
+    plan_ref = ""
+    for key in ("plan_path", "contract_path", "frozen_plan_path", "plan_contract_path"):
+        raw_val = context.get(key)
+        if raw_val is not None and str(raw_val).strip():
+            plan_ref = str(raw_val).strip()
+            break
+
+    has_valid_plan = False
+    if plan_ref:
+        ok, err_detail = _validate_plan_artifact(plan_ref, repo_root)
+        if not ok:
+            return _make_gate_verdict(
+                verdict="BLOCK",
+                reason_code="plan_artifact_unreadable",
+                remediation=f"{err_detail}. Provide a valid, readable plan/contract file before proceeding.",
+                t0=t0,
+                plan_path=plan_ref,
+            )
+        has_valid_plan = True
+
+    raw_globs = context.get("owned_globs") or ()
+    owned_globs = tuple(
+        _normalize_rel_path(str(g)) for g in raw_globs if isinstance(g, str) and g.strip()
+    )
+    raw_targets = context.get("target_paths") or ()
+    target_paths = tuple(
+        _normalize_rel_path(str(p)) for p in raw_targets if isinstance(p, str) and p.strip()
+    )
+
+    if owned_globs and target_paths:
+        drifted = tuple(
+            p for p in target_paths if not any(fnmatch.fnmatch(p, g) for g in owned_globs)
+        )
+        if drifted:
+            strict_globs = bool(context.get("strict_globs", True))
+            verdict = "BLOCK" if strict_globs else "WARN"
+            sample = ", ".join(drifted[:5])
+            return _make_gate_verdict(
+                verdict=verdict,
+                reason_code="owned_glob_drift",
+                remediation=(
+                    f"Target path(s) outside declared owned_globs: {sample}. "
+                    "Restrict edits to owned_globs or update the lane contract."
+                ),
+                t0=t0,
+                drifted_paths=drifted,
+                plan_path=plan_ref,
+            )
+
+    explicit_disjoint = bool(
+        context.get("disjoint")
+        or context.get("sniper")
+        or context.get("is_sniper")
+        or str(context.get("mode", "")).strip().lower() in {"sniper", "disjoint"}
+    )
+
+    raw_subsystems = context.get("subsystems")
+    if isinstance(raw_subsystems, (list, tuple, set, frozenset)):
+        subsystems = tuple(dict.fromkeys(str(s).strip() for s in raw_subsystems if str(s).strip()))
+    else:
+        subsystems = tuple(dict.fromkeys(s for s in (_extract_subsystem(p) for p in target_paths) if s))
+
+    coupling_risk = str(context.get("coupling_risk", "")).strip().lower()
+    is_coupled = (
+        bool(context.get("coupled"))
+        or coupling_risk in {"high", "coupled", "critical"}
+        or (not explicit_disjoint and len(subsystems) > 1)
+    )
+
+    if is_coupled and not has_valid_plan:
+        return _make_gate_verdict(
+            verdict="BLOCK",
+            reason_code="coupled_missing_frozen_plan",
+            remediation=(
+                "Coupled multi-subsystem work requires a valid frozen plan/contract artifact "
+                "(plan_path, contract_path, or frozen_plan_path)."
+            ),
+            t0=t0,
+            subsystems=subsystems,
+            coupled=True,
+        )
+
+    return _make_gate_verdict(
+        verdict="ALLOW",
+        reason_code="gravity_well_clear",
+        remediation="",
+        t0=t0,
+        subsystems=subsystems,
+        plan_path=plan_ref,
+        coupled=is_coupled,
+    )

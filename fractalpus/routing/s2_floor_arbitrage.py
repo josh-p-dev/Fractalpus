@@ -24,6 +24,7 @@ from typing import Any
 
 from fractalpus._paths import load_plugin_script
 from fractalpus.routing._model_slugs import MODEL_SLUG_JEV_1_16_0
+from fractalpus.routing.s2_arbitrage_verifier import verify_s2_arbitrage_decision
 from fractalpus.routing.subscription_arbitrage import (
     OPENROUTER_FLOOR_MODEL_ID,
     OPENROUTER_PROVIDER_SORT,
@@ -799,6 +800,22 @@ class S2FloorArbitrageActivator:
             return {
                 "routed": False,
                 "decision": decision.to_dict(),
+                "recommended_concurrency": concurrency,
+                "verification_tier": "unit_verified",
+            }
+
+        arbitrage_verification = verify_s2_arbitrage_decision(
+            model_slug=decision.model_slug,
+            workload=decision.workload,
+            cost_usd=float(estimated_unit_cost_usd),
+            fallback_healthy=self.governor.cooldown_remaining_seconds() == 0.0,
+            repo_root=self.repo_root,
+        )
+        if arbitrage_verification.banned_model:
+            return {
+                "routed": False,
+                "decision": decision.to_dict(),
+                "arbitrage_verification": arbitrage_verification.to_dict(),
                 "recommended_concurrency": concurrency,
                 "verification_tier": "unit_verified",
             }

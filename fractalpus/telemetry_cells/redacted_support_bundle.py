@@ -300,6 +300,7 @@ def build_redacted_support_bundle(
     redactor: Callable[[str], EgressRedactionResult] | None = None,
     create_zip: bool = False,
     archive_path: str | Path | None = None,
+    retention_policy: RetentionPolicy | None = None,
 ) -> SupportBundleResult:
     """Build a fail-closed redacted support bundle with a SHA-384 manifest.
 
@@ -375,6 +376,14 @@ def build_redacted_support_bundle(
     for rel_name, encoded, _entry in prepared_entries:
         target_path = _ensure_within_dir(out_dir, rel_name)
         atomic_write_bytes(target_path, encoded)
+
+    if retention_policy is not None:
+        retention_receipt = enforce_telemetry_retention_and_redaction(
+            [out_dir],
+            policy=retention_policy,
+            redactor=active_redactor,
+        )
+        redacted_metadata["retention_receipt"] = retention_receipt.to_dict()
 
     entries_tuple = tuple(item[2] for item in prepared_entries)
     total_bytes = sum(entry.size_bytes for entry in entries_tuple)
@@ -525,12 +534,25 @@ def verify_support_bundle_manifest(
     return (len(errors) == 0), errors
 
 
+from fractalpus.telemetry_cells.retention_redaction_enforcer import (
+    RetentionComplianceReceipt,
+    RetentionLeakError,
+    RetentionPolicy,
+    WorkspaceRetentionReport,
+    enforce_telemetry_retention_and_redaction,
+)
+
 __all__ = [
     "MANIFEST_FILENAME",
+    "RetentionComplianceReceipt",
+    "RetentionLeakError",
+    "RetentionPolicy",
     "SupportBundleEntry",
     "SupportBundleLeakError",
     "SupportBundleResult",
+    "WorkspaceRetentionReport",
     "build_redacted_support_bundle",
+    "enforce_telemetry_retention_and_redaction",
     "scan_bundle_text_for_leaks",
     "verify_support_bundle_manifest",
 ]

@@ -45,7 +45,7 @@ def run_depot_3gear_hooks(
     """Evaluate configured 3-Gear ``depot://`` SmartScript hooks in offline-safe mode.
 
     Runs only deterministic ``S0`` checks locally and emits honest ``S1``/``S2``
-    dispatch descriptors without fabricating local Jev or DeepSeek executions.
+    dispatch descriptors without fabricating hosted Jev or DeepSeek executions.
     """
     selected_uris = set(uris) if uris is not None else {h["uri"] for h in DEPOT_3GEAR_HOOKS}
     results: list[dict[str, Any]] = []

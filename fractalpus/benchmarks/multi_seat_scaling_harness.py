@@ -707,6 +707,62 @@ def run_multi_seat_scaling_harness(
     )
 
 
+def run_world_fabric_scaling_benchmark(
+    *,
+    seat_tiers: Sequence[int] = DEFAULT_CONCURRENCY_TIERS,
+    tiles_per_round: int = 4,
+    verification_tier: str = "unit_verified",
+    require_live: bool = False,
+    hosted_jev_latency_ms: float = 220.0,
+    hosted_jev_cost_usd: float = 0.0025,
+    harness_id: str = "world_fabric_multi_seat_scaling",
+    metadata: Mapping[str, Any] | None = None,
+) -> MultiSeatScalingReport:
+    """Run the World-State Fabric E2E benchmark through ``run_multi_seat_scaling_harness``."""
+    from fractalpus.benchmarks.world_fabric_e2e_benchmark import (
+        run_world_fabric_e2e_tier,
+    )
+
+    tier_results: dict[int, dict[str, Any]] = {}
+
+    def _runner(seat_count: int) -> Mapping[str, Any]:
+        tier = run_world_fabric_e2e_tier(
+            seat_count,
+            tiles_per_round=tiles_per_round,
+            verification_tier=verification_tier,
+            hosted_jev_latency_ms=hosted_jev_latency_ms,
+            hosted_jev_cost_usd=hosted_jev_cost_usd,
+        )
+        tier_results[seat_count] = tier.to_dict()
+        return tier.to_harness_result()
+
+    merged_meta = dict(metadata) if metadata is not None else {}
+    report = run_multi_seat_scaling_harness(
+        _runner,
+        seat_tiers=seat_tiers,
+        harness_id=harness_id,
+        verification_tier=verification_tier,
+        require_live=require_live,
+        metadata=merged_meta,
+    )
+    report_meta = dict(report.metadata)
+    report_meta["world_fabric_receipt"] = {
+        "schema_version": SCHEMA_VERSION,
+        "tiles_per_round": tiles_per_round,
+        "hosted_jev_latency_ms": hosted_jev_latency_ms,
+        "hosted_jev_cost_usd": hosted_jev_cost_usd,
+        "tiers": [tier_results[s] for s in sorted(tier_results)],
+    }
+    return evaluate_multi_seat_scaling(
+        report.tiers,
+        harness_id=report.harness_id,
+        verification_tier=report.verification_tier,
+        require_live=require_live,
+        stage_b_paused=report.stage_b_paused,
+        metadata=report_meta,
+    )
+
+
 __all__ = [
     "DEFAULT_CONCURRENCY_TIERS",
     "SCHEMA_VERSION",
@@ -722,4 +778,5 @@ __all__ = [
     "evaluate_multi_seat_scaling",
     "evaluate_multi_seat_scaling_report",
     "run_multi_seat_scaling_harness",
+    "run_world_fabric_scaling_benchmark",
 ]

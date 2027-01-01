@@ -22,7 +22,7 @@ priv struct SealDriftVerdict {
     pub reason_codes: Vec<str>
 }
 
-priv fn vec_has_str(items: &Vec<str>, target: str) -> bool {
+priv fn vec_has_str(items: Vec<str>, target: str) -> bool {
     let i: u64 = 0u64
     let n = items.len()
     while i < n {
@@ -66,7 +66,7 @@ pub fn evaluate_seal_drift(inp: SealDriftInput) -> SealDriftVerdict {
     let i: u64 = 0u64
     let obs_len = inp.observed_files.len()
     while i < obs_len && !expanded {
-        if !vec_has_str(&inp.expected_files, inp.observed_files[i]) {
+        if !vec_has_str(inp.expected_files, inp.observed_files[i]) {
             expanded = true
         }
         i = i + 1u64
@@ -79,7 +79,7 @@ pub fn evaluate_seal_drift(inp: SealDriftInput) -> SealDriftVerdict {
     let j: u64 = 0u64
     let exp_len = inp.expected_files.len()
     while j < exp_len && !removed {
-        if !vec_has_str(&inp.observed_files, inp.expected_files[j]) {
+        if !vec_has_str(inp.observed_files, inp.expected_files[j]) {
             removed = true
         }
         j = j + 1u64

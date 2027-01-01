@@ -18,7 +18,9 @@ __all__ = [
     "ChaosProbe",
     "ChaosSuiteReport",
     "ImmuneShieldReport",
+    "MultiShiftSoakReport",
     "ProbeResult",
+    "ShiftSoakEvent",
     "compute_receipt_sha256",
     "discover_redteam_probes",
     "get_registered_probe",
@@ -26,9 +28,10 @@ __all__ = [
     "register_probe",
     "run_agentdojo_immune_shield",
     "run_chaos_gauntlet",
+    "run_multi_shift_soak",
     "verify_immune_shield_report",
-    "verify_report_chain",
     "verify_receipt_sha256",
+    "verify_report_chain",
 ]
 
 _LAZY_RUNNER_EXPORTS = {
@@ -47,6 +50,13 @@ _LAZY_SHIELD_EXPORTS = {
 }
 
 
+_LAZY_SOAK_EXPORTS = {
+    "MultiShiftSoakReport",
+    "ShiftSoakEvent",
+    "run_multi_shift_soak",
+}
+
+
 def __getattr__(name: str) -> Any:
     if name in _LAZY_RUNNER_EXPORTS:
         from . import gauntlet_runner
@@ -56,6 +66,10 @@ def __getattr__(name: str) -> Any:
         from . import agentdojo_shield
 
         return getattr(agentdojo_shield, name)
+    if name in _LAZY_SOAK_EXPORTS:
+        from . import multi_shift_soak_harness
+
+        return getattr(multi_shift_soak_harness, name)
     if name in {"BusChaosSuite", "ChaosSuiteReport", "verify_report_chain"}:
         from . import live_bus_fault_suite
 
@@ -73,7 +87,10 @@ def _record_decision(
     crashed: bool = False,
 ) -> None:
     """Only a verified decision may advance from pending to an accepted outcome."""
-    from fractalpus.effective_work import DECISION_CONTRACT_SCHEMA, DECISION_EFFECT_SCHEMA
+    from fractalpus.effective_work import (
+        DECISION_CONTRACT_SCHEMA,
+        DECISION_EFFECT_SCHEMA,
+    )
     from fractalpus.octopus_ledger.emitter import record_organ_activation
 
     # Let the canonical emitter validate all four gates and append the pair atomically.

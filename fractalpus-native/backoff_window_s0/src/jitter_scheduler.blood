@@ -35,9 +35,9 @@ pub struct JitterScheduleResponse {
 }
 
 priv fn splitmix64_next(state: u64) -> u64 {
-    let z = state + 0x9E3779B97F4A7C15u64
-    let a = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
-    let b = (a ^ (a >> 27u64)) * 0x94D049BB133111EBu64
+    let z = state.wrapping_add(0x9E3779B97F4A7C15u64)
+    let a = (z ^ (z >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let b = (a ^ (a >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
     b ^ (b >> 31u64)
 }
 
@@ -272,7 +272,7 @@ pub fn schedule_jitter_backoff(req: JitterScheduleRequest) -> JitterScheduleResp
         raw_backoff_ms = req.base_delay_ms * max_f64(0.0, latency_factor * pressure_mult - 1.0)
     }
 
-    let jitter_unit = prng_unit_f64(req.seed ^ (req.consecutive_failures * 0x9E3779B97F4A7C15u64))
+    let jitter_unit = prng_unit_f64(req.seed ^ req.consecutive_failures.wrapping_mul(0x9E3779B97F4A7C15u64))
     let jitter_ratio = 0.5 + 0.5 * jitter_unit
     let jittered_delay_ms = raw_backoff_ms * jitter_ratio
 

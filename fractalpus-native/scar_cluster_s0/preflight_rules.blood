@@ -1,0 +1,65 @@
+namespace scar_cluster_s0
+
+@derive(std.Json)
+pub struct PreflightRule {
+    pub rule_id: str = ""
+    pub signature: str = ""
+    pub pattern: str = ""
+    pub reason: str = ""
+    pub expiry_utc: str = ""
+    pub created_at_utc: str = ""
+    pub severity: str = "high"
+    pub hit_count: u64 = 0
+    pub false_positives: u64 = 0
+}
+
+@derive(std.Json)
+pub struct PreflightRuleTable {
+    pub schema_version: str = "1.0"
+    pub engine: str = "scar_cluster_s0"
+    pub generated_at_utc: str = ""
+    pub min_cluster_hits: u64 = 3
+    pub clean_corpus_size: u64 = 0
+    pub rules: Vec<PreflightRule>
+}
+
+@derive(std.Json)
+pub struct PreflightEvalResult {
+    pub blocked: bool = false
+    pub matched_rule_id: str = ""
+    pub reason: str = ""
+}
+
+pub fn is_rule_active(rule: PreflightRule, now_utc: str) -> bool {
+    if (rule.pattern.is_empty()) {
+        return false
+    }
+    if (rule.expiry_utc.is_empty() || now_utc.is_empty()) {
+        return true
+    }
+    rule.expiry_utc > now_utc
+}
+
+pub fn match_rule_pattern(rule: PreflightRule, command: str) -> bool {
+    if (rule.pattern.is_empty() || command.is_empty()) {
+        return false
+    }
+    command.contains(rule.pattern)
+}
+
+pub fn evaluate_command(table: PreflightRuleTable, command: str, now_utc: str) -> PreflightEvalResult {
+    for rule in table.rules {
+        if (is_rule_active(rule.clone(), now_utc.clone()) && match_rule_pattern(rule.clone(), command.clone())) {
+            return PreflightEvalResult {
+                blocked: true
+                matched_rule_id: rule.rule_id.clone()
+                reason: rule.reason.clone()
+            }
+        }
+    }
+    PreflightEvalResult {
+        blocked: false
+        matched_rule_id: ""
+        reason: ""
+    }
+}

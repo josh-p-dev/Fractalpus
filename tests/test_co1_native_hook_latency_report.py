@@ -13,6 +13,7 @@ from fractalpus.benchmarks.native_hook_latency_report import (
     main,
     render_foom_receipt_markdown,
     run_native_hook_latency_report,
+    sha256_file,
     update_foom_receipt_file,
 )
 
@@ -47,7 +48,7 @@ def test_report_contains_required_fields_and_honesty_tiers() -> None:
         assert len(report["results"]) == 1
         row = report["results"][0]
         assert row["binary_sha256"] is not None
-        assert len(row["binary_sha256"]) == 64
+        assert row["binary_sha256"] == sha256_file(sys.executable)
         for key in ("min_ms", "p50_ms", "p95_ms", "p99_ms", "max_ms"):
             assert key in row["cold"]
             assert key in row["warm"]
@@ -134,3 +135,37 @@ def test_cli_main_writes_json_and_markdown(tmp_path: Path) -> None:
     md_text = out_md.read_text(encoding="utf-8")
     assert MARKER_START in md_text
     assert "## Native Hook Latency Report (#8346)" in md_text
+
+
+def test_cli_command_cell_wires_bench_hook_latency(tmp_path: Path) -> None:
+    from fractalpus.commands import get_command_spec
+
+    spec = get_command_spec("bench-hook-latency")
+    assert spec is not None
+    assert spec.name == "bench-hook-latency"
+    assert spec.dispatch is not None
+
+    out_json = tmp_path / "cell_latency.json"
+    out_md = tmp_path / "CELL_RECEIPT.md"
+    out_md.write_text("# Cell Receipt\n\n## Reproduce\n\nsteps\n", encoding="utf-8")
+
+    rc = spec.dispatch(
+        [
+            "--output-json",
+            str(out_json),
+            "--update-markdown",
+            str(out_md),
+            "--honesty-tier",
+            "unit_verified",
+            "--cold-iterations",
+            "1",
+            "--warm-iterations",
+            "1",
+            "--no-fail-on-regression",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["generated_by"] == "fractalpus.benchmarks.native_hook_latency_report"
+    assert payload["honesty_tier"] == "unit_verified"
+    assert MARKER_START in out_md.read_text(encoding="utf-8")

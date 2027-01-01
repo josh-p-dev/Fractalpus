@@ -28,6 +28,10 @@ import uuid
 
 from fractalpus.federation_consent import DEFAULT_FEDERATION_DIR_REL
 from fractalpus.octopus_ledger.emitter import record_organ_activation
+from fractalpus.security.github_airlock_gate import (
+    AirlockBlockedError,
+    check_github_egress_airlock,
+)
 from fractalpus.smartscripts.dag import (
     PLAN_SCHEMA_VERSION,
     DagValidationError,
@@ -1445,9 +1449,43 @@ def export_genius_capsule(
         )
 
     sha256_hex = match.group(1)
+    payload_bytes = canonical_json_bytes(parsed.to_dict())
+
+    # Fail-closed GitHub egress airlock check STRICTLY BEFORE touching federation_dir.
+    try:
+        check_github_egress_airlock(
+            payload_bytes.decode("utf-8"),
+            field_name="genius_capsule",
+            repo_visibility="public",
+            source="",
+            fail_closed=True,
+        )
+    except AirlockBlockedError as exc:
+        hits = exc.receipt.get("hits") or []
+        rule_codes = tuple(
+            sorted(
+                {
+                    f"{h.get('category', 'airlock')}:{h.get('rule_id', 'blocked')}"
+                    for h in hits
+                    if isinstance(h, Mapping)
+                }
+            )
+        ) or ("airlock_blocked",)
+        return TabletExportReceipt(
+            status="REJECTED",
+            reason=f"airlock_blocked:{','.join(rule_codes)}",
+            tablet_id=tablet_id,
+            capsule_id=parsed.capsule_id,
+            domain_pack=parsed.domain_pack,
+            consent_state=record.consent_state,
+            bytes_written=0,
+            violations=rule_codes,
+            provenance=canonical_prov,
+            latency_ms=_elapsed_ms(t0),
+        )
+
     fed_dir = _resolve_federation_dir(federation_dir)
     dest = fed_dir / DEFAULT_GENIUS_CAPSULES_SUBDIR / f"{sha256_hex}.json"
-    payload_bytes = canonical_json_bytes(parsed.to_dict())
     _atomic_write_bytes(dest, payload_bytes)
     bytes_written = len(payload_bytes)
     elapsed = _elapsed_ms(t0)

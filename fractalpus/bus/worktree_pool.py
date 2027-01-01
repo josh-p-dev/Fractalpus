@@ -16,6 +16,11 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.bus import register_bus_command
+from fractalpus.bus.speculative_worktree_prewarmer import (
+    PREWARM_REGISTRY_FILENAME,
+    claim_prewarmed_slot,
+    evict_stale_prewarmed_slots,
+)
 from fractalpus.bus_io import file_lock
 from fractalpus.infra.card_hints import (
     CARD_HINTS_PATH_ENV,
@@ -689,6 +694,58 @@ def provision_ephemeral_worktree(
         or any(plan.get(key) != value for key, value in expected.items())
     ):
         raise ValueError("Worktree or cache destinations do not match this worker's pool")
+    claimed: dict[str, Any] | None = None
+    if run_cmd is None:
+        try:
+            claimed = claim_prewarmed_slot(
+                resolved_root,
+                branch=branch,
+                target_slot=slot,
+                base_ref=base_ref,
+                ops_dir=ops_dir,
+            )
+        except (OSError, ValueError, RuntimeError, TypeError):
+            claimed = None
+
+    if claimed is not None:
+        wt_path = Path(claimed["worktree_path"])
+        entry = register_pool_worktree(
+            resolved_root,
+            slot=slot,
+            conversation_id=conversation_id,
+            pool_base=base,
+            worktree_path=wt_path,
+            branch=branch,
+            volume=str(plan.get("selected_volume") or ""),
+            cargo_target_dir=str(plan.get("shared_cargo_target_dir") or ""),
+            blood_cache_dir=str(plan.get("blood_cache_dir") or ""),
+            blood_db_path=str(plan.get("blood_db_path") or ""),
+            blood_used=False,
+            ops_dir=ops_dir,
+        )
+        shift_card_bound = False
+        if shift_card_path is not None and str(shift_card_path).strip():
+            bind_shift_card_worktree(
+                shift_card_path,
+                worktree_path=wt_path,
+                branch=branch,
+                conversation_id=conversation_id,
+            )
+            shift_card_bound = True
+        return {
+            "ok": True,
+            "plan": plan,
+            "entry": entry,
+            "worktree_path": str(wt_path),
+            "branch": str(branch),
+            "prewarmed": True,
+            "shift_card_bound": shift_card_bound,
+            "cargo_env": build_shared_cargo_env(resolved_root, base_env=env, pool_plan=plan),
+            "shared_cargo_target_dir": str(
+                resolve_shared_cargo_target_dir(resolved_root, env=env, pool_plan=plan)
+            ),
+        }
+
     wt_path = Path(expected["worktree_path"])
     for target in (wt_path, Path(expected["blood_db_path"])):
         if os.path.lexists(target):
@@ -887,6 +944,17 @@ def cleanup_retired_lanes(
 
             if removed_worktrees and not dry_run:
                 atomic_write_json(reg_path, registry)
+
+    if not dry_run and (_resolve_ops_dir(resolved_root, ops_dir) / PREWARM_REGISTRY_FILENAME).is_file():
+        try:
+            evict_stale_prewarmed_slots(
+                resolved_root,
+                ops_dir=ops_dir,
+                dry_run=False,
+                run_cmd=run_cmd,
+            )
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            errors.append({"action": "evict_stale_prewarmed_slots", "error": str(exc)})
 
     pruned = bool(removed_worktrees) and not dry_run
     if record_telemetry and (removed_worktrees or blood_cache_pruned):

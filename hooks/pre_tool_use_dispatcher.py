@@ -1448,15 +1448,6 @@ def _run_composition_reflex_pre_tool_use(
     return None
 
 
-def _run_skills_mesh_pre_tool_use(
-    payload: dict[str, Any],
-    event: Any | None = None,
-) -> str:
-    """Removed skills_mesh dispatch (returns empty string)."""
-    del payload, event
-    return ""
-
-
 def _run_pre_tool_use_cells(
     payload: dict[str, Any],
     event: Any,
@@ -1600,9 +1591,6 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
                 comp_res = _run_composition_reflex_pre_tool_use(payload, event)
                 if comp_res is not None:
                     _merge_advisory_into_response(native_resp, comp_res, event=event)
-                sm_ctx = _run_skills_mesh_pre_tool_use(payload, event=event)
-                if sm_ctx:
-                    _merge_advisory_into_response(native_resp, {"additionalContext": sm_ctx}, event=event)
                 if (
                     _harness_preserves_tool_context(event.harness, env)
                     and not _response_has_inbox_marker(native_resp)
@@ -1726,11 +1714,6 @@ def dispatch_pre_tool_use(payload: dict[str, Any], *, allow_native: bool = True)
     comp_res = _run_composition_reflex_pre_tool_use(payload, event)
     if comp_res is not None:
         _collect_advisories(comp_res, additional_contexts, system_messages, extras)
-
-    # 4.5 Skills Reflex Mesh autonomic dispatch (fail-open, <5ms fast-path skip when unindexed)
-    sm_ctx = _run_skills_mesh_pre_tool_use(payload, event=event)
-    if sm_ctx and sm_ctx not in additional_contexts:
-        additional_contexts.append(sm_ctx)
 
     # 5. Durable file-inbox mid-session URGENT/HIGH drain (Codex/Claude ONLY;
     # on Antigravity, strict protojson PreToolUseHookResult strips additionalContext,

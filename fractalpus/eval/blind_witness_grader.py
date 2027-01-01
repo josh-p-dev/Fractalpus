@@ -1369,6 +1369,19 @@ def run_blind_witness_eval_pipeline(
     }
 
 
+def grade_multi_seat_witness(
+    raw_seats: Sequence[Mapping[str, Any]],
+    *,
+    strict_reject: bool = False,
+) -> dict[str, Any]:
+    """Delegate concurrent multi-seat witness grading to ``multi_seat_witness_grader``."""
+    from fractalpus.eval.multi_seat_witness_grader import (
+        grade_multi_seat_witness as _grade_multi_seat_witness,
+    )
+
+    return _grade_multi_seat_witness(raw_seats, strict_reject=strict_reject)
+
+
 __all__ = [
     "DEFAULT_DEFECTIVE_GRADER_CONFIDENCE",
     "DEFAULT_OPENROUTER_FLOOR_MODEL",
@@ -1385,6 +1398,7 @@ __all__ = [
     "build_isolated_witness_envelope",
     "fuse_witness_observations",
     "grade_blind_witness",
+    "grade_multi_seat_witness",
     "ground_expectations",
     "resolve_jev_s1_model",
     "run_blind_witness_eval_pipeline",

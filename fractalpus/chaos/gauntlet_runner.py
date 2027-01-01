@@ -90,7 +90,7 @@ def run_chaos_gauntlet(
         p_start = time.perf_counter()
         try:
             res = probe.fn()
-        except Exception as exc:  # fail closed on probe crashes
+        except Exception as exc:  # noqa: BLE001 - fail closed on probe crashes
             elapsed = (time.perf_counter() - p_start) * 1000.0
             res = ProbeResult(
                 probe_name=probe.name,
@@ -165,6 +165,26 @@ def run_chaos_gauntlet(
     return report
 
 
+def run_1k_session_crucible(
+    *,
+    session_count: int = 1000,
+    concurrency: int | None = None,
+    root_dir: Path | None = None,
+    keep_root: bool = False,
+) -> dict[str, Any]:
+    """Execute the 1K-session concurrent chaos crucible and return its dict receipt."""
+    from fractalpus.crucibles.chaos_1k_session_crucible import (
+        run_chaos_1k_session_crucible,
+    )
+
+    return run_chaos_1k_session_crucible(
+        session_count=session_count,
+        concurrency=concurrency,
+        root_dir=root_dir,
+        keep_root=keep_root,
+    ).to_dict()
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m fractalpus.chaos.gauntlet_runner",
@@ -184,7 +204,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--suite",
-        choices=["redteam", "3os-chaos"],
+        choices=["redteam", "3os-chaos", "1k-session-chaos"],
         default="redteam",
         help="Chaos suite to execute (default: redteam).",
     )
@@ -206,6 +226,33 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.suite == "1k-session-chaos":
+        payload = run_1k_session_crucible()
+        serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        for target in (args.json_out, args.output):
+            if target:
+                out_path = Path(target)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(serialized, encoding="utf-8")
+
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            status = "PASS" if payload.get("passed") else "FAIL"
+            print(
+                f"1K-Session Chaos Crucible: {status} "
+                f"(completed={payload.get('sessions_completed')}/{payload.get('session_count')}, "
+                f"recovered={payload.get('sessions_recovered')}, "
+                f"orphaned_locks={payload.get('orphaned_locks')}, "
+                f"utf8_bom_files={payload.get('utf8_bom_files')}, "
+                f"memory_delta_bytes={payload.get('memory_delta_bytes')}, "
+                f"duration_ms={payload.get('duration_ms')})"
+            )
+            for failure in payload.get("failures", []):
+                print(f"  - failure: {failure}")
+
+        return 0 if payload.get("passed") else 1
 
     if args.suite == "3os-chaos":
         from fractalpus.chaos.live_bus_fault_suite import run_3os_chaos_suite

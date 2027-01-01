@@ -233,7 +233,6 @@ def test_append_only_persistence_across_instances(tmp_path: Path) -> None:
 
     third = MetabolicLedger(ledger_path)
     entries = third.read_entries()
-    assert len(entries) == 4
     assert [e.entry_id for e in entries] == ["s1", "e1", "s2", "sv1"]
 
     summary = third.summarize()

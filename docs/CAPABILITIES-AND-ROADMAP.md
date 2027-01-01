@@ -1,15 +1,15 @@
-# Fractalpus Capabilities & Roadmap (v5.21.66)
+# Fractalpus Capabilities & Roadmap (v5.21.67)
 
-> **Single Source of Truth** for what is **Live Today in v5.21.66** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
+> **Single Source of Truth** for what is **Live Today in v5.21.67** versus what is **Planned on the Roadmap**. Deterministically synced via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
 ---
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live Today (v5.21.66)
+## Live Today (v5.21.67)
 
 | Capability | What It Does & Why It's Powerful | Just Tell Your Agent... | Exact Command |
 | :--- | :--- | :--- | :--- |
-| **Unified `99`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI (`NativeParetoOracle`), octopus brain, and MCP — SHA-256 3-OS release binaries with fail-closed Python fallback (`LIVE_VERIFIED` dual-mode cutover). | *"Check native Blood cutover status or run the Pareto oracle gate."* | `fractalpus native-cutover status` |
+| **Unified `100`-Crate Native Blood Core (`fractalpus-native/`)** | Dual-mode native Blood (`v0.0.23`, typed `needs`/`fails` effects) across hooks, bus/comms, SmartScripts JIT, architect AST scanner, bi-temporal memory, quality gates, wire mesh, board/leases, oracle RSI (`NativeParetoOracle`), octopus brain, and MCP — SHA-256 3-OS release binaries with fail-closed Python fallback (`LIVE_VERIFIED` dual-mode cutover). | *"Check native Blood cutover status or run the Pareto oracle gate."* | `fractalpus native-cutover status` |
 | **3-Layer Anti-Brick Shield** | Pure-stdlib Bucket-A hook law, `python -I -S -B` hook isolation canary (`fractalpus/hook_isolation_canary.py`), atomic A/B plugin staging with auto-rollback, and out-of-band watchdog (`fractalpus/autopilot/daemon_supervisor.py`) (`UNIT_VERIFIED` / `LIVE_VERIFIED` canary). | *"Run hook isolation diagnostics and verify plugin staging safety."* | `python -B -m fractalpus.hook_isolation_canary --plugin-root . --strict --json` |
 | **Living MCP Server, C5 Arrival Tablets & Day-0 Awakening** | Zero-dep local MCP stdio server (`roots/list` workspace auto-resolution, unified Octopus tool surface), `<3s` `init --auto` stack profiling, C5 Arrival Tablets, and universal `.ops/capability_ledger.jsonl` telemetry (`LIVE_VERIFIED`). | *"Start the Living MCP server, profile this repo, or inspect arrival tablets."* | `fractalpus mcp serve` / `fractalpus init --auto` |
 | **Sharded CoS Pool & Dual-Engine Cross-Harness Verification** | Sharded multi-LLM Chief-of-Staff pool (`fractalpus ship-sharded`) with atomic PR leases plus strictly opt-in cross-harness peer review (`codex` / `gemini-helium-low`; disabled by default — never blocks users without Codex) and Honesty-Ladder receipts (`LIVE_VERIFIED` opt-in). | *"Inspect sharded CoS pool leases or run opt-in cross-harness verification."* | `fractalpus ship-sharded status` / `fractalpus peer-review run --scope pr` |
@@ -33,7 +33,7 @@
 
 ## Planned Roadmap
 
-Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v5.21.66` capabilities:
+Items below are tracked in [ROADMAP.md](./ROADMAP.md) and open GitHub milestones — they are **not** yet shipped as default-on `v5.21.67` capabilities:
 
 - **`v5.x / Future` — Downstream-Validated Unlocks & Consent-Gated Federation**: Hardware/Build Resource Leases (`gpu-render` / compiler locks), Non-Intrusive Child Milestones, Multimodal Visual/Audio QA Gates, Typed Cross-Lane Schema Contracts, and Consent-Gated Domain-Pack Federated Tablets / multi-repo federation.
 
@@ -44,7 +44,7 @@ For full milestone details, Mermaid roadmap graph, and architectural invariants,
 
 ## Ground-Truth Runtime Defaults (`fractalpus.config.json`)
 
-Runtime defaults live in [`fractalpus.config.json`](../fractalpus.config.json) (release wheel: `releases/download/v5.21.66/fractalpus-5.21.66-py3-none-any.whl`; latest: `https://github.com/josh-p-dev/Fractalpus/releases/latest`):
+Runtime defaults live in [`fractalpus.config.json`](../fractalpus.config.json) (release wheel: `releases/download/v5.21.67/fractalpus-5.21.67-py3-none-any.whl`; latest: `https://github.com/josh-p-dev/Fractalpus/releases/latest`):
 
 - **Sniper Fast-Path Threshold:** `topology.sniper_max_files: 20`.
 - **Live Model Defaults (`fractalpus.config.json`):** `l0`: `gemini-4-neon-xhigh`, `l1`: `gemini-helium-high`, `l2`: `gemini-helium-medium`, `l3`: `gemini-helium-medium`, `l3_subagent` / `worker` / `subagent`: `gemini-helium-low`, `peer_sniper`: `gpt-6.3-astra` (disabled by default; opt-in only).

@@ -1,7 +1,7 @@
 {
   "name": "fractalpus",
   "displayName": "Fractalpus Org OS",
-  "version": "5.21.66",
+  "version": "5.21.67",
   "description": "The Antigravity plugin that turns one chat into a parallel engineering team — isolated git worktrees, smart model gearing, lossless shift handoffs, honest verification, and optional Ghost Hands desktop/browser automation.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

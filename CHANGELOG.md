@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.67] - 2027-01-01
+
+**Pure-Blood `pqc_sha384_s0`, Heartbeat Quorum, 10K-Tenant Fuzz Crucible & Wave-10/11/12 Release** (**24/24 consecutive published green micro-releases!**) shipping **23 merged commits** since `v5.21.66`, completing **7 full Epics**: **`EV #8851`**, **`EX #8864` (Pure-Blood `pqc_sha384_s0`)**, **`EY #8868`**, **`EZ #8879`**, **`FA #8880`**, **`FB #8899`**, and **`FC #8900`**, plus **`FE-2 #8932`** & **`FE-3 #8930`**!
+
+### Added — Pure-Blood `pqc_sha384_s0` & Native Hot-Swap (`EX #8864` 3/3)
+- **`EX-1` Pure-Blood `pqc_sha384_s0` (`#8865`, `#8907`):** Native Blood SHA-384/SHA-256 verifier crate wired into `fractalpus-native` CLI.
+- **`EX-2` & `EX-3` Benchmark Crucible & SHA-384 Hot-Swap (`#8866` `#8888`, `#8867` `#8891`):** Native-vs-Python benchmark & parity crucible and atomic SHA-384 binary hot-swap & rollback guard.
+
+### Added & Refactored — Security (`EV`), Crucibles (`EY`), Budget/Routing (`EZ`), SmartScripts (`FA`), Autopilot (`FB`), Memory (`FC`) & HUD/Telemetry (`FE`)
+- **`EV` Offline PQC/SLSA/SBOM Verifier, Hook Sandbox & SPDX Gate (`#8853` `#8876`, `#8856` `#8889`, `#8857` `#8878`):** Offline PQC + SLSA L3 + CycloneDX 1.5 attestation verifier, cross-OS hook sandbox policy enforcer, and dependency drift & SPDX license compliance gate (**Epic `EV #8851` 3/3**).
+- **`EY` 10K-Tenant Isolation, Release Certifier & Concurrency Governor (`#8872` `#8893`, `#8873` `#8887`, `#8874` `#8890`):** 10K-tenant isolation & Bucket-A privacy-wall fuzz crucible, release-to-upgrade certification crucible, and cross-OS resource-adaptive concurrency governor (**Epic `EY #8868` 3/3**).
+- **`EZ` Decimal Cost Rollup, Pareto Gear Frontier & Runaway Breaker (`#8881` `#8895`, `#8883` `#8897`, `#8885` `#8896`):** Cross-workspace exact-Decimal cost rollup, Pareto gear cost-frontier calibrator, and runaway-loop circuit breaker (**Epic `EZ #8879` 3/3**).
+- **`FA` Pipeline Dry-Run Validator, Effectiveness Drift & Strangler-Fig (`#8882` `#8894`, `#8884` `#8892`, `#8886` `#8898`):** Pipeline graph validator & dry-run simulator, cross-workspace effectiveness drift monitor, and pure-helper extraction from `compat_shim` & `auto_composer` (**Epic `FA #8880` 3/3**).
+- **`FB` Heartbeat Quorum, Lock Telemetry & Degraded-Organ Self-Healer (`#8901` `#8909`, `#8903` `#8911`, `#8905` `#8908`):** Heartbeat quorum & split-brain prevention guard, lock contention telemetry with atomic JSONL compactor, and degraded-organ self-triage & safe recovery playbook runner (**Epic `FB #8899` 3/3**).
+- **`FC` Prior-Art Deduplicator, TTL Enforcer & Strangler-Fig (`#8902` `#8910`, `#8904` `#8912`, `#8906` `#8921`):** Semantic prior-art & graveyard recall deduplicator, cross-shift Reason+Expiry TTL enforcer, and replay/harvester pure-helper extraction (**Epic `FC #8900` 3/3**).
+- **`FE-2` & `FE-3` (`#8919` `#8932`, `#8920` `#8930`):** Fleet regression detector and Goose 1M-user scale readiness scorecard.
+
 ## [5.21.66] - 2027-01-01
 
 **Wave-9/10 Pure-Blood S0 Native Indexing/Census, Canary Rings, PQC Standing Authority & Strangler-Fig Release** (**23/23 consecutive published green micro-releases!**) shipping **16 merged commits** since `v5.21.65`, completing **6 full Epics**: **`EK #8781` (Pure-Blood `ledger_indexer_s0` + `census_scanner_s0`)**, **`ER #8826` (3/3)**, **`ES #8827` (3/3)**, **`EQ #8811` (3/3)**, **`EU #8846` (3/3)**, and **`EW #8852` (3/3)**, plus **`ET-2 #8860`** & **`ET-3 #8863`**!

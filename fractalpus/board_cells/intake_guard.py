@@ -254,12 +254,15 @@ def guard_outgoing_payload(
     body: str = "",
     action: str = "comment",
     block_on_violation: bool = True,
+    repo_visibility: str = "unknown",
+    source: str = "",
 ) -> IntakeScrubResult:
     """Fail-closed Gear 0 interceptor for outgoing GitHub issue mutations.
 
     When ``block_on_violation`` is True (the default), any detected secret,
     home-directory path/username, or private-vault path raises
-    ``IntakeGuardError`` listing only rule category names (zero leaked values).
+    ``IntakeGuardError`` listing only rule category names (zero leaked values),
+    followed by the fail-closed ``github_airlock_gate`` check.
     """
     if not isinstance(action, str) or not action.strip():
         raise ValueError("action must be a non-empty string")
@@ -272,6 +275,14 @@ def guard_outgoing_payload(
             violations=result.redactions,
             action=action,
             gear_used=result.gear_used,
+        )
+    if block_on_violation:
+        from fractalpus.security.github_airlock_gate import enforce_github_airlock
+
+        enforce_github_airlock(
+            {"title": title, "body": body},
+            repo_visibility=repo_visibility,
+            source=source,
         )
     if action == "create" and not result.title.strip():
         raise IntakeGuardError(

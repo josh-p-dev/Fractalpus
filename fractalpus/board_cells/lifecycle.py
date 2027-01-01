@@ -17,6 +17,11 @@ from .intake_guard import (
     check_duplicate_before_create,
     guard_outgoing_payload,
 )
+from .spec_quality_guard import (
+    enrich_issue_spec_s2,
+    evaluate_living_memory_s0,
+    evaluate_spec_quality_jev,
+)
 from .subissues import _get_issue_node, link_subissue
 
 try:
@@ -165,13 +170,46 @@ def cmd_create(args: argparse.Namespace) -> int:
     scrubbed = _guard_payload(title=title, body=body, action="create", block_on_violation=True)
     title, body = scrubbed.title, scrubbed.body
     labels = [part.strip() for lb in (args.label or []) for part in lb.split(",") if part.strip()]
+    is_hotfix = bool(getattr(args, "hotfix", False))
+    hotfix_reason = str(getattr(args, "reason", "") or "").strip()
+    auto_enrich = bool(getattr(args, "auto_enrich", False))
+    spec_quality_receipt: dict[str, Any] | None = None
+    if is_hotfix:
+        if not hotfix_reason:
+            raise ValueError("--hotfix requires a non-empty --reason for auditability.")
+        if "needs:post-incident-enrichment" not in labels:
+            labels.append("needs:post-incident-enrichment")
+        spec_quality_receipt = {
+            "passed": True,
+            "hotfix": True,
+            "reason": hotfix_reason,
+            "label_added": "needs:post-incident-enrichment",
+            "gear_used": "hotfix_escape_valve",
+        }
+    elif auto_enrich:
+        enriched = enrich_issue_spec_s2(title, body, repo_root=pathlib.Path.cwd(), labels=labels)
+        body = enriched["body"]
+        spec_quality_receipt = enriched
+    elif getattr(args, "enforce_spec_quality", False):
+        spec_quality_receipt = evaluate_spec_quality_jev(
+            title, body, repo_root=pathlib.Path.cwd(), labels=labels
+        )
+        if not spec_quality_receipt["passed"]:
+            reasons = ", ".join(spec_quality_receipt["reasons"])
+            raise ValueError(
+                f"Spec quality gate rejected issue create ({reasons}). "
+                "Add repo path + before/after delta, pass --auto-enrich, or use --hotfix --reason \"...\"."
+            )
     if getattr(args, "dry_run", False):
-        print(json.dumps({
+        out: dict[str, Any] = {
             "dry_run": True, "action": "create", "repo": repo, "title": title,
             "labels": labels, "milestone": args.milestone or None,
             "epic": args.epic or None, "body_len": len(body),
             "gear0_guard": "pass",
-        }))
+        }
+        if spec_quality_receipt is not None:
+            out["spec_quality"] = spec_quality_receipt
+        print(json.dumps(out))
         return 0
     allow_dup = bool(getattr(args, "allow_duplicate", False))
     _check_dup(
@@ -686,6 +724,8 @@ def cmd_close(args: argparse.Namespace) -> int:
         "closed": True,
         "removed": rem_lbs,
     }
+    if args.comment:
+        result["living_memory_check"] = evaluate_living_memory_s0(args.comment)
     if discussion_sync is not None and discussion_closeout_hook is not None:
         try:
             combined_text = "\n".join(

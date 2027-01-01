@@ -45,6 +45,22 @@ from fractalpus.bus.causal_trace_reducer import (
     reduce_causal_trace,
     sanitize_text,
 )
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    build_rsi_recommendation as _build_rsi_recommendation_cell,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    direction_from_shapley as _direction_from_shapley_cell,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    extract_routing_trace_kwargs as _extract_routing_trace_kwargs,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    normalize_signature_fragment as _normalize_signature_fragment_cell,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    or_blame_mechanism as _or_blame_mechanism,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import to_bool as _to_bool
 
 __all__ = [
     "BlameScore",
@@ -514,32 +530,7 @@ def _normalize_routing_trace(item: LoggedTrace | Mapping[str, Any]) -> LoggedTra
         return item
     if "action" in item and "propensity" in item and "reward" in item:
         return LoggedTrace.from_any(item)
-
-    ctx = item.get("context")
-    if not isinstance(ctx, Mapping):
-        ctx = item.get("features") if isinstance(item.get("features"), Mapping) else {}
-    action = str(
-        item.get("action")
-        or item.get("model")
-        or item.get("routed_model")
-        or item.get("selected_model")
-        or item.get("tier")
-        or ""
-    )
-    prop_raw = item.get("propensity", item.get("p_log", item.get("prob", 0.0)))
-    reward_raw = item.get("reward", item.get("utility", item.get("outcome", 0.0)))
-    if isinstance(reward_raw, bool):
-        reward_raw = 1.0 if reward_raw else 0.0
-    mu_raw = item.get("outcome_pred", item.get("mu_hat", item.get("q_hat")))
-    return LoggedTrace(
-        trace_id=str(item.get("trace_id") or item.get("task_id") or ""),
-        context=dict(ctx),
-        action=action,
-        propensity=float(prop_raw),
-        reward=float(reward_raw),
-        outcome_pred=float(mu_raw) if mu_raw is not None else None,
-        metadata=dict(item["metadata"]) if isinstance(item.get("metadata"), Mapping) else None,
-    )
+    return LoggedTrace(**_extract_routing_trace_kwargs(item))
 
 
 def evaluate_routing_policy_dr_ope(
@@ -829,11 +820,7 @@ _VALID_RSI_ACTIONS = frozenset(
 
 
 def _direction_from_shapley(shapley_value: float) -> str:
-    if shapley_value > _EPSILON:
-        return "win_driver"
-    if shapley_value < -_EPSILON:
-        return "regression_driver"
-    return "neutral"
+    return _direction_from_shapley_cell(shapley_value, epsilon=_EPSILON)
 
 
 def _build_rsi_recommendation(
@@ -845,96 +832,16 @@ def _build_rsi_recommendation(
     direction: str,
     dr_ope_verdict: str | None = None,
 ) -> dict[str, Any]:
-    low_magnitude = abs(shapley_value) < 0.02
-    ope_rejected = dr_ope_verdict == "REJECTED"
-
-    if direction == "neutral" or factor_kind == "spurious_correlate":
-        action = "hold_inconclusive"
-        mast_tag = "insufficient_causal_evidence"
-        rationale = (
-            f"Factor {factor_kind}={name} showed negligible causal effect "
-            f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f})."
-        )
-    elif factor_kind == "specialization_overlay":
-        if direction == "win_driver":
-            if low_magnitude or ope_rejected:
-                action = "hold_inconclusive"
-                mast_tag = "ope_rejected" if ope_rejected else "insufficient_causal_evidence"
-                reason = "DR-OPE rejected" if ope_rejected else "effect magnitude below 0.02"
-                rationale = (
-                    f"Overlay {name} appears positive (shapley={shapley_value:+.4f}) "
-                    f"but held inconclusive because {reason}."
-                )
-            else:
-                action = "promote_overlay"
-                mast_tag = "verified_overlay_gain"
-                rationale = (
-                    f"Overlay {name} drove positive outcome attribution "
-                    f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f})."
-                )
-        else:
-            action = "revert_overlay"
-            mast_tag = "overlay_regression"
-            rationale = (
-                f"Overlay {name} drove outcome regression "
-                f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f})."
-            )
-    elif factor_kind == "decomposition_topology":
-        action = "tune_topology"
-        mast_tag = "topology_gain" if direction == "win_driver" else "topology_regression"
-        rationale = (
-            f"Topology {name} acted as a {direction} "
-            f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f})."
-        )
-    elif factor_kind == "tool_reflex":
-        if direction == "regression_driver":
-            action = "quarantine_reflex"
-            mast_tag = "reflex_regression"
-            rationale = (
-                f"Tool reflex {name} caused outcome regression "
-                f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f}); quarantine recommended."
-            )
-        elif low_magnitude or ope_rejected:
-            action = "hold_inconclusive"
-            mast_tag = "ope_rejected" if ope_rejected else "insufficient_causal_evidence"
-            rationale = (
-                f"Tool reflex {name} showed modest positive attribution "
-                f"(shapley={shapley_value:+.4f}); holding pending stronger evidence."
-            )
-        else:
-            action = "tune_topology"
-            mast_tag = "reflex_gain"
-            rationale = (
-                f"Tool reflex {name} contributed positive outcome gain "
-                f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f})."
-            )
-    else:
-        if direction == "win_driver" and (low_magnitude or ope_rejected):
-            action = "hold_inconclusive"
-            mast_tag = "ope_rejected" if ope_rejected else "insufficient_causal_evidence"
-            rationale = (
-                f"Factor {factor_kind}={name} held inconclusive "
-                f"(shapley={shapley_value:+.4f}, ope={dr_ope_verdict or 'none'})."
-            )
-        else:
-            action = "tune_topology"
-            mast_tag = "factor_gain" if direction == "win_driver" else "factor_regression"
-            rationale = (
-                f"Factor {factor_kind}={name} acted as a {direction} "
-                f"(shapley={shapley_value:+.4f}, interventional_delta={interventional_delta:+.4f})."
-            )
-
-    assert action in _VALID_RSI_ACTIONS
-    return {
-        "action": sanitize_text(action),
-        "mast_tag": sanitize_text(mast_tag),
-        "factor_kind": sanitize_text(factor_kind),
-        "name": sanitize_text(name),
-        "shapley_value": float(shapley_value),
-        "interventional_delta": float(interventional_delta),
-        "direction": sanitize_text(direction),
-        "rationale": sanitize_text(rationale),
-    }
+    return _build_rsi_recommendation_cell(
+        factor_kind=factor_kind,
+        name=name,
+        shapley_value=shapley_value,
+        interventional_delta=interventional_delta,
+        direction=direction,
+        dr_ope_verdict=dr_ope_verdict,
+        valid_actions=_VALID_RSI_ACTIONS,
+        sanitize_fn=sanitize_text,
+    )
 
 
 @dataclass(frozen=True)
@@ -1513,21 +1420,6 @@ _VALID_SQUAD_RECOMMENDATIONS = frozenset(
     {"promote_squad", "expand_squad", "prune_member", "retire_squad", "hold_inconclusive"}
 )
 
-
-def _to_bool(value: Any, default: bool = True) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if isinstance(value, str):
-        low = value.strip().lower()
-        if low in ("false", "0", "no", "off", "absent"):
-            return False
-        if low in ("true", "1", "yes", "on", "present"):
-            return True
-    return bool(value)
 
 
 @dataclass(frozen=True)
@@ -2486,10 +2378,7 @@ _HEX_ADDR_RE = re.compile(r"\b0x[0-9a-f]+\b", re.IGNORECASE)
 
 
 def _normalize_signature_fragment(text: str) -> str:
-    cleaned = sanitize_text(text)
-    cleaned = _LINE_NUM_RE.sub("", cleaned)
-    cleaned = _HEX_ADDR_RE.sub("<HEX>", cleaned)
-    return " ".join(cleaned.lower().split())[:160]
+    return _normalize_signature_fragment_cell(text, sanitize_fn=sanitize_text)
 
 
 def compute_failure_signature(
@@ -2523,9 +2412,6 @@ def compute_failure_signature(
     )
     return f"sig-{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:16]}"
 
-
-def _or_blame_mechanism(parent_values: dict[str, Any], _noise: dict[str, Any]) -> float:
-    return 1.0 if any(bool(v) and float(v) > 0.0 for v in parent_values.values()) else 0.0
 
 
 def build_retire_causal_blame_record(

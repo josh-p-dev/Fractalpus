@@ -83,13 +83,40 @@ def test_cloud_scaffold_subcommand_creates_valid_scaffold(tmp_path: Path, capsys
 
 
 def test_dossier_subcommand_runs_sandbox_and_triple_lock(tmp_path: Path, capsys) -> None:
+    import subprocess
+
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", str(repo_dir)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "user.email", "test@example.invalid"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "config", "user.name", "Test User"],
+        check=True,
+        capture_output=True,
+    )
+    (repo_dir / "README.md").write_text("ok\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "add", "README.md"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "commit", "-m", "init"],
+        check=True,
+        capture_output=True,
+    )
+
     out_dir = tmp_path / "dossier_out"
     args = _build_parser().parse_args(
         [
             "metabolic",
             "dossier",
             "--repo-path",
-            str(tmp_path),
+            str(repo_dir),
             "--title",
             "DF-8452 Wiring Check",
             "--output-dir",

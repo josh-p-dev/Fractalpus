@@ -366,6 +366,48 @@ def build_done_payload(args: argparse.Namespace) -> dict[str, Any]:
     return normalize_done_payload(payload, output_path=output_arg)
 
 
+def resolve_execution_mode(dry_run: bool) -> str:
+    """Return explicit execution mode label: ``'dry_run'`` or ``'live'``."""
+    return "dry_run" if bool(dry_run) else "live"
+
+
+def build_terminal_push_marker(
+    *,
+    status: str,
+    execution_mode: str,
+    ok: bool,
+) -> str:
+    """Return the guaranteed terminal push marker for a closeout receipt."""
+    normalized_status = str(status or "").strip().lower()
+    if not ok or normalized_status == "blocked":
+        return "[BLOCKED]"
+    if execution_mode == "dry_run":
+        return "[DRY_RUN_DONE]"
+    return "[DONE]"
+
+
+def build_terminal_push_payload(
+    *,
+    status: str,
+    execution_mode: str,
+    ok: bool,
+    issue: Any = None,
+    pr_number: Any = None,
+    summary: str = "",
+) -> dict[str, Any]:
+    """Build structured terminal push metadata guaranteed on every closeout."""
+    marker = build_terminal_push_marker(status=status, execution_mode=execution_mode, ok=ok)
+    return {
+        "marker": marker,
+        "execution_mode": execution_mode,
+        "status": str(status or "").strip(),
+        "issue": issue,
+        "pr_number": pr_number,
+        "summary": str(summary or "").strip(),
+        "guaranteed": True,
+    }
+
+
 def cmd_finish(
     args: argparse.Namespace,
     *,
@@ -375,6 +417,7 @@ def cmd_finish(
     t0 = time.perf_counter()
     output_path = Path(str(getattr(args, "output", "DONE.json") or "DONE.json"))
     dry_run = bool(getattr(args, "dry_run", False))
+    execution_mode = resolve_execution_mode(dry_run)
     as_json = bool(getattr(args, "json", False))
     sync_board = bool(getattr(args, "sync_board", False)) or bool(getattr(args, "close", False))
     close_issue = bool(getattr(args, "close", False))
@@ -388,12 +431,23 @@ def cmd_finish(
 
     errors = validate_done_payload(payload)
     if errors:
+        terminal_push = build_terminal_push_payload(
+            status=str(payload.get("status") or "blocked"),
+            execution_mode=execution_mode,
+            ok=False,
+            issue=payload.get("issue"),
+            pr_number=payload.get("pr_number"),
+            summary="DONE.json schema validation failed",
+        )
         err_receipt = {
             "ok": False,
             "error": "DONE.json schema validation failed",
             "validation_errors": errors,
             "output_path": str(output_path),
             "dry_run": dry_run,
+            "execution_mode": execution_mode,
+            "terminal_push_marker": terminal_push["marker"],
+            "terminal_push": terminal_push,
         }
         sys.stderr.write("fractalpus bus finish: validation failed:\n")
         for err in errors:
@@ -433,12 +487,23 @@ def cmd_finish(
         else:
             board_plan = _run_board_sync(cmd, runner=board_runner)
             if not board_plan["ok"]:
+                terminal_push = build_terminal_push_payload(
+                    status="blocked",
+                    execution_mode=execution_mode,
+                    ok=False,
+                    issue=payload.get("issue"),
+                    pr_number=payload.get("pr_number"),
+                    summary="GitHub board sync failed",
+                )
                 err_receipt = {
                     "ok": False,
                     "error": "GitHub board sync failed",
                     "board_sync": board_plan,
                     "output_path": str(output_path),
                     "dry_run": False,
+                    "execution_mode": execution_mode,
+                    "terminal_push_marker": terminal_push["marker"],
+                    "terminal_push": terminal_push,
                 }
                 sys.stderr.write(
                     f"fractalpus bus finish: board sync failed (rc={board_plan['returncode']}): "
@@ -463,9 +528,20 @@ def cmd_finish(
         written = True
 
     elapsed_ms = max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))
+    terminal_push = build_terminal_push_payload(
+        status=str(payload.get("status") or ""),
+        execution_mode=execution_mode,
+        ok=True,
+        issue=payload.get("issue"),
+        pr_number=payload.get("pr_number"),
+        summary=str(payload.get("summary") or ""),
+    )
     receipt: dict[str, Any] = {
         "ok": True,
         "dry_run": dry_run,
+        "execution_mode": execution_mode,
+        "terminal_push_marker": terminal_push["marker"],
+        "terminal_push": terminal_push,
         "written": written,
         "output_path": str(output_path),
         "done_payload": payload,

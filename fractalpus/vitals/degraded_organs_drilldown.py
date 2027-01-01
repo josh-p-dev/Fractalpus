@@ -17,6 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.vitals.common import _read_json_object, get_remediation_hint
+from fractalpus.vitals.degraded_organs_auto_resolver import (
+    auto_resolve_degraded_organs,
+    should_suppress_transient_degraded_write,
+)
 
 DRILLDOWN_SCHEMA_VERSION = "degraded_organs_drilldown.v1"
 
@@ -491,6 +495,7 @@ def _collect_degraded_organs_jsonl(
     *,
     source_label: str,
     out: list[DegradedOrganDiagnostic],
+    ops_dir: Path | None = None,
 ) -> None:
     for row in _read_jsonl_all(path):
         if row.get("expired") is True or row.get("resolved") is True:
@@ -505,6 +510,13 @@ def _collect_degraded_organs_jsonl(
             continue
         err_type = str(row.get("error_type") or "").strip()
         err_msg = str(row.get("error") or row.get("reason") or row.get("detail") or "").strip()
+        if should_suppress_transient_degraded_write(
+            organ_name,
+            err_type,
+            err_msg,
+            ops_dir=ops_dir,
+        ):
+            continue
         ctx = str(row.get("context") or "").strip()
         count = row.get("count")
         parts: list[str] = []
@@ -879,6 +891,7 @@ def collect_degraded_organs_drilldown(
     *,
     now_utc: datetime | None = None,
     manifest_stale_seconds: float = _DEFAULT_MANIFEST_STALE_SECONDS,
+    auto_resolve: bool = False,
 ) -> list[DegradedOrganDiagnostic]:
     """Collect deduplicated, deterministically sorted per-organ diagnostics.
 
@@ -910,10 +923,13 @@ def collect_degraded_organs_drilldown(
 
         degraded_jsonl = resolved_ops / "degraded_organs.jsonl"
         if degraded_jsonl.is_file():
+            if auto_resolve:
+                auto_resolve_degraded_organs(resolved_ops, now_utc=effective_now)
             _collect_degraded_organs_jsonl(
                 degraded_jsonl,
                 source_label=_display_source(degraded_jsonl, ops_dir=resolved_ops, repo_root=resolved_root),
                 out=collected,
+                ops_dir=resolved_ops,
             )
 
         _collect_circuit_breakers(resolved_ops, repo_root=resolved_root, out=collected)

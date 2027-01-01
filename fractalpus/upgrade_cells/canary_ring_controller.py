@@ -751,3 +751,35 @@ def evaluate_activation_receipt_dict(
         error="" if ok else str(receipt.get("error") or "tier1_canary_ok=False"),
     )
     return controller.evaluate_and_advance().to_dict()
+
+
+def run_rollback_verification(
+    *,
+    fleet_size: int,
+    target_epoch: Any,
+    target_version: str,
+    baseline_epoch: int = 1,
+    baseline_version: str = "0.0.0",
+    cohort_ratios: Mapping[str, float] | None = None,
+    pause_failure_threshold: float = DEFAULT_PAUSE_FAILURE_THRESHOLD,
+    advance_min_pass_rate: float = DEFAULT_ADVANCE_MIN_PASS_RATE,
+    ring_outcomes: Mapping[str, Sequence[bool]] | None = None,
+    state_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Lazily delegate staged rollback verification to ``canary_ring_rollback_verifier``."""
+    from fractalpus.upgrade_cells.canary_ring_rollback_verifier import (
+        verify_multi_ring_canary_rollback,
+    )
+
+    return verify_multi_ring_canary_rollback(
+        fleet_size=fleet_size,
+        target_epoch=target_epoch,
+        target_version=target_version,
+        baseline_epoch=baseline_epoch,
+        baseline_version=baseline_version,
+        cohort_ratios=cohort_ratios,
+        pause_failure_threshold=pause_failure_threshold,
+        advance_min_pass_rate=advance_min_pass_rate,
+        ring_outcomes=ring_outcomes,
+        state_path=state_path,
+    ).to_dict()

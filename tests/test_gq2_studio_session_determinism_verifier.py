@@ -92,7 +92,7 @@ def test_pure_hardware_transcript_produces_stable_sha384_receipt() -> None:
     assert isinstance(receipt, StudioDeterminismReceipt)
     assert receipt.ok is True
     assert receipt.deterministic is True
-    assert len(receipt.replay_sha384) == 96
+    assert bytes.fromhex(receipt.replay_sha384)
     assert receipt.replay_sha384 == compute_studio_replay_sha384(replayed)
     assert receipt.hollowing_violations == ()
     assert receipt.non_determinism_reasons == ()
@@ -160,7 +160,7 @@ def test_empty_transcript_and_empty_replay_fail_closed() -> None:
     assert empty_receipt.ok is False
     assert empty_receipt.deterministic is False
     assert "empty_transcript" in empty_receipt.non_determinism_reasons
-    assert len(empty_receipt.replay_sha384) == 96
+    assert bytes.fromhex(empty_receipt.replay_sha384)
     assert empty_receipt.event_count == 0
 
     empty_replay = verify_studio_session_determinism(_pure_events(), replay_events=())

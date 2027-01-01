@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.41] - 2027-01-01
+
+Landmark release shipping **58 merged commits** since `v5.21.40`, covering ALL 8 Shift-41 epics (`YV`, `YW`, `YX`, `YY`, `YZ`, `ZA`, `ZB`, `ZC`) and ALL Shift-40 epics (`YN`-`YU`).
+
+### Fixed - Windows Crash Cure, Context-First Budgets, Exorcism & Feedback
+- **Windows `os.kill` Antigravity Crash Cure + AST CI Gate (`YR`, `YU-1 #7697`):** Guarded all remaining Windows `os.kill(pid, 0)` sites (including `blood_build_cache.py`) with Win32 PID probes and added an autonomic AST CI gate so Antigravity never crashes on stale/probed PIDs.
+- **75%/85% Context-First Shift Budgets & Downstream Auto-Migration (`YX-1 #7733`, `YX-2 #7732`):** Unified `0.75/0.85` Context-First budgets (`context_first_when_tokens_present=true`, `yellow_turns=600`, `red_turns=800`, `max_pcp_chars=32768`, `implementation_plan.md` coordinator glob) across Python and freshly compiled Native Blood (`fractalpus-native.exe`), shipped downstream defaults in `fractalpus.config.json`, and added automatic migration of legacy `0.32/0.40` configs during `fractalpus upgrade` while preserving custom overrides.
+- **19-Demon Sandbag Cap & Standing-Authority Skill Exorcism (`YY-2 #7734`, `YY-3 #7731`):** Raised artificial sandbagging caps, added Windows-safe timeouts, and purged outdated Demon #19 skill restrictions.
+- **Live-Host Residuals, Feedback & Performance (`YN`, `YP`, `YR`, `YU-2 #7698`, `YU-3 #7696`, `ZC`):** Fixed `autopilot status` native hub PID detection, `smartscripts doctor` `capability_index.json` staleness, `anti_theater_guard` `--files` scoping, `merge-closeout` idempotency, `bus launch-one` dedup, `fast_spawn` `project_id` inheritance, `/feedback` swarm dispatch & telemetry E2E (`#7750`, `#7753`, `#7758`), plus **20x `PostToolUse` latency speedup (`204ms -> 10ms`)** and **23x preflight speedup (`1867ms -> 81ms`)**.
+
+### Added - True Lossless 3-Gear Handoff Engine & Gen-2 Real-Computer Fabric
+- **True Lossless 3-Gear Handoff Engine (`YX-3 #7728`, `YY-1 #7726`, `YY-2 #7734`):** Eliminated lossy handoff sabotages, added `fractalpus handoff prewarm` 75% YELLOW async pre-warm pipeline, hydration un-mangling, verbatim Founder-turn preservation, and handoff fidelity verification.
+- **Gen-2 Multi-Seat Real-Computer Studio & World-State Fabric (`YO`, `YM`, `YQ`, `YS`, `YT`, `YV`, `YW`, `YZ`, `ZA`, `ZB`):** Added WGC/DXGI dirty-tile delta pipeline, read-only UIA perception cache, hosted `jev-1.16.0` visual grounding fanout cache, `MultiSeatCoherenceBroker`, `seat_freshness_reaper`, `MultiSeatPressureBalancer`, `multi_seat_lease_reaper`, `superlinear_roi_receipt`, Canon Law 1 bypass audit, Tier-B pause/resume journal proof, GPU Cycles readiness probe, Blender Cycles fight-scene workflow, REAPER orchestral score & WASAPI workflow, parallel private Chrome CC0 installer, and deliverable pixel/audio auto-verifier.
+
 ## [5.21.40] - 2027-01-01
 
 Landmark release shipping **61 merged commits** since `v5.21.39`, including ALL 4 P0 `.39 -> .40` release gates (`YE-1` `#7602`, `YE-2` `#7605`, `YE-3` `#7629`, `YA-1` `#7586`) plus full Gen-2 waves `XV`, `XW`, `XX`, `XY`, `YA`, `YC`, `YD`, `YG`, and `YH`.

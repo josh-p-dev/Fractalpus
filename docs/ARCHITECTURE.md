@@ -1,4 +1,4 @@
-# Fractalpus Architecture (`v5.21.67`)
+# Fractalpus Architecture (`v5.21.68`)
 
 Fractalpus is a local-first organizational operating system for multi-agent engineering. It separates durable repository-level governance from runtime harnesses so teams can scale from a single focused shift to a coordinated swarm with deterministic gates, mutable model gearing, zero-trust knowledge exchange, and authorized, replayable computer-use automation.
 
@@ -7,7 +7,7 @@ For the motivation and design principles behind this model, see [ORIGIN_AND_PHIL
 ![Fractalpus Topology](../assets/fractal-topology-animated.svg)
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-> **Synced Snapshot (`v5.21.67`):** Self-registering Cellular Kernel (`12` registered organ probes, Honesty Ladder `LIVE_VERIFIED` receipts via `fractalpus capabilities --verify-live`), Dual-Mode Native Blood Core (`100` crates in `fractalpus-native/`, pinned Blood `v0.0.23`, fail-closed Python fallback) + **3-Layer Anti-Brick Shield** (`python -I -S -B` hook isolation canary, atomic A/B rollback, watchdog), Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Scan, `fractalpus exorcise`, and config-driven model routing (L0 `gemini-4-neon-high`, L1 `gemini-helium-medium`, L2 `gemini-helium-low`, L3 `gemini-helium-low`, Worker `gemini-helium-low`) + **Project Ghost Hands** (Pragmatic 3-Substrate: Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`; Auto-Ghost-Hands Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** (`https://api.typesafe.ai`, default-ON, deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + **Shift Budgets** (`600/800` turns sub-L0, `600/800` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, coupling-based 1-hop sniper fast path, `226` top-level CLI commands, `16` core PCP roles, `47` bundled skills, `92` scripts, `2051` `fractalpus/` Python modules, `100` native Blood crates). Deterministically synced via `python -B scripts/sync_living_docs.py --write`.
+> **Synced Snapshot (`v5.21.68`):** Self-registering Cellular Kernel (`12` registered organ probes, Honesty Ladder `LIVE_VERIFIED` receipts via `fractalpus capabilities --verify-live`), Dual-Mode Native Blood Core (`100` crates in `fractalpus-native/`, pinned Blood `v0.0.23`, fail-closed Python fallback) + **3-Layer Anti-Brick Shield** (`python -I -S -B` hook isolation canary, atomic A/B rollback, watchdog), Procedural Cerebellum Auto-Compiler, `fractalpus architect` Amdahl Scan, `fractalpus exorcise`, and config-driven model routing (L0 `gemini-4-neon-high`, L1 `gemini-helium-medium`, L2 `gemini-helium-low`, L3 `gemini-helium-low`, Worker `gemini-helium-low`) + **Project Ghost Hands** (Pragmatic 3-Substrate: Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`; Auto-Ghost-Hands Visual PR Gate, Playwright Visual QA, offline replay lab) + **Hosted `jev-1.16.0` Auto-Transmission** (`https://api.typesafe.ai`, default-ON, deterministic offline parity) vs **`$0` local deterministic tiers** (UIA/DXGI/DOM/SmartScripts) + **Shift Budgets** (`600/800` turns sub-L0, `600/800` turns L0) + **Unlimited Fractal Topology** (`#unlimited` / `null` default caps across all tiers, coupling-based 1-hop sniper fast path, `226` top-level CLI commands, `16` core PCP roles, `47` bundled skills, `92` scripts, `2069` `fractalpus/` Python modules, `100` native Blood crates). Deterministically synced via `python -B scripts/sync_living_docs.py --write`.
 <!-- FRACTALPUS:AUTOGEN:END -->
 
 ---
@@ -131,7 +131,7 @@ All core governance, budget, code-graph, and memory primitives run on **pure Pyt
 
 ## 4. Living RSI, Adaptive Anomaly Detection & CLI Observability
 
-In `v5.21.67`, Fractalpus provides **pure CLI / local-file observability and Living RSI** (`fractalpus/rsi/`) with zero HTTP dashboard server or browser daemon required:
+In `v5.21.68`, Fractalpus provides **pure CLI / local-file observability and Living RSI** (`fractalpus/rsi/`) with zero HTTP dashboard server or browser daemon required:
 
 - **Unified Living CLI Surfaces (`scripts/fractalpus_cli.py`, `fractalpus/live_probes.py`):**
   - `fractalpus --help` presents `15` clean domain verbs (including `fractalpus config` and `fractalpus stack-profile`), with `--all` preserving full backwards-compatible access to legacy/extended subcommands.

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.61] - 2027-01-01
+
+**Dynamic Blood Crate Parity, Offline Compliance Verifier & 10/10 Live-Green Release** (**18/18 consecutive published green micro-releases** — ships all 37 commits from `v5.21.60` plus **`#8697`** dynamic Blood crate-count derivation and **`#8696`** offline tamper-evident compliance bundle verifier!).
+
+### Fixed & Added — Dynamic Release Smoke Parity & Compliance Verification (`release.yml`, `EA-3`)
+- **Dynamic `expected_crates` in `release.yml` (`#8697`):** Derived `expected_crates` dynamically from `fractalpus-native/cli/package.blood` (`79` linked crates, zero hardcoded magic numbers), unblocking the unified Blood CLI release gate across all 3 OSes.
+- **`EA-3` Offline Tamper-Evident Compliance Bundle Verifier (`#8692`, `#8696`):** Added offline tamper-evident verification for compliance proof bundles.
+
 ## [5.21.60] - 2027-01-01
 
 **CNSA 2.0 PQC, SLSA L3 Attestation & 10/10 Live-Green Mega-Release** (**18/18 consecutive published green micro-releases**) shipping **37 merged commits** since `v5.21.59`, completing **P0 Epic `DW #8645` (3/3)**, **P0 Epic `DT #8660` (3/3)**, **Epic `DS #8656` (3/3)**, **Epic `DU` (3/3)**, **Epic `DV` (3/3)**, **Epic `DL #8572` (3/3)**, **P0 Epic `DN #8590` (3/3)**, **Epic `DM #8584` (3/3)**, **Epic `DP #8575` (3/3)**, and **Epic `CM #8337` (3/3)** plus **`PR #8653` (SLSA L3 `--repo` fix)**.

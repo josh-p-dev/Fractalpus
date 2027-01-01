@@ -1134,7 +1134,7 @@ def _read_json_stdlib(path: Path) -> Any:
         return None
 
 
-def read_latest_shift_capsule_hint(ws_root: Path, *, max_chars: int = 340) -> str:
+def read_latest_shift_capsule_hint(ws_root: Path, *, max_chars: int = 2400) -> str:
     """Read newest valid `ShiftCapsuleV1` using pure stdlib (<2ms, fail-open)."""
     ops_dir = Path(ws_root) / ".ops"
     if not ops_dir.is_dir() or max_chars <= 0:
@@ -1202,19 +1202,19 @@ def read_latest_shift_capsule_hint(ws_root: Path, *, max_chars: int = 340) -> st
         invariants = capsule.get("invariants")
         if isinstance(invariants, list):
             for inv in invariants:
-                if len(lines) >= 3:
+                if len(lines) >= 10:
                     break
                 if isinstance(inv, dict) and not inv.get("stale") and str(inv.get("text") or "").strip():
-                    lines.append(f"- inv: {_clamp_line(inv['text'], 96)}")
-        if len(lines) < 3:
+                    lines.append(f"- inv: {_clamp_line(inv['text'], 320)}")
+        if len(lines) < 10:
             receipts = capsule.get("verified_receipts")
             if isinstance(receipts, list):
                 for rec in receipts:
-                    if len(lines) >= 3:
+                    if len(lines) >= 10:
                         break
                     if isinstance(rec, dict) and not rec.get("stale") and str(rec.get("cmd") or "").strip():
                         ec = rec.get("exit_code", "?")
-                        lines.append(f"- rcpt[exit={ec}]: {_clamp_line(rec['cmd'], 76)}")
+                        lines.append(f"- rcpt[exit={ec}]: {_clamp_line(rec['cmd'], 280)}")
     out = "\n".join(lines)
     if len(out) > max_chars:
         out = _clamp_line(lines[0], max_chars) if max_chars < 60 else out[: max_chars - 3].rstrip() + "..."

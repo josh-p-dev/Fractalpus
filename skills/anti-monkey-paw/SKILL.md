@@ -37,9 +37,9 @@ Never present a hardcoded static menu. Ground every audit using `fractalpus.skil
 2. **Generate Emergent Questions (Both Blades):** Call `generate_emergent_interview(context, ...)` and `render_ask_question_payload(interview)` via native `ask_question`, marking `(Recommended)` defaults derived from live repo signals and learned preferences.
 3. **Build Execution Spec:** Call `build_parameterized_execution_spec(interview, answers)` to lock dual-blade audit targets, hostile angles, and required receipts.
 
-## 3. Dry-Run Read-Only Audit & Consent Gate
+## 3. Dry-Run Read-Only Audit & Standing-Authority Policy
 
-Audits are **read-only by default** (dry-run report only). Before applying any auto-fix or modifying code/tests to resolve findings, present the cited finding list and confirm the exact edit plan with the user.
+Audits are **read-only by default** (dry-run report only). In standing-authority repos, proceed directly with fixing verified defects, Bucket B cap removals, and test/code hygiene without timid stop-and-ask consent gates — pausing ONLY on the **5 Hard Immutable Walls** (secrets/credentials, destructive external/prod mutations, unapproved external billable spend, login/MFA/CAPTCHA/payments, external public posts/messages) and the **Stage B `#5610` visual gate**.
 
 ## 4. Native SmartScripts & Prompt Vault Interop
 

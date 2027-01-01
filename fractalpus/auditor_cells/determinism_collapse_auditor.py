@@ -61,6 +61,8 @@ CHOICE_LABELS: tuple[str, ...] = (
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
         ".git",
+        ".worktrees",
+        "worktrees",
         "__pycache__",
         "node_modules",
         ".venv",
@@ -70,6 +72,18 @@ _SKIP_DIRS: frozenset[str] = frozenset(
         "build",
     }
 )
+
+
+def _walk_files(base_dir: Path, *, suffix: str | None = None) -> list[Path]:
+    """Walk ``base_dir`` top-down, pruning ``_SKIP_DIRS`` before descending."""
+    results: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(base_dir, topdown=True):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in _SKIP_DIRS]
+        for fname in sorted(filenames):
+            if suffix is not None and not fname.endswith(suffix):
+                continue
+            results.append(Path(dirpath) / fname)
+    return results
 
 _REGEX_METHODS: frozenset[str] = frozenset(
     {
@@ -1025,9 +1039,7 @@ def _collect_architectural_context(
             base_dir = root / base_name
             if not base_dir.is_dir():
                 continue
-            for py_file in sorted(base_dir.rglob("*.py")):
-                if any(part in _SKIP_DIRS for part in py_file.parts):
-                    continue
+            for py_file in _walk_files(base_dir, suffix=".py"):
                 try:
                     py_rel = py_file.relative_to(root).as_posix()
                 except ValueError:
@@ -1187,9 +1199,9 @@ def _run_readonly_s2_tool(
         for search_root in roots:
             if not search_root.exists():
                 continue
-            files_iter = [search_root] if search_root.is_file() else sorted(search_root.rglob("*"))
+            files_iter = [search_root] if search_root.is_file() else _walk_files(search_root)
             for fp in files_iter:
-                if not fp.is_file() or any(part in _SKIP_DIRS for part in fp.parts):
+                if not fp.is_file():
                     continue
                 try:
                     rel = fp.relative_to(root).as_posix()
@@ -1220,9 +1232,9 @@ def _run_readonly_s2_tool(
         if not target.exists():
             return f"error: path not found {prefix!r}"
         items: list[str] = []
-        iter_paths = [target] if target.is_file() else sorted(target.rglob("*"))
+        iter_paths = [target] if target.is_file() else _walk_files(target)
         for fp in iter_paths:
-            if not fp.is_file() or any(part in _SKIP_DIRS for part in fp.parts):
+            if not fp.is_file():
                 continue
             try:
                 rel = fp.relative_to(root).as_posix()
@@ -1455,9 +1467,7 @@ def _iter_python_files(repo_root: Path, scan_paths: Sequence[str] | None = None)
         if target.is_file() and target.suffix == ".py":
             py_files.append(target)
         elif target.is_dir():
-            for p in sorted(target.rglob("*.py")):
-                if any(part in _SKIP_DIRS for part in p.parts):
-                    continue
+            for p in _walk_files(target, suffix=".py"):
                 if "tests" in p.relative_to(repo_root).parts and not scan_paths:
                     continue
                 py_files.append(p)

@@ -6,6 +6,7 @@ import ast
 from collections.abc import Sequence
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,19 @@ from .receipts import (
 
 _SCHEMA_VERSION = "1.0"
 _SCAN_ROOTS: tuple[str, ...] = ("fractalpus", "hooks", "scripts", "tests")
+_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".worktrees",
+        "worktrees",
+        "__pycache__",
+        "node_modules",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -257,10 +271,11 @@ def scan_lifecycle_consumption(
         scan_dir = root / scan_dir_name
         if not scan_dir.is_dir():
             continue
-        for py_path in sorted(scan_dir.rglob("*.py")):
-            if "__pycache__" in py_path.parts:
-                continue
-            py_files.append(py_path)
+        for dirpath, dirnames, filenames in os.walk(scan_dir, topdown=True):
+            dirnames[:] = [d for d in sorted(dirnames) if d not in _SKIP_DIRS]
+            for fname in sorted(filenames):
+                if fname.endswith(".py"):
+                    py_files.append(Path(dirpath) / fname)
 
     for py_path in py_files:
         try:

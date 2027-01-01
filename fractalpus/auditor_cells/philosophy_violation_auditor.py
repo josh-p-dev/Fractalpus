@@ -55,6 +55,8 @@ SEVERITIES: tuple[str, ...] = ("critical", "high", "medium", "low")
 _SKIP_DIRS: frozenset[str] = frozenset(
     {
         ".git",
+        ".worktrees",
+        "worktrees",
         "__pycache__",
         "node_modules",
         ".venv",
@@ -747,12 +749,15 @@ def _iter_python_files(repo_root: Path, scan_paths: Sequence[str] | None = None)
         if target.is_file() and target.suffix == ".py":
             py_files.append(target)
         elif target.is_dir():
-            for p in sorted(target.rglob("*.py")):
-                if any(part in _SKIP_DIRS for part in p.parts):
-                    continue
-                if "tests" in p.relative_to(repo_root).parts and not scan_paths:
-                    continue
-                py_files.append(p)
+            for dirpath, dirnames, filenames in os.walk(target, topdown=True):
+                dirnames[:] = [d for d in sorted(dirnames) if d not in _SKIP_DIRS]
+                for fname in sorted(filenames):
+                    if not fname.endswith(".py"):
+                        continue
+                    p = Path(dirpath) / fname
+                    if "tests" in p.relative_to(repo_root).parts and not scan_paths:
+                        continue
+                    py_files.append(p)
     return py_files
 
 

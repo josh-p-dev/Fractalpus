@@ -118,3 +118,37 @@ def test_north_star_doc_sync_invariants() -> None:
         "SHA-256",
     ):
         assert token in content, f"Missing expected doc token: {token}"
+
+
+def test_cli_command_cell_invokes_benchmark(tmp_path: Path, capsys) -> None:
+    import argparse
+
+    from fractalpus.commands.bench_kernel_abi_cmd import COMMAND_SPEC
+
+    out_json = tmp_path / "cmd_receipt.json"
+    out_md = tmp_path / "cmd_receipt.md"
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    COMMAND_SPEC.register_parser(subparsers)
+    args = parser.parse_args(
+        [
+            "bench-kernel-abi",
+            "--iterations",
+            "50",
+            "--samples",
+            "3",
+            "--out-json",
+            str(out_json),
+            "--out-md",
+            str(out_md),
+            "--print-json",
+        ]
+    )
+    rc = COMMAND_SPEC.handler(args)
+    assert rc == 0
+    captured = capsys.readouterr()
+    stdout_payload = json.loads(captured.out)
+    file_payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert stdout_payload["sha256"] == file_payload["sha256"]
+    assert file_payload["abi_mode"] == "python_reference"
+    assert out_md.is_file()

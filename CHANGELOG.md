@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.55] - 2027-01-01
+
+**Self-Evolving Specialist Roles & Verified Ledger Micro-Release** (**14/14 consecutive green micro-releases**) shipping **6 merged commits** since `v5.21.54`, completing **P0 Epic `CA #8297` (3/3)** plus **`CB-2 #8307`**, **`CB-3 #8308`**, and **`BZ-3 #8306`**.
+
+### Added — Self-Evolving Specialist Roles, Personas & Overlays (`CA`)
+- **`CA-1` Repo-Local `RoleSpecV1` Registry & Overlay Cure (`#8298`, `#8327`):** Added repo-local `RoleSpecV1` registry/selector, 1200-char overlay cure, and live organ probe.
+- **`CA-2` Role Outcome Attribution, Evolver & Autophagy (`#8299`, `#8313`):** Added closed-loop outcome attribution, shadow-verify evolver, and autophagy TTL GC.
+- **`CA-3` `fractalpus roles` CLI & Bundled Pack (`#8300`, `#8323`):** Added auto-discovered `fractalpus roles` CLI cell and bundled `role-evolver` SmartScript pack.
+
+### Added & Fixed — Constitution Evolution, Verified Ledger & Discussion Reply (`CB`, `BZ`)
+- **`CB-2` Bounded Notices & Verified Ledger Receipts (`#8307`, `#8320`):** Bounded pending notices `<256KB`, advanced cursor monotonically, and recorded verified ledger receipts.
+- **`CB-3` Constitution Kernel & Downstream Bootstrap (`#8308`, `#8319`):** Fixed `constitution_kernel` `PORTAL_URIS`, baseline manifest, immutable guard, and downstream bootstrap.
+- **`BZ-3` `reply-discussion` CLI with Airlock Guard (`#8306`, `#8317`):** Added auto-discovered `reply-discussion` CLI with airlock guard and idempotency checks.
+
 ## [5.21.54] - 2027-01-01
 
 **Living GitHub Memory Mega-Release** (**13/13 consecutive green micro-releases**) shipping **10 merged commits** since `v5.21.53`, completing **Epic `BV #8254` (3/3)**, **Epic `BT #8259` (3/3)**, **Epic `BU #8250`**, **Epic `BN #8188` (3/3 Pure-Blood S0)**, and **`BX-2 #8275`**.

@@ -140,3 +140,55 @@ def test_merge_batch_planner_helpers_behavior(tmp_path: Path) -> None:
     assert env["FOO"] == "bar"
     assert env["CUDA_VISIBLE_DEVICES"] == ""
     assert env["HIP_VISIBLE_DEVICES"] == ""
+
+
+def test_live_entrypoint_upgrade_cmd_delegates_to_helpers(tmp_path: Path) -> None:
+    """Exercise real upgrade_cmd entrypoint functions backed by upgrade_cmd_helpers."""
+    assert uc._is_checksum_mismatch("digest_mismatch") is True
+    assert uc._is_checksum_mismatch("connection reset") is False
+    assert uc._resolve_native_target_tag(ref="v2.3.4", payload=None, cli=object()) == ("v2.3.4", "2.3.4")
+    assert "v2.3.4" in uc._format_native_refresh_line(
+        {"native_binaries_refresh": "refreshed", "native_binaries_tag": "v2.3.4"}
+    )
+    assert "0.50s" in uc._format_day0_line({"ok": True, "elapsed_seconds": 0.5, "detected_stacks": ["python"]})
+
+    lock_dir = tmp_path / ".ops"
+    lock_dir.mkdir(parents=True)
+    (lock_dir / "fractalpus.lock.json").write_text(json.dumps({"commit_sha": "abc1234"}), encoding="utf-8")
+    assert uc._read_lockfile_commit_sha(tmp_path) == "abc1234"
+    assert uc._is_valid_commit_sha("abc1234") is True
+    assert uc._shas_match("abc1234", "abc1234567890") is True
+
+
+def test_live_entrypoint_merge_batch_planner_delegates_to_helpers(tmp_path: Path) -> None:
+    """Exercise real merge_batch_planner entrypoint functions backed by merge_batch_planner_helpers."""
+    env = mbp.build_eval_subprocess_env(tmp_path, base_env={"PATH": "x"})
+    assert env["CUDA_VISIBLE_DEVICES"] == ""
+    assert env["HIP_VISIBLE_DEVICES"] == ""
+    assert mbp.load_allow_gpu_in_eval_worktrees(tmp_path) is False
+
+    is_live, reason, details = mbp.evaluate_cos_liveness(
+        tmp_path,
+        {"conversation_id": "cid-1", "role_key": "@cos", "status": "idle"},
+        now_epoch=1000.0,
+    )
+    assert is_live is False
+    assert reason == "cos_state_idle"
+    assert details["status"] == "idle"
+
+    ok, receipt = mbp.has_verified_local_and_peer_review_receipt(
+        {
+            "number": 77,
+            "headRefOid": "abcdef1234567890",
+            "local_verification_receipt": {
+                "head_sha": "abcdef1234567890",
+                "local_verified": True,
+                "peer_review_passed": True,
+            },
+        },
+        repo_dir=tmp_path,
+    )
+    assert ok is True
+    assert receipt["local_verified"] is True
+    assert receipt["peer_review_verified"] is True
+

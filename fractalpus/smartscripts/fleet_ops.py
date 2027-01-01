@@ -638,6 +638,7 @@ def _fleet_merge_squash_and_pull(
     head_ref_name = str(pr_meta.get("head_ref_name") or "").strip()
     already_merged = bool(pr_meta.get("already_merged", False))
     expected_wt_sha = expected_head_sha.strip() or head_sha.strip() or pr_head_oid
+    resolved_head_sha = head_sha.strip() or pr_head_oid
     linked_worktrees = _find_linked_worktrees_for_branch(root, head_ref_name) if head_ref_name else []
     cleaned_worktrees: list[str] = []
     cleanup_warnings: list[str] = []
@@ -651,7 +652,6 @@ def _fleet_merge_squash_and_pull(
                 expected_head_sha=expected_wt_sha,
             )
     else:
-        resolved_head_sha = head_sha.strip() or pr_head_oid
         if linked_worktrees:
             # Remove linked worktrees BEFORE branch deletion and omit `--delete-branch`
             # on `gh pr merge` so gh never fails post-merge on a locked worktree branch.

@@ -19,6 +19,7 @@ from typing import Any, Literal
 import fractalpus
 from fractalpus.feedback.deep_synthesizer import (
     render_deep_feedback_markdown,
+    suggest_feedback_title,
     synthesize_deep_feedback,
 )
 from fractalpus.feedback.redactor import redact_text, verify_redacted
@@ -139,9 +140,7 @@ _SMARTSCRIPT_SUFFIXES = frozenset({".py", ".sh", ".json", ".yaml", ".yml"})
 _SMARTSCRIPT_IGNORED_DIRS = frozenset({"runs", "packs", "logs", "cache", "tmp", "__pycache__"})
 
 
-def _count_smartscript_files(repo_root: Path) -> int:
-    root = Path(repo_root)
-    seen: set[Path] = set()
+def _scan_smartscripts_under_root(root: Path, seen: set[Path]) -> None:
     ops_ss_dir = root / ".ops" / "smartscripts"
     if ops_ss_dir.is_dir():
         try:
@@ -199,6 +198,40 @@ def _count_smartscript_files(repo_root: Path) -> int:
                     seen.add(p.resolve())
         except OSError:
             pass
+
+
+def _count_smartscript_files(repo_root: Path) -> int:
+    seen: set[Path] = set()
+    seen_roots: set[Path] = set()
+
+    primary_root = Path(repo_root)
+    try:
+        resolved_primary = primary_root.resolve()
+        if resolved_primary.is_dir():
+            seen_roots.add(resolved_primary)
+            _scan_smartscripts_under_root(resolved_primary, seen)
+    except OSError:
+        pass
+
+    if seen:
+        return len(seen)
+
+    fallback_roots: list[Path] = []
+    plugin_root = _get_plugin_root()
+    if plugin_root is not None:
+        fallback_roots.append(plugin_root)
+    if getattr(fractalpus, "__file__", None):
+        fallback_roots.append(Path(fractalpus.__file__).resolve().parent.parent)
+
+    for candidate in fallback_roots:
+        try:
+            resolved_root = candidate.resolve()
+        except OSError:
+            continue
+        if resolved_root in seen_roots or not resolved_root.is_dir():
+            continue
+        seen_roots.add(resolved_root)
+        _scan_smartscripts_under_root(resolved_root, seen)
     return len(seen)
 
 
@@ -468,6 +501,18 @@ def normalize_capability_ledger_entry(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _format_ledger_diagnostic(invoked: int, effective: int, outcome_breakdown: dict[str, int]) -> str:
+    if invoked > 0 and effective == 0:
+        if outcome_breakdown:
+            parts = ", ".join(
+                f"{k}={v}"
+                for k, v in sorted(outcome_breakdown.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
+            )
+            return f"invoked={invoked}, effective=0 (breakdown: {parts})"
+        return f"invoked={invoked}, effective=0"
+    return ""
+
+
 def _read_capability_ledger_summary(ops_dir: Path) -> dict[str, Any]:
     """Safely read token-savings accounting from ``.ops/(telemetry/)capability_ledger.json(l)``."""
     summary: dict[str, Any] = {
@@ -478,6 +523,8 @@ def _read_capability_ledger_summary(ops_dir: Path) -> dict[str, Any]:
         "invoked": 0,
         "effective": 0,
         "time_saved_ms": 0,
+        "outcome_breakdown": {},
+        "diagnostic": "",
     }
     json_candidates = (
         ops_dir / "capability_ledger.json",
@@ -520,6 +567,29 @@ def _read_capability_ledger_summary(ops_dir: Path) -> dict[str, Any]:
                     if isinstance(val, (int, float)) and not isinstance(val, bool):
                         summary["estimated_usd_saved"] = round(float(val), 6)
                         break
+                raw_breakdown = data.get("outcome_breakdown")
+                outcome_breakdown: dict[str, int] = {}
+                if isinstance(raw_breakdown, dict):
+                    for k, v in raw_breakdown.items():
+                        if isinstance(v, (int, float)) and not isinstance(v, bool):
+                            outcome_breakdown[str(k)] = int(v)
+                elif isinstance(entries, list):
+                    for raw_entry in entries:
+                        if not isinstance(raw_entry, dict):
+                            continue
+                        norm_entry = normalize_capability_ledger_entry(raw_entry)
+                        ev_type = (
+                            norm_entry.get("event_type").strip().lower()
+                            if isinstance(norm_entry.get("event_type"), str)
+                            else ""
+                        )
+                        outcome = str(norm_entry.get("outcome") or "").strip().lower()
+                        bd_key = outcome or ev_type or "unspecified"
+                        outcome_breakdown[bd_key] = outcome_breakdown.get(bd_key, 0) + 1
+                summary["outcome_breakdown"] = outcome_breakdown
+                summary["diagnostic"] = _format_ledger_diagnostic(
+                    summary["invoked"], summary["effective"], outcome_breakdown
+                )
                 return summary
 
     for ledger_dir in (ops_dir, ops_dir / "telemetry"):
@@ -536,6 +606,7 @@ def _read_capability_ledger_summary(ops_dir: Path) -> dict[str, Any]:
         invoked = 0
         effective = 0
         time_saved_ms = 0
+        outcome_breakdown = {}
         seen_event_ids: set[str] = set()
         read_any = False
         for jsonl_path in candidate_files:
@@ -565,6 +636,8 @@ def _read_capability_ledger_summary(ops_dir: Path) -> dict[str, Any]:
                             else ""
                         )
                         outcome = str(obj.get("outcome") or "").strip().lower()
+                        bd_key = outcome or ev_type or "unspecified"
+                        outcome_breakdown[bd_key] = outcome_breakdown.get(bd_key, 0) + 1
                         if isinstance(obj.get("invoked"), int) and not isinstance(obj.get("invoked"), bool):
                             invoked += obj["invoked"]
                         elif ev_type == "invoked" or outcome in {"invoked", "called", "ran"}:
@@ -597,6 +670,8 @@ def _read_capability_ledger_summary(ops_dir: Path) -> dict[str, Any]:
             summary["invoked"] = invoked
             summary["effective"] = effective
             summary["time_saved_ms"] = time_saved_ms
+            summary["outcome_breakdown"] = outcome_breakdown
+            summary["diagnostic"] = _format_ledger_diagnostic(invoked, effective, outcome_breakdown)
             return summary
     return summary
 
@@ -674,9 +749,9 @@ def collect_ops_signals(repo_root: Path, *, depth: str = "standard") -> dict[str
         "shift_handoffs_count": 0,
         "capability_ledger": _read_capability_ledger_summary(ops_dir),
     }
-    is_deep = str(depth).strip().lower() == "deep"
+    should_synthesize = str(depth).strip().lower() in {"standard", "deep"}
     if not ops_dir.is_dir():
-        if is_deep:
+        if should_synthesize:
             result["deep_synthesis"] = synthesize_deep_feedback(root, ops_signals=result)
         return result
 
@@ -801,7 +876,7 @@ def collect_ops_signals(repo_root: Path, *, depth: str = "standard") -> dict[str
 
     result["shifts_count"] = shifts_count
     result["shift_handoffs_count"] = handoffs_count
-    if is_deep:
+    if should_synthesize:
         result["deep_synthesis"] = synthesize_deep_feedback(root, ops_signals=result)
     return result
 
@@ -869,7 +944,31 @@ def build_feedback_draft(
     system_specs = collect_system_specs(system_specs_level)
     ops_signals = collect_ops_signals(root, depth=depth)
 
-    heading = f"# {title.strip()}" if title and title.strip() else "# Fractalpus Feedback Draft"
+    clean_focus = [str(item).strip() for item in (focus_areas or []) if str(item).strip()]
+    clean_notes = notes.strip() if isinstance(notes, str) and notes.strip() else None
+
+    normalized_depth = str(depth).strip().lower()
+    deep_synthesis = ops_signals.get("deep_synthesis")
+    if normalized_depth in {"standard", "deep"} and not isinstance(deep_synthesis, dict):
+        deep_synthesis = synthesize_deep_feedback(
+            root,
+            ops_signals=ops_signals,
+            runtime_metadata=runtime_meta,
+        )
+        ops_signals["deep_synthesis"] = deep_synthesis
+
+    raw_title = title.strip() if isinstance(title, str) else ""
+    if not raw_title or raw_title.lower() == "fractalpus feedback draft":
+        resolved_title = suggest_feedback_title(
+            deep_synthesis if isinstance(deep_synthesis, dict) else None,
+            ops_signals=ops_signals,
+            notes=clean_notes,
+            focus_areas=clean_focus,
+        )
+    else:
+        resolved_title = raw_title
+
+    heading = f"# {resolved_title}"
     lines: list[str] = [
         heading,
         f"<!-- redaction_tier: {redaction_tier} -->",
@@ -897,8 +996,6 @@ def build_feedback_draft(
         for k, v in answers.items()
         if k not in {"depth"} and v is not None and str(v).strip()
     }
-    clean_focus = [str(item).strip() for item in (focus_areas or []) if str(item).strip()]
-    clean_notes = notes.strip() if isinstance(notes, str) and notes.strip() else None
 
     if clean_notes:
         lines.append("### notes")
@@ -948,20 +1045,22 @@ def build_feedback_draft(
             f"time_saved_ms={cap_ledger.get('time_saved_ms', 0)}, "
             f"estimated_usd_saved={cap_ledger.get('estimated_usd_saved', 0.0)}"
         )
+        outcome_breakdown = cap_ledger.get("outcome_breakdown")
+        if isinstance(outcome_breakdown, dict) and outcome_breakdown:
+            bd_text = ", ".join(
+                f"{k}={v}"
+                for k, v in sorted(outcome_breakdown.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))
+            )
+            lines.append(f"- **capability_ledger_outcome_breakdown**: {bd_text}")
+        ledger_diag = cap_ledger.get("diagnostic")
+        if isinstance(ledger_diag, str) and ledger_diag.strip():
+            lines.append(f"- **capability_ledger_diagnostic**: {ledger_diag.strip()}")
     if ops_signals["scar_summaries"]:
         lines.append("- **scar_summaries**:")
         for summary in ops_signals["scar_summaries"]:
             lines.append(f"  - {summary}")
 
-    if str(depth).strip().lower() == "deep":
-        deep_synthesis = ops_signals.get("deep_synthesis")
-        if not isinstance(deep_synthesis, dict):
-            deep_synthesis = synthesize_deep_feedback(
-                root,
-                ops_signals=ops_signals,
-                runtime_metadata=runtime_meta,
-            )
-            ops_signals["deep_synthesis"] = deep_synthesis
+    if normalized_depth in {"standard", "deep"} and isinstance(deep_synthesis, dict):
         lines.extend(["", render_deep_feedback_markdown(deep_synthesis)])
 
     raw_markdown = "\n".join(lines).strip() + "\n"
@@ -979,6 +1078,7 @@ def build_feedback_draft(
     )
 
     raw_metadata: dict[str, Any] = {
+        "title": resolved_title,
         "runtime_metadata": runtime_meta,
         "system_specs": system_specs,
         "ops_signals": ops_signals,

@@ -193,11 +193,14 @@ def test_deep_feedback_clean_empty_repo(tmp_path: Path) -> None:
     assert "No active recurring scars detected" in draft["markdown"]
 
 
-def test_standard_depth_preserves_lean_backward_compatibility(tmp_path: Path) -> None:
+def test_standard_depth_runs_deep_synthesis_by_default(tmp_path: Path) -> None:
     _seed_rich_ops_telemetry(tmp_path)
 
     signals = collect_ops_signals(tmp_path, depth="standard")
-    assert "deep_synthesis" not in signals
+    assert "deep_synthesis" in signals
+    synthesis = signals["deep_synthesis"]
+    assert synthesis["total_scar_occurrences"] >= 1
+    assert synthesis["scar_families"]
 
     draft = build_feedback_draft(
         tmp_path,
@@ -205,8 +208,8 @@ def test_standard_depth_preserves_lean_backward_compatibility(tmp_path: Path) ->
         depth="standard",
     )
     assert draft["verification"]["passed"] is True
-    assert "## Deep Root-Cause & Telemetry Synthesis" not in draft["markdown"]
-    assert "### Top Recurring Scar Families" not in draft["markdown"]
+    assert "## Deep Root-Cause & Telemetry Synthesis" in draft["markdown"]
+    assert "### Top Recurring Scar Families" in draft["markdown"]
 
 
 def test_synthesize_deep_feedback_ignores_forbidden_secret_files(tmp_path: Path) -> None:

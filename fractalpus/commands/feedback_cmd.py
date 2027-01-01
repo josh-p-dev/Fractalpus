@@ -17,6 +17,7 @@ from fractalpus.feedback.submitter import (
     DEFAULT_TARGET_REPO,
     ConsentError,
     RedactionLeakError,
+    SparsityGateError,
     SubmissionError,
     submit_feedback,
     verify_redacted,
@@ -169,12 +170,29 @@ def _cmd_draft(args: argparse.Namespace) -> int:
         if out_path.resolve() != Path(md_path).resolve():
             out_path.write_text(markdown_text, encoding="utf-8", newline="\n")
 
+    raw_metadata = draft.get("raw_metadata") if isinstance(draft.get("raw_metadata"), dict) else {}
+    markdown_str = str(draft.get("markdown", ""))
+    resolved_title = str(raw_metadata.get("title") or "").strip()
+    if not resolved_title:
+        for line in markdown_str.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("# "):
+                resolved_title = stripped[2:].strip()
+                if resolved_title:
+                    break
+    ops_signals = (
+        raw_metadata.get("ops_signals") if isinstance(raw_metadata.get("ops_signals"), dict) else {}
+    )
+    deep_synthesis_included = bool(ops_signals.get("deep_synthesis"))
+
     payload = {
         "status": "ok",
         "draft_path": str(out_path or md_path),
         "saved_path": str(md_path),
         "receipt_path": str(json_path),
         "output_path": str(out_path) if out_path else None,
+        "title": resolved_title,
+        "deep_synthesis_included": deep_synthesis_included,
         "depth": args.depth,
         "gearing": effective_gearing,
         "focus_areas": focus_items,
@@ -183,8 +201,8 @@ def _cmd_draft(args: argparse.Namespace) -> int:
         "system_specs_level": args.specs_level,
         "audit": draft.get("audit", {}),
         "verification": draft.get("verification", {}),
-        "raw_metadata": draft.get("raw_metadata", {}),
-        "markdown": draft.get("markdown", ""),
+        "raw_metadata": raw_metadata,
+        "markdown": markdown_str,
     }
     _emit(payload, as_json=args.json, text=json.dumps(payload, indent=2))
     return 0
@@ -268,9 +286,9 @@ def _cmd_submit(args: argparse.Namespace) -> int:
             title=args.title,
             dry_run=bool(args.dry_run),
         )
-    except (ConsentError, RedactionLeakError) as exc:
+    except (ConsentError, RedactionLeakError, SparsityGateError) as exc:
         _emit(
-            {"status": "error", "error": str(exc)},
+            {"status": "error", "error": str(exc), "receipt": getattr(exc, "receipt", None)},
             as_json=args.json,
             text=f"Error: {exc}",
         )

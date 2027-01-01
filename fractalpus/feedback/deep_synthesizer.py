@@ -158,6 +158,49 @@ def _classify_scar_family(text_lower: str, explicit_family: str | None = None) -
     return "other", _DEFAULT_OTHER_FIX
 
 
+def _collect_graveyard_records(ops_dir: Path) -> list[Any]:
+    records: list[Any] = []
+    json_sources = (
+        ops_dir / "graveyard_scars_index.json",
+        ops_dir / "rsi" / "graveyard_scars_index.json",
+    )
+    for src in json_sources:
+        raw = _safe_read_text(src)
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, list):
+            records.extend(data)
+        elif isinstance(data, dict):
+            extracted = False
+            for key in ("scars", "items", "entries", "triaged", "records", "graveyard"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    records.extend(val)
+                    extracted = True
+                    break
+            if not extracted:
+                for key, val in data.items():
+                    if isinstance(val, dict):
+                        merged = dict(val)
+                        merged.setdefault("id", str(key))
+                        records.append(merged)
+                    elif isinstance(val, str):
+                        records.append({"id": str(key), "summary": val})
+
+    for jsonl_src in (
+        ops_dir / "graveyard.jsonl",
+        ops_dir / "rsi" / "graveyard.jsonl",
+    ):
+        if jsonl_src.is_file() and not _is_forbidden_path(jsonl_src):
+            records.extend(_safe_read_jsonl(jsonl_src))
+
+    return records
+
+
 def _collect_scar_records(ops_dir: Path) -> list[Any]:
     records: list[Any] = []
     json_sources = (
@@ -195,6 +238,8 @@ def _collect_scar_records(ops_dir: Path) -> list[Any]:
     scars_jsonl = ops_dir / "scars.jsonl"
     if scars_jsonl.is_file() and not _is_forbidden_path(scars_jsonl):
         records.extend(_safe_read_jsonl(scars_jsonl))
+
+    records.extend(_collect_graveyard_records(ops_dir))
 
     scars_dir = ops_dir / "scars"
     if scars_dir.is_dir():
@@ -277,6 +322,16 @@ def _synthesize_ergonomics(ops_dir: Path) -> dict[str, Any]:
         except OSError:
             pass
 
+    for extra_path in (
+        ops_dir / "rsi" / "events.jsonl",
+        ops_dir / "runtime" / "friction_candidates.jsonl",
+    ):
+        try:
+            if extra_path.is_file() and not _is_forbidden_path(extra_path):
+                paths.add(extra_path.resolve())
+        except OSError:
+            pass
+
     counts: dict[str, int] = {key: 0 for key, _label, _kws in _ERGONOMICS_RULES}
     counts["other_cli_friction"] = 0
     total_events = 0
@@ -311,6 +366,85 @@ def _synthesize_ergonomics(ops_dir: Path) -> dict[str, Any]:
         "category_counts": counts,
         "bullets": bullets,
     }
+
+
+_MEMORY_CONE_SUFFIXES = frozenset({".md", ".json", ".jsonl"})
+_MEMORY_CONE_MAX_HIGHLIGHTS = 10
+
+
+def _truncate_single_line(text: str, max_len: int = 120) -> str:
+    collapsed = " ".join(str(text).split()).strip()
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max_len - 3].rstrip() + "..."
+
+
+def _extract_memory_cone_summary(path: Path) -> str | None:
+    content = _safe_read_text(path)
+    if not content:
+        return None
+    suffix = path.suffix.lower()
+    if suffix == ".md":
+        for line in content.splitlines():
+            clean = line.strip().lstrip("#*- ").strip()
+            if clean:
+                return _truncate_single_line(clean)
+        return path.stem
+    if suffix == ".json":
+        try:
+            data = json.loads(content)
+        except (json.JSONDecodeError, ValueError):
+            return path.stem
+        if isinstance(data, dict):
+            for key in ("title", "summary", "name", "topic", "message", "note", "slug", "id"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    return _truncate_single_line(val)
+        elif isinstance(data, list) and data:
+            first = data[0]
+            if isinstance(first, str) and first.strip():
+                return _truncate_single_line(first)
+            if isinstance(first, dict):
+                summary, _ = _extract_scar_text(first)
+                if summary and summary != "unnamed scar":
+                    return _truncate_single_line(summary)
+        return path.stem
+    if suffix == ".jsonl":
+        rows = _safe_read_jsonl(path)
+        for row in rows:
+            summary, _ = _extract_scar_text(row)
+            if summary and summary != "unnamed scar":
+                return _truncate_single_line(summary)
+        return path.stem
+    return None
+
+
+def _collect_memory_cone_highlights(ops_dir: Path) -> tuple[list[str], int]:
+    cone_dir = ops_dir / "memory_cone"
+    if not cone_dir.is_dir():
+        return [], 0
+    highlights: list[str] = []
+    seen_highlights: set[str] = set()
+    file_count = 0
+    try:
+        candidates = sorted(cone_dir.rglob("*"))
+    except OSError:
+        return [], 0
+    for path in candidates:
+        if not path.is_file() or _is_forbidden_path(path):
+            continue
+        if path.suffix.lower() not in _MEMORY_CONE_SUFFIXES:
+            continue
+        file_count += 1
+        if len(highlights) >= _MEMORY_CONE_MAX_HIGHLIGHTS:
+            continue
+        summary = _extract_memory_cone_summary(path)
+        if summary:
+            entry = f"{path.name}: {summary}"
+            if entry not in seen_highlights:
+                seen_highlights.add(entry)
+                highlights.append(entry)
+    return highlights, file_count
 
 
 def _parse_iso_timestamp(value: Any) -> datetime | None:
@@ -501,6 +635,14 @@ def synthesize_deep_feedback(
     ops_dir = root / ".ops"
     now = datetime.now(timezone.utc)
 
+    empty_source_counts = {
+        "graveyard_records": 0,
+        "rsi_events": 0,
+        "friction_candidates": 0,
+        "memory_cone_files": 0,
+        "degraded_organs_records": 0,
+    }
+
     if not ops_dir.is_dir():
         return {
             "has_ops_dir": False,
@@ -513,6 +655,8 @@ def synthesize_deep_feedback(
             },
             "degraded_organs": {"live": [], "stale": [], "total_records": 0},
             "degraded_organs_count": {"live": 0, "historical": 0, "total_organs": 0, "total_records": 0},
+            "memory_cone_highlights": [],
+            "source_counts": empty_source_counts,
             "recommendations": [],
             "context_summary": {
                 "ops_signals_present": ops_signals is not None,
@@ -523,11 +667,22 @@ def synthesize_deep_feedback(
     scar_families, total_scar_occurrences = _synthesize_scar_families(ops_dir)
     ergonomics = _synthesize_ergonomics(ops_dir)
     degraded_organs = _synthesize_degraded_organs(ops_dir, now=now)
+    graveyard_records_count = len(_collect_graveyard_records(ops_dir))
+    rsi_events_count = len(_safe_read_jsonl(ops_dir / "rsi" / "events.jsonl"))
+    friction_candidates_count = len(_safe_read_jsonl(ops_dir / "runtime" / "friction_candidates.jsonl"))
+    memory_cone_highlights, memory_cone_files = _collect_memory_cone_highlights(ops_dir)
     degraded_organs_count = {
         "live": len(degraded_organs.get("live", [])),
         "historical": len(degraded_organs.get("stale", [])),
         "total_organs": len(degraded_organs.get("live", [])) + len(degraded_organs.get("stale", [])),
         "total_records": int(degraded_organs.get("total_records", 0)),
+    }
+    source_counts = {
+        "graveyard_records": graveyard_records_count,
+        "rsi_events": rsi_events_count,
+        "friction_candidates": friction_candidates_count,
+        "memory_cone_files": memory_cone_files,
+        "degraded_organs_records": int(degraded_organs.get("total_records", 0)),
     }
     recommendations = _synthesize_recommendations(scar_families, ergonomics, degraded_organs)
 
@@ -538,6 +693,8 @@ def synthesize_deep_feedback(
         "ergonomics": ergonomics,
         "degraded_organs": degraded_organs,
         "degraded_organs_count": degraded_organs_count,
+        "memory_cone_highlights": memory_cone_highlights,
+        "source_counts": source_counts,
         "recommendations": recommendations,
         "context_summary": {
             "ops_signals_present": ops_signals is not None,
@@ -546,9 +703,119 @@ def synthesize_deep_feedback(
     }
 
 
+def suggest_feedback_title(
+    synthesis: dict[str, Any] | None,
+    *,
+    ops_signals: dict[str, Any] | None = None,
+    notes: str | None = None,
+    focus_areas: list[str] | None = None,
+) -> str:
+    """Generate a descriptive, finding-grounded feedback title.
+
+    Never returns bare ``"Fractalpus Feedback Draft"``.
+    """
+    data = synthesis if isinstance(synthesis, dict) else {}
+
+    # 1. Top live degraded organ + short reason
+    degraded = data.get("degraded_organs") if isinstance(data.get("degraded_organs"), dict) else {}
+    live_organs = degraded.get("live") if isinstance(degraded.get("live"), list) else []
+    if live_organs and isinstance(live_organs[0], dict):
+        organ = str(live_organs[0].get("organ") or "unknown").strip()
+        reason = _truncate_single_line(str(live_organs[0].get("reason") or "degraded"), max_len=48)
+        return f"Fractalpus Feedback: Live Degraded Organ {organ} ({reason})"
+
+    # 2. Top scar family (+ count)
+    scar_families = data.get("scar_families") if isinstance(data.get("scar_families"), list) else []
+    if scar_families and isinstance(scar_families[0], dict):
+        fam = str(scar_families[0].get("family") or "scar").strip()
+        occ = scar_families[0].get("occurrences", 1)
+        try:
+            occ_int = int(occ)
+        except (TypeError, ValueError):
+            occ_int = 1
+        noun = "occurrence" if occ_int == 1 else "occurrences"
+        return f"Fractalpus Feedback: {fam} ({occ_int} {noun})"
+
+    # 3. Top ergonomics category
+    ergonomics = data.get("ergonomics") if isinstance(data.get("ergonomics"), dict) else {}
+    cat_counts = ergonomics.get("category_counts") if isinstance(ergonomics.get("category_counts"), dict) else {}
+    label_map = {key: label for key, label, _kws in _ERGONOMICS_RULES}
+    label_map["other_cli_friction"] = "CLI/runtime friction"
+    best_cat: tuple[int, str] | None = None
+    for key, val in cat_counts.items():
+        try:
+            cnt = int(val)
+        except (TypeError, ValueError):
+            continue
+        if cnt > 0:
+            candidate = (cnt, str(key))
+            if best_cat is None or candidate[0] > best_cat[0]:
+                best_cat = candidate
+    if best_cat is not None:
+        cnt, key = best_cat
+        label = label_map.get(key, key)
+        noun = "event" if cnt == 1 else "events"
+        return f"Fractalpus Feedback: {label} ({cnt} {noun})"
+
+    # 4. Memory cone / RSI / friction summary
+    source_counts = data.get("source_counts") if isinstance(data.get("source_counts"), dict) else {}
+    mc_highlights = data.get("memory_cone_highlights") if isinstance(data.get("memory_cone_highlights"), list) else []
+    signal_parts: list[str] = []
+    for k in ("rsi_events", "friction_candidates", "graveyard_records", "memory_cone_files"):
+        raw_v = source_counts.get(k, 0)
+        try:
+            v = int(raw_v)
+        except (TypeError, ValueError):
+            v = 0
+        if v > 0:
+            signal_parts.append(f"{k}={v}")
+    if signal_parts:
+        return f"Fractalpus Feedback: Telemetry Signals ({', '.join(signal_parts)})"
+    if mc_highlights:
+        snippet = _truncate_single_line(str(mc_highlights[0]), max_len=56)
+        return f"Fractalpus Feedback: Memory Cone ({snippet})"
+
+    # 5. Focus areas / notes snippet
+    clean_focus = [str(item).strip() for item in (focus_areas or []) if str(item).strip()]
+    if clean_focus:
+        focus_text = _truncate_single_line(", ".join(clean_focus), max_len=56)
+        return f"Fractalpus Feedback: {focus_text}"
+    if isinstance(notes, str) and notes.strip():
+        note_snippet = _truncate_single_line(notes, max_len=56)
+        return f"Fractalpus Feedback: {note_snippet}"
+
+    # 6. Grounded telemetry summary
+    ops = ops_signals if isinstance(ops_signals, dict) else {}
+    scars = ops.get("scar_count", 0)
+    friction = ops.get("friction_events_count", 0)
+    degraded_cnt = ops.get("degraded_organs_count", 0)
+    return (
+        f"Fractalpus Feedback: Telemetry Audit "
+        f"(scars={scars}, friction={friction}, degraded={degraded_cnt})"
+    )
+
+
 def render_deep_feedback_markdown(synthesis: dict[str, Any]) -> str:
     """Render a deep synthesis dictionary into structured Markdown."""
     lines: list[str] = ["## Deep Root-Cause & Telemetry Synthesis", ""]
+
+    source_counts = synthesis.get("source_counts") or {}
+    if source_counts:
+        lines.append("### Telemetry Source Coverage")
+        lines.append(
+            "- "
+            + ", ".join(
+                f"**{key}**={source_counts.get(key, 0)}"
+                for key in (
+                    "graveyard_records",
+                    "rsi_events",
+                    "friction_candidates",
+                    "memory_cone_files",
+                    "degraded_organs_records",
+                )
+            )
+        )
+        lines.append("")
 
     lines.append("### Top Recurring Scar Families")
     scar_families = synthesis.get("scar_families") or []
@@ -593,7 +860,7 @@ def render_deep_feedback_markdown(synthesis: dict[str, Any]) -> str:
         if live_organs:
             for item in live_organs:
                 lines.append(
-                    f"  - `{item['organ']}` (last_seen: {item['last_seen']}): "
+                    f"  - `{item['organ']}` (status: {item['status']}, last_seen: {item['last_seen']}): "
                     f"{item['reason']} — *Hint*: {item['remediation_hint']}"
                 )
         else:
@@ -609,6 +876,13 @@ def render_deep_feedback_markdown(synthesis: dict[str, Any]) -> str:
             lines.append("  - None.")
     lines.append("")
 
+    memory_cone_highlights = synthesis.get("memory_cone_highlights") or []
+    if memory_cone_highlights:
+        lines.append("### Memory Cone Highlights")
+        for highlight in memory_cone_highlights:
+            lines.append(f"- {highlight}")
+        lines.append("")
+
     lines.append("### Prioritized High-ROI Recommendations")
     recommendations = synthesis.get("recommendations") or []
     if not recommendations:
@@ -622,5 +896,6 @@ def render_deep_feedback_markdown(synthesis: dict[str, Any]) -> str:
 
 __all__ = [
     "render_deep_feedback_markdown",
+    "suggest_feedback_title",
     "synthesize_deep_feedback",
 ]

@@ -60,6 +60,10 @@ fractalpus feedback draft --depth <depth> --gearing <gearing> --focus <area> --r
 
 (Pass `--swarm` as shorthand for `--gearing swarm`, and repeatable `--focus <area>` or `--focus-areas <comma-separated>` so user selections are never dropped.)
 
+**Rich 3-gear synthesis & finding-grounded titles:**
+- Rich 3-gear synthesis runs by default on both `standard` and `deep` depths, scanning scars, `graveyard_scars_index.json`, `graveyard.jsonl`, `rsi/events.jsonl`, `runtime/friction_candidates.jsonl`, `memory_cone/`, degraded organ names & causes, plugin-root SmartScripts, and capability ledger `outcome_breakdown`.
+- Drafts auto-generate finding-grounded titles summarizing the top degraded organ, scar family, or UX issue (bare `"Fractalpus Feedback Draft"` is banned).
+
 Display BOTH for the user to inspect:
 1. **Full Redaction Audit Receipt** (categories scrubbed, counts, strictness level, and specs level included).
 2. **Full Report Preview** (the exact redacted contents saved at `.ops/feedback/<timestamp>_feedback.md`).
@@ -98,6 +102,8 @@ I consent to public submission of this feedback.
 ```bash
 fractalpus feedback submit --file <path> --consent-phrase "I consent to public submission of this feedback."
 ```
+
+`submit` runs an **S0 + S1 (Jev) + S2 (DeepSeek) anti-sparsity & title-specificity gate** composed with `github_airlock_gate`: generic banned titles (such as `"Fractalpus Feedback Draft"`), empty/heading-only bodies, and sparse counter-only telemetry stubs are blocked with actionable enrichment hints. When S1/S2 API keys are absent, the receipt honestly reports `gear_used="s0_deterministic"` with `s1_status="skipped_unkeyed"` and `s2_status="skipped_unkeyed"`.
 
 Return the clickable public URL receipt (Discussion or Issue URL) emitted by the command.
 

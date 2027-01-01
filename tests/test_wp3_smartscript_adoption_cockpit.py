@@ -27,7 +27,9 @@ from fractalpus.vitals.foom_receipt_compiler import (
     extract_smartscript_adoption_cockpit,
     render_foom_receipt_markdown,
 )
-from fractalpus.vitals.live_hud_receipt_generator import generate_smartscript_adoption_cockpit
+from fractalpus.vitals.live_hud_receipt_generator import (
+    generate_smartscript_adoption_cockpit,
+)
 from fractalpus.vitals.zero_shelfware_sweeper import (
     classify_shelfware,
     summarize_smartscript_adoption,
@@ -82,7 +84,7 @@ def test_context_binding_injects_three_gear_and_depot_uris(tmp_path: Path) -> No
         encoding="utf-8",
     )
     (skill_dir / "active.json").write_text(json.dumps(spec), encoding="utf-8")
-    (skill_dir / "v1.json").write_text(json.dumps(spec), encoding="utf-8")
+    (skill_dir / "v1.manifest.json").write_text(json.dumps(spec), encoding="utf-8")
 
     card, skill_ids = _build_smartscripts_cheat_card(tmp_path, ops_dir)
     assert skill_ids == ["pre-pr-verify"]

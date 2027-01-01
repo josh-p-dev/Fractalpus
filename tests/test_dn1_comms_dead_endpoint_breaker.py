@@ -13,7 +13,6 @@ from fractalpus.comms.dead_endpoint_breaker import (
     is_connection_refused_error,
 )
 from fractalpus.comms.push import comms_push
-from fractalpus.supervisor import lifecycle as lifecycle_mod
 from fractalpus.supervisor.lifecycle import retire_conversation_tree
 
 
@@ -124,12 +123,14 @@ def test_router_records_dead_endpoint_refusal_and_opens_circuit(tmp_path: Path) 
     assert comms_router_mod.is_endpoint_circuit_open(ep_key, ops_dir=ops_dir, now=161.0) is False
 
 
-def test_retire_conversation_tree_handles_missing_new_title(tmp_path: Path, monkeypatch: Any) -> None:
-    def _fake_retire(cid: str, *, archive: bool = False, **_kwargs: Any) -> dict[str, Any]:
-        # Intentionally omit "new_title" to reproduce lifecycle.py:1336 KeyError.
-        return {"conversation_id": cid, "archived": archive}
+def test_retire_conversation_tree_handles_missing_new_title(tmp_path: Path) -> None:
+    def _fake_cs(method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        # Simulate ConversationService returning 404/not-found so _retire_conversation_quiet
+        # returns a pruned_not_found payload without "new_title" (reproducing KeyError).
+        if method == "GetConversation":
+            raise RuntimeError(f"404 not found: {payload.get('conversationId')}")
+        raise AssertionError(f"Unexpected RPC call: {method}")
 
-    monkeypatch.setattr(lifecycle_mod, "_retire_conversation_quiet", _fake_retire)
     res = retire_conversation_tree(
         "cid-root-missing-title",
         archive=True,
@@ -137,7 +138,8 @@ def test_retire_conversation_tree_handles_missing_new_title(tmp_path: Path, monk
         shifts_dir=tmp_path / "shifts",
         repo_root=tmp_path,
         now_utc="2027-01-01T00:00:00Z",
+        call_cs_fn=_fake_cs,
     )
     assert res["retired"] == "cid-root-missing-title"
     assert res["new_title"] == ""
-    assert res["archived"] is True
+    assert res["archived"] is False

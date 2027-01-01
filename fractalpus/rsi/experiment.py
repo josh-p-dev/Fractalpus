@@ -1294,6 +1294,25 @@ class ExperimentScientist:
         )
         return path
 
+    def verify_reproducibility(
+        self,
+        hypothesis: PreRegisteredHypothesis | Mapping[str, Any],
+        baseline: TraceBundle | Sequence[Any],
+        candidate: TraceBundle | Sequence[Any],
+        expected_receipt: ExperimentReceipt | Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Any:
+        """Verify deterministic replay and SHA-384 receipt binding."""
+        from fractalpus.rsi.experiment_repro_verifier import verify_experiment_reproducibility
+
+        return verify_experiment_reproducibility(
+            hypothesis,
+            baseline,
+            candidate,
+            expected_receipt,
+            **kwargs,
+        )
+
     def step_evaluate(
         self,
         hypothesis_id: str,

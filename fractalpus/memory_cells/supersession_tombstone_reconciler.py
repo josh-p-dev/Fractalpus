@@ -14,10 +14,15 @@ Pure Python 3.10+ stdlib only. Zero concurrency caps.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from fractalpus.memory_cells.tombstone_graph_integrity_verifier import (
+        TombstoneGCReceipt,
+    )
 
 SCHEMA_VERSION: str = "ge2.supersession_tombstone_reconciler.v1"
 
@@ -263,9 +268,33 @@ def reconcile_memory_supersessions(
     )
 
 
+def reconcile_and_gc_memory_tombstones(
+    nodes: Sequence[MemorySupersessionNode | Mapping[str, Any]],
+    *,
+    retention_seconds: float | None = None,
+    now_utc: datetime | str | None = None,
+    active_references: Mapping[str, Iterable[str]] | None = None,
+) -> tuple[TombstoneReconciliationReceipt, TombstoneGCReceipt]:
+    """Reconcile supersession chains and run active-graph tombstone GC (GP-2 #9162)."""
+    from fractalpus.memory_cells.tombstone_graph_integrity_verifier import (
+        verify_and_gc_tombstone_graph,
+    )
+
+    now_dt = now_utc if isinstance(now_utc, datetime) else None
+    recon_receipt = reconcile_memory_supersessions(nodes, now_utc=now_dt)
+    gc_receipt = verify_and_gc_tombstone_graph(
+        nodes,
+        retention_seconds=retention_seconds,
+        now=now_utc,
+        active_references=active_references,
+    )
+    return recon_receipt, gc_receipt
+
+
 __all__ = [
     "SCHEMA_VERSION",
     "MemorySupersessionNode",
     "TombstoneReconciliationReceipt",
+    "reconcile_and_gc_memory_tombstones",
     "reconcile_memory_supersessions",
 ]

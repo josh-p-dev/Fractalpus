@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.39] - 2027-01-01
+
+Supersedes unpublished `v5.21.38` (blocked by live isolated-venv gate catch on `#7473`). Ships **14 additional commits** on top of `v5.21.38` (**75+ total since `v5.21.36`**).
+
+### Fixed — P0 CLI Release Blocker & Bus/Intent Hardening
+- **Conflicting `script` Subparser (`#7473`, `#7497`):** Skip already-registered subparsers in `ops_rsi_cell.py` so `fractalpus` Python CLI cleanly coexists with `smartscripts_aliases_cell.py`.
+- **`project_id` Inheritance & `recover-intent` (`#7428`/`#7462`, `#7398`/`#7450`):** Resolve `project_id` inheritance in `fast_spawn`/launch dispatch; extract/retry S2 JSON and fail closed under `--mode auto`.
+
+### Added — Sovereign Leases, Speculative Pruner & Pure-Blood Fabric
+- **Sovereign & Speculative (`XO-1 #7458`/`#7494`, `XO-3 #7460`/`#7490`):** Crash-safe ephemeral harness lease ledger and backpressure-aware speculative candidate pruner.
+- **Ghost Hands & Pure-Blood S0 (`XH-3 #7396`/`#7451`, `#7391`–`#7393`, `#7407`, `#7410`, `#7442`, `#7381`, `#7304`):** Universal hardware-input choreographer, `tier_escalator.blood`, `hdesk_fence.blood`, `desktop_epoch_map`, `fanout_cursor`, `backpressure_ring`, hierarchical quadtree dirty-tile merge, `uia_cache_s0` concurrent invalidation stress parity, and `WT-3` Blood unit tests.
+
 ## [5.21.38] - 2027-01-01
 
 > Supersedes unpublished `v5.21.37` tag (skipped after protected tag pointed at wrong pre-merge commit).

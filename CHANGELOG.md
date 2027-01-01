@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.54] - 2027-01-01
+
+**Living GitHub Memory Mega-Release** (**13/13 consecutive green micro-releases**) shipping **10 merged commits** since `v5.21.53`, completing **Epic `BV #8254` (3/3)**, **Epic `BT #8259` (3/3)**, **Epic `BU #8250`**, **Epic `BN #8188` (3/3 Pure-Blood S0)**, and **`BX-2 #8275`**.
+
+### Added — Living GitHub Memory, Hollow-Spec Auditing & Zero-Subprocess Hooks (`BV`, `BT`, `BU`)
+- **`BV-1` Shared Atomic Living Issue Mirror Cache (`#8256`, `#8281`):** Shared atomic living issue mirror cache & ETag/304 autopilot sync.
+- **`BV-2` Zero-Subprocess SessionStart & Compaction Re-Hydration (`#8260`, `#8284`):** Zero-subprocess `SessionStart`, compaction re-hydration, `shifts/active/` fix & diff-only drift nudge.
+- **`BV-3` 4-Tier Depot Auto-Import & Launch Hydration (`#8266`, `#8295`):** 4-tier depot auto-import & living issue launch hydration.
+- **`BT-2` & `BT-3` Hollow-Spec Detector & Rich Living Plans (`#8265` `#8280`, `#8269` `#8287`):** Added `QUALITY_FINDING_KINDS` hollow-spec audit detector + `board enrich` CLI, and P0 `gh-portal` rich living plans & anti-stub fallback.
+- **`BU` Living Memory Launch Gate & Closeout (`#8253` `#8279`, `#8257` `#8293`):** Added multi-level launch open-state & living-spec gate plus structured living memory closeout & `--auto-enrich-closeout`.
+
+### Added — Pure-Blood S0 & Baseline-Relative Doctor Budgets (`BN`, `BX-2`)
+- **Pure-Blood S0 (`BN-2/3`):** Added fast-tick pressure digest (`#8274`) and `freshness_decay_s0` half-life evaluator (`#8271`).
+- **`BX-2` Doctor Timeout Cure (`#8275`, `#8296`):** Baseline-relative `powershell_profile` budget and atomic mtime-cached `compiled_code_guards`.
+
 ## [5.21.53] - 2027-01-01
 
 Pure-Blood S0, Routing Arbitrage & Living Memory micro-release (**12/12 consecutive green micro-releases**) shipping **10 merged commits** since `v5.21.52`, completing **Epic `BF #8159` (3/3 Pure-Blood S0)**, **Epic `BG #8164` (4/4)**, **Epic `BO #8190` (4/4)**, **`BN-1/2`**, **`BW-1 #8278`**, and **`BT-1 #8282`**.

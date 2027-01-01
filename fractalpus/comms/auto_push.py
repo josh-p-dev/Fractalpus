@@ -94,6 +94,11 @@ _STOP_EVENTS = frozenset({
 
 _DONE_PATH_IN_CMD_RE = re.compile(r"""["']?([^\s"'|;&><]*DONE\.json)["']?""", re.IGNORECASE)
 _GH_PR_CREATE_RE = re.compile(r"\bgh\s+pr\s+create\b", re.IGNORECASE)
+_CIRCUIT_FALLBACK_REASONS = frozenset({
+    "circuit_open_dead_endpoint",
+    "connection_refused_circuit_opened",
+    "retired_endpoint",
+})
 _EMIT_GUARD = threading.local()
 
 
@@ -747,13 +752,44 @@ def handle_auto_push_event(
                     alert_action["delivery_receipt"] = alert_result["delivery_receipt"]
                 actions.append(alert_action)
 
+    has_circuit_fallback = False
+    for act in actions:
+        res = act.get("result") if isinstance(act, dict) else None
+        if not isinstance(res, dict):
+            continue
+        if res.get("circuit_open") is True:
+            has_circuit_fallback = True
+            break
+        deliveries = res.get("deliveries")
+        if isinstance(deliveries, list):
+            for delivery in deliveries:
+                if not isinstance(delivery, dict):
+                    continue
+                if (
+                    delivery.get("circuit_open") is True
+                    or delivery.get("reason") in _CIRCUIT_FALLBACK_REASONS
+                ):
+                    has_circuit_fallback = True
+                    break
+        if has_circuit_fallback:
+            break
+
     is_clean_noop = not triggered and not duplicate_suppressed
+    effect_detail: dict[str, Any] | None
+    if has_circuit_fallback:
+        effect_detail = {"outcome": "spooled_fallback", "circuit_open": True}
+    elif is_clean_noop:
+        effect_detail = {"outcome": "noop"}
+    else:
+        effect_detail = None
+
     _emit_comms_decision_effect(
         ops_dir=resolved_ops,
         action="handle_auto_push_event",
         consumer_id="fractalpus.comms.router",
         activation_mechanism="fractalpus/comms/auto_push.py:handle_auto_push_event",
         effective=bool(triggered),
+        crashed=False,
         before="event_received",
         after="pushed_or_marked" if triggered else ("duplicate_suppressed" if duplicate_suppressed else "no_trigger"),
         receipt_id=str(
@@ -761,7 +797,7 @@ def handle_auto_push_event(
             if actions
             else (silence_marker or _sha256_hex([event_name or "event", cid]))
         ),
-        detail={"outcome": "noop"} if is_clean_noop else None,
+        detail=effect_detail,
     )
 
     return {

@@ -368,3 +368,91 @@ pub fn test_train_queue_arbitrate_expired_vs_active_boundary() -> u8 {
     if (resp.decisions[1].granted || resp.decisions[1].reason != "already_leased") { return 3u8 }
     0u8
 }
+
+pub fn test_batch_packer_empty_and_no_lanes() -> u8 {
+    let empty = pack_train_batches(BatchPackRequest {
+        lanes: []
+        prs: []
+    })
+    if (!empty.ok || empty.batches.len() != 0 || empty.total_prs != 0 || empty.scheduled_prs != 0) {
+        return 1u8
+    }
+    let no_lanes = pack_train_batches(BatchPackRequest {
+        lanes: []
+        prs: [
+            BatchPackPrInput { pr_number: 1, priority: 1, created_at: "2026-01-01T00:00:00Z", files: ["a.py"], depends_on: [], lane_affinity: "" }
+        ]
+    })
+    if (no_lanes.ok || no_lanes.error_code != "NO_LANES") {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_batch_packer_disjoint_balanced_across_four_lanes() -> u8 {
+    let req = BatchPackRequest {
+        lanes: [
+            TrainLaneInput { lane_id: "blood-1", kind: "blood_native", capacity: 0 }
+            TrainLaneInput { lane_id: "blood-2", kind: "blood_native", capacity: 0 }
+            TrainLaneInput { lane_id: "py-1", kind: "python", capacity: 0 }
+            TrainLaneInput { lane_id: "py-2", kind: "python", capacity: 0 }
+        ]
+        prs: [
+            BatchPackPrInput { pr_number: 10, priority: 5, created_at: "2026-01-01T00:00:00Z", files: ["a.blood"], depends_on: [], lane_affinity: "" }
+            BatchPackPrInput { pr_number: 11, priority: 5, created_at: "2026-01-01T00:00:00Z", files: ["b.blood"], depends_on: [], lane_affinity: "" }
+            BatchPackPrInput { pr_number: 12, priority: 5, created_at: "2026-01-01T00:00:00Z", files: ["c.py"], depends_on: [], lane_affinity: "" }
+            BatchPackPrInput { pr_number: 13, priority: 5, created_at: "2026-01-01T00:00:00Z", files: ["d.py"], depends_on: [], lane_affinity: "" }
+        ]
+    }
+    let resp = pack_train_batches(req)
+    if (!resp.ok || resp.batches.len() != 1 || resp.scheduled_prs != 4 || resp.unscheduled.len() != 0) {
+        return 1u8
+    }
+    if (resp.batches[0].assignments.len() != 4) {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_batch_packer_deps_affinity_and_conflicts() -> u8 {
+    let req = BatchPackRequest {
+        lanes: [
+            TrainLaneInput { lane_id: "blood-1", kind: "blood_native", capacity: 1 }
+            TrainLaneInput { lane_id: "py-1", kind: "python", capacity: 1 }
+        ]
+        prs: [
+            BatchPackPrInput { pr_number: 1, priority: 10, created_at: "2026-01-01T00:00:00Z", files: ["src/core.blood"], depends_on: [], lane_affinity: "blood-1" }
+            BatchPackPrInput { pr_number: 2, priority: 9, created_at: "2026-01-01T00:00:00Z", files: ["src/core.blood"], depends_on: [], lane_affinity: "py-1" }
+            BatchPackPrInput { pr_number: 3, priority: 8, created_at: "2026-01-01T00:00:00Z", files: ["src/other.blood"], depends_on: [1], lane_affinity: "blood-1" }
+        ]
+    }
+    let resp = pack_train_batches(req)
+    if (!resp.ok || resp.scheduled_prs != 3 || resp.unscheduled.len() != 0) {
+        return 1u8
+    }
+    // Batch 0 can only hold PR 1 (PR 2 conflicts on src/core.blood, PR 3 depends on PR 1)
+    if (resp.batches.len() < 2) {
+        return 2u8
+    }
+    if (resp.batches[0].assignments.len() != 1 || resp.batches[0].assignments[0].pr_numbers[0] != 1) {
+        return 3u8
+    }
+    0u8
+}
+
+pub fn test_batch_packer_cycle_reported_unscheduled() -> u8 {
+    let req = BatchPackRequest {
+        lanes: [
+            TrainLaneInput { lane_id: "l1", kind: "python", capacity: 0 }
+        ]
+        prs: [
+            BatchPackPrInput { pr_number: 100, priority: 1, created_at: "2026-01-01T00:00:00Z", files: ["x.py"], depends_on: [101], lane_affinity: "" }
+            BatchPackPrInput { pr_number: 101, priority: 1, created_at: "2026-01-01T00:00:00Z", files: ["y.py"], depends_on: [100], lane_affinity: "" }
+        ]
+    }
+    let resp = pack_train_batches(req)
+    if (!resp.ok || resp.scheduled_prs != 0 || resp.unscheduled.len() != 2) {
+        return 1u8
+    }
+    0u8
+}

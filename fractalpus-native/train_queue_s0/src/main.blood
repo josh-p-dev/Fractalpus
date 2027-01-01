@@ -107,6 +107,46 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
             std.sys.Stdio.write_out("\n")?
             1
         }
+    } else if (cmd == "batch_pack" || cmd == "pack") {
+        let raw_opt = read_input_json(input_path)?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<BatchPackRequest>(raw_json) catch {
+                std.json.Bad { .. } => {
+                    let err_out = std.json.encode(BatchPackResponse {
+                        ok: false
+                        backend: "blood_s0"
+                        batches: []
+                        unscheduled: []
+                        total_prs: 0
+                        scheduled_prs: 0
+                        error: "failed to decode BatchPackRequest JSON"
+                        error_code: "INVALID_JSON"
+                    })
+                    std.sys.Stdio.write_out(err_out)?
+                    std.sys.Stdio.write_out("\n")?
+                    return 1
+                }
+            }
+            let resp = pack_train_batches(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.ok) { 0 } else { 1 }
+        } else {
+            let err_out = std.json.encode(BatchPackResponse {
+                ok: false
+                backend: "blood_s0"
+                batches: []
+                unscheduled: []
+                total_prs: 0
+                scheduled_prs: 0
+                error: "failed to read input"
+                error_code: "IO_ERROR"
+            })
+            std.sys.Stdio.write_out(err_out)?
+            std.sys.Stdio.write_out("\n")?
+            1
+        }
     } else {
         std.sys.Stdio.write_out("unknown subcommand\n")?
         1

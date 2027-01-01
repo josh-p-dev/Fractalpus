@@ -430,7 +430,8 @@ test "PairedBettingMartingale equal values and zero-delta invariance" {
 test "evaluate_oracle_json custom high threshold turns PROMOTE into HOLD" {
     provide { std.sys.Random.Fixed } {
         let item = "{\"latency_baseline_ms\":100.0,\"latency_candidate_ms\":50.0,\"rss_baseline_mb\":200.0,\"rss_candidate_mb\":100.0,\"correctness_baseline\":true,\"correctness_candidate\":true,\"parity_match\":true}"
-        let payload = "{\"receipts\":" + repeat_receipt_json(15u64, item) + ",\"config\":{\"evalue_promote_threshold\":50.0}}"
+        let arr = repeat_receipt_json(15u64, item)
+        let payload = "{\"receipts\":${arr},\"config\":{\"evalue_promote_threshold\":50.0}}"
         let out = evaluate_oracle_json(payload)
         assert out.contains("\"decision\":\"HOLD\"")
         assert out.contains("\"samples\":15")

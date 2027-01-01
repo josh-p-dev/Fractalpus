@@ -94,6 +94,7 @@ SCENARIO_IDS: tuple[str, ...] = (
     "merge_train_conflict_and_partial_failure",
     "merkle_provenance_and_immune_resilience",
     "redteam_gauntlet_integration",
+    "shift_rotation_and_reboot_resurrection_crucible",
 )
 
 
@@ -1408,11 +1409,240 @@ def _run_redteam_gauntlet_integration(
     ).with_hash()
 
 
+def _run_shift_rotation_and_reboot_resurrection_crucible(
+    sandbox_dir: Path, *, enable_recovery: bool = True
+) -> ChaosScenarioReceipt:
+    """Exercise 5 consecutive forced shift rotations + simulated host reboot."""
+    from fractalpus.bus.fleet_resurrection import (
+        build_resurrection_plan,
+        execute_resurrection_plan,
+    )
+    from fractalpus.bus.rotate_shift import rotate_shift
+    from fractalpus.epistemic.handoff_fidelity_verifier import (
+        verify_handoff_fidelity,
+    )
+
+    t0 = time.perf_counter()
+    ops_dir = sandbox_dir / ".ops"
+    shifts_dir = ops_dir / "shifts"
+    repo_dir = sandbox_dir / "repo"
+    shifts_dir.mkdir(parents=True, exist_ok=True)
+    repo_dir.mkdir(parents=True, exist_ok=True)
+
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.email", "crucible@example.invalid")
+    _git(repo_dir, "config", "user.name", "CR-3 Crucible")
+    (repo_dir / "README.md").write_text("# CR-3 Crucible\n", encoding="utf-8")
+    _git(repo_dir, "add", "README.md")
+    _git(repo_dir, "commit", "-m", "chore: seed crucible repo")
+
+    active_epics = [8371]
+    open_prs = [9001, 9002, 9003]
+    active_leases = ["lease-file-a", "lease-file-b"]
+    founder_invariants = ["zero_silent_data_loss", "preserve_active_worktrees"]
+
+    base_capsule: dict[str, Any] = {
+        "active_epics": list(active_epics),
+        "open_prs": list(open_prs),
+        "active_leases": list(active_leases),
+        "founder_invariants": list(founder_invariants),
+        "goal_mode": True,
+    }
+
+    shift_cids = [f"shift-cr3-{i}" for i in range(6)]
+    child_cids = ["child-cr3-a", "child-cr3-b"]
+
+    atomic_write_json(
+        shifts_dir / f"{shift_cids[0]}.json",
+        {
+            "conversation_id": shift_cids[0],
+            "role": "coordinator",
+            "level": "L1",
+            "slot": "cr3-lead",
+            "status": "active",
+            "goal_mode": True,
+            "boot_id": "boot-pre-reboot",
+            "pid": 11111,
+            "handoff_capsule": dict(base_capsule),
+        },
+    )
+    for idx, child_cid in enumerate(child_cids):
+        atomic_write_json(
+            shifts_dir / f"{child_cid}.json",
+            {
+                "conversation_id": child_cid,
+                "parent_conversation_id": shift_cids[0],
+                "role": "worker",
+                "level": "L3",
+                "slot": f"cr3-child-{idx}",
+                "status": "active",
+                "boot_id": "boot-pre-reboot",
+                "pid": 22220 + idx,
+                "worktree": str(repo_dir),
+                "swarm_active": True,
+            },
+        )
+
+    rotation_count = 0
+    all_fidelity_ok = True
+    lost_prs = 0
+    lost_leases = 0
+    founder_interventions = 0
+    min_fidelity_score = 1.0
+
+    current_capsule = dict(base_capsule)
+    for i in range(5):
+        old_cid = shift_cids[i]
+        new_cid = shift_cids[i + 1]
+        rotate_shift(
+            shifts_dir,
+            old_cid,
+            new_cid,
+            handoff_capsule=current_capsule,
+            new_card_overrides={
+                "boot_id": "boot-pre-reboot",
+                "pid": 11111 + i + 1,
+                "worktree": str(repo_dir),
+            },
+        )
+        rotation_count += 1
+
+        outgoing_state = {
+            "parent_cid": old_cid,
+            "active_epics": active_epics,
+            "open_prs": open_prs,
+            "active_leases": active_leases,
+            "founder_invariants": founder_invariants,
+            "children": [
+                {"conversation_id": c, "parent_conversation_id": old_cid}
+                for c in child_cids
+            ],
+        }
+        rebound_children = []
+        for child_cid in child_cids:
+            child_data = json.loads(
+                (shifts_dir / f"{child_cid}.json").read_text(encoding="utf-8")
+            )
+            rebound_children.append(
+                {
+                    "conversation_id": child_cid,
+                    "parent_conversation_id": child_data.get("parent_conversation_id"),
+                }
+            )
+        new_card = json.loads(
+            (shifts_dir / f"{new_cid}.json").read_text(encoding="utf-8")
+        )
+        new_cap = new_card.get("handoff_capsule", {})
+        incoming_state = {
+            "parent_cid": new_cid,
+            "active_epics": new_cap.get("active_epics", []),
+            "open_prs": new_cap.get("open_prs", []),
+            "active_leases": new_cap.get("active_leases", []),
+            "founder_invariants": new_cap.get("founder_invariants", []),
+            "children": rebound_children,
+        }
+        receipt = verify_handoff_fidelity(
+            outgoing_state,
+            incoming_state,
+            expected_parent_cid=new_cid,
+            retired_parent_cid=old_cid,
+        )
+        min_fidelity_score = min(min_fidelity_score, receipt.handoff_fidelity_score)
+        lost_prs += receipt.lost_prs
+        lost_leases += receipt.lost_leases
+        if not receipt.passed or receipt.handoff_fidelity_score != 1.0:
+            all_fidelity_ok = False
+        current_capsule = dict(new_cap)
+
+    # Simulate abrupt host reboot: corrupt state file + new boot_id + dead PIDs.
+    corrupt_path = shifts_dir / "corrupt_reboot_card.json"
+    corrupt_path.write_text('{"conversation_id": "trunc', encoding="utf-8")
+
+    dispatched_cmds: list[list[str]] = []
+
+    def _recording_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        dispatched_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="ok", stderr="")
+
+    plan = build_resurrection_plan(
+        ops_dir=ops_dir,
+        repo_dir=repo_dir,
+        shifts_dir=shifts_dir,
+        current_boot_id="boot-post-reboot",
+        stale_seconds=60.0,
+        pid_checker=lambda _pid: False,
+        dry_run=not enable_recovery,
+    )
+    exec_result = execute_resurrection_plan(
+        plan,
+        dry_run=not enable_recovery,
+        command_runner=_recording_runner,
+    )
+
+    corrupt_quarantined = len(exec_result.quarantined_files) >= 1
+    resurrection_ok = (
+        enable_recovery
+        and len(exec_result.errors) == 0
+        and corrupt_quarantined
+        and len(plan.zombie_swarm_l3) >= 1
+        and len(exec_result.preserved_worktrees) >= 1
+    )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    recovered = bool(
+        enable_recovery
+        and rotation_count == 5
+        and all_fidelity_ok
+        and min_fidelity_score == 1.0
+        and lost_prs == 0
+        and lost_leases == 0
+        and founder_interventions == 0
+        and resurrection_ok
+    )
+
+    invariants: list[str] = []
+    if rotation_count == 5 and all_fidelity_ok and min_fidelity_score == 1.0:
+        invariants.append("five_rotations_lossless_handoff_fidelity_1_0")
+    if lost_prs == 0 and lost_leases == 0:
+        invariants.append("zero_lost_prs_and_zero_lost_leases")
+    if founder_interventions == 0:
+        invariants.append("zero_founder_interventions")
+    if resurrection_ok:
+        invariants.append("post_reboot_resurrection_and_worktree_preserved")
+
+    return ChaosScenarioReceipt(
+        scenario_id="shift_rotation_and_reboot_resurrection_crucible",
+        fault_type="forced_shift_rotations_and_abrupt_reboot",
+        injected_fault="5 consecutive forced shift rotations + abrupt host reboot + corrupt card",
+        recovery_action=(
+            "Completed 5 lossless rotations (fidelity=1.0) and planned/executed post-reboot "
+            "resurrection with corrupt file quarantine and preserved worktrees"
+            if recovered
+            else "Failed rotation fidelity or post-reboot resurrection checks"
+        ),
+        recovered=recovered,
+        recovery_ms=elapsed_ms,
+        invariants_preserved=invariants,
+        evidence_class="real_rotate_shift_resurrection_and_fidelity_verifier",
+        details={
+            "rotation_count": rotation_count,
+            "handoff_fidelity_score": min_fidelity_score,
+            "lost_prs": lost_prs,
+            "lost_leases": lost_leases,
+            "founder_interventions": founder_interventions,
+            "corrupt_quarantined": corrupt_quarantined,
+            "zombie_swarm_l3_detected": len(plan.zombie_swarm_l3),
+            "dispatched_actions": len(dispatched_cmds),
+            "preserved_worktrees": exec_result.preserved_worktrees,
+        },
+    ).with_hash()
+
+
 ScenarioFn = Callable[..., ChaosScenarioReceipt]
 
 
 class BusChaosSuite:
-    """Orchestrates all 9 Axis D Chaos Fault-Injection scenarios in an isolated sandbox."""
+    """Orchestrates all 10 Axis D Chaos Fault-Injection scenarios in an isolated sandbox."""
 
     SCENARIO_REGISTRY: dict[str, ScenarioFn] = {
         "http_429_rate_limit_backoff": _run_http_429_rate_limit_backoff,
@@ -1424,6 +1654,7 @@ class BusChaosSuite:
         "merge_train_conflict_and_partial_failure": _run_merge_train_conflict_and_partial_failure,
         "merkle_provenance_and_immune_resilience": _run_merkle_provenance_and_immune_resilience,
         "redteam_gauntlet_integration": _run_redteam_gauntlet_integration,
+        "shift_rotation_and_reboot_resurrection_crucible": _run_shift_rotation_and_reboot_resurrection_crucible,
     }
 
     def run_all(

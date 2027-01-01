@@ -1,6 +1,6 @@
 ---
 name: chief-of-staff
-description: "DRY chief_of_staff charter (L0–L3): ops setup, gh dumps, board sync, worktrees, briefs, PR prep, exit-code receipts."
+description: "DRY chief_of_staff charter (L0–L3). Ops setup, gh dumps, board sync, worktrees, briefs, PR prep, exit-code receipts. (Fractalpus)"
 disable-slash-command: true
 ---
 

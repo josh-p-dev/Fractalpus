@@ -12,6 +12,7 @@ import copy
 import json
 import os
 import pathlib
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -75,6 +76,91 @@ _GLOBAL_GENERATION: int = 0
 _HITS: int = 0
 _MISSES: int = 0
 _INVALIDATIONS: int = 0
+
+_IPC_ADDR_ENV = "FRACTALPUS_DIRECTORY_IPC_ADDR"
+_IPC_PORT_ENV = "FRACTALPUS_DIRECTORY_IPC_PORT"
+_IPC_DEFAULT_TIMEOUT_S = 0.05
+
+
+def _resolve_ipc_endpoint() -> tuple[str, int] | None:
+    """Return ``(host, port)`` for the resident Pure-Blood directory IPC server if configured."""
+    raw_addr = os.environ.get(_IPC_ADDR_ENV, "").strip()
+    if raw_addr:
+        if ":" in raw_addr:
+            host, _, port_str = raw_addr.rpartition(":")
+            try:
+                port = int(port_str)
+            except ValueError:
+                return None
+            if host and port > 0:
+                return (host, port)
+        return None
+    raw_port = os.environ.get(_IPC_PORT_ENV, "").strip()
+    if raw_port:
+        try:
+            port = int(raw_port)
+        except ValueError:
+            return None
+        if port > 0:
+            return ("127.0.0.1", port)
+    return None
+
+
+def ipc_request(
+    payload: dict[str, Any],
+    *,
+    timeout_s: float = _IPC_DEFAULT_TIMEOUT_S,
+) -> dict[str, Any] | None:
+    """Send a single JSON-lines request to the resident directory IPC endpoint.
+
+    Returns ``None`` when IPC is disabled, unreachable, or returns invalid data
+    so callers seamlessly fall back to lockless atomic disk reads.
+    """
+    endpoint = _resolve_ipc_endpoint()
+    if endpoint is None:
+        return None
+    host, port = endpoint
+    try:
+        wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        with socket.create_connection((host, port), timeout=timeout_s) as sock:
+            sock.settimeout(timeout_s)
+            sock.sendall(wire)
+            chunks: list[bytes] = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                nl = chunk.find(b"\n")
+                if nl != -1:
+                    chunks.append(chunk[:nl])
+                    break
+                chunks.append(chunk)
+        raw = b"".join(chunks).decode("utf-8").strip()
+        if not raw:
+            return None
+        resp = json.loads(raw)
+        return resp if isinstance(resp, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def ipc_notify_invalidate(
+    *,
+    kind: str,
+    shifts_dir: pathlib.Path | str | None = None,
+    issue_number: int | None = None,
+    cid: str | None = None,
+) -> bool:
+    """Best-effort atomic invalidation notification to the directory IPC server."""
+    msg: dict[str, Any] = {"op": "invalidate", "kind": kind}
+    if shifts_dir is not None:
+        msg["shifts_dir"] = str(shifts_dir)
+    if issue_number is not None:
+        msg["issue_number"] = int(issue_number)
+    if cid is not None:
+        msg["cid"] = str(cid)
+    resp = ipc_request(msg)
+    return bool(resp and resp.get("ok") is True)
 
 
 def _resolve_key(path: pathlib.Path | str) -> str:
@@ -327,5 +413,7 @@ __all__ = [
     "get_shift_card_snapshot",
     "invalidate_directory",
     "invalidate_path",
+    "ipc_notify_invalidate",
+    "ipc_request",
     "snapshot_stats",
 ]

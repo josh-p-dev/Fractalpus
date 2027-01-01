@@ -1089,6 +1089,8 @@ class OpenRouterClient:
         sleep_fn: Callable[[float], None] = time.sleep,
         singleflight_enabled: bool = True,
         provider_health: ProviderHealthTracker | None = None,
+        shared_lease_dir: Path | str | None = None,
+        backoff_manager: Any | None = None,
     ) -> None:
         self._explicit_api_key = api_key
         self._secrets_path = secrets_path
@@ -1129,6 +1131,8 @@ class OpenRouterClient:
         self.provider_health: ProviderHealthTracker = (
             provider_health if provider_health is not None else ProviderHealthTracker()
         )
+        self.shared_lease_dir: Path | str | None = shared_lease_dir
+        self._shared_backoff: Any | None = backoff_manager
         self._accounting_lock = threading.Lock()
         self._reserved_usd: float = 0.0
         self.total_input_tokens: int = 0
@@ -1148,6 +1152,23 @@ class OpenRouterClient:
     def provider_health_snapshot(self, provider: str | None = None) -> dict[str, Any]:
         """Return SS-10 isolated provider health / 402 / 429 telemetry snapshot."""
         return self.provider_health.snapshot(provider)
+
+    def _get_shared_backoff(self) -> Any | None:
+        if self._shared_backoff is not None:
+            return self._shared_backoff
+        if self.shared_lease_dir is None and not os.environ.get(
+            "FRACTALPUS_MACHINE_LEASE_DIR", ""
+        ).strip():
+            return None
+        try:
+            from fractalpus.scale_ops.provider_backoff import ProviderBackoffManager
+
+            return ProviderBackoffManager(
+                lease_dir=self.shared_lease_dir,
+                sync_shared=True,
+            )
+        except (ImportError, OSError, sqlite3.Error):
+            return None
 
     def _get_api_key(self) -> str | None:
         if self._explicit_api_key is not None:
@@ -1595,6 +1616,52 @@ class OpenRouterClient:
         reservation_id: str | None = None
 
         for attempt in range(self.max_retries + 1):
+            shared_backoff = self._get_shared_backoff()
+            if shared_backoff is not None:
+                shared_wait = 0.0
+                shared_until_utc: str | None = None
+                try:
+                    shared_wait = max(0.0, float(shared_backoff.next_delay_seconds(provider_key)))
+                    if shared_wait > 0.0:
+                        shared_until_utc = shared_backoff.get_retry_after_until_utc(provider_key)
+                except (ImportError, OSError, sqlite3.Error):
+                    shared_wait = 0.0
+                    shared_until_utc = None
+                if shared_wait > 0.0:
+                    self._emit_telemetry(
+                        "llm_shared_cooldown",
+                        {
+                            "model": model,
+                            "key_fingerprint": fp,
+                            "attempt": attempt,
+                            "provider": provider_key,
+                            "error_category": TRANSPORT_429,
+                            "status_code": 429,
+                            "retry_after_s": shared_wait,
+                            "retry_after_until_utc": shared_until_utc,
+                            "affects_quality_score": False,
+                        },
+                    )
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    if self.fail_open:
+                        return (
+                            IntelResult(
+                                ok=False,
+                                model=model,
+                                latency_ms=latency_ms,
+                                fallback_used=True,
+                                error=f"openrouter_shared_cooldown_429: retry_after={shared_wait:.2f}s",
+                                error_category=TRANSPORT_429,
+                                status_code=429,
+                                retry_after_s=shared_wait,
+                                affects_quality_score=False,
+                            ),
+                            None,
+                        )
+                    raise RuntimeError(
+                        f"openrouter_shared_cooldown_429: retry_after={shared_wait:.2f}s"
+                    )
+
             try:
                 permit = self._circuit_breaker.acquire(key=fp)
             except CircuitOpenError as exc:
@@ -1669,6 +1736,11 @@ class OpenRouterClient:
                 raw_resp = self._post_chat_completions(payload, api_key=api_key)
                 self._circuit_breaker.record_success(key=fp, permit=permit)
                 self.provider_health.record_success(provider_key)
+                if shared_backoff is not None:
+                    try:
+                        shared_backoff.record_success(provider_key)
+                    except (ImportError, OSError, sqlite3.Error):
+                        pass
                 break
             except (urllib_error.URLError, urllib_error.HTTPError, TimeoutError, ValueError, OSError) as exc:
                 self._rollback_budget(reserved_daily, reservation_id, reason="http_error")
@@ -1728,14 +1800,27 @@ class OpenRouterClient:
                         provider_key,
                         retry_after_s=retry_after_s,
                     )
+                    effective_delay_s = (
+                        float(retry_after_s)
+                        if (retry_after_s is not None and retry_after_s > 0.0)
+                        else self.retry_backoff_s * (2**attempt)
+                    )
+                    retry_after_until_utc: str | None = None
+                    if shared_backoff is not None:
+                        try:
+                            shared_backoff.record_rate_limit(
+                                provider_key,
+                                retry_after=effective_delay_s,
+                            )
+                            retry_after_until_utc = shared_backoff.get_retry_after_until_utc(
+                                provider_key
+                            )
+                        except (ImportError, OSError, sqlite3.Error):
+                            retry_after_until_utc = None
                     is_retryable = attempt < self.max_retries
                     if is_retryable:
                         self._circuit_breaker.release_without_outcome(permit)
-                        delay_s = (
-                            float(retry_after_s)
-                            if (retry_after_s is not None and retry_after_s > 0.0)
-                            else self.retry_backoff_s * (2**attempt)
-                        )
+                        delay_s = effective_delay_s
                         self._emit_telemetry(
                             "llm_retry",
                             {
@@ -1747,6 +1832,7 @@ class OpenRouterClient:
                                 "error_category": TRANSPORT_429,
                                 "status_code": status_code or 429,
                                 "retry_after_s": retry_after_s,
+                                "retry_after_until_utc": retry_after_until_utc,
                                 "delay_s": delay_s,
                                 "aimd_factor": rl_snap.get("aimd_factor"),
                                 "affects_quality_score": False,
@@ -1773,6 +1859,7 @@ class OpenRouterClient:
                             "error_category": TRANSPORT_429,
                             "status_code": status_code or 429,
                             "retry_after_s": retry_after_s,
+                            "retry_after_until_utc": retry_after_until_utc,
                             "aimd_factor": rl_snap.get("aimd_factor"),
                             "affects_quality_score": False,
                             "error": redacted_err,

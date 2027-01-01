@@ -14,6 +14,7 @@ import re
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -785,17 +786,242 @@ def synthesize_scar_to_gate_proposals(
     )
 
 
+PREFLIGHT_MIN_CLUSTER_HITS = 3
+PREFLIGHT_DEFAULT_EXPIRY_DAYS = 30
+
+
+@dataclass(frozen=True)
+class PreflightS0Rule:
+    """Hot-loadable S0 preflight rule synthesized from recurring failure scars."""
+
+    rule_id: str
+    signature: str
+    pattern: str
+    reason: str
+    expiry_utc: str
+    created_at_utc: str
+    severity: str = "high"
+    hit_count: int = 0
+    source_scar_ids: tuple[str, ...] = ()
+    false_positives: int = 0
+    clean_corpus_size: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_id": self.rule_id,
+            "signature": self.signature,
+            "pattern": self.pattern,
+            "reason": self.reason,
+            "expiry_utc": self.expiry_utc,
+            "created_at_utc": self.created_at_utc,
+            "severity": self.severity,
+            "hit_count": int(self.hit_count),
+            "source_scar_ids": list(self.source_scar_ids),
+            "false_positives": int(self.false_positives),
+            "clean_corpus_size": int(self.clean_corpus_size),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PreflightS0Rule:
+        return cls(
+            rule_id=str(data.get("rule_id") or ""),
+            signature=str(data.get("signature") or ""),
+            pattern=str(data.get("pattern") or ""),
+            reason=str(data.get("reason") or ""),
+            expiry_utc=str(data.get("expiry_utc") or ""),
+            created_at_utc=str(data.get("created_at_utc") or ""),
+            severity=str(data.get("severity") or "high"),
+            hit_count=int(data.get("hit_count", 0)),
+            source_scar_ids=tuple(str(x) for x in data.get("source_scar_ids", ()) if str(x)),
+            false_positives=int(data.get("false_positives", 0)),
+            clean_corpus_size=int(data.get("clean_corpus_size", 0)),
+        )
+
+
+def _coerce_utc(now_utc: datetime | str | None) -> datetime:
+    if now_utc is None:
+        return datetime.now(timezone.utc)
+    if isinstance(now_utc, datetime):
+        return now_utc.astimezone(timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=timezone.utc)
+    raw = str(now_utc).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(raw)
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _format_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def synthesize_preflight_s0_rule_table(
+    scars: Iterable[Any],
+    *,
+    clean_corpus: Sequence[str] = (),
+    min_cluster_hits: int = PREFLIGHT_MIN_CLUSTER_HITS,
+    expiry_days: int = PREFLIGHT_DEFAULT_EXPIRY_DAYS,
+    now_utc: datetime | str | None = None,
+    output_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Cluster >=min_cluster_hits identical scars into a hot-loadable S0 preflight rule table.
+
+    Every candidate rule carries explicit Reason+Expiry metadata and is replayed
+    against ``clean_corpus`` before emission; rules with any false positive are
+    rejected and recorded in ``rejected_rules``.
+    """
+    if min_cluster_hits < 1:
+        raise ValueError(f"min_cluster_hits must be >= 1, got {min_cluster_hits}")
+    if expiry_days < 1:
+        raise ValueError(f"expiry_days must be >= 1, got {expiry_days}")
+
+    now_dt = _coerce_utc(now_utc)
+    created_iso = _format_utc(now_dt)
+    expiry_iso = _format_utc(now_dt + timedelta(days=expiry_days))
+
+    normalized = [normalize_scar(item, index=i) for i, item in enumerate(scars)]
+    clusters: dict[str, list[ScarRecord]] = {}
+    for scar in normalized:
+        sig = " ".join(scar.text.strip().split())
+        if not sig:
+            continue
+        clusters.setdefault(sig, []).append(scar)
+
+    corpus = [str(cmd) for cmd in clean_corpus]
+    rules: list[dict[str, Any]] = []
+    rejected_rules: list[dict[str, Any]] = []
+
+    for sig in sorted(clusters):
+        members = clusters[sig]
+        hit_count = sum(m.hit_count for m in members)
+        if hit_count < min_cluster_hits:
+            continue
+
+        rule_hash = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
+        rule_id = f"s0-preflight-{rule_hash}"
+        severity = _pick_highest_severity(members, "high")
+        source_ids = tuple(dict.fromkeys(m.scar_id for m in members))
+        false_positives = sum(1 for cmd in corpus if sig in cmd)
+        reason = (
+            f"Auto-synthesized S0 preflight rule from {hit_count} identical verified failure scars "
+            f"(cluster={rule_id})."
+        )
+
+        if false_positives > 0:
+            rejected_rules.append(
+                {
+                    "rule_id": rule_id,
+                    "signature": sig,
+                    "pattern": sig,
+                    "hit_count": hit_count,
+                    "false_positives": false_positives,
+                    "rejection_reason": "clean_corpus_false_positive",
+                }
+            )
+            continue
+
+        rule = PreflightS0Rule(
+            rule_id=rule_id,
+            signature=sig,
+            pattern=sig,
+            reason=reason,
+            expiry_utc=expiry_iso,
+            created_at_utc=created_iso,
+            severity=severity,
+            hit_count=hit_count,
+            source_scar_ids=source_ids,
+            false_positives=0,
+            clean_corpus_size=len(corpus),
+        )
+        rules.append(rule.to_dict())
+
+    table: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "engine": "scar_cluster_s0",
+        "generated_at_utc": created_iso,
+        "min_cluster_hits": int(min_cluster_hits),
+        "clean_corpus_size": len(corpus),
+        "rules": rules,
+        "rejected_rules": rejected_rules,
+    }
+
+    if output_path is not None:
+        out_path = Path(output_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(table, indent=2) + "\n", encoding="utf-8")
+
+    return table
+
+
+_PREFLIGHT_TABLE_CACHE: dict[str, tuple[int, int, Mapping[str, Any]]] = {}
+
+
+def _load_preflight_table_cached(path_like: Path | str) -> Mapping[str, Any]:
+    path = Path(path_like)
+    key = str(path.resolve())
+    st = path.stat()
+    cached = _PREFLIGHT_TABLE_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+    _PREFLIGHT_TABLE_CACHE[key] = (st.st_mtime_ns, st.st_size, loaded)
+    return loaded
+
+
+def evaluate_preflight_s0_rule_table(
+    table_or_path: Mapping[str, Any] | Path | str,
+    command: str,
+    *,
+    now_utc: datetime | str | None = None,
+) -> dict[str, Any]:
+    """Evaluate a command against a hot-loadable S0 preflight rule table in <5ms."""
+    if isinstance(table_or_path, (Path, str)):
+        table = _load_preflight_table_cached(table_or_path)
+    else:
+        table = table_or_path
+
+    t0 = time.perf_counter_ns()
+    now_iso = _format_utc(_coerce_utc(now_utc))
+    matched_ids: list[str] = []
+    reason = ""
+    cmd_text = str(command)
+
+    for raw_rule in table.get("rules", ()):
+        pattern = str(raw_rule.get("pattern") or "")
+        if not pattern:
+            continue
+        expiry = str(raw_rule.get("expiry_utc") or "")
+        if expiry and expiry <= now_iso:
+            continue
+        if pattern in cmd_text:
+            matched_ids.append(str(raw_rule.get("rule_id") or ""))
+            if not reason:
+                reason = str(raw_rule.get("reason") or "")
+
+    elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+    return {
+        "blocked": bool(matched_ids),
+        "matched_rule_ids": matched_ids,
+        "reason": reason,
+        "elapsed_ms": round(elapsed_ms, 4),
+    }
+
+
 __all__ = [
     "DEFAULT_FAILURE_FAMILIES",
+    "PREFLIGHT_DEFAULT_EXPIRY_DAYS",
+    "PREFLIGHT_MIN_CLUSTER_HITS",
     "SCHEMA_VERSION",
     "SEVERITY_WEIGHTS",
     "FailureFamilySpec",
     "GateProposal",
+    "PreflightS0Rule",
     "ScarRecord",
     "ScarToGateReport",
     "classify_scar_family",
     "compute_compounding_roi",
+    "evaluate_preflight_s0_rule_table",
     "load_scars_from_path",
     "normalize_scar",
+    "synthesize_preflight_s0_rule_table",
     "synthesize_scar_to_gate_proposals",
 ]

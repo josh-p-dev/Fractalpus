@@ -8,12 +8,28 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import logging
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, ClassVar
+
+from fractalpus.mcp_server.hot_reload_watcher import (
+    DEFAULT_DEBOUNCE_S,
+    DEFAULT_POLL_INTERVAL_S,
+    HotReloadEvent,
+    HotReloadWatcher,
+    NotificationListener,
+)
 
 logger = logging.getLogger(__name__)
 
 _LAST_DISCOVERY_ERRORS: list[dict[str, str]] = []
+_HOT_RELOAD_WATCHER: HotReloadWatcher | None = None
+_HOT_RELOAD_LISTENERS: list[NotificationListener] = []
+_ACTIVE_CATALOG: dict[str, Any] = {
+    "tool_modules": [],
+    "organs": [],
+    "refresh_count": 0,
+}
 
 
 def last_discovery_errors() -> list[dict[str, str]]:
@@ -369,9 +385,109 @@ def discover_gen3_organs(
     return organs
 
 
+def get_active_catalog() -> dict[str, Any]:
+    """Return a shallow snapshot of the active hot-reloaded discovery catalog."""
+    return {
+        "tool_modules": list(_ACTIVE_CATALOG.get("tool_modules", ())),
+        "organs": list(_ACTIVE_CATALOG.get("organs", ())),
+        "refresh_count": int(_ACTIVE_CATALOG.get("refresh_count", 0)),
+    }
+
+
+def refresh_discovery_catalog(
+    package_dir: Path | None = None,
+    *,
+    organs_dir: Path | None = None,
+    event: HotReloadEvent | None = None,
+) -> dict[str, Any]:
+    """Re-run discovery in place to refresh the active tool and organ catalog."""
+    tool_modules = discover_tool_modules(package_dir=package_dir)
+    organs = discover_gen3_organs(organs_dir=organs_dir)
+    _ACTIVE_CATALOG["tool_modules"] = list(tool_modules)
+    _ACTIVE_CATALOG["organs"] = list(organs)
+    _ACTIVE_CATALOG["refresh_count"] = int(_ACTIVE_CATALOG.get("refresh_count", 0)) + 1
+    return {
+        "tool_modules": tool_modules,
+        "organs": organs,
+        "refresh_count": _ACTIVE_CATALOG["refresh_count"],
+        "event": event,
+    }
+
+
+def register_hot_reload_listener(listener: NotificationListener) -> None:
+    """Register a JSON-RPC notification callback (stdio or Streamable HTTP)."""
+    if listener not in _HOT_RELOAD_LISTENERS:
+        _HOT_RELOAD_LISTENERS.append(listener)
+    if _HOT_RELOAD_WATCHER is not None:
+        _HOT_RELOAD_WATCHER.register_listener(listener)
+
+
+def unregister_hot_reload_listener(listener: NotificationListener) -> None:
+    """Unregister a previously registered hot-reload notification callback."""
+    try:
+        _HOT_RELOAD_LISTENERS.remove(listener)
+    except ValueError:
+        pass
+    if _HOT_RELOAD_WATCHER is not None:
+        _HOT_RELOAD_WATCHER.unregister_listener(listener)
+
+
+def get_hot_reload_watcher() -> HotReloadWatcher | None:
+    """Return the active module-level ``HotReloadWatcher``, if started."""
+    return _HOT_RELOAD_WATCHER
+
+
+def start_hot_reload_watcher(
+    *,
+    epoch_path: Path | None = None,
+    manifest_dirs: Iterable[Path] = (),
+    package_dir: Path | None = None,
+    organs_dir: Path | None = None,
+    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+    debounce_s: float = DEFAULT_DEBOUNCE_S,
+) -> HotReloadWatcher:
+    """Start (or restart) the hot-reload watcher wired into the discovery catalog."""
+    global _HOT_RELOAD_WATCHER
+    stop_hot_reload_watcher()
+    watcher = HotReloadWatcher(
+        epoch_path=epoch_path,
+        manifest_dirs=manifest_dirs,
+        poll_interval_s=poll_interval_s,
+        debounce_s=debounce_s,
+    )
+    watcher.register_change_callback(
+        lambda evt: refresh_discovery_catalog(
+            package_dir=package_dir,
+            organs_dir=organs_dir,
+            event=evt,
+        )
+    )
+    for listener in _HOT_RELOAD_LISTENERS:
+        watcher.register_listener(listener)
+    _HOT_RELOAD_WATCHER = watcher
+    watcher.start()
+    return watcher
+
+
+def stop_hot_reload_watcher(timeout: float = 2.0) -> None:
+    """Stop the active module-level ``HotReloadWatcher`` and release its thread."""
+    global _HOT_RELOAD_WATCHER
+    watcher = _HOT_RELOAD_WATCHER
+    _HOT_RELOAD_WATCHER = None
+    if watcher is not None:
+        watcher.stop(timeout=timeout)
+
+
 __all__ = [
     "Gen3OrganCell",
     "discover_gen3_organs",
     "discover_tool_modules",
+    "get_active_catalog",
+    "get_hot_reload_watcher",
     "last_discovery_errors",
+    "refresh_discovery_catalog",
+    "register_hot_reload_listener",
+    "start_hot_reload_watcher",
+    "stop_hot_reload_watcher",
+    "unregister_hot_reload_listener",
 ]

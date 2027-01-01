@@ -152,6 +152,11 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         return 0u8
     }
 
+    if cmd == "directory-ipc-health" {
+        write_stdout_line(std.json.encode(empty_ipc_health()))
+        return 0u8
+    }
+
     if cmd == "parse-cids" {
         let raw = if args.len() >= 2u64 { args[1] } else { "" }
         write_stdout_line(format_parse_cids_json(raw))

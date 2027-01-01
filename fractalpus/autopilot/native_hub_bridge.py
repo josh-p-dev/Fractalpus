@@ -245,19 +245,21 @@ def probe_native_hub_run_support(
 
 def select_hub_daemon_engine(
     *,
-    python_hub: bool = False,
+    python_hub: bool = True,
     native_bin: str | Path | None = None,
     repo_root: str | Path | None = None,
     timeout_sec: float = 5.0,
 ) -> dict[str, Any]:
-    """Select native Blood daemon vs Python fallback with an explicit receipt."""
+    """Select Python MultiRepoAutopilotHub (default, unstarved) or native Blood daemon."""
     spawn_kwargs = windows_silent_subprocess_kwargs()
-    if is_python_hub_opt_out(python_hub):
+    env_python = os.environ.get(ENV_PYTHON_HUB, "").strip().lower()
+    explicit_native = env_python in {"0", "false", "no", "off"}
+    if not explicit_native and is_python_hub_opt_out(python_hub):
         return {
             "engine": PYTHON_FALLBACK_ENGINE,
             "used_native": False,
             "binary_path": None,
-            "fallback_reason": "python_hub_opt_out",
+            "fallback_reason": "python_hub_default_unstarved",
             "spawn_kwargs": spawn_kwargs,
         }
 
@@ -418,11 +420,11 @@ def start_preferred_hub_daemon(
     hub_dir: Path | str | None = None,
     poll_interval: float = DEFAULT_HUB_POLL_INTERVAL_SEC,
     wait_timeout: float = 0.5,
-    python_hub: bool = False,
+    python_hub: bool = True,
     native_bin: str | Path | None = None,
     repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Start the multi-repo hub daemon, preferring native Blood with safe Python fallback."""
+    """Start the multi-repo hub daemon, defaulting to Python MultiRepoAutopilotHub (unstarved)."""
     eff_interval = max(0.05, float(poll_interval))
     selection = select_hub_daemon_engine(
         python_hub=python_hub,
@@ -471,7 +473,7 @@ def start_preferred_hub_daemon(
             "--hub-state",
             str(paths["state"]),
             "--interval",
-            str(eff_interval),
+            str(max(50, round(eff_interval * 1000.0))),
         ]
         pkg_root = Path(__file__).resolve().parents[2]
         proc, spawn_telemetry = spawn_detached_autopilot(

@@ -1,6 +1,6 @@
 ---
 name: pp
-description: Prepare & save reusable prompts to the Prompt Vault (@prompt:<Name>) with Antigravity-native auto-invoke links, optional natural-language refinement, folder import, and an interactive bare /pp browser/editor.
+description: Prepare & save reusable prompts to the Prompt Vault (@prompt:<Name>) with. Antigravity-native auto-invoke links, optional natural-language refinement, folder import, and an interactive bare /pp browser/editor. (Fractalpus)
 disable-slash-command: true
 ---
 

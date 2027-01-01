@@ -62,6 +62,7 @@ __all__ = [
     "SquadFitnessMetrics",
     "StackTelemetry",
     "cluster_domains_with_jev",
+    "evaluate_and_promote_squad_candidate",
     "list_speciated_squads",
     "load_repo_outcomes",
     "match_lane_to_speciated_squad",
@@ -2271,4 +2272,147 @@ def select_complementary_roster(
         "total_chemistry_score": total_chemistry,
         "role_diversity_count": len(selected_roles),
         "required_skill_coverage": req_coverage,
+    }
+
+
+def evaluate_and_promote_squad_candidate(
+    squad_id: str,
+    instructions: str,
+    replay_tasks: Sequence[Any] = (),
+    *,
+    evaluator: Any = None,
+    baseline_scores: Sequence[float] | None = None,
+    min_lift: float = 0.0,
+    current_state: str = "DRAFT",
+    metadata: Mapping[str, Any] | None = None,
+    self_reported_confidence: float | None = None,
+    expired: bool = False,
+    expiry_reason: str = "",
+) -> dict[str, Any]:
+    """Gate squad promotion through ``DRAFT -> SHADOW -> ACTIVE -> RETIRED``.
+
+    Combines ``_check_overlay_boundary_firewall`` and ``shadow_worktree`` fail-closed
+    boundary checks with verified positive replay lift and canonical SHA-256 receipts.
+    """
+    from fractalpus.evolution.shadow_worktree import (
+        LIFECYCLE_ACTIVE,
+        LIFECYCLE_DRAFT,
+        LIFECYCLE_RETIRED,
+        LIFECYCLE_SHADOW,
+        evaluate_shadow_candidate,
+        run_shadow_lifecycle_transition,
+    )
+
+    if expired:
+        retire_receipt = run_shadow_lifecycle_transition(
+            str(current_state or LIFECYCLE_ACTIVE).upper(),
+            LIFECYCLE_RETIRED,
+            entity_id=squad_id,
+            expiry_reason=expiry_reason or "expired_ttl",
+        )
+        return {
+            "squad_id": squad_id,
+            "promoted": False,
+            "blocked": False,
+            "lifecycle_state": LIFECYCLE_RETIRED,
+            "firewall_status": "UNCHECKED",
+            "verified_lift": None,
+            "reason": retire_receipt.reason,
+            "receipt_sha256": retire_receipt.receipt_sha256,
+            "transition_receipt": retire_receipt.to_dict(),
+        }
+
+    fw_allowed, fw_violations, fw_sha = _check_overlay_boundary_firewall(
+        squad_id,
+        instructions,
+        metadata=metadata,
+    )
+    if not fw_allowed:
+        receipt_sha = canonical_json_sha256(
+            {
+                "squad_id": squad_id,
+                "lifecycle_state": "BLOCKED",
+                "firewall_status": "BLOCK",
+                "violations": list(fw_violations),
+                "firewall_sha256": fw_sha,
+            }
+        )
+        return {
+            "squad_id": squad_id,
+            "promoted": False,
+            "blocked": True,
+            "lifecycle_state": "BLOCKED",
+            "firewall_status": "BLOCK",
+            "violations": list(fw_violations),
+            "verified_lift": 0.0,
+            "reason": "blocked_by_overlay_boundary_firewall",
+            "receipt_sha256": receipt_sha,
+        }
+
+    shadow_res = evaluate_shadow_candidate(
+        instructions,
+        replay_tasks,
+        candidate_id=squad_id,
+        baseline_scores=baseline_scores,
+        evaluator=evaluator,
+        min_lift=min_lift,
+        current_state=current_state or LIFECYCLE_DRAFT,
+        target_path=f"squads/{squad_id}",
+        overlay_metadata=metadata,
+        self_reported_confidence=self_reported_confidence,
+    )
+    if shadow_res.blocked:
+        return {
+            "squad_id": squad_id,
+            "promoted": False,
+            "blocked": True,
+            "lifecycle_state": "BLOCKED",
+            "firewall_status": "BLOCK",
+            "violations": list(shadow_res.firewall_decision.violations),
+            "verified_lift": 0.0,
+            "reason": shadow_res.reason,
+            "receipt_sha256": shadow_res.receipt_sha256,
+            "shadow_result": shadow_res.to_dict(),
+        }
+
+    if not shadow_res.promoted:
+        return {
+            "squad_id": squad_id,
+            "promoted": False,
+            "blocked": False,
+            "lifecycle_state": LIFECYCLE_SHADOW,
+            "firewall_status": shadow_res.firewall_decision.status,
+            "verified_lift": shadow_res.verified_lift,
+            "reason": shadow_res.reason,
+            "receipt_sha256": shadow_res.receipt_sha256,
+            "shadow_result": shadow_res.to_dict(),
+        }
+
+    # Legal promotion path: DRAFT -> SHADOW -> ACTIVE
+    norm_cur = str(current_state or LIFECYCLE_DRAFT).strip().upper()
+    if norm_cur == LIFECYCLE_DRAFT:
+        run_shadow_lifecycle_transition(
+            LIFECYCLE_DRAFT,
+            LIFECYCLE_SHADOW,
+            entity_id=squad_id,
+            firewall_decision=shadow_res.firewall_decision,
+        )
+    active_receipt = run_shadow_lifecycle_transition(
+        LIFECYCLE_SHADOW,
+        LIFECYCLE_ACTIVE,
+        entity_id=squad_id,
+        firewall_decision=shadow_res.firewall_decision,
+        shadow_result=shadow_res,
+    )
+    return {
+        "squad_id": squad_id,
+        "promoted": True,
+        "blocked": False,
+        "lifecycle_state": LIFECYCLE_ACTIVE,
+        "firewall_status": shadow_res.firewall_decision.status,
+        "verified_lift": shadow_res.verified_lift,
+        "reason": active_receipt.reason,
+        "receipt_sha256": active_receipt.receipt_sha256,
+        "transition_receipt": active_receipt.to_dict(),
+        "shadow_result": shadow_res.to_dict(),
     }

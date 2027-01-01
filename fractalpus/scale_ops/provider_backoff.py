@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import math
 import random
+import sqlite3
 import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -161,6 +163,9 @@ class ProviderBackoffManager:
         wall_clock: Callable[[], float] | None = None,
         rng: random.Random | None = None,
         sleep_fn: Callable[[float], None] | None = None,
+        lease_dir: str | Path | None = None,
+        env: Mapping[str, str] | None = None,
+        sync_shared: bool | None = None,
     ) -> None:
         self._base_delay_seconds = max(0.0, float(base_delay_seconds))
         self._max_delay_seconds = max(self._base_delay_seconds, float(max_delay_seconds))
@@ -169,6 +174,11 @@ class ProviderBackoffManager:
         self._wall_clock: Callable[[], float] = wall_clock if wall_clock is not None else time.time
         self._rng: random.Random = rng if rng is not None else random.Random()
         self._sleep_fn: Callable[[float], None] = sleep_fn if sleep_fn is not None else time.sleep
+        self._lease_dir = lease_dir
+        self._env = env
+        self._sync_shared = (
+            lease_dir is not None if sync_shared is None else bool(sync_shared)
+        )
         self._lock = threading.Lock()
         self._states: dict[str, _ProviderState] = {}
 
@@ -230,7 +240,22 @@ class ProviderBackoffManager:
             else:
                 delay = self._compute_exponential_delay(state.consecutive_failures)
             state.next_allowed_at = self._clock() + delay
-            return delay
+        if self._sync_shared:
+            try:
+                from fractalpus.bus.machine_pressure_broker import (
+                    record_provider_cooldown,
+                )
+
+                record_provider_cooldown(
+                    key,
+                    delay,
+                    lease_dir=self._lease_dir,
+                    env=self._env,
+                    now_epoch=self._wall_clock(),
+                )
+            except (ImportError, OSError, sqlite3.Error):
+                pass
+        return delay
 
     def record_success(self, provider: str) -> None:
         """Reset rate-limit state for ``provider`` after a successful call."""
@@ -240,16 +265,85 @@ class ProviderBackoffManager:
             if state is not None:
                 state.consecutive_failures = 0
                 state.next_allowed_at = 0.0
+        if self._sync_shared:
+            try:
+                from fractalpus.bus.machine_pressure_broker import (
+                    clear_provider_cooldown,
+                )
+
+                clear_provider_cooldown(
+                    key,
+                    lease_dir=self._lease_dir,
+                    env=self._env,
+                )
+            except (ImportError, OSError, sqlite3.Error):
+                pass
+
+    def get_shared_cooldown(self, provider: str) -> dict[str, Any]:
+        """Return the shared cross-process cooldown record for ``provider``."""
+        key = _normalize_provider(provider)
+        try:
+            from fractalpus.bus.machine_pressure_broker import (
+                get_provider_cooldown,
+            )
+
+            return get_provider_cooldown(
+                key,
+                lease_dir=self._lease_dir,
+                env=self._env,
+                now_epoch=self._wall_clock(),
+            )
+        except (ImportError, OSError, sqlite3.Error):
+            return {
+                "provider": key,
+                "active": False,
+                "retry_after_until_epoch": 0.0,
+                "retry_after_until_utc": "",
+                "retry_after_seconds": 0.0,
+                "recent_429_count": 0,
+                "updated_utc": "",
+            }
+
+    def get_retry_after_until_utc(self, provider: str) -> str | None:
+        """Return ISO-8601 UTC timestamp for when ``provider`` cooldown expires."""
+        cooldown = self.get_shared_cooldown(provider)
+        until_utc = str(cooldown.get("retry_after_until_utc", "")).strip()
+        if cooldown.get("active") and until_utc:
+            return until_utc
+        remaining = self.next_delay_seconds(provider)
+        if remaining > 0.0:
+            return datetime.fromtimestamp(
+                self._wall_clock() + remaining,
+                tz=timezone.utc,
+            ).isoformat()
+        return None
 
     def next_delay_seconds(self, provider: str) -> float:
         """Return remaining wait seconds for ``provider`` (``0.0`` if clear)."""
         key = _normalize_provider(provider)
         with self._lock:
             state = self._states.get(key)
-            if state is None:
-                return 0.0
-            remaining = state.next_allowed_at - self._clock()
-            return max(0.0, remaining)
+            local_remaining = (
+                0.0 if state is None else max(0.0, state.next_allowed_at - self._clock())
+            )
+        if not self._sync_shared:
+            return local_remaining
+        shared_remaining = 0.0
+        try:
+            from fractalpus.bus.machine_pressure_broker import (
+                get_provider_cooldown,
+            )
+
+            cooldown = get_provider_cooldown(
+                key,
+                lease_dir=self._lease_dir,
+                env=self._env,
+                now_epoch=self._wall_clock(),
+            )
+            shared_remaining = max(0.0, float(cooldown.get("retry_after_seconds", 0.0)))
+        except (ImportError, OSError, sqlite3.Error):
+            shared_remaining = 0.0
+        return max(local_remaining, shared_remaining)
 
     def execute_with_backoff(
         self,

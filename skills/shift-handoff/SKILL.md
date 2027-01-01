@@ -1,6 +1,6 @@
 ---
 name: shift-handoff
-description: Detect shift staleness (shift_budgets) and run lossless Shift N -> Parent -> Shift N+1 rotations with SHIFT_HANDOFF.md/json.
+description: Detect shift staleness (shift_budgets) and run lossless Shift N -> Parent ->. Shift N+1 rotations with SHIFT_HANDOFF.md/json. (Fractalpus)
 autonomic_hooks: ["pre_invocation", "shift_rotation", "compaction_recovery"]
 produces: ["SquadForgeManifestV1", "TrialBriefV1"]
 consumes: ["ShatterSlicePlanV1", "TruthCheckReceiptV1"]

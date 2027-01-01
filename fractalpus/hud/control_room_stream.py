@@ -16,6 +16,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.hud.control_room_latency_stream import (
+    LatencyHistogramFrame,
+    build_control_room_latency_frame,
+    persist_control_room_latency_frame,
+)
 from fractalpus.hud.sidebar_tentacle_hud import (
     load_sidebar_tentacle_hud,
     render_sidebar_tentacle_hud,
@@ -1715,6 +1720,8 @@ def build_mission_control_frame(
     grounding_cache: Any = None,
     coherence_validator: Any = None,
     fabric_snapshot: dict[str, Any] | None = None,
+    latency_samples: Sequence[float] | None = None,
+    backpressure_state: dict[str, Any] | None = None,
     frame_index: int = 0,
     _cache: dict[str, tuple[int, int, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -1743,6 +1750,10 @@ def build_mission_control_frame(
         fabric_snapshot=fabric_snapshot if fabric_snapshot is not None else world_state,
         _cache=_cache,
     )
+    latency_frame = build_control_room_latency_frame(
+        samples=latency_samples,
+        backpressure_state=backpressure_state,
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1755,6 +1766,7 @@ def build_mission_control_frame(
         "world_fabric_telemetry": world_fabric_telemetry,
         "smartscript_ledger": smartscript,
         "leases": lease_info,
+        "latency_histogram": latency_frame.to_dict(),
     }
 
 
@@ -1879,12 +1891,15 @@ __all__ = [
     "SCHEMA_VERSION",
     "UNASSIGNED_EPIC_LABEL",
     "ControlRoomFrameStreamer",
+    "LatencyHistogramFrame",
+    "build_control_room_latency_frame",
     "build_mission_control_frame",
     "collect_control_room_snapshot",
     "emit_control_room_jsonl",
     "format_control_room_jsonl",
     "format_seat_telemetry_events",
     "load_sidebar_tentacle_hud",
+    "persist_control_room_latency_frame",
     "render_control_room_plain_english",
     "render_control_room_view",
     "render_mission_control_frame",

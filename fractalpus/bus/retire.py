@@ -767,6 +767,29 @@ def apply_daemon_preservation_policy(args: argparse.Namespace | Any) -> dict[str
     return policy
 
 
+def _record_bus_state_event_safe(
+    event_type: str,
+    *,
+    conversation_id: str = "",
+    slot: str = "",
+    payload: dict[str, Any] | None = None,
+    ops_dir: pathlib.Path | str | None = None,
+) -> int | None:
+    """Best-effort event-sourced WAL state store recording (never raises)."""
+    try:
+        from fractalpus.bus.state_store import record_bus_event_safe
+
+        return record_bus_event_safe(
+            event_type,
+            conversation_id=conversation_id,
+            slot=slot,
+            payload=payload or {},
+            ops_dir=ops_dir,
+        )
+    except Exception:  # noqa: BLE001 — fail-safe telemetry wiring
+        return None
+
+
 def cmd_retire(args: argparse.Namespace) -> int:
     """Forward to CLI retire modes with dynamic ``resolve_org_bus`` lookup."""
     policy = apply_daemon_preservation_policy(args)
@@ -793,9 +816,23 @@ def cmd_retire(args: argparse.Namespace) -> int:
             resolve_org_bus_fn=resolve_org_bus,
             run_post_retire_hooks_fn=_run_post_retire_hooks,
         )
+        event_id = _record_bus_state_event_safe(
+            "retire",
+            conversation_id=str(getattr(args, "conversation_id", "") or "").strip(),
+            slot=str(getattr(args, "slot", "") or "").strip(),
+            payload={
+                "rc": int(rc),
+                "dry_run": bool(getattr(args, "dry_run", False)),
+                "archive": bool(getattr(args, "archive", True)),
+            },
+            ops_dir=raw_ops,
+        )
         if getattr(args, "json", False):
+            meta: dict[str, Any] = {"daemon_preservation": policy}
+            if event_id is not None:
+                meta["state_store_event_id"] = event_id
             print(
-                json.dumps({"daemon_preservation": policy}, sort_keys=True),
+                json.dumps(meta, sort_keys=True),
                 file=sys.stderr,
                 flush=True,
             )

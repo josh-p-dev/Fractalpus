@@ -58,6 +58,12 @@ def _milestone_lock_path(cache_dir: Path, cid: str, milestone: int, step_index: 
     return cache_dir / f".prewarm_{_sanitize_cid(cid)}_m{milestone}_{step_tag}.lock"
 
 
+def prewarm_receipt_path(ws_root: Path, cid: str, step_index: int | None) -> Path:
+    """Return ``<ws_root>/.ops/shifts/prewarm_receipt_<sanitized_cid>_<step>.json``."""
+    step_tag = str(int(step_index)) if step_index is not None else "NA"
+    return Path(ws_root) / ".ops" / "shifts" / f"prewarm_receipt_{_sanitize_cid(cid)}_{step_tag}.json"
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -258,6 +264,21 @@ def run_prewarm_sync(
         },
     }
     _atomic_write_json(index_path, index_payload)
+    receipt_path = prewarm_receipt_path(ws, clean_cid, step_index)
+    receipt_payload: dict[str, Any] = {
+        "schema_version": "prewarm_receipt/v1",
+        "conversation_id": clean_cid,
+        "step_index": step_index,
+        "context_pct": context_pct,
+        "milestone_pct": milestone,
+        "status": "prewarmed",
+        "source": source,
+        "generated_utc": index_payload["generated_utc"],
+        "cache_dir": str(cache_dir),
+        "index_path": str(index_path),
+        "lock_path": str(lock_path),
+    }
+    _atomic_write_json(receipt_path, receipt_payload)
     out: dict[str, Any] = {
         "ok": True,
         "status": "prewarmed",
@@ -267,6 +288,7 @@ def run_prewarm_sync(
         "source": source,
         "cache_dir": str(cache_dir),
         "index_path": str(index_path),
+        "receipt_path": str(receipt_path),
     }
     if verify:
         out["verification"] = verify_prewarm_cache(ws, clean_cid)
@@ -431,7 +453,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--context-pct", type=float, default=None, help="Current context percentage.")
     parser.add_argument("--step-index", type=int, default=None, help="Current step index.")
     parser.add_argument("--force", action="store_true", help="Ignore existing milestone lock.")
+    parser.add_argument(
+        "--yellow-trigger",
+        action="store_true",
+        help="Run the idempotent 75%% Yellow detached trigger instead of synchronous pre-warm.",
+    )
     args = parser.parse_args(argv)
+    if args.yellow_trigger:
+        from fractalpus.consolidation.yellow_prewarm_trigger import (
+            maybe_trigger_yellow_prewarm,
+        )
+
+        trigger_res = maybe_trigger_yellow_prewarm(
+            args.cid,
+            step_index=args.step_index if args.step_index is not None else 0,
+            context_pct=args.context_pct if args.context_pct is not None else 0.0,
+            repo_root=Path(args.repo_root),
+        )
+        print(json.dumps(trigger_res.to_dict(), indent=2, sort_keys=True))
+        return 0 if not trigger_res.reason.startswith("spawn_error:") else 1
     result = run_prewarm_sync(
         Path(args.repo_root),
         args.cid,

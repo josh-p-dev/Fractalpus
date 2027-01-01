@@ -38,6 +38,13 @@ from .pack_sync_v21 import (
     MultiRepoSyncReport,
     sync_packs_v21,
 )
+from .signed_index_delta_sync import (
+    INDEX_SCHEMA_VERSION,
+    SIGNED_INDEX_FILENAME,
+    IndexDeltaSyncReport,
+    apply_verified_index_delta,
+    compute_index_delta,
+)
 
 __all__ = [
     "DepotStore",
@@ -137,6 +144,7 @@ class DepotStore:
         self.pins_path = self.root / "pins.json"
         self.packs_dir = self.root / "packs"
         self.blobs_dir = self.root / "blobs" / "sha256"
+        self.signed_index_path = self.root / SIGNED_INDEX_FILENAME
 
     def _pack_dir(self, pack_id: str) -> Path:
         return self.packs_dir / _safe_pack_dir_name(pack_id)
@@ -673,4 +681,44 @@ class DepotStore:
             hub_state_path=hub_state_path,
             target_subdir=target_subdir,
             fail_fast=fail_fast,
+        )
+
+    def sync_signed_index_delta(
+        self,
+        remote_index_or_delta: Mapping[str, Any],
+        *,
+        is_delta: bool = False,
+        signature_secret: bytes | str | None = None,
+        trusted_keys: Mapping[str, bytes | str] | None = None,
+        public_key: bytes | str | None = None,
+        require_signed: bool = False,
+        allow_sequence_gap: bool = False,
+        payloads: Mapping[str, bytes | str] | None = None,
+    ) -> IndexDeltaSyncReport:
+        """Compute (if needed), verify, and atomically apply a signed-index delta."""
+        if is_delta:
+            delta = remote_index_or_delta
+        else:
+            local_index: dict[str, Any] = {
+                "schema_version": INDEX_SCHEMA_VERSION,
+                "sequence": 0,
+                "entries": {},
+            }
+            if self.signed_index_path.is_file():
+                try:
+                    parsed = json.loads(self.signed_index_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        local_index = parsed
+                except (OSError, json.JSONDecodeError, ValueError):
+                    pass
+            delta = compute_index_delta(local_index, remote_index_or_delta)
+        return apply_verified_index_delta(
+            self.signed_index_path,
+            delta,
+            signature_secret=signature_secret,
+            trusted_keys=trusted_keys,
+            public_key=public_key,
+            require_signed=require_signed,
+            allow_sequence_gap=allow_sequence_gap,
+            payloads=payloads,
         )

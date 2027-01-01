@@ -24,6 +24,11 @@ from fractalpus.autopilot.pr_lease_registry import (
     arbitrate_pr_leases as arbitrate_pr_leases,
 )
 from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT, HOSTED_JEV_MODEL_ID
+from fractalpus.merge_train_cells.reconcile_loop import (
+    ReconcileCheckpointStore,
+    ReconcileStepHooks,
+    reconcile_pr,
+)
 from fractalpus.security.pr_origin_gate import evaluate_pr_origin_gate
 from fractalpus.specialization.jev_triage import (
     HostedJevTriageReceipt,
@@ -2798,6 +2803,7 @@ class MergeTrainDaemonV2:
         audit_log_path: Path | None = None,
         escalations_log_path: Path | None = None,
         sha_cache_path: Path | None = None,
+        reconcile_state_path: Path | None = None,
         runner: CommandRunner | None = None,
         pipeline: MergeVerifyPipeline | None = None,
         enable_bon_mav: bool = False,
@@ -2845,6 +2851,10 @@ class MergeTrainDaemonV2:
         self.sha_cache_path = sha_cache_path or (
             self.repo_dir / ".ops" / "autopilot" / "merge_train_sha_cache.json"
         )
+        self.reconcile_state_path = reconcile_state_path or (
+            self.repo_dir / ".ops" / "autopilot" / "merge_train_reconcile.json"
+        )
+        self.reconcile_store = ReconcileCheckpointStore(self.reconcile_state_path)
         self.runner: CommandRunner = runner or _default_runner
         self.emit_comms = emit_comms
         self.comms_emitter = comms_emitter
@@ -3897,19 +3907,45 @@ class MergeTrainDaemonV2:
                 continue
 
             verified_head_sha = fresh_ev.head_sha
-            merge_cmd = [
-                "gh",
-                "pr",
-                "merge",
-                str(pr_ev.pr_number),
-                "--squash",
-                "--delete-branch",
-                "--match-head-commit",
+
+            def _do_merge(cp: Any, _pr_ev: Any = pr_ev, _sha: str = verified_head_sha) -> tuple[bool, str, str]:
+                merge_cmd = [
+                    "gh",
+                    "pr",
+                    "merge",
+                    str(_pr_ev.pr_number),
+                    "--squash",
+                    "--delete-branch",
+                    "--match-head-commit",
+                    _sha,
+                ]
+                merge_proc = self.runner(merge_cmd, cwd=self.repo_dir)
+                if merge_proc.returncode != 0:
+                    return (
+                        False,
+                        "",
+                        f"gh pr merge #{_pr_ev.pr_number} failed: {merge_proc.stderr.strip()}",
+                    )
+                return True, _extract_merge_sha(merge_proc.stdout), ""
+
+            def _do_cleanup(cp: Any, _head_ref: str = pr_ev.head_ref) -> list[str]:
+                return self._cleanup_worktrees_for_branch(_head_ref)
+
+            hooks = ReconcileStepHooks(
+                merge_fn=_do_merge,
+                cleanup_worktrees_fn=_do_cleanup,
+            )
+            rec_result = reconcile_pr(
+                self.reconcile_store,
+                pr_ev.pr_number,
+                pr_ev.head_ref,
                 verified_head_sha,
-            ]
-            merge_proc = self.runner(merge_cmd, cwd=self.repo_dir)
-            if merge_proc.returncode != 0:
-                err_msg = f"gh pr merge #{pr_ev.pr_number} failed: {merge_proc.stderr.strip()}"
+                hooks,
+            )
+            if rec_result.duplicate_skipped:
+                continue
+            if not rec_result.merged:
+                err_msg = rec_result.error or f"gh pr merge #{pr_ev.pr_number} failed"
                 result.errors.append(err_msg)
                 alert = {
                     "event": "merge_train_escalation",
@@ -3925,13 +3961,13 @@ class MergeTrainDaemonV2:
                 continue
 
             result.merged_prs.append(pr_ev.pr_number)
-            merge_sha = _extract_merge_sha(merge_proc.stdout)
+            merge_sha = rec_result.merge_sha
 
             pull_proc = self.runner(["git", "pull", "--ff-only", "origin", "main"], cwd=self.repo_dir)
             if pull_proc.returncode != 0:
                 result.errors.append(f"git pull --ff-only origin main failed: {pull_proc.stderr.strip()}")
 
-            removed_wts = self._cleanup_worktrees_for_branch(pr_ev.head_ref)
+            removed_wts = rec_result.worktrees_removed
             result.worktrees_removed.extend(removed_wts)
             closed_issues = self._ensure_linked_issues_closed(pr_ev.body)
             result.issues_closed.extend(closed_issues)

@@ -1,0 +1,168 @@
+namespace bus_status_fast
+
+@derive(Eq, Show, std.Json)
+pub struct DirectoryIpcHealth {
+    pub ok: bool,
+    pub module: str,
+    pub unsafe_used: bool,
+    pub secure_map_enforced: bool,
+    pub generation: u64,
+    pub shift_cards_indexed: u64,
+    pub living_issues_indexed: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShiftCardIndexEntry {
+    pub cid: str,
+    pub filename: str,
+    pub shifts_dir: str,
+    pub generation: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LivingIssueIndexEntry {
+    pub issue_number: u64,
+    pub title: str,
+    pub body_sha256: str,
+    pub fetched_at_utc: str,
+    pub stale: bool,
+    pub generation: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DirectoryIpcResponse {
+    pub ok: bool,
+    pub engine: str,
+    pub op: str,
+    pub generation: u64,
+    pub exists: bool,
+    pub entries: Vec<str>,
+    pub count: u64,
+    pub error: str,
+}
+
+pub struct DirectoryIpcIndex {
+    pub generation: u64,
+    pub shift_cards: std.SecureMap<str, ShiftCardIndexEntry>,
+    pub living_issues: std.SecureMap<str, LivingIssueIndexEntry>,
+}
+
+pub fn new_directory_ipc_index() -> DirectoryIpcIndex needs { std.sys.Random } fails { std.sys.IoError } {
+    DirectoryIpcIndex {
+        generation: 0u64,
+        shift_cards: std.SecureMap.new()?,
+        living_issues: std.SecureMap.new()?,
+    }
+}
+
+pub fn empty_ipc_health() -> DirectoryIpcHealth {
+    DirectoryIpcHealth {
+        ok: true,
+        module: "directory_ipc",
+        unsafe_used: false,
+        secure_map_enforced: true,
+        generation: 0u64,
+        shift_cards_indexed: 0u64,
+        living_issues_indexed: 0u64,
+    }
+}
+
+pub fn ipc_health(idx: DirectoryIpcIndex) -> DirectoryIpcHealth {
+    DirectoryIpcHealth {
+        ok: true,
+        module: "directory_ipc",
+        unsafe_used: false,
+        secure_map_enforced: true,
+        generation: idx.generation,
+        shift_cards_indexed: idx.shift_cards.len(),
+        living_issues_indexed: idx.living_issues.len(),
+    }
+}
+
+pub fn index_shift_card(
+    mut idx: DirectoryIpcIndex,
+    cid: str,
+    filename: str,
+    shifts_dir: str,
+) -> u64 {
+    idx.generation += 1u64
+    let gen = idx.generation
+    idx.shift_cards.insert(
+        cid.clone(),
+        ShiftCardIndexEntry {
+            cid: cid.clone(),
+            filename: filename.clone(),
+            shifts_dir: shifts_dir.clone(),
+            generation: gen,
+        },
+    )
+    gen
+}
+
+pub fn invalidate_shift_card(mut idx: DirectoryIpcIndex, cid: str) -> u64 {
+    idx.generation += 1u64
+    let _ = idx.shift_cards.remove(cid)
+    idx.generation
+}
+
+pub fn index_living_issue(
+    mut idx: DirectoryIpcIndex,
+    issue_number: u64,
+    title: str,
+    body_sha256: str,
+    fetched_at_utc: str,
+    stale: bool,
+) -> u64 {
+    idx.generation += 1u64
+    let gen = idx.generation
+    let key = "$issue_number"
+    idx.living_issues.insert(
+        key,
+        LivingIssueIndexEntry {
+            issue_number: issue_number,
+            title: title.clone(),
+            body_sha256: body_sha256.clone(),
+            fetched_at_utc: fetched_at_utc.clone(),
+            stale: stale,
+            generation: gen,
+        },
+    )
+    gen
+}
+
+pub fn invalidate_living_issue(mut idx: DirectoryIpcIndex, issue_number: u64) -> u64 {
+    idx.generation += 1u64
+    let key = "$issue_number"
+    let _ = idx.living_issues.remove(key)
+    idx.generation
+}
+
+pub fn handle_directory_op(
+    idx: DirectoryIpcIndex,
+    op: str,
+    shifts_dir: str,
+) -> DirectoryIpcResponse needs { std.sys.Fs } {
+    if op == "directory" {
+        let receipt = list_shift_json_entries(shifts_dir)
+        return DirectoryIpcResponse {
+            ok: receipt.ok,
+            engine: "blood_s0_ipc",
+            op: op.clone(),
+            generation: idx.generation,
+            exists: receipt.exists,
+            entries: receipt.entries,
+            count: receipt.count,
+            error: "",
+        }
+    }
+    DirectoryIpcResponse {
+        ok: false,
+        engine: "blood_s0_ipc",
+        op: op.clone(),
+        generation: idx.generation,
+        exists: false,
+        entries: [],
+        count: 0u64,
+        error: "unknown_op",
+    }
+}

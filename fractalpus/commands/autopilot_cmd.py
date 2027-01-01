@@ -213,7 +213,7 @@ def cmd_autopilot_start(args: argparse.Namespace) -> int:
         )
         hub_result = start_preferred_hub_daemon(
             poll_interval=max(0.05, float(args.interval)),
-            python_hub=bool(getattr(args, "python_hub", False)),
+            python_hub=bool(getattr(args, "python_hub", True)),
         )
         result = {
             **hub_result,

@@ -1314,7 +1314,7 @@ class MultiRepoAutopilotHub:
                     return max(0.01, val)
             except ValueError:
                 pass
-        return 30.0
+        return 240.0
 
     def _invoke_repo_tick_isolated(
         self,

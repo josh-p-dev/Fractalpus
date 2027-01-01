@@ -86,6 +86,7 @@ __all__ = [
     "Pillar4Classification",
     "PromptAuditFinding",
     "PromptAuditReport",
+    "RoleAutophagyReapResult",
     "SessionStartBudgetReport",
     "SessionStartSurfaceMetric",
     "audit_ledger_organs_pillar4",
@@ -95,6 +96,7 @@ __all__ = [
     "detect_canonical_version",
     "estimate_tokens",
     "get_last_s0_receipts",
+    "reap_expired_or_zero_hit_roles",
     "scan_duplicate_prose_rules",
     "scan_expired_reason_expiry_rules",
     "scan_gate_backed_prose_reminders",
@@ -2255,5 +2257,151 @@ def audit_session_start_budget(
         opportunities=opportunities,
         decision_contract=contract,
         decision_effect=effect,
+        receipt_sha256=receipt_sha,
+    )
+
+
+@dataclass(frozen=True)
+class RoleAutophagyReapResult:
+    """Result of Reason+Expiry TTL and zero-hit autophagy reaping."""
+
+    retired: list[dict[str, Any]]
+    kept: list[dict[str, Any]]
+    protected_immutable: list[dict[str, Any]]
+    dry_run: bool
+    reaped_utc: str
+    receipt_sha256: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "retired": list(self.retired),
+            "kept": list(self.kept),
+            "protected_immutable": list(self.protected_immutable),
+            "dry_run": bool(self.dry_run),
+            "reaped_utc": self.reaped_utc,
+            "receipt_sha256": self.receipt_sha256,
+        }
+
+
+def _parse_iso_datetime_utc(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def reap_expired_or_zero_hit_roles(
+    roles: Sequence[Mapping[str, Any]],
+    *,
+    now: datetime | None = None,
+    default_ttl_days: int = 30,
+    repo_root: Path | str | None = None,
+    dry_run: bool = False,
+) -> RoleAutophagyReapResult:
+    """Transition expired or zero-hit roles/squads to ``RETIRED`` with Reason+Expiry receipts.
+
+    Never reaps immutable rails (``check_path_immutable`` / ``PROTECTED_IMMUTABLE_RAIL``).
+    Respects ``dry_run=True`` for read-only audits (returns planned transitions without
+    mutating input mappings).
+    """
+    current_now = (
+        now.astimezone(timezone.utc)
+        if now is not None
+        else datetime.now(timezone.utc)
+    )
+    now_iso = current_now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    _ = default_ttl_days  # reserved for callers passing TTL policy
+
+    retired: list[dict[str, Any]] = []
+    kept: list[dict[str, Any]] = []
+    protected: list[dict[str, Any]] = []
+
+    for item in roles:
+        if not isinstance(item, Mapping):
+            continue
+        entity_id = str(item.get("role_id") or item.get("squad_id") or item.get("id") or "unknown")
+        path_val = item.get("path") or item.get("role_path")
+        state = str(item.get("lifecycle_state") or item.get("state") or "ACTIVE").strip().upper()
+        hit_count = int(item.get("hit_count", item.get("invocations", 0)) or 0)
+        ttl_reason = str(item.get("reason") or item.get("ttl_reason") or "").strip()
+
+        is_immutable = bool(
+            item.get("immutable_protected")
+            or str(item.get("pillar4_status") or "").upper() == STATUS_PROTECTED_IMMUTABLE_RAIL
+        )
+        if not is_immutable and path_val:
+            is_immutable, _ = _is_path_immutable_safe(str(path_val), repo_root)
+        if is_immutable:
+            protected.append(
+                {
+                    "entity_id": entity_id,
+                    "lifecycle_state": state,
+                    "reason": STATUS_PROTECTED_IMMUTABLE_RAIL,
+                }
+            )
+            continue
+
+        if state == "RETIRED":
+            kept.append({"entity_id": entity_id, "lifecycle_state": state, "reason": "already_retired"})
+            continue
+
+        expires_raw = item.get("expires_at") or item.get("expiry_utc") or item.get("expires_utc")
+        expires_dt = _parse_iso_datetime_utc(expires_raw)
+        is_expired = expires_dt is not None and expires_dt <= current_now
+
+        retire_reason = ""
+        if is_expired and hit_count == 0:
+            retire_reason = "expired_ttl_zero_hit"
+        elif is_expired:
+            retire_reason = "expired_ttl"
+        elif item.get("zero_hit_unused") and hit_count == 0:
+            retire_reason = "zero_hit_unused"
+
+        if not retire_reason:
+            kept.append(
+                {
+                    "entity_id": entity_id,
+                    "lifecycle_state": state,
+                    "hit_count": hit_count,
+                    "reason": "active_or_unexpired",
+                }
+            )
+            continue
+
+        receipt = {
+            "entity_id": entity_id,
+            "from_state": state,
+            "to_state": "RETIRED",
+            "reason": retire_reason,
+            "ttl_reason": ttl_reason,
+            "hit_count": hit_count,
+            "retired_at": now_iso,
+            "dry_run": bool(dry_run),
+        }
+        retired.append(receipt)
+
+    receipt_sha = sha256_canonical(
+        {
+            "retired": retired,
+            "kept_count": len(kept),
+            "protected_count": len(protected),
+            "dry_run": bool(dry_run),
+            "reaped_utc": now_iso,
+        }
+    )
+    return RoleAutophagyReapResult(
+        retired=retired,
+        kept=kept,
+        protected_immutable=protected,
+        dry_run=bool(dry_run),
+        reaped_utc=now_iso,
         receipt_sha256=receipt_sha,
     )

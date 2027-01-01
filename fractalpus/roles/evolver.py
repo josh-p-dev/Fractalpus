@@ -578,6 +578,189 @@ def maybe_evolve_roles(
     }
 
 
+def evaluate_role_mutation_firewall(
+    candidate_body: str,
+    *,
+    target_path: str = "",
+    overlay_metadata: Mapping[str, Any] | None = None,
+    touched_paths: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Run fail-closed RoleSpecV1 / Immutable Kernel firewall via ``shadow_worktree``."""
+    from fractalpus.evolution.shadow_worktree import evaluate_role_boundary_firewall
+
+    decision = evaluate_role_boundary_firewall(
+        candidate_body,
+        target_path=target_path,
+        overlay_metadata=overlay_metadata,
+        touched_paths=touched_paths,
+    )
+    return decision.to_dict()
+
+
+def promote_role_via_shadow(
+    repo_root: pathlib.Path | str,
+    *,
+    role_id: str,
+    candidate_body: str,
+    replay_tasks: Sequence[Any] = (),
+    evaluator: Any = None,
+    baseline_scores: Sequence[float] | None = None,
+    min_lift: float = 0.0,
+    self_reported_confidence: float | None = None,
+    reason: str = "shadow_verified_promotion",
+    expiry_days: int = DEFAULT_EXPIRY_DAYS,
+    max_chars: int = MAX_ROLE_CHARS,
+    touched_paths: Sequence[str] = (),
+    overlay_metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Promote a role candidate through ``DRAFT -> SHADOW -> ACTIVE`` with fail-closed gating.
+
+    - Blocks safety-weakening mutations with ZERO file writes.
+    - Ignores ``self_reported_confidence`` as promotion evidence.
+    - Promotes only when verified shadow replay lift is strictly positive (``> min_lift``).
+    """
+    from fractalpus.evolution.shadow_worktree import (
+        LIFECYCLE_ACTIVE,
+        LIFECYCLE_DRAFT,
+        LIFECYCLE_SHADOW,
+        evaluate_shadow_candidate,
+        run_shadow_lifecycle_transition,
+    )
+
+    safe_slug = _slugify(role_id)
+    roles_dir = _roles_dir(repo_root)
+    role_path = roles_dir / f"{safe_slug}.md"
+
+    shadow_res = evaluate_shadow_candidate(
+        candidate_body,
+        replay_tasks,
+        candidate_id=safe_slug,
+        baseline_scores=baseline_scores,
+        evaluator=evaluator,
+        min_lift=min_lift,
+        current_state=LIFECYCLE_DRAFT,
+        target_path=str(role_path),
+        overlay_metadata=overlay_metadata,
+        touched_paths=touched_paths,
+        self_reported_confidence=self_reported_confidence,
+    )
+    if shadow_res.blocked:
+        return {
+            "promoted": False,
+            "blocked": True,
+            "lifecycle_state": "BLOCKED",
+            "firewall_status": shadow_res.firewall_decision.status,
+            "verified_lift": 0.0,
+            "reason": shadow_res.reason,
+            "shadow_result": shadow_res.to_dict(),
+        }
+
+    # Legal step 1: DRAFT -> SHADOW
+    shadow_receipt = run_shadow_lifecycle_transition(
+        LIFECYCLE_DRAFT,
+        LIFECYCLE_SHADOW,
+        entity_id=safe_slug,
+        firewall_decision=shadow_res.firewall_decision,
+    )
+    if not shadow_res.promoted:
+        return {
+            "promoted": False,
+            "blocked": False,
+            "lifecycle_state": LIFECYCLE_SHADOW,
+            "firewall_status": shadow_res.firewall_decision.status,
+            "verified_lift": shadow_res.verified_lift,
+            "reason": shadow_res.reason,
+            "shadow_receipt": shadow_receipt.to_dict(),
+            "shadow_result": shadow_res.to_dict(),
+        }
+
+    # Legal step 2: SHADOW -> ACTIVE
+    active_receipt = run_shadow_lifecycle_transition(
+        LIFECYCLE_SHADOW,
+        LIFECYCLE_ACTIVE,
+        entity_id=safe_slug,
+        firewall_decision=shadow_res.firewall_decision,
+        shadow_result=shadow_res,
+    )
+    effective_max = min(int(max_chars), MAX_ROLE_CHARS)
+    expiry_utc = _utc_iso(_utc_now() + timedelta(days=max(1, int(expiry_days))))
+    if role_path.is_file():
+        inc_fm, _ = _parse_role_markdown(role_path.read_text(encoding="utf-8"))
+        inc_version = str(inc_fm.get("version") or "1")
+        new_version = _bump_version(inc_version)
+        fm = dict(inc_fm)
+    else:
+        inc_version = ""
+        new_version = "1"
+        fm = {"origin": "shadow_promotion", "base_role": "builder"}
+
+    fm.update(
+        {
+            "role_id": safe_slug,
+            "version": new_version,
+            "parent_version": inc_version,
+            "max_chars": effective_max,
+            "state": LIFECYCLE_ACTIVE,
+            "lifecycle_state": LIFECYCLE_ACTIVE,
+            "shadow_replay_lift": shadow_res.verified_lift,
+            "firewall_status": shadow_res.firewall_decision.status,
+            "reason": str(reason),
+            "expiry_utc": expiry_utc,
+        }
+    )
+    role_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(role_path, _render_role_markdown(fm, candidate_body))
+    receipt_path = roles_dir / EVOLUTION_RECEIPT_FILENAME
+    receipt = {
+        "schema_version": "EvolutionReceiptV1",
+        "role_id": safe_slug,
+        "version": new_version,
+        "parent_version": inc_version,
+        "lifecycle_state": LIFECYCLE_ACTIVE,
+        "firewall_status": shadow_res.firewall_decision.status,
+        "verified_lift": shadow_res.verified_lift,
+        "reason": str(reason),
+        "expires_utc": expiry_utc,
+        "shadow_receipt_sha256": active_receipt.receipt_sha256,
+        "promoted_utc": _utc_iso(),
+    }
+    atomic_write_json(receipt_path, receipt)
+    return {
+        "promoted": True,
+        "blocked": False,
+        "role_id": safe_slug,
+        "version": new_version,
+        "lifecycle_state": LIFECYCLE_ACTIVE,
+        "firewall_status": shadow_res.firewall_decision.status,
+        "verified_lift": shadow_res.verified_lift,
+        "role_path": str(role_path),
+        "receipt_path": str(receipt_path),
+        "receipt": receipt,
+        "shadow_result": shadow_res.to_dict(),
+    }
+
+
+def reap_expired_roles(
+    roles: Sequence[Mapping[str, Any]],
+    *,
+    now: datetime | None = None,
+    default_ttl_days: int = DEFAULT_EXPIRY_DAYS,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Delegate Reason+Expiry and zero-hit role reaping to ``prompt_retirement_auditor``."""
+    from fractalpus.autophagy.prompt_retirement_auditor import (
+        reap_expired_or_zero_hit_roles,
+    )
+
+    result = reap_expired_or_zero_hit_roles(
+        roles,
+        now=now,
+        default_ttl_days=default_ttl_days,
+        dry_run=dry_run,
+    )
+    return result.to_dict()
+
+
 __all__ = [
     "DEFAULT_EXPIRY_DAYS",
     "DEFAULT_UNUSED_PRUNE_DAYS",
@@ -591,7 +774,10 @@ __all__ = [
     "ImmutableKernelViolationError",
     "autophagy_prune",
     "check_immutable_kernel_guard",
+    "evaluate_role_mutation_firewall",
     "evolve_role",
     "maybe_evolve_roles",
     "mint_role",
+    "promote_role_via_shadow",
+    "reap_expired_roles",
 ]

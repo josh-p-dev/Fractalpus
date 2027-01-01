@@ -1257,11 +1257,130 @@ __all__ = [
     "audit_native_manifest_surface",
     "audit_packaging_parity",
     "audit_plugin_mirror_surface",
+    "audit_wheel_assets_parity",
     "audit_wheel_clean_room_imports",
     "audit_wheel_surface",
     "compute_manifest_sha256_s0",
     "format_parity_report",
+    "list_tracked_assets",
     "read_expected_version",
     "resolve_release_verify_s0_binary",
     "verify_packaging_parity_s0",
 ]
+
+DEFAULT_ASSET_PREFIXES: tuple[str, ...] = (
+    "skills/",
+    "pcp/",
+    "rules/",
+    "smartscripts/packs/",
+)
+
+WHEEL_ASSET_ROOTS: tuple[str, ...] = (
+    "fractalpus/_plugin_root/",
+    "share/fractalpus/",
+)
+
+
+def list_tracked_assets(
+    repo_root: Path,
+    prefixes: tuple[str, ...] = DEFAULT_ASSET_PREFIXES,
+) -> list[str]:
+    """Return sorted git-tracked POSIX paths matching any prefix in ``prefixes``."""
+    norm_prefixes = tuple(p.replace("\\", "/").lstrip("./") for p in prefixes)
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "--", *norm_prefixes],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        **windows_silent_subprocess_kwargs(),
+    )
+    return sorted(
+        {
+            line.strip().replace("\\", "/")
+            for line in proc.stdout.splitlines()
+            if line.strip()
+        }
+    )
+
+
+def extract_wheel_asset_paths(
+    wheel_path: Path,
+    asset_roots: tuple[str, ...] = WHEEL_ASSET_ROOTS,
+) -> set[str]:
+    """Extract normalized relative asset paths from a built wheel zip."""
+    found: set[str] = set()
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            norm = info.filename.replace("\\", "/")
+            for root in asset_roots:
+                if norm.startswith(root):
+                    found.add(norm[len(root) :])
+                elif "/data/" in norm and f"/{root}" in norm:
+                    idx = norm.index(f"/{root}") + len(root) + 1
+                    found.add(norm[idx:])
+    return found
+
+
+def audit_wheel_assets_parity(
+    wheel_path: Path,
+    repo_root: Path | None = None,
+    prefixes: tuple[str, ...] = DEFAULT_ASSET_PREFIXES,
+) -> dict[str, Any]:
+    """Audit a built wheel zip against git-tracked plugin assets.
+
+    Returns a dict with ``ok: bool``, ``missing: list[str]``,
+    ``expected_count: int``, ``present_count: int``, ``wheel_path: str``.
+    """
+    resolved_root = (
+        repo_root.resolve()
+        if repo_root is not None
+        else Path(__file__).resolve().parents[2]
+    )
+    resolved_wheel = wheel_path.resolve()
+    expected = list_tracked_assets(resolved_root, prefixes=prefixes)
+    present = extract_wheel_asset_paths(resolved_wheel)
+    missing = [rel for rel in expected if rel not in present]
+    return {
+        "ok": not missing,
+        "wheel_path": str(resolved_wheel),
+        "expected_count": len(expected),
+        "present_count": len(expected) - len(missing),
+        "missing": missing,
+        "prefixes": list(prefixes),
+    }
+
+
+def _main_wheel_assets(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="python -m fractalpus.release_train.packaging_parity_auditor",
+        description="Verify a built wheel includes all tracked Fractalpus plugin assets.",
+    )
+    parser.add_argument("--wheel", required=True, type=Path, help="Path to built .whl archive.")
+    parser.add_argument("--repo-root", type=Path, default=None, help="Optional repo root.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    result = audit_wheel_assets_parity(args.wheel, repo_root=args.repo_root)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    elif result["ok"]:
+        print(
+            f"OK: {result['present_count']}/{result['expected_count']} tracked assets present in {result['wheel_path']}"
+        )
+    else:
+        print(
+            f"FAIL: {len(result['missing'])}/{result['expected_count']} tracked assets missing from {result['wheel_path']}",
+            file=sys.stderr,
+        )
+        for rel in result["missing"]:
+            print(f"  MISSING: {rel}", file=sys.stderr)
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main_wheel_assets())

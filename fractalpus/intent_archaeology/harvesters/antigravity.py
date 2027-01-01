@@ -64,6 +64,10 @@ _CWD_LINE_RE = re.compile(
     r"(?:Command Working Directory|workspace_root|repo_root|cwd)\s*:\s*([^\r\n<]+)",
     re.IGNORECASE,
 )
+_WORKSPACE_KV_RE = re.compile(
+    r"\bworkspace\s*=\s*([^\s,;<>\"'\r\n]+)",
+    re.IGNORECASE,
+)
 
 
 def default_antigravity_roots() -> list[Path]:
@@ -213,6 +217,9 @@ def _context_paths(text: str) -> Iterator[str]:
             if _is_absolute_workspace_path(cleaned):
                 yield cleaned
     for value in _CWD_LINE_RE.findall(text):
+        if _is_absolute_workspace_path(value):
+            yield value.strip()
+    for value in _WORKSPACE_KV_RE.findall(text):
         if _is_absolute_workspace_path(value):
             yield value.strip()
 

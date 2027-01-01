@@ -246,6 +246,153 @@ _NON_REPO_DIR_PREFIXES: frozenset[str] = frozenset(
 
 
 _SHORT_LABEL_RE = re.compile(r"^[A-Za-z]\d{1,2}$")
+_PROTOCOL_NAME_RE = re.compile(
+    r"^(?:http|https|tls|ssl|quic|ws|wss|ftp|sftp|ssh|smtp|imap|pop|dns|grpc|amqp|mqtt|tcp|udp|ip|smb|nfs|ldap|oauth|openid|spdy|rtsp|rtmp|sip|snmp|ntp|bgp)$",
+    re.IGNORECASE,
+)
+_DOTTED_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
+_NUMERIC_UNIT_RE = re.compile(
+    r"^\d+(?:\.\d+)?(?:ns|us|ms|s|m|h|d|w|b|kb|mb|gb|tb|pb|kib|mib|gib|tib|hz|khz|mhz|ghz|fps|bps|kbps|mbps|gbps|px|pt|em|rem|x|p|k|v|a|db|c|f)$",
+    re.IGNORECASE,
+)
+_DATE_SHAPE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$"),
+    re.compile(r"^\d{4}-Q[1-4]$", re.IGNORECASE),
+    re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$"),
+)
+
+_NON_REPO_ENCODING_TOKENS: frozenset[str] = frozenset(
+    {
+        "utf-8",
+        "utf-16",
+        "utf-16le",
+        "utf-16be",
+        "utf-32",
+        "utf-32le",
+        "utf-32be",
+        "utf8",
+        "utf16",
+        "utf32",
+        "ascii",
+        "us-ascii",
+        "latin-1",
+        "latin1",
+        "iso-8859-1",
+        "iso-8859-15",
+        "cp1252",
+        "cp1251",
+        "cp1250",
+        "cp437",
+        "windows-1252",
+        "shift-jis",
+        "sjis",
+        "euc-jp",
+        "euc-kr",
+        "gbk",
+        "gb2312",
+        "big5",
+        "ansi",
+        "ebcdic",
+        "macroman",
+    }
+)
+
+_NON_REPO_PLATFORM_TOKENS: frozenset[str] = frozenset(
+    {
+        "win32",
+        "win64",
+        "windows",
+        "win",
+        "linux",
+        "darwin",
+        "macos",
+        "osx",
+        "posix",
+        "unix",
+        "bsd",
+        "freebsd",
+        "openbsd",
+        "netbsd",
+        "android",
+        "ios",
+        "wsl",
+        "wsl2",
+        "x86",
+        "x86-64",
+        "x64",
+        "amd64",
+        "arm",
+        "arm64",
+        "aarch64",
+        "armv7",
+        "i386",
+        "i686",
+        "riscv64",
+        "s390x",
+        "ppc64",
+        "ppc64le",
+        "wasm",
+        "wasm32",
+    }
+)
+
+_NON_REPO_PROSE_TOKENS: frozenset[str] = frozenset(
+    {
+        "read-only",
+        "read-write",
+        "write",
+        "write-only",
+        "read",
+        "in-progress",
+        "in-review",
+        "in-flight",
+        "to-do",
+        "done",
+        "blocked",
+        "dry-run",
+        "live",
+        "real",
+        "opt-in",
+        "opt-out",
+        "fail-open",
+        "fail-closed",
+        "single-file",
+        "multi-file",
+        "single-line",
+        "multi-line",
+        "single-thread",
+        "multi-thread",
+        "pre-pr",
+        "post-pr",
+        "pre-commit",
+        "post-commit",
+        "pre-push",
+        "post-push",
+        "pre-merge",
+        "post-merge",
+        "on-demand",
+        "up-to-date",
+        "out-of-date",
+        "end-to-end",
+        "all-or-nothing",
+        "best-effort",
+        "zero-copy",
+        "non-blocking",
+        "blocking",
+        "fast-path",
+        "slow-path",
+        "hot-path",
+        "cold-path",
+        "client-side",
+        "server-side",
+        "front-end",
+        "back-end",
+        "long-term",
+        "short-term",
+        "high-level",
+        "low-level",
+    }
+)
 
 
 def _is_likely_repo_slug(slug: str) -> bool:
@@ -259,9 +406,23 @@ def _is_likely_repo_slug(slug: str) -> bool:
         return False
     if _SHORT_LABEL_RE.match(owner) and _SHORT_LABEL_RE.match(repo):
         return False
-    if repo.lower().endswith(_NON_REPO_FILE_EXTENSIONS):
+    if _PROTOCOL_NAME_RE.match(owner) and _DOTTED_VERSION_RE.match(repo):
         return False
-    if owner.lower() in _NON_REPO_DIR_PREFIXES:
+    if _NUMERIC_UNIT_RE.match(owner) and _NUMERIC_UNIT_RE.match(repo):
+        return False
+    if any(pat.match(owner) and pat.match(repo) for pat in _DATE_SHAPE_PATTERNS):
+        return False
+    owner_low = owner.lower()
+    repo_low = repo.lower()
+    if owner_low in _NON_REPO_ENCODING_TOKENS and repo_low in _NON_REPO_ENCODING_TOKENS:
+        return False
+    if owner_low in _NON_REPO_PLATFORM_TOKENS and repo_low in _NON_REPO_PLATFORM_TOKENS:
+        return False
+    if owner_low in _NON_REPO_PROSE_TOKENS and repo_low in _NON_REPO_PROSE_TOKENS:
+        return False
+    if repo_low.endswith(_NON_REPO_FILE_EXTENSIONS):
+        return False
+    if owner_low in _NON_REPO_DIR_PREFIXES:
         return False
     return not (owner.isascii() and repo.isascii() and owner.isalpha() and repo.isalpha())
 

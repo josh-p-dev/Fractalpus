@@ -22,6 +22,10 @@ from fractalpus.memory_cells.context_relevance_scorer import (
     _estimate_tokens,
     select_relevant_context,
 )
+from fractalpus.memory_cells.role_context_isolation_verifier import (
+    RoleContextSlice,
+    verify_role_context_isolation,
+)
 
 
 @dataclass(frozen=True)
@@ -61,6 +65,8 @@ class ScenarioEconomyResult:
     off_role_excluded_count: int
     duplicate_dropped_count: int
     failure_reasons: tuple[str, ...]
+    role_isolation_isolated: bool = True
+    leaked_item_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize per-scenario result to a JSON-safe dict."""
@@ -80,6 +86,8 @@ class ScenarioEconomyResult:
             "off_role_excluded_count": self.off_role_excluded_count,
             "duplicate_dropped_count": self.duplicate_dropped_count,
             "failure_reasons": list(self.failure_reasons),
+            "role_isolation_isolated": self.role_isolation_isolated,
+            "leaked_item_ids": list(self.leaked_item_ids),
         }
 
 
@@ -470,6 +478,15 @@ def _evaluate_scenario(
 
     duplicate_dropped_count = sum(1 for item in selection.dropped if item.reason == "duplicate")
 
+    isolation = verify_role_context_isolation(
+        RoleContextSlice(
+            target_role=scenario.role,
+            items=tuple(item.candidate for item in selection.selected),
+            allowed_domains=scenario.domain_terms,
+        ),
+        now_ts=effective_now,
+    )
+
     failure_reasons: list[str] = []
     if savings_ratio < scenario.min_savings_ratio:
         failure_reasons.append(
@@ -481,6 +498,10 @@ def _evaluate_scenario(
         )
     if recall < scenario.min_recall:
         failure_reasons.append(f"recall_below_floor:{recall:.4f}<{scenario.min_recall:.4f}")
+    if not isolation.isolated:
+        failure_reasons.append(
+            f"role_isolation_failed:{','.join(isolation.leaked_item_ids)}"
+        )
 
     return ScenarioEconomyResult(
         scenario_id=scenario.scenario_id,
@@ -498,6 +519,8 @@ def _evaluate_scenario(
         off_role_excluded_count=selection.off_role_excluded_count,
         duplicate_dropped_count=duplicate_dropped_count,
         failure_reasons=tuple(failure_reasons),
+        role_isolation_isolated=isolation.isolated,
+        leaked_item_ids=isolation.leaked_item_ids,
     )
 
 

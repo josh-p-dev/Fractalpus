@@ -52,6 +52,7 @@ from fractalpus.smartscripts.healer import (
     _health_snapshot,
     _read_state_file,
     propose_deterministic_repair,
+    sync_health_record_fields,
 )
 from fractalpus.smartscripts.pack_loader import load_declarative_packs_in_category
 from fractalpus.smartscripts.runtime import (
@@ -3490,28 +3491,23 @@ def _materialize_fleet_skill(
             _atomic_write_json(manifest_path, payload)
         if overwrite or not active_path.exists():
             with _health_lock(skill_dir):
-                _atomic_write_json(
-                    active_path,
-                    {
-                        "skill_id": skill_id,
-                        "active_version": 1,
-                        "health_state": "healthy",
-                        "degraded": False,
-                        "consecutive_failures": 0,
-                    },
-                )
+                active_payload: dict[str, Any] = {
+                    "skill_id": skill_id,
+                    "active_version": 1,
+                    "consecutive_failures": 0,
+                }
+                sync_health_record_fields(active_payload, "healthy", skill_id=skill_id)
+                _atomic_write_json(active_path, active_payload)
                 health_path = skill_dir / "health.json"
                 if overwrite and health_path.is_file():
                     try:
                         health_data = _read_state_file(health_path)
                     except (OSError, ValueError):
                         health_data = {}
+                    sync_health_record_fields(health_data, "healthy", skill_id=skill_id)
                     health_data.update(
                         {
-                            "skill_id": skill_id,
                             "version": 1,
-                            "health_state": "healthy",
-                            "degraded": False,
                             "consecutive_failures": 0,
                             "transient_failures": 0,
                             "structural_failures": 0,

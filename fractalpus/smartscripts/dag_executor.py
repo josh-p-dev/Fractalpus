@@ -607,11 +607,14 @@ class SmartScriptDagReceipt:
     frontier_verification: dict[str, Any] | None = None
     merkle_ledger: dict[str, Any] | None = None
     causal_blame: dict[str, Any] | None = None
+    skill_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        resolved_skill_id = str(self.skill_id or self.plan_id or "").strip() or "unknown"
         return {
             "schema_version": self.schema_version,
             "plan_id": self.plan_id,
+            "skill_id": resolved_skill_id,
             "plan_hash": self.plan_hash,
             "status": self.status,
             "started_at_utc": self.started_at_utc,
@@ -3662,8 +3665,11 @@ def retire_skill(skill_id: str, *, store_dir: Path | str = ".ops/smartscripts", 
     if not sdir.is_dir():
         return {"skill_id": skill_id, "retired": False, "reason": "skill_not_found"}
     with _health_lock(sdir):
+        from fractalpus.smartscripts.healer import sync_health_record_fields
+
         health = _read_state_file(sdir / "health.json")
-        health.update({"skill_id": skill_id, "health_state": "retired", "degraded": True, "retired_reason": reason, "retired_utc": _utc_now_iso()})
+        sync_health_record_fields(health, "retired", skill_id=skill_id)
+        health.update({"retired_reason": reason, "retired_utc": _utc_now_iso()})
         _atomic_write_json(sdir / "health.json", health)
         active_path = sdir / "active.json"
         if active_path.is_file():
@@ -3671,7 +3677,7 @@ def retire_skill(skill_id: str, *, store_dir: Path | str = ".ops/smartscripts", 
                 active_data = json.loads(active_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 active_data = {"skill_id": skill_id}
-            active_data["health_state"] = "retired"
+            sync_health_record_fields(active_data, "retired", skill_id=skill_id)
             _atomic_write_json(active_path, active_data)
         update_capability_index(root)
     return {"skill_id": skill_id, "retired": True, "reason": reason}

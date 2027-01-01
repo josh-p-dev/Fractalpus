@@ -38,6 +38,7 @@ from fractalpus.smartscripts.healer import (
     _read_state_file,
     propose_cli_flag_drift_repair,
     propose_deterministic_repair,
+    sync_health_record_fields,
 )
 from fractalpus.smartscripts.runtime import (
     SmartScriptRuntime,
@@ -475,23 +476,18 @@ def quarantine_on_repeated_divergence(
         )
         if should_quarantine:
             reason = f"shadow_divergence_threshold_reached({new_count})"
+            sync_health_record_fields(health, "quarantined", skill_id=skill_id)
             health.update(
                 {
-                    "health_state": "quarantined",
-                    "quarantined": True,
-                    "degraded": True,
                     "quarantine_reason": reason,
                     "quarantined_utc": now,
                 }
             )
             active_path = sdir / "active.json"
             active = _read_state_file(active_path)
+            sync_health_record_fields(active, "quarantined", skill_id=skill_id)
             active.update(
                 {
-                    "skill_id": skill_id,
-                    "health_state": "quarantined",
-                    "quarantined": True,
-                    "degraded": True,
                     "quarantine_reason": reason,
                     "quarantined_utc": now,
                 }
@@ -1028,12 +1024,10 @@ class SmartScriptCanary:
         auto_enable_fleet: bool = False,
     ) -> bool:
         health = _read_state_file(sdir / "health.json")
+        sync_health_record_fields(health, "healthy", skill_id=skill_id)
         health.update(
             {
-                "skill_id": skill_id,
                 "version": active_version,
-                "health_state": "healthy",
-                "degraded": False,
                 "consecutive_failures": 0,
                 "transient_failures": 0,
                 "structural_failures": 0,
@@ -1053,8 +1047,7 @@ class SmartScriptCanary:
             except (OSError, json.JSONDecodeError):
                 active_data = {"skill_id": skill_id}
             active_data["active_version"] = active_version
-            active_data["health_state"] = "healthy"
-            active_data["degraded"] = False
+            sync_health_record_fields(active_data, "healthy", skill_id=skill_id)
             active_data["consecutive_failures"] = 0
             _atomic_write_json(active_path, active_data)
 

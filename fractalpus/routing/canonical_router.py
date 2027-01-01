@@ -18,7 +18,10 @@ import hashlib
 import json
 import logging
 import os
+import shutil
+import subprocess
 import tempfile
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -27,6 +30,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from fractalpus._paths import load_plugin_script
 from fractalpus.routing._model_slugs import MODEL_SLUG_JEV_1_16_0
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _config_loader = load_plugin_script("config_loader")
 
@@ -80,6 +84,9 @@ from fractalpus.routing.thompson_bandit import (
 logger = logging.getLogger(__name__)
 
 PROMPT_CACHE_SCHEMA_VERSION: str = "1.0"
+SKILL_ROUTE_S0_ENV_VAR: str = "FRACTALPUS_SKILL_ROUTE_S0_BIN"
+SKILL_ROUTE_S0_DISABLE_ENV: str = "FRACTALPUS_SKILL_ROUTE_S0_DISABLE"
+SKILL_ROUTE_S0_ENGINE: str = "skill_route_s0.route_scorer"
 MODEL_SLUG_DEEPSEEK_FLOOR: str = str(
     getattr(_config_loader, "MODEL_SLUG_DEEPSEEK_FLOOR", "deepseek/deepseek-v4.1-flash-1214:floor")
 )
@@ -400,6 +407,7 @@ class CanonicalRouteResult:
     pareto_posteriors: tuple[ParetoPosteriorSnapshot, ...] = ()
     prompt_cache_hit: bool = False
     prompt_cache_key: str | None = None
+    route_score_receipt: dict[str, Any] | None = None
 
 
 class _CachingSemanticAdvisorAdapter:
@@ -537,6 +545,33 @@ class CanonicalRouter:
         else:
             capacities = list(self.s0_layer.assess_capacities())
 
+        route_candidates = [
+            {
+                "name": str(getattr(cap, "substrate_id", "") or ""),
+                "priority": round(float(getattr(cap, "headroom", 0.0) or 0.0) * 100.0),
+                "keywords": [
+                    str(getattr(cap, "substrate_id", "") or ""),
+                    str(getattr(cap, "tier", "") or ""),
+                ],
+                "enabled": not bool(getattr(cap, "circuit_open", False)),
+                "latency_ms": max(0, round(float(getattr(cap, "latency_ms", 0.0) or 0.0))),
+                "cost_units": max(
+                    0, round(float(getattr(cap, "marginal_cost_usd", 0.0) or 0.0) * 100.0)
+                ),
+            }
+            for cap in capacities
+            if str(getattr(cap, "substrate_id", "") or "").strip()
+        ]
+        route_score_receipt = score_routes_with_parity(
+            str(request.task.semantic_class or ""),
+            route_candidates,
+        )
+        if not route_score_receipt["ok"] and route_score_receipt["reason"] == "PARITY_MISMATCH":
+            raise RuntimeError(
+                "skill_route_s0 parity mismatch in CanonicalRouter.route: "
+                + "; ".join(str(m) for m in route_score_receipt.get("parity_mismatches", []))
+            )
+
         active_advisor = request.advisor if request.advisor is not None else self.s1_advisor
         caching_adapter: _CachingSemanticAdvisorAdapter | None = None
         advisor_for_route: SemanticRouteAdvisor | None = None
@@ -601,6 +636,7 @@ class CanonicalRouter:
             prompt_cache_key=(
                 caching_adapter.prompt_cache_key if caching_adapter is not None else None
             ),
+            route_score_receipt=route_score_receipt,
         )
 
     def record_outcome(
@@ -967,9 +1003,346 @@ def evaluate_semantic_coupling_route(
     )
 
 
+def _rs_is_ascii_space(ch: str) -> bool:
+    return ch in (" ", "\t", "\n", "\r")
+
+
+def _rs_to_lower_ascii(s: str) -> str:
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in s)
+
+
+def _rs_normalize(s: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n and _rs_is_ascii_space(s[i]):
+        i += 1
+    pending_space = False
+    while i < n:
+        c = s[i]
+        if _rs_is_ascii_space(c):
+            pending_space = True
+        else:
+            if pending_space and out:
+                out.append(" ")
+            pending_space = False
+            out.append(chr(ord(c) + 32) if "A" <= c <= "Z" else c)
+        i += 1
+    return "".join(out)
+
+
+def _rs_split_tokens(s: str) -> list[str]:
+    tokens: list[str] = []
+    cur: list[str] = []
+    for c in _rs_to_lower_ascii(s):
+        if ("a" <= c <= "z") or ("0" <= c <= "9"):
+            cur.append(c)
+        elif cur:
+            tokens.append("".join(cur))
+            cur = []
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
+def _rs_collect_query_tokens(query: str, tokens: Sequence[str]) -> list[str]:
+    unique: list[str] = []
+    for tok in _rs_split_tokens(query):
+        if tok not in unique:
+            unique.append(tok)
+    for raw_tok in tokens:
+        for tok in _rs_split_tokens(str(raw_tok)):
+            if tok not in unique:
+                unique.append(tok)
+    return unique
+
+
+def _rs_collect_candidate_terms(name: str, keywords: Sequence[str]) -> list[str]:
+    terms: list[str] = []
+    for tok in _rs_split_tokens(name):
+        if tok not in terms:
+            terms.append(tok)
+    for raw_kw in keywords:
+        kw = str(raw_kw)
+        norm_kw = _rs_normalize(kw)
+        if norm_kw and norm_kw not in terms:
+            terms.append(norm_kw)
+        for tok in _rs_split_tokens(kw):
+            if tok not in terms:
+                terms.append(tok)
+    return terms
+
+
+def resolve_skill_route_s0_binary(
+    binary_path: Path | str | None = None,
+    repo_root: Path | str | None = None,
+) -> Path | None:
+    """Resolve the compiled ``skill_route_s0`` native binary if enabled and present."""
+    disable_val = os.environ.get(SKILL_ROUTE_S0_DISABLE_ENV, "").strip().lower()
+    if disable_val in ("1", "true", "yes", "on"):
+        return None
+    if binary_path is not None:
+        candidate = Path(binary_path)
+        return candidate if candidate.is_file() else None
+    env_bin = os.environ.get(SKILL_ROUTE_S0_ENV_VAR, "").strip()
+    if env_bin:
+        candidate = Path(env_bin)
+        return candidate if candidate.is_file() else None
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+    rel_candidates = (
+        "fractalpus-native/skill_route_s0/build/release/skill_route_s0.exe",
+        "fractalpus-native/skill_route_s0/build/release/skill_route_s0",
+        "fractalpus-native/skill_route_s0/build/debug/skill_route_s0.exe",
+        "fractalpus-native/skill_route_s0/build/debug/skill_route_s0",
+        "fractalpus-native/skill_route_s0/bin/skill_route_s0.exe",
+        "fractalpus-native/skill_route_s0/bin/skill_route_s0",
+    )
+    for rel in rel_candidates:
+        cand = root / rel
+        if cand.is_file():
+            return cand
+    found = shutil.which("skill_route_s0")
+    return Path(found) if found else None
+
+
+def reference_score_routes(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Pure-Python reference matching ``fractalpus-native/skill_route_s0/src/route_scorer.blood``."""
+    query = str(payload.get("query") or "")
+    raw_tokens = payload.get("tokens")
+    tokens = [str(t) for t in raw_tokens] if isinstance(raw_tokens, Sequence) and not isinstance(raw_tokens, (str, bytes)) else []
+    raw_candidates = payload.get("candidates")
+    candidates = raw_candidates if isinstance(raw_candidates, Sequence) and not isinstance(raw_candidates, (str, bytes)) else []
+
+    norm_query = _rs_normalize(query)
+    query_tokens = _rs_collect_query_tokens(query, tokens)
+    ranked: list[dict[str, Any]] = []
+
+    for item in candidates:
+        if not isinstance(item, Mapping):
+            continue
+        if not bool(item.get("enabled", True)):
+            continue
+        name = str(item.get("name") or "")
+        priority = int(item.get("priority") or 0)
+        raw_kw = item.get("keywords")
+        keywords = [str(k) for k in raw_kw] if isinstance(raw_kw, Sequence) and not isinstance(raw_kw, (str, bytes)) else []
+        latency_ms = int(item.get("latency_ms") or 0)
+        cost_units = int(item.get("cost_units") or 0)
+
+        norm_name = _rs_normalize(name)
+        exact_match = bool(norm_query) and norm_name == norm_query
+        prefix_match = (
+            (not exact_match)
+            and bool(norm_query)
+            and bool(norm_name)
+            and (norm_name.startswith(norm_query) or norm_query.startswith(norm_name))
+        )
+        exact_bonus = 1000 if exact_match else 0
+        prefix_bonus = 400 if prefix_match else 0
+
+        cand_terms = _rs_collect_candidate_terms(name, keywords)
+        keyword_hits = sum(1 for tok in query_tokens if tok in cand_terms)
+        keyword_bonus = keyword_hits * 150
+        base_priority = priority * 10
+        lat = max(0, latency_ms)
+        cost = max(0, cost_units)
+        penalty = (lat // 50) + (cost * 5)
+        score = base_priority + exact_bonus + prefix_bonus + keyword_bonus - penalty
+
+        ranked.append(
+            {
+                "name": name,
+                "score": score,
+                "exact_match": exact_match,
+                "prefix_match": prefix_match,
+                "keyword_hits": keyword_hits,
+                "penalty": penalty,
+            }
+        )
+
+    ranked.sort(key=lambda r: (-int(r["score"]), str(r["name"])))
+    best_route = str(ranked[0]["name"]) if ranked else ""
+    return {
+        "ok": True,
+        "ranked": ranked,
+        "best_route": best_route,
+        "engine": SKILL_ROUTE_S0_ENGINE,
+    }
+
+
+def _invoke_native_skill_route(
+    binary: Path,
+    payload: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, str]:
+    """Invoke ``skill_route_s0 score-routes`` via JSON stdin/stdout."""
+    try:
+        proc = subprocess.run(
+            [str(binary), "score-routes"],
+            input=json.dumps(payload, separators=(",", ":")),
+            text=True,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"native_exec_error:{type(exc).__name__}:{exc}"
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").strip()
+        return None, f"native_exit_{proc.returncode}:{stderr or 'no_stderr'}"
+    stdout = (proc.stdout or "").strip()
+    if not stdout:
+        return None, "native_empty_stdout"
+    try:
+        parsed = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"native_malformed_json:{exc.msg}"
+    if not isinstance(parsed, Mapping):
+        return None, "native_non_object_json"
+    if not bool(parsed.get("ok")):
+        return None, f"native_error:{parsed.get('error', 'unknown')}"
+    return dict(parsed), ""
+
+
+def _compare_route_scores(
+    native: Mapping[str, Any],
+    reference: Mapping[str, Any],
+) -> list[str]:
+    """Return explicit mismatch descriptions between native and reference outputs."""
+    mismatches: list[str] = []
+    if str(native.get("engine") or "") != str(reference.get("engine") or ""):
+        mismatches.append(
+            f"engine:{native.get('engine')!r}!={reference.get('engine')!r}"
+        )
+    if str(native.get("best_route") or "") != str(reference.get("best_route") or ""):
+        mismatches.append(
+            f"best_route:{native.get('best_route')!r}!={reference.get('best_route')!r}"
+        )
+    n_ranked = native.get("ranked")
+    r_ranked = reference.get("ranked")
+    if not isinstance(n_ranked, list) or not isinstance(r_ranked, list):
+        mismatches.append("ranked_not_list")
+        return mismatches
+    if len(n_ranked) != len(r_ranked):
+        mismatches.append(f"ranked_len:{len(n_ranked)}!={len(r_ranked)}")
+        return mismatches
+    for idx, (n_item, r_item) in enumerate(zip(n_ranked, r_ranked, strict=True)):
+        if not isinstance(n_item, Mapping):
+            mismatches.append(f"ranked[{idx}]_not_mapping")
+            continue
+        for field in ("name", "score", "exact_match", "prefix_match", "keyword_hits", "penalty"):
+            if n_item.get(field) != r_item.get(field):
+                mismatches.append(
+                    f"ranked[{idx}].{field}:{n_item.get(field)!r}!={r_item.get(field)!r}"
+                )
+    return mismatches
+
+
+def score_routes_with_parity(
+    query: str,
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    tokens: Sequence[str] = (),
+    prefer_native: bool = True,
+    native_bin: Path | str | None = None,
+) -> dict[str, Any]:
+    """Score route candidates with native ``skill_route_s0`` and fail-closed parity check."""
+    t0 = time.perf_counter()
+    payload: dict[str, Any] = {
+        "query": str(query),
+        "tokens": [str(t) for t in tokens],
+        "candidates": [
+            {
+                "name": str(c.get("name") or ""),
+                "priority": int(c.get("priority") or 0),
+                "keywords": [str(k) for k in (c.get("keywords") or ())],
+                "enabled": bool(c.get("enabled", True)),
+                "latency_ms": int(c.get("latency_ms") or 0),
+                "cost_units": int(c.get("cost_units") or 0),
+            }
+            for c in candidates
+        ],
+    }
+    reference = reference_score_routes(payload)
+    binary = resolve_skill_route_s0_binary(binary_path=native_bin) if prefer_native else None
+
+    if binary is None:
+        elapsed_us = (time.perf_counter() - t0) * 1_000_000.0
+        fallback_reason = "native_disabled_or_missing" if prefer_native else "prefer_native_false"
+        return {
+            "ok": True,
+            "ranked": reference["ranked"],
+            "best_route": reference["best_route"],
+            "engine": reference["engine"],
+            "backend": "python_reference",
+            "used_native": False,
+            "fallback_reason": fallback_reason,
+            "parity_ok": True,
+            "parity_mismatches": [],
+            "reason": "OK",
+            "elapsed_ms": elapsed_us / 1000.0,
+            "elapsed_us": elapsed_us,
+        }
+
+    native, err = _invoke_native_skill_route(binary, payload)
+    elapsed_us = (time.perf_counter() - t0) * 1_000_000.0
+    if native is None:
+        return {
+            "ok": False,
+            "ranked": [],
+            "best_route": "",
+            "engine": SKILL_ROUTE_S0_ENGINE,
+            "backend": "native_blood_error",
+            "used_native": True,
+            "fallback_reason": err,
+            "parity_ok": False,
+            "parity_mismatches": [err],
+            "reason": err,
+            "elapsed_ms": elapsed_us / 1000.0,
+            "elapsed_us": elapsed_us,
+        }
+
+    mismatches = _compare_route_scores(native, reference)
+    if mismatches:
+        return {
+            "ok": False,
+            "ranked": [],
+            "best_route": "",
+            "engine": SKILL_ROUTE_S0_ENGINE,
+            "backend": "native_blood_parity_mismatch",
+            "used_native": True,
+            "fallback_reason": "",
+            "parity_ok": False,
+            "parity_mismatches": mismatches,
+            "reason": "PARITY_MISMATCH",
+            "elapsed_ms": elapsed_us / 1000.0,
+            "elapsed_us": elapsed_us,
+        }
+
+    return {
+        "ok": True,
+        "ranked": native["ranked"],
+        "best_route": native["best_route"],
+        "engine": native["engine"],
+        "backend": "native_blood",
+        "used_native": True,
+        "fallback_reason": "",
+        "parity_ok": True,
+        "parity_mismatches": [],
+        "reason": "OK",
+        "elapsed_ms": elapsed_us / 1000.0,
+        "elapsed_us": elapsed_us,
+    }
+
+
 __all__ = [
     "MODEL_SLUG_DEEPSEEK_FLOOR",
     "PROMPT_CACHE_SCHEMA_VERSION",
+    "SKILL_ROUTE_S0_DISABLE_ENV",
+    "SKILL_ROUTE_S0_ENGINE",
+    "SKILL_ROUTE_S0_ENV_VAR",
     "CanonicalRouteRequest",
     "CanonicalRouteResult",
     "CanonicalRouter",
@@ -988,4 +1361,7 @@ __all__ = [
     "assert_model_not_banned",
     "build_default_router",
     "evaluate_semantic_coupling_route",
+    "reference_score_routes",
+    "resolve_skill_route_s0_binary",
+    "score_routes_with_parity",
 ]

@@ -450,9 +450,13 @@ test "evaluate_oracle require_strict_pareto false allows non-Pareto above thresh
         require_zero_regression: true,
     }
     let v = evaluate_oracle(receipts, cfg)
-    assert v.decision == OracleDecision.Promote
+    // Latency e-value (~22.23) is above threshold, but flat RSS (e=1.0) brings
+    // combined_e_value = 0.5 * (22.23 + 1.0) = ~11.61 below threshold 20.0 -> Hold.
+    assert v.decision == OracleDecision.Hold
     assert v.samples == 15u64
     assert v.parity_failures == 0u64
     assert v.correctness_regressions == 0u64
     assert approx_eq(v.e_value_latency, 22.2258696332579, 1e-6)
+    assert approx_eq(v.e_value_rss, 1.0, 1e-6)
+    assert v.combined_e_value < 20.0
 }

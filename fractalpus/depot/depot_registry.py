@@ -7,11 +7,17 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.depot.trust_score_and_revocation_bus import (
+    DEFAULT_TRUST_KRL_REL_PATH,
+    MIN_HEALTHY_TRUST_SCORE,
+    PackTrustAssessment,
+    assess_pack_trust,
+)
 from fractalpus.smartscripts.port_graph import PortSpec
 
 __all__ = [
@@ -20,6 +26,7 @@ __all__ = [
     "DepotRegistry",
     "DepotRegistryError",
     "PackNotFoundError",
+    "PackQuarantinedError",
     "PackRef",
 ]
 
@@ -34,6 +41,10 @@ class DepotRegistryError(Exception):
 
 class PackNotFoundError(DepotRegistryError):
     """Raised when a requested Depot pack reference cannot be resolved."""
+
+
+class PackQuarantinedError(DepotRegistryError):
+    """Raised fail-closed when a requested Depot pack is quarantined by KRL policy."""
 
 
 def _normalize_sha256(raw: str) -> str:
@@ -345,10 +356,70 @@ class DepotRegistry:
         *,
         manifest: DepotManifest | None = None,
         base_dir: Path | None = None,
+        krl: Any = None,
+        krl_path: str | Path | None = None,
+        quarantined_signers: Iterable[str] | None = None,
     ) -> None:
         self.manifest = manifest or DepotManifest()
         self.base_dir = Path(base_dir) if base_dir is not None else None
         self._entries: list[DepotPackEntry] = list(self.manifest.packs)
+        self._krl: Any = krl
+        self._krl_path: Path | None = Path(krl_path) if krl_path is not None else None
+        self._quarantined_signers: frozenset[str] = frozenset(
+            s.strip() for s in (quarantined_signers or ()) if isinstance(s, str) and s.strip()
+        )
+
+    def _effective_krl(self) -> Any:
+        if self._krl is not None:
+            return self._krl
+        if self._krl_path is not None:
+            return self._krl_path
+        if self.base_dir is not None:
+            for candidate in (self.base_dir / "krl.json", self.base_dir / DEFAULT_TRUST_KRL_REL_PATH):
+                if candidate.is_file():
+                    return candidate
+        return None
+
+    def attach_krl(
+        self,
+        krl: Any = None,
+        *,
+        krl_path: str | Path | None = None,
+        quarantined_signers: Iterable[str] | None = None,
+    ) -> None:
+        """Attach or replace the active KRL snapshot/path used for fail-closed quarantine."""
+        self._krl = krl
+        if krl_path is not None:
+            self._krl_path = Path(krl_path)
+        if quarantined_signers is not None:
+            self._quarantined_signers = frozenset(
+                s.strip() for s in quarantined_signers if isinstance(s, str) and s.strip()
+            )
+
+    def assess_pack_trust(self, entry: DepotPackEntry) -> PackTrustAssessment:
+        """Score a pack entry deterministically and evaluate fail-closed KRL quarantine."""
+        return assess_pack_trust(
+            entry,
+            krl=self._effective_krl(),
+            quarantined_signers=self._quarantined_signers,
+        )
+
+    def is_quarantined(self, entry: DepotPackEntry) -> bool:
+        """Return ``True`` when the pack entry is quarantined by KRL policy."""
+        return self.assess_pack_trust(entry).quarantined
+
+    def list_trusted_packs(self, *, min_score: float = MIN_HEALTHY_TRUST_SCORE) -> list[DepotPackEntry]:
+        """Return non-quarantined packs meeting at least ``min_score``."""
+        trusted: list[DepotPackEntry] = []
+        for entry in self._entries:
+            assessment = self.assess_pack_trust(entry)
+            if not assessment.quarantined and assessment.trust_score >= min_score:
+                trusted.append(entry)
+        return trusted
+
+    def quarantined_entries(self) -> list[DepotPackEntry]:
+        """Return all currently quarantined pack entries."""
+        return [entry for entry in self._entries if self.is_quarantined(entry)]
 
     @classmethod
     def from_json_file(cls, path: str | Path) -> DepotRegistry:
@@ -441,14 +512,28 @@ class DepotRegistry:
         for entry in self._entries:
             if entry.pack_id.lower() != ref.pack_id:
                 continue
-            if ref.sha256 is not None:
-                if entry.sha256.lower() == ref.sha256:
-                    return entry
-            elif entry.version == ref.version:
+            matched = (
+                entry.sha256.lower() == ref.sha256
+                if ref.sha256 is not None
+                else entry.version == ref.version
+            )
+            if matched:
+                assessment = self.assess_pack_trust(entry)
+                if assessment.quarantined:
+                    reasons = ", ".join(assessment.reasons)
+                    raise PackQuarantinedError(
+                        f"Depot pack {entry.pack_id} is quarantined ({reasons})"
+                    )
                 return entry
         raise PackNotFoundError(f"Depot pack not found: {ref.canonical}")
 
     def load_payload(self, entry: DepotPackEntry) -> bytes:
+        assessment = self.assess_pack_trust(entry)
+        if assessment.quarantined:
+            reasons = ", ".join(assessment.reasons)
+            raise PackQuarantinedError(
+                f"Depot pack {entry.pack_id} is quarantined ({reasons})"
+            )
         if entry.payload_path:
             path = Path(entry.payload_path)
             if self.base_dir is not None:

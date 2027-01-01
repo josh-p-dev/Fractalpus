@@ -15,12 +15,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.enterprise_cells.pqc_key_lifecycle_auditor import (
+    KeyLifecycleAuditReport,
+    PQCKeyRecord,
+    audit_pqc_key_lifecycle,
+)
 from fractalpus.fs_atomic import atomic_write_json
 
 PQC_DRIFT_SCHEMA_VERSION = "fractalpus.pqc.rollover_drift.v1"
@@ -52,9 +57,26 @@ __all__ = [
     "PQC_DRIFT_SCHEMA_VERSION",
     "PqcDriftReport",
     "PqcRolloverPolicy",
+    "audit_pqc_key_schedule",
     "audit_pqc_rollover_drift",
     "persist_pqc_drift_receipt",
 ]
+
+
+def audit_pqc_key_schedule(
+    records: Sequence[PQCKeyRecord | Mapping[str, Any]],
+    *,
+    now: datetime | None = None,
+    require_digest: bool = True,
+    receipt_path: Path | str | None = None,
+) -> KeyLifecycleAuditReport:
+    """Delegate PQC key lifecycle schedule auditing to :func:`audit_pqc_key_lifecycle`."""
+    return audit_pqc_key_lifecycle(
+        records,
+        now=now,
+        require_digest=require_digest,
+        receipt_path=receipt_path,
+    )
 
 
 @dataclass(frozen=True)
@@ -413,6 +435,17 @@ def audit_pqc_rollover_drift(
                 if alg not in found_approved:
                     missing_required_pqc.append(alg)
                     findings.append(f"missing_required_pqc:{alg}")
+
+        for lifecycle_field in ("pqc_keys", "key_lifecycle_records"):
+            raw_records = manifest.get(lifecycle_field)
+            if isinstance(raw_records, (list, tuple)):
+                lifecycle_report = audit_pqc_key_lifecycle(raw_records, now=current)
+                for finding in lifecycle_report.findings:
+                    if finding not in findings:
+                        findings.append(finding)
+                for exp_key in lifecycle_report.expired_keys:
+                    if exp_key not in expired_keys:
+                        expired_keys.append(exp_key)
 
         if findings:
             summary = f"FAIL: {len(findings)} PQC rollover/CBOM drift finding(s) detected"

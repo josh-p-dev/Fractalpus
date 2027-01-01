@@ -734,6 +734,104 @@ def fast_spawn(
     )
 
 
+_PROJECT_ID_KEYS = ("project_id", "projectId", "antigravity_project_id")
+_NESTED_PROJECT_ID_KEYS = ("meta", "metadata", "context", "parent", "routing", "pcp")
+_PARENT_CID_KEYS = ("parent_cid", "parent_conversation_id", "parentConversationId", "parentCid")
+_SENTINEL_PROJECT_IDS = frozenset({"outside-of-project"})
+
+
+def _normalize_project_id(value: Any) -> str:
+    """Return a trimmed ``project_id``, or ``""`` for empty/sentinel values."""
+    val = str(value or "").strip()
+    if not val or val.lower() in _SENTINEL_PROJECT_IDS:
+        return ""
+    return val
+
+
+def _extract_project_id_from_mapping(
+    data: Mapping[str, Any],
+    *,
+    _seen: set[int] | None = None,
+) -> str:
+    """Extract a non-sentinel ``project_id`` from top-level or nested metadata dicts."""
+    seen = _seen if _seen is not None else set()
+    obj_id = id(data)
+    if obj_id in seen:
+        return ""
+    seen.add(obj_id)
+    for key in _PROJECT_ID_KEYS:
+        val = _normalize_project_id(data.get(key))
+        if val:
+            return val
+    for nested_key in _NESTED_PROJECT_ID_KEYS:
+        nested = data.get(nested_key)
+        if isinstance(nested, Mapping):
+            val = _extract_project_id_from_mapping(nested, _seen=seen)
+            if val:
+                return val
+    return ""
+
+
+def _extract_parent_cid_from_mapping(
+    data: Mapping[str, Any],
+    *,
+    _seen: set[int] | None = None,
+) -> str:
+    """Extract a parent conversation ID from top-level or nested metadata dicts."""
+    seen = _seen if _seen is not None else set()
+    obj_id = id(data)
+    if obj_id in seen:
+        return ""
+    seen.add(obj_id)
+    for key in _PARENT_CID_KEYS:
+        val = str(data.get(key) or "").strip()
+        if val:
+            return val
+    for nested_key in _NESTED_PROJECT_ID_KEYS:
+        nested = data.get(nested_key)
+        if isinstance(nested, Mapping):
+            val = _extract_parent_cid_from_mapping(nested, _seen=seen)
+            if val:
+                return val
+    return ""
+
+
+def _resolve_main_repo_root(repo_root: Path | None) -> Path | None:
+    """If ``repo_root`` is a linked git worktree, return its main repository root."""
+    if repo_root is None:
+        return None
+    git_marker = repo_root / ".git"
+    if not git_marker.is_file():
+        return None
+    try:
+        first_line = git_marker.read_text(encoding="utf-8-sig").strip().splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None
+    if not first_line.lower().startswith("gitdir:"):
+        return None
+    raw_gitdir = first_line.split(":", 1)[1].strip()
+    if not raw_gitdir:
+        return None
+    gitdir = Path(raw_gitdir)
+    if not gitdir.is_absolute():
+        gitdir = (repo_root / gitdir).resolve()
+    commondir_file = gitdir / "commondir"
+    if commondir_file.is_file():
+        try:
+            raw_common = commondir_file.read_text(encoding="utf-8-sig").strip()
+        except OSError:
+            raw_common = ""
+        if raw_common:
+            common_path = Path(raw_common)
+            if not common_path.is_absolute():
+                common_path = (gitdir / common_path).resolve()
+            if common_path.name == ".git":
+                return common_path.parent
+    if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+        return gitdir.parent.parent.parent
+    return None
+
+
 def _extract_project_id_from_parent_card(
     parent_cid: str,
     *,
@@ -745,48 +843,62 @@ def _extract_project_id_from_parent_card(
     cid = str(parent_cid or "").strip()
     if not cid or cid.lower() == "human":
         return ""
+    main_repo_root = _resolve_main_repo_root(repo_root)
     search_dirs: list[Path] = []
     if shifts_dir:
         search_dirs.append(Path(shifts_dir))
-    if ob is not None and hasattr(ob, "pcp_engine") and hasattr(ob.pcp_engine, "resolve_shifts_dir"):
-        try:
-            resolved = ob.pcp_engine.resolve_shifts_dir(
-                ws_root=repo_root,
-                explicit_shifts_dir=shifts_dir or None,
-            )
-            if resolved:
-                search_dirs.append(Path(resolved))
-        except Exception:  # noqa: BLE001, S110
-            pass
-    if repo_root is not None:
-        search_dirs.append(repo_root / ".ops" / "shifts")
+    for root in (repo_root, main_repo_root):
+        if root is None:
+            continue
+        if ob is not None and hasattr(ob, "pcp_engine") and hasattr(ob.pcp_engine, "resolve_shifts_dir"):
+            try:
+                resolved = ob.pcp_engine.resolve_shifts_dir(
+                    ws_root=root,
+                    explicit_shifts_dir=shifts_dir or None,
+                )
+                if resolved:
+                    search_dirs.append(Path(resolved))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        search_dirs.append(root / ".ops" / "shifts")
 
     from fractalpus.bus.self_cleaning_lease import (
         active_shift_card_path,
         archive_shift_card_path,
     )
 
+    deduped_dirs: list[Path] = []
     seen_dirs: set[Path] = set()
     for sdir in search_dirs:
         norm_dir = sdir.resolve() if sdir.exists() else sdir
         if norm_dir in seen_dirs:
             continue
         seen_dirs.add(norm_dir)
-        for card_path in (
-            active_shift_card_path(sdir, cid),
-            archive_shift_card_path(sdir, cid),
-        ):
-            if not card_path.is_file():
-                continue
-            try:
-                data = json.loads(card_path.read_text(encoding="utf-8-sig"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if isinstance(data, dict):
-                for key in ("project_id", "projectId", "antigravity_project_id"):
-                    val = str(data.get(key) or "").strip()
+        deduped_dirs.append(sdir)
+
+    visited_cids: set[str] = set()
+    current_cid = cid
+    while current_cid and current_cid.lower() != "human" and current_cid not in visited_cids:
+        visited_cids.add(current_cid)
+        next_parent_cid = ""
+        for sdir in deduped_dirs:
+            for card_path in (
+                active_shift_card_path(sdir, current_cid),
+                archive_shift_card_path(sdir, current_cid),
+            ):
+                if not card_path.is_file():
+                    continue
+                try:
+                    data = json.loads(card_path.read_text(encoding="utf-8-sig"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if isinstance(data, Mapping):
+                    val = _extract_project_id_from_mapping(data)
                     if val:
                         return val
+                    if not next_parent_cid:
+                        next_parent_cid = _extract_parent_cid_from_mapping(data)
+        current_cid = next_parent_cid
     return ""
 
 
@@ -800,14 +912,13 @@ def _resolve_fast_spawn_project_id(
     shifts_dir: str = "",
 ) -> str:
     """Resolve ``project_id`` from explicit arg, manifest, parent card, env, or repo config."""
-    cand = str(explicit or "").strip()
+    cand = _normalize_project_id(explicit)
     if cand:
         return cand
     if isinstance(manifest, Mapping):
-        for key in ("project_id", "projectId", "antigravity_project_id"):
-            val = str(manifest.get(key) or "").strip()
-            if val:
-                return val
+        val = _extract_project_id_from_mapping(manifest)
+        if val:
+            return val
     eff_parent = str(parent_cid or "").strip()
     if not eff_parent and ob is not None and hasattr(ob, "_resolve_env_parent_cid"):
         try:
@@ -823,32 +934,39 @@ def _resolve_fast_spawn_project_id(
         )
         if parent_pid:
             return parent_pid
+    main_repo_root = _resolve_main_repo_root(repo_root)
+    candidate_roots: list[Path | None] = (
+        [r for r in (repo_root, main_repo_root) if r is not None]
+        if repo_root is not None
+        else [None]
+    )
     if ob is not None and hasattr(ob, "resolve_project_id"):
-        try:
-            resolved = str(
-                ob.resolve_project_id(
-                    "",
-                    manifest=dict(manifest) if isinstance(manifest, Mapping) else None,
-                    cwd=repo_root,
+        for root in candidate_roots:
+            try:
+                resolved = _normalize_project_id(
+                    ob.resolve_project_id(
+                        "",
+                        manifest=dict(manifest) if isinstance(manifest, Mapping) else None,
+                        cwd=root,
+                    )
                 )
-                or ""
-            ).strip()
-            if resolved:
-                return resolved
-        except Exception:  # noqa: BLE001, S110
-            pass
-    env_pid = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+                if resolved:
+                    return resolved
+            except Exception:  # noqa: BLE001, S110
+                pass
+    env_pid = _normalize_project_id(os.environ.get("ANTIGRAVITY_PROJECT_ID", ""))
     if env_pid:
         return env_pid
     try:
         from fractalpus.config_loader import load_config
 
-        cfg = load_config(repo_root)
-        if isinstance(cfg, Mapping):
-            for key in ("antigravity_project_id", "project_id"):
-                val = str(cfg.get(key) or "").strip()
-                if val:
-                    return val
+        for root in candidate_roots:
+            cfg = load_config(root)
+            if isinstance(cfg, Mapping):
+                for key in ("antigravity_project_id", "project_id"):
+                    val = _normalize_project_id(cfg.get(key))
+                    if val:
+                        return val
     except Exception:  # noqa: BLE001, S110
         pass
     return ""

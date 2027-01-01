@@ -58,6 +58,7 @@ __all__ = [
     "harvest_session_s0",
     "load_full_session_records",
     "main",
+    "run_shift_rotation_e2e_crucible",
     "synthesize_lossless_shift_handoff",
 ]
 
@@ -1654,17 +1655,31 @@ def synthesize_lossless_shift_handoff(
     }
 
 
+def run_shift_rotation_e2e_crucible(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Lazily delegate to ``fractalpus.crucibles.shift_rotation_e2e_crucible``."""
+    from fractalpus.crucibles.shift_rotation_e2e_crucible import (
+        run_shift_rotation_e2e_crucible as _run_crucible,
+    )
+
+    return _run_crucible(*args, **kwargs)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m fractalpus.consolidation.full_session_handoff_organ",
         description="3-Gear Autonomic Full-Session Lossless Handoff & Behavioral Self-Improvement Organ",
     )
-    parser.add_argument("--cid", required=True, help="Outgoing conversation ID")
-    parser.add_argument("--out-dir", required=True, help="Output directory for SHIFT_HANDOFF.{md,json}")
+    parser.add_argument("--cid", default=None, help="Outgoing conversation ID")
+    parser.add_argument("--out-dir", default=None, help="Output directory for SHIFT_HANDOFF.{md,json}")
     parser.add_argument("--transcript-dir", default=None, help="Explicit directory containing transcript.jsonl")
     parser.add_argument("--extra-context-json", default=None, help="Path to JSON file with live extra context")
     parser.add_argument("--no-live-s2", action="store_true", help="Disable live OpenRouter S2 call")
     parser.add_argument("--no-live-s1", action="store_true", help="Disable live Jev S1 fidelity gate")
+    parser.add_argument(
+        "--run-crucible",
+        action="store_true",
+        help="Run the 4-stage shift-rotation E2E crucible and exit 0/1 based on ok.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     extra_context: dict[str, Any] | None = None
@@ -1673,6 +1688,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         raw_ctx = json.loads(ctx_path.read_text(encoding="utf-8"))
         if isinstance(raw_ctx, dict):
             extra_context = raw_ctx
+
+    if args.run_crucible:
+        crucible_kwargs: dict[str, Any] = {
+            "transcript_dir": args.transcript_dir,
+            "output_dir": args.out_dir,
+            "live_s2": not args.no_live_s2,
+            "live_s1": not args.no_live_s1,
+            "extra_context": extra_context,
+        }
+        if args.cid:
+            crucible_kwargs["outgoing_cid"] = args.cid
+        crucible_result = run_shift_rotation_e2e_crucible(**crucible_kwargs)
+        print(json.dumps(crucible_result, ensure_ascii=False))
+        return 0 if crucible_result.get("ok") else 1
+
+    if not args.cid or not args.out_dir:
+        parser.error("--cid and --out-dir are required unless --run-crucible is specified")
 
     result = synthesize_lossless_shift_handoff(
         args.cid,

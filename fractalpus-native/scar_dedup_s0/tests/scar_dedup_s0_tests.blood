@@ -204,3 +204,247 @@ test "json parsing, evaluate_batch pendulum, and cli live entrypoint" {
         assert(pend_req is .Some(_))
     }
 }
+
+pub fn test_scar_signature_normalization() -> u8 {
+    let bom_buf = std.bytes.Bytes.new()
+    bom_buf.push_byte(0xEFu8)
+    bom_buf.push_byte(0xBBu8)
+    bom_buf.push_byte(0xBFu8)
+    bom_buf.push_str("  Src\\Core\\Engine.PY  ")
+    let bom_file = match (try bom_buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => return 1u8
+    }
+
+    let s1 = ScarInput {
+        file: bom_file
+        symbol: "  Run_Loop\t"
+        error_signature: "  ValueError:\t\tbad\r\n   token  "
+        mast_category: "  FM-2.3 "
+    }
+    let s2 = ScarInput {
+        file: "src/core/engine.py"
+        symbol: "run_loop"
+        error_signature: "valueerror: bad token"
+        mast_category: "fm-2.3"
+    }
+
+    let (sig1, canon1, empty1) = normalize_scar_signature(s1)
+    let (sig2, canon2, empty2) = normalize_scar_signature(s2)
+
+    if (empty1 || empty2) {
+        return 2u8
+    }
+    if (canon1 != "18:src/core/engine.py|8:run_loop|21:valueerror: bad token|6:fm-2.3") {
+        return 3u8
+    }
+    if (canon1 != canon2 || sig1 != sig2) {
+        return 4u8
+    }
+    if (sig1.len() != 32u64) {
+        return 5u8
+    }
+    0u8
+}
+
+pub fn test_scar_signature_empty_fail_closed() -> u8 needs { std.sys.Random } {
+    let s_empty = ScarInput {
+        file: ""
+        symbol: ""
+        error_signature: ""
+        mast_category: ""
+    }
+    let s_ws = ScarInput {
+        file: "   \t\r\n "
+        symbol: "  "
+        error_signature: "\t\n  "
+        mast_category: " "
+    }
+
+    let (sig1, canon1, empty1) = normalize_scar_signature(s_empty)
+    let (sig2, canon2, empty2) = normalize_scar_signature(s_ws)
+
+    if (!empty1 || !empty2) {
+        return 1u8
+    }
+    if (sig1 != "" || sig2 != "") {
+        return 2u8
+    }
+    if (canon1 != "0:|0:|0:|0:" || canon2 != "0:|0:|0:|0:") {
+        return 3u8
+    }
+
+    let scars: Vec<ScarInput> = [s_empty, s_ws]
+    let resp = match (dedup_scar_signatures(scars.view_of())) {
+        .Ok(r) => r
+        .Err(_) => return 4u8
+    }
+    if (!resp.ok || resp.backend != "native_blood_s0" || resp.schema_version != "1.0") {
+        return 5u8
+    }
+    if (resp.total != 2u64 || resp.unique_count != 0u64 || resp.duplicate_count != 0u64 || resp.empty_count != 2u64) {
+        return 6u8
+    }
+    if (resp.groups.len() != 0u64 || resp.entries.len() != 2u64) {
+        return 7u8
+    }
+    if (!resp.entries[0].is_empty || resp.entries[0].is_duplicate || resp.entries[0].signature != "" || resp.entries[0].first_index != 0u64 || resp.entries[0].reason != "empty_scar") {
+        return 8u8
+    }
+    if (!resp.entries[1].is_empty || resp.entries[1].is_duplicate || resp.entries[1].signature != "" || resp.entries[1].first_index != 1u64 || resp.entries[1].reason != "empty_scar") {
+        return 9u8
+    }
+    0u8
+}
+
+pub fn test_scar_signature_dedup_and_grouping() -> u8 needs { std.sys.Random } {
+    let s0 = ScarInput {
+        file: ""
+        symbol: "  "
+        error_signature: "\t"
+        mast_category: ""
+    }
+    let s1 = ScarInput {
+        file: "Src\\A.PY"
+        symbol: "FnOne"
+        error_signature: "Err   One"
+        mast_category: "FM-1"
+    }
+    let s2 = ScarInput {
+        file: "src/a.py"
+        symbol: "fnone"
+        error_signature: "err\tone"
+        mast_category: "fm-1"
+    }
+    let s3 = ScarInput {
+        file: "src/b.py"
+        symbol: "fntwo"
+        error_signature: "err two"
+        mast_category: "fm-2"
+    }
+    let s4 = ScarInput {
+        file: "  SRC/A.py  "
+        symbol: " FNONE "
+        error_signature: " err\r\none "
+        mast_category: " FM-1 "
+    }
+
+    let scars: Vec<ScarInput> = [s0, s1, s2, s3, s4]
+    let resp = match (dedup_scar_signatures(scars.view_of())) {
+        .Ok(r) => r
+        .Err(_) => return 1u8
+    }
+
+    if (!resp.ok || resp.backend != "native_blood_s0" || resp.schema_version != "1.0") {
+        return 2u8
+    }
+    if (resp.total != 5u64 || resp.unique_count != 2u64 || resp.duplicate_count != 2u64 || resp.empty_count != 1u64) {
+        return 3u8
+    }
+    if (resp.entries.len() != 5u64 || resp.groups.len() != 2u64) {
+        return 4u8
+    }
+
+    if (!resp.entries[0].is_empty || resp.entries[0].is_duplicate || resp.entries[0].first_index != 0u64 || resp.entries[0].reason != "empty_scar") {
+        return 5u8
+    }
+    if (resp.entries[1].is_empty || resp.entries[1].is_duplicate || resp.entries[1].first_index != 1u64 || resp.entries[1].reason != "unique_signature") {
+        return 6u8
+    }
+    if (resp.entries[2].is_empty || !resp.entries[2].is_duplicate || resp.entries[2].first_index != 1u64 || resp.entries[2].reason != "duplicate_signature") {
+        return 7u8
+    }
+    if (resp.entries[3].is_empty || resp.entries[3].is_duplicate || resp.entries[3].first_index != 3u64 || resp.entries[3].reason != "unique_signature") {
+        return 8u8
+    }
+    if (resp.entries[4].is_empty || !resp.entries[4].is_duplicate || resp.entries[4].first_index != 1u64 || resp.entries[4].reason != "duplicate_signature") {
+        return 9u8
+    }
+
+    if (resp.groups[0].signature != resp.entries[1].signature || resp.groups[0].count != 3u64 || resp.groups[0].indices.len() != 3u64) {
+        return 10u8
+    }
+    if (resp.groups[0].indices[0] != 1u64 || resp.groups[0].indices[1] != 2u64 || resp.groups[0].indices[2] != 4u64) {
+        return 11u8
+    }
+    if (resp.groups[1].signature != resp.entries[3].signature || resp.groups[1].count != 1u64 || resp.groups[1].indices.len() != 1u64) {
+        return 12u8
+    }
+    if (resp.groups[1].indices[0] != 3u64) {
+        return 13u8
+    }
+    if (resp.groups[0].signature == resp.groups[1].signature) {
+        return 14u8
+    }
+    0u8
+}
+
+pub fn test_scar_signature_single_vs_batch_determinism() -> u8 needs { std.sys.Random } {
+    let single_a = ScarInput {
+        file: "pkg\\mod.py"
+        symbol: "Run"
+        error_signature: "KeyError:   'x'"
+        mast_category: "FM-3.1"
+    }
+    let single_b = ScarInput {
+        file: "pkg/mod.py"
+        symbol: "run"
+        error_signature: "keyerror: 'x'"
+        mast_category: "fm-3.1"
+    }
+    let (norm_sig, norm_canon, norm_empty) = normalize_scar_signature(ScarInput {
+        file: "pkg/mod.py"
+        symbol: "run"
+        error_signature: "keyerror: 'x'"
+        mast_category: "fm-3.1"
+    })
+    if (norm_empty) {
+        return 1u8
+    }
+
+    let single_vec: Vec<ScarInput> = [single_a]
+    let batch_vec: Vec<ScarInput> = [
+        ScarInput {
+            file: "pkg\\mod.py"
+            symbol: "Run"
+            error_signature: "KeyError:   'x'"
+            mast_category: "FM-3.1"
+        },
+        single_b
+    ]
+
+    let single_resp = match (dedup_scar_signatures(single_vec.view_of())) {
+        .Ok(r) => r
+        .Err(_) => return 2u8
+    }
+    let batch_resp = match (dedup_scar_signatures(batch_vec.view_of())) {
+        .Ok(r) => r
+        .Err(_) => return 3u8
+    }
+
+    if (single_resp.entries.len() != 1u64 || batch_resp.entries.len() != 2u64) {
+        return 4u8
+    }
+    if (single_resp.entries[0].signature != norm_sig || single_resp.entries[0].canonical != norm_canon) {
+        return 5u8
+    }
+    if (batch_resp.entries[0].signature != norm_sig || batch_resp.entries[1].signature != norm_sig) {
+        return 6u8
+    }
+    if (batch_resp.unique_count != 1u64 || batch_resp.duplicate_count != 1u64 || batch_resp.empty_count != 0u64) {
+        return 7u8
+    }
+    if (batch_resp.groups.len() != 1u64 || batch_resp.groups[0].count != 2u64) {
+        return 8u8
+    }
+    0u8
+}
+
+test "scar_signature normalization, empty fail-closed, dedup and grouping" {
+    provide { std.sys.Host } {
+        assert(test_scar_signature_normalization() == 0u8)
+        assert(test_scar_signature_empty_fail_closed() == 0u8)
+        assert(test_scar_signature_dedup_and_grouping() == 0u8)
+        assert(test_scar_signature_single_vs_batch_determinism() == 0u8)
+    }
+}

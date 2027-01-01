@@ -6,7 +6,9 @@ Zero hardcoded usernames or machine-local paths.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import json
 import os
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -1474,4 +1476,294 @@ class NativeCutoverManager:
             "hooks": hooks_info,
             "verdict": verdict_info,
             "ledger": ledger_summary,
+        }
+
+    def detect_hooks_drift(
+        self,
+        hooks_json_path: Path | str,
+        *,
+        expected_mode: str = "native_direct",
+        expected_events: Sequence[str] | None = None,
+        target: str = "hooks",
+    ) -> dict[str, Any]:
+        """Detect drift away from *expected_mode* in ``hooks.json`` deterministically."""
+        target_path = Path(hooks_json_path)
+        drift_types: list[str] = []
+        missing_events: list[str] = []
+        hooks_info: dict[str, Any] | None = None
+        actual_mode = "unknown"
+
+        cb_state = self.breaker.get_state(target)
+        if cb_state.state == CircuitState.OPEN:
+            drift_types.append("stale_cutover_state")
+
+        if not target_path.is_file():
+            drift_types.append("missing_file")
+            reason = "hooks_json_missing"
+        else:
+            try:
+                raw_data = json.loads(target_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                raw_data = None
+                drift_types.append("malformed_json")
+                reason = "hooks_json_malformed"
+            else:
+                if not isinstance(raw_data, dict):
+                    drift_types.append("malformed_json")
+                    reason = "hooks_json_malformed"
+                elif not isinstance(raw_data.get("hooks"), dict) and not any(
+                    isinstance(v, dict) for v in raw_data.values()
+                ):
+                    drift_types.append("malformed_json")
+                    reason = "hooks_json_malformed"
+                else:
+                    hooks_info = detect_hooks_mode(target_path)
+                    actual_mode = str(hooks_info.get("mode") or "unknown")
+                    if actual_mode != expected_mode:
+                        if actual_mode in ("python_fallback", "legacy_direct") or int(
+                            hooks_info.get("legacy_direct_count", 0)
+                        ) > 0:
+                            drift_types.append("reverted_command")
+                        else:
+                            drift_types.append("mode_drift")
+                    if expected_events:
+                        nested = raw_data.get("hooks")
+                        present = nested if isinstance(nested, dict) else raw_data
+                        for ev in expected_events:
+                            ev_name = str(ev)
+                            if ev_name not in present or not present.get(ev_name):
+                                missing_events.append(ev_name)
+                        if missing_events:
+                            drift_types.append("missing_entries")
+                    reason = "aligned" if not drift_types else ",".join(drift_types)
+
+        drifted = bool(drift_types)
+        receipt_body = {
+            "expected_mode": expected_mode,
+            "actual_mode": actual_mode,
+            "drifted": drifted,
+            "drift_types": drift_types,
+            "missing_events": missing_events,
+            "breaker_state": cb_state.state.value,
+            "reason": reason,
+        }
+        receipt_sha256 = hashlib.sha256(
+            json.dumps(receipt_body, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        return {
+            "ok": not drifted,
+            "drifted": drifted,
+            "expected_mode": expected_mode,
+            "actual_mode": actual_mode,
+            "drift_types": drift_types,
+            "missing_events": missing_events,
+            "reason": reason,
+            "hooks_info": hooks_info,
+            "breaker_state": cb_state.state.value,
+            "receipt_sha256": receipt_sha256,
+        }
+
+    def diagnose_hooks_drift_3gear(
+        self,
+        hooks_json_path: Path | str,
+        *,
+        expected_mode: str = "native_direct",
+        expected_events: Sequence[str] | None = None,
+        target: str = "hooks",
+        s1_jev_fn: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+        s2_reasoner_fn: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Run 3-gear SmartScript drift diagnosis offline-safely.
+
+        - Gear S0: deterministic drift diff + ``OracleCutoverGate.diagnose_drift_gate``.
+        - Gear S1: Jev 1.16.0 calibrated gating interface (injected or offline skip).
+        - Gear S2: DeepSeek V4.1-1214:floor reasoning/healing hook (injected or offline skip).
+        """
+        s0_drift = self.detect_hooks_drift(
+            hooks_json_path,
+            expected_mode=expected_mode,
+            expected_events=expected_events,
+            target=target,
+        )
+        cb_dict = self.breaker.get_state(target).to_dict()
+        s0_gate = self.gate.diagnose_drift_gate(
+            s0_drift, target=target, breaker_state=cb_dict
+        )
+        s0 = {"gear": "S0", "drift": s0_drift, "gate": s0_gate}
+
+        if s1_jev_fn is not None:
+            raw_s1 = dict(s1_jev_fn(s0))
+            s1: dict[str, Any] = {
+                "gear": "S1",
+                "provider": str(raw_s1.get("provider") or "jev-1.16.0"),
+                "status": str(raw_s1.get("status") or "evaluated"),
+                "calibrated_decision": str(
+                    raw_s1.get("decision") or s0_gate["decision"]
+                ),
+                "confidence": float(raw_s1.get("confidence", 0.0)),
+                "reason": str(raw_s1.get("reason") or "ok"),
+            }
+        else:
+            s1 = {
+                "gear": "S1",
+                "provider": "jev-1.16.0",
+                "status": "skipped_offline",
+                "calibrated_decision": s0_gate["decision"],
+                "confidence": None,
+                "reason": "hosted_jev_unavailable_offline",
+            }
+
+        if s0_drift["drifted"] and s2_reasoner_fn is not None:
+            raw_s2 = dict(s2_reasoner_fn({"s0": s0, "s1": s1}))
+            s2: dict[str, Any] = {
+                "gear": "S2",
+                "model": str(raw_s2.get("model") or "deepseek-v4.1-flash-1214:floor"),
+                "status": str(raw_s2.get("status") or "evaluated"),
+                "recommended_action": str(
+                    raw_s2.get("recommended_action") or "self_heal_to_native_direct"
+                ),
+                "reason": str(raw_s2.get("reason") or "ok"),
+            }
+        else:
+            s2 = {
+                "gear": "S2",
+                "model": "deepseek-v4.1-flash-1214:floor",
+                "status": "skipped_offline" if s0_drift["drifted"] else "not_needed",
+                "recommended_action": (
+                    "self_heal_to_native_direct" if s0_drift["drifted"] else "noop"
+                ),
+                "reason": (
+                    "reasoner_not_configured_offline"
+                    if s0_drift["drifted"]
+                    else "no_drift_detected"
+                ),
+            }
+
+        if not s0_drift["drifted"]:
+            overall_action = "noop_healthy"
+        elif s0_gate["backpressure_active"]:
+            overall_action = "defer_backpressure"
+        elif s1["calibrated_decision"] == "escalate_malformed":
+            overall_action = "escalate_malformed"
+        else:
+            overall_action = str(s2["recommended_action"] or "self_heal_to_native_direct")
+
+        body = {
+            "drifted": bool(s0_drift["drifted"]),
+            "overall_action": overall_action,
+            "s0_receipt_sha256": s0_drift["receipt_sha256"],
+            "s0_gate_sha256": s0_gate["receipt_sha256"],
+            "s1_status": s1["status"],
+            "s2_status": s2["status"],
+        }
+        receipt_sha256 = hashlib.sha256(
+            json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return {
+            "drifted": bool(s0_drift["drifted"]),
+            "overall_action": overall_action,
+            "s0": s0,
+            "s1": s1,
+            "s2": s2,
+            "receipt_sha256": receipt_sha256,
+        }
+
+    def self_heal_hooks_to_native_direct(
+        self,
+        hooks_json_path: Path | str,
+        *,
+        native_hooks_exe: Path | str | None = None,
+        expected_events: Sequence[str] | None = None,
+        template_path: Path | str | None = None,
+        backup_path: Path | str | None = None,
+        target: str = "hooks",
+        s1_jev_fn: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+        s2_reasoner_fn: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically self-heal drifted ``hooks.json`` back to ``native_direct``."""
+        diagnosis = self.diagnose_hooks_drift_3gear(
+            hooks_json_path,
+            expected_mode="native_direct",
+            expected_events=expected_events,
+            target=target,
+            s1_jev_fn=s1_jev_fn,
+            s2_reasoner_fn=s2_reasoner_fn,
+        )
+        drift = diagnosis["s0"]["drift"]
+        if not drift["drifted"]:
+            return {
+                "ok": True,
+                "healed": False,
+                "action": "noop_healthy",
+                "mode": "native_direct",
+                "backpressure_active": False,
+                "drift": drift,
+                "diagnosis": diagnosis,
+                "rewrite": None,
+                "breaker_transition": None,
+                "receipt_sha256": diagnosis["receipt_sha256"],
+            }
+
+        cb_state = self.breaker.get_state(target)
+        if cb_state.state == CircuitState.OPEN and not self.breaker.allow_native(target):
+            return {
+                "ok": False,
+                "healed": False,
+                "action": "deferred_breaker_open",
+                "mode": drift["actual_mode"],
+                "backpressure_active": True,
+                "drift": drift,
+                "diagnosis": diagnosis,
+                "rewrite": None,
+                "breaker_transition": {
+                    "state": cb_state.state.value,
+                    "failure_count": cb_state.failure_count,
+                    "backpressure_active": True,
+                },
+                "receipt_sha256": diagnosis["receipt_sha256"],
+            }
+
+        rewrite_dict = self._rewrite_safe(
+            hooks_json_path,
+            mode="native_direct",
+            native_hooks_exe=native_hooks_exe,
+            template_path=template_path,
+            backup_path=backup_path,
+        )
+        heal_ok = bool(rewrite_dict is not None and rewrite_dict.get("ok") is not False)
+        heal_reason = (
+            "self_healed_to_native_direct"
+            if heal_ok
+            else str(
+                (rewrite_dict or {}).get("reason") or "self_heal_rewrite_failed"
+            )
+        )
+        breaker_tx = self.breaker.record_drift_heal_transition(
+            target, healed=heal_ok, reason=heal_reason
+        )
+        self._emit_manager_decision_effect(
+            action="self_heal_hooks_to_native_direct",
+            subject=target,
+            effective=heal_ok,
+            before=str(drift["actual_mode"]),
+            after="native_direct" if heal_ok else f"heal_failed:{heal_reason}",
+            receipt_id=str(diagnosis["receipt_sha256"])[:16],
+            extra_detail={
+                "reason": heal_reason,
+                "backpressure_active": bool(breaker_tx.get("backpressure_active")),
+            },
+        )
+        return {
+            "ok": heal_ok,
+            "healed": heal_ok,
+            "action": "healed_to_native_direct" if heal_ok else "heal_failed",
+            "mode": "native_direct" if heal_ok else drift["actual_mode"],
+            "backpressure_active": bool(breaker_tx.get("backpressure_active")),
+            "drift": drift,
+            "diagnosis": diagnosis,
+            "rewrite": rewrite_dict,
+            "breaker_transition": breaker_tx,
+            "receipt_sha256": diagnosis["receipt_sha256"],
         }

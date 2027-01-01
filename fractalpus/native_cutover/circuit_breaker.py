@@ -1219,3 +1219,65 @@ class NativeCircuitBreaker:
             "corrupt_state_file": corrupt,
             "targets": {name: state.to_dict() for name, state in targets.items()},
         }
+
+    def record_drift_heal_transition(
+        self,
+        target: str,
+        *,
+        healed: bool,
+        reason: str = "",
+        error_category: str = "execution",
+    ) -> dict[str, Any]:
+        """Record a drift/self-heal transition with explicit backpressure semantics.
+
+        - When ``healed=False``, records a failure against *target* so repeated
+          failed heals trip the circuit breaker OPEN.
+        - When ``healed=True`` while the breaker is already OPEN, preserves
+          backpressure (does not silently clear OPEN) until reset or cooldown.
+        - When ``healed=True`` and the breaker is CLOSED or HALF_OPEN, records
+          success and returns ``reset_applied=True``.
+        """
+        current = self.get_state(target)
+        if not healed:
+            updated = self.record_failure(
+                target,
+                reason=reason or "drift_heal_failed",
+                error_category=error_category,
+            )
+            return {
+                "ok": False,
+                "target": target,
+                "healed": False,
+                "state": updated.state.value,
+                "failure_count": updated.failure_count,
+                "backpressure_active": updated.state == CircuitState.OPEN,
+                "reset_applied": False,
+                "reason": reason or "drift_heal_failed",
+                "receipt_sha256": self.last_receipt_sha256,
+            }
+
+        if current.state == CircuitState.OPEN:
+            return {
+                "ok": True,
+                "target": target,
+                "healed": True,
+                "state": current.state.value,
+                "failure_count": current.failure_count,
+                "backpressure_active": True,
+                "reset_applied": False,
+                "reason": "breaker_open_backpressure",
+                "receipt_sha256": self.last_receipt_sha256,
+            }
+
+        updated = self.record_success(target)
+        return {
+            "ok": True,
+            "target": target,
+            "healed": True,
+            "state": updated.state.value,
+            "failure_count": updated.failure_count,
+            "backpressure_active": False,
+            "reset_applied": True,
+            "reason": reason or "drift_healed",
+            "receipt_sha256": self.last_receipt_sha256,
+        }

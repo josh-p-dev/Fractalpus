@@ -117,7 +117,7 @@ priv fn is_healthy_for_recovery(signal: PressureSignal, mem_low: f64) -> bool {
 
 priv fn step_up_throttle(prev_factor: f64, recovery_ticks: u64) -> f64 {
     let ticks = effective_recovery_ticks(recovery_ticks)
-    let step = 1.0 / (ticks as f64)
+    let step = 1.0 / ticks.to_f64()
     clamp01(prev_factor + step)
 }
 
@@ -299,9 +299,9 @@ pub fn recommended_delay_ms(state: RingBackpressureState, signal: PressureSignal
     }
     match state.state {
         .Steady => 0u64,
-        .Throttle => excess_ms as u64,
-        .Backoff => (excess_ms * 2.0) as u64,
-        .Pause => if excess_ms > 0.0 { (excess_ms * 2.0) as u64 } else { 1000u64 },
+        .Throttle => excess_ms.to_u64(),
+        .Backoff => (excess_ms * 2.0).to_u64(),
+        .Pause => if excess_ms > 0.0 { (excess_ms * 2.0).to_u64() } else { 1000u64 },
     }
 }
 

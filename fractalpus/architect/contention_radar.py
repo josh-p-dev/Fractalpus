@@ -968,10 +968,16 @@ def _collect_git_churn(
         "--name-only",
         "--pretty=format:COMMIT:%H",
     ]
+    git_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"}
+    }
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(resolved_root),
+            env=git_env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,

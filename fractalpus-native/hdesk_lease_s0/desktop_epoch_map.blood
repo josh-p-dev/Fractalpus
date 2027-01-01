@@ -22,6 +22,7 @@ pub struct DesktopEpochMap {
     pub entries: Vec<DesktopEpochEntry>
 }
 
+@derive(Copy)
 pub struct DesktopLookupResult {
     pub found: u8
     pub index: u64
@@ -109,15 +110,15 @@ pub fn register(map: DesktopEpochMap, entry: DesktopEpochEntry) -> DesktopEpochM
     while (i < map.entries.len()) {
         let existing = map.entries[i]
         if (existing.desktop_id == entry.desktop_id) {
-            out.push(entry.clone())
+            out.push(entry)
             replaced = 1u8
         } else {
-            out.push(existing.clone())
+            out.push(existing)
         }
         i += 1
     }
     if (replaced == 0u8) {
-        out.push(entry.clone())
+        out.push(entry)
     }
     DesktopEpochMap { entries: out }
 }

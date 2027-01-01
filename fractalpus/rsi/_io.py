@@ -182,7 +182,8 @@ def file_lock(path: Path | str, timeout_s: float = 5.0) -> Iterator[Path]:
     and ``fcntl.flock`` on POSIX. Raises ``TimeoutError`` if the lock cannot be
     acquired within ``timeout_s``.
     """
-    lock_path = Path(str(path) + ".lock")
+    target = Path(path)
+    lock_path = target if target.name.lower().endswith(".lock") else Path(str(target) + ".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + max(0.0, float(timeout_s))
 

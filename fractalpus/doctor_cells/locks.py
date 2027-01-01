@@ -6,12 +6,13 @@ Pure Python 3.10+ stdlib only (``python -I`` safe, zero external dependencies).
 from __future__ import annotations
 
 import errno
+import json
 import os
-from pathlib import Path
 import re
 import shutil
 import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from ._common import (
@@ -34,6 +35,7 @@ _DEBRIS_RE = re.compile(
     re.IGNORECASE,
 )
 _SKIP_WALK_DIRS = frozenset({"__pycache__", ".git"})
+_LEADING_PID_RE = re.compile(r"^(\d+)(?:$|:|\s)")
 
 
 def _is_pip_debris_dirname(name: str) -> bool:
@@ -118,6 +120,34 @@ def _scan_double_lock_debris(ops_dir: Path) -> list[Path]:
     except OSError:
         return found
     return found
+
+
+def _read_lock_holder_pid(path: Path) -> int | None:
+    """Best-effort parse of a holder PID from JSON ``{"pid": int}`` or ``<pid>[:...]`` lock content."""
+    try:
+        raw = path.read_bytes()[:4096]
+    except OSError:
+        return None
+    if not raw or b"\x00" in raw:
+        return None
+    text = raw.decode("utf-8", errors="ignore").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except (ValueError, TypeError):
+            data = None
+        if isinstance(data, dict):
+            pid = data.get("pid")
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                return pid
+    match = _LEADING_PID_RE.match(text)
+    if match:
+        pid = int(match.group(1))
+        if pid > 0:
+            return pid
+    return None
 
 
 def _unlink_resilient(
@@ -280,7 +310,9 @@ def _check_lock_pip_debris(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
     remaining: list[str] = []
     lock_removed: list[str] = []
     lock_remaining: list[str] = []
+    lock_active_skipped: list[str] = []
     errors: dict[str, str] = {}
+    pid_alive = _resolve_attr("_is_pid_alive", _is_pid_alive)
     if ctx["apply_fix"]:
         for entry in debris:
             try:
@@ -294,6 +326,10 @@ def _check_lock_pip_debris(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
                 remaining.append(str(entry))
                 errors[str(entry)] = str(exc)
         for lentry in lock_debris:
+            holder_pid = _read_lock_holder_pid(lentry)
+            if holder_pid is not None and pid_alive(holder_pid):
+                lock_active_skipped.append(str(lentry))
+                continue
             try:
                 result = _unlink_resilient(lentry)
                 if result.startswith("error:"):
@@ -304,7 +340,7 @@ def _check_lock_pip_debris(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
             except OSError as exc:
                 lock_remaining.append(str(lentry))
                 errors[str(lentry)] = str(exc)
-        if not remaining and not lock_remaining:
+        if not remaining and not lock_remaining and not lock_active_skipped:
             ev_fixed: dict[str, Any] = {"removed": removed}
             parts: list[str] = []
             if removed:
@@ -330,6 +366,8 @@ def _check_lock_pip_debris(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
     if lock_remaining or lock_removed:
         ev["double_lock_debris"] = lock_remaining
         ev["double_lock_removed"] = lock_removed
+    if lock_active_skipped:
+        ev["double_lock_active_skipped"] = lock_active_skipped
     if errors:
         ev["errors"] = errors
     warn_parts: list[str] = []
@@ -337,11 +375,13 @@ def _check_lock_pip_debris(repo_root: Path, ctx: dict[str, Any]) -> dict[str, An
         warn_parts.append(f"{len(remaining)} pip debris directorie(s)")
     if lock_remaining:
         warn_parts.append(f"{len(lock_remaining)} double .lock.lock file(s)")
+    if lock_active_skipped:
+        warn_parts.append(f"{len(lock_active_skipped)} active double .lock.lock file(s) skipped")
     return _make_check(
         cid,
         severity="WARN",
         status="warn",
-        fixable=True,
+        fixable=bool(remaining or lock_remaining),
         symptom=f"Found {' and '.join(warn_parts)}.",
         root_cause="Interrupted pip install/upgrade or double-extension lock bug left temp debris.",
         evidence=ev,

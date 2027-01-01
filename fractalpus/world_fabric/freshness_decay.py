@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 except ImportError:
     MODEL_SLUG_JEV_1_16_0 = "jev-1.16.0"
 

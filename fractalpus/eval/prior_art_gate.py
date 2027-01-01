@@ -2,7 +2,7 @@
 """Anti-Skim Primary-Source Prior-Art Mechanism Verification Gate.
 
 Pure Python 3.10+ stdlib core (with optional lazy S1 Jev depth check resolved
-via ``scripts.config_loader`` — zero hardcoded model slugs).
+via ``fractalpus.config_loader`` — zero hardcoded model slugs).
 
 Verifies that research/plan artifacts (``research.md``, ``plan.md``, or
 ``PlanContractV1`` JSON/dict) citing papers, repositories, benchmarks, or

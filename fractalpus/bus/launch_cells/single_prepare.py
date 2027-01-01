@@ -364,7 +364,7 @@ def prepare_launch_one_context(
     finally:
         route_exec.shutdown(wait=False, cancel_futures=True)
     if not str(resolved_model or "").strip():
-        from scripts.config_loader import load_config, resolve_model
+        from fractalpus.config_loader import load_config, resolve_model
 
         cfg = load_config(resolved_cwd)
         tier_key = norm_bus_lvl if norm_bus_lvl in ("l0", "l1", "l2", "l3") else "worker"

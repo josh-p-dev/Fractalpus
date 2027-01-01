@@ -19,7 +19,7 @@ from typing import Any
 from fractalpus.smartscripts.pack_loader import load_declarative_pack
 
 try:
-    from scripts.config_loader import (
+    from fractalpus.config_loader import (
         MODEL_SLUG_JEV_1_16_0,
         is_model_banned,
     )

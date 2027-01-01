@@ -50,7 +50,7 @@ from fractalpus.smartscripts.skill_ops_packs import (
     run_update_and_verify,
 )
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 
 __all__ = [
     "OPS_SMARTSCRIPT_IDS",

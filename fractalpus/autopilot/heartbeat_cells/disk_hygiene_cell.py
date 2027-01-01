@@ -88,7 +88,7 @@ def _resolve_ops_tmp_candidates(repo_root: Path) -> list[Path]:
     """Dynamically resolve ``<ops>/tmp`` candidates without hardcoded paths."""
     candidates: list[Path] = []
     try:
-        from scripts.config_loader import resolve_ops_root
+        from fractalpus.config_loader import resolve_ops_root
 
         ops_root = resolve_ops_root(repo_root)
         candidates.append(Path(ops_root) / "tmp")
@@ -106,7 +106,7 @@ def _iter_config_paths(repo_root: Path | None) -> list[Path]:
     if repo_root is None:
         return paths
     try:
-        from scripts.config_loader import resolve_ops_root
+        from fractalpus.config_loader import resolve_ops_root
 
         ops_root = Path(resolve_ops_root(repo_root))
         paths.append(ops_root / "fractalpus.json")

@@ -64,7 +64,7 @@ def _resolve_ops_dir(root: Path, *, filename: str | None = None) -> Path:
     """Resolve the effective ``.ops/`` directory (worktree-inheritance aware).
 
     Delegates to ``fractalpus.config_loader.resolve_ops_root`` (then
-    ``scripts.config_loader.resolve_ops_root``), falling back to
+    ``fractalpus.config_loader.resolve_ops_root``), falling back to
     ``root / ".ops"`` so ``python -I`` / isolated runs never crash.
 
     Strictly scopes non-git directories (e.g. an empty stranger temp dir) and
@@ -80,7 +80,7 @@ def _resolve_ops_dir(root: Path, *, filename: str | None = None) -> Path:
         if not has_git_ancestor:
             return root / ".ops"
 
-    mod_names = ("fractalpus.config_loader", "scripts.config_loader")
+    mod_names = ("fractalpus.config_loader",)
     for mod_name in mod_names:
         try:
             mod = sys.modules.get(mod_name)

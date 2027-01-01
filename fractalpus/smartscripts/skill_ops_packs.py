@@ -31,7 +31,7 @@ from typing import Any
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 except ModuleNotFoundError:
     from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 

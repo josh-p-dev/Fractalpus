@@ -21,7 +21,7 @@ from urllib.parse import quote
 from fractalpus.cost.roi import compute_s0_s1_vs_s2_savings
 
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 except ModuleNotFoundError:
     from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 

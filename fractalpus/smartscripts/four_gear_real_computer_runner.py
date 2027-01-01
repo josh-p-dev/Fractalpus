@@ -1,7 +1,7 @@
 """4-Gear Real-Computer SmartScript Execution Runner (XY-1, #7518).
 
 Pure Python 3.10+ stdlib + package-qualified ``fractalpus.*`` /
-``scripts.config_loader`` imports only.
+``fractalpus.config_loader`` imports only.
 
 Gears:
 - ``S0``: Deterministic local execution / validation (Canon Law 1 purity,
@@ -36,8 +36,8 @@ from fractalpus.smartscripts.real_computer_pack_library import (
 )
 
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0 as _SSOT_JEV_SLUG
-    from scripts.config_loader import load_config as _load_config
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0 as _SSOT_JEV_SLUG
+    from fractalpus.config_loader import load_config as _load_config
 except ImportError:  # pragma: no cover - fallback when scripts/ is not on sys.path
     _SSOT_JEV_SLUG = "jev-1.16.0"
     _load_config = None  # type: ignore[assignment]

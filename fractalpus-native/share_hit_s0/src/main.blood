@@ -104,6 +104,11 @@ priv fn score_share_hit(inp: ShareHitInput) -> ShareHitResult {
     let coherency_verified = stale == 0i64
     let raw_saved = inp.cold_baseline_bytes - inp.bytes_served
     let bytes_saved = if raw_saved > 0i64 { raw_saved } else { 0i64 }
+    let _cross_seat_bps = share_hit_s0.compute_hit_rate_bps(
+        solo,
+        reuse,
+        if total > hits { total - hits } else { 0i64 },
+    )
 
     ShareHitResult {
         ok: true,

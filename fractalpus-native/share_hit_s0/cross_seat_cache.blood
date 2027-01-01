@@ -1,0 +1,272 @@
+namespace share_hit_s0
+
+// Zero-lock cross-seat grounding hit-rate accounting and eviction logic.
+// Pure deterministic value types using integer basis points (bps, 0..10000).
+// No mutexes, no global mutable state, no concurrency caps.
+
+@derive(Copy)
+pub struct CacheEntry {
+    key_hash: i64
+    epoch: i64
+    owner_seat: i64
+    last_touch_gen: i64
+    local_hits: i64
+    cross_seat_hits: i64
+    misses: i64
+    ttl_epochs: i64
+}
+
+@derive(Copy)
+pub struct CacheStats {
+    total_requests: i64
+    local_hits: i64
+    cross_seat_hits: i64
+    misses: i64
+    evictions: i64
+    stale_evictions: i64
+    hit_rate_bps: i64
+    cross_seat_share_bps: i64
+}
+
+pub struct LookupOutcome {
+    hit: bool
+    cross_seat: bool
+    stale: bool
+    next_entry: CacheEntry
+}
+
+pub fn clamp_non_neg(v: i64) -> i64 {
+    if v < 0i64 {
+        return 0i64
+    }
+    return v
+}
+
+pub fn is_entry_stale(entry: CacheEntry, current_epoch: i64) -> bool {
+    // Treat epoch rollover (current_epoch < entry.epoch) as stale.
+    if current_epoch < entry.epoch {
+        return true
+    }
+    let ttl = clamp_non_neg(entry.ttl_epochs)
+    if ttl == 0i64 {
+        return true
+    }
+    let age = current_epoch - entry.epoch
+    return age >= ttl
+}
+
+pub fn total_hits(entry: CacheEntry) -> i64 {
+    return clamp_non_neg(entry.local_hits) + clamp_non_neg(entry.cross_seat_hits)
+}
+
+pub fn eviction_score(entry: CacheEntry, current_epoch: i64, current_gen: i64) -> i64 {
+    // Higher score means stronger eviction candidate.
+    let stale_bonus = if is_entry_stale(entry, current_epoch) { 1000000i64 } else { 0i64 }
+    let gen_age = clamp_non_neg(current_gen - entry.last_touch_gen)
+    let hit_credit = total_hits(entry) * 10i64
+    return stale_bonus + gen_age - hit_credit
+}
+
+pub fn select_eviction_candidate(
+    a: CacheEntry,
+    b: CacheEntry,
+    current_epoch: i64,
+    current_gen: i64,
+) -> i64 {
+    // Returns 0 if entry a should be evicted, 1 if entry b should be evicted.
+    let score_a = eviction_score(a, current_epoch, current_gen)
+    let score_b = eviction_score(b, current_epoch, current_gen)
+    if score_a > score_b {
+        return 0i64
+    }
+    if score_b > score_a {
+        return 1i64
+    }
+    if a.key_hash <= b.key_hash {
+        return 0i64
+    }
+    return 1i64
+}
+
+pub fn compute_hit_rate_bps(local_hits: i64, cross_seat_hits: i64, misses: i64) -> i64 {
+    let lh = clamp_non_neg(local_hits)
+    let ch = clamp_non_neg(cross_seat_hits)
+    let m = clamp_non_neg(misses)
+    let total = lh + ch + m
+    if total == 0i64 {
+        return 0i64
+    }
+    return ((lh + ch) * 10000i64) / total
+}
+
+pub fn compute_cross_seat_share_bps(local_hits: i64, cross_seat_hits: i64) -> i64 {
+    let lh = clamp_non_neg(local_hits)
+    let ch = clamp_non_neg(cross_seat_hits)
+    let hits = lh + ch
+    if hits == 0i64 {
+        return 0i64
+    }
+    return (ch * 10000i64) / hits
+}
+
+pub fn record_lookup(
+    entry: CacheEntry,
+    seat_id: i64,
+    current_epoch: i64,
+    next_gen: i64,
+) -> LookupOutcome {
+    if is_entry_stale(entry, current_epoch) {
+        let updated = CacheEntry {
+            key_hash: entry.key_hash,
+            epoch: entry.epoch,
+            owner_seat: entry.owner_seat,
+            last_touch_gen: entry.last_touch_gen,
+            local_hits: entry.local_hits,
+            cross_seat_hits: entry.cross_seat_hits,
+            misses: clamp_non_neg(entry.misses) + 1i64,
+            ttl_epochs: entry.ttl_epochs,
+        }
+        return LookupOutcome {
+            hit: false,
+            cross_seat: false,
+            stale: true,
+            next_entry: updated,
+        }
+    }
+    let is_cross = seat_id != entry.owner_seat
+    let next_local = if is_cross { clamp_non_neg(entry.local_hits) } else { clamp_non_neg(entry.local_hits) + 1i64 }
+    let next_cross = if is_cross { clamp_non_neg(entry.cross_seat_hits) + 1i64 } else { clamp_non_neg(entry.cross_seat_hits) }
+    let updated = CacheEntry {
+        key_hash: entry.key_hash,
+        epoch: entry.epoch,
+        owner_seat: entry.owner_seat,
+        last_touch_gen: next_gen,
+        local_hits: next_local,
+        cross_seat_hits: next_cross,
+        misses: entry.misses,
+        ttl_epochs: entry.ttl_epochs,
+    }
+    return LookupOutcome {
+        hit: true,
+        cross_seat: is_cross,
+        stale: false,
+        next_entry: updated,
+    }
+}
+
+pub fn summarize_stats(
+    local_hits: i64,
+    cross_seat_hits: i64,
+    misses: i64,
+    evictions: i64,
+    stale_evictions: i64,
+) -> CacheStats {
+    let lh = clamp_non_neg(local_hits)
+    let ch = clamp_non_neg(cross_seat_hits)
+    let m = clamp_non_neg(misses)
+    return CacheStats {
+        total_requests: lh + ch + m,
+        local_hits: lh,
+        cross_seat_hits: ch,
+        misses: m,
+        evictions: clamp_non_neg(evictions),
+        stale_evictions: clamp_non_neg(stale_evictions),
+        hit_rate_bps: compute_hit_rate_bps(lh, ch, m),
+        cross_seat_share_bps: compute_cross_seat_share_bps(lh, ch),
+    }
+}
+
+pub fn test_empty_and_zero_requests() -> u8 {
+    let stats = summarize_stats(0i64, 0i64, 0i64, 0i64, 0i64)
+    if stats.total_requests != 0i64 { return 1u8 }
+    if stats.hit_rate_bps != 0i64 { return 2u8 }
+    if stats.cross_seat_share_bps != 0i64 { return 3u8 }
+    return 0u8
+}
+
+pub fn test_local_and_cross_seat_hits() -> u8 {
+    let base = CacheEntry {
+        key_hash: 101i64,
+        epoch: 10i64,
+        owner_seat: 1i64,
+        last_touch_gen: 1i64,
+        local_hits: 0i64,
+        cross_seat_hits: 0i64,
+        misses: 0i64,
+        ttl_epochs: 5i64,
+    }
+    let r1 = record_lookup(base, 1i64, 10i64, 2i64)
+    if !r1.hit || r1.cross_seat || r1.stale { return 1u8 }
+    let r2 = record_lookup(r1.next_entry, 2i64, 11i64, 3i64)
+    if !r2.hit || !r2.cross_seat || r2.stale { return 2u8 }
+    let stats = summarize_stats(r2.next_entry.local_hits, r2.next_entry.cross_seat_hits, 2i64, 0i64, 0i64)
+    if stats.hit_rate_bps != 5000i64 { return 3u8 }
+    if stats.cross_seat_share_bps != 5000i64 { return 4u8 }
+    return 0u8
+}
+
+pub fn test_stale_eviction_and_epoch_rollover() -> u8 {
+    let entry = CacheEntry {
+        key_hash: 202i64,
+        epoch: 10i64,
+        owner_seat: 1i64,
+        last_touch_gen: 5i64,
+        local_hits: 3i64,
+        cross_seat_hits: 2i64,
+        misses: 0i64,
+        ttl_epochs: 4i64,
+    }
+    // Expired by TTL (14 - 10 == 4 >= 4)
+    let expired = record_lookup(entry, 1i64, 14i64, 6i64)
+    if expired.hit || !expired.stale { return 1u8 }
+    if expired.next_entry.misses != 1i64 { return 2u8 }
+    // Epoch rollover (current_epoch < entry.epoch)
+    let rolled = record_lookup(entry, 2i64, 1i64, 7i64)
+    if rolled.hit || !rolled.stale { return 3u8 }
+    return 0u8
+}
+
+pub fn test_eviction_candidate_selection() -> u8 {
+    let fresh_hot = CacheEntry {
+        key_hash: 300i64,
+        epoch: 10i64,
+        owner_seat: 1i64,
+        last_touch_gen: 20i64,
+        local_hits: 5i64,
+        cross_seat_hits: 5i64,
+        misses: 0i64,
+        ttl_epochs: 10i64,
+    }
+    let stale_entry = CacheEntry {
+        key_hash: 301i64,
+        epoch: 1i64,
+        owner_seat: 2i64,
+        last_touch_gen: 19i64,
+        local_hits: 10i64,
+        cross_seat_hits: 10i64,
+        misses: 0i64,
+        ttl_epochs: 2i64,
+    }
+    if select_eviction_candidate(fresh_hot, stale_entry, 12i64, 21i64) != 1i64 { return 1u8 }
+    if select_eviction_candidate(stale_entry, fresh_hot, 12i64, 21i64) != 0i64 { return 2u8 }
+    return 0u8
+}
+
+pub fn test_duplicate_seat_hit_attribution() -> u8 {
+    let base = CacheEntry {
+        key_hash: 404i64,
+        epoch: 5i64,
+        owner_seat: 7i64,
+        last_touch_gen: 1i64,
+        local_hits: 0i64,
+        cross_seat_hits: 0i64,
+        misses: 0i64,
+        ttl_epochs: 10i64,
+    }
+    let r1 = record_lookup(base, 7i64, 5i64, 2i64)
+    let r2 = record_lookup(r1.next_entry, 7i64, 5i64, 3i64)
+    if r2.next_entry.local_hits != 2i64 { return 1u8 }
+    if r2.next_entry.cross_seat_hits != 0i64 { return 2u8 }
+    if compute_cross_seat_share_bps(r2.next_entry.local_hits, r2.next_entry.cross_seat_hits) != 0i64 { return 3u8 }
+    return 0u8
+}

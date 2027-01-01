@@ -338,3 +338,25 @@ def audit_shift_graph(nodes: Iterable[ShiftNode | Mapping[str, Any]]) -> ShiftGr
         depth_violation_node_ids=sorted(depth_violation_ids),
         violation_codes=codes,
     )
+
+
+def verify_shift_zombie_reap_targets(
+    candidates: Iterable[Mapping[str, Any] | Any],
+    *,
+    os_profile: str | None,
+    nodes: Iterable[ShiftNode | Mapping[str, Any]] | None = None,
+    audit_report: ShiftGraphAuditReport | None = None,
+) -> Any:
+    """Verify candidate exact-PID zombie reap targets against the shift graph (FP-3 #8998)."""
+    from fractalpus.supervisor.zombie_reaper_verifier import verify_zombie_reap_targets
+
+    resolved_nodes = list(nodes) if nodes is not None else None
+    resolved_report = audit_report
+    if resolved_nodes is not None and resolved_report is None:
+        resolved_report = audit_shift_graph(resolved_nodes)
+    return verify_zombie_reap_targets(
+        candidates,
+        os_profile=os_profile,
+        nodes=resolved_nodes,
+        audit_report=resolved_report,
+    )

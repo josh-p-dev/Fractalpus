@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.desktop_pool.native_lease_reap_bridge import reap_leases
+from fractalpus.desktop_pool.session_checkpoint_ledger import SessionCheckpointLedger
 
 MULTI_SEAT_LEASE_REAP_SCHEMA = "MultiSeatLeaseReapReportV1"
 
@@ -245,6 +246,7 @@ def reap_multi_seat_leases(
     pid_liveness_fn: Callable[[int], bool] | None = None,
     binary_path: str | Path | None = None,
     force_python: bool = False,
+    checkpoint_ledger: SessionCheckpointLedger | None = None,
 ) -> MultiSeatReapReport:
     """Sweep desktop, audio, Chrome, and lock leases via ``lease_reap_s0``."""
     effective_now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
@@ -256,6 +258,9 @@ def reap_multi_seat_leases(
         chrome_reaper=chrome_reaper,
         lock_reaper=lock_reaper,
         reapers=reapers,
+    )
+    active_ledger = (
+        checkpoint_ledger if checkpoint_ledger is not None else SessionCheckpointLedger()
     )
 
     records = [_coerce_lease(item) for item in leases]
@@ -344,7 +349,26 @@ def reap_multi_seat_leases(
                 )
                 reaped_count += 1
                 bucket["reaped"] += 1
+                if not dry_run:
+                    active_ledger.record(
+                        seat_id=rec.seat_id or rec.lease_id,
+                        lease_id=rec.lease_id,
+                        holder_cid=rec.holder_cid,
+                        resource_kind=rec.resource_kind,
+                        epoch=int(rec.metadata.get("epoch", 0)),
+                        recorded_at_ms=effective_now_ms,
+                        status="reaped",
+                        reason=reason,
+                        state={
+                            "action": f"reap_{rec.resource_kind}",
+                            "ok": True,
+                            "lock_path": rec.lock_path,
+                            "pid": rec.pid,
+                            "expires_at_ms": rec.expires_at_ms,
+                        },
+                    )
             except Exception as exc:  # noqa: BLE001 - fail-closed per lease without aborting sweep
+                err_text = f"{type(exc).__name__}: {exc}"
                 actions.append(
                     ReapActionResult(
                         lease_id=rec.lease_id,
@@ -353,13 +377,32 @@ def reap_multi_seat_leases(
                         action=f"reap_{rec.resource_kind}",
                         ok=False,
                         dry_run=False,
-                        error=f"{type(exc).__name__}: {exc}",
+                        error=err_text,
                         seat_id=rec.seat_id,
                         lock_path=rec.lock_path,
                     )
                 )
                 failed_count += 1
                 bucket["failed"] += 1
+                if not dry_run:
+                    active_ledger.record(
+                        seat_id=rec.seat_id or rec.lease_id,
+                        lease_id=rec.lease_id,
+                        holder_cid=rec.holder_cid,
+                        resource_kind=rec.resource_kind,
+                        epoch=int(rec.metadata.get("epoch", 0)),
+                        recorded_at_ms=effective_now_ms,
+                        status="failed",
+                        reason=reason,
+                        state={
+                            "action": f"reap_{rec.resource_kind}",
+                            "ok": False,
+                            "error": err_text,
+                            "lock_path": rec.lock_path,
+                            "pid": rec.pid,
+                            "expires_at_ms": rec.expires_at_ms,
+                        },
+                    )
             continue
 
         ok, action_name, err = _unlink_lock_safely(rec.lock_path, root_path)
@@ -382,9 +425,29 @@ def reap_multi_seat_leases(
         else:
             failed_count += 1
             bucket["failed"] += 1
+        if not dry_run:
+            active_ledger.record(
+                seat_id=rec.seat_id or rec.lease_id,
+                lease_id=rec.lease_id,
+                holder_cid=rec.holder_cid,
+                resource_kind=rec.resource_kind,
+                epoch=int(rec.metadata.get("epoch", 0)),
+                recorded_at_ms=effective_now_ms,
+                status="reaped" if ok else "failed",
+                reason=reason,
+                state={
+                    "action": action_name,
+                    "ok": ok,
+                    "error": err,
+                    "lock_path": rec.lock_path,
+                    "pid": rec.pid,
+                    "expires_at_ms": rec.expires_at_ms,
+                },
+            )
 
     leaked_before = len(reap_items)
-    zero_leaks_verified = failed_count == 0
+    ledger_integrity = active_ledger.verify()
+    zero_leaks_verified = failed_count == 0 and ledger_integrity.ok
 
     return MultiSeatReapReport(
         schema=MULTI_SEAT_LEASE_REAP_SCHEMA,

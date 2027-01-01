@@ -22,11 +22,10 @@ from enum import Enum
 from typing import Any, Protocol, Self
 
 from fractalpus.desktop_pool.native_seat_pressure_bridge import evaluate_seat_pressure
-from fractalpus.desktop_pool.seat_scheduler import (
-    DESKTOP_1_FORBIDDEN_INDEX,
-    FIRST_ISOLATED_DESKTOP_INDEX,
-)
 from fractalpus.runtime.headroom_broker import CrossProjectHeadroomBroker
+
+DESKTOP_1_FORBIDDEN_INDEX = 1
+FIRST_ISOLATED_DESKTOP_INDEX = 2
 
 __all__ = [
     "VALID_TRANSITIONS",

@@ -30,13 +30,15 @@ from fractalpus.desktop_pool.native_lease_reap_bridge import reap_leases as _rea
 from fractalpus.desktop_pool.native_seat_sched_bridge import (
     score_and_admit_seat as _score_and_admit_seat_s0,
 )
+from fractalpus.desktop_pool.virtual_desktop_allocator import (
+    DESKTOP_1_FORBIDDEN_INDEX,
+    FIRST_ISOLATED_DESKTOP_INDEX,
+    VirtualDesktopAllocator,
+)
 from fractalpus.runtime.headroom_broker import (
     CrossProjectHeadroomBroker,
     HeadroomBrokerDecision,
 )
-
-DESKTOP_1_FORBIDDEN_INDEX = 1
-FIRST_ISOLATED_DESKTOP_INDEX = 2
 
 _FORBIDDEN_HDESK_TOKENS = frozenset(
     {
@@ -280,7 +282,7 @@ class SeatPoolScheduler:
         clock: Callable[[], float] = time.time,
         pid_alive_fn: Callable[[int], bool] | None = None,
         default_lease_ttl_seconds: float | None = None,
-        virtual_desktop_allocator: Any = None,
+        virtual_desktop_allocator: VirtualDesktopAllocator | None = None,
     ) -> None:
         self._headroom_broker = (
             headroom_broker

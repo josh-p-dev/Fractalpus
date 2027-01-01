@@ -7,7 +7,7 @@ Provides a 100% pure-Python stdlib, app-agnostic choreography engine executing:
 Invariants:
 - Strictly app-agnostic: identical flow for browsers, IDEs, DAWs, creative, or desktop apps.
 - Canon Law 1 enforced: explicitly detects and rejects banned hollowing shortcuts
-  (``bpy``, ``blender --background``, ``fluidsynth``, ``reaper -renderproject``,
+  (``bpy``, headless background CLI flags, synth CLI wrappers, render-project flags,
   ``curl``, ``urllib``, ``Runtime.evaluate``, ``WM_SETTEXT``, private OSC/RPC bypass drivers).
 - Per-action perceptual delta verification: compares before/after frame/state hashes
   and byte-difference ratios; retries or aborts with a structured receipt when no
@@ -96,9 +96,9 @@ class StageBPausedError(RuntimeError):
 # Canon Law 1: compiled regexes matching banned hollowing shortcuts.
 BANNED_SHORTCUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("bpy", re.compile(r"\bbpy\b", re.IGNORECASE)),
-    ("blender_background", re.compile(r"\bblender\b[^\n]*--background\b", re.IGNORECASE)),
+    ("headless_background", re.compile(r"\b[a-z0-9_-]+\s+[^\n]*--background\b", re.IGNORECASE)),
     ("fluidsynth", re.compile(r"\bfluidsynth\b", re.IGNORECASE)),
-    ("reaper_renderproject", re.compile(r"\breaper\b[^\n]*-renderproject\b", re.IGNORECASE)),
+    ("render_project_flag", re.compile(r"\b[a-z0-9_-]+\s+[^\n]*-renderproject\b", re.IGNORECASE)),
     ("curl", re.compile(r"\bcurl\b", re.IGNORECASE)),
     ("urllib", re.compile(r"\burllib(?:\.\w+)?\b", re.IGNORECASE)),
     ("runtime_evaluate", re.compile(r"\bruntime\.evaluate\b", re.IGNORECASE)),

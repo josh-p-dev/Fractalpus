@@ -46,9 +46,9 @@ def test_stage_b_remains_paused() -> None:
     ("command", "expected_rule"),
     [
         ("import bpy; bpy.ops.render.render()", "bpy"),
-        ("blender --background scene.blend", "blender_background"),
+        ("app --background scene.file", "headless_background"),
         ("fluidsynth -ni song.mid", "fluidsynth"),
-        ("reaper -renderproject mix.rpp", "reaper_renderproject"),
+        ("daw -renderproject mix.proj", "render_project_flag"),
         ("curl -sSL https://example.com/file", "curl"),
         ("python -c 'import urllib.request'", "urllib"),
         ("cdp Runtime.evaluate('document.title')", "runtime_evaluate"),

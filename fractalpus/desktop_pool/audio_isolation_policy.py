@@ -11,6 +11,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.desktop_pool.clipboard_focus_isolation_guard import (
+    ClipboardFocusIsolationPolicy,
+    evaluate_clipboard_focus_isolation,
+)
 from fractalpus.desktop_pool.native_audio_route_bridge import validate_audio_routes
 from fractalpus.desktop_pool.native_wasapi_meter_bridge import (
     CLIPPING_THRESHOLD,
@@ -64,6 +68,7 @@ class AudioIsolationVerdict:
     meter_summary: dict[str, Any] | None = None
     route_validation: dict[str, Any] = field(default_factory=dict)
     reason_codes: list[str] = field(default_factory=list)
+    clipboard_focus_verdict: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize verdict to a plain JSON-compatible dictionary."""
@@ -75,6 +80,11 @@ class AudioIsolationVerdict:
             "meter_summary": dict(self.meter_summary) if self.meter_summary is not None else None,
             "route_validation": dict(self.route_validation),
             "reason_codes": list(self.reason_codes),
+            "clipboard_focus_verdict": (
+                dict(self.clipboard_focus_verdict)
+                if self.clipboard_focus_verdict is not None
+                else None
+            ),
         }
 
 
@@ -257,6 +267,8 @@ def evaluate_audio_isolation(
     policy: AudioIsolationPolicy | None = None,
     audio_binary_path: str | Path | None = None,
     meter_binary_path: str | Path | None = None,
+    clipboard_focus_snapshots: list[dict[str, Any]] | None = None,
+    clipboard_focus_policy: ClipboardFocusIsolationPolicy | None = None,
 ) -> dict[str, Any]:
     """Evaluate per-seat virtual audio isolation across routes and optional meters."""
     pol = policy if policy is not None else AudioIsolationPolicy()
@@ -291,10 +303,26 @@ def evaluate_audio_isolation(
         )
         violations.extend(meter_violations)
 
+    clipboard_focus_verdict: dict[str, Any] | None = None
+    if clipboard_focus_snapshots is not None:
+        clipboard_focus_verdict = evaluate_clipboard_focus_isolation(
+            clipboard_focus_snapshots,
+            policy=clipboard_focus_policy,
+        )
+        violations.extend(clipboard_focus_verdict.get("violations", []))
+
     reason_codes = sorted({str(v.get("reason", "")) for v in violations if v.get("reason")})
     route_ok = bool(route_validation.get("ok", False))
-    ok = route_ok and len(violations) == 0
-    isolated = not any(code in _ISOLATION_BREAKING_REASONS for code in reason_codes)
+    cf_ok = (
+        True
+        if clipboard_focus_verdict is None
+        else (
+            bool(clipboard_focus_verdict.get("ok", False))
+            and bool(clipboard_focus_verdict.get("isolated", False))
+        )
+    )
+    ok = route_ok and len(violations) == 0 and cf_ok
+    isolated = cf_ok and not any(code in _ISOLATION_BREAKING_REASONS for code in reason_codes)
 
     verdict = AudioIsolationVerdict(
         ok=ok,
@@ -304,6 +332,7 @@ def evaluate_audio_isolation(
         meter_summary=meter_summary,
         route_validation=route_validation,
         reason_codes=reason_codes,
+        clipboard_focus_verdict=clipboard_focus_verdict,
     )
     return verdict.to_dict()
 
@@ -317,6 +346,8 @@ def assert_audio_isolated(
     policy: AudioIsolationPolicy | None = None,
     audio_binary_path: str | Path | None = None,
     meter_binary_path: str | Path | None = None,
+    clipboard_focus_snapshots: list[dict[str, Any]] | None = None,
+    clipboard_focus_policy: ClipboardFocusIsolationPolicy | None = None,
 ) -> dict[str, Any]:
     """Fail closed by raising ``AudioIsolationError`` when audio is not isolated."""
     verdict = evaluate_audio_isolation(
@@ -327,6 +358,8 @@ def assert_audio_isolated(
         policy=policy,
         audio_binary_path=audio_binary_path,
         meter_binary_path=meter_binary_path,
+        clipboard_focus_snapshots=clipboard_focus_snapshots,
+        clipboard_focus_policy=clipboard_focus_policy,
     )
     if not verdict["ok"] or not verdict["isolated"]:
         raise AudioIsolationError(verdict)

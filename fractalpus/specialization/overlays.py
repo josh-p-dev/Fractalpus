@@ -7,12 +7,15 @@ synthesize stack-grounded, firewall-checked, schema-canonical overlays.
 
 from __future__ import annotations
 
+import json
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import re
-from typing import Any, Mapping, Sequence
+from typing import Any
 
+from fractalpus.fs_atomic import atomic_write_text
 from fractalpus.overlay_pruner import (
     OverlayPruneReport,
     is_overlay_stale,
@@ -33,9 +36,9 @@ from ._helpers import (
 from ._storage import _locked_append_jsonl
 from .archetypes import BUILTIN_SPECIALIST_ARCHETYPES
 from .constants import (
-    DEFAULT_STORE_DIR,
     _HARD_MAX_OVERLAY_CHARS,
     _MIN_OVERLAY_CHARS,
+    DEFAULT_STORE_DIR,
 )
 from .domain_synthesis import (
     PolyglotStackSignal,
@@ -49,40 +52,124 @@ from .firewall import (
     _check_overlay_boundary_firewall,
     _fw_normalize_text,
 )
-from .specialist_memory import (
-    evaluate_promotion_eligibility,
-    evaluate_regression_demotion,
-    record_lifecycle_receipt,
-)
 from .models import (
     RoleOutcomeEventV1,
     RoleScorecardV1,
     SpecialistArchetypeV1,
 )
 from .policy import load_banned_models_from_config
+from .specialist_memory import (
+    evaluate_promotion_eligibility,
+    evaluate_regression_demotion,
+    record_lifecycle_receipt,
+)
 from .store import SpecializationStore
 
-
 __all__ = [
-    "_GENERIC_STOPWORDS",
-    "_EXTENSION_RE",
+    "MAX_JSONL_ROW_BYTES",
     "_DOMAIN_TOKEN_RE",
-    "_sanitize_domain_token",
-    "_extract_top_dir_segment",
-    "_extract_failure_modes",
-    "discover_repo_domains",
-    "_parse_iso_utc",
-    "_is_expired_utc",
+    "_EXTENSION_RE",
+    "_GENERIC_STOPWORDS",
+    "AutoOverlayResolutionV1",
+    "OverlayPruneReport",
     "_build_synthesized_instructions",
     "_compute_overlay_match_confidence",
-    "AutoOverlayResolutionV1",
+    "_extract_failure_modes",
+    "_extract_top_dir_segment",
+    "_is_expired_utc",
     "_overlay_outcome_stats",
-    "resolve_auto_overlay",
-    "OverlayPruneReport",
+    "_parse_iso_utc",
+    "_sanitize_domain_token",
+    "discover_repo_domains",
     "is_overlay_stale",
-    "prune_stale_overlays",
     "prune_overlay_store",
+    "prune_stale_overlays",
+    "quarantine_and_load_jsonl",
+    "resolve_auto_overlay",
+    "sanitize_jsonl_file",
 ]
+
+MAX_JSONL_ROW_BYTES = 4096
+
+
+def sanitize_jsonl_file(
+    path: Path | str,
+    *,
+    max_row_bytes: int = MAX_JSONL_ROW_BYTES,
+) -> dict[str, Any]:
+    """Read a JSONL file BOM-safely, quarantine oversized/corrupt rows, and preserve valid rows.
+
+    Oversized (> ``max_row_bytes`` UTF-8 bytes) or unparseable/non-object lines are
+    atomically moved to ``<stem>.quarantine.jsonl`` via ``fractalpus.fs_atomic``.
+    """
+    target = Path(path)
+    if not target.is_file():
+        return {
+            "path": str(target),
+            "valid_rows": [],
+            "quarantined_count": 0,
+            "quarantine_path": "",
+            "bom_stripped": False,
+        }
+
+    raw_bytes = target.read_bytes()
+    bom_stripped = raw_bytes.startswith(b"\xef\xbb\xbf")
+    text = raw_bytes.decode("utf-8-sig", errors="replace")
+
+    valid_rows: list[dict[str, Any]] = []
+    valid_lines: list[str] = []
+    bad_lines: list[str] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if len(line.encode("utf-8")) > max_row_bytes:
+            bad_lines.append(line)
+            continue
+        try:
+            parsed = json.loads(line)
+        except (ValueError, TypeError):
+            bad_lines.append(line)
+            continue
+        if not isinstance(parsed, dict):
+            bad_lines.append(line)
+            continue
+        valid_rows.append(parsed)
+        valid_lines.append(line)
+
+    quarantine_path_str = ""
+    if bad_lines:
+        q_path = target.with_name(f"{target.stem}.quarantine.jsonl")
+        existing_q = ""
+        if q_path.is_file():
+            existing_q = q_path.read_text(encoding="utf-8-sig", errors="replace")
+            if existing_q and not existing_q.endswith("\n"):
+                existing_q += "\n"
+        q_payload = existing_q + "".join(f"{b}\n" for b in bad_lines)
+        atomic_write_text(q_path, q_payload, encoding="utf-8")
+        quarantine_path_str = str(q_path)
+
+    if bad_lines or bom_stripped:
+        clean_payload = "".join(f"{v}\n" for v in valid_lines)
+        atomic_write_text(target, clean_payload, encoding="utf-8")
+
+    return {
+        "path": str(target),
+        "valid_rows": valid_rows,
+        "quarantined_count": len(bad_lines),
+        "quarantine_path": quarantine_path_str,
+        "bom_stripped": bom_stripped,
+    }
+
+
+def quarantine_and_load_jsonl(
+    path: Path | str,
+    *,
+    max_row_bytes: int = MAX_JSONL_ROW_BYTES,
+) -> list[dict[str, Any]]:
+    """Sanitize *path* (BOM-safe, 4096-byte ceiling, atomic quarantine) and return valid rows."""
+    return list(sanitize_jsonl_file(path, max_row_bytes=max_row_bytes)["valid_rows"])
 
 
 _GENERIC_STOPWORDS: frozenset[str] = frozenset(
@@ -829,6 +916,8 @@ def resolve_auto_overlay(
     now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     default_expiry_iso = (now_dt + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    sanitize_jsonl_file(store.overlays_path, max_row_bytes=MAX_JSONL_ROW_BYTES)
+    sanitize_jsonl_file(store.squads_path, max_row_bytes=MAX_JSONL_ROW_BYTES)
     overlays = store.load_overlays_jsonl()
     outcomes = store.load_outcomes()
     scorecards = store.load_scorecards()

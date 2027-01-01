@@ -75,22 +75,107 @@ def _is_staleness_sidecar(path: pathlib.Path) -> bool:
     return name.endswith((".staleness", ".staleness.json"))
 
 
-def _read_json_dict_bom_safe(path: pathlib.Path) -> dict[str, Any] | None:
-    """Read a JSON object from *path*, tolerating a leading UTF-8 BOM."""
+def _resolve_git_common_repo_root(start: pathlib.Path | None = None) -> pathlib.Path | None:
+    """Resolve the primary repo root (handling git worktrees via ``.git`` commondir)."""
+    cur = (start or pathlib.Path.cwd()).resolve()
+    for candidate in (cur, *cur.parents):
+        dot_git = candidate / ".git"
+        if dot_git.is_dir():
+            return candidate
+        if dot_git.is_file():
+            try:
+                raw = dot_git.read_text(encoding="utf-8-sig").strip()
+            except OSError:
+                return candidate
+            if raw.lower().startswith("gitdir:"):
+                gitdir_raw = raw.split(":", 1)[1].strip()
+                gitdir_path = pathlib.Path(gitdir_raw)
+                if not gitdir_path.is_absolute():
+                    gitdir_path = (candidate / gitdir_path).resolve()
+                commondir_file = gitdir_path / "commondir"
+                if commondir_file.is_file():
+                    try:
+                        cdir_raw = commondir_file.read_text(encoding="utf-8-sig").strip()
+                        cdir = pathlib.Path(cdir_raw)
+                        if not cdir.is_absolute():
+                            cdir = (gitdir_path / cdir).resolve()
+                        if cdir.name == ".git":
+                            return cdir.parent
+                        return cdir
+                    except OSError:
+                        return candidate
+                if gitdir_path.parent.name == "worktrees" and gitdir_path.parent.parent.name == ".git":
+                    return gitdir_path.parent.parent.parent
+            return candidate
+    return None
+
+
+def _resolve_effective_shifts_dir(
+    manifest: dict[str, Any],
+    *,
+    shifts_dir_arg: str,
+    repo_root_arg: str,
+    ob: Any,
+) -> pathlib.Path | None:
+    """Resolve shifts_dir consistently across no-flags, --shifts-dir, and --repo-root."""
+    raw_shifts = str(shifts_dir_arg or "").strip()
+    if raw_shifts:
+        return pathlib.Path(raw_shifts)
+
+    raw_repo = str(repo_root_arg or "").strip()
+    if raw_repo:
+        repo_path = pathlib.Path(raw_repo)
+        direct_shifts = repo_path / ".ops" / "shifts"
+        if direct_shifts.is_dir():
+            return direct_shifts
+        common_root = _resolve_git_common_repo_root(repo_path)
+        if common_root is not None:
+            common_shifts = common_root / ".ops" / "shifts"
+            if common_shifts.is_dir():
+                return common_shifts
+        return ob._resolve_shifts_dir_for_manifest(manifest, shifts_dir="", repo_root=raw_repo)
+
+    cwd = pathlib.Path.cwd()
+    cwd_shifts = cwd / ".ops" / "shifts"
+    if cwd_shifts.is_dir():
+        return cwd_shifts
+    common_root = _resolve_git_common_repo_root(cwd)
+    if common_root is not None:
+        common_shifts = common_root / ".ops" / "shifts"
+        if common_shifts.is_dir():
+            return common_shifts
+    return ob._resolve_shifts_dir_for_manifest(manifest, shifts_dir="", repo_root="")
+
+
+def _read_json_dict_bom_safe_checked(path: pathlib.Path) -> tuple[dict[str, Any] | None, bool]:
+    """Read a JSON object from *path*, tolerating a leading UTF-8 BOM.
+
+    Returns ``(data, had_error)``.
+    """
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, TypeError):
-        return None
-    return data if isinstance(data, dict) else None
+        return None, True
+    if not isinstance(data, dict):
+        return None, True
+    return data, False
+
+
+def _read_json_dict_bom_safe(path: pathlib.Path) -> dict[str, Any] | None:
+    """Read a JSON object from *path*, tolerating a leading UTF-8 BOM."""
+    data, _ = _read_json_dict_bom_safe_checked(path)
+    return data
 
 
 def _collect_archived_shift_keys(
     search_dirs: list[pathlib.Path],
-) -> tuple[set[str], set[str], set[str]]:
-    """Collect (cids, slots, slot_only) from shifts/archive/ and shifts/retired/."""
+) -> tuple[set[str], set[str], set[str], dict[str, dict[str, Any]], int]:
+    """Collect archived/retired shift keys, cards, and parse error count."""
     archived_cids: set[str] = set()
     archived_slots: set[str] = set()
     archived_slot_only: set[str] = set()
+    archived_cards: dict[str, dict[str, Any]] = {}
+    parse_errors = 0
     seen_files: set[pathlib.Path] = set()
     for sdir in search_dirs:
         for bucket in ("archive", "retired"):
@@ -111,8 +196,9 @@ def _collect_archived_shift_keys(
                 if resolved_cp in seen_files:
                     continue
                 seen_files.add(resolved_cp)
-                card = _read_json_dict_bom_safe(cp)
-                if card is None:
+                card, had_err = _read_json_dict_bom_safe_checked(cp)
+                if had_err or card is None:
+                    parse_errors += 1
                     continue
                 raw_cid = str(card.get("conversation_id") or "").strip()
                 raw_slot = str(card.get("slot") or "").strip()
@@ -120,25 +206,40 @@ def _collect_archived_shift_keys(
                     raw_cid = cp.stem.strip()
                 if raw_cid:
                     archived_cids.add(raw_cid)
+                    enriched = dict(card)
+                    enriched.setdefault("conversation_id", raw_cid)
+                    enriched["retired"] = True
+                    if not enriched.get("status"):
+                        enriched["status"] = "RETIRED"
+                    archived_cards[raw_cid] = enriched
                 if raw_slot:
                     archived_slots.add(raw_slot)
                     if not raw_cid:
                         archived_slot_only.add(raw_slot)
-    return archived_cids, archived_slots, archived_slot_only
+    return archived_cids, archived_slots, archived_slot_only, archived_cards, parse_errors
 
 
-def _load_shift_cards_map(
+def _load_shift_cards_with_errors(
     shifts_dir: pathlib.Path | None,
     *,
     repo_root: pathlib.Path | str | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Read all valid JSON shift cards across shifts_dir, active/, and <ops_dir>/runs/."""
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """Read shift cards across shifts_dir, active/, retired/, archive/, and runs/.
+
+    Returns ``(cards_by_cid, parse_errors)``.
+    """
     cards_by_cid: dict[str, dict[str, Any]] = {}
     search_dirs: list[pathlib.Path] = []
     seen_dirs: set[pathlib.Path] = set()
     candidates: list[pathlib.Path | None] = [shifts_dir]
     if repo_root is not None and str(repo_root).strip():
         candidates.append(pathlib.Path(repo_root) / ".ops" / "shifts")
+    if shifts_dir is None and (repo_root is None or not str(repo_root).strip()):
+        cwd = pathlib.Path.cwd()
+        candidates.append(cwd / ".ops" / "shifts")
+        common_root = _resolve_git_common_repo_root(cwd)
+        if common_root is not None:
+            candidates.append(common_root / ".ops" / "shifts")
     for cand in candidates:
         if cand is None:
             continue
@@ -150,7 +251,13 @@ def _load_shift_cards_map(
             seen_dirs.add(resolved_dir)
             search_dirs.append(cand)
 
-    archived_cids, archived_slots, archived_slot_only = _collect_archived_shift_keys(search_dirs)
+    (
+        archived_cids,
+        archived_slots,
+        archived_slot_only,
+        archived_cards,
+        parse_errors,
+    ) = _collect_archived_shift_keys(search_dirs)
 
     primary_paths: list[pathlib.Path] = []
     pcp_paths: list[pathlib.Path] = []
@@ -188,8 +295,9 @@ def _load_shift_cards_map(
         if resolved_cp in seen_files:
             continue
         seen_files.add(resolved_cp)
-        card = _read_json_dict_bom_safe(cp)
-        if card is None:
+        card, had_err = _read_json_dict_bom_safe_checked(cp)
+        if had_err or card is None:
+            parse_errors += 1
             continue
         raw_cid = str(card.get("conversation_id") or "").strip()
         raw_slot = str(card.get("slot") or "").strip()
@@ -210,8 +318,9 @@ def _load_shift_cards_map(
         if resolved_cp in seen_files:
             continue
         seen_files.add(resolved_cp)
-        card = _read_json_dict_bom_safe(cp)
-        if card is None:
+        card, had_err = _read_json_dict_bom_safe_checked(cp)
+        if had_err or card is None:
+            parse_errors += 1
             continue
         raw_cid = str(card.get("conversation_id") or "").strip()
         raw_slot = str(card.get("slot") or "").strip()
@@ -225,6 +334,21 @@ def _load_shift_cards_map(
             continue
         if raw_cid and raw_cid not in cards_by_cid:
             cards_by_cid[raw_cid] = card
+
+    for arch_cid, arch_card in archived_cards.items():
+        if arch_cid not in cards_by_cid:
+            cards_by_cid[arch_cid] = arch_card
+
+    return cards_by_cid, parse_errors
+
+
+def _load_shift_cards_map(
+    shifts_dir: pathlib.Path | None,
+    *,
+    repo_root: pathlib.Path | str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Read all valid JSON shift cards across shifts_dir, active/, retired/, and <ops_dir>/runs/."""
+    cards_by_cid, _ = _load_shift_cards_with_errors(shifts_dir, repo_root=repo_root)
     return cards_by_cid
 
 
@@ -573,8 +697,17 @@ def cmd_status(args: argparse.Namespace) -> int:
     ob = resolve_org_bus()
     t0 = time.monotonic()
     manifest_paths = ob._normalize_manifest_paths(getattr(args, "manifest", None))
+    is_summary = bool(getattr(args, "summary", False))
     only_active = bool(getattr(args, "only_active", False))
-    include_retired = False if only_active else bool(getattr(args, "include_retired", False) or getattr(args, "all", False))
+    include_retired = (
+        False
+        if only_active
+        else bool(
+            getattr(args, "include_retired", False)
+            or getattr(args, "all", False)
+            or is_summary
+        )
+    )
     max_age_arg = getattr(args, "max_age_hours", 24.0)
     max_age_hours: float | None = None
     if not include_retired:
@@ -605,17 +738,20 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         manifest = {"conversations": []}
     repo_root_arg = str(getattr(args, "repo_root", "") or "").strip()
-    shifts_dir = ob._resolve_shifts_dir_for_manifest(
+    shifts_dir = _resolve_effective_shifts_dir(
         manifest,
-        shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
-        repo_root=repo_root_arg,
+        shifts_dir_arg=str(getattr(args, "shifts_dir", "") or ""),
+        repo_root_arg=repo_root_arg,
+        ob=ob,
     )
     ops_hint: pathlib.Path | None = (
         (pathlib.Path(repo_root_arg) / ".ops")
         if repo_root_arg
         else (shifts_dir.parent if shifts_dir is not None and str(shifts_dir).strip() else None)
     )
-    cards_by_cid = _load_shift_cards_map(shifts_dir, repo_root=repo_root_arg or None)
+    cards_by_cid, parse_errors = _load_shift_cards_with_errors(
+        shifts_dir, repo_root=repo_root_arg or None
+    )
     if not manifest_paths:
         now_dt = datetime.now(timezone.utc)
         entries = [
@@ -763,6 +899,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             rows,
             elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
             ob=ob,
+            parse_errors=parse_errors,
         )
         print(json.dumps(summary, separators=(",", ":")), flush=True)
         _emit_bus_decision_effect(
@@ -794,6 +931,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             detail={"mode": "table", "rows": len(rows)},
         )
         return 0
+    if parse_errors > 0:
+        print(f"WARNING: bus status encountered {parse_errors} parse error(s) reading shift cards", file=sys.stderr)
     print(json.dumps(rows, indent=2), flush=True)
     _emit_bus_decision_effect(
         action="cmd_status",
@@ -814,6 +953,7 @@ def _summarize_status_rows(
     *,
     elapsed_ms: float,
     ob: Any,
+    parse_errors: int = 0,
 ) -> dict[str, Any]:
     """Build the unified --summary payload directly from cmd_status rows."""
     active_n = done_n = failed_n = retired_n = unresolved_n = 0
@@ -821,10 +961,10 @@ def _summarize_status_rows(
     for r in rows:
         lvl = str(r.get("level") or "unknown")
         by_level[lvl] = by_level.get(lvl, 0) + 1
-        if r.get("retired"):
+        st_u = str(r.get("status") or r.get("run_state") or "").strip().upper()
+        if r.get("retired") or st_u in ("RETIRED", "ARCHIVED"):
             retired_n += 1
             continue
-        st_u = str(r.get("status") or r.get("run_state") or "").strip().upper()
         if r.get("has_done") or st_u in ("DONE", "COMPLETED"):
             done_n += 1
         elif st_u.startswith("ERR") or st_u in ("FAILED", "ERROR", "CRASHED", "BLOCKED", "TIMED_OUT"):
@@ -841,6 +981,7 @@ def _summarize_status_rows(
         "failed": failed_n,
         "retired": retired_n,
         "unresolved": unresolved_n,
+        "parse_errors": max(0, int(parse_errors)),
         "by_level": by_level,
         "elapsed_ms": safe_elapsed_ms,
         "control_plane": {

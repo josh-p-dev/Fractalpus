@@ -11,6 +11,11 @@ from pathlib import Path
 
 from fractalpus.commands import CommandSpec
 from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
+from fractalpus.upgrade_cells.consumer_live_convergence_gate import (
+    DEFAULT_CRITICAL_THRESHOLD,
+    DEFAULT_WARN_THRESHOLD,
+    run_consumer_live_convergence_gate,
+)
 from fractalpus.upgrade_cells.downstream_auto_upgrade import (
     format_status_line,
     read_state,
@@ -114,6 +119,22 @@ def cmd_auto_upgrade_run(args: argparse.Namespace) -> int:
         dry_run=bool(args.dry_run),
         quiet=bool(args.quiet),
     )
+    target_version = str(res.get("latest_version") or res.get("installed_version") or "").strip()
+    raw_conv_repos = list(getattr(args, "convergence_repo", None) or [])
+    if target_version and (args.dry_run or raw_conv_repos or res.get("status") not in ("skipped", "error", "failed")):
+        conv_repos = [Path(r).expanduser().resolve() for r in raw_conv_repos] if raw_conv_repos else [repo_root]
+        gate_res = run_consumer_live_convergence_gate(
+            target_version,
+            conv_repos,
+            dry_run=bool(args.dry_run),
+            expected_lockfile_sha256=getattr(args, "expected_lockfile_sha256", None),
+            warn_threshold=float(getattr(args, "warn_threshold", DEFAULT_WARN_THRESHOLD)),
+            critical_threshold=float(getattr(args, "critical_threshold", DEFAULT_CRITICAL_THRESHOLD)),
+        )
+        res["convergence_gate"] = gate_res
+        if not gate_res.get("ok", False):
+            res["status"] = "failed"
+            res["error"] = f"convergence_gate:{gate_res.get('status')}"
     if not args.quiet:
         if args.json:
             print(json.dumps(res, indent=2))
@@ -167,6 +188,10 @@ def register_parser(
     p_run.add_argument("--repo", default=None, help="Target repository directory.")
     p_run.add_argument("--force", action="store_true", default=False, help="Ignore disabled/interval cache guards.")
     p_run.add_argument("--dry-run", action="store_true", default=False, help="Check without applying upgrade or writing state.")
+    p_run.add_argument("--convergence-repo", action="append", default=None, help="Consumer repository path for convergence gate (repeatable).")
+    p_run.add_argument("--expected-lockfile-sha256", default=None, help="Expected lockfile SHA-256 digest for parity gate.")
+    p_run.add_argument("--warn-threshold", type=float, default=DEFAULT_WARN_THRESHOLD, help="Context utilization warning threshold (default: 0.75).")
+    p_run.add_argument("--critical-threshold", type=float, default=DEFAULT_CRITICAL_THRESHOLD, help="Context utilization critical threshold (default: 0.85).")
     p_run.add_argument("--background", action="store_true", default=False, help="Run detached in background.")
     p_run.add_argument("--quiet", action="store_true", default=False, help="Suppress stdout.")
     p_run.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")

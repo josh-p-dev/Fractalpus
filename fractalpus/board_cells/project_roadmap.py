@@ -184,3 +184,19 @@ def cmd_roadmap_export(args: argparse.Namespace) -> int:
     if args.check:
         return 0 if in_sync else 1
     return 0
+
+
+def verify_roadmap_sync_snapshot(
+    source_snapshot: object,
+    synced_snapshot: object,
+    *,
+    expected_digest: str | None = None,
+) -> dict[str, object]:
+    """Read-only delegation helper to verify roadmap sync snapshot parity."""
+    from .project_roadmap_sync_verifier import verify_project_roadmap_sync
+
+    return verify_project_roadmap_sync(
+        source_snapshot,
+        synced_snapshot,
+        expected_digest=expected_digest,
+    ).to_dict()

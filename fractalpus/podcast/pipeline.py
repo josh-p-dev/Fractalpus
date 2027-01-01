@@ -19,6 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.podcast.kokoro_driver import discover_kokoro_runtime
+from fractalpus.podcast.post_render_integrity import (
+    verify_podcast_render_integrity,
+)
 from fractalpus.quality.deliverable_qa_gate import (
     compute_source_sha256,
     load_and_validate_deliverable_qa_receipt,
@@ -2128,6 +2131,26 @@ def render_episode(
         verification["reasons"] = reasons
         verification["ok"] = False
 
+    chapter_specs = [
+        {
+            "segment_id": str(ch.get("id") or f"ch_{idx + 1:02d}"),
+            "filename": str(ch["wav_path"]) if ch.get("wav_path") else None,
+        }
+        for idx, ch in enumerate(manifest.get("chapters", []))
+        if isinstance(ch, Mapping)
+    ]
+    post_render_integrity_report = verify_podcast_render_integrity(
+        chapter_specs,
+        out,
+    )
+    if not post_render_integrity_report.ok:
+        reasons = list(verification.get("reasons") or [])
+        for code in post_render_integrity_report.reason_codes:
+            if code not in reasons:
+                reasons.append(code)
+        verification["reasons"] = reasons
+        verification["ok"] = False
+
     synth_manifest_path = out / "synth_manifest.json"
     if isinstance(manifest, Mapping):
         synth_manifest_path.write_text(
@@ -2251,6 +2274,7 @@ def render_episode(
         "target_tp_dbtp": float(mastering["target_tp_dbtp"]),
         "target_lra_lu": float(mastering["target_lra_lu"]),
         "measured_duration_seconds": round(measured_duration, 3),
+        "post_render_integrity": post_render_integrity_report.to_dict(),
         "manifest": manifest,
         "verification": verification,
     }

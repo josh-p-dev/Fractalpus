@@ -146,3 +146,71 @@ def test_export_preredacted_capture_receipt_blocks_secret_and_skips_write(tmp_pa
         export_preredacted_capture_receipt(report, out_path, fail_closed=True)
 
     assert not out_path.exists()
+
+
+def test_pipeline_render_episode_fails_closed_on_corrupt_chapter_wav(
+    tmp_path: Path,
+) -> None:
+    from fractalpus.podcast.pipeline import render_episode
+
+    script = tmp_path / "episode.md"
+    script.write_text(
+        "## Chapter 1\n\n"
+        "Maya: Hello everyone, welcome to the episode.\n\n"
+        "Leo: Glad to be here to discuss post-render integrity.\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out"
+
+    class _CorruptChapterProvider:
+        provider_id = "stub_corrupt"
+        kind = "local"
+        supports_multispeaker = True
+
+        def probe(self) -> dict[str, object]:
+            return {"available": True, "backend": "stub"}
+
+        def synthesize_cues(
+            self,
+            cues: dict[str, object],
+            out_dir: Path | str,
+            voice_map: dict[str, str],
+            speed: float = 1.0,
+            **kwargs: object,
+        ) -> dict[str, object]:
+            del cues, voice_map, speed, kwargs
+            ch_wav = Path(out_dir) / "ch_01.wav"
+            ch_wav.write_bytes(b"")  # zero-byte corrupt placeholder
+            return {
+                "ok": True,
+                "provider_id": self.provider_id,
+                "provider_kind": self.kind,
+                "chapters": [
+                    {
+                        "id": "ch_01",
+                        "title": "Chapter 1",
+                        "wav_path": str(ch_wav),
+                        "duration_seconds": 0.0,
+                        "segment_count": 2,
+                        "missing_segments": 0,
+                    }
+                ],
+                "missing_segments": 0,
+                "voice_counts": {"af_heart": 1, "am_michael": 1},
+                "actual_duration_seconds": 0.0,
+            }
+
+    receipt = render_episode(
+        script,
+        out_dir,
+        min_minutes=1,
+        tts_provider="stub_corrupt",
+        tts_providers={"stub_corrupt": _CorruptChapterProvider()},
+        deterministic_qa=True,
+    )
+
+    assert receipt["ok"] is False
+    assert receipt["post_render_integrity"]["ok"] is False
+    assert "corrupt_zero_byte_segment" in receipt["post_render_integrity"]["reason_codes"]
+    assert "corrupt_zero_byte_segment" in receipt["verification"]["reasons"]
+    assert receipt["deliverable_qa_receipt_path"] is None

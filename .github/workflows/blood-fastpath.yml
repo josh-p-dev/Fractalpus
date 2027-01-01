@@ -248,10 +248,36 @@ jobs:
   hook-latency-crucible:
     name: Hook Latency Crucible (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      FP_BLOOD_VERSION: "0.0.23"
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            blood_platform: linux-x86_64
+            archive: blood-0.0.23-linux-x86_64.tar.gz
+            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+            blood_bin_rel: blood
+            std_store_rel: std-store
+            exe_ext: ""
+          - os: macos-latest
+            blood_platform: macos-arm64
+            archive: blood-0.0.23-macos-arm64.tar.gz
+            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-macos-arm64.tar.gz
+            sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+            blood_bin_rel: blood
+            std_store_rel: std-store
+            exe_ext: ""
+          - os: windows-latest
+            blood_platform: windows-x86_64
+            archive: blood-0.0.23-windows-x86_64.zip
+            url: https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip
+            sha256: 5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc
+            blood_bin_rel: bin/blood.exe
+            std_store_rel: share/blood/std-store
+            exe_ext: ".exe"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -260,6 +286,81 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Cache Blood v0.0.23 toolchain
+        id: cache-blood-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/blood-toolchain
+          key: blood-tc-v2-${{ matrix.blood_platform }}-${{ matrix.sha256 }}-${{ env.FP_BLOOD_VERSION }}-${{ hashFiles('fractalpus-native/toolchain/BLOOD_VERSION', 'fractalpus-native/toolchain/toolchain.lock.json') }}
+
+      - name: Restore shared Blood build DB
+        id: cache-blood-db
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/blood-db
+          key: ${{ matrix.blood_platform }}-blood-db-${{ hashFiles('fractalpus-native/**/*.blood', 'fractalpus-native/**/package.lock', 'fractalpus-native/blood-lint.json') }}
+          restore-keys: |
+            ${{ matrix.blood_platform }}-blood-db-
+
+      - name: Install and verify pinned Blood v0.0.23 toolchain (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          FP_BLOOD_PLATFORM: ${{ matrix.blood_platform }}
+          FP_BLOOD_TOOLCHAIN_DIR: ${{ runner.temp }}/blood-toolchain
+          FP_BLOOD_ARCHIVE: ${{ matrix.archive }}
+          FP_BLOOD_URL: ${{ matrix.url }}
+          FP_BLOOD_SHA256: ${{ matrix.sha256 }}
+          FP_BLOOD_BIN_REL: ${{ matrix.blood_bin_rel }}
+          FP_BLOOD_STD_STORE_REL: ${{ matrix.std_store_rel }}
+          FP_BLOOD_EXE_EXT: ${{ matrix.exe_ext }}
+          FP_CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
+        run: bash fractalpus-native/ci/verify_toolchain.sh
+
+      - name: Install and verify pinned Blood v0.0.23 toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FP_BLOOD_PLATFORM: ${{ matrix.blood_platform }}
+          FP_BLOOD_TOOLCHAIN_DIR: ${{ runner.temp }}/blood-toolchain
+          FP_BLOOD_ARCHIVE: ${{ matrix.archive }}
+          FP_BLOOD_URL: ${{ matrix.url }}
+          FP_BLOOD_SHA256: ${{ matrix.sha256 }}
+          FP_BLOOD_BIN_REL: ${{ matrix.blood_bin_rel }}
+          FP_BLOOD_STD_STORE_REL: ${{ matrix.std_store_rel }}
+          FP_BLOOD_EXE_EXT: ${{ matrix.exe_ext }}
+          FP_CACHE_TC_HIT: ${{ steps.cache-blood-toolchain.outputs.cache-hit }}
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File fractalpus-native/ci/verify_toolchain.ps1
+
+      - name: Build fractalpus-native binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          BLOOD_DAEMON: "1"
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+          FP_BLOOD_NEG_DB: ${{ runner.temp }}/blood-neg-db
+          FP_UNIFIED_BIN_OUT: ${{ runner.temp }}/fractalpus-native${{ matrix.exe_ext }}
+          FP_SMARTSCRIPTS_BIN_OUT: ${{ runner.temp }}/fractalpus-smartscripts${{ matrix.exe_ext }}
+          FP_CACHE_DB_HIT: ${{ steps.cache-blood-db.outputs.cache-hit }}
+          FP_CACHE_DB_MATCHED_KEY: ${{ steps.cache-blood-db.outputs.cache-matched-key }}
+        run: |
+          bash fractalpus-native/ci/run_blood_ci.sh
+          printf '%s\n' "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+
+      - name: Build fractalpus-native binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+          FP_BLOOD_NEG_DB: ${{ runner.temp }}/blood-neg-db
+          FP_UNIFIED_BIN_OUT: ${{ runner.temp }}/fractalpus-native${{ matrix.exe_ext }}
+          FP_SMARTSCRIPTS_BIN_OUT: ${{ runner.temp }}/fractalpus-smartscripts${{ matrix.exe_ext }}
+          FP_CACHE_DB_HIT: ${{ steps.cache-blood-db.outputs.cache-hit }}
+          FP_CACHE_DB_MATCHED_KEY: ${{ steps.cache-blood-db.outputs.cache-matched-key }}
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File fractalpus-native/ci/run_blood_ci.ps1
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $env:RUNNER_TEMP -Encoding utf8
 
       - name: Run real subprocess hook latency crucible
         shell: bash
@@ -270,3 +371,18 @@ jobs:
             --max-p99-ms 10.0 \
             --max-p50-ms 4.0 \
             --output "${RUNNER_TEMP}/hook_crucible_receipt.json"
+
+      - name: Clean teardown (Unix)
+        if: always() && runner.os != 'Windows'
+        shell: bash
+        env:
+          BLOOD_DAEMON: "1"
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+        run: bash fractalpus-native/ci/teardown.sh
+
+      - name: Clean teardown (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FP_BLOOD_DB_ROOT: ${{ runner.temp }}/blood-db
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File fractalpus-native/ci/teardown.ps1

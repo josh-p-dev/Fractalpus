@@ -243,5 +243,5 @@ def test_ledger_entry_from_dict_rejects_boolean_seq() -> None:
         "entry_hash": eh,
         "merkle_root": leaf,
     }
-    with pytest.raises(ValueError, match="seq must be an integer"):
+    with pytest.raises(TypeError, match="seq must be an integer"):
         LedgerEntry.from_dict(data)

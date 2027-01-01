@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
 from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID, HOSTED_JEV_PRICING_BASIS
 from fractalpus.jev_receipts import ReceiptPrivacyError
 from fractalpus.merkle_provenance import (
+    SLSA_PREDICATE_TYPE,
     ConsistencyProof,
     InclusionProof,
     MerkleProvenanceLedger,
-    SLSA_PREDICATE_TYPE,
     hash_leaf_bytes,
     hash_node_bytes,
     verify_checkpoint_signature,
@@ -242,14 +242,14 @@ def test_offline_verification_performance_500_entries(tmp_path: Path) -> None:
     from fractalpus.merkle_provenance.ledger import (
         GENESIS_HASH,
         LedgerEntry,
+        MerkleFrontier,
         canonical_json_bytes,
         compute_entry_hash,
-        compute_merkle_root,
         hash_leaf,
     )
 
     prev_hash = GENESIS_HASH
-    leaves: list[str] = []
+    frontier = MerkleFrontier()
     lines: list[str] = []
     for seq in range(500):
         core = {
@@ -262,10 +262,8 @@ def test_offline_verification_performance_500_entries(tmp_path: Path) -> None:
         }
         lh = hash_leaf(core)
         eh = compute_entry_hash(prev_hash, lh)
-        leaves.append(lh)
         prev_hash = eh
-        # Final entry gets exact full Merkle root
-        root = compute_merkle_root(leaves) if seq == 499 else lh
+        root = frontier.append(lh)
         entry = LedgerEntry(
             seq=seq,
             timestamp_utc=core["timestamp_utc"],

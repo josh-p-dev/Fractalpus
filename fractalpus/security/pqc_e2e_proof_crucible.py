@@ -51,6 +51,9 @@ from fractalpus.security.pqc_crypto import (
     sign_envelope,
     verify_envelope,
 )
+from fractalpus.security.pqc_key_rotation_verifier import (
+    verify_key_rotation_lifecycle,
+)
 
 CRUCIBLE_SCHEMA_VERSION: Final[str] = "1.0"
 CRUCIBLE_TOOL_NAME: Final[str] = "fractalpus.security.pqc_e2e_proof_crucible"
@@ -496,6 +499,30 @@ def proof_cbom_zero_deprecated_primitives(
     )
 
 
+def proof_pqc_key_rotation_lifecycle(
+    key_v1: KeyPair | None = None,
+    key_v2: KeyPair | None = None,
+    *,
+    alg: str = DEFAULT_CRUCIBLE_ALG,
+    digest_alg: str = DEFAULT_CRUCIBLE_DIGEST_ALG,
+    grace_seconds: float = 3600.0,
+) -> ProofCheckResult:
+    """Proof 6: Live CNSA 2.0 key-rotation grace-window & revocation lifecycle."""
+    outcome = verify_key_rotation_lifecycle(
+        alg=alg,
+        digest_alg=digest_alg,
+        key_v1=key_v1,
+        key_v2=key_v2,
+        grace_seconds=grace_seconds,
+    )
+    return ProofCheckResult(
+        name="pqc_key_rotation_lifecycle",
+        passed=outcome.passed,
+        detail=outcome.detail,
+        metrics=dict(outcome.metrics),
+    )
+
+
 def run_pqc_e2e_proof_crucible(
     *,
     alg: str = DEFAULT_CRUCIBLE_ALG,
@@ -504,8 +531,9 @@ def run_pqc_e2e_proof_crucible(
     cbom_files: Sequence[str | Path] | None = None,
     output_path: Path | str | None = None,
     fail_closed: bool = True,
+    include_key_rotation: bool = False,
 ) -> CrucibleReceipt:
-    """Execute all 5 live CNSA 2.0 proofs and emit an SLH-DSA + SHA-384 signed receipt."""
+    """Execute live CNSA 2.0 proofs and emit an SLH-DSA + SHA-384 signed receipt."""
     active_keypair = keypair if keypair is not None else generate_keypair(alg)
     sample_payload = _canonical_json_bytes(
         {
@@ -526,7 +554,10 @@ def run_pqc_e2e_proof_crucible(
         cbom_files=cbom_files,
     )
 
-    proofs = (p1, p2, p3, p4, p5)
+    proof_list = [p1, p2, p3, p4, p5]
+    if include_key_rotation:
+        proof_list.append(proof_pqc_key_rotation_lifecycle(key_v1=active_keypair, alg=active_keypair.alg))
+    proofs = tuple(proof_list)
     all_passed = all(p.passed for p in proofs)
     merkle_root = compute_sha384_merkle_root([_canonical_json_bytes(p.to_dict()) for p in proofs])
     public_key_b64 = base64.b64encode(active_keypair.public_key).decode("ascii")
@@ -726,6 +757,7 @@ __all__ = [
     "proof_cbom_zero_deprecated_primitives",
     "proof_ed25519_downgrade_rejection",
     "proof_one_bit_tamper_rejection",
+    "proof_pqc_key_rotation_lifecycle",
     "proof_sha384_merkle_and_sums_verification",
     "proof_slh_dsa_roundtrip",
     "run_pqc_e2e_proof_crucible",

@@ -151,3 +151,18 @@ def test_cli_json_output_and_exit_codes(capsys: pytest.CaptureFixture[str]) -> N
     payload_skip = json.loads(capsys.readouterr().out)
     assert payload_skip["status"] == "skipped_stage_b_paused"
     assert payload_skip["stage_b_paused"] is True
+
+
+def test_cross_family_pareto_arena_wiring() -> None:
+    from fractalpus.arena_v2.cross_family_pareto_arena import (
+        CrossFamilyParetoArena,
+        FixedBudgetSpec,
+    )
+
+    budget = FixedBudgetSpec(budget_id="xl1-wiring-budget", task_ids=("t1",), max_tasks=1)
+    arena = CrossFamilyParetoArena(budget)
+    receipt = arena.evaluate_multi_seat_crucible(seat_count=4, mode="synthetic_test", stage_b_paused=True)
+    assert receipt["status"] == "pass"
+    assert receipt["provenance"] == "synthetic_test"
+    assert receipt["seat_count"] == 4
+    assert receipt["isolation"]["all_clean"] is True

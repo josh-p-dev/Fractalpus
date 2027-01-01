@@ -1056,3 +1056,20 @@ class CrossFamilyParetoArena:
                 if dom:
                     violations.append((id_a, id_b))
         return (len(violations) == 0), violations
+
+    def evaluate_multi_seat_crucible(
+        self,
+        *,
+        seat_count: int = 4,
+        mode: str = "synthetic_test",
+        stage_b_paused: bool = True,
+    ) -> dict[str, Any]:
+        """Run the multi-seat isolation & fairness crucible for arena candidates."""
+        from fractalpus.arena_v2.multi_seat_crucible import run_crucible
+
+        result = run_crucible(
+            seat_count=seat_count,
+            mode=mode,
+            stage_b_paused=stage_b_paused,
+        )
+        return result.to_dict()

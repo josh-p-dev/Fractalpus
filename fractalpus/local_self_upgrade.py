@@ -41,7 +41,7 @@ from fractalpus.plugin_recovery import (
     staging_path,
 )
 from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
-    exe_basename_lower as _exe_basename_lower,
+    exe_basename_lower as _exe_basename_lower,  # noqa: F401
 )
 from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
     extract_version_from_proc as _extract_version_from_proc,
@@ -68,10 +68,10 @@ from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
     parse_iso_timestamp_seconds as _parse_iso_timestamp_seconds,
 )
 from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
-    parse_semver_tuple as _parse_semver_tuple,
+    parse_semver_tuple as _parse_semver_tuple,  # noqa: F401
 )
 from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
-    split_cmdline_tokens as _split_cmdline_tokens,
+    split_cmdline_tokens as _split_cmdline_tokens,  # noqa: F401
 )
 from fractalpus.subprocess_utils import (
     build_powershell_command,

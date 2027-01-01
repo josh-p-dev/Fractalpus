@@ -746,6 +746,34 @@ def evaluate_standing_authority(
     )
 
 
+def verify_policy_pack_cnsa20(
+    pack: OrgPolicyPackV1 | Mapping[str, Any],
+    *,
+    trusted_public_keys: Mapping[str, bytes],
+    declared_digest_alg: str | None = None,
+    expected_payload_sha384: str | None = None,
+    reason: str | None = None,
+    require_reason: bool = False,
+    max_ttl_seconds: float | None = None,
+    now_utc: datetime | None = None,
+    pqc_strict: bool = True,
+) -> Any:
+    """Verify an ``OrgPolicyPackV1`` bundle against CNSA 2.0 integrity & expiry rules."""
+    from fractalpus.security.policy_pack_pqc_verifier import verify_policy_pack_pqc
+
+    return verify_policy_pack_pqc(
+        pack,
+        trusted_public_keys=trusted_public_keys,
+        declared_digest_alg=declared_digest_alg,
+        expected_payload_sha384=expected_payload_sha384,
+        reason=reason,
+        require_reason=require_reason,
+        max_ttl_seconds=max_ttl_seconds,
+        now_utc=now_utc,
+        pqc_strict=pqc_strict,
+    )
+
+
 __all__ = [
     "ERR_DEPRECATED_ALG_BLOCKED",
     "ERR_POLICY_EXPIRED",
@@ -777,4 +805,5 @@ __all__ = [
     "validate_hook_command",
     "verify_authority_manifest",
     "verify_policy_pack",
+    "verify_policy_pack_cnsa20",
 ]

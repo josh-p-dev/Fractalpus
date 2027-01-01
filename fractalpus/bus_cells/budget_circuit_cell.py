@@ -168,27 +168,79 @@ def _store_cached_issue(
         return
 
 
+_GH_AUTH_401_RE = re.compile(
+    r"(?:\bhttp\s*401\b|\b401\s+unauthorized\b|\bbad\s+credentials\b|\bauthentication\s+failed\b)",
+    re.IGNORECASE,
+)
+_GH_TRANSIENT_ERR_RE = re.compile(
+    r"(?:tls\s+handshake\s+timeout|i/o\s+timeout|timed\s+out|timeout|"
+    r"connection\s+reset|temporary\s+failure|unexpected\s+eof|\beof\b|"
+    r"ssl|http\s*50[234]\b|bad\s+gateway|service\s+unavailable|gateway\s+timeout)",
+    re.IGNORECASE,
+)
+_GH_AUTH_LOGIN_HINT = "HTTP 401 Unauthorized — run `gh auth login` to refresh GitHub CLI credentials."
+
+
+def _classify_gh_fetch_error(exc: BaseException) -> tuple[str, str | None]:
+    """Classify a ``gh issue view`` error into ``auth_401``, ``transient``, or ``permanent``."""
+    msg = str(exc or "")
+    if _GH_AUTH_401_RE.search(msg):
+        return "auth_401", _GH_AUTH_LOGIN_HINT
+    if isinstance(exc, TimeoutError) or _GH_TRANSIENT_ERR_RE.search(msg):
+        return "transient", None
+    return "permanent", None
+
+
 def _fetch_issue_metadata(
     repo: str,
     issue_num: str,
     *,
     cwd: pathlib.Path | None = None,
     ttl_s: float = _ISSUE_CACHE_TTL_S,
+    max_attempts: int = 3,
+    base_delay_s: float = 0.25,
+    max_delay_s: float = 2.0,
+    sleep_fn: Any = None,
 ) -> dict[str, Any] | None:
     cached = _load_cached_issue(repo, issue_num, cwd=cwd, ttl_s=ttl_s)
     if cached is not None:
         return cached
-    try:
-        raw = gh_board.run_gh([
-            "issue", "view", str(issue_num), "-R", repo,
-            "--json", "number,state,title,body,labels",
-        ])
-        data = json.loads(raw)
-    except (OSError, ValueError, RuntimeError) as exc:
+    attempts = max(1, int(max_attempts))
+    sleeper = time.sleep if sleep_fn is None else sleep_fn
+    last_exc: BaseException | None = None
+    last_hint: str | None = None
+    data: Any = None
+
+    for attempt in range(attempts):
+        try:
+            raw = gh_board.run_gh([
+                "issue", "view", str(issue_num), "-R", repo,
+                "--json", "number,state,title,body,labels",
+            ])
+            data = json.loads(raw)
+            last_exc = None
+            break
+        except (OSError, ValueError, RuntimeError) as exc:
+            last_exc = exc
+            kind, hint = _classify_gh_fetch_error(exc)
+            last_hint = hint
+            if kind == "auth_401":
+                break
+            if kind == "transient" and attempt < attempts - 1:
+                delay = min(float(max_delay_s), float(base_delay_s) * (2**attempt))
+                if delay > 0:
+                    sleeper(delay)
+                continue
+            break
+
+    if last_exc is not None:
+        ctx = f"{repo}#{issue_num}"
+        if last_hint:
+            ctx = f"{ctx} | remediation: {last_hint}"
         record_degraded_organ(
             "gh_issue_living_spec_fetch",
-            exc,
-            context=f"{repo}#{issue_num}",
+            last_exc,
+            context=ctx,
             emit_stderr=False,
         )
         return None

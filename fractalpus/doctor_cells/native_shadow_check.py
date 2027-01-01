@@ -86,6 +86,14 @@ def audit_native_path_shadow(
         first_wrapper_idx is not None
         and any(m["dir_index"] <= first_wrapper_idx for m in native_matches)
     )
+    wrapper_dirs = {
+        (m["dir"].lower() if os.name == "nt" else m["dir"]) for m in wrapper_matches
+    }
+    native_dirs = {
+        (m["dir"].lower() if os.name == "nt" else m["dir"]) for m in native_matches
+    }
+    duplicate_wrappers = list(wrapper_matches) if len(wrapper_dirs) > 1 else []
+    duplicate_natives = list(native_matches) if len(native_dirs) > 1 else []
 
     disguised: list[dict[str, Any]] = []
     eviction_result: dict[str, Any] | None = None
@@ -127,6 +135,8 @@ def audit_native_path_shadow(
         "matches": matches,
         "native_matches": native_matches,
         "wrapper_matches": wrapper_matches,
+        "duplicate_wrappers": duplicate_wrappers,
+        "duplicate_natives": duplicate_natives,
         "stubs": stubs,
         "shadowed": shadowed,
         "min_stub_bytes": min_stub_bytes,
@@ -135,10 +145,37 @@ def audit_native_path_shadow(
     if eviction_result is not None:
         evidence["eviction_result"] = eviction_result
 
-    if stubs or shadowed or disguised_remaining:
+    if stubs or shadowed or disguised_remaining or duplicate_wrappers or duplicate_natives:
         symptoms: list[str] = []
         causes: list[str] = []
         remediations: list[str] = []
+        if duplicate_wrappers:
+            dup_wrapper_paths = ", ".join(m["path"] for m in duplicate_wrappers)
+            symptoms.append(
+                f"Detected {len(duplicate_wrappers)} duplicate fractalpus wrapper binaries on PATH "
+                f"(PATH shadowing): {dup_wrapper_paths}"
+            )
+            causes.append(
+                "Multiple fractalpus/fractalpus.exe executables across different PATH directories "
+                "can shadow the active installation with an older or mismatched version."
+            )
+            remediations.append(
+                "Remove stale duplicate fractalpus binaries or reorder PATH so only the intended "
+                "fractalpus installation precedes others."
+            )
+        if duplicate_natives:
+            dup_native_paths = ", ".join(m["path"] for m in duplicate_natives)
+            symptoms.append(
+                f"Detected {len(duplicate_natives)} duplicate fractalpus-native binaries on PATH "
+                f"(PATH shadowing): {dup_native_paths}"
+            )
+            causes.append(
+                "Multiple fractalpus-native executables across different PATH directories "
+                "can cause version drift or shadow the upgraded native binary."
+            )
+            remediations.append(
+                "Remove stale duplicate fractalpus-native binaries from secondary PATH directories."
+            )
         if stubs:
             stub_paths = ", ".join(m["path"] for m in stubs)
             symptoms.append(

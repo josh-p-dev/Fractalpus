@@ -147,13 +147,22 @@ class CapabilityLedgerEventV2:
         cap = _require_nonblank_str(self.capability_id, "capability_id")
         stg = _require_nonblank_str(self.stage, "stage")
         utc_val = _require_nonblank_str(self.utc, "utc")
+        meta_dict = self.metadata if isinstance(self.metadata, dict) else {"raw": self.metadata}
+        meta_exit_code = meta_dict.get("exit_code")
+        has_exit_int = isinstance(meta_exit_code, int) and not isinstance(meta_exit_code, bool)
         is_ok = bool(self.ok)
+        if has_exit_int and meta_exit_code != 0:
+            is_ok = False
         stg_lower = stg.lower()
         if not is_ok:
             verified_val = False
             effective_val = False
         else:
-            verified_val = bool(self.verified) or stg_lower == "verified"
+            has_verify_evidence = (
+                (has_exit_int and meta_exit_code == 0)
+                or meta_dict.get("live_verified") is True
+            )
+            verified_val = bool(self.verified) or stg_lower == "verified" or has_verify_evidence
             if self.effective is not None:
                 effective_val = bool(self.effective) or verified_val or stg_lower == "effective"
             else:
@@ -167,7 +176,7 @@ class CapabilityLedgerEventV2:
         object.__setattr__(self, "verified", verified_val)
         object.__setattr__(self, "effective", effective_val)
         if not isinstance(self.metadata, dict):
-            object.__setattr__(self, "metadata", {"raw": self.metadata})
+            object.__setattr__(self, "metadata", meta_dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -213,6 +222,7 @@ def append_capability_event(
     utc: str | None = None,
     verified: bool = False,
     effective: bool | None = None,
+    exit_code: int | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> CapabilityLedgerEventV2:
     """Validate and atomically append a ``CapabilityLedgerEventV2`` line.
@@ -225,16 +235,43 @@ def append_capability_event(
     elif isinstance(event, dict):
         validated = CapabilityLedgerEventV2.from_dict(event)
     elif event is None:
+        meta = dict(metadata) if metadata is not None else {}
+        has_exit_int = isinstance(exit_code, int) and not isinstance(exit_code, bool)
+        if exit_code is not None:
+            meta["exit_code"] = exit_code
+        eff_ok = bool(ok)
+        eff_verified = bool(verified)
+        eff_effective = effective
+        eff_stage = stage
+        if has_exit_int and exit_code != 0:
+            eff_ok = False
+            eff_verified = False
+            eff_effective = False
+            if (
+                eff_stage is None
+                or not eff_stage.strip()
+                or eff_stage.strip().lower() in {"verified", "effective"}
+            ):
+                eff_stage = "failed"
+        elif eff_ok and has_exit_int and exit_code == 0:
+            eff_verified = True
+            eff_effective = True
+            if (
+                eff_stage is None
+                or not eff_stage.strip()
+                or eff_stage.strip().lower() in {"executed", "invoked"}
+            ):
+                eff_stage = "verified"
         validated = CapabilityLedgerEventV2(
             capability_id=capability_id if capability_id is not None else "",
-            stage=stage if stage is not None else "",
-            ok=ok,
+            stage=eff_stage if eff_stage is not None else "",
+            ok=eff_ok,
             tokens_saved_est=tokens_saved_est,
             latency_ms=latency_ms,
             utc=utc if utc is not None else _utc_now_iso(),
-            verified=verified,
-            effective=effective,
-            metadata=dict(metadata) if metadata is not None else {},
+            verified=eff_verified,
+            effective=eff_effective,
+            metadata=meta,
         )
     else:
         raise ValueError(f"Unsupported event type: {type(event).__name__}")

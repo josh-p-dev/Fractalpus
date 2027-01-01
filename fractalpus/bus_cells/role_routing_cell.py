@@ -959,6 +959,45 @@ def route_model_for_role(
                 }
                 propensity = _clamp_propensity(_compute_action_propensity(arm_scores, model))
 
+    dp_cur = _LAST_DISPATCH_POLICY if isinstance(_LAST_DISPATCH_POLICY, dict) else {}
+    ctx_bind = ctx_dict.get("pre_dispatch_binding") if isinstance(ctx_dict.get("pre_dispatch_binding"), dict) else None
+    dp_bind = dp_cur.get("pre_dispatch_binding") if isinstance(dp_cur.get("pre_dispatch_binding"), dict) else None
+    eff_bind = ctx_bind if ctx_bind is not None else dp_bind
+    ctx_sr = ctx_dict.get("selection_receipt") if isinstance(ctx_dict.get("selection_receipt"), dict) else None
+    dp_sr = dp_cur.get("selection_receipt") if isinstance(dp_cur.get("selection_receipt"), dict) else None
+    eff_sr_src = ctx_sr if ctx_sr is not None else dp_sr
+
+    bind_arm = eff_bind.get("routing_arm") if isinstance(eff_bind, dict) else None
+    bind_arm_oid = bind_arm.get("overlay_id") if isinstance(bind_arm, dict) else ""
+    raw_overlay_candidates = (
+        ctx_dict.get("overlay_id"),
+        eff_bind.get("overlay_id") if isinstance(eff_bind, dict) else "",
+        bind_arm_oid,
+        eff_sr_src.get("overlay_id") if isinstance(eff_sr_src, dict) else "",
+        dp_cur.get("overlay_id"),
+        eff_bind.get("role_id") if isinstance(eff_bind, dict) else "",
+    )
+    explicit_overlay_id = next(
+        (str(val).strip() for val in raw_overlay_candidates if isinstance(val, str) and val.strip()),
+        "",
+    )
+    eff_overlay_id = ""
+    if explicit_overlay_id:
+        sr_seed = dict(eff_sr_src) if isinstance(eff_sr_src, dict) else {}
+        if not str(sr_seed.get("overlay_id") or "").strip():
+            sr_seed["overlay_id"] = explicit_overlay_id
+        try:
+            from fractalpus.bus.launch_cells.context_binding import propagate_overlay_id
+
+            eff_overlay_id = propagate_overlay_id(
+                pre_dispatch_binding=dict(eff_bind) if isinstance(eff_bind, dict) else None,
+                selection_receipt=sr_seed,
+                role=norm_role,
+                is_coordinator=norm_lvl in ("l0", "l1", "l2"),
+            )
+        except Exception:
+            eff_overlay_id = explicit_overlay_id
+
     selection_receipt: dict[str, Any] = {
         "schema_version": "1.0",
         "level": norm_lvl,
@@ -966,7 +1005,7 @@ def route_model_for_role(
         "model": model,
         "gear": eff_gear,
         "propensity": _clamp_propensity(propensity),
-        "overlay_id": "",
+        "overlay_id": eff_overlay_id,
         "feature_hash": feature_hash,
         "feature_vector_schema": "1.0" if rfv_dict is not None else "",
         "engine": "native" if engine == "native" else "python",
@@ -991,6 +1030,8 @@ def route_model_for_role(
         "feature_vector": rfv_dict,
         "selection_receipt": selection_receipt,
     }
+    if eff_overlay_id:
+        _LAST_DISPATCH_POLICY["overlay_id"] = eff_overlay_id
 
     return model
 

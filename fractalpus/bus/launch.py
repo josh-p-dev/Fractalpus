@@ -119,6 +119,7 @@ from fractalpus.bus.launch_cells.constants import (
 )
 from fractalpus.bus.launch_cells.context_binding import (
     _bind_pre_dispatch_context as _bind_pre_dispatch_context,
+    propagate_overlay_id as propagate_overlay_id,
 )
 from fractalpus.bus.launch_cells.dispatch import _dispatch_lane as _dispatch_lane
 from fractalpus.bus.launch_cells.dispatch import (
@@ -424,6 +425,50 @@ def _record_bus_state_event_safe(
         return None
 
 
+def _propagate_result_overlay_id(result: dict[str, Any], args: Any) -> dict[str, Any]:
+    """Propagate an explicit non-empty ``overlay_id`` across launch result containers."""
+    pre_bind = result.get("pre_dispatch_binding") if isinstance(result.get("pre_dispatch_binding"), dict) else None
+    sel_rcpt = result.get("selection_receipt") if isinstance(result.get("selection_receipt"), dict) else None
+    pcp_card = result.get("pcp_card") if isinstance(result.get("pcp_card"), dict) else None
+    bind_arm = pre_bind.get("routing_arm") if isinstance(pre_bind, dict) else None
+    bind_arm_oid = bind_arm.get("overlay_id") if isinstance(bind_arm, dict) else ""
+    card_bind = pcp_card.get("pre_dispatch_binding") if isinstance(pcp_card, dict) else None
+    card_bind_oid = card_bind.get("overlay_id") if isinstance(card_bind, dict) else ""
+    candidates = (
+        result.get("overlay_id"),
+        pre_bind.get("overlay_id") if isinstance(pre_bind, dict) else "",
+        bind_arm_oid,
+        sel_rcpt.get("overlay_id") if isinstance(sel_rcpt, dict) else "",
+        pcp_card.get("overlay_id") if isinstance(pcp_card, dict) else "",
+        card_bind_oid,
+        pre_bind.get("role_id") if isinstance(pre_bind, dict) else "",
+    )
+    if not any(isinstance(val, str) and val.strip() for val in candidates):
+        return result
+    role_val = str(
+        getattr(args, "role", "")
+        or (sel_rcpt.get("role") if isinstance(sel_rcpt, dict) else "")
+        or (pcp_card.get("role") if isinstance(pcp_card, dict) else "")
+        or ""
+    ).strip()
+    level_val = str(
+        getattr(args, "level", "")
+        or (sel_rcpt.get("level") if isinstance(sel_rcpt, dict) else "")
+        or (pcp_card.get("level") if isinstance(pcp_card, dict) else "")
+        or ""
+    ).strip().lower()
+    updated = dict(result)
+    resolved = propagate_overlay_id(
+        pre_dispatch_binding=pre_bind,
+        pcp_card=pcp_card,
+        selection_receipt=sel_rcpt,
+        role=role_val,
+        is_coordinator=level_val in ("l0", "l1", "l2"),
+    )
+    updated["overlay_id"] = resolved
+    return updated
+
+
 def cmd_launch(
     args,
     *,
@@ -441,8 +486,10 @@ def cmd_launch(
         payload={"dry_run": bool(getattr(args, "dry_run", False))},
         ops_dir=getattr(args, "ops_dir", None),
     )
-    if isinstance(result, dict) and event_id is not None:
-        result = {**result, "state_store_event_id": event_id}
+    if isinstance(result, dict):
+        result = _propagate_result_overlay_id(result, args)
+        if event_id is not None:
+            result = {**result, "state_store_event_id": event_id}
     return result
 
 
@@ -463,8 +510,10 @@ def cmd_launch_one(
         payload={"dry_run": bool(getattr(args, "dry_run", False))},
         ops_dir=getattr(args, "ops_dir", None),
     )
-    if isinstance(result, dict) and event_id is not None:
-        result = {**result, "state_store_event_id": event_id}
+    if isinstance(result, dict):
+        result = _propagate_result_overlay_id(result, args)
+        if event_id is not None:
+            result = {**result, "state_store_event_id": event_id}
     return result
 
 
@@ -498,6 +547,7 @@ __all__ = [
     "cmd_launch",
     "cmd_launch_one",
     "enrich_lane_with_ghost_hands_context",
+    "propagate_overlay_id",
     "register_launch_commands",
     "synthesize_and_attach_handoff_from_cid",
 ]

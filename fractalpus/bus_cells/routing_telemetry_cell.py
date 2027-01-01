@@ -153,6 +153,57 @@ def _resolve_live_peer_sniper_enabled(
     return False
 
 
+def _resolve_explicit_receipt_overlay_id(
+    *,
+    overlay_id: str,
+    dispatch_policy: Mapping[str, Any] | None,
+    role: str,
+) -> str:
+    """Resolve non-empty overlay_id from explicit inputs only (never invent a fake ID)."""
+    def _clean(val: Any) -> str:
+        return val.strip() if isinstance(val, str) else ""
+
+    dp_bind: dict[str, Any] | None = None
+    dp_sr: dict[str, Any] | None = None
+    dp_direct = ""
+    if isinstance(dispatch_policy, Mapping):
+        raw_bind = dispatch_policy.get("pre_dispatch_binding")
+        if isinstance(raw_bind, Mapping):
+            dp_bind = dict(raw_bind)
+        raw_sr = dispatch_policy.get("selection_receipt")
+        if isinstance(raw_sr, Mapping):
+            dp_sr = dict(raw_sr)
+        dp_direct = _clean(dispatch_policy.get("overlay_id"))
+
+    bind_arm = dp_bind.get("routing_arm") if isinstance(dp_bind, dict) else None
+    bind_arm_oid = _clean(bind_arm.get("overlay_id")) if isinstance(bind_arm, Mapping) else ""
+    explicit_oid = (
+        _clean(overlay_id)
+        or (_clean(dp_bind.get("overlay_id")) if isinstance(dp_bind, dict) else "")
+        or bind_arm_oid
+        or (_clean(dp_sr.get("overlay_id")) if isinstance(dp_sr, dict) else "")
+        or dp_direct
+        or (_clean(dp_bind.get("role_id")) if isinstance(dp_bind, dict) else "")
+    )
+    if not explicit_oid:
+        return ""
+    sr_copy = dict(dp_sr) if isinstance(dp_sr, dict) else {}
+    if _clean(overlay_id):
+        sr_copy["overlay_id"] = _clean(overlay_id)
+    elif dp_direct and not _clean(sr_copy.get("overlay_id")):
+        sr_copy["overlay_id"] = dp_direct
+    try:
+        from fractalpus.bus.launch_cells.context_binding import propagate_overlay_id
+
+        return propagate_overlay_id(
+            pre_dispatch_binding=dp_bind,
+            selection_receipt=sr_copy,
+            role=role,
+        )
+    except Exception:
+        return explicit_oid
+
+
 def _emit_launch_routing_receipt(
     *,
     ops_dir: pathlib.Path | None,
@@ -171,6 +222,7 @@ def _emit_launch_routing_receipt(
     candidates: list[dict[str, Any]] | None = None,
     dispatch_policy: Mapping[str, Any] | None = None,
     peer_sniper_enabled: bool | None = None,
+    overlay_id: str = "",
 ) -> dict[str, Any] | None:
     """Fail-open emit RoutingDecisionReceiptV1 to <ops_dir>/routing_ledger.jsonl."""
     receipt_cls = _ob_attr("RoutingDecisionReceiptV1", _FALLBACK_ROUTING_DECISION_RECEIPT_V1)
@@ -184,6 +236,11 @@ def _emit_launch_routing_receipt(
         eff_policy_mode = _resolve_live_policy_mode(policy_mode, dispatch_policy, live_cfg)
         eff_peer_sniper = _resolve_live_peer_sniper_enabled(
             peer_sniper_enabled, dispatch_policy, live_cfg
+        )
+        eff_overlay_id = _resolve_explicit_receipt_overlay_id(
+            overlay_id=overlay_id,
+            dispatch_policy=dispatch_policy,
+            role=role,
         )
         eff_jev_signals = dict(jev_signals or {})
         eff_gear = ""
@@ -205,6 +262,21 @@ def _emit_launch_routing_receipt(
             eff_gear = str(active_gear).strip().lower()
         if not eff_gear:
             eff_gear = "unknown"
+        input_features: dict[str, Any] = {
+            "slot": str(slot or ""),
+            "level": str(level or ""),
+            "role": str(role or ""),
+            "tags": [str(t) for t in tags if str(t).strip()],
+        }
+        selected: dict[str, Any] = {
+            "model": str(model or ""),
+            "level": str(level or ""),
+            "role": str(role or ""),
+            "external_peer_sniper": bool(eff_peer_sniper),
+        }
+        if eff_overlay_id:
+            input_features["overlay_id"] = eff_overlay_id
+            selected["overlay_id"] = eff_overlay_id
         receipt = receipt_cls(
             schema_version="1.0",
             receipt_id=f"rdr-{uuid.uuid4().hex[:16]}",
@@ -212,21 +284,11 @@ def _emit_launch_routing_receipt(
             policy_mode=eff_policy_mode,
             conversation_id=str(conversation_id or ""),
             budget_reservation_id=str(budget_reservation_id or ""),
-            input_features={
-                "slot": str(slot or ""),
-                "level": str(level or ""),
-                "role": str(role or ""),
-                "tags": [str(t) for t in tags if str(t).strip()],
-            },
+            input_features=input_features,
             active_gear=eff_gear,
             jev_signals=eff_jev_signals,
             candidates=list(candidates or []),
-            selected={
-                "model": str(model or ""),
-                "level": str(level or ""),
-                "role": str(role or ""),
-                "external_peer_sniper": bool(eff_peer_sniper),
-            },
+            selected=selected,
             reason_codes=list(reason_codes or ["route_model_for_role"]),
             peer_sniper_enabled=bool(eff_peer_sniper),
         )

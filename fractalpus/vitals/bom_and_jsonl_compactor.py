@@ -423,6 +423,7 @@ def run_bom_and_jsonl_compaction(
     for rel in (
         ".ops/specialization/overlays.jsonl",
         ".ops/specialization/squads.jsonl",
+        ".ops/squads.jsonl",
     ):
         target = root / rel
         if target.is_file():

@@ -33,6 +33,8 @@ except ImportError:  # pragma: no cover - fail-open if fast_ticks unavailable
     fast_disk_worktree_check = None  # type: ignore[assignment]
 
 DEFAULT_MIN_AGE_SECONDS: float = 1800.0
+DEFAULT_SCAN_DEADLINE_SECONDS: float = 4.0
+DEFAULT_PER_GIT_TIMEOUT_SECONDS: float = 3.0
 _RETIRED_SHIFT_STATUSES: frozenset[str] = frozenset(
     {"retired", "archived", "completed", "closed", "done"}
 )
@@ -499,6 +501,7 @@ class DiskWorktreeWatchdog:
             min_age_seconds, "min_age_seconds"
         )
         self.shifts_dir = Path(shifts_dir).expanduser() if shifts_dir is not None else None
+        self._dirty_status_cache: dict[tuple[str, int, int], str] = {}
 
     def _run_git(
         self,
@@ -567,26 +570,58 @@ class DiskWorktreeWatchdog:
             status=status,
         )
 
-    def _classify_worktree_dirty(self, wt_path: Path) -> str:
+    def _dirty_cache_key(self, wt_path: Path) -> tuple[str, int, int] | None:
+        try:
+            dir_mtime_ns = wt_path.stat().st_mtime_ns
+        except OSError:
+            return None
+        try:
+            git_mtime_ns = (wt_path / ".git").stat().st_mtime_ns
+        except OSError:
+            git_mtime_ns = -1
+        return (_normalize_path(wt_path), dir_mtime_ns, git_mtime_ns)
+
+    def _classify_worktree_dirty(
+        self,
+        wt_path: Path,
+        *,
+        timeout: float = 30.0,
+        use_cache: bool = False,
+    ) -> str:
         if not wt_path.exists():
             return "clean"
-        proc = self._run_git(["status", "--porcelain"], cwd=wt_path)
+        cache_key = self._dirty_cache_key(wt_path) if use_cache else None
+        if cache_key is not None and cache_key in self._dirty_status_cache:
+            return self._dirty_status_cache[cache_key]
+        proc = self._run_git(["status", "--porcelain"], cwd=wt_path, timeout=timeout)
         if proc.returncode != 0:
             # Fail closed: if git status fails, treat worktree as dirty so it is not removed.
             return "dirty"
-        return _classify_worktree_status(proc.stdout)
+        status = _classify_worktree_status(proc.stdout)
+        if cache_key is not None:
+            self._dirty_status_cache[cache_key] = status
+        return status
 
     def _is_worktree_dirty(self, wt_path: Path) -> bool:
         return self._classify_worktree_dirty(wt_path) == "dirty"
 
-    def _is_commit_merged(self, head: str, base_ref: str) -> bool:
+    def _is_commit_merged(
+        self,
+        head: str,
+        base_ref: str,
+        *,
+        timeout: float = 30.0,
+    ) -> bool:
         if not head:
             return False
-        proc = self._run_git(["merge-base", "--is-ancestor", head, base_ref])
+        proc = self._run_git(
+            ["merge-base", "--is-ancestor", head, base_ref],
+            timeout=timeout,
+        )
         return proc.returncode == 0
 
-    def _resolve_ref(self, ref: str) -> str:
-        proc = self._run_git(["rev-parse", "--verify", ref])
+    def _resolve_ref(self, ref: str, *, timeout: float = 30.0) -> str:
+        proc = self._run_git(["rev-parse", "--verify", ref], timeout=timeout)
         if proc.returncode != 0:
             return ""
         return proc.stdout.strip()
@@ -609,7 +644,7 @@ class DiskWorktreeWatchdog:
         self,
         *,
         base_ref: str = "HEAD",
-        scan_deadline_seconds: float | None = None,
+        scan_deadline_seconds: float | None = DEFAULT_SCAN_DEADLINE_SECONDS,
     ) -> list[WorktreeRecord]:
         """Parse ``git worktree list --porcelain`` and classify each worktree.
 
@@ -619,7 +654,18 @@ class DiskWorktreeWatchdog:
         so large worktree directories never trigger 30s tick timeouts or 60s
         lease-eviction storms.
         """
-        proc = self._run_git(["worktree", "list", "--porcelain"])
+        deadline = (
+            time.monotonic() + max(0.0, float(scan_deadline_seconds))
+            if scan_deadline_seconds is not None
+            else None
+        )
+
+        def _budget_timeout() -> float:
+            if deadline is None:
+                return 30.0
+            return min(DEFAULT_PER_GIT_TIMEOUT_SECONDS, max(0.1, deadline - time.monotonic()))
+
+        proc = self._run_git(["worktree", "list", "--porcelain"], timeout=_budget_timeout())
         if proc.returncode != 0:
             return []
 
@@ -669,13 +715,8 @@ class DiskWorktreeWatchdog:
             shift_retired_paths = set()
             shift_retired_branches = set()
         all_active_paths = self.active_worktree_paths | shift_active_paths
-        base_head = self._resolve_ref(base_ref)
+        base_head = self._resolve_ref(base_ref, timeout=_budget_timeout())
         now_ts = time.time()
-        deadline = (
-            time.monotonic() + max(0.0, float(scan_deadline_seconds))
-            if scan_deadline_seconds is not None
-            else None
-        )
         merged_cache: dict[str, bool] = {}
 
         records: list[WorktreeRecord] = []
@@ -730,7 +771,11 @@ class DiskWorktreeWatchdog:
                 # stalling past the repo tick timeout and triggering eviction storms.
                 protected_reason = "scan_budget_deferred"
             else:
-                dirty_state = self._classify_worktree_dirty(wt_path)
+                dirty_state = self._classify_worktree_dirty(
+                    wt_path,
+                    timeout=_budget_timeout(),
+                    use_cache=True,
+                )
                 is_dirty = dirty_state == "dirty"
                 ephemeral_only_dirty = dirty_state == "ephemeral_only"
                 if is_dirty:
@@ -739,7 +784,11 @@ class DiskWorktreeWatchdog:
                     if head in merged_cache:
                         is_merged = merged_cache[head]
                     else:
-                        is_merged = self._is_commit_merged(head, base_ref)
+                        is_merged = self._is_commit_merged(
+                            head,
+                            base_ref,
+                            timeout=_budget_timeout(),
+                        )
                         if head:
                             merged_cache[head] = is_merged
                     if not is_merged:
@@ -807,7 +856,7 @@ class DiskWorktreeWatchdog:
         *,
         dry_run: bool = False,
         base_ref: str = "HEAD",
-        scan_deadline_seconds: float | None = None,
+        scan_deadline_seconds: float | None = DEFAULT_SCAN_DEADLINE_SECONDS,
     ) -> WatchdogSweepReceipt:
         """Reclaim clean, already-merged stale worktrees via ``git worktree remove``."""
         disk = self.check_disk_headroom()
@@ -1196,6 +1245,8 @@ class DiskWorktreeWatchdog:
 
 __all__ = [
     "DEFAULT_MIN_AGE_SECONDS",
+    "DEFAULT_PER_GIT_TIMEOUT_SECONDS",
+    "DEFAULT_SCAN_DEADLINE_SECONDS",
     "DiskHeadroomSnapshot",
     "DiskWorktreeWatchdog",
     "PruneReceipt",

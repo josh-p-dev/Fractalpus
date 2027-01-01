@@ -1176,6 +1176,130 @@ def _compact_pending_notices(
     }
 
 
+_STORE_INDEX_FILENAMES: frozenset[str] = frozenset(
+    {
+        "capability_index.json",
+        "pending_pre_invocation_notices.json",
+        "index.json",
+    }
+)
+_SKILL_META_FILENAMES: frozenset[str] = frozenset(
+    {
+        "active.json",
+        "health.json",
+        "manifest.json",
+        "receipt.json",
+        "receipts.json",
+    }
+)
+
+
+def _is_protected_cap_filename(name: str) -> bool:
+    """Return True for store-level index/notice files or per-skill metadata files."""
+    return name in _STORE_INDEX_FILENAMES or name in _SKILL_META_FILENAMES
+
+
+def _enforce_max_total_files(
+    store_path: Path,
+    *,
+    max_total_files: int,
+    referenced_skill_ids: set[str],
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Deterministically prune oldest non-protected files until total files <= max_total_files."""
+    all_files: list[Path] = []
+    for root, dirs, files in os.walk(store_path):
+        root_path = Path(root)
+        dirs[:] = sorted(d for d in dirs if not (root_path / d).is_symlink())
+        for fname in sorted(files):
+            fpath = root_path / fname
+            if not fpath.is_symlink():
+                all_files.append(fpath)
+
+    files_before = len(all_files)
+    if files_before <= max_total_files:
+        return {
+            "files_before_cap": files_before,
+            "files_after_cap": files_before,
+            "cap_removed_count": 0,
+            "max_total_files": max_total_files,
+            "cap_removed_files": [],
+        }
+
+    protected_dirs: set[Path] = set()
+    newest_version_files: set[Path] = set()
+    try:
+        entries = list(store_path.iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if entry.name in _SKIP_DIR_NAMES or entry.name.startswith("."):
+            protected_dirs.add(entry)
+            continue
+        active_data, _ = _read_json_dict_checked(entry / "active.json")
+        manifest_data, _ = _load_primary_manifest_checked(entry)
+        if (
+            _is_pinned(manifest_data)
+            or _is_pinned(active_data)
+            or _is_active_entry(active_data)
+            or entry.name in referenced_skill_ids
+        ):
+            protected_dirs.add(entry)
+            continue
+        version_map: dict[int, list[Path]] = {}
+        try:
+            children = list(entry.iterdir())
+        except OSError:
+            children = []
+        for child in children:
+            if not child.is_file():
+                continue
+            m = _VERSION_MANIFEST_RE.match(child.name) or _VERSION_SCRIPT_RE.match(child.name)
+            if m:
+                ver = int(m.group(1))
+                version_map.setdefault(ver, []).append(child)
+        if version_map:
+            newest_ver = max(version_map)
+            newest_version_files.update(version_map[newest_ver])
+
+    evictable: list[tuple[int, str, Path]] = []
+    for fpath in all_files:
+        if _is_protected_cap_filename(fpath.name):
+            continue
+        if fpath in newest_version_files:
+            continue
+        if any(parent in protected_dirs for parent in fpath.parents):
+            continue
+        try:
+            mtime_ns = fpath.stat().st_mtime_ns
+        except OSError:
+            continue
+        evictable.append((mtime_ns, fpath.as_posix(), fpath))
+
+    evictable.sort(key=lambda item: (item[0], item[1]))
+    need_to_remove = files_before - max_total_files
+    removed_files: list[str] = []
+    for _mtime_ns, _posix, fpath in evictable:
+        if len(removed_files) >= need_to_remove:
+            break
+        if not dry_run:
+            try:
+                fpath.unlink()
+            except OSError:
+                continue
+        removed_files.append(str(fpath))
+
+    return {
+        "files_before_cap": files_before,
+        "files_after_cap": files_before - len(removed_files),
+        "cap_removed_count": len(removed_files),
+        "max_total_files": max_total_files,
+        "cap_removed_files": removed_files,
+    }
+
+
 def run_store_gc(
     store_dir: str | Path = ".ops/smartscripts",
     *,
@@ -1187,6 +1311,7 @@ def run_store_gc(
     retain_versions: int = 3,
     retain_notices: int = 200,
     retain_acked_ids: int = 500,
+    max_total_files: int | None = 199,
 ) -> dict[str, Any]:
     """Garbage-collect noise/stale SmartScript dirs and repair missing manifest seals."""
     t0 = time.perf_counter()
@@ -1393,6 +1518,21 @@ def run_store_gc(
         dry_run=dry_run,
     )
 
+    cap_report: dict[str, Any] = {
+        "files_before_cap": 0,
+        "files_after_cap": 0,
+        "cap_removed_count": 0,
+        "max_total_files": max_total_files,
+        "cap_removed_files": [],
+    }
+    if allow_eviction and max_total_files is not None and max_total_files >= 0:
+        cap_report = _enforce_max_total_files(
+            store_path,
+            max_total_files=int(max_total_files),
+            referenced_skill_ids=referenced_skill_ids,
+            dry_run=dry_run,
+        )
+
     index_stale = isinstance(index_data, Mapping) and index_data.get("stale") is True
     changed = bool(
         noise_removed
@@ -1400,6 +1540,7 @@ def run_store_gc(
         or hashes_repaired
         or versions_pruned
         or health_reconciled
+        or cap_report["cap_removed_count"]
         or index_stale
     )
     if rebuild_index and not dry_run and (changed or not index_path.is_file() or index_err is not None):
@@ -1430,6 +1571,10 @@ def run_store_gc(
         "kept_versions": kept_versions,
         "health_reconciled": health_reconciled,
         "notices_compacted": notices_compacted,
+        "files_before_cap": cap_report["files_before_cap"],
+        "files_after_cap": cap_report["files_after_cap"],
+        "cap_removed_count": cap_report["cap_removed_count"],
+        "max_total_files": cap_report["max_total_files"],
         "tampered": tampered,
         "skipped_non_skill": skipped_non_skill,
         "index_rebuilt": index_rebuilt,

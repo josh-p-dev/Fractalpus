@@ -272,7 +272,7 @@ def _collect_module_specs(
 
 
 def _load_custom_module(file_path: pathlib.Path, target_dir: pathlib.Path) -> tuple[str, Any]:
-    dir_hash = hashlib.sha1(str(target_dir).encode("utf-8")).hexdigest()[:10]
+    dir_hash = hashlib.sha384(str(target_dir).encode("utf-8")).hexdigest()[:10]
     module_name = f"_fractalpus_bus_cell_{dir_hash}_{file_path.stem}"
     existing = sys.modules.get(module_name)
     if existing is not None:

@@ -1114,3 +1114,19 @@ def create_shared_grounding_cache(
         cold_baseline_latency_ms=cold_baseline_latency_ms,
         cold_baseline_cost_usd=cold_baseline_cost_usd,
     )
+
+
+def create_dxgi_dirty_delta_pipeline(
+    *,
+    tile_index: DirtyTileIndex | None = None,
+    tile_size: int = 64,
+    channels: int = 4,
+) -> Any:
+    """Create a WGC/DXGI dirty-tile delta pipeline backed by ``DirtyTileIndex``."""
+    from fractalpus.world_fabric.dxgi_dirty_delta_pipeline import DxgiDirtyDeltaPipeline
+
+    return DxgiDirtyDeltaPipeline(
+        tile_index=tile_index,
+        tile_size=tile_size,
+        channels=channels,
+    )

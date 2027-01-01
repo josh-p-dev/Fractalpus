@@ -1,7 +1,7 @@
 """SmartScript v2.1 signed-bundle builder and fail-closed verifier.
 
-Pure Python 3.10+ stdlib only. Ed25519 signing/verification is supported when
-``cryptography`` is installed and fails closed when unavailable.
+Pure Python 3.10+ stdlib only. Includes a pure-Python integer-arithmetic
+RFC 8032 Ed25519 verifier fallback with zero ``cryptography`` dependency.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,11 +31,151 @@ MANIFEST_FILENAME = "manifest.json"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
+# ============================================================================
+# Pure-Python RFC 8032 Ed25519 Verifier (Zero External Dependencies)
+# ============================================================================
+_ED25519_P = 2**255 - 19
+_ED25519_L = 2**252 + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_I = pow(2, (_ED25519_P - 1) // 4, _ED25519_P)
+
+
+def _ed25519_recover_x(y: int, sign: int) -> int | None:
+    if y >= _ED25519_P:
+        return None
+    y2 = (y * y) % _ED25519_P
+    u = (y2 - 1) % _ED25519_P
+    v = (_ED25519_D * y2 + 1) % _ED25519_P
+    x2 = (u * pow(v, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+    if x2 == 0:
+        return 0 if sign == 0 else None
+    x = pow(x2, (_ED25519_P + 3) // 8, _ED25519_P)
+    if (x * x - x2) % _ED25519_P != 0:
+        x = (x * _ED25519_I) % _ED25519_P
+    if (x * x - x2) % _ED25519_P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _ED25519_P - x
+    return x
+
+
+def _ed25519_point_add(
+    p1: tuple[int, int, int, int],
+    p2: tuple[int, int, int, int],
+) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED25519_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED25519_P
+    c = (2 * _ED25519_D * t1 * t2) % _ED25519_P
+    d = (2 * z1 * z2) % _ED25519_P
+    e = (b - a) % _ED25519_P
+    f = (d - c) % _ED25519_P
+    g = (d + c) % _ED25519_P
+    h = (b + a) % _ED25519_P
+    return (
+        (e * f) % _ED25519_P,
+        (g * h) % _ED25519_P,
+        (f * g) % _ED25519_P,
+        (e * h) % _ED25519_P,
+    )
+
+
+def _ed25519_scalar_mult(
+    point: tuple[int, int, int, int],
+    scalar: int,
+) -> tuple[int, int, int, int]:
+    result = (0, 1, 1, 0)
+    addend = point
+    k = scalar
+    while k > 0:
+        if k & 1:
+            result = _ed25519_point_add(result, addend)
+        addend = _ed25519_point_add(addend, addend)
+        k >>= 1
+    return result
+
+
+def _ed25519_encode_point(point: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = point
+    zi = pow(z, _ED25519_P - 2, _ED25519_P)
+    ax = (x * zi) % _ED25519_P
+    ay = (y * zi) % _ED25519_P
+    encoded = bytearray(ay.to_bytes(32, "little"))
+    if ax & 1:
+        encoded[31] |= 0x80
+    return bytes(encoded)
+
+
+def _ed25519_decode_point(raw: bytes) -> tuple[int, int, int, int] | None:
+    if len(raw) != 32:
+        return None
+    y_int = int.from_bytes(raw, "little")
+    sign = (y_int >> 255) & 1
+    y = y_int & ((1 << 255) - 1)
+    if y >= _ED25519_P:
+        return None
+    x = _ed25519_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % _ED25519_P)
+
+
+_ED25519_GY = (4 * pow(5, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_GX = _ed25519_recover_x(_ED25519_GY, 0)
+assert _ED25519_GX is not None
+_ED25519_BASE = (
+    _ED25519_GX,
+    _ED25519_GY,
+    1,
+    (_ED25519_GX * _ED25519_GY) % _ED25519_P,
+)
+
+
+def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
+    """Verify an RFC 8032 Ed25519 signature using pure-Python integer arithmetic.
+
+    Uses ``hmac.compare_digest`` for the final encoded-point comparison.
+    Zero external dependencies (works when ``cryptography`` is absent/blocked).
+    """
+    if not isinstance(public_key, (bytes, bytearray)) or len(public_key) != 32:
+        return False
+    if not isinstance(signature, (bytes, bytearray)) or len(signature) != 64:
+        return False
+    pub = bytes(public_key)
+    sig = bytes(signature)
+    a_point = _ed25519_decode_point(pub)
+    if a_point is None:
+        return False
+    r_bytes = sig[:32]
+    r_point = _ed25519_decode_point(r_bytes)
+    if r_point is None:
+        return False
+    s_int = int.from_bytes(sig[32:], "little")
+    if s_int >= _ED25519_L:
+        return False
+    k_hash = hashlib.sha512(r_bytes + pub + bytes(message)).digest()
+    k_int = int.from_bytes(k_hash, "little") % _ED25519_L
+    lhs = _ed25519_scalar_mult(_ED25519_BASE, s_int)
+    rhs = _ed25519_point_add(r_point, _ed25519_scalar_mult(a_point, k_int))
+    return hmac.compare_digest(_ed25519_encode_point(lhs), _ed25519_encode_point(rhs))
+
+
+# Crypto-agile verifier registry (Ed25519 is legacy/transitional; upcoming PQC
+# algorithms such as FIPS 204 ML-DSA-87 and FIPS 205 SLH-DSA plug in here
+# without rewriting verify_signed_bundle_v21).
+VERIFY_ALGORITHMS: dict[str, Any] = {
+    SIGNATURE_ALG_ED25519: ed25519_verify,
+}
+
+
 __all__ = [
     "MANIFEST_FILENAME",
     "SCHEMA_VERSION_V21",
+    "VERIFY_ALGORITHMS",
     "SignedBundleV21Report",
     "build_signed_bundle_v21",
+    "ed25519_verify",
     "verify_signed_bundle_v21",
 ]
 
@@ -313,6 +454,7 @@ def verify_signed_bundle_v21(
     public_key: bytes | str | None = None,
     bundle_dir: Path | str | None = None,
     signer: str | None = None,
+    now_epoch: float | None = None,
 ) -> SignedBundleV21Report:
     """Verify a ``smartscript.v2.1`` signed bundle with fail-closed semantics."""
     manifest, effective_dir, load_err = _load_bundle_input(bundle, bundle_dir)
@@ -335,6 +477,37 @@ def verify_signed_bundle_v21(
             signature_alg=sig_alg,
             signer=effective_signer,
         )
+
+    # 1b. Fail-closed key/bundle expiry timestamp check when declared.
+    meta_for_expiry = manifest.get("metadata") if isinstance(manifest.get("metadata"), Mapping) else {}
+    raw_expiry = (
+        manifest.get("expires_at_epoch")
+        or manifest.get("key_expires_at")
+        or meta_for_expiry.get("expires_at_epoch")
+        or meta_for_expiry.get("key_expires_at")
+    )
+    if raw_expiry is not None:
+        try:
+            expiry_epoch = float(raw_expiry)
+        except (TypeError, ValueError):
+            return _block_report(
+                "invalid_expiry_timestamp",
+                f"Invalid key expiry timestamp: {raw_expiry!r}",
+                schema_version=schema_version,
+                manifest_digest=manifest_digest,
+                signature_alg=sig_alg,
+                signer=effective_signer,
+            )
+        check_now = float(time.time() if now_epoch is None else now_epoch)
+        if check_now >= expiry_epoch:
+            return _block_report(
+                "key_expired",
+                f"Signing key or bundle expired at epoch {expiry_epoch} (now={check_now})",
+                schema_version=schema_version,
+                manifest_digest=manifest_digest,
+                signature_alg=sig_alg,
+                signer=effective_signer,
+            )
 
     if not isinstance(raw_file_digests, Mapping):
         return _block_report(

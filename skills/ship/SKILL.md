@@ -1,6 +1,6 @@
 ---
 name: ship
-description: Emergent end-to-end delivery accelerator that adapts verification depth to the diff semantic risk profile via emergent_interview and ask_question, then drives verify -> peer-review -> PR -> green CI -> stream-merge -> optional micro-release with strict Honesty Ladder receipts.
+description: Emergent end-to-end delivery accelerator that adapts verification depth to the. Diff semantic risk profile via emergent_interview and ask_question, then drives verify -> peer-review -> PR -> green CI -> stream-merge -> optional micro-release with strict Honesty Ladder receipts. (Fractalpus)
 disable-slash-command: true
 ---
 

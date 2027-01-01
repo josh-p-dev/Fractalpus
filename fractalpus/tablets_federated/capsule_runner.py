@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import hashlib
 import json
 import operator
 import shutil
@@ -134,6 +135,9 @@ class CapsuleTransplantReceipt:
     verifier_outcomes: tuple[VerifierProbeOutcome, ...]
     hydrated_topologies: tuple[str, ...]
     provenance: str
+    applied: bool = False
+    reason: str = ""
+    shadow_replay_passed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this transplant receipt to a JSON-compatible dictionary."""
@@ -154,6 +158,9 @@ class CapsuleTransplantReceipt:
             "verifier_outcomes": [v.to_dict() for v in self.verifier_outcomes],
             "hydrated_topologies": list(self.hydrated_topologies),
             "provenance": self.provenance,
+            "applied": bool(self.applied),
+            "reason": self.reason,
+            "shadow_replay_passed": bool(self.shadow_replay_passed),
         }
 
 
@@ -1051,113 +1058,15 @@ class GeniusCapsuleRunner:
             topologies.append(spec.to_squad_topology())
         return topologies
 
-    def run_transplant(
+    def _execute_in_workspace(
         self,
-        capsule: GeniusCapsuleV1 | Mapping[str, Any] | str | Path,
-        workspace_dir: str | Path,
+        parsed: GeniusCapsuleV1,
+        workspace_path: Path,
         *,
-        trust_policy: TabletTrustPolicy,
-        keyring: TabletKeyring | None = None,
-        action_registry: Mapping[str, Callable[..., Any]] | None = None,
-        verifier_registry: Mapping[str, Callable[[Path, Mapping[str, Any]], bool]] | None = None,
-        repo_root: str | Path | None = None,
-        provenance: str = "live_execution",
-        now_utc: str | None = None,
-    ) -> CapsuleTransplantReceipt:
-        """Verify, hydrate, execute portals, and verify outcomes in *workspace_dir*."""
-        canonical_prov = _validate_provenance(provenance)
-        t0 = time.perf_counter()
-
-        # 1. Parse capsule.
-        try:
-            parsed = self.load_capsule(capsule)
-        except (TabletSchemaError, ValueError, TypeError, KeyError) as exc:
-            latency_ms = _elapsed_ms(t0)
-            reason = f"malformed_capsule:{exc}"
-            if repo_root is not None:
-                _emit_transplant_telemetry(
-                    repo_root,
-                    capsule_id="",
-                    domain_pack="",
-                    status="REJECTED",
-                    transplant_score=0.0,
-                    latency_ms=latency_ms,
-                    provenance=canonical_prov,
-                    verification_reason=reason,
-                    portals_executed=0,
-                    portals_passed=0,
-                    verifiers_passed=0,
-                    verifiers_total=0,
-                )
-            return CapsuleTransplantReceipt(
-                capsule_id="",
-                domain_pack="",
-                status="REJECTED",
-                verified=False,
-                verification_reason=reason,
-                portals_executed=0,
-                portals_passed=0,
-                verifiers_passed=0,
-                verifiers_total=0,
-                transplant_score=0.0,
-                total_cost_usd=0.0,
-                latency_ms=latency_ms,
-                portal_outcomes=(),
-                verifier_outcomes=(),
-                hydrated_topologies=(),
-                provenance=canonical_prov,
-            )
-
-        # 2. Fail-closed verification.
-        vr = verify_genius_capsule(
-            parsed,
-            trust_policy,
-            keyring=keyring,
-            now_utc=now_utc,
-        )
-        if not vr.valid:
-            latency_ms = _elapsed_ms(t0)
-            if repo_root is not None:
-                _emit_transplant_telemetry(
-                    repo_root,
-                    capsule_id=parsed.capsule_id,
-                    domain_pack=parsed.domain_pack,
-                    status="REJECTED",
-                    transplant_score=0.0,
-                    latency_ms=latency_ms,
-                    provenance=canonical_prov,
-                    verification_reason=vr.reason,
-                    portals_executed=0,
-                    portals_passed=0,
-                    verifiers_passed=0,
-                    verifiers_total=0,
-                )
-            return CapsuleTransplantReceipt(
-                capsule_id=parsed.capsule_id,
-                domain_pack=parsed.domain_pack,
-                status="REJECTED",
-                verified=False,
-                verification_reason=vr.reason,
-                portals_executed=0,
-                portals_passed=0,
-                verifiers_passed=0,
-                verifiers_total=0,
-                transplant_score=0.0,
-                total_cost_usd=0.0,
-                latency_ms=latency_ms,
-                portal_outcomes=(),
-                verifier_outcomes=(),
-                hydrated_topologies=(),
-                provenance=canonical_prov,
-            )
-
-        # 3. Prepare workspace and hydrate squad topologies.
-        workspace_path = Path(workspace_dir).resolve()
-        workspace_path.mkdir(parents=True, exist_ok=True)
-        topologies = self.hydrate_squad_topologies(parsed)
-        hydrated_topologies = tuple(t.topology_id for t in topologies)
-
-        # 4. Execute executable portals via HybridDagExecutor.
+        action_registry: Mapping[str, Callable[..., Any]] | None,
+        verifier_registry: Mapping[str, Callable[[Path, Mapping[str, Any]], bool]] | None,
+    ) -> tuple[list[PortalRunOutcome], list[VerifierProbeOutcome], str, float, int, int, int, int]:
+        """Execute portals and verifiers (with counterfactual probes) inside *workspace_path*."""
         builtin_actions = _build_workspace_actions(workspace_path)
         caller_actions = dict(action_registry or {})
         portal_outcomes: list[PortalRunOutcome] = []
@@ -1223,7 +1132,6 @@ class GeniusCapsuleRunner:
                     )
                 )
 
-        # 5. Evaluate verifiers and optional counterfactual mutant probes.
         v_registry = dict(verifier_registry or {})
         verifier_outcomes: list[VerifierProbeOutcome] = []
         for raw_verifier in parsed.verifiers:
@@ -1258,7 +1166,6 @@ class GeniusCapsuleRunner:
                 )
             )
 
-        # 6. Aggregate receipt metrics and status.
         portals_executed = len(portal_outcomes)
         portals_passed = sum(
             1 for o in portal_outcomes if o.status in _PASSING_PORTAL_STATUSES
@@ -1266,15 +1173,9 @@ class GeniusCapsuleRunner:
         verifiers_total = len(verifier_outcomes)
         verifiers_passed = sum(1 for o in verifier_outcomes if o.passed)
 
-        verification_reason = vr.reason
-        if portals_executed == 0:
+        if portals_executed == 0 or verifiers_total == 0:
             transplant_score = 0.0
             status = "FAIL"
-            verification_reason = "empty_executable_portals"
-        elif verifiers_total == 0:
-            transplant_score = 0.0
-            status = "FAIL"
-            verification_reason = "empty_verifiers"
         else:
             transplant_score = 0.5 * (portals_passed / portals_executed) + 0.5 * (
                 verifiers_passed / verifiers_total
@@ -1282,12 +1183,320 @@ class GeniusCapsuleRunner:
             status = (
                 "PASS"
                 if (
-                    vr.valid
-                    and portals_passed == portals_executed
+                    portals_passed == portals_executed
                     and verifiers_passed == verifiers_total
                 )
                 else "FAIL"
             )
+        return (
+            portal_outcomes,
+            verifier_outcomes,
+            status,
+            transplant_score,
+            portals_executed,
+            portals_passed,
+            verifiers_passed,
+            verifiers_total,
+        )
+
+    def run_transplant(
+        self,
+        capsule: GeniusCapsuleV1 | Mapping[str, Any] | str | Path,
+        workspace_dir: str | Path,
+        *,
+        trust_policy: TabletTrustPolicy,
+        keyring: TabletKeyring | None = None,
+        action_registry: Mapping[str, Callable[..., Any]] | None = None,
+        verifier_registry: Mapping[str, Callable[[Path, Mapping[str, Any]], bool]] | None = None,
+        repo_root: str | Path | None = None,
+        provenance: str = "live_execution",
+        now_utc: str | None = None,
+        consent: bool = False,
+        expected_sha256: str | None = None,
+    ) -> CapsuleTransplantReceipt:
+        """Verify, shadow-replay, hydrate, execute portals, and verify outcomes in *workspace_dir*."""
+        canonical_prov = _validate_provenance(provenance)
+        t0 = time.perf_counter()
+
+        # 0. Explicit consent gate STRICTLY BEFORE parsing or touching workspace_dir.
+        if consent is not True:
+            latency_ms = _elapsed_ms(t0)
+            reason = "consent_required"
+            if repo_root is not None:
+                _emit_transplant_telemetry(
+                    repo_root,
+                    capsule_id="",
+                    domain_pack="",
+                    status="REJECTED",
+                    transplant_score=0.0,
+                    latency_ms=latency_ms,
+                    provenance=canonical_prov,
+                    verification_reason=reason,
+                    portals_executed=0,
+                    portals_passed=0,
+                    verifiers_passed=0,
+                    verifiers_total=0,
+                )
+            return CapsuleTransplantReceipt(
+                capsule_id="",
+                domain_pack="",
+                status="REJECTED",
+                verified=False,
+                verification_reason=reason,
+                portals_executed=0,
+                portals_passed=0,
+                verifiers_passed=0,
+                verifiers_total=0,
+                transplant_score=0.0,
+                total_cost_usd=0.0,
+                latency_ms=latency_ms,
+                portal_outcomes=(),
+                verifier_outcomes=(),
+                hydrated_topologies=(),
+                provenance=canonical_prov,
+                applied=False,
+                reason=reason,
+                shadow_replay_passed=False,
+            )
+
+        # 1. Parse capsule.
+        try:
+            parsed = self.load_capsule(capsule)
+        except (TabletSchemaError, ValueError, TypeError, KeyError) as exc:
+            latency_ms = _elapsed_ms(t0)
+            reason = f"malformed_capsule:{exc}"
+            if repo_root is not None:
+                _emit_transplant_telemetry(
+                    repo_root,
+                    capsule_id="",
+                    domain_pack="",
+                    status="REJECTED",
+                    transplant_score=0.0,
+                    latency_ms=latency_ms,
+                    provenance=canonical_prov,
+                    verification_reason=reason,
+                    portals_executed=0,
+                    portals_passed=0,
+                    verifiers_passed=0,
+                    verifiers_total=0,
+                )
+            return CapsuleTransplantReceipt(
+                capsule_id="",
+                domain_pack="",
+                status="REJECTED",
+                verified=False,
+                verification_reason=reason,
+                portals_executed=0,
+                portals_passed=0,
+                verifiers_passed=0,
+                verifiers_total=0,
+                transplant_score=0.0,
+                total_cost_usd=0.0,
+                latency_ms=latency_ms,
+                portal_outcomes=(),
+                verifier_outcomes=(),
+                hydrated_topologies=(),
+                provenance=canonical_prov,
+                applied=False,
+                reason=reason,
+                shadow_replay_passed=False,
+            )
+
+        # 1b. Optional caller-pinned SHA-256 digest check.
+        if expected_sha256 is not None:
+            normalized_expected = str(expected_sha256).strip().lower().removeprefix("sha256:")
+            actual_sha256 = hashlib.sha256(parsed.canonical_bytes()).hexdigest().lower()
+            capsule_id_hex = (
+                parsed.capsule_id[len("sha256:") :].lower()
+                if parsed.capsule_id.startswith("sha256:")
+                else parsed.capsule_id.lower()
+            )
+            if normalized_expected not in {actual_sha256, capsule_id_hex}:
+                latency_ms = _elapsed_ms(t0)
+                reason = "digest_mismatch"
+                if repo_root is not None:
+                    _emit_transplant_telemetry(
+                        repo_root,
+                        capsule_id=parsed.capsule_id,
+                        domain_pack=parsed.domain_pack,
+                        status="REJECTED",
+                        transplant_score=0.0,
+                        latency_ms=latency_ms,
+                        provenance=canonical_prov,
+                        verification_reason=reason,
+                        portals_executed=0,
+                        portals_passed=0,
+                        verifiers_passed=0,
+                        verifiers_total=0,
+                    )
+                return CapsuleTransplantReceipt(
+                    capsule_id=parsed.capsule_id,
+                    domain_pack=parsed.domain_pack,
+                    status="REJECTED",
+                    verified=False,
+                    verification_reason=reason,
+                    portals_executed=0,
+                    portals_passed=0,
+                    verifiers_passed=0,
+                    verifiers_total=0,
+                    transplant_score=0.0,
+                    total_cost_usd=0.0,
+                    latency_ms=latency_ms,
+                    portal_outcomes=(),
+                    verifier_outcomes=(),
+                    hydrated_topologies=(),
+                    provenance=canonical_prov,
+                    applied=False,
+                    reason=reason,
+                    shadow_replay_passed=False,
+                )
+
+        # 2. Fail-closed verification.
+        vr = verify_genius_capsule(
+            parsed,
+            trust_policy,
+            keyring=keyring,
+            now_utc=now_utc,
+        )
+        if not vr.valid:
+            latency_ms = _elapsed_ms(t0)
+            if repo_root is not None:
+                _emit_transplant_telemetry(
+                    repo_root,
+                    capsule_id=parsed.capsule_id,
+                    domain_pack=parsed.domain_pack,
+                    status="REJECTED",
+                    transplant_score=0.0,
+                    latency_ms=latency_ms,
+                    provenance=canonical_prov,
+                    verification_reason=vr.reason,
+                    portals_executed=0,
+                    portals_passed=0,
+                    verifiers_passed=0,
+                    verifiers_total=0,
+                )
+            return CapsuleTransplantReceipt(
+                capsule_id=parsed.capsule_id,
+                domain_pack=parsed.domain_pack,
+                status="REJECTED",
+                verified=False,
+                verification_reason=vr.reason,
+                portals_executed=0,
+                portals_passed=0,
+                verifiers_passed=0,
+                verifiers_total=0,
+                transplant_score=0.0,
+                total_cost_usd=0.0,
+                latency_ms=latency_ms,
+                portal_outcomes=(),
+                verifier_outcomes=(),
+                hydrated_topologies=(),
+                provenance=canonical_prov,
+                applied=False,
+                reason=vr.reason,
+                shadow_replay_passed=False,
+            )
+
+        # 3. Hydrate squad topologies.
+        workspace_path = Path(workspace_dir).resolve()
+        topologies = self.hydrate_squad_topologies(parsed)
+        hydrated_topologies = tuple(t.topology_id for t in topologies)
+
+        # 4. Dry-run / shadow replay in an isolated temporary workspace first.
+        with tempfile.TemporaryDirectory(prefix="capsule_shadow_") as shadow_tmp:
+            shadow_ws = Path(shadow_tmp) / "ws"
+            if workspace_path.is_dir():
+                shutil.copytree(workspace_path, shadow_ws, symlinks=False)
+            else:
+                shadow_ws.mkdir(parents=True, exist_ok=True)
+
+            (
+                shadow_portals,
+                shadow_verifiers,
+                shadow_status,
+                shadow_score,
+                shadow_portals_executed,
+                shadow_portals_passed,
+                shadow_verifiers_passed,
+                shadow_verifiers_total,
+            ) = self._execute_in_workspace(
+                parsed,
+                shadow_ws,
+                action_registry=action_registry,
+                verifier_registry=verifier_registry,
+            )
+
+        if shadow_status != "PASS":
+            if shadow_portals_executed == 0:
+                verification_reason = "empty_executable_portals"
+            elif shadow_verifiers_total == 0:
+                verification_reason = "empty_verifiers"
+            else:
+                verification_reason = "shadow_replay_failed"
+            total_cost_usd = sum(o.cost_usd for o in shadow_portals)
+            total_latency_ms = _elapsed_ms(t0)
+            if repo_root is not None:
+                _emit_transplant_telemetry(
+                    repo_root,
+                    capsule_id=parsed.capsule_id,
+                    domain_pack=parsed.domain_pack,
+                    status="FAIL",
+                    transplant_score=shadow_score,
+                    latency_ms=total_latency_ms,
+                    provenance=canonical_prov,
+                    verification_reason=verification_reason,
+                    portals_executed=shadow_portals_executed,
+                    portals_passed=shadow_portals_passed,
+                    verifiers_passed=shadow_verifiers_passed,
+                    verifiers_total=shadow_verifiers_total,
+                )
+            return CapsuleTransplantReceipt(
+                capsule_id=parsed.capsule_id,
+                domain_pack=parsed.domain_pack,
+                status="FAIL",
+                verified=True,
+                verification_reason=verification_reason,
+                portals_executed=shadow_portals_executed,
+                portals_passed=shadow_portals_passed,
+                verifiers_passed=shadow_verifiers_passed,
+                verifiers_total=shadow_verifiers_total,
+                transplant_score=shadow_score,
+                total_cost_usd=total_cost_usd,
+                latency_ms=total_latency_ms,
+                portal_outcomes=tuple(shadow_portals),
+                verifier_outcomes=tuple(shadow_verifiers),
+                hydrated_topologies=hydrated_topologies,
+                provenance=canonical_prov,
+                applied=False,
+                reason=verification_reason,
+                shadow_replay_passed=False,
+            )
+
+        # 5. Shadow replay succeeded — apply cleanly to target workspace_dir.
+        workspace_path.mkdir(parents=True, exist_ok=True)
+        (
+            portal_outcomes,
+            verifier_outcomes,
+            status,
+            transplant_score,
+            portals_executed,
+            portals_passed,
+            verifiers_passed,
+            verifiers_total,
+        ) = self._execute_in_workspace(
+            parsed,
+            workspace_path,
+            action_registry=action_registry,
+            verifier_registry=verifier_registry,
+        )
+
+        # 6. Aggregate receipt metrics and status.
+        verification_reason = vr.reason
+        if portals_executed == 0:
+            verification_reason = "empty_executable_portals"
+        elif verifiers_total == 0:
+            verification_reason = "empty_verifiers"
+        applied = status == "PASS"
         total_cost_usd = sum(o.cost_usd for o in portal_outcomes)
         total_latency_ms = _elapsed_ms(t0)
 
@@ -1324,6 +1533,9 @@ class GeniusCapsuleRunner:
             verifier_outcomes=tuple(verifier_outcomes),
             hydrated_topologies=hydrated_topologies,
             provenance=canonical_prov,
+            applied=applied,
+            reason="ok" if applied else verification_reason,
+            shadow_replay_passed=True,
         )
 
 
@@ -1338,6 +1550,8 @@ def transplant_and_verify(
     repo_root: str | Path | None = None,
     provenance: str = "live_execution",
     now_utc: str | None = None,
+    consent: bool = False,
+    expected_sha256: str | None = None,
 ) -> CapsuleTransplantReceipt:
     """Convenience wrapper running :meth:`GeniusCapsuleRunner.run_transplant`."""
     return GeniusCapsuleRunner().run_transplant(
@@ -1350,4 +1564,6 @@ def transplant_and_verify(
         repo_root=repo_root,
         provenance=provenance,
         now_utc=now_utc,
+        consent=consent,
+        expected_sha256=expected_sha256,
     )

@@ -517,3 +517,57 @@ class DepotRegistry:
 
     def list_packs(self) -> list[DepotPackEntry]:
         return list(self._entries)
+
+    def resolve_uri(
+        self,
+        uri: str,
+        *,
+        lockfile_path: str | Path | None = None,
+        sources: tuple[Any, ...] | list[Any] | None = None,
+        repo_root: str | Path | None = None,
+        require_pinned: bool = True,
+        update_lockfile: bool = True,
+    ) -> Any:
+        """Resolve ``depot://library/<pack>@<ver>`` with optional SHA-256 ``depot.lock.json`` verification."""
+        from fractalpus.depot.lockfile_resolver import (
+            FederatedSource,
+            default_federated_sources,
+            parse_depot_uri,
+            resolve_depot_uri,
+        )
+
+        namespace, name, version = parse_depot_uri(uri)
+        registry_ref = f"depot/{namespace}/{name}@{version}"
+
+        def _fetcher(src: FederatedSource, target_uri: str) -> tuple[bytes, str] | None:
+            del target_uri
+            if src.source_type == "registry":
+                try:
+                    entry = self.resolve(registry_ref)
+                except PackNotFoundError:
+                    return None
+                return self.load_payload(entry), src.name
+            if src.source_type == "local_ops":
+                local_dir = Path(src.location)
+                for candidate in (
+                    local_dir / namespace / f"{name}@{version}.json",
+                    local_dir / f"{name}@{version}.json",
+                    local_dir / namespace / name / f"{version}.json",
+                ):
+                    if candidate.is_file():
+                        return candidate.read_bytes(), src.name
+            return None
+
+        active_sources = list(sources) if sources is not None else [
+            FederatedSource(name=self.manifest.name or "registry", source_type="registry", location=self.manifest.source),
+            *default_federated_sources(repo_root),
+        ]
+        return resolve_depot_uri(
+            uri,
+            lockfile_path=lockfile_path,
+            sources=active_sources,
+            repo_root=repo_root,
+            fetcher=_fetcher,
+            require_pinned=require_pinned,
+            update_lockfile=update_lockfile,
+        )

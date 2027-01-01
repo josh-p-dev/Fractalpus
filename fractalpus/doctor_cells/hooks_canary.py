@@ -15,6 +15,10 @@ from pathlib import Path
 from typing import Any
 
 from ._common import _load_disk_cache, _make_check, _read_json, _save_disk_cache
+from .hook_canary_latency_probe import (
+    DEFAULT_LATENCY_BUDGET_MS,
+    probe_hook_canary_latency,
+)
 
 _HOOK_SCRIPT_RE = re.compile(r"hooks[\\/]+([A-Za-z0-9_.-]+\.py)")
 _HOOK_HELPER_MARKER_RE = re.compile(
@@ -735,8 +739,74 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
     )
 
 
+def _check_hooks_latency_probe(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "hooks.latency_probe"
+    hooks_file = repo_root / "hooks.json"
+    if not hooks_file.is_file():
+        return _make_check(cid, severity="WARNING", status="ok", symptom="No hooks.json present.")
+
+    data, err = _read_json(hooks_file)
+    if err or not isinstance(data, dict):
+        return _make_check(
+            cid,
+            severity="WARNING",
+            status="error",
+            symptom=f"hooks.json cannot be parsed for latency probe ({err}).",
+            root_cause="Malformed hooks.json.",
+            remediation="Fix JSON syntax in hooks.json.",
+        )
+
+    raw_budget = ctx.get("hook_latency_budget_ms")
+    budget_ms = (
+        float(raw_budget)
+        if isinstance(raw_budget, (int, float)) and not isinstance(raw_budget, bool) and float(raw_budget) > 0
+        else DEFAULT_LATENCY_BUDGET_MS
+    )
+    raw_timeout = ctx.get("hook_canary_timeout")
+    timeout_s = (
+        float(raw_timeout)
+        if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and float(raw_timeout) > 0
+        else None
+    )
+    report = probe_hook_canary_latency(
+        data,
+        budget_ms=budget_ms,
+        timeout_s=timeout_s,
+        cwd=repo_root,
+    )
+    if report.ok:
+        return _make_check(
+            cid,
+            severity="WARNING",
+            status="ok",
+            symptom=(
+                f"Hook canary latency healthy "
+                f"(p50={report.p50_ms:.1f}ms, p95={report.p95_ms:.1f}ms, "
+                f"max={report.max_ms:.1f}ms, budget={report.budget_ms:.1f}ms)."
+            ),
+            evidence=report.to_dict(),
+        )
+    return _make_check(
+        cid,
+        severity="WARNING",
+        status="warning",
+        symptom=(
+            f"Hook canary latency probe issue "
+            f"(broken={len(report.broken_hooks)}, "
+            f"budget_exceeded={report.latency_budget_exceeded}, "
+            f"p95={report.p95_ms:.1f}ms, budget={report.budget_ms:.1f}ms)."
+        ),
+        root_cause=(
+            "One or more registered hooks failed execution, timed out, or exceeded the latency budget."
+        ),
+        evidence=report.to_dict(),
+        remediation="; ".join(report.remediation_commands) if report.remediation_commands else "",
+    )
+
+
 CELL_CHECKS = {
     "hooks.registration": _check_hooks_registration,
     "hooks.hash_runtime": _check_hooks_hash_runtime,
     "hooks.stripped_path_canary": _check_hooks_stripped_path_canary,
+    "hooks.latency_probe": _check_hooks_latency_probe,
 }

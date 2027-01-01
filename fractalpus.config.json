@@ -142,7 +142,6 @@
     "max_subagents_per_l3": null,
     "l2_direct_edit_soft_limit": 0,
     "l2_enforce_mode": "strict",
-    "sniper_max_files": null,
     "auto_pin_levels": ["l0"]
   },
   "adaptive_topology": {

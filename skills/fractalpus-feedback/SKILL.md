@@ -1,6 +1,6 @@
 ---
 name: fractalpus-feedback
-description: Run an adaptive project-context feedback interview, gather read-only evidence via the downstream-feedback SmartScript, redact sensitive data locally, and save a reviewable draft under .ops/feedback/.
+description: Run an adaptive project-context feedback interview. Gather read-only evidence via the downstream-feedback SmartScript, redact sensitive data locally, and save a reviewable draft under .ops/feedback/. (Fractalpus)
 disable-slash-command: true
 ---
 

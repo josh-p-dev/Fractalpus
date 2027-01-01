@@ -1,6 +1,6 @@
 ---
 name: shatter
-description: Autonomic-first AST-disjoint wave shattering over fractalpus.bus.shatter and wave_compiler. PreInvocation and bus launch shatter automatically; [shatter](slashCommand;shatter) is an optional power-user override.
+description: Autonomic-first AST-disjoint wave shattering over fractalpus.bus.shatter and. Wave_compiler. PreInvocation and bus launch shatter automatically; [shatter](slashCommand;shatter) is an optional power-user override. (Fractalpus)
 autonomic_hooks: ["pre_invocation", "pre_dispatch", "wave_plan"]
 produces: ["ShatterSlicePlanV1"]
 consumes: ["IntentGapBundleV1", "UnhollowPlanV1"]

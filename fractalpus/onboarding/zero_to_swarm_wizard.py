@@ -50,6 +50,7 @@ from fractalpus.onboarding.starter_config import (
 )
 from fractalpus.onboarding.studio_profile_bootstrap import bootstrap_studio_profile
 from fractalpus.onboarding_cells.profile_activation import has_explicit_user_opt_out
+from fractalpus.stack_profiler.detector import profile_repo
 
 API_KEY_ENV_VARS: tuple[str, ...] = (
     "OPENROUTER_API_KEY",
@@ -540,6 +541,14 @@ def run_zero_to_swarm_wizard(
             )
     except (OSError, ValueError, RuntimeError, TypeError, TimeoutError) as exc:
         warnings.append(f"organ discovery warning: {exc}")
+
+    # 2b. Profile repository stacks and merge detected test/lint/build commands into config.
+    try:
+        stack_report = profile_repo(root, emit_ledger=False)
+        stack_overlay = stack_report.to_init_overlay()
+        cfg["stack_profile"] = stack_overlay["stack_profile"]
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        warnings.append(f"stack profiling warning: {exc}")
 
     # 3. Write .ops/fractalpus.json, .ops/.gitignore (if missing), AGENTS.md, and living architecture map.
     written_files: list[str] = []

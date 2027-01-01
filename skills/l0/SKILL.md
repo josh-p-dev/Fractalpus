@@ -1,8 +1,6 @@
 ---
 name: l0
-description: >-
-  Executive Orchestrator (L0) for the strict 4-tier L0 -> L1 -> L2 -> Top-Level
-  Mode A L3 -> Native [swarm](slashCommand;swarm) Atomic Workers & Subagents org.
+description: Executive Orchestrator (L0) for the strict 4-tier L0 -> L1 -> L2 -> Top-Level. Mode A L3 -> Native [swarm](slashCommand;swarm) Atomic Workers & Subagents org. (Fractalpus)
 disable-slash-command: true
 ---
 

@@ -20,6 +20,7 @@ from typing import Any
 
 from fractalpus.commands import CommandSpec
 from fractalpus.commands._shared import get_cli_module
+from fractalpus.smartscripts.text_error_formatter import format_smartscript_failure_text
 
 _DEFAULT_STORE_DIR = ".ops/smartscripts"
 
@@ -1075,6 +1076,7 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
             print(json.dumps({"schema": "fractalpus.ss.v1", "verb": "run", "ok": False, "data": payload, **payload}, indent=2, sort_keys=True, default=str))
         else:
             print(f"run skill_id={skill_id} version=0 success=False{_format_run_error_suffix(payload)}")
+            print(format_smartscript_failure_text(payload), file=sys.stderr)
         return 1
 
     if args.sandbox is not None and "repo_root" not in run_inputs:
@@ -1141,6 +1143,8 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
                 f"run skill_id={skill_id} version=0 source=ops_pack success={ok} "
                 f"dry_run={dry_run}{_format_run_error_suffix(payload)}"
             )
+            if not ok:
+                print(format_smartscript_failure_text(payload), file=sys.stderr)
         return 0 if ok else 1
 
     found = find_bundled_smartscript_pack(skill_id, sandbox=args.sandbox)
@@ -1158,6 +1162,8 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
                 f"success={ok} dry_run={dry_run} latency_ms={float(payload.get('latency_ms', 0.0)):.1f}"
                 f"{_format_run_error_suffix(payload)}"
             )
+            if not ok:
+                print(format_smartscript_failure_text(payload), file=sys.stderr)
         return 0 if ok else 1
 
     runtime = SmartScriptRuntime(store_dir=resolved_store_dir)
@@ -1180,6 +1186,8 @@ def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
             f"latency_ms={receipt.latency_ms:.1f} tokens_used={receipt.tokens_used}"
             f"{_format_run_error_suffix(payload)}"
         )
+        if not ok:
+            print(format_smartscript_failure_text(payload), file=sys.stderr)
     return 0 if ok else 1
 
 

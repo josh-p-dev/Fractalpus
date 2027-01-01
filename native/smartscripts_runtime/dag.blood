@@ -84,3 +84,16 @@ pub fn topo_sort_steps(steps: Vec<StepSpec>) -> Result<Vec<u64>, DagError> needs
 
     .Ok(order)
 }
+
+/// Deterministic adversarial failure-halt check for the S0 DAG cutover contract.
+/// Returns the first dependency ID present in `failed_or_halted`, or `.None` if ready.
+pub fn find_blocking_dep(deps: Vec<str>, failed_or_halted: Vec<str>) -> Option<str> {
+    for dep in deps {
+        for bad in failed_or_halted {
+            if dep == bad {
+                return .Some(dep.clone())
+            }
+        }
+    }
+    .None
+}

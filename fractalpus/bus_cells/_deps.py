@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import sys
+import tempfile
 import threading
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -46,6 +47,32 @@ _DEGRADED_ORGANS_LOCK = threading.Lock()
 _DEGRADED_ORGANS: list[dict[str, Any]] = []
 _DEGRADED_ORGAN_COUNTS: dict[tuple[str, str, str], int] = {}
 _MAX_IN_MEMORY_DEGRADED_ORGANS = 2000
+_PYTEST_DEGRADED_SINK_NAME = "fractalpus_pytest_degraded_organs.jsonl"
+
+
+def _get_pytest_degraded_sink() -> pathlib.Path:
+    """Return the isolated temp JSONL sink used when pytest runs."""
+    return pathlib.Path(tempfile.gettempdir()) / _PYTEST_DEGRADED_SINK_NAME
+
+
+def _is_inside_tempdir(path: pathlib.Path) -> bool:
+    """Return True when ``path`` resolves inside ``tempfile.gettempdir()``."""
+    try:
+        resolved = path.resolve()
+        temp_root = pathlib.Path(tempfile.gettempdir()).resolve()
+        return resolved.is_relative_to(temp_root)
+    except OSError:
+        return False
+
+
+def _is_inside_repo_root(path: pathlib.Path) -> bool:
+    """Return True when ``path`` resolves inside the live repo/plugin root."""
+    try:
+        resolved = path.resolve()
+        repo_root = _REPO_ROOT.resolve()
+        return resolved.is_relative_to(repo_root)
+    except OSError:
+        return False
 
 _LAZY_LOCK = threading.RLock()
 _SIBLING_LOADER_FN: Callable[..., Any] | None = None
@@ -87,23 +114,35 @@ def record_degraded_organ(
             del _DEGRADED_ORGANS[: len(_DEGRADED_ORGANS) - _MAX_IN_MEMORY_DEGRADED_ORGANS]
 
     # Best-effort JSONL append ONLY when target ops_dir already exists (never create stray .ops/).
-    # Under pytest, skip implicit cwd/.ops writes so unit tests do not pollute production telemetry.
-    target_ops: pathlib.Path | None = None
-    if ops_dir is not None:
+    # Under pytest, redirect implicit ops_dir=None and any target inside the live repo root
+    # (outside tempfile.gettempdir()) to an isolated temp sink so unit tests never mutate
+    # production .ops/degraded_organs.jsonl. Explicit tmp_path targets are still honored.
+    jsonl_path: pathlib.Path | None = None
+    in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    if in_pytest:
+        if ops_dir is not None:
+            cand = pathlib.Path(ops_dir)
+            if cand.is_dir():
+                if _is_inside_repo_root(cand) and not _is_inside_tempdir(cand):
+                    jsonl_path = _get_pytest_degraded_sink()
+                else:
+                    jsonl_path = cand / "degraded_organs.jsonl"
+        else:
+            jsonl_path = _get_pytest_degraded_sink()
+    elif ops_dir is not None:
         cand = pathlib.Path(ops_dir)
         if cand.is_dir():
-            target_ops = cand
-    elif not os.environ.get("PYTEST_CURRENT_TEST"):
+            jsonl_path = cand / "degraded_organs.jsonl"
+    else:
         try:
             cwd_ops = pathlib.Path.cwd() / ".ops"
             if cwd_ops.is_dir():
-                target_ops = cwd_ops
+                jsonl_path = cwd_ops / "degraded_organs.jsonl"
         except OSError:
-            target_ops = None
+            jsonl_path = None
 
-    if target_ops is not None:
+    if jsonl_path is not None:
         try:
-            jsonl_path = target_ops / "degraded_organs.jsonl"
             line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
             with jsonl_path.open("a", encoding="utf-8") as fh:
                 fh.write(line)

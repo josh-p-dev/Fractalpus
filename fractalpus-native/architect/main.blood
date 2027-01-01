@@ -1,5 +1,5 @@
 /// Native CLI entrypoint for `fractalpus-architect`.
-/// Provides `scan`, `wave-compile`, `voi-plan`, and `cartograph` subcommands with
+/// Provides `scan`, `wave-compile`, `voi-plan`, `cartograph`, and `conflict-cone-ipc` subcommands with
 /// zero `std.Unsafe` and `std.SecureMap`-backed external-key indexing.
 namespace architect
 
@@ -22,7 +22,7 @@ priv fn cli_write_err(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn cli_usage_text() -> str {
-    "usage: fractalpus-architect <scan|wave-compile|voi-plan|cartograph> <dir> [options]\n\ncommands:\n  scan <dir> [--json] [--top N] [--include-tests]\n  wave-compile <dir> [--json] [--lock-loc N] [--lock-fan-in N]\n  voi-plan <dir> [--json] [--budget-tokens N] [--observe <path>] [--hazard]\n  cartograph <dir> [--json] [--max-bytes N] [--out <path>]\n  --help, -h       show this help message\n  --version, -V    show version information"
+    "usage: fractalpus-architect <scan|wave-compile|voi-plan|cartograph|conflict-cone-ipc> <dir> [options]\n\ncommands:\n  scan <dir> [--json] [--top N] [--include-tests]\n  wave-compile <dir> [--json] [--lock-loc N] [--lock-fan-in N]\n  voi-plan <dir> [--json] [--budget-tokens N] [--observe <path>] [--hazard]\n  cartograph <dir> [--json] [--max-bytes N] [--out <path>]\n  conflict-cone-ipc <dir> [--json]\n  --help, -h       show this help message\n  --version, -V    show version information"
 }
 
 priv fn cli_parse_u64(raw: str) -> Option<u64> {
@@ -456,6 +456,74 @@ priv fn cmd_cartograph(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random,
     0u8
 }
 
+priv fn cmd_conflict_cone_ipc(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let dir: str = ""
+    let emit_json: bool = false
+
+    let i: u64 = 1u64
+    let n: u64 = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--json" {
+            emit_json = true
+            i = i + 1u64
+        } else if a.starts_with("--") {
+            cli_write_err("fractalpus-architect: unknown flag for conflict-cone-ipc: $a")
+            return 2u8
+        } else if dir.is_empty() {
+            dir = a.clone()
+            i = i + 1u64
+        } else {
+            cli_write_err("fractalpus-architect: unexpected argument: $a")
+            return 2u8
+        }
+    }
+
+    if dir.is_empty() {
+        cli_write_err("fractalpus-architect: missing required <dir> for conflict-cone-ipc")
+        return 2u8
+    }
+
+    let report = try {
+        scan_directory(dir, ALL_FILES_TOP_N, true)?
+    } catch {
+        std.sys.IoError { .. } => {
+            cli_write_err("fractalpus-architect: scan failed on $dir")
+            return 1u8
+        },
+    }
+
+    let files: Vec<str> = []
+    let edges: Vec<ConeIpcEdge> = []
+    for ri in 0u64..report.top_locks.len() {
+        let rec: view FileScanRecord = report.top_locks[ri]
+        files.push(rec.path.clone())
+        for ei in 0u64..rec.coupling_edges.len() {
+            edges.push(ConeIpcEdge {
+                source_file: rec.path.clone(),
+                target_file: rec.coupling_edges[ei].clone(),
+                edge_type: "import",
+            })
+        }
+    }
+
+    let res = try {
+        cone_ipc_shatter_waves(files, edges, 0u64, report.top_locks.len())?
+    } catch {
+        std.sys.IoError { .. } => {
+            cli_write_err("fractalpus-architect: conflict-cone-ipc failed on $dir")
+            return 1u8
+        },
+    }
+
+    if emit_json {
+        cli_write_line(cone_ipc_shatter_to_json(res))
+    } else {
+        cli_write_line("conflict-cone-ipc: files=${res.file_count} partitions=${res.partition_count} disjoint_verified=${res.disjoint_verified}")
+    }
+    0u8
+}
+
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     if args.is_empty() {
         cli_write_err(cli_usage_text())
@@ -476,6 +544,8 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.
         cmd_voi_plan(args)
     } else if cmd == "cartograph" {
         cmd_cartograph(args)
+    } else if cmd == "conflict-cone-ipc" {
+        cmd_conflict_cone_ipc(args)
     } else {
         cli_write_err("fractalpus-architect: unknown command: $cmd")
         cli_write_err(cli_usage_text())

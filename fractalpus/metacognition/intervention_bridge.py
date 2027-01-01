@@ -613,6 +613,48 @@ def reconcile_retire_interventions(
     }
 
 
+def evaluate_intervention_gate(
+    context: Mapping[str, Any],
+    *,
+    bridge: InterventionBridge | None = None,
+    log_verdict: bool = False,
+) -> dict[str, Any]:
+    """Evaluate planning gravity well enforcement and emit structured ALLOW/WARN/BLOCK verdict.
+
+    Consumable by both ``PreToolUse`` hooks and ``bus launch`` gates. Uses a lazy
+    import of ``evaluate_gravity_well_gate`` to avoid circular imports with
+    ``fractalpus.metacognition.gravity_well``.
+    """
+    from fractalpus.metacognition.gravity_well import evaluate_gravity_well_gate
+
+    result = evaluate_gravity_well_gate(context)
+    if log_verdict:
+        active_bridge = bridge or InterventionBridge(
+            repo_root=context.get("repo_root") if isinstance(context, Mapping) else None
+        )
+        verdict = str(result.get("verdict", "BLOCK"))
+        decision = "act" if verdict == "BLOCK" else ("escalate" if verdict == "WARN" else "hold")
+        reason_code = str(result.get("reason_code", "unknown"))
+        warning_id = _stable_warning_id("gwgate", f"{verdict}:{reason_code}")
+        try:
+            active_bridge.record_challenge(
+                warning_id=warning_id,
+                impulse_kind="gravity_well_gate",
+                decision=decision,
+                action_target=str(context.get("action_target", "")) if isinstance(context, Mapping) else "",
+                metadata={
+                    "verdict": verdict,
+                    "reason_code": reason_code,
+                    "remediation": str(result.get("remediation", "")),
+                    "latency_ms": result.get("latency_ms", 0.0),
+                    "source": str(result.get("source", "")),
+                },
+            )
+        except Exception:  # noqa: BLE001, S110
+            pass
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m fractalpus.metacognition.intervention_bridge",

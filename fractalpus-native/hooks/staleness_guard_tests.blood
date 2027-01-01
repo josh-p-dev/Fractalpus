@@ -48,13 +48,17 @@ test "staleness: checkpoint done counting and post_compact" {
         let (r0, e0) = sg_test_parse_event("{\"conversationId\":\"cp0\",\"level\":\"L0\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws/tr_noise.jsonl\"}")?
         assert evaluate_staleness_banner(r0, e0) == ""
 
-        // Default pre-compaction calibration: 1 unique DONE checkpoint escalates to RED immediately
+        // Default SSOT calibration (2/600/800): 1 unique DONE checkpoint stays GREEN; 2 escalate
         let tr_1 = "{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":20}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":20}\n"
         std.sys.write_text("/ws/tr_1.jsonl", tr_1)?
         let (r_def, e_def) = sg_test_parse_event("{\"conversationId\":\"cp_def\",\"level\":\"L0\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws/tr_1.jsonl\"}")?
-        let b_def = evaluate_staleness_banner(r_def, e_def)
+        assert evaluate_staleness_banner(r_def, e_def) == ""
+        let tr_def2 = "{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":20}\n{\"source\":\"SYSTEM\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\",\"step_index\":21}\n"
+        std.sys.write_text("/ws/tr_def2.jsonl", tr_def2)?
+        let (r_def2, e_def2) = sg_test_parse_event("{\"conversationId\":\"cp_def2\",\"level\":\"L0\",\"initialNumSteps\":10,\"transcriptPath\":\"/ws/tr_def2.jsonl\"}")?
+        let b_def = evaluate_staleness_banner(r_def2, e_def2)
         assert b_def.contains("[SHIFT_ROTATION_TRIGGER]")
-        assert b_def.contains("compactions=1 >= 1")
+        assert b_def.contains("compactions=2 >= 2")
 
         // Configured higher limits (pcp_rotation_compactions=2, red_compactions=4):
         // 2 unique DONE checkpoints escalate L0/L1 to RED, while L2 stays GREEN until 4
@@ -623,7 +627,7 @@ test "staleness: equal-length transcript rewrite after 8 KiB invalidates the sav
         std.sys.write_text(path, fresh)?
         let res = evaluate_staleness_pre_tool_with_banner(root, event, "L1")
         assert !res.decision.allow
-        assert res.banner.contains("compactions=2 >= 1")
+        assert res.banner.contains("compactions=2 >= 2")
         let saved = fs_read_text(state) ?? ""
         assert saved.contains("\"transcript_compactions\":2,")
         assert saved.contains("\"transcript_fingerprint\":\"8346:16654704745684200397\"")
@@ -662,7 +666,7 @@ test "staleness: Host transcript reads scan multi-window past 512 KiB and resume
         let full = topo_u64_to_str(payload.len())
         std.sys.write_text(path, payload.to_str() ?? "")?
         let (r, e) = sg_test_parse_event("{\"conversationId\":\"stream\",\"artifactDirectoryPath\":\"$art\",\"level\":\"L1\"}")?
-        assert evaluate_staleness_banner(r, e).contains("[SHIFT_ROTATION_TRIGGER]")
+        assert evaluate_staleness_banner(r, e) == ""
         let s1 = fs_read_text(state) ?? ""
         assert s1.contains("\"transcript_offset\":$second,")
         assert s1.contains("\"transcript_compactions\":1,")
@@ -677,19 +681,19 @@ test "staleness: Host transcript reads scan multi-window past 512 KiB and resume
         let n = sg_test_append(path, payload.len(), tail)?
         assert n == tail.len()
         let third = topo_u64_to_str(sg_sat_add_u64(payload.len(), n))
-        assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 1")
+        assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 2")
         let s3 = fs_read_text(state) ?? ""
         assert s3.contains("\"transcript_offset\":$third,")
         assert s3.contains("\"transcript_compactions\":2,")
         assert s3.contains("\"transcript_planner_responses\":2,")
         assert s3.contains("\"transcript_user_inputs\":2,")
         assert s3.contains("\"transcript_latest_token_total\":15,")
-        assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 1")
+        assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 2")
         assert (fs_read_text(state) ?? "") == s3
 
         // Truncation resets the cursor and local counters only.
         std.sys.write_text(path, user)?
-        assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 1")
+        assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 2")
         let reset = fs_read_text(state) ?? ""
         let size = topo_u64_to_str(user.len())
         assert reset.contains("\"transcript_offset\":$size,")
@@ -766,7 +770,7 @@ test "staleness: missing artifact directory cannot hide a previous RED" {
 
         // Compaction-driven RED at low step count MUST persist when artifactDirectoryPath is omitted!
         let (rc1, ec1) = sg_test_parse_event("{\"conversationId\":\"comp_switch\",\"cwd\":\"/workspace\",\"artifactDirectoryPath\":\"/art\",\"level\":\"L1\",\"initialNumSteps\":5,\"postCompact\":true}")?
-        assert evaluate_staleness_banner(rc1, ec1).contains("compactions=1")
+        assert evaluate_staleness_banner(rc1, ec1) == ""
         let (rc2, ec2) = sg_test_parse_event("{\"conversationId\":\"comp_switch\",\"cwd\":\"/workspace\",\"artifactDirectoryPath\":\"/art\",\"level\":\"L1\",\"initialNumSteps\":6,\"postCompact\":true}")?
         assert evaluate_staleness_banner(rc2, ec2).contains("compactions=2")
         let (rc3, ec3) = sg_test_parse_event("{\"conversationId\":\"comp_switch\",\"cwd\":\"/workspace\",\"level\":\"L1\",\"initialNumSteps\":7,\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/foo.blood\"}}")?
@@ -792,7 +796,7 @@ test "staleness: missing artifact directory cannot hide a previous RED" {
         let (rb1, eb1) = sg_test_parse_event("{\"conversationId\":\"bigrec\",\"artifactDirectoryPath\":\"/bigline\",\"level\":\"L1\"}")?
         let _b1 = evaluate_staleness_banner(rb1, eb1)
         let (rb2, eb2) = sg_test_parse_event("{\"conversationId\":\"bigrec\",\"artifactDirectoryPath\":\"/bigline\",\"level\":\"L1\"}")?
-        assert evaluate_staleness_banner(rb2, eb2).contains("compactions=2 >= 1")
+        assert evaluate_staleness_banner(rb2, eb2).contains("compactions=2 >= 2")
     }
 }
 

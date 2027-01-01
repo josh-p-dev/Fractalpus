@@ -44,10 +44,32 @@ from fractalpus.smartscripts.project_bootstrap import (
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 MULTISTACK_CRUCIBLE_SCHEMA_VERSION = "1.0"
-SUPPORTED_STACKS: tuple[str, ...] = ("python", "node", "rust", "blood")
+SUPPORTED_STACKS: tuple[str, ...] = (
+    "python",
+    "typescript",
+    "node",
+    "rust",
+    "go",
+    "java",
+    "csharp",
+    "swift",
+    "monorepo",
+    "blood",
+)
+POLYGLOT_EIGHT_STACKS: tuple[str, ...] = (
+    "python",
+    "typescript",
+    "rust",
+    "go",
+    "java",
+    "csharp",
+    "swift",
+    "monorepo",
+)
 
 __all__ = [
     "MULTISTACK_CRUCIBLE_SCHEMA_VERSION",
+    "POLYGLOT_EIGHT_STACKS",
     "SUPPORTED_STACKS",
     "run_multistack_cleanroom_suite",
 ]
@@ -137,6 +159,130 @@ _STACK_FIXTURES: dict[str, dict[str, str]] = {
             "    0\n"
             "}\n"
         ),
+    },
+    "typescript": {
+        "package.json": json.dumps(
+            {
+                "name": "crucible-ts-app",
+                "version": _FIXTURE_PKG_VERSION,
+                "private": True,
+                "scripts": {"build": "tsc --noEmit", "test": "vitest run", "lint": "eslint ."},
+                "devDependencies": {"typescript": "^5.0.0"},
+            },
+            indent=2,
+        )
+        + "\n",
+        "tsconfig.json": json.dumps(
+            {
+                "compilerOptions": {
+                    "target": "ES2022",
+                    "module": "ESNext",
+                    "strict": True,
+                    "noEmit": True,
+                },
+                "include": ["src/**/*.ts"],
+            },
+            indent=2,
+        )
+        + "\n",
+        "src/index.ts": (
+            "export function add(a: number, b: number): number {\n"
+            "  return a + b;\n"
+            "}\n"
+        ),
+    },
+    "go": {
+        "go.mod": "module example.com/crucible-go-app\n\ngo 1.22\n",
+        "main.go": (
+            "package main\n\n"
+            "func Add(a, b int) int {\n"
+            "    return a + b\n"
+            "}\n\n"
+            "func main() {}\n"
+        ),
+        "main_test.go": (
+            "package main\n\n"
+            'import "testing"\n\n'
+            "func TestAdd(t *testing.T) {\n"
+            "    if Add(2, 3) != 5 {\n"
+            '        t.Fatal("unexpected sum")\n'
+            "    }\n"
+            "}\n"
+        ),
+    },
+    "java": {
+        "pom.xml": (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<project>\n"
+            "  <modelVersion>4.0.0</modelVersion>\n"
+            "  <groupId>com.example</groupId>\n"
+            "  <artifactId>crucible-java-app</artifactId>\n"
+            f"  <version>{_FIXTURE_PKG_VERSION}</version>\n"
+            "</project>\n"
+        ),
+        "src/main/java/com/example/App.java": (
+            "package com.example;\n\n"
+            "public class App {\n"
+            "    public static int add(int a, int b) { return a + b; }\n"
+            "}\n"
+        ),
+    },
+    "csharp": {
+        "CrucibleApp.csproj": (
+            '<Project Sdk="Microsoft.NET.Sdk">\n'
+            "  <PropertyGroup>\n"
+            "    <OutputType>Library</OutputType>\n"
+            "    <TargetFramework>net8.0</TargetFramework>\n"
+            "  </PropertyGroup>\n"
+            "</Project>\n"
+        ),
+        "src/Calculator.cs": (
+            "namespace CrucibleApp;\n\n"
+            "public static class Calculator\n"
+            "{\n"
+            "    public static int Add(int a, int b) => a + b;\n"
+            "}\n"
+        ),
+    },
+    "swift": {
+        "Package.swift": (
+            "// swift-tools-version: 5.9\n"
+            "import PackageDescription\n\n"
+            "let package = Package(\n"
+            '    name: "CrucibleSwiftApp",\n'
+            '    products: [.library(name: "CrucibleSwiftApp", targets: ["CrucibleSwiftApp"])],\n'
+            '    targets: [.target(name: "CrucibleSwiftApp")]\n'
+            ")\n"
+        ),
+        "Sources/CrucibleSwiftApp/App.swift": (
+            "public func add(_ a: Int, _ b: Int) -> Int {\n"
+            "    return a + b\n"
+            "}\n"
+        ),
+    },
+    "monorepo": {
+        "services/api/pyproject.toml": (
+            "[project]\n"
+            'name = "crucible-api"\n'
+            f'version = "{_FIXTURE_PKG_VERSION}"\n'
+            'requires-python = ">=3.11"\n'
+        ),
+        "services/api/app.py": "def health() -> str:\n    return 'ok'\n",
+        "apps/web/package.json": json.dumps(
+            {
+                "name": "crucible-web",
+                "version": _FIXTURE_PKG_VERSION,
+                "private": True,
+                "scripts": {"build": "tsc --noEmit", "test": "vitest run"},
+                "devDependencies": {"typescript": "^5.0.0"},
+            },
+            indent=2,
+        )
+        + "\n",
+        "apps/web/tsconfig.json": '{"compilerOptions": {"noEmit": true}}\n',
+        "apps/web/src/index.ts": "export const ok = true;\n",
+        "services/worker/go.mod": "module example.com/crucible-worker\n\ngo 1.22\n",
+        "services/worker/main.go": "package main\nfunc main() {}\n",
     },
 }
 

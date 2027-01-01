@@ -460,34 +460,9 @@ def verify_manifest_signature(
                 pack_id=pack_id,
             )
         try:
-            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-                Ed25519PublicKey,
-            )
-        except Exception as exc:  # noqa: BLE001 - fail closed when crypto backend missing
-            return VerificationResult(
-                ok=False,
-                verdict="BLOCK",
-                reason="unsupported_signature_alg",
-                sha256=manifest_sha,
-                expected_sha256=None,
-                findings=[
-                    {
-                        "category": "signature",
-                        "rule_id": "DEPOT-SIG-ALG-UNSUPPORTED",
-                        "severity": "BLOCK",
-                        "source": pack_id or "depot_manifest",
-                        "line": None,
-                        "excerpt": "",
-                        "message": f"Ed25519 verification requires cryptography package: {exc}",
-                    }
-                ],
-                pack_id=pack_id,
-            )
-        try:
             pub_bytes = _decode_ed25519_bytes(resolved_pub, expected_len=32)
             sig_bytes = _decode_ed25519_bytes(norm_sig, expected_len=64)
-            Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig_bytes, canonical)
-        except Exception as exc:  # noqa: BLE001 - fail closed on invalid Ed25519 key or sig
+        except Exception as exc:  # noqa: BLE001 - fail closed on invalid Ed25519 encoding
             return VerificationResult(
                 ok=False,
                 verdict="BLOCK",
@@ -502,7 +477,34 @@ def verify_manifest_signature(
                         "source": pack_id or "depot_manifest",
                         "line": None,
                         "excerpt": "",
-                        "message": f"Ed25519 signature verification failed: {exc}",
+                        "message": f"Ed25519 signature decoding failed: {exc}",
+                    }
+                ],
+                pack_id=pack_id,
+            )
+        # Prefer native Blood S0 seal verifier when available; fall back
+        # transparently to pure-Python RFC 8032 Ed25519 (zero cryptography dep).
+        verified_ok: bool | None = None
+        if verified_ok is None:
+            from fractalpus.depot.signed_bundle_v21 import ed25519_verify
+
+            verified_ok = ed25519_verify(pub_bytes, canonical, sig_bytes)
+        if not verified_ok:
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason="invalid_signature",
+                sha256=manifest_sha,
+                expected_sha256=None,
+                findings=[
+                    {
+                        "category": "signature",
+                        "rule_id": "DEPOT-SIG-INVALID",
+                        "severity": "BLOCK",
+                        "source": pack_id or "depot_manifest",
+                        "line": None,
+                        "excerpt": "",
+                        "message": "Ed25519 signature verification failed (signature_or_digest_mismatch)",
                     }
                 ],
                 pack_id=pack_id,

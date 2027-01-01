@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -27,6 +27,10 @@ from typing import Any
 
 from fractalpus._paths import load_plugin_script
 from fractalpus.smartscripts._primitives import TRACE_MAX_ABORTS, TraceAbortTracker
+from fractalpus.smartscripts.breaker_half_open_probe import (
+    HalfOpenProbeReceipt,
+    probe_breaker_half_open_recovery,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.train_state import is_pid_alive
 
@@ -48,6 +52,7 @@ __all__ = [
     "CircuitBreakerPolicy",
     "CircuitBreakerRegistry",
     "CircuitBreakerTransition",
+    "HalfOpenProbeReceipt",
     "LockContentionError",
     "SmartScriptCircuitBreaker",
     "check_g1_preflight",
@@ -62,6 +67,7 @@ __all__ = [
     "fingerprint_cause",
     "fingerprint_diff",
     "main",
+    "probe_breaker_half_open_recovery",
     "probe_indexless_merge_tree",
 ]
 
@@ -1190,6 +1196,24 @@ class SmartScriptCircuitBreaker:
         self.opened_at_s = None
         self.last_failure_reason = None
         return self._record_transition("closed", reason, now_s=now_s)
+
+    def probe_half_open_recovery(
+        self,
+        probe_fn: Callable[[], Any],
+        *,
+        now_s: float | None = None,
+        backoff_factor: float = 2.0,
+        max_cooldown_seconds: float = 3600.0,
+        state_path: Path | str | None = None,
+    ) -> HalfOpenProbeReceipt:
+        return probe_breaker_half_open_recovery(
+            self,
+            probe_fn,
+            now_s=now_s,
+            backoff_factor=backoff_factor,
+            max_cooldown_seconds=max_cooldown_seconds,
+            state_path=state_path,
+        )
 
     def snapshot(self) -> dict[str, Any]:
         return {

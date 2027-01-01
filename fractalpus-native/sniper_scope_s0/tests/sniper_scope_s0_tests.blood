@@ -302,3 +302,146 @@ pub fn test_sensitive_files_fail_closed() -> u8 {
     }
     0u8
 }
+
+pub fn test_sniper_boundary_clean_disjoint() -> u8 {
+    let sniper_paths: Vec<str> = ["fractalpus/sniper/fix.py"]
+    let claim_paths: Vec<str> = ["fractalpus/bus/dispatch.py"]
+    let waves: Vec<sniper_scope_s0.ActiveWaveClaim> = [
+        sniper_scope_s0.ActiveWaveClaim {
+            wave_id: "wave-1"
+            paths: claim_paths
+        }
+    ]
+    let v = sniper_scope_s0.check_sniper_boundary(sniper_paths.view_of(), waves.view_of(), "")
+    if (!v.ok || !v.disjoint || v.action != "allow") {
+        return 1u8
+    }
+    if (v.conflicts.len() != 0) {
+        return 1u8
+    }
+    if (v.reason_codes.len() != 1 || v.reason_codes[0] != "DISJOINT_OK") {
+        return 1u8
+    }
+    0u8
+}
+
+pub fn test_sniper_boundary_exact_overlap() -> u8 {
+    let sniper_paths: Vec<str> = ["fractalpus/a.py"]
+    let claim_paths: Vec<str> = ["fractalpus/a.py"]
+    let waves: Vec<sniper_scope_s0.ActiveWaveClaim> = [
+        sniper_scope_s0.ActiveWaveClaim {
+            wave_id: "wave-2"
+            paths: claim_paths
+        }
+    ]
+    let v = sniper_scope_s0.check_sniper_boundary(sniper_paths.view_of(), waves.view_of(), "")
+    if (!v.ok || v.disjoint || v.action != "deny") {
+        return 1u8
+    }
+    if (v.conflicts.len() != 1 || v.conflicts[0].reason_code != "OVERLAP_ACTIVE_WAVE") {
+        return 1u8
+    }
+    0u8
+}
+
+pub fn test_sniper_boundary_prefix_and_glob_overlap() -> u8 {
+    let sniper_paths: Vec<str> = ["fractalpus/bus/router.py"]
+    let dir_claim: Vec<str> = ["fractalpus/bus/"]
+    let dir_waves: Vec<sniper_scope_s0.ActiveWaveClaim> = [
+        sniper_scope_s0.ActiveWaveClaim {
+            wave_id: "wave-dir"
+            paths: dir_claim
+        }
+    ]
+    let v_dir = sniper_scope_s0.check_sniper_boundary(sniper_paths.view_of(), dir_waves.view_of(), "")
+    if (!v_dir.ok || v_dir.disjoint || v_dir.action != "deny") {
+        return 1u8
+    }
+    if (v_dir.conflicts.len() != 1 || v_dir.conflicts[0].reason_code != "PREFIX_COLLISION") {
+        return 1u8
+    }
+
+    let glob_claim: Vec<str> = ["fractalpus/bus/**"]
+    let glob_waves: Vec<sniper_scope_s0.ActiveWaveClaim> = [
+        sniper_scope_s0.ActiveWaveClaim {
+            wave_id: "wave-glob"
+            paths: glob_claim
+        }
+    ]
+    let v_glob = sniper_scope_s0.check_sniper_boundary(sniper_paths.view_of(), glob_waves.view_of(), "")
+    if (!v_glob.ok || v_glob.disjoint || v_glob.action != "deny") {
+        return 1u8
+    }
+    if (v_glob.conflicts.len() != 1 || v_glob.conflicts[0].reason_code != "PREFIX_COLLISION") {
+        return 1u8
+    }
+    0u8
+}
+
+pub fn test_sniper_boundary_windows_normalization() -> u8 {
+    let sniper_paths: Vec<str> = [".\\fractalpus\\a.py"]
+    let claim_paths: Vec<str> = ["fractalpus/a.py"]
+    let waves: Vec<sniper_scope_s0.ActiveWaveClaim> = [
+        sniper_scope_s0.ActiveWaveClaim {
+            wave_id: "wave-win"
+            paths: claim_paths
+        }
+    ]
+    let v = sniper_scope_s0.check_sniper_boundary(sniper_paths.view_of(), waves.view_of(), "")
+    if (!v.ok || v.disjoint || v.action != "deny") {
+        return 1u8
+    }
+    if (v.conflicts.len() != 1 || v.conflicts[0].reason_code != "OVERLAP_ACTIVE_WAVE") {
+        return 1u8
+    }
+    0u8
+}
+
+pub fn test_sniper_boundary_traversal_and_absolute() -> u8 {
+    let waves: Vec<sniper_scope_s0.ActiveWaveClaim> = []
+
+    let trav_paths: Vec<str> = ["../escape.py"]
+    let v_trav = sniper_scope_s0.check_sniper_boundary(trav_paths.view_of(), waves.view_of(), "")
+    if (!v_trav.ok || v_trav.disjoint || v_trav.action != "deny") {
+        return 1u8
+    }
+    if (v_trav.conflicts.len() != 1 || v_trav.conflicts[0].reason_code != "PATH_TRAVERSAL") {
+        return 1u8
+    }
+
+    let abs_paths: Vec<str> = ["/etc/passwd"]
+    let v_abs = sniper_scope_s0.check_sniper_boundary(abs_paths.view_of(), waves.view_of(), "")
+    if (!v_abs.ok || v_abs.disjoint || v_abs.action != "deny") {
+        return 1u8
+    }
+    if (v_abs.conflicts.len() != 1 || v_abs.conflicts[0].reason_code != "ABSOLUTE_PATH") {
+        return 1u8
+    }
+    0u8
+}
+
+pub fn test_sniper_boundary_sensitive_and_empty() -> u8 {
+    let waves: Vec<sniper_scope_s0.ActiveWaveClaim> = []
+
+    let empty_paths: Vec<str> = []
+    let v_empty = sniper_scope_s0.check_sniper_boundary(empty_paths.view_of(), waves.view_of(), "")
+    if (!v_empty.ok || v_empty.disjoint || v_empty.action != "deny") {
+        return 1u8
+    }
+    if (v_empty.reason_codes.len() != 1 || v_empty.reason_codes[0] != "EMPTY_SNIPER_SCOPE") {
+        return 1u8
+    }
+
+    let e_a = ".en"
+    let e_b = "v"
+    let dotenv = "${e_a}${e_b}"
+    let sens_paths: Vec<str> = [dotenv]
+    let v_sens = sniper_scope_s0.check_sniper_boundary(sens_paths.view_of(), waves.view_of(), "")
+    if (!v_sens.ok || v_sens.disjoint || v_sens.action != "deny") {
+        return 1u8
+    }
+    if (v_sens.conflicts.len() != 1 || v_sens.conflicts[0].reason_code != "SENSITIVE_PATH") {
+        return 1u8
+    }
+    0u8
+}

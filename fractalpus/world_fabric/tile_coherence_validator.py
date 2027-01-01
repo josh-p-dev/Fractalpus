@@ -11,6 +11,11 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
+from fractalpus.world_fabric.visual_anomaly_detector import (
+    VisualAnomalyDetector,
+    VisualAnomalyReport,
+)
+
 Number = int | float
 
 
@@ -106,6 +111,8 @@ class CoherenceValidationResult:
     prior_gen: int | None
     conflicting_seats: tuple[str, ...]
     evicted: bool
+    anomaly_status: str = "healthy"
+    anomaly_findings: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -123,6 +130,8 @@ class CoherenceValidationResult:
             "prior_gen": self.prior_gen,
             "conflicting_seats": list(self.conflicting_seats),
             "evicted": self.evicted,
+            "anomaly_status": self.anomaly_status,
+            "anomaly_findings": [dict(f) for f in self.anomaly_findings],
         }
 
 
@@ -195,9 +204,45 @@ def _fail_result(
 class TileCoherenceValidator:
     """Stateful, fail-closed validator for tile frame coherence across seats."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        anomaly_detector: VisualAnomalyDetector | None = None,
+    ) -> None:
         self._tiles: dict[tuple[str, str], _TileState] = {}
         self._evictions: list[EvictionReceipt] = []
+        self._anomaly_detector = (
+            anomaly_detector if anomaly_detector is not None else VisualAnomalyDetector()
+        )
+
+    def _record_anomaly(
+        self,
+        *,
+        surface_id: str,
+        tile_id: str,
+        seat_id: str,
+        epoch: int,
+        gen: int,
+        content_hash: str,
+        timestamp_ms: Number,
+        visual_metrics: dict[str, Any] | None = None,
+    ) -> VisualAnomalyReport:
+        metrics = visual_metrics if isinstance(visual_metrics, dict) else {}
+        return self._anomaly_detector.observe(
+            {
+                "surface_id": surface_id,
+                "tile_id": tile_id,
+                "seat_id": seat_id,
+                "epoch": epoch,
+                "gen": gen,
+                "content_hash": content_hash,
+                "timestamp_ms": timestamp_ms,
+                "mean_luminance": metrics.get("mean_luminance"),
+                "luminance_std": metrics.get("luminance_std"),
+                "entropy": metrics.get("entropy"),
+                "variance": metrics.get("variance"),
+            }
+        )
 
     def _evict_entry(
         self,
@@ -228,8 +273,10 @@ class TileCoherenceValidator:
         stamp: TileFrameStamp | dict[str, Any],
         *,
         now_ms: Number | None = None,
+        visual_metrics: dict[str, Any] | None = None,
     ) -> CoherenceValidationResult:
         """Validate a tile frame stamp fail-closed without raising."""
+        stamp_metrics: dict[str, Any] | None = visual_metrics
         if isinstance(stamp, TileFrameStamp):
             raw_surface_id: Any = stamp.surface_id
             raw_tile_id: Any = stamp.tile_id
@@ -252,6 +299,12 @@ class TileCoherenceValidator:
             raw_ttl_ms = stamp.get("ttl_ms", 0)
             raw_age_ms = stamp.get("age_ms")
             raw_force_invalidate = stamp.get("force_invalidate", False)
+            if stamp_metrics is None:
+                stamp_metrics = {
+                    k: stamp[k]
+                    for k in ("mean_luminance", "luminance_std", "entropy", "variance")
+                    if k in stamp
+                }
         else:
             return _fail_result(("MALFORMED_INPUT",))
 
@@ -401,6 +454,17 @@ class TileCoherenceValidator:
                 prior.seat_hashes[seat_id] = content_hash
                 prior.updated_ms = raw_updated_ms
                 prior.ttl_ms = raw_ttl_ms
+                anomaly_report = self._record_anomaly(
+                    surface_id=surface_id,
+                    tile_id=tile_id,
+                    seat_id=seat_id,
+                    epoch=raw_epoch,
+                    gen=raw_gen,
+                    content_hash=content_hash,
+                    timestamp_ms=raw_updated_ms,
+                    visual_metrics=stamp_metrics,
+                )
+                anomaly_findings = tuple(f.to_dict() for f in anomaly_report.findings)
                 if existing_mismatches or prior.invalidated:
                     prior.invalidated = True
                     conflicting_seats = tuple(sorted(prior.seat_hashes.keys()))
@@ -419,6 +483,8 @@ class TileCoherenceValidator:
                         prior_gen=prior.gen,
                         conflicting_seats=conflicting_seats,
                         evicted=False,
+                        anomaly_status=anomaly_report.status,
+                        anomaly_findings=anomaly_findings,
                     )
                 return CoherenceValidationResult(
                     ok=True,
@@ -435,6 +501,8 @@ class TileCoherenceValidator:
                     prior_gen=prior.gen,
                     conflicting_seats=(),
                     evicted=False,
+                    anomaly_status=anomaly_report.status,
+                    anomaly_findings=anomaly_findings,
                 )
 
         # First observation or strictly newer (epoch, gen)
@@ -447,6 +515,16 @@ class TileCoherenceValidator:
             ttl_ms=raw_ttl_ms,
             seat_hashes={seat_id: content_hash},
             invalidated=False,
+        )
+        anomaly_report = self._record_anomaly(
+            surface_id=surface_id,
+            tile_id=tile_id,
+            seat_id=seat_id,
+            epoch=raw_epoch,
+            gen=raw_gen,
+            content_hash=content_hash,
+            timestamp_ms=raw_updated_ms,
+            visual_metrics=stamp_metrics,
         )
         return CoherenceValidationResult(
             ok=True,
@@ -463,6 +541,8 @@ class TileCoherenceValidator:
             prior_gen=prior_gen,
             conflicting_seats=(),
             evicted=False,
+            anomaly_status=anomaly_report.status,
+            anomaly_findings=tuple(f.to_dict() for f in anomaly_report.findings),
         )
 
     def invalidate(
@@ -530,4 +610,5 @@ class TileCoherenceValidator:
                 f"{surface_id}:{tile_id}": state.to_dict()
                 for (surface_id, tile_id), state in self._tiles.items()
             },
+            "anomaly_summary": self._anomaly_detector.snapshot(),
         }

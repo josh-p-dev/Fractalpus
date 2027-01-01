@@ -179,6 +179,31 @@ def _run_portfolio_rollup_certifier(ctx: Mapping[str, Any]) -> dict[str, Any]:
     return receipt.to_dict()
 
 
+def _run_callsite_wiring_honesty(ctx: Mapping[str, Any]) -> dict[str, Any]:
+    from fractalpus.vitals.callsite_wiring_honesty_gate import (
+        audit_callsite_wiring_honesty,
+    )
+
+    target = ctx.get("callsite_target", Path(__file__))
+    report = audit_callsite_wiring_honesty(
+        target,
+        target_symbols=ctx.get("callsite_target_symbols"),
+        module_prefixes=ctx.get("callsite_module_prefixes"),
+        path_label=str(ctx.get("callsite_path_label", "")),
+    )
+    return report.to_dict()
+
+
+def build_callsite_honesty_verifier_spec() -> VerifierSpec:
+    """Return the GP-3 (#9164) call-site wiring honesty verifier specification."""
+    return VerifierSpec(
+        name="callsite_wiring_honesty",
+        group="vitals",
+        fn=_run_callsite_wiring_honesty,
+        description="AST gate verifying tracked imports have genuine live ast.Call invocation sites.",
+    )
+
+
 def build_default_wave_verifier_registry() -> tuple[VerifierSpec, ...]:
     """Return the default registry of genuine Wave 18-19 live verifiers."""
     return (
@@ -216,9 +241,12 @@ def dispatch_wave_verifiers(
     group: str | None = None,
     context: Mapping[str, Any] | None = None,
     output_path: str | Path | None = None,
+    include_callsite_honesty: bool = False,
 ) -> WaveVerifierBatchReceipt:
     """Invoke selected verifiers with isolated error reporting and UTC receipts."""
     specs = tuple(registry) if registry is not None else build_default_wave_verifier_registry()
+    if include_callsite_honesty and not any(s.name == "callsite_wiring_honesty" for s in specs):
+        specs = (*specs, build_callsite_honesty_verifier_spec())
     if names is not None:
         wanted = set(names)
         specs = tuple(s for s in specs if s.name in wanted)
@@ -290,6 +318,7 @@ __all__ = [
     "VerifierReceipt",
     "VerifierSpec",
     "WaveVerifierBatchReceipt",
+    "build_callsite_honesty_verifier_spec",
     "build_default_wave_verifier_registry",
     "dispatch_wave_verifiers",
 ]

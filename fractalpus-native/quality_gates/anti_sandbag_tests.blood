@@ -296,3 +296,72 @@ def execute_wave(tasks):
         assert avg_ns < 3000000
     }
 }
+
+test "sandbag: empty input and whitespace pass cleanly" {
+    let rep_empty = scan_sandbag_text("empty.py", "")
+    assert rep_empty.passed
+    assert rep_empty.finding_count == 0
+    assert rep_empty.evaluation_source == "deterministic_offline_fallback"
+    assert rep_empty.check_kind == "deterministic_structural_fact_check"
+
+    let rep_ws = scan_sandbag_text("blank.py", "   \n\t\n")
+    assert rep_ws.passed
+    assert rep_ws.finding_count == 0
+}
+
+test "sandbag: diff ignores deletions and handles empty diff" {
+    let empty_rep = scan_sandbag_diff("")
+    assert empty_rep.passed
+    assert empty_rep.finding_count == 0
+
+    let deletions_only = """
+diff --git a/src/old.py b/src/old.py
+--- a/src/old.py
++++ b/src/old.py
+@@ -1,4 +1,1 @@
+-HARD_CAP_LANES = 4
+-MAX_WORKERS = 8
+-assert True
++cleaned = True
+"""
+    let del_rep = scan_sandbag_diff(deletions_only)
+    assert del_rep.passed
+    assert del_rep.finding_count == 0
+}
+
+test "sandbag: diff tracks multiple files and hunk offsets" {
+    let diff = """
+diff --git a/a.py b/a.py
+--- a/a.py
++++ b/a.py
+@@ -1,1 +10,2 @@
++ok = 1
++MAX_TABS = 2
+diff --git a/b.py b/b.py
+--- a/b.py
++++ b/b.py
+@@ -5,1 +30,1 @@
++assert True
+"""
+    let rep = scan_sandbag_diff(diff)
+    assert !rep.passed
+    assert rep.finding_count == 2
+    assert rep.findings[0].file_path == "a.py"
+    assert rep.findings[0].line == 11
+    assert rep.findings[0].detector == "INVENTED_PARALLEL_CAP"
+    assert rep.findings[1].file_path == "b.py"
+    assert rep.findings[1].line == 30
+    assert rep.findings[1].detector == "TDD_THEATER"
+}
+
+test "sandbag: json payload fails closed on empty string and whitespace" {
+    provide { std.sys.Random.Fixed } {
+        let empty_out = scan_sandbag_json_payload("")
+        assert empty_out.contains("\"passed\":false")
+        assert empty_out.contains("\"error\":\"invalid_json\"")
+
+        let ws_out = scan_sandbag_json_payload("   \n  ")
+        assert ws_out.contains("\"passed\":false")
+        assert ws_out.contains("\"error\":\"invalid_json\"")
+    }
+}

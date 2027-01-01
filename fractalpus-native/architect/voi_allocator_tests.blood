@@ -238,3 +238,133 @@ test "decision json emits valid json with all required keys" {
     assert parsed.total_corpus_tokens == 800u64
     assert parsed.stopped_reason == "all_targets_selected"
 }
+
+test "eig and evsi clamp out of range probability impact and channel params" {
+    assert voi_approx_eq(voi_expected_information_gain(-0.5, 0.9, 0.9), 0.0, 0.0000001)
+    assert voi_approx_eq(voi_expected_information_gain(1.5, 0.9, 0.9), 0.0, 0.0000001)
+    assert voi_approx_eq(voi_evsi(0.5, -3.0, 0.85, 0.85), 0.0, 0.0000001)
+    assert voi_approx_eq(voi_evsi(-0.1, 5.0, 0.85, 0.85), 0.0, 0.0000001)
+    assert voi_approx_eq(voi_evsi(1.1, 5.0, 0.85, 0.85), 0.0, 0.0000001)
+    // Uninformative channel (sens + spec == 1.0) yields zero EIG and EVSI.
+    assert voi_approx_eq(voi_expected_information_gain(0.5, 0.5, 0.5), 0.0, 0.000001)
+    assert voi_approx_eq(voi_evsi(0.5, 4.0, 0.5, 0.5), 0.0, 0.000001)
+    // Extreme sensitivity/specificity clamp safely without NaN.
+    let eig_hi = voi_expected_information_gain(0.5, 1.5, 1.5)
+    assert eig_hi > 0.99
+    let evsi_hi = voi_evsi(0.5, 2.0, 1.5, 1.5)
+    assert evsi_hi > 0.99
+}
+
+test "select batch handles zero alpha beta zero tokens and negative cost rate" {
+    let targets: Vec<VoiTarget> = [
+        VoiTarget {
+            target_id: "zero_ab",
+            path_or_topic: "zero_ab",
+            alpha: 0.0,
+            beta: 0.0,
+            impact_weight: 2.0,
+            estimated_tokens: 0u64,
+            observations: 0u64,
+            neighbors: [],
+        },
+    ]
+    let cfg = VoiConfig {
+        budget_tokens: 0u64,
+        cost_per_1k_tokens: -1.0,
+        sensitivity: 0.85,
+        specificity: 0.85,
+        neighbor_coupling: 0.3,
+    }
+    let d = voi_select_batch(targets, cfg)
+    assert d.selected.len() == 1u64
+    assert d.total_corpus_tokens == 0u64
+    assert voi_approx_eq(d.token_reduction_pct, 0.0, 0.0000001)
+    assert voi_approx_eq(d.selected[0].posterior_risk_prob, 0.5, 0.0000001)
+    assert voi_approx_eq(d.selected[0].observation_cost, 0.0, 0.0000001)
+    assert d.selected[0].voi_per_1k_tokens > 0.0
+    assert d.stopped_reason == "all_targets_selected"
+}
+
+test "select batch tie breaks by evsi then target_id" {
+    let targets: Vec<VoiTarget> = [
+        VoiTarget {
+            target_id: "zeta",
+            path_or_topic: "zeta",
+            alpha: 1.0,
+            beta: 1.0,
+            impact_weight: 2.0,
+            estimated_tokens: 1000u64,
+            observations: 0u64,
+            neighbors: [],
+        },
+        VoiTarget {
+            target_id: "alpha",
+            path_or_topic: "alpha",
+            alpha: 1.0,
+            beta: 1.0,
+            impact_weight: 2.0,
+            estimated_tokens: 1000u64,
+            observations: 0u64,
+            neighbors: [],
+        },
+        VoiTarget {
+            target_id: "big_evsi",
+            path_or_topic: "big_evsi",
+            alpha: 1.0,
+            beta: 1.0,
+            impact_weight: 4.0,
+            estimated_tokens: 2000u64,
+            observations: 0u64,
+            neighbors: [],
+        },
+    ]
+    let d = voi_select_batch(targets, default_cfg())
+    assert d.selected.len() == 3u64
+    // All three have identical voi_per_1k_tokens; big_evsi wins on evsi, then alpha before zeta.
+    assert d.selected[0].target_id == "big_evsi"
+    assert d.selected[1].target_id == "alpha"
+    assert d.selected[2].target_id == "zeta"
+}
+
+test "posterior update handles unknown id self loop and clamped coupling" {
+    let nbs: Vec<str> = ["obs", "ghost", "nb"]
+    let targets: Vec<VoiTarget> = [
+        VoiTarget {
+            target_id: "obs",
+            path_or_topic: "obs",
+            alpha: 1.0,
+            beta: 1.0,
+            impact_weight: 1.0,
+            estimated_tokens: 100u64,
+            observations: 0u64,
+            neighbors: nbs,
+        },
+        VoiTarget {
+            target_id: "nb",
+            path_or_topic: "nb",
+            alpha: 1.0,
+            beta: 1.0,
+            impact_weight: 1.0,
+            estimated_tokens: 100u64,
+            observations: 0u64,
+            neighbors: [],
+        },
+    ]
+
+    // Unknown observed_id is a safe no-op.
+    voi_update_posterior(mut targets, "missing", true, 0.5)
+    assert voi_approx_eq(targets[0].alpha, 1.0, 0.000001)
+    assert targets[0].observations == 0u64
+
+    // Coupling <= 0.0 updates only observed target.
+    voi_update_posterior(mut targets, "obs", true, -0.5)
+    assert voi_approx_eq(targets[0].alpha, 2.0, 0.000001)
+    assert targets[0].observations == 1u64
+    assert voi_approx_eq(targets[1].alpha, 1.0, 0.000001)
+
+    // Coupling > 1.0 clamps to 1.0; self-loop and unknown neighbor do not corrupt state.
+    voi_update_posterior(mut targets, "obs", false, 2.5)
+    assert voi_approx_eq(targets[0].beta, 2.0, 0.000001)
+    assert targets[0].observations == 2u64
+    assert voi_approx_eq(targets[1].beta, 2.0, 0.000001)
+}

@@ -209,3 +209,52 @@ test "json: missing or empty calibration cannot certify coverage" {
         assert empty.contains("empty_calibration")
     }
 }
+
+test "conformal: exact interval boundary coverage and just-outside miss" {
+    let residuals: Vec<f64> = [0.25, 0.5, 0.75, 1.0]
+    // n = 4, alpha = 0.25 -> (4+1)*0.75 = 3.75 -> ceil = 4 -> q = 1.0
+    let ci_lo = compute_conformal_interval(residuals, 0.25, 10.0, 9.0)
+    assert approx_eq(ci_lo.quantile, 1.0, 1e-9)
+    assert ci_lo.covered
+
+    let ci_hi = compute_conformal_interval(residuals, 0.25, 10.0, 11.0)
+    assert ci_hi.covered
+
+    let ci_out_lo = compute_conformal_interval(residuals, 0.25, 10.0, 8.999)
+    assert !ci_out_lo.covered
+
+    let ci_out_hi = compute_conformal_interval(residuals, 0.25, 10.0, 11.001)
+    assert !ci_out_hi.covered
+}
+
+test "conformal: zero residuals require exact point prediction" {
+    let zeros: Vec<f64> = [0.0, 0.0, 0.0]
+    let ci_exact = compute_conformal_interval(zeros, 0.1, 4.0, 4.0)
+    assert approx_eq(ci_exact.quantile, 0.0, 1e-9)
+    assert ci_exact.covered
+
+    let ci_miss = compute_conformal_interval(zeros, 0.1, 4.0, 4.01)
+    assert !ci_miss.covered
+}
+
+test "contamination: blank and whitespace holdout ids do not cause false positives" {
+    provide { std.sys.Random.Fixed } {
+        let holdout: Vec<str> = ["", "   ", "real-holdout-99"]
+        let train: Vec<str> = ["train-a", "train-b"]
+        let r = check_holdout_contamination(holdout, train)?
+        assert r.clean
+        assert r.leaked_count == 0
+        assert approx_eq(r.contamination_rate, 0.0, 1e-9)
+    }
+}
+
+test "json: valid conformal payload with clean disjoint sets" {
+    provide { std.sys.Random.Fixed } {
+        let payload = "{\"residuals\":[0.1,0.2,0.3],\"alpha\":0.1,\"point_pred\":5.0,\"observed_y\":5.1,\"holdout_ids\":[\"h1\",\"h2\"],\"train_ids\":[\"t1\",\"t2\"]}"
+        let res = check_conformal_holdout_json_payload(payload)
+        assert res.contains("\"ok\":true")
+        assert res.contains("\"covered\":true")
+        assert res.contains("\"clean\":true")
+        assert res.contains("\"leaked_count\":0")
+    }
+}

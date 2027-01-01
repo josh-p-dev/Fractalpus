@@ -280,3 +280,128 @@ test "wave_plan_to_json contains all required fields" {
         assert json.contains("\"max_parallelism\":1")
     }
 }
+
+test "normalize_wave_path collapses relative segments and rejects escapes" {
+    assert architect.normalize_wave_path("") == ""
+    assert architect.normalize_wave_path("   ") == ""
+    assert architect.normalize_wave_path("/abs/file.py") == ""
+    assert architect.normalize_wave_path("../escape.py") == ""
+    assert architect.normalize_wave_path("a/../../b.py") == ""
+    assert architect.normalize_wave_path("././pkg\\sub\\./mod.py") == "pkg/sub/mod.py"
+    assert architect.normalize_wave_path("pkg/sub/../file.py") == "pkg/file.py"
+}
+
+test "compile_wave_plan handles empty input duplicates and weak or self edges" {
+    provide { std.sys.Random.Fixed } {
+        let cfg = architect.default_wave_compile_config()
+        let empty_files: Vec<architect.WaveFileInput> = []
+        let empty_edges: Vec<architect.WaveCouplingEdge> = []
+        let empty_plan = architect.compile_wave_plan(empty_files, empty_edges, cfg)?
+        assert empty_plan.total_files == 0u64
+        assert empty_plan.lane_count == 0u64
+        assert empty_plan.max_parallelism == 0u64
+        assert empty_plan.stage0_strangler_splits.is_empty()
+        assert empty_plan.disjoint_verified
+
+        let files: Vec<architect.WaveFileInput> = [
+            architect.WaveFileInput {
+                path: "./pkg\\a.py",
+                lines: 100u64,
+                import_fan_in: 0u64,
+                is_dispatch_hub: false,
+            },
+            architect.WaveFileInput {
+                path: "pkg/a.py",
+                lines: 999u64,
+                import_fan_in: 0u64,
+                is_dispatch_hub: false,
+            },
+            architect.WaveFileInput {
+                path: "../outside.py",
+                lines: 50u64,
+                import_fan_in: 0u64,
+                is_dispatch_hub: false,
+            },
+            architect.WaveFileInput {
+                path: "other/b.py",
+                lines: 80u64,
+                import_fan_in: 0u64,
+                is_dispatch_hub: false,
+            },
+        ]
+        let edges: Vec<architect.WaveCouplingEdge> = [
+            // Weak edge below threshold (2.5) must NOT merge lanes.
+            architect.WaveCouplingEdge {
+                from_path: "pkg/a.py",
+                to_path: "other/b.py",
+                weight: 2.4f64,
+            },
+            // Self-edge must be ignored safely.
+            architect.WaveCouplingEdge {
+                from_path: "pkg/a.py",
+                to_path: "pkg/a.py",
+                weight: 10.0f64,
+            },
+        ]
+        let plan = architect.compile_wave_plan(files, edges, cfg)?
+        assert plan.total_files == 2u64
+        assert plan.lane_count == 2u64
+        assert plan.disjoint_verified
+    }
+}
+
+test "compile_wave_plan all lock input yields zero lanes sorted stage0 splits" {
+    provide { std.sys.Random.Fixed } {
+        let cfg = architect.default_wave_compile_config()
+        let files: Vec<architect.WaveFileInput> = [
+            architect.WaveFileInput {
+                path: "z/big.py",
+                lines: 2000u64,
+                import_fan_in: 0u64,
+                is_dispatch_hub: false,
+            },
+            architect.WaveFileInput {
+                path: "a/hub.py",
+                lines: 100u64,
+                import_fan_in: 20u64,
+                is_dispatch_hub: false,
+            },
+        ]
+        let edges: Vec<architect.WaveCouplingEdge> = []
+        let plan = architect.compile_wave_plan(files, edges, cfg)?
+        assert plan.lane_count == 0u64
+        assert plan.max_parallelism == 0u64
+        assert plan.stage0_strangler_splits.len() == 2u64
+        assert plan.stage0_strangler_splits[0u64].target_path == "a/hub.py"
+        assert plan.stage0_strangler_splits[1u64].target_path == "z/big.py"
+        assert plan.disjoint_verified
+    }
+}
+
+test "globs_overlap handles global wildcards empty globs and normalization" {
+    assert architect.globs_overlap("**", "pkg/a.py")
+    assert architect.globs_overlap("/**", "a/b/c.py")
+    assert architect.globs_overlap("./pkg/a.py", "pkg\\a.py")
+    assert architect.globs_overlap("pkg/", "pkg")
+    assert !architect.globs_overlap("", "pkg/a.py")
+    assert !architect.globs_overlap("pkg/a.py", "")
+
+    let empty_lanes: Vec<architect.WaveLane> = []
+    assert architect.verify_globs_disjoint(empty_lanes)
+
+    let wildcard_lanes: Vec<architect.WaveLane> = [
+        architect.WaveLane {
+            lane_id: "lane_001",
+            owned_globs: ["**"],
+            files: ["a.py"],
+            total_lines: 10u64,
+        },
+        architect.WaveLane {
+            lane_id: "lane_002",
+            owned_globs: ["b.py"],
+            files: ["b.py"],
+            total_lines: 10u64,
+        },
+    ]
+    assert !architect.verify_globs_disjoint(wildcard_lanes)
+}

@@ -101,7 +101,7 @@ def test_malformed_and_incomplete_receipts_skipped_with_warning_count() -> None:
     assert report.scanned_count == 7
     assert report.accepted_count == 2
     assert report.warning_count == 5
-    assert len(report.warnings) == 5
+    assert len(report.warnings) == report.warning_count
     assert len(report.candidates) == 1
     assert report.candidates[0].recurrence_count == 2
 

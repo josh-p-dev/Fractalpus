@@ -1025,15 +1025,30 @@ def render_multi_repo_cockpit_plain(
             )
 
         for alert in alerts:
-            organ = _sanitize_text(alert.get("organ") or "organ") or "organ"
-            summary = _sanitize_text(alert.get("summary") or "reported an issue")
             if show_details:
+                organ = _sanitize_text(alert.get("organ") or "organ") or "organ"
+                summary = _sanitize_text(alert.get("summary") or "reported an issue")
                 detail = str(alert.get("detail") or summary)
                 lines.append(f"  ! [{organ}] {detail}")
             else:
+                organ = translate_jargon_to_plain_english(alert.get("organ") or "organ") or "organ"
+                summary = translate_jargon_to_plain_english(alert.get("summary") or "reported an issue") or "reported an issue"
                 lines.append(f"  ! {organ}: {summary}")
 
     return "\n".join(lines) + "\n"
+
+
+def render_multi_repo_cockpit_html(
+    snapshot: Mapping[str, Any],
+    *,
+    title: str = "Multi-Repo Fleet Health",
+) -> str:
+    """Render a standalone, self-contained HTML5 multi-repo fleet cockpit."""
+    from fractalpus.mission_control.html import (
+        render_multi_repo_cockpit_html as _render_html,
+    )
+
+    return _render_html(dict(snapshot), title=title)
 
 
 _SLUG_NON_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")

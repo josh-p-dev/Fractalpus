@@ -489,6 +489,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     imp.add_argument("--target-roles-dir", required=True, help="Destination roles directory.")
     imp.add_argument("--force", action="store_true", help="Overwrite existing local role files.")
 
+    crucible = sub.add_parser(
+        "crucible",
+        help="Run the DU-2 downstream role propagation crucible.",
+    )
+    crucible.add_argument(
+        "--work-dir",
+        default=None,
+        help="Optional working directory for temporary git repositories.",
+    )
+    crucible.add_argument(
+        "--receipt-path",
+        default=None,
+        help="Optional destination path for the atomic JSON receipt.",
+    )
+
     return parser
 
 
@@ -523,6 +538,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             "blocked": list(result.blocked),
         }))
         return 0 if not result.blocked else 2
+
+    if args.command == "crucible":
+        from fractalpus.crucibles.downstream_role_propagation_crucible import (
+            run_downstream_role_propagation_crucible,
+        )
+
+        crucible_result = run_downstream_role_propagation_crucible(
+            work_dir=args.work_dir,
+            receipt_path=args.receipt_path,
+        )
+        print(json.dumps(crucible_result.to_dict(), sort_keys=True))
+        return 0 if crucible_result.passed else 2
 
     return 1
 

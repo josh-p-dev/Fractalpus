@@ -873,4 +873,23 @@ def _bind_pre_dispatch_context(
         if norm_bus_lvl == "l0"
         else False
     )
+    norm_role = re.sub(r"[^a-z0-9_.-]+", "_", str(role or "default").strip().lower()).strip("_") or "default"
+    first_selected_overlay = next(
+        (str(item).strip() for item in (selected_overlay_ids or ()) if str(item).strip()),
+        "",
+    )
+    resolved_overlay_id = (
+        str(meta.get("overlay_id") or "").strip()
+        or str(auto_overlay_id or "").strip()
+        or first_selected_overlay
+        or str(meta.get("role_id") or "").strip()
+        or (f"coord:{norm_role}" if _is_coord else f"role:{norm_role}")
+    )
+    meta["overlay_id"] = resolved_overlay_id
+    meta["routing_arm"] = {
+        "overlay_id": resolved_overlay_id,
+        "role": norm_role,
+        "level": str(norm_bus_lvl or level or "").strip().lower(),
+        "gear": str(meta.get("selection_gear") or "cruise").strip().lower(),
+    }
     return bound_prompt, meta, effective_overlay, auto_overlay_id

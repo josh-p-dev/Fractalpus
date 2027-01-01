@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 __all__ = [
+    "run_cockpit_action_airgap_crucible",
     "run_federated_depot_pqc_crucible",
     "run_multi_project_stress_crucible",
     "run_smoke_crucible",
@@ -12,6 +13,12 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
+    if name == "run_cockpit_action_airgap_crucible":
+        from fractalpus.crucibles.cockpit_action_airgap_crucible import (
+            run_crucible as run_cockpit_action_airgap_crucible,
+        )
+
+        return run_cockpit_action_airgap_crucible
     if name == "run_federated_depot_pqc_crucible":
         from fractalpus.crucibles.federated_depot_pqc_crucible import (
             run_federated_depot_pqc_crucible,

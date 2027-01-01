@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
+from fractalpus.crucibles import (
+    run_federated_depot_pqc_crucible as run_crucible_via_package,
+)
 from fractalpus.crucibles.federated_depot_pqc_crucible import (
     RECEIPT_SCHEMA_VERSION,
     main,
@@ -49,4 +54,33 @@ def test_federated_depot_pqc_crucible_cli_json(tmp_path: Path, capsys) -> None:
     captured = json.loads(capsys.readouterr().out)
     assert captured["schema_version"] == RECEIPT_SCHEMA_VERSION
     assert captured["ok"] is True
+    assert receipt_file.is_file()
+
+
+def test_federated_depot_pqc_crucible_live_entrypoint(tmp_path: Path) -> None:
+    pkg_receipt = run_crucible_via_package()
+    assert pkg_receipt["ok"] is True
+    assert pkg_receipt["failover_ok"] is True
+
+    receipt_file = tmp_path / "module_receipt.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "fractalpus.crucibles.federated_depot_pqc_crucible",
+            "--receipt",
+            str(receipt_file),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["schema_version"] == RECEIPT_SCHEMA_VERSION
+    assert payload["ok"] is True
+    assert payload["etag_304_hit"] is True
+    assert payload["tamper_blocked"] is True
+    assert payload["revoked_key_blocked"] is True
     assert receipt_file.is_file()

@@ -969,6 +969,112 @@ def route_s2_floor(
         _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
         return result
 
+    # 3b. Marginal-subscription S2ProviderRegistry routing (zero marginal cost).
+    try:
+        from fractalpus.smartscripts.s2_providers.base import MultimodalS2Request
+        from fractalpus.smartscripts.s2_providers.registry import get_default_registry
+
+        registry = get_default_registry(cwd=root)
+        sub_providers = [
+            p
+            for p in registry.list_providers(cwd=root)
+            if p.marginal_subscription and p.provider_id != "openrouter_floor"
+        ]
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError):
+        sub_providers = []
+
+    sub_attempts: list[dict[str, Any]] = []
+    sub_prompt = f"{system}\n\n{prompt}" if system else prompt
+    for sub_provider in sub_providers:
+        provider_id = str(getattr(sub_provider, "provider_id", "unknown"))
+        try:
+            if not sub_provider.is_available(cwd=root):
+                continue
+            req = MultimodalS2Request(
+                prompt=sub_prompt,
+                model=model,
+                repo_root=root,
+            )
+            resp = sub_provider.invoke(req)
+            text = str(resp.raw_text or "").strip()
+            if resp.status == "ok" and text:
+                sub_attempts.append(
+                    {
+                        "provider_id": provider_id,
+                        "model": str(resp.model or model).strip() or model,
+                        "status": "ok",
+                        "error": None,
+                    }
+                )
+                in_tok = _estimate_tokens((system or "") + "\n" + prompt)
+                out_tok = _estimate_tokens(text)
+                res_model = str(resp.model or model).strip() or model
+                frontier_usd = _estimate_frontier_cost_usd(in_tok, out_tok)
+                parsed_lat = _finite_nonneg_float(resp.latency_ms)
+                latency_ms = round(
+                    parsed_lat
+                    if parsed_lat is not None
+                    else (time.perf_counter() - t0) * 1000.0,
+                    3,
+                )
+                effective_provenance = provenance or f"subscription:{provider_id}"
+                result = S2FloorRouteResult(
+                    ok=True,
+                    text=text,
+                    model=res_model,
+                    provider_sort=provider_sort,
+                    cache_hit=False,
+                    cache_key=cache_key,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cost_usd=0.0,
+                    frontier_baseline_usd=frontier_usd,
+                    arbitrage_saved_usd=frontier_usd,
+                    latency_ms=latency_ms,
+                    provenance=effective_provenance,
+                    error=None,
+                    fallback_used=len(sub_attempts) > 1,
+                    fallback_tier_index=0,
+                    fallback_attempts=tuple(sub_attempts),
+                    quality_score=quality_score,
+                    daily_budget_usd=None,
+                )
+                if use_cache:
+                    _write_cache_entry(
+                        cache_path,
+                        {
+                            "cache_key": cache_key,
+                            "model": res_model,
+                            "provider_sort": provider_sort,
+                            "task_kind": task_kind,
+                            "text": text,
+                            "input_tokens": in_tok,
+                            "output_tokens": out_tok,
+                            "frontier_baseline_usd": frontier_usd,
+                            "provenance": effective_provenance,
+                            "ts_utc": _utc_now_iso(),
+                        },
+                    )
+                _append_routing_receipt(ledger_path, result=result, task_kind=task_kind)
+                return result
+            sub_attempts.append(
+                {
+                    "provider_id": provider_id,
+                    "model": str(resp.model or model).strip() or model,
+                    "status": str(resp.status or "error"),
+                    "error": resp.error or ("empty response" if not text else None),
+                }
+            )
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as exc:
+            sub_attempts.append(
+                {
+                    "provider_id": provider_id,
+                    "model": model,
+                    "status": "exception",
+                    "error": str(exc),
+                }
+            )
+
     # 4. Real OpenRouterFloorProvider path when OPENROUTER_API_KEY is configured.
     if not bool(cfg["transport_ready"]):
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -1023,10 +1129,9 @@ def route_s2_floor(
 
             provider = OpenRouterFloorProvider(model=tier_model)
             req = MultimodalS2Request(
-                prompt=prompt,
-                system=system,
+                prompt=sub_prompt,
                 model=tier_model,
-                cwd=root,
+                repo_root=root,
             )
             resp = provider.invoke(req)
             ok = resp.status == "ok"

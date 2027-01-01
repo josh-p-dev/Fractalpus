@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.59] - 2027-01-01
+
+**P0 Live Self-Ops, Post-Quantum Crypto & Multi-Tenant Isolation Release** (**17/17 consecutive published green micro-releases**) shipping **17 merged commits** since `v5.21.58`, completing **P0 Epic `DJ #8558` (3/3)** plus **`DI-1` (FIPS 204/205)**, **`DA-1/2` (SLSA L3 + CycloneDX 1.5 + cosign)**, **`DK-1/2`**, **`DM-1`**, **`DP-1`**, **`DQ-1/2`**, **`DO-1/2`**, and **`DN-2`**.
+
+### Fixed — Autopilot `--python-hub` Default, Discussion Replies & Organ Reconciler (`DJ`, `DK`)
+- **`DJ-1` Autopilot `--python-hub` Default & Parallel Hub Ticks (`#8561`, `#8604`):** Fixed `argparse` default so bare `fractalpus autopilot start` launches the unstarved Python hub with parallel per-repo ticks, native stop handling, and packaged `fractalpus.evolution`.
+- **`DJ-2` Propagate Discussion Reply Failures (`#8562`, `#8603`):** Propagated `response.ok: false` failures cleanly to exit codes and allowed airlocked community replies (completing **P0 Epic `DJ #8558` 3/3**).
+- **`DK-2` Post-Upgrade Degraded-Organ Alarm Reconciler (`#8570`, `#8614`):** Automatically reconciles stale `degraded_organs.jsonl` alarms after upgrade verification.
+
+### Added — Post-Quantum Crypto, SLSA L3, Multi-Tenant Isolation & Cockpit (`DI`, `DA`, `DK`, `DM`, `DP`, `DQ`, `DO`, `DN`)
+- **`DI-1` Pure-Stdlib NIST FIPS 205 SLH-DSA & FIPS 204 Core (`#8548`, `#8607`):** Crypto-agile post-quantum signature core with zero external dependencies.
+- **`DA-1` & `DA-2` SLSA L3 Provenance, CycloneDX 1.5 SBOM & Cosign (`#8508` `#8606`, `#8460` `#8602`):** Provenance/SBOM generation, keyless cosign bundles, and fail-closed upgrade verifier.
+- **`DK-1` SHA-384 Multi-Tenant `.ops/` Isolation (`#8569`, `#8622`):** Namespace isolation across tenants/repos.
+- **`DM-1`, `DP-1`, `DN-2`, `DO-1/2`, `DQ-1/2`:** 5-harness hook & MCP contract parity crucible (`#8613`), multi-mirror failover & lockfile digest quorum resolver (`#8621`), adaptive SQLite WAL checkpoint compactor (`#8612`), selective role/task context router & downstream faculty sync (`#8617`, `#8615`), and Goose multi-repo cockpit cards & authenticated action dispatcher (`#8618`, `#8620`).
+- **Performance & Architect Fixes (`#8608`, `#8609`, `#8619`):** Zero-import AST command manifest for lazy single-cell discovery, auditor directory pruning, and `cones` auto-discovery.
+
 ## [5.21.58] - 2027-01-01
 
 **87-Commit Sovereign Swarm Mega-Release** (ships **all `v5.21.57` work** — held cleanly by the isolated-venv `hooks.stripped_path_canary` safety gate — plus **13 additional merged commits** including the **`#8600` stripped-PATH `hooks.json` fix** and **20+ completed Epics**!).

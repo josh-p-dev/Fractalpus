@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1398,16 +1399,159 @@ def _sanitize_hands_mapping(mapping: dict[str, Any], mask_fn: Any, redact_ws_fn:
     return out
 
 
+def _default_mask_home_path(value: str) -> str:
+    try:
+        home_str = str(Path.home())
+        if home_str and value.startswith(home_str):
+            return "~" + value[len(home_str) :]
+        home_posix = home_str.replace("\\", "/")
+        if home_posix and home_posix != home_str and value.startswith(home_posix):
+            return "~" + value[len(home_posix) :]
+    except (OSError, RuntimeError, ValueError):
+        return value
+    return value
+
+
+def _discover_real_browser_binary() -> Path | None:
+    for name in (
+        "chrome",
+        "google-chrome",
+        "msedge",
+        "chromium",
+        "chromium-browser",
+        "brave",
+        "brave-browser",
+    ):
+        found = shutil.which(name)
+        if found:
+            cand = Path(found)
+            if cand.is_file():
+                return cand
+    if os.environ.get("FRACTALPUS_DISABLE_STANDARD_BROWSER_PATHS", "") == "1":
+        return None
+    if not os.environ.get("PATH", "").strip():
+        return None
+    std_candidates: list[Path] = []
+    if sys.platform == "win32":
+        for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = os.environ.get(env_key, "").strip()
+            if not base:
+                continue
+            b = Path(base)
+            std_candidates.extend(
+                [
+                    b / "Google" / "Chrome" / "Application" / "chrome.exe",
+                    b / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                    b / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+                ]
+            )
+    elif sys.platform == "darwin":
+        std_candidates.extend(
+            [
+                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+                Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+                Path("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+            ]
+        )
+    else:
+        std_candidates.extend(
+            [
+                Path("/usr/bin/google-chrome"),
+                Path("/usr/bin/chromium"),
+                Path("/usr/bin/chromium-browser"),
+                Path("/usr/bin/brave-browser"),
+                Path("/usr/bin/microsoft-edge"),
+            ]
+        )
+    for cand in std_candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _enrich_hands_status_payload(
+    payload: dict[str, Any],
+    repo_root: Path,
+    elapsed_ms: float,
+) -> dict[str, Any]:
+    out = dict(payload)
+    raw_probe_ms = out.get("probe_ms")
+    if (
+        raw_probe_ms is None
+        or isinstance(raw_probe_ms, bool)
+        or not isinstance(raw_probe_ms, (int, float))
+        or float(raw_probe_ms) <= 0.0
+    ):
+        out["probe_ms"] = round(max(elapsed_ms, 0.01), 2)
+
+    raw_desktop = out.get("desktop")
+    if not isinstance(raw_desktop, dict):
+        raw_desktop = out.get("universal_desktop")
+    desktop = dict(raw_desktop) if isinstance(raw_desktop, dict) else {}
+
+    plat = desktop.get("platform") or out.get("platform") or sys.platform
+    desktop["platform"] = plat
+    if not out.get("platform"):
+        out["platform"] = plat
+
+    cli_avail = desktop.get("ghost_hands_cli_available")
+    if cli_avail is None:
+        cli_avail = desktop.get("gh_cli_available")
+    if cli_avail is None:
+        cli_avail = desktop.get("native_cli_available")
+
+    cli_path = desktop.get("ghost_hands_cli_path")
+    if not cli_path:
+        cli_path = desktop.get("gh_cli_path")
+    if not cli_path:
+        cli_path = desktop.get("native_cli_path")
+
+    if not cli_path or not cli_avail:
+        found_cli = _gh_resolve_binary(repo_root)
+        if found_cli is not None:
+            desktop["ghost_hands_cli_available"] = True
+            desktop["native_cli_available"] = True
+            desktop["ghost_hands_cli_path"] = str(found_cli)
+        elif cli_avail is not None:
+            desktop["ghost_hands_cli_available"] = bool(cli_avail)
+    elif cli_avail is not None:
+        desktop["ghost_hands_cli_available"] = bool(cli_avail)
+
+    daemon_avail = desktop.get("ghost_handsd_available")
+    if daemon_avail is None:
+        daemon_avail = desktop.get("gh_daemon_available")
+    if daemon_avail is None:
+        daemon_avail = desktop.get("daemon_available")
+    if daemon_avail is not None:
+        desktop["ghost_handsd_available"] = bool(daemon_avail)
+        desktop["daemon_available"] = bool(daemon_avail)
+
+    out["desktop"] = desktop
+
+    raw_browser = out.get("browser")
+    browser = dict(raw_browser) if isinstance(raw_browser, dict) else {}
+    if not browser.get("binary_path") and not browser.get("binary_name"):
+        found_browser = _discover_real_browser_binary()
+        if found_browser is not None:
+            browser["binary_path"] = str(found_browser)
+            browser["binary_name"] = found_browser.name
+            if not browser.get("browser_available"):
+                browser["browser_available"] = True
+    out["browser"] = browser
+    return out
+
+
 def _sanitize_hands_payload(payload: dict[str, Any], ab: Any) -> dict[str, Any]:
     mask_fn = getattr(ab, "mask_home_path", None)
+    if not callable(mask_fn):
+        mask_fn = _default_mask_home_path
     redact_ws_fn = getattr(ab, "redact_ws_debugger_url", None)
-    if not callable(mask_fn) or not callable(redact_ws_fn):
-        out = _normalize_hands_status_keys(payload)
-        for nested_key in ("desktop", "browser", "authority"):
-            nested = out.get(nested_key)
-            if isinstance(nested, dict):
-                out[nested_key] = _normalize_hands_status_keys(nested)
-        return out
+    if not callable(redact_ws_fn):
+        redact_ws_fn = lambda url: url
     out = _sanitize_hands_mapping(payload, mask_fn, redact_ws_fn)
     for nested_key in ("desktop", "browser", "authority"):
         nested = out.get(nested_key)
@@ -1453,8 +1597,12 @@ def _format_hands_human(subcmd: str, payload: dict[str, Any]) -> str:
             desktop = {}
         raw_tiers = desktop.get("tiers") if desktop.get("tiers") is not None else payload.get("tiers")
 
-        gh_cli_avail = desktop.get("ghost_hands_cli_available", desktop.get("gh_cli_available"))
-        gh_cli_path = desktop.get("ghost_hands_cli_path", desktop.get("gh_cli_path"))
+        gh_cli_avail = desktop.get("ghost_hands_cli_available")
+        if gh_cli_avail is None:
+            gh_cli_avail = desktop.get("gh_cli_available")
+        if gh_cli_avail is None:
+            gh_cli_avail = desktop.get("native_cli_available")
+        gh_cli_path = desktop.get("ghost_hands_cli_path") or desktop.get("gh_cli_path") or desktop.get("native_cli_path")
         if gh_cli_avail is not None:
             gh_cli_str = f"{bool(gh_cli_avail)} ({gh_cli_path})" if gh_cli_path else str(bool(gh_cli_avail))
         else:
@@ -1465,8 +1613,12 @@ def _format_hands_human(subcmd: str, payload: dict[str, Any]) -> str:
                 )
             )
 
-        ghd_avail = desktop.get("ghost_handsd_available", desktop.get("gh_daemon_available"))
-        ghd_path = desktop.get("ghost_handsd_path", desktop.get("gh_daemon_path"))
+        ghd_avail = desktop.get("ghost_handsd_available")
+        if ghd_avail is None:
+            ghd_avail = desktop.get("gh_daemon_available")
+        if ghd_avail is None:
+            ghd_avail = desktop.get("daemon_available")
+        ghd_path = desktop.get("ghost_handsd_path") or desktop.get("gh_daemon_path") or desktop.get("daemon_path")
         if ghd_avail is not None:
             ghd_str = f"{bool(ghd_avail)} ({ghd_path})" if ghd_path else str(bool(ghd_avail))
         else:
@@ -1484,7 +1636,7 @@ def _format_hands_human(subcmd: str, payload: dict[str, Any]) -> str:
             native_backend = desktop.get("backend_available", payload.get("native_backend", "unknown"))
 
         lines.append("Universal Desktop Matrix:")
-        lines.append(f"  platform           : {desktop.get('platform') or payload.get('platform') or 'unknown'}")
+        lines.append(f"  platform           : {desktop.get('platform') or payload.get('platform') or sys.platform}")
         lines.append(f"  ghost-hands-cli    : {gh_cli_str}")
         lines.append(f"  ghost-handsd       : {ghd_str}")
         lines.append(f"  native_backend     : {native_backend}")
@@ -1705,6 +1857,7 @@ def cmd_hands(args: argparse.Namespace) -> int:
         return 1
 
     if subcmd == "status":
+        t0 = time.perf_counter()
         payload = ab.probe_ghost_hands_readiness(
             repo_root=args.repo,
             use_cache=not args.no_cache,
@@ -1712,6 +1865,9 @@ def cmd_hands(args: argparse.Namespace) -> int:
             cdp_port=args.port,
             probe_cdp_socket=not args.no_cdp_probe,
         )
+        t1 = time.perf_counter()
+        if isinstance(payload, dict):
+            payload = _enrich_hands_status_payload(payload, Path(args.repo), (t1 - t0) * 1000.0)
     elif subcmd == "desktop":
         payload = ab.dispatch_hands_desktop(
             app=args.app,

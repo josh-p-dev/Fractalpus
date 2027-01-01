@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.36] - 2027-01-01
+
+Major release shipping **24 merged PRs** since `v5.21.35`, including all **3 P0 live blockers** (`#7227`, `#7228`, `#7229`) unlocking the `<15 MB` Pure-Blood Autopilot Hub, auto direct-Blood `hooks.json` cutover, and L0 RED self-rotation, plus 4 full Frontier epics (`WE`, `WG`, `WI`, `WJ`) and `WD`/`WF`/`WK`/`WL` verification suites.
+
+### Fixed — P0 Pure-Blood Hub, Auto `hooks.json` Cutover & L0 Self-Rotation
+- **Pure-Blood Autopilot `hub-run --help` Exit-0 (`#7227`, `#7255`):** Handle `autopilot hub-run --help` and `-h` before entering the daemon loop, eliminating `probe_timeout` and unlocking the Pure-Blood `fractalpus-nativew.exe` Hub.
+- **Auto Direct-Blood `hooks.json` Cutover (`#7228`, `#7256`):** Fix version probe mismatch (`0.1.0` crate ABI vs release version) and wire automatic direct-Blood `hooks.json` cutover into `install` and `upgrade`.
+- **L0 Self-Rotation at RED Staleness (`#7229`, `#7278`):** Allow `fractalpus bus launch-one --level L0`, `--goal`, `--handoff-file`, `--handoff-from-cid`, and `--no-gh-issue` in the native Blood RED staleness guard.
+
+### Added — Frontier Epics (`WE`, `WG`, `WI`, `WJ`) & Pure-Blood S0 Parity
+- **Cost, Pareto & Subscription Telemetry (`WE #7204`, `#7206`–`#7208`, `#7235`, `#7245`, `#7248`):** Separate subscription vs API spend, fail-closed unpriced rollups, swarm ROI forensics, arbitrage receipts, blood conversion audit, and Pareto radar.
+- **Multi-HDESK World-State Cache & Ghost Hands (`WG #7219`, `#7221`, `#7222`, `#7226`, `#7263`, `#7267`, `#7273`):** Hardened compounding cache invalidation, freshness decay, read-share telemetry, fabric sync rollback, readiness probe, and mosaic recorder.
+- **Overdrive, Astra Telemetry & Verified Incumbent Ratchet (`WI #7230`, `#7233`, `#7234`, `#7236`, `#7249`, `#7250`, `#7270`, `#7272`, `#7292`, `#7294`, `#7297`):** Codex Astra raw token telemetry, clean LGTM early-exit, verified incumbent ratchet & clock-budget engine, Dual-Blade structured verdicts, and clean-room fresh-repo Overdrive acceptance gate.
+- **Provenance, SmartScripts Opt-Out & Unattended Hygiene (`WJ #7231`, `#7238`–`#7240`, `#7280`, `#7281`, `#7285`):** Replayable hash-chained audit bundle exporter/verifier, SmartScripts auto-activation opt-out & honest savings telemetry, and exact-PID workstation teardown guards.
+- **Pure-Blood S0 Parity Expansion (`WD`, `WF`, `WK` — `#7186`–`#7188`, `#7209`, `#7210`, `#7214`, `#7217`, `#7218`, `#7237`, `#7242`–`#7244`, `#7269`, `#7271`):** Expanded coverage across `receipt_hmac_s0`, `receipt_digest_s0`, `hook_policy`, `bus_compact`, `scar_cluster`, `epoch_stamp`, `seat_fabric_s0`, `conflict_cone_s0`, `dirty_hash_s0`, `backoff_window`, `memory_cone`, `train_queue`, `hwnd_bounds`, `contract_verify_s0`, `cutover_oracle_s0`, `prompt_scan_s0`, and `squad_spec_s0`.
+
 ## [5.21.35] - 2026-12-31
 
 Landmark release shipping **13 merged PRs** since `v5.21.34` (completing `F6` 4/4 + `F7` 3/3 + `#7202` 256 KB Win32 GUI trampoline cap + `WA`/`WB`/`VX` parity & Canon Law 1 gates).

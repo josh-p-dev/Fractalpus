@@ -7,6 +7,9 @@ import json
 from pathlib import Path
 
 from fractalpus.commands import CommandSpec
+from fractalpus.upgrade_cells.enrolled_fleet_canary import (
+    run_enrolled_fleet_canary,
+)
 from fractalpus.upgrade_cells.fleet_upgrade_convergence import (
     verify_fleet_convergence,
 )
@@ -42,6 +45,12 @@ def register_parser(
         help="Skip subprocess CLI probe for fast offline state-only checks.",
     )
     parser.add_argument(
+        "--canary",
+        action="store_true",
+        default=False,
+        help="Run strictly read-only enrolled-fleet dry-run convergence canary.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         default=False,
@@ -57,6 +66,45 @@ def register_parser(
 
 
 def cmd_fleet_upgrade_verify(args: argparse.Namespace) -> int:
+    if getattr(args, "canary", False):
+        report = run_enrolled_fleet_canary(
+            repos=getattr(args, "repo", None),
+            target_version=getattr(args, "target_version", None),
+            registry_path=getattr(args, "registry", None),
+            dry_run=True,
+        )
+        report_json = json.dumps(report, indent=2)
+        output_path = getattr(args, "output", None)
+        if output_path:
+            dest = Path(output_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(report_json + "\n", encoding="utf-8")
+        if getattr(args, "json", False):
+            print(report_json)
+        else:
+            status = "PASS" if report["ok"] else "FAIL"
+            target = report.get("target_version") or "unknown"
+            passed = report.get("passed_count", 0)
+            total = report.get("fleet_size", 0)
+            failed = report.get("failed_count", 0)
+            findings = len(report.get("findings") or [])
+            print(
+                f"[fleet-upgrade-verify --canary] {status} | target={target} "
+                f"| passed={passed}/{total} | failed={failed} | findings={findings}"
+            )
+            for item in report.get("repos") or []:
+                r_status = "OK" if item.get("ok") else "FAIL"
+                path = item.get("repo") or "<unknown>"
+                r_findings = len(item.get("findings") or [])
+                print(
+                    f"  - {path}: {r_status} "
+                    f"(thresholds={item.get('thresholds_ok')}, "
+                    f"lockfile={item.get('lockfile_ok')}, "
+                    f"shadow_free={item.get('shadow_free_ok')}, "
+                    f"findings={r_findings})"
+                )
+        return 0 if report["ok"] else 1
+
     report = verify_fleet_convergence(
         repos=getattr(args, "repo", None),
         target_version=getattr(args, "target_version", None),

@@ -219,7 +219,9 @@ def _dispatch_wire_mesh_route(
 
     repo_root = pathlib.Path(cwd) if cwd is not None else pathlib.Path.cwd()
     try:
-        dispatcher = _NativeHotPathDispatcher(repo_root=repo_root, timeout_s=2.0)
+        # Windows cold-spawn of fractalpus-native.exe wire-mesh route takes ~1.4-3.3s
+        # under heavy load; 2.0s caused ~32% false native_timeout + breaker trips.
+        dispatcher = _NativeHotPathDispatcher(repo_root=repo_root, timeout_s=10.0)
         res = dispatcher.dispatch(
             "wire-mesh",
             argv,

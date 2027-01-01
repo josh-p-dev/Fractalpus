@@ -1,0 +1,168 @@
+namespace merkle_proof_s0
+
+test "sha384 NIST vectors and hex validation" {
+    let empty_digest = sha384_str("")
+    let abc_digest = sha384_str("abc")
+    assert(empty_digest == "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")
+    assert(abc_digest == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+    assert(is_valid_sha384_hex(empty_digest))
+    assert(is_valid_sha384_hex(abc_digest))
+    // Uppercase, short, non-hex must fail closed
+    assert(!is_valid_sha384_hex("CB00753F45A35E8BB5A03D699AC65007272C32AB0EDED1631A8B605A43FF5BED8086072BA1E7CC2358BAECA134C825A7"))
+    assert(!is_valid_sha384_hex("cb00753f"))
+    assert(!is_valid_sha384_hex("zb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"))
+}
+
+test "hex_to_bytes valid and invalid" {
+    match hex_to_bytes("00010aff") {
+        .Some(b) => {
+            let bv = b.view_of()
+            assert(bv.len() == 4u64)
+            assert(bv[0] == 0x00u8)
+            assert(bv[1] == 0x01u8)
+            assert(bv[2] == 0x0au8)
+            assert(bv[3] == 0xffu8)
+        },
+        .None => assert(false),
+    }
+    assert(hex_to_bytes("abc").is_none())
+    assert(hex_to_bytes("00AA").is_none())
+    assert(hex_to_bytes("00zz").is_none())
+}
+
+test "domain separated leaf and internal node hashing" {
+    let l0 = hash_audit_leaf_bytes(std.bytes.of_str("{\"a\":1}").view_of())
+    let l1 = hash_audit_leaf_bytes(std.bytes.of_str("{\"a\":2}").view_of())
+    let l2 = hash_audit_leaf_bytes(std.bytes.of_str("{\"a\":3}").view_of())
+    assert(is_valid_sha384_hex(l0))
+    assert(is_valid_sha384_hex(l1))
+    assert(is_valid_sha384_hex(l2))
+    assert(l0 != l1)
+
+    let n01 = hash_audit_node(l0, l1)
+    let n10 = hash_audit_node(l1, l0)
+    assert(is_valid_sha384_hex(n01))
+    assert(n01 != n10)
+    assert(hash_audit_node("bad", l1).is_empty())
+    assert(hash_audit_node(l0, "BAD").is_empty())
+}
+
+test "inclusion proofs for tree sizes 1, 2, 3, 5, 8" {
+    let l0 = hash_audit_leaf_bytes(std.bytes.of_str("{\"i\":0}").view_of())
+    let l1 = hash_audit_leaf_bytes(std.bytes.of_str("{\"i\":1}").view_of())
+    let l2 = hash_audit_leaf_bytes(std.bytes.of_str("{\"i\":2}").view_of())
+    let l3 = hash_audit_leaf_bytes(std.bytes.of_str("{\"i\":3}").view_of())
+    let l4 = hash_audit_leaf_bytes(std.bytes.of_str("{\"i\":4}").view_of())
+    let l5 = hash_audit_leaf_bytes(std.bytes.of_str("{\"i\":5}").view_of())
+    let l6 = hash_audit_leaf_bytes(std.bytes.of_str("{\"i\":6}").view_of())
+    let l7 = hash_audit_leaf_bytes(std.bytes.of_str("{\"i\":7}").view_of())
+
+    // size 1: root == l0
+    let r1 = verify_inclusion_proof(l0, [], [], l0, 1u64, 0u64)
+    assert(r1.ok)
+    assert(r1.computed_root == l0)
+
+    // size 2: root == H(0x01 || l0 || l1)
+    let n01 = hash_audit_node(l0, l1)
+    let r2_0 = verify_inclusion_proof(l0, ["right"], [l1.clone()], n01, 2u64, 0u64)
+    let r2_1 = verify_inclusion_proof(l1, ["left"], [l0.clone()], n01, 2u64, 1u64)
+    assert(r2_0.ok)
+    assert(r2_1.ok)
+
+    // size 3: split=2 -> H(n01, l2)
+    let root3 = hash_audit_node(n01, l2)
+    let r3_0 = verify_inclusion_proof(l0, ["right", "right"], [l1.clone(), l2.clone()], root3, 3u64, 0u64)
+    let r3_1 = verify_inclusion_proof(l1, ["left", "right"], [l0.clone(), l2.clone()], root3, 3u64, 1u64)
+    let r3_2 = verify_inclusion_proof(l2, ["left"], [n01.clone()], root3, 3u64, 2u64)
+    assert(r3_0.ok)
+    assert(r3_1.ok)
+    assert(r3_2.ok)
+
+    // size 5: split=4 -> H(H(H(l0,l1), H(l2,l3)), l4)
+    let n23 = hash_audit_node(l2, l3)
+    let n03 = hash_audit_node(n01, n23)
+    let root5 = hash_audit_node(n03, l4)
+    let r5_3 = verify_inclusion_proof(l3, ["left", "left", "right"], [l2.clone(), n01.clone(), l4.clone()], root5, 5u64, 3u64)
+    let r5_4 = verify_inclusion_proof(l4, ["left"], [n03.clone()], root5, 5u64, 4u64)
+    assert(r5_3.ok)
+    assert(r5_4.ok)
+
+    // size 8: H(n03, H(H(l4,l5), H(l6,l7)))
+    let n45 = hash_audit_node(l4, l5)
+    let n67 = hash_audit_node(l6, l7)
+    let n47 = hash_audit_node(n45, n67)
+    let root8 = hash_audit_node(n03, n47)
+    let r8_6 = verify_inclusion_proof(l6, ["right", "left", "left"], [l7.clone(), n45.clone(), n03.clone()], root8, 8u64, 6u64)
+    assert(r8_6.ok)
+    assert(r8_6.depth == 3u64)
+}
+
+test "fail-closed tamper and structural checks" {
+    let l0 = hash_audit_leaf_bytes(std.bytes.of_str("{\"i\":0}").view_of())
+    let l1 = hash_audit_leaf_bytes(std.bytes.of_str("{\"i\":1}").view_of())
+    let l2 = hash_audit_leaf_bytes(std.bytes.of_str("{\"i\":2}").view_of())
+    let n01 = hash_audit_node(l0, l1)
+    let root3 = hash_audit_node(n01, l2)
+
+    // Wrong leaf
+    assert(!verify_inclusion_proof(l2, ["right", "right"], [l1.clone(), l2.clone()], root3, 3u64, 0u64).ok)
+    // Wrong sibling
+    assert(!verify_inclusion_proof(l0, ["right", "right"], [l2.clone(), l2.clone()], root3, 3u64, 0u64).ok)
+    // Invalid side
+    assert(!verify_inclusion_proof(l0, ["middle", "right"], [l1.clone(), l2.clone()], root3, 3u64, 0u64).ok)
+    // Mismatched root
+    assert(!verify_inclusion_proof(l0, ["right", "right"], [l1.clone(), l2.clone()], n01, 3u64, 0u64).ok)
+    // Bad bounds
+    assert(!verify_inclusion_proof(l0, [], [], l0, 0u64, 0u64).ok)
+    assert(!verify_inclusion_proof(l0, [], [], l0, 1u64, 1u64).ok)
+    // Singleton with sibling
+    assert(!verify_inclusion_proof(l0, ["right"], [l1.clone()], l0, 1u64, 0u64).ok)
+    // Multi-leaf without siblings
+    assert(!verify_inclusion_proof(l0, [], [], root3, 3u64, 0u64).ok)
+    // Bad hex
+    assert(!verify_inclusion_proof("bad", ["right"], [l1.clone()], n01, 2u64, 0u64).ok)
+    assert(!verify_inclusion_proof(l0, ["right"], ["BAD"], n01, 2u64, 0u64).ok)
+}
+
+test "verify_proof_json pass and fail-closed" {
+    let l0 = hash_audit_leaf_bytes(std.bytes.of_str("{\"i\":0}").view_of())
+    let l1 = hash_audit_leaf_bytes(std.bytes.of_str("{\"i\":1}").view_of())
+    let n01 = hash_audit_node(l0, l1)
+
+    let ok_json = "{\"digest_alg\":\"sha384\",\"index\":0,\"tree_size\":2,\"leaf_hash\":\"$l0\",\"merkle_root\":\"$n01\",\"siblings\":[[\"right\",\"$l1\"]]}"
+    assert(verify_proof_json(ok_json).ok)
+
+    let bad_alg = "{\"digest_alg\":\"sha256\",\"index\":0,\"tree_size\":2,\"leaf_hash\":\"$l0\",\"merkle_root\":\"$n01\",\"siblings\":[[\"right\",\"$l1\"]]}"
+    assert(!verify_proof_json(bad_alg).ok)
+
+    let bad_root = "{\"digest_alg\":\"sha384\",\"index\":0,\"tree_size\":2,\"leaf_hash\":\"$l0\",\"merkle_root\":\"$n01\",\"expected_root_sha384\":\"$l0\",\"siblings\":[[\"right\",\"$l1\"]]}"
+    assert(!verify_proof_json(bad_root).ok)
+
+    let bad_side = "{\"digest_alg\":\"sha384\",\"index\":0,\"tree_size\":2,\"leaf_hash\":\"$l0\",\"merkle_root\":\"$n01\",\"siblings\":[[\"up\",\"$l1\"]]}"
+    assert(!verify_proof_json(bad_side).ok)
+
+    let neg_index = "{\"digest_alg\":\"sha384\",\"index\":-1,\"tree_size\":2,\"leaf_hash\":\"$l0\",\"merkle_root\":\"$n01\",\"siblings\":[[\"right\",\"$l1\"]]}"
+    assert(!verify_proof_json(neg_index).ok)
+
+    assert(!verify_proof_json("{}").ok)
+    assert(!verify_proof_json("not json").ok)
+}
+
+priv fn test_merkle_proof_s0_cli_entrypoint() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_cli_args(["self-test"])
+}
+
+test "cli version and self-test" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli_args(["--version"])
+            assert(c1 == 0u8)
+            let c2 = test_merkle_proof_s0_cli_entrypoint()
+            assert(c2 == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "merkle_proof_s0 0.1.0"))
+            assert(std.text.contains(out, "\"ok\":true"))
+            assert(std.text.contains(out, "\"digest_alg\":\"sha384\""))
+        }
+    }
+}

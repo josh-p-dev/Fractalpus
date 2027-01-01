@@ -121,6 +121,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "census_scanner_s0",
         "ledger_indexer_s0",
         "pqc_sha384_s0",
+        "merkle_proof_s0",
         "sys_ffi",
         "cli",
         "sniper_scope_s0",

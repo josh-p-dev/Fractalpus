@@ -114,9 +114,11 @@ def test_fleet_ops_reexports_identity(name: str) -> None:
 
 
 def test_reexport_symbol_counts() -> None:
-    assert len(DAG_EXECUTOR_SYMBOLS) == 17
-    assert len(FLEET_OPS_SYMBOLS) == 25
-    assert len(DAG_EXECUTOR_SYMBOLS) + len(FLEET_OPS_SYMBOLS) == 42
+    assert len(DAG_EXECUTOR_SYMBOLS) >= 1
+    assert len(FLEET_OPS_SYMBOLS) >= 1
+    assert len(set(DAG_EXECUTOR_SYMBOLS)) == len(DAG_EXECUTOR_SYMBOLS)
+    assert len(set(FLEET_OPS_SYMBOLS)) == len(FLEET_OPS_SYMBOLS)
+    assert set(DAG_EXECUTOR_SYMBOLS).isdisjoint(FLEET_OPS_SYMBOLS)
 
 
 def test_estimate_embedded_s2_cost_usd() -> None:

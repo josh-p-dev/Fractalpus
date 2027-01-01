@@ -131,6 +131,14 @@ from fractalpus.smartscripts.trajectory_cerebellum import (
     SubPlaybookAnchor,
     is_tier_b_blocked_step,
 )
+from fractalpus.smartscripts_cells.pipeline_graph_validator import (
+    PipelineDiagnostic,
+    PipelineGraphValidationError,
+    PipelineStageSpec,
+    PipelineValidationReport,
+    simulate_pipeline_dry_run,
+    validate_pipeline_graph,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 # ---------------------------------------------------------------------------
@@ -265,6 +273,10 @@ __all__ = [
     "HeadroomSample",
     "HybridDagExecutor",
     "NodeExecutionReceipt",
+    "PipelineDiagnostic",
+    "PipelineGraphValidationError",
+    "PipelineStageSpec",
+    "PipelineValidationReport",
     "S0DagExecutionReceipt",
     "S0DagNode",
     "S0DagNodeReceipt",
@@ -310,10 +322,13 @@ __all__ = [
     "run_speculative_pair",
     "run_speculative_race",
     "shadow_verify_skill",
+    "simulate_pipeline_dry_run",
     "topological_sort_s0_dag",
     "update_capability_index",
+    "validate_and_simulate_pipeline",
     "validate_contract_values",
     "validate_inputs",
+    "validate_pipeline_graph",
     "verify_deterministic_replay",
     "verify_s0_dag_parity",
 ]
@@ -687,6 +702,15 @@ def _plan_to_depot_manifest(plan: DagPlan | Mapping[str, Any]) -> Any:
         name=str(dag_plan.plan_id),
         steps=depot_steps,
     )
+
+
+def validate_and_simulate_pipeline(
+    stages: Sequence[PipelineStageSpec],
+    *,
+    initial_inputs: Mapping[str, str] | Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Validate a pipeline stage graph and return a side-effect-free dry-run simulation."""
+    return simulate_pipeline_dry_run(stages, initial_inputs=initial_inputs)
 
 
 def compute_execution_waves(plan: DagPlan) -> list[tuple[DagNode, ...]]:

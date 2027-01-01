@@ -56,8 +56,11 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random
         }
 
         if (op_req.op == "self_test") {
+            let empty_mask: Vec<bool> = []
+            // Wire dirty_tile_s0/quadtree_merge.blood into live self_test path
+            let qt_rects = merge_quadtree_rects(0, 0, 64, empty_mask.view_of())
             let out = std.json.encode(SelfTestResponse {
-                ok: true
+                ok: qt_rects.len() == 0
                 backend: "blood_s0"
                 version: "0.1.0"
             })

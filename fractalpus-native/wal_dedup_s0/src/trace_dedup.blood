@@ -1,0 +1,86 @@
+namespace wal_dedup_s0
+
+@derive(std.Json)
+pub struct TraceDedupResponse {
+    pub ok: bool
+    pub valid: bool
+    pub backend: str
+    pub total_input: u64
+    pub unique_count: u64
+    pub duplicates_collapsed: u64
+    pub conflict_count: u64
+    pub mismatch_count: u64
+    pub malformed_count: u64
+    pub kept_indices: Vec<u64>
+    pub kept_digests: Vec<str>
+    pub collapsed_counts: Vec<u64>
+}
+
+pub fn dedup_traces(events: Vec<WalEvent>) -> TraceDedupResponse {
+    let seen_ids: Vec<str> = Vec.new()
+    let seen_digests: Vec<str> = Vec.new()
+    let kept_indices: Vec<u64> = Vec.new()
+    let kept_digests: Vec<str> = Vec.new()
+    let collapsed_counts: Vec<u64> = Vec.new()
+    let duplicates_collapsed: u64 = 0u64
+    let conflict_count: u64 = 0u64
+    let mismatch_count: u64 = 0u64
+    let malformed_count: u64 = 0u64
+
+    let i: u64 = 0u64
+    while (i < events.len()) {
+        let ev = events[i]
+        if (ev.event_id.is_empty()) {
+            malformed_count += 1u64
+            i += 1u64
+            continue
+        }
+        let expected_digest = fnv1a_64_hex(ev.event_id, ev.payload)
+        if (!ev.digest.is_empty() && ev.digest != expected_digest) {
+            mismatch_count += 1u64
+            i += 1u64
+            continue
+        }
+        let found_idx: i64 = -1
+        let j: u64 = 0u64
+        while (j < seen_ids.len()) {
+            if (seen_ids[j] == ev.event_id) {
+                found_idx = j.to_i64()
+                break
+            }
+            j += 1u64
+        }
+        if (found_idx >= 0) {
+            let idx = found_idx.to_u64()
+            if (seen_digests[idx] != expected_digest) {
+                conflict_count += 1u64
+            } else {
+                duplicates_collapsed += 1u64
+                collapsed_counts[idx] = collapsed_counts[idx] + 1u64
+            }
+        } else {
+            seen_ids.push(ev.event_id.clone())
+            seen_digests.push(expected_digest.clone())
+            kept_indices.push(i)
+            kept_digests.push(expected_digest)
+            collapsed_counts.push(1u64)
+        }
+        i += 1u64
+    }
+
+    let is_valid = mismatch_count == 0u64 && conflict_count == 0u64 && malformed_count == 0u64
+    TraceDedupResponse {
+        ok: true
+        valid: is_valid
+        backend: "native_blood_s0"
+        total_input: events.len()
+        unique_count: kept_indices.len()
+        duplicates_collapsed: duplicates_collapsed
+        conflict_count: conflict_count
+        mismatch_count: mismatch_count
+        malformed_count: malformed_count
+        kept_indices: kept_indices
+        kept_digests: kept_digests
+        collapsed_counts: collapsed_counts
+    }
+}

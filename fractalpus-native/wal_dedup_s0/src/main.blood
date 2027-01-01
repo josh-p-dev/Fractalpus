@@ -223,6 +223,12 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
             std.sys.Stdio.write_out(out)?
             std.sys.Stdio.write_out("\n")?
             if (resp.valid) { 0u8 } else { 1u8 }
+        } else if (req.op == "trace_dedup") {
+            let resp = dedup_traces(req.events)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.valid) { 0u8 } else { 1u8 }
         } else {
             write_err("UNKNOWN_OP", "unknown op: ${req.op}")?
         }

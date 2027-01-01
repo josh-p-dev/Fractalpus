@@ -68,3 +68,83 @@ pub fn test_wal_dedup_fail_closed_conflict() -> u8 {
     if resp.unique_count != 1u64 { return 3u8 }
     0u8
 }
+
+pub fn test_trace_dedup_determinism() -> u8 {
+    let d1 = fnv1a_64_hex("trace-1", "step-a")
+    let d2 = fnv1a_64_hex("trace-1", "step-a")
+    let events1: Vec<WalEvent> = [
+        WalEvent { event_id: "trace-1", payload: "step-a", digest: d1.clone() },
+        WalEvent { event_id: "trace-1", payload: "step-a", digest: d2.clone() },
+    ]
+    let events2: Vec<WalEvent> = [
+        WalEvent { event_id: "trace-1", payload: "step-a", digest: d1 },
+        WalEvent { event_id: "trace-1", payload: "step-a", digest: d2 },
+    ]
+    let r1 = dedup_traces(events1)
+    let r2 = dedup_traces(events2)
+    if !r1.ok || !r1.valid || !r2.valid { return 1u8 }
+    if r1.kept_indices.len() != 1u64 || r2.kept_indices.len() != 1u64 { return 2u8 }
+    if r1.kept_digests[0] != r2.kept_digests[0] { return 3u8 }
+    if r1.collapsed_counts[0] != 2u64 { return 4u8 }
+    0u8
+}
+
+pub fn test_trace_dedup_empty_input() -> u8 {
+    let events: Vec<WalEvent> = Vec.new()
+    let resp = dedup_traces(events)
+    if !resp.ok || !resp.valid { return 1u8 }
+    if resp.backend != "native_blood_s0" { return 2u8 }
+    if resp.total_input != 0u64 || resp.unique_count != 0u64 { return 3u8 }
+    if resp.duplicates_collapsed != 0u64 || resp.conflict_count != 0u64 { return 4u8 }
+    if resp.mismatch_count != 0u64 || resp.malformed_count != 0u64 { return 5u8 }
+    if resp.kept_indices.len() != 0u64 || resp.kept_digests.len() != 0u64 { return 6u8 }
+    if resp.collapsed_counts.len() != 0u64 { return 7u8 }
+    0u8
+}
+
+pub fn test_trace_dedup_collapses_and_preserves_order() -> u8 {
+    let d1 = fnv1a_64_hex("t1", "alpha")
+    let d2 = fnv1a_64_hex("t2", "beta")
+    let events: Vec<WalEvent> = [
+        WalEvent { event_id: "t1", payload: "alpha", digest: d1.clone() },
+        WalEvent { event_id: "t2", payload: "beta", digest: d2.clone() },
+        WalEvent { event_id: "t1", payload: "alpha", digest: d1.clone() },
+        WalEvent { event_id: "t3", payload: "gamma", digest: "" },
+        WalEvent { event_id: "t1", payload: "alpha", digest: "" },
+        WalEvent { event_id: "t2", payload: "beta", digest: d2 },
+    ]
+    let resp = dedup_traces(events)
+    if !resp.ok || !resp.valid { return 1u8 }
+    if resp.total_input != 6u64 { return 2u8 }
+    if resp.unique_count != 3u64 { return 3u8 }
+    if resp.duplicates_collapsed != 3u64 { return 4u8 }
+    if resp.kept_indices[0] != 0u64 || resp.kept_indices[1] != 1u64 || resp.kept_indices[2] != 3u64 { return 5u8 }
+    if resp.collapsed_counts[0] != 3u64 || resp.collapsed_counts[1] != 2u64 || resp.collapsed_counts[2] != 1u64 { return 6u8 }
+    0u8
+}
+
+pub fn test_trace_dedup_fail_closed_malformed_and_mismatch() -> u8 {
+    let events: Vec<WalEvent> = [
+        WalEvent { event_id: "", payload: "p", digest: "" },
+        WalEvent { event_id: "t-bad", payload: "p", digest: "0000000000000000" },
+    ]
+    let resp = dedup_traces(events)
+    if !resp.ok || resp.valid { return 1u8 }
+    if resp.malformed_count != 1u64 { return 2u8 }
+    if resp.mismatch_count != 1u64 { return 3u8 }
+    if resp.unique_count != 0u64 { return 4u8 }
+    0u8
+}
+
+pub fn test_trace_dedup_fail_closed_conflict() -> u8 {
+    let events: Vec<WalEvent> = [
+        WalEvent { event_id: "t-conflict", payload: "v1", digest: "" },
+        WalEvent { event_id: "t-conflict", payload: "v2", digest: "" },
+    ]
+    let resp = dedup_traces(events)
+    if !resp.ok || resp.valid { return 1u8 }
+    if resp.conflict_count != 1u64 { return 2u8 }
+    if resp.unique_count != 1u64 { return 3u8 }
+    if resp.collapsed_counts[0] != 1u64 { return 4u8 }
+    0u8
+}

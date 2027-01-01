@@ -843,6 +843,46 @@ class CrossRepoHeadroomBroker:
             vram_headroom_reserve_ratio=vram_headroom_reserve_ratio,
         )
 
+    def evaluate_scaling_gate(
+        self,
+        tenant_id: str,
+        *,
+        requested_seats: int = 1,
+        ram_mb_per_seat: float = 512.0,
+        vram_mb_per_seat: float = 0.0,
+        cpu_pct_per_seat: float = 5.0,
+        is_sibling_swarm: bool = False,
+        gate: Any | None = None,
+    ) -> Any:
+        """Evaluate live headroom scaling admission for a tenant via LiveHeadroomScalingGate."""
+        from fractalpus.hardware.live_headroom_scaling_gate import (
+            LiveHeadroomScalingGate,
+            SeatResourceDemand,
+            evaluate_live_headroom_scaling,
+        )
+
+        snapshot = self._telemetry_sampler()
+        if gate is not None:
+            demand = SeatResourceDemand(
+                tenant_id=tenant_id,
+                requested_seats=requested_seats,
+                ram_mb_per_seat=ram_mb_per_seat,
+                vram_mb_per_seat=vram_mb_per_seat,
+                cpu_pct_per_seat=cpu_pct_per_seat,
+                is_sibling_swarm=is_sibling_swarm,
+            )
+            return gate.evaluate(demand, snapshot=snapshot)
+        return evaluate_live_headroom_scaling(
+            tenant_id,
+            requested_seats=requested_seats,
+            ram_mb_per_seat=ram_mb_per_seat,
+            vram_mb_per_seat=vram_mb_per_seat,
+            cpu_pct_per_seat=cpu_pct_per_seat,
+            is_sibling_swarm=is_sibling_swarm,
+            snapshot=snapshot,
+            gate=LiveHeadroomScalingGate(),
+        )
+
 
 @dataclass(frozen=True)
 class WaveConcurrencyRecommendation:

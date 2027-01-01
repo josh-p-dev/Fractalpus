@@ -1798,3 +1798,28 @@ class ClosedLoopAgent:
     ) -> Any:
         """Removed in W1-1 Exorcism; retained as a stub for backward compatibility."""
         raise RuntimeError("iterative_studio_refiner removed in W1-1 Exorcism")
+
+    def run_studio_hardware_pack(
+        self,
+        pack: Any,
+        *,
+        executor: Callable[[Any, ObservationFrame], Mapping[str, Any]],
+        observer: Callable[[], ObservationFrame] | None = None,
+        vision_hook: Callable[[Any, bytes], Mapping[str, Any]] | None = None,
+        planner_hook: Callable[[Any, Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    ) -> Any:
+        """Execute a 4-gear Blender/REAPER hardware-only studio pack."""
+        from fractalpus.ghost_hands.blender_reaper_hardware_pack import (
+            run_studio_hardware_pack as _run_pack,
+        )
+
+        obs_fn = observer or self.observer
+        if obs_fn is None:
+            raise ValueError("observer callable is required to run a studio hardware pack")
+        return _run_pack(
+            pack,
+            executor=executor,
+            observer=obs_fn,
+            vision_hook=vision_hook,
+            planner_hook=planner_hook,
+        )

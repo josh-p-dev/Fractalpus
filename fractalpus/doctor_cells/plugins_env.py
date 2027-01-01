@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 from ._common import _make_check
+from .wheel_plugin_smoke_probe import run_isolated_wheel_plugin_smoke
 
 
 def _check_plugin_legacy_conflicts(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
@@ -167,7 +168,50 @@ def _check_env_path_shim_shadow(repo_root: Path, ctx: dict[str, Any]) -> dict[st
     )
 
 
+def _check_wheel_plugin_smoke(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "parity.wheel_plugin_smoke"
+    package_name = str(ctx.get("smoke_package_name") or "fractalpus")
+    plugin_dir: Path | None = None
+    plugins_base = ctx.get("plugins_dir")
+    if isinstance(plugins_base, Path):
+        candidate = plugins_base / "fractalpus"
+        if candidate.is_dir():
+            plugin_dir = candidate
+    report = run_isolated_wheel_plugin_smoke(
+        package_name=package_name,
+        plugin_dir=plugin_dir,
+        extra_pythonpath=[repo_root] if ctx.get("smoke_include_repo_root") else (),
+        output_path=ctx.get("smoke_output_path"),
+    )
+    if report.ok:
+        return _make_check(
+            cid,
+            severity="WARN",
+            status="ok",
+            symptom=f"Isolated python -I smoke probe passed for {package_name}.",
+            evidence=report.to_dict(),
+        )
+    symptom_parts: list[str] = []
+    if not report.import_ok:
+        symptom_parts.append(f"isolated import failed ({report.import_error or 'unknown error'})")
+    if report.cwd_shadow_imported:
+        symptom_parts.append("CWD shadowing detected during import")
+    if not report.parity_ok:
+        symptom_parts.append("plugin manifest version parity failed")
+    return _make_check(
+        cid,
+        severity="WARN",
+        status="warn",
+        fixable=False,
+        symptom=f"Isolated smoke probe warning for {package_name}: {'; '.join(symptom_parts) or 'probe failed'}.",
+        root_cause="Downstream wheel import or plugin manifest version parity check did not pass under python -I.",
+        evidence=report.to_dict(),
+        remediation="Reinstall or upgrade the Fractalpus wheel and plugin so versions match cleanly.",
+    )
+
+
 CELL_CHECKS = {
     "plugin.legacy_conflicts": _check_plugin_legacy_conflicts,
     "env.path_shim_shadow": _check_env_path_shim_shadow,
+    "parity.wheel_plugin_smoke": _check_wheel_plugin_smoke,
 }

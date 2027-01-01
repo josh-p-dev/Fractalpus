@@ -460,7 +460,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.yellow_trigger:
-        from fractalpus.consolidation.yellow_prewarm_trigger import maybe_trigger_yellow_prewarm
+        from fractalpus.consolidation.yellow_prewarm_trigger import (
+            maybe_trigger_yellow_prewarm,
+        )
 
         trigger_res = maybe_trigger_yellow_prewarm(
             args.cid,

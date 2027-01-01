@@ -345,9 +345,11 @@ def get_stats(receipt_log_path: Path) -> dict[str, Any]:
     return result
 
 
-def update_capability_index(store_dir: Path | str, *, fractalpus_version: str = "3.1.0") -> dict[str, Any]:
+def update_capability_index(store_dir: Path | str, *, fractalpus_version: str | None = None) -> dict[str, Any]:
     from fractalpus.smartscripts.compiler import refresh_capability_index
 
+    if fractalpus_version is None:
+        return json.loads(refresh_capability_index(store_dir).read_text(encoding="utf-8"))
     return json.loads(refresh_capability_index(store_dir, fractalpus_version=fractalpus_version).read_text(encoding="utf-8"))
 
 

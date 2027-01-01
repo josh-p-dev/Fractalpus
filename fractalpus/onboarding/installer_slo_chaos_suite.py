@@ -58,7 +58,7 @@ def _sha256_tree(root: Path) -> dict[str, str]:
     return digests
 
 
-def _seed_active_slot(slot_dir: Path, version: str = "1.0.0") -> dict[str, str]:
+def _seed_active_slot(slot_dir: Path, version: str = "slot-prev") -> dict[str, str]:
     """Populate a realistic installer slot directory and return its tree hash map."""
     slot_dir.mkdir(parents=True, exist_ok=True)
     (slot_dir / "version.txt").write_text(f"{version}\n", encoding="utf-8")
@@ -152,12 +152,12 @@ def _scenario_truncated_archive(work_root: Path) -> dict[str, Any]:
     staging_dir = case_dir / "staging"
     archives_dir = case_dir / "archives"
     archives_dir.mkdir(parents=True, exist_ok=True)
-    baseline = _seed_active_slot(active_dir, version="1.0.0")
+    baseline = _seed_active_slot(active_dir, version="slot-prev")
 
     tar_path = archives_dir / "release.tar.gz"
     zip_path = archives_dir / "release.zip"
-    tar_bytes = _make_valid_tar_gz(tar_path, version="2.0.0")
-    zip_bytes = _make_valid_zip(zip_path, version="2.0.0")
+    tar_bytes = _make_valid_tar_gz(tar_path, version="slot-next")
+    zip_bytes = _make_valid_zip(zip_path, version="slot-next")
 
     # Truncate both archives mid-stream to simulate interrupted downloads.
     tar_path.write_bytes(tar_bytes[: max(16, len(tar_bytes) // 3)])
@@ -234,7 +234,7 @@ def _scenario_mid_swap_crash_rollback(
     case_dir = work_root / "s2_mid_swap_crash"
     active_dir = case_dir / "active"
     backup_dir = case_dir / "backup_n_minus_1"
-    baseline = _seed_active_slot(active_dir, version="1.0.0")
+    baseline = _seed_active_slot(active_dir, version="slot-prev")
     _copy_slot(active_dir, backup_dir)
 
     crash_triggered = False
@@ -245,7 +245,7 @@ def _scenario_mid_swap_crash_rollback(
 
     try:
         # Simulate partial destructive overwrite mid-swap before crash.
-        (active_dir / "version.txt").write_text("2.0.0-partial-corrupt\n", encoding="utf-8")
+        (active_dir / "version.txt").write_text("slot-next-partial-corrupt\n", encoding="utf-8")
         (active_dir / "partial_tmp.bin").write_bytes(b"\x00" * 32)
         raise RuntimeError("simulated mid-swap power loss / crash")
     except RuntimeError:
@@ -307,7 +307,7 @@ def _scenario_readonly_target_dir(work_root: Path) -> dict[str, Any]:
     active_dir = case_dir / "active"
     target_dir = case_dir / "readonly_bin"
     target_dir.mkdir(parents=True, exist_ok=True)
-    baseline = _seed_active_slot(active_dir, version="1.0.0")
+    baseline = _seed_active_slot(active_dir, version="slot-prev")
 
     protected_file = target_dir / "installed_marker.txt"
     protected_file.write_text("locked-v1\n", encoding="utf-8")
@@ -402,9 +402,9 @@ def _scenario_stale_shim_shadowing(work_root: Path) -> dict[str, Any]:
     scripts_dir.mkdir(parents=True, exist_ok=True)
 
     stale_py = scripts_dir / "stale_cli.py"
-    stale_py.write_text('print("fractalpus 0.0.1-stale")\n', encoding="utf-8")
+    stale_py.write_text('print("fractalpus slot-stale")\n', encoding="utf-8")
     fresh_py = scripts_dir / "fresh_cli.py"
-    fresh_py.write_text('print("fractalpus 2.0.0-current")\n', encoding="utf-8")
+    fresh_py.write_text('print("fractalpus slot-current")\n', encoding="utf-8")
 
     stale_shim = _write_shim(stale_bin, stale_py)
     fresh_shim = _write_shim(fresh_bin, fresh_py)
@@ -436,7 +436,7 @@ def _scenario_stale_shim_shadowing(work_root: Path) -> dict[str, Any]:
                 timeout=10,
             )
             cli_output = proc.stdout.strip()
-            cli_healthy = proc.returncode == 0 and "2.0.0-current" in cli_output
+            cli_healthy = proc.returncode == 0 and "slot-current" in cli_output
 
     passed = shadow_detected and remediated and cli_healthy
     reasons: list[str] = []

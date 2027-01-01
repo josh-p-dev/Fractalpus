@@ -19,6 +19,7 @@ from fractalpus.budget.ledger import (
     HOSTED_JEV_ENDPOINT,
     OPENROUTER_DEEPSEEK_V41_1214_MODEL,
 )
+from fractalpus.docs_sync.drift_receipt_gate import evaluate_drift_receipt_gate
 from fractalpus.docs_sync.s0_facts import (
     MANIFEST_REL_PATH,
     REMEDIATION_COMMAND,
@@ -133,7 +134,7 @@ def run_living_docs_pipeline(
         smartscript_id, smartscript_sha256, smartscript_nodes = _load_smartscript_plan(root)
     except Exception as exc:  # noqa: BLE001
         total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        return {
+        result = {
             "status": "error",
             "exit_code": 1,
             "mode": mode,
@@ -178,6 +179,8 @@ def run_living_docs_pipeline(
             "s1": None,
             "s2": None,
         }
+        result["drift_receipt_gate"] = evaluate_drift_receipt_gate(result)
+        return result
 
     # Gear 0: Deterministic factual extraction & exact structural/lexical checks.
     s0_bundle = extract_s0_bundle(
@@ -198,7 +201,7 @@ def run_living_docs_pipeline(
 
     if _is_s0_fatal_error(s0_bundle):
         total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        return {
+        result = {
             "status": "error",
             "exit_code": 1,
             "mode": str(s0_bundle.get("mode") or mode),
@@ -234,6 +237,8 @@ def run_living_docs_pipeline(
             "s1": None,
             "s2": None,
         }
+        result["drift_receipt_gate"] = evaluate_drift_receipt_gate(result)
+        return result
 
     # Gear 1: Hosted Jev System-1 calibrated semantic doc-truth gate.
     s1_res = evaluate_docs_semantic_truth(
@@ -302,7 +307,7 @@ def run_living_docs_pipeline(
 
     total_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
-    return {
+    result = {
         "status": status,
         "exit_code": exit_code,
         "mode": str(s0_bundle.get("mode") or mode),
@@ -338,3 +343,5 @@ def run_living_docs_pipeline(
         "s1": s1_res,
         "s2": s2_res,
     }
+    result["drift_receipt_gate"] = evaluate_drift_receipt_gate(result)
+    return result

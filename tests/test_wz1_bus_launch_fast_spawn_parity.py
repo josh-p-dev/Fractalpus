@@ -13,7 +13,11 @@ from fractalpus.bus.fast_spawn import (
     handle_launch_one_fast_spawn,
 )
 from fractalpus.bus.launch_cells.cli import register_launch_commands
-from scripts.config_loader import load_config, resolve_model
+from scripts.config_loader import (
+    MODEL_SLUG_GEMINI_HELIUM_MEDIUM,
+    load_config,
+    resolve_model,
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -98,7 +102,7 @@ def test_handle_launch_one_fast_spawn_honors_auto_role_layer(tmp_path: pathlib.P
         _format_level_display=lambda lvl: lvl.upper(),
         normalize_composable_role=lambda r: r.lower(),
         build_dry_role_prompt=lambda text, level, role: f"[{level}:{role}]\n{text}",
-        route_model_for_role=lambda level, role, explicit="", cwd=None: explicit or "gemini-helium-medium",
+        route_model_for_role=lambda level, role, explicit="", cwd=None: explicit or MODEL_SLUG_GEMINI_HELIUM_MEDIUM,
     )
 
     args = SimpleNamespace(
@@ -125,7 +129,7 @@ def test_handle_launch_one_fast_spawn_honors_auto_role_layer(tmp_path: pathlib.P
 
     assert rc == 0
     assert str(captured["prompt"]).startswith("[L3:builder]\nOriginal mission body")
-    assert captured["model"] == "gemini-helium-medium"
+    assert captured["model"] == MODEL_SLUG_GEMINI_HELIUM_MEDIUM
 
 
 @pytest.mark.parametrize("omitted_model", ["", None])

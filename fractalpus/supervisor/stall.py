@@ -48,6 +48,9 @@ from fractalpus.supervisor.native_daemon_watchdog import (
     ZeroPollCrashRescueWatchdog,
     rescue_wedged_or_dead_daemon,
 )
+from fractalpus.supervisor.stall_forensics_engine import (
+    build_stall_forensics_snapshot,
+)
 
 class SignatureRingBuffer:
     """Fixed-capacity ring buffer of `(tool, target_hash, error_hash)` signatures."""
@@ -1184,8 +1187,22 @@ def evaluate_and_rescue_stalled_daemon(
 
     rescue_receipt: CrashRescueReceipt | None = None
     restart_event: dict[str, Any] | None = None
+    forensics_snapshot: dict[str, Any] | None = None
 
     if stall_event is not None or dead_detected:
+        forensics_snapshot = build_stall_forensics_snapshot(
+            slot=slot,
+            cid=cid,
+            daemon_name=daemon_name,
+            conv_state=conv_state,
+            last_progress_ts=last_progress_ts,
+            now_ts=now,
+            stall_seconds=stall_seconds,
+            liveness=liveness,
+            target_pid=effective_pid,
+            dead_detected=dead_detected,
+            protected_worktrees=protected_worktrees,
+        )
         reason = (
             str(stall_event.get("detail") or stall_event.get("event") or "stall_detected")
             if stall_event is not None
@@ -1224,9 +1241,12 @@ def evaluate_and_rescue_stalled_daemon(
                 restart_fn=restart_fn,
             )
 
-    return {
+    result: dict[str, Any] = {
         "stalled": bool(stall_event is not None),
         "stall_event": stall_event,
         "rescue_receipt": rescue_receipt,
         "restart_event": restart_event,
     }
+    if forensics_snapshot is not None:
+        result["forensics"] = forensics_snapshot
+    return result

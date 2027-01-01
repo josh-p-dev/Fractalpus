@@ -184,6 +184,7 @@ class DesktopPoolFabricSyncBridge:
         self._evicted_stale_count = 0
         self._invalidation_events = 0
         self._frame_diffs_applied = 0
+        self._invalidation_listeners: list[Any] = []
 
     @property
     def tile_size(self) -> int:
@@ -419,6 +420,37 @@ class DesktopPoolFabricSyncBridge:
 
     query_grounding = lookup_grounding
 
+    def register_invalidation_listener(self, callback: Any) -> None:
+        """Register a listener invoked on dirty-tile or frame-diff invalidations."""
+        if not callable(callback):
+            raise ValueError("callback must be callable")  # noqa: TRY004
+        with self._lock:
+            if callback not in self._invalidation_listeners:
+                self._invalidation_listeners.append(callback)
+
+    def unregister_invalidation_listener(self, callback: Any) -> None:
+        """Unregister a previously registered invalidation listener."""
+        with self._lock:
+            if callback in self._invalidation_listeners:
+                self._invalidation_listeners.remove(callback)
+
+    def create_supervisor(self, **kwargs: Any) -> Any:
+        """Create a ``SeatFabricSupervisor`` wired to this bridge (lazy import)."""
+        from fractalpus.desktop_pool.seat_fabric_supervisor import (
+            SeatFabricSupervisor,
+        )
+
+        return SeatFabricSupervisor(fabric_bridge=self, **kwargs)
+
+    def _notify_invalidation_listeners(self, result: Any) -> None:
+        with self._lock:
+            listeners = list(self._invalidation_listeners)
+        for listener in listeners:
+            try:
+                listener(result)
+            except Exception:  # noqa: BLE001, S110
+                pass
+
     def invalidate_dirty_tiles(
         self,
         x: int,
@@ -435,7 +467,8 @@ class DesktopPoolFabricSyncBridge:
                 self._freshness_entries.pop(box_id, None)
                 self._evicted_box_ids.discard(box_id)
             self._invalidation_events += 1
-            return result
+        self._notify_invalidation_listeners(result)
+        return result
 
     def apply_frame_diff(
         self,
@@ -466,7 +499,8 @@ class DesktopPoolFabricSyncBridge:
                 self._freshness_entries.pop(box_id, None)
                 self._evicted_box_ids.discard(box_id)
             self._frame_diffs_applied += 1
-            return result
+        self._notify_invalidation_listeners(result)
+        return result
 
     def get_metrics(
         self,

@@ -108,7 +108,7 @@ def test_dossier_subcommand_runs_sandbox_and_triple_lock(tmp_path: Path, capsys)
     assert rc in (0, 1)
     if rc == 0:
         assert payload["ok"] is True
-        assert payload["receipt"]["returncode"] == 0
+        assert payload["receipt"]["exit_code"] == 0
         assert "dossier" in payload
     else:
         assert payload["ok"] is False

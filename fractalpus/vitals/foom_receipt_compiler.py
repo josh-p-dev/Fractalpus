@@ -154,6 +154,63 @@ def _eval_threshold(
     }
 
 
+def extract_smartscript_adoption_cockpit(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract 3-Gear SmartScript adoption cockpit metrics with honest defaults."""
+    raw = metrics.get("smartscript_adoption_cockpit")
+    if not isinstance(raw, Mapping):
+        return {
+            "status": UNMEASURED,
+            "adoption_pct": None,
+            "tier_mix": {"S0": 0, "S1": 0, "S2": 0},
+            "pareto_token_uplift": None,
+            "pareto_usd_uplift": None,
+            "missed_smartscript_count": 0,
+            "newly_crystallized_count": 0,
+            "newly_crystallized_names": [],
+        }
+
+    raw_mix = raw.get("tier_mix")
+    tier_mix = {"S0": 0, "S1": 0, "S2": 0}
+    if isinstance(raw_mix, Mapping):
+        for gear in ("S0", "S1", "S2"):
+            val = raw_mix.get(gear)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                tier_mix[gear] = int(val)
+
+    raw_names = raw.get("newly_crystallized_names")
+    names = (
+        sorted({str(n).strip() for n in raw_names if isinstance(n, str) and n.strip()})
+        if isinstance(raw_names, Sequence) and not isinstance(raw_names, (str, bytes))
+        else []
+    )
+
+    adoption_pct = raw.get("adoption_pct")
+    if isinstance(adoption_pct, bool) or not isinstance(adoption_pct, (int, float)):
+        adoption_pct = None
+
+    token_uplift = raw.get("pareto_token_uplift")
+    if isinstance(token_uplift, bool) or not isinstance(token_uplift, (int, float)):
+        token_uplift = None
+
+    usd_uplift = raw.get("pareto_usd_uplift")
+    if isinstance(usd_uplift, bool) or not isinstance(usd_uplift, (int, float)):
+        usd_uplift = None
+
+    missed = raw.get("missed_smartscript_count")
+    missed_count = int(missed) if isinstance(missed, (int, float)) and not isinstance(missed, bool) else 0
+
+    return {
+        "status": str(raw.get("status") or UNMEASURED),
+        "adoption_pct": float(adoption_pct) if adoption_pct is not None else None,
+        "tier_mix": tier_mix,
+        "pareto_token_uplift": float(token_uplift) if token_uplift is not None else None,
+        "pareto_usd_uplift": float(usd_uplift) if usd_uplift is not None else None,
+        "missed_smartscript_count": missed_count,
+        "newly_crystallized_count": len(names),
+        "newly_crystallized_names": names,
+    }
+
+
 def evaluate_foom_thresholds(
     metrics: Mapping[str, Any],
     *,
@@ -276,6 +333,7 @@ def evaluate_foom_thresholds(
         "verified_receipt_count": verified_receipt_count,
         "rejected_receipt_count": rejected_receipt_count,
         "checks": checks,
+        "smartscript_adoption_cockpit": extract_smartscript_adoption_cockpit(metrics),
         "metrics": dict(metrics),
     }
 
@@ -322,6 +380,33 @@ def render_foom_receipt_markdown(payload: Mapping[str, Any]) -> str:
         lines.extend(["", "## Integrity Errors", ""])
         for err in integrity_errors:
             lines.append(f"- `{err}`")
+
+    cockpit = payload.get("smartscript_adoption_cockpit")
+    if isinstance(cockpit, Mapping):
+        mix = cockpit.get("tier_mix") if isinstance(cockpit.get("tier_mix"), Mapping) else {}
+        adoption_pct = cockpit.get("adoption_pct")
+        adoption_str = UNMEASURED if adoption_pct is None else f"{float(adoption_pct):.2f}%"
+        tok_uplift = cockpit.get("pareto_token_uplift")
+        tok_str = UNMEASURED if tok_uplift is None else f"{float(tok_uplift):.3f}"
+        usd_uplift = cockpit.get("pareto_usd_uplift")
+        usd_str = UNMEASURED if usd_uplift is None else f"${float(usd_uplift):.6f}"
+        names = cockpit.get("newly_crystallized_names")
+        names_list = list(names) if isinstance(names, Sequence) and not isinstance(names, (str, bytes)) else []
+        names_str = ", ".join(str(n) for n in names_list) if names_list else "none"
+        lines.extend(
+            [
+                "",
+                "## 3-Gear SmartScript Adoption Cockpit",
+                "",
+                f"- **Status:** `{cockpit.get('status', UNMEASURED)}`",
+                f"- **Adoption %:** `{adoption_str}`",
+                f"- **Tier Mix (S0/S1/S2):** `S0={mix.get('S0', 0)} / S1={mix.get('S1', 0)} / S2={mix.get('S2', 0)}`",
+                f"- **Pareto Token Uplift:** `{tok_str}`",
+                f"- **Pareto USD Uplift:** `{usd_str}`",
+                f"- **Missed-SmartScript Count:** `{cockpit.get('missed_smartscript_count', 0)}`",
+                f"- **Newly Crystallized SmartScripts:** `{cockpit.get('newly_crystallized_count', 0)}` ({names_str})",
+            ]
+        )
 
     lines.extend([""])
     return "\n".join(lines)

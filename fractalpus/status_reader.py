@@ -1185,7 +1185,7 @@ def read_status(
     db_cost = _sanitize_cost(db_info.get("total_cost_usd"))
     ledger_spend_usd = round(db_cost, 12) if db_cost is not None else 0.0
 
-    # 8. Optional hosted Jev API and $0 SmartScript receipts (never degrade exit_code)
+    # 8. Optional hosted Jev API and 3-Gear SmartScript receipts (never degrade exit_code)
     jev_calls, jev_cost_usd, jev_priced_calls, jev_state, jev_detail = jev_result
     source_status.append(
         _source_entry(
@@ -1309,9 +1309,9 @@ def _format_cost_label(cost: dict[str, Any]) -> str:
             terms.append(f"{jev_calls} Jev API")
         if smartscript_runs > 0:
             terms.append(
-                f"{smartscript_runs} $0 SmartScript"
+                f"{smartscript_runs} 3-Gear SmartScript"
                 if smartscript_runs == 1
-                else f"{smartscript_runs} $0 SmartScripts"
+                else f"{smartscript_runs} 3-Gear SmartScripts"
             )
         usd = total if total is not None else 0.0
         return f"{_format_usd(usd)}{est_suffix} ({', '.join(terms)})"

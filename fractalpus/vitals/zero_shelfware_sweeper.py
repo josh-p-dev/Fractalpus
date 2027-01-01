@@ -117,6 +117,96 @@ def load_capability_ledger(ledger_path: Path | str) -> dict[str, Any]:
     }
 
 
+def summarize_smartscript_adoption(
+    ledger_path: Path | str | None = None,
+    *,
+    repo_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Summarize 3-Gear SmartScript adoption metrics from ``capability_ledger.jsonl``."""
+    resolved = _resolve_ledger_path(ledger_path, repo_root=repo_root)
+    tier_mix: dict[str, int] = {"S0": 0, "S1": 0, "S2": 0}
+    total_events = 0
+    missed_count = 0
+    crystallized_names: set[str] = set()
+    token_uplift_sum = 0.0
+    usd_uplift_sum = 0.0
+    has_token_uplift = False
+    has_usd_uplift = False
+    measured = False
+
+    if resolved.is_file():
+        with resolved.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, Mapping):
+                    continue
+                total_events += 1
+                raw_gear = row.get("gear") or row.get("tier") or row.get("smartscript_tier")
+                if isinstance(raw_gear, str):
+                    gear_key = raw_gear.strip().upper()
+                    if gear_key in tier_mix:
+                        tier_mix[gear_key] += 1
+                        measured = True
+                event_name = str(row.get("event") or "").strip().lower()
+                state_name = str(row.get("state") or "").strip().lower()
+                if (
+                    row.get("missed_smartscript") is True
+                    or event_name in {"missed_smartscript", "smartscript_missed"}
+                    or state_name == "missed_smartscript"
+                ):
+                    missed_count += 1
+                    measured = True
+                if (
+                    row.get("newly_crystallized") is True
+                    or event_name in {"smartscript_crystallized", "crystallized_smartscript"}
+                ):
+                    name = (
+                        row.get("smartscript_name")
+                        or row.get("capability_id")
+                        or row.get("organ")
+                        or row.get("name")
+                    )
+                    if isinstance(name, str) and name.strip():
+                        crystallized_names.add(name.strip())
+                        measured = True
+                tok_val = _to_finite_float(row.get("pareto_token_uplift"))
+                if tok_val is not None:
+                    token_uplift_sum += tok_val
+                    has_token_uplift = True
+                    measured = True
+                usd_val = _to_finite_float(row.get("pareto_usd_uplift"))
+                if usd_val is not None:
+                    usd_uplift_sum += usd_val
+                    has_usd_uplift = True
+                    measured = True
+
+    tier_total = tier_mix["S0"] + tier_mix["S1"] + tier_mix["S2"]
+    adoption_pct: float | None = (
+        round((tier_total / total_events) * 100.0, 2)
+        if (measured and total_events > 0)
+        else None
+    )
+    sorted_names = sorted(crystallized_names)
+
+    return {
+        "status": "MEASURED" if measured else "UNMEASURED",
+        "adoption_pct": adoption_pct,
+        "tier_mix": tier_mix,
+        "pareto_token_uplift": round(token_uplift_sum, 3) if has_token_uplift else None,
+        "pareto_usd_uplift": round(usd_uplift_sum, 6) if has_usd_uplift else None,
+        "missed_smartscript_count": missed_count,
+        "newly_crystallized_count": len(sorted_names),
+        "newly_crystallized_names": sorted_names,
+        "total_events": total_events,
+    }
+
+
 def classify_shelfware(
     commands_dir: Path | str | None = None,
     ledger_path: Path | str | None = None,
@@ -173,6 +263,7 @@ def classify_shelfware(
             "total_events": ledger["total_events"],
             "parse_errors": ledger["parse_errors"],
         },
+        "smartscript_adoption": summarize_smartscript_adoption(resolved_ledger),
     }
 
 

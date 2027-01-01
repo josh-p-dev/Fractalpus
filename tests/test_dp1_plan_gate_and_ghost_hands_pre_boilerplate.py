@@ -381,11 +381,11 @@ def test_mutating_multi_lane_builder_without_contract_still_fails_closed(
 _INJECTED_BOILERPLATE = (
     "<!-- FRACTALPUS:MANAGED:START -->\n"
     "Organs by Reflex: use Ghost Hands for real desktop apps and browser research.\n"
-    "SmartScripts ($0): real-computer-parallel-browser-research\n"
+    "3-Gear SmartScripts: real-computer-parallel-browser-research\n"
     "<!-- FRACTALPUS:MANAGED:END -->\n\n"
     "## Pre-Dispatch Binding\n"
     "Injected binding metadata referencing browser automation, visual QA, and desktop apps.\n"
-    "SmartScripts ($0): real-computer-parallel-browser-research\n"
+    "3-Gear SmartScripts: real-computer-parallel-browser-research\n"
     "Ensure you inspect the browser research card and open the tab group if applicable.\n\n"
     "## Situational Capability Hints\n"
     "If you need to browse live documentation, open browser tabs or click checkout flows.\n"

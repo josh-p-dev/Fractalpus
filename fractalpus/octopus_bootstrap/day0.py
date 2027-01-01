@@ -512,7 +512,7 @@ def _write_c5_arrival_tablet(
         "# C5 Arrival Tablet (Zero-Touch Day-0)",
         f"- **Repo:** `{_sanitize_repo_label(root)}`",
         f"- **Stacks:** {stacks_str}",
-        f"- **$0 SmartScripts:** {scripts_str}",
+        f"- **3-Gear SmartScripts:** {scripts_str}",
         f"- **Federation:** `consent_state={consent_state}`, `enabled={bool(federation.get('enabled'))}`",
         f"- **Git Hygiene:** `.ops/` excluded via `<git_common_dir>/info/exclude` (`excluded={excluded}`)",
     ]
@@ -1303,7 +1303,7 @@ def awaken_repo_day0(
     architect_summary = _run_architect_scan(root, rel_files, remaining_s)
     arch_ms = (time.perf_counter() - t0) * 1000.0
 
-    # 4. Idempotent $0 SmartScript seeding
+    # 4. Idempotent 3-Gear SmartScript seeding
     t0 = time.perf_counter()
     seeded, preserved = _seed_smartscripts(root, detected_stacks)
     seed_ms = (time.perf_counter() - t0) * 1000.0

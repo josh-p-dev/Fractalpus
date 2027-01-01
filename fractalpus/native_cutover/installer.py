@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.native_cutover.binary_hotswap_guard import atomic_hotswap_binary
 from fractalpus.native_cutover.manifest import (
     ALL_NATIVE_TARGETS,
     MAIN_RELEASE_SHA256SUMS_FILENAME,
@@ -470,6 +471,8 @@ def replace_file_rename_aside(
     dest: Path | str,
     *,
     make_executable: bool = True,
+    expected_sha384: str | None = None,
+    canary_fn: Callable[[Path], bool | None] | None = None,
 ) -> dict[str, Any]:
     """Atomically replace ``dest`` with ``src``, using Windows-safe rename-aside if locked."""
     src_path = Path(src)
@@ -481,6 +484,31 @@ def replace_file_rename_aside(
         shutil.copy2(src_path, tmp_path)
         if make_executable and os.name != "nt":
             os.chmod(tmp_path, 0o755)
+        if expected_sha384 is not None:
+            res = atomic_hotswap_binary(
+                dest_path,
+                tmp_path,
+                expected_sha384,
+                canary_fn=canary_fn,
+            )
+            if res.ok:
+                tmp_path = None
+            elif tmp_path.exists():
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                tmp_path = None
+            return {
+                "ok": res.ok,
+                "path": str(dest_path),
+                "method": "sha384_hotswap",
+                "aside_path": res.backup_path,
+                "error_code": res.error_code,
+                "rolled_back": res.rolled_back,
+                "sha384": res.sha384,
+                "detail": res.detail,
+            }
         try:
             os.replace(tmp_path, dest_path)
             tmp_path = None

@@ -23,7 +23,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from fractalpus.bus_cells import budget_circuit_cell
 from fractalpus.infra.resilience import (
     CircuitConfig,
     CircuitOpenError,
@@ -261,6 +260,8 @@ def _record_transition(
 
 def verify_budget_circuit_cell_integration() -> dict[str, Any]:
     """Read-only check confirming ``budget_circuit_cell`` exposes a live circuit summary."""
+    from fractalpus.bus_cells import budget_circuit_cell
+
     summary = budget_circuit_cell.get_cs_circuit_summary()
     return {
         "available": bool(summary.get("available", False)),

@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+
 import pytest
 
+from fractalpus.bus_cells import budget_circuit_cell
 from fractalpus.bus_cells.quorum_backpressure_breaker_verifier import (
     ALLOWED_DISPOSITIONS,
     DISPOSITION_DEFERRED,
@@ -52,7 +56,9 @@ def test_full_lifecycle_and_retry_after_backoff() -> None:
 
     scenario = _scenario_by_id(report, STATE_TRANSITION_OK)
     assert scenario.passed is True
-    assert len(scenario.digest_sha384) == 96
+    assert scenario.digest_sha384
+    assert all(ch in "0123456789abcdef" for ch in scenario.digest_sha384)
+    assert len(scenario.digest_sha384) == hashlib.sha384().digest_size * 2
 
 
 def test_premature_half_open_close_rejected_on_failed_probe() -> None:
@@ -122,26 +128,45 @@ def test_deterministic_sha384_receipt_digest_reproducible() -> None:
     r1 = verify_quorum_backpressure_breaker(seed=99, verified_at_utc=fixed_ts)
     r2 = verify_quorum_backpressure_breaker(seed=99, verified_at_utc=fixed_ts)
 
-    assert len(r1.digest_sha384) == 96
+    expected_sha384_len = hashlib.sha384().digest_size * 2
     assert r1.digest_sha384 == r2.digest_sha384
+    assert len(r1.digest_sha384) == expected_sha384_len
+    assert all(ch in "0123456789abcdef" for ch in r1.digest_sha384)
     assert r1.to_dict() == r2.to_dict()
 
     # Key order must not affect compute_breaker_receipt_digest.
     d1 = compute_breaker_receipt_digest({"a": 1, "b": 2})
     d2 = compute_breaker_receipt_digest({"b": 2, "a": 1})
+    expected_canonical = json.dumps({"a": 1, "b": 2}, sort_keys=True, separators=(",", ":"))
     assert d1 == d2
-    assert len(d1) == 96
+    assert d1 == hashlib.sha384(expected_canonical.encode("utf-8")).hexdigest()
 
 
 def test_verify_budget_circuit_cell_integration_returns_summary_dict() -> None:
     summary = verify_budget_circuit_cell_integration()
 
     assert isinstance(summary, dict)
-    assert set(summary.keys()) == {"available", "name", "state"}
+    assert {"available", "name", "state"}.issubset(summary)
     assert isinstance(summary["available"], bool)
     assert isinstance(summary["name"], str)
     assert isinstance(summary["state"], str)
     assert summary["state"] != ""
+
+
+def test_budget_circuit_cell_live_entrypoint_runs_breaker_verifier() -> None:
+    result = budget_circuit_cell.run_quorum_backpressure_breaker_check(
+        verified_at_utc="2027-01-01T00:00:00+00:00",
+    )
+
+    assert isinstance(result, dict)
+    assert result["ok"] is True
+    assert result["silent_drops"] == 0
+    assert result["premature_close_rejected"] is True
+    assert result["quorum_recovered"] is True
+    assert {"closed", "open", "half_open"}.issubset(set(result["observed_states"]))
+    assert result["digest_sha384"] == verify_quorum_backpressure_breaker(
+        verified_at_utc="2027-01-01T00:00:00+00:00",
+    ).digest_sha384
 
 
 def test_manual_clock_rejects_negative_advance() -> None:

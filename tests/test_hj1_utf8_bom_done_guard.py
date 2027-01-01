@@ -7,6 +7,10 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
+from fractalpus.board_cells import discover_cell_names, load_cell
+from fractalpus.board_cells.__main__ import main as board_cells_main
 from fractalpus.board_cells.self_test import _execute_self_test_section, _run_self_test
 from fractalpus.board_cells.utf8_bom_done_guard import (
     UTF8_BOM,
@@ -186,3 +190,26 @@ def test_board_cells_self_test_check_and_wiring() -> None:
     src = inspect.getsource(_run_self_test)
     assert '"utf8_bom_done_guard"' in src
     assert "_run_utf8_bom_done_guard_self_test" in src
+
+
+def test_live_board_cells_entrypoint_discovers_and_invokes_guard(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert "utf8_bom_done_guard" in discover_cell_names()
+    cell = load_cell("utf8_bom_done_guard")
+    done = tmp_path / "DONE.json"
+    payload = b'{"status": "done"}\n'
+    done.write_bytes(cell.UTF8_BOM + payload)
+    res = cell.strip_utf8_bom_from_json(done)
+    assert res["had_bom"] is True
+    assert res["stripped"] is True
+    assert res["valid_json"] is True
+    assert done.read_bytes() == payload
+
+    try:
+        rc = board_cells_main(["--help"])
+    except SystemExit as exc:
+        rc = 0 if exc.code is None else int(exc.code)
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "usage:" in captured.out.lower() or "board" in captured.out.lower()

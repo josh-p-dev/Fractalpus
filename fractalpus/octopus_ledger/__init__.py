@@ -33,12 +33,27 @@ _CENSUS_EXPORTS = frozenset(
     }
 )
 
+_SCHEMA_V2_EXPORTS = frozenset(
+    {
+        "CapabilityLedgerEventV2",
+        "SCHEMA_VERSION_V2",
+        "append_capability_event",
+        "file_append_lock",
+        "locked_append_jsonl_line",
+        "normalize_legacy_row",
+    }
+)
+
 
 def __getattr__(name: str) -> Any:
     if name in _CENSUS_EXPORTS:
         from . import census
 
         return getattr(census, name)
+    if name in _SCHEMA_V2_EXPORTS:
+        from . import ledger_schema_v2
+
+        return getattr(ledger_schema_v2, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -46,15 +61,21 @@ __all__ = [
     "EFFECTIVENESS_STATES",
     "EXECUTION_MODES",
     "LEDGER_FILENAME",
-    "SCHEMA_VERSION",
-    "VALID_EVENT_TYPES",
     "ORGAN_STATUSES",
+    "SCHEMA_VERSION",
+    "SCHEMA_VERSION_V2",
+    "VALID_EVENT_TYPES",
+    "CapabilityLedgerEventV2",
     "OrganInstrumentationSpan",
+    "append_capability_event",
     "discover_organs",
     "emit_decision_effect",
     "emit_organ_event",
+    "file_append_lock",
     "format_census_digest",
     "instrument_organ",
+    "locked_append_jsonl_line",
+    "normalize_legacy_row",
     "read_ledger_events",
     "record_organ_activation",
     "resolve_ledger_path",

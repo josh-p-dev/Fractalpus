@@ -16,6 +16,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.security.license_and_dep_gate import (
+    DependencyLicenseGateReceipt,
+    DependencySnapshot,
+    LicensePolicy,
+    evaluate_dependency_and_license_gate,
+)
+
 SCHEMA_VERSION = "1.0"
 TOOL_NAME = "fractalpus.security.cbom_scanner"
 
@@ -580,8 +587,23 @@ def _iter_repo_files(
     return candidates
 
 
+def check_cbom_dependency_and_license_gate(
+    declared: Sequence[DependencySnapshot],
+    installed: Sequence[DependencySnapshot],
+    *,
+    policy: LicensePolicy | None = None,
+) -> DependencyLicenseGateReceipt:
+    """Evaluate dependency drift and SPDX license compliance alongside CBOM scans."""
+    return evaluate_dependency_and_license_gate(declared, installed, policy=policy)
+
+
 def scan_repository(
-    repo_root: Path, changed_files: Sequence[str | Path] | None = None
+    repo_root: Path,
+    changed_files: Sequence[str | Path] | None = None,
+    *,
+    declared_dependencies: Sequence[DependencySnapshot] | None = None,
+    installed_dependencies: Sequence[DependencySnapshot] | None = None,
+    license_policy: LicensePolicy | None = None,
 ) -> dict[str, Any]:
     """Scan a repository (or a subset of changed files) and build a CBOM report."""
     root = Path(repo_root).resolve()
@@ -607,7 +629,7 @@ def scan_repository(
         by_language[finding.language] = by_language.get(finding.language, 0) + 1
         by_category[finding.category] = by_category.get(finding.category, 0) + 1
 
-    return {
+    report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "tool": TOOL_NAME,
         "findings": [f.to_dict() for f in sorted_findings],
@@ -621,6 +643,16 @@ def scan_repository(
             "by_category": dict(sorted(by_category.items())),
         },
     }
+
+    if declared_dependencies is not None or installed_dependencies is not None:
+        receipt = check_cbom_dependency_and_license_gate(
+            declared_dependencies or (),
+            installed_dependencies or (),
+            policy=license_policy,
+        )
+        report["dependency_license_gate"] = receipt.to_dict()
+
+    return report
 
 
 def write_cbom_json(report: dict[str, Any], output_path: Path) -> Path:
@@ -656,6 +688,7 @@ __all__ = [
     "STATUS_TRANSITIONAL",
     "SUPPORTED_EXTENSIONS",
     "Finding",
+    "check_cbom_dependency_and_license_gate",
     "format_blocked_findings",
     "has_blocked_findings",
     "scan_file",

@@ -521,3 +521,200 @@ test "rpc_client validates loopback addresses, ops, and request_id matching" {
         }
     }
 }
+
+// ============================================================================
+// 7. Expanded boundary & edge-case behavioral tests (WR-1 #7288)
+// ============================================================================
+
+test "parse_timestamp validates leap years and rejects invalid calendar dates" {
+    assert parse_timestamp("2024-02-29T00:00:00Z") is .Some(_)
+    assert parse_timestamp("2000-02-29T00:00:00Z") is .Some(_)
+    assert parse_timestamp("2025-02-29T00:00:00Z") is .None
+    assert parse_timestamp("1900-02-29T00:00:00Z") is .None
+    assert parse_timestamp("2024-13-01T00:00:00Z") is .None
+    assert parse_timestamp("2024-00-10T00:00:00Z") is .None
+    assert parse_timestamp("2024-04-31T00:00:00Z") is .None
+    assert parse_timestamp("   ") is .None
+}
+
+test "effective_strength handles boundary clamping, zero ttl, past now, and zero decay/alpha" {
+    // Strength > 1.0 clamps to 1.0 at dt=0.
+    let clamped = effective_strength(2.5, 100.0, 3600.0, 0u64, false, 100.0, DEFAULT_DECAY_LAMBDA, DEFAULT_REINFORCE_ALPHA)
+    assert approx_eq(clamped, 1.0, 0.0001)
+
+    // Negative strength clamps to 0.0.
+    let neg = effective_strength(-0.5, 100.0, 3600.0, 0u64, false, 100.0, DEFAULT_DECAY_LAMBDA, DEFAULT_REINFORCE_ALPHA)
+    assert approx_eq(neg, 0.0, 0.0001)
+
+    // Zero or negative TTL returns 0.0.
+    assert approx_eq(effective_strength(1.0, 100.0, 0.0, 0u64, false, 100.0, DEFAULT_DECAY_LAMBDA, DEFAULT_REINFORCE_ALPHA), 0.0, 0.0001)
+    assert approx_eq(effective_strength(1.0, 100.0, -10.0, 0u64, false, 100.0, DEFAULT_DECAY_LAMBDA, DEFAULT_REINFORCE_ALPHA), 0.0, 0.0001)
+
+    // now < created_at treats dt as 0.
+    let before = effective_strength(0.75, 200.0, 3600.0, 0u64, false, 100.0, DEFAULT_DECAY_LAMBDA, DEFAULT_REINFORCE_ALPHA)
+    assert approx_eq(before, 0.75, 0.0001)
+
+    // decay_lambda == 0.0 preserves strength.
+    let no_decay = effective_strength(0.6, 100.0, 3600.0, 0u64, false, 500.0, 0.0, DEFAULT_REINFORCE_ALPHA)
+    assert approx_eq(no_decay, 0.6, 0.0001)
+
+    // reinforce_alpha == 0.0 ignores access_count.
+    let no_alpha_0 = effective_strength(1.0, 100.0, 3600.0, 0u64, false, 1100.0, DEFAULT_DECAY_LAMBDA, 0.0)
+    let no_alpha_9 = effective_strength(1.0, 100.0, 3600.0, 99u64, false, 1100.0, DEFAULT_DECAY_LAMBDA, 0.0)
+    assert approx_eq(no_alpha_0, no_alpha_9, 0.000001)
+}
+
+test "glob_matches covers empty patterns, leading slashes, inline double-star, and ? vs /" {
+    assert glob_matches("", "")
+    assert !glob_matches("", "a")
+    assert glob_matches("/src/memory/*.blood", "./src/memory/ppr.blood")
+    assert glob_matches("src/**/ppr.blood", "src/ppr.blood")
+    assert glob_matches("src/**/ppr.blood", "src/a/b/ppr.blood")
+    assert !glob_matches("a?b", "a/b")
+    assert glob_matches("a?b", "axb")
+    assert glob_matches("src/**/*.blood", "src/a/b/c.blood")
+}
+
+test "effects parse_loopback_addr and MemoryRead.InMemory missing file error" {
+    assert (try parse_loopback_addr("127.0.0.1:1")).is_ok()
+    assert (try parse_loopback_addr("127.0.0.1:65535")).is_ok()
+    assert (try parse_loopback_addr("localhost:8080")).is_ok()
+    assert (try parse_loopback_addr("[::1]:8080")).is_ok()
+    assert match try parse_loopback_addr("") {
+        .Err(MemoryError.InvalidAddress { .. }) => true,
+        _ => false,
+    }
+    assert match try parse_loopback_addr("localhost:08080") {
+        .Err(MemoryError.InvalidAddress { .. }) => true,
+        _ => false,
+    }
+    assert match try parse_loopback_addr("localhost:65536") {
+        .Err(MemoryError.InvalidAddress { .. }) => true,
+        _ => false,
+    }
+    assert match try parse_loopback_addr("localhost:abc") {
+        .Err(MemoryError.InvalidAddress { .. }) => true,
+        _ => false,
+    }
+
+    provide { MemoryRead.InMemory([]) } {
+        let missing: Result<str, MemoryError> = try MemoryRead.read_text("/no/such/file.jsonl")
+        assert match missing {
+            .Err(MemoryError.IoFailed { .. }) => true,
+            _ => false,
+        }
+        assert !MemoryRead.file_exists("/no/such/file.jsonl")
+    }
+}
+
+test "journal load_causal_graveyard_json handles missing, empty, non-list, and malformed JSON" {
+    let files: Vec<MemFile> = [
+        MemFile { path: "/mem/empty.json", content: "   \n  " },
+        MemFile { path: "/mem/nonlist.json", content: "{\"scars\":\"not-a-list\"}" },
+        MemFile { path: "/mem/bad.json", content: "{broken" },
+    ]
+    provide { std.sys.Host } {
+        provide { std.sys.Random.Fixed, MemoryRead.InMemory(files) } {
+            assert (load_causal_graveyard_json("/mem/missing.json")?).is_empty()
+            assert (load_causal_graveyard_json("/mem/empty.json")?).is_empty()
+            assert (load_causal_graveyard_json("/mem/nonlist.json")?).is_empty()
+            let bad_res: Result<Vec<BiTemporalRecord>, MemoryError> = try load_causal_graveyard_json("/mem/bad.json")
+            assert match bad_res {
+                .Err(MemoryError.MalformedJson { .. }) => true,
+                _ => false,
+            }
+        }
+    }
+}
+
+test "journal load_all_sources deduplicates across all 4 sources preserving first-seen order" {
+    let p_content = "{\"record_id\":\"a\",\"kind\":\"pyramid_claim\",\"summary\":\"v1\",\"t_valid\":\"2024-01-01T00:00:00Z\",\"t_tx_ingested\":\"2024-01-01T00:00:00Z\"}\n"
+    let g_content = "{\"record_id\":\"b\",\"kind\":\"causal_scar\",\"summary\":\"scar-b\",\"t_valid\":\"2024-01-01T00:00:00Z\",\"t_tx_ingested\":\"2024-01-01T00:00:00Z\"}\n"
+    let c_content = "{\"scars\":[{\"record_id\":\"a\",\"kind\":\"pyramid_claim\",\"summary\":\"v2\",\"t_valid\":\"2024-01-02T00:00:00Z\",\"t_tx_ingested\":\"2024-01-02T00:00:00Z\"}]}"
+    let ph_content = "{\"record_id\":\"c\",\"kind\":\"pheromone\",\"summary\":\"pher-c\",\"t_valid\":\"2024-01-03T00:00:00Z\",\"t_tx_ingested\":\"2024-01-03T00:00:00Z\"}\n"
+    let files: Vec<MemFile> = [
+        MemFile { path: "/mem/p.jsonl", content: p_content },
+        MemFile { path: "/mem/g.jsonl", content: g_content },
+        MemFile { path: "/mem/c.json", content: c_content },
+        MemFile { path: "/mem/ph.jsonl", content: ph_content },
+    ]
+    provide { std.sys.Host } {
+        provide { std.sys.Random.Fixed, MemoryRead.InMemory(files) } {
+            let all = load_all_sources(MemorySourcePaths {
+                pyramid: "/mem/p.jsonl",
+                graveyard: "/mem/g.jsonl",
+                causal_graveyard: "/mem/c.json",
+                pheromones: "/mem/ph.jsonl",
+            })?
+            assert all.len() == 3u64
+            assert all[0u64].record_id == "a"
+            assert all[0u64].summary == "v2"
+            assert all[1u64].record_id == "b"
+            assert all[2u64].record_id == "c"
+        }
+    }
+}
+
+test "journal append_journal handles multi-line JSON and missing trailing newline" {
+    let files: Vec<MemFile> = [
+        MemFile { path: "/mem/no_nl.jsonl", content: "{\"record_id\":\"e1\",\"kind\":\"pyramid_claim\",\"summary\":\"existing\"}" },
+    ]
+    provide { std.sys.Host } {
+        provide { std.sys.Random.Fixed, MemoryRead.InMemory(files), MemoryWrite.StaticRpc("{\"ok\":true}") } {
+            let multiline = "{\n  \"record_id\": \"m1\",\n  \"kind\": \"pyramid_claim\",\n  \"summary\": \"multiline\"\n}"
+            let rec = append_journal("/mem/no_nl.jsonl", multiline)?
+            assert rec.record_id == "m1"
+            let created = append_journal("/mem/new.jsonl", "{\"record_id\":\"n1\",\"kind\":\"pheromone\",\"summary\":\"new\"}")?
+            assert created.record_id == "n1"
+        }
+    }
+}
+
+test "rpc_client build_rpc_request accepts all 5 ops and rejects non-object params" {
+    let ops: Vec<str> = ["ping", "summary", "memory_append", "memory_supersede", "pheromone_deposit"]
+    for op in ops {
+        let req = build_rpc_request("r1", op, "")?
+        assert req.ends_with("\n")
+        assert req.contains("\"params\":{}")
+    }
+    assert match try build_rpc_request("r1", "ping", "[1,2,3]") {
+        .Err(MemoryError.InvalidParams { .. }) => true,
+        _ => false,
+    }
+    assert match try build_rpc_request("r1", "ping", "{not-json") {
+        .Err(MemoryError.InvalidParams { .. }) => true,
+        _ => false,
+    }
+}
+
+test "rpc_client rpc_mutate fails closed on ok=false, empty, malformed, and missing ok" {
+    provide { std.sys.Host } {
+        provide { std.sys.Random.Fixed, MemoryWrite.StaticRpc("{\"ok\":false,\"request_id\":\"r1\",\"error\":\"denied\"}\n") } {
+            let res: Result<str, MemoryError> = try rpc_mutate(RpcMutateRequest {
+                addr: "127.0.0.1:8080", op: "ping", params_json: "{}", request_id: "r1",
+            })
+            assert match res {
+                .Err(MemoryError.RpcFailed { detail }) => detail == "denied",
+                _ => false,
+            }
+        }
+        provide { std.sys.Random.Fixed, MemoryWrite.StaticRpc("   \n") } {
+            let res: Result<str, MemoryError> = try rpc_mutate(RpcMutateRequest {
+                addr: "127.0.0.1:8080", op: "ping", params_json: "{}", request_id: "r1",
+            })
+            assert match res {
+                .Err(MemoryError.MalformedJson { .. }) => true,
+                _ => false,
+            }
+        }
+        provide { std.sys.Random.Fixed, MemoryWrite.StaticRpc("{\"request_id\":\"r1\"}\n") } {
+            let res: Result<str, MemoryError> = try rpc_mutate(RpcMutateRequest {
+                addr: "127.0.0.1:8080", op: "ping", params_json: "{}", request_id: "r1",
+            })
+            assert match res {
+                .Err(MemoryError.MalformedJson { .. }) => true,
+                _ => false,
+            }
+        }
+    }
+}

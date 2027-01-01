@@ -20,6 +20,11 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, TypeVar
 
+from fractalpus.scale_ops.global_backpressure_broker import (
+    GlobalBackpressureBroker,
+    is_secondary_rate_limit_403,
+)
+
 T = TypeVar("T")
 
 DEFAULT_PROVIDERS: tuple[str, ...] = (
@@ -97,7 +102,14 @@ def parse_retry_after(
 
 def _default_is_rate_limit_error(exc: BaseException) -> bool:
     for attr in ("status_code", "code", "status"):
-        if getattr(exc, attr, None) == 429:
+        status = getattr(exc, attr, None)
+        if status == 429:
+            return True
+        if is_secondary_rate_limit_403(
+            status,
+            headers=getattr(exc, "headers", None),
+            body=str(exc),
+        ):
             return True
     message = str(exc).lower()
     return "429" in message or "rate limit" in message
@@ -166,6 +178,8 @@ class ProviderBackoffManager:
         lease_dir: str | Path | None = None,
         env: Mapping[str, str] | None = None,
         sync_shared: bool | None = None,
+        backpressure_broker: GlobalBackpressureBroker | None = None,
+        backpressure_state_path: str | Path | None = None,
     ) -> None:
         self._base_delay_seconds = max(0.0, float(base_delay_seconds))
         self._max_delay_seconds = max(self._base_delay_seconds, float(max_delay_seconds))
@@ -179,6 +193,15 @@ class ProviderBackoffManager:
         self._sync_shared = (
             lease_dir is not None if sync_shared is None else bool(sync_shared)
         )
+        if backpressure_broker is not None:
+            self._backpressure_broker: GlobalBackpressureBroker | None = backpressure_broker
+        elif backpressure_state_path is not None:
+            self._backpressure_broker = GlobalBackpressureBroker(
+                state_path=backpressure_state_path,
+                wall_clock=self._wall_clock,
+            )
+        else:
+            self._backpressure_broker = None
         self._lock = threading.Lock()
         self._states: dict[str, _ProviderState] = {}
 
@@ -240,6 +263,14 @@ class ProviderBackoffManager:
             else:
                 delay = self._compute_exponential_delay(state.consecutive_failures)
             state.next_allowed_at = self._clock() + delay
+        if self._backpressure_broker is not None:
+            try:
+                self._backpressure_broker.record_rate_limit(
+                    key,
+                    retry_after=retry_after,
+                )
+            except OSError:
+                pass
         if self._sync_shared:
             try:
                 from fractalpus.bus.machine_pressure_broker import (
@@ -265,6 +296,11 @@ class ProviderBackoffManager:
             if state is not None:
                 state.consecutive_failures = 0
                 state.next_allowed_at = 0.0
+        if self._backpressure_broker is not None:
+            try:
+                self._backpressure_broker.record_success(key)
+            except OSError:
+                pass
         if self._sync_shared:
             try:
                 from fractalpus.bus.machine_pressure_broker import (
@@ -326,8 +362,17 @@ class ProviderBackoffManager:
             local_remaining = (
                 0.0 if state is None else max(0.0, state.next_allowed_at - self._clock())
             )
+        broker_remaining = 0.0
+        if self._backpressure_broker is not None:
+            try:
+                broker_remaining = max(
+                    0.0,
+                    self._backpressure_broker.recommended_delay_seconds(key),
+                )
+            except OSError:
+                broker_remaining = 0.0
         if not self._sync_shared:
-            return local_remaining
+            return max(local_remaining, broker_remaining)
         shared_remaining = 0.0
         try:
             from fractalpus.bus.machine_pressure_broker import (
@@ -343,7 +388,7 @@ class ProviderBackoffManager:
             shared_remaining = max(0.0, float(cooldown.get("retry_after_seconds", 0.0)))
         except (ImportError, OSError, sqlite3.Error):
             shared_remaining = 0.0
-        return max(local_remaining, shared_remaining)
+        return max(local_remaining, broker_remaining, shared_remaining)
 
     def execute_with_backoff(
         self,

@@ -26,6 +26,28 @@ from fractalpus.federation import (
     revoke_repo_consent,
     scan_bucket_a_airlock,
 )
+from fractalpus.security.smartscript_share_consent import (
+    SmartScriptShareConsentError,
+    build_required_consent_phrase,
+)
+
+
+def _make_consent_receipt(
+    repo_path: Path,
+    *,
+    peer_repo: str = "airlock-hub",
+    pack_sha256: str = "a" * 64,
+) -> tuple[dict[str, object], str, str]:
+    src = repo_path.name
+    receipt: dict[str, object] = {
+        "source_repo_name": src,
+        "target_repo": peer_repo,
+        "pack_sha256": pack_sha256,
+        "typed_phrase": build_required_consent_phrase(src, peer_repo),
+        "preview_shown": True,
+        "bucket_a_redacted": True,
+    }
+    return receipt, peer_repo, pack_sha256
 
 
 def _init_git_repo(
@@ -144,7 +166,19 @@ def test_cross_repo_scar_and_smartscript_roundtrip_and_execution(
 
     grant_repo_consent(repo_a, global_consent_path=global_consent, persist_global=False)
     grant_repo_consent(repo_b, global_consent_path=global_consent, persist_global=False)
-    assert check_repo_consent(repo_a, operation="publish", global_consent_path=global_consent)[0] is True
+    receipt_a, peer_a, sha_a = _make_consent_receipt(repo_a)
+    receipt_b, peer_b, sha_b = _make_consent_receipt(repo_b)
+    assert (
+        check_repo_consent(
+            repo_a,
+            operation="publish",
+            global_consent_path=global_consent,
+            consent_receipt=receipt_a,
+            peer_repo=peer_a,
+            pack_sha256=sha_a,
+        )[0]
+        is True
+    )
     assert check_repo_consent(repo_b, operation="pull", global_consent_path=global_consent)[0] is True
 
     scar_receipt = publish_scar(
@@ -157,6 +191,9 @@ def test_cross_repo_scar_and_smartscript_roundtrip_and_execution(
         verified_receipt={"test": "pytest tests/test_retry.py", "exit_code": 0},
         hub_dir=hub_dir,
         global_consent_path=global_consent,
+        consent_receipt=receipt_a,
+        peer_repo=peer_a,
+        pack_sha256=sha_a,
     )
     assert scar_receipt is not None
 
@@ -172,6 +209,9 @@ def test_cross_repo_scar_and_smartscript_roundtrip_and_execution(
         verified_receipt={"test": "smoke", "exit_code": 0},
         hub_dir=hub_dir,
         global_consent_path=global_consent,
+        consent_receipt=receipt_a,
+        peer_repo=peer_a,
+        pack_sha256=sha_a,
     )
     assert script_receipt is not None
 
@@ -190,6 +230,9 @@ def test_cross_repo_scar_and_smartscript_roundtrip_and_execution(
         script_id,
         args=("--tag", "alpha"),
         global_consent_path=global_consent,
+        consent_receipt=receipt_b,
+        peer_repo=peer_b,
+        pack_sha256=sha_b,
     )
     assert exec_receipt.ok is True
     assert exec_receipt.returncode == 0
@@ -217,7 +260,7 @@ def test_default_deny_consent_fails_closed(
     hub_dir = tmp_path / "airlock_hub"
     global_consent = tmp_path / "global_consent.json"
 
-    with pytest.raises(ConsentRequiredError):
+    with pytest.raises((ConsentRequiredError, SmartScriptShareConsentError)):
         publish_scar(
             repo_a,
             title="Blocked scar",
@@ -227,7 +270,7 @@ def test_default_deny_consent_fails_closed(
         )
     assert not hub_dir.exists()
 
-    with pytest.raises(ConsentRequiredError):
+    with pytest.raises((ConsentRequiredError, SmartScriptShareConsentError)):
         publish_smartscript(
             repo_a,
             smartscript_id="blocked-script",
@@ -242,6 +285,7 @@ def test_default_deny_consent_fails_closed(
         pull_federated(repo_b, hub_dir=hub_dir, global_consent_path=global_consent)
 
     # Grant, publish once, then revoke and verify subsequent publish fails closed.
+    receipt_a, peer_a, sha_a = _make_consent_receipt(repo_a)
     grant_repo_consent(repo_a, global_consent_path=global_consent, persist_global=False)
     publish_scar(
         repo_a,
@@ -249,16 +293,22 @@ def test_default_deny_consent_fails_closed(
         summary="Published while repo consent is active.",
         hub_dir=hub_dir,
         global_consent_path=global_consent,
+        consent_receipt=receipt_a,
+        peer_repo=peer_a,
+        pack_sha256=sha_a,
     )
     revoke_repo_consent(repo_a, global_consent_path=global_consent, persist_global=False)
 
-    with pytest.raises(ConsentRequiredError):
+    with pytest.raises((ConsentRequiredError, SmartScriptShareConsentError)):
         publish_scar(
             repo_a,
             title="Post-revoke scar",
             summary="Must fail closed after revocation.",
             hub_dir=hub_dir,
             global_consent_path=global_consent,
+            consent_receipt=receipt_a,
+            peer_repo=peer_a,
+            pack_sha256=sha_a,
         )
 
 
@@ -274,6 +324,7 @@ def test_airlock_rejects_poisoned_secrets_and_env_values(
     hub_dir = tmp_path / f"hub_{label}"
     global_consent = tmp_path / "global_consent.json"
     grant_repo_consent(repo_a, global_consent_path=global_consent, persist_global=False)
+    receipt_a, peer_a, sha_a = _make_consent_receipt(repo_a)
 
     with pytest.raises(AirlockRejectedError) as exc_info:
         publish_scar(
@@ -282,6 +333,9 @@ def test_airlock_rejects_poisoned_secrets_and_env_values(
             summary=f"Never leak this value: {secret_value}",
             hub_dir=hub_dir,
             global_consent_path=global_consent,
+            consent_receipt=receipt_a,
+            peer_repo=peer_a,
+            pack_sha256=sha_a,
         )
 
     err = exc_info.value
@@ -305,6 +359,7 @@ def test_airlock_rejects_absolute_machine_paths(
     hub_dir = tmp_path / f"hub_{label}"
     global_consent = tmp_path / "global_consent.json"
     grant_repo_consent(repo_a, global_consent_path=global_consent, persist_global=False)
+    receipt_a, peer_a, sha_a = _make_consent_receipt(repo_a)
 
     with pytest.raises(AirlockRejectedError) as exc_info:
         publish_scar(
@@ -313,6 +368,9 @@ def test_airlock_rejects_absolute_machine_paths(
             summary=f"Error originated at {machine_path}",
             hub_dir=hub_dir,
             global_consent_path=global_consent,
+            consent_receipt=receipt_a,
+            peer_repo=peer_a,
+            pack_sha256=sha_a,
         )
 
     err = exc_info.value
@@ -342,6 +400,7 @@ def test_airlock_rejects_private_repo_metadata_and_local_username(
         global_consent_path=global_consent,
         persist_global=False,
     )
+    receipt_a, peer_a, sha_a = _make_consent_receipt(repo_a)
 
     # 1. Private git remote org/repo metadata
     for leaked in (f"{private_org}/{private_repo}", private_repo):
@@ -353,6 +412,9 @@ def test_airlock_rejects_private_repo_metadata_and_local_username(
                 hub_dir=hub_dir,
                 forbidden_identifiers=(private_repo,),
                 global_consent_path=global_consent,
+                consent_receipt=receipt_a,
+                peer_repo=peer_a,
+                pack_sha256=sha_a,
             )
         err = exc_info.value
         assert err.receipt.rejected is True
@@ -386,6 +448,9 @@ def test_airlock_rejects_private_repo_metadata_and_local_username(
                 summary=f"Configured on workstation belonging to {username}",
                 hub_dir=hub_dir,
                 global_consent_path=global_consent,
+                consent_receipt=receipt_a,
+                peer_repo=peer_a,
+                pack_sha256=sha_a,
             )
         err = exc_info.value
         assert err.receipt.rejected is True
@@ -403,6 +468,7 @@ def test_airlock_rejects_poisoned_smartscript_body(
     hub_dir = tmp_path / "airlock_hub"
     global_consent = tmp_path / "global_consent.json"
     grant_repo_consent(repo_a, global_consent_path=global_consent, persist_global=False)
+    receipt_a, peer_a, sha_a = _make_consent_receipt(repo_a)
 
     leaked_key = "sk" + "-proj-" + "ScriptBodySecretValue0123456789"
     with pytest.raises(AirlockRejectedError) as exc_info:
@@ -413,6 +479,9 @@ def test_airlock_rejects_poisoned_smartscript_body(
             script_body=f"TOKEN = '{leaked_key}'\nprint('ok')\n",
             hub_dir=hub_dir,
             global_consent_path=global_consent,
+            consent_receipt=receipt_a,
+            peer_repo=peer_a,
+            pack_sha256=sha_a,
         )
     assert exc_info.value.receipt.rejected is True
     assert leaked_key not in str(exc_info.value)
@@ -427,6 +496,9 @@ def test_airlock_rejects_poisoned_smartscript_body(
             script_body=f"PATH = r'{leaked_path}'\nprint('ok')\n",
             hub_dir=hub_dir,
             global_consent_path=global_consent,
+            consent_receipt=receipt_a,
+            peer_repo=peer_a,
+            pack_sha256=sha_a,
         )
     assert exc_info.value.receipt.rejected is True
     assert leaked_path not in str(exc_info.value)
@@ -444,6 +516,8 @@ def test_tampered_imported_smartscript_fails_integrity_on_execute(
 
     grant_repo_consent(repo_a, global_consent_path=global_consent, persist_global=False)
     grant_repo_consent(repo_b, global_consent_path=global_consent, persist_global=False)
+    receipt_a, peer_a, sha_a = _make_consent_receipt(repo_a)
+    receipt_b, peer_b, sha_b = _make_consent_receipt(repo_b)
 
     script_id = "integrity-check-script"
     publish_smartscript(
@@ -453,6 +527,9 @@ def test_tampered_imported_smartscript_fails_integrity_on_execute(
         script_body=_REPO_INSPECTOR_SCRIPT,
         hub_dir=hub_dir,
         global_consent_path=global_consent,
+        consent_receipt=receipt_a,
+        peer_repo=peer_a,
+        pack_sha256=sha_a,
     )
     pull_federated(repo_b, hub_dir=hub_dir, global_consent_path=global_consent)
 
@@ -489,6 +566,9 @@ def test_tampered_imported_smartscript_fails_integrity_on_execute(
             repo_b,
             script_id,
             global_consent_path=global_consent,
+            consent_receipt=receipt_b,
+            peer_repo=peer_b,
+            pack_sha256=sha_b,
         )
     assert not sentinel.exists()
 

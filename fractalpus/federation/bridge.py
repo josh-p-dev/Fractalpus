@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -71,6 +71,9 @@ def publish_scar(
     airgap: bool = False,
     forbidden_identifiers: Iterable[str] = (),
     global_consent_path: str | Path | None = None,
+    consent_receipt: Mapping[str, Any] | None = None,
+    peer_repo: str | Path | None = None,
+    pack_sha256: str | None = None,
     ttl_days: int = 30,
 ) -> PublishReceipt:
     """Consent-gate, airlock-scan, and publish a sanitized engineering scar."""
@@ -80,6 +83,9 @@ def publish_scar(
         hub_dir=hub_dir,
         airgap=airgap,
         global_consent_path=global_consent_path,
+        consent_receipt=consent_receipt,
+        peer_repo=peer_repo,
+        pack_sha256=pack_sha256,
     )
     receipt_meta: dict[str, Any] | str = (
         verified_receipt
@@ -127,6 +133,9 @@ def publish_smartscript(
     airgap: bool = False,
     forbidden_identifiers: Iterable[str] = (),
     global_consent_path: str | Path | None = None,
+    consent_receipt: Mapping[str, Any] | None = None,
+    peer_repo: str | Path | None = None,
+    pack_sha256: str | None = None,
     ttl_days: int = 30,
 ) -> PublishReceipt:
     """Validate, consent-gate, airlock-scan, and publish a federated SmartScript."""
@@ -147,6 +156,9 @@ def publish_smartscript(
         hub_dir=hub_dir,
         airgap=airgap,
         global_consent_path=global_consent_path,
+        consent_receipt=consent_receipt,
+        peer_repo=peer_repo,
+        pack_sha256=pack_sha256,
     )
     receipt_meta: dict[str, Any] | str = (
         verified_receipt
@@ -248,6 +260,9 @@ def execute_imported_smartscript(
     airgap: bool = False,
     forbidden_identifiers: Iterable[str] = (),
     global_consent_path: str | Path | None = None,
+    consent_receipt: Mapping[str, Any] | None = None,
+    peer_repo: str | Path | None = None,
+    pack_sha256: str | None = None,
 ) -> SmartScriptExecutionReceipt:
     """Verify integrity, re-scan airlock, and execute an imported Python SmartScript."""
     require_explicit_consent(
@@ -255,6 +270,9 @@ def execute_imported_smartscript(
         operation="execute_smartscript",
         airgap=airgap,
         global_consent_path=global_consent_path,
+        consent_receipt=consent_receipt,
+        peer_repo=peer_repo,
+        pack_sha256=pack_sha256,
     )
 
     target_key = str(smartscript_id_or_title).strip()

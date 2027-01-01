@@ -595,19 +595,19 @@ Controls the strict 4-tier fan-out contract enforced by `hooks/fractal_topology_
 | `max_subagents_per_l3` | `integer \| null` | `null` | `#unlimited` default (`null` / `0` = unlimited); set a positive integer to cap concurrent Mode B atomic subagents per `L3` |
 | `l2_direct_edit_soft_limit` | `integer` | `0` | Direct-edit threshold before `L2 -> L3` strict enforcement triggers |
 | `l2_enforce_mode` | `string` | `"strict"` | `L2 -> L3` enforcement mode (`"strict"` default since `v1.4.0`; `"nudge"` supported as override) |
-| `sniper_max_files` *(under `topology` & `adaptive_topology`)* | `integer` | `20` | Maximum disjoint file count eligible for the 1-hop sniper fast path (`fractalpus bus launch-sniper`) |
 
 ### `shift_budgets`
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
-| `yellow_steps` / `red_steps` | `75` / `100` | Trajectory step rubric thresholds (Rev-32) |
-| `yellow_turns` / `red_turns` | `15` / `20` | Real model turn count thresholds (L1/L2/L3 default) |
-| `yellow_context_pct` / `red_context_pct` | `0.25` / `0.4` | Context utilization fraction thresholds |
+| `yellow_steps` / `red_steps` | `3500` / `4500` | Trajectory step rubric thresholds |
+| `yellow_turns` / `red_turns` | `600` / `800` | Real model turn count thresholds (L1/L2/L3 default) |
+| `yellow_context_pct` / `red_context_pct` | `0.75` / `0.85` | Context utilization fraction thresholds |
 | `context_window_tokens` | `1000000` | Denominator for context utilization calculation |
-| `yellow_age_hours` / `red_age_hours` | `1.0` / `2.0` | Shift wall-clock age thresholds |
-| `yellow_transcript_mb` / `red_transcript_mb` | `1.0` / `2.5` | Transcript size thresholds |
-| `pcp_rotation_compactions` | `1` | Compaction count triggering `[SHIFT_ROTATION_TRIGGER]` |
+| `context_first_when_tokens_present` | `true` | Prioritize token-based context percentage over step/turn heuristics when available |
+| `yellow_age_hours` / `red_age_hours` | `8.0` / `12.0` | Shift wall-clock age thresholds |
+| `yellow_transcript_mb` / `red_transcript_mb` | `16.0` / `24.0` | Transcript size thresholds |
+| `pcp_rotation_compactions` | `2` | Compaction count triggering `[SHIFT_ROTATION_TRIGGER]` |
 | `red_compactions` | `2` | Hard red compaction ceiling |
 | `max_pcp_chars` | `8192` | Budget for compiled `/pcp` overlay |
 | `max_single_pin_chars` / `max_pins_block_chars` | `400` / `1600` | Caps for pinned breadcrumbs |

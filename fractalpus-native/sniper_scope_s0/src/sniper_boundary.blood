@@ -1,0 +1,190 @@
+namespace sniper_scope_s0
+
+@derive(std.Json)
+pub struct ActiveWaveClaim {
+    pub wave_id: str = ""
+    pub paths: Vec<str>
+}
+
+@derive(std.Json)
+pub struct BoundaryConflict {
+    pub path: str = ""
+    pub wave_id: str = ""
+    pub matched_claim: str = ""
+    pub reason_code: str = ""
+}
+
+@derive(std.Json)
+pub struct BoundaryVerdict {
+    pub ok: bool = true
+    pub backend: str = "native_blood_s0"
+    pub disjoint: bool = true
+    pub action: str = "allow"
+    pub conflicts: Vec<BoundaryConflict>
+    pub reason_codes: Vec<str>
+}
+
+priv fn contains_str(items: [str], target: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn strip_claim_dir_suffix(s: str) -> str {
+    let cur = s.clone()
+    if (cur.ends_with("/**")) {
+        cur = cur[0..cur.len() - 3].clone()
+    } else if (cur.ends_with("/*")) {
+        cur = cur[0..cur.len() - 2].clone()
+    }
+    while (cur.len() > 1 && cur.ends_with("/")) {
+        let next = cur[0..cur.len() - 1].clone()
+        cur = next
+    }
+    cur
+}
+
+priv fn claim_matches_prefix(norm_path: str, claim_norm: str) -> bool {
+    let p = strip_claim_dir_suffix(norm_path)
+    let c = strip_claim_dir_suffix(claim_norm)
+    if (p.is_empty() || c.is_empty()) {
+        return false
+    }
+    if (p == c) {
+        return true
+    }
+    if (p.starts_with("${c}/")) {
+        return true
+    }
+    if (c.starts_with("${p}/")) {
+        return true
+    }
+    false
+}
+
+pub fn check_sniper_boundary(
+    sniper_paths: [str],
+    active_waves: [ActiveWaveClaim],
+    worktree_root: str
+) -> BoundaryVerdict {
+    if (sniper_paths.len() == 0) {
+        let empty_conflicts: Vec<BoundaryConflict> = []
+        let empty_reasons: Vec<str> = ["EMPTY_SNIPER_SCOPE"]
+        return BoundaryVerdict {
+            ok: true
+            backend: "native_blood_s0"
+            disjoint: false
+            action: "deny"
+            conflicts: empty_conflicts
+            reason_codes: empty_reasons
+        }
+    }
+
+    let conflicts: Vec<BoundaryConflict> = []
+    let reason_codes: Vec<str> = []
+
+    let i: u64 = 0
+    while (i < sniper_paths.len()) {
+        let raw_path = sniper_paths[i]
+        let norm_res = normalize_path(raw_path, worktree_root)
+        if (!norm_res.valid) {
+            let code = if (norm_res.reason == "path_traversal") {
+                "PATH_TRAVERSAL"
+            } else if (norm_res.reason == "absolute_path") {
+                "ABSOLUTE_PATH"
+            } else {
+                "EMPTY_SNIPER_SCOPE"
+            }
+            conflicts.push(BoundaryConflict {
+                path: raw_path.clone()
+                wave_id: ""
+                matched_claim: ""
+                reason_code: code.clone()
+            })
+            if (!contains_str(reason_codes.view_of(), code)) {
+                reason_codes.push(code.clone())
+            }
+        } else {
+            let norm = norm_res.normalized
+            if (is_default_sensitive(norm)) {
+                let s_code = "SENSITIVE_PATH"
+                conflicts.push(BoundaryConflict {
+                    path: norm.clone()
+                    wave_id: ""
+                    matched_claim: norm.clone()
+                    reason_code: s_code.clone()
+                })
+                if (!contains_str(reason_codes.view_of(), s_code)) {
+                    reason_codes.push(s_code.clone())
+                }
+            }
+
+            let w: u64 = 0
+            while (w < active_waves.len()) {
+                let wave = active_waves[w]
+                let j: u64 = 0
+                while (j < wave.paths.len()) {
+                    let raw_claim = wave.paths[j]
+                    let claim_res = normalize_path(raw_claim, worktree_root)
+                    let claim_norm = if (claim_res.valid) {
+                        claim_res.normalized
+                    } else {
+                        raw_claim.trim()
+                    }
+                    if (claim_res.valid && norm == claim_norm) {
+                        let o_code = "OVERLAP_ACTIVE_WAVE"
+                        conflicts.push(BoundaryConflict {
+                            path: norm.clone()
+                            wave_id: wave.wave_id.clone()
+                            matched_claim: claim_norm.clone()
+                            reason_code: o_code.clone()
+                        })
+                        if (!contains_str(reason_codes.view_of(), o_code)) {
+                            reason_codes.push(o_code.clone())
+                        }
+                    } else if (match_pattern(norm, raw_claim) || claim_matches_prefix(norm, claim_norm)) {
+                        let p_code = "PREFIX_COLLISION"
+                        conflicts.push(BoundaryConflict {
+                            path: norm.clone()
+                            wave_id: wave.wave_id.clone()
+                            matched_claim: claim_norm.clone()
+                            reason_code: p_code.clone()
+                        })
+                        if (!contains_str(reason_codes.view_of(), p_code)) {
+                            reason_codes.push(p_code.clone())
+                        }
+                    }
+                    j += 1
+                }
+                w += 1
+            }
+        }
+        i += 1
+    }
+
+    if (conflicts.len() == 0) {
+        let ok_reasons: Vec<str> = ["DISJOINT_OK"]
+        return BoundaryVerdict {
+            ok: true
+            backend: "native_blood_s0"
+            disjoint: true
+            action: "allow"
+            conflicts: conflicts
+            reason_codes: ok_reasons
+        }
+    }
+
+    BoundaryVerdict {
+        ok: true
+        backend: "native_blood_s0"
+        disjoint: false
+        action: "deny"
+        conflicts: conflicts
+        reason_codes: reason_codes
+    }
+}

@@ -8,6 +8,7 @@ pub struct Request {
     pub paths: Vec<str>
     pub allowlist: Vec<str>
     pub denylist: Vec<str>
+    pub active_waves: Vec<ActiveWaveClaim>
 }
 
 @derive(std.Json)
@@ -227,7 +228,7 @@ pub fn normalize_path(raw_path: str, worktree_root: str) -> NormalizeResponse {
     }
 }
 
-priv fn match_pattern(norm_path: str, raw_pattern: str) -> bool {
+pub fn match_pattern(norm_path: str, raw_pattern: str) -> bool {
     let pat = strip_leading_dot_slash(collapse_slashes(replace_backslashes(raw_pattern.trim())))
     if (pat.is_empty()) {
         return false
@@ -253,7 +254,7 @@ priv fn match_pattern(norm_path: str, raw_pattern: str) -> bool {
     false
 }
 
-priv fn is_default_sensitive(norm_path: str) -> bool {
+pub fn is_default_sensitive(norm_path: str) -> bool {
     let e_a = ".en"
     let e_b = "v"
     let dotenv = "${e_a}${e_b}"
@@ -387,6 +388,15 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
                 req.paths.view_of(),
                 req.allowlist.view_of(),
                 req.denylist.view_of(),
+                req.worktree_root
+            ))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else if (req.op == "check_boundary" || req.op == "sniper_boundary") {
+            let out = std.json.encode(check_sniper_boundary(
+                req.paths.view_of(),
+                req.active_waves.view_of(),
                 req.worktree_root
             ))
             std.sys.Stdio.write_out(out)?

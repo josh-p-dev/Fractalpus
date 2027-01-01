@@ -321,10 +321,42 @@ def canonicalize_hwnd_bounds(
     return result
 
 
+def normalize_viewport_box(
+    raw_bounds: dict[str, Any] | str | bytes,
+    box: tuple[float, float, float, float] | list[float],
+    *,
+    frame: str = "window",
+    space: str = "physical",
+) -> dict[str, Any]:
+    """Normalize a viewport box into ``[0.0, 1.0]`` grounding coordinates."""
+    from fractalpus.world_fabric.viewport_bounds_normalizer import (
+        normalize_viewport_box as _normalize_viewport_box,
+    )
+
+    return _normalize_viewport_box(raw_bounds, box, frame=frame, space=space)
+
+
+def denormalize_viewport_point(
+    raw_bounds: dict[str, Any] | str | bytes,
+    norm_point: tuple[float, float] | list[float],
+    *,
+    frame: str = "window",
+    space: str = "physical",
+) -> dict[str, Any]:
+    """Denormalize a ``[0.0, 1.0]`` grounding point back to viewport coordinates."""
+    from fractalpus.world_fabric.viewport_bounds_normalizer import (
+        denormalize_viewport_point as _denormalize_viewport_point,
+    )
+
+    return _denormalize_viewport_point(raw_bounds, norm_point, frame=frame, space=space)
+
+
 __all__ = [
     "DEFAULT_DPI",
     "MINIMIZED_SENTINEL",
     "canonicalize_hwnd_bounds",
     "canonicalize_hwnd_bounds_stdlib",
+    "denormalize_viewport_point",
     "find_hwnd_bounds_binary",
+    "normalize_viewport_box",
 ]

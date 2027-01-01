@@ -709,6 +709,22 @@ class VirtualDesktopAllocator:
                 "active_allocations": active,
             }
 
+    def run_hdesk_scaling_proof(
+        self,
+        requested_seats: int,
+        **kwargs: Any,
+    ) -> Any:
+        """Run the hidden-desktop scaling and leak-zero proof against this allocator."""
+        from fractalpus.desktop_pool.live_hdesk_scaling_proof import (
+            run_live_hdesk_scaling_proof,
+        )
+
+        return run_live_hdesk_scaling_proof(
+            requested_seats=requested_seats,
+            allocator=self,
+            **kwargs,
+        )
+
     def __enter__(self) -> Self:
         return self
 

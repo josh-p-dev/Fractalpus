@@ -125,6 +125,7 @@ class ResolvedPackReceipt:
     verified_utc: str
     payload_bytes: bytes
     from_lockfile: bool = False
+    mirror_used: str = ""
 
 
 def _now_utc() -> str:
@@ -290,6 +291,12 @@ def resolve_depot_uri(
     fetcher: Callable[[FederatedSource, str], tuple[bytes, str] | None] | None = None,
     require_pinned: bool = True,
     update_lockfile: bool = True,
+    expected_digest: str | None = None,
+    digest_algorithm: str | None = None,
+    quorum: int = 1,
+    mirror_transport: Callable[..., Any] | None = None,
+    mirror_cache: dict[tuple[str, str], Any] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> ResolvedPackReceipt:
     """Resolve ``depot://library/<pack>@<ver>`` across federated sources with lockfile verification."""
     _, _, version = parse_depot_uri(uri)
@@ -307,7 +314,68 @@ def resolve_depot_uri(
     )
 
     active_sources = tuple(sources) if sources is not None else default_federated_sources(repo_root)
-    payload_bytes: bytes | None = None
+
+    if mirror_transport is not None or quorum > 1:
+        from fractalpus.depot.mirror_quorum_resolver import (
+            MirrorEndpoint,
+            resolve_with_mirror_quorum,
+        )
+
+        if mirror_transport is None:
+            raise LockfileError(
+                f"mirror_transport is required when resolving {cleaned_uri!r} with quorum={quorum}."
+            )
+        mirrors = tuple(MirrorEndpoint(name=s.name, url=s.location) for s in active_sources)
+        pinned_digest = expected_digest or (locked_entry.sha256 if locked_entry is not None else None)
+        q_result = resolve_with_mirror_quorum(
+            cleaned_uri,
+            mirrors,
+            transport=mirror_transport,
+            expected_digest=pinned_digest,
+            digest_algorithm=digest_algorithm,
+            require_pinned=pinned_digest is not None or (require_pinned and locked_entry is not None),
+            quorum=quorum,
+            cache=mirror_cache,
+            sleep_fn=sleep_fn,
+        )
+        payload_bytes = q_result.payload_bytes
+        source_name = q_result.mirror_used
+        actual_sha = compute_sha256_bytes(payload_bytes)
+        if locked_entry is not None:
+            actual_sha = verify_lockfile_digest(locked_entry, payload_bytes)
+            return ResolvedPackReceipt(
+                pack_uri=locked_entry.pack_uri,
+                version=locked_entry.version,
+                sha256=actual_sha,
+                source_registry=locked_entry.source_registry,
+                verified_utc=locked_entry.verified_utc,
+                payload_bytes=payload_bytes,
+                from_lockfile=True,
+                mirror_used=source_name,
+            )
+        verified_utc = _now_utc()
+        new_entry = LockfileEntry(
+            pack_uri=cleaned_uri,
+            version=version,
+            sha256=actual_sha,
+            source_registry=source_name or "unknown",
+            verified_utc=verified_utc,
+        )
+        if lockfile_path is not None and update_lockfile:
+            entries[cleaned_uri] = new_entry
+            write_lockfile(lockfile_path, entries)
+        return ResolvedPackReceipt(
+            pack_uri=new_entry.pack_uri,
+            version=new_entry.version,
+            sha256=actual_sha,
+            source_registry=new_entry.source_registry,
+            verified_utc=verified_utc,
+            payload_bytes=payload_bytes,
+            from_lockfile=False,
+            mirror_used=source_name,
+        )
+
+    payload_bytes = None
     source_name = ""
 
     for src in active_sources:

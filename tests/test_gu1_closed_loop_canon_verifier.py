@@ -71,7 +71,8 @@ class TestClosedLoopCanonVerifier:
         assert r1.perception_steps == 2
         assert r1.hardware_action_steps == 2
         assert r1.violations == ()
-        assert len(r1.sha384_digest) == 96
+        assert len(r1.sha384_digest) == hashlib.sha384().digest_size * 2
+        assert bytes.fromhex(r1.sha384_digest).hex() == r1.sha384_digest
         assert r1.sha384_digest == r2.sha384_digest
         # Verified timestamp parses as UTC ISO-8601.
         parsed_ts = datetime.fromisoformat(r1.verified_at_utc)
@@ -232,7 +233,8 @@ class TestClosedLoopCanonVerifier:
         assert canon["total_steps"] == 3
         assert canon["perception_steps"] == 2
         assert canon["hardware_action_steps"] == 1
-        assert len(canon["sha384_digest"]) == 96
+        assert len(canon["sha384_digest"]) == hashlib.sha384().digest_size * 2
+        assert bytes.fromhex(canon["sha384_digest"]).hex() == canon["sha384_digest"]
 
         direct = ClosedLoopAgent.verify_canon_trace(
             [

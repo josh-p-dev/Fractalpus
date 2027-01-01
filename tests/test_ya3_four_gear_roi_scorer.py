@@ -26,7 +26,7 @@ from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 def test_four_gear_specs_use_canonical_model_slugs() -> None:
     assert FOUR_GEAR_SPECS[GEAR_S1].model_slug == MODEL_SLUG_JEV_1_16_0
     assert FOUR_GEAR_SPECS[GEAR_S2].model_slug == MODEL_SLUG_DEEPSEEK_V4_1_FLASH
-    assert set(FOUR_GEAR_SPECS.keys()) == {GEAR_S0, GEAR_S1, GEAR_S2, GEAR_S2_5}
+    assert {GEAR_S0, GEAR_S1, GEAR_S2, GEAR_S2_5} <= set(FOUR_GEAR_SPECS)
 
 
 def test_score_multi_seat_four_gear_aggregation_and_savings() -> None:

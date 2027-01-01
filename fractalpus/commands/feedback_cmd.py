@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.feedback.redactor import (
+    VALID_REDACTION_TIERS,
+    detect_draft_redaction_tier,
+)
 from fractalpus.feedback.submitter import (
     DEFAULT_TARGET_REPO,
     ConsentError,
@@ -102,10 +106,22 @@ def _cmd_draft(args: argparse.Namespace) -> int:
         _emit({"status": "unavailable", "message": msg}, as_json=args.json, text=msg)
         return 1
 
-    focus_items = [str(item) for item in (args.focus or []) if str(item).strip()]
+    focus_items: list[str] = []
+    for item in args.focus or []:
+        cleaned = str(item).strip()
+        if cleaned and cleaned not in focus_items:
+            focus_items.append(cleaned)
+    if args.focus_areas:
+        for part in str(args.focus_areas).split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in focus_items:
+                focus_items.append(cleaned)
+
     answers: dict[str, Any] = {"depth": args.depth}
     if focus_items:
         answers["focus_areas"] = ", ".join(focus_items)
+    if args.notes and str(args.notes).strip():
+        answers["notes"] = str(args.notes).strip()
     focus_notes = {f"focus_{i}": note for i, note in enumerate(focus_items, 1)} if focus_items else None
 
     try:
@@ -118,6 +134,9 @@ def _cmd_draft(args: argparse.Namespace) -> int:
             custom_terms=args.custom_term or None,
             depth=args.depth,
             title=args.title,
+            gearing=args.gearing,
+            focus_areas=focus_items or None,
+            notes=args.notes,
         )
     except ValueError as exc:
         _emit({"status": "error", "error": str(exc)}, as_json=args.json, text=f"Error: {exc}")
@@ -144,6 +163,9 @@ def _cmd_draft(args: argparse.Namespace) -> int:
         "receipt_path": str(json_path),
         "output_path": str(out_path) if out_path else None,
         "depth": args.depth,
+        "gearing": args.gearing,
+        "focus_areas": focus_items,
+        "notes": args.notes,
         "redaction_tier": args.tier,
         "system_specs_level": args.specs_level,
         "audit": draft.get("audit", {}),
@@ -163,18 +185,35 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         return 2
 
     text = draft_path.read_text(encoding="utf-8")
-    verification = verify_redacted(text, tier=args.tier, custom_terms=args.custom_term or None)
+    effective_tier = args.tier
+    if effective_tier is None:
+        companion_metadata: dict[str, Any] | None = None
+        companion_path = draft_path.with_suffix(".json")
+        if companion_path.is_file():
+            try:
+                loaded = json.loads(companion_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    companion_metadata = loaded
+            except (OSError, json.JSONDecodeError, ValueError):
+                companion_metadata = None
+        effective_tier = detect_draft_redaction_tier(text, companion_metadata=companion_metadata)
+    elif effective_tier not in VALID_REDACTION_TIERS:
+        msg = f"Unknown redaction tier {effective_tier!r}. Valid tiers: {', '.join(VALID_REDACTION_TIERS)}"
+        _emit({"passed": False, "error": msg}, as_json=args.json, text=f"Error: {msg}")
+        return 2
+
+    verification = verify_redacted(text, tier=effective_tier, custom_terms=args.custom_term or None)
     passed = bool(getattr(verification, "passed", False))
     raw_findings = list(getattr(verification, "findings", None) or [])
     findings = [f.to_dict() if hasattr(f, "to_dict") else str(f) for f in raw_findings]
     payload = {
         "file": str(draft_path),
-        "tier": args.tier,
+        "tier": effective_tier,
         "passed": passed,
         "findings": findings,
     }
     summary = (
-        f"PASS: {draft_path} passed redaction verification (tier={args.tier})."
+        f"PASS: {draft_path} passed redaction verification (tier={effective_tier})."
         if passed
         else f"FAIL: {draft_path} failed redaction verification ({', '.join(str(f) for f in findings)})."
     )
@@ -262,13 +301,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_draft.add_argument("--output", default=None, help="Optional output markdown file path.")
     p_draft.add_argument("--custom-term", action="append", help="Custom term to redact (repeatable).")
     p_draft.add_argument("--focus", action="append", help="Focus topic (repeatable).")
+    p_draft.add_argument("--focus-areas", default=None, help="Comma-separated focus areas.")
+    p_draft.add_argument("--gearing", default=None, help="Model gearing profile label.")
+    p_draft.add_argument("--notes", default=None, help="Qualitative user notes to include.")
     p_draft.add_argument("--title", default=None, help="Explicit feedback title.")
     p_draft.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_draft.set_defaults(_handler=_cmd_draft)
 
     p_verify = sub.add_parser("verify", help="Verify a feedback draft passes redaction checks.")
     p_verify.add_argument("--file", required=True, help="Path to feedback draft markdown file.")
-    p_verify.add_argument("--tier", "--redaction", dest="tier", default="standard", help="Redaction tier.")
+    p_verify.add_argument(
+        "--tier",
+        "--redaction",
+        dest="tier",
+        default=None,
+        help="Redaction tier override (defaults to the draft's embedded tier).",
+    )
     p_verify.add_argument("--custom-term", action="append", help="Custom term to check (repeatable).")
     p_verify.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_verify.set_defaults(_handler=_cmd_verify)

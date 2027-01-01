@@ -483,3 +483,43 @@ def verify_redacted(
         tier=tier,
         findings=findings,
     )
+
+
+_EMBEDDED_TIER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"<!--\s*redaction_tier\s*:\s*([a-zA-Z]+)\s*-->", re.IGNORECASE),
+    re.compile(r"(?m)^\s*-\s*\*\*redaction_tier\*\*\s*:\s*([a-zA-Z]+)\s*$", re.IGNORECASE),
+    re.compile(r"(?m)^\s*redaction_tier\s*:\s*([a-zA-Z]+)\s*$", re.IGNORECASE),
+    re.compile(r"\btier\s*=\s*([a-zA-Z]+)\b", re.IGNORECASE),
+)
+
+
+def detect_draft_redaction_tier(
+    text: str,
+    companion_metadata: dict[str, object] | None = None,
+) -> str:
+    """Resolve the effective redaction tier from companion JSON or markdown metadata."""
+    if isinstance(companion_metadata, dict):
+        raw_meta = companion_metadata.get("raw_metadata")
+        candidates: list[object] = []
+        if isinstance(raw_meta, dict):
+            candidates.append(raw_meta.get("redaction_tier"))
+        audit = companion_metadata.get("audit")
+        if isinstance(audit, dict):
+            candidates.append(audit.get("tier"))
+        verification = companion_metadata.get("verification")
+        if isinstance(verification, dict):
+            candidates.append(verification.get("tier"))
+        for candidate in candidates:
+            if isinstance(candidate, str):
+                norm = candidate.strip().lower()
+                if norm in VALID_REDACTION_TIERS:
+                    return norm
+
+    for pattern in _EMBEDDED_TIER_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            norm = match.group(1).strip().lower()
+            if norm in VALID_REDACTION_TIERS:
+                return norm
+
+    return "standard"

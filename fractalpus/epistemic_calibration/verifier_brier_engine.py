@@ -1859,8 +1859,13 @@ def weighted_verifier_vote(
             vid: brier_tracker.get_snapshot(vid).to_dict() for vid in sorted(vote_probs)
         }
     if drift_monitor is not None:
+        active_monitor = (
+            drift_monitor
+            if isinstance(drift_monitor, CalibrationDriftMonitor)
+            else CalibrationDriftMonitor()
+        )
         result["calibration_drift_receipts"] = {
-            vid: drift_monitor.evaluate(vid).to_dict() for vid in sorted(vote_probs)
+            vid: active_monitor.evaluate(vid).to_dict() for vid in sorted(vote_probs)
         }
     if conformal_crc is not None:
         decision = conformal_crc.calibrate_jev_outcome(

@@ -37,7 +37,7 @@ def _validate_nonempty_str(value: Any, name: str) -> str:
 
 def _validate_probability(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(
+        raise ValueError(  # noqa: TRY004
             f"{name} must be a finite number in [0.0, 1.0], got {value!r}."
         )
     try:
@@ -53,7 +53,7 @@ def _validate_probability(value: Any, name: str) -> float:
 
 def _validate_outcome(value: Any, name: str = "outcome") -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be 0 or 1, got {value!r}.")
+        raise ValueError(f"{name} must be 0 or 1, got {value!r}.")  # noqa: TRY004
     try:
         vf = float(value)
     except OverflowError as exc:
@@ -71,7 +71,7 @@ def _validate_positive_int(value: Any, name: str) -> int:
 
 def _validate_nonneg_finite(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(
+        raise ValueError(  # noqa: TRY004
             f"{name} must be a non-negative finite number, got {value!r}."
         )
     try:

@@ -308,7 +308,11 @@ class SeatPoolScheduler:
             float(default_lease_ttl_seconds) if default_lease_ttl_seconds is not None else None
         )
         self._virtual_desktop_allocator = virtual_desktop_allocator
-        self._backpressure_controller = backpressure_controller
+        self._backpressure_controller = (
+            backpressure_controller
+            if backpressure_controller is not None
+            else SeatBackpressureController(clock=clock)
+        )
         self._lock = threading.RLock()
         self._seats: dict[str, SeatLease] = {}
         self._active_broker_leases: list[dict[str, Any]] = []

@@ -15,6 +15,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from fractalpus.sovereign.harness_lease_ledger import (
+    HarnessLeaseLedger,
+    evaluate_backpressure,
+)
 from fractalpus.sovereign.harness_telemetry import (
     HarnessTelemetryLogger,
     NormalizedHarnessTelemetryRecord,
@@ -589,21 +593,51 @@ def dispatch_with_substrate_failover(
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
     telemetry_path: Path | None = None,
+    lease_ledger_path: Path | None = None,
+    tier: str = "S2.5",
 ) -> dict[str, Any]:
     """Dispatch an executive request through SovereignExecutiveRuntime failover."""
     from fractalpus.sovereign.substrate_runtime import SovereignExecutiveRuntime
 
-    runtime = SovereignExecutiveRuntime.default_runtime(
-        repo_root=Path(request.repo_root),
-        telemetry_path=telemetry_path,
+    repo_root = Path(request.repo_root)
+    ledger = (
+        HarnessLeaseLedger(lease_ledger_path)
+        if lease_ledger_path is not None
+        else HarnessLeaseLedger.for_repo(repo_root)
     )
-    result = runtime.dispatch_with_failover(
-        request,
-        preferred_order=preferred_order,
-        dry_run=dry_run,
-        env=env,
+    active_harness = preferred_order[0] if preferred_order else detect_active_harness(
+        env=env, repo_root=repo_root
+    ).harness_id
+    backpressure = evaluate_backpressure(probe_os=True)
+    lease = ledger.acquire(
+        tier=tier,
+        harness_id=active_harness,
+        backpressure=backpressure,
+        metadata={"role": request.role, "dry_run": dry_run},
     )
-    return result.to_dict()
+    fallback_reason: str | None = lease.fallback_reason
+    try:
+        runtime = SovereignExecutiveRuntime.default_runtime(
+            repo_root=repo_root,
+            telemetry_path=telemetry_path,
+        )
+        result = runtime.dispatch_with_failover(
+            request,
+            preferred_order=preferred_order,
+            dry_run=dry_run,
+            env=env,
+        )
+        payload = result.to_dict()
+        selected = payload.get("selected_substrate") or payload.get("harness_id")
+        if selected and selected != active_harness and not fallback_reason:
+            fallback_reason = f"failover_to_{selected}"
+    except Exception as exc:
+        fallback_reason = f"dispatch_error:{type(exc).__name__}"
+        raise
+    finally:
+        ledger.release(lease.lease_id, fallback_reason=fallback_reason)
+    payload["lease_receipt"] = ledger.emit_receipt(lease.lease_id).to_dict()
+    return payload
 
 
 def _resolve_telemetry_adapter(

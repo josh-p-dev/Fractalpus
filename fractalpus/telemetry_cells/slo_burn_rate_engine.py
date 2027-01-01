@@ -19,6 +19,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.telemetry_cells.fleet_regression_detector import (
+    FleetRegressionReportV1,
+    TelemetrySampleV1,
+    detect_fleet_regressions,
+)
+
 __all__ = [
     "DEFAULT_SLO_TARGETS",
     "FAST_BURN_THRESHOLD",
@@ -123,11 +129,12 @@ class FleetBurnRateReportV1:
     record_count: int = 0
     elapsed_ms: float = 0.0
     alerts: list[SliBurnAlertV1] = field(default_factory=list)
+    regression_report: FleetRegressionReportV1 | None = None
     timestamp_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize report into a plain JSON-compatible dictionary."""
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "overall_severity": self.overall_severity,
             "workspace_count": self.workspace_count,
@@ -136,6 +143,9 @@ class FleetBurnRateReportV1:
             "alerts": [alert.to_dict() for alert in self.alerts],
             "timestamp_utc": self.timestamp_utc,
         }
+        if self.regression_report is not None:
+            payload["regression_report"] = self.regression_report.to_dict()
+        return payload
 
     def render_markdown(self) -> str:
         """Render the fleet burn-rate report as concise Markdown."""
@@ -167,6 +177,8 @@ class FleetBurnRateReportV1:
                     f"| {b1} | {b6} | {r1} | {r6} "
                     f"| {alert.sample_count_1h}/{alert.sample_count_6h} |"
                 )
+        if self.regression_report is not None:
+            lines.extend(["", self.regression_report.render_markdown()])
         return "\n".join(lines)
 
 
@@ -224,6 +236,7 @@ def evaluate_fleet_burn_rates(
     slo_targets: Mapping[str, float] | None = None,
     fast_burn_threshold: float = FAST_BURN_THRESHOLD,
     slow_burn_threshold: float = SLOW_BURN_THRESHOLD,
+    regression_samples: Iterable[TelemetrySampleV1 | Mapping[str, Any]] | None = None,
 ) -> FleetBurnRateReportV1:
     """Evaluate multi-window SLO burn rates across fleet records in O(N) time."""
     t0 = time.perf_counter()
@@ -371,6 +384,11 @@ def evaluate_fleet_burn_rates(
             )
         )
 
+    regression_report = (
+        detect_fleet_regressions(regression_samples)
+        if regression_samples is not None
+        else None
+    )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
     return FleetBurnRateReportV1(
@@ -379,4 +397,5 @@ def evaluate_fleet_burn_rates(
         record_count=record_count,
         elapsed_ms=elapsed_ms,
         alerts=alerts,
+        regression_report=regression_report,
     )

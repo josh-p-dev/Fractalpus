@@ -24,8 +24,13 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
+from fractalpus.ghost_hands.hardware_action_telemetry_ledger import (
+    HardwareActionTelemetryLedger,
+    NonHardwareActionRejectedError,
+)
 from fractalpus.ghost_hands.hardware_choreographer import (
     STAGE_B_PAUSED,
     BannedShortcutViolation,
@@ -292,12 +297,21 @@ def run_studio_session(
     stage: str = "stage_a",
     auto_launch_stage_b: bool = False,
     stop_on_failure: bool = False,
+    telemetry_ledger: HardwareActionTelemetryLedger | None = None,
+    telemetry_ledger_path: Path | str | None = None,
 ) -> StudioSessionReport:
     """Execute a multi-seat Canon Law 1 hardware studio session.
 
     Raises :class:`StageBPausedError` if Stage B (#5610) activation is attempted.
     """
     assert_stage_b_not_activated(stage=stage, auto_launch_stage_b=auto_launch_stage_b)
+
+    active_ledger = (
+        telemetry_ledger
+        if telemetry_ledger is not None
+        else HardwareActionTelemetryLedger(path=telemetry_ledger_path)
+    )
+    persist_on_append = telemetry_ledger_path is not None or active_ledger.path is not None
 
     session_started = time.perf_counter()
     seat_receipts: list[StudioSeatReceipt] = []
@@ -342,6 +356,38 @@ def run_studio_session(
             auto_launch_stage_b=auto_launch_stage_b,
         )
         report = choreographer.run(seat.steps, stop_on_failure=True)
+        step_by_id = {step.step_id: step for step in seat.steps}
+        for step_receipt in report.receipts:
+            step_spec = step_by_id.get(step_receipt.step_id)
+            if step_receipt.status is ChoreographyStatus.REJECTED_BYPASS:
+                continue
+            try:
+                active_ledger.append(
+                    session_id=session_id,
+                    seat_id=seat.seat_id,
+                    track=track_str,
+                    desktop_lease_id=seat.desktop_lease_id,
+                    step_id=step_receipt.step_id,
+                    input_kind=(
+                        step_spec.kind.value
+                        if (step_spec is not None and isinstance(step_spec.kind, HardwareInputKind))
+                        else (str(step_spec.kind) if step_spec is not None else "")
+                    ),
+                    is_live_hardware=adapter.is_live_hardware,
+                    isolated_desktop=seat.isolated_desktop,
+                    focus_steal_allowed=seat.focus_steal_allowed,
+                    status=step_receipt.status.value,
+                    elapsed_ms=step_receipt.elapsed_ms,
+                    params=step_spec.params if step_spec is not None else None,
+                    command=step_spec.command if step_spec is not None else "",
+                    backend=step_spec.backend if step_spec is not None else "sendinput",
+                    metadata=step_spec.metadata if step_spec is not None else None,
+                    persist=False,
+                )
+            except NonHardwareActionRejectedError:
+                continue
+        if persist_on_append:
+            active_ledger.persist(telemetry_ledger_path if telemetry_ledger_path is not None else active_ledger.path)
         seat_verified = sum(1 for r in report.receipts if r.status is ChoreographyStatus.VERIFIED)
         verified_steps += seat_verified
         matched_rules, error_text = _collect_receipt_rules_and_error(report)
@@ -404,11 +450,15 @@ class HardwareStudioSessionRunner:
         stage: str = "stage_a",
         auto_launch_stage_b: bool = False,
         stop_on_failure: bool = False,
+        telemetry_ledger: HardwareActionTelemetryLedger | None = None,
+        telemetry_ledger_path: Path | str | None = None,
     ) -> None:
         assert_stage_b_not_activated(stage=stage, auto_launch_stage_b=auto_launch_stage_b)
         self._stage = stage
         self._auto_launch_stage_b = auto_launch_stage_b
         self._stop_on_failure = stop_on_failure
+        self._telemetry_ledger = telemetry_ledger
+        self._telemetry_ledger_path = telemetry_ledger_path
 
     def run(
         self,
@@ -423,4 +473,6 @@ class HardwareStudioSessionRunner:
             stage=self._stage,
             auto_launch_stage_b=self._auto_launch_stage_b,
             stop_on_failure=self._stop_on_failure,
+            telemetry_ledger=self._telemetry_ledger,
+            telemetry_ledger_path=self._telemetry_ledger_path,
         )

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -75,6 +76,7 @@ __all__ = [
     "CONE_HEADER",
     "MAX_CONE_INJECTION_CHARS",
     "TARGET_LATENCY_MS",
+    "TIER0_CONE_MAX_CHARS",
     "UNVERIFIED_TRUST_TIERS",
     "ConeInjectionResult",
     "ScarTrustTier",
@@ -82,6 +84,7 @@ __all__ = [
     "build_cone_ledger_records",
     "extract_owned_globs",
     "inject_cone_memory",
+    "inject_tier0_cone",
     "is_unverified_trust_tier",
     "main",
     "normalize_scar_trust_tier",
@@ -91,6 +94,7 @@ __all__ = [
 ]
 
 MAX_CONE_INJECTION_CHARS: int = 8192
+TIER0_CONE_MAX_CHARS: int = 600
 TARGET_LATENCY_MS: float = 10.0
 CONE_HEADER: str = "[Cone Memory & Pheromones]"
 CAPABILITY_ID: str = "memory_cone_injector"
@@ -490,6 +494,8 @@ class ConeInjectionResult:
     max_chars_effective: int = MAX_CONE_INJECTION_CHARS
     jev_rerank_used: bool = False
     jev_fallback_reason: str | None = None
+    digest_sha256: str = ""
+    deduped_suppressed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -510,6 +516,8 @@ class ConeInjectionResult:
             "max_chars_effective": int(self.max_chars_effective),
             "jev_rerank_used": bool(self.jev_rerank_used),
             "jev_fallback_reason": self.jev_fallback_reason,
+            "digest_sha256": self.digest_sha256,
+            "deduped_suppressed": bool(self.deduped_suppressed),
         }
 
 
@@ -2364,6 +2372,10 @@ def inject_cone_memory(
     include_cross_cone_scars: bool = False,
     jev_fn: Any = None,
     jev_timeout_s: float = 2.0,
+    tier: str = "full",
+    contract_hash: str | None = None,
+    seen_digests: Any = None,
+    last_digest_sha256: str | None = None,
 ) -> ConeInjectionResult:
     """Query cone-scoped bi-temporal PPR claims, active scars, and pheromones."""
     t0 = time.perf_counter()
@@ -2703,6 +2715,30 @@ def inject_cone_memory(
             other_ph_hits=kept_others,
             max_chars=effective_max_chars,
         )
+
+    digest_sha256 = hashlib.sha256(block.encode("utf-8")).hexdigest() if block else ""
+    deduped_suppressed = False
+    if str(tier).strip().lower() == "tier0":
+        from fractalpus.memory.cone_compactor import compact_tier0_cone
+
+        tier0_budget = (
+            min(effective_max_chars, TIER0_CONE_MAX_CHARS)
+            if max_chars is not None
+            else TIER0_CONE_MAX_CHARS
+        )
+        t0_res = compact_tier0_cone(
+            entries=scar_hits,
+            block=block,
+            owned_globs=norm_globs,
+            contract_hash=contract_hash,
+            max_chars=tier0_budget,
+            seen_digests=seen_digests,
+            last_digest_sha256=last_digest_sha256,
+        )
+        block = t0_res.block
+        digest_sha256 = t0_res.digest_sha256
+        deduped_suppressed = t0_res.deduped_suppressed
+
     effective = bool(block)
     query_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -2743,6 +2779,31 @@ def inject_cone_memory(
         max_chars_effective=effective_max_chars,
         jev_rerank_used=jev_rerank_used,
         jev_fallback_reason=jev_fallback_reason,
+        digest_sha256=digest_sha256,
+        deduped_suppressed=deduped_suppressed,
+    )
+
+
+def inject_tier0_cone(
+    repo_root: str | Path,
+    *,
+    owned_globs: Sequence[str] | str | None = None,
+    contract_hash: str | None = None,
+    max_chars: int = TIER0_CONE_MAX_CHARS,
+    seen_digests: Any = None,
+    last_digest_sha256: str | None = None,
+    **kwargs: Any,
+) -> ConeInjectionResult:
+    """Convenience wrapper returning a ``<=600``-char glob-matched Tier-0 cone digest."""
+    return inject_cone_memory(
+        repo_root,
+        owned_globs=owned_globs,
+        max_chars=max_chars,
+        tier="tier0",
+        contract_hash=contract_hash,
+        seen_digests=seen_digests,
+        last_digest_sha256=last_digest_sha256,
+        **kwargs,
     )
 
 

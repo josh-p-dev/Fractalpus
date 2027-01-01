@@ -14,9 +14,11 @@ cones:
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -32,6 +34,8 @@ from .scar_eviction_policy import (
 )
 
 DEFAULT_CHARS_PER_TOKEN: float = 4.0
+TIER0_DEFAULT_MAX_CHARS: int = 600
+TIER0_TOP_SCARS: int = 2
 S0_GEAR_NAME: str = "deterministic_s0"
 S1_GEAR_NAME: str = "jev_s1_gate"
 S2_GEAR_NAME: str = "deepseek_s2_heal"
@@ -917,22 +921,294 @@ def build_three_gear_salience_plan(
     )
 
 
+@dataclass(frozen=True)
+class Tier0CompactionResult:
+    """Result returned by :func:`compact_tier0_cone`."""
+
+    block: str
+    digest_sha256: str
+    deduped_suppressed: bool
+    contract_hash: str | None
+    selected_scars: tuple[dict[str, Any], ...]
+    input_chars: int
+    output_chars: int
+    token_reduction_pct: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "block": self.block,
+            "digest_sha256": self.digest_sha256,
+            "deduped_suppressed": self.deduped_suppressed,
+            "contract_hash": self.contract_hash,
+            "selected_scars": [dict(s) for s in self.selected_scars],
+            "input_chars": self.input_chars,
+            "output_chars": self.output_chars,
+            "token_reduction_pct": self.token_reduction_pct,
+        }
+
+
+_INLINE_PATH_RE = re.compile(r"[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.*\-]+)+")
+
+
+def _glob_static_prefix_local(pattern: str) -> str:
+    parts = pattern.split("/")
+    static: list[str] = []
+    for part in parts:
+        if any(ch in part for ch in "*?[]"):
+            break
+        static.append(part)
+    return "/".join(static)
+
+
+def _extract_entry_globs(entry: Mapping[str, Any]) -> list[str]:
+    candidates: list[str] = []
+    for key in ("owned_globs", "globs", "files"):
+        raw = entry.get(key)
+        if isinstance(raw, str) and raw.strip():
+            candidates.append(raw.strip())
+        elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    candidates.append(item.strip())
+    for key in ("scope", "path", "file_path", "target"):
+        raw = entry.get(key)
+        if isinstance(raw, str) and raw.strip():
+            candidates.append(raw.strip())
+    if not candidates:
+        for key in ("summary", "reason", "note", "raw_line"):
+            raw = entry.get(key)
+            if isinstance(raw, str) and raw:
+                candidates.extend(_INLINE_PATH_RE.findall(raw))
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for cand in candidates:
+        norm = _normalize_scope(cand)
+        if norm and norm not in seen:
+            seen.add(norm)
+            normalized.append(norm)
+    return normalized
+
+
+def score_glob_intersection(
+    entry: Mapping[str, Any] | str,
+    owned_globs: Sequence[str],
+) -> float:
+    """Score how strongly an entry's paths/globs intersect ``owned_globs``.
+
+    Returns ``0.0`` when unrelated. Higher is stronger (max ``1.0``).
+    """
+    norm_owned = [_normalize_scope(g) for g in owned_globs if str(g).strip()]
+    norm_owned = [g for g in norm_owned if g]
+    if not norm_owned:
+        return 0.0
+    if isinstance(entry, str):
+        parsed = _parse_cone_line(entry)
+        entry_globs = _extract_entry_globs(parsed)
+    else:
+        entry_globs = _extract_entry_globs(entry)
+    if not entry_globs:
+        return 0.0
+
+    best = 0.0
+    for eg in entry_globs:
+        eg_prefix = _glob_static_prefix_local(eg)
+        for og in norm_owned:
+            og_prefix = _glob_static_prefix_local(og)
+            if eg == og:
+                return 1.0
+            if fnmatch.fnmatchcase(eg, og) or fnmatch.fnmatchcase(og, eg):
+                best = max(best, 0.85)
+                continue
+            if eg_prefix and og_prefix:
+                if eg_prefix == og_prefix:
+                    best = max(best, 0.75)
+                elif eg_prefix.startswith(og_prefix + "/") or og_prefix.startswith(eg_prefix + "/"):
+                    best = max(best, 0.65)
+    return round(best, 6)
+
+
+def _trim_on_word_boundary(text: str, max_len: int) -> str:
+    """Trim ``text`` to ``<= max_len`` strictly on a whitespace word boundary."""
+    if max_len <= 0:
+        return ""
+    cleaned = _WHITESPACE_RE.sub(" ", text.strip())
+    if len(cleaned) <= max_len:
+        return cleaned
+    window = cleaned[: max_len + 1]
+    last_space = window.rfind(" ")
+    if last_space <= 0:
+        return ""
+    return window[:last_space].rstrip(" ,;:-")
+
+
+def compact_tier0_cone(
+    entries: Sequence[Mapping[str, Any] | str] | None = None,
+    *,
+    block: str | None = None,
+    owned_globs: Sequence[str] = (),
+    contract_hash: str | None = None,
+    max_chars: int = TIER0_DEFAULT_MAX_CHARS,
+    top_scars: int = TIER0_TOP_SCARS,
+    header: str = "[Cone Memory Tier-0]",
+    seen_digests: Collection[str] | None = None,
+    last_digest_sha256: str | None = None,
+    now_utc: datetime | float | str | None = None,
+    chars_per_token: float = DEFAULT_CHARS_PER_TOKEN,
+) -> Tier0CompactionResult:
+    """Produce a ``<= max_chars`` glob-matched Tier-0 cone digest.
+
+    Preserves active ``contract_hash`` (when supplied) and up to ``top_scars``
+    file-matched scars without mid-word truncation. Computes a deterministic
+    ``digest_sha256`` and suppresses repeated injections matching
+    ``seen_digests`` or ``last_digest_sha256``.
+    """
+    budget = max(0, int(max_chars))
+    normalized_inputs: list[dict[str, Any]] = []
+    input_chunks: list[str] = []
+
+    if block is not None:
+        input_chunks.append(block)
+        for raw_line in block.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("[Cone Memory"):
+                continue
+            normalized_inputs.append(_parse_cone_line(stripped))
+
+    if entries is not None:
+        for item in entries:
+            if isinstance(item, str):
+                stripped = item.strip()
+                if not stripped or stripped.startswith("[Cone Memory"):
+                    continue
+                input_chunks.append(stripped)
+                normalized_inputs.append(_parse_cone_line(stripped))
+            elif isinstance(item, Mapping):
+                rec = dict(item)
+                input_chunks.append(_render_entry_line(rec))
+                normalized_inputs.append(rec)
+
+    input_text = "\n".join(input_chunks)
+    input_chars = len(input_text)
+
+    # 1. Prune expired entries and deduplicate canonically.
+    live_entries = [e for e in normalized_inputs if not is_entry_expired(e, now_utc=now_utc)]
+    deduped_entries, _ = _dedup_entry_list(live_entries)
+
+    # 2. Score glob intersection and exclude unrelated entries when owned_globs supplied.
+    has_globs = any(str(g).strip() for g in owned_globs)
+    scored_scars: list[tuple[float, tuple[Any, ...], dict[str, Any]]] = []
+    for idx, entry in enumerate(deduped_entries):
+        kind = _detect_entry_kind(entry)
+        if kind != "scar" and kind not in _PHEROMONE_KINDS:
+            continue
+        glob_score = score_glob_intersection(entry, owned_globs) if has_globs else 0.5
+        if has_globs and glob_score <= 0.0:
+            continue
+        if kind == "scar":
+            scored_scars.append((glob_score, _entry_rank_tuple(entry, idx), entry))
+
+    scored_scars.sort(key=lambda item: (-item[0], item[1]))
+    chosen_scars = [item[2] for item in scored_scars[: max(0, int(top_scars))]]
+
+    # 3. Build section/word-boundary-safe Tier-0 block within budget.
+    lines: list[str] = []
+    if header and len(header) <= budget:
+        lines.append(header)
+    if contract_hash:
+        hash_line = f"contract_hash={contract_hash.strip()}"
+        tentative = "\n".join(lines + [hash_line])
+        if len(tentative) <= budget:
+            lines.append(hash_line)
+
+    rendered_scars: list[dict[str, Any]] = []
+    for scar in chosen_scars:
+        full_line = _render_entry_line(scar)
+        current_len = len("\n".join(lines))
+        sep = 1 if lines else 0
+        remaining = budget - current_len - sep
+        if remaining <= 0:
+            break
+        if len(full_line) <= remaining:
+            lines.append(full_line)
+            rendered_scars.append(scar)
+        else:
+            trimmed = _trim_on_word_boundary(full_line, remaining)
+            if trimmed and trimmed.startswith("["):
+                lines.append(trimmed)
+                rendered_scars.append(scar)
+            else:
+                break
+
+    final_block = "\n".join(lines)
+    if len(final_block) > budget:
+        final_block = _trim_on_word_boundary(final_block, budget)
+
+    canonical_digest_src = "\n".join(
+        [
+            f"contract_hash={contract_hash.strip()}" if contract_hash else "",
+            *[_render_entry_line(s) for s in rendered_scars],
+            final_block,
+        ]
+    )
+    digest_sha256 = hashlib.sha256(canonical_digest_src.encode("utf-8")).hexdigest()
+
+    is_dup = bool(
+        (last_digest_sha256 and digest_sha256 == last_digest_sha256)
+        or (seen_digests is not None and digest_sha256 in seen_digests)
+    )
+
+    if is_dup:
+        return Tier0CompactionResult(
+            block="",
+            digest_sha256=digest_sha256,
+            deduped_suppressed=True,
+            contract_hash=contract_hash,
+            selected_scars=tuple(rendered_scars),
+            input_chars=input_chars,
+            output_chars=0,
+            token_reduction_pct=100.0 if input_chars > 0 else 0.0,
+        )
+
+    in_tokens = estimate_tokens(input_text, chars_per_token=chars_per_token)
+    out_tokens = estimate_tokens(final_block, chars_per_token=chars_per_token)
+    reduction_pct = (
+        round(max(0.0, ((in_tokens - out_tokens) / in_tokens) * 100.0), 2)
+        if in_tokens > 0
+        else 0.0
+    )
+    return Tier0CompactionResult(
+        block=final_block,
+        digest_sha256=digest_sha256,
+        deduped_suppressed=False,
+        contract_hash=contract_hash,
+        selected_scars=tuple(rendered_scars),
+        input_chars=input_chars,
+        output_chars=len(final_block),
+        token_reduction_pct=reduction_pct,
+    )
+
+
 __all__ = [
     "DEFAULT_CHARS_PER_TOKEN",
     "DEFAULT_S2_MODEL_LABEL",
     "S0_GEAR_NAME",
     "S1_GEAR_NAME",
     "S2_GEAR_NAME",
+    "TIER0_DEFAULT_MAX_CHARS",
+    "TIER0_TOP_SCARS",
     "CompactionReceipt",
     "CompactionResult",
     "ConeRecordsCompaction",
     "ThreeGearSaliencePlan",
+    "Tier0CompactionResult",
     "build_three_gear_salience_plan",
     "compact_cone_records",
     "compact_memory_cone",
+    "compact_tier0_cone",
     "estimate_tokens",
     "is_critical_entry",
     "is_entry_expired",
     "parse_utc_timestamp",
     "score_entry_salience_s0",
+    "score_glob_intersection",
 ]

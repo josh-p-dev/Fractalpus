@@ -17,6 +17,41 @@ import uuid
 
 IDENTIFIER_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
 
+SMARTSCRIPT_3GEAR_SCHEMA = "SmartScriptGate3GearV1"
+
+
+def build_smartscript_3gear_gate(
+    *,
+    s0_invariant: str = "deterministic_ast_and_schema_check",
+    s1_model: str = "jev-1.16.0",
+    s1_confidence_threshold: float = 0.70,
+    s2_model: str = "deepseek-v4.1-flash-1214:floor",
+    s2_role: str = "synthesis_and_ephemeral_harness",
+) -> dict[str, Any]:
+    """Build a 3-gear SmartScript gate descriptor (S0 invariant + S1 Jev + S2 DeepSeek)."""
+    thresh = float(s1_confidence_threshold)
+    if not math.isfinite(thresh) or not (0.0 <= thresh <= 1.0):
+        raise ValueError("s1_confidence_threshold must be finite and in [0.0, 1.0]")
+    return {
+        "schema_version": SMARTSCRIPT_3GEAR_SCHEMA,
+        "s0": {
+            "gear": "S0",
+            "engine": "deterministic_blood_or_python_invariant",
+            "check": str(s0_invariant).strip() or "deterministic_ast_and_schema_check",
+        },
+        "s1": {
+            "gear": "S1",
+            "engine": str(s1_model),
+            "role": "calibrated_gating_and_confidence_scoring",
+            "confidence_threshold": thresh,
+        },
+        "s2": {
+            "gear": "S2",
+            "engine": str(s2_model),
+            "role": str(s2_role),
+        },
+    }
+
 _ORGAN_ID = "fractalpus.rsi.anomaly_and_synthesis"
 _CONSUMER_ID = "fractalpus.rsi.loop_and_autopr_consumer"
 _SURFACE = "post_tool_use"
@@ -455,17 +490,46 @@ class ProposalSynthesizer:
         anomaly: AnomalyEvent | dict[str, Any],
         *,
         recommendation: str = "",
+        reason: str = "",
         ttl_seconds: float | None = None,
         dedup_key: str | None = None,
+        provenance: dict[str, Any] | None = None,
+        smartscript_gate: dict[str, Any] | None = None,
     ) -> Path:
         validate_identifier(symbol)
+
+        if isinstance(anomaly, AnomalyEvent):
+            anomaly_data = anomaly.to_dict()
+        elif isinstance(anomaly, dict):
+            anomaly_data = dict(anomaly)
+        else:
+            raise ValueError(
+                f"anomaly must be AnomalyEvent or dict, got {type(anomaly).__name__}"
+            )
 
         proposals_root = self._resolve_and_verify_proposals_dir(create=True)
         now = time.time()
         effective_ttl = float(self.ttl_seconds if ttl_seconds is None else ttl_seconds)
         if not math.isfinite(effective_ttl) or effective_ttl < 0:
             raise ValueError("ttl_seconds must be finite and >= 0")
-        anomaly_data = anomaly.to_dict() if isinstance(anomaly, AnomalyEvent) else dict(anomaly)
+
+        effective_reason = str(reason).strip() or str(anomaly_data.get("message", "")).strip() or (
+            f"anomaly_detected:{anomaly_data.get('event_type', 'unknown')}"
+        )
+        effective_gate = (
+            dict(smartscript_gate)
+            if isinstance(smartscript_gate, dict)
+            else build_smartscript_3gear_gate(
+                s0_invariant=f"validate_proposal_schema:{symbol}",
+            )
+        )
+        effective_provenance: dict[str, Any] = {
+            "source_organ": _ORGAN_ID,
+            "symbol": symbol,
+            "event_type": str(anomaly_data.get("event_type", "unknown")),
+            "baseline_mode": str(anomaly_data.get("baseline_mode", "unknown")),
+            **(dict(provenance) if isinstance(provenance, dict) else {}),
+        }
 
         if dedup_key is None:
             raw_key = "|".join(
@@ -506,10 +570,13 @@ class ProposalSynthesizer:
             "advisory_only": True,
             "auto_commit": False,
             "symbol": symbol,
+            "reason": effective_reason,
             "created_at": now,
             "ttl_seconds": effective_ttl,
             "expires_at": expires_at,
             "dedup_key": effective_dedup_key,
+            "provenance": effective_provenance,
+            "smartscript_gate": effective_gate,
             "anomaly": anomaly_data,
             "recommendation": str(recommendation),
         }

@@ -2299,3 +2299,184 @@ def validate_mutator_repo_path(
     if require_git and not (root / ".git").exists():
         return {"valid": False, "reason": "missing_git_metadata"}
     return {"valid": True, "reason": "ok", "repo_root": str(root)}
+
+
+@dataclass(frozen=True)
+class AtomicPolicyMutationResult:
+    """Receipt for a snapshot-backed, rollback-guarded atomic policy mutation."""
+
+    status: str
+    applied: bool
+    rolled_back: bool
+    verified: bool
+    target_path: str
+    before_sha256: str | None
+    after_sha256: str
+    reason: str
+
+
+def apply_policy_mutation_with_rollback(
+    target_path: Path | str,
+    new_source: str,
+    verify_fn: Callable[[Path], Mapping[str, Any] | bool],
+    *,
+    expected_fn: str | None = None,
+) -> AtomicPolicyMutationResult:
+    """Atomically apply *new_source* to *target_path* with snapshot-backed rollback.
+
+    - Idempotent: identical content returns ``status="noop_idempotent"``.
+    - Validates AST and immutable rails when *expected_fn* is supplied.
+    - Automatically restores the exact pre-mutation snapshot (or removes a
+      newly created file) if verification fails, times out, or raises.
+    """
+    if not isinstance(new_source, str) or not new_source.strip():
+        return AtomicPolicyMutationResult(
+            status="rejected",
+            applied=False,
+            rolled_back=False,
+            verified=False,
+            target_path=str(target_path),
+            before_sha256=None,
+            after_sha256="",
+            reason="empty_new_source",
+        )
+    raw_target = str(target_path)
+    if not raw_target.strip() or "\x00" in raw_target:
+        return AtomicPolicyMutationResult(
+            status="rejected",
+            applied=False,
+            rolled_back=False,
+            verified=False,
+            target_path=raw_target,
+            before_sha256=None,
+            after_sha256="",
+            reason="invalid_target_path",
+        )
+
+    path = Path(raw_target)
+    if expected_fn is not None:
+        ok, reason, _count = validate_policy_ast(new_source, expected_fn)
+        if not ok:
+            return AtomicPolicyMutationResult(
+                status="rejected",
+                applied=False,
+                rolled_back=False,
+                verified=False,
+                target_path=str(path),
+                before_sha256=None,
+                after_sha256=hashlib.sha256(new_source.encode("utf-8")).hexdigest(),
+                reason=f"ast_validation_failed:{reason}",
+            )
+
+    new_bytes = new_source.encode("utf-8")
+    after_sha = hashlib.sha256(new_bytes).hexdigest()
+    existed = path.exists()
+    snapshot: bytes | None = None
+    before_sha: str | None = None
+    if existed:
+        snapshot = path.read_bytes()
+        before_sha = hashlib.sha256(snapshot).hexdigest()
+        if snapshot.replace(b"\r\n", b"\n") == new_bytes.replace(b"\r\n", b"\n"):
+            return AtomicPolicyMutationResult(
+                status="noop_idempotent",
+                applied=False,
+                rolled_back=False,
+                verified=True,
+                target_path=str(path),
+                before_sha256=before_sha,
+                after_sha256=after_sha,
+                reason="content_unchanged",
+            )
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    try:
+        with tmp_path.open("wb") as fh:
+            fh.write(new_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception as exc:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return AtomicPolicyMutationResult(
+            status="write_failed",
+            applied=False,
+            rolled_back=False,
+            verified=False,
+            target_path=str(path),
+            before_sha256=before_sha,
+            after_sha256=after_sha,
+            reason=f"write_error:{type(exc).__name__}",
+        )
+
+    def _restore_snapshot() -> None:
+        if existed and snapshot is not None:
+            restore_tmp = path.parent / f".{path.name}.{os.getpid()}.restore.tmp"
+            with restore_tmp.open("wb") as fh:
+                fh.write(snapshot)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(restore_tmp, path)
+        else:
+            path.unlink(missing_ok=True)
+
+    try:
+        check = verify_fn(path)
+    except Exception as exc:
+        _restore_snapshot()
+        return AtomicPolicyMutationResult(
+            status="rolled_back",
+            applied=False,
+            rolled_back=True,
+            verified=False,
+            target_path=str(path),
+            before_sha256=before_sha,
+            after_sha256=after_sha,
+            reason=f"verify_exception:{type(exc).__name__}",
+        )
+
+    if isinstance(check, Mapping):
+        if bool(check.get("timed_out")) or str(check.get("status", "")).lower() == "timeout":
+            _restore_snapshot()
+            return AtomicPolicyMutationResult(
+                status="rolled_back",
+                applied=False,
+                rolled_back=True,
+                verified=False,
+                target_path=str(path),
+                before_sha256=before_sha,
+                after_sha256=after_sha,
+                reason="verify_timed_out",
+            )
+        verified_ok = bool(check.get("ok")) or bool(check.get("confirmed"))
+        fail_reason = str(check.get("reason") or "verify_failed")
+    else:
+        verified_ok = bool(check)
+        fail_reason = "verify_returned_false"
+
+    if not verified_ok:
+        _restore_snapshot()
+        return AtomicPolicyMutationResult(
+            status="rolled_back",
+            applied=False,
+            rolled_back=True,
+            verified=False,
+            target_path=str(path),
+            before_sha256=before_sha,
+            after_sha256=after_sha,
+            reason=fail_reason,
+        )
+
+    return AtomicPolicyMutationResult(
+        status="applied",
+        applied=True,
+        rolled_back=False,
+        verified=True,
+        target_path=str(path),
+        before_sha256=before_sha,
+        after_sha256=after_sha,
+        reason="ok",
+    )

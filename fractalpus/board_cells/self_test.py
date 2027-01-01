@@ -25,6 +25,7 @@ from .lifecycle import validate_mega_epic_close
 from .relations_and_leases import format_relation_entry
 from .self_test_core import _patch_run_gh, _run_self_test_core
 from .subissues import _enrich_native_parent_links
+from .utf8_bom_done_guard import _run_utf8_bom_done_guard_self_test
 
 
 def _run_self_test_extended() -> None:
@@ -350,10 +351,11 @@ def _run_self_test() -> int:
     """Run all gh_board self-test suites and print the canonical PASS receipt."""
     _execute_self_test_section("core", _run_self_test_core)
     _execute_self_test_section("extended", _run_self_test_extended)
+    _execute_self_test_section("utf8_bom_done_guard", _run_utf8_bom_done_guard_self_test)
     print(
         "PASS: portable gh_board self-test verified (Jira label taxonomy including level:L3, "
         "bootstrap-labels alias, comment, atomic status transitions including blocked, close cleanup, "
         "native addSubIssue mutation, peer-swarm anti-hogging gate, apply-plan label pre-flight, "
-        "offline board drift audit, pr-closes)."
+        "offline board drift audit, pr-closes, utf8_bom_done_guard)."
     )
     return 0

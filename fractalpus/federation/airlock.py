@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import getpass
+import math
 import os
 import re
 from collections.abc import Iterable, Mapping
@@ -143,12 +144,130 @@ class AirlockRejectedError(BucketAViolationError):
         return data
 
 
-def _normalize_for_scan(obj: Any) -> Any:
+def _normalize_for_scan(obj: Any) -> tuple[Any, str | None, str]:
     if hasattr(obj, "to_dict") and callable(obj.to_dict):
-        return obj.to_dict()
+        try:
+            return obj.to_dict(), None, ""
+        except Exception:  # noqa: BLE001 - fail closed on arbitrary to_dict() errors without leaking
+            return None, "invalid_payload_serialization", "Payload to_dict() raised an error."
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return dataclasses.asdict(obj)
-    return obj
+        try:
+            return dataclasses.asdict(obj), None, ""
+        except Exception:  # noqa: BLE001 - fail closed on arbitrary dataclass conversion errors
+            return None, "invalid_payload_serialization", "Dataclass payload conversion failed."
+    return obj, None, ""
+
+
+def _make_fail_closed_decision(
+    stage: str,
+    violations: list[dict[str, str]],
+    *,
+    scanned_fields: int = 0,
+) -> AirlockDecision:
+    codes = tuple(sorted({v["code"] for v in violations}))
+    field_paths = tuple(sorted({v["field_path"] for v in violations}))
+    summary = (
+        f"Bucket-A airlock rejected payload at stage='{stage}' "
+        f"with {len(violations)} violation(s): {', '.join(codes)}."
+    )
+    receipt = AirlockRejectionReceipt(
+        rejected=True,
+        stage=stage,
+        codes=codes,
+        field_paths=field_paths,
+        summary=summary,
+    )
+    return AirlockDecision(
+        allowed=False,
+        stage=stage,
+        codes=codes,
+        violations=tuple(violations),
+        receipt=receipt,
+        scanned_fields=scanned_fields,
+    )
+
+
+def _validate_payload_structure(
+    node: Any,
+    path: str,
+    out: list[dict[str, str]],
+    seen_ids: set[int],
+) -> None:
+    if node is None or isinstance(node, (bool, int, str, bytes, bytearray)):
+        return
+    if isinstance(node, float):
+        if not math.isfinite(node):
+            out.append(
+                {
+                    "code": "non_finite_number",
+                    "field_path": path or "$",
+                    "detail": "Payload contains a non-finite number.",
+                }
+            )
+        return
+    if isinstance(node, Mapping):
+        obj_id = id(node)
+        if obj_id in seen_ids:
+            out.append(
+                {
+                    "code": "circular_reference",
+                    "field_path": path or "$",
+                    "detail": "Payload contains a circular reference.",
+                }
+            )
+            return
+        seen_ids.add(obj_id)
+        try:
+            for raw_k, raw_v in node.items():
+                if not isinstance(raw_k, str):
+                    child_path = f"{path}.<invalid_key>" if path else "<invalid_key>"
+                    out.append(
+                        {
+                            "code": "invalid_metadata_key",
+                            "field_path": child_path,
+                            "detail": "Mapping keys must be non-empty strings.",
+                        }
+                    )
+                elif not raw_k.strip():
+                    child_path = f"{path}.<empty_key>" if path else "<empty_key>"
+                    out.append(
+                        {
+                            "code": "invalid_metadata_key",
+                            "field_path": child_path,
+                            "detail": "Mapping keys must be non-empty strings.",
+                        }
+                    )
+                else:
+                    child_path = f"{path}.{raw_k}" if path else raw_k
+                _validate_payload_structure(raw_v, child_path, out, seen_ids)
+        finally:
+            seen_ids.discard(obj_id)
+        return
+    if isinstance(node, (list, tuple, set, frozenset)):
+        obj_id = id(node)
+        if obj_id in seen_ids:
+            out.append(
+                {
+                    "code": "circular_reference",
+                    "field_path": path or "$",
+                    "detail": "Payload contains a circular reference.",
+                }
+            )
+            return
+        seen_ids.add(obj_id)
+        try:
+            for idx, elem in enumerate(node):
+                _validate_payload_structure(elem, f"{path}[{idx}]", out, seen_ids)
+        finally:
+            seen_ids.discard(obj_id)
+        return
+    out.append(
+        {
+            "code": "unsupported_nested_type",
+            "field_path": path or "$",
+            "detail": "Payload contains an unsupported nested object.",
+        }
+    )
 
 
 def _collect_active_os_usernames() -> tuple[str, ...]:
@@ -243,7 +362,67 @@ def scan_bucket_a_airlock(
     source_repo_path: str | Path | None = None,
 ) -> AirlockDecision:
     """Scan *obj* through the unified fail-closed Bucket-A airlock."""
-    normalized = _normalize_for_scan(obj)
+    if not isinstance(stage, str) or not stage.strip():
+        return _make_fail_closed_decision(
+            "invalid_stage",
+            [
+                {
+                    "code": "invalid_stage",
+                    "field_path": "stage",
+                    "detail": "Stage must be a non-empty string.",
+                }
+            ],
+        )
+    safe_stage = stage.strip()
+
+    normalized, norm_code, norm_detail = _normalize_for_scan(obj)
+    if norm_code is not None:
+        return _make_fail_closed_decision(
+            safe_stage,
+            [{"code": norm_code, "field_path": "$", "detail": norm_detail}],
+        )
+
+    if normalized is None:
+        return _make_fail_closed_decision(
+            safe_stage,
+            [{"code": "empty_payload", "field_path": "$", "detail": "Payload must not be empty or None."}],
+        )
+    if isinstance(normalized, str) and not normalized.strip():
+        return _make_fail_closed_decision(
+            safe_stage,
+            [{"code": "empty_payload", "field_path": "$", "detail": "Payload must not be empty or whitespace."}],
+        )
+    if isinstance(normalized, (bytes, bytearray)) and len(normalized) == 0:
+        return _make_fail_closed_decision(
+            safe_stage,
+            [{"code": "empty_payload", "field_path": "$", "detail": "Payload must not be empty."}],
+        )
+    if isinstance(normalized, (Mapping, list, tuple, set, frozenset)) and len(normalized) == 0:
+        return _make_fail_closed_decision(
+            safe_stage,
+            [{"code": "empty_payload", "field_path": "$", "detail": "Payload must not be empty."}],
+        )
+    if not isinstance(
+        normalized,
+        (Mapping, list, tuple, set, frozenset, str, bytes, bytearray, int, float, bool),
+    ):
+        return _make_fail_closed_decision(
+            safe_stage,
+            [
+                {
+                    "code": "unsupported_payload_type",
+                    "field_path": "$",
+                    "detail": "Payload type is not supported by the airlock.",
+                }
+            ],
+        )
+
+    structural_violations: list[dict[str, str]] = []
+    _validate_payload_structure(normalized, "", structural_violations, set())
+    if structural_violations:
+        return _make_fail_closed_decision(safe_stage, structural_violations)
+
+    stage = safe_stage
     explicit_forbidden = tuple(
         str(x).strip() for x in forbidden_identifiers if str(x).strip()
     )

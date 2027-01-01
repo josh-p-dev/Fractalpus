@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fractalpus.federation_consent.consent_store import (
@@ -15,6 +16,7 @@ from fractalpus.federation_consent.consent_store import (
     grant_standing_consent,
     list_standing_consents,
     load_consent_record,
+    parse_iso_utc,
     record_consent_decision,
     revoke_standing_consent,
     standing_consent_status,
@@ -74,8 +76,78 @@ def revoke_repo_consent(
     return record
 
 
+_VALID_GRANT_SCOPES: frozenset[str] = frozenset({"all_local_repos", "selected_peer_repos"})
+_VALID_CONSENT_STATES: frozenset[str] = frozenset({"unasked", "granted", "declined", "revoked"})
+
+
+def _is_nonempty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_valid_repo_path(repo_path: object) -> bool:
+    if isinstance(repo_path, Path):
+        return bool(str(repo_path).strip())
+    return isinstance(repo_path, str) and bool(repo_path.strip())
+
+
+def _check_receipt_temporal_validity(consent_receipt: Mapping[str, object]) -> tuple[bool, str]:
+    if consent_receipt.get("revoked") is True:
+        return False, "consent_revoked"
+    if consent_receipt.get("revoked_at") is not None:
+        return False, "consent_revoked"
+    expires_at = consent_receipt.get("expires_at")
+    if expires_at is not None:
+        parsed_exp = parse_iso_utc(expires_at) if isinstance(expires_at, str) else None
+        if parsed_exp is None:
+            return False, "consent_invalid_timestamp"
+        if parsed_exp <= datetime.now(timezone.utc):
+            return False, "consent_expired"
+    for ts_key in ("granted_at", "decided_utc"):
+        raw_ts = consent_receipt.get(ts_key)
+        if raw_ts is not None:
+            parsed_ts = parse_iso_utc(raw_ts) if isinstance(raw_ts, str) else None
+            if parsed_ts is None:
+                return False, "consent_invalid_timestamp"
+    return True, ""
+
+
+def _validate_consent_record(record: object) -> tuple[bool, str]:
+    if not isinstance(record, ConsentRecord):
+        return False, "consent_invalid"
+    if not isinstance(record.consent_state, str) or record.consent_state not in _VALID_CONSENT_STATES:
+        return False, "consent_invalid"
+    if not isinstance(record.enabled, bool):
+        return False, "consent_invalid"
+    if not _is_nonempty_str(record.scope):
+        return False, "consent_invalid"
+    if not _is_nonempty_str(record.source):
+        return False, "consent_invalid"
+    peers = record.allowed_peer_repos
+    if isinstance(peers, (str, bytes, bytearray)) or not isinstance(peers, Sequence):
+        return False, "consent_invalid"
+    if not all(_is_nonempty_str(p) for p in peers):
+        return False, "consent_invalid"
+    if getattr(record, "revoked_at", None) is not None:
+        return False, "consent_declined"
+    expires_at = getattr(record, "expires_at", None)
+    if expires_at is not None:
+        parsed_exp = parse_iso_utc(expires_at) if isinstance(expires_at, str) else None
+        if parsed_exp is None:
+            return False, "consent_invalid"
+        if parsed_exp <= datetime.now(timezone.utc):
+            return False, "consent_expired"
+    decided_utc = getattr(record, "decided_utc", None)
+    if decided_utc is not None:
+        parsed_decided = parse_iso_utc(decided_utc) if isinstance(decided_utc, str) else None
+        if parsed_decided is None:
+            return False, "consent_invalid"
+    return True, ""
+
+
 def _is_smartscript_share_operation(operation: str) -> bool:
-    op = str(operation).lower()
+    if not isinstance(operation, str):
+        return False
+    op = operation.lower()
     return any(tok in op for tok in ("smartscript", "share", "publish", "contribute", "upload"))
 
 
@@ -95,6 +167,11 @@ def check_repo_consent(
     bypass_flags: Sequence[str] = (),
 ) -> tuple[bool, str]:
     """Evaluate fail-closed airgap and consent status for *operation*."""
+    if not _is_nonempty_str(operation):
+        return False, "invalid_operation"
+    if not _is_valid_repo_path(repo_path):
+        return False, "invalid_repo_path"
+
     blocked, airgap_source = check_airgap_mode(
         repo_path=repo_path,
         hub_dir=hub_dir,
@@ -102,6 +179,11 @@ def check_repo_consent(
     )
     if blocked:
         return False, f"airgap_blocked:{airgap_source}"
+
+    if isinstance(consent_receipt, Mapping):
+        ok_time, time_reason = _check_receipt_temporal_validity(consent_receipt)
+        if not ok_time:
+            return False, time_reason
 
     if _is_smartscript_share_operation(operation) or consent_receipt is not None or bypass_flags:
         ok, share_reason = verify_verbatim_smartscript_share_consent(
@@ -120,15 +202,24 @@ def check_repo_consent(
         repo_path,
         global_consent_path=global_consent_path,
     )
+    rec_ok, rec_reason = _validate_consent_record(record)
+    if not rec_ok:
+        return False, rec_reason
     if record.source == "airgap_override":
         return False, "airgap_blocked:repo_config"
-    if record.consent_state == "declined" or record.source == "fail_closed_corrupt":
+    if record.consent_state in {"declined", "revoked"} or record.source == "fail_closed_corrupt":
         return False, "consent_declined"
 
     if record.consent_state == "granted" and record.enabled:
-        if record.scope == "selected_peer_repos" and peer_repo is not None:
-            peer_canon = canonicalize_repo_ref(peer_repo)
-            peer_name = Path(peer_repo).name.strip().replace("\\", "/").strip("/")
+        if record.scope not in _VALID_GRANT_SCOPES:
+            return False, "consent_invalid"
+        if record.scope == "selected_peer_repos":
+            if not record.allowed_peer_repos:
+                return False, "consent_invalid"
+            if not _is_valid_repo_path(peer_repo):
+                return False, "peer_not_allowed"
+            peer_canon = canonicalize_repo_ref(peer_repo)  # type: ignore[arg-type]
+            peer_name = Path(peer_repo).name.strip().replace("\\", "/").strip("/")  # type: ignore[arg-type]
             if (
                 peer_canon not in record.allowed_peer_repos
                 and peer_name not in record.allowed_peer_repos

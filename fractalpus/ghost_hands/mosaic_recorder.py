@@ -744,6 +744,21 @@ class MosaicRecorder:
             "png_bytes_len": len(png_bytes),
         }
 
+    def record_cycles_workflow_frame(
+        self,
+        seat_frames: Sequence[SeatFrameInput],
+        *,
+        workflow_id: str,
+        stage_id: str,
+        honesty_level: str = "unit_verified",
+    ) -> dict[str, Any]:
+        """Record a mosaic frame tagged with Cycles workflow metadata."""
+        meta = self.record_frame(seat_frames)
+        meta["workflow_id"] = str(workflow_id)
+        meta["stage_id"] = str(stage_id)
+        meta["honesty_level"] = str(honesty_level)
+        return meta
+
     def save_latest_png(self, output_path: str | Path) -> Path:
         """Validate ``output_path`` and write the most recently recorded mosaic PNG."""
         validated = validate_capture_output_path(output_path, repo_root=self._repo_root)
@@ -944,6 +959,19 @@ def dispatch_mosaic_recorder(
         output_path = data.get("output_path", data.get("path", ""))
         receipt = active.finalize_mp4(output_path)
         return {"ok": True, "action": "finalize_mp4", "receipt": receipt.to_dict()}
+
+    if act == "cycles_fight_scene_plan":
+        from fractalpus.ghost_hands.cycles_fight_scene_workflow import (
+            build_cycles_fight_scene_plan,
+        )
+
+        plan = build_cycles_fight_scene_plan(
+            scene_name=str(data.get("scene_name", "cycles_fight_scene")),
+            output_path=data.get("output_path", data.get("path", "")),
+            repo_root=data.get("repo_root"),
+            honesty_level=str(data.get("honesty_level", "plan_ready")),
+        )
+        return {"ok": True, "action": "cycles_fight_scene_plan", "plan": plan.to_dict()}
 
     raise MosaicRecorderError(f"Unsupported mosaic recorder action: {action!r}")
 

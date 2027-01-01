@@ -504,6 +504,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional destination path for the atomic JSON receipt.",
     )
 
+    depot_crucible = sub.add_parser(
+        "depot-crucible",
+        help="Run the DZ-3 role-evolution <-> Depot selective-context round-trip crucible.",
+    )
+    depot_crucible.add_argument(
+        "--work-dir",
+        default=None,
+        help="Optional working directory for temporary git repositories.",
+    )
+    depot_crucible.add_argument(
+        "--receipt-path",
+        default=None,
+        help="Optional destination path for the atomic JSON receipt.",
+    )
+
     return parser
 
 
@@ -545,6 +560,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
         crucible_result = run_downstream_role_propagation_crucible(
+            work_dir=args.work_dir,
+            receipt_path=args.receipt_path,
+        )
+        print(json.dumps(crucible_result.to_dict(), sort_keys=True))
+        return 0 if crucible_result.passed else 2
+
+    if args.command == "depot-crucible":
+        from fractalpus.crucibles.role_evolution_depot_roundtrip_crucible import (
+            run_role_evolution_depot_roundtrip_crucible,
+        )
+
+        crucible_result = run_role_evolution_depot_roundtrip_crucible(
             work_dir=args.work_dir,
             receipt_path=args.receipt_path,
         )

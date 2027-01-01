@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -1588,4 +1589,225 @@ def audit_chain_integrity(
         source,
         genesis_hash=genesis_hash,
         missing_ok=missing_ok,
+    )
+
+
+_REQUIRED_COMPLIANCE_KEYS: tuple[str, ...] = (
+    "@context",
+    "@type",
+    "schema_version",
+    "digest_alg",
+    "control_mappings",
+    "events",
+    "merkle_root",
+    "leaf_hashes",
+    "leaf_proofs",
+    "exported_utc",
+)
+
+
+def _check_egress_clean_recursive(value: Any, path: str = "$") -> list[str]:
+    from fractalpus.security.egress_redactor import redact_egress_text
+
+    hits: list[str] = []
+    if isinstance(value, str):
+        res = redact_egress_text(value, fail_closed=True)
+        if not res.clean:
+            rule_ids = ",".join(h.rule_id for h in res.hits)
+            hits.append(f"egress_redaction_hit({rule_ids}) at {path}")
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            if isinstance(k, str):
+                k_res = redact_egress_text(k, fail_closed=True)
+                if not k_res.clean:
+                    rule_ids = ",".join(h.rule_id for h in k_res.hits)
+                    hits.append(f"egress_redaction_hit({rule_ids}) at {path}.{k}<key>")
+            hits.extend(_check_egress_clean_recursive(v, f"{path}.{k}"))
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            hits.extend(_check_egress_clean_recursive(item, f"{path}[{idx}]"))
+    return hits
+
+
+def _parse_iso_timestamp(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def verify_compliance_bundle(
+    bundle_or_path: Mapping[str, Any] | Path | str,
+) -> VerificationResult:
+    """Verify a JSON-LD CNSA 2.0 Merkle compliance bundle completely offline."""
+    if isinstance(bundle_or_path, (Path, str)):
+        path = Path(bundle_or_path)
+        if not path.is_file():
+            return VerificationResult(
+                valid=False,
+                reason=f"compliance bundle file not found: {path.name}",
+            )
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            return VerificationResult(
+                valid=False,
+                reason=f"corrupt compliance bundle JSON: {exc}",
+            )
+        if not isinstance(loaded, Mapping):
+            return VerificationResult(
+                valid=False,
+                reason="compliance bundle JSON must be an object",
+            )
+        bundle: Mapping[str, Any] = loaded
+    elif isinstance(bundle_or_path, Mapping):
+        bundle = bundle_or_path
+    else:
+        return VerificationResult(
+            valid=False,
+            reason=f"expected mapping or path, got {type(bundle_or_path).__name__}",
+        )
+
+    missing_keys = [key for key in _REQUIRED_COMPLIANCE_KEYS if key not in bundle]
+    if missing_keys:
+        return VerificationResult(
+            valid=False,
+            reason="missing required compliance bundle fields",
+            details={"missing_keys": missing_keys},
+        )
+
+    try:
+        alg = normalize_digest_alg(str(bundle["digest_alg"]))
+    except ValueError as exc:
+        return VerificationResult(valid=False, reason=str(exc))
+
+    privacy_violations = list(scan_hard_privacy_rail(bundle))
+    egress_hits = _check_egress_clean_recursive(bundle)
+    if privacy_violations or egress_hits:
+        return VerificationResult(
+            valid=False,
+            reason="privacy_rail_violation",
+            details={
+                "privacy_violations": privacy_violations,
+                "egress_hits": egress_hits,
+            },
+        )
+
+    events = bundle["events"]
+    leaf_hashes = bundle["leaf_hashes"]
+    leaf_proofs = bundle["leaf_proofs"]
+    merkle_root = bundle["merkle_root"]
+
+    if not isinstance(events, list) or not isinstance(leaf_hashes, list) or not isinstance(leaf_proofs, list):
+        return VerificationResult(
+            valid=False,
+            reason="events, leaf_hashes, and leaf_proofs must be lists",
+        )
+    if len(events) != len(leaf_hashes) or len(events) != len(leaf_proofs):
+        return VerificationResult(
+            valid=False,
+            reason="length mismatch between events, leaf_hashes, and leaf_proofs",
+            details={
+                "events_len": len(events),
+                "leaf_hashes_len": len(leaf_hashes),
+                "leaf_proofs_len": len(leaf_proofs),
+            },
+        )
+
+    prev_ts: datetime | None = None
+    for idx, event in enumerate(events):
+        if not isinstance(event, Mapping):
+            return VerificationResult(
+                valid=False,
+                reason=f"event at index {idx} must be a mapping",
+                details={"index": idx},
+            )
+        raw_ts = event.get("timestamp_utc") or event.get("timestamp")
+        parsed_ts = _parse_iso_timestamp(raw_ts)
+        if parsed_ts is None:
+            return VerificationResult(
+                valid=False,
+                reason="invalid_event_timestamp",
+                details={"index": idx, "timestamp": raw_ts},
+            )
+        if prev_ts is not None and parsed_ts < prev_ts:
+            return VerificationResult(
+                valid=False,
+                reason="non_monotonic_timestamp",
+                details={
+                    "index": idx,
+                    "previous_timestamp": prev_ts.isoformat(),
+                    "timestamp": parsed_ts.isoformat(),
+                },
+            )
+        prev_ts = parsed_ts
+
+    if not is_valid_digest_hex(merkle_root, alg):
+        return VerificationResult(
+            valid=False,
+            reason="invalid merkle_root hex digest",
+            details={"digest_alg": alg},
+        )
+
+    recomputed_leaf_hashes = [hash_leaf(event, digest_alg=alg) for event in events]
+    tampered_indices: list[int] = []
+    for idx, (recomputed, stored) in enumerate(zip(recomputed_leaf_hashes, leaf_hashes)):
+        if recomputed != stored:
+            tampered_indices.append(idx)
+
+    recomputed_root = compute_merkle_root(recomputed_leaf_hashes, digest_alg=alg)
+    if tampered_indices or recomputed_root != merkle_root:
+        return VerificationResult(
+            valid=False,
+            reason="merkle_root_mismatch",
+            details={
+                "tampered_leaf_index": tampered_indices[0] if tampered_indices else None,
+                "tampered_indices": tampered_indices,
+                "expected_root": merkle_root,
+                "computed_root": recomputed_root,
+                "digest_alg": alg,
+            },
+        )
+
+    for idx, raw_proof in enumerate(leaf_proofs):
+        try:
+            proof = InclusionProof.from_dict(raw_proof)
+        except (KeyError, TypeError, ValueError) as exc:
+            return VerificationResult(
+                valid=False,
+                reason=f"invalid inclusion proof at index {idx}: {exc}",
+                details={"index": idx},
+            )
+        if proof.leaf_hash != recomputed_leaf_hashes[idx] or proof.merkle_root != merkle_root:
+            return VerificationResult(
+                valid=False,
+                reason="merkle_root_mismatch",
+                details={
+                    "tampered_leaf_index": idx,
+                    "tampered_indices": [idx],
+                    "digest_alg": alg,
+                },
+            )
+        proof_res = verify_inclusion_proof(proof)
+        if not proof_res.valid:
+            return VerificationResult(
+                valid=False,
+                reason=f"inclusion_proof_invalid: {proof_res.reason}",
+                details={"index": idx, **proof_res.details},
+            )
+
+    return VerificationResult(
+        valid=True,
+        reason="ok",
+        details={
+            "digest_alg": alg,
+            "legacy_digest": is_legacy_digest(alg),
+            "event_count": len(events),
+            "merkle_root": recomputed_root,
+        },
     )

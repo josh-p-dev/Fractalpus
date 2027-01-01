@@ -16,19 +16,66 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.jev_receipts import ReceiptPrivacyError
 from fractalpus.merkle_provenance.ledger import (
     GENESIS_HASH,
+    _inclusion_siblings,
     canonical_json_bytes,
     compute_entry_hash,
     compute_merkle_root,
     hash_leaf,
+    scan_hard_privacy_rail,
     validate_provenance_payload,
 )
+from fractalpus.security.cnsa2_digest import DEFAULT_DIGEST_ALG, normalize_digest_alg
+from fractalpus.security.egress_redactor import redact_egress_text
 
 AUDIT_BUNDLE_SCHEMA_VERSION: str = "1.0"
+COMPLIANCE_BUNDLE_SCHEMA_VERSION: str = "2.0"
+COMPLIANCE_BUNDLE_TYPE: str = "ComplianceAuditBundle"
+COMPLIANCE_BUNDLE_CONTEXT: dict[str, Any] = {
+    "@vocab": "https://schema.org/",
+    "fp": "https://fractalpus.dev/compliance/v2#",
+    "soc2": "https://fractalpus.dev/compliance/soc2#",
+    "iso27001": "https://fractalpus.dev/compliance/iso27001#",
+    "digest_alg": "fp:digestAlg",
+    "merkle_root": "fp:merkleRoot",
+    "leaf_hashes": "fp:leafHashes",
+    "leaf_proofs": "fp:leafProofs",
+    "control_mappings": "fp:controlMappings",
+    "events": "fp:events",
+    "exported_utc": "fp:exportedUtc",
+}
+DEFAULT_CONTROL_MAPPINGS: dict[str, dict[str, Any]] = {
+    "SOC2:CC6": {
+        "framework": "SOC2",
+        "control_id": "CC6",
+        "title": "Logical and Physical Access Controls",
+        "categories": ["policy_decision"],
+    },
+    "SOC2:CC7": {
+        "framework": "SOC2",
+        "control_id": "CC7",
+        "title": "System Operations and Change Monitoring",
+        "categories": ["policy_decision", "wave_closeout"],
+    },
+    "SOC2:CC8": {
+        "framework": "SOC2",
+        "control_id": "CC8",
+        "title": "Change Management",
+        "categories": ["upgrade_receipt", "wave_closeout"],
+    },
+    "ISO27001:A.8": {
+        "framework": "ISO27001",
+        "control_id": "A.8",
+        "title": "Technological Controls",
+        "categories": ["policy_decision", "upgrade_receipt", "wave_closeout"],
+    },
+}
 
 MANIFEST_FILENAME: str = "MANIFEST.json"
 INTERVENTION_LOG_FILENAME: str = "INTERVENTION_LOG.jsonl"
@@ -242,3 +289,155 @@ def export_audit_bundle(
         human_interventions_during_trial=human_interventions,
         zero_intervention_proof=zero_intervention_proof,
     )
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _redact_value_recursive(value: Any) -> Any:
+    """Recursively redact strings in nested structures via Bucket-A egress redaction."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return redact_egress_text(value, fail_closed=True).redacted_text
+    if isinstance(value, Mapping):
+        return {
+            (
+                redact_egress_text(str(k), fail_closed=True).redacted_text
+                if isinstance(k, str)
+                else k
+            ): _redact_value_recursive(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_value_recursive(item) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_value_recursive(item) for item in value]
+    return redact_egress_text(str(value), fail_closed=True).redacted_text
+
+
+def _default_controls_for_category(category: str) -> list[str]:
+    matched = [
+        control_id
+        for control_id, spec in DEFAULT_CONTROL_MAPPINGS.items()
+        if category in spec.get("categories", ())
+    ]
+    return matched if matched else ["ISO27001:A.8"]
+
+
+def _normalize_compliance_event(
+    raw: Mapping[str, Any],
+    *,
+    default_category: str,
+    fallback_timestamp: str,
+) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"Compliance event must be a mapping, got {type(raw).__name__}")
+    redacted = _redact_value_recursive(dict(raw))
+    category = str(redacted.get("category") or default_category)
+    timestamp = str(
+        redacted.get("timestamp_utc") or redacted.get("timestamp") or fallback_timestamp
+    )
+    redacted["category"] = category
+    redacted["timestamp_utc"] = timestamp
+    if "control_ids" not in redacted or not redacted["control_ids"]:
+        redacted["control_ids"] = _default_controls_for_category(category)
+    return redacted
+
+
+def export_compliance_bundle(
+    events: Sequence[Mapping[str, Any]] = (),
+    *,
+    policy_decisions: Sequence[Mapping[str, Any]] = (),
+    upgrade_receipts: Sequence[Mapping[str, Any]] = (),
+    wave_closeout_hashes: Sequence[Mapping[str, Any]] = (),
+    digest_alg: str = DEFAULT_DIGEST_ALG,
+    control_mappings: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    output_path: Path | str | None = None,
+    exported_utc: str | None = None,
+) -> dict[str, Any]:
+    """Export a canonical JSON-LD CNSA 2.0 Merkle compliance audit bundle.
+
+    Applies recursive Bucket-A egress redaction to every event string BEFORE
+    computing Merkle leaf hashes, and verifies zero privacy-rail violations.
+    """
+    alg = normalize_digest_alg(digest_alg)
+    bundle_timestamp = exported_utc or _utc_now_iso()
+
+    normalized_events: list[dict[str, Any]] = []
+    for item in policy_decisions:
+        normalized_events.append(
+            _normalize_compliance_event(
+                item, default_category="policy_decision", fallback_timestamp=bundle_timestamp
+            )
+        )
+    for item in upgrade_receipts:
+        normalized_events.append(
+            _normalize_compliance_event(
+                item, default_category="upgrade_receipt", fallback_timestamp=bundle_timestamp
+            )
+        )
+    for item in wave_closeout_hashes:
+        normalized_events.append(
+            _normalize_compliance_event(
+                item, default_category="wave_closeout", fallback_timestamp=bundle_timestamp
+            )
+        )
+    for item in events:
+        normalized_events.append(
+            _normalize_compliance_event(
+                item, default_category="audit_event", fallback_timestamp=bundle_timestamp
+            )
+        )
+
+    leaf_hashes = [hash_leaf(event, digest_alg=alg) for event in normalized_events]
+    merkle_root = compute_merkle_root(leaf_hashes, digest_alg=alg)
+    tree_size = len(leaf_hashes)
+
+    leaf_proofs: list[dict[str, Any]] = []
+    for seq in range(tree_size):
+        siblings = _inclusion_siblings(seq, leaf_hashes, digest_alg=alg)
+        leaf_proofs.append(
+            {
+                "seq": seq,
+                "tree_size": tree_size,
+                "leaf_hash": leaf_hashes[seq],
+                "siblings": [[side, digest] for side, digest in siblings],
+                "merkle_root": merkle_root,
+                "digest_alg": alg,
+            }
+        )
+
+    mappings = (
+        _redact_value_recursive(dict(control_mappings))
+        if control_mappings is not None
+        else dict(DEFAULT_CONTROL_MAPPINGS)
+    )
+
+    bundle: dict[str, Any] = {
+        "@context": dict(COMPLIANCE_BUNDLE_CONTEXT),
+        "@type": COMPLIANCE_BUNDLE_TYPE,
+        "schema_version": COMPLIANCE_BUNDLE_SCHEMA_VERSION,
+        "digest_alg": alg,
+        "control_mappings": mappings,
+        "events": normalized_events,
+        "merkle_root": merkle_root,
+        "leaf_hashes": leaf_hashes,
+        "leaf_proofs": leaf_proofs,
+        "exported_utc": bundle_timestamp,
+    }
+    if metadata is not None:
+        bundle["metadata"] = _redact_value_recursive(dict(metadata))
+
+    violations = scan_hard_privacy_rail(bundle)
+    if violations:
+        raise ReceiptPrivacyError("; ".join(violations))
+
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(canonical_json_bytes(bundle) + b"\n")
+
+    return bundle

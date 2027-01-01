@@ -9,6 +9,7 @@ Partitions candidate PRs into disjoint parallel merge trains across waves so tha
 """
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -21,6 +22,7 @@ __all__ = [
     "ZeroStallReceipt",
     "build_zero_stall_receipt",
     "plan_zero_stall_trains",
+    "plan_zero_stall_with_healing",
 ]
 
 DEFAULT_TRAIN_NAMES: tuple[str, ...] = ("Alpha", "Beta", "Gamma")
@@ -231,3 +233,26 @@ def build_zero_stall_receipt(
         bypassed_prs=bypassed_prs,
         duration_ms=max(0, int(duration_ms)),
     )
+
+
+def plan_zero_stall_with_healing(
+    candidates: Sequence[CandidatePR],
+    train_names: Sequence[str] | None = None,
+    *,
+    hotfile_patterns: Sequence[str] | None = None,
+    output_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Plan zero-stall trains and attach a deterministic conflict healing plan."""
+    from fractalpus.merge_train_cells.conflict_auto_healer import (
+        apply_healing_to_plan,
+        plan_conflict_healing,
+    )
+
+    plan = plan_zero_stall_trains(candidates, train_names=train_names)
+    healing_plan = plan_conflict_healing(
+        candidates,
+        base_plan=plan,
+        train_names=train_names,
+        hotfile_patterns=hotfile_patterns,
+    )
+    return apply_healing_to_plan(plan, healing_plan, output_path=output_path)

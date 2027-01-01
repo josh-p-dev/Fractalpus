@@ -145,3 +145,21 @@ def test_prune_old_bin_dirs_never_deletes_locked_executable(tmp_path: Path) -> N
     assert result.pruned_versions == ()
     assert result.reclaimed_bytes == 0
     assert old_locked.is_file()
+
+
+def test_live_entrypoint_exports_parity_and_pruner(tmp_path: Path) -> None:
+    import fractalpus.commands  # noqa: F401
+    from fractalpus.upgrade_cells import (
+        prune_old_bin_dirs as exported_pruner,
+    )
+    from fractalpus.upgrade_cells import (
+        verify_native_binary_parity as exported_parity,
+    )
+
+    bin_root = tmp_path / "bin"
+    b1 = _create_bin_dir(bin_root, "5.21.55", b"same")
+    b2 = _create_bin_dir(bin_root, "5.21.54", b"same")
+    assert exported_parity([b1, b2]).in_parity is True
+    _create_bin_dir(bin_root, "5.21.40", b"old")
+    pruned = exported_pruner(bin_root, current_version="5.21.55", rollback_count=1)
+    assert pruned.pruned_versions == ("5.21.40",)

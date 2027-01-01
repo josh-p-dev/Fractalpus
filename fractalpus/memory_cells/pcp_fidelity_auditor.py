@@ -19,9 +19,15 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commute_copilot import IMMUTABLE_HARD_WALLS
+from fractalpus.memory_cells.pcp_directive_retention_verifier import (
+    CompactionDirectiveSnapshot,
+    DirectiveRetentionReceipt,
+    verify_pcp_directive_retention,
+)
 from fractalpus.memory_cells.reason_expiry_enforcer import (
     ExpiryAuditReport,
     RuleExpiryRecord,
@@ -31,9 +37,12 @@ from fractalpus.memory_cells.reason_expiry_enforcer import (
 __all__ = [
     "DEFAULT_MAX_PCP_CHARS",
     "SCHEMA_VERSION",
+    "CompactionDirectiveSnapshot",
+    "DirectiveRetentionReceipt",
     "PcpFidelityAuditError",
     "PcpFidelityAuditReport",
     "audit_pcp_fidelity",
+    "verify_pcp_directive_retention",
 ]
 
 SCHEMA_VERSION = "PcpFidelityAuditReportV1"
@@ -56,6 +65,7 @@ class PcpFidelityAuditReport:
     checked_utc: str = ""
     failure_reasons: list[str] = field(default_factory=list)
     reason_expiry_report: ExpiryAuditReport | None = None
+    directive_retention_receipt: DirectiveRetentionReceipt | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -74,6 +84,11 @@ class PcpFidelityAuditReport:
             "reason_expiry_report": (
                 self.reason_expiry_report.to_dict()
                 if self.reason_expiry_report is not None
+                else None
+            ),
+            "directive_retention_receipt": (
+                self.directive_retention_receipt.to_dict()
+                if self.directive_retention_receipt is not None
                 else None
             ),
         }
@@ -105,6 +120,12 @@ def audit_pcp_fidelity(
     reason_expiry_entries: Sequence[RuleExpiryRecord | Mapping[str, Any] | str] | None = None,
     now: datetime | None = None,
     check_reason_expiry_text: bool = False,
+    compaction_snapshots: (
+        Sequence[CompactionDirectiveSnapshot | Mapping[str, Any]] | None
+    ) = None,
+    mandatory_directive_ids: Sequence[str] = (),
+    directive_patterns: Mapping[str, str] | None = None,
+    directive_retention_receipt_path: str | Path | None = None,
     strict: bool = False,
 ) -> PcpFidelityAuditReport:
     """Audit ``pcp_text`` for required hard walls, directives, anchors, and budget.
@@ -164,6 +185,23 @@ def audit_pcp_fidelity(
             f"{', '.join(reason_expiry_report.non_compliant_rule_ids)}"
         )
 
+    directive_retention_receipt: DirectiveRetentionReceipt | None = None
+    if compaction_snapshots is not None:
+        directive_retention_receipt = verify_pcp_directive_retention(
+            compaction_snapshots,
+            mandatory_directive_ids=mandatory_directive_ids,
+            mandatory_hard_walls=required_hard_walls,
+            directive_patterns=directive_patterns,
+            receipt_path=directive_retention_receipt_path,
+            strict=False,
+        )
+        if not directive_retention_receipt.retained:
+            failure_reasons.append(
+                "directive retention failed "
+                f"(step={directive_retention_receipt.failing_step_index}): "
+                f"{'; '.join(directive_retention_receipt.failure_reasons)}"
+            )
+
     passed = not failure_reasons
     report = PcpFidelityAuditReport(
         schema_version=SCHEMA_VERSION,
@@ -178,6 +216,7 @@ def audit_pcp_fidelity(
         checked_utc=checked_utc,
         failure_reasons=failure_reasons,
         reason_expiry_report=reason_expiry_report,
+        directive_retention_receipt=directive_retention_receipt,
     )
 
     if strict and not report.passed:

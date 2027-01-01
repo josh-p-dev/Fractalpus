@@ -7,7 +7,7 @@ pub const VERSION: u64 = 1u64
 pub const HEADER_BYTES: u64 = 64u64
 pub const SLOT_STRIDE_BYTES: u64 = 128u64
 pub const PERCEPTION_ONLY: bool = true
-pub const DEFAULT_RAM_BUDGET_FRACTION_BPS: u64 = 50u64
+pub const DEFAULT_RAM_BUDGET_FRACTION_BPS: u64 = 1000u64
 pub const MIN_RING_SLOTS: u64 = 16u64
 
 pub const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf29ce484222325u64

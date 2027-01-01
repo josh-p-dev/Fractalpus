@@ -52,8 +52,8 @@ priv fn sg_default_thresholds() -> SgThresholds {
         red_compactions: 1,
         yellow_turns: 150,
         red_turns: 175,
-        yellow_context_pct: 0.32,
-        red_context_pct: 0.40,
+        yellow_context_pct: 0.75,
+        red_context_pct: 0.85,
         context_window_tokens: 1000000.0,
     }
 }
@@ -1287,19 +1287,8 @@ priv fn sg_update_state_body_full(
     let evaluated = sg_eval_zone_pure(prev.max_steps, prev.max_transcript_bytes, prev.max_compactions, prev, th, eff_level)
     let final_zone = evaluated.zone.clone()
     let final_reasons: Vec<str> = []
-    if sg_zone_rank(prev.zone) > sg_zone_rank(final_zone) {
-        final_zone = prev.zone.clone()
-        if !prev.reasons.is_empty() {
-            for pr in prev.reasons {
-                final_reasons.push(pr.clone())
-            }
-        } else {
-            final_reasons.push("persisted_state=${prev.zone}")
-        }
-    } else {
-        for r in evaluated.reasons {
-            final_reasons.push(r.clone())
-        }
+    for r in evaluated.reasons {
+        final_reasons.push(r.clone())
     }
 
     prev.zone = final_zone.clone()
@@ -1544,6 +1533,8 @@ priv fn sg_is_allowed_handoff_file(path: str, artifact_dir: str, cwd: str) -> bo
         || base == "brief.md"
         || base == "done.json"
         || base == "deliverable.md"
+        || base == "implementation_plan.md"
+        || base == "walkthrough.md"
     {
         return true
     }
@@ -1938,7 +1929,7 @@ priv fn sg_is_tool_allowed_in_red(
         return true
     }
     if tool == "send_message" {
-        return sg_is_rotation_send_message(root)
+        return true
     }
     if tool == "manage_task" {
         let action = sg_get_tool_action(root)

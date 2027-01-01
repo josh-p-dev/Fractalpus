@@ -11,8 +11,8 @@
 namespace architect
 
 pub const C5_TABLET_SCHEMA_VERSION: str = "c5.arrival_tablet.v2"
-pub const DEFAULT_MAX_TABLET_BYTES: u64 = 4096u64
-pub const HARD_MAX_TABLET_BYTES: u64 = 4096u64
+pub const DEFAULT_MAX_TABLET_BYTES: u64 = 32768u64
+pub const HARD_MAX_TABLET_BYTES: u64 = 32768u64
 pub const MIN_JSON_TABLET_BYTES: u64 = 96u64
 pub const MIN_MD_TABLET_BYTES: u64 = 48u64
 

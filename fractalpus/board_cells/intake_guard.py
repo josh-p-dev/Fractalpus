@@ -13,7 +13,7 @@ Design notes:
   ``fractalpus.board.gh_portal`` without modifying it. When unkeyed or
   unavailable, degrades cleanly to local S0 exact-title / token-Jaccard dedup.
 - No hardcoded model slugs: model identifiers are imported from
-  ``scripts.config_loader``.
+  ``fractalpus.config_loader``.
 """
 
 from __future__ import annotations

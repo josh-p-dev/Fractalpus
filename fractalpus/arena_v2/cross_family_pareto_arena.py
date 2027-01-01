@@ -7,7 +7,7 @@ Pure Python 3.10+ standard-library implementation composing:
 
 Key invariants:
 - Open-set family registry: configured families are loaded dynamically via
-  optional import of ``scripts.config_loader`` (gracefully returning ``()``
+  optional import of ``fractalpus.config_loader`` (gracefully returning ``()``
   when absent) and any non-empty family slug may be registered at runtime.
   Zero hardcoded model literals anywhere in this module.
 - Fixed-budget fairness: every candidate evaluated in an arena must match
@@ -104,8 +104,8 @@ def _validate_non_empty_str(name: str, value: Any) -> str:
 
 
 def _import_config_loader() -> Any | None:
-    """Optionally import ``scripts.config_loader`` or ``config_loader``."""
-    for mod_name in ("scripts.config_loader", "config_loader"):
+    """Optionally import ``fractalpus.config_loader`` or ``config_loader``."""
+    for mod_name in ("fractalpus.config_loader", "config_loader"):
         try:
             return importlib.import_module(mod_name)
         except Exception:
@@ -135,7 +135,7 @@ def _extract_banned_substrings(config: Mapping[str, Any]) -> tuple[str, ...]:
 def resolve_configured_families(repo_root: Path | str | None = None) -> tuple[str, ...]:
     """Dynamically resolve configured family/tier slugs from ``config_loader``.
 
-    Gracefully returns ``()`` when ``scripts.config_loader`` / ``config_loader``
+    Gracefully returns ``()`` when ``fractalpus.config_loader`` / ``config_loader``
     is unavailable (e.g. standalone wheel installs) or returns no usable slugs.
     Deduplicates slugs while preserving order and excludes any banned substrings
     exposed by the loaded configuration.

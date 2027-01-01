@@ -841,7 +841,7 @@ def _resolve_fast_spawn_project_id(
     if env_pid:
         return env_pid
     try:
-        from scripts.config_loader import load_config
+        from fractalpus.config_loader import load_config
 
         cfg = load_config(repo_root)
         if isinstance(cfg, Mapping):
@@ -876,7 +876,7 @@ def _resolve_fast_spawn_default_model(
         except Exception:  # noqa: BLE001, S110
             pass
     try:
-        from scripts.config_loader import (
+        from fractalpus.config_loader import (
             MODEL_SLUG_GEMINI_HELIUM_MEDIUM,
             load_config,
             resolve_model,

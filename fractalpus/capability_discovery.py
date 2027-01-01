@@ -341,7 +341,7 @@ def _resolve_primary_repo_root_safe(repo_root: Path) -> Path | None:
 def _resolve_ops_dir(repo_root: Path, *, filename: str | None = None) -> Path:
     """Resolve ``.ops/`` for a repo or linked worktree, preferring worktree-local overrides.
 
-    Uses ``scripts.config_loader.resolve_ops_root`` when available; otherwise falls back
+    Uses ``fractalpus.config_loader.resolve_ops_root`` when available; otherwise falls back
     to worktree-aware ``--git-common-dir`` / ``resolve_primary_repo_root`` resolution.
     """
     norm_root = _normalize_git_repo_root(Path(repo_root).expanduser().resolve())

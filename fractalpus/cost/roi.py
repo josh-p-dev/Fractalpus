@@ -11,7 +11,7 @@ from typing import Any
 from fractalpus.budget.ledger import _find_budget_ledger_s0_binary
 
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 except ModuleNotFoundError:
     from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 

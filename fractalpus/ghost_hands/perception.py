@@ -42,7 +42,7 @@ from fractalpus.ghost_hands.seat_runtime import (
 )
 
 try:
-    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 except ImportError:
     MODEL_SLUG_JEV_1_16_0 = HOSTED_JEV_MODEL_ID
 

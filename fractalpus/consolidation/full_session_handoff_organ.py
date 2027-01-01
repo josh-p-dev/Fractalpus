@@ -10,7 +10,7 @@ Pure Python 3.10+ stdlib + existing Fractalpus organs:
     repair pass on failing axes.
 
 Zero hardcoded model-slug literals: all model IDs are resolved dynamically from
-SSOT modules (``scripts.config_loader``, ``fractalpus.budget.ledger``, and
+SSOT modules (``fractalpus.config_loader``, ``fractalpus.budget.ledger``, and
 ``fractalpus.intel.provider_router``).
 """
 

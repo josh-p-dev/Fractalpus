@@ -75,7 +75,7 @@ def _load_config_loader() -> Any:
         return load_plugin_script("config_loader")
     except ImportError:
         pass
-    existing = sys.modules.get("scripts.config_loader") or sys.modules.get("config_loader")
+    existing = sys.modules.get("fractalpus.config_loader") or sys.modules.get("config_loader")
     if existing is not None:
         return existing
     loader_path = Path(__file__).resolve().parents[2] / "scripts" / "config_loader.py"

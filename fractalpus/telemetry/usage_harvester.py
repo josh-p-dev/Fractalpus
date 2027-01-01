@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from scripts.config_loader import (
+from fractalpus.config_loader import (
     MODEL_SLUG_GEMINI_HELIUM_LOW,
     MODEL_SLUG_GEMINI_HELIUM_MEDIUM,
     MODEL_SLUG_GPT_6_3_ASTRA,

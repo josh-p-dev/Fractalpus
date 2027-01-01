@@ -33,7 +33,7 @@ def _iter_config_paths(repo_root: Path | None) -> list[Path]:
     if repo_root is None:
         return paths
     try:
-        from scripts.config_loader import resolve_ops_root
+        from fractalpus.config_loader import resolve_ops_root
 
         ops_root = Path(resolve_ops_root(repo_root))
         paths.append(ops_root / "fractalpus.json")

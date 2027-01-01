@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
 
 from .scar_eviction_policy import (
     DEFAULT_HALF_LIFE_HOURS,

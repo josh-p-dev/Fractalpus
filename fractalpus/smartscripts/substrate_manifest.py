@@ -41,7 +41,7 @@ def _utc_now_iso() -> str:
 
 
 def _load_config_safe(repo_root: Path) -> dict[str, Any]:
-    """Load merged Fractalpus config via scripts.config_loader with safe fallback."""
+    """Load merged Fractalpus config via fractalpus.config_loader with safe fallback."""
     try:
         from scripts import config_loader  # type: ignore[import-not-found]
     except ImportError:

@@ -324,3 +324,348 @@ test "fail_closed_double_acquire_rejection" {
         assert(state.resources.get_cloned("desktop:desk-2").is_none())
     }
 }
+
+pub fn test_xc1_multi_hdesk_no_focus_steal() -> u8 needs { std.sys.Random } {
+        let state = try {
+            new_arbiter()?
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+        let a = acquire(mut state, AcquireRequest {
+            seat_id: "seat-hdesk-1",
+            desktop_id: "hdesk-1",
+            hwnd: "hwnd-1",
+            input_channel: "input-1",
+            clipboard_slot: "clip-1",
+            ttl_ms: 5000u64,
+            now_ms: 1000u64,
+        })
+        let b = acquire(mut state, AcquireRequest {
+            seat_id: "seat-hdesk-2",
+            desktop_id: "hdesk-2",
+            hwnd: "hwnd-2",
+            input_channel: "input-2",
+            clipboard_slot: "clip-2",
+            ttl_ms: 5000u64,
+            now_ms: 1000u64,
+        })
+        if !a.ok || !b.ok {
+            return 2u8
+        }
+        let rb = renew(mut state, RenewRequest {
+            seat_id: "seat-hdesk-2",
+            generation: b.generation,
+            ttl_ms: 6000u64,
+            now_ms: 1200u64,
+        })
+        if !rb.ok || rb.generation != 3u64 || rb.expires_at_ms != 7200u64 {
+            return 3u8
+        }
+        let y = yield_on_human_input(mut state, "hdesk-1", 1300u64)
+        if !y.ok || !y.released {
+            return 4u8
+        }
+        if status(mut state, "seat-hdesk-1", 1300u64).ok {
+            return 5u8
+        }
+        let sb = status(mut state, "seat-hdesk-2", 1300u64)
+        if !sb.ok || sb.holder_generation != 3u64 || sb.expires_at_ms != 7200u64 {
+            return 6u8
+        }
+        let rel = release(mut state, ReleaseRequest {
+            seat_id: "seat-hdesk-2",
+            generation: rb.generation,
+            now_ms: 1400u64,
+        })
+        if !rel.ok || !rel.released || state.seats.len() != 0u64 || state.resources.len() != 0u64 {
+            return 7u8
+        }
+        0u8
+}
+
+pub fn test_xc1_validation_error_paths() -> u8 needs { std.sys.Random } {
+        let state = try {
+            new_arbiter()?
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+        let e1 = acquire(mut state, AcquireRequest {
+            seat_id: "",
+            desktop_id: "d",
+            hwnd: "",
+            input_channel: "",
+            clipboard_slot: "",
+            ttl_ms: 1000u64,
+            now_ms: 100u64,
+        })
+        if e1.ok || e1.error != "empty_seat_id" {
+            return 2u8
+        }
+        let e2 = acquire(mut state, AcquireRequest {
+            seat_id: "s",
+            desktop_id: "d",
+            hwnd: "",
+            input_channel: "",
+            clipboard_slot: "",
+            ttl_ms: 0u64,
+            now_ms: 100u64,
+        })
+        if e2.ok || e2.error != "invalid_ttl_ms" {
+            return 3u8
+        }
+        let e3 = acquire(mut state, AcquireRequest {
+            seat_id: "s",
+            desktop_id: "",
+            hwnd: "",
+            input_channel: "",
+            clipboard_slot: "",
+            ttl_ms: 1000u64,
+            now_ms: 100u64,
+        })
+        if e3.ok || e3.error != "no_resources_requested" {
+            return 4u8
+        }
+        let r1 = renew(mut state, RenewRequest {
+            seat_id: "",
+            generation: 1u64,
+            ttl_ms: 1000u64,
+            now_ms: 100u64,
+        })
+        if r1.ok || r1.error != "empty_seat_id" {
+            return 5u8
+        }
+        let r2 = renew(mut state, RenewRequest {
+            seat_id: "s",
+            generation: 1u64,
+            ttl_ms: 0u64,
+            now_ms: 100u64,
+        })
+        if r2.ok || r2.error != "invalid_ttl_ms" {
+            return 6u8
+        }
+        let r3 = renew(mut state, RenewRequest {
+            seat_id: "missing",
+            generation: 1u64,
+            ttl_ms: 1000u64,
+            now_ms: 100u64,
+        })
+        if r3.ok || r3.error != "lease_not_found" {
+            return 7u8
+        }
+        let l1 = release(mut state, ReleaseRequest {
+            seat_id: "",
+            generation: 0u64,
+            now_ms: 100u64,
+        })
+        if l1.ok || l1.error != "empty_seat_id" {
+            return 8u8
+        }
+        let l2 = release(mut state, ReleaseRequest {
+            seat_id: "missing",
+            generation: 0u64,
+            now_ms: 100u64,
+        })
+        if l2.ok || l2.error != "lease_not_found" {
+            return 9u8
+        }
+        0u8
+}
+
+pub fn test_xc1_expiry_reap_and_list_leases() -> u8 needs { std.sys.Random } {
+        let state = try {
+            new_arbiter()?
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+        let a = acquire(mut state, AcquireRequest {
+            seat_id: "seat-exp-1",
+            desktop_id: "desk-e1",
+            hwnd: "hwnd-e1",
+            input_channel: "input-e1",
+            clipboard_slot: "clip-e1",
+            ttl_ms: 1000u64,
+            now_ms: 100u64,
+        })
+        let b = acquire(mut state, AcquireRequest {
+            seat_id: "seat-exp-2",
+            desktop_id: "desk-e2",
+            hwnd: "hwnd-e2",
+            input_channel: "input-e2",
+            clipboard_slot: "clip-e2",
+            ttl_ms: 1000u64,
+            now_ms: 100u64,
+        })
+        let c = acquire(mut state, AcquireRequest {
+            seat_id: "seat-live",
+            desktop_id: "desk-live",
+            hwnd: "hwnd-live",
+            input_channel: "input-live",
+            clipboard_slot: "clip-live",
+            ttl_ms: 5000u64,
+            now_ms: 100u64,
+        })
+        if !a.ok || !b.ok || !c.ok {
+            return 2u8
+        }
+        // Reclaim at expires_at_ms - 1 must fail.
+        let early = acquire(mut state, AcquireRequest {
+            seat_id: "seat-reclaim",
+            desktop_id: "desk-e1",
+            hwnd: "hwnd-e1",
+            input_channel: "input-e1",
+            clipboard_slot: "clip-e1",
+            ttl_ms: 1000u64,
+            now_ms: 1099u64,
+        })
+        if early.ok || early.error != "resource_conflict" {
+            return 3u8
+        }
+        // At expires_at_ms (1100), both expired seats are reaped.
+        let reaped = reap_expired(mut state, 1100u64)
+        if reaped != 2u64 {
+            return 4u8
+        }
+        let listed = list_leases(mut state, 1100u64)
+        if !listed.ok || listed.active_seats != 1u64 || listed.leases.len() != 1u64 {
+            return 5u8
+        }
+        if listed.leases[0].seat_id != "seat-live" {
+            return 6u8
+        }
+        // Reclaim at expires_at_ms succeeds cleanly.
+        let reclaimed = acquire(mut state, AcquireRequest {
+            seat_id: "seat-reclaim",
+            desktop_id: "desk-e1",
+            hwnd: "hwnd-e1",
+            input_channel: "input-e1",
+            clipboard_slot: "clip-e1",
+            ttl_ms: 1000u64,
+            now_ms: 1100u64,
+        })
+        if !reclaimed.ok {
+            return 7u8
+        }
+        0u8
+}
+
+pub fn test_xc1_release_zero_gen_wildcard() -> u8 needs { std.sys.Random } {
+        let state = try {
+            new_arbiter()?
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+        let a = acquire(mut state, AcquireRequest {
+            seat_id: "seat-wild",
+            desktop_id: "desk-w",
+            hwnd: "hwnd-w",
+            input_channel: "input-w",
+            clipboard_slot: "clip-w",
+            ttl_ms: 5000u64,
+            now_ms: 100u64,
+        })
+        if !a.ok {
+            return 2u8
+        }
+        let bad = release(mut state, ReleaseRequest {
+            seat_id: "seat-wild",
+            generation: a.generation + 1u64,
+            now_ms: 200u64,
+        })
+        if bad.ok || bad.error != "stale_generation" {
+            return 3u8
+        }
+        let ok = release(mut state, ReleaseRequest {
+            seat_id: "seat-wild",
+            generation: 0u64,
+            now_ms: 200u64,
+        })
+        if !ok.ok || !ok.released || state.seats.len() != 0u64 || state.resources.len() != 0u64 {
+            return 4u8
+        }
+        0u8
+}
+
+pub fn test_xc1_conflict_on_each_resource_kind() -> u8 needs { std.sys.Random } {
+        let state = try {
+            new_arbiter()?
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+        let a = acquire(mut state, AcquireRequest {
+            seat_id: "seat-owner",
+            desktop_id: "d1",
+            hwnd: "h1",
+            input_channel: "i1",
+            clipboard_slot: "c1",
+            ttl_ms: 5000u64,
+            now_ms: 1000u64,
+        })
+        if !a.ok {
+            return 2u8
+        }
+        let cd = acquire(mut state, AcquireRequest {
+            seat_id: "seat-b",
+            desktop_id: "d1",
+            hwnd: "h2",
+            input_channel: "i2",
+            clipboard_slot: "c2",
+            ttl_ms: 5000u64,
+            now_ms: 1000u64,
+        })
+        if cd.ok || cd.error != "resource_conflict" || cd.conflict_resource != "desktop:d1" {
+            return 3u8
+        }
+        let ch = acquire(mut state, AcquireRequest {
+            seat_id: "seat-b",
+            desktop_id: "d2",
+            hwnd: "h1",
+            input_channel: "i2",
+            clipboard_slot: "c2",
+            ttl_ms: 5000u64,
+            now_ms: 1000u64,
+        })
+        if ch.ok || ch.error != "resource_conflict" || ch.conflict_resource != "hwnd:h1" {
+            return 4u8
+        }
+        let ci = acquire(mut state, AcquireRequest {
+            seat_id: "seat-b",
+            desktop_id: "d2",
+            hwnd: "h2",
+            input_channel: "i1",
+            clipboard_slot: "c2",
+            ttl_ms: 5000u64,
+            now_ms: 1000u64,
+        })
+        if ci.ok || ci.error != "resource_conflict" || ci.conflict_resource != "input:i1" {
+            return 5u8
+        }
+        let cc = acquire(mut state, AcquireRequest {
+            seat_id: "seat-b",
+            desktop_id: "d2",
+            hwnd: "h2",
+            input_channel: "i2",
+            clipboard_slot: "c1",
+            ttl_ms: 5000u64,
+            now_ms: 1000u64,
+        })
+        if cc.ok || cc.error != "resource_conflict" || cc.conflict_resource != "clipboard:c1" {
+            return 6u8
+        }
+        if state.seats.len() != 1u64 || state.resources.len() != 4u64 {
+            return 7u8
+        }
+        0u8
+}
+
+pub fn test_xc1_cli_unknown_subcommand_and_status_list() -> u8 needs { std.sys.Random } {
+        if test_cli_helper(["status"]) != 0u8 {
+            return 1u8
+        }
+        if test_cli_helper(["list"]) != 0u8 {
+            return 2u8
+        }
+        if test_cli_helper(["nonexistent"]) != 1u8 {
+            return 3u8
+        }
+        0u8
+}

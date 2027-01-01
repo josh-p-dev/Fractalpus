@@ -20,7 +20,7 @@ import re
 import secrets
 import shutil
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -30,13 +30,21 @@ from fractalpus.enterprise_cells.airgap_mirror_failover import (
     AirgapIntegrityError,
     compute_sha384_hex,
 )
+from fractalpus.enterprise_cells.mirror_receipt_reconciler import (
+    MirrorReconciliationReport,
+    WorkspaceMirrorReceipt,
+    reconcile_airgap_mirror_receipts,
+)
 from fractalpus.fs_atomic import atomic_replace_with_retry, atomic_write_json
 
 __all__ = [
     "APPROVED_PQC_ALGORITHMS",
     "AirgapReplayError",
     "AirgapReplayResult",
+    "MirrorReconciliationReport",
+    "WorkspaceMirrorReceipt",
     "compute_bundle_root_sha384",
+    "reconcile_workspace_replay_results",
     "replay_airgap_release_bundle",
 ]
 
@@ -320,4 +328,34 @@ def replay_airgap_release_bundle(
         pqc_algorithm=pqc_algorithm,
         receipt_path=receipt_out,
         replayed_at_utc=replayed_at_utc,
+    )
+
+
+def reconcile_workspace_replay_results(
+    replay_results_by_workspace: Mapping[str, AirgapReplayResult],
+    *,
+    sync_epochs: Mapping[str, int] | None = None,
+    expected_workspaces: Sequence[str] = (),
+    expected_root_sha384: str | None = None,
+    expected_epoch: int | None = None,
+    report_path: Path | str | None = None,
+) -> MirrorReconciliationReport:
+    """Reconcile multiple workspaces' :class:`AirgapReplayResult` values via SHA-384 receipts."""
+    epoch_map = sync_epochs or {}
+    receipts: list[WorkspaceMirrorReceipt] = []
+    for workspace_id, result in replay_results_by_workspace.items():
+        epoch = epoch_map.get(workspace_id, 0)
+        receipts.append(
+            WorkspaceMirrorReceipt.from_replay_result(
+                workspace_id=workspace_id,
+                result=result,
+                sync_epoch=epoch,
+            )
+        )
+    return reconcile_airgap_mirror_receipts(
+        receipts,
+        expected_workspaces=expected_workspaces,
+        expected_root_sha384=expected_root_sha384,
+        expected_epoch=expected_epoch,
+        report_path=report_path,
     )

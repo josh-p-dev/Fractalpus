@@ -7,13 +7,13 @@ source-grounding checks instead of duplicating rules.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
-import wave
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.crucibles.audio_waveform_verifier import verify_audio_waveform
+from fractalpus.fs_atomic import atomic_write_json
 from fractalpus.humanizer.anti_slop_prose_gate import (
     audit_prose_slop,
     audit_s0_leaks_only,
@@ -241,6 +241,7 @@ def _inspect_audio_file(
     *,
     min_duration_seconds: float,
     reported_duration_s: float | None = None,
+    enforce_waveform_signal: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     findings: list[str] = []
     entry: dict[str, Any] = {
@@ -261,27 +262,19 @@ def _inspect_audio_file(
         return entry, findings
 
     if path.suffix.lower() == ".wav":
-        try:
-            with wave.open(str(path), "rb") as wf:
-                frames = wf.getnframes()
-                rate = wf.getframerate()
-                if rate <= 0 or frames <= 0:
-                    entry["duration_seconds"] = 0.0
-                    findings.append(
-                        f"WAV audio has zero duration (frames={frames}, rate={rate}): {path}"
-                    )
-                    return entry, findings
-                duration = frames / float(rate)
-                entry["duration_seconds"] = round(duration, 4)
-                entry["frames"] = frames
-                entry["sample_rate"] = rate
-                if duration < min_duration_seconds:
-                    findings.append(
-                        f"WAV duration {duration:.4f}s below min_duration_seconds={min_duration_seconds:.4f}s: {path}"
-                    )
-        except (wave.Error, OSError, EOFError) as exc:
-            findings.append(f"Corrupt or unreadable WAV file ({type(exc).__name__}): {path}")
-            return entry, findings
+        waveform = verify_audio_waveform(
+            path,
+            min_duration_seconds=min_duration_seconds,
+            fail_on_signal_checks=enforce_waveform_signal,
+        )
+        entry["waveform"] = waveform
+        entry["duration_seconds"] = round(float(waveform.get("duration_seconds", 0.0)), 4)
+        if waveform.get("frame_count"):
+            entry["frames"] = int(waveform["frame_count"])
+        if waveform.get("sample_rate"):
+            entry["sample_rate"] = int(waveform["sample_rate"])
+        if not waveform.get("ok"):
+            findings.extend(str(f) for f in waveform.get("findings", ()))
     else:
         if reported_duration_s is None or reported_duration_s <= 0:
             findings.append(
@@ -303,6 +296,7 @@ def _verify_audio_artifact(
     audio_paths: Sequence[str | Path] | None = None,
     manifest: Mapping[str, Any] | None = None,
     min_duration_seconds: float = 0.1,
+    enforce_waveform_signal: bool = False,
 ) -> dict[str, Any]:
     inspected: list[dict[str, Any]] = []
     findings: list[str] = []
@@ -342,6 +336,7 @@ def _verify_audio_artifact(
             path,
             min_duration_seconds=min_duration_seconds,
             reported_duration_s=reported_dur,
+            enforce_waveform_signal=enforce_waveform_signal,
         )
         inspected.append(entry)
         findings.extend(item_findings)
@@ -458,6 +453,7 @@ def verify_podcast_pipeline(
     min_duration_seconds: float = 0.1,
     max_speaker_share: float = 0.80,
     min_anchor_recall: float = 0.50,
+    enforce_waveform_signal: bool = False,
 ) -> dict[str, Any]:
     """Run all 6 podcast pipeline verification stages and emit a structured verdict receipt."""
     s1 = _verify_source_grounding(
@@ -474,6 +470,7 @@ def verify_podcast_pipeline(
         audio_paths=audio_paths,
         manifest=manifest,
         min_duration_seconds=min_duration_seconds,
+        enforce_waveform_signal=enforce_waveform_signal,
     )
     s5, prov_meta = _verify_tts_provenance(
         tts_provider=tts_provider,
@@ -528,8 +525,7 @@ def verify_podcast_pipeline(
 
 
 def write_pipeline_receipt(receipt: Mapping[str, Any], out_path: str | Path) -> Path:
-    """Write a pipeline verdict receipt JSON file cleanly."""
+    """Atomically write a pipeline verdict receipt JSON file."""
     dest = Path(out_path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(dict(receipt), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    atomic_write_json(dest, dict(receipt), indent=2, sort_keys=True)
     return dest

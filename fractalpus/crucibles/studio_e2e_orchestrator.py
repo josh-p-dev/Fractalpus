@@ -19,6 +19,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from fractalpus.crucibles.studio_hardware_verifier import (
+    StudioRunEvidence,
+    verify_studio_run,
+)
+
 VALID_GEARS: tuple[str, ...] = ("S0", "S1", "S2", "S3")
 VALID_HONESTY_TIERS: frozenset[str] = frozenset({"unit_verified", "live_verified"})
 
@@ -301,16 +306,23 @@ def orchestrate_studio_e2e(
     )
 
 
-def build_studio_e2e_summary_hook(result: StudioE2EResult | None = None) -> dict[str, Any]:
+def build_studio_e2e_summary_hook(
+    result: StudioE2EResult | None = None,
+    hardware_evidence: StudioRunEvidence | None = None,
+) -> dict[str, Any]:
     """Build a lightweight summary payload for RSI compounding proof integration."""
+    hw_receipt = verify_studio_run(hardware_evidence) if hardware_evidence is not None else None
     if result is None:
-        return {
+        payload: dict[str, Any] = {
             "enabled": True,
             "stage_b_paused": STAGE_B_PAUSED,
             "sole_founder_wall_strict": SOLE_FOUNDER_WALL_STRICT,
             "status": "not_run",
         }
-    return {
+        if hw_receipt is not None:
+            payload["hardware_verification"] = hw_receipt.to_dict()
+        return payload
+    payload = {
         "enabled": True,
         "stage_b_paused": result.stage_b_paused,
         "sole_founder_wall_strict": SOLE_FOUNDER_WALL_STRICT,
@@ -321,6 +333,9 @@ def build_studio_e2e_summary_hook(result: StudioE2EResult | None = None) -> dict
         "step_count": result.step_count,
         "rejected_shortcuts": list(result.rejected_shortcuts),
     }
+    if hw_receipt is not None:
+        payload["hardware_verification"] = hw_receipt.to_dict()
+    return payload
 
 
 __all__ = [

@@ -13,6 +13,9 @@ from fractalpus.ghost_hands.focus_bridge_parity_verifier import (
     verify_focus_bridge_parity,
     verify_focus_bridge_parity_batch,
 )
+from fractalpus.ghost_hands.native_focus_guard_bridge import (
+    verify_focus_guard_parity,
+)
 
 
 def _clean_allow_payload(**overrides: Any) -> dict[str, Any]:
@@ -180,3 +183,48 @@ def test_batch_verification_report_and_json_serializability() -> None:
     serialized = json.loads(json.dumps(report.to_dict()))
     assert serialized["total_checked"] == 3
     assert len(serialized["verdicts"]) == 3
+
+
+def test_live_bridge_entrypoint_verify_focus_guard_parity() -> None:
+    """Invoke ``native_focus_guard_bridge.verify_focus_guard_parity`` end-to-end."""
+
+    def _native_ok(inp: dict[str, Any], **_: Any) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "backend": "native_blood_s0",
+            "decision": "allow",
+            "reason_code": "CLEAR",
+            "allow": True,
+            "reason_codes": ["CLEAR"],
+        }
+
+    ok_verdict = verify_focus_guard_parity(
+        _clean_allow_payload(),
+        expected_focus_hwnd=100,
+        expected_target_hwnd=200,
+        expected_desktop_id="agent-desk-1",
+        native_evaluator=_native_ok,
+    )
+    assert isinstance(ok_verdict, FocusBridgeParityVerdict)
+    assert ok_verdict.status == "ok"
+    assert ok_verdict.allow is True
+    assert ok_verdict.parity_ok is True
+    assert ok_verdict.focus_theft_detected is False
+    assert ok_verdict.backend == "native_blood_s0"
+    assert ok_verdict.reasons == ("CLEAR",)
+    assert _is_valid_utc_iso(ok_verdict.checked_at)
+
+    theft_verdict = verify_focus_guard_parity(
+        _clean_allow_payload(foreground_hwnd=200, target_hwnd=200, requires_focus=True),
+    )
+    assert isinstance(theft_verdict, FocusBridgeParityVerdict)
+    assert theft_verdict.status == "fail_closed"
+    assert theft_verdict.allow is False
+    assert theft_verdict.focus_theft_detected is True
+    assert "TARGET_IS_FOREGROUND_HWND" in theft_verdict.reasons
+    assert "block_focus_steal" in theft_verdict.reasons
+
+    serialized = json.loads(json.dumps(theft_verdict.to_dict()))
+    assert serialized["status"] == "fail_closed"
+    assert serialized["allow"] is False
+    assert serialized["focus_theft_detected"] is True

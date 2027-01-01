@@ -657,3 +657,154 @@ pub fn test_wm3_lease_determinism() -> u8 needs { std.sys.Random } {
         if (r1.conflicts[0].witness_path != r2.conflicts[0].witness_path) { return 2u8 }
         0u8
 }
+
+pub fn test_xr1_preemption_reaps_expired_and_grants_monotonic_token() -> u8 {
+    let active: Vec<PreemptActiveLease> = [
+        PreemptActiveLease {
+            holder_cid: "stale-holder"
+            seat_id: "seat-1"
+            priority: 100i64
+            acquired_at_ms: 1000i64
+            ttl_ms: 500i64
+            globs: ["src/core.blood"]
+            fencing_token: .Some(7u64)
+            preemptable: .Some(false)
+        }
+    ]
+    let resp = check_preemption(PreemptRequest {
+        op: .Some("preemption_guard")
+        active_leases: .Some(active)
+        requester: PreemptRequester {
+            requester_cid: "new-holder"
+            seat_id: "seat-1"
+            priority: 1i64
+            now_ms: 1500i64
+            globs: ["src/core.blood"]
+        }
+        case_insensitive: .Some(false)
+    })
+    if (!resp.ok || !resp.granted) { return 1u8 }
+    if (resp.reason != "GRANTED_AFTER_EXPIRY_REAP") { return 2u8 }
+    if (resp.fencing_token != 8u64) { return 3u8 }
+    if (resp.reaped_holders.len() != 1u64 || resp.reaped_holders[0] != "stale-holder") { return 4u8 }
+    if (resp.blocking_holders.len() != 0u64) { return 5u8 }
+    0u8
+}
+
+pub fn test_xr1_preemption_blocks_equal_priority_and_non_preemptable() -> u8 {
+    let active_eq: Vec<PreemptActiveLease> = [
+        PreemptActiveLease {
+            holder_cid: "holder-a"
+            seat_id: "seat-1"
+            priority: 10i64
+            acquired_at_ms: 1000i64
+            ttl_ms: 5000i64
+            globs: ["src/a.blood"]
+            fencing_token: .Some(3u64)
+            preemptable: .Some(true)
+        }
+    ]
+    let r_eq = check_preemption(PreemptRequest {
+        op: .Some("preempt_check")
+        active_leases: .Some(active_eq)
+        requester: PreemptRequester {
+            requester_cid: "holder-b"
+            seat_id: "seat-1"
+            priority: 10i64
+            now_ms: 2000i64
+            globs: ["src/a.blood"]
+        }
+        case_insensitive: .Some(false)
+    })
+    if (!r_eq.ok || r_eq.granted || r_eq.reason != "BLOCKED_CONFLICT") { return 1u8 }
+    if (r_eq.blocking_holders.len() != 1u64 || r_eq.blocking_holders[0] != "holder-a") { return 2u8 }
+    if (r_eq.fencing_token != 3u64) { return 3u8 }
+
+    let active_np: Vec<PreemptActiveLease> = [
+        PreemptActiveLease {
+            holder_cid: "holder-locked"
+            seat_id: "seat-2"
+            priority: 1i64
+            acquired_at_ms: 1000i64
+            ttl_ms: 5000i64
+            globs: ["src/lock.blood"]
+            fencing_token: .Some(9u64)
+            preemptable: .Some(false)
+        }
+    ]
+    let r_np = check_preemption(PreemptRequest {
+        op: .Some("preempt_check")
+        active_leases: .Some(active_np)
+        requester: PreemptRequester {
+            requester_cid: "holder-high"
+            seat_id: "seat-2"
+            priority: 999i64
+            now_ms: 2000i64
+            globs: ["src/lock.blood"]
+        }
+        case_insensitive: .Some(false)
+    })
+    if (!r_np.ok || r_np.granted || r_np.reason != "BLOCKED_CONFLICT") { return 4u8 }
+    if (r_np.blocking_holders.len() != 1u64 || r_np.blocking_holders[0] != "holder-locked") { return 5u8 }
+    0u8
+}
+
+pub fn test_xr1_preemption_grants_strictly_higher_priority() -> u8 {
+    let active: Vec<PreemptActiveLease> = [
+        PreemptActiveLease {
+            holder_cid: "low-holder"
+            seat_id: "seat-1"
+            priority: 5i64
+            acquired_at_ms: 1000i64
+            ttl_ms: 5000i64
+            globs: ["src/shared/"]
+            fencing_token: .Some(11u64)
+            preemptable: .None
+        }
+    ]
+    let resp = check_preemption(PreemptRequest {
+        op: .Some("preemption_guard")
+        active_leases: .Some(active)
+        requester: PreemptRequester {
+            requester_cid: "high-holder"
+            seat_id: "seat-9"
+            priority: 20i64
+            now_ms: 2000i64
+            globs: ["src/shared/item.blood"]
+        }
+        case_insensitive: .Some(false)
+    })
+    if (!resp.ok || !resp.granted || resp.reason != "GRANTED_BY_PREEMPTION") { return 1u8 }
+    if (resp.fencing_token != 12u64) { return 2u8 }
+    if (resp.preempted_holders.len() != 1u64 || resp.preempted_holders[0] != "low-holder") { return 3u8 }
+    0u8
+}
+
+pub fn test_xr1_preemption_rejects_negative_ttl() -> u8 {
+    let active: Vec<PreemptActiveLease> = [
+        PreemptActiveLease {
+            holder_cid: "bad-holder"
+            seat_id: "seat-1"
+            priority: 1i64
+            acquired_at_ms: 1000i64
+            ttl_ms: -1i64
+            globs: ["src/x.blood"]
+            fencing_token: .None
+            preemptable: .None
+        }
+    ]
+    let resp = check_preemption(PreemptRequest {
+        op: .Some("preemption_guard")
+        active_leases: .Some(active)
+        requester: PreemptRequester {
+            requester_cid: "req-1"
+            seat_id: "seat-1"
+            priority: 10i64
+            now_ms: 2000i64
+            globs: ["src/x.blood"]
+        }
+        case_insensitive: .Some(false)
+    })
+    if (resp.ok || resp.granted || resp.reason != "INVALID_LEASE") { return 1u8 }
+    0u8
+}

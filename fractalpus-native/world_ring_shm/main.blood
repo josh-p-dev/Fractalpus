@@ -2,8 +2,6 @@
 /// Zero `std.Unsafe`, zero unaudited crypto, HashDoS-safe `std.SecureMap` on untrusted JSON.
 namespace world_ring_shm
 
-pub mod fanout_cursor;
-
 priv const VERSION_STR: str = "fractalpus-world-ring-shm"
 
 priv fn usage_str() -> str {
@@ -669,6 +667,18 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Random, std.
         write_err("unknown command: ${cmd}")
         2u8
     }
+}
+
+pub fn fanout_cursor_self_test() -> u8 {
+    let r1 = world_ring_shm.fanout_cursor.test_fanout_new_and_register()
+    if r1 != 0u8 { return r1 }
+    let r2 = world_ring_shm.fanout_cursor.test_multi_reader_independent_cursors()
+    if r2 != 0u8 { return r2 }
+    let r3 = world_ring_shm.fanout_cursor.test_wrap_and_lag_detection()
+    if r3 != 0u8 { return r3 }
+    let r4 = world_ring_shm.fanout_cursor.test_deactivate_and_snapshot()
+    if r4 != 0u8 { return r4 }
+    world_ring_shm.fanout_cursor.test_zero_copy_accounting_no_cap()
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio } {

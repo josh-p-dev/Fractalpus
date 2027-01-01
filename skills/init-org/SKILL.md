@@ -1,9 +1,6 @@
 ---
 name: init-org
-description: >-
-  Set up Fractalpus in any repository with a quick repo-grounded 3-question
-  interview and non-interactive initialization for autonomy profiles and
-  per-feature toggles.
+description: Set up Fractalpus in any repository with a quick repo-grounded 3-question. Interview and non-interactive initialization for autonomy profiles and per-feature toggles. (Fractalpus)
 disable-slash-command: true
 ---
 

@@ -1,9 +1,6 @@
 ---
 name: model-gearing
-description: >-
-  Interactively configure Fractalpus model tiers, automatic gear shifting,
-  gear envelopes, and banned-model safety rules with easy 1-tap presets or
-  custom per-tier tuning and reversible dry-run diffs.
+description: Interactively configure Fractalpus model tiers, automatic gear shifting. Gear envelopes, and banned-model safety rules with easy 1-tap presets or custom per-tier tuning and reversible dry-run diffs. (Fractalpus)
 disable-slash-command: true
 ---
 

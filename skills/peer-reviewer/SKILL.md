@@ -1,9 +1,6 @@
 ---
 name: peer-reviewer
-description: >-
-  Run unified cross-harness peer reviews (fractalpus peer-review /
-  scripts/peer_reviewer.py) using claude-code or codex with 1-pass-per-PR
-  caps, automatic small/doc-only diff skips, and graceful degradation.
+description: Run unified cross-harness peer reviews (fractalpus peer-review /. Scripts/peer_reviewer.py) using claude-code or codex with 1-pass-per-PR caps, automatic small/doc-only diff skips, and graceful degradation. (Fractalpus)
 disable-slash-command: true
 ---
 

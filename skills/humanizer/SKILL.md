@@ -1,6 +1,6 @@
 ---
 name: humanizer
-description: Translate dense engineering jargon into plain human language, extensible metaphors (kitchen, pit_crew, organism), and two-host dialogue via Blood-first composable CLI.
+description: Translate dense engineering jargon into plain human language. Extensible metaphors (kitchen, pit_crew, organism), and two-host dialogue via Blood-first composable CLI. (Fractalpus)
 disable-slash-command: true
 ---
 

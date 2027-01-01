@@ -1,6 +1,6 @@
 ---
 name: status
-description: Check overall health, active work, open PRs, blockers, background daemons, and disk or worktree hygiene in one plain-English summary.
+description: Check overall health, active work, open PRs, blockers, background daemons. And disk or worktree hygiene in one plain-English summary. (Fractalpus)
 disable-slash-command: true
 ---
 

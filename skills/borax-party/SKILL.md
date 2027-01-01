@@ -1,8 +1,6 @@
 ---
 name: borax-party
-description: >-
-  Run Fractalpus anti-slop Borax Hunts, Prior-Art Pyramid ascension, fast
-  honest falsification rituals, and Swarm Cup culture in any project.
+description: Run Fractalpus anti-slop Borax Hunts, Prior-Art Pyramid ascension. Fast honest falsification rituals, and Swarm Cup culture in any project. (Fractalpus)
 autonomic_hooks: ["post_wave", "anti_slop_gate", "pre_pr"]
 produces: ["TruthCheckReceiptV1", "TrialBriefV1"]
 consumes: ["UnhollowPlanV1", "MicroMindBlueprintV1"]

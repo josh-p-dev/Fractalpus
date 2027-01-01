@@ -1,6 +1,6 @@
 ---
 name: gh-portal
-description: Composable 3-gear GitHub Issues & Mega-Epics organ (Blood S0 scrubber/validator + Jev 1.16 S1 dedup/atomicity + DeepSeek V4.1-1214 S2 planner).
+description: Composable 3-gear GitHub Issues & Mega-Epics organ (Blood S0 scrubber/validator. + Jev 1.16 S1 dedup/atomicity + DeepSeek V4.1-1214 S2 planner). (Fractalpus)
 disable-slash-command: true
 ---
 

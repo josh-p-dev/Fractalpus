@@ -1,8 +1,6 @@
 ---
 name: setup-keys
-description: >-
-  Configure OpenRouter and Jev API keys securely without echoing secrets to
-  your terminal, shell history, or git.
+description: Configure OpenRouter and Jev API keys securely without echoing secrets to your. Terminal, shell history, or git. (Fractalpus)
 disable-slash-command: true
 ---
 

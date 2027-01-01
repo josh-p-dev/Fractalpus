@@ -1,6 +1,6 @@
 ---
 name: submit-feedback
-description: Verify a reviewed .ops/feedback/ draft is cleanly redacted and, only after explicit verbatim typed consent, submit it publicly to josh-p-dev/Fractalpus.
+description: Verify a reviewed .ops/feedback/ draft is cleanly redacted and. Only after explicit verbatim typed consent, submit it publicly to josh-p-dev/Fractalpus. (Fractalpus)
 disable-slash-command: true
 ---
 

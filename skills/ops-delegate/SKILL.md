@@ -1,6 +1,6 @@
 ---
 name: ops-delegate
-description: Razor-thin coordinator delegation offloading bulk/mechanical ops, board sync, dumps, briefs, and PR prep to chief_of_staff.
+description: Razor-thin coordinator delegation offloading bulk/mechanical ops, board sync. Dumps, briefs, and PR prep to chief_of_staff. (Fractalpus)
 disable-slash-command: true
 ---
 

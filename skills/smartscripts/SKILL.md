@@ -1,8 +1,6 @@
 ---
 name: smartscripts
-description: >-
-  Record, compile, shadow-verify, inspect, and run fast reusable workflows
-  backed by SmartScripts v2 (smartscript.v2).
+description: Record, compile, shadow-verify, inspect. And run fast reusable workflows backed by SmartScripts v2 (smartscript.v2). (Fractalpus)
 autonomic_hooks: ["post_tool_use", "pattern_graduation", "post_wave", "pattern_miner"]
 triggers: ["smartscripts", "hunt-smartscripts", "compose-now", "auto-composer"]
 cli_verb: "fractalpus smartscripts"

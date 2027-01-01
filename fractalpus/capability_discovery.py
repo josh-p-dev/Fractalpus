@@ -14,7 +14,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +27,37 @@ from pathlib import Path
 from typing import Any, Callable
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+try:
+    from fractalpus.octopus_ledger.capability_index_cache import (
+        CapabilityIndexCache,
+        HeadTextCache,
+        LedgerSummaryCache,
+        MtimeJsonCache,
+        collect_capability_manifest,
+        load_or_build_capability_index,
+    )
+    from fractalpus.octopus_ledger.capability_index_cache import (
+        read_text_with_bom_detection as _read_text_with_bom_detection,
+    )
+except ImportError:
+    _cache_reg_name = "_fractalpus_capability_index_cache"
+    _cache_mod = sys.modules.get(_cache_reg_name)
+    if _cache_mod is None:
+        _cache_path = Path(__file__).resolve().parent / "octopus_ledger" / "capability_index_cache.py"
+        _cache_spec = importlib.util.spec_from_file_location(_cache_reg_name, str(_cache_path))
+        if _cache_spec is None or _cache_spec.loader is None:
+            raise
+        _cache_mod = importlib.util.module_from_spec(_cache_spec)
+        sys.modules[_cache_reg_name] = _cache_mod
+        _cache_spec.loader.exec_module(_cache_mod)
+    CapabilityIndexCache = _cache_mod.CapabilityIndexCache
+    HeadTextCache = _cache_mod.HeadTextCache
+    LedgerSummaryCache = _cache_mod.LedgerSummaryCache
+    MtimeJsonCache = _cache_mod.MtimeJsonCache
+    collect_capability_manifest = _cache_mod.collect_capability_manifest
+    load_or_build_capability_index = _cache_mod.load_or_build_capability_index
+    _read_text_with_bom_detection = _cache_mod.read_text_with_bom_detection
 
 
 def _load_optional_script(module_name: str) -> Any | None:
@@ -172,45 +202,13 @@ _MANAGED_BRIDGE_BODY = """\
 """
 
 
-_JSON_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
-
-
-def _read_text_with_bom_detection(path: Path, *, max_bytes: int | None = None) -> str:
-    """Read a text file with BOM detection (UTF-16 LE/BE, UTF-8 BOM, UTF-8 replace fallback)."""
-    if max_bytes is not None:
-        with path.open("rb") as fh:
-            raw = fh.read(max_bytes)
-    else:
-        raw = path.read_bytes()
-    if raw.startswith(b"\xff\xfe"):
-        return raw[2:].decode("utf-16-le", errors="replace")
-    if raw.startswith(b"\xfe\xff"):
-        return raw[2:].decode("utf-16-be", errors="replace")
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return raw[3:].decode("utf-8", errors="replace")
-    return raw.decode("utf-8", errors="replace")
+_JSON_CACHE = MtimeJsonCache(max_entries=128)
+_CAPABILITY_INDEX_CACHE = CapabilityIndexCache(max_entries=64)
+_SURFACE_CATALOG_CACHE = CapabilityIndexCache(max_entries=32)
 
 
 def _read_json_safe(path: Path) -> dict[str, Any]:
-    try:
-        st = path.stat()
-    except OSError:
-        return {}
-    if not stat.S_ISREG(st.st_mode):
-        return {}
-    cache_key = str(path)
-    cached = _JSON_CACHE.get(cache_key)
-    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return dict(cached[2])
-    try:
-        data = json.loads(_read_text_with_bom_detection(path))
-        result = data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
-    if len(_JSON_CACHE) >= 128:
-        _JSON_CACHE.clear()
-    _JSON_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, result)
-    return dict(result)
+    return _JSON_CACHE.get(path)
 
 
 _PY_SCAN_SKIP_DIRS: frozenset[str] = frozenset({
@@ -1603,7 +1601,7 @@ _NON_LIVE_SOURCES: frozenset[str] = frozenset({
     "stub",
 })
 _LEDGER_TAIL_BYTES = 262_144  # 256 KB tail-bounded read for <50ms lookup
-_LEDGER_CACHE: dict[str, tuple[int, int, dict[str, int]]] = {}
+_LEDGER_CACHE = LedgerSummaryCache(max_entries=32)
 _TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
 _STOPWORDS: frozenset[str] = frozenset(
     {
@@ -1732,77 +1730,45 @@ def normalize_ledger_record(record: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _read_ledger_summary_fast(ledger_path: Path) -> dict[str, int]:
+def _parse_ledger_summary_tail(ledger_path: Path, tail_bytes: int) -> dict[str, int]:
     summary: dict[str, int] = {state: 0 for state in _LEDGER_STATES}
-    try:
-        st = ledger_path.stat()
-    except OSError:
-        return summary
-    if not stat.S_ISREG(st.st_mode):
-        return summary
-
-    cache_key = str(ledger_path)
-    cached = _LEDGER_CACHE.get(cache_key)
-    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return dict(cached[2])
-
-    try:
-        with ledger_path.open("rb") as fh:
-            if st.st_size > _LEDGER_TAIL_BYTES:
-                fh.seek(st.st_size - _LEDGER_TAIL_BYTES)
-                fh.readline()  # discard partial first line
-            raw_bytes = fh.read()
-        for line in raw_bytes.decode("utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(rec, dict):
-                continue
-            norm = normalize_ledger_record(rec)
-            state = norm.get("state") or norm.get("stage") or norm.get("status")
-            if isinstance(state, str) and state in summary:
-                summary[state] += 1
-    except OSError:
-        return summary
-
-    if len(_LEDGER_CACHE) >= 32:
-        _LEDGER_CACHE.clear()
-    _LEDGER_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, dict(summary))
+    file_size = ledger_path.stat().st_size
+    with ledger_path.open("rb") as fh:
+        if file_size > tail_bytes:
+            fh.seek(file_size - tail_bytes)
+            fh.readline()  # discard partial first line
+        raw_bytes = fh.read()
+    for line in raw_bytes.decode("utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        norm = normalize_ledger_record(rec)
+        state = norm.get("state") or norm.get("stage") or norm.get("status")
+        if isinstance(state, str) and state in summary:
+            summary[state] += 1
     return summary
 
 
-_HEAD_TEXT_CACHE: dict[str, tuple[int, int, int, str]] = {}
+def _read_ledger_summary_fast(ledger_path: Path) -> dict[str, int]:
+    return _LEDGER_CACHE.get(
+        ledger_path,
+        parse_fn=_parse_ledger_summary_tail,
+        states=_LEDGER_STATES,
+        tail_bytes=_LEDGER_TAIL_BYTES,
+    )
+
+
+_HEAD_TEXT_CACHE = HeadTextCache(max_entries=256)
 
 
 def _read_head_text(path: Path, max_bytes: int = 512) -> str:
-    try:
-        st = path.stat()
-    except OSError:
-        return ""
-    if not stat.S_ISREG(st.st_mode):
-        return ""
-    key = str(path)
-    cached = _HEAD_TEXT_CACHE.get(key)
-    if (
-        cached is not None
-        and cached[0] == st.st_mtime_ns
-        and cached[1] == st.st_size
-        and cached[2] == max_bytes
-    ):
-        return cached[3]
-    try:
-        with path.open("rb") as fh:
-            text = fh.read(max_bytes).decode("utf-8", errors="ignore")
-    except OSError:
-        return ""
-    if len(_HEAD_TEXT_CACHE) >= 256:
-        _HEAD_TEXT_CACHE.clear()
-    _HEAD_TEXT_CACHE[key] = (st.st_mtime_ns, st.st_size, max_bytes, text)
-    return text
+    return _HEAD_TEXT_CACHE.get(path, max_bytes=max_bytes)
 
 
 def _score_capability(
@@ -1936,7 +1902,7 @@ def record_capability_event(
     with ledger_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, sort_keys=True) + "\n")
 
-    _LEDGER_CACHE.pop(str(ledger_path), None)
+    _LEDGER_CACHE.invalidate(str(ledger_path))
     return {**record, "emitted": True, "duplicate": False}
 
 
@@ -1987,6 +1953,84 @@ def _is_ops_gitignored(repo_root: Path) -> bool:
     return False
 
 
+def _action_index_cache_key(
+    root: Path,
+    task_context: str | dict[str, Any] | None,
+    max_hints: int,
+    *,
+    is_sync_docs: bool,
+) -> str:
+    if isinstance(task_context, dict):
+        ctx_key = json.dumps(task_context, sort_keys=True, default=str, separators=(",", ":"))
+    elif task_context is None:
+        ctx_key = ""
+    else:
+        ctx_key = str(task_context)
+    return json.dumps(
+        (
+            root.as_posix(),
+            ctx_key,
+            int(max_hints),
+            bool(is_sync_docs),
+            os.environ.get("FRACTALPUS_CONFIG", ""),
+            os.environ.get("FRACTALPUS_USER_CONFIG", ""),
+            os.environ.get("GIT_DIR", ""),
+        ),
+        separators=(",", ":"),
+    )
+
+
+def _action_index_manifest(
+    root: Path,
+    *,
+    local_ops_dir: Path,
+    primary_ops_dir: Path | None,
+    smartscripts_dir: Path,
+    ledger_path: Path,
+    receipts_path: Path,
+    resolved_cfg_path: Path,
+    ops_roles_dir: Path,
+    skip_untracked_ops_smartscripts: bool,
+    has_task_context: bool,
+) -> dict[str, Any]:
+    files: list[Path] = [
+        root / "fractalpus.config.json",
+        resolved_cfg_path,
+        local_ops_dir / "fractalpus.json",
+        ledger_path,
+        receipts_path,
+    ]
+    if primary_ops_dir is not None and primary_ops_dir != local_ops_dir:
+        files.append(primary_ops_dir / "fractalpus.json")
+    for ops_dir in (local_ops_dir, primary_ops_dir):
+        if ops_dir is not None:
+            files.append(ops_dir / "fractalpus.local.json")
+            files.append(ops_dir / "ORG_CONFIG.json")
+
+    nested_ss: tuple[Path, ...] = () if skip_untracked_ops_smartscripts else (smartscripts_dir,)
+    nested_skills: tuple[Path, ...] = (root / ".agents" / "skills",) if has_task_context else ()
+    dirs: tuple[Path, ...] = (
+        (
+            root / "pcp" / "roles",
+            ops_roles_dir,
+            root / "fractalpus" / "commands",
+            root / "fractalpus-native",
+            root / "compiler",
+            root / "blood",
+            local_ops_dir / "blood",
+        )
+        if has_task_context
+        else ()
+    )
+    return collect_capability_manifest(
+        files=files,
+        dirs=dirs,
+        nested_skill_dirs=nested_skills,
+        nested_smartscript_dirs=nested_ss,
+        read_bytes_for_hash=False,
+    )
+
+
 def build_action_time_capability_index(
     repo_root: Path | str,
     task_context: str | dict[str, Any] | None = None,
@@ -2007,8 +2051,6 @@ def build_action_time_capability_index(
     local_ops_dir = root / ".ops"
     primary_root = _resolve_primary_repo_root_safe(root)
     primary_ops_dir = (primary_root / ".ops") if primary_root is not None else None
-
-    # 1. Scan .ops/smartscripts/ (worktree-local overrides primary)
     is_worktree_env = primary_root is not None or bool(os.environ.get("GIT_DIR")) or (root / ".git").is_file()
 
     def _ops_dir_for(filename: str) -> Path:
@@ -2016,16 +2058,83 @@ def build_action_time_capability_index(
             return local_ops_dir
         return _resolve_ops_dir(root, filename=filename)
 
+    smartscripts_dir = _ops_dir_for("smartscripts") / "smartscripts"
+    is_sync_docs = _is_called_from_sync_living_docs()
+    skip_untracked_ops_smartscripts = is_sync_docs and (
+        _is_ops_gitignored(root)
+        or (primary_ops_dir is not None and smartscripts_dir.parent == primary_ops_dir)
+    )
+    resolved_cfg_path = _ops_dir_for("fractalpus.json") / "fractalpus.json"
+    ledger_path = _ops_dir_for("capability_ledger.jsonl") / "capability_ledger.jsonl"
+    receipts_path = smartscripts_dir / "exec_receipts.jsonl"
+    ops_roles_dir = _ops_dir_for("roles") / "roles"
+    ctx_tokens_probe, _ = _extract_context_tokens(task_context)
+
+    cache_key = _action_index_cache_key(
+        root, task_context, max_hints, is_sync_docs=is_sync_docs
+    )
+
+    def _manifest_fn() -> dict[str, Any]:
+        return _action_index_manifest(
+            root,
+            local_ops_dir=local_ops_dir,
+            primary_ops_dir=primary_ops_dir,
+            smartscripts_dir=smartscripts_dir,
+            ledger_path=ledger_path,
+            receipts_path=receipts_path,
+            resolved_cfg_path=resolved_cfg_path,
+            ops_roles_dir=ops_roles_dir,
+            skip_untracked_ops_smartscripts=skip_untracked_ops_smartscripts,
+            has_task_context=bool(ctx_tokens_probe),
+        )
+
+    def _build_fn() -> dict[str, Any]:
+        return _build_action_time_capability_index_uncached(
+            root=root,
+            local_ops_dir=local_ops_dir,
+            primary_ops_dir=primary_ops_dir,
+            smartscripts_dir=smartscripts_dir,
+            skip_untracked_ops_smartscripts=skip_untracked_ops_smartscripts,
+            resolved_cfg_path=resolved_cfg_path,
+            ledger_path=ledger_path,
+            receipts_path=receipts_path,
+            ops_roles_dir=ops_roles_dir,
+            task_context=task_context,
+            max_hints=max_hints,
+            budget_ms=budget_ms,
+            t0=t0,
+        )
+
+    result = load_or_build_capability_index(
+        cache_key,
+        manifest_fn=_manifest_fn,
+        build_fn=_build_fn,
+        cache=_CAPABILITY_INDEX_CACHE,
+        persist=False,
+    )
+    result["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    return result
+
+
+def _build_action_time_capability_index_uncached(
+    *,
+    root: Path,
+    local_ops_dir: Path,
+    primary_ops_dir: Path | None,
+    smartscripts_dir: Path,
+    skip_untracked_ops_smartscripts: bool,
+    resolved_cfg_path: Path,
+    ledger_path: Path,
+    receipts_path: Path,
+    ops_roles_dir: Path,
+    task_context: str | dict[str, Any] | None,
+    max_hints: int,
+    budget_ms: float,
+    t0: float,
+) -> dict[str, Any]:
+    # 1. Scan .ops/smartscripts/ (worktree-local overrides primary)
     smartscripts: list[dict[str, Any]] = []
     smartscripts_meta: dict[str, str] = {}
-    smartscripts_dir = _ops_dir_for("smartscripts") / "smartscripts"
-    skip_untracked_ops_smartscripts = (
-        _is_called_from_sync_living_docs()
-        and (
-            _is_ops_gitignored(root)
-            or (primary_ops_dir is not None and smartscripts_dir.parent == primary_ops_dir)
-        )
-    )
     if not skip_untracked_ops_smartscripts and smartscripts_dir.is_dir():
         for entry in sorted(smartscripts_dir.iterdir(), key=lambda p: p.name):
             if entry.name == "capability_index.json":
@@ -2120,7 +2229,6 @@ def build_action_time_capability_index(
     cfg_paths: list[Path] = [root / "fractalpus.config.json"]
     if primary_ops_dir is not None and primary_ops_dir != local_ops_dir:
         cfg_paths.append(primary_ops_dir / "fractalpus.json")
-    resolved_cfg_path = _ops_dir_for("fractalpus.json") / "fractalpus.json"
     if resolved_cfg_path not in cfg_paths:
         cfg_paths.append(resolved_cfg_path)
     local_cfg_path = local_ops_dir / "fractalpus.json"
@@ -2142,9 +2250,6 @@ def build_action_time_capability_index(
                 capabilities[str(k)] = v
 
     # 3. Summarize .ops/capability_ledger.jsonl (via ledger_bridge, fail-soft to fast tail summary)
-    ledger_ops_dir = _ops_dir_for("capability_ledger.jsonl")
-    ledger_path = ledger_ops_dir / "capability_ledger.jsonl"
-    receipts_path = smartscripts_dir / "exec_receipts.jsonl"
     savings_summary: dict[str, Any] = {
         "tokens_saved": 0,
         "ms_saved": 0.0,
@@ -2283,7 +2388,6 @@ def build_action_time_capability_index(
                     candidates.append(
                         _score_capability(entry.name, "skill", "available", head, ctx_tokens, ctx_blob)
                     )
-        ops_roles_dir = _ops_dir_for("roles") / "roles"
         for roles_dir in (root / "pcp" / "roles", ops_roles_dir):
             if roles_dir.is_dir():
                 for entry in roles_dir.iterdir():
@@ -3068,31 +3172,70 @@ def build_surface_catalog(
     """Build a JSON-serializable catalog dynamically discovering Fractalpus surfaces."""
     root = Path(repo_root).expanduser().resolve()
     p_root = Path(plugin_root).expanduser().resolve() if plugin_root is not None else _resolve_default_plugin_root()
-
-    skills = _discover_skills(root, p_root)
-    smartscripts = _discover_smartscripts(root, p_root)
-    prompt_presets = _discover_prompt_presets(root, user_prompts_dir=user_prompts_dir)
-    cli_commands = _discover_cli_commands(p_root)
-    repo_signals = _detect_repo_signals(root)
-    ledger = _summarize_capability_ledger(root)
-    repo_context: dict[str, Any] = dict(repo_signals)
-    repo_context["capability_ledger"] = ledger
-    recommended_untapped = _build_recommended_untapped(
-        repo_context,
-        skills=skills,
-        prompt_presets=prompt_presets,
-        ledger=ledger,
+    u_prompts = (
+        Path(user_prompts_dir).expanduser().resolve()
+        if user_prompts_dir is not None
+        else (Path.home() / ".config" / "fractalpus" / "prompts")
+    )
+    ops_dir = _resolve_ops_dir(root)
+    cache_key = json.dumps(
+        (root.as_posix(), p_root.as_posix(), u_prompts.as_posix()),
+        separators=(",", ":"),
     )
 
-    return {
-        "schema": "FractalpusSurfaceCatalog.v1",
-        "skills": skills,
-        "smartscripts": smartscripts,
-        "prompt_presets": prompt_presets,
-        "cli_commands": cli_commands,
-        "repo_context": repo_context,
-        "recommended_untapped": recommended_untapped,
-    }
+    def _manifest_fn() -> dict[str, Any]:
+        return collect_capability_manifest(
+            files=(
+                root / "AGENTS.md",
+                ops_dir / "fractalpus.json",
+                ops_dir / "capability_ledger.json",
+                ops_dir / "capability_ledger.jsonl",
+                ops_dir / "graveyard.jsonl",
+                ops_dir / "routing_ledger.jsonl",
+            ),
+            dirs=(
+                ops_dir / "prompts",
+                u_prompts,
+                p_root / "fractalpus" / "commands",
+                root / ".github" / "workflows",
+            ),
+            nested_skill_dirs=(p_root / "skills", root / "skills"),
+            nested_smartscript_dirs=(ops_dir / "smartscripts", p_root / "smartscripts"),
+            read_bytes_for_hash=False,
+        )
+
+    def _build_fn() -> dict[str, Any]:
+        skills = _discover_skills(root, p_root)
+        smartscripts = _discover_smartscripts(root, p_root)
+        prompt_presets = _discover_prompt_presets(root, user_prompts_dir=user_prompts_dir)
+        cli_commands = _discover_cli_commands(p_root)
+        repo_signals = _detect_repo_signals(root)
+        ledger = _summarize_capability_ledger(root)
+        repo_context: dict[str, Any] = dict(repo_signals)
+        repo_context["capability_ledger"] = ledger
+        recommended_untapped = _build_recommended_untapped(
+            repo_context,
+            skills=skills,
+            prompt_presets=prompt_presets,
+            ledger=ledger,
+        )
+        return {
+            "schema": "FractalpusSurfaceCatalog.v1",
+            "skills": skills,
+            "smartscripts": smartscripts,
+            "prompt_presets": prompt_presets,
+            "cli_commands": cli_commands,
+            "repo_context": repo_context,
+            "recommended_untapped": recommended_untapped,
+        }
+
+    return load_or_build_capability_index(
+        cache_key,
+        manifest_fn=_manifest_fn,
+        build_fn=_build_fn,
+        cache=_SURFACE_CATALOG_CACHE,
+        persist=False,
+    )
 
 
 def estimate_tokens(text: str) -> int:

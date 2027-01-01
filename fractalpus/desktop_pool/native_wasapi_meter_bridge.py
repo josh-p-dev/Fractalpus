@@ -59,6 +59,8 @@ def find_wasapi_meter_binary(explicit_path: str | Path | None = None) -> Path | 
 
 def _is_valid_peak(value: Any) -> tuple[bool, float]:
     """Validate that a peak amplitude sample is finite and within ``[0.0, 1.0]``."""
+    if isinstance(value, bool) or value is None:
+        return False, 0.0
     try:
         peak = float(value)
     except (TypeError, ValueError):

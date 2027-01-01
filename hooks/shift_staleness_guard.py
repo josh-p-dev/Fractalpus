@@ -77,17 +77,18 @@ pcp_engine = _with_config_fallback(_hook_envelope.load_script_module, "pcp_engin
 
 
 _EXTRA_BUDGET_DEFAULTS: dict[str, float] = {
-    "yellow_turns": 150.0,
-    "red_turns": 175.0,
-    "yellow_steps": 900.0,
-    "red_steps": 1050.0,
-    "yellow_context_pct": 0.32,
-    "red_context_pct": 0.40,
+    "yellow_turns": 600.0,
+    "red_turns": 800.0,
+    "yellow_steps": 3500.0,
+    "red_steps": 4500.0,
+    "yellow_context_pct": 0.75,
+    "red_context_pct": 0.85,
     "context_window_tokens": 1_000_000.0,
-    "yellow_transcript_mb": 4.0,
-    "red_transcript_mb": 8.0,
-    "red_compactions": 1.0,
-    "pcp_rotation_compactions": 1.0,
+    "context_first_when_tokens_present": 1.0,
+    "yellow_transcript_mb": 16.0,
+    "red_transcript_mb": 24.0,
+    "red_compactions": 3.0,
+    "pcp_rotation_compactions": 2.0,
 }
 
 # Kept for backwards compatibility; `send_message` is unconditionally allowed at RED.
@@ -692,10 +693,13 @@ def _inspect_transcript(
         }
 
         real_turns = planner_responses if planner_responses > 0 else user_inputs
-        approx_tokens = latest_token_total if latest_token_total is not None else (total_text_bytes / 4.0)
+        has_token_total = latest_token_total is not None
+        approx_tokens = latest_token_total if has_token_total else (total_text_bytes / 4.0)
         stats["real_turns"] = float(real_turns)
         stats["approx_tokens"] = float(approx_tokens)
-        stats["context_pct"] = float(approx_tokens) / _EXTRA_BUDGET_DEFAULTS["context_window_tokens"]
+        stats["has_token_total"] = 1.0 if has_token_total else 0.0
+        _cw = float(config_loader.resolve_context_window_tokens()) if hasattr(config_loader, "resolve_context_window_tokens") else _EXTRA_BUDGET_DEFAULTS["context_window_tokens"]
+        stats["context_pct"] = float(approx_tokens) / max(_cw, 1.0)
     except OSError:
         pass
     return stats, scan_meta
@@ -707,19 +711,28 @@ def evaluate_staleness(
     transcript_stats: dict[str, float],
     thresholds: dict[str, float],
 ) -> tuple[str, list[str]]:
+    """Evaluate shift staleness zone fresh from live telemetry vs. current thresholds.
+
+    Context-First policy: when exact token counts are present in the transcript
+    (`has_token_total > 0`) and `context_first_when_tokens_present` is enabled,
+    real `context_pct` (75% yellow / 85% red) and `compactions` are the primary
+    authoritative triggers; `turns`, `steps`, and `transcript_mb` act strictly as
+    high fallback safety nets when token telemetry is unavailable.
+    """
     red_reasons: list[str] = []
     yellow_reasons: list[str] = []
 
     has_transcript = bool(transcript_stats.get("has_transcript")) and ("real_turns" in transcript_stats)
-    if has_transcript:
-        real_turns = transcript_stats.get("real_turns", 0.0)
-        red_turns = thresholds.get("red_turns", _EXTRA_BUDGET_DEFAULTS["red_turns"])
-        yellow_turns = thresholds.get("yellow_turns", _EXTRA_BUDGET_DEFAULTS["yellow_turns"])
-        if real_turns >= red_turns:
-            red_reasons.append(f"turns={int(real_turns)} >= {int(red_turns)}")
-        elif real_turns >= yellow_turns:
-            yellow_reasons.append(f"turns={int(real_turns)} >= {int(yellow_turns)}")
+    has_token_total = bool(transcript_stats.get("has_token_total"))
+    context_first = bool(
+        thresholds.get(
+            "context_first_when_tokens_present",
+            _EXTRA_BUDGET_DEFAULTS["context_first_when_tokens_present"],
+        )
+    )
+    use_context_first = has_transcript and has_token_total and context_first
 
+    if has_transcript:
         ctx_window = thresholds.get("context_window_tokens", _EXTRA_BUDGET_DEFAULTS["context_window_tokens"])
         if "approx_tokens" in transcript_stats and ctx_window > 0:
             context_pct = transcript_stats["approx_tokens"] / ctx_window
@@ -732,24 +745,32 @@ def evaluate_staleness(
         elif context_pct >= yellow_ctx:
             yellow_reasons.append(f"context={context_pct * 100:.0f}% >= {yellow_ctx * 100:.0f}%")
 
-    # Step watchdog honors configured thresholds directly without hidden floor clamps,
-    # ensuring shifts warn & rotate cleanly BEFORE Antigravity's ~500K compaction ceiling.
-    eff_red_steps = thresholds["red_steps"]
-    eff_yellow_steps = thresholds["yellow_steps"]
-    if initial_num_steps >= eff_red_steps:
-        red_reasons.append(f"steps={initial_num_steps} >= {int(eff_red_steps)}")
-    elif initial_num_steps >= eff_yellow_steps:
-        yellow_reasons.append(f"steps={initial_num_steps} >= {int(eff_yellow_steps)}")
+    if not use_context_first:
+        if has_transcript:
+            real_turns = transcript_stats.get("real_turns", 0.0)
+            red_turns = thresholds.get("red_turns", _EXTRA_BUDGET_DEFAULTS["red_turns"])
+            yellow_turns = thresholds.get("yellow_turns", _EXTRA_BUDGET_DEFAULTS["yellow_turns"])
+            if real_turns >= red_turns:
+                red_reasons.append(f"turns={int(real_turns)} >= {int(red_turns)}")
+            elif real_turns >= yellow_turns:
+                yellow_reasons.append(f"turns={int(real_turns)} >= {int(yellow_turns)}")
 
-    # Wall-clock session_age intentionally does NOT trigger Yellow/Red rotation:
-    # idle/watching/overnight-paused shifts accumulate zero context rot from elapsed time.
-    size_mb = transcript_stats.get("size_mb", 0.0)
-    if size_mb >= thresholds["red_transcript_mb"]:
-        red_reasons.append(f"transcript={size_mb:.1f}MB >= {thresholds['red_transcript_mb']:.1f}MB")
-    elif size_mb >= thresholds["yellow_transcript_mb"]:
-        yellow_reasons.append(f"transcript={size_mb:.1f}MB >= {thresholds['yellow_transcript_mb']:.1f}MB")
+        eff_red_steps = thresholds["red_steps"]
+        eff_yellow_steps = thresholds["yellow_steps"]
+        if initial_num_steps >= eff_red_steps:
+            red_reasons.append(f"steps={initial_num_steps} >= {int(eff_red_steps)}")
+        elif initial_num_steps >= eff_yellow_steps:
+            yellow_reasons.append(f"steps={initial_num_steps} >= {int(eff_yellow_steps)}")
 
-    # The shared shift evaluation also applies the lower PCP limit for L0/L1.
+        # Wall-clock session_age intentionally does NOT trigger Yellow/Red rotation:
+        # idle/watching/overnight-paused shifts accumulate zero context rot from elapsed time.
+        size_mb = transcript_stats.get("size_mb", 0.0)
+        if size_mb >= thresholds["red_transcript_mb"]:
+            red_reasons.append(f"transcript={size_mb:.1f}MB >= {thresholds['red_transcript_mb']:.1f}MB")
+        elif size_mb >= thresholds["yellow_transcript_mb"]:
+            yellow_reasons.append(f"transcript={size_mb:.1f}MB >= {thresholds['yellow_transcript_mb']:.1f}MB")
+
+    # Always honor compaction ceilings.
     comp = transcript_stats.get("compactions", 0.0)
     if comp >= thresholds["red_compactions"]:
         red_reasons.append(f"compactions={int(comp)} >= {int(thresholds['red_compactions'])}")

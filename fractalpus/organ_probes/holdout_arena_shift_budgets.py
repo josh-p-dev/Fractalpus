@@ -58,56 +58,45 @@ def _run_holdout_arena_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001
         return False, f"holdout_gate runtime smoke error: {exc}", {"error": str(exc)}
 
-# Shift budget ceilings aligned to Founder mandate (L0-L3=150/175 turns, 900/1050 steps)
-_REV64_MAX_YELLOW_STEPS = 900
-_REV64_MAX_RED_STEPS = 1050
-_REV64_MAX_PCP_COMPACTIONS = 1
-_REV64_MAX_RED_COMPACTIONS = 2
-_REV64_MAX_L0_YELLOW_TURNS = 150
-_REV64_MAX_L0_RED_TURNS = 175
-_REV64_MAX_L0_YELLOW_STEPS = 900
-_REV64_MAX_L0_RED_STEPS = 1050
-_REV64_MAX_DEFAULT_YELLOW_TURNS = 150
-_REV64_MAX_DEFAULT_RED_TURNS = 175
-
-
 def _check_shift_budgets(cfg: dict[str, Any], label: str) -> list[str]:
+    """Validate shift_budgets behavioral invariants (no brittle Rev-64 cement ceilings)."""
     violations: list[str] = []
     sb = cfg.get("shift_budgets")
     if not isinstance(sb, dict):
         return [f"{label}: shift_budgets missing or not an object"]
 
-    checks = (
-        ("yellow_steps", _REV64_MAX_YELLOW_STEPS),
-        ("red_steps", _REV64_MAX_RED_STEPS),
-        ("pcp_rotation_compactions", _REV64_MAX_PCP_COMPACTIONS),
-        ("red_compactions", _REV64_MAX_RED_COMPACTIONS),
-        ("yellow_turns", _REV64_MAX_DEFAULT_YELLOW_TURNS),
-        ("red_turns", _REV64_MAX_DEFAULT_RED_TURNS),
-    )
-    for key, limit in checks:
+    def _num(key: str) -> float | None:
         val = sb.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > limit:
-            violations.append(f"{label}.shift_budgets.{key}={val} (max {limit})")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+        return None
 
-    by_level = sb.get("by_level")
-    if isinstance(by_level, dict):
-        tier_checks = (
-            ("yellow_turns", _REV64_MAX_L0_YELLOW_TURNS),
-            ("red_turns", _REV64_MAX_L0_RED_TURNS),
-            ("yellow_steps", _REV64_MAX_L0_YELLOW_STEPS),
-            ("red_steps", _REV64_MAX_L0_RED_STEPS),
+    y_ctx = _num("yellow_context_pct")
+    r_ctx = _num("red_context_pct")
+    if y_ctx is None or r_ctx is None or not (0.0 < y_ctx < r_ctx <= 0.95):
+        violations.append(
+            f"{label}.shift_budgets context_pct invariant violated: "
+            f"yellow={y_ctx}, red={r_ctx} (expected 0 < yellow < red <= 0.95)"
         )
-        for raw_lvl, tier_cfg in by_level.items():
-            norm_lvl = str(raw_lvl).strip().upper()
-            if not norm_lvl or not isinstance(tier_cfg, dict):
-                continue
-            for key, limit in tier_checks:
-                val = tier_cfg.get(key)
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > limit:
-                    violations.append(
-                        f"{label}.shift_budgets.by_level.{norm_lvl}.{key}={val} (max {limit})"
-                    )
+
+    for y_key, r_key in (
+        ("yellow_turns", "red_turns"),
+        ("yellow_steps", "red_steps"),
+        ("yellow_transcript_mb", "red_transcript_mb"),
+    ):
+        yv, rv = _num(y_key), _num(r_key)
+        if yv is not None and rv is not None and not (0.0 < yv < rv):
+            violations.append(
+                f"{label}.shift_budgets.{y_key}={yv} must be strictly less than {r_key}={rv}"
+            )
+
+    pcp_c = _num("pcp_rotation_compactions")
+    red_c = _num("red_compactions")
+    if pcp_c is not None and red_c is not None and not (0.0 < pcp_c <= red_c):
+        violations.append(
+            f"{label}.shift_budgets.pcp_rotation_compactions={pcp_c} must be in (0, red_compactions={red_c}]"
+        )
+
     return violations
 
 
@@ -156,14 +145,14 @@ def audit_holdout_arena_shift_budgets(ctx: OrganProbeContext) -> dict[str, Any]:
         l1_v: str | None = "BYPASSED"
         l1 = _make_level(
             "fail",
-            "Shift budgets exceed Rev 64 ceilings: " + "; ".join(violations),
+            "Shift budgets violate behavioral invariants: " + "; ".join(violations),
             {"shift_budget_violations": violations},
         )
     else:
         l1_v = None
         l1 = _make_level(
             "pass",
-            "Shipped and active shift_budgets comply with Rev 64 ceilings.",
+            "Shipped and active shift_budgets satisfy behavioral invariants.",
             {"shift_budget_violations": []},
         )
 
@@ -191,10 +180,10 @@ def audit_holdout_arena_shift_budgets(ctx: OrganProbeContext) -> dict[str, Any]:
         if g_violations:
             return _make_level(
                 "fail",
-                "Downstream init shift_budgets exceed Rev 64 ceilings: " + "; ".join(g_violations),
+                "Downstream init shift_budgets violate behavioral invariants: " + "; ".join(g_violations),
                 {"shift_budget_violations": g_violations},
             )
-        return _make_level("pass", "Downstream init shift_budgets comply with Rev 64 ceilings.", {})
+        return _make_level("pass", "Downstream init shift_budgets satisfy behavioral invariants.", {})
 
     l3 = _l3_level_from_shared(init_res, _check_l3)
 

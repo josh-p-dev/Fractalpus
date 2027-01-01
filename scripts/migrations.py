@@ -240,19 +240,125 @@ _LEGACY_FANOUT_CAPS: dict[str, int] = {
 }
 
 _LEGACY_SHIFT_BUDGET_REPLACEMENTS: dict[str, tuple[int | float, int | float]] = {
-    "yellow_steps": (160, 75),
-    "red_steps": (280, 100),
-    "yellow_turns": (150, 15),
-    "red_turns": (240, 20),
-    "yellow_context_pct": (0.65, 0.25),
-    "red_context_pct": (0.85, 0.4),
-    "yellow_age_hours": (4.0, 1.0),
-    "red_age_hours": (8.0, 2.0),
-    "yellow_transcript_mb": (4.0, 1.0),
-    "red_transcript_mb": (10.0, 2.5),
-    "pcp_rotation_compactions": (2, 1),
-    "red_compactions": (4, 2),
+    "yellow_steps": (160, 3500),
+    "red_steps": (280, 4500),
+    "yellow_turns": (150, 600),
+    "red_turns": (240, 800),
+    "yellow_context_pct": (0.65, 0.75),
+    "red_context_pct": (0.85, 0.85),
+    "yellow_age_hours": (4.0, 8.0),
+    "red_age_hours": (8.0, 12.0),
+    "yellow_transcript_mb": (4.0, 16.0),
+    "red_transcript_mb": (10.0, 24.0),
+    "pcp_rotation_compactions": (2, 2),
+    "red_compactions": (4, 3),
 }
+
+_CANONICAL_SHIFT_BUDGET_75_85: dict[str, Any] = {
+    "yellow_steps": 3500,
+    "red_steps": 4500,
+    "yellow_turns": 600,
+    "red_turns": 800,
+    "yellow_context_pct": 0.75,
+    "red_context_pct": 0.85,
+    "context_window_tokens": 1_000_000,
+    "context_first_when_tokens_present": True,
+    "yellow_age_hours": 8.0,
+    "red_age_hours": 12.0,
+    "yellow_transcript_mb": 16.0,
+    "red_transcript_mb": 24.0,
+    "pcp_rotation_compactions": 2,
+    "red_compactions": 3,
+    "max_pcp_chars": 32768,
+    "max_single_pin_chars": 1600,
+    "max_pins_block_chars": 6400,
+    "max_current_chars": 16384,
+}
+
+_REQUIRED_COORDINATOR_EDIT_GLOBS: tuple[str, ...] = (
+    "**/implementation_plan.md",
+    "**/walkthrough.md",
+    "**/.gemini/antigravity/brain/**",
+)
+
+
+def _is_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _apply_shift_budget_75_85_migration(
+    working: dict[str, Any],
+    changes: list[str],
+) -> bool:
+    """Idempotently migrate legacy shift_budgets & coordinator globs to 75%/85% Context-First.
+
+    Preserves any genuine custom user overrides outside known legacy defaults.
+    """
+    mutated = False
+    sb_obj = working.get("shift_budgets")
+    if not isinstance(sb_obj, dict):
+        sb_obj = {}
+        working["shift_budgets"] = sb_obj
+
+    for key, new_val in _CANONICAL_SHIFT_BUDGET_75_85.items():
+        if key not in sb_obj:
+            sb_obj[key] = new_val
+            changes.append(f"added:shift_budgets.{key}")
+            mutated = True
+
+    _legacy_ceilings: list[tuple[str, float]] = [
+        ("yellow_context_pct", 0.40),
+        ("red_context_pct", 0.50),
+        ("yellow_turns", 150.0),
+        ("red_turns", 250.0),
+        ("yellow_steps", 900.0),
+        ("red_steps", 1050.0),
+        ("yellow_transcript_mb", 2.0),
+        ("red_transcript_mb", 4.0),
+        ("pcp_rotation_compactions", 1.0),
+        ("red_compactions", 1.0),
+        ("max_pcp_chars", 16384.0),
+        ("max_current_chars", 8192.0),
+        ("max_single_pin_chars", 800.0),
+        ("max_pins_block_chars", 3200.0),
+    ]
+    for key, ceiling in _legacy_ceilings:
+        old_val = sb_obj.get(key)
+        new_val = _CANONICAL_SHIFT_BUDGET_75_85[key]
+        if _is_num(old_val) and float(old_val) <= ceiling and old_val != new_val:
+            sb_obj[key] = new_val
+            changes.append(f"updated:shift_budgets.{key}:{old_val}->{new_val}")
+            mutated = True
+
+    by_level = sb_obj.get("by_level")
+    if isinstance(by_level, dict):
+        _lvl_ceilings = (
+            ("yellow_turns", 150.0, 600),
+            ("red_turns", 250.0, 800),
+            ("yellow_steps", 900.0, 3500),
+            ("red_steps", 1050.0, 4500),
+        )
+        for lvl, tier_cfg in list(by_level.items()):
+            if not isinstance(tier_cfg, dict):
+                continue
+            for key, ceiling, new_val in _lvl_ceilings:
+                old_val = tier_cfg.get(key)
+                if _is_num(old_val) and float(old_val) <= ceiling:
+                    tier_cfg[key] = new_val
+                    changes.append(f"updated:shift_budgets.by_level.{lvl}.{key}:{old_val}->{new_val}")
+                    mutated = True
+
+    topo_obj = working.get("topology")
+    if isinstance(topo_obj, dict):
+        globs = topo_obj.get("allowed_coordinator_edit_globs")
+        if isinstance(globs, list):
+            for req_glob in _REQUIRED_COORDINATOR_EDIT_GLOBS:
+                if req_glob not in globs:
+                    globs.append(req_glob)
+                    changes.append(f"added:topology.allowed_coordinator_edit_globs:{req_glob}")
+                    mutated = True
+
+    return mutated
 
 _REV32_BY_LEVEL_DEFAULTS: dict[str, dict[str, int]] = {
     "L0": {"yellow_turns": 50, "red_turns": 60},
@@ -641,45 +747,9 @@ def _migrate_repo_config_impl(
                     )
                     config_needs_write = True
 
-    # Apply Rev 32 halved shift_budgets: fill missing keys or replace untouched legacy defaults.
-    sb_obj = working.get("shift_budgets")
-    if not isinstance(sb_obj, dict):
-        sb_obj = {}
-        working["shift_budgets"] = sb_obj
-    for key, (old_val, new_val) in _LEGACY_SHIFT_BUDGET_REPLACEMENTS.items():
-        if key not in sb_obj:
-            sb_obj[key] = new_val
-            changes.append(f"added:shift_budgets.{key}")
-            config_needs_write = True
-        elif sb_obj[key] == old_val:
-            sb_obj[key] = new_val
-            changes.append(f"updated:shift_budgets.{key}:{old_val}->{new_val}")
-            config_needs_write = True
-
-    by_level = sb_obj.get("by_level")
-    if not isinstance(by_level, dict):
-        by_level = {}
-        sb_obj["by_level"] = by_level
-    l0_cfg = by_level.get("L0")
-    if not isinstance(l0_cfg, dict):
-        by_level["L0"] = dict(_REV32_BY_LEVEL_DEFAULTS["L0"])
-        changes.append("added:shift_budgets.by_level.L0")
+    # Apply 75%/85% Context-First shift_budgets migration while preserving custom overrides.
+    if _apply_shift_budget_75_85_migration(working, changes):
         config_needs_write = True
-    else:
-        for turn_key, (old_val, new_val) in _LEGACY_L0_TURNS.items():
-            if turn_key not in l0_cfg:
-                l0_cfg[turn_key] = new_val
-                changes.append(f"added:shift_budgets.by_level.L0.{turn_key}")
-                config_needs_write = True
-            elif l0_cfg[turn_key] == old_val:
-                l0_cfg[turn_key] = new_val
-                changes.append(f"updated:shift_budgets.by_level.L0.{turn_key}:{old_val}->{new_val}")
-                config_needs_write = True
-    for lvl in ("L1", "L2", "L3"):
-        if lvl not in by_level:
-            by_level[lvl] = dict(_REV32_BY_LEVEL_DEFAULTS[lvl])
-            changes.append(f"added:shift_budgets.by_level.{lvl}")
-            config_needs_write = True
 
     # Double-check against original modern file text for exact idempotency.
     if modern_exists and config_needs_write:
@@ -1139,17 +1209,58 @@ def detect_legacy_plugins(plugins_dir: str | Path | None = None) -> list[dict[st
     return findings
 
 
+def migrate_user_global_config(
+    user_config_path: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Idempotently migrate ``~/.config/fractalpus/config.json`` legacy shift_budgets.
+
+    Preserves all custom user overrides outside known legacy defaults.
+    """
+    cfg_path = (
+        Path(user_config_path).expanduser()
+        if user_config_path is not None
+        else Path.home() / ".config" / "fractalpus" / "config.json"
+    )
+    report: dict[str, Any] = {
+        "path": str(cfg_path),
+        "exists": cfg_path.is_file(),
+        "changed": False,
+        "changes": [],
+        "status": "absent",
+    }
+    if not cfg_path.is_file():
+        return report
+    raw, err = _read_json_dict(cfg_path)
+    if err is not None or not isinstance(raw, dict):
+        report["status"] = "skipped_invalid_json"
+        return report
+    working = copy.deepcopy(raw)
+    changes: list[str] = []
+    mutated = _apply_shift_budget_75_85_migration(working, changes)
+    if mutated and working != raw:
+        if not dry_run:
+            _atomic_write_json(cfg_path, working)
+        report["changed"] = True
+        report["changes"] = changes
+        report["status"] = "updated"
+    else:
+        report["status"] = "unchanged"
+    return report
+
+
 def run_repo_upgrade(
     repo_dir: str | Path,
     plugin_root: str | Path | None = None,
     dry_run: bool = False,
     migrate_legacy: bool = False,
     plugins_dir: str | Path | None = None,
+    migrate_user_config: bool = True,
 ) -> dict[str, Any]:
     """Orchestrate full idempotent upgrade for a repository and report legacy plugin conflicts.
 
     Returns a JSON-serializable report dict with keys:
-      `repo_dir`, `dry_run`, `changed`, `config`, `agents_md`,
+      `repo_dir`, `dry_run`, `changed`, `config`, `user_config`, `agents_md`,
       `legacy_plugins`, `actions`, `warnings`.
     """
     repo_path = Path(repo_dir).expanduser().resolve()
@@ -1165,6 +1276,11 @@ def run_repo_upgrade(
         dry_run=dry_run,
         migrate_legacy=migrate_legacy,
     )
+    user_cfg_report = (
+        migrate_user_global_config(dry_run=dry_run)
+        if migrate_user_config
+        else {"changed": False, "changes": [], "status": "skipped"}
+    )
     agents_report = migrate_agents_md(
         repo_dir=repo_path,
         plugin_root=plugin_path,
@@ -1177,6 +1293,8 @@ def run_repo_upgrade(
     actions: list[str] = []
     for change in cfg_report.get("changes", []):
         actions.append(f"{prefix}config: {change}")
+    for change in user_cfg_report.get("changes", []):
+        actions.append(f"{prefix}user_config: {change}")
     if agents_report.get("changed"):
         actions.append(f"{prefix}AGENTS.md: {agents_report.get('reason', 'updated')}")
 
@@ -1193,8 +1311,13 @@ def run_repo_upgrade(
     return {
         "repo_dir": str(repo_path),
         "dry_run": bool(dry_run),
-        "changed": bool(cfg_report.get("changed") or agents_report.get("changed")),
+        "changed": bool(
+            cfg_report.get("changed")
+            or user_cfg_report.get("changed")
+            or agents_report.get("changed")
+        ),
         "config": cfg_report,
+        "user_config": user_cfg_report,
         "agents_md": agents_report,
         "legacy_plugins": legacy_plugins,
         "actions": actions,

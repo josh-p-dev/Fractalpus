@@ -15,11 +15,9 @@ Implements:
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-import fnmatch
 import hashlib
 import json
 import math
@@ -28,7 +26,6 @@ import re
 import sys
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
-import uuid
 import zlib
 
 try:
@@ -1454,7 +1451,7 @@ def validate_wire_message(
 # ---------------------------------------------------------------------------
 # Section 4/5/8: Extracted to strangler_cells.wire_protocol_helpers
 # ---------------------------------------------------------------------------
-from fractalpus.strangler_cells.wire_protocol_helpers import (  # noqa: E402,F401
+from fractalpus.strangler_cells.wire_protocol_helpers import (  # noqa: F401
     CodebookEvolver,
     EventSubscriptionBus,
     EvolutionReport,

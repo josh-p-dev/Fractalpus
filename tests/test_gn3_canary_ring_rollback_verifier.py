@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 from fractalpus.upgrade_cells.canary_ring_controller import (
@@ -43,7 +44,7 @@ def test_clean_full_ring_convergence() -> None:
         "general": "5.22.0",
     }
     assert receipt.rollback_actions == ()
-    assert len(receipt.receipt_sha384) == 96
+    assert len(receipt.receipt_sha384) == hashlib.sha384().digest_size * 2
     assert receipt.verify_integrity() is True
 
 

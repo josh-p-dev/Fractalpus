@@ -203,10 +203,10 @@ pub fn evaluate_backpressure(
             0.5
         }
         let factor = step_down_throttle(prev.throttle_factor, if target < 0.25 { 0.25 } else { target })
-        let next_state = if state_rank(prev.state) > state_rank(.Throttle) {
+        let next_state = if state_rank(prev.state) > state_rank(BackpressureState.Throttle) {
             prev.state
         } else {
-            .Throttle
+            BackpressureState.Throttle
         }
         return RingBackpressureState {
             state: next_state,

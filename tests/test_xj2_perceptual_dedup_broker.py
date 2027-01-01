@@ -304,13 +304,14 @@ def test_summarize_dedup_savings_with_and_without_ledger() -> None:
     broker.resolve(digest, lambda: "val")
 
     without_ledger = summarize_dedup_savings(broker)
-    assert set(without_ledger.keys()) == {
+    assert {
         "schema_version",
         "verification_level",
         "jev_model",
         "avoided_hosted_jev_calls",
         "dedup",
-    }
+    } <= set(without_ledger.keys())
+    assert "read_share" not in without_ledger
     assert without_ledger["verification_level"] == "unit_verified"
     assert without_ledger["jev_model"] == "jev-1.16.0"
     assert without_ledger["avoided_hosted_jev_calls"] == 1

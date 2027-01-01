@@ -3,6 +3,8 @@
 /// Uses HashDoS-safe `std.SecureMap` (via `std.json.decode_secure_map`) for untrusted JSON input.
 namespace wire_mesh
 
+pub mod backpressure_ring;
+
 priv const VERSION_STR: str = "fractalpus-wire-mesh 0.1.0 (blood 0.0.23)"
 
 priv fn usage_str() -> str {

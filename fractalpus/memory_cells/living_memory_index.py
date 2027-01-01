@@ -21,6 +21,11 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json
+from fractalpus.memory_cells.prior_art_graveyard_recall import (
+    DEFAULT_SIMILARITY_THRESHOLD,
+    DeduplicatedRecallPayload,
+    deduplicate_recall_records,
+)
 
 INDEX_SCHEMA_VERSION: str = "el1.living_memory_index.v1"
 DEFAULT_K1: float = 1.5
@@ -598,6 +603,49 @@ class LivingMemoryIndex:
             owned_globs=owned_globs,
             now_utc=now_utc,
         )
+
+    def query_deduplicated(
+        self,
+        query_text: str = "",
+        *,
+        top_k: int = 10,
+        issue_id: str | int | None = None,
+        role_id: str | None = None,
+        strict_role: bool = False,
+        epic_id: str | int | None = None,
+        owned_globs: Sequence[str] = (),
+        now_utc: datetime | float | str | None = None,
+        similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
+    ) -> DeduplicatedRecallPayload:
+        """Query the index and deduplicate near-duplicate prior-art/graveyard hits."""
+        hits = self.query(
+            query_text,
+            top_k=top_k,
+            issue_id=issue_id,
+            role_id=role_id,
+            strict_role=strict_role,
+            epic_id=epic_id,
+            owned_globs=owned_globs,
+            now_utc=now_utc,
+        )
+        records = [
+            {
+                "entry_id": hit.issue_id,
+                "kind": str(hit.metadata.get("kind", "") or ""),
+                "title": hit.title,
+                "summary": hit.snippet,
+                "failure_reason": str(
+                    hit.metadata.get("failure_reason", "")
+                    or hit.metadata.get("failure_mode", "")
+                    or ""
+                ),
+                "signature": str(hit.metadata.get("signature", "") or ""),
+                "updated_at_utc": hit.updated_at_utc,
+                "metadata": dict(hit.metadata),
+            }
+            for hit in hits
+        ]
+        return deduplicate_recall_records(records, similarity_threshold=similarity_threshold)
 
     def to_payload(self) -> dict[str, Any]:
         """Serialize index settings and active documents into a JSON-compatible dict."""

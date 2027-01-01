@@ -367,6 +367,48 @@ class MerkleAuditLedger:
         """Verify an inclusion proof against *event* and *root_hash* (fail-closed)."""
         return verify_inclusion_proof(event, proof, root_hash)
 
+    def audit_consent_receipt(
+        self,
+        receipt: Any,
+        proof: AuditInclusionProof | Mapping[str, Any],
+        *,
+        expected_pack_sha256: str | None = None,
+        expected_sha384: str | None = None,
+        now_utc: datetime | str | None = None,
+    ) -> Any:
+        """Audit a single consent receipt against this ledger's current root hash."""
+        from fractalpus.merkle_provenance.consent_receipt_auditor import (
+            ConsentReceiptAuditor,
+        )
+
+        return ConsentReceiptAuditor().audit_receipt(
+            receipt,
+            proof,
+            self._cached_root,
+            expected_pack_sha256=expected_pack_sha256,
+            expected_sha384=expected_sha384,
+            now_utc=now_utc,
+        )
+
+    def audit_multi_repo_consent_receipts(
+        self,
+        items: Sequence[Any],
+        *,
+        ledger_roots: Mapping[str, str] | None = None,
+        now_utc: datetime | str | None = None,
+    ) -> Any:
+        """Audit consent receipts across one or more repos using this ledger's root."""
+        from fractalpus.merkle_provenance.consent_receipt_auditor import (
+            ConsentReceiptAuditor,
+        )
+
+        return ConsentReceiptAuditor().audit_multi_repo_receipts(
+            items,
+            root_hash=None if ledger_roots is not None else self._cached_root,
+            ledger_roots=ledger_roots,
+            now_utc=now_utc,
+        )
+
     def verify_chain(self) -> bool:
         """Recompute and verify all leaf digests, chain links, and indices."""
         prev_hash = GENESIS_CHAIN_HASH

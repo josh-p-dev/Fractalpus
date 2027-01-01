@@ -123,13 +123,18 @@ def test_north_star_doc_sync_invariants() -> None:
 def test_cli_command_cell_invokes_benchmark(tmp_path: Path, capsys) -> None:
     import argparse
 
-    from fractalpus.commands.bench_kernel_abi_cmd import COMMAND_SPEC
+    import fractalpus.commands as fp_commands
+
+    specs = fp_commands.discover_commands()
+    spec = specs["bench-kernel-abi"]
 
     out_json = tmp_path / "cmd_receipt.json"
     out_md = tmp_path / "cmd_receipt.md"
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command")
-    COMMAND_SPEC.register_parser(subparsers)
+    assert spec.register_parser is not None
+    assert spec.handler is not None
+    spec.register_parser(subparsers)
     args = parser.parse_args(
         [
             "bench-kernel-abi",
@@ -144,7 +149,7 @@ def test_cli_command_cell_invokes_benchmark(tmp_path: Path, capsys) -> None:
             "--print-json",
         ]
     )
-    rc = COMMAND_SPEC.handler(args)
+    rc = spec.handler(args)
     assert rc == 0
     captured = capsys.readouterr()
     stdout_payload = json.loads(captured.out)

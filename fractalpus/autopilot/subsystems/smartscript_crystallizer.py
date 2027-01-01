@@ -38,6 +38,7 @@ from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
     OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
 )
+from fractalpus.fs_atomic import atomic_write_json
 from fractalpus.smartscripts.graduation_pipeline import mine_and_graduate
 from fractalpus.smartscripts.native_wal_motif_miner import mine_wal_motifs
 
@@ -53,6 +54,7 @@ DEFAULT_CURSOR_RELPATH = Path(".ops") / "smartscripts" / "crystallizer_cursor.js
 PENDING_NOTICES_RELPATH = Path(".ops") / "smartscripts" / "pending_pre_invocation_notices.json"
 PENDING_NOTICES_LOCK_NAME = ".pending_pre_invocation_notices.lock"
 PENDING_NOTICES_SCHEMA_VERSION = 1
+PENDING_NOTICES_BYTE_LIMIT = 256 * 1024  # 256 KiB
 _MAX_ACKED_NOTICE_IDS = 512
 _DEFAULT_LOCK_TIMEOUT_SEC = 5.0
 _DEFAULT_STALE_LOCK_SEC = 30.0
@@ -103,30 +105,8 @@ def _sha256_text(text: str) -> str:
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    """Write JSON payload atomically using a sibling temp file + ``os.replace``."""
-    if not path.parent.is_dir():
-        path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=str(path.parent),
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(serialized)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    """Write JSON payload atomically using Windows-safe ``fs_atomic.atomic_write_json``."""
+    atomic_write_json(path, payload, indent=2, sort_keys=True)
 
 
 def _load_repo_config(repo_root: Path) -> dict[str, Any]:
@@ -332,6 +312,9 @@ def _read_file_incremental(
     else:
         committed_offset = end_offset
         data = b"".join(raw_chunks)
+
+    if not truncated_or_rotated:
+        committed_offset = max(saved_offset, committed_offset)
 
     entries: list[dict[str, Any]] = []
     for raw_line in data.splitlines():
@@ -572,6 +555,116 @@ def _load_notices_wal_unlocked(notices_path: Path) -> tuple[list[dict[str, Any]]
     return ([], [])
 
 
+def _notice_serialized_size(payload: Mapping[str, Any]) -> int:
+    """Return UTF-8 byte length matching ``fs_atomic.atomic_write_json`` serialization."""
+    serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    return len(serialized.encode("utf-8"))
+
+
+def _compact_notices_payload(
+    notices: Sequence[Mapping[str, Any]],
+    acked_ids: Sequence[str],
+    *,
+    byte_limit: int = PENDING_NOTICES_BYTE_LIMIT,
+) -> dict[str, Any]:
+    """Deduplicate and FIFO-compact pending notices strictly under ``byte_limit`` bytes."""
+    # Deduplicate notices preserving the NEWEST occurrence by notice_id and semantic key.
+    seen_notice_ids: set[str] = set()
+    seen_semantic: set[tuple[str, str, str, str]] = set()
+    deduped_rev: list[dict[str, Any]] = []
+    for raw_item in reversed(notices):
+        if not isinstance(raw_item, Mapping):
+            continue
+        item = dict(raw_item)
+        raw_nid = item.get("notice_id")
+        nid = raw_nid.strip() if isinstance(raw_nid, str) and raw_nid.strip() else None
+        skill_id = str(item.get("skill_id") or "").strip()
+        slug = str(item.get("slug") or "").strip()
+        sha256 = str(item.get("sha256") or "").strip()
+        sem_key: tuple[str, str, str, str] | None = None
+        if skill_id or slug or sha256:
+            kind = str(item.get("kind") or "").strip()
+            sem_key = (kind, skill_id, slug, sha256)
+
+        if nid is not None and nid in seen_notice_ids:
+            continue
+        if sem_key is not None and sem_key in seen_semantic:
+            continue
+
+        if nid is not None:
+            seen_notice_ids.add(nid)
+        if sem_key is not None:
+            seen_semantic.add(sem_key)
+        deduped_rev.append(item)
+
+    deduped_notices = list(reversed(deduped_rev))
+
+    # Deduplicate acked_ids preserving order and keeping at most the newest _MAX_ACKED_NOTICE_IDS.
+    seen_acked: set[str] = set()
+    deduped_acked_rev: list[str] = []
+    for raw_aid in reversed(acked_ids):
+        if not isinstance(raw_aid, str):
+            continue
+        aid = raw_aid.strip()
+        if not aid or aid in seen_acked:
+            continue
+        seen_acked.add(aid)
+        deduped_acked_rev.append(aid)
+        if len(deduped_acked_rev) >= _MAX_ACKED_NOTICE_IDS:
+            break
+    deduped_acked = list(reversed(deduped_acked_rev))
+
+    def _build(n_list: list[dict[str, Any]], a_list: list[str]) -> dict[str, Any]:
+        return {
+            "schema_version": PENDING_NOTICES_SCHEMA_VERSION,
+            "notices": n_list,
+            "acked_ids": a_list,
+        }
+
+    payload = _build(deduped_notices, deduped_acked)
+    if _notice_serialized_size(payload) < byte_limit:
+        return payload
+
+    # Binary search for the largest newest suffix of notices that fits strictly under byte_limit.
+    total = len(deduped_notices)
+    lo = 0
+    hi = total
+    best_keep = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = _build(deduped_notices[total - mid :], deduped_acked)
+        if _notice_serialized_size(candidate) < byte_limit:
+            best_keep = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    trimmed_notices = deduped_notices[total - best_keep :] if best_keep > 0 else []
+    payload = _build(trimmed_notices, deduped_acked)
+    if _notice_serialized_size(payload) < byte_limit:
+        return payload
+
+    # Still >= byte_limit: trim acked_ids tail via binary search.
+    a_total = len(deduped_acked)
+    lo = 0
+    hi = a_total
+    best_acked = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = _build(trimmed_notices, deduped_acked[a_total - mid :])
+        if _notice_serialized_size(candidate) < byte_limit:
+            best_acked = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    trimmed_acked = deduped_acked[a_total - best_acked :] if best_acked > 0 else []
+    payload = _build(trimmed_notices, trimmed_acked)
+    if _notice_serialized_size(payload) >= byte_limit and trimmed_notices:
+        payload = _build([], trimmed_acked)
+    return payload
+
+
 def append_pending_pre_invocation_notice(
     repo_root: Path,
     notice: Mapping[str, Any],
@@ -617,14 +710,8 @@ def append_pending_pre_invocation_notice(
         if not replaced:
             existing.append(entry)
 
-        _atomic_write_json(
-            notices_path,
-            {
-                "schema_version": PENDING_NOTICES_SCHEMA_VERSION,
-                "notices": existing,
-                "acked_ids": acked_ids[-_MAX_ACKED_NOTICE_IDS:],
-            },
-        )
+        payload = _compact_notices_payload(existing, acked_ids)
+        _atomic_write_json(notices_path, payload)
     return entry
 
 
@@ -650,6 +737,15 @@ def drain_pending_pre_invocation_notices(
     ):
         existing, acked_ids = _load_notices_wal_unlocked(notices_path)
         if not existing:
+            try:
+                if (
+                    notices_path.is_file()
+                    and notices_path.stat().st_size >= PENDING_NOTICES_BYTE_LIMIT
+                ):
+                    payload = _compact_notices_payload([], acked_ids)
+                    _atomic_write_json(notices_path, payload)
+            except OSError:
+                pass
             return []
 
         acked_set = set(acked_ids)
@@ -664,14 +760,8 @@ def drain_pending_pre_invocation_notices(
                 acked_ids.append(nid_clean)
             drained.append(item)
 
-        _atomic_write_json(
-            notices_path,
-            {
-                "schema_version": PENDING_NOTICES_SCHEMA_VERSION,
-                "notices": [],
-                "acked_ids": acked_ids[-_MAX_ACKED_NOTICE_IDS:],
-            },
-        )
+        payload = _compact_notices_payload([], acked_ids)
+        _atomic_write_json(notices_path, payload)
         return drained
 
 
@@ -1151,6 +1241,20 @@ def _process_repo(
     if not dry_run and cursor_advanced:
         save_crystallizer_cursor(cursor_path, cursor_state)
 
+    if not dry_run:
+        notices_path = repo_root / PENDING_NOTICES_RELPATH
+        try:
+            if (
+                notices_path.is_file()
+                and notices_path.stat().st_size >= PENDING_NOTICES_BYTE_LIMIT
+            ):
+                with acquire_pending_notices_lock(notices_path):
+                    existing_n, acked_n = _load_notices_wal_unlocked(notices_path)
+                    payload = _compact_notices_payload(existing_n, acked_n)
+                    _atomic_write_json(notices_path, payload)
+        except (OSError, TimeoutError):
+            pass
+
     return {
         "new_bytes_read": new_bytes_read,
         "cursor_advanced": cursor_advanced,
@@ -1173,6 +1277,8 @@ def run_smartscript_crystallizer_tick(
     dry_run: bool | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded, incremental SmartScript crystallizer autopilot tick."""
+    calls_ssdepot = _is_depot_available()
+    depot_version = _get_depot_version()
     t0 = time.monotonic()
     cfg = config if isinstance(config, Mapping) else {}
     effective_dry_run = bool(dry_run) if dry_run is not None else bool(cfg.get("dry_run", False))
@@ -1195,8 +1301,6 @@ def run_smartscript_crystallizer_tick(
     federation_blocked: list[dict[str, Any]] = []
     proof_certificates: list[dict[str, Any]] = []
     registry_roots: list[str] = []
-    calls_ssdepot = _is_depot_available()
-    depot_version = _get_depot_version()
 
     try:
         for repo in repos:
@@ -1296,6 +1400,7 @@ __all__ = [
     "DEFAULT_TIMEOUT_SEC",
     "DEFAULT_TIME_BUDGET_MS",
     "DEFAULT_WAL_RELPATHS",
+    "PENDING_NOTICES_BYTE_LIMIT",
     "PENDING_NOTICES_LOCK_NAME",
     "PENDING_NOTICES_RELPATH",
     "PENDING_NOTICES_SCHEMA_VERSION",

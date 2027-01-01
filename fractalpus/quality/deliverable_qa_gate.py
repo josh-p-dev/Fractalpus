@@ -1501,3 +1501,19 @@ def evaluate_incumbent_promotion_gate(
         verification_receipt=verification_receipt,
         reason=reason,
     )
+
+
+def evaluate_hardware_action_gate(
+    entries: Sequence[Mapping[str, Any] | str] | Mapping[str, Any] | str | None,
+    *,
+    require_hardware_actions: bool = False,
+) -> Any:
+    """Delegate Canon Law 1 hardware-action verification to ``hardware_action_gate``."""
+    from fractalpus.quality.hardware_action_gate import (
+        evaluate_hardware_action_gate as _evaluate_hardware_action_gate,
+    )
+
+    return _evaluate_hardware_action_gate(
+        entries,
+        require_hardware_actions=require_hardware_actions,
+    )

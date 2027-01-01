@@ -61,6 +61,12 @@ from fractalpus.autopilot.subsystems.constitution_evolve import (
 )
 from fractalpus.autopilot.subsystems.doctrine_capture import run_doctrine_capture_tick
 from fractalpus.autopilot.subsystems.rsi_living import run_rsi_living_tick
+from fractalpus.autopilot.supervisor_reconciler import (
+    DesiredDaemonSpec,
+    SupervisorReconciler,
+    safe_exact_pid_kill,
+    validate_exact_numeric_pid,
+)
 from fractalpus.autopilot.tick_organ_wiring import run_autopilot_tick_wiring
 from fractalpus.autopilot.ticks import run_autopilot_ticks
 from fractalpus.autopilot.ticks.speculative_tick import run_speculative_tick
@@ -1042,6 +1048,11 @@ class AutopilotDaemonSupervisor:
             clock=self._clock,
             pid_alive_fn=self._pid_alive,
         )
+        self._reconciler = SupervisorReconciler(
+            pid_alive_fn=self._pid_alive,
+            identity_fn=self._get_identity_fn(),
+            clock=self._clock,
+        )
         atexit.register(self._terminate_all_in_flight_processes)
 
     def check_and_heal_plugin_hooks(
@@ -1307,6 +1318,24 @@ class AutopilotDaemonSupervisor:
             launcher,
             expected_markers=expected_markers,
         )
+
+    def reconcile_desired_state(
+        self,
+        *,
+        spawn_fn: Callable[[], Any] | None = None,
+        expected_markers: Sequence[str] | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Delegate desired-vs-actual PID reconciliation and stale-lock healing to ``SupervisorReconciler``."""
+        launcher = spawn_fn if spawn_fn is not None else (lambda: self.start(background=True))
+        spec = DesiredDaemonSpec(
+            name="autopilot",
+            pid_path=self.pid_path,
+            expected_repo_dir=self.repo_dir,
+            expected_markers=expected_markers,
+        )
+        action = self._reconciler.reconcile_one(spec, spawn_fn=launcher, now_ts=now_ts)
+        return action.to_dict()
 
     # ------------------------------------------------------------------
     # Dynamic RAM / CPU / 429 Backpressure (ZERO static caps)
@@ -3881,11 +3910,15 @@ __all__ = [
     "WIN32_DETACHED_PROCESS",
     "AutopilotDaemonSupervisor",
     "DaemonTickResult",
+    "DesiredDaemonSpec",
     "PIDLockInfo",
     "SubsystemReceipt",
+    "SupervisorReconciler",
     "discover_autopilot_subsystems",
     "install_daemon_silent_subprocess_guard",
     "is_pid_alive",
     "resolve_preset_subsystems",
+    "safe_exact_pid_kill",
     "uninstall_daemon_silent_subprocess_guard",
+    "validate_exact_numeric_pid",
 ]

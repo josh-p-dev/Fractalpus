@@ -1,4 +1,4 @@
-# Fractalpus Roadmap (`v5.21.40`) — `josh-p-dev/Fractalpus`
+# Fractalpus Roadmap (`v5.21.41`) — `josh-p-dev/Fractalpus`
 
 > Living roadmap synchronized deterministically from repository state via `python -B scripts/sync_living_docs.py --write` (zero network calls in CI).
 
@@ -9,7 +9,7 @@
 | :--- | :--- | :--- | :--- |
 | **`v4.0.0`** | **"FOOM" (Full Octopus Online Moment)** | Shipped | Unified `97`-crate 3-OS `fractalpus-native` static binary with SHA-256 verification and fail-closed Python fallback, Living MCP workspace targeting (`roots/list`), 3-Layer Anti-Brick Shield (`python -I -S -B` hook isolation canary, atomic A/B rollback, watchdog), silent `CREATE_NO_WINDOW` Windows subprocesses, and Real-RSI closed-loop evaluator cure. |
 | **`v5.0.0`** | **"Sovereign Yin-Yang Native-First"** | Shipped | Pragmatic 3-Substrate architecture (Python orchestrator + native Blood hooks/kernel + Rust `crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Per `docs/FOOM_RECEIPT.md`: `<5ms` native hook latency **PENDING / NOT YET MEASURED**; 24-cluster `#368` holdout **PENDING / NOT YET MEASURED** (12-cluster live holdout **FALSIFIED**, `e < 20`). |
-| **`v5.21.40`** | **3-OS Native Ghost Hands & Gen-2 Release Baseline** | **Shipped (Current)** | Active `v5.21.40` baseline (`210` CLI commands, `16` PCP roles, `47` skills, `97` native Blood crates; 3-OS native Ghost Hands; config-driven model tiers in `fractalpus.config.json`, coupling-based 1-hop sniper fast path). |
+| **`v5.21.41`** | **3-OS Native Ghost Hands & Gen-2 Release Baseline** | **Shipped (Current)** | Active `v5.21.41` baseline (`210` CLI commands, `16` PCP roles, `47` skills, `97` native Blood crates; 3-OS native Ghost Hands; config-driven model tiers in `fractalpus.config.json`, coupling-based 1-hop sniper fast path). |
 | **`v6.5.0`** | **Autonomic Self-Driving Loop** | Planned | Closed-loop autonomous wave execution, self-healing CI and merge-train v2, adaptive gear transmission, non-intrusive child milestones, and zero-babysitting shift rotations. |
 | **`v6.6.0`** | **Ghost Hands Unleashed (1,000+ Hz)** | Planned | Ultra-low-latency 3-OS native desktop and browser perception/actuation at 1,000+ Hz, hardware-accelerated capture, multimodal visual/audio QA gates, and hyper-parallel isolated session lanes. |
 | **`v6.7.0`** | **Multi-Repo Federation & Adoption** | Planned | Consent-gated Domain-Pack Federated Tablets, cross-repo wave coordination, Hardware/Build Resource Leases (`gpu-render` / compiler locks), and frictionless org onboarding. |
@@ -21,7 +21,7 @@
 flowchart LR
     V4X["v4.x: FOOM - 97 Blood Crates, Anti-Brick Shield and Living MCP (josh-p-dev/Fractalpus)"]
     V50["v5.0: Pragmatic 3-Substrate (Python + Blood + Rust Ghost Hands)"]
-    VCUR["v5.21.40: 3-OS Native Ghost Hands & Gen-2 Baseline"]
+    VCUR["v5.21.41: 3-OS Native Ghost Hands & Gen-2 Baseline"]
     V65["v6.5.0: Autonomic Self-Driving Loop"]
     V66["v6.6.0: Ghost Hands Unleashed (1,000+ Hz)"]
     V67["v6.7.0: Multi-Repo Federation & Adoption"]
@@ -49,7 +49,7 @@ flowchart LR
 
 - **Model Defaults:** Resolved from [`fractalpus.config.json`](../fractalpus.config.json) (`models.l0`, `models.l1`, `models.l2`, `models.l3`, `models.l3_subagent` / `models.worker` / `models.subagent`; `models.peer_sniper` disabled by default; opt-in only).
 - **Topology Routing:** Intelligence-driven by coupling and blast radius (`#unlimited` / `null` concurrency caps across all tiers; zero file-count heuristics).
-- **Shift Budgets:** `150/175` turns (`900/1050` steps); `pcp_rotation_compactions`: `1`.
+- **Shift Budgets:** `600/800` turns (`3500/4500` steps); `pcp_rotation_compactions`: `2`.
 - **Universal Banned Substrings:** `flash_lite`, `flash-lite`, `claude`, `anthropic`, `opus`, `sonnet`, `haiku`, `hydrogen`.
 - **Pragmatic 3-Substrate Architecture:** Python orchestrator + native Blood hooks/kernel (`fractalpus-native/`) + Rust `crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo losslessly archived at git tag `archive/experimental-mojo`.
 <!-- FRACTALPUS:AUTOGEN:END -->

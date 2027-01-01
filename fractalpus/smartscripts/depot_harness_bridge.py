@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=WX-1 adapter wired into depot_v040_crucible; runtime seam wiring tracked in follow-up wave expiry=2027-02-15
 """Antigravity Bus ephemeral micro-agent adapter & failure-to-upgrade bridge.
 
 Provides two composable organs for ``smartscript-depot`` without introducing any

@@ -179,3 +179,20 @@ def test_route_failure_to_upgrade_end_to_end_with_sterile_verifier() -> None:
     assert result.harness_receipt.provenance == PROVENANCE_HARNESS_LIVE
     assert result.sterile_verified is True
     assert len(verified_payloads) == 1
+
+
+def test_depot_v040_crucible_live_failure_invokes_upgrade_route() -> None:
+    from fractalpus.smartscripts.depot_v040_crucible import run_depot_v040_e2e_crucible
+
+    result = run_depot_v040_e2e_crucible(
+        sterile_temp=True,
+        simulate_depot_absent=True,
+        live_mode=True,
+        tier_receipts={},
+    )
+    assert result["live_mode"] is True
+    assert result["ok"] is False
+    upgrade_route = result["upgrade_route"]
+    assert upgrade_route["triggered"] is True
+    assert upgrade_route["signature"]["pack_id"] == "depot_v040_crucible"
+    assert upgrade_route["provenance"] == PROVENANCE_INTEL_UNAVAILABLE

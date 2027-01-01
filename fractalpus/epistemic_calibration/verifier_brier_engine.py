@@ -27,6 +27,7 @@ from fractalpus.effective_work import (
     DECISION_CONTRACT_SCHEMA,
     DECISION_EFFECT_SCHEMA,
 )
+from fractalpus.epistemic_calibration.drift_monitor import CalibrationDriftMonitor
 from fractalpus.evolve_calibration import brier_score, ece_10bin
 from fractalpus.octopus_ledger.emitter import record_organ_activation
 from fractalpus.storage_io import locked_append_jsonl
@@ -1779,6 +1780,7 @@ def weighted_verifier_vote(
     block_threshold: float = 0.5,
     conformal_crc: Any | None = None,
     brier_tracker: OnlineVerifierBrierTracker | None = None,
+    drift_monitor: CalibrationDriftMonitor | None = None,
     domain: str = "verifier_vote",
     record_activation: bool = False,
     ops_dir: str | Path | None = None,
@@ -1855,6 +1857,15 @@ def weighted_verifier_vote(
     if brier_tracker is not None:
         result["brier_drift_snapshots"] = {
             vid: brier_tracker.get_snapshot(vid).to_dict() for vid in sorted(vote_probs)
+        }
+    if drift_monitor is not None:
+        active_monitor = (
+            drift_monitor
+            if isinstance(drift_monitor, CalibrationDriftMonitor)
+            else CalibrationDriftMonitor()
+        )
+        result["calibration_drift_receipts"] = {
+            vid: active_monitor.evaluate(vid).to_dict() for vid in sorted(vote_probs)
         }
     if conformal_crc is not None:
         decision = conformal_crc.calibrate_jev_outcome(

@@ -250,3 +250,25 @@ test "freshness_decay_s0_ttl_guard_suite" {
     assert(test_ttl_guard_invalid_inputs() == 0u8)
     assert(test_ttl_guard_cli_wiring() == 0u8)
 }
+
+pub fn test_half_life_eval_cli_wiring() -> u8 {
+    let payload = "{\"base_confidence\":1.0,\"source_weight\":1.0,\"elapsed_seconds\":30.0,\"half_life_seconds\":30.0,\"fresh_threshold\":0.78,\"verify_threshold\":0.42}"
+    let args: Vec<str> = ["half-life", payload]
+    let code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(args.view_of())
+    }
+    assert(code == 0u8)
+
+    let bad_args: Vec<str> = ["half_life", "{bad-json"]
+    let bad_code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(bad_args.view_of())
+    }
+    assert(bad_code == 2u8)
+    0u8
+}
+
+test "freshness_decay_s0_half_life_eval_suite" {
+    assert(test_half_life_eval_accuracy() == 0u8)
+    assert(test_half_life_eval_invalid_inputs() == 0u8)
+    assert(test_half_life_eval_cli_wiring() == 0u8)
+}

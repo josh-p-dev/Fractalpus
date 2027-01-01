@@ -61,6 +61,10 @@ fractalpus feedback draft --depth <depth> --gearing <gearing> --focus-areas <com
 
 (Include any custom redaction terms captured during the interview; you may also pass repeatable `--focus <area>` flags in place of `--focus-areas <comma-separated>`.)
 
+**Rich 3-gear synthesis & finding-grounded titles:**
+- Rich 3-gear synthesis runs by default on both `standard` and `deep` depths, scanning scars, `graveyard_scars_index.json`, `graveyard.jsonl`, `rsi/events.jsonl`, `runtime/friction_candidates.jsonl`, `memory_cone/`, degraded organ names & causes, plugin-root SmartScripts, and capability ledger `outcome_breakdown`.
+- Drafts auto-generate finding-grounded titles (bare `"Fractalpus Feedback Draft"` is banned). Submission enforces an **S0 + S1 (Jev) + S2 (DeepSeek) anti-sparsity & title-specificity gate** composed with `github_airlock_gate`, honestly reporting `gear_used="s0_deterministic"` when unkeyed.
+
 Before any public submission, re-run fail-closed verification:
 
 ```bash

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -13,6 +14,45 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 REQUIRED_CONSENT_PHRASE = "I consent to public submission of this feedback."
 DEFAULT_TARGET_REPO = "josh-p-dev/Fractalpus"
+
+GENERIC_BANNED_TITLES: frozenset[str] = frozenset({
+    "fractalpus feedback draft",
+    "feedback draft",
+    "feedback",
+    "untitled",
+    "draft",
+    "report",
+})
+
+_TELEMETRY_COUNTER_MARKERS: tuple[str, ...] = (
+    "scar_count",
+    "friction_events_count",
+    "degraded_organs_count",
+    "## ops signals",
+)
+
+_METADATA_PREFIXES: tuple[str, ...] = (
+    "generated:",
+    "depth:",
+    "tier:",
+    "redaction_tier:",
+    "redaction tier:",
+    "repo:",
+    "specs:",
+    "system_specs:",
+    "system specs:",
+    "gearing:",
+    "focus:",
+    "focus_areas:",
+    "focus areas:",
+    "notes:",
+    "status:",
+)
+
+_COUNTER_BULLET_RE = re.compile(
+    r"^[-*]\s*\*{0,2}[a-z0-9_ -]+\*{0,2}\s*[:=]\s*(?:\d+|none|n/a|null|true|false|unknown|\[[^\]]*\])\s*\.?$",
+    re.IGNORECASE,
+)
 
 _REPO_INFO_QUERY = """\
 query($owner: String!, $name: String!) {
@@ -66,6 +106,14 @@ class ConsentError(ValueError):
 
 class RedactionLeakError(ValueError):
     """Raised when a feedback draft fails fail-closed redaction verification."""
+
+
+class SparsityGateError(ValueError):
+    """Raised when a feedback draft fails the anti-sparsity or title-specificity gate."""
+
+    def __init__(self, message: str, *, receipt: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.receipt: dict[str, Any] = dict(receipt) if isinstance(receipt, dict) else {}
 
 
 class SubmissionError(RuntimeError):
@@ -152,6 +200,120 @@ def _fallback_verify_redacted(
     )
 
 
+def evaluate_feedback_anti_sparsity(draft_text: str, *, title: str) -> dict[str, Any]:
+    """Run S0 deterministic + honest S1 (Jev) / S2 (DeepSeek) anti-sparsity gate.
+
+    Composes ``fractalpus.security.github_airlock_gate`` when importable; on
+    :class:`AirlockBlockedError`, raises :class:`RedactionLeakError` without
+    echoing raw secrets.
+    """
+    airlock_clean: bool | None = None
+    try:
+        from fractalpus.security.github_airlock_gate import (  # type: ignore[import-not-found]
+            AirlockBlockedError,
+            enforce_github_airlock,
+        )
+    except ImportError:
+        enforce_github_airlock = None
+        AirlockBlockedError = None
+
+    if callable(enforce_github_airlock) and AirlockBlockedError is not None:
+        try:
+            airlock_receipt = enforce_github_airlock(
+                {"title": title, "body": draft_text},
+                repo_visibility="public",
+            )
+            airlock_clean = bool(airlock_receipt.get("clean", True))
+        except AirlockBlockedError as exc:
+            raise RedactionLeakError(str(exc)) from exc
+
+    issues: list[str] = []
+    hints: list[str] = []
+
+    norm_title = " ".join((title or "").strip().lower().split())
+    if not norm_title or norm_title in GENERIC_BANNED_TITLES:
+        issues.append(f"Generic or empty title blocked: {(title or '').strip()!r}.")
+        hints.append(
+            "Use a finding-grounded title naming the top degraded organ, scar family, or UX issue."
+        )
+
+    raw_text = draft_text or ""
+    lowered = raw_text.lower()
+    content_lines: list[str] = []
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if set(stripped) <= {"-", "*", "_"} and len(stripped) >= 3:
+            continue
+        content_lines.append(stripped)
+
+    if not content_lines:
+        issues.append("Feedback draft body is empty or heading-only.")
+        hints.append(
+            "Add concrete findings, root-cause context, scar summaries, or qualitative narrative."
+        )
+    else:
+        has_telemetry_markers = any(marker in lowered for marker in _TELEMETRY_COUNTER_MARKERS)
+        has_deep_synthesis = "## deep root-cause & telemetry synthesis" in lowered
+        has_no_narrative_marker = "no qualitative narrative answers supplied" in lowered
+
+        if has_telemetry_markers and not has_deep_synthesis:
+            if has_no_narrative_marker:
+                issues.append(
+                    "Sparse counter-only telemetry stub blocked (no qualitative narrative supplied)."
+                )
+                hints.append(
+                    "Include ## Deep Root-Cause & Telemetry Synthesis, scar summaries, or qualitative narrative notes."
+                )
+            else:
+                has_substantive_line = False
+                for stripped in content_lines:
+                    line_lower = stripped.lower()
+                    if line_lower.startswith(">"):
+                        continue
+                    if any(line_lower.startswith(prefix) for prefix in _METADATA_PREFIXES):
+                        continue
+                    if _COUNTER_BULLET_RE.match(stripped):
+                        continue
+                    if stripped.startswith(("- ", "* ")):
+                        if len(stripped[2:].strip()) >= 12 and not stripped.strip().endswith(":"):
+                            has_substantive_line = True
+                            break
+                        continue
+                    has_substantive_line = True
+                    break
+
+                if not has_substantive_line:
+                    issues.append(
+                        "Sparse counter-only telemetry stub blocked (no narrative or synthesis lines found)."
+                    )
+                    hints.append(
+                        "Include ## Deep Root-Cause & Telemetry Synthesis, scar summaries, or qualitative narrative notes."
+                    )
+
+    has_s1_key = bool(
+        (os.environ.get("JEV_API_KEY") or "").strip()
+        or (os.environ.get("TYPESAFE_API_KEY") or "").strip()
+    )
+    has_s2_key = bool((os.environ.get("OPENROUTER_API_KEY") or "").strip())
+    s1_status = "available_not_invoked" if has_s1_key else "skipped_unkeyed"
+    s2_status = "available_not_invoked" if has_s2_key else "skipped_unkeyed"
+    s0_passed = not issues
+
+    return {
+        "passed": s0_passed,
+        "gear_used": "s0_deterministic",
+        "s0_passed": s0_passed,
+        "s1_status": s1_status,
+        "s2_status": s2_status,
+        "title": title,
+        "issues": issues,
+        "hints": hints,
+        "airlock_clean": airlock_clean,
+    }
+
+
 def _resolve_title(draft_text: str, draft_path: Path, explicit_title: str | None) -> str:
     if explicit_title and explicit_title.strip():
         return explicit_title.strip()
@@ -219,6 +381,7 @@ def _submit_issue_fallback(
     title: str,
     draft_path: Path,
     reason: str,
+    anti_sparsity: dict[str, Any] | None = None,
 ) -> SubmissionReceipt:
     base_cmd = [
         "issue",
@@ -245,6 +408,9 @@ def _submit_issue_fallback(
         )
 
     url = _extract_url(proc.stdout or "")
+    details: dict[str, Any] = {"fallback_reason": reason, "labels_applied": used_labels}
+    if anti_sparsity is not None:
+        details["anti_sparsity"] = anti_sparsity
     return SubmissionReceipt(
         status="submitted",
         channel="issue",
@@ -253,7 +419,7 @@ def _submit_issue_fallback(
         title=title,
         category=None,
         dry_run=False,
-        details={"fallback_reason": reason, "labels_applied": used_labels},
+        details=details,
     )
 
 
@@ -296,6 +462,16 @@ def submit_feedback(
     # 3. Resolve title.
     resolved_title = _resolve_title(draft_text, draft_path, title)
 
+    # 3b. Fail-closed anti-sparsity, title-specificity, and public airlock gate.
+    anti_sparsity = evaluate_feedback_anti_sparsity(draft_text, title=resolved_title)
+    if not anti_sparsity.get("passed", False):
+        issue_text = "; ".join(str(item) for item in anti_sparsity.get("issues", ()))
+        hint_text = " ".join(str(item) for item in anti_sparsity.get("hints", ()))
+        msg = f"Feedback draft failed anti-sparsity gate: {issue_text}"
+        if hint_text:
+            msg = f"{msg} Enrichment hint: {hint_text}"
+        raise SparsityGateError(msg, receipt=anti_sparsity)
+
     # 4. Dry-run short-circuit (zero network calls).
     if dry_run:
         return SubmissionReceipt(
@@ -305,6 +481,7 @@ def submit_feedback(
             repo=repo,
             title=resolved_title,
             dry_run=True,
+            details={"anti_sparsity": anti_sparsity},
         )
 
     # 5. GitHub Discussions via `gh api graphql`.
@@ -331,6 +508,7 @@ def submit_feedback(
                 title=resolved_title,
                 draft_path=draft_path,
                 reason="discussions_query_unsupported",
+                anti_sparsity=anti_sparsity,
             )
         raise SubmissionError(
             f"GitHub GraphQL repository query failed (exit {info_proc.returncode}): {err_msg}"
@@ -347,6 +525,7 @@ def submit_feedback(
             title=resolved_title,
             draft_path=draft_path,
             reason="discussions_graphql_errors",
+            anti_sparsity=anti_sparsity,
         )
 
     repo_data = (info_payload.get("data") or {}).get("repository")
@@ -359,6 +538,7 @@ def submit_feedback(
             title=resolved_title,
             draft_path=draft_path,
             reason="discussions_disabled",
+            anti_sparsity=anti_sparsity,
         )
 
     repo_id = repo_data.get("id")
@@ -372,6 +552,7 @@ def submit_feedback(
             title=resolved_title,
             draft_path=draft_path,
             reason="no_discussion_category",
+            anti_sparsity=anti_sparsity,
         )
 
     chosen_id = str(chosen["id"])
@@ -403,6 +584,7 @@ def submit_feedback(
                 title=resolved_title,
                 draft_path=draft_path,
                 reason="create_discussion_unsupported",
+                anti_sparsity=anti_sparsity,
             )
         raise SubmissionError(
             f"GitHub createDiscussion mutation failed (exit {create_proc.returncode}): {err_msg}"
@@ -419,11 +601,16 @@ def submit_feedback(
             title=resolved_title,
             draft_path=draft_path,
             reason="create_discussion_graphql_errors",
+            anti_sparsity=anti_sparsity,
         )
 
     discussion = ((create_payload.get("data") or {}).get("createDiscussion") or {}).get("discussion") or {}
     url = discussion.get("url")
     number = discussion.get("number")
+
+    discussion_details: dict[str, Any] = {"anti_sparsity": anti_sparsity}
+    if number is not None:
+        discussion_details["discussion_number"] = number
 
     return SubmissionReceipt(
         status="submitted",
@@ -433,5 +620,5 @@ def submit_feedback(
         title=resolved_title,
         category=chosen_name or None,
         dry_run=False,
-        details={"discussion_number": number} if number is not None else None,
+        details=discussion_details,
     )

@@ -415,3 +415,120 @@ def evaluate_entry_freshness(
         payload["current_epoch"] = current_epoch
 
     return score_freshness_decay(payload, prefer_native=prefer_native)
+
+
+def _fail_half_life(error: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "backend": "python_stdlib_fallback",
+        "decision": "",
+        "effective_confidence": 0.0,
+        "base_confidence": 0.0,
+        "source_weight": 0.0,
+        "age_factor": 0.0,
+        "half_lives_elapsed": 0.0,
+        "elapsed_seconds": 0.0,
+        "half_life_seconds": 0.0,
+        "reason": "",
+        "error": error,
+    }
+
+
+def evaluate_half_life_decay_stdlib(payload: dict[str, Any]) -> dict[str, Any]:
+    """Exact-parity pure-stdlib fallback for ``freshness_decay_s0 half-life``."""
+    try:
+        base_confidence = _parse_finite_float(
+            "base_confidence", payload.get("base_confidence", 0.0)
+        )
+        source_weight = _parse_finite_float(
+            "source_weight", payload.get("source_weight", 1.0)
+        )
+        elapsed_seconds = _parse_finite_float(
+            "elapsed_seconds", payload.get("elapsed_seconds", 0.0)
+        )
+        half_life_seconds = _parse_finite_float(
+            "half_life_seconds", payload.get("half_life_seconds", 30.0)
+        )
+        fresh_threshold = _parse_finite_float(
+            "fresh_threshold", payload.get("fresh_threshold", 0.78)
+        )
+        verify_threshold = _parse_finite_float(
+            "verify_threshold", payload.get("verify_threshold", 0.42)
+        )
+    except (TypeError, ValueError):
+        return _fail_half_life("non_finite_numeric_field")
+
+    if half_life_seconds <= 0.0:
+        return _fail_half_life("invalid_half_life")
+    if elapsed_seconds < 0.0:
+        return _fail_half_life("negative_elapsed_seconds")
+
+    base_confidence = _clamp01(base_confidence)
+    source_weight = _clamp01(source_weight)
+    fresh_threshold = _clamp01(fresh_threshold)
+    verify_threshold = _clamp01(verify_threshold)
+
+    if fresh_threshold < verify_threshold:
+        return _fail_half_life("fresh_below_verify_threshold")
+
+    half_lives_elapsed = elapsed_seconds / half_life_seconds
+    age_factor = (
+        1.0
+        if elapsed_seconds <= 0.0
+        else math.exp(-(math.log(2.0) * elapsed_seconds) / half_life_seconds)
+    )
+    effective_confidence = _clamp01(base_confidence * source_weight * age_factor)
+
+    if effective_confidence < verify_threshold:
+        decision = _DECISION_EVICT_STALE
+        reason = "below_verify_threshold"
+    elif effective_confidence >= fresh_threshold:
+        decision = _DECISION_HIT_FRESH
+        reason = "fresh_and_stable"
+    else:
+        decision = _DECISION_VERIFY_GEAR1
+        reason = "below_fresh_threshold"
+
+    return {
+        "ok": True,
+        "backend": "python_stdlib_fallback",
+        "decision": decision,
+        "effective_confidence": effective_confidence,
+        "base_confidence": base_confidence,
+        "source_weight": source_weight,
+        "age_factor": age_factor,
+        "half_lives_elapsed": half_lives_elapsed,
+        "elapsed_seconds": elapsed_seconds,
+        "half_life_seconds": half_life_seconds,
+        "reason": reason,
+        "error": "",
+    }
+
+
+def evaluate_half_life_decay(
+    payload: dict[str, Any],
+    *,
+    prefer_native: bool = True,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Evaluate pure freshness-decay half-life via Pure-Blood S0 with stdlib parity fallback."""
+    if prefer_native:
+        binary = _find_native_binary()
+        if binary is not None:
+            try:
+                proc = subprocess.run(
+                    [binary, "half-life"],
+                    input=json.dumps(payload, separators=(",", ":")),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                    check=False,
+                    creationflags=_CREATE_NO_WINDOW,
+                )
+                if proc.stdout.strip():
+                    parsed = json.loads(proc.stdout)
+                    if isinstance(parsed, dict) and "ok" in parsed:
+                        return parsed
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+                pass
+    return evaluate_half_life_decay_stdlib(payload)

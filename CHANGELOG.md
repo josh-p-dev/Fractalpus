@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.49] - 2027-01-01
+
+Autonomous Supervisor, World-Fabric & Multi-Seat micro-release shipping **13 merged commits** since `v5.21.48`, completing **Epic `AT #8072` (3/3)**, **Epic `AU #8079` (3/3)**, **Epic `AJ #7992` (3/3)**, **Epic `AQ #8047` (3/3)**, **`AV-1 #8115`**, **`AV-3 #8112`**, and Canon Law 1 lease/telemetry/occlusion modules.
+
+### Fixed — SmartScripts Dispatch & CLI Hygiene (`AV-1`, `AV-3`)
+- **`AV-1` Unified SmartScripts Run Dispatch (`#8084`, `#8115`):** Unified run dispatch for bundled packs and `ops_pack` plus non-JSON error details.
+- **`AV-3` Public Hygiene `--repo-root` & Bus Help (`#8086`, `#8112`):** Added `--repo-root` alias to `check_public_hygiene` and filled missing `bus --help` summaries.
+
+### Added — Stall Forensics, Operator HUD, Visual Anomaly, Backpressure & Occlusion
+- **Autonomous Supervisor & HUD (`AT #8072`):** Added autonomous stall forensics engine (`#8107`), unified live plain-English operator status surfacer (`#8108`), and SmartScripts v2 live telemetry & ledger verifier (`#8110`).
+- **World-Fabric, Economics & Checkpoints (`AU #8079`, `AQ-3`, `AJ-1`):** Added cross-seat visual anomaly detector (`#8111`), deterministic multi-seat session checkpoint ledger (`#8105`), adaptive backpressure telemetry dashboard (`#8114`), grounding cache warm-start & cold-boot amortization (`#8071`), and lock-free `PheromoneDigestCache` wired into router (`#8106`).
+- **Canon Law 1 Arbitration, Occlusion & Hardware Action Ledger (`#8069`, `#8070`, `#8073`):** Added cross-seat occlusion invalidation bus (`#8104`), generic hardware action telemetry ledger (`#8109`), and multi-seat Canon Law 1 lease & focus-safety arbitrator (`#8102`).
+
 ## [5.21.48] - 2027-01-01
 
 Landmark Pure-Blood Self-Ops & Ghost Hands v2 micro-release shipping **18 merged commits** since `v5.21.47`, completing **P0 Epic `AO #8032` (4/4)**, **Epic `AP #8037` (3/3)**, **`AR-1 #8052`**, **`AQ-1/2`**, **`AJ-2 #7994`**, **`AM-3 #8020`**, and downstream/audio/tile verifiers.

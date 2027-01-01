@@ -9,6 +9,7 @@ pub const VERDICT_REVOKED: u8 = 5u8
 pub const VERDICT_OWNER_MISMATCH: u8 = 6u8
 pub const VERDICT_REGRESSION_REJECTED: u8 = 7u8
 
+@derive(Copy)
 pub struct DesktopEpochEntry {
     pub desktop_id: u64
     pub generation: u64
@@ -32,6 +33,7 @@ pub struct MapUpdateResult {
     pub verdict: u8
 }
 
+@derive(Copy)
 pub struct DriftReport {
     pub verdict: u8
     pub expected_desktop_id: u64

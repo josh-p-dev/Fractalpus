@@ -10,6 +10,7 @@ content-addressed store, and exposes thread-safe telemetry.
 from __future__ import annotations
 
 import hashlib
+import logging
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -20,6 +21,9 @@ from fractalpus.world_fabric.dirty_tile_index import (
     _extract_tile_bytes,
     _tiles_for_rect,
     _validate_positive_int,
+)
+from fractalpus.world_fabric.speculative_tile_prefetcher import (
+    SpeculativeTilePrefetcher,
 )
 
 
@@ -85,6 +89,7 @@ class DxgiDirtyDeltaPipeline:
         tile_index: DirtyTileIndex | None = None,
         tile_size: int = 64,
         channels: int = 4,
+        tile_prefetcher: SpeculativeTilePrefetcher | None = None,
     ) -> None:
         self._tile_size = (
             tile_index.tile_size
@@ -96,6 +101,11 @@ class DxgiDirtyDeltaPipeline:
             tile_index
             if tile_index is not None
             else DirtyTileIndex(tile_size=self._tile_size)
+        )
+        self.tile_prefetcher = (
+            tile_prefetcher
+            if tile_prefetcher is not None
+            else SpeculativeTilePrefetcher()
         )
         self._lock = threading.RLock()
 
@@ -253,7 +263,7 @@ class DxgiDirtyDeltaPipeline:
             )
             hit_rate = (deduped_here / obs_count) if obs_count > 0 else 0.0
 
-            return SeatFrameIngestResult(
+            result = SeatFrameIngestResult(
                 seat_id=seat_id,
                 frame_id=resolved_frame_id,
                 frame_version=next_version,
@@ -269,6 +279,23 @@ class DxgiDirtyDeltaPipeline:
                 hit_rate=hit_rate,
                 observations=tuple(observations),
             )
+
+        try:
+            self.tile_prefetcher.record_and_schedule(
+                seat_id,
+                dirty_list,
+                grid_cols=cols,
+                grid_rows=rows,
+                frame_version=next_version,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-open around optional prefetcher
+            logging.getLogger(__name__).debug(
+                "speculative tile prefetcher skipped for seat=%s: %s",
+                seat_id,
+                exc,
+            )
+
+        return result
 
     def get_tile_bytes(self, digest: str) -> bytes | None:
         """Return stored raw tile bytes for ``digest``, or ``None`` if absent."""
@@ -304,4 +331,5 @@ class DxgiDirtyDeltaPipeline:
                 "tile_size": self._tile_size,
                 "dirty_tiles_total": self._dirty_tiles_total,
                 "clean_tiles_preserved": self._clean_tiles_preserved,
+                "prefetcher": self.tile_prefetcher.snapshot_metrics(),
             }

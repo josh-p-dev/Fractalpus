@@ -597,6 +597,21 @@ def check_cbom_dependency_and_license_gate(
     return evaluate_dependency_and_license_gate(declared, installed, policy=policy)
 
 
+def check_cbom_cnsa2_compliance(
+    report: dict[str, Any],
+    *,
+    zero_tolerance: bool = True,
+) -> dict[str, Any]:
+    """Validate a CBOM report against CNSA 2.0 policy and return the attestation dict."""
+    from fractalpus.security.cbom_cnsa2_compliance_verifier import (
+        verify_cbom_cnsa2_compliance,
+    )
+
+    return verify_cbom_cnsa2_compliance(
+        report, zero_tolerance=zero_tolerance
+    ).to_dict()
+
+
 def scan_repository(
     repo_root: Path,
     changed_files: Sequence[str | Path] | None = None,
@@ -688,6 +703,7 @@ __all__ = [
     "STATUS_TRANSITIONAL",
     "SUPPORTED_EXTENSIONS",
     "Finding",
+    "check_cbom_cnsa2_compliance",
     "check_cbom_dependency_and_license_gate",
     "format_blocked_findings",
     "has_blocked_findings",

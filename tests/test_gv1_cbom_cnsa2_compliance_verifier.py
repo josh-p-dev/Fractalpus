@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -62,8 +63,11 @@ def test_approves_clean_cnsa2_inventory_and_emits_deterministic_sha384() -> None
     assert receipt_a.non_approved_count == 0
     assert receipt_a.malformed_count == 0
     assert receipt_a.violations == ()
-    assert len(receipt_a.attestation_sha384) == 96
-    assert len(receipt_a.inventory_sha384) == 96
+    sha384_hex_len = hashlib.sha384().digest_size * 2
+    assert len(receipt_a.attestation_sha384) == sha384_hex_len
+    assert len(receipt_a.inventory_sha384) == sha384_hex_len
+    assert all(ch in "0123456789abcdef" for ch in receipt_a.attestation_sha384)
+    assert all(ch in "0123456789abcdef" for ch in receipt_a.inventory_sha384)
     assert receipt_a.approved_primitives == (
         "AES-256",
         "ML-DSA-87",
@@ -150,7 +154,8 @@ def test_fails_closed_on_empty_or_invalid_inventory(bad_inventory: object) -> No
     receipt = verify_cbom_cnsa2_compliance(bad_inventory)
     assert receipt.compliant is False
     assert len(receipt.violations) == 1
-    assert len(receipt.attestation_sha384) == 96
+    assert len(receipt.attestation_sha384) == hashlib.sha384().digest_size * 2
+    assert all(ch in "0123456789abcdef" for ch in receipt.attestation_sha384)
 
 
 def test_fails_closed_on_malformed_finding_entries() -> None:

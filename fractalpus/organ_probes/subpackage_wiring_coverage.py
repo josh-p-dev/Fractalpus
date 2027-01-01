@@ -795,6 +795,13 @@ def _wiring_tree_fingerprint(
     return h.hexdigest()[:24]
 
 
+def _resolve_discovery_workers(task_count: int | None = None) -> int:
+    host_budget = max(4, (os.cpu_count() or 4) * 2)
+    if task_count is None:
+        return host_budget
+    return max(1, min(task_count, host_budget))
+
+
 def audit_subpackage_wiring(
     repo_root: Path,
     *,
@@ -854,7 +861,7 @@ def audit_subpackage_wiring(
         for sc in discovered_scripts_list
     }
 
-    max_workers = min(16, max(4, (os.cpu_count() or 4) * 2))
+    max_workers = _resolve_discovery_workers()
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         fut_runtime = pool.submit(
             _discover_runtime_entrypoint_files,

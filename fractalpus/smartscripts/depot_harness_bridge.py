@@ -44,12 +44,16 @@ __all__ = [
     "BusEphemeralHarnessAdapter",
     "FailureSignature",
     "HarnessReceipt",
+    "PackHealthReceipt",
     "UpgradeClassification",
     "UpgradeRouteResult",
+    "auto_recover_degraded_pack",
     "capture_failure_signature",
     "check_privacy_policy",
     "classify_failure_s1",
     "create_bus_harness_adapter",
+    "diagnose_degraded_packs",
+    "diagnose_pack_health",
     "route_failure_to_upgrade",
     "scrub_airlock_payload",
 ]
@@ -729,3 +733,201 @@ def route_failure_to_upgrade(
         sterile_verified=sterile_verified,
         provenance=provenance,
     )
+
+
+@dataclass(frozen=True)
+class PackHealthReceipt:
+    """Structured diagnostic health receipt for a SmartScript pack."""
+
+    pack_id: str
+    status: str
+    is_degraded: bool
+    root_cause: str
+    recommended_action: str
+    exit_code: int
+    provenance: str
+    airlock_findings: tuple[str, ...] = field(default_factory=tuple)
+    signature_hash: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pack_id": self.pack_id,
+            "status": self.status,
+            "is_degraded": self.is_degraded,
+            "root_cause": self.root_cause,
+            "recommended_action": self.recommended_action,
+            "exit_code": self.exit_code,
+            "provenance": self.provenance,
+            "airlock_findings": list(self.airlock_findings),
+            "signature_hash": self.signature_hash,
+        }
+
+
+def diagnose_pack_health(
+    pack_id: str,
+    *,
+    probe_receipt: Mapping[str, Any] | None = None,
+    degraded_packs: frozenset[str] = DEFAULT_DEGRADED_PACKS,
+    fallback_count: int = 0,
+) -> PackHealthReceipt:
+    """Inspect a SmartScript pack and emit an honest, actionable health receipt.
+
+    Never fabricates a ``"healthy"`` status when a pack is missing probe
+    evidence or appears in ``degraded_packs``.
+    """
+    if probe_receipt is None:
+        if pack_id in degraded_packs:
+            return PackHealthReceipt(
+                pack_id=pack_id,
+                status="degraded",
+                is_degraded=True,
+                root_cause=f"pack '{pack_id}' is in degraded watch list with no live probe receipt",
+                recommended_action="run_probe_and_route_to_upgrade",
+                exit_code=1,
+                provenance=PROVENANCE_INTEL_UNAVAILABLE,
+            )
+        return PackHealthReceipt(
+            pack_id=pack_id,
+            status="unavailable",
+            is_degraded=True,
+            root_cause=f"no probe receipt available for pack '{pack_id}'",
+            recommended_action="supply_probe_receipt",
+            exit_code=127,
+            provenance=PROVENANCE_INTEL_UNAVAILABLE,
+        )
+
+    raw_error = str(probe_receipt.get("error") or probe_receipt.get("stderr") or "")
+    _, airlock_findings = scrub_airlock_payload(raw_error)
+    signature = capture_failure_signature(
+        probe_receipt,
+        pack_id=pack_id,
+        fallback_count=fallback_count,
+        degraded_packs=degraded_packs,
+    )
+
+    if signature.is_degraded:
+        reasons: list[str] = []
+        if pack_id in degraded_packs:
+            reasons.append("listed in degraded watch list")
+        if signature.exit_code != 0:
+            reasons.append(f"exit_code={signature.exit_code}")
+        if signature.fallback_count > 0:
+            reasons.append(f"fallback_count={signature.fallback_count}")
+        if signature.provenance.endswith(_FALLBACK_PROVENANCE_SUFFIX):
+            reasons.append(f"fallback provenance '{signature.provenance}'")
+        if signature.error_summary:
+            reasons.append(f"error={signature.error_summary}")
+        root_cause = "; ".join(reasons) if reasons else "degraded receipt detected"
+        return PackHealthReceipt(
+            pack_id=pack_id,
+            status="degraded",
+            is_degraded=True,
+            root_cause=root_cause,
+            recommended_action="route_failure_to_upgrade",
+            exit_code=signature.exit_code if signature.exit_code != 0 else 1,
+            provenance=signature.provenance or PROVENANCE_S0_DETERMINISTIC,
+            airlock_findings=tuple(airlock_findings),
+            signature_hash=signature.signature_hash,
+        )
+
+    return PackHealthReceipt(
+        pack_id=pack_id,
+        status="healthy",
+        is_degraded=False,
+        root_cause="",
+        recommended_action="none",
+        exit_code=0,
+        provenance=signature.provenance or PROVENANCE_S0_DETERMINISTIC,
+        airlock_findings=tuple(airlock_findings),
+        signature_hash=signature.signature_hash,
+    )
+
+
+def diagnose_degraded_packs(
+    pack_ids: Sequence[str] | None = None,
+    *,
+    probe_receipts: Mapping[str, Mapping[str, Any]] | None = None,
+    degraded_packs: frozenset[str] = DEFAULT_DEGRADED_PACKS,
+) -> list[PackHealthReceipt]:
+    """Run diagnostic health checks across ``pack_ids`` or ``degraded_packs``."""
+    targets = sorted(pack_ids) if pack_ids is not None else sorted(degraded_packs)
+    receipts = probe_receipts or {}
+    return [
+        diagnose_pack_health(
+            pack_id,
+            probe_receipt=receipts.get(pack_id),
+            degraded_packs=degraded_packs,
+        )
+        for pack_id in targets
+    ]
+
+
+def auto_recover_degraded_pack(
+    pack_id: str,
+    *,
+    probe_receipt: Mapping[str, Any] | None = None,
+    fallback_count: int = 0,
+    fallback_threshold: int = 1,
+    degraded_packs: frozenset[str] = DEFAULT_DEGRADED_PACKS,
+    s1_client: S1ClassifierClient | None = None,
+    harness_adapter: BusEphemeralHarnessAdapter | None = None,
+    sterile_verifier: SterileVerifier | None = None,
+    privacy: str = "standard",
+) -> dict[str, Any]:
+    """Diagnose a SmartScript pack and route degraded packs through self-healing.
+
+    Reuses :func:`route_failure_to_upgrade`, airlock secret redaction, and
+    privacy policy checks. Reports ``recovered=True`` only when the harness
+    succeeds and any configured ``sterile_verifier`` passes.
+    """
+    health = diagnose_pack_health(
+        pack_id,
+        probe_receipt=probe_receipt,
+        degraded_packs=degraded_packs,
+        fallback_count=fallback_count,
+    )
+    if not health.is_degraded:
+        return {
+            "pack_id": pack_id,
+            "recovered": False,
+            "recovery_attempted": False,
+            "health": health.to_dict(),
+            "upgrade_result": None,
+            "provenance": health.provenance,
+        }
+
+    effective_receipt: Mapping[str, Any] = (
+        probe_receipt
+        if probe_receipt is not None
+        else {
+            "pack_id": pack_id,
+            "ok": False,
+            "exit_code": health.exit_code,
+            "error": health.root_cause,
+            "provenance": health.provenance,
+        }
+    )
+    upgrade_result = route_failure_to_upgrade(
+        effective_receipt,
+        pack_id=pack_id,
+        fallback_count=fallback_count,
+        fallback_threshold=fallback_threshold,
+        degraded_packs=degraded_packs,
+        s1_client=s1_client,
+        harness_adapter=harness_adapter,
+        sterile_verifier=sterile_verifier,
+        privacy=privacy,
+    )
+    harness_ok = (
+        upgrade_result.harness_receipt is not None and upgrade_result.harness_receipt.ok
+    )
+    verifier_ok = sterile_verifier is None or upgrade_result.sterile_verified is True
+    recovered = harness_ok and verifier_ok
+    return {
+        "pack_id": pack_id,
+        "recovered": recovered,
+        "recovery_attempted": upgrade_result.triggered,
+        "health": health.to_dict(),
+        "upgrade_result": upgrade_result.to_dict(),
+        "provenance": upgrade_result.provenance,
+    }

@@ -1,12 +1,13 @@
 """Hardware Studio Session Runner for Ghost Hands (YQ-1, Issue #7646).
 
 Orchestrates multi-seat Canon Law 1 hardware-driven studio sessions across:
-  - Blender desktop seat (``blender``)
-  - REAPER DAW desktop seat (``reaper``)
-  - Parallel private Chrome CC0 asset browser seat(s) (``chrome_cc0_browser``)
+  - 3D scene authoring desktop seat (``scene_3d``)
+  - Digital audio workstation desktop seat (``daw_audio``)
+  - Parallel private asset browser seat(s) (``asset_browser``)
 
 Invariants:
 - 100% pure-Python stdlib; zero external runtime dependencies.
+- Strictly app-agnostic: zero hardcoded vendor/application names.
 - Canon Law 1 enforced on every step via :class:`HardwareChoreographer`.
 - Stage B (#5610) remains paused and cannot be activated or auto-launched.
 - Honest verification labeling: ``verification_mode`` is ``"live_verified"`` ONLY
@@ -66,11 +67,11 @@ __all__ = [
 
 
 class StudioTrackKind(str, Enum):
-    """Supported studio session track types."""
+    """Supported generic studio session track roles."""
 
-    BLENDER = "blender"
-    REAPER = "reaper"
-    CHROME_CC0_BROWSER = "chrome_cc0_browser"
+    SCENE_3D = "scene_3d"
+    DAW_AUDIO = "daw_audio"
+    ASSET_BROWSER = "asset_browser"
 
 
 class StudioSessionStatus(str, Enum):
@@ -173,63 +174,63 @@ class StudioSessionReport:
 def build_default_studio_session_specs(
     *,
     session_prefix: str = "studio",
-    blender_window_title: str = "Blender",
-    reaper_window_title: str = "REAPER",
-    browser_window_title: str = "Chrome CC0 Assets",
+    scene_window_title: str = "3D Scene Studio",
+    daw_window_title: str = "Audio Studio",
+    browser_window_title: str = "Asset Browser",
 ) -> tuple[StudioSeatSpec, ...]:
     """Build a default 3-track studio session spec using pure OS hardware inputs."""
-    blender_seat = StudioSeatSpec(
-        seat_id=f"{session_prefix}-blender-1",
-        track=StudioTrackKind.BLENDER,
-        desktop_lease_id=f"{session_prefix}-lease-blender-1",
-        window_title=blender_window_title,
+    scene_seat = StudioSeatSpec(
+        seat_id=f"{session_prefix}-scene-3d-1",
+        track=StudioTrackKind.SCENE_3D,
+        desktop_lease_id=f"{session_prefix}-lease-scene-3d-1",
+        window_title=scene_window_title,
         steps=(
             ChoreographyStep(
-                step_id="blender_focus_viewport",
+                step_id="scene_focus_viewport",
                 kind=HardwareInputKind.MOUSE_CLICK,
                 params={"x": 640, "y": 360, "button": "left"},
-                metadata={"track": StudioTrackKind.BLENDER.value, "action": "focus_viewport"},
+                metadata={"track": StudioTrackKind.SCENE_3D.value, "action": "focus_viewport"},
             ),
             ChoreographyStep(
-                step_id="blender_orbit_drag",
+                step_id="scene_orbit_drag",
                 kind=HardwareInputKind.MOUSE_DRAG,
                 params={"x1": 640, "y1": 360, "x2": 760, "y2": 320, "button": "middle"},
-                metadata={"track": StudioTrackKind.BLENDER.value, "action": "orbit_camera"},
+                metadata={"track": StudioTrackKind.SCENE_3D.value, "action": "orbit_camera"},
             ),
             ChoreographyStep(
-                step_id="blender_save_shortcut",
+                step_id="scene_save_shortcut",
                 kind=HardwareInputKind.KEY_CHORD,
                 params={"keys": ["ctrl", "s"]},
-                metadata={"track": StudioTrackKind.BLENDER.value, "action": "save_scene"},
+                metadata={"track": StudioTrackKind.SCENE_3D.value, "action": "save_scene"},
             ),
         ),
         isolated_desktop=True,
         focus_steal_allowed=False,
     )
 
-    reaper_seat = StudioSeatSpec(
-        seat_id=f"{session_prefix}-reaper-1",
-        track=StudioTrackKind.REAPER,
-        desktop_lease_id=f"{session_prefix}-lease-reaper-1",
-        window_title=reaper_window_title,
+    daw_seat = StudioSeatSpec(
+        seat_id=f"{session_prefix}-daw-audio-1",
+        track=StudioTrackKind.DAW_AUDIO,
+        desktop_lease_id=f"{session_prefix}-lease-daw-audio-1",
+        window_title=daw_window_title,
         steps=(
             ChoreographyStep(
-                step_id="reaper_focus_timeline",
+                step_id="daw_focus_timeline",
                 kind=HardwareInputKind.MOUSE_CLICK,
                 params={"x": 500, "y": 280, "button": "left"},
-                metadata={"track": StudioTrackKind.REAPER.value, "action": "focus_timeline"},
+                metadata={"track": StudioTrackKind.DAW_AUDIO.value, "action": "focus_timeline"},
             ),
             ChoreographyStep(
-                step_id="reaper_transport_play",
+                step_id="daw_transport_play",
                 kind=HardwareInputKind.KEY_PRESS,
                 params={"key": "space"},
-                metadata={"track": StudioTrackKind.REAPER.value, "action": "transport_play"},
+                metadata={"track": StudioTrackKind.DAW_AUDIO.value, "action": "transport_play"},
             ),
             ChoreographyStep(
-                step_id="reaper_transport_stop",
+                step_id="daw_transport_stop",
                 kind=HardwareInputKind.KEY_PRESS,
                 params={"key": "space"},
-                metadata={"track": StudioTrackKind.REAPER.value, "action": "transport_stop"},
+                metadata={"track": StudioTrackKind.DAW_AUDIO.value, "action": "transport_stop"},
             ),
         ),
         isolated_desktop=True,
@@ -237,29 +238,29 @@ def build_default_studio_session_specs(
     )
 
     browser_seat = StudioSeatSpec(
-        seat_id=f"{session_prefix}-chrome-cc0-1",
-        track=StudioTrackKind.CHROME_CC0_BROWSER,
-        desktop_lease_id=f"{session_prefix}-lease-chrome-cc0-1",
+        seat_id=f"{session_prefix}-asset-browser-1",
+        track=StudioTrackKind.ASSET_BROWSER,
+        desktop_lease_id=f"{session_prefix}-lease-asset-browser-1",
         window_title=browser_window_title,
         steps=(
             ChoreographyStep(
-                step_id="cc0_focus_search_bar",
+                step_id="browser_focus_search_bar",
                 kind=HardwareInputKind.KEY_CHORD,
                 params={"keys": ["ctrl", "l"]},
-                metadata={"track": StudioTrackKind.CHROME_CC0_BROWSER.value, "action": "focus_omnibox"},
+                metadata={"track": StudioTrackKind.ASSET_BROWSER.value, "action": "focus_omnibox"},
             ),
             ChoreographyStep(
-                step_id="cc0_select_result",
+                step_id="browser_select_result",
                 kind=HardwareInputKind.MOUSE_CLICK,
                 params={"x": 420, "y": 310, "button": "left"},
-                metadata={"track": StudioTrackKind.CHROME_CC0_BROWSER.value, "action": "open_cc0_asset"},
+                metadata={"track": StudioTrackKind.ASSET_BROWSER.value, "action": "open_asset"},
             ),
         ),
         isolated_desktop=True,
         focus_steal_allowed=False,
     )
 
-    return (blender_seat, reaper_seat, browser_seat)
+    return (scene_seat, daw_seat, browser_seat)
 
 
 def _map_choreography_status(status: ChoreographyStatus) -> StudioSessionStatus:

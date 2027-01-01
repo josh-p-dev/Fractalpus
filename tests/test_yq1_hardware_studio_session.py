@@ -53,9 +53,9 @@ def _make_static_adapter() -> StudioSeatAdapter:
 def test_default_three_track_studio_session_unit_verified() -> None:
     seats = build_default_studio_session_specs(session_prefix="yq1")
     assert {seat.track for seat in seats} == {
-        StudioTrackKind.BLENDER,
-        StudioTrackKind.REAPER,
-        StudioTrackKind.CHROME_CC0_BROWSER,
+        StudioTrackKind.SCENE_3D,
+        StudioTrackKind.DAW_AUDIO,
+        StudioTrackKind.ASSET_BROWSER,
     }
     adapters = {seat.seat_id: _make_changing_adapter(is_live_hardware=False) for seat in seats}
 
@@ -86,15 +86,15 @@ def test_default_three_track_studio_session_unit_verified() -> None:
 @pytest.mark.parametrize(
     ("track", "command", "expected_rule"),
     [
-        (StudioTrackKind.BLENDER, "import bpy; bpy.ops.render.render()", "bpy"),
-        (StudioTrackKind.BLENDER, "blender --background scene.blend", "headless_background"),
-        (StudioTrackKind.REAPER, "fluidsynth -ni font.sf2 song.mid", "fluidsynth"),
-        (StudioTrackKind.REAPER, "reaper -renderproject track.rpp", "render_project_flag"),
-        (StudioTrackKind.CHROME_CC0_BROWSER, "curl -sL https://example.com/asset.zip", "curl"),
-        (StudioTrackKind.CHROME_CC0_BROWSER, "urllib.request.urlopen(url)", "urllib"),
-        (StudioTrackKind.CHROME_CC0_BROWSER, "Runtime.evaluate('document.click()')", "runtime_evaluate"),
-        (StudioTrackKind.BLENDER, "WM_SETTEXT hwnd title", "wm_settext"),
-        (StudioTrackKind.REAPER, "osc_bypass send /play", "private_osc_rpc_bypass"),
+        (StudioTrackKind.SCENE_3D, "import bpy; bpy.ops.render.render()", "bpy"),
+        (StudioTrackKind.SCENE_3D, "studio3d --background scene.proj", "headless_background"),
+        (StudioTrackKind.DAW_AUDIO, "fluidsynth -ni font.sf2 song.mid", "fluidsynth"),
+        (StudioTrackKind.DAW_AUDIO, "audiodaw -renderproject track.proj", "render_project_flag"),
+        (StudioTrackKind.ASSET_BROWSER, "curl -sL https://example.com/asset.zip", "curl"),
+        (StudioTrackKind.ASSET_BROWSER, "urllib.request.urlopen(url)", "urllib"),
+        (StudioTrackKind.ASSET_BROWSER, "Runtime.evaluate('document.click()')", "runtime_evaluate"),
+        (StudioTrackKind.SCENE_3D, "WM_SETTEXT hwnd title", "wm_settext"),
+        (StudioTrackKind.DAW_AUDIO, "osc_bypass send /play", "private_osc_rpc_bypass"),
     ],
 )
 def test_banned_hollowing_shortcuts_rejected(
@@ -141,10 +141,10 @@ def test_stage_b_activation_blocked() -> None:
 
 def test_no_delta_abort_and_retry() -> None:
     seat = StudioSeatSpec(
-        seat_id="blender-nodelta",
-        track=StudioTrackKind.BLENDER,
+        seat_id="scene-nodelta",
+        track=StudioTrackKind.SCENE_3D,
         desktop_lease_id="lease-nodelta",
-        window_title="Blender",
+        window_title="3D Scene Studio",
         steps=(
             ChoreographyStep(
                 step_id="click_no_effect",

@@ -8,6 +8,17 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from fractalpus.bus_cells.lease_failover_verifier import (
+    QUORUM_UNAVAILABLE,
+    SPLIT_BRAIN_DETECTED,
+    STALE_LEADER_FENCED,
+    FailoverVerificationResult,
+    StaleWriteCheckResult,
+    compute_failover_digest,
+    verify_quorum_lease_failover,
+    verify_stale_leader_write,
+)
+
 LEASE_FENCE_CONFLICT = "LEASE_FENCE_CONFLICT"
 
 INACTIVE_STATUSES: frozenset[str] = frozenset({
@@ -24,9 +35,17 @@ INACTIVE_STATUSES: frozenset[str] = frozenset({
 __all__ = [
     "INACTIVE_STATUSES",
     "LEASE_FENCE_CONFLICT",
+    "QUORUM_UNAVAILABLE",
+    "SPLIT_BRAIN_DETECTED",
+    "STALE_LEADER_FENCED",
+    "FailoverVerificationResult",
     "LeaseVerificationResult",
+    "StaleWriteCheckResult",
     "verify_bus_directory_entries",
     "verify_bus_directory_file",
+    "verify_directory_lease_failover",
+    "verify_quorum_lease_failover",
+    "verify_stale_leader_write",
 ]
 
 
@@ -381,4 +400,82 @@ def verify_bus_directory_file(
     return verify_bus_directory_entries(
         payload,
         baseline_rotation_seq=baseline_rotation_seq,
+    )
+
+
+def verify_directory_lease_failover(
+    *,
+    role_key: str,
+    previous_leader_cid: str,
+    previous_rotation_seq: int,
+    candidate_leader_cid: str,
+    voters: Sequence[str],
+    votes_for_candidate: Sequence[Any] | None = None,
+    quorum_required: int | None = None,
+    simulated_crash_utc: str | None = None,
+    signature_alg: str = "ml-dsa-65",
+    pqc_strict: bool = True,
+    test_stale_write: bool = True,
+) -> FailoverVerificationResult:
+    """Verify quorum failover and validate transitioned entries against directory rules."""
+    failover = verify_quorum_lease_failover(
+        role_key=role_key,
+        previous_leader_cid=previous_leader_cid,
+        previous_rotation_seq=previous_rotation_seq,
+        candidate_leader_cid=candidate_leader_cid,
+        voters=voters,
+        votes_for_candidate=votes_for_candidate,
+        quorum_required=quorum_required,
+        simulated_crash_utc=simulated_crash_utc,
+        signature_alg=signature_alg,
+        pqc_strict=pqc_strict,
+        test_stale_write=test_stale_write,
+    )
+    if not failover.ok:
+        return failover
+
+    dir_result = verify_bus_directory_entries(
+        failover.directory_entries,
+        baseline_rotation_seq={failover.role_key: failover.previous_rotation_seq},
+    )
+    if dir_result.ok:
+        return failover
+
+    split_reasons = {
+        str(v.get("reason", ""))
+        for v in dir_result.violations
+    }
+    err_code = (
+        SPLIT_BRAIN_DETECTED
+        if "split_brain_active_holders" in split_reasons
+        else LEASE_FENCE_CONFLICT
+    )
+    verified_at = _now_utc_iso()
+    digest = compute_failover_digest({
+        "role_key": failover.role_key,
+        "previous_leader_cid": failover.previous_leader_cid,
+        "previous_rotation_seq": failover.previous_rotation_seq,
+        "new_leader_cid": failover.previous_leader_cid,
+        "new_rotation_seq": failover.previous_rotation_seq,
+        "error_code": err_code,
+        "transition_utc": verified_at,
+    })
+    return FailoverVerificationResult(
+        ok=False,
+        error_code=err_code,
+        reason="directory_lease_invariant_failed",
+        role_key=failover.role_key,
+        previous_leader_cid=failover.previous_leader_cid,
+        previous_rotation_seq=failover.previous_rotation_seq,
+        new_leader_cid=failover.previous_leader_cid,
+        new_rotation_seq=failover.previous_rotation_seq,
+        quorum_votes=failover.quorum_votes,
+        quorum_required=failover.quorum_required,
+        split_brain_windows=1 if err_code == SPLIT_BRAIN_DETECTED else failover.split_brain_windows,
+        stale_write_blocked=failover.stale_write_blocked,
+        stale_write_result=failover.stale_write_result,
+        directory_entries=[dict(e) for e in failover.directory_entries],
+        digest_sha384=digest,
+        verified_at_utc=verified_at,
+        violations=[*failover.violations, *dir_result.violations],
     )

@@ -456,11 +456,17 @@ def cmd_reply_discussion(args: argparse.Namespace) -> int:
         receipt = getattr(exc, "receipt", {}) or {}
         return _emit_airlock_blocked(receipt, as_json=as_json)
 
+    response = result.get("response")
+    inner_failed = isinstance(response, dict) and response.get("ok") is False
+    if inner_failed and result.get("ok") is not False:
+        result = {**result, "ok": False}
+    top_ok = result.get("ok") is not False
+
     if as_json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
         print(result.get("marked_body", ""))
-    return 0
+    return 0 if top_ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:

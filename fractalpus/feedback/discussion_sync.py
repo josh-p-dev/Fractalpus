@@ -463,14 +463,8 @@ def post_discussion_comment(
             if not resolved_id:
                 resolved_id = fields["discussion_id"]
 
-    if not is_sole_founder_discussion(resolved_login, resolved_assoc):
-        return {
-            "ok": False,
-            "skipped": True,
-            "reason": "non_owner_rejected",
-            "discussion_number": disc_num,
-        }
-
+    # External-author community feedback Discussions are permitted to receive
+    # automated replies, strictly gated by the fail-closed Bucket-A airlock below.
     sanitized_body = sanitize_discussion_comment_body(body)
     digest = hashlib.sha256(sanitized_body.encode("utf-8")).hexdigest()[:16]
     key_suffix = dedup_key if dedup_key else digest

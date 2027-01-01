@@ -79,6 +79,163 @@ def _emit_cell_decision_effect(
         return None
 
 
+import re
+import time
+
+_ISSUE_CACHE_TTL_S = 300.0
+_HOLLOW_BODY_RE = re.compile(
+    r"^\s*(?:fix\s+bug|todo|tbd|wip|pytest\s+passes|run\s+tests|update\s+code)\.?\s*$",
+    re.IGNORECASE,
+)
+_STRUCTURED_SECTION_RE = re.compile(
+    r"(?:^|\n)\s*(?:#{1,4}\s+|[-*]\s*\*\*)(?:summary|context|background|goal|scope|"
+    r"acceptance\s+criteria|requirements?|deliverables?|verification|test\s+plan|non-goals?)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_issue_number(raw: str) -> str:
+    return str(raw or "").strip().lstrip("#")
+
+
+def _living_cache_dir(cwd: pathlib.Path | None = None) -> pathlib.Path:
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        return pathlib.Path(env_ops) / "github_living_cache"
+    base = cwd if cwd is not None else pathlib.Path.cwd()
+    return base / ".ops" / "github_living_cache"
+
+
+def _load_cached_issue(
+    repo: str,
+    issue_num: str,
+    *,
+    cwd: pathlib.Path | None = None,
+    ttl_s: float = _ISSUE_CACHE_TTL_S,
+) -> dict[str, Any] | None:
+    cache_dir = _living_cache_dir(cwd)
+    if not cache_dir.is_dir():
+        return None
+    slug = repo.replace("/", "__")
+    candidates = [
+        cache_dir / f"{slug}_issue_{issue_num}.json",
+        cache_dir / f"issue_{issue_num}.json",
+    ]
+    now = time.time()
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        cached_at = data.get("cached_at")
+        if isinstance(cached_at, (int, float)):
+            age = now - float(cached_at)
+        else:
+            try:
+                age = now - path.stat().st_mtime
+            except OSError:
+                age = ttl_s + 1.0
+        if age <= ttl_s:
+            payload = data.get("issue") if isinstance(data.get("issue"), dict) else data
+            if isinstance(payload, dict) and str(payload.get("state") or "").strip():
+                return payload
+    return None
+
+
+def _store_cached_issue(
+    repo: str,
+    issue_num: str,
+    issue_data: dict[str, Any],
+    *,
+    cwd: pathlib.Path | None = None,
+) -> None:
+    try:
+        cache_dir = _living_cache_dir(cwd)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        slug = repo.replace("/", "__")
+        target = cache_dir / f"{slug}_issue_{issue_num}.json"
+        target.write_text(
+            json.dumps({"cached_at": time.time(), "repo": repo, "issue": issue_data}, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        return
+
+
+def _fetch_issue_metadata(
+    repo: str,
+    issue_num: str,
+    *,
+    cwd: pathlib.Path | None = None,
+    ttl_s: float = _ISSUE_CACHE_TTL_S,
+) -> dict[str, Any] | None:
+    cached = _load_cached_issue(repo, issue_num, cwd=cwd, ttl_s=ttl_s)
+    if cached is not None:
+        return cached
+    try:
+        raw = gh_board.run_gh([
+            "issue", "view", str(issue_num), "-R", repo,
+            "--json", "number,state,title,body,labels",
+        ])
+        data = json.loads(raw)
+    except (OSError, ValueError, RuntimeError) as exc:
+        record_degraded_organ(
+            "gh_issue_living_spec_fetch",
+            exc,
+            context=f"{repo}#{issue_num}",
+            emit_stderr=False,
+        )
+        return None
+    if not isinstance(data, dict):
+        return None
+    _store_cached_issue(repo, issue_num, data, cwd=cwd)
+    return data
+
+
+def _s0_evaluate_issue_spec_quality(issue_data: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Deterministic S0 fallback evaluator for issue living-spec quality."""
+    reasons: list[str] = []
+    title = str(issue_data.get("title") or "").strip()
+    body = str(issue_data.get("body") or "").strip()
+    if not title or _HOLLOW_BODY_RE.match(title):
+        reasons.append("title is a hollow stub")
+    if not body or _HOLLOW_BODY_RE.match(body) or len(body) < 40:
+        reasons.append("body is missing or too short for a living spec")
+    elif not _STRUCTURED_SECTION_RE.search(body):
+        reasons.append("body is missing structured sections or behavioral acceptance criteria")
+    return (len(reasons) == 0), reasons
+
+
+def _evaluate_issue_spec_quality(issue_data: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Evaluate issue spec quality via lazy spec_quality_guard or built-in S0 fallback."""
+    try:
+        from fractalpus.board_cells import spec_quality_guard
+
+        evaluator = getattr(spec_quality_guard, "evaluate_issue_spec", None) or getattr(
+            spec_quality_guard, "check_issue_spec_quality", None
+        )
+        if callable(evaluator):
+            result = evaluator(issue_data)
+            if isinstance(result, tuple) and len(result) >= 2:
+                return bool(result[0]), [str(r) for r in (result[1] or [])]
+            if isinstance(result, dict):
+                ok = bool(result.get("ok", result.get("passed", True)))
+                reasons = [str(r) for r in (result.get("reasons") or result.get("issues") or [])]
+                return ok, reasons
+    except (ImportError, AttributeError, TypeError, ValueError, RuntimeError) as exc:
+        record_degraded_organ(
+            "spec_quality_guard_fallback",
+            exc,
+            context="_evaluate_issue_spec_quality",
+            emit_stderr=False,
+        )
+    return _s0_evaluate_issue_spec_quality(issue_data)
+
+
 def _enforce_gh_issue_binding(
     *,
     slot: str,
@@ -87,47 +244,41 @@ def _enforce_gh_issue_binding(
     ticket_issue: str,
     parent_issue: str = "",
     no_gh_issue: bool = False,
+    hotfix: bool = False,
     cwd: pathlib.Path | None = None,
-) -> None:
-    """When config declares github.repo (and enforce_issue_binding is true), L1/L2 bind --epic/--issue and L3 binds --issue or --parent-issue."""
+) -> dict[str, Any] | None:
+    """When config declares github.repo (and enforce_issue_binding is true), L1/L2 bind --epic/--issue and L3 binds --issue or --parent-issue.
+
+    Also verifies cached/live OPEN state and living-spec quality (with L3 parent-issue
+    semantic skip and ``--hotfix`` fast-lane recording ``needs:post-incident-enrichment``).
+    """
     if no_gh_issue:
-        return
+        return None
     norm_lvl = normalize_bus_level(level)
     if norm_lvl not in ("l1", "l2", "l3"):
-        return
+        return None
     gh_cfg = config_loader.resolve_github(cwd=cwd)
     if not gh_cfg.get("enforce_issue_binding", True):
-        return
+        return None
     gh_repo = str(gh_cfg.get("repo") or "").strip()
     if not gh_repo:
-        return
+        return None
     has_epic = bool(str(epic_issue or "").strip())
     has_issue = bool(str(ticket_issue or "").strip())
     has_parent = bool(str(parent_issue or "").strip())
     if norm_lvl == "l3":
-        if has_issue or has_parent:
-            _emit_cell_decision_effect(
-                action="enforce_gh_issue_binding",
-                consumer_id="org_bus.issue_governance_consumer",
-                activation_mechanism="scripts/org_bus.py:_enforce_gh_issue_binding",
-                before="unbound_launch",
-                after=f"bound:{norm_lvl}:{ticket_issue or parent_issue}",
-                receipt_id=f"gh_bind:{slot}:{ticket_issue or parent_issue}",
-                effective=True,
-                detail={"level": norm_lvl, "slot": slot, "repo": gh_repo},
+        if not (has_issue or has_parent):
+            raise BusUserError(
+                f"Refusing to launch L3 slot {slot!r} without GitHub Issue binding "
+                f"(missing --issue or --parent-issue; `github.repo={gh_repo!r}`).",
+                exit_code=2,
+                hint=(
+                    "L3 leaves inherit their parent L2/Epic issue via `--parent-issue <N>` "
+                    "or bind `--issue <M>`, pass `--standalone-issue <M>` for standalone tasks, "
+                    f"or pass `--no-gh-issue` strictly for repo-meta chores. {_MINIMAL_MANIFEST_HINT}"
+                ),
             )
-            return
-        raise BusUserError(
-            f"Refusing to launch L3 slot {slot!r} without GitHub Issue binding "
-            f"(missing --issue or --parent-issue; `github.repo={gh_repo!r}`).",
-            exit_code=2,
-            hint=(
-                "L3 leaves inherit their parent L2/Epic issue via `--parent-issue <N>` "
-                "or bind `--issue <M>`, pass `--standalone-issue <M>` for standalone tasks, "
-                f"or pass `--no-gh-issue` strictly for repo-meta chores. {_MINIMAL_MANIFEST_HINT}"
-            ),
-        )
-    if not (has_epic and has_issue):
+    elif not (has_epic and has_issue):
         missing = [name for flag, name in ((has_epic, "--epic"), (has_issue, "--issue")) if not flag]
         raise BusUserError(
             f"Refusing to launch {norm_lvl.upper()} slot {slot!r} without GitHub Issue binding "
@@ -141,6 +292,50 @@ def _enforce_gh_issue_binding(
                 f"{_MINIMAL_MANIFEST_HINT}"
             ),
         )
+
+    target_issue_num = _normalize_issue_number(ticket_issue if has_issue else parent_issue)
+    inherited_parent_only = bool(norm_lvl == "l3" and has_parent and not has_issue)
+    labels_to_record: list[str] = []
+    issue_data = _fetch_issue_metadata(gh_repo, target_issue_num, cwd=cwd) if target_issue_num else None
+
+    if issue_data is not None:
+        issue_state = str(issue_data.get("state") or "").strip().upper()
+        if issue_state != "OPEN":
+            raise BusUserError(
+                f"Refusing to launch {norm_lvl.upper()} slot {slot!r}: bound GitHub issue "
+                f"#{target_issue_num} in {gh_repo} is {issue_state or 'UNKNOWN'} (must be OPEN).",
+                exit_code=2,
+                hint=(
+                    f"Reopen issue #{target_issue_num} or bind an OPEN issue via `--issue <N>` "
+                    f"(or `--parent-issue <N>` for L3 leaves)."
+                ),
+            )
+        if hotfix:
+            labels_to_record.append("needs:post-incident-enrichment")
+        elif not inherited_parent_only:
+            spec_ok, spec_reasons = _evaluate_issue_spec_quality(issue_data)
+            if not spec_ok:
+                reason_str = "; ".join(spec_reasons) if spec_reasons else "living spec incomplete"
+                raise BusUserError(
+                    f"Refusing to launch {norm_lvl.upper()} slot {slot!r}: open issue "
+                    f"#{target_issue_num} in {gh_repo} failed living-spec gate ({reason_str}).",
+                    exit_code=2,
+                    hint=f"Run `fractalpus board enrich --issue {target_issue_num}` before launching.",
+                )
+    elif hotfix:
+        labels_to_record.append("needs:post-incident-enrichment")
+
+    detail: dict[str, Any] = {
+        "level": norm_lvl,
+        "slot": slot,
+        "repo": gh_repo,
+        "issue": target_issue_num,
+        "semantic_check_skipped": inherited_parent_only,
+        "hotfix": bool(hotfix),
+    }
+    if labels_to_record:
+        detail["required_labels"] = labels_to_record
+
     _emit_cell_decision_effect(
         action="enforce_gh_issue_binding",
         consumer_id="org_bus.issue_governance_consumer",
@@ -149,8 +344,9 @@ def _enforce_gh_issue_binding(
         after=f"bound:{norm_lvl}:{ticket_issue or parent_issue}",
         receipt_id=f"gh_bind:{slot}:{ticket_issue or parent_issue}",
         effective=True,
-        detail={"level": norm_lvl, "slot": slot, "repo": gh_repo},
+        detail=detail,
     )
+    return detail
 
 
 def check_peer_swarm_fairness_from_issues(

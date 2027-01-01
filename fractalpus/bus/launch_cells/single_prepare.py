@@ -337,6 +337,7 @@ def prepare_launch_one_context(
         slot=args.slot,
         epic=epic_val,
     )
+    is_hotfix = bool(getattr(args, "hotfix", False))
     try:
         ob._enforce_gh_issue_binding(
             slot=args.slot,
@@ -345,6 +346,7 @@ def prepare_launch_one_context(
             ticket_issue=raw_issue,
             parent_issue=parent_issue_val,
             no_gh_issue=is_no_gh,
+            hotfix=is_hotfix,
             cwd=resolved_cwd,
         )
         ob._enforce_peer_swarm_fairness(

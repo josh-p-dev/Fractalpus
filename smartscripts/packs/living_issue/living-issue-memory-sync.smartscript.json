@@ -1,0 +1,62 @@
+{
+  "schema_version": "smartscript.v2.1",
+  "id": "living-issue-memory-sync",
+  "plan_id": "living-issue-memory-sync",
+  "extends": "depot://bases/3gear-core",
+  "effect_row": [
+    "read_only"
+  ],
+  "metadata": {
+    "category": "living_issue",
+    "extends": "depot://bases/3gear-core",
+    "description": "Bundled offline fallback pack for detecting drift between Living GitHub Issues and local .ops/CURRENT.md memory pointers.",
+    "provenance": "s0_deterministic",
+    "offline_fallback": true,
+    "unkeyed_status": "UNVERIFIED_OFFLINE",
+    "no_artificial_caps": true
+  },
+  "nodes": [
+    {
+      "id": "s0_diff_memory_anchors",
+      "kind": "det",
+      "depends_on": [],
+      "spec": {
+        "effect_class": "pure",
+        "idempotent": true,
+        "provenance": "s0_deterministic",
+        "description": "Compare active Epic/Sub-Issue anchors and decision records against .ops/CURRENT.md deterministically in read-only mode."
+      }
+    },
+    {
+      "id": "s1_jev_drift_gate",
+      "kind": "jev_s1",
+      "depends_on": [
+        "s0_diff_memory_anchors"
+      ],
+      "spec": {
+        "wire_type": "noul",
+        "fallback_kind": "det",
+        "offline_status": "UNVERIFIED_OFFLINE",
+        "description": "Optional hosted Jev System-1 semantic drift check between issue status and local state notes. Reports UNVERIFIED_OFFLINE when unkeyed.",
+        "questions": [
+          "has_stale_epic_pointer",
+          "has_contradictory_issue_status",
+          "has_unlogged_decision"
+        ]
+      }
+    },
+    {
+      "id": "s2_propose_sync_patch",
+      "kind": "embedded_s2",
+      "depends_on": [
+        "s1_jev_drift_gate"
+      ],
+      "spec": {
+        "fallback_kind": "det",
+        "output_schema": "json_object",
+        "provenance": "s0_deterministic",
+        "description": "Propose a read-only sync diff summary for Living GitHub Memory anchors without mutating repository files."
+      }
+    }
+  ]
+}

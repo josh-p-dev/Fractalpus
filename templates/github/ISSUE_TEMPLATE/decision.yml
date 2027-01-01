@@ -1,0 +1,52 @@
+name: Living Decision Record
+description: Lightweight decision record with context, options, rationale, expiry, and consequences.
+title: "[DECISION] "
+labels:
+  - decision
+body:
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Situation, constraints, and forces requiring a decision.
+      placeholder: Summarize the problem context and linked epic/issue numbers.
+    validations:
+      required: true
+  - type: textarea
+    id: options_considered
+    attributes:
+      label: Options Considered
+      description: Viable alternatives evaluated, including status quo.
+      placeholder: |
+        1. Option A — pros / cons
+        2. Option B — pros / cons
+    validations:
+      required: true
+  - type: textarea
+    id: decision
+    attributes:
+      label: Decision
+      description: The chosen option stated clearly and unambiguously.
+      placeholder: We decided to ...
+    validations:
+      required: true
+  - type: textarea
+    id: reason_and_expiry
+    attributes:
+      label: Reason + Expiry
+      description: Why this decision was chosen and when or under what condition it must be revisited.
+      placeholder: |
+        Reason: ...
+        Expiry: YYYY-MM-DD or triggering condition.
+    validations:
+      required: true
+  - type: textarea
+    id: consequences
+    attributes:
+      label: Consequences
+      description: Positive outcomes, accepted trade-offs, and follow-up actions.
+      placeholder: |
+        - Positive: ...
+        - Trade-off: ...
+    validations:
+      required: true

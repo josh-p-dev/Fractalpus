@@ -18,6 +18,10 @@ from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
     OPENROUTER_DEEPSEEK_V41_1214_MODEL,
 )
+from fractalpus.economics.adaptive_backpressure_telemetry import (
+    BackpressureSample,
+    BackpressureTracker,
+)
 
 try:
     from fractalpus.config_loader import load_config
@@ -314,6 +318,7 @@ class DashboardSnapshot:
     compounding_deltas: list[CompoundingDelta]
     latest_delta: CompoundingDelta | None
     three_gear_pareto_summary: dict[str, Any] = field(default_factory=dict)
+    backpressure_telemetry: dict[str, Any] = field(default_factory=dict)
 
 
 def _require_finite_float(value: Any, name: str, *, allow_negative: bool = True) -> float:
@@ -809,6 +814,7 @@ def build_dashboard_snapshot(
     *,
     shift_hours: float = 8.0,
     explicit_receipts: Sequence[ReceiptRecord] | None = None,
+    backpressure_samples: Sequence[Any] | None = None,
 ) -> DashboardSnapshot:
     """Aggregate multi-repo receipts into a compounding dashboard snapshot."""
     safe_shift_hours = _require_finite_float(shift_hours, "shift_hours")
@@ -944,6 +950,43 @@ def build_dashboard_snapshot(
         "pareto_uplift_ready": len(active_tiers) >= 3,
     }
 
+    bp_tracker = BackpressureTracker()
+    if backpressure_samples is not None:
+        for sample in backpressure_samples:
+            if isinstance(sample, BackpressureSample):
+                bp_tracker.record(sample)
+            elif isinstance(sample, Mapping):
+                bp_tracker.record_from_mapping(sample)
+    for rec in all_receipts:
+        meta = rec.metadata if isinstance(rec.metadata, Mapping) else {}
+        has_bp_meta = any(
+            k in meta
+            for k in (
+                "ram_utilization",
+                "ram_pct",
+                "ram_available_mb",
+                "cpu_utilization",
+                "cpu_pct",
+                "cpu_load",
+                "http_429_count",
+                "status_code",
+                "retry_after_seconds",
+                "retry_after",
+                "Retry-After",
+                "headers",
+            )
+        )
+        if has_bp_meta or rec.latency_ms > 0.0:
+            bp_mapping: dict[str, Any] = {
+                "latency_ms": rec.latency_ms if rec.latency_ms > 0.0 else None,
+                "timestamp": rec.timestamp,
+                "source": rec.source,
+            }
+            for k, v in meta.items():
+                bp_mapping[k] = v
+            bp_tracker.record_from_mapping(bp_mapping)
+    bp_summary_dict = bp_tracker.summary().to_dict() if bp_tracker.samples else {}
+
     return DashboardSnapshot(
         generated_at=datetime.now(tz=timezone.utc).isoformat(),
         repo_labels=repo_labels,
@@ -970,6 +1013,7 @@ def build_dashboard_snapshot(
         compounding_deltas=deltas,
         latest_delta=latest_delta,
         three_gear_pareto_summary=three_gear_pareto_summary,
+        backpressure_telemetry=bp_summary_dict,
     )
 
 
@@ -1027,6 +1071,18 @@ def render_dashboard_markdown(snapshot: DashboardSnapshot) -> str:
             f"- **USD/Task Delta:** ${d.usd_per_task_delta:+.6f} ({d.usd_per_task_delta_pct:+.2f}%)",
             f"- **Arbitrage Savings Delta:** ${d.arbitrage_savings_usd_delta:+.6f}",
             f"- **SmartScript $0 Hit Ratio Delta:** {d.smartscript_hit_ratio_delta:+.2%}",
+        ])
+    if snapshot.backpressure_telemetry:
+        bp = snapshot.backpressure_telemetry
+        dec = bp.get("decision", {}) if isinstance(bp.get("decision"), Mapping) else {}
+        lines.extend([
+            "",
+            "## Adaptive Backpressure",
+            "",
+            f"- **Pressure Level:** `{dec.get('pressure_level', 'nominal')}` ({dec.get('recovery_state', 'steady_nominal')})",
+            f"- **Concurrency Multiplier:** {float(dec.get('concurrency_multiplier', 1.0)):.2f}x",
+            f"- **Recommended Backoff:** {float(dec.get('backoff_seconds', 0.0)):.2f}s",
+            f"- **Samples:** {int(bp.get('sample_count', 0))} | **HTTP 429s:** {int(bp.get('total_http_429_count', 0))}",
         ])
     return redact_text("\n".join(lines) + "\n")
 

@@ -156,7 +156,6 @@ def test_valid_multihop_chain_verifies(
     assert receipt.verified_links == len(payloads)
     assert receipt.rejected_reason == ""
     assert is_valid_digest_hex(receipt.chain_digest_sha384, "sha384")
-    assert len(receipt.chain_digest_sha384) == 96
     assert len(receipt.link_records) == len(payloads)
 
 

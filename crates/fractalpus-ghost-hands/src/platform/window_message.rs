@@ -172,6 +172,77 @@ pub struct EncodedWindowMessage {
     pub lparam: isize,
 }
 
+/// Cross-platform RAII guard that guarantees paired key-up (`WM_KEYUP` / `WM_SYSKEYUP`)
+/// release in reverse order for all pressed modifiers when dropped — even on early return
+/// or mid-sequence error.
+pub struct ModifierReleaseGuard<F: FnMut(EncodedWindowMessage)> {
+    pressed: Vec<(u16, bool)>,
+    emit: F,
+}
+
+impl<F: FnMut(EncodedWindowMessage)> ModifierReleaseGuard<F> {
+    pub fn new(emit: F) -> Self {
+        Self {
+            pressed: Vec::new(),
+            emit,
+        }
+    }
+
+    /// Emit the key-down message for modifier `vk` and record it for guaranteed
+    /// reverse-order key-up release on drop.
+    pub fn press_modifier(&mut self, vk: u16, has_alt: bool) {
+        let is_alt = matches!(vk, 0x12 | 0xA4 | 0xA5);
+        let down = EncodedWindowMessage {
+            msg: if has_alt && is_alt {
+                WM_SYSKEYDOWN
+            } else {
+                WM_KEYDOWN
+            },
+            wparam: vk as usize,
+            lparam: pack_key_lparam_with_context(
+                1,
+                default_scan_code_for_vk(vk),
+                false,
+                has_alt && !is_alt,
+                false,
+                false,
+            ),
+        };
+        (self.emit)(down);
+        self.pressed.push((vk, has_alt));
+    }
+
+    /// Number of modifiers currently held by this guard.
+    pub fn held_count(&self) -> usize {
+        self.pressed.len()
+    }
+}
+
+impl<F: FnMut(EncodedWindowMessage)> Drop for ModifierReleaseGuard<F> {
+    fn drop(&mut self) {
+        while let Some((vk, has_alt)) = self.pressed.pop() {
+            let is_alt = matches!(vk, 0x12 | 0xA4 | 0xA5);
+            let up = EncodedWindowMessage {
+                msg: if has_alt && is_alt {
+                    WM_SYSKEYUP
+                } else {
+                    WM_KEYUP
+                },
+                wparam: vk as usize,
+                lparam: pack_key_lparam_with_context(
+                    1,
+                    default_scan_code_for_vk(vk),
+                    false,
+                    has_alt && !is_alt,
+                    true,
+                    true,
+                ),
+            };
+            (self.emit)(up);
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowMessageAction {
     Click {
@@ -700,20 +771,118 @@ impl WindowMessageAdapter {
         if !self.allowlist.is_allowed(surface_id) {
             return Err(DispatchError::SurfaceNotAllowed(surface_id));
         }
-        let encoded = encode_action(action);
-        let mut dispatched = Vec::with_capacity(encoded.len());
 
-        #[cfg(all(windows, feature = "windows_live"))]
-        let _chord_guard = match (self.dry_run, action) {
-            (false, WindowMessageAction::KeyChord { modifiers, vk }) => {
+        if let WindowMessageAction::KeyChord { modifiers, vk } = action {
+            #[cfg(all(windows, feature = "windows_live"))]
+            let _chord_guard = if !self.dry_run {
                 Some(ThreadKeyboardChordGuard::attach(
                     surface_id.0,
                     modifiers,
                     *vk,
                 ))
+            } else {
+                None
+            };
+
+            let is_alt = |m: u16| matches!(m, 0x12 | 0xA4 | 0xA5);
+            let mut dedup_mods = Vec::with_capacity(modifiers.len());
+            for &m in modifiers {
+                if m != 0 && m != *vk && !dedup_mods.contains(&m) {
+                    dedup_mods.push(m);
+                }
             }
-            _ => None,
-        };
+            let has_alt = dedup_mods.iter().copied().any(is_alt);
+            let dispatched = std::cell::RefCell::new(Vec::with_capacity(dedup_mods.len() * 2 + 2));
+            let first_err = std::cell::RefCell::new(None::<DispatchError>);
+
+            let dispatch_one = |item: EncodedWindowMessage| -> Result<(), DispatchError> {
+                if !self.dry_run {
+                    send_win32_message(
+                        surface_id.0,
+                        item.msg,
+                        item.wparam,
+                        item.lparam,
+                        self.synchronous,
+                    )?;
+                }
+                dispatched.borrow_mut().push(DispatchedMessage {
+                    hwnd: surface_id.0,
+                    msg: item.msg,
+                    wparam: item.wparam,
+                    lparam: item.lparam,
+                    synchronous: self.synchronous,
+                });
+                Ok(())
+            };
+
+            let mut early_err: Option<DispatchError> = None;
+            {
+                let mut mod_guard = ModifierReleaseGuard::new(|item| {
+                    if let Err(err) = dispatch_one(item) {
+                        let mut slot = first_err.borrow_mut();
+                        if slot.is_none() {
+                            *slot = Some(err);
+                        }
+                    }
+                });
+
+                for &m in &dedup_mods {
+                    if self.kill_switch.is_engaged() {
+                        early_err = Some(DispatchError::KillSwitchEngaged);
+                        break;
+                    }
+                    mod_guard.press_modifier(m, has_alt);
+                    if let Some(err) = first_err.borrow_mut().take() {
+                        early_err = Some(err);
+                        break;
+                    }
+                }
+
+                if early_err.is_none() {
+                    let primary_sc = default_scan_code_for_vk(*vk);
+                    let primary_msgs = [
+                        EncodedWindowMessage {
+                            msg: if has_alt { WM_SYSKEYDOWN } else { WM_KEYDOWN },
+                            wparam: *vk as usize,
+                            lparam: pack_key_lparam_with_context(
+                                1, primary_sc, false, has_alt, false, false,
+                            ),
+                        },
+                        EncodedWindowMessage {
+                            msg: if has_alt { WM_SYSKEYUP } else { WM_KEYUP },
+                            wparam: *vk as usize,
+                            lparam: pack_key_lparam_with_context(
+                                1, primary_sc, false, has_alt, true, true,
+                            ),
+                        },
+                    ];
+                    for item in primary_msgs {
+                        if self.kill_switch.is_engaged() {
+                            early_err = Some(DispatchError::KillSwitchEngaged);
+                            break;
+                        }
+                        if let Err(err) = dispatch_one(item) {
+                            early_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                // `mod_guard` drops here, guaranteeing reverse-order key-up release
+                // even if `early_err` is `Some(...)`.
+            }
+
+            let recorded_msgs = dispatched.into_inner();
+            if let Ok(mut guard) = self.recorded.lock() {
+                guard.extend(recorded_msgs.iter().cloned());
+            }
+            if let Some(err) = early_err.or_else(|| first_err.into_inner()) {
+                return Err(err);
+            }
+            return Ok(recorded_msgs);
+        }
+
+        let encoded = encode_action(action);
+        let mut dispatched = Vec::with_capacity(encoded.len());
 
         for item in encoded {
             if self.kill_switch.is_engaged() {

@@ -3,11 +3,48 @@ use std::path::PathBuf;
 use super::args_core::parse_hwnd_arg;
 use super::types::{CliError, Command, HwndArg, InputCliArgs, DEFAULT_KILL_SWITCH_PATH};
 
+fn normalize_modifier(raw: &str) -> Result<String, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "ctrl" | "control" => Ok("ctrl".to_string()),
+        "shift" => Ok("shift".to_string()),
+        "alt" | "menu" => Ok("alt".to_string()),
+        "win" | "meta" | "super" | "lwin" => Ok("lwin".to_string()),
+        "rwin" => Ok("rwin".to_string()),
+        "lctrl" | "rctrl" | "lshift" | "rshift" | "lalt" | "ralt" => Ok(lower),
+        _ => Err(format!(
+            "unknown modifier in --modifiers: {raw} (expected: ctrl|shift|alt|win|lwin|rwin|lctrl|rctrl|lshift|rshift|lalt|ralt)"
+        )),
+    }
+}
+
 pub(crate) fn parse_input_args(rest: &[String], has_json: bool) -> Result<Command, CliError> {
     let make_err = |msg: &str| CliError {
         message: msg.to_string(),
         json: has_json,
     };
+    if rest.iter().any(|arg| arg == "-h" || arg == "--help") {
+        let json = has_json || rest.iter().any(|arg| arg == "--json");
+        return Ok(Command::Input(InputCliArgs {
+            hwnd: HwndArg::OwnedDemo,
+            action: "help".to_string(),
+            mode: "window_message".to_string(),
+            x: None,
+            y: None,
+            to_x: None,
+            to_y: None,
+            steps: 10,
+            delta_x: None,
+            delta_y: None,
+            vk: None,
+            modifiers: Vec::new(),
+            text: None,
+            button: "left".to_string(),
+            arm_foreground_copilot: false,
+            json,
+            kill_switch_path: PathBuf::from(DEFAULT_KILL_SWITCH_PATH),
+        }));
+    }
     let mut hwnd: Option<HwndArg> = None;
     let mut action: Option<String> = None;
     let mut mode = "window_message".to_string();
@@ -110,11 +147,16 @@ pub(crate) fn parse_input_args(rest: &[String], has_json: bool) -> Result<Comman
                 let val = rest
                     .get(i)
                     .ok_or_else(|| make_err("missing value for --modifiers"))?;
-                modifiers = val
-                    .split(',')
-                    .map(|part| part.trim().to_string())
-                    .filter(|part| !part.is_empty())
-                    .collect();
+                let mut parsed = Vec::new();
+                for part in val.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let norm = normalize_modifier(trimmed).map_err(|e| make_err(&e))?;
+                    parsed.push(norm);
+                }
+                modifiers = parsed;
             }
             "--text" => {
                 i += 1;
@@ -143,6 +185,10 @@ pub(crate) fn parse_input_args(rest: &[String], has_json: bool) -> Result<Comman
 
     let hwnd = hwnd.ok_or_else(|| make_err("missing required flag --hwnd"))?;
     let action = action.ok_or_else(|| make_err("missing required flag --action"))?;
+
+    if action == "text" && text.as_deref().is_none_or(str::is_empty) {
+        return Err(make_err("text action requires non-empty --text"));
+    }
 
     Ok(Command::Input(InputCliArgs {
         hwnd,

@@ -25,7 +25,14 @@ def run_pre_pr_quality_gate(
     """Run anti_theater_guard + 13-cell consequential gate into a single THE_LEGIBLE_NET verdict."""
     root = Path(repo_root).resolve()
     guard_mod = load_plugin_script("anti_theater_guard")
-    at_report = guard_mod.scan_repo(root)
+    scoped_files: list[str] | None = (
+        [str(p) for p in target_paths] if target_paths is not None else None
+    )
+    at_report = (
+        guard_mod.scan_repo(root, files=scoped_files)
+        if scoped_files is not None
+        else guard_mod.scan_repo(root)
+    )
     at_findings: list[dict[str, Any]] = list(at_report.get("findings", []))
     if diff_base is not None and hasattr(guard_mod, "scan_diff"):
         diff_report = guard_mod.scan_diff(root, diff_base)

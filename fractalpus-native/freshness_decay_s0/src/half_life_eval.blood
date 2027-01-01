@@ -1,6 +1,6 @@
 namespace freshness_decay_s0
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 pub struct HalfLifeEvalInput {
     pub base_confidence: f64,
     pub source_weight: f64,

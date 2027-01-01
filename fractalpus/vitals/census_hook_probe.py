@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=Wired into live_reality_census.py for on-demand fractalpus census CLI/CI (#9076) expiry=2027-07-01
 """Native-shell execution probe for repository ``hooks.json`` PreInvocation hooks."""
 
 from __future__ import annotations

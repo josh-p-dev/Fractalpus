@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.74] - 2027-01-01
+
+**PQC CBOM / Quorum / Fleet Canary (`GV #9206`), Canon Law 1 Browser-Farm / Orchestrator / Strangler (`GY #9211`), Zero-Downtime Slot Cutover (`GR-3`), Hardware Telemetry (`GF-1`), Role-Isolation (`GX-2`), `anti_theater_guard` RSI (`GX-3`) & Roadmap Claim Reconciler (`HB-3`)** (**31/31 consecutive published green micro-releases!**) shipping **11 merged commits** since `v5.21.73`, completing **`GV #9206` (3/3)**, **`GY #9211` (3/3)**, and **`GR #9188` (3/3)**!
+
+### Added & Refactored — PQC/Quorum/Canary (`GV #9206` 3/3), Canon Law 1 (`GY #9211` 3/3, `GF-1`), Zero-Downtime Cutover (`GR-3`) & Governance (`GX-2/3`, `HB-3`)
+- **`GV-1`, `GV-2` & `GV-3` (`#9207` `#9245`, `#9208` `#9247`, `#9212` `#9269`):** PQC CNSA 2.0 CBOM compliance verifier, quorum backpressure breaker trip/recovery verifier, and multi-host enrolled fleet canary convergence & drift-heal verifier (**Epic `GV #9206` 3/3**).
+- **`GY-1`, `GY-2` & `GY-3` (`#9214` `#9248`, `#9219` `#9250`, `#9224` `#9274`):** Canon Law 1 browser-farm hardware-only input verifier, orchestrator step-determinism & zero-bypass verifier, and compressor & compiler strangler-fig helpers (**Epic `GY #9211` 3/3**).
+- **`GR-3` Zero-Downtime Slot-Store Cutover Crucible (`#9204`):** Atomic cutover & interrupted-upgrade healing crucible (**Epic `GR #9188` 3/3**).
+- **`GF-1` Hardware Telemetry Integrity Verifier (`#9089`, `#9118`):** Canon Law 1 SHA-384 hardware telemetry integrity verifier.
+- **`GX-2` & `GX-3` (`#9218` `#9251`, `#9265`):** Selective context role-isolation verifier and `anti_theater_guard` exact `path:line rule_id` diagnostics with SHA-256/384/512 hex length exemptions.
+- **`HB-3` Roadmap Claim Reconciler (`#9241`, `#9275`):** Automated board/roadmap claim reconciler.
+
 ## [5.21.73] - 2027-01-01
 
 **30/30 Milestone Release! Pure-Blood `budget_rollup_s0` (`GC #9081`), PQC Dual-Envelope & Split-Brain Fencing (`GN #9168`), Anchor/Tombstone/Wiring Gates (`GP #9158`), Multi-Seat Canon Law 1 & Strangler (`GQ #9159`) & Zero-Drift AST Import-Cycle Gate (`GT-3`)** (**30/30 consecutive published green micro-releases!**) shipping **13 merged commits** since `v5.21.72`, completing **4 full Epics**: **`GC #9081` (3/3)**, **`GN #9168` (3/3)**, **`GP #9158` (3/3)**, **`GQ #9159` (3/3)**, plus **`GT-3 #9209`**!

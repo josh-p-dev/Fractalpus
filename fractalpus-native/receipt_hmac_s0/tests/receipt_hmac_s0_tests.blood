@@ -255,6 +255,59 @@ test "unicode payloads and single-bit tamper detection" {
     assert(hash_node_hex(base, "zz") is .None)
 }
 
+priv fn test_tamper_check_authentic() -> u8 {
+    let key = "tamper-test-key"
+    let payload = "receipt-payload-v1"
+    let mac = hmac_sha256_hex(key, payload)
+    let resp = check_receipt_tamper(key, payload, mac)
+    assert(resp.ok)
+    assert(resp.authentic)
+    assert(resp.valid)
+    assert(!resp.tamper_detected)
+    assert(resp.error_code == "")
+    assert(resp.reason == "authentic")
+    assert(resp.engine == "receipt_hmac_s0")
+    assert(resp.backend == "native_blood_s0")
+    assert(resp.used_native)
+    0u8
+}
+
+priv fn test_tamper_check_empty_key() -> u8 {
+    let mac = hmac_sha256_hex("some-key", "payload")
+    let resp = check_receipt_tamper("", "payload", mac)
+    assert(resp.ok)
+    assert(!resp.authentic)
+    assert(!resp.valid)
+    assert(resp.tamper_detected)
+    assert(resp.error_code == "EMPTY_KEY")
+    assert(resp.reason == "empty_key")
+    0u8
+}
+
+priv fn test_tamper_check_malformed_hmac() -> u8 {
+    let resp = check_receipt_tamper("tamper-test-key", "payload", "not-a-valid-hex-digest")
+    assert(resp.ok)
+    assert(!resp.authentic)
+    assert(!resp.valid)
+    assert(resp.tamper_detected)
+    assert(resp.error_code == "MALFORMED_HMAC")
+    assert(resp.reason == "malformed_hmac")
+    0u8
+}
+
+priv fn test_tamper_check_mismatch() -> u8 {
+    let key = "tamper-test-key"
+    let mac = hmac_sha256_hex(key, "original-payload")
+    let resp = check_receipt_tamper(key, "tampered-payload", mac)
+    assert(resp.ok)
+    assert(!resp.authentic)
+    assert(!resp.valid)
+    assert(resp.tamper_detected)
+    assert(resp.error_code == "HMAC_MISMATCH")
+    assert(resp.reason == "hmac_mismatch")
+    0u8
+}
+
 test "tamper_check authentic, empty key, malformed hmac, and mismatch" {
     assert(test_tamper_check_authentic() == 0u8)
     assert(test_tamper_check_empty_key() == 0u8)

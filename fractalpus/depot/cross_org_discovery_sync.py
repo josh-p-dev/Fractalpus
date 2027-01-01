@@ -29,6 +29,12 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.depot.depot_verifier import compute_sha256
+from fractalpus.depot.shadow_verify_orchestrator import (
+    PromotionCandidate,
+    PromotionReceipt,
+    ShadowRunResult,
+    promote_pack,
+)
 from fractalpus.depot.trust_chain_krl import (
     KRLSnapshot,
     TrustChainPolicy,
@@ -60,6 +66,7 @@ __all__ = [
     "RejectedEntry",
     "ShadowedEntry",
     "SkippedLocalEdit",
+    "promote_synced_pack",
     "sync_cross_org_catalogs",
 ]
 
@@ -584,3 +591,21 @@ def sync_cross_org_catalogs(
     )
     atomic_write_json(receipt_path, receipt.to_dict())
     return receipt
+
+
+def promote_synced_pack(
+    candidate: PromotionCandidate,
+    *,
+    runner: Callable[[PromotionCandidate], ShadowRunResult | bool] | None = None,
+    pqc_strict: bool = True,
+    receipt_path: Path | str | None = None,
+    skip_shadow: bool = False,
+) -> PromotionReceipt:
+    """Promote a synced catalog pack via the shadow verification orchestrator."""
+    return promote_pack(
+        candidate,
+        runner=runner,
+        pqc_strict=pqc_strict,
+        receipt_path=receipt_path,
+        skip_shadow=skip_shadow,
+    )

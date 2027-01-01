@@ -38,26 +38,26 @@ def test_python_single_scope_all_buckets(monkeypatch: pytest.MonkeyPatch) -> Non
     assert res_python["primary_scope"] == "python"
     assert res_python["python_paths"] == ["src/app.py", "src/stubs.pyi", "pyproject.toml"]
 
-    res_docs = classify_diff_scope(["docs/guide.html", "sub/docs/index.yaml", "README.md", "notes.rst", "info.txt"])
+    docs_inputs = ["docs/guide.html", "sub/docs/index.yaml", "README.md", "notes.rst", "info.txt"]
+    res_docs = classify_diff_scope(docs_inputs)
     assert res_docs["scopes"] == ["docs"]
     assert res_docs["primary_scope"] == "docs"
-    assert len(res_docs["docs_paths"]) == 5
+    assert res_docs["docs_paths"] == docs_inputs
 
-    res_tests = classify_diff_scope(
-        [
-            "tests/a.py",
-            "test/b.py",
-            "pkg/tests/c.py",
-            "pkg/test/d.py",
-            "test_helper.py",
-            "foo_test.py",
-            "bar_tests.blood",
-            "baz_test.rs",
-        ]
-    )
+    tests_inputs = [
+        "tests/a.py",
+        "test/b.py",
+        "pkg/tests/c.py",
+        "pkg/test/d.py",
+        "test_helper.py",
+        "foo_test.py",
+        "bar_tests.blood",
+        "baz_test.rs",
+    ]
+    res_tests = classify_diff_scope(tests_inputs)
     assert res_tests["scopes"] == ["tests"]
     assert res_tests["primary_scope"] == "tests"
-    assert len(res_tests["tests_paths"]) == 8
+    assert res_tests["tests_paths"] == tests_inputs
 
     res_other = classify_diff_scope(["assets/logo.png", "Makefile"])
     assert res_other["scopes"] == ["other"]
@@ -103,29 +103,29 @@ def test_require_native_unavailable_fail_closed(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_parity_mismatch_fail_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    fake_bin = tmp_path / "fake_diff_scope_s0.py"
-    fake_bin.write_text("# placeholder\n", encoding="utf-8")
+    payload = json.dumps(
+        {
+            "ok": True,
+            "scopes": ["rust"],
+            "blood_paths": [],
+            "rust_paths": ["src/app.py"],
+            "python_paths": [],
+            "docs_paths": [],
+            "tests_paths": [],
+            "other_paths": [],
+            "is_multi_scope": False,
+            "primary_scope": "rust",
+        }
+    )
+    if sys.platform == "win32":
+        fake_bin = tmp_path / "fake_diff_scope_s0.cmd"
+        fake_bin.write_text(f"@echo off\r\necho {payload}\r\n", encoding="utf-8")
+    else:
+        fake_bin = tmp_path / "fake_diff_scope_s0.sh"
+        fake_bin.write_text(f"#!/bin/sh\nprintf '%s\\n' '{payload}'\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
     monkeypatch.setenv("FRACTALPUS_DIFF_SCOPE_S0_BIN", str(fake_bin))
-
-    def _fake_invoke(*_args: object, **_kwargs: object) -> tuple[dict[str, object], None]:
-        return (
-            {
-                "ok": True,
-                "backend": "blood_native",
-                "scopes": ["rust"],
-                "blood_paths": [],
-                "rust_paths": ["src/app.py"],
-                "python_paths": [],
-                "docs_paths": [],
-                "tests_paths": [],
-                "other_paths": [],
-                "is_multi_scope": False,
-                "primary_scope": "rust",
-            },
-            None,
-        )
-
-    monkeypatch.setattr("fractalpus.bus.blood_dispatch_bridge._invoke_native", _fake_invoke)
     res = classify_diff_scope(["src/app.py"], require_native=True, verify_parity=True)
     assert res["ok"] is False
     assert res["error_code"] == "PARITY_MISMATCH"

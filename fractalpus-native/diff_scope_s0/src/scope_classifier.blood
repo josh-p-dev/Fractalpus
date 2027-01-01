@@ -115,12 +115,12 @@ priv fn sc_contains(s: str, needle: str) -> bool {
     }
     let limit = sb.len() - nb.len() + 1
     for i in 0..limit {
-        let matched = true
-        for j in 0..nb.len() {
+        let matched = for j in 0..nb.len() {
             if (sb[i + j] != nb[j]) {
-                matched = false
-                break
+                break false
             }
+        } else {
+            true
         }
         if (matched) {
             return true

@@ -582,3 +582,26 @@ def summarize_dedup_savings(
             verification_level=verification_level
         ).to_dict()
     return payload
+
+
+def build_scaling_telemetry_report(
+    tiers: dict[int, Any],
+    *,
+    prefer_native: bool = True,
+    verification_level: str = "unit_verified",
+) -> dict[str, Any]:
+    """Build a witness-verifiable multi-seat scaling telemetry report.
+
+    Lazily delegates to ``fractalpus.world_fabric.scaling_telemetry_bridge``
+    to avoid circular imports while keeping a single entrypoint on
+    ``read_share_metrics``.
+    """
+    from fractalpus.world_fabric.scaling_telemetry_bridge import (
+        ScalingTelemetryBridge,
+    )
+
+    bridge = ScalingTelemetryBridge(
+        prefer_native=prefer_native,
+        verification_level=verification_level,
+    )
+    return bridge.compare_tiers(tiers).to_dict()

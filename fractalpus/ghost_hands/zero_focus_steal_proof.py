@@ -99,6 +99,25 @@ class ZeroFocusStealProofReport:
             "outcomes": [outcome.to_dict() for outcome in self.outcomes],
         }
 
+    def verify_isolation(
+        self,
+        *,
+        metadata: dict[str, Any] | None = None,
+        trace: Sequence[Any] | None = None,
+        verified_at_utc: str | None = None,
+    ) -> Any:
+        """Verify hardware isolation and return a SHA-384-bound receipt."""
+        from fractalpus.ghost_hands.zero_focus_steal_verifier import (
+            verify_zero_focus_steal_proof,
+        )
+
+        return verify_zero_focus_steal_proof(
+            self,
+            metadata=metadata,
+            trace=trace,
+            verified_at_utc=verified_at_utc,
+        )
+
 
 def _base_payload(**overrides: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {

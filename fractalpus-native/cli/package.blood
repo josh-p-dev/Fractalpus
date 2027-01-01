@@ -87,6 +87,7 @@ Package {
         Dep { name: "merkle_proof_s0", source: .Path { path: "../merkle_proof_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "dag_topo_s0", source: .Path { path: "../dag_topo_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "policy_pack_s0", source: .Path { path: "../policy_pack_s0" }, caps: [.Env, .Fs, .Stdio] }
+        Dep { name: "budget_rollup_s0", source: .Path { path: "../budget_rollup_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

@@ -1,0 +1,102 @@
+namespace budget_rollup_s0
+
+test "exact fixed-point rollup and verified savings provenance" {
+    let payload = "{\"rows\":[{\"row_id\":\"r1\",\"cost_usd\":0.1,\"savings_usd\":10.0,\"verified_savings\":true,\"provenance\":\"receipt:1\"},{\"row_id\":\"r2\",\"cost_usd\":0.2,\"savings_usd\":5.5,\"verified_savings\":true,\"provenance\":\"\"},{\"row_id\":\"r3\",\"cost\":1.25,\"savings\":3.0,\"verified_savings\":false,\"provenance\":\"receipt:2\"}]}"
+    let r = eval_rollup_json(payload)
+    assert(r.ok)
+    assert(r.error_code.is_empty())
+    assert(r.row_count == 3u64)
+    assert(r.verified_savings_count == 1u64)
+    assert(r.total_cost_micros == 1550000i64)
+    assert(r.total_savings_micros == 18500000i64)
+    assert(r.total_verified_savings_micros == 10000000i64)
+    assert(r.net_roi_micros == 8450000i64)
+    assert(format_micros_usd(r.total_cost_micros) == "1.55")
+    assert(format_micros_usd(r.net_roi_micros) == "8.45")
+}
+
+test "top-level array and empty rows" {
+    let empty_obj = eval_rollup_json("{\"rows\":[]}")
+    assert(empty_obj.ok)
+    assert(empty_obj.row_count == 0u64)
+    assert(empty_obj.net_roi_micros == 0i64)
+
+    let bare_arr = eval_rollup_json("[{\"row_id\":\"a\",\"cost_usd\":\"2.50\",\"savings_usd\":\"1.00\",\"verified_savings\":true,\"provenance\":\"p1\"}]")
+    assert(bare_arr.ok)
+    assert(bare_arr.row_count == 1u64)
+    assert(bare_arr.total_cost_micros == 2500000i64)
+    assert(bare_arr.total_verified_savings_micros == 1000000i64)
+    assert(bare_arr.net_roi_micros == -1500000i64)
+    assert(format_micros_usd(bare_arr.net_roi_micros) == "-1.5")
+}
+
+test "fail closed on negative cost and savings" {
+    let cases: Vec<str> = [
+        "{\"rows\":[{\"row_id\":\"c1\",\"cost_usd\":-0.01}]}",
+        "{\"rows\":[{\"row_id\":\"c2\",\"cost_usd\":-1}]}",
+        "{\"rows\":[{\"row_id\":\"c3\",\"cost_usd\":-1e-6}]}",
+        "{\"rows\":[{\"row_id\":\"c4\",\"cost\":\"-0.50\"}]}",
+        "{\"rows\":[{\"row_id\":\"s1\",\"savings_usd\":-0.01}]}",
+        "{\"rows\":[{\"row_id\":\"s2\",\"savings\":-1}]}",
+        "{\"rows\":[{\"row_id\":\"s3\",\"savings_usd\":\"-1e-6\"}]}",
+    ]
+    for i in 0..cases.len() {
+        let r = eval_rollup_json(cases[i])
+        assert(!r.ok)
+        assert(r.error_code == "BUDGET_ROW_INVALID")
+    }
+}
+
+test "fail closed on non-finite values" {
+    let cases: Vec<str> = [
+        "{\"rows\":[{\"row_id\":\"n1\",\"cost_usd\":NaN}]}",
+        "{\"rows\":[{\"row_id\":\"n2\",\"cost_usd\":\"NaN\"}]}",
+        "{\"rows\":[{\"row_id\":\"n3\",\"cost_usd\":\"nan\"}]}",
+        "{\"rows\":[{\"row_id\":\"i1\",\"cost_usd\":Infinity}]}",
+        "{\"rows\":[{\"row_id\":\"i2\",\"cost_usd\":\"Infinity\"}]}",
+        "{\"rows\":[{\"row_id\":\"i3\",\"cost_usd\":\"-Infinity\"}]}",
+        "{\"rows\":[{\"row_id\":\"i4\",\"savings_usd\":\"inf\"}]}",
+        "{\"rows\":[{\"row_id\":\"i5\",\"savings_usd\":\"-inf\"}]}",
+        "{\"rows\":[{\"row_id\":\"i6\",\"savings_usd\":-Infinity}]}",
+    ]
+    for i in 0..cases.len() {
+        let r = eval_rollup_json(cases[i])
+        assert(!r.ok)
+        assert(r.error_code == "BUDGET_ROW_INVALID")
+    }
+}
+
+test "malformed input fails closed" {
+    let cases: Vec<str> = [
+        "",
+        "   ",
+        "{bad",
+        "{}",
+        "{\"other\":[]}",
+        "{\"rows\":[{\"cost_usd\":1}]} trailing",
+    ]
+    for i in 0..cases.len() {
+        let r = eval_rollup_json(cases[i])
+        assert(!r.ok)
+        assert(r.error_code == "MALFORMED_INPUT")
+    }
+}
+
+priv fn test_budget_rollup_s0_self_test() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_cli_args(["self-test"])
+}
+
+test "cli version and self-test" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli_args(["--version"])
+            assert(c1 == 0u8)
+            let c2 = test_budget_rollup_s0_self_test()
+            assert(c2 == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "budget_rollup_s0 0.1.0"))
+            assert(std.text.contains(out, "\"ok\":true"))
+            assert(std.text.contains(out, "\"checks_passed\":5"))
+        }
+    }
+}

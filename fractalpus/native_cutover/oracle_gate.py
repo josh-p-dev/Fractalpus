@@ -2393,3 +2393,55 @@ class OracleCutoverGate:
             "receipt_sha256": receipt.receipt_sha256,
             "receipt": receipt.to_dict(),
         }
+
+    def diagnose_drift_gate(
+        self,
+        drift_report: Mapping[str, Any],
+        *,
+        target: str = "hooks",
+        breaker_state: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate drift/self-heal gate decision with explicit diagnostics.
+
+        Offline-safe and deterministic: returns a SHA-256-attested decision
+        payload (``noop_healthy``, ``allow_heal``, ``defer_backpressure``, or
+        ``escalate_malformed``).
+        """
+        drifted = bool(drift_report.get("drifted", False))
+        drift_types = [str(x) for x in (drift_report.get("drift_types") or ())]
+        cb_state = str(
+            (breaker_state or {}).get("state")
+            or drift_report.get("breaker_state")
+            or "CLOSED"
+        ).upper()
+        backpressure_active = cb_state == "OPEN"
+
+        if not drifted:
+            decision = "noop_healthy"
+            ok = True
+            diagnostic = "hooks_aligned_with_native_direct"
+        elif backpressure_active:
+            decision = "defer_backpressure"
+            ok = False
+            diagnostic = "circuit_breaker_open_backpressure_active"
+        elif "malformed_json" in drift_types:
+            decision = "escalate_malformed"
+            ok = False
+            diagnostic = "hooks_json_malformed_requires_template_or_manual_repair"
+        else:
+            decision = "allow_heal"
+            ok = True
+            diagnostic = f"eligible_for_atomic_self_heal:{','.join(drift_types) or 'mode_drift'}"
+
+        payload: dict[str, Any] = {
+            "ok": ok,
+            "target": str(target),
+            "decision": decision,
+            "drifted": drifted,
+            "drift_types": drift_types,
+            "breaker_state": cb_state,
+            "backpressure_active": backpressure_active,
+            "diagnostic": diagnostic,
+        }
+        payload["receipt_sha256"] = _sha256_canonical(payload)
+        return payload

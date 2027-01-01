@@ -29,6 +29,10 @@ from fractalpus.bus.directory_snapshot_cache import (
     invalidate_directory,
     invalidate_path,
 )
+from fractalpus.crucibles.bus_storm_resilience_crucible import (
+    StormResilienceReport,
+    run_bus_storm_resilience_crucible,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _WRITER_SCRIPT = r"""
@@ -435,7 +439,40 @@ def run_bus_scale_directory_crucible(
         )
 
 
+def run_scale_and_storm_crucible(
+    *,
+    writer_processes: int | None = None,
+    reader_processes: int | None = None,
+    mutations_per_worker: int = 8,
+    reads_per_worker: int = 12,
+    storm_workers: int | None = None,
+    storm_ops_per_worker: int = 8,
+    storm_multiprocess: bool = False,
+    work_dir: pathlib.Path | str | None = None,
+) -> dict[str, Any]:
+    """Run both the bus-directory scale crucible and the storm resilience crucible."""
+    scale_result = run_bus_scale_directory_crucible(
+        writer_processes=writer_processes,
+        reader_processes=reader_processes,
+        mutations_per_worker=mutations_per_worker,
+        reads_per_worker=reads_per_worker,
+        work_dir=work_dir,
+    )
+    storm_report: StormResilienceReport = run_bus_storm_resilience_crucible(
+        workers=storm_workers,
+        ops_per_worker=storm_ops_per_worker,
+        multiprocess=storm_multiprocess,
+        work_dir=work_dir,
+    )
+    return {
+        "ok": bool(scale_result.passed and storm_report.ok),
+        "scale": scale_result.to_dict(),
+        "storm": storm_report.to_dict(),
+    }
+
+
 __all__ = [
     "BusScaleDirectoryCrucibleResult",
     "run_bus_scale_directory_crucible",
+    "run_scale_and_storm_crucible",
 ]

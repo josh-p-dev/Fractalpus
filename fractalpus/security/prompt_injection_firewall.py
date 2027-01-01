@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from fractalpus.security.egress_redactor import redact_egress_text
+from fractalpus.security.injection_encoding_shield import scan_obfuscated_injection
 
 SOLE_FOUNDER_LOGIN = "josh-p-dev"
 SOLE_FOUNDER_ASSOCIATION = "OWNER"
@@ -264,6 +265,15 @@ def sanitize_external_text(
         return "", [], False
 
     detections: list[FirewallDetection] = []
+    for finding in scan_obfuscated_injection(text):
+        if finding.blocked:
+            detections.append(
+                FirewallDetection(
+                    category="obfuscated_injection",
+                    rule_id=finding.encoding_kind,
+                    count=1,
+                )
+            )
     cleaned = text
 
     for category, rule_id, pattern in _INVISIBLE_RULES:

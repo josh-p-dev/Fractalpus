@@ -47,6 +47,11 @@ from fractalpus.ghost_hands.hardware_choreographer import (
     assert_stage_b_not_activated,
     check_hardware_input_purity,
 )
+from fractalpus.ghost_hands.multi_seat_isolation_verifier import (
+    MultiSeatIsolationReceipt,
+    SeatLeaseRecord,
+    verify_multi_seat_isolation,
+)
 from fractalpus.ghost_hands.spine_latency_collector import (
     SpineLatencyCollector,
 )
@@ -113,6 +118,10 @@ class SpineTaskSpec:
     grounding_source: str = "uia"
     grounding_label: str = ""
     grounding_confidence: float = 1.0
+    display_id: str | None = None
+    window_handle: str | None = None
+    input_device_id: str | None = None
+    canon_law_1_hardware_only: bool = True
 
 
 @dataclass(frozen=True)
@@ -180,9 +189,10 @@ class MultiSeatSpineReport:
     reaped_stale_count: int = 0
     stage_b_paused: bool = STAGE_B_PAUSED
     elapsed_ms: float = 0.0
+    isolation_receipt: MultiSeatIsolationReceipt | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "ok": self.ok,
             "run_id": self.run_id,
             "seat_count": self.seat_count,
@@ -197,6 +207,9 @@ class MultiSeatSpineReport:
             "stage_b_paused": self.stage_b_paused,
             "elapsed_ms": round(self.elapsed_ms, 3),
         }
+        if self.isolation_receipt is not None:
+            payload["isolation_receipt"] = self.isolation_receipt.to_dict()
+        return payload
 
 
 ObserveFactory = Callable[[SpineTaskSpec], ObserveFn]
@@ -508,6 +521,24 @@ class MultiSeatSpine:
             if needs_reap or not lease_released:
                 self.profile_pool.reap_stale_leases()
 
+    def verify_batch_isolation(
+        self,
+        specs: Sequence[SpineTaskSpec],
+    ) -> MultiSeatIsolationReceipt:
+        """Verify multi-seat hardware isolation for a batch of task specs fail-closed."""
+        leases = [
+            SeatLeaseRecord(
+                seat_id=spec.seat_id,
+                display_id=spec.display_id or "",
+                window_handle=spec.window_handle or "",
+                input_device_id=spec.input_device_id or "",
+                hardware_mode=spec.input_driver,
+                canon_law_1_hardware_only=spec.canon_law_1_hardware_only,
+            )
+            for spec in specs
+        ]
+        return verify_multi_seat_isolation(leases)
+
     def run_batch(
         self,
         specs: Sequence[SpineTaskSpec],
@@ -518,6 +549,54 @@ class MultiSeatSpine:
         """Execute a batch of seat specs concurrently across isolated leases."""
         started = time.perf_counter()
         run_id = f"spine-{uuid.uuid4().hex[:12]}"
+        isolation_receipt: MultiSeatIsolationReceipt | None = None
+
+        has_isolation_metadata = any(
+            spec.display_id is not None
+            or spec.window_handle is not None
+            or spec.input_device_id is not None
+            or not spec.canon_law_1_hardware_only
+            for spec in specs
+        )
+        if has_isolation_metadata:
+            isolation_receipt = self.verify_batch_isolation(specs)
+            if not isolation_receipt.isolated:
+                reasons = (
+                    [c.reason for c in isolation_receipt.collisions]
+                    + list(isolation_receipt.canon_law_violations)
+                    + list(isolation_receipt.missing_field_violations)
+                )
+                error_msg = "Multi-seat isolation rejected batch: " + "; ".join(reasons)
+                rejected_receipts = tuple(
+                    SeatExecutionReceipt(
+                        seat_id=spec.seat_id,
+                        agent_id=spec.agent_id,
+                        surface_id=spec.surface_id,
+                        ok=False,
+                        status=ChoreographyStatus.REJECTED_BYPASS.value,
+                        matched_rules=("multi_seat_isolation_failed",),
+                        error=error_msg,
+                        elapsed_ms=0.0,
+                    )
+                    for spec in specs
+                )
+                return MultiSeatSpineReport(
+                    ok=False,
+                    run_id=run_id,
+                    seat_count=len(specs),
+                    succeeded_count=0,
+                    paused_count=0,
+                    failed_count=0,
+                    rejected_count=len(specs),
+                    seat_receipts=rejected_receipts,
+                    grounding_snapshot=self.grounding_cache.snapshot(),
+                    pool_snapshot=self.profile_pool.snapshot(),
+                    reaped_stale_count=0,
+                    stage_b_paused=STAGE_B_PAUSED,
+                    elapsed_ms=round((time.perf_counter() - started) * 1000.0, 3),
+                    isolation_receipt=isolation_receipt,
+                )
+
         receipts: list[SeatExecutionReceipt] = []
 
         if len(specs) <= 1:
@@ -572,4 +651,5 @@ class MultiSeatSpine:
             reaped_stale_count=reaped_stale_count,
             stage_b_paused=STAGE_B_PAUSED,
             elapsed_ms=round((time.perf_counter() - started) * 1000.0, 3),
+            isolation_receipt=isolation_receipt,
         )

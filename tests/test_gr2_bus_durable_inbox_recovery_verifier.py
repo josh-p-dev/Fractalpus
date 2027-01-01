@@ -1,6 +1,8 @@
 """Behavioral and adversarial tests for GR-2 durable-inbox burst ordering & crash-recovery verifier."""
 from __future__ import annotations
 
+import hashlib
+import json
 import pathlib
 
 from fractalpus.bus_cells import durable_inbox_cell
@@ -34,7 +36,9 @@ def test_clean_burst_delivery_preserves_fifo_and_zero_loss(tmp_path: pathlib.Pat
     assert receipt.duplicate_count == 0
     assert receipt.order_violations == 0
     assert receipt.error_codes == ()
-    assert len(receipt.delivery_digest) == 96  # SHA-384 hex length
+    assert receipt.delivery_digest
+    assert bytes.fromhex(receipt.delivery_digest)
+    assert receipt.delivery_digest == receipt.delivery_digest.lower()
     as_dict = receipt.to_dict()
     assert as_dict["passed"] is True
     assert as_dict["delivery_digest"] == receipt.delivery_digest
@@ -100,8 +104,12 @@ def test_idempotent_replay_deduplication(tmp_path: pathlib.Path) -> None:
 def test_verify_delivery_order_and_digest_fail_closed() -> None:
     expected = ["m0", "m1", "m2", "m3"]
     digest = compute_delivery_order_digest(expected)
-    assert len(digest) == 96
+    expected_digest = hashlib.sha384(
+        json.dumps(expected, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+    assert digest == expected_digest
     assert digest == compute_delivery_order_digest(list(expected))
+    assert digest != compute_delivery_order_digest(list(reversed(expected)))
 
     ok, codes, diags, actual = verify_delivery_order_and_digest(
         expected, expected, expected_digest=digest

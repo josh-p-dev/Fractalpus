@@ -49,6 +49,16 @@ CREATE TABLE IF NOT EXISTS machine_leases (
 )
 """
 
+_PROVIDER_COOLDOWNS_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS provider_cooldowns (
+    provider TEXT PRIMARY KEY,
+    retry_after_until_epoch REAL NOT NULL,
+    retry_after_until_utc TEXT NOT NULL,
+    recent_429_count INTEGER NOT NULL DEFAULT 0,
+    updated_utc TEXT NOT NULL
+)
+"""
+
 _WINDOWS_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _WINDOWS_STILL_ACTIVE = 259
 _WINDOWS_ERROR_ACCESS_DENIED = 5
@@ -141,6 +151,190 @@ def _connect_db(db_path: Path) -> sqlite3.Connection:
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(_SCHEMA_SQL)
+    conn.execute(_PROVIDER_COOLDOWNS_SCHEMA_SQL)
+
+
+def _normalize_provider_name(provider: str) -> str:
+    return provider.strip().lower()
+
+
+def record_provider_cooldown(
+    provider: str,
+    retry_after_seconds: float,
+    *,
+    lease_dir: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    now_epoch: float | None = None,
+    increment_429: bool = True,
+) -> dict[str, Any]:
+    """Atomically record or extend a shared provider cooldown across processes."""
+    key = _normalize_provider_name(provider)
+    now_ts = time.time() if now_epoch is None else float(now_epoch)
+    delay = max(0.0, float(retry_after_seconds))
+    candidate_until = now_ts + delay
+    updated_utc = _utc_iso(now_ts)
+    _, db_path = _resolve_db_path(lease_dir, env)
+    with closing(_connect_db(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _ensure_schema(conn)
+            row = conn.execute(
+                "SELECT retry_after_until_epoch, recent_429_count "
+                "FROM provider_cooldowns WHERE provider = ?",
+                (key,),
+            ).fetchone()
+            if row is not None:
+                existing_until = float(row["retry_after_until_epoch"])
+                existing_count = int(row["recent_429_count"])
+                until_epoch = max(existing_until, candidate_until)
+                new_count = existing_count + (1 if increment_429 else 0)
+            else:
+                until_epoch = candidate_until
+                new_count = 1 if increment_429 else 0
+            until_utc = _utc_iso(until_epoch)
+            conn.execute(
+                "INSERT INTO provider_cooldowns ("
+                "provider, retry_after_until_epoch, retry_after_until_utc, "
+                "recent_429_count, updated_utc"
+                ") VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(provider) DO UPDATE SET "
+                "retry_after_until_epoch = excluded.retry_after_until_epoch, "
+                "retry_after_until_utc = excluded.retry_after_until_utc, "
+                "recent_429_count = excluded.recent_429_count, "
+                "updated_utc = excluded.updated_utc",
+                (key, until_epoch, until_utc, new_count, updated_utc),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    return {
+        "provider": key,
+        "retry_after_until_epoch": until_epoch,
+        "retry_after_until_utc": until_utc,
+        "retry_after_seconds": max(0.0, until_epoch - now_ts),
+        "recent_429_count": new_count,
+        "updated_utc": updated_utc,
+    }
+
+
+def get_provider_cooldown(
+    provider: str,
+    *,
+    lease_dir: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Read the shared cooldown state for a single normalized provider."""
+    key = _normalize_provider_name(provider)
+    now_ts = time.time() if now_epoch is None else float(now_epoch)
+    _, db_path = _resolve_db_path(lease_dir, env)
+    with closing(_connect_db(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _ensure_schema(conn)
+            row = conn.execute(
+                "SELECT provider, retry_after_until_epoch, retry_after_until_utc, "
+                "recent_429_count, updated_utc "
+                "FROM provider_cooldowns WHERE provider = ?",
+                (key,),
+            ).fetchone()
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    if row is None:
+        return {
+            "provider": key,
+            "active": False,
+            "retry_after_until_epoch": 0.0,
+            "retry_after_until_utc": "",
+            "retry_after_seconds": 0.0,
+            "recent_429_count": 0,
+            "updated_utc": "",
+        }
+    until_epoch = float(row["retry_after_until_epoch"])
+    remaining = max(0.0, until_epoch - now_ts)
+    return {
+        "provider": key,
+        "active": remaining > 0.0,
+        "retry_after_until_epoch": until_epoch,
+        "retry_after_until_utc": str(row["retry_after_until_utc"]),
+        "retry_after_seconds": remaining,
+        "recent_429_count": int(row["recent_429_count"]),
+        "updated_utc": str(row["updated_utc"]),
+    }
+
+
+def get_all_provider_cooldowns(
+    *,
+    lease_dir: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    now_epoch: float | None = None,
+    active_only: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Read shared cooldown states for all recorded providers."""
+    now_ts = time.time() if now_epoch is None else float(now_epoch)
+    _, db_path = _resolve_db_path(lease_dir, env)
+    with closing(_connect_db(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _ensure_schema(conn)
+            rows = conn.execute(
+                "SELECT provider, retry_after_until_epoch, retry_after_until_utc, "
+                "recent_429_count, updated_utc FROM provider_cooldowns"
+            ).fetchall()
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    result: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        key = str(row["provider"])
+        until_epoch = float(row["retry_after_until_epoch"])
+        remaining = max(0.0, until_epoch - now_ts)
+        active = remaining > 0.0
+        if active_only and not active:
+            continue
+        result[key] = {
+            "provider": key,
+            "active": active,
+            "retry_after_until_epoch": until_epoch,
+            "retry_after_until_utc": str(row["retry_after_until_utc"]),
+            "retry_after_seconds": remaining,
+            "recent_429_count": int(row["recent_429_count"]),
+            "updated_utc": str(row["updated_utc"]),
+        }
+    return result
+
+
+def clear_provider_cooldown(
+    provider: str,
+    *,
+    lease_dir: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Atomically clear a shared provider cooldown entry."""
+    key = _normalize_provider_name(provider)
+    _, db_path = _resolve_db_path(lease_dir, env)
+    with closing(_connect_db(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _ensure_schema(conn)
+            cur = conn.execute(
+                "DELETE FROM provider_cooldowns WHERE provider = ?",
+                (key,),
+            )
+            cleared = cur.rowcount > 0
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    return {
+        "ok": True,
+        "provider": key,
+        "cleared": bool(cleared),
+    }
 
 
 def _sample_windows_memory_mb() -> tuple[float, float]:
@@ -512,6 +706,7 @@ def evaluate_machine_backpressure(
     latency_ms: float = 0.0,
     recent_429_count: int = 0,
     retry_after_seconds: float = 0.0,
+    provider: str | None = None,
     governor: AdaptivePressureGovernor | None = None,
     lease_dir: str | Path | None = None,
     env: Mapping[str, str] | None = None,
@@ -525,6 +720,21 @@ def evaluate_machine_backpressure(
         pressure_sampler=pressure_sampler,
         pid_alive_fn=pid_alive_fn,
     )
+    provider_cooldown: dict[str, Any] | None = None
+    shared_429_count = 0
+    shared_retry_after_seconds = 0.0
+    if provider is not None:
+        provider_cooldown = get_provider_cooldown(
+            provider,
+            lease_dir=lease_dir,
+            env=env,
+        )
+        shared_429_count = int(provider_cooldown.get("recent_429_count", 0))
+        shared_retry_after_seconds = float(
+            provider_cooldown.get("retry_after_seconds", 0.0)
+        )
+    effective_recent_429 = max(recent_429_count, shared_429_count)
+    effective_retry_after = max(retry_after_seconds, shared_retry_after_seconds)
     active_governor = AdaptivePressureGovernor() if governor is None else governor
     telemetry = PressureTelemetry(
         total_ram_mb=float(snapshot.get("total_ram_mb", 0.0)),
@@ -532,19 +742,22 @@ def evaluate_machine_backpressure(
         cpu_busy_ratio=float(snapshot.get("cpu_busy_ratio", 0.0)),
         estimated_ram_per_worker_mb=estimated_ram_per_worker_mb,
         latency_ms=latency_ms,
-        recent_429_count=recent_429_count,
-        retry_after_seconds=retry_after_seconds,
+        recent_429_count=effective_recent_429,
+        retry_after_seconds=effective_retry_after,
     )
     decision: GovernorDecision = active_governor.evaluate(
         telemetry,
         requested_concurrency=requested_concurrency,
     )
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "decision": decision.to_dict(),
         "telemetry": telemetry.to_dict(),
         "pressure": snapshot,
     }
+    if provider_cooldown is not None:
+        result["provider_cooldown"] = provider_cooldown
+    return result
 
 
 def acquire_machine_lease(
@@ -829,10 +1042,14 @@ def machine_pressure_lease(
 
 __all__ = [
     "acquire_machine_lease",
+    "clear_provider_cooldown",
     "evaluate_machine_backpressure",
+    "get_all_provider_cooldowns",
+    "get_provider_cooldown",
     "inspect_machine_pressure",
     "machine_pressure_lease",
     "reclaim_dead_leases",
+    "record_provider_cooldown",
     "release_machine_lease",
     "resolve_machine_lease_dir",
     "sample_machine_pressure",

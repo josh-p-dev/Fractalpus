@@ -27,7 +27,12 @@ from fractalpus.skill_prefs.emergent_interview import (
 )
 
 
-def test_runtime_metadata_reads_pyproject_version_and_gear_state(tmp_path: Path) -> None:
+def test_runtime_metadata_reads_pyproject_version_and_gear_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("fractalpus._paths.get_plugin_root", lambda: None)
+    monkeypatch.setattr(collector.fractalpus, "__file__", None)
+
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname = "fractalpus"\nversion = "9.8.7"\n',
         encoding="utf-8",

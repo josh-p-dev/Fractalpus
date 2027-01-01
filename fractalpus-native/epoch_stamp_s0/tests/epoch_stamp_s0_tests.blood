@@ -163,3 +163,91 @@ pub fn test_check_parity_empty_and_boundary() -> u8 {
     assert(resp.errors.len() == 2)
     0u8
 }
+
+pub fn test_causal_order_valid_dag_and_empty() -> u8 {
+    let empty_resp = epoch_stamp_s0.check_causal_order([])
+    assert(empty_resp.ok)
+    assert(empty_resp.valid)
+    assert(empty_resp.errors.len() == 0)
+    assert(empty_resp.next_epoch == 1u64)
+
+    let events: Vec<epoch_stamp_s0.CausalEvent> = [
+        epoch_stamp_s0.CausalEvent { id: "e1", seat: "seat-a", epoch: 1u64, parent_id: "" }
+        epoch_stamp_s0.CausalEvent { id: "e2", seat: "seat-b", epoch: 2u64, parent_id: "e1" }
+        epoch_stamp_s0.CausalEvent { id: "e3", seat: "seat-a", epoch: 3u64, parent_id: "e2" }
+    ]
+    let resp = epoch_stamp_s0.check_causal_order(events)
+    assert(resp.ok)
+    assert(resp.valid)
+    assert(resp.errors.len() == 0)
+    assert(resp.next_epoch == 4u64)
+    0u8
+}
+
+pub fn test_causal_order_rejects_violations() -> u8 {
+    // Non-monotonic child epoch & seat regression
+    let reg_events: Vec<epoch_stamp_s0.CausalEvent> = [
+        epoch_stamp_s0.CausalEvent { id: "e1", seat: "seat-a", epoch: 5u64, parent_id: "" }
+        epoch_stamp_s0.CausalEvent { id: "e2", seat: "seat-a", epoch: 4u64, parent_id: "e1" }
+    ]
+    let reg_resp = epoch_stamp_s0.check_causal_order(reg_events)
+    assert(!reg_resp.valid)
+    assert(reg_resp.errors.len() >= 2)
+
+    // Orphan parent
+    let orphan_events: Vec<epoch_stamp_s0.CausalEvent> = [
+        epoch_stamp_s0.CausalEvent { id: "e1", seat: "seat-a", epoch: 1u64, parent_id: "missing" }
+    ]
+    let orphan_resp = epoch_stamp_s0.check_causal_order(orphan_events)
+    assert(!orphan_resp.valid)
+    assert(orphan_resp.errors.len() == 1)
+
+    // Self-causation
+    let self_events: Vec<epoch_stamp_s0.CausalEvent> = [
+        epoch_stamp_s0.CausalEvent { id: "e1", seat: "seat-a", epoch: 1u64, parent_id: "e1" }
+    ]
+    let self_resp = epoch_stamp_s0.check_causal_order(self_events)
+    assert(!self_resp.valid)
+    assert(self_resp.errors.len() == 1)
+
+    // Duplicate event id
+    let dup_events: Vec<epoch_stamp_s0.CausalEvent> = [
+        epoch_stamp_s0.CausalEvent { id: "e1", seat: "seat-a", epoch: 1u64, parent_id: "" }
+        epoch_stamp_s0.CausalEvent { id: "e1", seat: "seat-b", epoch: 2u64, parent_id: "" }
+    ]
+    let dup_resp = epoch_stamp_s0.check_causal_order(dup_events)
+    assert(!dup_resp.valid)
+    assert(dup_resp.errors.len() == 1)
+
+    // Cycle: e1 -> e2 -> e1
+    let cyc_events: Vec<epoch_stamp_s0.CausalEvent> = [
+        epoch_stamp_s0.CausalEvent { id: "e1", seat: "seat-a", epoch: 1u64, parent_id: "e2" }
+        epoch_stamp_s0.CausalEvent { id: "e2", seat: "seat-b", epoch: 2u64, parent_id: "e1" }
+    ]
+    let cyc_resp = epoch_stamp_s0.check_causal_order(cyc_events)
+    assert(!cyc_resp.valid)
+    assert(cyc_resp.errors.len() >= 1)
+    0u8
+}
+
+pub fn test_stamp_causal_epoch() -> u8 {
+    let base: Vec<epoch_stamp_s0.CausalEvent> = [
+        epoch_stamp_s0.CausalEvent { id: "e1", seat: "seat-a", epoch: 1u64, parent_id: "" }
+        epoch_stamp_s0.CausalEvent { id: "e2", seat: "seat-b", epoch: 5u64, parent_id: "e1" }
+    ]
+    let ok_stamp = epoch_stamp_s0.stamp_causal_epoch(base, "e3", "seat-a", "e2")
+    assert(ok_stamp.ok)
+    assert(ok_stamp.valid)
+    assert(ok_stamp.epoch == 6u64)
+    assert(ok_stamp.next_epoch == 7u64)
+    assert(ok_stamp.errors.len() == 0)
+
+    let bad_orphan = epoch_stamp_s0.stamp_causal_epoch(base, "e3", "seat-a", "ghost")
+    assert(!bad_orphan.valid)
+    assert(bad_orphan.epoch == 0u64)
+
+    let bad_dup = epoch_stamp_s0.stamp_causal_epoch(base, "e1", "seat-a", "")
+    assert(!bad_dup.valid)
+    assert(bad_dup.epoch == 0u64)
+    0u8
+}

@@ -1,0 +1,212 @@
+namespace epoch_stamp_s0
+
+@derive(std.Json)
+pub struct CausalEvent {
+    pub id: str = ""
+    pub seat: str = ""
+    pub epoch: u64 = 0
+    pub parent_id: str = ""
+}
+
+@derive(std.Json)
+pub struct CausalOrderResponse {
+    pub ok: bool = true
+    pub valid: bool = true
+    pub backend: str = "native_blood_s0"
+    pub errors: Vec<str>
+    pub next_epoch: u64 = 1
+}
+
+@derive(std.Json)
+pub struct CausalStampResponse {
+    pub ok: bool = true
+    pub valid: bool = true
+    pub backend: str = "native_blood_s0"
+    pub errors: Vec<str>
+    pub stamped_id: str = ""
+    pub seat: str = ""
+    pub parent_id: str = ""
+    pub epoch: u64 = 0
+    pub next_epoch: u64 = 1
+}
+
+priv fn find_event_index(events: Vec<CausalEvent>, target_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while (i < events.len()) {
+        if (events[i].id == target_id) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn detect_cycle_from(events: Vec<CausalEvent>, start_idx: u64) -> bool {
+    let limit = events.len()
+    let cur_idx = start_idx
+    let steps: u64 = 0
+    let start_id = events[start_idx].id
+    while (steps <= limit) {
+        let p_id = events[cur_idx].parent_id.trim()
+        if (p_id.is_empty()) {
+            return false
+        }
+        if (p_id == start_id) {
+            return true
+        }
+        let next_opt = find_event_index(events, p_id)
+        if (next_opt is .Some(n_idx)) {
+            cur_idx = n_idx
+        } else {
+            return false
+        }
+        steps += 1
+    }
+    true
+}
+
+pub fn check_causal_order(events: Vec<CausalEvent>) -> CausalOrderResponse {
+    let max_u64: u64 = 18446744073709551615u64
+    let errs: Vec<str> = []
+    let max_epoch: u64 = 0
+    let i: u64 = 0
+
+    while (i < events.len()) {
+        let ev = events[i]
+        let ev_id = ev.id.trim()
+        let ev_seat = ev.seat.trim()
+        let ev_parent = ev.parent_id.trim()
+
+        if (ev.epoch > max_epoch) {
+            max_epoch = ev.epoch
+        }
+
+        if (ev_id.is_empty()) {
+            errs.push("malformed_event:empty_id:${i}")
+        }
+        if (ev_seat.is_empty()) {
+            errs.push("malformed_event:empty_seat:${i}")
+        }
+
+        // Duplicate id check and per-seat epoch regression check
+        let j: u64 = 0
+        while (j < i) {
+            let prev = events[j]
+            let prev_id = prev.id.trim()
+            let prev_seat = prev.seat.trim()
+            if (!ev_id.is_empty() && prev_id == ev_id) {
+                errs.push("duplicate_event:${ev_id}")
+            }
+            if (!ev_seat.is_empty() && prev_seat == ev_seat) {
+                if (ev.epoch <= prev.epoch) {
+                    errs.push("seat_epoch_regression:${ev_seat}:${ev_id}")
+                }
+            }
+            j += 1
+        }
+
+        // Parent / causal link checks
+        if (!ev_parent.is_empty()) {
+            if (!ev_id.is_empty() && ev_parent == ev_id) {
+                errs.push("self_causation:${ev_id}")
+            } else {
+                let p_opt = find_event_index(events, ev_parent)
+                if (p_opt is .Some(p_idx)) {
+                    let parent = events[p_idx]
+                    if (ev.epoch <= parent.epoch) {
+                        errs.push("non_monotonic_epoch:${ev_id}:${ev_parent}")
+                    }
+                    if (detect_cycle_from(events, i)) {
+                        errs.push("causal_cycle:${ev_id}")
+                    }
+                } else {
+                    errs.push("orphan_parent:${ev_id}:${ev_parent}")
+                }
+            }
+        }
+
+        i += 1
+    }
+
+    let next_epoch: u64 = if (max_epoch == max_u64) {
+        errs.push("epoch_overflow")
+        max_u64
+    } else {
+        max_epoch + 1u64
+    }
+
+    CausalOrderResponse {
+        ok: true
+        valid: errs.len() == 0
+        backend: "native_blood_s0"
+        errors: errs
+        next_epoch: next_epoch
+    }
+}
+
+pub fn stamp_causal_epoch(
+    events: Vec<CausalEvent>
+    new_id: str
+    new_seat: str
+    new_parent_id: str
+) -> CausalStampResponse {
+    let max_u64: u64 = 18446744073709551615u64
+    let check = check_causal_order(events)
+    let errs: Vec<str> = []
+    let k: u64 = 0
+    while (k < check.errors.len()) {
+        errs.push(check.errors[k].clone())
+        k += 1
+    }
+
+    let nid = new_id.trim()
+    let nseat = new_seat.trim()
+    let nparent = new_parent_id.trim()
+
+    if (nid.is_empty()) {
+        errs.push("malformed_event:empty_id:new")
+    }
+    if (nseat.is_empty()) {
+        errs.push("malformed_event:empty_seat:new")
+    }
+    if (!nid.is_empty()) {
+        if (find_event_index(events, nid) is .Some(_)) {
+            errs.push("duplicate_event:${nid}")
+        }
+    }
+    if (!nparent.is_empty()) {
+        if (!nid.is_empty() && nparent == nid) {
+            errs.push("self_causation:${nid}")
+        } else if (find_event_index(events, nparent) is .None) {
+            errs.push("orphan_parent:${nid}:${nparent}")
+        }
+    }
+
+    if (errs.len() > 0) {
+        return CausalStampResponse {
+            ok: true
+            valid: false
+            backend: "native_blood_s0"
+            errors: errs
+            stamped_id: nid.clone()
+            seat: nseat.clone()
+            parent_id: nparent.clone()
+            epoch: 0u64
+            next_epoch: check.next_epoch
+        }
+    }
+
+    let stamped = check.next_epoch
+    let next_after = if (stamped == max_u64) { max_u64 } else { stamped + 1u64 }
+    CausalStampResponse {
+        ok: true
+        valid: true
+        backend: "native_blood_s0"
+        errors: errs
+        stamped_id: nid.clone()
+        seat: nseat.clone()
+        parent_id: nparent.clone()
+        epoch: stamped
+        next_epoch: next_after
+    }
+}

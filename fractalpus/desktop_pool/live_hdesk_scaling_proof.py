@@ -22,6 +22,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from fractalpus.desktop_pool.popup_focus_immunity_soak import (
+    PopupFocusImmunitySoakResult,
+    run_popup_focus_immunity_soak,
+)
 from fractalpus.desktop_pool.virtual_desktop_allocator import (
     DesktopBackendResult,
     NoopVirtualDesktopBackend,
@@ -238,6 +242,7 @@ class HdeskScalingProofResult:
     teardown_errors: tuple[str, ...] = field(default_factory=tuple)
     duration_ms: float = 0.0
     error: str | None = None
+    focus_immunity_result: PopupFocusImmunitySoakResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -257,6 +262,11 @@ class HdeskScalingProofResult:
             "teardown_errors": list(self.teardown_errors),
             "duration_ms": self.duration_ms,
             "error": self.error,
+            "focus_immunity_result": (
+                None
+                if self.focus_immunity_result is None
+                else self.focus_immunity_result.to_dict()
+            ),
         }
 
 
@@ -269,6 +279,8 @@ def run_live_hdesk_scaling_proof(
     telemetry_fn: Callable[[int], ResourceTelemetrySnapshot] | None = None,
     pressure_provider: Callable[[], dict[str, float | int | bool]] | None = None,
     fail_after_n: int | None = None,
+    verify_focus_immunity: bool = False,
+    focus_probe_fn: Callable[[], Any] | None = None,
 ) -> HdeskScalingProofResult:
     """Allocate ``requested_seats`` hidden desktops, measure telemetry, and tear down.
 
@@ -427,6 +439,29 @@ def run_live_hdesk_scaling_proof(
     else:
         status = "passed_simulated"
 
+    focus_immunity_result: PopupFocusImmunitySoakResult | None = None
+    if verify_focus_immunity:
+        focus_immunity_result = run_popup_focus_immunity_soak(
+            requested_seats,
+            backend=active_backend,
+            workspace=f"{workspace}_focus",
+            focus_probe_fn=focus_probe_fn,
+            pressure_provider=pressure_provider,
+        )
+        if (
+            focus_immunity_result.focus_steals > 0
+            or focus_immunity_result.stray_popups > 0
+            or focus_immunity_result.leaked_handles > 0
+            or focus_immunity_result.error is not None
+        ):
+            live_verified = False
+            if status in {"passed_live", "passed_simulated", "backpressured"}:
+                status = focus_immunity_result.status
+        elif not focus_immunity_result.live_verified:
+            live_verified = False
+            if status == "passed_live":
+                status = "passed_simulated"
+
     duration_ms = (time.perf_counter() - start) * 1000.0
     return HdeskScalingProofResult(
         status=status,
@@ -445,4 +480,5 @@ def run_live_hdesk_scaling_proof(
         teardown_errors=tuple(teardown_errors),
         duration_ms=duration_ms,
         error=run_error,
+        focus_immunity_result=focus_immunity_result,
     )

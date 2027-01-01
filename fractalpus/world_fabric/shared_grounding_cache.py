@@ -624,3 +624,19 @@ def create_jev_grounding_fanout_cache(
         cold_baseline_latency_ms=cold_baseline_latency_ms,
         clock=clock,
     )
+
+
+def create_shared_grounding_receipt_tracker() -> Any:
+    """Create a ``SharedGroundingCacheTracker`` for honest multi-seat ROI receipts."""
+    from fractalpus.world_fabric.shared_grounding_receipts import (
+        SharedGroundingCacheTracker,
+    )
+
+    return SharedGroundingCacheTracker()
+
+
+def verify_shared_grounding_receipt(receipt_or_json: Any) -> bool:
+    """Verify a serialized or in-memory shared grounding receipt via ``shared_grounding_receipts``."""
+    from fractalpus.world_fabric.shared_grounding_receipts import verify_receipt
+
+    return verify_receipt(receipt_or_json)

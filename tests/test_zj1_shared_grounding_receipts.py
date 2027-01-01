@@ -239,3 +239,25 @@ def test_deterministic_json_export_and_tamper_detection() -> None:
     tampered_saved["vision_calls_saved"] = tampered_saved["vision_calls_saved"] + 1
     with pytest.raises(ReceiptValidationError):
         verify_receipt(json.dumps(tampered_saved))
+
+
+def test_live_shared_grounding_cache_receipt_wiring() -> None:
+    """Exercise the live SharedGroundingCache wiring into shared_grounding_receipts."""
+    from fractalpus.world_fabric.shared_grounding_cache import (
+        create_shared_grounding_receipt_tracker,
+        verify_shared_grounding_receipt,
+    )
+
+    tracker = create_shared_grounding_receipt_tracker()
+    tracker.record_lookup(
+        "seat-1",
+        "tile-a",
+        "digest-1",
+        vision_request_id="req-wire-1",
+        vision_cost_usd=0.002,
+    )
+    tracker.record_lookup("seat-2", "tile-a", "digest-1")
+    receipt = tracker.build_receipt(honesty_tier="simulated")
+    assert receipt.cache_hits == 1
+    assert receipt.vision_calls_executed == 1
+    assert verify_shared_grounding_receipt(export_receipt_json(receipt)) is True

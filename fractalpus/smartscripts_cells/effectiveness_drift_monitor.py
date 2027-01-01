@@ -13,10 +13,17 @@ import json
 import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from .smartscript_sunset_gc import (
+    SmartScriptLifecycleRecord,
+    SunsetGCPlan,
+    plan_smartscript_sunset_gc,
+)
 
 __all__ = [
     "ACTION_NONE",
@@ -33,6 +40,7 @@ __all__ = [
     "evaluate_effectiveness_drift",
     "load_drift_samples_from_store",
     "normalize_timestamp_utc",
+    "plan_drift_sunset_gc",
 ]
 
 STATUS_OK = "ok"
@@ -576,3 +584,22 @@ def load_drift_samples_from_store(
             recent.append(sample)
 
     return baseline, recent, errors
+
+
+def plan_drift_sunset_gc(
+    drift_report: EffectivenessDriftReport,
+    records: Sequence[SmartScriptLifecycleRecord | Mapping[str, Any]],
+    *,
+    zero_usage_pack_ids: Sequence[str] | AbstractSet[str] | None = None,
+    now_utc: datetime | str | None = None,
+    grace_window: timedelta = timedelta(days=7),
+) -> SunsetGCPlan:
+    """Bridge an ``EffectivenessDriftReport`` into staged sunset GC planning."""
+    drifted_ids = drift_report.affected_pack_ids if drift_report.drifted else ()
+    return plan_smartscript_sunset_gc(
+        records,
+        drifted_pack_ids=drifted_ids,
+        zero_usage_pack_ids=zero_usage_pack_ids,
+        now_utc=now_utc,
+        grace_window=grace_window,
+    )

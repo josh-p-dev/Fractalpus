@@ -32,6 +32,16 @@ from fractalpus.merkle_provenance.ledger import (
     record_provenance_decision,
     scan_hard_privacy_rail,
 )
+from fractalpus.merkle_provenance.merkle_audit_ledger import (
+    EMPTY_TREE_ROOT as AUDIT_EMPTY_TREE_ROOT,
+)
+from fractalpus.merkle_provenance.merkle_audit_ledger import (
+    AuditInclusionProof,
+    MerkleAuditLedger,
+)
+from fractalpus.merkle_provenance.merkle_audit_ledger import (
+    verify_inclusion_proof as verify_audit_inclusion_proof,
+)
 from fractalpus.merkle_provenance.native_digest_bridge import (
     find_native_binary,
     verify_jsonl_chain,
@@ -1810,4 +1820,72 @@ def verify_compliance_bundle(
             "event_count": len(events),
             "merkle_root": recomputed_root,
         },
+    )
+
+
+def verify_sha384_audit_inclusion(
+    event: Any,
+    proof: AuditInclusionProof | Mapping[str, Any],
+    root_hash: str,
+) -> VerificationResult:
+    """Verify a SHA-384 Merkle audit ledger inclusion proof offline."""
+    ok = verify_audit_inclusion_proof(event, proof, root_hash)
+    if not ok:
+        return VerificationResult(
+            valid=False,
+            reason="sha384_audit_inclusion_proof_invalid",
+            details={"digest_alg": "sha384"},
+        )
+    proof_len = (
+        len(proof.siblings)
+        if isinstance(proof, AuditInclusionProof)
+        else len(proof.get("siblings", ()))
+    )
+    return VerificationResult(
+        valid=True,
+        reason="ok",
+        details={
+            "digest_alg": "sha384",
+            "merkle_root": root_hash,
+            "proof_length": proof_len,
+        },
+    )
+
+
+def verify_sha384_audit_ledger_file(ledger_path: Path | str) -> LedgerAuditResult:
+    """Load and cryptographically verify a persisted SHA-384 audit ledger file."""
+    path = Path(ledger_path)
+    if not path.exists():
+        return LedgerAuditResult(
+            valid=False,
+            entry_count=0,
+            merkle_root=AUDIT_EMPTY_TREE_ROOT,
+            failure_seq=None,
+            reason=f"audit ledger file not found: {path.name}",
+        )
+    try:
+        ledger = MerkleAuditLedger.load(path)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        return LedgerAuditResult(
+            valid=False,
+            entry_count=0,
+            merkle_root=AUDIT_EMPTY_TREE_ROOT,
+            failure_seq=None,
+            reason=f"audit ledger verification failed: {exc}",
+        )
+    if not ledger.verify_chain():
+        return LedgerAuditResult(
+            valid=False,
+            entry_count=len(ledger),
+            merkle_root=ledger.root_hash(),
+            failure_seq=None,
+            reason="audit ledger chain integrity verification failed",
+        )
+    return LedgerAuditResult(
+        valid=True,
+        entry_count=len(ledger),
+        merkle_root=ledger.root_hash(),
+        failure_seq=None,
+        reason="ok",
+        details={"digest_alg": "sha384"},
     )

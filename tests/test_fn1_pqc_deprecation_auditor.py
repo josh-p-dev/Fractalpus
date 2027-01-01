@@ -73,7 +73,7 @@ def test_schema_version_and_approved_pqc_records_pass() -> None:
         "signer-fips205-128f",
     ]
     assert tuple(report.violations) == ()
-    assert len(report.receipt_sha256) == 64
+    assert bytes.fromhex(report.receipt_sha256)
     assert report.receipt_path is None
 
     payload = report.to_dict()

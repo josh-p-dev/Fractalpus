@@ -1321,6 +1321,33 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         else:
             warnings.append("capability_index.json missing (empty store)")
 
+    needs_index_refresh = store_readable and not getattr(args, "dry_run", False) and (
+        index_info.get("stale") is True
+        or (not index_info.get("exists") and bool(skills))
+        or (index_info.get("exists") and not index_info.get("valid_json"))
+    )
+    if needs_index_refresh:
+        try:
+            from fractalpus.smartscripts.compiler import refresh_capability_index
+
+            refreshed_path = refresh_capability_index(store_path)
+            idx_data = json.loads(refreshed_path.read_text(encoding="utf-8"))
+            if isinstance(idx_data, dict):
+                index_info["exists"] = refreshed_path.is_file()
+                index_info["valid_json"] = True
+                index_info["schema"] = idx_data.get("schema") or idx_data.get("schema_version")
+                idx_skills = idx_data.get("skills")
+                if not isinstance(idx_skills, (list, dict)):
+                    idx_skills = idx_data.get("entries")
+                if not isinstance(idx_skills, (list, dict)):
+                    idx_skills = idx_data.get("scripts")
+                if isinstance(idx_skills, (list, dict)):
+                    index_info["skill_count"] = len(idx_skills)
+                    index_info["stale"] = bool(idx_data.get("stale", False))
+                index_info["refreshed"] = True
+        except (ImportError, OSError, json.JSONDecodeError, ValueError, RuntimeError) as exc:
+            errors.append(f"capability_index.json refresh failed: {exc}")
+
     wal_path = store_path / "trajectories.wal.jsonl"
     ledger_files: list[str] = []
     known_ledger_names = {

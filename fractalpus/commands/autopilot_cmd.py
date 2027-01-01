@@ -353,6 +353,21 @@ def cmd_autopilot_status(args: argparse.Namespace) -> int:
         status_path=supervisor.status_path,
     )
     hub_info = inspect_hub_status(repo_dir)
+    if not hub_info.get("hub_alive") and hub_info.get("pid_path"):
+        try:
+            from fractalpus.autopilot.multi_repo_hub import get_process_rss_mb
+            from fractalpus.autopilot.native_hub_bridge import inspect_hub_pid_lock
+
+            native_lock = inspect_hub_pid_lock(hub_info["pid_path"])
+            if native_lock.get("active") and native_lock.get("pid"):
+                hub_pid = int(native_lock["pid"])
+                hub_info = dict(hub_info)
+                hub_info["hub_alive"] = True
+                hub_info["hub_pid"] = hub_pid
+                hub_info["engine"] = native_lock.get("engine") or "native_blood"
+                hub_info["hub_rss_mb"] = get_process_rss_mb(hub_pid)
+        except (ImportError, OSError, ValueError, RuntimeError):
+            pass
     result["hub_mode"] = bool(hub_info.get("hub_alive") and hub_info.get("repo_enrolled"))
     result["hub_pid"] = hub_info.get("hub_pid")
     result["hub_alive"] = bool(hub_info.get("hub_alive"))

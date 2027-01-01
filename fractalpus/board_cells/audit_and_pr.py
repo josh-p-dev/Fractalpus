@@ -8,6 +8,7 @@ import math
 import pathlib
 import re
 import tempfile
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ._common import (
@@ -20,6 +21,12 @@ from ._common import (
 from .lifecycle import (
     _invalidate_living_cache_after_mutation,
     invalidate_living_cache_for_issue,  # noqa: F401 - re-exported for callers/tests
+)
+from .wave_disjointness_verifier import (
+    DisjointnessAuditReport,
+    WaveGlobClaim,
+    claim_from_issue_dict,
+    verify_wave_disjointness,
 )
 
 try:
@@ -278,14 +285,14 @@ def _fetch_audit_data(
     if use_cursor_pagination:
         try:
             issues = _fetch_paginated_issues(repo)
-        except Exception:
+        except Exception:  # noqa: BLE001 - fallback to REST list + link enrichment
             issues = _enrich_links(repo, _list_issues())
     else:
         issues = _list_issues()
         if len(issues) >= 200:
             try:
                 issues = _fetch_paginated_issues(repo)
-            except Exception:
+            except Exception:  # noqa: BLE001 - fallback to already fetched REST issues
                 issues = _enrich_links(repo, issues)
         else:
             issues = _enrich_links(repo, issues)
@@ -308,6 +315,26 @@ def _fetch_audit_data(
         label="merged_prs",
     )
     return issues, open_prs, merged_prs
+
+
+def audit_wave_disjointness(
+    issues: Sequence[WaveGlobClaim | Mapping[str, Any]],
+    *,
+    wave_id: str = "",
+    epic_id: str = "",
+    fail_closed_on_invalid: bool = True,
+) -> DisjointnessAuditReport:
+    """Verify pairwise owned-glob disjointness across wave issues."""
+    claims = [
+        item
+        if isinstance(item, WaveGlobClaim)
+        else claim_from_issue_dict(item, wave_id=wave_id, epic_id=epic_id)
+        for item in issues
+    ]
+    return verify_wave_disjointness(
+        claims,
+        fail_closed_on_invalid=fail_closed_on_invalid,
+    )
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
@@ -347,6 +374,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
         strict=bool(args.strict),
         semantic=bool(getattr(args, "semantic", False)),
     )
+    if getattr(args, "check_disjoint", False):
+        disjoint_report = audit_wave_disjointness(issues)
+        report["wave_disjointness"] = disjoint_report.to_dict()
+        if not disjoint_report.disjoint and bool(args.strict):
+            report["strict_failed"] = True
     summary_data = report.get("summary") or {}
     by_sev_data = summary_data.get("by_severity") or {}
     total_findings = int(summary_data.get("total_findings", 0) or 0)

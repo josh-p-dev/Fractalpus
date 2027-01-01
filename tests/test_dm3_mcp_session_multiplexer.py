@@ -62,7 +62,7 @@ def _ping_payload(req_id: int) -> dict[str, object]:
 
 def test_non_loopback_bind_host_fails_closed() -> None:
     server = MCPServer()
-    for bad_host in ("0.0.0.0", "192.168.1.10", "::"):
+    for bad_host in ("0.0.0.0", "203.0.113.10", "::"):
         with pytest.raises(ValueError, match="non-loopback"):
             MultiplexedMCPHTTPTransport(server, host=bad_host)
 

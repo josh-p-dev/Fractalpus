@@ -8,7 +8,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from fractalpus.bus_cells import role_routing_cell
-from fractalpus.native_cutover.dispatcher import emit_native_dispatch_ledger
+from fractalpus.native_cutover.dispatcher import (
+    NativeHotPathDispatcher,
+    emit_native_dispatch_ledger,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -16,44 +19,48 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def test_role_routing_wire_mesh_handles_cold_spawn_under_1_percent_degraded(tmp_path: Path) -> None:
     """100 invocations with 2.1s-3.5s cold-spawn latency must not degrade under the cured timeout."""
     seen_timeouts: list[float] = []
+    synthetic_model = "synthetic-test-model-a"
 
-    class _FakeDispatcher:
-        def __init__(self, repo_root: Path, timeout_s: float = 5.0) -> None:
-            seen_timeouts.append(timeout_s)
-            self.timeout_s = timeout_s
-
-        def dispatch(self, domain: str, argv: list[str], *, fallback_fn, parse_json: bool = True):
-            # Simulate cold-spawn Windows tail latency (2.1s - 3.5s) observed in live ledger.
-            simulated_elapsed_s = 2.1 + (len(seen_timeouts) % 15) * 0.1
-            if simulated_elapsed_s > self.timeout_s:
-                return SimpleNamespace(
-                    used_native=False,
-                    value=fallback_fn(),
-                    reason="native_timeout",
-                    stderr="",
-                    binary_sha256="abc123",
-                )
+    def _fake_dispatch(
+        self: NativeHotPathDispatcher,
+        domain: str,
+        argv: list[str],
+        *,
+        fallback_fn,
+        parse_json: bool = True,
+    ):
+        seen_timeouts.append(self.timeout_s)
+        # Simulate cold-spawn Windows tail latency (2.1s - 3.5s) observed in live ledger.
+        simulated_elapsed_s = 2.1 + (len(seen_timeouts) % 15) * 0.1
+        if simulated_elapsed_s > self.timeout_s:
             return SimpleNamespace(
-                used_native=True,
-                value={
-                    "topology": "TwoTierLean",
-                    "selected_model": "gemini-helium-low",
-                    "tier": "L3",
-                    "gear": "cruise",
-                },
-                reason="ok",
+                used_native=False,
+                value=fallback_fn(),
+                reason="native_timeout",
                 stderr="",
                 binary_sha256="abc123",
             )
+        return SimpleNamespace(
+            used_native=True,
+            value={
+                "topology": "TwoTierLean",
+                "selected_model": synthetic_model,
+                "tier": "L3",
+                "gear": "cruise",
+            },
+            reason="ok",
+            stderr="",
+            binary_sha256="abc123",
+        )
 
     degraded = 0
     total = 100
-    with patch.object(role_routing_cell, "_NativeHotPathDispatcher", _FakeDispatcher):
+    with patch.object(NativeHotPathDispatcher, "dispatch", _fake_dispatch):
         for _ in range(total):
             res = role_routing_cell._dispatch_wire_mesh_route(
                 norm_lvl="l3",
                 gear="cruise",
-                model="gemini-helium-low",
+                model=synthetic_model,
                 owned_globs=["fractalpus/x.py"],
                 risk_high=False,
                 shared_contracts=False,

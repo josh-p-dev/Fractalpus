@@ -63,6 +63,7 @@ __all__ = [
     "PQCDeprecationViolation",
     "audit_pqc_algorithm_deprecation",
     "persist_deprecation_audit_receipt",
+    "verify_release_pqc_zero_tolerance",
 ]
 
 
@@ -422,3 +423,21 @@ def audit_pqc_algorithm_deprecation(
     if receipt_path is not None:
         persist_deprecation_audit_receipt(report, receipt_path)
     return report
+
+
+def verify_release_pqc_zero_tolerance(
+    posture: Any,
+    *,
+    now: datetime | None = None,
+    max_key_age_seconds: float | None = None,
+) -> Any:
+    """Delegate release-level PQC zero-tolerance verification to the FV-3 verifier."""
+    from fractalpus.enterprise_cells.pqc_zero_tolerance_verifier import (
+        verify_pqc_zero_tolerance,
+    )
+
+    return verify_pqc_zero_tolerance(
+        posture,
+        now=now,
+        max_key_age_seconds=max_key_age_seconds,
+    )

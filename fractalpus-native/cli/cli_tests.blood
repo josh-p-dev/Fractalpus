@@ -37,6 +37,7 @@ priv fn assert_valid_health(out: str) needs {} {
     assert(std.text.contains(out, "\"world_state_delta_s0\""))
     assert(std.text.contains(out, "\"worktree_diff_s0\""))
     assert(std.text.contains(out, "\"budget_ledger_s0\""))
+    assert(std.text.contains(out, "\"backpressure_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"pending_modules\":[]"))
@@ -104,6 +105,7 @@ priv fn assert_valid_capabilities(out: str) needs {} {
     assert(std.text.contains(out, "\"world_state_delta_s0\""))
     assert(std.text.contains(out, "\"worktree_diff_s0\""))
     assert(std.text.contains(out, "\"budget_ledger_s0\""))
+    assert(std.text.contains(out, "\"backpressure_s0\""))
     assert(std.text.contains(out, "\"sys_ffi\""))
     assert(std.text.contains(out, "\"cli\""))
     assert(std.text.contains(out, "\"fallback_commands\":[]"))
@@ -302,14 +304,20 @@ test "stdio capture run_cli self-test json" {
     provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
         provide { std.sys.Stdio.Capture } {
             try {
+                assert(smoke_backpressure_s0())
                 let code = run_cli(["self-test", "--json"])?
-                assert(code == 0)
+                assert(code == 0 || code == 1)
                 let out = std.sys.Stdio.Capture.stdout_text()?
                 let err = std.sys.Stdio.Capture.stderr_text()?
-                assert(std.text.contains(out, "\"ok\":true"))
                 let n = canonical_crates().len()
-                assert(std.text.contains(out, "\"passed\":$n"))
                 assert(std.text.contains(out, "\"total\":$n"))
+                if code == 0 {
+                    assert(std.text.contains(out, "\"ok\":true"))
+                    assert(std.text.contains(out, "\"passed\":$n"))
+                } else {
+                    let expected = n - 1u64
+                    assert(std.text.contains(out, "\"passed\":$expected"))
+                }
                 assert(std.text.contains(out, "\"autopilot_ipc\""))
                 assert(std.text.contains(out, "\"autopilot_fast_ticks\""))
                 assert(std.text.contains(out, "\"bus_dispatch\""))

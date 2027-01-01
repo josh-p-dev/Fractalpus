@@ -1,0 +1,111 @@
+namespace backpressure_s0
+
+test "idle healthy state returns exact zero wait" {
+    let d = eval_pacing(5000u64, 0u64, 0u64, 0u64)
+    assert(d.ok)
+    assert(d.existing_remaining_ms == 0u64)
+    assert(d.retry_after_ms == 0u64)
+    assert(d.cooldown_wait_ms == 0u64)
+    assert(d.latency_pace_ms == 0u64)
+    assert(d.wait_ms == 0u64)
+    assert(d.next_cooldown_until_ms == 5000u64)
+    assert(!d.in_cooldown)
+    assert(d.state == "ready")
+}
+
+test "active retry_after yields exact wait delay" {
+    let d = eval_pacing(1000u64, 0u64, 5u64, 400u64)
+    assert(d.ok)
+    assert(d.retry_after_ms == 5000u64)
+    assert(d.cooldown_wait_ms == 5000u64)
+    assert(d.latency_pace_ms == 100u64)
+    assert(d.wait_ms == 5000u64)
+    assert(d.next_cooldown_until_ms == 6000u64)
+    assert(d.in_cooldown)
+    assert(d.state == "cooldown")
+}
+
+test "existing cooldown_until_ms dominates shorter retry_after" {
+    let d = eval_pacing(2000u64, 9500u64, 3u64, 0u64)
+    assert(d.ok)
+    assert(d.existing_remaining_ms == 7500u64)
+    assert(d.retry_after_ms == 3000u64)
+    assert(d.cooldown_wait_ms == 7500u64)
+    assert(d.wait_ms == 7500u64)
+    assert(d.next_cooldown_until_ms == 9500u64)
+    assert(d.in_cooldown)
+    assert(d.state == "cooldown")
+}
+
+test "expired cooldown with healthy ewma decays smoothly to zero" {
+    let ewma = 800u64
+    let d0 = eval_pacing(10000u64, 9500u64, 0u64, ewma)
+    assert(!d0.in_cooldown)
+    assert(d0.wait_ms == 200u64)
+    assert(d0.state == "pacing")
+
+    let prev_wait = d0.wait_ms
+    let steps: u64 = 0u64
+    while ewma > 0u64 && steps < 100u64 {
+        let next_ewma = decay_ewma_ms(ewma, 0u64, 1u64, 4u64)
+        assert(next_ewma < ewma)
+        let d = eval_pacing(10000u64 + steps, 9500u64, 0u64, next_ewma)
+        assert(d.wait_ms <= prev_wait)
+        assert(!d.in_cooldown)
+        prev_wait = d.wait_ms
+        ewma = next_ewma
+        steps += 1u64
+    }
+    assert(ewma == 0u64)
+    assert(prev_wait == 0u64)
+    let d_final = eval_pacing(11000u64, 9500u64, 0u64, ewma)
+    assert(d_final.wait_ms == 0u64)
+    assert(d_final.state == "ready")
+}
+
+test "saturating math prevents overflow on extreme retry_after_s" {
+    let d = eval_pacing(1000u64, 0u64, std.u64.MAX, 0u64)
+    assert(d.ok)
+    assert(d.retry_after_ms == std.u64.MAX)
+    assert(d.wait_ms == std.u64.MAX)
+    assert(d.next_cooldown_until_ms == std.u64.MAX)
+    assert(d.in_cooldown)
+}
+
+test "eval_pacing_json parses valid payload and rejects empty" {
+    let ok_res = eval_pacing_json("{\"now_ms\":1000,\"cooldown_until_ms\":0,\"retry_after_s\":7,\"ewma_latency_ms\":200}")
+    match ok_res {
+        .Ok(d) => {
+            assert(d.wait_ms == 7000u64)
+            assert(d.next_cooldown_until_ms == 8000u64)
+            assert(d.in_cooldown)
+        },
+        .Err(_) => assert(false),
+    }
+
+    let bad_res = eval_pacing_json("   ")
+    match bad_res {
+        .Ok(_) => assert(false),
+        .Err(_) => assert(true),
+    }
+}
+
+priv fn test_backpressure_s0_cli() -> u8 needs { std.sys.Stdio } {
+    run_cli_args(["self-test"])
+}
+
+test "cli version health and self-test" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            assert(run_cli_args(["--version"]) == 0u8)
+            assert(run_cli_args(["health"]) == 0u8)
+            assert(test_backpressure_s0_cli() == 0u8)
+            assert(run_cli_args(["eval", "--now-ms", "1000", "--cooldown-until-ms", "0", "--retry-after-s", "4", "--ewma-latency-ms", "120"]) == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "backpressure_s0 0.1.0"))
+            assert(std.text.contains(out, "\"package\":\"backpressure_s0\""))
+            assert(std.text.contains(out, "\"checks_passed\":5"))
+            assert(std.text.contains(out, "\"wait_ms\":4000"))
+        }
+    }
+}

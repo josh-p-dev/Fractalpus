@@ -115,6 +115,7 @@ Workspace {
     "dag_topo_s0",
     "policy_pack_s0",
     "budget_rollup_s0",
+    "backpressure_s0",
   ],
   toolchain: "0.0.23",
 }

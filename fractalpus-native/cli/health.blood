@@ -125,6 +125,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "dag_topo_s0",
         "policy_pack_s0",
         "budget_rollup_s0",
+        "backpressure_s0",
         "sys_ffi",
         "cli",
         "sniper_scope_s0",
@@ -143,9 +144,15 @@ priv fn version_json() -> str needs {} {
     std.json.encode(receipt)
 }
 
+pub fn smoke_backpressure_s0() -> bool needs {} {
+    let d_ra = backpressure_s0.eval_pacing(1000u64, 0u64, 5u64, 400u64)
+    let d_idle = backpressure_s0.eval_pacing(1000u64, 0u64, 0u64, 0u64)
+    d_ra.ok && d_ra.wait_ms == 5000u64 && d_ra.in_cooldown && d_idle.ok && d_idle.wait_ms == 0u64
+}
+
 priv fn health_json() -> str needs {} {
     let receipt = HealthReceipt {
-        ok: true,
+        ok: smoke_backpressure_s0(),
         binary: "fractalpus-native",
         version: "0.1.0",
         blood_toolchain: "0.0.23",
@@ -225,8 +232,9 @@ priv fn capabilities_json() -> str needs {} {
 }
 
 priv fn self_test_json(ok: bool, passed: u64, total: u64, crates: Vec<str>) -> str needs {} {
+    let bp_ok = smoke_backpressure_s0()
     let receipt = SelfTestReceipt {
-        ok,
+        ok: ok && bp_ok,
         passed,
         total,
         crates: crates.clone(),

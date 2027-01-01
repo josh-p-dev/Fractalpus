@@ -28,6 +28,7 @@ pub struct PolicyEvalResult {
     pub egress_host: str
 }
 
+@derive(Copy)
 priv struct UtcInstant {
     secs: i64
     nanos: u32

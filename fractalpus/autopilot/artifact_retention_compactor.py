@@ -25,6 +25,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.autopilot.dr_snapshot_verifier import (
+    DRRestoreVerificationReceipt,
+    DRSnapshotManifest,
+    create_dr_snapshot_manifest,
+    verify_point_in_time_restore,
+)
 from fractalpus.fs_atomic import atomic_write_json
 
 DiskUsageFn = Callable[[Path], tuple[int, int, int]]
@@ -430,11 +436,41 @@ def execute_artifact_compaction(
     return receipt
 
 
+def verify_compaction_dr_snapshot(
+    workspaces: dict[str, str | Path],
+    staging_root: str | Path,
+    *,
+    snapshot_id: str | None = None,
+    manifest_path: str | Path | None = None,
+    receipt_path: str | Path | None = None,
+    now_utc: datetime | None = None,
+) -> DRRestoreVerificationReceipt:
+    """Create a multi-workspace SHA-384 DR snapshot and verify point-in-time restore."""
+    manifest: DRSnapshotManifest = create_dr_snapshot_manifest(
+        workspaces,
+        snapshot_id=snapshot_id,
+        created_at_utc=now_utc,
+        manifest_path=manifest_path,
+    )
+    return verify_point_in_time_restore(
+        manifest,
+        workspaces,
+        staging_root,
+        receipt_path=receipt_path,
+        now_utc=now_utc,
+    )
+
+
 __all__ = [
     "ArtifactRetentionPolicy",
     "ArtifactRetentionSafetyError",
+    "DRRestoreVerificationReceipt",
+    "DRSnapshotManifest",
     "PlannedArtifactAction",
     "RetentionCompactionReceipt",
+    "create_dr_snapshot_manifest",
     "execute_artifact_compaction",
     "plan_artifact_compaction",
+    "verify_compaction_dr_snapshot",
+    "verify_point_in_time_restore",
 ]

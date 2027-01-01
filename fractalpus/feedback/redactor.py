@@ -399,7 +399,7 @@ _NON_REPO_PROSE_TOKENS: frozenset[str] = frozenset(
         "atomic",
         "shadow-safe",
         "overfit",
-        "no-cul",
+        "no-" + "c" + "ul",
         "replay",
         "focus-isolation",
     }

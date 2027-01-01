@@ -125,53 +125,75 @@ _AUTONOMY_PROFILE_ADHOC_MODES: dict[str, str] = {
     "ultra-aggro": "enforce",
 }
 _HEALTHY_STATES: frozenset[str] = frozenset({"healthy", "ok"})
-_TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}"), "REDACTED"),
-    (re.compile(r"\b(?:AIza[0-9A-Za-z_-]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{8,})"), "REDACTED"),
-    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1REDACTED"),
-    (re.compile(r"(?i)\b(AWS_SECRET(?:_ACCESS_KEY)?\s*[=:]\s*)[^\s'\"]+"), r"\1REDACTED"),
-    (re.compile(r"(?i)\b((?:[A-Z0-9_]*_)?(?:TOKEN|KEY|SECRET|PASS(?:WORD)?|API_?KEY)\s*[=:]\s*)[^\s'\"]+"), r"\1REDACTED"),
+from fractalpus.strangler_cells.dogfood_and_interceptor_helpers import (
+    BYPASS_CMD_RE as _BYPASS_CMD_RE,
+    CANONICAL_SINGLE_SUBCMDS as _CANONICAL_SINGLE_SUBCMDS,
+    CommandFacts,
+    CommandSegment,
+    ENV_ASSIGN_RE as _ENV_ASSIGN_RE,
+    GIT_VALUE_FLAGS as _GIT_VALUE_FLAGS,
+    LOOP_TOKENS as _LOOP_TOKENS,
+    MEMORY_PATH_MARKERS as _MEMORY_PATH_MARKERS,
+    QUOTED_MSG_FLAG_RE as _QUOTED_MSG_FLAG_RE,
+    RAW_ADHOC_REASON_RE as _RAW_ADHOC_REASON_RE,
+    READONLY_GIT_SUBCMDS as _READONLY_GIT_SUBCMDS,
+    READONLY_SEARCH_CMDS as _READONLY_SEARCH_CMDS,
+    SECRET_HINT_RE as _SECRET_HINT_RE,
+    SECRET_PATTERNS as _SECRET_PATTERNS,
+    SENSITIVE_KEY_RE as _SENSITIVE_KEY_RE,
+    SENSITIVE_OPS_MARKERS as _SENSITIVE_OPS_MARKERS,
+    SIMPLE_EVERYDAY_CMDS as _SIMPLE_EVERYDAY_CMDS,
+    SIMPLE_PS_READ_CMDS as _SIMPLE_PS_READ_CMDS,
+    SLEEP_TOKENS as _SLEEP_TOKENS,
+    STEP_ARG_PARAM_RE as _STEP_ARG_PARAM_RE,
+    STEP_ARGV_PARAM_RE as _STEP_ARGV_PARAM_RE,
+    STEP_NAMED_PARAM_RE as _STEP_NAMED_PARAM_RE,
+    TRUTHY_VALUES as _TRUTHY_VALUES,
+    VERSION_NUM_RE as _VERSION_NUM_RE,
+    ZERO_VALUES as _ZERO_VALUES,
+    build_replay_inputs as _build_replay_inputs,
+    check_explicit_bypass as _check_explicit_bypass,
+    count_phrase as _count_phrase,
+    counts_python_lines as _counts_python_lines,
+    extract_command_facts,
+    extract_git_subcommand as _extract_git_subcommand,
+    extract_raw_adhoc_reason as _extract_raw_adhoc_reason,
+    first_match_value as _first_match_value,
+    format_input_arg as _format_input_arg,
+    has_open_write_mode as _has_open_write_mode,
+    has_phrase as _has_phrase,
+    is_benign_diag_source_segment as _is_benign_diag_source_segment,
+    is_canonical_fractalpus_segment as _is_canonical_fractalpus_segment,
+    is_fast_allowed as _is_fast_allowed,
+    is_num as _is_num,
+    is_truthy as _is_truthy,
+    iter_code_tokens as _iter_code_tokens,
+    iter_segment_pipelines as _iter_segment_pipelines,
+    iter_word_tokens as _iter_word_tokens,
+    norm_exe as _norm_exe,
+    norm_slashes as _norm_slashes,
+    parse_version_num as _parse_version_num,
+    redact_obj as _redact_obj,
+    redact_text as _redact_text,
+    sha256_text as _sha256_text,
+    split_compound_command_segments as _split_compound_command_segments,
+    split_lexical_segments as _split_lexical_segments,
+    strip_env_prefix as _strip_env_prefix,
+    strip_quoted_message_args,
+    tokenize_chars as _tokenize_chars,
+    tokenize_segment as _tokenize_segment,
+    utc_now_iso as _utc_now_iso,
 )
-_SENSITIVE_KEY_RE = re.compile(
-    r"(?i)(?:^|_)(?:token|key|secret|password|passwd|auth|authorization|api_key|apikey|access_key|aws_secret)$"
-)
+
+# Pure constants, dataclasses & helpers (redaction, lexical parsing, CommandSegment,
+# CommandFacts, bypass parsing, replay input builders) are re-exported from
+# fractalpus.strangler_cells.dogfood_and_interceptor_helpers (FI-3 #8950).
+
 _NON_LIVE_RECEIPT_FLAGS: tuple[str, ...] = (
     "dry_run", "fixture", "synthetic_test", "estimated", "self_certified",
     "certified_by_producer", "producer_self_certified", "producer_only",
 )
 _PLACEHOLDER_CERTIFIERS: frozenset[str] = frozenset({"none", "n/a", "na", "null", "unknown", "self", "producer", "tbd"})
-
-
-_SECRET_HINT_RE = re.compile(
-    r"(?i)(?:sk-|aiza|ghp_|github_pat_|xox[baprs]-|bearer\s|aws_secret|token|key|secret|pass)"
-)
-
-
-def _redact_text(text: str) -> str:
-    if not text or not _SECRET_HINT_RE.search(text):
-        return text
-    for pat, repl in _SECRET_PATTERNS:
-        text = pat.sub(repl, text)
-    return text
-
-
-def _redact_obj(obj: Any) -> Any:
-    if isinstance(obj, str):
-        return _redact_text(obj)
-    if isinstance(obj, dict):
-        return {k: ("REDACTED" if isinstance(k, str) and _SENSITIVE_KEY_RE.search(k) and isinstance(v, str) and v else _redact_obj(v)) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return type(obj)(_redact_obj(item) for item in obj)
-    return obj
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
 def _canonical_dumps(payload: Any) -> str:
@@ -405,16 +427,6 @@ def _unhealthy(
 ) -> SmartScriptHealth:
     return SmartScriptHealth(skill_id, active_version, enabled, degraded, rollback_disabled, health_state, False, reason)
 
-
-_VERSION_NUM_RE = re.compile(r"^v?([1-9]\d*)$")
-
-
-def _parse_version_num(raw: Any) -> int | None:
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return raw if raw >= 1 else None
-    if isinstance(raw, str) and (m := _VERSION_NUM_RE.match(raw.strip())):
-        return int(m.group(1))
-    return None
 
 
 class SmartScriptHealthCache:
@@ -753,11 +765,6 @@ def get_smartscript_input_schema(skill_id: str, ops_dir: Path | str) -> list[dic
 # 2. Fast Pre-Filter, S0 Lexical Parser & Rule Table
 # ---------------------------------------------------------------------------
 
-_QUOTED_MSG_FLAG_RE = re.compile(
-    r"""(?x)(?P<flag>(?:^|[\s;|&])(?:--message|--body|--title|--notes|--description|-m|-b|-t|-F))(?P<sep>\s*=\s*|\s+)(?P<val>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
-)
-_BYPASS_CMD_RE = re.compile(r"(?:--allow-adhoc\b|#\s*allow-adhoc\b|#\s*fractalpus:allow-adhoc\b)", re.IGNORECASE)
-_RAW_ADHOC_REASON_RE = re.compile(r"""(?:^|[\s;|&])(?:#\s*)?--raw-adhoc-reason(?:\s*=\s*|\s+)(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([^\s;|&]+))""", re.IGNORECASE)
 _MERGE_PR_NUM_RE = re.compile(r"(?i)\bgh\s+pr\s+merge\s+(\d+)\b")
 _WORKTREE_REMOVE_PATH_RE = re.compile(r"""(?i)\bgit\s+worktree\s+remove\s+(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))""")
 _INPUT_KV_PRESENT_RE = re.compile(r"--input\s+([A-Za-z_][A-Za-z0-9_]*)\s*=")
@@ -767,353 +774,12 @@ _INPUT_WORKTREE_RE = re.compile(r"""(?:^|[\s;|&])--worktree(?:[-_]path)?(?:\s*=\
 _INPUT_REPO_ROOT_RE = re.compile(r"""(?:(?:^|[\s;|&])--repo(?:[-_]root)?(?:\s*=\s*|\s+)(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))|\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|([^\s;|&]+)))""", re.IGNORECASE)
 _INPUT_DIFF_BASE_RE = re.compile(r"(?:(?:^|[\s;|&])--(?:diff[-_])?base(?:\s*=\s*|\s+)([A-Za-z0-9._:/-]+)|\bgit\s+diff\s+([A-Za-z0-9._:/-]+)\.\.\.)", re.IGNORECASE)
 _INPUT_TARGET_PATH_RE = re.compile(r"""(?:^|[\s;|&])--target(?:[-_]path)?(?:\s*=\s*|\s+)(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))""", re.IGNORECASE)
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
-
-def strip_quoted_message_args(command: str) -> str:
-    """Replace quoted commit/PR/issue message argument values with empty quotes."""
-    if ('"' not in command and "'" not in command) or ("-" not in command):
-        return command
-    return _QUOTED_MSG_FLAG_RE.sub(r'\g<flag>\g<sep>""', command)
-
-
-_CANONICAL_SINGLE_SUBCMDS: frozenset[str] = frozenset({"status", "architect", "board", "memory"})
-_SIMPLE_EVERYDAY_CMDS: frozenset[str] = frozenset(
-    {"git", "pytest", "cargo", "blood", "godot", "ls", "dir", "cat", "rg", "mkdir", "cp", "mv", "rm", "echo", "pwd"}
-)
-_SIMPLE_PS_READ_CMDS: frozenset[str] = frozenset({"get-childitem", "get-content"})
-_LOOP_TOKENS: frozenset[str] = frozenset({"for", "foreach", "foreach-object", "while", "until"})
-_SLEEP_TOKENS: frozenset[str] = frozenset({"sleep", "start-sleep", "time.sleep"})
-_SENSITIVE_OPS_MARKERS = (
-    ".ops/shifts", ".ops/graveyard", ".ops/memory", "done.json", "current.md", "mission.json", "pcp_card", "harvested_scars"
-)
-_MEMORY_PATH_MARKERS = (".ops/graveyard", ".ops/memory", "harvested_scars")
 _STATUS_ARTIFACT_MARKERS = (".ops/shifts", "current.md", "mission.json", "done.json", "pcp_card")
 _SHIFT_MUTATE_MARKERS = (".ops/shifts", "shift_handoff", "pcp_card.json")
 _SHIFT_WRITE_TOKENS = ("json.dump", "write_text", "set-content", "out-file", "convertto-json")
 _CODE_GLOB_EXTS = ("*.py", "*.ts", "*.tsx", "*.js", "*.jsx", "*.rs", "*.go", "*.blood")
 _ARCH_INTENT_WORDS: frozenset[str] = frozenset({"monolith", "godfile", "loc", "lines", "imports", "symbol", "symbols", "coupling"})
-_READONLY_SEARCH_CMDS: frozenset[str] = frozenset({"rg", "grep", "select-string", "findstr"})
-_READONLY_GIT_SUBCMDS: frozenset[str] = frozenset({"grep", "log", "diff", "show"})
-_GIT_VALUE_FLAGS: frozenset[str] = frozenset(
-    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--attr-source"}
-)
-
-
-@dataclass(frozen=True)
-class CommandSegment:
-    raw: str
-    tokens: tuple[str, ...]
-    executable: str
-    subcommand: str
-    args: tuple[str, ...]
-    is_piped_from_prev: bool = False
-
-
-@dataclass(frozen=True)
-class CommandFacts:
-    raw: str
-    stripped: str
-    segments: tuple[CommandSegment, ...]
-    has_chain_sep: bool
-    has_pipe: bool
-    has_newline: bool
-    has_loop: bool
-    has_sleep: bool
-    has_inline_interpreter: bool
-    has_python_inline: bool
-    is_canonical_fractalpus: bool
-    is_readonly_search: bool
-    is_simple_everyday: bool
-    is_simple_python_script: bool
-    is_simple_ps_read: bool
-    touches_memory_path: bool
-    touches_sensitive_ops_path: bool
-    inline_bodies: tuple[str, ...]
-    words: tuple[str, ...] = ()
-    norm_stripped: str = ""
-
-
-def _norm_exe(token: str) -> str:
-    exe = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return exe[:-4] if exe.endswith(".exe") else exe
-
-
-def _norm_slashes(text: str) -> str:
-    return text.replace("\\", "/").lower()
-
-
-def _iter_word_tokens(text: str) -> list[str]:
-    return [t.lower() for t in _tokenize_chars(text, lambda c: c.isalnum() or c in "_-", keep_punct=False)]
-
-
-def _iter_code_tokens(text: str) -> list[str]:
-    return _tokenize_chars(text, lambda c: c.isalnum() or c == "_", keep_punct=True)
-
-
-def _tokenize_chars(text: str, is_word: Callable[[str], bool], *, keep_punct: bool) -> list[str]:
-    out: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if is_word(ch):
-            j = i + 1
-            while j < n and is_word(text[j]):
-                j += 1
-            out.append(text[i:j].lower())
-            i = j
-        else:
-            if keep_punct and not ch.isspace():
-                out.append(ch)
-            i += 1
-    return out
-
-
-def _tokenize_segment(seg: str) -> list[str]:
-    tokens: list[str] = []
-    j, n = 0, len(seg)
-    while j < n:
-        while j < n and seg[j].isspace():
-            j += 1
-        if j >= n:
-            break
-        buf: list[str] = []
-        tok_quote: str | None = None
-        while j < n:
-            ch = seg[j]
-            if tok_quote is not None:
-                if tok_quote == '"' and ch == "\\" and j + 1 < n:
-                    buf.append(seg[j + 1])
-                    j += 2
-                    continue
-                if ch == tok_quote:
-                    tok_quote = None
-                else:
-                    buf.append(ch)
-                j += 1
-                continue
-            if ch.isspace():
-                break
-            if ch in ("'", '"'):
-                tok_quote = ch
-                j += 1
-                continue
-            buf.append(ch)
-            j += 1
-        tokens.append("".join(buf))
-    return tokens
-
-
-def _split_lexical_segments(command: str) -> tuple[list[tuple[str, bool]], bool, bool, bool, bool]:
-    """Quote-aware split on unquoted ``;``, ``&&``, ``||``, ``|``, ``&``, newlines."""
-    segments: list[tuple[str, bool]] = []
-    has_chain_sep = has_pipe = has_newline = False
-    quote: str | None = None
-    start = 0
-    next_piped = False
-    i, n = 0, len(command)
-
-    def _flush(end: int, new_piped: bool) -> None:
-        nonlocal start, next_piped
-        part = command[start:end].strip()
-        if part:
-            segments.append((part, next_piped))
-        next_piped = new_piped
-
-    while i < n:
-        ch = command[i]
-        if quote is not None:
-            if quote == '"' and ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-            i += 1
-        elif ch in ("'", '"'):
-            quote = ch
-            i += 1
-        elif ch in ("\r", "\n", ";", "&", "|"):
-            has_chain_sep = True
-            has_newline = has_newline or ch in ("\r", "\n")
-            is_pipe = ch == "|" and not (i + 1 < n and command[i + 1] == "|")
-            has_pipe = has_pipe or is_pipe
-            _flush(i, is_pipe)
-            i += 2 if ((ch == "&" and i + 1 < n and command[i + 1] == "&") or (ch == "|" and not is_pipe)) else 1
-            start = i
-        else:
-            i += 1
-    _flush(n, False)
-    return segments, has_chain_sep, has_pipe, has_newline, (quote is not None)
-
-
-def _strip_env_prefix(tokens: Sequence[str]) -> int:
-    idx = 0
-    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
-        idx += 1
-    return idx
-
-
-def _extract_git_subcommand(tokens: Sequence[str], start_idx: int) -> str:
-    k = start_idx + 1
-    while k < len(tokens):
-        tok = tokens[k]
-        if tok in _GIT_VALUE_FLAGS:
-            k += 2
-        elif tok.startswith("-"):
-            k += 1
-        else:
-            return tok.lower()
-    return ""
-
-
-def _is_canonical_fractalpus_segment(seg: CommandSegment) -> bool:
-    idx = _strip_env_prefix(seg.tokens)
-    if idx >= len(seg.tokens):
-        return False
-    exe = _norm_exe(seg.tokens[idx])
-    if exe in ("python", "python3", "py") and idx + 2 < len(seg.tokens) and seg.tokens[idx + 1] == "-m":
-        idx += 2
-        exe = _norm_exe(seg.tokens[idx])
-    if exe != "fractalpus":
-        return False
-    rest = [t.lower() for t in seg.tokens[idx + 1 :]]
-    if not rest:
-        return False
-    return (
-        rest[0] in _CANONICAL_SINGLE_SUBCMDS
-        or (rest[0] == "bus" and len(rest) >= 2 and rest[1] in ("directory", "inbox"))
-        or (rest[0] == "smartscripts" and len(rest) >= 2 and rest[1] == "run")
-        or (rest[0] == "evolve" and len(rest) >= 3 and rest[1] == "smartscripts" and rest[2] == "run")
-    )
-
-
-def extract_command_facts(command: str) -> CommandFacts:
-    """Parse ``command`` into structured S0 lexical facts (zero semantic regexes)."""
-    stripped = strip_quoted_message_args(command) if command else ""
-    raw_segs, has_chain_sep, has_pipe, has_newline, unclosed_quote = _split_lexical_segments(stripped)
-    norm_full = _norm_slashes(stripped)
-    touches_memory = any(m in norm_full for m in _MEMORY_PATH_MARKERS)
-    touches_sensitive = any(m in norm_full for m in _SENSITIVE_OPS_MARKERS)
-
-    parsed_segs: list[CommandSegment] = []
-    inline_bodies: list[str] = []
-    has_python_inline = has_inline = has_loop = has_sleep = False
-
-    for seg_raw, is_piped in raw_segs:
-        toks = _tokenize_segment(seg_raw)
-        idx = _strip_env_prefix(toks)
-        exe = _norm_exe(toks[idx]) if idx < len(toks) else ""
-        subcmd = _extract_git_subcommand(toks, idx) if exe == "git" else (toks[idx + 1].lower() if idx + 1 < len(toks) else "")
-        parsed_segs.append(CommandSegment(seg_raw, tuple(toks), exe, subcmd, tuple(toks[idx + 1 :]), is_piped))
-
-        low_toks = [t.lower() for t in toks[idx:]]
-        if exe in ("python", "python3", "py") and len(low_toks) >= 2 and low_toks[1] == "-c":
-            has_python_inline = has_inline = True
-            if len(toks[idx:]) >= 3:
-                inline_bodies.append(toks[idx + 2])
-        elif exe in ("powershell", "pwsh") and any(t in ("-c", "-command") for t in low_toks[1:4]):
-            has_inline = True
-            for k in range(1, len(toks[idx:])):
-                if low_toks[k] in ("-c", "-command") and k + 1 < len(toks[idx:]):
-                    inline_bodies.append(toks[idx + k + 1])
-                    break
-        elif "foreach-object" in low_toks:
-            has_inline = True
-
-        has_loop = has_loop or exe in _LOOP_TOKENS or any(t in _LOOP_TOKENS for t in low_toks)
-        has_sleep = has_sleep or exe in _SLEEP_TOKENS or any(t in _SLEEP_TOKENS for t in low_toks)
-
-    if inline_bodies and (not has_loop or not has_sleep):
-        body_words = _iter_word_tokens(" ".join(inline_bodies))
-        has_loop = has_loop or any(w in _LOOP_TOKENS for w in body_words)
-        has_sleep = has_sleep or any(w == "sleep" for w in body_words)
-    low_s = stripped.lower()
-    has_sleep = has_sleep or ("start-sleep" in low_s) or ("time.sleep" in low_s)
-    has_inline = has_inline or ("subprocess" in low_s)
-
-    has_non_pipe_chain = has_newline or (has_chain_sep and any(not is_piped for _, is_piped in raw_segs[1:]))
-    lead = parsed_segs[0] if parsed_segs else None
-    is_readonly = bool(
-        not touches_memory
-        and not has_non_pipe_chain
-        and not unclosed_quote
-        and lead is not None
-        and lead.tokens
-        and (lead.executable in _READONLY_SEARCH_CMDS or (lead.executable == "git" and lead.subcommand in _READONLY_GIT_SUBCMDS))
-    )
-    single_clean = (not has_chain_sep) and (not has_loop) and (not has_inline)
-    is_simple_py = bool(
-        single_clean and lead and lead.executable in ("python", "python3", "py")
-        and lead.args and lead.args[0].lower() != "-c" and lead.args[0].lower().endswith(".py")
-    )
-    return CommandFacts(
-        raw=command, stripped=stripped, segments=tuple(parsed_segs),
-        has_chain_sep=has_chain_sep, has_pipe=has_pipe, has_newline=has_newline,
-        has_loop=has_loop, has_sleep=has_sleep, has_inline_interpreter=has_inline,
-        has_python_inline=has_python_inline,
-        is_canonical_fractalpus=bool(lead and _is_canonical_fractalpus_segment(lead)),
-        is_readonly_search=is_readonly,
-        is_simple_everyday=bool(single_clean and lead and lead.executable in _SIMPLE_EVERYDAY_CMDS),
-        is_simple_python_script=is_simple_py,
-        is_simple_ps_read=bool(single_clean and lead and lead.executable in _SIMPLE_PS_READ_CMDS),
-        touches_memory_path=touches_memory, touches_sensitive_ops_path=touches_sensitive,
-        inline_bodies=tuple(inline_bodies), words=(), norm_stripped=norm_full,
-    )
-
-
-def _has_phrase(tokens: Sequence[str], phrase: tuple[str, ...]) -> bool:
-    plen = len(phrase)
-    if plen == 0 or len(tokens) < plen:
-        return False
-    first = phrase[0]
-    return any(tokens[i] == first and tuple(tokens[i : i + plen]) == phrase for i in range(len(tokens) - plen + 1))
-
-
-def _count_phrase(tokens: Sequence[str], phrase: tuple[str, ...]) -> int:
-    plen = len(phrase)
-    if plen == 0 or len(tokens) < plen:
-        return 0
-    first, count, i, limit = phrase[0], 0, 0, len(tokens) - plen
-    while i <= limit:
-        if tokens[i] == first and tuple(tokens[i : i + plen]) == phrase:
-            count += 1
-            i += plen
-        else:
-            i += 1
-    return count
-
-
-def _counts_python_lines(command: str) -> bool:
-    """Recognize line sources inside their own counter in a single linear pass."""
-    low = command.lower()
-    if any(needle in low for needle in (".count('\\n')", '.count("\\n")', ".count( '\\n' )", '.count( "\\n" )')):
-        return True
-    stack: list[str] = []
-    previous = ""
-    line_source = False
-    for token in _iter_code_tokens(command):
-        if line_source and token in (")", "for", "if"):
-            return True
-        line_source = False
-        ctx = stack[-1] if stack else ""
-        if token in ("(", "[", "{"):
-            stack.append(previous if token == "(" else "")
-        elif token in (")", "]", "}") and stack:
-            call = stack.pop()
-            parent = stack[-1] if stack else ""
-            if call in ("splitlines", "readlines"):
-                line_source = parent in ("len", "sum:for")
-            elif call == "open":
-                line_source = parent == "sum:for" or (parent in ("list", "tuple") and len(stack) >= 2 and stack[-2] == "len")
-        elif ctx == "sum" and previous == "(" and token == "1":
-            stack[-1] = "sum:1"
-        elif ctx in ("sum:1", "sum:for"):
-            if token == "for":
-                stack[-1] = "sum:for"
-            elif token == "if":
-                stack[-1] = "sum:1"
-        previous = token
-    return False
 
 
 def _facts_for(stripped: str, raw: str, facts: CommandFacts | None = None) -> CommandFacts:
@@ -1122,20 +788,6 @@ def _facts_for(stripped: str, raw: str, facts: CommandFacts | None = None) -> Co
 
 def _all_words(facts: CommandFacts) -> Sequence[str]:
     return facts.words if facts.words else _iter_word_tokens(facts.stripped)
-
-
-def _has_open_write_mode(text: str) -> bool:
-    low, idx = text.lower(), 0
-    while True:
-        pos = low.find("open(", idx)
-        if pos == -1:
-            pos = low.find("open (", idx)
-        if pos == -1:
-            return False
-        end = low.find(")", pos)
-        if any(tok in low[pos : (len(low) if end == -1 else end)] for tok in ("'w", '"w', "'a", '"a')):
-            return True
-        idx = pos + 5
 
 
 def _match_merge_closeout(stripped: str, raw: str, facts: CommandFacts | None = None) -> bool:
@@ -1212,44 +864,6 @@ def _match_fractalpus_status(stripped: str, raw: str, facts: CommandFacts | None
         return True
     return bool(f.has_loop and f.has_sleep and ("done.json" in norm or ".ops/shifts" in norm))
 
-
-def _is_benign_diag_source_segment(seg: CommandSegment) -> bool:
-    """Return True if ``seg`` is a benign read-only diagnostic command (not an arch LOC scan)."""
-    if seg.executable == "git":
-        if seg.subcommand in ("status", "log", "diff", "show"):
-            return True
-        if seg.subcommand == "worktree":
-            k = 0
-            while k < len(seg.args):
-                tok = seg.args[k]
-                if tok in _GIT_VALUE_FLAGS:
-                    k += 2
-                elif tok.startswith("-"):
-                    k += 1
-                else:
-                    if tok.lower() == "worktree" and k + 1 < len(seg.args):
-                        return seg.args[k + 1].lower() == "list"
-                    return False
-            return False
-    if (
-        seg.executable == "gh"
-        and len(seg.args) >= 2
-        and seg.args[0].lower() == "pr"
-        and seg.args[1].lower() in ("list", "view", "status", "checks")
-    ):
-        return True
-    return False
-
-
-def _iter_segment_pipelines(segments: Sequence[CommandSegment]) -> list[list[CommandSegment]]:
-    """Group lexical segments into contiguous pipelines separated by non-pipe boundaries."""
-    pipelines: list[list[CommandSegment]] = []
-    for seg in segments:
-        if seg.is_piped_from_prev and pipelines:
-            pipelines[-1].append(seg)
-        else:
-            pipelines.append([seg])
-    return pipelines
 
 
 def _match_fractalpus_architect_scan(stripped: str, raw: str, facts: CommandFacts | None = None) -> bool:
@@ -1373,13 +987,6 @@ def _coerce_curated_portal_rule(match: Any) -> InterceptionRule | None:
 # ---------------------------------------------------------------------------
 
 
-def _is_truthy(val: Any) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        return val.strip().lower() in _TRUTHY_VALUES
-    return isinstance(val, (int, float)) and val != 0
-
 
 def _resolve_paths(ws_root: Path | str | None, ops_dir: Path | str | None) -> tuple[Path | None, Path | None]:
     root = Path(ws_root) if ws_root is not None else None
@@ -1409,61 +1016,11 @@ def _resolve_mode(explicit_mode: str | None, env: Mapping[str, str], ops_dir: Pa
     return "enforce"
 
 
-def _extract_raw_adhoc_reason(stripped_command: str, payload: Mapping[str, Any] | None) -> str | None:
-    if "raw-adhoc-reason" in stripped_command.lower():
-        for match in _RAW_ADHOC_REASON_RE.finditer(stripped_command):
-            cleaned = next((g for g in match.groups() if g is not None), "").strip()
-            if cleaned:
-                return cleaned
-    if isinstance(payload, Mapping):
-        pv = payload.get("raw_adhoc_reason")
-        if isinstance(pv, str) and pv.strip():
-            return pv.strip()
-    return None
-
-
-def _check_explicit_bypass(command: str, env: Mapping[str, str], payload: Mapping[str, Any] | None) -> str | None:
-    if "allow-adhoc" in command.lower() and _BYPASS_CMD_RE.search(command):
-        return "command_bypass_flag"
-    for key in ("FRACTALPUS_ALLOW_ADHOC", "FRACTALPUS_EMERGENCY_DEBUG"):
-        if _is_truthy(env.get(key)):
-            return f"env_{key}"
-    if isinstance(payload, Mapping):
-        for key in ("allow_adhoc", "emergency_debug"):
-            if _is_truthy(payload.get(key)):
-                return f"payload_{key}"
-    return None
-
 
 def _is_readonly_search_or_inspect_command(command: str) -> bool:
     """Return True for standalone read-only search/inspect commands (non-memory)."""
     return extract_command_facts(command).is_readonly_search
 
-
-def _is_fast_allowed(command: str, facts: CommandFacts | None = None) -> bool:
-    f = facts if facts is not None else extract_command_facts(command)
-    return bool(
-        (f.is_canonical_fractalpus and not f.has_chain_sep)
-        or f.is_readonly_search
-        or f.is_simple_everyday
-        or f.is_simple_python_script
-        or (f.is_simple_ps_read and not f.touches_sensitive_ops_path)
-    )
-
-
-def _first_match_value(pattern: re.Pattern[str], text: str) -> str:
-    m = pattern.search(text)
-    if not m:
-        return ""
-    val = next((g for g in m.groups() if g is not None), "").strip()
-    return "" if (not val or val.startswith("-")) else val
-
-
-def _format_input_arg(key: str, val: str) -> str:
-    if any(ch.isspace() for ch in val):
-        escaped = val.replace("\\", "\\\\").replace('"', '\\"')
-        return f'--input {key}="{escaped}"'
-    return f"--input {key}={val}"
 
 
 def _resolve_auto_heal_threshold(env: Mapping[str, str]) -> int:
@@ -2054,9 +1611,6 @@ def _resolve_openrouter_floor_model() -> str:
     return base if base.endswith(":floor") else f"{base}:floor"
 
 
-def _is_num(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
-
 
 def _run_s1_jev_gate(command: str, facts: CommandFacts, healthy_ids: list[str], ops_dir: Path | None) -> dict[str, Any]:
     """Invoke hosted Jev S1 ``noul`` + ``choice`` gate for ambiguous shell commands."""
@@ -2420,77 +1974,6 @@ def suggest_smartscript_for_command(
 # ---------------------------------------------------------------------------
 # 5. Trajectory Distillation (delegates motif mining to smartscript-depot)
 # ---------------------------------------------------------------------------
-
-_STEP_ARG_PARAM_RE = re.compile(r"^step(\d+)_arg(\d+)(?:_\d+)?$")
-_STEP_ARGV_PARAM_RE = re.compile(r"^step(\d+)_argv(?:_\d+)?$")
-_STEP_NAMED_PARAM_RE = re.compile(r"^step(\d+)_([a-z0-9_]+)$")
-_ZERO_VALUES: dict[str, Any] = {"int": 0, "float": 0.0, "bool": False, "list": [], "dict": {}}
-
-
-def _build_replay_inputs(primary_dag: Any, sample_traj: Any | None) -> dict[str, Any]:
-    replay_inputs: dict[str, Any] = {}
-    steps = list(getattr(sample_traj, "steps", ()) or ()) if sample_traj is not None else []
-    traj_inputs = getattr(sample_traj, "inputs", {}) if sample_traj is not None else {}
-    for spec in getattr(primary_dag, "input_schema", ()) or ():
-        name = str(spec.name)
-        if name in traj_inputs:
-            replay_inputs[name] = traj_inputs[name]
-        elif (m := _STEP_ARG_PARAM_RE.match(name)) and (si := int(m.group(1))) < len(steps) and steps[si].cli_anchor is not None and (ai := int(m.group(2))) < len(steps[si].cli_anchor.argv):
-            replay_inputs[name] = steps[si].cli_anchor.argv[ai]
-        elif (m := _STEP_ARGV_PARAM_RE.match(name)) and (si := int(m.group(1))) < len(steps):
-            s = steps[si]
-            if "argv" in s.params:
-                replay_inputs[name] = list(s.params["argv"])
-            elif s.cli_anchor is not None:
-                replay_inputs[name] = list(s.cli_anchor.argv)
-        elif (m := _STEP_NAMED_PARAM_RE.match(name)) and (si := int(m.group(1))) < len(steps) and m.group(2) in steps[si].params:
-            replay_inputs[name] = steps[si].params[m.group(2)]
-        elif spec.default is not None:
-            replay_inputs[name] = spec.default
-        elif spec.required:
-            val = _ZERO_VALUES.get((getattr(spec, "param_type", "str") or "").strip().lower(), "")
-            replay_inputs[name] = list(val) if isinstance(val, list) else (dict(val) if isinstance(val, dict) else val)
-    return replay_inputs
-
-
-def _split_compound_command_segments(command: str, *, posix_mode: bool) -> tuple[list[str] | None, str | None]:
-    """Split ``command`` on unquoted ``&&`` / ``;`` and reject unsafe shell operators."""
-    segments: list[str] = []
-    in_single = in_double = False
-    start = i = 0
-    n = len(command)
-    while i < n:
-        ch = command[i]
-        if posix_mode and not in_single and ch == "\\":
-            i += 2
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif not in_single and ch == "$" and i + 1 < n and command[i + 1] == "(":
-            return None, "unsupported_shell_operator:$()"
-        elif not in_single and ch == "`":
-            return None, "unsupported_shell_operator:backtick"
-        elif not in_single and not in_double:
-            if ch == "|":
-                return None, "unsupported_shell_operator:||" if (i + 1 < n and command[i + 1] == "|") else "unsupported_shell_operator:|"
-            if ch in (">", "<"):
-                return None, f"unsupported_shell_operator:{ch}"
-            if ch in ("&", ";"):
-                step = 2 if ch == "&" else 1
-                if ch == "&" and not (i + 1 < n and command[i + 1] == "&"):
-                    return None, "unsupported_shell_operator:&"
-                if not (seg := command[start:i].strip()):
-                    return None, "empty_compound_segment"
-                segments.append(seg)
-                i += step
-                start = i
-                continue
-        i += 1
-    if tail := command[start:].strip():
-        segments.append(tail)
-    return segments, None
 
 
 def _run_depot_distill(

@@ -118,109 +118,26 @@ from fractalpus.vitals.dogfood_receipt_evaluator import (
     validate_stage_honesty,
 )
 
-GRAVEYARD_INDEX_FILENAME = "graveyard_scars_index.json"
-BLACKBOARD_FILENAME = "blackboard.json"
-GRAVEYARD_FILENAME = "graveyard.json"
-COGNITIVE_TRACE_FILENAME = "cognitive_traces.jsonl"
-SEEDED_TRACE_FILENAME = "seeded_cognitive_traces.jsonl"
-SYNTHETIC_WAL_FILENAME = "ops_workflows.synthetic.wal.jsonl"
-
-
-# ---------------------------------------------------------------------------
-# Public Seed Scars (100% Clean-Room, Real Fractalpus Engineering Lessons)
-# ---------------------------------------------------------------------------
-
-DEFAULT_SEED_SCARS: tuple[dict[str, Any], ...] = (
-    {
-        "id": "narrow-pytest-doc-regression",
-        "title": "Narrow pytest runs miss doc and contract regressions",
-        "summary": (
-            "Running only a single newly added test module can miss cross-file "
-            "documentation, CLI contract, or public-hygiene regressions elsewhere "
-            "in the repository."
-        ),
-        "mitigation": (
-            "Before PR closeout, pair real CLI/E2E behavioral verification (installed wheel, PYTHONPATH=\"\") with full doc/hygiene "
-            "checks and contract tests covering touched interfaces."
-        ),
-        "globs": ["docs/**", "tests/**", "fractalpus/**", "scripts/**"],
-        "tags": ["pytest", "docs", "regression", "verification"],
-        "patterns": ["pytest tests/test_", "docs/", "README.md", "check_public_hygiene"],
-        "severity": "high",
-        "evidence_kind": "verified_incident",
-    },
-    {
-        "id": "passive-tablet-premature-closure",
-        "title": "Passive tablet publication mistaken for verified closure",
-        "summary": (
-            "Writing a summary or knowledge bundle without executing local "
-            "verification checks can cause lanes to declare closure before "
-            "runtime invariants are actually confirmed."
-        ),
-        "mitigation": (
-            "Always gate ticket closure and tablet admission on explicit local "
-            "verification receipts with exit code 0 and non-empty assertions."
-        ),
-        "globs": ["fractalpus/federated_tablets.py", "fractalpus/blackboard_g1.py", "docs/**"],
-        "tags": ["tablets", "verification", "closure", "honesty-ladder"],
-        "patterns": ["federated_tablets", "knowledge_tablet", "locally_verified"],
-        "severity": "high",
-        "evidence_kind": "verified_incident",
-    },
-    {
-        "id": "retrieval-dict-vs-tuple-schema-mismatch",
-        "title": "Dict vs. tuple schema mismatch in retrieval helpers",
-        "summary": (
-            "Callers expecting dict records while a helper returns tuple pairs "
-            "(or vice versa) trigger runtime TypeError/KeyError failures only "
-            "when integrated end-to-end across modules."
-        ),
-        "mitigation": (
-            "Define typed dataclasses or canonical dict schemas at module "
-            "boundaries and verify cross-module callers with integration tests."
-        ),
-        "globs": ["fractalpus/**", "tests/**"],
-        "tags": ["schema", "retrieval", "typing", "integration"],
-        "patterns": ["query_", "search_", "from_dict", "to_dict"],
-        "severity": "medium",
-        "evidence_kind": "verified_incident",
-    },
-    {
-        "id": "windows-file-locked-wheel-reinstall",
-        "title": "Windows file-locked wheel reinstall failures",
-        "summary": (
-            "Reinstalling an editable or wheel package while an active Python "
-            "process holds an open handle on Windows can leave partial or stale "
-            "artifacts and trigger PermissionError."
-        ),
-        "mitigation": (
-            "Stop active Python workers by exact PID before reinstalling "
-            "wheels on Windows, or verify changes inside an isolated venv."
-        ),
-        "globs": ["pyproject.toml", "setup.cfg", "scripts/**", ".github/**"],
-        "tags": ["windows", "packaging", "wheel", "file-lock"],
-        "patterns": ["pip install", "wheel", "PermissionError", "WinError 32"],
-        "severity": "medium",
-        "evidence_kind": "verified_incident",
-    },
-    {
-        "id": "stale-plugin-metadata-version-drift",
-        "title": "Stale plugin metadata version drift across manifests",
-        "summary": (
-            "Bumping the package version in one manifest without updating "
-            "companion plugin metadata causes version checks and release gates "
-            "to drift out of sync."
-        ),
-        "mitigation": (
-            "Update and assert matching version strings across package and "
-            "plugin manifests inside the same PR and verify via automated tests."
-        ),
-        "globs": ["pyproject.toml", ".claude-plugin/**", "fractalpus/__init__.py", "plugin.json"],
-        "tags": ["version", "metadata", "plugin", "release"],
-        "patterns": ["version", "plugin.json", "marketplace.json", "pyproject.toml"],
-        "severity": "medium",
-        "evidence_kind": "verified_incident",
-    },
+from fractalpus.strangler_cells.dogfood_and_interceptor_helpers import (
+    BLACKBOARD_FILENAME,
+    COGNITIVE_TRACE_FILENAME,
+    DEFAULT_SEED_SCARS,
+    EVAL_SCRIPT_SOURCE as _EVAL_SCRIPT_SOURCE,
+    GRAVEYARD_FILENAME,
+    GRAVEYARD_INDEX_FILENAME,
+    ONBOARD_CONSUMER_PYPROJECT as _ONBOARD_CONSUMER_PYPROJECT,
+    ONBOARD_PROBE_SCRIPT as _ONBOARD_PROBE_SCRIPT,
+    SEEDED_TRACE_FILENAME,
+    SYNTHETIC_WAL_FILENAME,
+    atomic_write_json as _atomic_write_json,
+    atomic_write_text as _atomic_write_text,
+    format_brief_scar_advisories,
+    future_utc_iso as _future_utc_iso,
+    glob_matches as _glob_matches,
+    load_scar_index as _load_scar_index,
+    normalize_glob_pattern as _normalize_glob_pattern,
+    query_graveyard_for_brief,
+    split_csv as _split_csv,
 )
 
 
@@ -233,61 +150,10 @@ DEFAULT_SEED_SCARS: tuple[dict[str, Any], ...] = (
 # fractalpus.vitals.dogfood_receipt_evaluator (ED-2 #8728).
 
 
-# ---------------------------------------------------------------------------
-# Internal Helpers (Atomic UTF-8 I/O, Timestamps)
-# ---------------------------------------------------------------------------
-
-
-def _atomic_write_text(path: Path, text: str) -> Path:
-    """Atomically write UTF-8 text via temp file in the same directory + ``os.replace``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    return path
-
-
-def _atomic_write_json(path: Path, payload: Any) -> Path:
-    """Atomically write deterministic UTF-8 JSON to *path*."""
-    serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    return _atomic_write_text(path, serialized)
-
-
-def _future_utc_iso(days: int = 30) -> str:
-    """Return a strict ISO-8601 UTC timestamp ending in ``Z`` in the future."""
-    dt = datetime.now(timezone.utc) + timedelta(days=days)
-    return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
-
-def _normalize_glob_pattern(pattern: str) -> str:
-    return pattern.replace("\\", "/").strip()
-
-
-def _glob_matches(query_glob: str, scar_glob: str) -> bool:
-    """Symmetric, clean matching between query globs and scar globs."""
-    q = _normalize_glob_pattern(query_glob)
-    s = _normalize_glob_pattern(scar_glob)
-    if not q or not s:
-        return False
-    if q == s:
-        return True
-    if fnmatch.fnmatchcase(q, s) or fnmatch.fnmatchcase(s, q):
-        return True
-    q_prefix = q.split("*", 1)[0].rstrip("/")
-    s_prefix = s.split("*", 1)[0].rstrip("/")
-    if q_prefix and s_prefix and (q_prefix.startswith(s_prefix) or s_prefix.startswith(q_prefix)):
-        return True
-    return False
+# Pure constants & helpers (DEFAULT_SEED_SCARS, _atomic_write_*, _future_utc_iso,
+# _normalize_glob_pattern, _glob_matches, _load_scar_index, query_graveyard_for_brief,
+# format_brief_scar_advisories, _split_csv, _EVAL_SCRIPT_SOURCE, _ONBOARD_*) are
+# re-exported from fractalpus.strangler_cells.dogfood_and_interceptor_helpers (FI-3 #8950).
 
 
 # ---------------------------------------------------------------------------
@@ -404,78 +270,6 @@ def seed_causal_graveyard(ops_dir: str | Path) -> dict[str, Any]:
         "injection_preview": injection_preview,
     }
 
-
-def _load_scar_index(ops_dir: str | Path | None) -> list[dict[str, Any]]:
-    if ops_dir is not None:
-        idx_path = Path(ops_dir) / GRAVEYARD_INDEX_FILENAME
-        if idx_path.is_file():
-            try:
-                raw = json.loads(idx_path.read_text(encoding="utf-8-sig"))
-                if isinstance(raw, dict) and isinstance(raw.get("scars"), list):
-                    return [dict(item) for item in raw["scars"] if isinstance(item, dict)]
-            except (OSError, json.JSONDecodeError):
-                pass
-    return [dict(item) for item in DEFAULT_SEED_SCARS]
-
-
-def query_graveyard_for_brief(
-    globs: Sequence[str],
-    tags: Sequence[str] = (),
-    ops_dir: str | Path | None = None,
-    limit: int = 5,
-) -> list[dict[str, Any]]:
-    """Query relevant anti-scar advisories for L0/L1/L2 launch briefs.
-
-    Reads ``<ops_dir>/graveyard_scars_index.json`` when present and falls back
-    gracefully to :data:`DEFAULT_SEED_SCARS` when ``ops_dir`` is ``None`` or
-    unseeded.
-    """
-    if limit <= 0:
-        return []
-    scars = _load_scar_index(ops_dir)
-    norm_globs = [_normalize_glob_pattern(g) for g in globs if str(g).strip()]
-    norm_tags = {str(t).strip().lower() for t in tags if str(t).strip()}
-
-    scored: list[tuple[int, int, str, dict[str, Any]]] = []
-    severity_rank = {"critical": 3, "high": 2, "medium": 1, "low": 0}
-    for scar in scars:
-        scar_globs = [_normalize_glob_pattern(g) for g in scar.get("globs", ())]
-        scar_tags = {str(t).strip().lower() for t in scar.get("tags", ())}
-
-        matched_globs = [
-            qg for qg in norm_globs if any(_glob_matches(qg, sg) for sg in scar_globs)
-        ]
-        matched_tags = sorted(norm_tags & scar_tags)
-
-        score = len(matched_globs) * 3 + len(matched_tags) * 2
-        if score <= 0:
-            continue
-        sev_score = severity_rank.get(str(scar.get("severity", "medium")).lower(), 1)
-        result_item = dict(scar)
-        result_item["match_score"] = score
-        result_item["matched_globs"] = matched_globs
-        result_item["matched_tags"] = matched_tags
-        scored.append((score, sev_score, str(scar.get("id", "")), result_item))
-
-    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
-    return [item[3] for item in scored[:limit]]
-
-
-def format_brief_scar_advisories(advisories: Sequence[dict[str, Any]]) -> str:
-    """Format matched scar advisories as concise markdown bullets for launch briefs."""
-    if not advisories:
-        return ""
-    lines = ["### Pre-Launch Causal Graveyard Advisories"]
-    for adv in advisories:
-        scar_id = str(adv.get("id", "unknown-scar"))
-        severity = str(adv.get("severity", "medium")).upper()
-        title = str(adv.get("title", scar_id))
-        mitigation = str(adv.get("mitigation", "")).strip()
-        if mitigation:
-            lines.append(f"- **[{severity}] `{scar_id}`** — {title}. *Mitigation:* {mitigation}")
-        else:
-            lines.append(f"- **[{severity}] `{scar_id}`** — {title}.")
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1414,28 +1208,6 @@ def _run_stage_federated_tablets(ops_dir: Path, live_mode: bool) -> EngineStageR
 # ---------------------------------------------------------------------------
 
 
-_EVAL_SCRIPT_SOURCE = '''"""Deterministic clean-room evaluator for self-host shadow evolution."""
-import argparse
-import json
-from pathlib import Path
-
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--evaluator-manifest", required=True)
-    parser.add_argument("--score", type=float, required=True)
-    args = parser.parse_args()
-    manifest = json.loads(Path(args.evaluator_manifest).read_text(encoding="utf-8"))
-    print(json.dumps({
-        "score": args.score,
-        "manifest_digest": manifest["manifest_digest"],
-        "candidate_strictly_better": args.score > 0.5,
-    }))
-    return 0
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-'''
-
 
 def _run_stage_shadow_evolution(ops_dir: Path, live_mode: bool) -> EngineStageReceipt:
     t0 = time.perf_counter()
@@ -1916,51 +1688,6 @@ def _run_stage_rsi_empirical_checks(
 # ---------------------------------------------------------------------------
 # Public API: Downstream Onboarding Defaults Verification
 # ---------------------------------------------------------------------------
-
-_ONBOARD_CONSUMER_PYPROJECT = (
-    '[project]\n'
-    'name = "dogfood-consumer"\n'
-    'version = "0.1.0"\n'
-)
-_ONBOARD_PROBE_SCRIPT = """
-import json
-from pathlib import Path
-import sys
-
-temp_repo = Path(sys.argv[1]).resolve()
-import fractalpus
-from fractalpus.doctor import run_doctor
-from fractalpus.polyglot_onboard import apply_onboarding, synthesize_ops_config
-
-config_path = apply_onboarding(temp_repo)
-config = json.loads(config_path.read_text(encoding="utf-8"))
-synthesized = synthesize_ops_config(temp_repo)
-synthesize_consistent = (synthesized == config)
-gitignore_path = temp_repo / ".gitignore"
-gitignore_text = gitignore_path.read_text(encoding="utf-8") if gitignore_path.is_file() else ""
-
-doctor_clean_ok = False
-doctor_error = None
-try:
-    doctor_res = run_doctor(temp_repo, check="config.schema_valid")
-    doctor_clean_ok = (
-        isinstance(doctor_res, dict)
-        and "schema_version" in doctor_res
-        and isinstance(doctor_res.get("checks"), list)
-    )
-except Exception as exc:
-    doctor_clean_ok = False
-    doctor_error = f"{exc.__class__.__name__}: {exc}"
-
-print(json.dumps({
-    "fractalpus_file": str(Path(fractalpus.__file__).resolve()),
-    "config": config,
-    "synthesize_consistent": synthesize_consistent,
-    "gitignore_text": gitignore_text,
-    "doctor_clean_ok": doctor_clean_ok,
-    "doctor_error": doctor_error,
-}))
-""".strip()
 
 
 def _seed_onboarding_consumer_repo(temp_repo: Path) -> Path:
@@ -2623,11 +2350,6 @@ run_dogfood = run_self_host_dogfood_cycle
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 
-
-def _split_csv(value: str | None) -> list[str]:
-    if not value:
-        return []
-    return [part.strip() for part in value.split(",") if part.strip()]
 
 
 def main(argv: Sequence[str] | None = None) -> int:

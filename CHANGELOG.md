@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.63] - 2027-01-01
+
+**P0 Finisher & 1M-DAU Zero-Intervention Certification Release** (**20/20 consecutive published green micro-releases!**) shipping **17 merged commits** since `v5.21.62`, completing **P0 Finisher Epic `EC #8718` (4/4)**, **Epic `EE #8730` (3/3)**, **Epic `ED #8726` (3/3)**, **Epic `EF` (3/3)**, and **Wave 4 (`DX`, `DY`, `DZ`, `EA`)**!
+
+### Fixed — Final 4 Live-Audit Seams (`EC #8718` 4/4)
+- **`EC-1` Wheel SHA-256 Verification in Default Runner & Home State Sync (`#8719`, `#8734`):** Verified wheel SHA-256 inside the default `upgrade_runner` and dual-synced `~/.fractalpus/auto_upgrade_state.json`.
+- **`EC-2` & `EC-2b` Live `overlay_id` Propagation & Verified Telemetry Seam (`#8721` `#8735`, `#8739` `#8747`):** Wired `overlay_id` propagation across 4 live launch callers and closed the verified/effective telemetry seam.
+- **`EC-3` Strict `<=4KB` `squads.jsonl` Compaction & `<200` SmartScripts GC (`#8723`, `#8740`):** Enforced strict UTF-8-byte `<=4KB` compaction on `squads.jsonl` and pruned SmartScripts stores `<200` files (**P0 Epic `EC #8718` 4/4**).
+
+### Added & Refactored — 24-Shift Soak, PQC SLO Telemetry, Fleet SLA & Strangler-Fig (`EE`, `ED`, `EF`, `DZ`, `EA`, `DY`)
+- **`EE` 24-Shift Lossless Soak, PQC SLO Exporter & 1M-DAU Certifier (`#8731` `#8746`, `#8732` `#8742`, `#8733` `#8741`):** 24-shift lossless rotation soak harness, CNSA 2.0 SLH-DSA + SHA-384 SLO telemetry bundle exporter, and Stage-3 1M-DAU zero-intervention certifier (**Epic `EE #8730` 3/3**).
+- **`EF` Trust-Score Engine, Fleet SLA & Multi-Tenant Audit Stream (`#8722` `#8736`, `#8724` `#8738`, `#8725` `#8743`):** Trust-score engine & KRL revocation bus, cross-repo fleet SLA & error-budget aggregator, and multi-tenant SHA-384 tamper-evident SIEM audit stream.
+- **`ED` Strangler-Fig Decomposition (`#8727` `#8745`, `#8728` `#8737`, `#8729` `#8744`):** `causal_trace_reducer.py`, `dogfood_receipt_evaluator.py`, and mtime-keyed `s0_fact_extractors`.
+- **`DZ-2`, `EA-1`, `DY-3` (`#8699`, `#8714`, `#8715`, `#8717`):** `SSDepot v0.9.0` round-trip crucible, 3-OS Ghost Hands Canon Law 1 audit crucible, `cutover_resolver_cell.py`, and `path_shadow_healer_cell.py`.
+
 ## [5.21.62] - 2027-01-01
 
 **P0 10/10 Live-Green Knockout Release** (**19/19 consecutive published green micro-releases**) shipping **9 merged commits** since `v5.21.61`, completing **P0 Knockout Epic `EB #8707` (3/3)** plus **`DX-1/2`** (PQC capsules & SHA-384), **`DZ-3`**, **`EA-2`**, and **`DY-1/2`**.

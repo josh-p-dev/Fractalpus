@@ -1,9 +1,9 @@
-"""Canon Law 1 hardware-driven Blender GPU Cycles fight-scene staging & mosaic capture workflow.
+"""Canon Law 1 hardware-driven 3D DCC GPU Cycles fight-scene staging & mosaic capture workflow.
 
 All scene setup, camera framing, lighting/Cycles viewport toggles, and capture steps
 are expressed strictly as genuine OS hardware-level input actions (mouse move/click/drag/scroll,
 keyboard shortcuts) and read-only pixel/UIA perception. Any headless or scripting bypass
-(e.g., ``blender --background``, ``--python``, ``bpy.ops``) is rejected fail-closed.
+(e.g., ``--background``, ``--python``, ``bpy.ops``) is rejected fail-closed.
 """
 
 from __future__ import annotations
@@ -24,12 +24,12 @@ from fractalpus.ghost_hands.mosaic_recorder import (
 )
 
 BANNED_BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("blender_background", re.compile(r"\bblender\b[^\n]*(--background|-b)\b", re.IGNORECASE)),
-    ("blender_python_flag", re.compile(r"--python(?:-expr)?\b", re.IGNORECASE)),
+    ("dcc_3d_background", re.compile(r"\bdcc_3d\b[^\n]*(--background|-b)\b|(?:^|\s)(?:--background|-b)\s+\S+\.(?:blend|scene)\b", re.IGNORECASE)),
+    ("dcc_3d_python_flag", re.compile(r"--python(?:-expr)?\b", re.IGNORECASE)),
     ("bpy_module_usage", re.compile(r"\b(?:import\s+bpy|from\s+bpy\b|bpy\.(?:ops|data|context|types))\b", re.IGNORECASE)),
     ("wm_settext_bypass", re.compile(r"\bWM_SETTEXT\b", re.IGNORECASE)),
     ("cdp_runtime_evaluate", re.compile(r"\bRuntime\.evaluate\b", re.IGNORECASE)),
-    ("reaper_renderproject", re.compile(r"\breaper\b[^\n]*-renderproject\b", re.IGNORECASE)),
+    ("daw_renderproject", re.compile(r"\bdaw_audio\b[^\n]*-renderproject\b|-renderproject\b", re.IGNORECASE)),
     ("fluidsynth_cli", re.compile(r"\bfluidsynth\b", re.IGNORECASE)),
 )
 
@@ -96,7 +96,7 @@ class WorkflowStagePlan:
 
 @dataclass(frozen=True)
 class CyclesWorkflowPlan:
-    """Complete Canon Law 1 plan for staging and capturing a Blender Cycles fight scene."""
+    """Complete Canon Law 1 plan for staging and capturing a 3D DCC Cycles fight scene."""
 
     workflow_id: str
     scene_name: str
@@ -208,7 +208,7 @@ def build_cycles_fight_scene_plan(
     repo_root: str | Path | None = None,
     honesty_level: str = "plan_ready",
 ) -> CyclesWorkflowPlan:
-    """Build and validate a Canon Law 1 Blender GPU Cycles fight-scene workflow plan.
+    """Build and validate a Canon Law 1 3D DCC GPU Cycles fight-scene workflow plan.
 
     Enforces the local privacy rail on ``output_path`` via
     ``mosaic_recorder.validate_capture_output_path`` and validates every step against
@@ -226,16 +226,16 @@ def build_cycles_fight_scene_plan(
     stages = (
         WorkflowStagePlan(
             stage_id="stage_open_scene",
-            title="Focus Blender & Frame Viewport",
-            description="Read Blender window title via UIA and focus the 3D viewport with hardware input.",
+            title="Focus 3D DCC & Frame Viewport",
+            description="Read 3D DCC window title via UIA and focus the 3D viewport with hardware input.",
             steps=(
                 HardwareActionStep(
                     step_id="open-1",
                     stage="stage_open_scene",
                     action_kind="uia_read",
-                    target="blender_main_window",
+                    target="dcc_3d_main_window",
                     params={"property": "Name"},
-                    description="Verify Blender window is active via read-only UIA tree.",
+                    description="Verify 3D DCC window is active via read-only UIA tree.",
                     read_only=True,
                 ),
                 HardwareActionStep(
@@ -255,7 +255,7 @@ def build_cycles_fight_scene_plan(
                     description="Frame all scene geometry in the 3D viewport.",
                 ),
             ),
-            expected_visual_cue="Blender 3D viewport focused with fight-scene rigs visible.",
+            expected_visual_cue="3D DCC viewport focused with fight-scene rigs visible.",
         ),
         WorkflowStagePlan(
             stage_id="stage_fight_blocking",

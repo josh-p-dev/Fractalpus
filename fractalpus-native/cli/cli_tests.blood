@@ -709,3 +709,22 @@ pub fn test_ya1_board_delegate_route() -> u8 {
     }
     0u8
 }
+
+test "stdio capture run_cli census-scan and census_scanner_s0 health" {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let c1 = census_scanner_s0.run_cli_args(["health"])
+                assert(c1 == 0u8)
+                let c2 = run_cli(["census-scan", "health"])?
+                assert(c2 == 0u8)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert(std.text.contains(out, "\"engine\":\"census_scanner_s0\""))
+                assert(std.text.contains(out, "\"ok\":true"))
+            } catch {
+                std.sys.IoError { .. } => assert(false)
+                std.Malformed { .. } => assert(false)
+            }
+        }
+    }
+}

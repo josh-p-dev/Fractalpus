@@ -1,0 +1,71 @@
+namespace census_scanner_s0
+
+test "has_utf8_bom detects 3-byte BOM and ignores tiny files" {
+    let empty: Vec<u8> = []
+    assert !has_utf8_bom(empty.view_of())
+
+    let tiny2: Vec<u8> = [0xEFu8, 0xBBu8]
+    assert !has_utf8_bom(tiny2.view_of())
+
+    let bom: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+    assert has_utf8_bom(bom.view_of())
+
+    let plain: Vec<u8> = [123u8, 125u8, 10u8]
+    assert !has_utf8_bom(plain.view_of())
+}
+
+test "find_oversized_rows_for_file enforces strict > max_row_bytes with CRLF and EOF" {
+    let exact = std.bytes.Bytes.new()
+    for _ in 0u64..4096u64 {
+        exact.push_byte(97u8)
+    }
+    exact.push_byte(13u8)
+    exact.push_byte(10u8)
+    let exact_rows = find_oversized_rows_for_file("clean.jsonl", exact.view_of(), 4096u64)
+    assert exact_rows.len() == 0u64
+
+    let over = std.bytes.Bytes.new()
+    over.push_str("ok\n")
+    for _ in 0u64..4097u64 {
+        over.push_byte(98u8)
+    }
+    let over_rows = find_oversized_rows_for_file("bad.jsonl", over.view_of(), 4096u64)
+    assert over_rows.len() == 1u64
+    assert over_rows[0u64].line == 2u64
+    assert over_rows[0u64].bytes == 4097u64
+}
+
+test "scan_tree scans nested directories cleanly" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("census-scanner-s0-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let root = td.path()
+        let nested = std.path.join(root, "sub")
+        std.sys.Fs.make_dir_all(nested)?
+
+        let bom_buf = std.bytes.Bytes.new()
+        bom_buf.push_byte(0xEFu8)
+        bom_buf.push_byte(0xBBu8)
+        bom_buf.push_byte(0xBFu8)
+        bom_buf.push_str("{}\n")
+        std.sys.Fs.write_atomic(std.path.join(root, "bom.json"), bom_buf.view_of())?
+
+        let tiny_buf = std.bytes.Bytes.new()
+        tiny_buf.push_byte(0xEFu8)
+        std.sys.Fs.write_atomic(std.path.join(root, "tiny.bin"), tiny_buf.view_of())?
+
+        let over_buf = std.bytes.Bytes.new()
+        for _ in 0u64..4097u64 {
+            over_buf.push_byte(120u8)
+        }
+        over_buf.push_byte(10u8)
+        std.sys.Fs.write_atomic(std.path.join(nested, "over.jsonl"), over_buf.view_of())?
+
+        let receipt = scan_tree(root, 4096u64)
+        assert receipt.ok
+        assert receipt.files_scanned == 3u64
+        assert receipt.bom_files.len() == 1u64
+        assert receipt.oversized_rows.len() == 1u64
+        assert receipt.oversized_rows[0u64].bytes == 4097u64
+    }
+}

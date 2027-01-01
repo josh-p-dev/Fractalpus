@@ -28,6 +28,11 @@ from fractalpus.world_fabric.perceptual_dedup_broker import (
     FrameTileDigest,
     PerceptualDedupBroker,
 )
+from fractalpus.world_fabric.surface_handoff_broker import (
+    HandoffReceipt,
+    SurfaceHandoffBroker,
+    ViewportGeometry,
+)
 from fractalpus.world_fabric.world_state_replay_debugger import WorldStateReplayDebugger
 
 
@@ -189,6 +194,7 @@ class MultiSeatCoherenceBroker:
         dedup_broker: PerceptualDedupBroker | None = None,
         *,
         replay_debugger: WorldStateReplayDebugger | None = None,
+        handoff_broker: SurfaceHandoffBroker | None = None,
         estimated_call_latency_ms: float = 0.0,
         estimated_call_cost_usd: float = 0.0,
         jev_model: str = DEFAULT_HOSTED_JEV_MODEL,
@@ -206,6 +212,13 @@ class MultiSeatCoherenceBroker:
                 f"replay_debugger must be a WorldStateReplayDebugger or None, "
                 f"got {type(replay_debugger).__name__}"
             )
+        if handoff_broker is not None and not isinstance(
+            handoff_broker, SurfaceHandoffBroker
+        ):
+            raise TypeError(
+                f"handoff_broker must be a SurfaceHandoffBroker or None, "
+                f"got {type(handoff_broker).__name__}"
+            )
         self._estimated_call_latency_ms = _validate_non_negative_float(
             "estimated_call_latency_ms", estimated_call_latency_ms
         )
@@ -221,6 +234,10 @@ class MultiSeatCoherenceBroker:
             clock=self._clock,
         )
         self._replay_debugger = replay_debugger or WorldStateReplayDebugger(
+            jev_model=self._jev_model,
+            clock=self._clock,
+        )
+        self._handoff_broker = handoff_broker or SurfaceHandoffBroker(
             jev_model=self._jev_model,
             clock=self._clock,
         )
@@ -253,6 +270,55 @@ class MultiSeatCoherenceBroker:
     def replay_debugger(self) -> WorldStateReplayDebugger:
         """Return the attached :class:`WorldStateReplayDebugger`."""
         return self._replay_debugger
+
+    @property
+    def handoff_broker(self) -> SurfaceHandoffBroker:
+        """Return the attached :class:`SurfaceHandoffBroker`."""
+        return self._handoff_broker
+
+    def handoff_surface(
+        self,
+        logical_surface_id: str,
+        target_surface_kind: str,
+        target_seat_id: str,
+        *,
+        expected_surface_id: str,
+        expected_epoch: int,
+        viewport: ViewportGeometry | None = None,
+        grounding_context: dict[str, Any] | None = None,
+        content_hash: str | None = None,
+        timestamp: float | None = None,
+    ) -> HandoffReceipt:
+        """Coordinate a fail-closed surface handoff with coherence epochs and replay."""
+        s_id = _validate_non_empty_str("logical_surface_id", logical_surface_id)
+        exp_epoch = _validate_non_negative_int("expected_epoch", expected_epoch)
+        with self._lock:
+            receipt = self._handoff_broker.handoff(
+                s_id,
+                target_surface_kind,
+                target_seat_id,
+                expected_surface_id=expected_surface_id,
+                expected_epoch=exp_epoch,
+                viewport=viewport,
+                grounding_context=grounding_context,
+                content_hash=content_hash,
+                timestamp=timestamp,
+            )
+            if receipt.stale_dropped:
+                self._stale_epoch_drops += 1
+            else:
+                self._surface_epochs[s_id] = max(
+                    self._surface_epochs.get(s_id, 0), receipt.epoch
+                )
+            self._replay_debugger.record(
+                "surface_handoff",
+                surface_id=s_id,
+                tile_key=None,
+                epoch=receipt.epoch,
+                payload=receipt.to_dict(),
+                timestamp=receipt.timestamp,
+            )
+            return receipt
 
     @property
     def jev_model(self) -> str:

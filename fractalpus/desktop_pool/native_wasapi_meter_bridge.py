@@ -220,3 +220,90 @@ def validate_meters(
         target_pids=targets,
         samples=meter_samples,
     )
+
+
+def evaluate_score_playback_telemetry(
+    *,
+    now_ms: int,
+    target_pids: list[int] | None = None,
+    samples: list[dict[str, Any]] | None = None,
+    stale_after_ms: int = 1000,
+    noise_floor: float = 0.005,
+    min_active_peak: float = 0.01,
+    max_allowed_clip_count: int = 0,
+    binary_path: str | Path | None = None,
+    force_python: bool = False,
+) -> dict[str, Any]:
+    """Summarize score playback peak/RMS/clip/leak/stale telemetry using ``validate_meters``.
+
+    Builds on ``validate_meters`` without modifying the ``wasapi_meter_s0`` output schema.
+    """
+    meter_samples = list(samples or [])
+    base = validate_meters(
+        now_ms=now_ms,
+        stale_after_ms=stale_after_ms,
+        noise_floor=noise_floor,
+        target_pids=target_pids,
+        samples=meter_samples,
+        binary_path=binary_path,
+        force_python=force_python,
+    )
+
+    valid_peaks: list[float] = []
+    for raw in meter_samples:
+        ok, peak = _is_valid_peak(raw.get("peak"))
+        if ok:
+            valid_peaks.append(peak)
+
+    sample_count = len(meter_samples)
+    if valid_peaks:
+        mean_square = sum(p * p for p in valid_peaks) / len(valid_peaks)
+        rms_peak = math.sqrt(mean_square)
+        peak_dbfs = 20.0 * math.log10(max(float(base.get("max_peak", 0.0)), 1e-12))
+        rms_dbfs = 20.0 * math.log10(max(rms_peak, 1e-12))
+    else:
+        rms_peak = 0.0
+        peak_dbfs = -120.0
+        rms_dbfs = -120.0
+
+    clip_count = len(base.get("clipping_pids", []))
+    leak_count = len(base.get("leak_pids", []))
+    invalid_count = len(base.get("invalid_pids", []))
+    stale_count = int(base.get("stale_count", 0))
+    max_peak = float(base.get("max_peak", 0.0))
+
+    signal_present = max_peak >= float(min_active_peak)
+    clip_ok = clip_count <= int(max_allowed_clip_count)
+    stale_ok = stale_count == 0
+    isolation_ok = bool(base.get("isolation_ok", False))
+    telemetry_ok = bool(
+        base.get("ok", False)
+        and signal_present
+        and clip_ok
+        and stale_ok
+        and isolation_ok
+        and invalid_count == 0
+    )
+
+    return {
+        "ok": True,
+        "engine": base.get("engine", ENGINE_NAME),
+        "backend": base.get("backend", "python_fallback"),
+        "sample_count": sample_count,
+        "valid_peak_count": len(valid_peaks),
+        "active_session_count": int(base.get("active_session_count", 0)),
+        "max_peak": round(max_peak, 6),
+        "rms_peak": round(rms_peak, 6),
+        "peak_dbfs": round(peak_dbfs, 2),
+        "rms_dbfs": round(rms_dbfs, 2),
+        "clip_count": clip_count,
+        "leak_count": leak_count,
+        "invalid_count": invalid_count,
+        "stale_count": stale_count,
+        "signal_present": signal_present,
+        "clip_ok": clip_ok,
+        "stale_ok": stale_ok,
+        "isolation_ok": isolation_ok,
+        "telemetry_ok": telemetry_ok,
+        "meter_result": base,
+    }

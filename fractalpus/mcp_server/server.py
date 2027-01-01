@@ -34,7 +34,17 @@ from .tools import (
     resolve_workspace_root,
 )
 
-MCP_PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-03-26", "2024-11-05")
+MCP_PROTOCOL_VERSION = "2025-03-26"
+
+
+def negotiate_protocol_version(requested: str | None) -> str:
+    """Negotiate an MCP protocol version, falling back to the modern default."""
+    if isinstance(requested, str):
+        candidate = requested.strip()
+        if candidate in SUPPORTED_PROTOCOL_VERSIONS:
+            return candidate
+    return MCP_PROTOCOL_VERSION
 MCP_LIVE_MANIFEST_NAME = "mcp_server_live.json"
 UPGRADE_EPOCH_NAME = "upgrade_epoch.json"
 _MAX_EPOCH_FILE_BYTES = 65536
@@ -413,10 +423,15 @@ class MCPServer:
             init_roots = self._extract_initialize_roots(params)
             if init_roots:
                 self._update_client_roots(init_roots)
+            requested_version = (
+                params.get("protocolVersion") if isinstance(params, dict) else None
+            )
+            negotiated_version = negotiate_protocol_version(requested_version)
+            self.protocol_version = negotiated_version
             return _result_response(
                 req_id,
                 {
-                    "protocolVersion": self.protocol_version,
+                    "protocolVersion": negotiated_version,
                     "capabilities": {
                         "tools": {"listChanged": True},
                         "resources": {"subscribe": False, "listChanged": False},
@@ -721,3 +736,28 @@ def serve_stdio(
     """Convenience entrypoint to run ``MCPServer`` on stdio."""
     server = MCPServer(repo_root=repo_root, profile=profile)
     return server.serve_stdio(in_stream=in_stream, out_stream=out_stream)
+
+
+def serve_http(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    auth_token: str | None = None,
+    session_id: str | None = None,
+    allowed_origins: list[str] | tuple[str, ...] | None = None,
+    repo_root: str | Path | None = None,
+    profile: str | None = None,
+) -> Any:
+    """Start and return a loopback-only ``MCPStreamableHTTPTransport`` for ``MCPServer``."""
+    from .http_transport import MCPStreamableHTTPTransport
+
+    server = MCPServer(repo_root=repo_root, profile=profile)
+    transport = MCPStreamableHTTPTransport(
+        server,
+        host=host,
+        port=port,
+        auth_token=auth_token,
+        session_id=session_id,
+        allowed_origins=allowed_origins,
+    )
+    return transport.start()

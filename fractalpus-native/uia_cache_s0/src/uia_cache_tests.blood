@@ -253,6 +253,133 @@ test "uia_cache_cli_empty_unknown_and_health" {
     }
 }
 
+test "uia_cache_high_fanout_invalidation_sweep" {
+    let mut hits = 0i64
+    let mut stales = 0i64
+    let mut misses = 0i64
+    let mut i = 0i64
+    while i < 200i64 {
+        let win = "hwnd-$i"
+        let h = "tree-$i"
+        let mode = i % 5i64
+        let cached = if mode == 1i64 { "tree-old-$i" } else if mode == 4i64 { "" } else { h }
+        let focus = mode == 2i64
+        let geom = mode == 3i64
+        let res = evaluate_uia_cache(UiaCacheInput {
+            window_id: win,
+            tree_hash: h,
+            cached_tree_hash: cached,
+            age_ms: 100i64,
+            ttl_ms: 5000i64,
+            focus_changed: focus,
+            geometry_changed: geom,
+        })
+        assert res.ok
+        assert res.cache_key == "$win|$h"
+        if mode == 0i64 {
+            assert res.is_fresh
+            assert res.verdict == "hit"
+            hits = hits + 1i64
+        } else if mode == 4i64 {
+            assert !res.is_fresh
+            assert res.verdict == "miss"
+            misses = misses + 1i64
+        } else {
+            assert !res.is_fresh
+            assert res.verdict == "stale"
+            stales = stales + 1i64
+        }
+        i = i + 1i64
+    }
+    assert hits == 40i64
+    assert stales == 120i64
+    assert misses == 40i64
+}
+
+test "uia_cache_ttl_epoch_expiration_stress" {
+    let mut fresh_count = 0i64
+    let mut expired_count = 0i64
+    let mut neg_count = 0i64
+    let mut step = -5i64
+    while step < 120i64 {
+        let ttl = if step % 3i64 == 0i64 { 0i64 } else { 50i64 }
+        let effective_ttl = if ttl > 0i64 { ttl } else { 5000i64 }
+        let age = if step < 0i64 { step } else if step % 2i64 == 0i64 { effective_ttl } else { effective_ttl - 1i64 }
+        let res = evaluate_uia_cache(UiaCacheInput {
+            window_id: "win-$step",
+            tree_hash: "epoch-$step",
+            cached_tree_hash: "epoch-$step",
+            age_ms: age,
+            ttl_ms: ttl,
+            focus_changed: false,
+            geometry_changed: false,
+        })
+        assert res.ok
+        if age < 0i64 {
+            assert !res.is_fresh
+            assert res.verdict == "stale"
+            assert res.reason_codes.len() == 1
+            assert res.reason_codes[0] == "NEGATIVE_AGE"
+            neg_count = neg_count + 1i64
+        } else if age >= effective_ttl {
+            assert !res.is_fresh
+            assert res.verdict == "stale"
+            assert res.reason_codes.len() == 1
+            assert res.reason_codes[0] == "TTL_EXPIRED"
+            expired_count = expired_count + 1i64
+        } else {
+            assert res.is_fresh
+            assert res.verdict == "hit"
+            assert res.reason_codes.len() == 1
+            assert res.reason_codes[0] == "FRESH"
+            fresh_count = fresh_count + 1i64
+        }
+        step = step + 1i64
+    }
+    assert neg_count == 5i64
+    assert expired_count == 60i64
+    assert fresh_count == 60i64
+}
+
+test "uia_cache_collision_and_churn_stress" {
+    let mut i = 0i64
+    while i < 100i64 {
+        let win_a = "  win-a-$i  "
+        let win_b = "win-b-$i"
+        let shared_hash = "shared-tree-hash"
+        let res_a = evaluate_uia_cache(UiaCacheInput {
+            window_id: win_a,
+            tree_hash: "  $shared_hash  ",
+            cached_tree_hash: shared_hash,
+            age_ms: i,
+            ttl_ms: 1000i64,
+            focus_changed: false,
+            geometry_changed: false,
+        })
+        let res_b = evaluate_uia_cache(UiaCacheInput {
+            window_id: win_b,
+            tree_hash: shared_hash,
+            cached_tree_hash: "stale-hash-$i",
+            age_ms: 1000i64 + i,
+            ttl_ms: 1000i64,
+            focus_changed: true,
+            geometry_changed: true,
+        })
+        assert res_a.ok
+        assert res_a.is_fresh
+        assert res_a.verdict == "hit"
+        assert res_a.cache_key == "win-a-$i|$shared_hash"
+
+        assert res_b.ok
+        assert !res_b.is_fresh
+        assert res_b.verdict == "stale"
+        assert res_b.cache_key == "win-b-$i|$shared_hash"
+        assert res_b.reason_codes.len() == 4
+        assert res_a.cache_key != res_b.cache_key
+        i = i + 1i64
+    }
+}
+
 pub fn test_uia_cache_s0_live_entrypoint() -> u8 needs { std.sys.Stdio } {
     run_cli_args(["--version"])
 }

@@ -19,10 +19,10 @@ Shared rules (Honesty Ladder, Bucket-A safety, human supremacy): `pcp/base.md`, 
 ## 1. Pre-Compaction Watermarks (`shift_budgets.*` SSOT)
 Thresholds live exclusively in `fractalpus.config.json` under `shift_budgets.*` (override in `.ops/fractalpus.json` or `fractalpus preset <name>`; per-tier overrides in `shift_budgets.by_level` across `L0..L3`):
 - **Rotation Watermarks:** Governed by `shift_budgets.{yellow_context_pct,red_context_pct,yellow_transcript_mb,red_transcript_mb,yellow_turns,red_turns,yellow_steps,red_steps}` and `shift_budgets.pcp_rotation_compactions` (`hooks/pcp_recovery_hook.py` emits `[SHIFT_ROTATION_TRIGGER]`; `hooks/shift_staleness_guard.py` enforces pre-compaction rotation).
-- **Qualitative Signals:**
-  - `GREEN`: fresh and mid-task (**never** rotate in `GREEN` to fake-save quota or dodge a bug).
-  - `YELLOW`: phase seam, repeated re-reads/retries, or `shift_budgets` yellow watermark -> trigger automatic rotation cleanly.
-  - `RED`: scope drift, re-arguing, `shift_budgets` red watermark, or `[SHIFT_ROTATION_TRIGGER]` -> rotate immediately.
+- **Qualitative Signals (Context-First Policy):**
+  - `GREEN` (`<75%` context): fresh and mid-task (**never** rotate in `GREEN` to fake-save quota or dodge a bug).
+  - `YELLOW` (`75%` context): trigger detached, zero-window, idempotent pre-warm via `fractalpus handoff prewarm --cid <cid>` (runs at most once per 10% context milestone, writing verified `SHIFT_HANDOFF.{md,json}` + SHA-256 `SHIFT_HANDOFF_INDEX.json` to `.ops/shifts/handoff_cache/<cid>/`), and inspect with `fractalpus handoff inspect --cid <cid>`. Rotate cleanly at the next phase seam.
+  - `RED` (`85%` context): scope drift, re-arguing, `shift_budgets` red watermark, or `[SHIFT_ROTATION_TRIGGER]` -> rotate immediately using the pre-warmed 3-Gear lossless handoff packet.
 - **Autonomic Continuity (`models.*` & `gears.*` SSOT):** **L0** rotates onto `models.l0` preserving `[goal](slashCommand;goal)` continuity; `L1..L3` and workers resolve from `models.*` / `gears.*` in `fractalpus.config.json`. Shift N+1 automatically resumes full-organism reflexes (intent recovery, SmartScript composition, Jev S1 tuning, live BAI evolution, `reopen_radar`, blind-witness QA, `<180s` self-upgrade) without waiting for the human to invoke slash commands or copy-paste a boot prompt.
 
 ## 2. Lossless Transfer Packet (`SHIFT_HANDOFF.md` + `SHIFT_HANDOFF.json` + `ShiftCapsuleV1`)

@@ -80,7 +80,7 @@ VALID_ROLES: tuple[str, ...] = (
     "skeptic",
     "taste_critic",
 )
-MAX_PCP_CHARS = int(config_loader.resolve_shift_budgets().get("max_pcp_chars", 8192))
+MAX_PCP_CHARS = int(config_loader.resolve_shift_budgets().get("max_pcp_chars", 32768))
 MAX_SINGLE_PIN_CHARS = int(config_loader.resolve_shift_budgets().get("max_single_pin_chars", 400))
 MAX_PINS_BLOCK_CHARS = int(config_loader.resolve_shift_budgets().get("max_pins_block_chars", 1600))
 DEFAULT_ROTATION_COMPACTIONS = int(config_loader.resolve_shift_budgets().get("pcp_rotation_compactions", 2))
@@ -101,7 +101,7 @@ def _resolve_shift_budgets(
             return int(val)
         return default
     return {
-        "max_pcp_chars": _pos_int("max_pcp_chars", 8192),
+        "max_pcp_chars": _pos_int("max_pcp_chars", 32768),
         "max_single_pin_chars": _pos_int("max_single_pin_chars", 400),
         "max_pins_block_chars": _pos_int("max_pins_block_chars", 1600),
         "pcp_rotation_compactions": _pos_int("pcp_rotation_compactions", 2),

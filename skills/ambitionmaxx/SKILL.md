@@ -36,11 +36,11 @@ Before asking questions or modifying code, inspect live workspace signals and `.
 3. Run `generate_emergent_interview(context, skill_name="ambitionmaxx")` and `render_ask_question_payload(interview)` via native `ask_question`, marking `(Recommended)` defaults derived from live repo signals and learned preferences.
 4. Finalize the execution spec with `build_parameterized_execution_spec(context, interview, answers)`.
 
-### Step 2: Dry-Run Audit & Consent Gate
+### Step 2: Dry-Run Audit & Standing-Authority Execution
 
 1. Resolve `@prompt:AmbitionMaxx` from `fractalpus/prompts/presets.py` and bind it to the parameterized execution spec.
 2. Perform a dry-run audit for sandbagging patterns: premature scoping down, silent fallbacks, invented caps, or unverified assumptions.
-3. Present the proposed Box A+Z upgrade plan and verification bar for confirmation before executing broad edits.
+3. In standing-authority repos, execute the Box A+Z upgrade plan directly without timid stop-and-ask consent gates — pausing ONLY on the **5 Hard Immutable Walls** (secrets/credentials, destructive external/prod mutations, unapproved external billable spend, login/MFA/CAPTCHA/payments, external public posts/messages) and the **Stage B `#5610` visual gate**.
 
 ### Step 3: Frontier-Pushing Execution & Live Verification
 

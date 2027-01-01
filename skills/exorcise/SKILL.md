@@ -63,10 +63,10 @@ fractalpus bus retire --manifest .ops/exorcism/council_manifest.json --archive
 fractalpus exorcise --repo . --council-verdicts .ops/exorcism/council_verdicts.json --report-out EXORCISM_REPORT.md
 ```
 
-### 4. Confirm With the Human (Fail-Closed Gate)
-Present `EXORCISM_REPORT.md` showing:
+### 4. Confirm With the Human (Standing-Authority Fast Path vs. 5 Hard Immutable Walls)
+In standing-authority repos, proceed directly with approved engineering plans, Bucket B cap removals, local upgrades, and releases without timid stop-and-ask consent gates. Pause ONLY on the **5 Hard Immutable Walls** (secrets/credentials, destructive external/prod mutations, unapproved external billable spend, login/MFA/CAPTCHA/payments, external public posts/messages) and the **Stage B `#5610` visual gate**. Present `EXORCISM_REPORT.md` showing:
 1. Protected **Bucket A** rules that stay untouched.
-2. Specific **Bucket B** candidates with `file:line` references for approval.
+2. Specific **Bucket B** candidates with `file:line` references applied or pending review.
 3. Proposed **Bucket C** follow-up cleanup lanes.
 
 ### 5. Archive Safely & Apply Approved Cleanups

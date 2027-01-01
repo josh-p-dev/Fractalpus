@@ -35,7 +35,7 @@ Invoke `fractalpus.skill_prefs.emergent_interview` and `fractalpus.skill_prefs.p
 2. **Non-Overlapping File Ownership Check:** Run deterministic path-set intersection (`fractalpus architect cones . --json`):
    - Verify **0% file overlap** across every pair of writer lanes.
    - If two lanes share a file, merge them, split the shared interface into a prerequisite wave, or serialize the dependent lane.
-3. **Consent Gate:** Present the dry-run lane map (lane names, exact owned paths, zero-overlap proof, and expected verification commands) and confirm before spawning worktrees.
+3. **Standing-Authority Launch Gate:** Present the dry-run lane map (lane names, exact owned paths, zero-overlap proof, and expected verification commands). In standing-authority repos, proceed directly with disjoint Megaswarm fan-outs, releases, and local upgrades without timid stop-and-ask consent gates — pausing ONLY on the **5 Hard Immutable Walls** (secrets/credentials, destructive external/prod mutations, unapproved external billable spend, login/MFA/CAPTCHA/payments, external public posts/messages) and the **Stage B `#5610` visual gate**.
 
 ### Stage 2: `#unlimited` Disjoint Worktree Fan-Out & Stream-Merge
 

@@ -16,6 +16,8 @@ from fractalpus.bus.directory_snapshot_cache import (
     get_shift_card_snapshot,
     invalidate_directory,
     invalidate_path,
+    ipc_notify_invalidate,
+    ipc_request,
 )
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -77,6 +79,23 @@ def list_bus_directory(
     )
 
     def _load() -> dict[str, Any]:
+        ipc_resp = ipc_request({"op": "directory", "shifts_dir": str(shifts_path)})
+        if isinstance(ipc_resp, dict) and ipc_resp.get("ok") is True:
+            result = dict(ipc_resp)
+            raw_entries = result.get("entries")
+            if isinstance(raw_entries, list):
+                filtered = [
+                    name
+                    for name in raw_entries
+                    if isinstance(name, str)
+                    and not name.lower().endswith((".staleness", ".staleness.json"))
+                ]
+                result["entries"] = filtered
+                result["count"] = len(filtered)
+                result["used_native"] = True
+                result["engine"] = str(result.get("engine") or "blood_s0_ipc")
+                return result
+
         if bin_path is not None and bin_path.is_file():
             try:
                 proc = subprocess.run(
@@ -239,6 +258,7 @@ def register_forwarding_alias(
         aliases[old_cid] = new_cid
         _atomic_write_json(alias_path, aliases)
         invalidate_path(alias_path)
+        ipc_notify_invalidate(kind="alias", shifts_dir=shifts_path, cid=old_cid)
     return {
         "ok": True,
         "old_cid": old_cid,
@@ -286,6 +306,7 @@ def rotate_shift_and_list(
         new_card_overrides=new_card_overrides,
     )
     invalidate_directory(shifts_dir)
+    ipc_notify_invalidate(kind="directory", shifts_dir=shifts_dir, cid=new_cid)
     directory = list_bus_directory(shifts_dir)
     return {
         "ok": bool(rotation.get("ok")) and bool(directory.get("ok")),

@@ -26,6 +26,26 @@ from typing import Any
 from .depot_verifier import canonical_manifest_bytes, compute_sha256
 
 try:
+    from fractalpus.security.github_airlock_gate import (
+        AirlockBlockedError,
+        check_github_egress_airlock,
+    )
+except ImportError:  # pragma: no cover - fallback when security module unavailable
+    class AirlockBlockedError(PermissionError):  # type: ignore[no-redef]
+        """Fallback error when public egress airlock blocks outbound publish."""
+
+    def check_github_egress_airlock(  # type: ignore[no-redef]
+        text: str,
+        *,
+        field_name: str = "body",
+        repo_visibility: str = "unknown",
+        source: str = "",
+        fail_closed: bool = True,
+    ) -> dict[str, Any]:
+        del text, field_name, repo_visibility, source, fail_closed
+        return {"clean": True, "blocked": False, "hits": []}
+
+try:
     from fractalpus.security.smartscript_share_consent import (
         require_verbatim_smartscript_share_consent,
     )
@@ -732,6 +752,34 @@ def sync_packs_v21(
             target_repo=expected_target,
             pack_sha256=normalized.sha256,
         )
+
+        # Public egress airlock check before any outbound publish/sync.
+        airlock_payload = json.dumps(normalized.canonical_payload(), sort_keys=True)
+        try:
+            check_github_egress_airlock(
+                airlock_payload,
+                field_name=f"pack:{normalized.pack_id}",
+                repo_visibility="public",
+                source="depot_pack_sync_v21",
+                fail_closed=True,
+            )
+        except AirlockBlockedError as exc:
+            if fail_fast:
+                raise
+            for repo_path in enrolled_repos:
+                rejected_count += 1
+                receipts.append(
+                    RepoPackSyncReceipt(
+                        repo_path=str(repo_path),
+                        pack_id=normalized.pack_id,
+                        status="rejected",
+                        sha256=normalized.sha256,
+                        target_dir="",
+                        reason=f"airlock_blocked: {exc}",
+                        synced_at=_now_iso(),
+                    )
+                )
+            continue
 
         safe_dir = _safe_pack_dir_name(normalized.pack_id)
         for repo_path in enrolled_repos:

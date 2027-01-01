@@ -1333,8 +1333,8 @@ def retire_conversation_tree(
         )
     result: dict[str, Any] = {
         "retired": root_cid,
-        "new_title": root_rec["new_title"],
-        "archived": bool(root_rec["archived"]),
+        "new_title": str(root_rec.get("new_title") or ""),
+        "archived": bool(root_rec.get("archived", False)),
         "cards_updated": cards_updated,
         "retired_utc": ts,
     }

@@ -18,17 +18,20 @@ Pure Python 3.10+ stdlib only, LF line endings, zero import-time side effects.
 
 from __future__ import annotations
 
-import errno
 import math
 import os
 import re
 import time
-import urllib.error
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from fractalpus.comms.coalescer import DEFAULT_MILESTONE_BATCH_SIZE, DigestCoalescer
+from fractalpus.comms.dead_endpoint_breaker import (
+    DeadEndpointCircuitBreaker,
+    get_default_breaker,
+    is_connection_refused_error,
+)
 from fractalpus.comms.directory import (
     is_idempotency_key_acked,
     record_acked_idempotency_key,
@@ -50,8 +53,10 @@ from fractalpus.comms.pheromone_digest_cache import (
 from fractalpus.infra.resilience import ErrorClass, classify_error
 
 __all__ = [
+    "DeadEndpointCircuitBreaker",
     "clear_endpoint_circuit",
     "default_live_transport",
+    "get_default_breaker",
     "is_connection_refused_error",
     "is_endpoint_circuit_open",
     "record_endpoint_refusal",
@@ -193,41 +198,6 @@ def _prune_expired_dead_endpoints(
         else:
             pruned = True
     return active, pruned
-
-
-def is_connection_refused_error(exc_or_text: Any) -> bool:
-    """Return True if an exception, dict payload, or error string indicates connection refused."""
-    seen: set[int] = set()
-
-    def _check(item: Any) -> bool:
-        if item is None:
-            return False
-        obj_id = id(item)
-        if obj_id in seen:
-            return False
-        seen.add(obj_id)
-
-        if isinstance(item, ConnectionRefusedError):
-            return True
-        if isinstance(item, OSError) and (
-            item.errno == errno.ECONNREFUSED or getattr(item, "winerror", None) == 10061
-        ):
-            return True
-        if isinstance(item, urllib.error.URLError) and _check(item.reason):
-            return True
-        if isinstance(item, BaseException):
-            if _CONN_REFUSED_TEXT_RE.search(str(item)):
-                return True
-            if _check(item.__cause__):
-                return True
-            return bool(_check(item.__context__))
-        if isinstance(item, dict):
-            return _check(item.get("error")) or _check(item.get("reason"))
-        if isinstance(item, str):
-            return bool(_CONN_REFUSED_TEXT_RE.search(item))
-        return False
-
-    return _check(exc_or_text)
 
 
 def is_endpoint_circuit_open(

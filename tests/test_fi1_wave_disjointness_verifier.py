@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
+from fractalpus.board_cells._common import get_facade_module, set_facade_module
 from fractalpus.board_cells.audit_and_pr import audit_wave_disjointness, cmd_audit
 from fractalpus.board_cells.wave_disjointness_verifier import (
     DisjointnessAuditReport,
@@ -405,13 +407,12 @@ def test_cmd_audit_check_disjoint_attaches_report_and_fails_strict(
         },
     ]
 
-    monkeypatch.setattr(
-        "fractalpus.board_cells.audit_and_pr._facade_attr",
-        lambda name, default: {
-            "resolve_repo": lambda repo: "owner/repo",
-            "_fetch_audit_data": lambda repo: (conflicting_issues, [], []),
-        }.get(name, default),
+    prev_facade = get_facade_module()
+    fake_facade = SimpleNamespace(
+        resolve_repo=lambda repo: "owner/repo",
+        _fetch_audit_data=lambda repo: (conflicting_issues, [], []),
     )
+    set_facade_module(fake_facade)
     monkeypatch.setattr(
         "fractalpus.board_cells.audit_and_pr.emit_board_decision_receipt",
         lambda **kwargs: None,
@@ -428,7 +429,10 @@ def test_cmd_audit_check_disjoint_attaches_report_and_fails_strict(
         check_disjoint=True,
     )
 
-    exit_code = cmd_audit(args)
+    try:
+        exit_code = cmd_audit(args)
+    finally:
+        set_facade_module(prev_facade)
     output = json.loads(capsys.readouterr().out)
 
     assert exit_code == 1
@@ -443,13 +447,12 @@ def test_cmd_audit_without_check_disjoint_omits_wave_disjointness(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(
-        "fractalpus.board_cells.audit_and_pr._facade_attr",
-        lambda name, default: {
-            "resolve_repo": lambda repo: "owner/repo",
-            "_fetch_audit_data": lambda repo: ([], [], []),
-        }.get(name, default),
+    prev_facade = get_facade_module()
+    fake_facade = SimpleNamespace(
+        resolve_repo=lambda repo: "owner/repo",
+        _fetch_audit_data=lambda repo: ([], [], []),
     )
+    set_facade_module(fake_facade)
     monkeypatch.setattr(
         "fractalpus.board_cells.audit_and_pr.emit_board_decision_receipt",
         lambda **kwargs: None,
@@ -466,7 +469,10 @@ def test_cmd_audit_without_check_disjoint_omits_wave_disjointness(
         check_disjoint=False,
     )
 
-    exit_code = cmd_audit(args)
+    try:
+        exit_code = cmd_audit(args)
+    finally:
+        set_facade_module(prev_facade)
     output = json.loads(capsys.readouterr().out)
 
     assert exit_code == 0

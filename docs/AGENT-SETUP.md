@@ -828,3 +828,57 @@ fractalpus models show --repo /path/to/your-repo --json
 | Repo override seems ignored | Wrong file name or JSON syntax error | Confirm path is `<repo>/.ops/fractalpus.json` and run `fractalpus doctor --repo <repo>` |
 | `gh` CLI warning in `doctor` | GitHub CLI missing or unauthenticated | Install `gh` and run `gh auth login`, or set `github.enforce_issue_binding: false` if offline |
 | Hook timeout or `python` missing | macOS/Linux environment only has `python3` | Default `hooks.json` falls back to `python3` automatically; ensure `python3 >= 3.10` is in `PATH` |
+
+<!-- FRACTALPUS:AUTOGEN:SKILL_MANIFEST:START -->
+Auto-discovered **47** bundled skills from `skills/*/SKILL.md`:
+
+| Skill | Spec | Description |
+| :--- | :--- | :--- |
+| `ambitionmaxx` | [`skills/ambitionmaxx/SKILL.md`](../skills/ambitionmaxx/SKILL.md) | Crush sandbagging, push frontier ambition, and verify results live. (Fractalpus) |
+| `anti-monkey-paw` | [`skills/anti-monkey-paw/SKILL.md`](../skills/anti-monkey-paw/SKILL.md) | Red-team code for fake tests, silent fallbacks, and side effects. (Fractalpus) |
+| `astra-sniper` | [`skills/astra-sniper/SKILL.md`](../skills/astra-sniper/SKILL.md) | Dispatch scoped cross-harness peer sniper missions (models.peer_sniper) via Codex CLI (scripts/invoke_astra_portable.py) for PR red-teaming… |
+| `blood` | [`skills/blood/SKILL.md`](../skills/blood/SKILL.md) | Write, test and ship Blood code, or work on the Blood compiler. Use when a task touches `.blood` files, a `package.blood` or `workspace.blo… |
+| `borax-party` | [`skills/borax-party/SKILL.md`](../skills/borax-party/SKILL.md) | Run Fractalpus anti-slop Borax Hunts, Prior-Art Pyramid ascension, fast honest falsification rituals, and Swarm Cup culture in any project. |
+| `brainstorm` | [`skills/brainstorm/SKILL.md`](../skills/brainstorm/SKILL.md) | Divergent Box A+Z brainstorming swarm grounded in an emergent repo interview, 5 parallel scout lenses, adversarial falsification, and 1-tap… |
+| `chief-of-staff` | [`skills/chief-of-staff/SKILL.md`](../skills/chief-of-staff/SKILL.md) | DRY chief_of_staff charter (L0–L3): ops setup, gh dumps, board sync, worktrees, briefs, PR prep, exit-code receipts. |
+| `depot-contribute` | [`skills/depot-contribute/SKILL.md`](../skills/depot-contribute/SKILL.md) | Prepare consent-gated SmartScript contributions with full diff review. (Fractalpus) |
+| `exorcise` | [`skills/exorcise/SKILL.md`](../skills/exorcise/SKILL.md) | Purge outdated cruft while protecting real safety invariants. (Fractalpus) |
+| `feedback` | [`skills/feedback/SKILL.md`](../skills/feedback/SKILL.md) | Draft redacted feedback locally and publish only with consent. (Fractalpus) |
+| `fractalpus` | [`skills/fractalpus/SKILL.md`](../skills/fractalpus/SKILL.md) | Start a pinned project lead to plan, run parallel teams, and build. (Fractalpus) |
+| `fractalpus-feedback` | [`skills/fractalpus-feedback/SKILL.md`](../skills/fractalpus-feedback/SKILL.md) | Run an adaptive project-context feedback interview, gather read-only evidence via the downstream-feedback SmartScript, redact sensitive dat… |
+| `gh-board` | [`skills/gh-board/SKILL.md`](../skills/gh-board/SKILL.md) | GitHub Epics, native Sub-Issues, labels (level:L0..L3), and ticket transitions via fractalpus board. |
+| `gh-portal` | [`skills/gh-portal/SKILL.md`](../skills/gh-portal/SKILL.md) | Composable 3-gear GitHub Issues & Mega-Epics organ (Blood S0 scrubber/validator + Jev 1.16 S1 dedup/atomicity + DeepSeek V4.1-1214 S2 plann… |
+| `ghost-hands` | [`skills/ghost-hands/SKILL.md`](../skills/ghost-hands/SKILL.md) | Automate desktop apps and private browsers with safety pauses. (Fractalpus) |
+| `guide` | [`skills/guide/SKILL.md`](../skills/guide/SKILL.md) | Inspect your repo and recommend the best next workflow. (Fractalpus) |
+| `humanizer` | [`skills/humanizer/SKILL.md`](../skills/humanizer/SKILL.md) | Translate dense engineering jargon into plain human language, extensible metaphors (kitchen, pit_crew, organism), and two-host dialogue via… |
+| `init-org` | [`skills/init-org/SKILL.md`](../skills/init-org/SKILL.md) | Set up Fractalpus in any repository with a quick repo-grounded 3-question interview and non-interactive initialization for autonomy profile… |
+| `jev` | [`skills/jev/SKILL.md`](../skills/jev/SKILL.md) | Build, lint, and optimize Jev 1.16.0 LTSafe System-One packs (noul, choice, score, box) with calibrated probabilities, multimodal images, a… |
+| `l0` | [`skills/l0/SKILL.md`](../skills/l0/SKILL.md) | Executive Orchestrator (L0) for the strict 4-tier L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native [swarm](slashCommand;swarm) Atomic Worker… |
+| `l1` | [`skills/l1/SKILL.md`](../skills/l1/SKILL.md) | Domain Coordinator (L1) in the strict 4-tier L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native [swarm](slashCommand;swarm) Atomic Workers & S… |
+| `l2` | [`skills/l2/SKILL.md`](../skills/l2/SKILL.md) | Focused Execution Lead (L2) in the strict 4-tier L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native [swarm](slashCommand;swarm) Atomic Workers… |
+| `l3` | [`skills/l3/SKILL.md`](../skills/l3/SKILL.md) | Scoped Execution Lead (L3 — deepest tier) in the strict 4-tier L0 -> L1 -> L2 -> Top-Level Mode A L3 -> Native [swarm](slashCommand;swarm)… |
+| `mega-plan` | [`skills/mega-plan/SKILL.md`](../skills/mega-plan/SKILL.md) | Ultra-planning swarm with an emergent repo interview, parallel read-only scouts, cross-family skeptic falsification, and a frozen strictly… |
+| `megaswarm` | [`skills/megaswarm/SKILL.md`](../skills/megaswarm/SKILL.md) | Unleash unbounded parallel worktrees and stream-merge green PRs. (Fractalpus) |
+| `model-gearing` | [`skills/model-gearing/SKILL.md`](../skills/model-gearing/SKILL.md) | Interactively configure Fractalpus model tiers, automatic gear shifting, gear envelopes, and banned-model safety rules with easy 1-tap pres… |
+| `ops-delegate` | [`skills/ops-delegate/SKILL.md`](../skills/ops-delegate/SKILL.md) | Razor-thin coordinator delegation offloading bulk/mechanical ops, board sync, dumps, briefs, and PR prep to chief_of_staff. |
+| `pcp` | [`skills/pcp/SKILL.md`](../skills/pcp/SKILL.md) | Human-facing /pcp Post-Compaction Prompt armer & drawer (inline text, @prompt:<Name> anchors, bare /pcp manage drawer with compactions_surv… |
+| `peer-reviewer` | [`skills/peer-reviewer/SKILL.md`](../skills/peer-reviewer/SKILL.md) | Run unified cross-harness peer reviews (fractalpus peer-review / scripts/peer_reviewer.py) using claude-code or codex with 1-pass-per-PR ca… |
+| `plan` | [`skills/plan/SKILL.md`](../skills/plan/SKILL.md) | Brainstorm ideas, recover intent, or build a GitHub roadmap. (Fractalpus) |
+| `podcast` | [`skills/podcast/SKILL.md`](../skills/podcast/SKILL.md) | Turn any repo, git history, or topic into a multi-host podcast. (Fractalpus) |
+| `pp` | [`skills/pp/SKILL.md`](../skills/pp/SKILL.md) | Prepare & save reusable prompts to the Prompt Vault (@prompt:<Name>) with Antigravity-native auto-invoke links, optional natural-language r… |
+| `prompts` | [`skills/prompts/SKILL.md`](../skills/prompts/SKILL.md) | Save reusable @prompt templates and sticky shift reminders. (Fractalpus) |
+| `recover-intent` | [`skills/recover-intent/SKILL.md`](../skills/recover-intent/SKILL.md) | Harvest repo-scoped prompt history and compare it against live code to recover original project goals, gaps, and repeated friction points —… |
+| `research-plan` | [`skills/research-plan/SKILL.md`](../skills/research-plan/SKILL.md) | 2-Phase Cheap-Scout to Falsifiable-Plan protocol: parallel read-only scouts, Prior-Art + graveyard recall, frozen plan.md contracts, ColMAD… |
+| `rsi-loop` | [`skills/rsi-loop/SKILL.md`](../skills/rsi-loop/SKILL.md) | Closed-loop operational RSI across waves/shifts: Observe MAST-tagged friction, Diagnose (Programs vs Intelligence), Patch with Reason+Expir… |
+| `setup` | [`skills/setup/SKILL.md`](../skills/setup/SKILL.md) | Configure this repo, API keys, model presets, and gear limits. (Fractalpus) |
+| `setup-keys` | [`skills/setup-keys/SKILL.md`](../skills/setup-keys/SKILL.md) | Configure OpenRouter and Jev API keys securely without echoing secrets to your terminal, shell history, or git. |
+| `shatter` | [`skills/shatter/SKILL.md`](../skills/shatter/SKILL.md) | Autonomic-first AST-disjoint wave shattering over fractalpus.bus.shatter and wave_compiler. PreInvocation and bus launch shatter automatica… |
+| `shift-handoff` | [`skills/shift-handoff/SKILL.md`](../skills/shift-handoff/SKILL.md) | Detect shift staleness (shift_budgets) and run lossless Shift N -> Parent -> Shift N+1 rotations with SHIFT_HANDOFF.md/json. |
+| `ship` | [`skills/ship/SKILL.md`](../skills/ship/SKILL.md) | Emergent end-to-end delivery accelerator that adapts verification depth to the diff semantic risk profile via emergent_interview and ask_qu… |
+| `smartscripts` | [`skills/smartscripts/SKILL.md`](../skills/smartscripts/SKILL.md) | Record, compile, shadow-verify, inspect, and run fast reusable workflows backed by SmartScripts v2 (smartscript.v2). |
+| `status` | [`skills/status/SKILL.md`](../skills/status/SKILL.md) | Check overall health, active work, open PRs, blockers, background daemons, and disk or worktree hygiene in one plain-English summary. |
+| `submit-feedback` | [`skills/submit-feedback/SKILL.md`](../skills/submit-feedback/SKILL.md) | Verify a reviewed .ops/feedback/ draft is cleanly redacted and, only after explicit verbatim typed consent, submit it publicly to josh-p-de… |
+| `swarm-status` | [`skills/swarm-status/SKILL.md`](../skills/swarm-status/SKILL.md) | Check live swarm health, open PRs, blockers, and disk status. (Fractalpus) |
+| `update` | [`skills/update/SKILL.md`](../skills/update/SKILL.md) | Update to the latest release, repair installs, and run doctor. (Fractalpus) |
+| `upgrade` | [`skills/upgrade/SKILL.md`](../skills/upgrade/SKILL.md) | Check your installed Fractalpus version, upgrade cleanly to the latest release, fix broken multi-Python or stale MCP installs, and verify d… |
+<!-- FRACTALPUS:AUTOGEN:SKILL_MANIFEST:END -->

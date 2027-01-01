@@ -86,6 +86,12 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
             std.sys.Stdio.write_out(out)?
             std.sys.Stdio.write_out("\n")?
             if (resp.ok) { 0 } else { 1 }
+        } else if (req.op == "jitter_window") {
+            let resp = parse_and_compute_jitter_window_json(raw_json)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.ok) { 0 } else { 1 }
         } else {
             write_err("UNKNOWN_OP", "unknown op: ${req.op}")?
         }

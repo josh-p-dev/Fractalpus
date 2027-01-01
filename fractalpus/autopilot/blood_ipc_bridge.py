@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -537,3 +539,255 @@ def read_heartbeat_verified(
     result = decode_heartbeat_frame(frame, prefer_native=prefer_native, repo_root=repo_root)
     result["path"] = str(target)
     return result
+
+
+def locate_backoff_window_binary(repo_root: Path | None = None) -> Path | None:
+    """Locate the native Blood S0 ``backoff_window_s0`` binary if installed."""
+    env_bin = os.environ.get("FRACTALPUS_BACKOFF_WINDOW_BIN", "").strip()
+    if env_bin:
+        candidate = Path(env_bin)
+        if candidate.is_file():
+            return candidate
+
+    root = Path(repo_root) if repo_root is not None else Path.cwd()
+    exe_suffix = ".exe" if sys.platform == "win32" else ""
+    binary_name = f"backoff_window_s0{exe_suffix}"
+    rel_candidates = (
+        Path(".ops") / "bin" / binary_name,
+        Path("fractalpus-native") / "backoff_window_s0" / "target" / "release" / binary_name,
+        Path("fractalpus-native") / "backoff_window_s0" / "target" / "debug" / binary_name,
+        Path("fractalpus-native") / "backoff_window_s0" / "build" / binary_name,
+        Path("fractalpus-native") / "backoff_window_s0" / binary_name,
+    )
+    for rel_path in rel_candidates:
+        candidate = root / rel_path
+        if candidate.is_file():
+            return candidate
+
+    found = shutil.which("backoff_window_s0")
+    if found:
+        candidate = Path(found)
+        if candidate.is_file():
+            return candidate
+
+    return None
+
+
+def _jw_splitmix64_next(state: int) -> int:
+    mask = 0xFFFFFFFFFFFFFFFF
+    z = (state + 0x9E3779B97F4A7C15) & mask
+    a = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask
+    b = ((a ^ (a >> 27)) * 0x94D049BB133111EB) & mask
+    return (b ^ (b >> 31)) & mask
+
+
+def _jw_prng_unit_f64(seed: int) -> float:
+    mixed = _jw_splitmix64_next(seed & 0xFFFFFFFFFFFFFFFF)
+    return float(mixed % 1000000) / 1000000.0
+
+
+def _jw_err(
+    code: str,
+    msg: str,
+    *,
+    backend: str = "python_fallback",
+    fallback_reason: str = "validation_failed",
+) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "engine": "backoff_window_s0",
+        "backend": backend,
+        "used_native": False,
+        "attempt": 0,
+        "raw_delay_ms": 0.0,
+        "window_min_ms": 0.0,
+        "window_max_ms": 0.0,
+        "delay_ms": 0.0,
+        "retry_after_honored": False,
+        "pressure_multiplier": 1.0,
+        "pressure_state": "error",
+        "should_shed": False,
+        "recommended_scale_factor": 1.0,
+        "seed": 0,
+        "error": msg,
+        "error_code": code,
+        "fallback_reason": fallback_reason,
+    }
+
+
+def _validate_non_negative_finite(name: str, value: Any) -> tuple[float | None, str | None]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None, f"{name} must be a finite number"
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        return None, f"{name} must be finite and non-negative"
+    return fval, None
+
+
+def compute_backoff_jitter_window(
+    *,
+    attempt: int = 0,
+    base_delay_ms: float = 100.0,
+    max_delay_ms: float = 60000.0,
+    jitter_ratio: float = 0.25,
+    retry_after_ms: float | None = None,
+    http_429: bool = False,
+    ram_pressure: float = 0.0,
+    cpu_pressure: float = 0.0,
+    latency_ratio: float = 1.0,
+    seed: int = 1,
+    prefer_native: bool = True,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Compute a deterministic backoff jitter window using Blood S0 or Python parity fallback."""
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
+        return _jw_err("INVALID_FIELD", "attempt must be a non-negative integer")
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        return _jw_err("INVALID_FIELD", "seed must be a non-negative integer")
+
+    for field_name, field_val in (
+        ("base_delay_ms", base_delay_ms),
+        ("max_delay_ms", max_delay_ms),
+        ("jitter_ratio", jitter_ratio),
+        ("ram_pressure", ram_pressure),
+        ("cpu_pressure", cpu_pressure),
+        ("latency_ratio", latency_ratio),
+    ):
+        _, err = _validate_non_negative_finite(field_name, field_val)
+        if err is not None:
+            return _jw_err("INVALID_FIELD", err)
+
+    base_f = float(base_delay_ms)
+    max_f = float(max_delay_ms)
+    jitter_f = float(jitter_ratio)
+    if jitter_f > 1.0:
+        return _jw_err("INVALID_FIELD", "jitter_ratio must be in [0.0, 1.0]")
+
+    has_retry_after = retry_after_ms is not None
+    ra_f = 0.0
+    if has_retry_after:
+        ra_parsed, ra_err = _validate_non_negative_finite("retry_after_ms", retry_after_ms)
+        if ra_err is not None or ra_parsed is None:
+            return _jw_err("INVALID_FIELD", ra_err or "retry_after_ms must be finite and non-negative")
+        ra_f = ra_parsed
+
+    ram_f = float(ram_pressure)
+    cpu_f = float(cpu_pressure)
+    lat_f = float(latency_ratio)
+
+    payload: dict[str, Any] = {
+        "op": "jitter_window",
+        "attempt": attempt,
+        "base_delay_ms": base_f,
+        "max_delay_ms": max_f,
+        "jitter_ratio": jitter_f,
+        "http_429": bool(http_429),
+        "ram_pressure": ram_f,
+        "cpu_pressure": cpu_f,
+        "latency_ratio": lat_f,
+        "seed": seed,
+    }
+    if has_retry_after:
+        payload["retry_after_ms"] = ra_f
+
+    fallback_reason = "native_disabled"
+    if prefer_native:
+        bin_path = locate_backoff_window_binary(repo_root=repo_root)
+        if bin_path is None:
+            fallback_reason = "binary_not_found"
+        else:
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    suffix=".json",
+                    delete=False,
+                ) as tmp:
+                    json.dump(payload, tmp)
+                    tmp_path = Path(tmp.name)
+                native_res, err = _run_native_json(bin_path, ["--input", str(tmp_path)])
+                if native_res is not None:
+                    native_res["backend"] = "native_blood_s0"
+                    native_res["used_native"] = True
+                    return native_res
+                fallback_reason = err or "native_failed"
+            except OSError as exc:
+                fallback_reason = f"native_temp_error:{type(exc).__name__}"
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+    ram = max(0.0, min(1.0, ram_f))
+    cpu = max(0.0, min(1.0, cpu_f))
+    peak_pressure = max(ram, cpu)
+    latency = max(1.0, lat_f)
+
+    if peak_pressure >= 0.9:
+        base_pm = 4.0
+    elif peak_pressure >= 0.75:
+        base_pm = 2.0
+    elif peak_pressure >= 0.5:
+        base_pm = 1.5
+    else:
+        base_pm = 1.0
+    pressure_multiplier = max(base_pm, latency)
+
+    exp_mult = float(1 << min(attempt, 62))
+    raw_unclamped = base_f * exp_mult * pressure_multiplier
+    raw_delay_ms = min(raw_unclamped, max_f)
+
+    window_min_ms = raw_delay_ms * (1.0 - jitter_f)
+    window_max_ms = raw_delay_ms
+    unit = _jw_prng_unit_f64(seed ^ ((attempt * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF))
+    delay_ms = window_min_ms + (window_max_ms - window_min_ms) * unit
+
+    retry_after_honored = False
+    if has_retry_after and (http_429 or ra_f > 0.0):
+        delay_ms = max(delay_ms, ra_f)
+        window_min_ms = max(window_min_ms, ra_f)
+        window_max_ms = max(window_max_ms, ra_f)
+        retry_after_honored = True
+
+    if http_429 or retry_after_honored:
+        pressure_state = "rate_limited"
+    elif peak_pressure >= 0.85 or latency >= 3.0:
+        pressure_state = "backpressure"
+    elif peak_pressure >= 0.5 or latency > 1.5:
+        pressure_state = "elevated"
+    else:
+        pressure_state = "clear"
+
+    should_shed = bool(http_429) or peak_pressure >= 0.9 or latency >= 4.0
+    if should_shed:
+        recommended_scale_factor = 0.25
+    elif pressure_state == "backpressure":
+        recommended_scale_factor = 0.5
+    elif pressure_state == "elevated":
+        recommended_scale_factor = 0.75
+    else:
+        recommended_scale_factor = 1.0
+
+    return {
+        "ok": True,
+        "engine": "backoff_window_s0",
+        "backend": "python_fallback",
+        "used_native": False,
+        "attempt": attempt,
+        "raw_delay_ms": raw_delay_ms,
+        "window_min_ms": window_min_ms,
+        "window_max_ms": window_max_ms,
+        "delay_ms": delay_ms,
+        "retry_after_honored": retry_after_honored,
+        "pressure_multiplier": pressure_multiplier,
+        "pressure_state": pressure_state,
+        "should_shed": should_shed,
+        "recommended_scale_factor": recommended_scale_factor,
+        "seed": seed,
+        "error": "",
+        "error_code": "",
+        "fallback_reason": fallback_reason,
+    }

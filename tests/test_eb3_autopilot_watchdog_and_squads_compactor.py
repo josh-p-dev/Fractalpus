@@ -55,22 +55,29 @@ def test_watchdog_default_deadline_and_deferral(tmp_path: Path) -> None:
 
     status_calls: list[Path] = []
 
-    def fake_run_git(args: list[str], *, cwd: Path | None = None, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+    def fake_subprocess_run(
+        cmd: list[str], *, cwd: str | Path | None = None, timeout: float = 30.0, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        args = list(cmd[1:])
+        cwd_path = Path(cwd) if cwd is not None else None
         if args[:2] == ["worktree", "list"]:
-            return _fake_completed(args, stdout=porcelain)
+            return _fake_completed(cmd, stdout=porcelain)
         if args[:2] == ["rev-parse", "--verify"]:
-            return _fake_completed(args, stdout="aaaaaaa\n")
+            return _fake_completed(cmd, stdout="aaaaaaa\n")
         if args[:2] == ["status", "--porcelain"]:
-            if cwd is not None:
-                status_calls.append(cwd)
+            if cwd_path is not None:
+                status_calls.append(cwd_path)
             time.sleep(0.08)
-            return _fake_completed(args, stdout="")
+            return _fake_completed(cmd, stdout="")
         if args[:2] == ["merge-base", "--is-ancestor"]:
-            return _fake_completed(args, returncode=0)
-        return _fake_completed(args, stdout="")
+            return _fake_completed(cmd, returncode=0)
+        return _fake_completed(cmd, stdout="")
 
     wd = DiskWorktreeWatchdog(main_wt, min_age_seconds=60.0)
-    with patch.object(wd, "_run_git", side_effect=fake_run_git):
+    with patch(
+        "fractalpus.autopilot.disk_worktree_watchdog.subprocess.run",
+        side_effect=fake_subprocess_run,
+    ):
         t0 = time.monotonic()
         records = wd.list_worktrees(scan_deadline_seconds=0.12)
         elapsed = time.monotonic() - t0
@@ -107,21 +114,27 @@ def test_watchdog_dirty_status_cache_and_mtime_invalidation(tmp_path: Path) -> N
 
     status_calls = 0
 
-    def fake_run_git(args: list[str], *, cwd: Path | None = None, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+    def fake_subprocess_run(
+        cmd: list[str], *, cwd: str | Path | None = None, timeout: float = 30.0, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
         nonlocal status_calls
+        args = list(cmd[1:])
         if args[:2] == ["worktree", "list"]:
-            return _fake_completed(args, stdout=porcelain)
+            return _fake_completed(cmd, stdout=porcelain)
         if args[:2] == ["rev-parse", "--verify"]:
-            return _fake_completed(args, stdout="aaaaaaa\n")
+            return _fake_completed(cmd, stdout="aaaaaaa\n")
         if args[:2] == ["status", "--porcelain"]:
             status_calls += 1
-            return _fake_completed(args, stdout="")
+            return _fake_completed(cmd, stdout="")
         if args[:2] == ["merge-base", "--is-ancestor"]:
-            return _fake_completed(args, returncode=0)
-        return _fake_completed(args, stdout="")
+            return _fake_completed(cmd, returncode=0)
+        return _fake_completed(cmd, stdout="")
 
     wd = DiskWorktreeWatchdog(main_wt, min_age_seconds=60.0)
-    with patch.object(wd, "_run_git", side_effect=fake_run_git):
+    with patch(
+        "fractalpus.autopilot.disk_worktree_watchdog.subprocess.run",
+        side_effect=fake_subprocess_run,
+    ):
         wd.list_worktrees(scan_deadline_seconds=4.0)
         assert status_calls == 1
         # Unchanged mtime -> cache hit
@@ -149,7 +162,7 @@ def test_multi_repo_hub_bounded_subsystem_timeouts(tmp_path: Path) -> None:
             return {"status": "running", "dry_run": dry_run}
 
     with (
-        patch("fractalpus.autopilot.multi_repo_hub._try_blood_s0_tick", return_value=None),
+        patch("fractalpus.autopilot.native_hub_bridge.resolve_autopilot_hub_bin", return_value=None),
         patch(
             "fractalpus.autopilot.daemon_supervisor.AutopilotDaemonSupervisor",
             DummySupervisor,

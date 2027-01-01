@@ -1176,18 +1176,27 @@ def _compact_pending_notices(
     }
 
 
-_PROTECTED_CAP_FILENAMES: frozenset[str] = frozenset(
+_STORE_INDEX_FILENAMES: frozenset[str] = frozenset(
     {
         "capability_index.json",
         "pending_pre_invocation_notices.json",
-        "active.json",
-        "health.json",
-        "receipt.json",
-        "receipts.json",
-        "manifest.json",
         "index.json",
     }
 )
+_SKILL_META_FILENAMES: frozenset[str] = frozenset(
+    {
+        "active.json",
+        "health.json",
+        "manifest.json",
+        "receipt.json",
+        "receipts.json",
+    }
+)
+
+
+def _is_protected_cap_filename(name: str) -> bool:
+    """Return True for store-level index/notice files or per-skill metadata files."""
+    return name in _STORE_INDEX_FILENAMES or name in _SKILL_META_FILENAMES
 
 
 def _enforce_max_total_files(
@@ -1257,7 +1266,7 @@ def _enforce_max_total_files(
 
     evictable: list[tuple[int, str, Path]] = []
     for fpath in all_files:
-        if fpath.name in _PROTECTED_CAP_FILENAMES:
+        if _is_protected_cap_filename(fpath.name):
             continue
         if fpath in newest_version_files:
             continue

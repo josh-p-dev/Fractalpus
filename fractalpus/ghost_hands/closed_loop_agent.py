@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
+from fractalpus.ghost_hands.hardware_choreographer import check_hardware_input_purity
 from fractalpus.ghost_hands.world_state import WorldStateFabric
 
 try:
@@ -700,6 +701,14 @@ def check_canon_law_1(
     for bypass in CANON_LAW_FORBIDDEN_BYPASSES:
         if bypass in lowered:
             return bypass
+    choreographer_hits = check_hardware_input_purity(
+        kind=action.action_type,
+        command=lowered,
+        metadata=action.metadata,
+    )
+    for hit in choreographer_hits:
+        if not hit.startswith("invalid_hardware_kind:"):
+            return hit
     return None
 
 

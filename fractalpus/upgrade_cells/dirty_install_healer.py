@@ -2298,3 +2298,79 @@ def sweep_stale_tilde_temp_dirs(
         "removed_count": len(removed),
         "failed_count": len(failed),
     }
+
+
+def run_zero_touch_convergence_cycle(
+    repo_root: Path | str,
+    plugins_dir: Path | str,
+    *,
+    dry_run: bool = False,
+    max_retries: int = 3,
+    retry_delay_s: float = 0.05,
+    move_fn: Callable[[Path, Path], Any] | None = None,
+    remove_fn: Callable[[Path], Any] | None = None,
+) -> dict[str, Any]:
+    """Run a deterministic, idempotent zero-touch eviction & sweep convergence pass.
+
+    Combines shadow plugin eviction, stale untracked ``*.egg-info`` eviction,
+    and stale ``~*`` temp directory sweeping without modifying unrelated files
+    or requiring interactive input.
+    """
+    resolved_repo = Path(repo_root)
+    resolved_plugins = Path(plugins_dir)
+    errors: list[str] = []
+
+    shadow_res = evict_shadow_plugin_dirs_resilient(
+        resolved_plugins,
+        dry_run=dry_run,
+        max_attempts=max_retries,
+        retry_delay_s=retry_delay_s,
+        move_fn=move_fn,
+    )
+    if not shadow_res.get("ok", True):
+        errors.append(f"shadow_eviction_failed:{shadow_res.get('error', '')}")
+
+    egg_res = evict_stale_untracked_egg_info_dirs(
+        resolved_repo,
+        dry_run=dry_run,
+        max_retries=max_retries,
+        retry_delay_s=retry_delay_s,
+        remove_fn=remove_fn,
+    )
+    if not egg_res.get("ok", True):
+        errors.append(f"stale_egg_info_eviction_failed:{len(egg_res.get('failed', []))}")
+
+    live_plugin = resolved_plugins / "fractalpus"
+    tilde_res = sweep_stale_tilde_temp_dirs(
+        live_plugin,
+        dry_run=dry_run,
+        max_retries=max_retries,
+        retry_delay_s=retry_delay_s,
+        remove_fn=remove_fn,
+    )
+    if not tilde_res.get("ok", True):
+        errors.append(f"tilde_sweep_failed:{tilde_res.get('failed_count', 0)}")
+
+    ok = (
+        len(errors) == 0
+        and bool(shadow_res.get("ok", False))
+        and bool(egg_res.get("ok", False))
+        and bool(tilde_res.get("ok", False))
+    )
+    converged = (
+        ok
+        and not bool(shadow_res.get("deferred"))
+        and not bool(egg_res.get("failed"))
+        and not bool(tilde_res.get("failed"))
+    )
+    return {
+        "ok": ok,
+        "converged": converged,
+        "dry_run": bool(dry_run),
+        "repo_root": str(resolved_repo),
+        "plugins_dir": str(resolved_plugins),
+        "shadow_eviction": shadow_res,
+        "stale_egg_info": egg_res,
+        "tilde_sweep": tilde_res,
+        "errors": errors,
+    }

@@ -767,3 +767,36 @@ def purge_stale_old_artifacts(
             "failed": [{"path": str(target_dir), "error": f"{type(exc).__name__}: {exc}"}],
             "elapsed_ms": 0.0,
         }
+
+
+def is_shadow_eviction_converged(
+    plugins_dir: Path | str,
+    *,
+    retry_queue_path: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only convergence check for shadow plugin eviction in *plugins_dir*."""
+    plugins_path = Path(plugins_dir)
+    queue_path = (
+        Path(retry_queue_path).expanduser()
+        if retry_queue_path is not None
+        else (plugin_state_dir(plugins_path) / SHADOW_RETRY_FILENAME)
+    )
+    remaining: list[str] = []
+    if plugins_path.is_dir():
+        try:
+            for entry in sorted(plugins_path.iterdir(), key=lambda p: p.name.lower()):
+                is_shadow, _reason = is_shadow_plugin_entry(entry)
+                if is_shadow:
+                    remaining.append(entry.name)
+        except OSError:
+            return {
+                "converged": False,
+                "remaining": remaining,
+                "retry_queue_exists": queue_path.exists(),
+                "error": "failed_to_scan_plugins_dir",
+            }
+    return {
+        "converged": len(remaining) == 0,
+        "remaining": remaining,
+        "retry_queue_exists": queue_path.exists(),
+    }

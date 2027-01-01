@@ -24,6 +24,10 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.humanizer.communication_profile import verify_locked_receipts
+from fractalpus.humanizer.founder_briefing_generator import (
+    FounderExecutiveBriefingV1,
+    generate_founder_briefing,
+)
 from fractalpus.humanizer.studio_session_narrator import (
     SessionNarrationDigestV1,
     narrate_studio_session,
@@ -44,6 +48,7 @@ __all__ = [
     "enforce_dyadic_act_closure",
     "narrate_studio_session_act",
     "run_dyadic_showrunner_act",
+    "run_founder_briefing_act",
 ]
 
 DEFAULT_HOST_A = "Maya"
@@ -658,3 +663,62 @@ def narrate_studio_session_act(
         closing_line=closing,
     )
     return digest, closed_turns, receipt
+
+
+def run_founder_briefing_act(
+    *,
+    merged_epics: Sequence[Mapping[str, Any]] = (),
+    velocity: Mapping[str, Any] | None = None,
+    release_info: Mapping[str, Any] | None = None,
+    doctor_info: Mapping[str, Any] | None = None,
+    next_priorities: Sequence[Mapping[str, Any]] = (),
+    known_usernames: Sequence[str] = (),
+    title: str = "Founder Executive Briefing",
+    host_a: str = DEFAULT_HOST_A,
+    host_b: str = DEFAULT_HOST_B,
+    act_id: str = "founder_briefing_act",
+) -> tuple[FounderExecutiveBriefingV1, list[dict[str, Any]], DyadicShowrunnerReceiptV1]:
+    """Run a founder executive briefing through the dyadic ``a_1 -> a_2`` showrunner."""
+    briefing = generate_founder_briefing(
+        merged_epics=merged_epics,
+        velocity=velocity,
+        release_info=release_info,
+        doctor_info=doctor_info,
+        next_priorities=next_priorities,
+        known_usernames=known_usernames,
+        title=title,
+    )
+    if briefing.merged_epics:
+        shipped_parts = [
+            f"{epic['title']} ({epic['status']})" for epic in briefing.merged_epics
+        ]
+        opening = f"{briefing.headline}. Shipped: {'; '.join(shipped_parts)}."
+    else:
+        opening = f"{briefing.headline}. No merged epics recorded yet."
+
+    priority_parts = [item["title"] for item in briefing.next_priorities]
+    priorities_line = (
+        f"Next priorities: {'; '.join(priority_parts)}."
+        if priority_parts
+        else "Next priorities: none listed yet."
+    )
+    closing = (
+        f"Pace & health: {briefing.velocity_summary} "
+        f"{briefing.release_health} "
+        f"{briefing.doctor_health} "
+        f"{priorities_line} "
+        f"Receipts linked: {len(briefing.receipt_refs)}."
+    )
+    turns = [
+        {"speaker": host_a, "text": opening},
+        {"speaker": host_b, "text": closing},
+    ]
+    closed_turns, receipt = run_dyadic_showrunner_act(
+        turns,
+        source_text=briefing.render_markdown(),
+        host_a=host_a,
+        host_b=host_b,
+        act_id=act_id,
+        closing_line=closing,
+    )
+    return briefing, closed_turns, receipt

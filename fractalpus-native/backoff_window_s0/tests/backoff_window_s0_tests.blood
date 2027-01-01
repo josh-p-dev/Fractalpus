@@ -303,3 +303,58 @@ pub fn test_backoff_parse_request_defaults_and_whitespace() -> u8 {
     }
     0u8
 }
+
+pub fn test_jitter_scheduler_determinism_and_retry_after() -> u8 {
+    let raw = "{\"op\":\"jitter_schedule\",\"consecutive_failures\":3,\"base_delay_ms\":500.0,\"retry_after_ms\":15000.0,\"http_429\":true,\"observed_latency_ms\":200.0,\"baseline_latency_ms\":100.0,\"ram_pressure\":0.2,\"cpu_pressure\":0.2,\"now_ms\":1000.0,\"seed\":42}"
+    let r1 = parse_and_schedule_jitter_json(raw)
+    let r2 = parse_and_schedule_jitter_json(raw)
+    if (!r1.ok || !r2.ok) { return 1u8 }
+    if (r1.jittered_delay_ms != r2.jittered_delay_ms) { return 2u8 }
+    if (!r1.retry_after_honored) { return 3u8 }
+    if (r1.jittered_delay_ms < 15000.0) { return 4u8 }
+    if (r1.latency_factor != 2.0) { return 5u8 }
+    if (r1.pressure_state != "rate_limited") { return 6u8 }
+    if (r1.recommended_scale_factor != 0.25) { return 7u8 }
+    if (r1.next_retry_at_ms != 1000.0 + r1.jittered_delay_ms) { return 8u8 }
+    0u8
+}
+
+pub fn test_jitter_scheduler_rejects_malformed_and_negative() -> u8 {
+    let bad_json = parse_and_schedule_jitter_json("not-json")
+    if (bad_json.ok || bad_json.error_code != "INVALID_JSON") { return 1u8 }
+
+    let neg_base = parse_and_schedule_jitter_json("{\"op\":\"jitter_schedule\",\"base_delay_ms\":-10.0}")
+    if (neg_base.ok || neg_base.error_code != "INVALID_FIELD") { return 2u8 }
+
+    let neg_ra = parse_and_schedule_jitter_json("{\"op\":\"jitter_schedule\",\"retry_after_ms\":-1.0}")
+    if (neg_ra.ok || neg_ra.error_code != "INVALID_FIELD") { return 3u8 }
+
+    let neg_ram = parse_and_schedule_jitter_json("{\"op\":\"jitter_schedule\",\"ram_pressure\":-0.1}")
+    if (neg_ram.ok || neg_ram.error_code != "INVALID_FIELD") { return 4u8 }
+    0u8
+}
+
+pub fn test_jitter_scheduler_pressure_and_latency_scaling() -> u8 {
+    let r = schedule_jitter_backoff(JitterScheduleRequest {
+        op: "jitter_schedule"
+        consecutive_failures: 0u64
+        base_delay_ms: 1000.0
+        has_retry_after_ms: false
+        retry_after_ms: 0.0
+        http_429: false
+        observed_latency_ms: 400.0
+        baseline_latency_ms: 100.0
+        ram_pressure: 0.8
+        cpu_pressure: 0.2
+        now_ms: 500.0
+        seed: 7u64
+    })
+    if (!r.ok) { return 1u8 }
+    if (r.latency_factor != 4.0) { return 2u8 }
+    if (r.pressure_state != "backpressure") { return 3u8 }
+    if (r.recommended_scale_factor != 0.25) { return 4u8 }
+    if (r.raw_backoff_ms <= 0.0) { return 5u8 }
+    if (r.jittered_delay_ms <= 0.0 || r.jittered_delay_ms > r.raw_backoff_ms) { return 6u8 }
+    if (r.retry_after_honored) { return 7u8 }
+    0u8
+}

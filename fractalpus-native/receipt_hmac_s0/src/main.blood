@@ -58,6 +58,8 @@ pub struct HmacRequest {
     pub message: str
     pub text: str
     pub jsonl: str
+    pub payload: str
+    pub expected_hmac: str
 }
 
 // ============================================================================
@@ -704,6 +706,8 @@ pub fn parse_request_json(raw: str) -> Option<HmacRequest> {
     let message = ""
     let text = ""
     let jsonl = ""
+    let payload = ""
+    let expected_hmac = ""
 
     if p.idx < n && bytes[p.idx] == 125u8 {
         p.idx += 1u64
@@ -711,7 +715,7 @@ pub fn parse_request_json(raw: str) -> Option<HmacRequest> {
         if p.idx != n {
             return .None
         }
-        return .Some(HmacRequest { op: "", key: "", message: "", text: "", jsonl: "" })
+        return .Some(HmacRequest { op: "", key: "", message: "", text: "", jsonl: "", payload: "", expected_hmac: "" })
     }
 
     loop {
@@ -741,6 +745,12 @@ pub fn parse_request_json(raw: str) -> Option<HmacRequest> {
         } else if k == "jsonl" {
             let s_opt = parse_json_string(bv, mut p)
             if s_opt is .Some(s) { jsonl = s } else { return .None }
+        } else if k == "payload" {
+            let s_opt = parse_json_string(bv, mut p)
+            if s_opt is .Some(s) { payload = s } else { return .None }
+        } else if k == "expected_hmac" {
+            let s_opt = parse_json_string(bv, mut p)
+            if s_opt is .Some(s) { expected_hmac = s } else { return .None }
         } else {
             if !skip_json_value(bv, mut p) {
                 return .None
@@ -767,7 +777,7 @@ pub fn parse_request_json(raw: str) -> Option<HmacRequest> {
         return .None
     }
 
-    .Some(HmacRequest { op: op, key: key_str, message: message, text: text, jsonl: jsonl })
+    .Some(HmacRequest { op: op, key: key_str, message: message, text: text, jsonl: jsonl, payload: payload, expected_hmac: expected_hmac })
 }
 
 // ============================================================================
@@ -1103,6 +1113,13 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
             std.sys.Stdio.write_out(out)?
             std.sys.Stdio.write_out("\n")?
             if (resp.valid) { 0u8 } else { 1u8 }
+        } else if (req.op == "tamper_check") {
+            let payload = if (!req.payload.is_empty()) { req.payload } else if (!req.message.is_empty()) { req.message } else { req.text }
+            let resp = check_receipt_tamper(req.key, payload, req.expected_hmac)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.authentic) { 0u8 } else { 1u8 }
         } else {
             write_err("UNKNOWN_OP", "unknown op: ${req.op}")?
         }

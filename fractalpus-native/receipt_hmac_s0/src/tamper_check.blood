@@ -1,0 +1,69 @@
+namespace receipt_hmac_s0
+
+@derive(std.Json)
+pub struct TamperCheckResponse {
+    pub ok: bool
+    pub authentic: bool
+    pub valid: bool
+    pub tamper_detected: bool
+    pub error_code: str
+    pub reason: str
+    pub engine: str
+    pub backend: str
+    pub used_native: bool
+}
+
+pub fn check_receipt_tamper(hmac_key: str, payload: str, expected_hmac: str) -> TamperCheckResponse {
+    if hmac_key.is_empty() {
+        return TamperCheckResponse {
+            ok: true
+            authentic: false
+            valid: false
+            tamper_detected: true
+            error_code: "EMPTY_KEY"
+            reason: "empty_key"
+            engine: "receipt_hmac_s0"
+            backend: "native_blood_s0"
+            used_native: true
+        }
+    }
+    if !is_valid_sha256_hex(expected_hmac) {
+        return TamperCheckResponse {
+            ok: true
+            authentic: false
+            valid: false
+            tamper_detected: true
+            error_code: "MALFORMED_HMAC"
+            reason: "malformed_hmac"
+            engine: "receipt_hmac_s0"
+            backend: "native_blood_s0"
+            used_native: true
+        }
+    }
+    let computed = hmac_sha256_hex(hmac_key, payload)
+    if digests_equal(computed, expected_hmac) {
+        TamperCheckResponse {
+            ok: true
+            authentic: true
+            valid: true
+            tamper_detected: false
+            error_code: ""
+            reason: "authentic"
+            engine: "receipt_hmac_s0"
+            backend: "native_blood_s0"
+            used_native: true
+        }
+    } else {
+        TamperCheckResponse {
+            ok: true
+            authentic: false
+            valid: false
+            tamper_detected: true
+            error_code: "HMAC_MISMATCH"
+            reason: "hmac_mismatch"
+            engine: "receipt_hmac_s0"
+            backend: "native_blood_s0"
+            used_native: true
+        }
+    }
+}

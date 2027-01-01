@@ -60,6 +60,19 @@ IMMUTABLE_HARD_WALL_CLASSES: dict[str, str] = {
 }
 
 INPUT_PURITY_EXIT_CODE: int = 3
+DEFAULT_FOREGROUND_COPILOT_TTL_SECONDS: float = 30.0
+
+
+@dataclass
+class ForegroundCopilotLease:
+    """Short-TTL foreground_copilot lease that auto-disarms on expiry or focus loss."""
+
+    lease_id: str
+    armed_at: float
+    ttl_seconds: float
+    expires_at: float
+    foreground_window: str | None = None
+    disarmed_reason: str | None = None
 
 VALID_HARDWARE_ACTIONS: frozenset[str] = frozenset(
     {
@@ -1063,6 +1076,7 @@ class TierPolicy:
             self.consent_journal = TierBConsentJournal(resolved_cj)
 
         self._lock = threading.Lock()
+        self._foreground_lease: ForegroundCopilotLease | None = None
         self._counts: dict[str, int] = {
             "tier_a_allowed": 0,
             "tier_b_paused": 0,
@@ -1382,6 +1396,66 @@ class TierPolicy:
             return True
         return any(hostname.endswith(s) for s in self._allowlisted_suffixes)
 
+    def arm_foreground_copilot(
+        self,
+        *,
+        ttl_seconds: float = DEFAULT_FOREGROUND_COPILOT_TTL_SECONDS,
+        foreground_window: str | int | None = None,
+        now: float | None = None,
+    ) -> ForegroundCopilotLease:
+        """Arm a short-TTL foreground_copilot lease that auto-disarms on expiry or focus loss."""
+        ttl = float(ttl_seconds)
+        if not math.isfinite(ttl) or ttl <= 0:
+            raise ValueError("ttl_seconds must be a positive finite number")
+        ts = time.monotonic() if now is None else float(now)
+        fg_win = None if foreground_window is None else str(foreground_window).strip()
+        lease = ForegroundCopilotLease(
+            lease_id=f"fg-{uuid.uuid4().hex[:12]}",
+            armed_at=ts,
+            ttl_seconds=ttl,
+            expires_at=ts + ttl,
+            foreground_window=fg_win if fg_win else None,
+        )
+        with self._lock:
+            self._foreground_lease = lease
+        return lease
+
+    def disarm_foreground_copilot(self, *, reason: str = "manual_disarm") -> None:
+        """Disarm any active foreground_copilot lease."""
+        with self._lock:
+            if self._foreground_lease is not None:
+                self._foreground_lease.disarmed_reason = str(reason)
+                self._foreground_lease = None
+
+    def get_foreground_copilot_lease(self) -> ForegroundCopilotLease | None:
+        """Return the current foreground_copilot lease if any (without mutating it)."""
+        with self._lock:
+            return self._foreground_lease
+
+    def check_foreground_copilot_lease(
+        self,
+        *,
+        current_foreground_window: str | int | None = None,
+        now: float | None = None,
+    ) -> tuple[bool, str | None]:
+        """Validate the active foreground_copilot lease; auto-disarm on TTL expiry or focus loss."""
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            lease = self._foreground_lease
+            if lease is None:
+                return False, "foreground_copilot_not_armed"
+            if ts >= lease.expires_at:
+                lease.disarmed_reason = "ttl_expired"
+                self._foreground_lease = None
+                return False, "foreground_copilot_expired"
+            if lease.foreground_window is not None and current_foreground_window is not None:
+                cur_win = str(current_foreground_window).strip()
+                if cur_win != lease.foreground_window:
+                    lease.disarmed_reason = "focus_lost"
+                    self._foreground_lease = None
+                    return False, "foreground_copilot_focus_lost"
+            return True, None
+
     def evaluate(
         self,
         action: str,
@@ -1656,6 +1730,16 @@ class TierPolicy:
                     )
                 )
             if action_key in _DESKTOP_ACTIONS:
+                lease_denial: str | None = None
+                if desktop_tier == "foreground_copilot" and not armed:
+                    cur_fg = ctx.get("current_foreground_window")
+                    now_val = ctx.get("lease_now")
+                    lease_ok, lease_denial = self.check_foreground_copilot_lease(
+                        current_foreground_window=cur_fg,
+                        now=float(now_val) if isinstance(now_val, (int, float)) and not isinstance(now_val, bool) else None,
+                    )
+                    if lease_ok:
+                        armed = True
                 if desktop_tier in {"isolated_hdesk", "watchable_os_desktop"} or armed:
                     return self._record(
                         PolicyDecision(
@@ -1670,17 +1754,41 @@ class TierPolicy:
                             scope_isolated=desktop_tier != "foreground_copilot",
                         )
                     )
+                denial_code = lease_denial or "foreground_copilot_not_armed"
+                if denial_code == "foreground_copilot_expired":
+                    denial_msg = (
+                        "foreground_copilot lease expired and was auto-disarmed. "
+                        "Re-run with --arm-foreground (optional --arm-foreground-ttl <seconds>)."
+                    )
+                    denial_rule = "FOREGROUND_COPILOT_EXPIRED"
+                elif denial_code == "foreground_copilot_focus_lost":
+                    denial_msg = (
+                        "foreground_copilot focus changed and was auto-disarmed. "
+                        "Re-focus the target window and re-run with --arm-foreground."
+                    )
+                    denial_rule = "FOREGROUND_COPILOT_FOCUS_LOST"
+                else:
+                    denial_msg = (
+                        "foreground_copilot requires --arm-foreground "
+                        "(optional --arm-foreground-ttl <seconds>, auto-disarms on TTL expiry or focus loss)."
+                    )
+                    denial_rule = "FOREGROUND_COPILOT_UNARMED"
                 return self._record(
                     PolicyDecision(
                         tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
                         allowed=False,
                         requires_human_handoff=True,
-                        reason="foreground_copilot requires arm_foreground_copilot=True.",
-                        rule_id="FOREGROUND_COPILOT_UNARMED",
+                        reason=denial_msg,
+                        rule_id=denial_rule,
                         action=action_str,
                         target=target_str,
                         surface=surface_str,
-                        denial_reason="foreground_copilot_not_armed",
+                        handoff_hint=(
+                            "Re-run with --arm-foreground (optional --arm-foreground-ttl 30) "
+                            "to arm a short-TTL foreground co-pilot session; it auto-disarms on "
+                            "TTL expiry or foreground window focus loss."
+                        ),
+                        denial_reason=denial_code,
                     )
                 )
             return self._record(
@@ -1833,6 +1941,40 @@ class SafetyWallGate:
         journal = self.policy.open_consent_journal(journal_path)
         self.consent_journal = journal
         return journal
+
+    def arm_foreground_copilot(
+        self,
+        *,
+        ttl_seconds: float = DEFAULT_FOREGROUND_COPILOT_TTL_SECONDS,
+        foreground_window: str | int | None = None,
+        now: float | None = None,
+    ) -> ForegroundCopilotLease:
+        """Arm a short-TTL foreground_copilot lease that auto-disarms on expiry or focus loss."""
+        return self.policy.arm_foreground_copilot(
+            ttl_seconds=ttl_seconds,
+            foreground_window=foreground_window,
+            now=now,
+        )
+
+    def disarm_foreground_copilot(self, *, reason: str = "manual_disarm") -> None:
+        """Disarm any active foreground_copilot lease."""
+        self.policy.disarm_foreground_copilot(reason=reason)
+
+    def get_foreground_copilot_lease(self) -> ForegroundCopilotLease | None:
+        """Return the current foreground_copilot lease if any (without mutating it)."""
+        return self.policy.get_foreground_copilot_lease()
+
+    def check_foreground_copilot_lease(
+        self,
+        *,
+        current_foreground_window: str | int | None = None,
+        now: float | None = None,
+    ) -> tuple[bool, str | None]:
+        """Validate the active foreground_copilot lease; auto-disarm on TTL expiry or focus loss."""
+        return self.policy.check_foreground_copilot_lease(
+            current_foreground_window=current_foreground_window,
+            now=now,
+        )
 
     def evaluate(
         self,

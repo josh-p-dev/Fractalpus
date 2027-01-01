@@ -26,6 +26,10 @@ from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json, atomic_write_text
 from fractalpus.humanizer.mission_control_narrator import redact_mission_text
+from fractalpus.telemetry_cells.slo_burn_rate_engine import (
+    FleetBurnRateReportV1,
+    evaluate_fleet_burn_rates,
+)
 
 __all__ = [
     "FleetSlaReportV1",
@@ -147,12 +151,13 @@ class FleetSlaReportV1:
     repos: list[dict[str, Any]] = field(default_factory=list)
     summary: str = ""
     redaction_counts: dict[str, int] = field(default_factory=dict)
+    slo_burn_report: dict[str, Any] | None = None
     schema_version: str = "FleetSlaReportV1"
     timestamp_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the fleet SLA report into a plain JSON-compatible dict."""
-        return {
+        data: dict[str, Any] = {
             "schema_version": self.schema_version,
             "title": self.title,
             "fleet_status": self.fleet_status,
@@ -174,6 +179,9 @@ class FleetSlaReportV1:
             "redaction_counts": dict(self.redaction_counts),
             "timestamp_utc": self.timestamp_utc,
         }
+        if self.slo_burn_report is not None:
+            data["slo_burn_report"] = self.slo_burn_report
+        return data
 
     def render_markdown(self) -> str:
         """Render the fleet SLA report as plain-English Markdown."""
@@ -246,6 +254,21 @@ class FleetSlaReportV1:
                 if notes:
                     line = f"{line} — {notes}"
                 lines.append(line)
+
+        if self.slo_burn_report is not None:
+            lines.extend(["", "## Multi-Window SLO Burn Rate"])
+            overall = self.slo_burn_report.get("overall_severity", "NO_DATA")
+            ws_count = self.slo_burn_report.get("workspace_count", 0)
+            lines.append(f"- **Overall Severity**: {overall}")
+            lines.append(f"- **Workspaces**: {ws_count}")
+            for alert in self.slo_burn_report.get("alerts") or ():
+                sli = alert.get("sli", "unknown")
+                sev = alert.get("severity", "NO_DATA")
+                b1 = alert.get("burn_rate_1h")
+                b6 = alert.get("burn_rate_6h")
+                b1_str = f"{b1:.2f}x" if isinstance(b1, (int, float)) else "n/a"
+                b6_str = f"{b6:.2f}x" if isinstance(b6, (int, float)) else "n/a"
+                lines.append(f"- **{sli}**: {sev} (1h={b1_str}, 6h={b6_str})")
 
         return "\n".join(lines)
 
@@ -329,6 +352,8 @@ def aggregate_fleet_sla(
     ci_target_rate: float = 0.90,
     known_usernames: Sequence[str] = (),
     title: str = "Cross-Repo Fleet SLA",
+    slo_records: Sequence[Any] | None = None,
+    slo_targets: Mapping[str, float] | None = None,
 ) -> FleetSlaReportV1:
     """Aggregate per-repo SLA snapshots into a ``FleetSlaReportV1``.
 
@@ -342,6 +367,13 @@ def aggregate_fleet_sla(
 
     budget_ms = max(0.0, float(p99_budget_ms))
     target_ci = max(0.0, min(1.0, float(ci_target_rate)))
+
+    slo_burn_report_dict: dict[str, Any] | None = None
+    if slo_records is not None:
+        burn_report: FleetBurnRateReportV1 = evaluate_fleet_burn_rates(
+            slo_records, slo_targets=slo_targets
+        )
+        slo_burn_report_dict = burn_report.to_dict()
 
     snapshots: list[RepoSlaSnapshotV1] = []
     for raw in repos:
@@ -364,6 +396,7 @@ def aggregate_fleet_sla(
             error_budget_remaining=None,
             summary=summary,
             redaction_counts=redaction_counts,
+            slo_burn_report=slo_burn_report_dict,
         )
 
     pooled_samples: list[float] = []
@@ -521,6 +554,7 @@ def aggregate_fleet_sla(
         repos=serialized_repos,
         summary=summary,
         redaction_counts=redaction_counts,
+        slo_burn_report=slo_burn_report_dict,
     )
 
 

@@ -20,6 +20,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.desktop_pool.hardware_input_profiler import (
+    HardwareInputEvent,
+    HardwareInputProfile,
+    profile_hardware_input_events,
+)
 from fractalpus.fs_atomic import atomic_write_json
 
 __all__ = [
@@ -32,6 +37,7 @@ __all__ = [
     "InputPacingSLOConfig",
     "InputPacingSLOReceipt",
     "InputPacingSample",
+    "build_hardware_input_profile_from_events",
     "compute_percentile",
     "evaluate_input_pacing_slo",
     "write_input_pacing_slo_receipt",
@@ -315,3 +321,12 @@ def write_input_pacing_slo_receipt(
     target = Path(path)
     atomic_write_json(target, receipt.to_dict())
     return target
+
+
+def build_hardware_input_profile_from_events(
+    events: Sequence[HardwareInputEvent],
+    *,
+    seat_id: str = "",
+) -> HardwareInputProfile:
+    """Delegate hardware input profiling to ``hardware_input_profiler``."""
+    return profile_hardware_input_events(events, seat_id=seat_id)

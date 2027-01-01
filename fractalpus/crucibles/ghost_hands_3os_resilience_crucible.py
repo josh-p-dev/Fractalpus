@@ -28,7 +28,7 @@ import struct
 import tempfile
 import zlib
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -383,7 +383,7 @@ def run_ghost_hands_3os_resilience_crucible(
     ok = all(section["ok"] for section in checks.values())
     body = {
         "schema": RECEIPT_SCHEMA,
-        "generated_utc": datetime.now(UTC).isoformat(),
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
         "ok": ok,
         "canon_law1_bypasses": canon_law1["canon_law1_bypasses"],
         "checks": checks,

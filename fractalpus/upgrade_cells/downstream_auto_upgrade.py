@@ -34,6 +34,9 @@ from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json as _fs_atomic_write_json
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.upgrade_cells.post_upgrade_parity_gate import (
+    run_post_upgrade_parity_gate,
+)
 
 DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -445,12 +448,13 @@ def is_self_repo(repo_root: Path | str | None) -> bool:
 
 
 def get_installed_version() -> str:
+    candidates: list[str] = []
     try:
         import fractalpus
 
         ver = str(getattr(fractalpus, "__version__", "") or "").strip().lstrip("vV")
         if ver and ver != "0.0.0":
-            return ver
+            candidates.append(ver)
     except Exception:  # noqa: BLE001, S110
         pass
     try:
@@ -460,7 +464,7 @@ def get_installed_version() -> str:
             if isinstance(data, dict):
                 ver = str(data.get("version") or "").strip().lstrip("vV")
                 if ver and ver != "0.0.0":
-                    return ver
+                    candidates.append(ver)
     except Exception:  # noqa: BLE001, S110
         pass
     try:
@@ -468,10 +472,21 @@ def get_installed_version() -> str:
 
         ver = str(importlib.metadata.version("fractalpus") or "").strip().lstrip("vV")
         if ver and ver != "0.0.0":
-            return ver
+            candidates.append(ver)
     except Exception:  # noqa: BLE001, S110
         pass
-    return "0.0.0"
+    if not candidates:
+        return "0.0.0"
+    best_ver = ""
+    best_sv = None
+    for cand in candidates:
+        sv = parse_semver(cand)
+        if sv is None:
+            continue
+        if best_sv is None or compare_semver(sv, best_sv) > 0:
+            best_sv = sv
+            best_ver = cand
+    return best_ver if best_ver else candidates[0]
 
 
 def resolve_state_dir(
@@ -706,6 +721,17 @@ def _release_has_sha256_asset(body: dict[str, Any]) -> bool:
     return has_wheel and has_sums
 
 
+def _fetch_checksum_manifest_text(url: str, *, timeout: float = 10.0) -> str:
+    """Fetch raw text of a release SHA256SUMS/checksums manifest URL."""
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "fractalpus-auto-upgrade"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
 def fetch_latest_github_release(
     *,
     github_repo: str = DEFAULT_GITHUB_REPO,
@@ -750,13 +776,28 @@ def fetch_latest_github_release(
                         wheel_sha256 = a_sha
                 if _is_checksum_manifest_name(a_lower) and not checksums_url:
                     checksums_url = a_url
+            if wheel_name and not wheel_sha256 and checksums_url:
+                try:
+                    manifest_text = _fetch_checksum_manifest_text(checksums_url, timeout=timeout)
+                    parsed_sha, _parse_err = _parse_checksum_manifest(manifest_text, wheel_name)
+                    if parsed_sha:
+                        wheel_sha256 = parsed_sha
+                        wheel_sha256_verified = True
+                    else:
+                        wheel_sha256 = ""
+                        wheel_sha256_verified = False
+                except Exception:  # noqa: BLE001
+                    wheel_sha256 = ""
+                    wheel_sha256_verified = False
+            elif not wheel_sha256:
+                wheel_sha256_verified = False
             return {
                 "ok": bool(tag),
                 "status": status,
                 "not_modified": False,
                 "tag": tag,
                 "version": version,
-                "etag": new_etag,
+                "etag": new_etag if wheel_sha256_verified else "",
                 "wheel_sha256_verified": wheel_sha256_verified,
                 "wheel_name": wheel_name,
                 "wheel_url": wheel_url,
@@ -1416,9 +1457,45 @@ def sync_upgrade_state_and_lockfile(
     }
 
 
+def verify_post_upgrade_parity_gate(
+    package_root: Path | str | None = None,
+    *,
+    package_name: str = "fractalpus",
+    subpackages: Sequence[str] | None = None,
+    python_executables: Sequence[str] | None = None,
+    sys_path_entries: Sequence[Path | str] | None = None,
+    manifest: Path | str | dict[str, str] | None = None,
+    artifact_root: Path | str | None = None,
+    enforce_manifest: bool = False,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Run the post-upgrade parity gate, defaulting *package_root* to the live ``fractalpus`` package."""
+    resolved_root = (
+        Path(package_root)
+        if package_root is not None
+        else Path(__file__).resolve().parents[1]
+    )
+    return run_post_upgrade_parity_gate(
+        resolved_root,
+        package_name=package_name,
+        subpackages=subpackages,
+        python_executables=python_executables,
+        sys_path_entries=sys_path_entries,
+        manifest=manifest,
+        artifact_root=artifact_root,
+        enforce_manifest=enforce_manifest,
+        timeout=timeout,
+    )
+
+
 def verify_live_install_health(
     python_executable: str | None = None,
     timeout: float = 15.0,
+    *,
+    check_parity_gate: bool = False,
+    parity_manifest_path: Path | str | None = None,
+    parity_package_root: Path | str | None = None,
+    parity_package_name: str = "fractalpus",
 ) -> dict[str, Any]:
     """Verify the live install can import ``fractalpus._paths`` and run ``--version``."""
     py = python_executable or sys.executable
@@ -1486,13 +1563,28 @@ def verify_live_install_health(
             "version": imp_ver,
             "error": f"cli_probe_failed:{err}",
         }
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "import_ok": True,
         "cli_ok": True,
         "version": imp_ver,
         "error": "",
     }
+    if check_parity_gate or parity_manifest_path is not None:
+        parity_res = verify_post_upgrade_parity_gate(
+            parity_package_root,
+            package_name=parity_package_name,
+            python_executables=[py],
+            manifest=parity_manifest_path,
+            enforce_manifest=parity_manifest_path is not None,
+            timeout=timeout,
+        )
+        result["parity_gate"] = parity_res
+        if not parity_res.get("passed"):
+            codes = ",".join(str(c) for c in (parity_res.get("violation_codes") or []))
+            result["ok"] = False
+            result["error"] = f"post_upgrade_parity_gate_failed:{codes}"
+    return result
 
 
 def verify_staged_wheel_canary(
@@ -1666,6 +1758,8 @@ def run_downstream_auto_upgrade(
     pre_swap_canary: Callable[[], dict[str, Any]] | None = None,
     staged_wheel_path: Path | str | None = None,
     expected_wheel_sha256: str | None = None,
+    parity_manifest_path: Path | str | None = None,
+    check_parity_gate: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Execute one fail-closed downstream opt-in auto-upgrade check/apply cycle."""
@@ -1766,10 +1860,15 @@ def run_downstream_auto_upgrade(
             receipt["next_check_utc"] = _format_utc(prev_next)
             return receipt
 
+        prev_unverified = (
+            prev_state.get("wheel_sha256_verified") is False
+            or prev_state.get("skipped_reason") == "wheel_sha256_unverified"
+        )
+        request_etag = "" if prev_unverified else str(prev_state.get("etag") or "")
         fetcher = fetch_fn or fetch_latest_github_release
         fetch_res = fetcher(
             github_repo=github_repo,
-            etag=str(prev_state.get("etag") or ""),
+            etag=request_etag,
         )
         if not fetch_res.get("ok"):
             receipt["status"] = "error"
@@ -1793,6 +1892,8 @@ def run_downstream_auto_upgrade(
         receipt["latest_version"] = latest_ver
         receipt["latest_tag"] = latest_tag
         receipt["wheel_sha256_verified"] = wheel_verified
+        if not wheel_verified:
+            receipt["etag"] = ""
 
         eligible, reason = is_eligible_upgrade(
             inst_ver,
@@ -1908,8 +2009,11 @@ def run_downstream_auto_upgrade(
             return receipt
 
         if not wheel_verified:
+            retry_seconds = min(max(interval * 60, 1), 60)
             receipt["status"] = "blocked"
             receipt["skipped_reason"] = "wheel_sha256_unverified"
+            receipt["etag"] = ""
+            receipt["next_check_utc"] = _format_utc(cur_now + timedelta(seconds=retry_seconds))
             receipt["error"] = "Unattended auto-upgrade requires SHA-256 verified wheel receipt"
             if not dry_run:
                 write_state(state_path, receipt)
@@ -2142,10 +2246,23 @@ def run_downstream_auto_upgrade(
             receipt["status"] = "failed"
             receipt["error"] = str(up_res.get("error") or "upgrade_failed")
 
+        if receipt.get("status") == "upgraded" and (check_parity_gate or parity_manifest_path is not None):
+            parity_res = verify_post_upgrade_parity_gate(
+                manifest=parity_manifest_path,
+                enforce_manifest=parity_manifest_path is not None,
+            )
+            receipt["parity_gate"] = parity_res
+            if not parity_res.get("passed"):
+                codes = ",".join(str(c) for c in (parity_res.get("violation_codes") or []))
+                receipt["status"] = "failed"
+                receipt["canary_ok"] = False
+                receipt["error"] = f"post_upgrade_parity_gate_failed:{codes}"
+
         if receipt.get("status") in ("upgraded", "metadata_sync_only"):
             _ensure_canary_if_needed(receipt)
             _write_dual_state(receipt)
         elif receipt.get("wheel_sha256_verified") is False and receipt.get("status") == "failed":
+            receipt["etag"] = ""
             write_state(state_path, receipt)
         else:
             _write_dual_state(receipt)
@@ -2195,6 +2312,7 @@ __all__ = [
     "save_auto_upgrade_config",
     "sync_ops_lockfile_version",
     "verify_live_install_health",
+    "verify_post_upgrade_parity_gate",
     "verify_staged_wheel_canary",
     "write_state",
 ]

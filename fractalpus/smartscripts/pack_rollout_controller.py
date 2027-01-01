@@ -19,13 +19,24 @@ from typing import Any
 
 from fractalpus.fs_atomic import atomic_file_lock, atomic_write_json
 from fractalpus.smartscripts._primitives import _utc_now_iso
+from fractalpus.smartscripts_cells.canary_rollback_gate import (
+    DEFAULT_ERROR_RATE_THRESHOLD,
+    DEFAULT_LATENCY_REGRESSION_FACTOR,
+    DEFAULT_MIN_PASS_RATE,
+    DEFAULT_MIN_SAMPLES,
+    CanaryGateDecision,
+    evaluate_canary_receipts,
+)
 
 __all__ = [
     "PACK_ROLLOUT_STATES",
+    "CanaryGateDecision",
     "PackRolloutController",
     "PackRolloutError",
     "PackRolloutRecord",
     "RolloutReceipt",
+    "evaluate_canary_receipts",
+    "evaluate_pack_canary_receipt_gate",
     "evaluate_pack_canary_rollout",
 ]
 
@@ -468,6 +479,40 @@ class PackRolloutController:
                 return record
             return self._apply_promote_locked(record, reason=reason)
 
+    def evaluate_receipt_gate(
+        self,
+        pack_id: str,
+        receipts: Sequence[Mapping[str, Any]],
+        *,
+        previous_sha384: str = "",
+        candidate_sha384: str = "",
+        min_samples: int = DEFAULT_MIN_SAMPLES,
+        min_pass_rate: float = DEFAULT_MIN_PASS_RATE,
+        error_rate_threshold: float = DEFAULT_ERROR_RATE_THRESHOLD,
+        min_fail_rollback: int | None = None,
+        max_latency_ms: float | None = None,
+        baseline_latency_ms: float | None = None,
+        latency_regression_factor: float = DEFAULT_LATENCY_REGRESSION_FACTOR,
+        receipt_path: Path | str | None = None,
+    ) -> CanaryGateDecision:
+        """Evaluate execution receipts via the canary rollback gate cell."""
+        return evaluate_canary_receipts(
+            pack_id,
+            receipts,
+            previous_sha384=previous_sha384,
+            candidate_sha384=candidate_sha384,
+            min_samples=min_samples,
+            min_pass_rate=min_pass_rate,
+            error_rate_threshold=error_rate_threshold,
+            min_fail_rollback=min_fail_rollback,
+            max_latency_ms=max_latency_ms,
+            baseline_latency_ms=baseline_latency_ms,
+            latency_regression_factor=latency_regression_factor,
+            lockfile_path=self.lockfile_path,
+            receipt_dir=self.state_dir / "receipts",
+            receipt_path=receipt_path,
+        )
+
 
 def evaluate_pack_canary_rollout(
     lockfile_path: Path | str,
@@ -479,3 +524,38 @@ def evaluate_pack_canary_rollout(
     """Convenience helper wired from ``fractalpus.smartscripts.canary``."""
     controller = PackRolloutController(lockfile_path=lockfile_path, state_dir=state_dir)
     return controller.evaluate_rollout(pack_id, outcomes)
+
+
+def evaluate_pack_canary_receipt_gate(
+    lockfile_path: Path | str,
+    pack_id: str,
+    receipts: Sequence[Mapping[str, Any]],
+    *,
+    previous_sha384: str = "",
+    candidate_sha384: str = "",
+    state_dir: Path | str | None = None,
+    min_samples: int = DEFAULT_MIN_SAMPLES,
+    min_pass_rate: float = DEFAULT_MIN_PASS_RATE,
+    error_rate_threshold: float = DEFAULT_ERROR_RATE_THRESHOLD,
+    min_fail_rollback: int | None = None,
+    max_latency_ms: float | None = None,
+    baseline_latency_ms: float | None = None,
+    latency_regression_factor: float = DEFAULT_LATENCY_REGRESSION_FACTOR,
+    receipt_path: Path | str | None = None,
+) -> CanaryGateDecision:
+    """Convenience helper for receipt-driven canary promotion/rollback gating."""
+    controller = PackRolloutController(lockfile_path=lockfile_path, state_dir=state_dir)
+    return controller.evaluate_receipt_gate(
+        pack_id,
+        receipts,
+        previous_sha384=previous_sha384,
+        candidate_sha384=candidate_sha384,
+        min_samples=min_samples,
+        min_pass_rate=min_pass_rate,
+        error_rate_threshold=error_rate_threshold,
+        min_fail_rollback=min_fail_rollback,
+        max_latency_ms=max_latency_ms,
+        baseline_latency_ms=baseline_latency_ms,
+        latency_regression_factor=latency_regression_factor,
+        receipt_path=receipt_path,
+    )

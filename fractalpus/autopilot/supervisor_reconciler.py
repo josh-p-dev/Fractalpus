@@ -22,6 +22,10 @@ from fractalpus.autopilot.cross_os_proc import (
     is_pid_alive,
     reclaim_stale_lockfile,
 )
+from fractalpus.autopilot.daemon_lock_healer import (
+    DEFAULT_LOCK_TTL_SEC,
+    heal_expired_daemon_locks,
+)
 
 MAX_VALID_PID: int = 0x7FFFFFFF
 
@@ -331,15 +335,47 @@ class SupervisorReconciler:
             crash_count=state.crash_count,
         )
 
+    def heal_lock_dir(
+        self,
+        lock_dir: Path | str,
+        *,
+        ttl_sec: float = DEFAULT_LOCK_TTL_SEC,
+        now_ts: float | None = None,
+        receipt_path: Path | str | None = None,
+        recursive: bool = False,
+    ) -> dict[str, Any]:
+        """Sweep and heal dead-PID or TTL-expired daemon/transaction lockfiles."""
+        eff_now = float(now_ts) if now_ts is not None else float(self._clock())
+        return heal_expired_daemon_locks(
+            lock_dir,
+            ttl_sec=ttl_sec,
+            now_ts=eff_now,
+            pid_alive_fn=self._pid_alive_fn,
+            identity_fn=self._identity_fn,
+            receipt_path=receipt_path,
+            recursive=recursive,
+        )
+
     def reconcile_all(
         self,
         specs: Sequence[DesiredDaemonSpec],
         *,
         spawn_fn_factory: Callable[[DesiredDaemonSpec], Callable[[], Any]],
         now_ts: float | None = None,
+        lock_dir: Path | str | None = None,
+        lock_ttl_sec: float = DEFAULT_LOCK_TTL_SEC,
+        lock_receipt_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Reconcile every desired daemon spec and return a structured summary."""
         now = float(now_ts) if now_ts is not None else float(self._clock())
+        lock_healing: dict[str, Any] | None = None
+        if lock_dir is not None:
+            lock_healing = self.heal_lock_dir(
+                lock_dir,
+                ttl_sec=lock_ttl_sec,
+                now_ts=now,
+                receipt_path=lock_receipt_path,
+            )
         actions = [
             self.reconcile_one(spec, spawn_fn=spawn_fn_factory(spec), now_ts=now)
             for spec in specs
@@ -347,13 +383,16 @@ class SupervisorReconciler:
         summary: dict[str, int] = {}
         for item in actions:
             summary[item.action] = summary.get(item.action, 0) + 1
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "timestamp": now,
             "total": len(actions),
             "counts": summary,
             "actions": [item.to_dict() for item in actions],
         }
+        if lock_healing is not None:
+            result["lock_healing"] = lock_healing
+        return result
 
 
 __all__ = [
@@ -362,6 +401,7 @@ __all__ = [
     "ReconcileAction",
     "ReconcileState",
     "SupervisorReconciler",
+    "heal_expired_daemon_locks",
     "safe_exact_pid_kill",
     "validate_exact_numeric_pid",
 ]

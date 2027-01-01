@@ -24,6 +24,10 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
+from fractalpus.memory_cells.selective_context_compressor import (
+    CompressedContext,
+    compress_context_for_role,
+)
 
 from .scar_eviction_policy import (
     DEFAULT_HALF_LIFE_HOURS,
@@ -1188,6 +1192,22 @@ def compact_tier0_cone(
     )
 
 
+def compact_context_for_role(
+    context: str,
+    *,
+    role: str = "L3",
+    budget_tokens: int = 200,
+    chars_per_token: float = DEFAULT_CHARS_PER_TOKEN,
+) -> CompressedContext:
+    """Compress multi-section context selectively for ``role`` within ``budget_tokens``."""
+    return compress_context_for_role(
+        context,
+        role=role,
+        budget_tokens=budget_tokens,
+        chars_per_token=chars_per_token,
+    )
+
+
 __all__ = [
     "DEFAULT_CHARS_PER_TOKEN",
     "DEFAULT_S2_MODEL_LABEL",
@@ -1198,11 +1218,13 @@ __all__ = [
     "TIER0_TOP_SCARS",
     "CompactionReceipt",
     "CompactionResult",
+    "CompressedContext",
     "ConeRecordsCompaction",
     "ThreeGearSaliencePlan",
     "Tier0CompactionResult",
     "build_three_gear_salience_plan",
     "compact_cone_records",
+    "compact_context_for_role",
     "compact_memory_cone",
     "compact_tier0_cone",
     "estimate_tokens",

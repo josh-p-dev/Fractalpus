@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -657,7 +657,7 @@ def run_live_reality_census(repo_root: str | Path = ".") -> dict[str, Any]:
         "failed": failed,
         "warnings": warnings,
         "overall_ok": failed == 0,
-        "generated_at": datetime.now(UTC).isoformat(),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
         "repo_root": str(root),
     }
 

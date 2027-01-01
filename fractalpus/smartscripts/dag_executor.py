@@ -318,58 +318,27 @@ __all__ = [
     "verify_s0_dag_parity",
 ]
 
-EMBEDDED_S2_INPUT_USD_PER_1M: float = 0.02
-EMBEDDED_S2_OUTPUT_USD_PER_1M: float = 0.10
-OPENROUTER_CHAT_COMPLETIONS_URL: str = "https://openrouter.ai/api/v1/chat/completions"
-
-_EMBEDDED_S2_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "REDACTED"),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{16,}"), "REDACTED"),
-    (re.compile(r"\bghp_[A-Za-z0-9]{16,}"), "REDACTED"),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}"), "REDACTED"),
-    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1REDACTED"),
+from fractalpus.smartscripts_cells.dag_and_fleet_helpers import (
+    _EMBEDDED_S2_SECRET_PATTERNS,  # noqa: F401
+    _MISSING,
+    EMBEDDED_S2_INPUT_USD_PER_1M,
+    EMBEDDED_S2_OUTPUT_USD_PER_1M,
+    _emit_smartscript_live_receipt,
+    _evaluate_condition,
+    _extract_g8_verdicts,
+    _extract_portal_verb_params,
+    _invoke_callable,
+    _invoke_portal_verb_handler,
+    _load_openrouter_api_key,
+    _normalize_sha256,
+    _redact_embedded_s2_text,
+    _resolve_dotted_path,
+    _runner_accepts_child_invoker,
+    detect_call_graph_cycles,
+    estimate_embedded_s2_cost_usd,
 )
 
-
-def estimate_embedded_s2_cost_usd(
-    input_tokens: int,
-    output_tokens: int = 0,
-    *,
-    cache_hit: bool = False,
-) -> float:
-    """Estimate embedded S2 (OpenRouter DeepSeek V4.1/1214) cost in USD."""
-    if cache_hit:
-        return 0.0
-    in_tok, out_tok = max(0, int(input_tokens)), max(0, int(output_tokens))
-    return round(
-        (in_tok * EMBEDDED_S2_INPUT_USD_PER_1M + out_tok * EMBEDDED_S2_OUTPUT_USD_PER_1M)
-        / 1_000_000.0,
-        10,
-    )
-
-
-def _redact_embedded_s2_text(text: str) -> str:
-    for pat, repl in _EMBEDDED_S2_SECRET_PATTERNS:
-        text = pat.sub(repl, text)
-    return text
-
-
-def _load_openrouter_api_key() -> str | None:
-    env_key = os.environ.get("OPENROUTER_API_KEY")
-    if isinstance(env_key, str) and env_key.strip():
-        return env_key.strip()
-    secrets_path = Path.home() / ".fractalpus" / "secrets.json"
-    if secrets_path.is_file():
-        try:
-            data = json.loads(secrets_path.read_text(encoding="utf-8"))
-            if isinstance(data, Mapping):
-                for key_name in ("OPENROUTER_API_KEY", "openrouter_api_key"):
-                    val = data.get(key_name)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()
-        except (OSError, ValueError):
-            pass
-    return None
+OPENROUTER_CHAT_COMPLETIONS_URL: str = "https://openrouter.ai/api/v1/chat/completions"
 
 
 def _validate_finite_non_negative_number(
@@ -956,97 +925,6 @@ def _build_step_proxy(node: DagNode, hybrid_anchor: HybridNodeAnchor | None) -> 
         sub_playbook_anchor=None,
         hybrid_anchor=hybrid_anchor,
     )
-
-
-def _invoke_callable(fn: Callable[..., Any], context: Mapping[str, Any]) -> Any:
-    try:
-        return fn(context)
-    except TypeError:
-        return fn()
-
-
-def _invoke_portal_verb_handler(fn: Callable[..., Any], params: Mapping[str, Any], context: Mapping[str, Any]) -> Any:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return fn(params, context)
-    plist = list(sig.parameters.values())
-    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in plist):
-        return fn(params, context)
-    pos = [p for p in plist if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
-    if len(pos) >= 2:
-        return fn(params, context)
-    if len(pos) == 1:
-        return fn(params)
-    return fn()
-
-
-def _extract_portal_verb_params(spec: Mapping[str, Any]) -> dict[str, Any]:
-    params: dict[str, Any] = {}
-    for key in ("inputs", "input_bindings", "params"):
-        if isinstance(spec.get(key), Mapping):
-            params.update(spec[key])
-    return params
-
-
-def _extract_g8_verdicts(value: Any) -> list[str]:
-    if not isinstance(value, Mapping):
-        return []
-    valid = {"proceed", "escalate", "hold", "revise"}
-    found = [str(value[k]).lower() for k in ("g8_verdict", "verdict") if isinstance(value.get(k), str) and value[k].lower() in valid]
-    vs = value.get("verdicts")
-    if isinstance(vs, Sequence) and not isinstance(vs, (str, bytes)):
-        found.extend(item.lower() for item in vs if isinstance(item, str) and item.lower() in valid)
-    return found
-
-
-def _evaluate_condition(cond: Any, context: Mapping[str, Any], outputs: Mapping[str, Any]) -> Any:
-    if callable(cond):
-        try:
-            return cond(context, outputs)
-        except TypeError:
-            return cond(context)
-    if isinstance(cond, str):
-        return context[cond] if cond in context else outputs.get(cond, cond)
-    return cond
-
-
-def _emit_smartscript_live_receipt(
-    *,
-    script_id: str,
-    status: str,
-    cost_usd: float = 0.0,
-    tokens_used: int = 0,
-    native_blood: bool = False,
-    elapsed_ms: float = 0.0,
-    timestamp_utc: str | None = None,
-    store_dir: Path | str | None = None,
-    repo_root: Path | str | None = None,
-) -> Path | None:
-    """Append a structured live SmartScript receipt to ``.ops/smartscripts/receipts.jsonl``."""
-    try:
-        if store_dir is not None:
-            target = Path(store_dir) / "receipts.jsonl"
-        elif repo_root is not None:
-            target = Path(repo_root) / ".ops" / "smartscripts" / "receipts.jsonl"
-        else:
-            target = Path(".ops") / "smartscripts" / "receipts.jsonl"
-        payload = {
-            "script_id": str(script_id),
-            "status": "ok" if status == "ok" else "error",
-            "cost_usd": float(cost_usd),
-            "tokens_used": int(tokens_used),
-            "native_blood": bool(native_blood),
-            "elapsed_ms": round(float(elapsed_ms), 4),
-            "dry_run": False,
-            "timestamp_utc": timestamp_utc or _utc_now_iso(),
-        }
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n")
-        return target
-    except OSError:
-        return None
 
 
 def _mk_receipt(
@@ -2523,7 +2401,6 @@ class HybridDagExecutor:
 _TEMPLATE_TOKEN_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 _FULL_TOKEN_RE = re.compile(r"^\{\{\s*([^{}]+?)\s*\}\}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_MISSING = object()
 _TIER_TO_TRAJECTORY_STEP: dict[str, tuple[str, str]] = {
     "tier2_jev_s1": ("system1_judge", "judge"),
     "tier3_escalate_s2": ("system2_escalate", "escalate"),
@@ -2746,23 +2623,6 @@ class SubPlaybookReceipt:
         return d
 
 
-def _normalize_sha256(value: str) -> str:
-    raw = str(value or "").strip()
-    return raw[7:].strip().lower() if raw.lower().startswith("sha256:") else raw.lower()
-
-
-def _resolve_dotted_path(expr: str, context: Mapping[str, Any]) -> Any:
-    current: Any = context
-    for seg in (s.strip() for s in expr.split(".") if s.strip()):
-        if isinstance(current, Mapping) and seg in current:
-            current = current[seg]
-        elif isinstance(current, (list, tuple)) and seg.isdigit() and 0 <= int(seg) < len(current):
-            current = current[int(seg)]
-        else:
-            return _MISSING
-    return current
-
-
 def _bind_value(value: Any, parent_context: Mapping[str, Any], *, field_name: str, strict: bool) -> Any:
     if isinstance(value, str):
         full_match = _FULL_TOKEN_RE.match(value.strip())
@@ -2808,36 +2668,6 @@ def validate_contract_values(specs: Sequence[InputParamSpec], values: Mapping[st
     return validated
 
 
-def detect_call_graph_cycles(edges: Mapping[str, Sequence[str]]) -> list[tuple[str, ...]]:
-    nodes = sorted(set(edges.keys()) | {dst for dsts in edges.values() for dst in dsts})
-    seen_cycles: set[tuple[str, ...]] = set()
-    cycles: list[tuple[str, ...]] = []
-    state: dict[str, int] = {n: 0 for n in nodes}
-    stack: list[str] = []
-
-    def _dfs(node: str) -> None:
-        state[node] = 1
-        stack.append(node)
-        for neighbor in sorted(edges.get(node, ())):
-            if state.get(neighbor, 0) == 1:
-                core = stack[stack.index(neighbor):]
-                min_idx = min(range(len(core)), key=lambda i: core[i])
-                rotated = core[min_idx:] + core[:min_idx]
-                norm = tuple(rotated) + (rotated[0],)
-                if norm not in seen_cycles:
-                    seen_cycles.add(norm)
-                    cycles.append(norm)
-            elif state.get(neighbor, 0) == 0:
-                _dfs(neighbor)
-        stack.pop()
-        state[node] = 2
-
-    for node in nodes:
-        if state[node] == 0:
-            _dfs(node)
-    return cycles
-
-
 def compute_acyclic_depth(root_id: str, edges: Mapping[str, Sequence[str]]) -> int:
     memo: dict[str, int] = {}
     visiting: list[str] = []
@@ -2873,16 +2703,6 @@ def parse_immutable_ref(ref: str) -> tuple[str, str]:
 def apply_output_namespace(receipt: SubPlaybookReceipt, namespace: str) -> dict[str, Any]:
     ns = str(namespace or "").strip()
     return {ns: deepcopy(receipt.outputs)} if ns else deepcopy(receipt.outputs)
-
-
-def _runner_accepts_child_invoker(runner: Callable[..., Any]) -> bool:
-    try:
-        params = list(inspect.signature(runner).parameters.values())
-    except (TypeError, ValueError):
-        return False
-    if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
-        return True
-    return sum(1 for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)) >= 2
 
 
 class SubPlaybookCache:

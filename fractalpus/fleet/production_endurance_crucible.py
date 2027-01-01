@@ -18,7 +18,7 @@ import shutil
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -417,5 +417,5 @@ class ProductionEnduranceCrucible:
             warm_cache_hit_rate=warm_cache_hit_rate,
             cache_improved=cache_improved,
             samples=samples,
-            timestamp_utc=datetime.now(UTC).isoformat(),
+            timestamp_utc=datetime.now(timezone.utc).isoformat(),
         )

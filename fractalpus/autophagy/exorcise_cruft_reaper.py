@@ -24,7 +24,7 @@ import os
 import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -135,11 +135,11 @@ def _parse_utc_datetime(raw: str) -> datetime | None:
         text = text[:-1] + "+00:00"
     try:
         if len(text) == 10:
-            return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=UTC)
+            return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc)
         dt = datetime.fromisoformat(text)
         if dt.tzinfo is None:
-            return dt.replace(tzinfo=UTC)
-        return dt.astimezone(UTC)
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
     except ValueError:
         return None
 
@@ -213,7 +213,7 @@ def scan_cruft(
     archive_dir: Path | None = None,
 ) -> list[CruftCandidate]:
     """Scan ``repo_root`` for expired rules, superseded cruft, and stale scratch files."""
-    ref = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     archive_root = archive_dir or (repo_root / ".ops" / "exorcise_archives")
     candidates: list[CruftCandidate] = []
 
@@ -345,7 +345,7 @@ def reap_cruft(
 ) -> ReapReceipt:
     """Inspect (``apply=False``) or safely reap (``apply=True``) dead rules and stale cruft."""
     root = Path(repo_root).resolve()
-    ref = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     ref_iso = ref.isoformat()
     mode = "apply" if apply else "dry_run"
 

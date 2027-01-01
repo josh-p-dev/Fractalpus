@@ -29,6 +29,16 @@ from fractalpus.memory.scar_eviction_policy import (
     apply_scar_eviction_policy,
     is_safety_rail_entry,
 )
+from fractalpus.memory_cells.cross_repo_issue_graph import (
+    CrossRepoCycleError,
+    CrossRepoGraphReport,
+    build_cross_repo_issue_graph,
+)
+from fractalpus.memory_cells.living_memory_index import (
+    LivingMemoryDocument,
+    LivingMemoryHit,
+    LivingMemoryIndex,
+)
 
 DEFAULT_MAX_CHARS: int = 600
 RECEIPT_SCHEMA_VERSION: str = "crucible.selective_memory.v1"
@@ -255,6 +265,58 @@ def run_live_budget_crucible(
     )
 
 
+def query_living_memory_index(
+    query_text: str,
+    *,
+    index: LivingMemoryIndex | None = None,
+    living_issue_sections: Sequence[Mapping[str, Any] | str] = (),
+    top_k: int = 10,
+    issue_id: str | int | None = None,
+    role_id: str = "",
+    strict_role: bool = False,
+    epic_id: str | int | None = None,
+    owned_globs: Sequence[str] = (),
+    now_utc: datetime | float | str | None = None,
+) -> list[LivingMemoryHit]:
+    """Query a :class:`LivingMemoryIndex` for ranked living-memory hits."""
+    active_index = index
+    if active_index is None:
+        active_index = LivingMemoryIndex()
+        for idx, section in enumerate(living_issue_sections):
+            if isinstance(section, Mapping):
+                sec_id = str(section.get("issue_id") or section.get("id") or f"section-{idx}")
+                title = str(section.get("heading") or section.get("title") or sec_id)
+                body = str(section.get("body") or section.get("content") or section.get("text") or "")
+                active_index.index_issue(
+                    sec_id,
+                    title,
+                    body,
+                    roles=_extract_roles(section),
+                    epic_id=str(section.get("epic_id") or section.get("epic") or ""),
+                    owned_globs=_extract_globs(section),
+                    updated_at_utc=str(section.get("updated_at_utc") or ""),
+                    metadata={"section_index": idx},
+                )
+            else:
+                sec_title, sec_body = _render_section(section, idx)
+                active_index.index_issue(
+                    f"section-{idx}",
+                    sec_title,
+                    sec_body,
+                    metadata={"section_index": idx},
+                )
+    return active_index.query(
+        query_text,
+        top_k=top_k,
+        issue_id=issue_id,
+        role_id=role_id or None,
+        strict_role=strict_role,
+        epic_id=epic_id,
+        owned_globs=owned_globs,
+        now_utc=now_utc,
+    )
+
+
 def route_role_task_context(
     living_issue_sections: Sequence[Mapping[str, Any] | str] = (),
     scars: Sequence[Mapping[str, Any]] = (),
@@ -266,6 +328,8 @@ def route_role_task_context(
     now_utc: datetime | float | str | None = None,
     receipt_path: Path | str | None = None,
     emit_receipt: bool = False,
+    index_query: str | None = None,
+    epic_id: str = "",
 ) -> RoleTaskContextResult:
     """Filter, score, and compact living-issue sections and scars for a caller.
 
@@ -291,6 +355,23 @@ def route_role_task_context(
     # Tuple layout: (score, order_idx, kind["section"|"scar"], id, block_text)
 
     order = 0
+    index_boosts: dict[int, float] = {}
+    if index_query and living_issue_sections:
+        hits = query_living_memory_index(
+            index_query,
+            living_issue_sections=living_issue_sections,
+            top_k=len(living_issue_sections),
+            role_id=caller_role,
+            strict_role=False,
+            epic_id=epic_id or None,
+            owned_globs=caller_globs,
+            now_utc=now_utc,
+        )
+        for hit in hits:
+            sec_idx = hit.metadata.get("section_index")
+            if isinstance(sec_idx, int):
+                index_boosts[sec_idx] = hit.score
+
     for idx, section in enumerate(living_issue_sections):
         if isinstance(section, Mapping):
             allowed, score = _score_entry(
@@ -305,6 +386,7 @@ def route_role_task_context(
                 continue
         else:
             score = 0.5
+        score += index_boosts.get(idx, 0.0)
         sec_id, block = _render_section(section, idx)
         if block:
             candidates.append((score, order, "section", sec_id, block))
@@ -369,11 +451,32 @@ def route_role_task_context(
     return result
 
 
+def resolve_cross_repo_blockers(
+    issues: Sequence[Mapping[str, Any]],
+    *,
+    default_repo: str = "",
+    now_utc: datetime | None = None,
+) -> CrossRepoGraphReport:
+    """Resolve cross-repo living-issue dependencies, waves, and open blockers."""
+    return build_cross_repo_issue_graph(
+        issues,
+        default_repo=default_repo,
+        now_utc=now_utc,
+    )
+
+
 __all__ = [
     "DEFAULT_MAX_CHARS",
     "RECEIPT_SCHEMA_VERSION",
+    "CrossRepoCycleError",
+    "CrossRepoGraphReport",
+    "LivingMemoryDocument",
+    "LivingMemoryHit",
+    "LivingMemoryIndex",
     "RoleTaskContextResult",
     "build_telemetry_receipt",
+    "query_living_memory_index",
+    "resolve_cross_repo_blockers",
     "route_role_task_context",
     "run_live_budget_crucible",
 ]

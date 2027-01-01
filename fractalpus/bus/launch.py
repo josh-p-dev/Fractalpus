@@ -466,6 +466,14 @@ def _propagate_result_overlay_id(result: dict[str, Any], args: Any) -> dict[str,
         is_coordinator=level_val in ("l0", "l1", "l2"),
     )
     updated["overlay_id"] = resolved
+    if resolved:
+        if isinstance(pcp_card, dict) and not str(pcp_card.get("overlay_id") or "").strip():
+            pcp_card["overlay_id"] = resolved
+        dp = updated.get("dispatch_policy")
+        if isinstance(dp, dict):
+            dp_sel = dp.get("selection_receipt")
+            if isinstance(dp_sel, dict) and not str(dp_sel.get("overlay_id") or "").strip():
+                dp_sel["overlay_id"] = resolved
     return updated
 
 

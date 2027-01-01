@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -61,10 +61,10 @@ def _normalize_whitespace(text: str) -> str:
 
 def _ensure_utc(dt: datetime | None) -> datetime:
     if dt is None:
-        return datetime.now(UTC)
+        return datetime.now(timezone.utc)
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -338,7 +338,7 @@ class EphemeralPackRegistry:
             and success_rate >= CANONICAL_MIN_SUCCESS_RATE
         ):
             pack["tier"] = "canonical"
-            pack["promoted_utc"] = datetime.now(UTC).isoformat()
+            pack["promoted_utc"] = datetime.now(timezone.utc).isoformat()
 
         packs[pack_id] = pack
         self._save(packs)

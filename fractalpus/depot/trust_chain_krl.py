@@ -19,6 +19,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.enterprise_cells.pqc_rollover_drift_gate import (
+    PqcDriftReport,
+    PqcRolloverPolicy,
+    audit_pqc_rollover_drift,
+)
 from fractalpus.fs_atomic import atomic_write_json
 
 TRUST_CHAIN_SCHEMA_VERSION = "smartscript.v2.1.krl.v1"
@@ -33,8 +38,11 @@ __all__ = [
     "PQC_ALGORITHM_SLH_DSA",
     "TRUST_CHAIN_SCHEMA_VERSION",
     "KRLSnapshot",
+    "PqcDriftReport",
+    "PqcRolloverPolicy",
     "TrustChainCheckResult",
     "TrustChainPolicy",
+    "check_pqc_rollover_drift",
     "check_trust_chain_and_krl",
     "parse_krl_snapshot",
     "persist_krl_receipt",
@@ -54,6 +62,8 @@ class TrustChainPolicy:
     krl_trusted_keys: Mapping[str, bytes | str] | None = None
     krl_secret: bytes | str | None = None
     receipt_path: Path | None = None
+    enforce_pqc_drift_gate: bool = False
+    pqc_drift_policy: PqcRolloverPolicy | None = None
 
 
 @dataclass(frozen=True)
@@ -304,6 +314,17 @@ def _check_epoch_window(
     return True, "ok", None
 
 
+def check_pqc_rollover_drift(
+    manifest: Mapping[str, Any] | Any,
+    *,
+    now: datetime | None = None,
+    policy: PqcRolloverPolicy | None = None,
+    receipt_path: Path | str | None = None,
+) -> PqcDriftReport:
+    """Run the continuous PQC key-rollover & CBOM drift gate on a manifest/CBOM."""
+    return audit_pqc_rollover_drift(manifest, now=now, policy=policy, receipt_path=receipt_path)
+
+
 def check_trust_chain_and_krl(
     payload: Mapping[str, Any] | None = None,
     *,
@@ -315,6 +336,7 @@ def check_trust_chain_and_krl(
     key_not_before: str | None = None,
     key_not_after: str | None = None,
     krl: KRLSnapshot | Mapping[str, Any] | Path | str | bytes | None = None,
+    pqc_manifest: Mapping[str, Any] | None = None,
     policy: TrustChainPolicy | None = None,
     now: datetime | None = None,
     receipt_path: Path | str | None = None,
@@ -466,6 +488,22 @@ def check_trust_chain_and_krl(
             pqc_verified=False,
             krl_sha256=krl_sha,
         )
+
+    if effective_policy.enforce_pqc_drift_gate or pqc_manifest is not None:
+        drift_target = pqc_manifest if pqc_manifest is not None else payload
+        drift_report = audit_pqc_rollover_drift(
+            drift_target,
+            now=current,
+            policy=effective_policy.pqc_drift_policy,
+        )
+        if not drift_report.passed:
+            return _finalize(
+                ok=False,
+                reason="pqc_drift_detected",
+                errors=tuple(drift_report.drift_findings),
+                pqc_verified=pqc_verified,
+                krl_sha256=krl_sha,
+            )
 
     return _finalize(
         ok=True,

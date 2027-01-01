@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import time
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -277,7 +277,7 @@ def build_context_merkle(
         "git_head_sha": head,
         "files": ordered_files,
         "merkle_root": merkle_root,
-        "computed_utc": datetime.now(UTC).isoformat(),
+        "computed_utc": datetime.now(timezone.utc).isoformat(),
         **_depot_meta(),
     }
 

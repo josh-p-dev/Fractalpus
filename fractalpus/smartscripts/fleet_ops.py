@@ -14,21 +14,19 @@ Pure Python 3.10+ stdlib implementation providing:
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import logging
 import math
 import os
 import re
 import shutil
-import site
 import subprocess
 import sys
-import tempfile
 import time
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any
 
 from fractalpus.quorum_policy import FreshnessGate, FreshnessStatus
 from fractalpus.smartscripts.healer import (
@@ -88,52 +86,39 @@ from fractalpus.smartscripts.fleet_dispatch_cell import (
 from fractalpus.smartscripts.fleet_dispatch_cell import (
     run_fleet_script as _cell_run_fleet_script,
 )
+from fractalpus.smartscripts_cells.dag_and_fleet_helpers import (
+    _ISOLATED_PYTEST_RUNNER_CODE,
+    _PRE_PR_MAX_TIMEOUT_S,  # noqa: F401
+    _PRE_PR_MIN_TIMEOUT_S,  # noqa: F401
+    _PYTEST_PYTHONPATH_RE,  # noqa: F401
+    _PYTEST_SCAN_SKIP_DIRS,  # noqa: F401
+    _SAFE_EPHEMERAL_CACHE_DIRS,  # noqa: F401
+    _SAFE_EPHEMERAL_ROOT_FILES,  # noqa: F401
+    _WINDOWS_VALID_EXEC_EXTS,  # noqa: F401
+    _atomic_write_json,  # noqa: F401
+    _atomic_write_text,  # noqa: F401
+    _classify_worktree_dirty_entries,
+    _compute_pre_pr_timeout_s,
+    _consumer_configures_pytest_pythonpath,
+    _extract_p0_count,
+    _has_installed_pytest,
+    _has_python_tests,
+    _is_changed_test_file,
+    _is_in_consumer_venv,  # noqa: F401
+    _is_python_or_packaging_path,
+    _is_safe_ephemeral_worktree_path,  # noqa: F401
+    _is_valid_executable_file,  # noqa: F401
+    _is_within_path,  # noqa: F401
+    _norm_rel_test_path,
+    _resolve_external_pytest_bin,
+    _validate_repo_root,
+)
 
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Atomic file helpers & fail-closed repo/subprocess utilities
 # ---------------------------------------------------------------------------
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent),
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
-
-
-def _validate_repo_root(repo_root: Any) -> tuple[Path | None, dict[str, Any] | None]:
-    if not isinstance(repo_root, str) or not repo_root.strip():
-        return None, {
-            "exit_code": 1,
-            "error": "repo_root must be a non-empty string",
-        }
-    root = Path(repo_root)
-    if not root.exists() or not root.is_dir():
-        return None, {
-            "exit_code": 1,
-            "error": f"repo_root does not exist or is not a directory: {repo_root}",
-        }
-    return root, None
 
 
 def _run_cmd(
@@ -162,7 +147,7 @@ def _run_cmd(
         elif any("anti_theater_guard.py" in str(a) for a in argv):
             run_kwargs["env"] = {**os.environ, "PYTHONPATH": ""}
         existing_flags = int(run_kwargs.pop("creationflags", 0) or 0)
-        proc = subprocess.run(argv, **run_kwargs, **windows_silent_subprocess_kwargs(existing_flags))
+        proc = subprocess.run(argv, check=False, **run_kwargs, **windows_silent_subprocess_kwargs(existing_flags))
         return int(proc.returncode), proc.stdout, proc.stderr
     except FileNotFoundError as exc:
         return 127, "", f"command not found: {exc}"
@@ -1035,29 +1020,6 @@ def _fleet_seed_create_epic_tree(
     }
 
 
-def _extract_p0_count(data: Any) -> tuple[int | None, str | None]:
-    if not isinstance(data, dict):
-        return None, "audit JSON missing required 'p0_count' or 'summary.by_severity.P0' field"
-    summary = data.get("summary")
-    by_severity = summary.get("by_severity") if isinstance(summary, dict) else None
-    count = None
-    for source, key, field_name in (
-        (data, "p0_count", "p0_count"),
-        (by_severity, "P0", "summary.by_severity.P0"),
-    ):
-        if not isinstance(source, dict) or key not in source:
-            continue
-        raw = source[key]
-        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-            return None, f"invalid '{field_name}' (must be a non-negative integer)"
-        if count is not None and raw != count:
-            return None, "conflicting audit counts for 'p0_count' and 'summary.by_severity.P0'"
-        count = raw
-    if count is None:
-        return None, "audit JSON missing required 'p0_count' or 'summary.by_severity.P0' field"
-    return count, None
-
-
 def _fleet_seed_audit_board(
     *,
     repo_root: str,
@@ -1190,61 +1152,6 @@ def _fleet_retire_verify_done(
         "dry_run": bool(dry_run),
         "planned_actions": [f"verify {dp}"] if dry_run else [],
     }
-
-
-_SAFE_EPHEMERAL_ROOT_FILES: frozenset[str] = frozenset(
-    {
-        "DONE.json",
-        "deliverable.md",
-        "SHIFT_HANDOFF.md",
-        "SHIFT_HANDOFF.json",
-    }
-)
-_SAFE_EPHEMERAL_CACHE_DIRS: frozenset[str] = frozenset(
-    {
-        "__pycache__",
-        ".pytest_cache",
-        ".ruff_cache",
-        ".mypy_cache",
-    }
-)
-
-
-def _is_safe_ephemeral_worktree_path(rel_path: str) -> bool:
-    """Return True if an untracked worktree-relative path is a safe ephemeral artifact."""
-    norm = str(rel_path).strip().replace("\\", "/")
-    if norm.startswith('"') and norm.endswith('"') and len(norm) >= 2:
-        norm = norm[1:-1]
-    while norm.startswith("./"):
-        norm = norm[2:]
-    norm = norm.rstrip("/")
-    if not norm:
-        return False
-    if norm in _SAFE_EPHEMERAL_ROOT_FILES:
-        return True
-    if norm == ".ops" or norm.startswith(".ops/"):
-        return True
-    return any(part in _SAFE_EPHEMERAL_CACHE_DIRS for part in norm.split("/"))
-
-
-def _classify_worktree_dirty_entries(status_output: str) -> tuple[list[str], list[str]]:
-    """Classify ``git status --porcelain`` lines into ``(safe_ephemeral, unsafe_dirty)``."""
-    safe_ephemeral: list[str] = []
-    unsafe_dirty: list[str] = []
-    for raw_line in status_output.splitlines():
-        line = raw_line.rstrip("\r\n")
-        if not line:
-            continue
-        if len(line) < 4:
-            unsafe_dirty.append(line)
-            continue
-        status_code = line[:2]
-        rel_path = line[3:]
-        if status_code == "??" and _is_safe_ephemeral_worktree_path(rel_path):
-            safe_ephemeral.append(rel_path)
-        else:
-            unsafe_dirty.append(line)
-    return safe_ephemeral, unsafe_dirty
 
 
 def _fleet_retire_lane_and_prune(
@@ -1427,21 +1334,6 @@ _PRE_PR_INVARIANT_TESTS: tuple[str, ...] = (
 )
 
 
-def _norm_rel_test_path(path_str: str) -> str:
-    norm = str(path_str).strip().replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    return norm
-
-
-def _is_changed_test_file(rel_path: str) -> bool:
-    norm = _norm_rel_test_path(rel_path)
-    if not norm.startswith("tests/") or norm.startswith("tests/fixtures/"):
-        return False
-    name = norm.rsplit("/", 1)[-1]
-    return (name.startswith("test_") and name.endswith(".py")) or name.endswith("_test.py")
-
-
 def _resolve_pre_pr_pytest_targets(
     root: Path,
     pytest_targets: list[Any] | None,
@@ -1489,7 +1381,7 @@ def _resolve_pre_pr_pytest_targets(
                     norm_changed = _norm_rel_test_path(str(changed))
                     if _is_changed_test_file(norm_changed) and (root / norm_changed).is_file():
                         extra_targets.append(norm_changed)
-        except Exception:
+        except Exception:  # noqa: BLE001
             extra_targets = []
 
         current_test_env = os.environ.get("PYTEST_CURRENT_TEST", "")
@@ -1504,151 +1396,6 @@ def _resolve_pre_pr_pytest_targets(
             _add(target)
 
     return resolved
-
-
-_PYTEST_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
-    {
-        ".git",
-        ".hg",
-        ".svn",
-        ".ops",
-        ".venv",
-        "venv",
-        "env",
-        "node_modules",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        ".tox",
-        ".nox",
-        "build",
-        "dist",
-        "target",
-        "site-packages",
-    }
-)
-_WINDOWS_VALID_EXEC_EXTS: frozenset[str] = frozenset({".exe", ".cmd", ".bat", ".com"})
-_ISOLATED_PYTEST_RUNNER_CODE = (
-    "import pytest, sys; "
-    "repo_root = sys.argv.pop(1); "
-    "sys.path.insert(0, repo_root); "
-    "raise SystemExit(pytest.main(sys.argv[1:]))"
-)
-_PYTEST_PYTHONPATH_RE = re.compile(r"(?m)^\s*pythonpath\s*=")
-
-
-def _is_within_path(candidate: Path, parent: Path) -> bool:
-    try:
-        candidate.resolve().relative_to(parent.resolve())
-        return True
-    except (OSError, ValueError):
-        return False
-
-
-def _is_in_consumer_venv(candidate: Path, abs_root: Path) -> bool:
-    return any(_is_within_path(candidate, abs_root / v) for v in (".venv", "venv"))
-
-
-def _is_valid_executable_file(path: Path) -> bool:
-    if not path.is_file():
-        return False
-    if os.name == "nt":
-        raw_pathext = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
-        env_exts = {
-            ext.strip().lower()
-            for ext in raw_pathext.split(";")
-            if ext.strip().startswith(".")
-        }
-        allowed = (env_exts & _WINDOWS_VALID_EXEC_EXTS) or _WINDOWS_VALID_EXEC_EXTS
-        return path.suffix.lower() in allowed
-    return os.access(path, os.X_OK)
-
-
-def _has_python_tests(root: Path) -> bool:
-    """Return True if a consumer repo has discoverable Python pytest files (including nested layouts)."""
-    for _dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [
-            d for d in dirnames
-            if d not in _PYTEST_SCAN_SKIP_DIRS and not d.endswith(".egg-info")
-        ]
-        for fname in filenames:
-            if (fname.startswith("test_") and fname.endswith(".py")) or fname.endswith("_test.py"):
-                return True
-    return False
-
-
-def _has_installed_pytest(root: Path) -> bool:
-    """Return True iff the active interpreter has an isolated-safe installed ``pytest``."""
-    spec = importlib.util.find_spec("pytest")
-    if spec is None:
-        return False
-    origin = getattr(spec, "origin", None)
-    if not origin:
-        return False
-    resolved_origin = Path(origin).resolve()
-    abs_root = root.resolve()
-    if _is_within_path(resolved_origin, abs_root) and not _is_in_consumer_venv(resolved_origin, abs_root):
-        return False
-    # Under `python -I`, user site-packages and PYTHONPATH entries are excluded.
-    user_site = getattr(site, "USER_SITE", None)
-    if user_site and _is_within_path(resolved_origin, Path(user_site)):
-        return False
-    raw_pypath = os.environ.get("PYTHONPATH", "")
-    if raw_pypath:
-        site_roots: list[Path] = []
-        try:
-            site_roots.extend(Path(p) for p in site.getsitepackages() if p)
-        except (AttributeError, OSError) as exc:
-            logger.debug("site.getsitepackages() unavailable: %s", exc)
-        if not any(_is_within_path(resolved_origin, sp) for sp in site_roots):
-            pypath_dirs = [Path(p) for p in raw_pypath.split(os.pathsep) if p.strip()]
-            if any(_is_within_path(resolved_origin, pp) for pp in pypath_dirs):
-                return False
-    return True
-
-
-def _consumer_configures_pytest_pythonpath(root: Path) -> bool:
-    """Return True if the consumer repo explicitly configures pytest ``pythonpath``."""
-    for fname in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"):
-        cfg_path = root / fname
-        if not cfg_path.is_file():
-            continue
-        try:
-            text = cfg_path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        if _PYTEST_PYTHONPATH_RE.search(text):
-            return True
-    return False
-
-
-def _resolve_external_pytest_bin(root: Path) -> str | None:
-    """Locate a verified platform-native ``pytest`` executable in the repo venv or on ``PATH``."""
-    abs_root = root.resolve()
-    rel_candidates = (
-        (
-            Path("Scripts") / "pytest.exe",
-            Path("Scripts") / "pytest.cmd",
-            Path("Scripts") / "pytest.bat",
-        )
-        if os.name == "nt"
-        else (Path("bin") / "pytest",)
-    )
-    for venv_name in (".venv", "venv"):
-        for rel in rel_candidates:
-            cand = (abs_root / venv_name / rel).resolve()
-            if _is_valid_executable_file(cand):
-                return str(cand)
-    found = shutil.which("pytest")
-    if not found:
-        return None
-    resolved = Path(found).resolve()
-    if _is_within_path(resolved, abs_root) and not _is_in_consumer_venv(resolved, abs_root):
-        return None
-    if _is_valid_executable_file(resolved):
-        return str(resolved)
-    return None
 
 
 def _build_pytest_command(
@@ -1740,21 +1487,6 @@ def _detect_consumer_test_checks(
     return test_checks
 
 
-_PRE_PR_MIN_TIMEOUT_S: float = 180.0
-_PRE_PR_MAX_TIMEOUT_S: float = 600.0
-
-
-def _compute_pre_pr_timeout_s(
-    check_count: int,
-    *,
-    min_timeout_s: float = _PRE_PR_MIN_TIMEOUT_S,
-) -> float:
-    """Scale pre-PR subprocess timeout dynamically under parallel load (floor 180s)."""
-    cpu_count = max(1, os.cpu_count() or 4)
-    load_factor = max(1.0, float(max(1, check_count)) / max(1.0, cpu_count / 2.0))
-    return min(_PRE_PR_MAX_TIMEOUT_S, max(float(min_timeout_s), round(float(min_timeout_s) * load_factor, 1)))
-
-
 def _list_pre_pr_changed_files(root: Path, base_ref: str) -> list[str]:
     if not (root / ".git").exists():
         return []
@@ -1788,20 +1520,6 @@ def _resolve_blood_bin(root: Path) -> str | None:
         if cand.is_file():
             return str(cand)
     return None
-
-
-def _is_python_or_packaging_path(rel_path: str) -> bool:
-    """Return True when a changed path affects Python code, packaging, or CI workflows."""
-    norm = str(rel_path).replace("\\", "/").lstrip("./")
-    low = norm.lower()
-    base = low.rsplit("/", 1)[-1]
-    if low.endswith(".py") or low.endswith(".pyi"):
-        return True
-    if base == "pyproject.toml" or base.startswith("setup.") or base.startswith("requirements"):
-        return True
-    if low.startswith(".github/workflows/"):
-        return True
-    return False
 
 
 def _build_blood_checks(root: Path, changed_files: Sequence[str]) -> list[tuple[str, list[str], Path | None]]:
@@ -2012,9 +1730,11 @@ def _fleet_pre_pr_checks(
                 [],
                 127,
                 "",
-                "pytest_runner_unavailable: Python tests were detected in repository, "
-                "but no verified pytest executable was found in the active interpreter, "
-                ".venv/venv, or PATH.",
+                (
+                    "pytest_runner_unavailable: Python tests were detected in repository, "
+                    "but no verified pytest executable was found in the active interpreter, "
+                    ".venv/venv, or PATH."
+                ),
                 0.0,
             )
         if name.startswith("blood_") and not cmd:

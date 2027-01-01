@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.65] - 2027-01-01
+
+**Wave-8 Fleet Telemetry, SmartScripts Canary/Strangler-Fig & Multi-Seat Desktop-Pool Release** (**22/22 consecutive published green micro-releases!**) shipping **15 merged commits** since `v5.21.64`, completing **Wave-8 Epic `EN #8795` (3/3)**, **Epic `EO #8796` (3/3)**, **Epic `EP` (3/3)**, **wheel-parity fix `#8822`**, **`EL-1`/`EL-3`**, **`EQ-3`**, **`ER-2`**, and **CNSA 2.0 native self-test harness `#8805`**!
+
+### Fixed — Wheel Packaging Parity (`#8822`)
+- **Subpackage `__init__.py` Parity (`#8795`, `#8822`):** Added missing `__init__.py` markers for `fractalpus/memory_cells` and `fractalpus/telemetry_cells` so 100% of subpackages ship cleanly inside built wheels.
+
+### Added & Refactored — Fleet Telemetry (`EN`), SmartScripts Rollout/Strangler-Fig (`EO`), Desktop Pool (`EP`), Autopilot & Security (`EL`, `EQ-3`, `ER-2`)
+- **`EN` Fleet Metrics Exporter, SLO Burn-Rate Engine & Bucket-A Support Bundle (`#8797` `#8817`, `#8799` `#8818`, `#8801` `#8819`):** Pure-stdlib OTLP-JSON/NDJSON fleet metrics exporter, multi-window fleet SLO burn-rate engine, and zero-PII Bucket-A redacted diagnostic support bundle generator with SHA-384 manifest (**Epic `EN #8795` 3/3**).
+- **`EO` Canary Promotion Gate, Offline PQC Pack Lockfile Resolver & Monolith Strangler-Fig (`#8798` `#8815`, `#8800` `#8816`, `#8802` `#8823`):** Receipt-driven canary promotion and auto-rollback gate, offline SHA-384/PQC pack lockfile pinning resolver, and pure-helper extraction from `dag_executor.py` & `fleet_ops.py` (**Epic `EO #8796` 3/3**).
+- **`EP` Multi-Seat Health, Input Pacing & Replay Verifier (`#8808` `#8824`, `#8809` `#8820`, `#8810` `#8821`):** Cross-OS seat health and leak detector, hardware input latency & focus-contention profiler, and multi-seat SHA-384 session replay verifier (**Epic `EP` 3/3**).
+- **`EL`, `EQ-3`, `ER-2` & Native Self-Test (`#8793`, `#8788`, `#8834`, `#8837`, `#8805`):** Vectorless BM25+metadata hybrid living-memory index (`<25ms` top-K), Thompson-bandit specialist promotion crucible, atomic config migration guard with SHA-384 rollback, cross-OS daemon lock healer watchdog, and cross-OS binary self-test / CNSA 2.0 SHA-384 harness.
+
+## [5.21.64] - 2027-01-01
+
+**Auto-Upgrade Poisoned-ETag Cure, Air-Gap Mirror Failover & 1K-Session Chaos Release** (**21/21 consecutive published green micro-releases!**) shipping **16 merged commits** since `v5.21.63`, completing **P0 Epic `EJ #8770` (3/3)**, **Epic `EM #8774` (3/3)**, **Epic `EH #8756` (3/3)**, **Epic `EG` (3/3)**, **Epic `EI` (3/3)**, and **`EL-2`**!
+
+### Fixed — Poisoned ETag Auto-Upgrade, Python 3.10 Compatibility & Strict Store Hygiene (`EJ #8770` 3/3)
+- **`EJ-1` Auto-Upgrade Poisoned-ETag Cure (`#8772`, `#8794`):** Preferred fresh on-disk version and cleared poisoned ETag headers during auto-upgrade checks.
+- **`EJ-2` Python 3.10 `datetime.UTC` Purge & `overlay_id`/`exec_receipts` Propagation (`#8775`, `#8792`):** Replaced Python 3.11+ `datetime.UTC` imports for clean Python 3.10 support and wired `overlay_id` / verified `exec_receipts` propagation.
+- **`EJ-3` `<200` `store_gc` Defaults & `<=4096B` `squads.jsonl` Writer/Compactor (`#8778`, `#8790`):** Tightened `store_gc` defaults `<200` files and enforced strict `<=4096B` UTF-8-byte `squads.jsonl` writes/compaction (**P0 Epic `EJ #8770` 3/3**).
+
+### Added & Refactored — Air-Gap Failover, PQC Rollover Gate, 1K-Session Crucible & Strangler-Fig (`EM`, `EH`, `EG`, `EI`, `EL`)
+- **`EM` Air-Gap Mirror Failover, PQC Rollover Gate & 1K-Session Crucible (`#8777` `#8791`, `#8780` `#8789`, `#8782` `#8787`):** Air-gapped release mirror failover & offline SHA-384/SLSA verifier, continuous PQC key-rollover & CBOM drift gate, and 1,000-session concurrent chaos recovery crucible (**Epic `EM #8774` 3/3**).
+- **`EH` Strangler-Fig & AST Fast-Gate Test Selector (`#8757` `#8769`, `#8758` `#8765`, `#8759` `#8764`):** Extracted `fleet_dispatch_cell`, `ledger_rollup_cell`, `scar_pattern_cell`, and added cross-OS AST import-graph fast-gate test selector (**Epic `EH #8756` 3/3**).
+- **`EG`, `EI` & `EL-2` (`#8761`, `#8762`, `#8763`, `#8766`, `#8767`, `#8768`, `#8786`):** Pure-Blood fast-path fallback guard, living-cache preflight & auto-invalidation, cross-org federated discovery sync (PQC+KRL), multi-tenant quota & external-spend guardrails, incident timeline exporter, and bounded token-budget selective context compressor.
+
 ## [5.21.63] - 2027-01-01
 
 **P0 Finisher & 1M-DAU Zero-Intervention Certification Release** (**20/20 consecutive published green micro-releases!**) shipping **17 merged commits** since `v5.21.62`, completing **P0 Finisher Epic `EC #8718` (4/4)**, **Epic `EE #8730` (3/3)**, **Epic `ED #8726` (3/3)**, **Epic `EF` (3/3)**, and **Wave 4 (`DX`, `DY`, `DZ`, `EA`)**!

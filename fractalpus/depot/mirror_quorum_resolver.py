@@ -25,11 +25,21 @@ from fractalpus.depot.lockfile_resolver import (
     LockfileError,
     UnpinnedFetchError,
 )
+from fractalpus.enterprise_cells.airgap_mirror_failover import (
+    AirgapFailoverResult,
+    AirgapIntegrityError,
+    AirgapMirrorEndpoint,
+    AirgapMirrorTransport,
+    resolve_airgap_release_mirror,
+)
 
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SHA384_HEX_RE = re.compile(r"^[0-9a-f]{96}$")
 
 __all__ = [
+    "AirgapFailoverResult",
+    "AirgapIntegrityError",
+    "AirgapMirrorEndpoint",
     "MirrorAttempt",
     "MirrorCacheEntry",
     "MirrorEndpoint",
@@ -40,6 +50,8 @@ __all__ = [
     "compute_digest_bytes",
     "normalize_expected_digest",
     "parse_retry_after",
+    "resolve_airgap_release_mirror",
+    "resolve_with_airgap_failover",
     "resolve_with_mirror_quorum",
     "verify_digest_bytes",
 ]
@@ -392,4 +404,22 @@ def resolve_with_mirror_quorum(
 
     raise MirrorQuorumError(
         f"Unable to reach quorum ({quorum}) for {uri!r} across {len(mirrors)} mirror(s)."
+    )
+
+
+def resolve_with_airgap_failover(
+    artifact_name: str,
+    mirrors: Sequence[AirgapMirrorEndpoint],
+    *,
+    expected_sha384: str,
+    transport: AirgapMirrorTransport | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> AirgapFailoverResult:
+    """Delegate air-gapped release mirror failover with offline SHA-384/SLSA verification."""
+    return resolve_airgap_release_mirror(
+        artifact_name,
+        mirrors,
+        expected_sha384=expected_sha384,
+        transport=transport,
+        sleep_fn=sleep_fn,
     )

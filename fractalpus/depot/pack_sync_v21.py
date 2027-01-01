@@ -853,3 +853,15 @@ def sync_packs_v21(
         rejected=rejected_count,
         receipts=tuple(receipts),
     )
+
+
+def run_v090_roundtrip_crucible(
+    *,
+    receipt_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Run the SSDepot v0.9.0 end-to-end round-trip crucible bound to this module."""
+    from fractalpus.crucibles.ssdepot_v090_roundtrip_crucible import (
+        run_ssdepot_v090_roundtrip_crucible,
+    )
+
+    return run_ssdepot_v090_roundtrip_crucible(receipt_path=receipt_path)

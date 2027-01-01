@@ -278,6 +278,30 @@ class PqcKeyRing:
         self._entries[key_id] = revoked_entry
         return revoked_entry
 
+    def revoke_with_quorum(
+        self,
+        proof: Any,
+        *,
+        ledger: Any | None = None,
+        now_utc: datetime | None = None,
+    ) -> KeyRingEntry:
+        """Apply a quorum-backed :class:`RevocationQuorumProof` to this keyring."""
+        from fractalpus.security.pqc_key_revocation_quorum_verifier import (
+            PqcRevocationQuorumLedger,
+            RevocationQuorumProof,
+        )
+
+        if not isinstance(proof, RevocationQuorumProof):
+            msg = "proof must be a RevocationQuorumProof instance"
+            raise TypeError(msg)
+        target_ledger = ledger if ledger is not None else PqcRevocationQuorumLedger()
+        target_ledger.apply_revocation(self, proof, now_utc=now_utc)
+        entry = self._entries.get(proof.statement.key_id)
+        if entry is None:
+            msg = f"{ERR_KEY_UNKNOWN}: unknown key_id {proof.statement.key_id!r}"
+            raise KeyError(msg)
+        return entry
+
     def verify(
         self,
         envelope: SignatureEnvelopeV2 | dict[str, Any] | str,

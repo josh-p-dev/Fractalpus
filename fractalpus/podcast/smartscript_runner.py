@@ -401,16 +401,21 @@ def run_podcast_studio(
     )
 
     portal_receipt: dict[str, Any] = {}
+    eff_source_text = source_text
     if stages_1_to_3_active:
         from fractalpus.humanizer.longform_podcast_portal import (
+            build_recent_changes_dossier,
             produce_longform_podcast,
         )
+
+        if eff_scope.strip().lower() == "recent_changes" and not source_text.strip():
+            eff_source_text = build_recent_changes_dossier(repo_root)
 
         st_t0 = time.perf_counter()
         portal_receipt = produce_longform_podcast(
             topic=topic,
             out_dir=out,
-            source_text=source_text,
+            source_text=eff_source_text,
             repo_root=repo_root,
             min_minutes=eff_min_minutes,
             max_minutes=eff_max_minutes,
@@ -576,7 +581,7 @@ def run_podcast_studio(
             tts_providers=tts_providers,
             topic=topic,
             qa_receipt=portal_receipt.get("deliverable_qa_pre_render_receipt"),
-            source_text=source_text if source_text.strip() else None,
+            source_text=eff_source_text if eff_source_text.strip() else None,
             deterministic_qa=True,
         )
         stage_timings["stages_5_to_6_render_and_qa"] = round(time.perf_counter() - st5_t0, 3)

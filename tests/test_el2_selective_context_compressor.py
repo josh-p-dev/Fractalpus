@@ -245,7 +245,9 @@ def test_malformed_headers_and_deduplication_and_word_boundary_narrative() -> No
         assert res.text.endswith(" ...")
 
 
-def test_no_memory_cells_init_py_exists() -> None:
+def test_memory_cells_init_py_exists_for_wheel_parity() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     init_path = repo_root / "fractalpus" / "memory_cells" / "__init__.py"
-    assert not init_path.exists()
+    assert init_path.is_file(), (
+        f"Missing __init__.py at {init_path}; memory_cells requires explicit __init__.py for wheel-packaging parity"
+    )

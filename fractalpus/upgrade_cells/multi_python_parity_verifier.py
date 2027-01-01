@@ -21,6 +21,10 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.upgrade_cells.wheel_subpackage_parity_crucible import (
+    SubpackageParityReport,
+    run_wheel_subpackage_parity_crucible,
+)
 
 SCHEMA_VERSION = "fractalpus.multi_python_parity_verifier.v1"
 
@@ -33,6 +37,7 @@ VIOLATION_VERSION_DRIFT = "split_brain_version_drift"
 VIOLATION_ORIGIN_MISMATCH = "module_origin_mismatch"
 VIOLATION_ORIGIN_DRIFT = "module_origin_drift"
 VIOLATION_PROBE_ERROR = "interpreter_probe_error"
+VIOLATION_WHEEL_SUBPACKAGE_PARITY = "wheel_subpackage_parity_failed"
 
 _CANDIDATE_PYTHON_NAMES: tuple[str, ...] = (
     "python",
@@ -206,13 +211,14 @@ class MultiPythonParityReport:
     violations: list[dict[str, Any]] = field(default_factory=list)
     violation_codes: list[str] = field(default_factory=list)
     timestamp_utc: str = field(default_factory=_utc_now_iso)
+    wheel_subpackage_report: dict[str, Any] | None = None
 
     @property
     def parity_ok(self) -> bool:
         return self.ok
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": self.schema,
             "ok": self.ok,
             "parity_ok": self.parity_ok,
@@ -224,6 +230,9 @@ class MultiPythonParityReport:
             "violation_codes": list(self.violation_codes),
             "timestamp_utc": self.timestamp_utc,
         }
+        if self.wheel_subpackage_report is not None:
+            payload["wheel_subpackage_report"] = dict(self.wheel_subpackage_report)
+        return payload
 
 
 def _record_violation(
@@ -468,6 +477,8 @@ def verify_multi_python_parity(
     sys_path_entries: Sequence[Path | str] | None = None,
     expected_origin_root: Path | str | None = None,
     require_same_origin: bool = False,
+    verify_wheel_subpackages: bool = False,
+    wheel_package_root: Path | str | None = None,
     timeout: float = 30.0,
 ) -> MultiPythonParityReport:
     """Verify isolated ``-I`` import, version, and site-packages origin parity across interpreters.
@@ -617,6 +628,33 @@ def verify_multi_python_parity(
                     details={"observed_origins": distinct_origins},
                 )
 
+    wheel_report_dict: dict[str, Any] | None = None
+    if verify_wheel_subpackages or wheel_package_root is not None:
+        subpkg_report: SubpackageParityReport = run_wheel_subpackage_parity_crucible(
+            package_root=wheel_package_root,
+            package_name=package_name,
+            verify_isolated_imports=True,
+            python_executable=executables[0] if executables else None,
+            timeout=timeout,
+        )
+        wheel_report_dict = subpkg_report.to_dict()
+        if not subpkg_report.parity_ok:
+            _record_violation(
+                None,
+                violations,
+                code_set,
+                VIOLATION_WHEEL_SUBPACKAGE_PARITY,
+                (
+                    f"Wheel subpackage parity crucible failed for {package_name}: "
+                    f"missing_init={len(subpkg_report.missing_init_paths)}, "
+                    f"failed_imports={len(subpkg_report.failed_imports)}"
+                ),
+                details={
+                    "missing_init_paths": list(subpkg_report.missing_init_paths),
+                    "failed_imports": list(subpkg_report.failed_imports),
+                },
+            )
+
     all_ok = len(violations) == 0 and all(probe.ok for probe in probes)
     return MultiPythonParityReport(
         schema=SCHEMA_VERSION,
@@ -628,6 +666,7 @@ def verify_multi_python_parity(
         violations=violations,
         violation_codes=sorted(code_set),
         timestamp_utc=timestamp,
+        wheel_subpackage_report=wheel_report_dict,
     )
 
 
@@ -642,8 +681,11 @@ __all__ = [
     "VIOLATION_PROBE_ERROR",
     "VIOLATION_VERSION_DRIFT",
     "VIOLATION_VERSION_MISMATCH",
+    "VIOLATION_WHEEL_SUBPACKAGE_PARITY",
     "MultiPythonParityReport",
     "PythonInterpreterProbe",
+    "SubpackageParityReport",
     "discover_python_interpreters",
+    "run_wheel_subpackage_parity_crucible",
     "verify_multi_python_parity",
 ]

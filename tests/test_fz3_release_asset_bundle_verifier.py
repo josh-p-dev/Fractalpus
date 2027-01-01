@@ -176,7 +176,7 @@ def test_coherent_multi_asset_release_bundle_passes(
     assert set(receipt.verified_assets) == {WHEEL_NAME, SDIST_NAME}
     assert receipt.sbom_spec_version == "1.5"
     assert receipt.bundle_digest_sha384 is not None
-    assert len(receipt.bundle_digest_sha384) == 96
+    assert bytes.fromhex(receipt.bundle_digest_sha384)
     assert receipt.bundle_digest_sha384 == compute_bundle_digest_sha384(
         manifest_bytes, sbom_bytes
     )

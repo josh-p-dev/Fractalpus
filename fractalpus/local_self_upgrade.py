@@ -2612,10 +2612,15 @@ def _sync_tree_in_place(src_dir: Path, dst_dir: Path) -> None:
         except OSError:
             pass
 
-    for dirpath, dirnames, filenames in os.walk(dst_dir, topdown=False, followlinks=False):
+    stale_dirs: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(dst_dir, topdown=True, followlinks=False):
         rel_dir = Path(dirpath).relative_to(dst_dir)
-        if rel_dir != Path(".") and rel_dir.parts[0] in excluded_dirs:
-            continue
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in excluded_dirs
+            and not (rel_dir.parts == (".ops",) and d == "worktrees")
+        ]
         for fname in filenames:
             file_rel = rel_dir / fname if rel_dir != Path(".") else Path(fname)
             if file_rel not in src_files:
@@ -2625,20 +2630,21 @@ def _sync_tree_in_place(src_dir: Path, dst_dir: Path) -> None:
                     pass
         for dname in dirnames:
             sub_rel = rel_dir / dname if rel_dir != Path(".") else Path(dname)
-            if sub_rel.parts and sub_rel.parts[0] in excluded_dirs:
-                continue
             if sub_rel not in src_dirs:
-                sub_path = dst_dir / sub_rel
-                if is_link(sub_path):
-                    try:
-                        sub_path.unlink()
-                    except OSError:
-                        pass
-                else:
-                    try:
-                        sub_path.rmdir()
-                    except OSError:
-                        pass
+                stale_dirs.append(sub_rel)
+
+    for sub_rel in sorted(stale_dirs, key=lambda p: len(p.parts), reverse=True):
+        sub_path = dst_dir / sub_rel
+        if is_link(sub_path):
+            try:
+                sub_path.unlink()
+            except OSError:
+                pass
+        else:
+            try:
+                sub_path.rmdir()
+            except OSError:
+                pass
 
 
 def _snapshot_dir_to_backup(live: Path, backup: Path) -> None:

@@ -67,6 +67,32 @@ from fractalpus.autopilot.supervisor_reconciler import (
     safe_exact_pid_kill,
     validate_exact_numeric_pid,
 )
+from fractalpus.autopilot.supervisor_restart_cell import (
+    RestartBackoffPolicy,
+    RestartBackoffState,
+    cleanup_orphan_pids,
+    cleanup_stale_pid_lock,
+    compute_restart_backoff_seconds,
+    exact_pid_kill,
+    is_pid_alive_cross_os,
+    probe_daemon_health,
+    read_pid_lock_file,
+)
+from fractalpus.autopilot.supervisor_restart_cell import (
+    is_autopilot_process as _is_autopilot_process_impl,
+)
+from fractalpus.autopilot.supervisor_restart_cell import (
+    parse_valid_pid as _parse_valid_pid,
+)
+from fractalpus.autopilot.supervisor_restart_cell import (
+    require_finite_float as _require_finite_float,
+)
+from fractalpus.autopilot.supervisor_restart_cell import (
+    terminate_pid as _terminate_pid_impl,
+)
+from fractalpus.autopilot.supervisor_restart_cell import (
+    terminate_process_tree as _terminate_process_tree_impl,
+)
 from fractalpus.autopilot.tick_organ_wiring import run_autopilot_tick_wiring
 from fractalpus.autopilot.ticks import run_autopilot_ticks
 from fractalpus.autopilot.ticks.speculative_tick import run_speculative_tick
@@ -491,81 +517,12 @@ def current_cancel_event() -> threading.Event | None:
     return None
 
 
-_MAX_VALID_PID: int = 0x7FFFFFFF
-
-
-def _parse_valid_pid(value: Any) -> int | None:
-    """Return a strictly positive 32-bit OS PID or ``None`` if invalid/corrupt."""
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, int):
-        pid = value
-    elif isinstance(value, str):
-        text = value.strip()
-        if not text or not text.isascii() or not text.isdigit():
-            return None
-        pid = int(text)
-    else:
-        return None
-    if pid <= 0 or pid > _MAX_VALID_PID:
-        return None
-    return pid
-
-
-def _require_finite_float(name: str, value: Any, *, min_value: float = 0.0) -> float:
-    """Validate that ``value`` is a finite real number and clamp to ``min_value``."""
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be a finite number, got {value!r}")  # noqa: TRY004
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
-    if not math.isfinite(parsed):
-        raise ValueError(f"{name} must be a finite number, got {value!r}")
-    return max(min_value, parsed)
-
-
 def _terminate_process_tree(proc: Any) -> bool:
     """Force-terminate a child subprocess (and its process tree on Windows) and reap it."""
-    if proc is None:
-        return False
-    poll_fn = getattr(proc, "poll", None)
-    if callable(poll_fn) and poll_fn() is not None:
-        return False
-    pid = _parse_valid_pid(getattr(proc, "pid", None))
-    try:
-        if os.name == "nt" and pid is not None:
-            try:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5.0,
-                    check=False,
-                    **windows_silent_subprocess_kwargs(),
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                logging.getLogger(__name__).debug("taskkill failed for PID %s: %s", pid, exc)
-        elif os.name != "nt" and pid is not None:
-            try:
-                pgid = os.getpgid(pid)
-                if pgid != os.getpgrp():
-                    os.killpg(pgid, signal.SIGTERM)
-                    time.sleep(0.1)
-                    if callable(poll_fn) and poll_fn() is None:
-                        os.killpg(pgid, signal.SIGKILL)
-            except OSError as exc:
-                logging.getLogger(__name__).debug("killpg failed for PID %s: %s", pid, exc)
-        if callable(poll_fn) and poll_fn() is None:
-            kill_fn = getattr(proc, "kill", None)
-            if callable(kill_fn):
-                kill_fn()
-        wait_fn = getattr(proc, "wait", None)
-        if callable(wait_fn):
-            wait_fn(timeout=3.0)
-        return True
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return False
+    return _terminate_process_tree_impl(
+        proc,
+        subprocess_kwargs_fn=windows_silent_subprocess_kwargs,
+    )
 
 def _win32_job_independent(proc: subprocess.Popen[Any]) -> bool | None:
     """Check for membership in *any* job, including an enclosing job. None means unknown."""
@@ -673,21 +630,12 @@ def _resolve_default_shifts_dir(repo_dir: Path | str) -> Path:
 
 
 def _is_autopilot_process(pid: int) -> bool | None:
-    """Verify whether ``pid`` belongs to a Fractalpus autopilot process (PID reuse guard).
-
-    Returns ``True`` if cmdline matches, ``False`` if cmdline is readable and clearly
-    belongs to an unrelated process, or ``None`` if process inspection is unavailable.
-    """
-    valid_pid = _parse_valid_pid(pid)
-    if valid_pid is None:
-        return None
-    identity = get_process_identity(valid_pid)
-    if identity is None:
-        return None
-    cmdline = identity.cmdline_str.lower()
-    if not cmdline.strip():
-        return None
-    return all(marker in cmdline for marker in DEFAULT_AUTOPILOT_MARKERS)
+    """Verify whether ``pid`` belongs to a Fractalpus autopilot process (PID reuse guard)."""
+    return _is_autopilot_process_impl(
+        pid,
+        identity_fn=get_process_identity,
+        expected_markers=DEFAULT_AUTOPILOT_MARKERS,
+    )
 
 
 def _terminate_pid(
@@ -698,45 +646,14 @@ def _terminate_pid(
     identity_fn: Callable[[int], ProcessIdentity | None] | None = None,
 ) -> bool:
     """Best-effort graceful termination of another process with PID reuse guard."""
-    valid_pid = _parse_valid_pid(pid)
-    if valid_pid is None or valid_pid == os.getpid():
-        return False
-    pid = valid_pid
-    if lock_data is not None or expected_repo_dir is not None:
-        ok, reason = verify_process_ownership(
-            pid,
-            lock_data,
-            expected_repo_dir=expected_repo_dir,
-            identity_fn=identity_fn or get_process_identity,
-        )
-        if not ok:
-            logging.getLogger(__name__).warning(
-                "Refusing to terminate PID %d: %s (PID ownership guard)",
-                pid,
-                reason,
-            )
-            return False
-    elif _is_autopilot_process(pid) is False:
-        logging.getLogger(__name__).warning(
-            "Refusing to terminate PID %d: process cmdline does not match fractalpus autopilot (PID reuse guard)",
-            pid,
-        )
-        return False
-    if psutil is not None:
-        try:
-            proc = psutil.Process(pid)
-            proc.terminate()
-            return True
-        except (OSError, ValueError, getattr(psutil, "Error", OSError)) as exc:
-            logging.getLogger(__name__).debug("psutil terminate failed for PID %s: %s", pid, exc)
-    if os.name == "nt":
-        return False
-    try:
-        sig = getattr(signal, "SIGTERM", signal.SIGINT)
-        os.kill(pid, sig)
-        return True
-    except OSError:
-        return False
+    return _terminate_pid_impl(
+        pid,
+        lock_data=lock_data,
+        expected_repo_dir=expected_repo_dir,
+        identity_fn=identity_fn or get_process_identity,
+        verify_ownership_fn=verify_process_ownership,
+        psutil_module=psutil,
+    )
 
 
 @dataclass
@@ -3946,11 +3863,20 @@ __all__ = [
     "DaemonTickResult",
     "DesiredDaemonSpec",
     "PIDLockInfo",
+    "RestartBackoffPolicy",
+    "RestartBackoffState",
     "SubsystemReceipt",
     "SupervisorReconciler",
+    "cleanup_orphan_pids",
+    "cleanup_stale_pid_lock",
+    "compute_restart_backoff_seconds",
     "discover_autopilot_subsystems",
+    "exact_pid_kill",
     "install_daemon_silent_subprocess_guard",
     "is_pid_alive",
+    "is_pid_alive_cross_os",
+    "probe_daemon_health",
+    "read_pid_lock_file",
     "resolve_preset_subsystems",
     "safe_exact_pid_kill",
     "uninstall_daemon_silent_subprocess_guard",

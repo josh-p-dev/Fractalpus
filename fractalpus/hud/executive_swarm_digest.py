@@ -28,6 +28,11 @@ from fractalpus.hud.fleet_sla_aggregator import (
 )
 from fractalpus.hud.swarm_timeline_exporter import export_swarm_timeline
 from fractalpus.humanizer.mission_control_narrator import redact_mission_text
+from fractalpus.telemetry_cells.otlp_fleet_exporter import (
+    build_otlp_resource_metrics,
+    digest_to_otlp_metrics,
+    export_otlp_ndjson,
+)
 
 __all__ = [
     "ExecutiveSwarmDigestV1",
@@ -411,6 +416,7 @@ def export_executive_swarm_digest(
     timeline_html_path: Path | str | None = None,
     timeline_events: Sequence[Any] = (),
     fleet_sla_json_path: Path | str | None = None,
+    otlp_ndjson_path: Path | str | None = None,
 ) -> dict[str, str]:
     """Atomically export an ``ExecutiveSwarmDigestV1`` to JSON and/or Markdown."""
     written: dict[str, str] = {}
@@ -437,4 +443,10 @@ def export_executive_swarm_digest(
         target = Path(fleet_sla_json_path)
         atomic_write_json(target, digest.fleet_sla.to_dict())
         written["fleet_sla_json"] = str(target)
+    if otlp_ndjson_path is not None:
+        target = Path(otlp_ndjson_path)
+        metrics = digest_to_otlp_metrics(digest)
+        payload = build_otlp_resource_metrics(metrics)
+        export_otlp_ndjson(payload, target)
+        written["otlp_ndjson"] = str(target)
     return written

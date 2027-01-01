@@ -15,6 +15,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from fractalpus.epistemic_calibration.abstention_policy import (
+    AbstentionPolicyReceiptV1,
+    CalibratedAbstentionPolicy,
+    CalibrationSummary,
+    summarize_calibration,
+)
 from fractalpus.epistemic_calibration.verifier_brier_engine import (
     OnlineVerifierBrierTracker,
     VerifierBrierDriftSnapshot,
@@ -712,6 +718,66 @@ class CorrelatedConformalQuorumFusion:
             calibration_n=calibration_n,
             stratum_calibration_n=stratum_calibration_n,
         )
+
+    def fuse_with_abstention(
+        self,
+        observations: Sequence[VerifierObservation],
+        *,
+        abstention_policy: CalibratedAbstentionPolicy | None = None,
+        stratum: str | None = None,
+        alpha: float | None = None,
+        brier_weights: Mapping[str, float] | None = None,
+        drift_detected: bool = False,
+    ) -> tuple[QuorumFusionReceiptV1, AbstentionPolicyReceiptV1]:
+        """Fuse verifier observations and evaluate a calibrated abstention policy receipt."""
+        if not isinstance(drift_detected, bool):
+            raise ValueError(f"drift_detected must be a bool, got {type(drift_detected).__name__}")
+        policy = (
+            abstention_policy
+            if abstention_policy is not None
+            else CalibratedAbstentionPolicy()
+        )
+        if not isinstance(policy, CalibratedAbstentionPolicy):
+            raise ValueError(
+                f"abstention_policy must be CalibratedAbstentionPolicy or None, "
+                f"got {type(policy).__name__}"
+            )
+        receipt = self.fuse(
+            observations,
+            stratum=stratum,
+            alpha=alpha,
+            brier_weights=brier_weights,
+        )
+        stratum_samples = [s for s in self._calibration_samples if s.stratum == receipt.stratum]
+        active_pool = (
+            stratum_samples
+            if len(stratum_samples) >= self.min_stratum_samples
+            else self._calibration_samples
+        )
+        if active_pool:
+            probs = [self._fuse_sample(sample, receipt.raw_weights) for sample in active_pool]
+            outcomes = [sample.outcome for sample in active_pool]
+            summary = summarize_calibration(
+                probs,
+                outcomes,
+                num_bins=policy.config.num_ece_bins,
+                drift_detected=drift_detected,
+            )
+        else:
+            summary = CalibrationSummary(
+                brier_score=1.0,
+                ece=1.0,
+                sample_count=0,
+                num_bins=policy.config.num_ece_bins,
+                drift_detected=drift_detected,
+            )
+        abstention_receipt = policy.evaluate(
+            receipt.fused_probability,
+            receipt.conformal_set,
+            calibration_summary=summary,
+            drift_detected=drift_detected,
+        )
+        return receipt, abstention_receipt
 
 
 def run_canonical_clone_invariance_check() -> dict[str, Any]:

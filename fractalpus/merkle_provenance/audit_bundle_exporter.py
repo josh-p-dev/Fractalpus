@@ -14,8 +14,9 @@ All exported records are validated fail-closed via ``validate_provenance_payload
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -441,3 +442,166 @@ def export_compliance_bundle(
         out.write_bytes(canonical_json_bytes(bundle) + b"\n")
 
     return bundle
+
+
+@dataclass(frozen=True)
+class ComplianceBundleVerificationResult:
+    """Offline verification result for a JSON-LD CNSA 2.0 compliance audit bundle."""
+
+    valid: bool
+    root_matched: bool
+    pii_clean: bool
+    reason: str
+    details: dict[str, Any] = field(default_factory=dict)
+    schema_version: str | None = None
+    digest_alg: str | None = None
+    merkle_root: str | None = None
+    recomputed_merkle_root: str | None = None
+    event_count: int = 0
+
+
+def verify_compliance_audit_bundle(
+    bundle_path: Path | str | Mapping[str, Any],
+) -> ComplianceBundleVerificationResult:
+    """Verify a JSON-LD CNSA 2.0 compliance audit bundle completely offline.
+
+    Accepts a JSON/JSON-LD file path or an in-memory mapping. Fails closed on
+    missing/corrupt input, schema/type mismatches, privacy-rail violations,
+    non-monotonic timestamps, weak digest algorithms, and Merkle root or
+    inclusion-proof tampering. Never mutates the input bundle or file.
+    """
+    if isinstance(bundle_path, (Path, str)):
+        path = Path(bundle_path)
+        if not path.is_file():
+            return ComplianceBundleVerificationResult(
+                valid=False,
+                root_matched=False,
+                pii_clean=False,
+                reason=f"compliance bundle file not found: {path.name}",
+            )
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            return ComplianceBundleVerificationResult(
+                valid=False,
+                root_matched=False,
+                pii_clean=False,
+                reason=f"corrupt compliance bundle JSON: {exc}",
+            )
+        if not isinstance(loaded, Mapping):
+            return ComplianceBundleVerificationResult(
+                valid=False,
+                root_matched=False,
+                pii_clean=False,
+                reason="compliance bundle JSON must be an object",
+            )
+        bundle: Mapping[str, Any] = loaded
+    elif isinstance(bundle_path, Mapping):
+        bundle = bundle_path
+    else:
+        return ComplianceBundleVerificationResult(
+            valid=False,
+            root_matched=False,
+            pii_clean=False,
+            reason=f"expected mapping or path, got {type(bundle_path).__name__}",
+        )
+
+    actual_version = bundle.get("schema_version")
+    if actual_version != COMPLIANCE_BUNDLE_SCHEMA_VERSION:
+        return ComplianceBundleVerificationResult(
+            valid=False,
+            root_matched=False,
+            pii_clean=True,
+            reason="schema_version_mismatch",
+            details={
+                "expected": COMPLIANCE_BUNDLE_SCHEMA_VERSION,
+                "actual": actual_version,
+            },
+            schema_version=str(actual_version) if actual_version is not None else None,
+        )
+
+    actual_type = bundle.get("@type")
+    if actual_type != COMPLIANCE_BUNDLE_TYPE:
+        return ComplianceBundleVerificationResult(
+            valid=False,
+            root_matched=False,
+            pii_clean=True,
+            reason="bundle_type_mismatch",
+            details={
+                "expected": COMPLIANCE_BUNDLE_TYPE,
+                "actual": actual_type,
+            },
+            schema_version=COMPLIANCE_BUNDLE_SCHEMA_VERSION,
+        )
+
+    from fractalpus.merkle_provenance.verifier import verify_compliance_bundle
+
+    res = verify_compliance_bundle(bundle)
+    details = dict(res.details)
+    events = bundle.get("events")
+    event_count = len(events) if isinstance(events, list) else 0
+    raw_alg = bundle.get("digest_alg")
+    digest_alg = str(raw_alg) if raw_alg is not None else None
+    raw_root = bundle.get("merkle_root")
+    merkle_root = str(raw_root) if raw_root is not None else None
+
+    if res.valid:
+        recomputed_root = details.get("merkle_root")
+        return ComplianceBundleVerificationResult(
+            valid=True,
+            root_matched=True,
+            pii_clean=True,
+            reason="ok",
+            details=details,
+            schema_version=COMPLIANCE_BUNDLE_SCHEMA_VERSION,
+            digest_alg=str(details.get("digest_alg", digest_alg)),
+            merkle_root=merkle_root,
+            recomputed_merkle_root=(
+                str(recomputed_root) if recomputed_root is not None else None
+            ),
+            event_count=int(details.get("event_count", event_count)),
+        )
+
+    if res.reason == "privacy_rail_violation":
+        return ComplianceBundleVerificationResult(
+            valid=False,
+            root_matched=False,
+            pii_clean=False,
+            reason="privacy_rail_violation",
+            details=details,
+            schema_version=COMPLIANCE_BUNDLE_SCHEMA_VERSION,
+            digest_alg=digest_alg,
+            merkle_root=merkle_root,
+            event_count=event_count,
+        )
+
+    if res.reason == "merkle_root_mismatch" or res.reason.startswith(
+        "inclusion_proof_invalid"
+    ):
+        computed_root = details.get("computed_root")
+        return ComplianceBundleVerificationResult(
+            valid=False,
+            root_matched=False,
+            pii_clean=True,
+            reason=res.reason,
+            details=details,
+            schema_version=COMPLIANCE_BUNDLE_SCHEMA_VERSION,
+            digest_alg=digest_alg,
+            merkle_root=merkle_root,
+            recomputed_merkle_root=(
+                str(computed_root) if computed_root is not None else None
+            ),
+            event_count=event_count,
+        )
+
+    return ComplianceBundleVerificationResult(
+        valid=False,
+        root_matched=False,
+        pii_clean=True,
+        reason=res.reason,
+        details=details,
+        schema_version=COMPLIANCE_BUNDLE_SCHEMA_VERSION,
+        digest_alg=digest_alg,
+        merkle_root=merkle_root,
+        event_count=event_count,
+    )

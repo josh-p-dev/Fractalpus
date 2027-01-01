@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime
 from pathlib import Path
 
@@ -74,16 +75,18 @@ def test_real_sha384_sha512_digest_agility() -> None:
     probe = b"gh2-9112-cnsa2-digest-probe"
     e384 = evaluate_algorithm_policy("SHA-384", probe_payload=probe)
     e512 = evaluate_algorithm_policy("SHA-512", probe_payload=probe)
+    expected_384 = hashlib.sha384(probe).hexdigest()
+    expected_512 = hashlib.sha512(probe).hexdigest()
 
     assert e384.digest_verified is True
     assert e384.digest_alg == "sha384"
+    assert e384.digest_hex == expected_384
     assert e384.digest_hex == cnsa2_digest.hash_bytes(probe, alg="sha384")
-    assert len(e384.digest_hex) == 96
 
     assert e512.digest_verified is True
     assert e512.digest_alg == "sha512"
+    assert e512.digest_hex == expected_512
     assert e512.digest_hex == cnsa2_digest.hash_bytes(probe, alg="sha512")
-    assert len(e512.digest_hex) == 128
 
 
 def test_cnsa2_digest_lazy_helper() -> None:

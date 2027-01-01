@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import Any
 import urllib.error
 import urllib.request
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -504,7 +504,7 @@ def investigate_and_humanize(
     )
 
 
-from fractalpus.humanizer.communication_profile import (  # noqa: E402
+from fractalpus.humanizer.communication_profile import (
     CommunicationProfile,
     extract_locked_receipts,
     humanize_done_or_handoff,
@@ -512,6 +512,42 @@ from fractalpus.humanizer.communication_profile import (  # noqa: E402
     load_communication_profile,
     verify_locked_receipts,
 )
+from fractalpus.humanizer.mission_control_narrator import MissionControlNarrationV1
+from fractalpus.humanizer.mission_control_narrator import (
+    narrate_mission_control as _narrate_mission_control,
+)
+from fractalpus.humanizer.mission_control_narrator import (
+    redact_mission_text as _redact_mission_text,
+)
+
+
+def narrate_mission_control(
+    snapshot: Mapping[str, Any] | None = None,
+    *,
+    merge_trains: Sequence[Mapping[str, Any]] | None = None,
+    active_epics: Sequence[Mapping[str, Any]] | None = None,
+    blockers: Sequence[Mapping[str, Any] | str] | None = None,
+    title: str = "Mission Control",
+    known_usernames: Sequence[str] = (),
+) -> MissionControlNarrationV1:
+    """Narrate multi-train PR merges, active epics, and blockers in plain English."""
+    return _narrate_mission_control(
+        snapshot,
+        merge_trains=merge_trains,
+        active_epics=active_epics,
+        blockers=blockers,
+        title=title,
+        known_usernames=known_usernames,
+    )
+
+
+def redact_mission_text(
+    value: Any,
+    *,
+    known_usernames: Sequence[str] = (),
+) -> tuple[str, dict[str, int]]:
+    """Redact secrets, host paths, emails, usernames, and raw UUIDs/CIDs."""
+    return _redact_mission_text(value, known_usernames=known_usernames)
 
 
 def project_context_for_consumer(
@@ -528,8 +564,9 @@ def project_context_for_consumer(
 
 
 __all__ = [
-    "CommunicationProfile",
     "METAPHOR_PACKS",
+    "CommunicationProfile",
+    "MissionControlNarrationV1",
     "build_dialogue",
     "discover_native_binary",
     "extract_locked_receipts",
@@ -538,7 +575,9 @@ __all__ = [
     "humanize_with_profile",
     "investigate_and_humanize",
     "load_communication_profile",
+    "narrate_mission_control",
     "project_context_for_consumer",
+    "redact_mission_text",
     "score_text",
     "translate_text",
     "verify_locked_receipts",

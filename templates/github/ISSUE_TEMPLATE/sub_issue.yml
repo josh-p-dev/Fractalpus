@@ -1,0 +1,68 @@
+name: Living Sub-Issue
+description: Scoped sub-issue linked to a parent epic with disjoint owned globs and verification commands.
+title: "[SUB] "
+labels:
+  - status:backlog
+body:
+  - type: input
+    id: parent_epic
+    attributes:
+      label: Parent Epic
+      description: Reference the parent epic issue number (e.g. `#123`).
+      placeholder: "#123"
+    validations:
+      required: true
+  - type: textarea
+    id: user_story_and_why
+    attributes:
+      label: User Story & Why
+      description: Concise description of the scoped capability and why it is needed.
+      placeholder: As a <role>, I want <change>, so that <outcome>.
+    validations:
+      required: true
+  - type: textarea
+    id: grounded_evidence
+    attributes:
+      label: Grounded Evidence
+      description: Exact `file:line` references, prior art, or failing command output grounding this task.
+      placeholder: |
+        - `path/to/file.py:10` — current contract or defect.
+    validations:
+      required: true
+  - type: textarea
+    id: owned_globs
+    attributes:
+      label: Strictly Disjoint Owned Globs
+      description: List every file or glob this sub-issue is authorized to modify (zero overlap with sibling sub-issues).
+      placeholder: |
+        - `path/to/module.py`
+        - `tests/test_module.py`
+    validations:
+      required: true
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Invariants
+      description: Hard safety, compatibility, privacy, or performance invariants that must hold.
+      placeholder: |
+        - Zero secrets or machine-local paths.
+    validations:
+      required: true
+  - type: textarea
+    id: behavioral_acceptance
+    attributes:
+      label: Behavioral Acceptance & Verification Commands
+      description: Concrete acceptance criteria and exact commands to verify them.
+      placeholder: |
+        - [ ] `pytest -q tests/test_module.py`
+        - [ ] `ruff check path/to/module.py tests/test_module.py`
+    validations:
+      required: true
+  - type: textarea
+    id: decision_notes
+    attributes:
+      label: Decision Notes
+      description: Record scoped design trade-offs or links to decision records.
+      placeholder: Optional notes or `#<decision-issue>` references.
+    validations:
+      required: false

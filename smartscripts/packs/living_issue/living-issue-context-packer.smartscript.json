@@ -1,0 +1,62 @@
+{
+  "schema_version": "smartscript.v2.1",
+  "id": "living-issue-context-packer",
+  "plan_id": "living-issue-context-packer",
+  "extends": "depot://bases/3gear-core",
+  "effect_row": [
+    "read_only"
+  ],
+  "metadata": {
+    "category": "living_issue",
+    "extends": "depot://bases/3gear-core",
+    "description": "Bundled offline fallback pack for compacting Living GitHub Issue state, owned globs, and decision records into a deterministic context packet.",
+    "provenance": "s0_deterministic",
+    "offline_fallback": true,
+    "unkeyed_status": "UNVERIFIED_OFFLINE",
+    "no_artificial_caps": true
+  },
+  "nodes": [
+    {
+      "id": "s0_extract_issue_packet",
+      "kind": "det",
+      "depends_on": [],
+      "spec": {
+        "effect_class": "pure",
+        "idempotent": true,
+        "provenance": "s0_deterministic",
+        "description": "Extract structured issue metadata, parent epic link, owned globs, invariants, and latest decision log entries deterministically."
+      }
+    },
+    {
+      "id": "s1_jev_salience_rank",
+      "kind": "jev_s1",
+      "depends_on": [
+        "s0_extract_issue_packet"
+      ],
+      "spec": {
+        "wire_type": "noul",
+        "fallback_kind": "det",
+        "offline_status": "UNVERIFIED_OFFLINE",
+        "description": "Optional hosted Jev System-1 relevance ranking for decision log entries and citations. Reports UNVERIFIED_OFFLINE when unkeyed.",
+        "questions": [
+          "is_decision_still_active",
+          "is_evidence_still_relevant",
+          "has_missing_parent_link"
+        ]
+      }
+    },
+    {
+      "id": "s2_pack_context_bundle",
+      "kind": "embedded_s2",
+      "depends_on": [
+        "s1_jev_salience_rank"
+      ],
+      "spec": {
+        "fallback_kind": "det",
+        "output_schema": "json_object",
+        "provenance": "s0_deterministic",
+        "description": "Emit a concise, read-only JSON context packet grounded in S0 deterministic facts with explicit offline provenance when unkeyed."
+      }
+    }
+  ]
+}

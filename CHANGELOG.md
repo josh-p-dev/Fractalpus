@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.62] - 2027-01-01
+
+**P0 10/10 Live-Green Knockout Release** (**19/19 consecutive published green micro-releases**) shipping **9 merged commits** since `v5.21.61`, completing **P0 Knockout Epic `EB #8707` (3/3)** plus **`DX-1/2`** (PQC capsules & SHA-384), **`DZ-3`**, **`EA-2`**, and **`DY-1/2`**.
+
+### Fixed — All 5 Remaining Live-Audit Failures (`EB #8707` 3/3)
+- **`EB-1` 37-Asset Wheel SHA-256, Dual-Sync State & `hands capture` Exit 0 (`#8708`, `#8711`):** Verified 37-asset wheel SHA-256 manifests (fixing `wheel_sha256_unverified`), dual-synced auto-upgrade state, and exited `0` on successful `hands capture`.
+- **`EB-2` Live `overlay_id` & Verified Receipts (`#8709`, `#8712`):** Propagated live `overlay_id` and stamped `exit_code`-verified receipts across `capability_ledger.jsonl` and `exec_receipts.jsonl`.
+- **`EB-3` Autopilot Timeouts, `squads.jsonl <=4KB` & `<200` SmartScripts GC (`#8710`, `#8713`):** Cured watchdog/hub timeouts, compacted `squads.jsonl` rows `<=4KB`, and tightened SmartScripts GC `<200` files (**P0 Epic `EB #8707` 3/3**).
+
+### Added & Refactored — PQC Capsules, Snapshot Cache, Strangler-Fig & Crucibles (`DX`, `DZ`, `EA`, `DY`)
+- **`DX-1` & `DX-2` PQC Migration (`#8682` `#8704`, `#8685` `#8700`):** Migrated `proof_carrying_capsules` to SLH-DSA + SHA-384, `tablets_federated` signing to PQC quorum, and `organ_probes` SHA-1 -> SHA-384.
+- **`DZ-3`, `EA-2`, `DY-1/2` (`#8702`, `#8701`, `#8705`, `#8706`):** Added role-evolution <-> Depot selective-context round-trip crucible, event-driven Mission Control snapshot cache, `supervisor_restart_cell`, and `cross_os_shim_cell` extractions.
+
 ## [5.21.61] - 2027-01-01
 
 **Dynamic Blood Crate Parity, Offline Compliance Verifier & 10/10 Live-Green Release** (**18/18 consecutive published green micro-releases** — ships all 37 commits from `v5.21.60` plus **`#8697`** dynamic Blood crate-count derivation and **`#8696`** offline tamper-evident compliance bundle verifier!).

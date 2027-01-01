@@ -17,7 +17,10 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+from fractalpus.world_fabric.tile_diff_roi_auditor import TileDiffRoiAuditor
 
 _REQUIRED_FIELDS = ("tile_id", "x", "y", "width", "height", "digest", "surface_id", "frame_epoch")
 
@@ -158,6 +161,7 @@ class DirtyRegionHashCache:
         max_bytes: int | None = None,
         ttl_s: float | None = None,
         clock: Callable[[], float] | None = None,
+        roi_auditor: TileDiffRoiAuditor | None = None,
     ) -> None:
         if max_bytes is not None and (
             isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0
@@ -174,6 +178,11 @@ class DirtyRegionHashCache:
         self._max_bytes: int | None = max_bytes
         self._ttl_s: float | None = float(ttl_s) if ttl_s is not None else None
         self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
+        self._roi_auditor: TileDiffRoiAuditor = (
+            roi_auditor
+            if roi_auditor is not None
+            else TileDiffRoiAuditor(evidence_source="dirty_region_hash_cache")
+        )
         self._lock = threading.RLock()
 
         self._entries: OrderedDict[str, _CacheEntry] = OrderedDict()
@@ -254,6 +263,7 @@ class DirtyRegionHashCache:
             recorded_epoch = self._surface_tile_epoch.get(st_key)
             if recorded_epoch is not None and rec.frame_epoch < recorded_epoch:
                 self._stale_epoch_rejections += 1
+                self._roi_auditor.record_stale_epoch_rejection(seat_id)
                 return {
                     "ok": False,
                     "read_only": True,
@@ -286,6 +296,7 @@ class DirtyRegionHashCache:
                 and self._remove_entry_locked(prev_key_for_tile) is not None
             ):
                 self._invalidations += 1
+                self._roi_auditor.record_invalidation(1)
                 invalidated.append(prev_key_for_tile)
 
             existing = self._remove_entry_locked(cache_key)
@@ -337,6 +348,7 @@ class DirtyRegionHashCache:
         min_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Retrieve a cached tile perception payload for ``seat_id``."""
+        t0 = time.perf_counter()
         with self._lock:
             try:
                 rec = _coerce_record(record)
@@ -372,6 +384,7 @@ class DirtyRegionHashCache:
             recorded_epoch = self._surface_tile_epoch.get(st_key)
             if recorded_epoch is not None and rec.frame_epoch < recorded_epoch:
                 self._stale_epoch_rejections += 1
+                self._roi_auditor.record_stale_epoch_rejection(seat_id)
                 return {
                     "ok": False,
                     "hit": False,
@@ -385,6 +398,12 @@ class DirtyRegionHashCache:
             entry = self._entries.get(cache_key)
             if entry is None:
                 self._misses += 1
+                self._roi_auditor.record_lookup(
+                    seat_id,
+                    hit=False,
+                    cross_seat_hit=False,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
                 return {
                     "ok": True,
                     "hit": False,
@@ -400,6 +419,12 @@ class DirtyRegionHashCache:
                 self._remove_entry_locked(cache_key)
                 self._evictions += 1
                 self._misses += 1
+                self._roi_auditor.record_lookup(
+                    seat_id,
+                    hit=False,
+                    cross_seat_hit=False,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
                 return {
                     "ok": True,
                     "hit": False,
@@ -412,6 +437,12 @@ class DirtyRegionHashCache:
 
             if min_epoch is not None and entry.record.frame_epoch < min_epoch:
                 self._misses += 1
+                self._roi_auditor.record_lookup(
+                    seat_id,
+                    hit=False,
+                    cross_seat_hit=False,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
                 return {
                     "ok": True,
                     "hit": False,
@@ -432,6 +463,13 @@ class DirtyRegionHashCache:
                 self._cross_seat_reuse_count += 1
                 entry.cross_seat_hits += 1
             entry.seats_served.add(seat_id)
+            self._roi_auditor.record_lookup(
+                seat_id,
+                hit=True,
+                cross_seat_hit=cross_seat_reuse,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                avoided_jev_call=True,
+            )
 
             return {
                 "ok": True,
@@ -464,6 +502,8 @@ class DirtyRegionHashCache:
             for key in to_remove:
                 self._remove_entry_locked(key)
             self._invalidations += len(to_remove)
+            if to_remove:
+                self._roi_auditor.record_invalidation(len(to_remove))
             return {
                 "ok": True,
                 "read_only": True,
@@ -510,6 +550,36 @@ class DirtyRegionHashCache:
             }
 
     receipt = stats
+
+    def audit_roi(
+        self,
+        *,
+        baseline_latency_ms: float | None = None,
+        verification_level: str = "unit_verified",
+        evidence_source: str | None = None,
+    ) -> dict[str, Any]:
+        """Return an honest ROI audit summary for cache lookups and reuse."""
+        return self._roi_auditor.audit(
+            baseline_latency_ms=baseline_latency_ms,
+            verification_level=verification_level,
+            evidence_source=evidence_source,
+        )
+
+    def write_roi_receipt(
+        self,
+        path: Path | str,
+        *,
+        baseline_latency_ms: float | None = None,
+        verification_level: str = "unit_verified",
+        evidence_source: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically persist the cache ROI audit receipt as JSON."""
+        return self._roi_auditor.write_receipt(
+            path,
+            baseline_latency_ms=baseline_latency_ms,
+            verification_level=verification_level,
+            evidence_source=evidence_source,
+        )
 
     def clear(self) -> None:
         """Clear all cached entries, index mappings, and byte accounting."""

@@ -65,6 +65,7 @@ _DIRECT_CELL_FAST_MODULES: dict[str, str] = {
     "do": "fractalpus.commands.do_cmd",
     "projects": "fractalpus.commands.projects_cmd",
     "shift": "fractalpus.commands.shift_cmd",
+    "upgrade": "fractalpus.commands.upgrade_cmd",
 }
 
 _ROOT_HELP_TEXT: str = (

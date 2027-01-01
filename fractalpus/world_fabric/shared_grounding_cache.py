@@ -18,6 +18,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from fractalpus.world_fabric.dirty_tile_index import (
@@ -36,6 +37,11 @@ from fractalpus.world_fabric.freshness_decay import (
     FreshnessDecision,
     FreshnessPolicy,
     FreshnessSignals,
+)
+from fractalpus.world_fabric.persistent_grounding_index import (
+    HydrateResult,
+    PersistentGroundingEntry,
+    PersistentGroundingIndex,
 )
 from fractalpus.world_fabric.read_share_metrics import (
     LookupReceipt,
@@ -164,6 +170,8 @@ class SharedGroundingCache:
         cold_baseline_latency_ms: float = 250.0,
         cold_baseline_cost_usd: float = 0.002,
         clock: Callable[[], float] = time.monotonic,
+        persistent_index: PersistentGroundingIndex | None = None,
+        auto_hydrate: bool = True,
     ) -> None:
         if isinstance(tile_size, bool) or not isinstance(tile_size, int) or tile_size <= 0:
             raise ValueError(f"tile_size must be a positive int, got {tile_size!r}")
@@ -182,12 +190,16 @@ class SharedGroundingCache:
         self._cold_baseline_latency_ms = float(cold_baseline_latency_ms)
         self._cold_baseline_cost_usd = float(cold_baseline_cost_usd)
         self._clock = clock
+        self._persistent_index = persistent_index
 
         self._lock = threading.RLock()
         self._surfaces: dict[str, _SurfaceState] = {}
         self._invalidations = 0
         self._stale_evictions = 0
         self._estimated_ms_saved = 0.0
+
+        if persistent_index is not None and auto_hydrate:
+            self.hydrate_from_index(persistent_index)
 
     @property
     def policy(self) -> FreshnessPolicy:
@@ -430,7 +442,8 @@ class SharedGroundingCache:
                 entry=box_entry,
                 freshness=decision,
                 populator_agent_id=populator,
-                cross_agent_reuse=receipt.cross_agent_reuse,
+                cross_agent_reuse=receipt.cross_agent_reuse
+                or (populator is not None and populator != aid),
                 frame_version=entry_ver,
                 latency_ms=latency_ms,
                 receipt=receipt,
@@ -577,6 +590,95 @@ class SharedGroundingCache:
         with self._lock:
             self._surfaces.clear()
 
+    def persist_to_index(
+        self,
+        index: PersistentGroundingIndex | None = None,
+        *,
+        default_ttl_seconds: float | None = None,
+        now_ts: float | None = None,
+    ) -> str:
+        """Persist all cached grounding entries to a ``PersistentGroundingIndex``."""
+        target = index if index is not None else self._persistent_index
+        if target is None:
+            raise ValueError("no persistent_index configured or provided")
+        ttl = (
+            target.default_ttl_seconds
+            if default_ttl_seconds is None
+            else float(default_ttl_seconds)
+        )
+        cache_now = self._clock() if now_ts is None else float(now_ts)
+        index_now = target.clock() if now_ts is None else float(now_ts)
+
+        with self._lock:
+            target.clear()
+            for surface_id, state in self._surfaces.items():
+                for bid, freshness_entry in state.freshness_entries.items():
+                    box_entry = state.index.query_box(box_id=bid)
+                    if not isinstance(box_entry, CachedBoxEntry):
+                        continue
+                    age = max(0.0, cache_now - freshness_entry.cached_at)
+                    target.put(
+                        PersistentGroundingEntry(
+                            surface_id=surface_id,
+                            box_id=bid,
+                            bbox=box_entry.bbox,
+                            source=box_entry.source,
+                            label=box_entry.label,
+                            confidence=freshness_entry.base_confidence,
+                            agent_id=state.populators.get(bid, "agent-0"),
+                            frame_version=state.frame_versions.get(bid, box_entry.frame_version),
+                            tile_digest=box_entry.metadata.get("tile_digest"),
+                            cached_at=index_now - age,
+                            ttl_seconds=ttl,
+                            metadata=dict(box_entry.metadata),
+                        )
+                    )
+            return target.save()
+
+    def hydrate_from_index(
+        self,
+        index: PersistentGroundingIndex | None = None,
+        *,
+        now_ts: float | None = None,
+    ) -> HydrateResult:
+        """Hydrate this cache from a ``PersistentGroundingIndex`` fail-closed."""
+        target = index if index is not None else self._persistent_index
+        if target is None:
+            raise ValueError("no persistent_index configured or provided")
+        index_now = target.clock() if now_ts is None else float(now_ts)
+        result = target.load(now_ts=index_now)
+        if not result.integrity_ok:
+            return result
+
+        cache_now = self._clock() if now_ts is None else float(now_ts)
+        with self._lock:
+            for entry in target.list_valid(now_ts=index_now):
+                age = max(0.0, index_now - entry.cached_at)
+                translated_ts = cache_now - age
+                meta = dict(entry.metadata)
+                if entry.tile_digest is not None and "tile_digest" not in meta:
+                    meta["tile_digest"] = entry.tile_digest
+                state = self._get_or_create_surface_locked(entry.surface_id)
+                box_entry = state.index.register_box(
+                    entry.box_id,
+                    entry.bbox,
+                    source=entry.source,
+                    label=entry.label,
+                    confidence=entry.confidence,
+                    metadata=meta,
+                )
+                state.freshness_entries[entry.box_id] = CachedGroundingEntry(
+                    entry_id=entry.box_id,
+                    label=entry.label,
+                    base_confidence=entry.confidence,
+                    source=entry.source,
+                    cached_at=translated_ts,
+                    metadata=meta,
+                )
+                state.populators[entry.box_id] = entry.agent_id
+                state.frame_versions[entry.box_id] = box_entry.frame_version
+        return result
+
     def snapshot(self, *, verification_level: str = "unit_verified") -> SharedGroundingSnapshot:
         """Return a thread-safe snapshot of cache state and read-share ROI."""
         with self._lock:
@@ -640,3 +742,17 @@ def verify_shared_grounding_receipt(receipt_or_json: Any) -> bool:
     from fractalpus.world_fabric.shared_grounding_receipts import verify_receipt
 
     return verify_receipt(receipt_or_json)
+
+
+def create_persistent_grounding_index(
+    index_path: str | Path,
+    *,
+    default_ttl_seconds: float = 300.0,
+    clock: Callable[[], float] = time.time,
+) -> PersistentGroundingIndex:
+    """Create a ``PersistentGroundingIndex`` backed by ``index_path``."""
+    return PersistentGroundingIndex(
+        index_path,
+        default_ttl_seconds=default_ttl_seconds,
+        clock=clock,
+    )

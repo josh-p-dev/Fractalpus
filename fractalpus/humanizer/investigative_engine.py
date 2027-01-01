@@ -673,6 +673,11 @@ def _execute_readonly_tool(
     return {"ok": False, "error": f"Unknown read-only tool: {name}"}, inspected
 
 
+def _resolve_tool_pool_workers(call_count: int) -> int:
+    """Derive tool pool concurrency from CPU count and call count."""
+    return max(1, min(max(1, call_count), (os.cpu_count() or 4) * 2))
+
+
 def run_readonly_investigation(
     topic: str,
     source_text: str,
@@ -791,7 +796,7 @@ def run_readonly_investigation(
             parsed_calls.append((tc_id, fn_name, args_dict))
 
         tool_calls_made += len(parsed_calls)
-        with ThreadPoolExecutor(max_workers=min(8, max(1, len(parsed_calls)))) as pool:
+        with ThreadPoolExecutor(max_workers=_resolve_tool_pool_workers(len(parsed_calls))) as pool:
             futures = [
                 (tc_id, fn_name, pool.submit(_execute_readonly_tool, root, fn_name, args_dict))
                 for tc_id, fn_name, args_dict in parsed_calls

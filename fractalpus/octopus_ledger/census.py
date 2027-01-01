@@ -18,6 +18,7 @@ import ast
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import time
@@ -823,6 +824,22 @@ def format_census_digest(report: dict[str, Any], *, max_len: int = 200) -> str:
     return fallback[: max_len - 3] + "..."
 
 
+def _is_package_install_path(path: Path) -> bool:
+    """Return True when ``path`` lives under site-packages or dist-packages."""
+    return any(part.lower() in {"site-packages", "dist-packages"} for part in path.parts)
+
+
+def _resolve_default_repo_root() -> Path:
+    """Resolve the default repo root without falling back to site-packages."""
+    env_root = os.environ.get("FRACTALPUS_REPO_ROOT")
+    if env_root:
+        return Path(env_root).resolve()
+    module_root = Path(__file__).resolve().parents[2]
+    if _is_package_install_path(module_root):
+        return Path.cwd().resolve()
+    return module_root
+
+
 def run_organ_census(
     repo_root: str | Path | None = None,
     *,
@@ -836,7 +853,7 @@ def run_organ_census(
 ) -> dict[str, Any]:
     """Run a dynamic capability census across Python modules and Blood native crates."""
     t0 = time.perf_counter()
-    root = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[2]
+    root = Path(repo_root).resolve() if repo_root is not None else _resolve_default_repo_root()
     resolved_ledger = (
         Path(ledger_path)
         if ledger_path is not None
@@ -1162,7 +1179,7 @@ def run_organ_census(
             and target_ops_dir.is_dir()
         )
     )
-    if should_persist_backlog:
+    if should_persist_backlog and not _is_package_install_path(target_ops_dir):
         try:
             active_subsystem_gap_ids = {g["item_id"] for g in unwired_subsystem_gaps}
             resolve_ids: list[str] = [

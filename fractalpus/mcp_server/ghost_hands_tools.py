@@ -31,7 +31,10 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -185,6 +188,99 @@ def resolve_default_workspace_root(
     return Path(fallback).resolve()
 
 
+_CAPTURE_KILL_SWITCH_TRUTHY: frozenset[str] = frozenset(
+    {"1", "true", "yes", "on", "engaged"}
+)
+_CAPTURE_CLI_TIMEOUT_SECONDS = 60
+
+
+def _resolve_ghost_hands_cli_binary(repo_root: Path) -> Path | None:
+    """Discover ``ghost-hands-cli`` binary via env vars, build dirs, user bins, or PATH."""
+    names = (
+        ("ghost-hands-cli.exe", "ghost-hands-cli")
+        if os.name == "nt"
+        else ("ghost-hands-cli", "ghost-hands-cli.exe")
+    )
+    for env_key in ("FRACTALPUS_GHOST_HANDS_CLI_BIN", "FRACTALPUS_GHOST_HANDS_BIN"):
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val:
+            cand = Path(env_val).expanduser()
+            if cand.is_file():
+                return cand
+    search_dirs = (
+        repo_root / "crates" / "fractalpus-ghost-hands" / "target" / "release",
+        repo_root / "crates" / "fractalpus-ghost-hands" / "target" / "debug",
+        Path.home() / ".local" / "bin",
+        Path.home() / ".config" / "fractalpus" / "bin",
+    )
+    for directory in search_dirs:
+        for name in names:
+            cand = directory / name
+            if cand.is_file():
+                return cand
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    return None
+
+
+def _is_capture_kill_switch_engaged(ks_path: Path) -> bool:
+    """Return True if the Ghost Hands kill-switch env var or sentinel file is active."""
+    env_val = os.environ.get("FRACTALPUS_GHOST_HANDS_KILL_SWITCH", "").strip().lower()
+    if env_val in _CAPTURE_KILL_SWITCH_TRUTHY:
+        return True
+    return ks_path.exists()
+
+
+def _resolve_capture_output_path(
+    repo_root: Path, out_path: str
+) -> tuple[Path | None, str | None]:
+    """Validate and resolve capture output path strictly inside ``CAPTURES_REL_DIR``."""
+    captures_dir = (repo_root / CAPTURES_REL_DIR).resolve()
+    raw_text = (out_path or "").strip()
+    if not raw_text:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        cand = (captures_dir / f"capture_{ts}_{uuid.uuid4().hex[:8]}.png").resolve()
+    else:
+        raw = Path(raw_text)
+        cap_parts = Path(CAPTURES_REL_DIR).parts
+        if raw.is_absolute():
+            cand = raw.resolve()
+        elif raw.parts[: len(cap_parts)] == cap_parts:
+            cand = (repo_root / raw).resolve()
+        else:
+            cand = (captures_dir / raw).resolve()
+    if not cand.is_relative_to(captures_dir) or cand == captures_dir:
+        return None, f"Capture output path escapes {CAPTURES_REL_DIR}/ directory"
+    captures_dir.mkdir(parents=True, exist_ok=True)
+    cand.parent.mkdir(parents=True, exist_ok=True)
+    return cand, None
+
+
+def _parse_cli_json_stdout(stdout_text: str) -> dict[str, Any] | None:
+    """Parse JSON dict from CLI stdout (full text or last JSON object line)."""
+    text = (stdout_text or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
 class _CoreGhostHandsBootstrap:
     """Thin adapter backed by the 8-module ``fractalpus.ghost_hands`` core."""
 
@@ -317,10 +413,111 @@ class _CoreGhostHandsBootstrap:
         desktop_tier: str = "isolated_hdesk",
         out_path: str = "",
     ) -> dict[str, Any]:
+        root = Path(repo_root).expanduser().resolve()
+        target_hwnd = (hwnd or "").strip() or "owned-demo"
+        ks_path = root / KILL_SWITCH_REL_PATH
+        if _is_capture_kill_switch_engaged(ks_path):
+            return {
+                "captured": False,
+                "backend": "python_gate",
+                "error": "Kill-switch is engaged",
+                "kill_switch_engaged": True,
+                "hwnd": target_hwnd,
+                "desktop_tier": desktop_tier,
+            }
+        resolved_out, err_msg = _resolve_capture_output_path(root, out_path)
+        if err_msg or resolved_out is None:
+            return {
+                "captured": False,
+                "backend": "python_gate",
+                "error": err_msg or f"Capture output path escapes {CAPTURES_REL_DIR}/ directory",
+                "hwnd": target_hwnd,
+                "desktop_tier": desktop_tier,
+            }
+        cli_bin = _resolve_ghost_hands_cli_binary(root)
+        if cli_bin is None:
+            return {
+                "captured": False,
+                "backend": "python_gate",
+                "error": (
+                    "ghost-hands-cli binary not found "
+                    "(set FRACTALPUS_GHOST_HANDS_CLI_BIN or build crates/fractalpus-ghost-hands)"
+                ),
+                "hwnd": target_hwnd,
+                "desktop_tier": desktop_tier,
+            }
+        cmd_args = [
+            "capture",
+            "--hwnd",
+            target_hwnd,
+            "--out",
+            str(resolved_out),
+            "--kill-switch-path",
+            str(ks_path),
+            "--json",
+        ]
+        cmd = [sys.executable, str(cli_bin), *cmd_args] if cli_bin.suffix.lower() == ".py" else [str(cli_bin), *cmd_args]
+        run_kwargs: dict[str, Any] = {
+            "shell": False,
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": _CAPTURE_CLI_TIMEOUT_SECONDS,
+        }
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        masked_cli = _mask_home(str(cli_bin))
+        try:
+            proc = subprocess.run(cmd, check=False, **run_kwargs)
+        except subprocess.TimeoutExpired:
+            return {
+                "captured": False,
+                "backend": "rust_dxgi_hwnd",
+                "error": f"ghost-hands-cli capture timed out after {_CAPTURE_CLI_TIMEOUT_SECONDS}s",
+                "cli_path": masked_cli,
+                "hwnd": target_hwnd,
+                "desktop_tier": desktop_tier,
+            }
+        except OSError as exc:
+            return {
+                "captured": False,
+                "backend": "rust_dxgi_hwnd",
+                "error": f"Failed to execute ghost-hands-cli: {exc}",
+                "cli_path": masked_cli,
+                "hwnd": target_hwnd,
+                "desktop_tier": desktop_tier,
+            }
+        parsed = _parse_cli_json_stdout(proc.stdout or "")
+        file_size = resolved_out.stat().st_size if resolved_out.is_file() else 0
+        if proc.returncode == 0 and (parsed or {}).get("ok") is not False and file_size > 0:
+            return {
+                "captured": True,
+                "backend": str((parsed or {}).get("backend") or "rust_dxgi_hwnd"),
+                "path": _mask_home(str(resolved_out)),
+                "bytes": file_size,
+                "cli_path": masked_cli,
+                "desktop_tier": desktop_tier,
+                "hwnd": target_hwnd,
+                "app": app,
+            }
+        err_detail = (
+            (parsed or {}).get("error")
+            or (proc.stderr or "").strip()
+            or (
+                "Output capture file missing or empty"
+                if proc.returncode == 0 and file_size == 0
+                else f"ghost-hands-cli exited with code {proc.returncode}"
+            )
+        )
         return {
             "captured": False,
-            "backend": "mosaic_recorder",
-            "error": "No live frame source attached in headless observation",
+            "backend": str((parsed or {}).get("backend") or "rust_dxgi_hwnd"),
+            "error": str(err_detail),
+            "returncode": proc.returncode,
+            "cli_path": masked_cli,
+            "hwnd": target_hwnd,
+            "desktop_tier": desktop_tier,
         }
 
     @staticmethod

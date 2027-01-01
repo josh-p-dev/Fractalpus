@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.fs_atomic import atomic_write_text
 from fractalpus.world_fabric.native_read_share_metrics_bridge import (
     score_ledger_summary,
 )
@@ -403,7 +404,8 @@ def write_roi_receipt(receipt: SuperlinearRoiReceipt, path: str | Path) -> Path:
     """Serialize a ``SuperlinearRoiReceipt`` as canonical JSON to ``path``."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
+    atomic_write_text(
+        target,
         json.dumps(receipt.to_dict(), indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )

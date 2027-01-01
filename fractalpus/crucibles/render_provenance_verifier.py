@@ -619,10 +619,11 @@ def verify_render_provenance(
             if actual_size != artifact.size_bytes:
                 reasons.append("artifact_path size_bytes mismatch")
 
+    has_verified_artifact = artifact_bytes is not None or artifact_path is not None
     ok = not reasons
     return ProvenanceVerificationResult(
         ok=ok,
-        evidence_kind="live_verified" if ok else "unit_verified",
+        evidence_kind="live_verified" if (ok and has_verified_artifact) else "unit_verified",
         artifact_id=artifact.artifact_id,
         media_kind=artifact.media_kind,
         session_id=artifact.session_id,

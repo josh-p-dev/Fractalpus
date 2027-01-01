@@ -865,12 +865,20 @@ def _record_append(path: Path, entry: LedgerEntry, *, consumer: str) -> None:
     )
 
 
+def _idempotent_lock_path(path: Path | str) -> Path:
+    """Return a sidecar `.lock` path without ever double-appending `.lock`."""
+    target = Path(path)
+    if target.name.lower().endswith(".lock"):
+        return target
+    return target.with_suffix(target.suffix + ".lock")
+
+
 class MerkleProvenanceLedger:
     """Append-only tamper-evident JSONL action-provenance Merkle ledger."""
 
     def __init__(self, ledger_path: Path | str) -> None:
         self.path = Path(ledger_path)
-        self._lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        self._lock_path = _idempotent_lock_path(self.path)
 
     def read_entries(self) -> list[LedgerEntry]:
         """Read all entries currently stored in the JSONL ledger."""
@@ -1316,7 +1324,7 @@ def append_hook_provenance_receipt(
     hash-chain and Merkle-root compatibility with `verify_ledger_file()`.
     """
     path = Path(ledger_path)
-    lock_path = path.with_suffix(path.suffix + ".lock")
+    lock_path = _idempotent_lock_path(path)
     safe_tool_name = _redact_hook_text(str(tool_name))
     safe_target_sha256 = _redact_hook_text(str(target_sha256))
     safe_summary = _redact_hook_text(str(summary))

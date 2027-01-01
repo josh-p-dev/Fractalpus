@@ -126,9 +126,16 @@ def _load_l2_state(payload: dict[str, Any]) -> dict[str, Any]:
     return best_state if best_state is not None else _default_l2_state()
 
 
+def _ensure_lock_path(path: Path) -> Path:
+    """Return ``path`` unchanged if it already ends with ``.lock`` (case-insensitive)."""
+    if path.name.lower().endswith(".lock"):
+        return path
+    return path.parent / f"{path.name}.lock"
+
+
 def _l2_state_lock_path(payload: dict[str, Any]) -> Path:
     primary = _l2_state_path(payload)
-    return primary.with_suffix(primary.suffix + ".lock")
+    return _ensure_lock_path(primary)
 
 
 @contextmanager
@@ -257,7 +264,7 @@ def _modify_l2_state(
         lock_path = primary_lock
     except OSError:
         temp_path = _l2_temp_state_path(payload)
-        lock_path = temp_path.with_suffix(temp_path.suffix + ".lock")
+        lock_path = _ensure_lock_path(temp_path)
     with _l2_state_lock(lock_path):
         state = _load_l2_state(payload)
         should_save, result = mutator(state)

@@ -11,6 +11,7 @@ resource backpressure signals).
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -33,6 +34,8 @@ from fractalpus.desktop_pool.human_yield_motion_verifier import (
     MotionSample,
     verify_human_yield_and_motion,
 )
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "AdmissionDecision",
@@ -153,6 +156,8 @@ class DirtyTileBroadcastReceipt:
     remaining_box_count: int
     notified_seat_ids: tuple[str, ...]
     timestamp: float
+    failed_seat_ids: tuple[str, ...] = ()
+    listener_errors: tuple[tuple[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +168,8 @@ class DirtyTileBroadcastReceipt:
             "dirty_tiles": [list(t) for t in self.dirty_tiles],
             "remaining_box_count": self.remaining_box_count,
             "notified_seat_ids": list(self.notified_seat_ids),
+            "failed_seat_ids": list(self.failed_seat_ids),
+            "listener_errors": dict(self.listener_errors),
             "timestamp": self.timestamp,
         }
 
@@ -412,7 +419,7 @@ class SeatFabricSupervisor:
             seq = self._invalidation_seq
             self._broadcast_count += 1
             listeners_snapshot = list(self._listeners.items())
-            notified = tuple(sid for sid, _ in listeners_snapshot)
+            now = self._now()
             receipt = DirtyTileBroadcastReceipt(
                 sequence=seq,
                 source_op=source_op,
@@ -420,8 +427,8 @@ class SeatFabricSupervisor:
                 invalidated_box_ids=invalidated_box_ids,
                 dirty_tiles=dirty_tiles,
                 remaining_box_count=remaining_box_count,
-                notified_seat_ids=notified,
-                timestamp=self._now(),
+                notified_seat_ids=(),
+                timestamp=now,
             )
             self._invalidation_log.append(receipt)
             for seat_id, rec in list(self._seats.items()):
@@ -439,12 +446,42 @@ class SeatFabricSupervisor:
                     last_invalidation_seq=seq,
                 )
 
-        for _, cb in listeners_snapshot:
+        notified_ok: list[str] = []
+        failed_ids: list[str] = []
+        listener_errors: list[tuple[str, str]] = []
+        for sid, cb in listeners_snapshot:
             try:
                 cb(receipt)
-            except Exception:  # noqa: BLE001, S110
-                pass
-        return receipt
+            except Exception as exc:  # noqa: BLE001
+                failed_ids.append(sid)
+                listener_errors.append((sid, f"{type(exc).__name__}: {exc}"))
+                logger.warning(
+                    "Dirty-tile broadcast listener failed for seat %s (seq=%s): %s",
+                    sid,
+                    seq,
+                    exc,
+                )
+            else:
+                notified_ok.append(sid)
+
+        final_receipt = DirtyTileBroadcastReceipt(
+            sequence=seq,
+            source_op=source_op,
+            reason=reason,
+            invalidated_box_ids=invalidated_box_ids,
+            dirty_tiles=dirty_tiles,
+            remaining_box_count=remaining_box_count,
+            notified_seat_ids=tuple(notified_ok),
+            timestamp=now,
+            failed_seat_ids=tuple(failed_ids),
+            listener_errors=tuple(listener_errors),
+        )
+        with self._lock:
+            for idx in range(len(self._invalidation_log) - 1, -1, -1):
+                if self._invalidation_log[idx].sequence == seq:
+                    self._invalidation_log[idx] = final_receipt
+                    break
+        return final_receipt
 
     def broadcast_invalidation(
         self,

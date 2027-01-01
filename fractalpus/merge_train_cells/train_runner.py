@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import threading
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ._common import EvalResult, _facade_attr
+from .multi_train_telemetry import record_train_run_telemetry
 from .native_queue_rank_bridge import rank_pr_queue
 from .speculative_merge_tree import run_speculative_cumulative_gate
 
@@ -239,6 +241,7 @@ def run_merge_train(
     ast_merge_driver: str = "auto",
     jev_drift_policy: str = "advisory",
     speculative_cumulative_gate: bool = False,
+    train_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute the optimistic merge train and return a graveyard-ready receipt dict."""
     from ._common import _utc_now_iso as _common_utc_now_iso
@@ -274,6 +277,12 @@ def run_merge_train(
     )
 
     ts_utc = utc_now_iso_fn()
+    started_mono = time.monotonic()
+    effective_train_id = (
+        train_id.strip()
+        if isinstance(train_id, str) and train_id.strip()
+        else (os.environ.get("FRACTALPUS_MERGE_TRAIN_ID", "").strip() or "default")
+    )
     branch_list = [b.strip() for b in branches if b.strip()]
     base_ref = base.strip() or "main"
 
@@ -546,6 +555,14 @@ def run_merge_train(
                 receipt,
                 ops_dir=target_ops,
                 repo_root=resolved_repo,
+            )
+            queue_drain_latency_ms = max(0.0, (time.monotonic() - started_mono) * 1000.0)
+            receipt["multi_train_telemetry"] = record_train_run_telemetry(
+                receipt,
+                ops_dir=target_ops,
+                train_id=effective_train_id,
+                run_id=run_id,
+                queue_drain_latency_ms=queue_drain_latency_ms,
             )
 
 

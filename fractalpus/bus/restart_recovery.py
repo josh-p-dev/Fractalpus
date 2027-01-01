@@ -406,6 +406,11 @@ def _parse_porcelain_worktrees(stdout: str) -> list[WorktreeInfo]:
     return worktrees
 
 
+def _resolve_worktree_probe_workers(worktree_count: int) -> int:
+    """Derive worktree probe concurrency from CPU count and worktree count."""
+    return max(1, min(worktree_count, (os.cpu_count() or 4) * 2))
+
+
 def inspect_worktrees(
     repo_root: Path | None = None,
     timeout: float = DEFAULT_WORKTREE_TIMEOUT,
@@ -449,7 +454,7 @@ def inspect_worktrees(
         except (OSError, subprocess.SubprocessError):
             pass
 
-    max_workers = min(8, len(worktrees))
+    max_workers = _resolve_worktree_probe_workers(len(worktrees))
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = [pool.submit(_check_dirty, wt) for wt in worktrees]
         try:

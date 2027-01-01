@@ -18,6 +18,7 @@ import hashlib
 import inspect
 import json
 import re
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,7 @@ from fractalpus.quality.deliverable_qa_gate import (
     write_deliverable_qa_receipt,
 )
 
-__all__ = ["produce_longform_podcast"]
+__all__ = ["build_recent_changes_dossier", "produce_longform_podcast"]
 
 _DEFAULT_HOSTS: tuple[str, ...] = ("Maya", "Leo", "Nova", "Kai")
 _DEFAULT_VOICES: tuple[str, ...] = ("af_heart", "am_michael", "af_bella", "am_fenrir")
@@ -1441,6 +1442,127 @@ def _invoke_render_episode(
     return render_episode(script_path, out_dir, **kwargs)
 
 
+def build_recent_changes_dossier(
+    repo_root: Path | str,
+    *,
+    commit_limit: int = 20,
+    pr_limit: int = 10,
+    timeout_seconds: float = 10.0,
+) -> str:
+    """Build a grounded markdown dossier of recent git commits and merged PRs.
+
+    Returns ``""`` when neither commits nor merged PRs can be collected so callers
+    fail closed instead of silently falling back to canned blueprints.
+    """
+    root = Path(repo_root)
+    if not root.exists():
+        return ""
+
+    effective_commit_limit = max(1, int(commit_limit))
+    effective_pr_limit = max(1, int(pr_limit))
+    effective_timeout = max(0.1, float(timeout_seconds))
+
+    commits: list[str] = []
+    has_remote = False
+    try:
+        log_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "log",
+                "-n",
+                str(effective_commit_limit),
+                "--no-merges",
+                "--date=short",
+                "--pretty=format:%h|%ad|%an|%s",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=effective_timeout,
+            check=False,
+        )
+        if log_proc.returncode == 0 and log_proc.stdout.strip():
+            for raw_line in log_proc.stdout.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split("|", 3)
+                if len(parts) == 4:
+                    sha, date_str, author, subject = (p.strip() for p in parts)
+                    if sha and subject:
+                        commits.append(f"- `{sha}` ({date_str}, {author}): {subject}")
+                else:
+                    commits.append(f"- {line}")
+    except (OSError, subprocess.TimeoutExpired):
+        commits = []
+
+    try:
+        remote_proc = subprocess.run(
+            ["git", "-C", str(root), "remote"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=min(effective_timeout, 5.0),
+            check=False,
+        )
+        has_remote = remote_proc.returncode == 0 and bool(remote_proc.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        has_remote = False
+
+    prs: list[str] = []
+    if has_remote:
+        try:
+            pr_proc = subprocess.run(
+                [
+                    "gh",
+                    "pr",
+                    "list",
+                    "--state",
+                    "merged",
+                    "--limit",
+                    str(effective_pr_limit),
+                    "--json",
+                    "number,title,mergedAt",
+                ],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=min(effective_timeout, 5.0),
+                check=False,
+            )
+            if pr_proc.returncode == 0 and pr_proc.stdout.strip():
+                parsed = json.loads(pr_proc.stdout)
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        if not isinstance(item, Mapping):
+                            continue
+                        num = item.get("number")
+                        title = str(item.get("title") or "").strip()
+                        merged_at = str(item.get("mergedAt") or "").strip()
+                        date_part = merged_at[:10] if len(merged_at) >= 10 else merged_at
+                        if num is not None and title:
+                            date_suffix = f" ({date_part})" if date_part else ""
+                            prs.append(f"- PR #{num}{date_suffix}: {title}")
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+            prs = []
+
+    if not commits and not prs:
+        return ""
+
+    sections: list[str] = []
+    if commits:
+        sections.append("## Recent Commits\n\n" + "\n".join(commits))
+    if prs:
+        sections.append("## Recent Pull Requests\n\n" + "\n".join(prs))
+    return "\n\n".join(sections).strip() + "\n"
+
+
 def produce_longform_podcast(
     *,
     topic: str,
@@ -1483,6 +1605,9 @@ def produce_longform_podcast(
     }
 
     # Stage 1 — Repo Investigation
+    is_recent_changes_scope = str(scope or "").strip().lower() == "recent_changes"
+    if is_recent_changes_scope and not str(source_text or "").strip():
+        source_text = build_recent_changes_dossier(repo_root)
     anchors = anchor_factual_claims(source_text)
     dossier = run_readonly_investigation(
         topic,
@@ -1534,7 +1659,11 @@ def produce_longform_podcast(
     else:
         target_words_per_chapter = max(1, target_total_words // chapter_count)
     effective_allow_template_fallback = (
-        (bool(deterministic) and (Path(repo_root) / ".git").exists())
+        (
+            bool(deterministic)
+            and (Path(repo_root) / ".git").exists()
+            and not is_recent_changes_scope
+        )
         if allow_template_fallback is None
         else bool(allow_template_fallback)
     )

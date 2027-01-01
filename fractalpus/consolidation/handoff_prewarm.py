@@ -150,6 +150,7 @@ def run_prewarm_sync(
     context_pct: float | None = None,
     step_index: int | None = None,
     force: bool = False,
+    verify: bool = False,
 ) -> dict[str, Any]:
     """Run idempotent handoff pre-warm synchronously into the cache directory."""
     ws = Path(ws_root).resolve()
@@ -257,7 +258,7 @@ def run_prewarm_sync(
         },
     }
     _atomic_write_json(index_path, index_payload)
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "status": "prewarmed",
         "conversation_id": clean_cid,
@@ -267,6 +268,27 @@ def run_prewarm_sync(
         "cache_dir": str(cache_dir),
         "index_path": str(index_path),
     }
+    if verify:
+        out["verification"] = verify_prewarm_cache(ws, clean_cid)
+    return out
+
+
+def verify_prewarm_cache(
+    ws_root: Path,
+    cid: str,
+    *,
+    expected_state: dict[str, Any] | None = None,
+    report_path: Path | None = None,
+) -> dict[str, Any]:
+    """Run lossless digest/state verification on a prewarmed handoff cache."""
+    from fractalpus.consolidation.handoff_stress_verifier import verify_handoff_lossless
+
+    return verify_handoff_lossless(
+        ws_root,
+        cid,
+        expected_state=expected_state,
+        report_path=report_path,
+    ).to_dict()
 
 
 def trigger_prewarm_detached(

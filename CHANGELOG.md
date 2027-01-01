@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.48] - 2027-01-01
+
+Landmark Pure-Blood Self-Ops & Ghost Hands v2 micro-release shipping **18 merged commits** since `v5.21.47`, completing **P0 Epic `AO #8032` (4/4)**, **Epic `AP #8037` (3/3)**, **`AR-1 #8052`**, **`AQ-1/2`**, **`AJ-2 #7994`**, **`AM-3 #8020`**, and downstream/audio/tile verifiers.
+
+### Fixed — Pure-Blood `.lock.lock` Cure, `<1s` Upgrade Fastpath & Live Ghost Hands (`AO #8032`, `AP #8037`)
+- **`AO-1` Pure-Blood `0/0` `.lock.lock` Cure (`#8033`, `#8057`):** Passed target path to `try_lock_path` to eliminate `.lock.lock` double-suffix creation across hooks and native Blood.
+- **`AO-2` `<1s` `upgrade` Fastpath & Stage Timings (`#8034`, `#8058`):** Registered `upgrade` in `cli_fastpath` and emitted unbuffered per-stage timings.
+- **`AO-3` `hooks.stripped_path_canary` Resilience (`#8035`, `#8060`):** Hardened `hooks.stripped_path_canary` against multi-agent load timeouts.
+- **`AO-4` Organ Wiring AST Fallback (`#8036`, `#8061`):** Fall back to AST consumer check when `diff_gate` has partial facade-getter entries.
+- **`AP-1` `hands status` Schema Parity (`#8038`, `#8056`):** Enriched `hands status` schema parity and browser discovery.
+- **`AP-2` Live DXGI `capture_desktop_surface` (`#8039`, `#8059`):** Wired `capture_desktop_surface` to discovered `ghost-hands-cli(.exe)`.
+- **`AP-3` Pure-Blood + Python L1 Brain Artifact Allowlist (`#8040`, `#8062`):** Allowed case-insensitive L1 writes to own brain artifact dir (`done.json` / `deliverable.md`) across Blood and Python.
+
+### Added — Conflict Preflight, Multi-Seat Handoff, Canaries & Audio/Tile Auditors
+- **Speculative Wave-Plan & Multi-Train (`AJ-2`, `AM-2/3`):** Added sub-10ms speculative wave-plan conflict-cone preflight (`#8027`), multi-train conflict auto-healer planner (`#8055`), and 75%/85% handoff stress verifier (`#8046`).
+- **World-Fabric, Pacing & Audio (`AQ-1/2`, `TileDiffRoiAuditor`):** Added `SurfaceHandoffBroker` wired into `MultiSeatCoherenceBroker` (`#8063`), input pacing SLO watchdog (`#8065`), `TileDiffRoiAuditor` wired into `DirtyRegionHashCache` (`#8045`), and objective audio-waveform RMS/SNR & silence-ratio verifier (`#8043`).
+- **Executive HUD, Fleet Self-Heal & Post-Cut Canary (`AR-1/2/3`):** Added end-to-end release post-cut canary (`#8064`), live multi-train executive swarm digest exporter (`#8067`), fleet self-healing verifier wired into `ops_pack` (`#8066`), and downstream 75/85 auto-migration & doctor-parity verifier (`#8044`).
+
 ## [5.21.47] - 2027-01-01
 
 Honesty, Census & Persistent Grounding micro-release shipping **7 merged commits** since `v5.21.46`, completing **P0 Epic `AL #8001` (4/4)** and **Epic `AK #7995` (3/3)**.

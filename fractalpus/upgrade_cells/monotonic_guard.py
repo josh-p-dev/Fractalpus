@@ -445,3 +445,25 @@ def evaluate_monotonic_guard(
         "recommended_action": recommended_action,
         "reason": reason,
     }
+
+
+def verify_monotonic_version_and_epoch(
+    current_version: str,
+    target_version: str,
+    *,
+    current_epoch: Any,
+    target_epoch: Any,
+    exact_tag: bool = False,
+) -> dict[str, Any]:
+    """Lazily delegate version + epoch monotonicity verification to the HD-3 verifier."""
+    from fractalpus.upgrade_cells.monotonic_version_downgrade_verifier import (
+        verify_version_epoch_transition,
+    )
+
+    return verify_version_epoch_transition(
+        current_version,
+        target_version,
+        current_epoch=current_epoch,
+        target_epoch=target_epoch,
+        exact_tag=exact_tag,
+    ).to_dict()

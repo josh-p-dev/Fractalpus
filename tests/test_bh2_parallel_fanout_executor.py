@@ -143,3 +143,38 @@ def test_dag_executor_exports_parallel_fanout_surface() -> None:
     assert dag_executor.execute_parallel_fanout_wave is execute_parallel_fanout_wave
     assert dag_executor.FanoutExecutionReceipt is FanoutExecutionReceipt
     assert dag_executor.HeadroomSample is HeadroomSample
+
+
+def test_dag_executor_execute_dag_wave_with_backpressure_live_entrypoint(tmp_path: Path) -> None:
+    plan = dag_executor.DagPlan(
+        plan_id="bh2-live-plan",
+        nodes=(
+            dag_executor.DagNode(id="a", kind="det", spec={"ref": "step_a", "value": 2}, depends_on=()),
+            dag_executor.DagNode(id="b", kind="det", spec={"ref": "step_b", "value": 5}, depends_on=()),
+        ),
+        topo_order=("a", "b"),
+    )
+    waves = dag_executor.compute_execution_waves(plan)
+    assert len(waves) == 1
+
+    sample = HeadroomSample(
+        available_ram_mb=16384.0,
+        cpu_count=8,
+        cpu_utilization=0.0,
+    )
+    receipt_file = tmp_path / "dag_wave_receipt.json"
+    receipt = dag_executor.execute_dag_wave_with_backpressure(
+        waves[0],
+        lambda node: int(node.spec["value"]) * 3,
+        wave_id="wave-live-0",
+        sample=sample,
+        requested_width=2,
+        receipt_path=receipt_file,
+    )
+
+    assert receipt.wave_id == "wave-live-0"
+    assert receipt.node_ids == ["a", "b"]
+    assert receipt.statuses == ["ok", "ok"]
+    assert receipt.results == [6, 15]
+    assert receipt.dynamic_width == 2
+    assert receipt_file.is_file()

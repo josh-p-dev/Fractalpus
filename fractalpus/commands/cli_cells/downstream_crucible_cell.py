@@ -8,6 +8,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from fractalpus.crucibles.tenant_isolation_fuzz_crucible import (
+    run_tenant_isolation_fuzz_crucible,
+)
 from fractalpus.quality.downstream_crucible import run_downstream_transfer_crucible
 
 DEFAULT_STACKS = "python,typescript,rust"
@@ -44,6 +47,50 @@ def cmd_transfer_crucible(args: argparse.Namespace) -> int:
     output_dir_arg = getattr(args, "output_dir", None)
     keep_temp = bool(getattr(args, "keep_temp", False))
     timeout_seconds = getattr(args, "timeout", None)
+
+    if subcmd == "tenant-isolation":
+        num_tenants = int(getattr(args, "num_tenants", 10000))
+        seed = int(getattr(args, "seed", 8872))
+        try:
+            receipt = run_tenant_isolation_fuzz_crucible(num_tenants=num_tenants, seed=seed)
+            written_dir: Path | None = None
+            if output_dir_arg:
+                written_dir = _write_outputs(str(output_dir_arg), receipt)
+
+            if as_json:
+                print(receipt.to_json())
+            elif as_markdown:
+                print(receipt.to_markdown())
+            else:
+                status = "OK" if receipt.all_passed else "FAIL"
+                lines = [
+                    (
+                        f"transfer-crucible tenant-isolation: {status} "
+                        f"(tenants={receipt.num_tenants}, collisions={receipt.collisions}, "
+                        f"escapes={receipt.escapes_blocked}/{receipt.total_escape_attempts}, "
+                        f"privacy_leaks={receipt.privacy_leaks}/{receipt.total_privacy_probes})"
+                    ),
+                ]
+                if written_dir is not None:
+                    lines.append(
+                        f"artifacts: {written_dir / 'receipt.json'}, {written_dir / 'receipt.md'}"
+                    )
+                print("\n".join(lines))
+            return 0 if receipt.all_passed else 1
+        except (ValueError, RuntimeError) as exc:
+            err_payload = {
+                "ok": False,
+                "command": "transfer-crucible tenant-isolation",
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            }
+            if as_json:
+                print(json.dumps(err_payload, indent=2, sort_keys=True))
+            else:
+                sys.stderr.write(
+                    f"error (transfer-crucible tenant-isolation): {type(exc).__name__}: {exc}\n"
+                )
+            return 1
 
     if subcmd != "run":
         return 2
@@ -135,6 +182,41 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         help="Timeout in seconds for crucible execution.",
     )
     p_run.set_defaults(func=cmd_transfer_crucible)
+
+    p_ti = tc_sub.add_parser(
+        "tenant-isolation",
+        help="Run the 10K-tenant isolation and Bucket-A privacy-wall fuzz crucible.",
+    )
+    p_ti.add_argument(
+        "--num-tenants",
+        dest="num_tenants",
+        type=int,
+        default=10000,
+        help="Number of synthetic tenants to fuzz (default: 10000).",
+    )
+    p_ti.add_argument(
+        "--seed",
+        type=int,
+        default=8872,
+        help="Deterministic PRNG seed (default: 8872).",
+    )
+    p_ti.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit receipt JSON output.",
+    )
+    p_ti.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Emit receipt Markdown output.",
+    )
+    p_ti.add_argument(
+        "--output-dir",
+        dest="output_dir",
+        default=None,
+        help="Directory to write receipt.json and receipt.md.",
+    )
+    p_ti.set_defaults(func=cmd_transfer_crucible)
 
 
 BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (

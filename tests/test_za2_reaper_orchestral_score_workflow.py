@@ -1,4 +1,4 @@
-"""Tests for ZA-2 (#7717): REAPER orchestral score & WASAPI telemetry workflow."""
+"""Tests for ZA-2 (#7717): DAW orchestral score & WASAPI telemetry workflow."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ import pytest
 from fractalpus.desktop_pool.native_wasapi_meter_bridge import (
     evaluate_score_playback_telemetry,
 )
-from fractalpus.ghost_hands.reaper_orchestral_score_workflow import (
+from fractalpus.ghost_hands.daw_orchestral_score_workflow import (
     ALLOWED_HARDWARE_ACTION_KINDS,
     BypassViolationError,
     HardwareActionStep,
     build_orchestral_score_plan,
     default_orchestral_score_tracks,
-    run_reaper_orchestral_score_workflow,
+    run_daw_orchestral_score_workflow,
     validate_hardware_action,
 )
 
@@ -24,7 +24,7 @@ def _healthy_samples(now_ms: int = 2000) -> list[dict[str, object]]:
     return [
         {
             "pid": 501,
-            "session_id": "reaper-master",
+            "session_id": "daw-master",
             "peak": 0.48,
             "muted": False,
             "channel": "master",
@@ -33,7 +33,7 @@ def _healthy_samples(now_ms: int = 2000) -> list[dict[str, object]]:
         },
         {
             "pid": 501,
-            "session_id": "reaper-strings",
+            "session_id": "daw-strings",
             "peak": 0.32,
             "muted": False,
             "channel": "strings",
@@ -56,7 +56,7 @@ def test_build_plan_uses_only_hardware_actions_and_read_perception() -> None:
 @pytest.mark.parametrize(
     "bad_command",
     [
-        "reaper -renderproject cue.rpp",
+        "daw -renderproject cue.rpp",
         "fluidsynth -ni soundfont.sf2 cue.mid",
         "reascript --headless build.lua",
         "use osc_bypass channel 9",
@@ -99,7 +99,7 @@ def test_evaluate_score_playback_telemetry_clean_and_clipping() -> None:
     clipped_samples = _healthy_samples(2000) + [
         {
             "pid": 501,
-            "session_id": "reaper-brass",
+            "session_id": "daw-brass",
             "peak": 0.995,
             "muted": False,
             "channel": "brass",
@@ -119,7 +119,7 @@ def test_evaluate_score_playback_telemetry_clean_and_clipping() -> None:
 
 
 def test_workflow_receipt_distinguishes_unit_vs_live_verified() -> None:
-    unit_receipt = run_reaper_orchestral_score_workflow(
+    unit_receipt = run_daw_orchestral_score_workflow(
         score_title="Horizon Theme",
         now_ms=2000,
         target_pids=[501],
@@ -134,7 +134,7 @@ def test_workflow_receipt_distinguishes_unit_vs_live_verified() -> None:
     # Must be JSON-serializable.
     json.dumps(unit_receipt)
 
-    live_receipt = run_reaper_orchestral_score_workflow(
+    live_receipt = run_daw_orchestral_score_workflow(
         score_title="Horizon Theme",
         now_ms=2000,
         target_pids=[501],

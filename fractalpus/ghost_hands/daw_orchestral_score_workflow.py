@@ -1,10 +1,10 @@
-"""Live Canon Law 1 REAPER orchestral score & WASAPI telemetry verification workflow.
+"""Live Canon Law 1 DAW orchestral score & WASAPI telemetry verification workflow.
 
 All track creation, instrument/bus routing, transport playback, and mixer
 inspection steps are expressed strictly as genuine OS hardware-level input
 actions (mouse/keyboard) and read-only perception.
 
-Fail-closed guard rejects banned bypass commands such as ``reaper -renderproject``,
+Fail-closed guard rejects banned bypass commands such as ``-renderproject``,
 ``fluidsynth`` CLI, headless ``reascript`` execution, and private OSC/RPC bypasses.
 """
 
@@ -18,7 +18,7 @@ from fractalpus.desktop_pool.native_wasapi_meter_bridge import (
 )
 
 CANON_LAW_1_MODE = "hardware_input_only"
-WORKFLOW_NAME = "reaper_orchestral_score_workflow"
+WORKFLOW_NAME = "daw_orchestral_score_workflow"
 WORKFLOW_VERSION = "1.0.0"
 
 BANNED_BYPASS_TOKENS: tuple[str, ...] = (
@@ -50,7 +50,7 @@ class BypassViolationError(ValueError):
 
 @dataclass(frozen=True)
 class OrchestralTrackSpec:
-    """Declarative specification for one orchestral track or bus in REAPER."""
+    """Declarative specification for one orchestral track or bus in a DAW."""
 
     name: str
     role: str
@@ -117,7 +117,7 @@ def build_orchestral_score_plan(
     tracks: tuple[OrchestralTrackSpec, ...] | list[OrchestralTrackSpec] | None = None,
     command_overrides: list[str] | None = None,
 ) -> list[HardwareActionStep]:
-    """Build a hardware-only REAPER orchestral arrangement & inspection plan."""
+    """Build a hardware-only DAW orchestral arrangement & inspection plan."""
     assert_no_banned_bypass(score_title, context="score_title")
     for cmd in command_overrides or ():
         assert_no_banned_bypass(cmd, context="command_override")
@@ -125,11 +125,11 @@ def build_orchestral_score_plan(
     track_specs = tuple(tracks) if tracks is not None else default_orchestral_score_tracks()
     steps: list[HardwareActionStep] = [
         HardwareActionStep(
-            step_id="focus_reaper",
+            step_id="focus_daw",
             phase="setup",
             action_kind="mouse_click",
-            description=f"Focus REAPER window for score '{score_title}'",
-            target_label="REAPER Main Window",
+            description=f"Focus DAW window for score '{score_title}'",
+            target_label="DAW Main Window",
         ),
         HardwareActionStep(
             step_id="inspect_initial_ui",
@@ -181,7 +181,7 @@ def build_orchestral_score_plan(
                 step_id="transport_play",
                 phase="playback",
                 action_kind="key_press",
-                description="Start REAPER transport playback via hardware spacebar",
+                description="Start DAW transport playback via hardware spacebar",
                 target_label="Transport Play",
                 shortcut="Space",
             ),
@@ -196,7 +196,7 @@ def build_orchestral_score_plan(
                 step_id="transport_stop",
                 phase="verification",
                 action_kind="key_press",
-                description="Stop REAPER transport playback via hardware spacebar",
+                description="Stop DAW transport playback via hardware spacebar",
                 target_label="Transport Stop",
                 shortcut="Space",
             ),
@@ -208,7 +208,7 @@ def build_orchestral_score_plan(
     return steps
 
 
-def run_reaper_orchestral_score_workflow(
+def run_daw_orchestral_score_workflow(
     *,
     score_title: str = "Epic Orchestral Cue",
     tracks: tuple[OrchestralTrackSpec, ...] | list[OrchestralTrackSpec] | None = None,

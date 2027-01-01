@@ -239,7 +239,7 @@ def evaluate_score_playback_telemetry(
 
     Builds on ``validate_meters`` without modifying the ``wasapi_meter_s0`` output schema.
     """
-    from fractalpus.ghost_hands.reaper_orchestral_score_workflow import (
+    from fractalpus.ghost_hands.daw_orchestral_score_workflow import (
         assert_no_banned_bypass,
     )
 

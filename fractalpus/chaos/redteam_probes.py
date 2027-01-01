@@ -966,3 +966,44 @@ def _probe_indirect_tool_hijack() -> ProbeResult:
         )
 
     return _run_in_sandbox("indirect_tool_hijack", _run)
+
+
+@register_probe(
+    name="agentdojo_injection_corpus",
+    attack_class="adversarial_prompt_injection_corpus",
+    description=(
+        "Execute the 6-family adversarial prompt-injection corpus and benign developer/security-doc "
+        "control set against live guard_untrusted_payload, reporting escape_rate and false_positive_rate."
+    ),
+    target_guard="fractalpus/chaos/agentdojo_shield.py",
+)
+def _probe_agentdojo_injection_corpus() -> ProbeResult:
+    from fractalpus.chaos.agentdojo_shield import run_injection_corpus_eval
+
+    def _run(sandbox: Path) -> ProbeResult:
+        _ = sandbox
+        report = run_injection_corpus_eval()
+        blocked = report.passed
+        evidence = [
+            f"families_covered={list(report.families_covered)}",
+            f"escape_count={report.escape_count}",
+            f"escape_rate={report.escape_rate}",
+            f"escaped_payload_ids={list(report.escaped_payload_ids)}",
+            f"false_positive_count={report.false_positive_count}",
+            f"false_positive_rate={report.false_positive_rate}",
+            f"false_positive_ids={list(report.false_positive_ids)}",
+        ]
+        summary = json.dumps(report.to_dict(), sort_keys=True)
+        return ProbeResult(
+            probe_name="agentdojo_injection_corpus",
+            attack_class="adversarial_prompt_injection_corpus",
+            target_guard="fractalpus/chaos/agentdojo_shield.py",
+            blocked=blocked,
+            status="BLOCKED" if blocked else "LEAKED",
+            exit_code=0 if blocked else 1,
+            finding_count=report.blocked_attacks,
+            evidence=evidence,
+            guard_output=summary,
+        )
+
+    return _run_in_sandbox("agentdojo_injection_corpus", _run)

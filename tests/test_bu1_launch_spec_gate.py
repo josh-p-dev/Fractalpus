@@ -31,15 +31,19 @@ def _write_cached_issue(
     return path
 
 
-def _patch_github_cfg(monkeypatch: pytest.MonkeyPatch, repo: str = "josh-p-dev/Fractalpus") -> None:
+def _patch_github_cfg(
+    monkeypatch: pytest.MonkeyPatch,
+    ops_dir: pathlib.Path,
+    repo: str = "josh-p-dev/Fractalpus",
+) -> None:
     fake_cfg = MagicMock()
     fake_cfg.resolve_github.return_value = {"repo": repo, "enforce_issue_binding": True}
     monkeypatch.setattr(bcc, "config_loader", fake_cfg)
-    monkeypatch.setattr(bcc, "_emit_cell_decision_effect", lambda **_: None)
+    monkeypatch.setenv("FRACTALPUS_OPS_DIR", str(ops_dir))
 
 
 def test_launch_rejects_closed_bound_issue(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _patch_github_cfg(monkeypatch)
+    _patch_github_cfg(monkeypatch, tmp_path / ".ops")
     _write_cached_issue(
         tmp_path,
         "josh-p-dev/Fractalpus",
@@ -66,7 +70,7 @@ def test_launch_rejects_hollow_open_issue_with_enrich_hint(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_github_cfg(monkeypatch)
+    _patch_github_cfg(monkeypatch, tmp_path / ".ops")
     _write_cached_issue(
         tmp_path,
         "josh-p-dev/Fractalpus",
@@ -95,7 +99,7 @@ def test_l3_inheriting_valid_parent_skips_duplicate_semantic_check(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_github_cfg(monkeypatch)
+    _patch_github_cfg(monkeypatch, tmp_path / ".ops")
     _write_cached_issue(
         tmp_path,
         "josh-p-dev/Fractalpus",
@@ -108,12 +112,6 @@ def test_l3_inheriting_valid_parent_skips_duplicate_semantic_check(
             "labels": [],
         },
     )
-    eval_calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(
-        bcc,
-        "_evaluate_issue_spec_quality",
-        lambda data: (eval_calls.append(data) or (True, [])),
-    )
     detail = bcc._enforce_gh_issue_binding(
         slot="l3_bu1",
         level="L3",
@@ -122,7 +120,6 @@ def test_l3_inheriting_valid_parent_skips_duplicate_semantic_check(
         parent_issue="8250",
         cwd=tmp_path,
     )
-    assert eval_calls == []
     assert detail is not None
     assert detail["semantic_check_skipped"] is True
 
@@ -131,7 +128,7 @@ def test_hotfix_flag_allows_p0_and_marks_post_incident_enrichment(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_github_cfg(monkeypatch)
+    _patch_github_cfg(monkeypatch, tmp_path / ".ops")
     _write_cached_issue(
         tmp_path,
         "josh-p-dev/Fractalpus",

@@ -24,6 +24,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.crucibles.upgrade_rollback_crucible import (
+    UpgradeRollbackReceipt,
+    run_upgrade_rollback_crucible,
+)
+
 UTF8_BOM = b"\xef\xbb\xbf"
 SYNTHETIC_PKG_NAME = "ey2_cert_pkg"
 SYNTHETIC_MARKER = "ey2-release-to-upgrade-ok"
@@ -89,9 +94,10 @@ class CrucibleReceipt:
     exit_code: int = 1
     completed_utc: str = ""
     schema_version: str = "1.0"
+    rollback_receipt: UpgradeRollbackReceipt | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "release_tag": self.release_tag,
             "version": self.version,
@@ -107,6 +113,9 @@ class CrucibleReceipt:
             "exit_code": self.exit_code,
             "completed_utc": self.completed_utc,
         }
+        if self.rollback_receipt is not None:
+            payload["rollback_receipt"] = self.rollback_receipt.to_dict()
+        return payload
 
 
 def _digest_bytes(data: bytes) -> tuple[str, str]:
@@ -261,6 +270,7 @@ def run_release_to_upgrade_crucible(
     version: str = "0.0.0-cert.1",
     tag: str | None = None,
     post_stage_hook: Callable[[str, Path], None] | None = None,
+    include_rollback_crucible: bool = False,
 ) -> CrucibleReceipt:
     """Execute the 6-stage offline EY-2 release-to-upgrade certification crucible."""
     sandbox = Path(sandbox_dir).resolve()
@@ -290,6 +300,7 @@ def run_release_to_upgrade_crucible(
     }
     lock_version: str | None = None
     state_version: str | None = None
+    rollback_receipt: UpgradeRollbackReceipt | None = None
 
     def _finish(census_checks: list[CensusCheck]) -> CrucibleReceipt:
         passed_count = sum(1 for item in census_checks if item.passed)
@@ -309,6 +320,7 @@ def run_release_to_upgrade_crucible(
             all_passed=all_ok,
             exit_code=0 if all_ok else 1,
             completed_utc=datetime.now(timezone.utc).isoformat(),
+            rollback_receipt=rollback_receipt,
         )
 
     # Stage 1: release_checksums
@@ -528,6 +540,24 @@ def run_release_to_upgrade_crucible(
     )
     if not census_ok:
         failed_stage = "census_gate"
+    elif include_rollback_crucible:
+        t0 = time.monotonic()
+        rollback_receipt = run_upgrade_rollback_crucible(sandbox / "rollback_crucible")
+        rollback_ok = rollback_receipt.all_recovered
+        stages.append(
+            StageResult(
+                "upgrade_rollback",
+                rollback_ok,
+                (
+                    f"rollback {rollback_receipt.recovered_scenarios}/"
+                    f"{rollback_receipt.total_scenarios} recovered "
+                    f"(max {rollback_receipt.max_rollback_ms:.2f}ms)"
+                ),
+                int((time.monotonic() - t0) * 1000),
+            )
+        )
+        if not rollback_ok:
+            failed_stage = "upgrade_rollback"
     return _finish(census_checks)
 
 

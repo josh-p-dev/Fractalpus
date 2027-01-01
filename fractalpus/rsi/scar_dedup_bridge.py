@@ -10,6 +10,7 @@ never flash console windows. Zero invented caps.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -25,6 +26,39 @@ _ENV_BIN_VAR = "FRACTALPUS_SCAR_DEDUP_S0_BIN"
 _ENV_DISABLE_VAR = "FRACTALPUS_SCAR_DEDUP_S0_DISABLE"
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _DEFAULT_SUBPROCESS_TIMEOUT_S = 30.0
+_SCAR_SIGNATURE_REQUIRED_FIELDS: tuple[str, ...] = (
+    "total",
+    "unique_count",
+    "duplicate_count",
+    "empty_count",
+    "entries",
+    "groups",
+)
+_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+class ScarDedupParityError(RuntimeError):
+    """Raised on fail-closed scar signature parity mismatch or native errors."""
+
+
+def _file_sha256(path: Path | None) -> str | None:
+    """Compute hex SHA-256 of ``path``, cached by ``(str(path), st_mtime_ns, st_size)``."""
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    cached = _SHA256_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+    _SHA256_CACHE[cache_key] = digest
+    return digest
 
 _FNV_MASK64 = 0xFFFFFFFFFFFFFFFF
 _FNV_PRIME = 0x00000100000001B3
@@ -608,10 +642,226 @@ def evaluate_scar_batch(
     )
 
 
+def dedup_scar_signatures_python(
+    scars: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Pure-Python reference for YK-2 ``scar_dedup_s0`` ``scar_signature``."""
+    sig_to_group: dict[str, int] = {}
+    entries: list[dict[str, Any]] = []
+    groups: list[dict[str, Any]] = []
+    unique_count = 0
+    duplicate_count = 0
+    empty_count = 0
+
+    for idx, scar in enumerate(scars):
+        norm = _normalize_scar_dict(scar)
+        canonical = _canonical_scar_string(norm)
+        if canonical == "0:|0:|0:|0:":
+            empty_count += 1
+            entries.append(
+                {
+                    "index": idx,
+                    "signature": "",
+                    "canonical": canonical,
+                    "is_empty": True,
+                    "is_duplicate": False,
+                    "first_index": idx,
+                    "reason": "empty_scar",
+                }
+            )
+            continue
+
+        sig = _fnv1a_128_hex(canonical.encode("utf-8"))
+        if sig in sig_to_group:
+            group = groups[sig_to_group[sig]]
+            indices: list[int] = group["indices"]
+            first_idx = indices[0]
+            group["count"] = int(group["count"]) + 1
+            indices.append(idx)
+            duplicate_count += 1
+            entries.append(
+                {
+                    "index": idx,
+                    "signature": sig,
+                    "canonical": canonical,
+                    "is_empty": False,
+                    "is_duplicate": True,
+                    "first_index": first_idx,
+                    "reason": "duplicate_signature",
+                }
+            )
+        else:
+            sig_to_group[sig] = len(groups)
+            groups.append(
+                {
+                    "signature": sig,
+                    "canonical": canonical,
+                    "count": 1,
+                    "indices": [idx],
+                }
+            )
+            unique_count += 1
+            entries.append(
+                {
+                    "index": idx,
+                    "signature": sig,
+                    "canonical": canonical,
+                    "is_empty": False,
+                    "is_duplicate": False,
+                    "first_index": idx,
+                    "reason": "unique_signature",
+                }
+            )
+
+    return {
+        "ok": True,
+        "backend": "python_fallback",
+        "schema_version": "1.0",
+        "total": len(entries),
+        "unique_count": unique_count,
+        "duplicate_count": duplicate_count,
+        "empty_count": empty_count,
+        "entries": entries,
+        "groups": groups,
+        "error_code": "",
+        "error": "",
+    }
+
+
+def verify_scar_signature_parity(
+    native_payload: Mapping[str, Any],
+    reference_payload: Mapping[str, Any],
+) -> tuple[bool, list[str]]:
+    """Compare native and Python reference ``scar_signature`` payloads."""
+    mismatches = [
+        field
+        for field in _SCAR_SIGNATURE_REQUIRED_FIELDS
+        if native_payload.get(field) != reference_payload.get(field)
+    ]
+    return (len(mismatches) == 0, mismatches)
+
+
+def dedup_scar_signatures(
+    scars: Iterable[Mapping[str, Any]],
+    *,
+    binary_path: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    force_python: bool = False,
+    verify_parity: bool = False,
+    fail_closed: bool = False,
+) -> dict[str, Any]:
+    """Deduplicate scar signatures via YK-2 ``scar_dedup_s0`` with optional parity check."""
+    t0_ns = time.perf_counter_ns()
+    norm_scars = [_normalize_scar_dict(s) for s in scars]
+
+    fallback_reason: str | None = None
+    binary: Path | None = None
+    binary_sha256: str | None = None
+    native_res: dict[str, Any] | None = None
+
+    if force_python:
+        fallback_reason = "force_python"
+    elif _env_disabled():
+        fallback_reason = "disabled_by_env"
+    else:
+        binary = resolve_scar_dedup_s0_binary(
+            binary_path=binary_path,
+            repo_root=repo_root,
+        )
+        if binary is None:
+            fallback_reason = "native_binary_not_found"
+        else:
+            binary_sha256 = _file_sha256(binary)
+            native_res, fallback_reason = _invoke_native(
+                binary,
+                {"op": "scar_signature", "scars": norm_scars},
+            )
+            if native_res is not None:
+                missing = [
+                    field
+                    for field in _SCAR_SIGNATURE_REQUIRED_FIELDS
+                    if field not in native_res
+                ]
+                if missing:
+                    fallback_reason = (
+                        f"native_missing_required_fields:{','.join(missing)}"
+                    )
+                    native_res = None
+
+    if native_res is not None:
+        parity_checked = False
+        parity_ok: bool | None = None
+        parity_mismatch_fields: list[str] = []
+        mismatch_reason: str | None = None
+        ok = True
+
+        if verify_parity or fail_closed:
+            parity_checked = True
+            reference = dedup_scar_signatures_python(norm_scars)
+            parity_ok, parity_mismatch_fields = verify_scar_signature_parity(
+                native_res,
+                reference,
+            )
+            if not parity_ok:
+                mismatch_reason = (
+                    "scar_signature_parity_mismatch:"
+                    + ",".join(parity_mismatch_fields)
+                )
+                if fail_closed:
+                    raise ScarDedupParityError(mismatch_reason)
+                ok = False
+
+        return {
+            "ok": ok,
+            "backend": "native_blood_s0",
+            "used_native": True,
+            "fallback_reason": None,
+            "elapsed_ms": _elapsed_ms(t0_ns),
+            "parity_checked": parity_checked,
+            "parity_ok": parity_ok,
+            "parity_mismatch_fields": parity_mismatch_fields,
+            "mismatch_reason": mismatch_reason,
+            "binary_sha256": binary_sha256,
+            "schema_version": str(native_res.get("schema_version", "1.0")),
+            "total": int(native_res["total"]),
+            "unique_count": int(native_res["unique_count"]),
+            "duplicate_count": int(native_res["duplicate_count"]),
+            "empty_count": int(native_res["empty_count"]),
+            "entries": native_res["entries"],
+            "groups": native_res["groups"],
+            "error_code": str(native_res.get("error_code", "")),
+            "error": str(native_res.get("error", "")),
+        }
+
+    if fail_closed and not force_python:
+        raise ScarDedupParityError(
+            f"scar_signature_native_unavailable:{fallback_reason}"
+        )
+
+    reference = dedup_scar_signatures_python(norm_scars)
+    reference.update(
+        {
+            "used_native": False,
+            "fallback_reason": fallback_reason,
+            "elapsed_ms": _elapsed_ms(t0_ns),
+            "parity_checked": False,
+            "parity_ok": None,
+            "parity_mismatch_fields": [],
+            "mismatch_reason": None,
+            "binary_sha256": binary_sha256,
+        }
+    )
+    return reference
+
+
 __all__ = [
+    "ScarDedupParityError",
+    "dedup_scar_signatures",
+    "dedup_scar_signatures_python",
     "dedup_scars",
     "detect_pendulum",
     "evaluate_scar_batch",
     "fingerprint_scar",
     "resolve_scar_dedup_s0_binary",
+    "verify_scar_signature_parity",
 ]

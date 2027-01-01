@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import time
+from collections import deque
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,20 @@ DEFAULT_MAX_CHARS = 8192
 DEFAULT_TOP_K = 5
 
 _ENV_NATIVE_BIN = "FRACTALPUS_MEMORY_CONE_BIN"
+_ENV_CONFLICT_CONE_BIN = "FRACTALPUS_CONFLICT_CONE_S0_BIN"
+CONFLICT_CONE_NATIVE_BACKEND = "blood_s0"
+_OVERLAP_MATRIX_PARITY_FIELDS: tuple[str, ...] = (
+    "lane_names",
+    "matrix",
+    "symmetric",
+    "disjoint_all",
+    "direct_overlap_pairs",
+    "symbol_edge_pairs",
+)
+
+
+class ConflictConeParityError(RuntimeError):
+    """Raised when native conflict_cone_s0 fails or mismatches under fail_closed=True."""
 _BIN_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 _EXCLUDED_SCAR_STATUSES: frozenset[str] = frozenset(
     {"retired", "inactive", "archived", "superseded", "revoked"}
@@ -728,3 +743,327 @@ def assemble_memory_cone(
     fb["binary_sha256"] = binary_sha256
     fb["binary_path"] = str(resolved) if resolved is not None else None
     return fb
+
+
+def resolve_conflict_cone_s0_bin(
+    native_bin: str | Path | None = None,
+    repo_root: str | Path | None = None,
+) -> Path | None:
+    """Resolve the native Blood conflict_cone_s0 binary path."""
+    if native_bin is not None:
+        candidate = Path(native_bin).expanduser()
+        return candidate if _is_existing_file(candidate) else None
+
+    raw = os.environ.get(_ENV_CONFLICT_CONE_BIN, "").strip()
+    if raw:
+        candidate = Path(raw).expanduser()
+        if _is_existing_file(candidate):
+            return candidate
+
+    root = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[2]
+    exe_name = "conflict_cone_s0.exe" if os.name == "nt" else "conflict_cone_s0"
+    crate_dir = root / "fractalpus-native" / "conflict_cone_s0"
+    candidates = (
+        crate_dir / "target" / "release" / exe_name,
+        crate_dir / "target" / "debug" / exe_name,
+        crate_dir / exe_name,
+        root / "fractalpus-native" / "target" / "release" / exe_name,
+        root / "fractalpus-native" / "target" / "debug" / exe_name,
+    )
+    for candidate in candidates:
+        if _is_existing_file(candidate):
+            return candidate
+    return None
+
+
+def build_cone_overlap_matrix_python(
+    *,
+    lanes: Sequence[Mapping[str, Any]],
+    reverse_edges: Sequence[Mapping[str, Any]] = (),
+    max_depth: int = 2,
+) -> dict[str, Any]:
+    """Pure-Python reference implementation matching YK-1 conflict_cone_s0 cone_overlap_matrix."""
+    merged_lanes: dict[str, set[str]] = {}
+    for lane_entry in lanes:
+        lane_name = str(lane_entry["lane"])
+        files = merged_lanes.setdefault(lane_name, set())
+        files.update(str(p) for p in lane_entry.get("matched_files", ()))
+
+    sorted_lane_names = sorted(merged_lanes.keys())
+    normalized_lanes = [
+        {"lane": name, "matched_files": sorted(merged_lanes[name])}
+        for name in sorted_lane_names
+    ]
+
+    file_lanes: dict[str, list[str]] = {}
+    for lane_entry in normalized_lanes:
+        lane_name = lane_entry["lane"]
+        for path in lane_entry["matched_files"]:
+            owners = file_lanes.setdefault(path, [])
+            if lane_name not in owners:
+                owners.append(lane_name)
+
+    direct_glob_overlaps = [
+        {"file": path, "lanes": sorted(owners)}
+        for path, owners in sorted(file_lanes.items())
+        if len(owners) >= 2
+    ]
+
+    depth_limit = int(max_depth)
+    cross_lane_symbol_edges: list[dict[str, Any]] = []
+    seen_edge_keys: set[tuple[str, str, str, str, int]] = set()
+
+    for lane_entry in normalized_lanes:
+        lane_name = lane_entry["lane"]
+        owned = lane_entry["matched_files"]
+        owned_set = set(owned)
+        visited = set(owned)
+        queue: deque[tuple[str, int]] = deque((path, 0) for path in owned)
+
+        while queue:
+            curr_file, curr_depth = queue.popleft()
+            if curr_depth >= depth_limit:
+                continue
+            next_depth = curr_depth + 1
+            for edge in reverse_edges:
+                if edge["target_file"] != curr_file:
+                    continue
+                src = edge["source_file"]
+                if src in owned_set:
+                    continue
+
+                for owner_lane in file_lanes.get(src, []):
+                    if owner_lane == lane_name:
+                        continue
+                    key = (owner_lane, lane_name, src, curr_file, next_depth)
+                    if key not in seen_edge_keys:
+                        seen_edge_keys.add(key)
+                        cross_lane_symbol_edges.append(
+                            {
+                                "from_lane": owner_lane,
+                                "to_lane": lane_name,
+                                "source_file": src,
+                                "target_file": curr_file,
+                                "depth": next_depth,
+                            }
+                        )
+
+                if src not in visited:
+                    visited.add(src)
+                    queue.append((src, next_depth))
+
+    pair_overlaps: dict[tuple[str, str], set[str]] = {}
+    pair_edge_counts: dict[tuple[str, str], int] = {}
+    pair_max_depth: dict[tuple[str, str], int] = {}
+
+    for ov in direct_glob_overlaps:
+        ov_lanes = ov["lanes"]
+        for i in range(len(ov_lanes)):
+            for j in range(i + 1, len(ov_lanes)):
+                pair = (ov_lanes[i], ov_lanes[j])
+                pair_overlaps.setdefault(pair, set()).add(ov["file"])
+
+    for edge in cross_lane_symbol_edges:
+        a, b = sorted((edge["from_lane"], edge["to_lane"]))
+        pair = (a, b)
+        pair_edge_counts[pair] = pair_edge_counts.get(pair, 0) + 1
+        pair_max_depth[pair] = max(pair_max_depth.get(pair, 0), edge["depth"])
+
+    n = len(sorted_lane_names)
+    matrix: list[dict[str, Any]] = []
+    direct_overlap_pairs = 0
+    symbol_edge_pairs = 0
+
+    for i in range(n):
+        lane_a = sorted_lane_names[i]
+        for j in range(n):
+            lane_b = sorted_lane_names[j]
+            if i == j:
+                matrix.append(
+                    {
+                        "lane_a": lane_a,
+                        "lane_b": lane_b,
+                        "shared_files": [],
+                        "shared_count": 0,
+                        "cross_edge_count": 0,
+                        "max_depth_seen": 0,
+                        "overlaps": False,
+                        "relation": "disjoint",
+                    }
+                )
+                continue
+
+            pair = (lane_a, lane_b) if lane_a < lane_b else (lane_b, lane_a)
+            shared_files = sorted(pair_overlaps.get(pair, set()))
+            shared_count = len(shared_files)
+            cross_edge_count = pair_edge_counts.get(pair, 0)
+            max_depth_seen = pair_max_depth.get(pair, 0)
+            overlaps = shared_count > 0 or cross_edge_count > 0
+            if shared_count > 0:
+                relation = "direct_overlap"
+            elif cross_edge_count > 0:
+                relation = "symbol_edge"
+            else:
+                relation = "disjoint"
+
+            if i < j:
+                if relation == "direct_overlap":
+                    direct_overlap_pairs += 1
+                elif relation == "symbol_edge":
+                    symbol_edge_pairs += 1
+
+            matrix.append(
+                {
+                    "lane_a": lane_a,
+                    "lane_b": lane_b,
+                    "shared_files": shared_files,
+                    "shared_count": shared_count,
+                    "cross_edge_count": cross_edge_count,
+                    "max_depth_seen": max_depth_seen,
+                    "overlaps": overlaps,
+                    "relation": relation,
+                }
+            )
+
+    return {
+        "ok": True,
+        "backend": CONFLICT_CONE_NATIVE_BACKEND,
+        "lane_names": sorted_lane_names,
+        "matrix": matrix,
+        "symmetric": True,
+        "disjoint_all": direct_overlap_pairs == 0 and symbol_edge_pairs == 0,
+        "direct_overlap_pairs": direct_overlap_pairs,
+        "symbol_edge_pairs": symbol_edge_pairs,
+        "error_code": "",
+        "error": "",
+    }
+
+
+def verify_cone_overlap_matrix_parity(
+    native_payload: Mapping[str, Any],
+    reference_payload: Mapping[str, Any],
+) -> tuple[bool, list[str]]:
+    """Compare native cone_overlap_matrix output against Python reference."""
+    mismatched: list[str] = []
+    for field in _OVERLAP_MATRIX_PARITY_FIELDS:
+        if field not in native_payload or native_payload[field] != reference_payload.get(field):
+            mismatched.append(field)
+    return (len(mismatched) == 0, mismatched)
+
+
+def _validate_overlap_matrix_payload(data: Any) -> str | None:
+    if not isinstance(data, dict):
+        return "root_not_object"
+    if data.get("ok") is not True:
+        return "ok_not_true"
+    for field in _OVERLAP_MATRIX_PARITY_FIELDS:
+        if field not in data:
+            return f"missing_field:{field}"
+    if not isinstance(data["lane_names"], list):
+        return "lane_names_not_list"
+    if not isinstance(data["matrix"], list):
+        return "matrix_not_list"
+    return None
+
+
+def build_cone_overlap_matrix(
+    *,
+    lanes: Sequence[Mapping[str, Any]],
+    reverse_edges: Sequence[Mapping[str, Any]] = (),
+    max_depth: int = 2,
+    native_bin: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    timeout_s: float = 2.0,
+    prefer_native: bool = True,
+    verify_parity: bool = False,
+    fail_closed: bool = False,
+) -> dict[str, Any]:
+    """Build YK-1 cone_overlap_matrix via native conflict_cone_s0 with parity & telemetry."""
+    t0_ns = time.perf_counter_ns()
+    resolved: Path | None = None
+    binary_sha256: str | None = None
+    fallback_reason: str | None = None
+
+    if not prefer_native:
+        fallback_reason = "prefer_native_disabled"
+    else:
+        resolved = resolve_conflict_cone_s0_bin(native_bin=native_bin, repo_root=repo_root)
+        if resolved is None:
+            fallback_reason = "binary_not_found"
+        else:
+            binary_sha256 = _file_sha256(resolved)
+            request_payload: dict[str, Any] = {
+                "op": "cone_overlap_matrix",
+                "lanes": [dict(entry) for entry in lanes],
+                "reverse_edges": [dict(edge) for edge in reverse_edges],
+                "max_depth": int(max_depth),
+            }
+            payload_json = json.dumps(request_payload, separators=(",", ":"))
+            parsed, err, _ = _invoke_native_stdin_json(
+                [str(resolved)],
+                payload_json,
+                timeout_s=timeout_s,
+            )
+            if err is not None:
+                if fail_closed:
+                    raise ConflictConeParityError(f"native conflict_cone_s0 failed: {err}")
+                fallback_reason = err
+            else:
+                schema_err = _validate_overlap_matrix_payload(parsed)
+                if schema_err is not None:
+                    if fail_closed:
+                        raise ConflictConeParityError(
+                            f"native conflict_cone_s0 invalid payload: {schema_err}"
+                        )
+                    fallback_reason = f"schema_mismatch:{schema_err}"
+                else:
+                    assert parsed is not None
+                    result = dict(parsed)
+                    parity_checked = False
+                    parity_ok: bool | None = None
+                    mismatch_fields: list[str] = []
+                    mismatch_reason: str | None = None
+                    if verify_parity:
+                        reference = build_cone_overlap_matrix_python(
+                            lanes=lanes,
+                            reverse_edges=reverse_edges,
+                            max_depth=max_depth,
+                        )
+                        parity_checked = True
+                        parity_ok, mismatch_fields = verify_cone_overlap_matrix_parity(
+                            parsed,
+                            reference,
+                        )
+                        if not parity_ok:
+                            mismatch_reason = f"parity_mismatch:{','.join(mismatch_fields)}"
+                            if fail_closed:
+                                raise ConflictConeParityError(mismatch_reason)
+                            result["ok"] = False
+                    elapsed_ms = max(0.0, (time.perf_counter_ns() - t0_ns) / 1_000_000.0)
+                    result["elapsed_ms"] = elapsed_ms
+                    result["backend"] = str(parsed.get("backend") or CONFLICT_CONE_NATIVE_BACKEND)
+                    result["used_native"] = True
+                    result["parity_checked"] = parity_checked
+                    result["parity_ok"] = parity_ok
+                    result["parity_mismatch_fields"] = mismatch_fields
+                    result["mismatch_reason"] = mismatch_reason
+                    result["binary_sha256"] = binary_sha256
+                    result["fallback_reason"] = None
+                    return result
+
+    ref = build_cone_overlap_matrix_python(
+        lanes=lanes,
+        reverse_edges=reverse_edges,
+        max_depth=max_depth,
+    )
+    elapsed_ms = max(0.0, (time.perf_counter_ns() - t0_ns) / 1_000_000.0)
+    ref["elapsed_ms"] = elapsed_ms
+    ref["backend"] = FALLBACK_BACKEND
+    ref["used_native"] = False
+    ref["parity_checked"] = False
+    ref["parity_ok"] = None
+    ref["parity_mismatch_fields"] = []
+    ref["mismatch_reason"] = None
+    ref["binary_sha256"] = binary_sha256
+    ref["fallback_reason"] = fallback_reason
+    return ref

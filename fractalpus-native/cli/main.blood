@@ -696,22 +696,31 @@ priv fn run_board_delegate_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.P
     cmd.cwd = "."
     cmd.stdout = .Capture
     cmd.stderr = .Capture
-    let out = try std.sys.Process.run(cmd) // blood-no-window: allow(delegated board CLI forwards exit code, stdout, stderr, and --json)
-    match out {
-        .Ok(res) => {
-            if !res.stdout.is_empty() {
-                std.sys.Stdio.write_out(res.stdout)?
-            }
-            if !res.stderr.is_empty() {
-                std.sys.Stdio.eprintln(res.stderr.trim())
-            }
-            if res.status < 0 { 1u8 } else if res.status > 255 { 1u8 } else { res.status.to_u8() }
+    let exit_code = try {
+        let res = std.sys.Process.run(cmd)? // blood-no-window: allow(delegated board CLI forwards exit code, stdout, stderr, and --json)
+        if !res.stdout.is_empty() {
+            std.sys.Stdio.write_out(res.stdout)?
         }
-        .Err(_) => {
+        if !res.stderr.is_empty() {
+            std.sys.Stdio.eprintln(res.stderr.trim())
+        }
+        if res.status < 0 { 1u8 } else if res.status > 255 { 1u8 } else { res.status.to_u8() }
+    } catch {
+        std.sys.Nonzero { output } => {
+            if !output.stdout.is_empty() {
+                std.sys.Stdio.write_out(output.stdout)?
+            }
+            if !output.stderr.is_empty() {
+                std.sys.Stdio.eprintln(output.stderr.trim())
+            }
+            if output.status < 0 { 1u8 } else if output.status > 255 { 1u8 } else { output.status.to_u8() }
+        }
+        std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("fractalpus-native board: failed to delegate to python -m fractalpus board")
             1u8
         }
     }
+    exit_code
 }
 
 priv fn run_board_cmd(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {

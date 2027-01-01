@@ -15,13 +15,14 @@ from fractalpus.chaos.multi_shift_soak_harness import (
 
 
 def test_24_shift_soak_end_to_end(tmp_path: Path) -> None:
-    report = run_multi_shift_soak(shifts=24, db_dir=tmp_path)
+    shifts = 24
+    report = run_multi_shift_soak(shifts=shifts, db_dir=tmp_path)
 
     assert isinstance(report, MultiShiftSoakReport)
     assert report.passed is True
     assert report.violations == ()
     assert report.journal_mode == "wal"
-    assert report.shifts_completed == 24
+    assert report.shifts_completed == shifts
     assert report.crashes_injected == 6
     assert report.leases_recovered == 6
     assert report.lost_leases == 0
@@ -33,7 +34,7 @@ def test_24_shift_soak_end_to_end(tmp_path: Path) -> None:
 
     data = report.to_dict()
     assert data["passed"] is True
-    assert len(data["shift_events"]) == 24
+    assert len(data["shift_events"]) == shifts
     crashed_shifts = [ev["shift_index"] for ev in data["shift_events"] if ev["crashed"]]
     assert crashed_shifts == [4, 8, 12, 16, 20, 24]
     assert all(ev["lease_recovered"] for ev in data["shift_events"] if ev["crashed"])

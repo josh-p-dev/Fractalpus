@@ -228,11 +228,12 @@ class SessionBackendDriver(Protocol):
 class HeadlessBrowserCdpDriver:
     """Isolated control-plane stub for headless browser CDP sessions (no OS I/O)."""
 
-    def __init__(self, max_concurrency: int = 256, *, allow_simulated: bool = False) -> None:
-        if isinstance(max_concurrency, bool) or max_concurrency < 1:
+    def __init__(self, max_concurrency: int | None = None, *, allow_simulated: bool = False) -> None:
+        resolved = max(1, os.cpu_count() or 1) if max_concurrency is None else max_concurrency
+        if isinstance(resolved, bool) or resolved < 1:
             raise ValueError(f"max_concurrency must be >= 1, got {max_concurrency!r}")
         self._name = BACKEND_HEADLESS_BROWSER_CDP
-        self._max_concurrency = int(max_concurrency)
+        self._max_concurrency = int(resolved)
         self._physical_cursor_shared = False
         self._allow_simulated = bool(allow_simulated)
 
@@ -284,11 +285,12 @@ class HeadlessBrowserCdpDriver:
 class VirtualDisplayContainerDriver:
     """Isolated control-plane stub for virtual display container sessions (no OS I/O)."""
 
-    def __init__(self, max_concurrency: int = 256, *, allow_simulated: bool = False) -> None:
-        if isinstance(max_concurrency, bool) or max_concurrency < 1:
+    def __init__(self, max_concurrency: int | None = None, *, allow_simulated: bool = False) -> None:
+        resolved = max(1, os.cpu_count() or 1) if max_concurrency is None else max_concurrency
+        if isinstance(resolved, bool) or resolved < 1:
             raise ValueError(f"max_concurrency must be >= 1, got {max_concurrency!r}")
         self._name = BACKEND_VIRTUAL_DISPLAY_CONTAINER
-        self._max_concurrency = int(max_concurrency)
+        self._max_concurrency = int(resolved)
         self._physical_cursor_shared = False
         self._allow_simulated = bool(allow_simulated)
         self._counter_lock = threading.Lock()
@@ -349,8 +351,8 @@ class VirtualDisplayContainerDriver:
 class LocalDesktopExclusiveDriver:
     """Control-plane stub for the exclusive host desktop (max_concurrency == 1, no OS I/O)."""
 
-    def __init__(self, max_concurrency: int = 1, *, allow_simulated: bool = False) -> None:
-        if isinstance(max_concurrency, bool) or max_concurrency != 1:
+    def __init__(self, max_concurrency: int | None = None, *, allow_simulated: bool = False) -> None:
+        if max_concurrency is not None and (isinstance(max_concurrency, bool) or max_concurrency != 1):
             raise ValueError(
                 f"LocalDesktopExclusiveDriver strictly requires max_concurrency == 1, got {max_concurrency!r}"
             )

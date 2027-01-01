@@ -235,7 +235,7 @@ def run_sleep_consolidation(
     pid_alive_fn: Callable[[int], bool] | None = None,
     min_trace_occurrences: int = 3,
     max_smartscript_candidates: int = 8,
-    max_next_wave_lanes: int = 12,
+    max_next_wave_lanes: int | None = None,
     enable_entropy_reaper: bool = True,
     enable_immune_loop: bool = True,
     enable_evolution: bool = True,

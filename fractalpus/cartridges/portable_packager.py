@@ -44,6 +44,7 @@ __all__ = [
 _DEFAULT_INCLUDE_GLOBS: tuple[tuple[str, str], ...] = (
     ("fractalpus.config.json", "config"),
     ("AGENTS.md", "config"),
+    (".github/ISSUE_TEMPLATE/*", "template"),
     ("smartscripts/packs/**/*.smartscript.json", "smartscript"),
     ("pcp/roles/*.md", "role"),
     ("pcp/levels/*.md", "level"),

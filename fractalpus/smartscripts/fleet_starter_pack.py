@@ -84,8 +84,15 @@ def seed_default_smartscripts(
                 rc_combined.extend(str(v) for v in values)
             real_computer_seeded = _dedupe_preserve_order(rc_combined)
 
+    from fractalpus.smartscripts.living_issue_pack_seeder import (
+        materialize_living_issue_packs,
+    )
+
+    living_issue_summary = materialize_living_issue_packs(resolved_store)
+    living_issue_seeded = [str(s) for s in (living_issue_summary.get("seeded") or ())]
+
     all_seeded = _dedupe_preserve_order(
-        [*universal_seeded, *stack_seeded, *real_computer_seeded]
+        [*universal_seeded, *stack_seeded, *real_computer_seeded, *living_issue_seeded]
     )
 
     index_path = refresh_capability_index(resolved_store)

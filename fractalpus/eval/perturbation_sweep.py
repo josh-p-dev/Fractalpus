@@ -1209,30 +1209,38 @@ def run_repo_perturbation_sweep(
     live_probes_executed = 0
     live_jev_receipt: dict[str, Any] | None = None
     if live_jev and live_probes_executed < max_live_gates:
-        if live_jev_fn is not None:
-            raw_jev = live_jev_fn()
-            if isinstance(raw_jev, Mapping):
-                live_jev_receipt = dict(raw_jev)
+        try:
+            if live_jev_fn is not None:
+                raw_jev = live_jev_fn()
+                if isinstance(raw_jev, Mapping):
+                    live_jev_receipt = dict(raw_jev)
+                else:
+                    live_jev_receipt = {"passed": False, "error": "invalid_live_jev_receipt_type"}
+                    violations.append("invalid_live_jev_receipt")
             else:
-                live_jev_receipt = {"passed": False, "error": "invalid_live_jev_receipt_type"}
-                violations.append("invalid_live_jev_receipt")
-        else:
-            live_jev_receipt = _run_live_jev_probe(max_live_gates=max_live_gates - live_probes_executed)
+                live_jev_receipt = _run_live_jev_probe(max_live_gates=max_live_gates - live_probes_executed)
+        except Exception as exc:  # noqa: BLE001
+            live_jev_receipt = {"passed": False, "error": f"{type(exc).__name__}: {exc}"}
+            violations.append(f"live_jev_probe_error:{type(exc).__name__}")
         if not isinstance(live_jev_receipt.get("passed"), bool):
             violations.append("live_jev_receipt_missing_passed_bool")
         live_probes_executed += 1
 
     live_s2_receipt: dict[str, Any] | None = None
     if live_s2 and live_probes_executed < max_live_gates:
-        if live_s2_fn is not None:
-            raw_s2 = live_s2_fn()
-            if isinstance(raw_s2, Mapping):
-                live_s2_receipt = dict(raw_s2)
+        try:
+            if live_s2_fn is not None:
+                raw_s2 = live_s2_fn()
+                if isinstance(raw_s2, Mapping):
+                    live_s2_receipt = dict(raw_s2)
+                else:
+                    live_s2_receipt = {"passed": False, "error": "invalid_live_s2_receipt_type"}
+                    violations.append("invalid_live_s2_receipt")
             else:
-                live_s2_receipt = {"passed": False, "error": "invalid_live_s2_receipt_type"}
-                violations.append("invalid_live_s2_receipt")
-        else:
-            live_s2_receipt = _run_live_s2_probe(max_live_gates=max_live_gates - live_probes_executed)
+                live_s2_receipt = _run_live_s2_probe(max_live_gates=max_live_gates - live_probes_executed)
+        except Exception as exc:  # noqa: BLE001
+            live_s2_receipt = {"passed": False, "error": f"{type(exc).__name__}: {exc}"}
+            violations.append(f"live_s2_probe_error:{type(exc).__name__}")
         if not isinstance(live_s2_receipt.get("passed"), bool):
             violations.append("live_s2_receipt_missing_passed_bool")
         live_probes_executed += 1

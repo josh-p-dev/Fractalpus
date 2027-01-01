@@ -28,6 +28,7 @@ from fractalpus.docs_sync.s0_facts import (
 )
 from fractalpus.docs_sync.s1_jev_gate import evaluate_docs_semantic_truth
 from fractalpus.docs_sync.s2_deepseek_repair import repair_semantic_doc_drift
+from fractalpus.docs_sync.skill_manifest_renderer import sync_skill_manifest_docs
 from fractalpus.smartscripts.dag import lift_plan
 
 ENGINE_NAME = "living_docs_3gear_smartscript"
@@ -240,6 +241,15 @@ def run_living_docs_pipeline(
         result["drift_receipt_gate"] = evaluate_drift_receipt_gate(result)
         return result
 
+    # Gear 0b: Code-generates-prose skill manifest sync.
+    skill_manifest_res = sync_skill_manifest_docs(root, write=write)
+    if skill_manifest_res.get("updated_files"):
+        updated_files = _dedupe_preserve_order(
+            [*updated_files, *list(skill_manifest_res["updated_files"])]
+        )
+    if skill_manifest_res.get("mismatches"):
+        all_mismatches.extend(list(skill_manifest_res["mismatches"]))
+
     # Gear 1: Hosted Jev System-1 calibrated semantic doc-truth gate.
     s1_res = evaluate_docs_semantic_truth(
         facts,
@@ -342,6 +352,7 @@ def run_living_docs_pipeline(
         "s0": s0_bundle,
         "s1": s1_res,
         "s2": s2_res,
+        "skill_manifest": skill_manifest_res,
     }
     result["drift_receipt_gate"] = evaluate_drift_receipt_gate(result)
     return result

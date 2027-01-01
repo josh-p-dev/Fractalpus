@@ -143,3 +143,49 @@ test "classify lockfile corrupt and no_pid expiry" {
     assert(!no_pid_recent.stale)
     assert(no_pid_recent.reason == "no_pid_recent_fail_closed")
 }
+
+pub fn test_worktree_diff_s0_malformed_json_and_lockfile_boundaries() -> u8 {
+    let bad = classify_worktree_json("{broken")
+    assert(bad.ok)
+    assert(!bad.safe_to_prune)
+    assert(bad.protected)
+    assert(bad.reasons.len() == 1u64)
+    assert(bad.reasons[0] == "ambiguous_state_fail_closed")
+
+    let corrupt_edge = classify_lockfile_json("{\"exists\":true,\"corrupt\":true,\"pid\":0,\"pid_alive\":false,\"age_seconds\":60.0,\"stale_threshold_seconds\":60.0}")
+    assert(corrupt_edge.status == "stale")
+    assert(corrupt_edge.stale)
+    assert(corrupt_edge.reason == "corrupt_lock_expired")
+
+    let no_pid_edge = classify_lockfile_json("{\"exists\":true,\"corrupt\":false,\"pid\":0,\"pid_alive\":false,\"age_seconds\":59.9,\"stale_threshold_seconds\":60.0}")
+    assert(no_pid_edge.status == "active")
+    assert(!no_pid_edge.stale)
+    assert(no_pid_edge.reason == "no_pid_recent_fail_closed")
+    0u8
+}
+
+pub fn test_worktree_diff_s0_porcelain_and_deterministic_gates() -> u8 {
+    let clean = parse_porcelain_text("")
+    assert(clean.ok)
+    assert(!clean.dirty)
+    assert(clean.total_entries == 0u64)
+
+    let mixed = parse_porcelain_text("R  a.py -> b.py\nUU c.py\n")
+    assert(mixed.ok)
+    assert(mixed.dirty)
+    assert(mixed.staged_count == 1u64)
+    assert(mixed.conflict_count == 1u64)
+    assert(mixed.total_entries == 2u64)
+
+    let gates = select_gates_text("README.md\n.github/workflows/ci.yml\ntools/a.py\nsrc/app.ts\nlib/main.rs\ncli/main.blood\n")
+    assert(gates.ok)
+    assert(gates.file_count == 6u64)
+    assert(gates.gates.len() == 6u64)
+    assert(gates.gates[0] == "python")
+    assert(gates.gates[1] == "blood")
+    assert(gates.gates[2] == "rust")
+    assert(gates.gates[3] == "ts")
+    assert(gates.gates[4] == "docs")
+    assert(gates.gates[5] == "workflow")
+    0u8
+}

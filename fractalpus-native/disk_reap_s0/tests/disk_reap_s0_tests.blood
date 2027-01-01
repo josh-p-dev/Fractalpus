@@ -326,3 +326,67 @@ test "protected path overlap handles exact parent child and mixed case slashes" 
     assert(resp.reasons[1].reason == "protected_worktree")
     assert(resp.reasons[2].reason == "protected_worktree")
 }
+
+pub fn test_disk_reap_s0_negative_max_age_and_empty_patterns() -> u8 {
+    let entries: Vec<Entry> = [
+        Entry {
+            path: "/tmp/pytest-neg-age"
+            name: "pytest-neg-age"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 100.0
+            size_bytes: 512
+        }
+    ]
+    let neg_age_req = PlanRequest {
+        op: "plan"
+        now_ts: 50000.0
+        max_age_sec: -1.0
+        patterns: ["pytest-*"]
+        protected_paths: []
+        entries: entries
+    }
+    let neg_age_resp = classify_plan(neg_age_req)
+    assert(neg_age_resp.ok)
+    assert(neg_age_resp.reap_candidates.len() == 0)
+    assert(neg_age_resp.preserved.len() == 1)
+    assert(neg_age_resp.reclaimable_bytes == 0)
+    assert(neg_age_resp.reasons[0].decision == "preserve")
+
+    let empty_pat_entries: Vec<Entry> = [
+        Entry {
+            path: "/tmp/custom-unrelated"
+            name: "custom-unrelated"
+            is_dir: true
+            is_symlink_or_junction: false
+            has_git_marker: false
+            mtime_ts: 100.0
+            size_bytes: 256
+        }
+    ]
+    let empty_pat_req = PlanRequest {
+        op: "plan"
+        now_ts: 50000.0
+        max_age_sec: 21600.0
+        patterns: []
+        protected_paths: []
+        entries: empty_pat_entries
+    }
+    let empty_pat_resp = classify_plan(empty_pat_req)
+    assert(empty_pat_resp.ok)
+    assert(empty_pat_resp.reap_candidates.len() == 0)
+    assert(empty_pat_resp.preserved.len() == 1)
+    assert(empty_pat_resp.reasons[0].reason == "non_fractalpus")
+    0u8
+}
+
+pub fn test_disk_reap_s0_path_normalization_boundaries() -> u8 {
+    assert(normalize_path("D:\\Tmp\\PyTest-Mixed\\Sub\\") == "d:/tmp/pytest-mixed/sub")
+    assert(normalize_path("/tmp/pytest-a///") == "/tmp/pytest-a")
+    assert(normalize_path("C:\\") == "c:/")
+    assert(glob_match_ci("PYTEST-*", "pytest-lower"))
+    assert(glob_match_ci("blood-db-?", "BLOOD-DB-9"))
+    assert(!glob_match_ci("blood-db-?", "BLOOD-DB-99"))
+    0u8
+}

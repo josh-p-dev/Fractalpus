@@ -409,11 +409,35 @@ def detect_batch_spec_drift(
     )
 
 
+from fractalpus.memory_cells.living_issue_sync_verifier import (
+    LivingIssueSyncRecord,
+    MultiRepoSyncReport,
+    verify_living_issue_memory_sync,
+)
+
+
+def verify_spec_and_memory_sync(
+    issues: Sequence[IssueSpecSnapshot | Mapping[str, Any]],
+    sync_records: Sequence[LivingIssueSyncRecord | Mapping[str, Any]],
+    repo_root_or_paths: Path | str | Collection[str],
+    *,
+    now_utc: datetime | None = None,
+) -> tuple[tuple[SpecDriftReport, ...], MultiRepoSyncReport]:
+    """Run spec-to-code drift detection alongside multi-repo living-issue sync verification."""
+    drift_reports = detect_batch_spec_drift(issues, repo_root_or_paths, now_utc=now_utc)
+    sync_report = verify_living_issue_memory_sync(sync_records, now_utc=now_utc)
+    return drift_reports, sync_report
+
+
 __all__ = [
     "CLOSED_STATES",
     "SCHEMA_VERSION",
     "IssueSpecSnapshot",
+    "LivingIssueSyncRecord",
+    "MultiRepoSyncReport",
     "SpecDriftReport",
     "detect_batch_spec_drift",
     "detect_spec_to_code_drift",
+    "verify_living_issue_memory_sync",
+    "verify_spec_and_memory_sync",
 ]

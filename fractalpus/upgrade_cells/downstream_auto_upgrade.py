@@ -815,11 +815,120 @@ def fetch_latest_github_release(
         }
 
 
+_CHECKSUM_MANIFEST_CANDIDATES: tuple[str, ...] = (
+    "SHA256SUMS.txt",
+    "sha256sums.txt",
+    "checksums.txt",
+    "SHA384SUMS.txt",
+    "sha384sums.txt",
+)
+
+
+def _find_sibling_checksum_manifest(wheel_path: Path) -> Path | None:
+    parent = wheel_path.parent
+    if not parent.is_dir():
+        return None
+    for name in _CHECKSUM_MANIFEST_CANDIDATES:
+        candidate = parent / name
+        if candidate.is_file():
+            return candidate
+    try:
+        for entry in sorted(parent.iterdir()):
+            if entry.is_file() and _is_checksum_manifest_name(entry.name):
+                return entry
+    except OSError:
+        return None
+    return None
+
+
+def _resolve_runner_wheel_verification(
+    parsed: dict[str, Any],
+    *,
+    wheel_path: Path | str | None = None,
+    expected_sha256: str | None = None,
+    checksum_manifest_path: Path | str | None = None,
+    checksum_manifest_text: str | None = None,
+) -> tuple[bool, str, str, str]:
+    """Verify wheel SHA-256 for ``_default_upgrade_runner`` with fail-closed semantics.
+
+    Returns ``(verified, computed_sha256_hex, verified_wheel_path, error_reason)``.
+    """
+    raw_sha = _normalize_sha256_hex(str(parsed.get("wheel_sha256") or ""))
+    raw_path = str(parsed.get("verified_wheel_path") or "").strip()
+    raw_verified = parsed.get("wheel_sha256_verified") is True
+    norm_expected = _normalize_sha256_hex(str(expected_sha256 or ""))
+
+    if raw_verified and raw_sha and raw_path:
+        if norm_expected and not hmac.compare_digest(raw_sha, norm_expected):
+            return False, "", "", "sha256_mismatch:receipt_vs_expected"
+        return True, raw_sha, raw_path, ""
+
+    candidate_wheel: Path | None = None
+    for raw_candidate in (
+        wheel_path,
+        raw_path or None,
+        str(parsed.get("wheel_path") or "").strip() or None,
+    ):
+        if raw_candidate:
+            p = Path(raw_candidate).expanduser()
+            if p.is_file() and p.suffix.lower() == ".whl":
+                candidate_wheel = p
+                break
+    if candidate_wheel is None:
+        pkg_spec = str(parsed.get("package_spec") or "").strip()
+        if pkg_spec.lower().endswith(".whl"):
+            p = Path(pkg_spec).expanduser()
+            if p.is_file():
+                candidate_wheel = p
+    if candidate_wheel is None:
+        return False, "", "", "missing_verified_wheel_path"
+
+    manifest_sha = ""
+    manifest_text: str | None = checksum_manifest_text
+    if manifest_text is None:
+        manifest_file: Path | None = None
+        if checksum_manifest_path is not None:
+            mp = Path(checksum_manifest_path).expanduser()
+            if mp.is_file():
+                manifest_file = mp
+            else:
+                return False, "", "", f"missing_checksum_manifest:{mp.name}"
+        else:
+            manifest_file = _find_sibling_checksum_manifest(candidate_wheel)
+        if manifest_file is not None:
+            try:
+                manifest_text = manifest_file.read_text(encoding="utf-8-sig")
+            except OSError as exc:
+                return False, "", "", f"checksum_manifest_read_error:{exc}"
+
+    if manifest_text is not None:
+        manifest_sha, manifest_err = _parse_checksum_manifest(manifest_text, candidate_wheel.name)
+        if manifest_err:
+            return False, "", "", manifest_err
+
+    if manifest_sha and norm_expected and not hmac.compare_digest(manifest_sha, norm_expected):
+        return False, "", "", "sha256_mismatch:manifest_vs_expected"
+
+    digest_to_verify = manifest_sha or norm_expected
+    if not digest_to_verify:
+        return False, "", "", "missing_checksum_manifest"
+
+    sha_ok, sha_detail = _verify_wheel_file_sha256(candidate_wheel, digest_to_verify)
+    if not sha_ok:
+        return False, "", "", sha_detail
+
+    return True, sha_detail, str(candidate_wheel), ""
+
+
 def _default_upgrade_runner(
     target_ref: str,
     *,
     repo_root: Path | None = None,
     timeout: float = 180.0,
+    wheel_path: Path | str | None = None,
+    expected_sha256: str | None = None,
+    checksum_manifest_path: Path | str | None = None,
+    checksum_manifest_text: str | None = None,
 ) -> dict[str, Any]:
     cmd = [
         sys.executable,
@@ -904,8 +1013,8 @@ def _default_upgrade_runner(
     rollback_reason = str(parsed.get("rollback_reason") or "")
     rollback_error = str(parsed.get("rollback_error") or "")
     backup_preserved_path = str(parsed.get("backup_preserved_path") or "")
-    wheel_sha256 = str(parsed.get("wheel_sha256") or "")
-    verified_wheel_path = str(parsed.get("verified_wheel_path") or "")
+    wheel_sha256 = _normalize_sha256_hex(str(parsed.get("wheel_sha256") or ""))
+    verified_wheel_path = str(parsed.get("verified_wheel_path") or "").strip()
     wheel_verified = parsed.get("wheel_sha256_verified") is True
     actual_ver = str(
         parsed.get("installed_version")
@@ -914,6 +1023,21 @@ def _default_upgrade_runner(
         or ""
     ).strip().lstrip("vV")
     err = str(parsed.get("error") or "") if not ok else ""
+    if ok:
+        wheel_verified, wheel_sha256, verified_wheel_path, verify_err = (
+            _resolve_runner_wheel_verification(
+                parsed,
+                wheel_path=wheel_path,
+                expected_sha256=expected_sha256,
+                checksum_manifest_path=checksum_manifest_path,
+                checksum_manifest_text=checksum_manifest_text,
+            )
+        )
+        if not wheel_verified:
+            ok = False
+            err = verify_err or "wheel_sha256_unverified"
+    else:
+        wheel_verified = False
     if not ok and not err:
         err = (proc.stderr or f"exit_{proc.returncode}").strip()[:500]
     return {
@@ -1780,7 +1904,7 @@ def run_downstream_auto_upgrade(
             receipt["status"] = "skipped"
             receipt["skipped_reason"] = reason
             if not dry_run:
-                write_state(state_path, receipt)
+                _write_dual_state(receipt)
             return receipt
 
         if not wheel_verified:
@@ -1865,10 +1989,18 @@ def run_downstream_auto_upgrade(
                 return receipt
 
         runner = upgrade_runner or _default_upgrade_runner
-        try:
-            up_res = runner(target_ref, repo_root=root)
-        except TypeError:
-            up_res = runner(target_ref)
+        if runner is _default_upgrade_runner:
+            up_res = runner(
+                target_ref,
+                repo_root=root,
+                wheel_path=staged_wheel_path,
+                expected_sha256=resolved_expected_sha or None,
+            )
+        else:
+            try:
+                up_res = runner(target_ref, repo_root=root)
+            except TypeError:
+                up_res = runner(target_ref)
         raw_canary = up_res.get("canary_ok")
         receipt["canary_ok"] = raw_canary if isinstance(raw_canary, bool) else None
         raw_checks = up_res.get("canary_checks")
@@ -2012,7 +2144,11 @@ def run_downstream_auto_upgrade(
 
         if receipt.get("status") in ("upgraded", "metadata_sync_only"):
             _ensure_canary_if_needed(receipt)
-        _write_dual_state(receipt)
+            _write_dual_state(receipt)
+        elif receipt.get("wheel_sha256_verified") is False and receipt.get("status") == "failed":
+            write_state(state_path, receipt)
+        else:
+            _write_dual_state(receipt)
         return receipt
 
 

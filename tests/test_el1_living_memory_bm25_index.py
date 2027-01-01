@@ -430,7 +430,7 @@ def test_performance_10k_issues_median_and_p95_under_25ms() -> None:
             )
         )
     index.add_documents(docs)
-    assert len(index) == 10_000
+    assert len(index) == len(docs)
 
     queries = [
         (f"{vocab[(q * 11) % len(vocab)]} {vocab[(q * 17) % len(vocab)]}", roles[q % 5], epics[q % 5], (globs[q % 5],))

@@ -90,6 +90,7 @@ __all__ = [
     "ReleaseBundleVerificationReceipt",
     "compute_bundle_digest_sha384",
     "verify_release_asset_bundle",
+    "verify_release_asset_bundle_with_wheel_sdist_parity",
 ]
 
 
@@ -575,4 +576,34 @@ def verify_release_asset_bundle(
         signature_alg=signature_alg,
         repo_name=effective_repo,
         release_tag=effective_tag,
+    )
+
+
+def verify_release_asset_bundle_with_wheel_sdist_parity(
+    bundle_input: Any,
+    *,
+    manifest_path: Path | str | None = None,
+    public_key: bytes | None = None,
+    sbom_path: Path | str | None = None,
+    signature_bundle_path: Path | str | None = None,
+    expected_assets: tuple[str, ...] | None = None,
+    pqc_strict: bool = True,
+    repo_name: str | None = None,
+    release_tag: str | None = None,
+) -> Any:
+    """Delegate wheel/sdist & SHA-384 manifest parity verification via lazy import."""
+    from fractalpus.upgrade_cells.release_bundle_pqc_parity_verifier import (
+        verify_release_bundle_pqc_parity,
+    )
+
+    return verify_release_bundle_pqc_parity(
+        bundle_input,
+        manifest_path=manifest_path,
+        public_key=public_key,
+        sbom_path=sbom_path,
+        signature_bundle_path=signature_bundle_path,
+        expected_assets=expected_assets,
+        pqc_strict=pqc_strict,
+        repo_name=repo_name,
+        release_tag=release_tag,
     )

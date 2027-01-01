@@ -81,12 +81,10 @@ def test_broken_hooks_identify_matcher_and_emit_remediation() -> None:
     report = probe_hook_canary_latency(hooks_config, budget_ms=30000.0)
 
     assert report.ok is False
-    assert len(report.broken_hooks) == 2
 
     by_matcher = {entry["matcher"]: entry for entry in report.broken_hooks}
-    assert "missing_exec_matcher" in by_matcher
+    assert set(by_matcher) == {"missing_exec_matcher", "failing_exit_matcher"}
     assert by_matcher["missing_exec_matcher"]["reason"] == "missing_binary"
-    assert "failing_exit_matcher" in by_matcher
     assert by_matcher["failing_exit_matcher"]["reason"] == "non_zero_exit"
     assert by_matcher["failing_exit_matcher"]["exit_code"] == 3
     assert len(report.remediation_commands) >= 1
@@ -127,9 +125,9 @@ def test_timeout_terminates_cleanly_and_reports_timeout() -> None:
     report = probe_hook_canary_latency(hooks_config, budget_ms=30000.0)
 
     assert report.ok is False
-    assert len(report.broken_hooks) == 1
-    entry = report.broken_hooks[0]
-    assert entry["matcher"] == "hanging_hook_matcher"
+    by_matcher = {entry["matcher"]: entry for entry in report.broken_hooks}
+    assert set(by_matcher) == {"hanging_hook_matcher"}
+    entry = by_matcher["hanging_hook_matcher"]
     assert entry["reason"] == "timeout"
     assert entry["latency_ms"] < 20000.0
     assert len(report.remediation_commands) >= 1

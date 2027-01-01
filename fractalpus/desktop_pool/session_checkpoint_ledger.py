@@ -9,11 +9,18 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.desktop_pool.session_replay_verifier import (
+    ChainedReplayStepDigest,
+    ReplayStepSnapshot,
+    ReplayVerificationResult,
+    build_replay_digest_chain,
+    verify_replay_determinism,
+)
 from fractalpus.fs_atomic import atomic_write_json
 
 SESSION_CHECKPOINT_SCHEMA = "SeatSessionCheckpointV1"
@@ -342,6 +349,21 @@ class SessionCheckpointLedger:
                 continue
             replayed.append(entry)
         return replayed
+
+    def build_frame_replay_chain(
+        self,
+        steps: Sequence[ReplayStepSnapshot],
+    ) -> list[ChainedReplayStepDigest]:
+        """Build a CNSA 2.0 SHA-384 replay digest chain for frame/UIA snapshots."""
+        return build_replay_digest_chain(steps)
+
+    def verify_replay_steps(
+        self,
+        golden_chain: Sequence[ChainedReplayStepDigest],
+        candidate_steps: Sequence[ReplayStepSnapshot],
+    ) -> ReplayVerificationResult:
+        """Verify candidate frame/UIA replay steps against a golden SHA-384 chain."""
+        return verify_replay_determinism(golden_chain, candidate_steps)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the ledger to a deterministic JSON-compatible dict."""

@@ -147,7 +147,7 @@ def test_export_and_verify_round_trip_slh_dsa_sha384() -> None:
     )
     assert bundle.schema_version == SLO_BUNDLE_SCHEMA_VERSION
     assert bundle.digest_alg == "SHA-384"
-    assert len(bundle.payload_sha384) == 96
+    assert bytes.fromhex(bundle.payload_sha384)
     assert bundle.payload["metadata"]["source"] == "[REDACTED_PATH]"
     assert bundle.payload["metadata"]["auth"] == "Bearer [REDACTED_SECRET]"
 

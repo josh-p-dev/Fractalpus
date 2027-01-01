@@ -1,0 +1,610 @@
+namespace dag_topo_s0
+
+@derive(Eq, Show, std.Json)
+pub struct WaveNode {
+    pub id: str
+    pub depends_on: Vec<str>
+    pub owned_globs: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WaveDagInput {
+    pub nodes: Vec<WaveNode>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GlobConflict {
+    pub node_a: str
+    pub node_b: str
+    pub pattern_a: str
+    pub pattern_b: str
+    pub kind: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DagVerifyResult {
+    pub ok: bool
+    pub error_code: str
+    pub message: str
+    pub topo_order: Vec<str>
+    pub conflicts: Vec<GlobConflict>
+}
+
+priv struct NormPattern {
+    pattern: str
+    is_glob: bool
+    is_dir_hint: bool
+    segments: Vec<str>
+}
+
+priv fn err_result(code: str, msg: str) -> DagVerifyResult {
+    DagVerifyResult {
+        ok: false,
+        error_code: code.clone(),
+        message: msg.clone(),
+        topo_order: [],
+        conflicts: [],
+    }
+}
+
+priv fn str_cmp(a: str, b: str) -> i32 {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let na = ab.len()
+    let nb = bb.len()
+    let n = if na < nb { na } else { nb }
+    for i in 0..n {
+        let ca = ab[i]
+        let cb = bb[i]
+        if ca < cb {
+            return -1i32
+        }
+        if ca > cb {
+            return 1i32
+        }
+    }
+    if na < nb {
+        -1i32
+    } else if na > nb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn find_node_index(ids: [str], target: str) -> Option<u64> {
+    let n = ids.len()
+    for i in 0..n {
+        if ids[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn split_segments(path: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let bytes = std.bytes.of_str(path)
+    let n = bytes.len()
+    let cur = std.bytes.Bytes.new()
+    for i in 0..n {
+        let b = bytes[i]
+        if b == 47u8 {
+            if cur.len() > 0u64 {
+                let s_opt: Option<str> = try {
+                    let s = cur.to_str()?
+                    .Some(s)
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                if s_opt is .Some(s) {
+                    segs.push(s)
+                }
+                cur = std.bytes.Bytes.new()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0u64 {
+        let s_opt: Option<str> = try {
+            let s = cur.to_str()?
+            .Some(s)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        if s_opt is .Some(s) {
+            segs.push(s)
+        }
+    }
+    segs
+}
+
+priv fn normalize_pattern(raw: str) -> NormPattern {
+    let trimmed = raw.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_slash = false
+    let has_glob = false
+    let ended_with_slash = false
+
+    for i in 0..n {
+        let b = bytes[i]
+        let c: u8 = if b == 92u8 { 47u8 } else { b }
+        if c == 42u8 || c == 63u8 {
+            has_glob = true
+        }
+        if c == 47u8 {
+            if !prev_slash {
+                out.push_byte(47u8)
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_slash = false
+        }
+    }
+
+    let cleaned_opt: Option<str> = try {
+        let s = out.to_str()?
+        .Some(s)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let cleaned = match cleaned_opt {
+        .Some(s) => s,
+        .None => trimmed.clone(),
+    }
+
+    let cbytes = std.bytes.of_str(cleaned)
+    let clen = cbytes.len()
+    let start: u64 = 0u64
+    loop {
+        if start + 1u64 < clen && cbytes[start] == 46u8 && cbytes[start + 1u64] == 47u8 {
+            start += 2u64
+        } else if start < clen && cbytes[start] == 47u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+
+    let end = clen
+    if end > start && cbytes[end - 1u64] == 47u8 {
+        ended_with_slash = true
+        while end > start && cbytes[end - 1u64] == 47u8 {
+            end -= 1u64
+        }
+    }
+
+    let final_buf = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        final_buf.push_byte(cbytes[i])
+    }
+    let final_opt: Option<str> = try {
+        let s = final_buf.to_str()?
+        .Some(s)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let final_str = match final_opt {
+        .Some(s) => s,
+        .None => cleaned.clone(),
+    }
+
+    let segs = split_segments(final_str)
+    NormPattern {
+        pattern: final_str,
+        is_glob: has_glob,
+        is_dir_hint: ended_with_slash,
+        segments: segs,
+    }
+}
+
+priv fn is_strict_prefix_segs(prefix: [str], full: [str]) -> bool {
+    let np = prefix.len()
+    let nf = full.len()
+    if np == 0u64 || np >= nf {
+        return false
+    }
+    for i in 0..np {
+        if prefix[i] != full[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn segment_matches(pat: str, text: str) -> bool {
+    let pb = std.bytes.of_str(pat)
+    let tb = std.bytes.of_str(text)
+    let m = pb.len()
+    let n = tb.len()
+    let cols = n + 1u64
+    let dp: Vec<bool> = Vec.filled((m + 1u64) * cols, false)
+    dp[0] = true
+
+    for i in 1..(m + 1u64) {
+        if pb[i - 1u64] == 42u8 {
+            dp[i * cols] = dp[(i - 1u64) * cols]
+        }
+    }
+
+    for i in 1..(m + 1u64) {
+        let pc = pb[i - 1u64]
+        for j in 1..(n + 1u64) {
+            if pc == 42u8 {
+                dp[i * cols + j] = dp[(i - 1u64) * cols + j] || dp[i * cols + (j - 1u64)]
+            } else if pc == 63u8 || pc == tb[j - 1u64] {
+                dp[i * cols + j] = dp[(i - 1u64) * cols + (j - 1u64)]
+            }
+        }
+    }
+    dp[m * cols + n]
+}
+
+priv fn seg_overlap(pat_a: str, pat_b: str) -> bool {
+    let ab = std.bytes.of_str(pat_a)
+    let bb = std.bytes.of_str(pat_b)
+    let m = ab.len()
+    let n = bb.len()
+    let cols = n + 1u64
+    let dp: Vec<bool> = Vec.filled((m + 1u64) * cols, false)
+    dp[0] = true
+
+    for i in 1..(m + 1u64) {
+        if ab[i - 1u64] == 42u8 {
+            dp[i * cols] = dp[(i - 1u64) * cols]
+        }
+    }
+    for j in 1..(n + 1u64) {
+        if bb[j - 1u64] == 42u8 {
+            dp[j] = dp[j - 1u64]
+        }
+    }
+
+    for i in 1..(m + 1u64) {
+        let ca = ab[i - 1u64]
+        for j in 1..(n + 1u64) {
+            let cb = bb[j - 1u64]
+            let reachable = false
+            if ca == 42u8 {
+                if dp[(i - 1u64) * cols + j] || dp[i * cols + (j - 1u64)] {
+                    reachable = true
+                }
+            }
+            if !reachable && cb == 42u8 {
+                if dp[i * cols + (j - 1u64)] || dp[(i - 1u64) * cols + j] {
+                    reachable = true
+                }
+            }
+            if !reachable && (ca == 63u8 || cb == 63u8 || ca == cb) {
+                if dp[(i - 1u64) * cols + (j - 1u64)] {
+                    reachable = true
+                }
+            }
+            dp[i * cols + j] = reachable
+        }
+    }
+    dp[m * cols + n]
+}
+
+priv fn glob_matches_segments(pat_segs: [str], path_segs: [str]) -> bool {
+    let m = pat_segs.len()
+    let n = path_segs.len()
+    let cols = n + 1u64
+    let dp: Vec<bool> = Vec.filled((m + 1u64) * cols, false)
+    dp[0] = true
+
+    for i in 1..(m + 1u64) {
+        if pat_segs[i - 1u64] == "**" {
+            dp[i * cols] = dp[(i - 1u64) * cols]
+        }
+    }
+
+    for i in 1..(m + 1u64) {
+        let ps = pat_segs[i - 1u64]
+        for j in 1..(n + 1u64) {
+            if ps == "**" {
+                dp[i * cols + j] = dp[(i - 1u64) * cols + j] || dp[i * cols + (j - 1u64)]
+            } else if segment_matches(ps, path_segs[j - 1u64]) {
+                dp[i * cols + j] = dp[(i - 1u64) * cols + (j - 1u64)]
+            }
+        }
+    }
+    dp[m * cols + n]
+}
+
+priv fn globs_overlap_segments(segs_a: [str], segs_b: [str]) -> bool {
+    let m = segs_a.len()
+    let n = segs_b.len()
+    let cols = n + 1u64
+    let dp: Vec<bool> = Vec.filled((m + 1u64) * cols, false)
+    dp[0] = true
+
+    for i in 1..(m + 1u64) {
+        if segs_a[i - 1u64] == "**" {
+            dp[i * cols] = dp[(i - 1u64) * cols]
+        }
+    }
+    for j in 1..(n + 1u64) {
+        if segs_b[j - 1u64] == "**" {
+            dp[j] = dp[j - 1u64]
+        }
+    }
+
+    for i in 1..(m + 1u64) {
+        let sa = segs_a[i - 1u64]
+        for j in 1..(n + 1u64) {
+            let sb = segs_b[j - 1u64]
+            let reachable = false
+            if sa == "**" {
+                if dp[(i - 1u64) * cols + j] || dp[i * cols + (j - 1u64)] {
+                    reachable = true
+                }
+            }
+            if !reachable && sb == "**" {
+                if dp[i * cols + (j - 1u64)] || dp[(i - 1u64) * cols + j] {
+                    reachable = true
+                }
+            }
+            if !reachable && seg_overlap(sa, sb) {
+                if dp[(i - 1u64) * cols + (j - 1u64)] {
+                    reachable = true
+                }
+            }
+            dp[i * cols + j] = reachable
+        }
+    }
+    dp[m * cols + n]
+}
+
+priv fn patterns_conflict_kind(pa: NormPattern, pb: NormPattern) -> str {
+    if !pa.is_glob && !pb.is_glob {
+        if pa.pattern == pb.pattern {
+            return "exact_path"
+        }
+        if is_strict_prefix_segs(pa.segments.view_of(), pb.segments.view_of()) {
+            return "dir_prefix"
+        }
+        if is_strict_prefix_segs(pb.segments.view_of(), pa.segments.view_of()) {
+            return "dir_prefix"
+        }
+        return ""
+    }
+    if pa.is_glob && !pb.is_glob {
+        if glob_matches_segments(pa.segments.view_of(), pb.segments.view_of()) {
+            return "glob_match"
+        }
+        if is_strict_prefix_segs(pb.segments.view_of(), pa.segments.view_of()) {
+            return "dir_prefix"
+        }
+        return ""
+    }
+    if !pa.is_glob && pb.is_glob {
+        if glob_matches_segments(pb.segments.view_of(), pa.segments.view_of()) {
+            return "glob_match"
+        }
+        if is_strict_prefix_segs(pa.segments.view_of(), pb.segments.view_of()) {
+            return "dir_prefix"
+        }
+        return ""
+    }
+    if globs_overlap_segments(pa.segments.view_of(), pb.segments.view_of()) {
+        return "glob_overlap"
+    }
+    ""
+}
+
+priv fn conflict_cmp(a: GlobConflict, b: GlobConflict) -> i32 {
+    let na = str_cmp(a.node_a, b.node_a)
+    if na != 0i32 {
+        return na
+    }
+    let nb = str_cmp(a.node_b, b.node_b)
+    if nb != 0i32 {
+        return nb
+    }
+    let pa = str_cmp(a.pattern_a, b.pattern_a)
+    if pa != 0i32 {
+        return pa
+    }
+    let pb = str_cmp(a.pattern_b, b.pattern_b)
+    if pb != 0i32 {
+        return pb
+    }
+    str_cmp(a.kind, b.kind)
+}
+
+priv fn sort_conflicts(mut list: Vec<GlobConflict>) {
+    let n = list.len()
+    for i in 0..n {
+        for j in (i + 1u64)..n {
+            if conflict_cmp(list[j], list[i]) < 0i32 {
+                let tmp = list[i].clone()
+                list[i] = list[j].clone()
+                list[j] = tmp
+            }
+        }
+    }
+}
+
+priv fn conflict_exists(list: [GlobConflict], candidate: GlobConflict) -> bool {
+    let n = list.len()
+    for i in 0..n {
+        let cur = list[i]
+        if cur.node_a == candidate.node_a
+            && cur.node_b == candidate.node_b
+            && cur.pattern_a == candidate.pattern_a
+            && cur.pattern_b == candidate.pattern_b
+            && cur.kind == candidate.kind
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn verify_dag(input: WaveDagInput) -> DagVerifyResult {
+    let n = input.nodes.len()
+    if n == 0u64 {
+        return DagVerifyResult {
+            ok: true,
+            error_code: "",
+            message: "",
+            topo_order: [],
+            conflicts: [],
+        }
+    }
+
+    // Step 1 & 2: Validate non-empty and unique trimmed node IDs.
+    let ids: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        let nid = input.nodes[i].id.trim()
+        if nid.is_empty() {
+            return err_result("INVALID_NODE_ID", "node id must not be empty")
+        }
+        if find_node_index(ids.view_of(), nid) is .Some(_) {
+            return err_result("DUPLICATE_NODE_ID", "duplicate node id '$nid'")
+        }
+        ids.push(nid)
+    }
+
+    // Step 3: Validate dependencies and build deduplicated adjacency matrix (dep -> node).
+    let adj: Vec<bool> = Vec.filled(n * n, false)
+    let in_degree: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let deps = input.nodes[i].depends_on.view_of()
+        let dlen = deps.len()
+        for j in 0..dlen {
+            let dep_id = deps[j].trim()
+            match find_node_index(ids.view_of(), dep_id) {
+                .Some(dep_idx) => {
+                    let edge_slot = dep_idx * n + i
+                    if !adj[edge_slot] {
+                        adj[edge_slot] = true
+                        in_degree[i] += 1u64
+                    }
+                },
+                .None => {
+                    return err_result("UNKNOWN_DEPENDENCY", "node '${ids[i]}' depends on unknown node '$dep_id'")
+                },
+            }
+        }
+    }
+
+    // Step 4: Kahn's topological sort with deterministic lexicographic tie-breaking.
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let topo_order: Vec<str> = Vec.with_capacity(n)
+    for _step in 0..n {
+        let best_opt: Option<u64> = .None
+        for i in 0..n {
+            if !visited[i] && in_degree[i] == 0u64 {
+                best_opt = match best_opt {
+                    .None => .Some(i),
+                    .Some(cur_best) => {
+                        if str_cmp(ids[i], ids[cur_best]) < 0i32 {
+                            .Some(i)
+                        } else {
+                            .Some(cur_best)
+                        }
+                    },
+                }
+            }
+        }
+        match best_opt {
+            .Some(u) => {
+                visited[u] = true
+                topo_order.push(ids[u].clone())
+                for v in 0..n {
+                    if adj[u * n + v] {
+                        in_degree[v] -= 1u64
+                    }
+                }
+            },
+            .None => {
+                return err_result("CYCLE_DETECTED", "dependency cycle detected in wave DAG")
+            },
+        }
+    }
+
+    // Step 5: Compile owned globs and run pairwise overlap detection across distinct nodes.
+    let compiled_globs: Vec<Vec<NormPattern>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let raw_globs = input.nodes[i].owned_globs.view_of()
+        let glen = raw_globs.len()
+        let norm_list: Vec<NormPattern> = []
+        for g in 0..glen {
+            let np = normalize_pattern(raw_globs[g])
+            if !np.pattern.is_empty() {
+                norm_list.push(np)
+            }
+        }
+        compiled_globs.push(norm_list)
+    }
+
+    let conflicts: Vec<GlobConflict> = []
+    for i in 0..n {
+        for j in (i + 1u64)..n {
+            let swap = str_cmp(ids[i], ids[j]) > 0i32
+            let idx_a = if swap { j } else { i }
+            let idx_b = if swap { i } else { j }
+            let pats_a = compiled_globs[idx_a].view_of()
+            let pats_b = compiled_globs[idx_b].view_of()
+            let alen = pats_a.len()
+            let blen = pats_b.len()
+            for a in 0..alen {
+                let pa = pats_a[a]
+                for b in 0..blen {
+                    let pb = pats_b[b]
+                    let kind = patterns_conflict_kind(pa, pb)
+                    if !kind.is_empty() {
+                        let cand = GlobConflict {
+                            node_a: ids[idx_a].clone(),
+                            node_b: ids[idx_b].clone(),
+                            pattern_a: pa.pattern.clone(),
+                            pattern_b: pb.pattern.clone(),
+                            kind: kind,
+                        }
+                        if !conflict_exists(conflicts.view_of(), cand) {
+                            conflicts.push(cand)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if conflicts.len() > 0u64 {
+        sort_conflicts(mut conflicts)
+        return DagVerifyResult {
+            ok: false,
+            error_code: "GLOB_OVERLAP",
+            message: "overlapping owned globs detected between wave nodes",
+            topo_order: [],
+            conflicts: conflicts,
+        }
+    }
+
+    DagVerifyResult {
+        ok: true,
+        error_code: "",
+        message: "",
+        topo_order: topo_order,
+        conflicts: [],
+    }
+}
+
+pub fn verify_dag_json(raw_json: str) -> DagVerifyResult {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return err_result("MALFORMED_INPUT", "input JSON must not be empty")
+    }
+    let decoded = std.json.decode<WaveDagInput>(trimmed) catch {
+        std.json.Bad { .. } => {
+            return err_result("MALFORMED_INPUT", "failed to decode WaveDagInput JSON")
+        }
+    }
+    verify_dag(decoded)
+}

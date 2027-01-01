@@ -101,6 +101,51 @@ def upgrade_in_progress_lock(
             lock_file.unlink()
 
 
+def refresh_upgrade_lock(
+    ops_dir: pathlib.Path | str | None,
+    *,
+    ttl_seconds: float = DEFAULT_TTL_SECONDS,
+    pid: int | None = None,
+) -> pathlib.Path | None:
+    """Atomically extend ``expires_utc`` on the upgrade sentinel lock.
+
+    Returns ``None`` when ``ops_dir`` is ``None`` or does not exist as a
+    directory. Preserves ``started_utc`` if a valid existing lock file is
+    present; otherwise starts a fresh timestamp.
+    """
+    if ops_dir is None:
+        return None
+    ops_path = pathlib.Path(ops_dir)
+    if not ops_path.is_dir():
+        return None
+
+    lock_file = _lock_path(ops_path)
+    started_iso: str | None = None
+    if lock_file.is_file():
+        try:
+            existing = json.loads(lock_file.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                raw_started = existing.get("started_utc")
+                if isinstance(raw_started, str) and _parse_utc(raw_started) is not None:
+                    started_iso = raw_started
+        except (OSError, ValueError, TypeError):
+            started_iso = None
+
+    now = datetime.now(timezone.utc)
+    ttl = float(ttl_seconds)
+    owner_pid = int(pid) if pid is not None else os.getpid()
+    expires = now + timedelta(seconds=ttl)
+    payload: dict[str, object] = {
+        "pid": owner_pid,
+        "started_utc": started_iso if started_iso is not None else now.isoformat(),
+        "refreshed_utc": now.isoformat(),
+        "expires_utc": expires.isoformat(),
+        "ttl_seconds": ttl,
+    }
+    _atomic_write_json(lock_file, payload)
+    return lock_file
+
+
 def is_upgrade_in_progress(
     ops_dir: pathlib.Path | str | None,
     *,
@@ -139,3 +184,66 @@ def is_upgrade_in_progress(
         current = current.astimezone(timezone.utc)
 
     return current <= expires_dt
+
+
+def run_multi_python_upgrade_with_heal(
+    ops_dir: pathlib.Path | str | None,
+    python_executables: object,
+    upgrade_fn: object,
+    *,
+    ttl_seconds: float = DEFAULT_TTL_SECONDS,
+    auto_resolve: bool = True,
+    parity_verifier: object | None = None,
+    degraded_path: pathlib.Path | str | None = None,
+    healed_path: pathlib.Path | str | None = None,
+    pid: int | None = None,
+) -> object:
+    """Run a multi-Python upgrade under the sentinel lock and heal transient rows.
+
+    Delegates to ``multi_python_upgrade_lock_healer.run_multi_python_upgrade_with_lock``
+    so callers importing ``upgrade_sentinel_lock`` stay wired without import cycles.
+    """
+    from fractalpus.upgrade_cells.multi_python_upgrade_lock_healer import (
+        run_multi_python_upgrade_with_lock,
+    )
+
+    return run_multi_python_upgrade_with_lock(
+        ops_dir,
+        python_executables,  # type: ignore[arg-type]
+        upgrade_fn,  # type: ignore[arg-type]
+        ttl_seconds=ttl_seconds,
+        auto_resolve=auto_resolve,
+        parity_verifier=parity_verifier,  # type: ignore[arg-type]
+        degraded_path=degraded_path,
+        healed_path=healed_path,
+        pid=pid,
+    )
+
+
+def auto_resolve_upgrade_degraded_organs(
+    *,
+    ops_dir: pathlib.Path | str | None = None,
+    degraded_path: pathlib.Path | str | None = None,
+    healed_path: pathlib.Path | str | None = None,
+    python_executables: object | None = None,
+    target_organs: object | None = None,
+    parity_verifier: object | None = None,
+    timeout: float = 30.0,
+) -> object:
+    """Resolve transient upgrade-window ``degraded_organs.jsonl`` rows after parity.
+
+    Delegates to ``multi_python_upgrade_lock_healer.auto_resolve_degraded_organs``.
+    """
+    from fractalpus.upgrade_cells.multi_python_upgrade_lock_healer import (
+        auto_resolve_degraded_organs,
+    )
+
+    return auto_resolve_degraded_organs(
+        ops_dir=ops_dir,
+        degraded_path=degraded_path,
+        healed_path=healed_path,
+        python_executables=python_executables,  # type: ignore[arg-type]
+        target_organs=target_organs,  # type: ignore[arg-type]
+        parity_verifier=parity_verifier,  # type: ignore[arg-type]
+        timeout=timeout,
+    )

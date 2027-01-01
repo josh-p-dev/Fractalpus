@@ -148,7 +148,12 @@ def build_status_triage_overlay(
     now: datetime | None = None,
     limit: int = 5,
 ) -> dict[str, Any]:
-    """Compute fail-safe scar sniper proposals and live-vs-historical degraded counts."""
+    """Compute fail-safe scar sniper proposals, degraded counts, and live operator HUD."""
+    from fractalpus.hud.live_operator_status import build_live_operator_status
+
+    ref_now = now if now is not None else datetime.now(timezone.utc)
+    operator_status = build_live_operator_status(repo_root, now=ref_now).to_dict()
+
     ops_dir = Path(repo_root) / ".ops"
     if not ops_dir.is_dir():
         return {
@@ -159,11 +164,11 @@ def build_status_triage_overlay(
                 "total_organs": 0,
                 "total_records": 0,
             },
+            "operator_status": operator_status,
         }
 
     from fractalpus.feedback.deep_synthesizer import _synthesize_degraded_organs
 
-    ref_now = now if now is not None else datetime.now(timezone.utc)
     degraded = _synthesize_degraded_organs(ops_dir, now=ref_now)
     live_count = len(degraded.get("live", []))
     historical_count = len(degraded.get("stale", []))
@@ -175,11 +180,12 @@ def build_status_triage_overlay(
             "total_organs": live_count + historical_count,
             "total_records": int(degraded.get("total_records", 0)),
         },
+        "operator_status": operator_status,
     }
 
 
 def format_status_triage_lines(overlay: dict[str, Any]) -> list[str]:
-    """Render compact human-readable lines for degraded organ split and scar proposals."""
+    """Render compact human-readable lines for degraded organ split, HUD, and scar proposals."""
     counts = overlay.get("degraded_organs_count") or {}
     live = int(counts.get("live", 0))
     historical = int(counts.get("historical", 0))
@@ -187,6 +193,13 @@ def format_status_triage_lines(overlay: dict[str, Any]) -> list[str]:
     lines = [
         f"Degraded organs: live={live} historical={historical} (records={total_records})"
     ]
+    operator_status = overlay.get("operator_status")
+    if isinstance(operator_status, dict):
+        from fractalpus.hud.live_operator_status import (
+            format_live_operator_status_lines,
+        )
+
+        lines.extend(format_live_operator_status_lines(operator_status))
     proposals = overlay.get("scar_sniper_proposals") or []
     if proposals:
         lines.append("Scar-to-PR Sniper Proposals:")
@@ -261,6 +274,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         overlay = build_status_triage_overlay(repo_root)
         payload["scar_sniper_proposals"] = overlay["scar_sniper_proposals"]
         payload["degraded_organs_count"] = overlay["degraded_organs_count"]
+        payload["operator_status"] = overlay["operator_status"]
         print(json.dumps(payload, indent=2))
         return 0
 

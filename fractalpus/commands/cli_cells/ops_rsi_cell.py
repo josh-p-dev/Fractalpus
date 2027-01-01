@@ -406,7 +406,9 @@ def passthrough_dispatch(raw_argv: list[str]) -> int | None:
 
 def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None = None) -> None:
     """Register ops, RSI, quorum, dogfood, script, jit, blackboard, tablets, and wire subparsers."""
-    skip = set(skip_cmds or ())
+    choices = getattr(subparsers, "choices", None)
+    existing = set(choices.keys()) if isinstance(choices, dict) else set()
+    skip = set(skip_cmds or ()) | existing
 
     if "dogfood" not in skip:
         p_dogfood = subparsers.add_parser("dogfood", help="Self-host dogfood cycle runner.")

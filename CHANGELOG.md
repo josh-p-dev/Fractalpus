@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.68] - 2027-01-01
+
+**Quarter-Century Streak (`25/25`!) — Multi-Python Parity, GitHub Quota Allocator, Zero-Trust Air-Gap Replay & Wave-13/14 Release** shipping **15 merged commits** since `v5.21.67`, completing **6 full Epics**: **`FF #8922`**, **`FG #8923`**, **`FE #8917`**, **`FH #8943`**, **`FI #8944`**, and **`FJ #8957`**, plus **`FD-1 #8933`** & **`FD-2 #8940`**!
+
+### Added & Refactored — Scale Ops & Multi-Python Parity (`FJ`), Zero-Trust PQC/Air-Gap (`FH`, `FD`), Board/Memory Strangler-Fig (`FI`), Event-Bus & SmartScripts (`FF`, `FG`, `FE`)
+- **`FJ` Multi-Python `-I` Parity, Worktree GC & GitHub Quota Allocator (`#8959` `#8974`, `#8961` `#8973`, `#8963` `#8976`):** Cross-OS multi-Python `site-packages` & isolated `-I` import parity verifier, safe merged-branch & stale-worktree leak GC, and live GitHub API quota allocator & secondary-throttle pacer (**Epic `FJ #8957` 3/3**).
+- **`FH` PQC Key Lifecycle Auditor, Air-Gap Replay Harness & Retention Enforcer (`#8945` `#8951`, `#8947` `#8952`, `#8949` `#8954`):** FIPS 204/205 + SHA-384 key lifecycle auditor, zero-trust air-gap release bundle replay harness, and multi-workspace retention & Bucket-A redaction enforcer (**Epic `FH #8943` 3/3**).
+- **`FI` Cross-Wave Glob Conflict Verifier, Spec-Drift Detector & Strangler-Fig (`#8946` `#8953`, `#8948` `#8955`, `#8950` `#8956`):** Cross-wave glob conflict & disjointness verifier, living-issue spec-to-code drift detector, and pure-helper extraction from `self_host_dogfood` & `adhoc_interceptor` (**Epic `FI #8944` 3/3**).
+- **`FF-3`, `FG-2`, `FG-3` & `FE-1` (`#8941`, `#8937`, `#8936`, `#8931`):** Live event-bus latency & starvation monitor (**`FF #8922` 3/3**), receipt-backed SmartScript auto-deprecation & sunset GC, `rsi/cli.py` & `cli_fastpath.py` strangler-fig extraction (**`FG #8923` 3/3**), and cross-OS multi-seat work-stealing scheduler (**`FE #8917` 3/3**).
+- **`FD-1` & `FD-2` (`#8914` `#8933`, `#8915` `#8940`):** PQC-signed (FIPS 204/205 + SHA-384) cross-shift handoff envelope and multi-org air-gap policy bundle / KRL sync coordinator.
+
 ## [5.21.67] - 2027-01-01
 
 **Pure-Blood `pqc_sha384_s0`, Heartbeat Quorum, 10K-Tenant Fuzz Crucible & Wave-10/11/12 Release** (**24/24 consecutive published green micro-releases!**) shipping **23 merged commits** since `v5.21.66`, completing **7 full Epics**: **`EV #8851`**, **`EX #8864` (Pure-Blood `pqc_sha384_s0`)**, **`EY #8868`**, **`EZ #8879`**, **`FA #8880`**, **`FB #8899`**, and **`FC #8900`**, plus **`FE-2 #8932`** & **`FE-3 #8930`**!

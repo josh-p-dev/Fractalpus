@@ -227,3 +227,26 @@ test "freshness_decay_s0_decision_thresholds" {
     assert(!bad_pixel_thresh.ok)
     assert(bad_pixel_thresh.error == "pixel_evict_below_verify_threshold")
 }
+
+pub fn test_ttl_guard_cli_wiring() -> u8 {
+    let payload = "{\"seat_id\":\"seat-wire\",\"written_at_seconds\":10.0,\"now_seconds\":20.0,\"ttl_seconds\":30.0,\"max_clock_skew_seconds\":1.0,\"min_writer_seat_epoch\":1,\"entry_epoch\":1}"
+    let args: Vec<str> = ["ttl", payload]
+    let code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(args.view_of())
+    }
+    assert(code == 0u8)
+
+    let bad_args: Vec<str> = ["ttl-guard", "{bad-json"]
+    let bad_code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(bad_args.view_of())
+    }
+    assert(bad_code == 2u8)
+    0u8
+}
+
+test "freshness_decay_s0_ttl_guard_suite" {
+    assert(test_ttl_guard_allow_and_expire() == 0u8)
+    assert(test_ttl_guard_skew_and_epoch() == 0u8)
+    assert(test_ttl_guard_invalid_inputs() == 0u8)
+    assert(test_ttl_guard_cli_wiring() == 0u8)
+}

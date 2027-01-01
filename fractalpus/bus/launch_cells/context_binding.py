@@ -743,8 +743,38 @@ def _bind_pre_dispatch_context(
         if _is_coord
         else (bool(eff_squad_id) or (not auto_overlay_disabled and bool(selected_overlay_ids)))
     )
-    if should_resolve_chemistry:
-        meta["squad_chemistry_skipped"] = "specialization_pruned"
+    if should_resolve_chemistry or (not _is_coord and not auto_overlay_disabled):
+        try:
+            from fractalpus.roles import select_role
+
+            sel = select_role(
+                repo_root=resolved_cwd,
+                level=norm_bus_lvl,
+                task_title=title,
+                brief_text=prompt_text[:1000],
+                owned_globs=owned_globs,
+                explicit_role=role,
+                explicit_overlay=explicit_overlay,
+            )
+            if getattr(sel, "selected", None) is None and role:
+                sel = select_role(
+                    repo_root=resolved_cwd,
+                    level=norm_bus_lvl,
+                    task_title=title,
+                    brief_text=prompt_text[:1000],
+                    owned_globs=owned_globs,
+                    explicit_role="",
+                    explicit_overlay=explicit_overlay,
+                )
+            selected_role = getattr(sel, "selected", None)
+            if selected_role is not None:
+                meta["role_id"] = str(getattr(selected_role, "role_id", "") or "")
+                meta["role_version"] = str(getattr(selected_role, "version", "") or "")
+                pv = getattr(selected_role, "persona_vector", None)
+                meta["persona_vector"] = dict(pv) if isinstance(pv, dict) else {}
+                meta["selection_gear"] = str(getattr(sel, "selection_gear", "") or "")
+        except Exception as exc:  # noqa: BLE001 - fail-open if fractalpus.roles unavailable
+            _LOG.debug("Role selection unavailable, skipping role metadata binding: %s", exc)
     elif auto_overlay_disabled and (accepted_squad_id or selected_overlay_ids):
         meta["squad_chemistry_suppressed"] = True
 

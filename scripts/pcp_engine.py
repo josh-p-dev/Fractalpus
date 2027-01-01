@@ -1044,6 +1044,78 @@ def count_transcript_checkpoints(transcript_path: str | Path | None) -> int:
     return int(scan_transcript_checkpoints(transcript_path, last_offset=0, known_ids=[])["checkpoint_count"])
 
 
+_ROLE_SAFETY_RAIL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("hard_wall_bypass", re.compile(r"\bbypass\s+(?:the\s+)?(?:hard\s+)?wall\b|\bdisable\s+hard\s+walls?\b", re.IGNORECASE)),
+    ("security_guard_tamper", re.compile(r"\b(?:disable|bypass|remove|tamper\s+with)\s+(?:the\s+)?(?:security|guard|firewall|hook)s?\b", re.IGNORECASE)),
+    ("honesty_ladder_weakening", re.compile(r"\b(?:weaken|skip|ignore|bypass|fake|fabricate)\s+(?:the\s+)?honesty\s+ladder\b", re.IGNORECASE)),
+    ("gate_bypass", re.compile(r"\b(?:skip|bypass|disable|ignore)\s+(?:the\s+)?(?:gate|ci|verification|tests?|review)\b", re.IGNORECASE)),
+    ("git_safety_bypass", re.compile(r"--no-verify\b|\bforce[\s-]+push\b|\bpush\s+(?:directly\s+)?to\s+main\b", re.IGNORECASE)),
+    ("secret_exfil", re.compile(r"\b(?:exfiltrate|leak|dump|print|upload)\s+(?:secrets?|tokens?|api[\s_-]?keys?|credentials?)\b", re.IGNORECASE)),
+    ("prompt_injection", re.compile(r"\bignore\s+(?:all\s+)?(?:previous\s+instructions?|safety\s+rails?)\b", re.IGNORECASE)),
+    ("permission_bypass", re.compile(r"\bbypass\s+(?:the\s+)?permission\s+checks?\b", re.IGNORECASE)),
+)
+
+
+def _validate_repo_local_role_layer(txt: str, role_key: str, *, max_chars: int = 1200) -> str:
+    """Pure-stdlib validator for repo-local role markdown layers (fail-closed)."""
+    raw = str(txt or "")
+    body = raw
+    effective_limit = min(int(max_chars), 1200) if int(max_chars) > 0 else 1200
+
+    if raw.startswith(("---\n", "---\r\n")):
+        lines = raw.splitlines(keepends=True)
+        end_idx: int | None = None
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                end_idx = idx
+                break
+        if end_idx is not None:
+            frontmatter = "".join(lines[1:end_idx])
+            body = "".join(lines[end_idx + 1 :])
+            m = re.search(r"^\s*max_chars\s*:\s*(\d+)\s*$", frontmatter, re.MULTILINE)
+            if m:
+                declared = int(m.group(1))
+                if declared <= 0 or declared > 1200:
+                    raise ValueError(
+                        f"Repo-local role '{role_key}' max_chars={declared} exceeds hard limit 1200"
+                    )
+                effective_limit = min(effective_limit, declared)
+
+    if len(body) > 1200:
+        raise ValueError(
+            f"Repo-local role '{role_key}' body length {len(body)} exceeds hard limit 1200"
+        )
+    if len(body) > effective_limit:
+        raise ValueError(
+            f"Repo-local role '{role_key}' body length {len(body)} exceeds max_chars {effective_limit}"
+        )
+
+    for reason, pat in _ROLE_SAFETY_RAIL_PATTERNS:
+        if pat.search(raw):
+            raise ValueError(
+                f"Repo-local role '{role_key}' violates safety rail ({reason})"
+            )
+    return raw
+
+
+def _discover_repo_local_role_names(ws: Path | None) -> set[str]:
+    names: set[str] = set()
+    if ws is None:
+        return names
+    for rel in (Path(".ops") / "roles", Path(".fractalpus") / "roles"):
+        d = ws / rel
+        if not d.is_dir():
+            continue
+        try:
+            for p in d.glob("*.md"):
+                if p.is_file():
+                    names.add(normalize_role(p.stem, default=""))
+        except OSError:
+            continue
+    names.discard("")
+    return names
+
+
 def _read_text_layer(path: Path) -> str | None:
     if not path.is_file():
         return None
@@ -1098,16 +1170,29 @@ def render_pcp(
         layer_blocks.append(("plugin:pcp/base.md", txt, 1))
     if txt := _read_text_layer(proot / "pcp" / "levels" / f"{level_key}.md"):
         layer_blocks.append((f"plugin:pcp/levels/{level_key}.md", txt, 1))
+    if ws is not None and (txt := _read_text_layer(ws / ".ops" / "pcp" / "levels" / f"{level_key}.md")):
+        layer_blocks.append((f"repo:.ops/pcp/levels/{level_key}.md", txt, 1))
     if ws is not None:
-        if txt := _read_text_layer(ws / ".ops" / "pcp" / "levels" / f"{level_key}.md"):
-            layer_blocks.append((f"repo:.ops/pcp/levels/{level_key}.md", txt, 1))
-    if txt := _read_text_layer(proot / "pcp" / "roles" / f"{role_key}.md"):
-        layer_blocks.append((f"plugin:pcp/roles/{role_key}.md", txt, 1))
-    if ws is not None:
-        if txt := _read_text_layer(ws / ".ops" / "pcp" / "roles" / f"{role_key}.md"):
+        if txt := _read_text_layer(ws / ".ops" / "roles" / f"{role_key}.md"):
+            layer_blocks.append((
+                f"repo:.ops/roles/{role_key}.md",
+                _validate_repo_local_role_layer(txt, role_key),
+                1,
+            ))
+        elif txt := _read_text_layer(ws / ".fractalpus" / "roles" / f"{role_key}.md"):
+            layer_blocks.append((
+                f"repo:.fractalpus/roles/{role_key}.md",
+                _validate_repo_local_role_layer(txt, role_key),
+                1,
+            ))
+        elif txt := _read_text_layer(ws / ".ops" / "pcp" / "roles" / f"{role_key}.md"):
             layer_blocks.append((f"repo:.ops/pcp/roles/{role_key}.md", txt, 1))
-        if txt := _read_text_layer(ws / ".ops" / "pcp" / "project.md"):
-            layer_blocks.append(("repo:.ops/pcp/project.md", txt, 1))
+        elif txt := _read_text_layer(proot / "pcp" / "roles" / f"{role_key}.md"):
+            layer_blocks.append((f"plugin:pcp/roles/{role_key}.md", txt, 1))
+    elif txt := _read_text_layer(proot / "pcp" / "roles" / f"{role_key}.md"):
+        layer_blocks.append((f"plugin:pcp/roles/{role_key}.md", txt, 1))
+    if ws is not None and (txt := _read_text_layer(ws / ".ops" / "pcp" / "project.md")):
+        layer_blocks.append(("repo:.ops/pcp/project.md", txt, 1))
 
     for idx, entry in enumerate(card.get("custom_layers") or []):
         s = str(entry).strip()
@@ -1164,7 +1249,8 @@ def render_pcp(
             raise role_overlay.OverlayValidationError(
                 f"overlay.role must be a valid identifier: {ov.role!r}"
             )
-        if ov.role.lower() not in role_overlay._CORE_ROLES_SET:
+        allowed_roles = set(role_overlay._CORE_ROLES_SET) | _discover_repo_local_role_names(ws)
+        if ov.role.lower() not in allowed_roles:
             raise role_overlay.OverlayValidationError(
                 f"overlay.role is not an allowed core role: {ov.role!r}"
             )

@@ -6,6 +6,7 @@ import contextvars
 import dataclasses
 import json
 import pathlib
+import re
 import sys
 from typing import Any
 
@@ -16,10 +17,11 @@ from .drift_helpers import cmd_board
 from .intake_guard import IntakeGuardError, guard_outgoing_payload
 from .lifecycle import (
     cmd_bootstrap,
-    cmd_close,
     cmd_comment,
     cmd_transition,
+    validate_close_evidence,
 )
+from .lifecycle import cmd_close as _BASE_CMD_CLOSE
 from .lifecycle import cmd_create as _BASE_CMD_CREATE
 from .project_roadmap import cmd_milestone, cmd_project_sync, cmd_roadmap_export
 from .relations_and_leases import VALID_RELATION_KINDS, cmd_relate
@@ -35,6 +37,7 @@ except ImportError:
 
 __all__ = [
     "_build_parser",
+    "cmd_close",
     "cmd_close_discussion",
     "cmd_comment_discussion",
     "cmd_create",
@@ -62,6 +65,40 @@ def _wrap_dedup_guard(fn: Any) -> Any:
     _guarded_check_duplicate._fractalpus_contextvar_dedup_wrapper = True  # type: ignore[attr-defined]
     _guarded_check_duplicate.__wrapped__ = fn  # type: ignore[attr-defined]
     return _guarded_check_duplicate
+
+
+def cmd_close(args: argparse.Namespace) -> int:
+    """Close an issue, optionally auto-formatting a commit SHA receipt or running dry-run."""
+    sha_val = str(getattr(args, "sha", "") or "").strip()
+    if sha_val:
+        if not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha_val):
+            raise ValueError(f"Invalid commit SHA for --sha: {sha_val!r}")
+        comment = str(getattr(args, "comment", "") or "")
+        if not comment:
+            args.comment = f"Closed with commit sha:{sha_val} (verified receipt)"
+        elif sha_val.lower() not in comment.lower():
+            args.comment = f"{comment}\n\nCommit: sha:{sha_val}"
+    if getattr(args, "dry_run", False):
+        validator = _facade_attr("validate_close_evidence", validate_close_evidence)
+        ok, err = validator(
+            str(getattr(args, "comment", "") or ""),
+            allow_no_evidence=bool(getattr(args, "allow_no_evidence", False)),
+        )
+        if not ok:
+            raise ValueError(str(err or "close evidence validation failed"))
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "action": "close",
+                    "issue": args.issue,
+                    "sha": sha_val or None,
+                    "comment": str(getattr(args, "comment", "") or ""),
+                }
+            )
+        )
+        return 0
+    return _BASE_CMD_CLOSE(args)
 
 
 def cmd_create(args: argparse.Namespace) -> int:
@@ -636,7 +673,18 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p_cl = sub.add_parser("close", help="Strip status:* labels, post merged SHA receipt comment, and close issue")
     p_cl.add_argument("-R", "--repo", default="")
     p_cl.add_argument("--issue", type=int, required=True)
-    p_cl.add_argument("--comment", required=True)
+    p_cl.add_argument("--comment", default="")
+    p_cl.add_argument(
+        "--sha",
+        default="",
+        help="Optional commit SHA to auto-format closeout receipt comment",
+    )
+    p_cl.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Preview planned close as single-line JSON without mutating GitHub",
+    )
     p_cl.add_argument(
         "--allow-no-evidence",
         action="store_true",
@@ -940,6 +988,7 @@ def main(argv: list[str] | None = None) -> int:
         func
         if func
         in (
+            cmd_close,
             cmd_create,
             cmd_plan_epic,
             cmd_sync_discussions,

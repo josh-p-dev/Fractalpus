@@ -89,6 +89,8 @@ _HOLLOW_BODY_RE = re.compile(
 )
 _STRUCTURED_SECTION_RE = re.compile(
     r"(?:^|\n)\s*(?:#{1,4}\s+|[-*]\s*\*\*)(?:summary|context|background|goal|scope|"
+    r"user\s+story|problem\s+context|behavioral\s+acceptance\s+criteria|"
+    r"architectural\s+invariants|invariants|decisions?|risks?|"
     r"acceptance\s+criteria|requirements?|deliverables?|verification|test\s+plan|non-goals?)\b",
     re.IGNORECASE,
 )
@@ -211,21 +213,28 @@ def _s0_evaluate_issue_spec_quality(issue_data: dict[str, Any]) -> tuple[bool, l
 
 
 def _evaluate_issue_spec_quality(issue_data: dict[str, Any]) -> tuple[bool, list[str]]:
-    """Evaluate issue spec quality via lazy spec_quality_guard or built-in S0 fallback."""
+    """Evaluate issue spec quality via spec_quality_guard.evaluate_spec_quality_s0 or S0 fallback."""
     try:
         from fractalpus.board_cells import spec_quality_guard
 
-        evaluator = getattr(spec_quality_guard, "evaluate_issue_spec", None) or getattr(
-            spec_quality_guard, "check_issue_spec_quality", None
-        )
-        if callable(evaluator):
-            result = evaluator(issue_data)
-            if isinstance(result, tuple) and len(result) >= 2:
-                return bool(result[0]), [str(r) for r in (result[1] or [])]
-            if isinstance(result, dict):
-                ok = bool(result.get("ok", result.get("passed", True)))
-                reasons = [str(r) for r in (result.get("reasons") or result.get("issues") or [])]
-                return ok, reasons
+        title = str(issue_data.get("title") or "")
+        body = str(issue_data.get("body") or "")
+        raw_labels = issue_data.get("labels") or []
+        labels: list[str] = []
+        for item in raw_labels:
+            if isinstance(item, dict):
+                name = str(item.get("name") or "").strip()
+                if name:
+                    labels.append(name)
+            elif item is not None:
+                name = str(item).strip()
+                if name:
+                    labels.append(name)
+        result = spec_quality_guard.evaluate_spec_quality_s0(title, body, labels=labels)
+        if isinstance(result, dict):
+            return bool(result.get("passed", False)), [
+                str(r) for r in (result.get("reasons") or [])
+            ]
     except (ImportError, AttributeError, TypeError, ValueError, RuntimeError) as exc:
         record_degraded_organ(
             "spec_quality_guard_fallback",

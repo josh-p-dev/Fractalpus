@@ -1,0 +1,132 @@
+namespace scar_dedup_s0
+
+@derive(std.Json)
+pub struct ScarSignatureEntry {
+    pub index: u64
+    pub signature: str
+    pub canonical: str
+    pub is_empty: bool
+    pub is_duplicate: bool
+    pub first_index: u64
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct ScarSignatureGroup {
+    pub signature: str
+    pub canonical: str
+    pub count: u64
+    pub indices: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct ScarSignatureResponse {
+    pub ok: bool
+    pub backend: str
+    pub schema_version: str
+    pub total: u64
+    pub unique_count: u64
+    pub duplicate_count: u64
+    pub empty_count: u64
+    pub entries: Vec<ScarSignatureEntry>
+    pub groups: Vec<ScarSignatureGroup>
+    pub error_code: str
+    pub error: str
+}
+
+pub fn normalize_scar_signature(scar: ScarInput) -> (str, str, bool) {
+    let (fp, canonical) = fingerprint_scar(scar)
+    if (canonical == "0:|0:|0:|0:") {
+        ("", canonical, true)
+    } else {
+        (fp, canonical, false)
+    }
+}
+
+pub fn dedup_scar_signatures(scars: [ScarInput]) -> Result<ScarSignatureResponse, str> needs { std.sys.Random } {
+    let sig_to_group: std.SecureMap<str, u64> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => return .Err("failed to initialize signature SecureMap")
+    }
+
+    let entries: Vec<ScarSignatureEntry> = []
+    let groups: Vec<ScarSignatureGroup> = []
+    let unique_count: u64 = 0u64
+    let duplicate_count: u64 = 0u64
+    let empty_count: u64 = 0u64
+    let idx: u64 = 0u64
+
+    for scar in scars {
+        let (sig, canonical, is_empty) = normalize_scar_signature(scar)
+        if (is_empty) {
+            empty_count += 1u64
+            entries.push(ScarSignatureEntry {
+                index: idx
+                signature: ""
+                canonical: canonical
+                is_empty: true
+                is_duplicate: false
+                first_index: idx
+                reason: "empty_scar"
+            })
+        } else {
+            let existing_res = try sig_to_group.get(sig)
+            if (existing_res is .Ok(group_idx)) {
+                duplicate_count += 1u64
+                let cur = groups[group_idx]
+                let first_idx = cur.indices[0]
+                let updated_indices = cur.indices.clone()
+                updated_indices.push(idx)
+                groups[group_idx] = ScarSignatureGroup {
+                    signature: cur.signature.clone()
+                    canonical: cur.canonical.clone()
+                    count: cur.count + 1u64
+                    indices: updated_indices
+                }
+                entries.push(ScarSignatureEntry {
+                    index: idx
+                    signature: sig
+                    canonical: canonical
+                    is_empty: false
+                    is_duplicate: true
+                    first_index: first_idx
+                    reason: "duplicate_signature"
+                })
+            } else {
+                unique_count += 1u64
+                let group_idx = groups.len()
+                let group_indices: Vec<u64> = [idx]
+                sig_to_group.insert(sig.clone(), group_idx)
+                groups.push(ScarSignatureGroup {
+                    signature: sig.clone()
+                    canonical: canonical.clone()
+                    count: 1u64
+                    indices: group_indices
+                })
+                entries.push(ScarSignatureEntry {
+                    index: idx
+                    signature: sig
+                    canonical: canonical
+                    is_empty: false
+                    is_duplicate: false
+                    first_index: idx
+                    reason: "unique_signature"
+                })
+            }
+        }
+        idx += 1u64
+    }
+
+    .Ok(ScarSignatureResponse {
+        ok: true
+        backend: "native_blood_s0"
+        schema_version: "1.0"
+        total: entries.len()
+        unique_count: unique_count
+        duplicate_count: duplicate_count
+        empty_count: empty_count
+        entries: entries
+        groups: groups
+        error_code: ""
+        error: ""
+    })
+}

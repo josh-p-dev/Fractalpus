@@ -46,6 +46,10 @@ from fractalpus.planner_council.contract import (
     seal_plan_contract,
     validate_recall_citations,
 )
+from fractalpus.planner_council.disjointness_gate import (
+    DisjointnessGateReceipt,
+    verify_wave_disjointness,
+)
 from fractalpus.specialization.personas import BigFiveVector, PersonaPromptCompiler
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -680,6 +684,7 @@ class CouncilRunResult:
     ownership_proof: DisjointOwnershipProof | None = None
     arbitration: DualCheckArbitrationVerdict | None = None
     frozen_plan_md: str | None = None
+    disjointness_receipt: DisjointnessGateReceipt | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -696,6 +701,9 @@ class CouncilRunResult:
             "ownership_proof": self.ownership_proof.to_dict() if self.ownership_proof is not None else None,
             "arbitration": self.arbitration.to_dict() if self.arbitration is not None else None,
             "frozen_plan_md": self.frozen_plan_md,
+            "disjointness_receipt": (
+                self.disjointness_receipt.to_dict() if self.disjointness_receipt is not None else None
+            ),
         }
 
 
@@ -889,6 +897,7 @@ class PlannerCouncilEngine:
         now_utc: datetime | None = None,
         max_rounds: int = 3,
         lane_globs: Mapping[str, Sequence[str]] | None = None,
+        lane_runtime_callers: Mapping[str, Sequence[str]] | None = None,
         prior_art_citations: Sequence[str] | None = None,
         graveyard_citations: Sequence[str] | None = None,
         require_citations: bool = False,
@@ -898,19 +907,24 @@ class PlannerCouncilEngine:
         norm_globs = sorted({normalize_repo_path(g) for g in owned_globs})
         needs_cf = requires_cross_family_redteam(norm_globs)
         ownership_proof: DisjointOwnershipProof | None = None
-        if lane_globs is not None:
-            ownership_proof = prove_disjoint_ownership(lane_globs)
-            if not ownership_proof.ok:
+        disjointness_receipt: DisjointnessGateReceipt | None = None
+        if lane_globs is not None or lane_runtime_callers is not None:
+            disjointness_receipt = verify_wave_disjointness(
+                lane_globs,
+                lane_runtime_callers=lane_runtime_callers,
+            )
+            ownership_proof = disjointness_receipt.ownership_proof
+            if not disjointness_receipt.ok:
                 conflict_errors = tuple(
-                    f"disjoint_ownership_conflict:{c.lane_a}<->{c.lane_b}:{c.pattern_a}|{c.pattern_b}:{c.reason}"
-                    for c in ownership_proof.conflicts
+                    f"disjoint_ownership_conflict:{c.lane_a}<->{c.lane_b}:{c.resource_a}|{c.resource_b}:{c.reason}"
+                    for c in disjointness_receipt.collisions
                 ) or ("disjoint_ownership_conflict:unknown",)
                 early_arbitration = arbitrate_dual_check(
                     a1_proposal=None,
                     a2_critique=None,
                     cross_family_report=None,
                     requires_cross_family=needs_cf,
-                    lane_globs=lane_globs,
+                    lane_globs=lane_globs if isinstance(lane_globs, Mapping) else None,
                     prior_art_citations=prior_art_citations,
                     graveyard_citations=graveyard_citations,
                     require_citations=require_citations,
@@ -923,6 +937,7 @@ class PlannerCouncilEngine:
                     errors=conflict_errors,
                     ownership_proof=ownership_proof,
                     arbitration=early_arbitration,
+                    disjointness_receipt=disjointness_receipt,
                 )
         if max_rounds < 2:
             return CouncilRunResult(
@@ -1265,6 +1280,7 @@ class PlannerCouncilEngine:
             ownership_proof=ownership_proof,
             arbitration=arbitration,
             frozen_plan_md=frozen_plan_md,
+            disjointness_receipt=disjointness_receipt,
         )
 
 

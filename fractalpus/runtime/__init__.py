@@ -47,11 +47,28 @@ _HEADROOM_BROKER_EXPORTS = frozenset(
 )
 
 
+_EXCLUSIVE_RESOURCE_QUEUE_EXPORTS = frozenset(
+    {
+        "ExclusiveJobSpec",
+        "ExclusiveResourceQueue",
+        "JobHandle",
+        "JobReceipt",
+        "JobStatus",
+    }
+)
+
+
 def __getattr__(name: str) -> Any:
     if name in _HEADROOM_BROKER_EXPORTS:
         from fractalpus.runtime import headroom_broker
 
         value = getattr(headroom_broker, name)
+        globals()[name] = value
+        return value
+    if name in _EXCLUSIVE_RESOURCE_QUEUE_EXPORTS:
+        from fractalpus.runtime import exclusive_resource_queue
+
+        value = getattr(exclusive_resource_queue, name)
         globals()[name] = value
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -76,12 +93,17 @@ __all__ = [
     "PROCESS_MODE_BACKGROUND_END",
     "AdmissionDecision",
     "CrossProjectHeadroomBroker",
+    "ExclusiveJobSpec",
+    "ExclusiveResourceQueue",
     "GpuHeadroomReading",
     "HeadroomBroker",
     "HeadroomBrokerDecision",
     "HeadroomSnapshot",
     "HostSmoothnessGovernor",
+    "JobHandle",
     "JobObjectGuard",
+    "JobReceipt",
+    "JobStatus",
     "MachineHeadroomSample",
     "ManagedSubprocess",
     "RetryAfterWindow",

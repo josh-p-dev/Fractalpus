@@ -16,10 +16,21 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.memory_cells.compression_ratio_drift_verifier import (
+    COMPRESSION_RATIO_DRIFT_SCHEMA_VERSION,
+    CompressionDriftVerdict,
+    CompressionWindowSample,
+    verify_compression_ratio_drift,
+)
+
 __all__ = [
     "ANCHOR_PRIORITY_FIDELITY_SCHEMA_VERSION",
+    "COMPRESSION_RATIO_DRIFT_SCHEMA_VERSION",
     "AnchorFidelityVerdict",
+    "CompressionDriftVerdict",
+    "CompressionWindowSample",
     "ShiftPackingSnapshot",
+    "verify_compression_ratio_drift",
     "verify_cross_shift_anchor_fidelity",
 ]
 
@@ -218,12 +229,16 @@ def verify_cross_shift_anchor_fidelity(
     snapshots: Sequence[ShiftPackingSnapshot],
     *,
     mandatory_anchor_ids: Iterable[str] | None = None,
+    compression_samples: Sequence[CompressionWindowSample] | None = None,
 ) -> AnchorFidelityVerdict:
     """Verify anchor survival, budget integrity, and priority stability across shifts.
 
     Fails closed on empty/invalid inputs, negative budgets, budget overflows
     (``total_size > budget``), missing mandatory anchors, or priority/ordering
     demotions of mandatory anchors relative to baseline or previous shift.
+    When ``compression_samples`` is provided, also runs
+    ``verify_compression_ratio_drift`` and fails closed on ratio bloat,
+    anchor-retention drops, or gradual bloat trends.
     """
     if isinstance(snapshots, (str, bytes)) or not isinstance(snapshots, Sequence):
         return _fail_verdict(
@@ -428,12 +443,27 @@ def verify_cross_shift_anchor_fidelity(
     dropped_tuple = tuple(sorted(dropped_anchors))
     demoted_tuple = tuple(sorted(demoted_anchors))
     overflow_tuple = tuple(overflow_shifts)
+    drift_failed = False
+    if compression_samples is not None:
+        drift_verdict = verify_compression_ratio_drift(compression_samples)
+        if not drift_verdict.ok:
+            drift_failed = True
+            if drift_verdict.failing_shift_index is not None:
+                failing_shift_index = _record_first_failure(
+                    failing_shift_index, drift_verdict.failing_shift_index
+                )
+            errors.extend(drift_verdict.errors)
+
     status = _resolve_status(
         has_invalid=has_invalid,
         has_overflow=bool(overflow_tuple),
         has_dropped=bool(dropped_tuple),
         has_demoted=bool(demoted_tuple),
     )
+    if drift_failed and status == "ok":
+        status = "compression_drift"
+    elif drift_failed and status != "ok":
+        status = "fidelity_failed"
 
     if status == "ok":
         return AnchorFidelityVerdict(

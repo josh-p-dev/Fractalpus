@@ -141,3 +141,21 @@ def test_default_registry_contains_unique_names() -> None:
         "canon_law1_bypass_and_latency",
         "portfolio_rollup_certifier",
     }
+
+
+def test_vitals_package_reexport_dispatches_live_verifier_batch() -> None:
+    from fractalpus import vitals
+
+    assert vitals.WAVE_VERIFIER_DISPATCH_SCHEMA_VERSION == "gm3.wave_verifier_live_dispatch.v1"
+    specs = vitals.build_default_wave_verifier_registry()
+    assert len(specs) == 4
+    batch = vitals.dispatch_wave_verifiers(
+        names=("portfolio_rollup_certifier",),
+        context={"mega_epic_id": "9135", "epics": []},
+    )
+    assert isinstance(batch, vitals.WaveVerifierBatchReceipt)
+    assert batch.status == "ok"
+    assert batch.passed == 1
+    assert batch.failed == 0
+    assert batch.receipts[0].name == "portfolio_rollup_certifier"
+    _assert_utc_iso(batch.timestamp_utc)

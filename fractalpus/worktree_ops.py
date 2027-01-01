@@ -1858,6 +1858,204 @@ def assess_worktree_disk_pressure(
     }
 
 
+def _normalize_closed_epics(closed_epics: Any) -> set[str]:
+    if closed_epics is None:
+        return set()
+    if isinstance(closed_epics, (str, bytes, int)):
+        items = [closed_epics]
+    else:
+        try:
+            items = list(closed_epics)
+        except TypeError:
+            return set()
+    normalized: set[str] = set()
+    for item in items:
+        text = str(item).strip().lstrip("#")
+        if text and text.isascii() and text.isdecimal():
+            normalized.add(text)
+    return normalized
+
+
+def _matches_closed_epic(rec: dict[str, Any], closed_epic_ids: set[str]) -> str | None:
+    if not closed_epic_ids:
+        return None
+    haystack = f"{rec.get('branch') or ''} {rec.get('path') or ''}"
+    for epic in closed_epic_ids:
+        if re.search(rf"(?:^|[^0-9]){re.escape(epic)}(?:[^0-9]|$)", haystack):
+            return epic
+    return None
+
+
+def reap_merged_or_closed_worktrees(
+    repo: str | Path,
+    *,
+    base_ref: str = "origin/main",
+    closed_epics: Any = None,
+    apply: bool = False,
+    stale_hours: float = 0.0,
+    manifests: list[str | Path] | None = None,
+    shifts_dirs: list[str | Path] | None = None,
+    worktree_root: str | Path | None = None,
+    skip_pid_probe: bool = False,
+    cwd: str | Path | None = None,
+) -> dict[str, Any]:
+    """Safely reap clean, merged non-main worktrees (prioritizing closed epics).
+
+    Uses ``remove_worktree_safe`` / ``git worktree remove`` (never ``rm -rf``)
+    and refuses to touch dirty, locked, shift-bound, manifest-bound, or
+    unmerged worktrees even if they belong to a closed epic.
+    """
+    ks_active = _kill_switch_active()
+    effective_dry_run = True if ks_active else (not bool(apply))
+    repo_path = Path(repo)
+    cwd_path = Path(cwd) if cwd is not None else Path.cwd()
+    closed_epic_ids = _normalize_closed_epics(closed_epics)
+    now_epoch = time.time()
+
+    removed: list[str] = []
+    candidates: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    if stale_hours < 0:
+        errors.append("stale_hours must be >= 0")
+        return {
+            "ok": False,
+            "dry_run": effective_dry_run,
+            "removed": removed,
+            "candidates": candidates,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    bindings = _load_bindings(repo_path, manifests=manifests, shifts_dirs=shifts_dirs)
+    if bindings.get("explicit_manifest_error"):
+        errors.append(str(bindings["explicit_manifest_error"]))
+        return {
+            "ok": False,
+            "dry_run": effective_dry_run,
+            "removed": removed,
+            "candidates": candidates,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    list_proc = _run_git(["worktree", "list", "--porcelain"], cwd=repo_path)
+    if list_proc.returncode != 0:
+        errors.append(list_proc.stderr.strip() or "git worktree list failed")
+        return {
+            "ok": False,
+            "dry_run": effective_dry_run,
+            "removed": removed,
+            "candidates": candidates,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    records = _parse_worktree_porcelain(list_proc.stdout)
+    remote_ref = _resolve_remote_ref(repo_path, base_ref)
+    protect_patterns = tuple(DEFAULT_PROTECT_GLOBS)
+    wt_root_path = Path(worktree_root) if worktree_root is not None else None
+
+    eligible: list[tuple[bool, str | None, dict[str, Any], str]] = []
+    for idx, rec in enumerate(records):
+        wt_raw = str(rec.get("path", ""))
+        wt_path = Path(wt_raw)
+        if wt_root_path is not None and not _is_under_root(wt_path, wt_root_path):
+            continue
+        root_kind = classify_worktree_root_kind(wt_raw, repo_path)
+        if idx == 0:
+            skipped.append(
+                _make_skipped_entry(
+                    rec, "protected_main", "cannot remove primary repository worktree", root_kind=root_kind
+                )
+            )
+            continue
+
+        reason_code, reason = _evaluate_worktree_safety(
+            rec,
+            idx=idx,
+            all_records=records,
+            repo_path=repo_path,
+            remote_ref=remote_ref,
+            protect_patterns=protect_patterns,
+            bindings=bindings,
+            dry_run=effective_dry_run,
+            skip_pid_probe=skip_pid_probe,
+            cwd_path=cwd_path,
+        )
+        if reason_code is not None:
+            skipped.append(
+                _make_skipped_entry(rec, reason_code, reason or reason_code, root_kind=root_kind)
+            )
+            continue
+
+        if stale_hours > 0:
+            age_hours = _worktree_age_hours(wt_path, now_epoch)
+            if age_hours is None or age_hours < stale_hours:
+                detail = (
+                    "unable to determine worktree age"
+                    if age_hours is None
+                    else f"age {age_hours:.2f}h < stale_hours {stale_hours:.2f}h"
+                )
+                skipped.append(_make_skipped_entry(rec, "not_stale", detail, root_kind=root_kind))
+                continue
+
+        matched_epic = _matches_closed_epic(rec, closed_epic_ids)
+        eligible.append((matched_epic is not None, matched_epic, rec, root_kind))
+
+    # Prioritize clean, merged worktrees belonging to closed epics.
+    eligible.sort(key=lambda item: (0 if item[0] else 1, str(item[2].get("path", ""))))
+
+    for is_closed_epic, matched_epic, rec, root_kind in eligible:
+        wt_raw = str(rec.get("path", ""))
+        cand: dict[str, Any] = {
+            "path": wt_raw,
+            "branch": rec.get("branch"),
+            "head": str(rec.get("head") or ""),
+            "detached": bool(rec.get("detached")),
+            "root_kind": root_kind,
+            "closed_epic": matched_epic if is_closed_epic else None,
+        }
+        if effective_dry_run:
+            candidates.append(cand)
+            continue
+
+        rm_res = remove_worktree_safe(
+            wt_raw,
+            repo=repo_path,
+            base_ref=base_ref,
+            dry_run=False,
+            prune=False,
+            manifests=manifests,
+            shifts_dirs=shifts_dirs,
+            skip_pid_probe=skip_pid_probe,
+            cwd=cwd_path,
+        )
+        if rm_res.get("removed"):
+            removed.append(wt_raw)
+        else:
+            err_msg = str(rm_res.get("error") or rm_res.get("reason_code") or "remove failed")
+            errors.append(f"failed to remove {wt_raw}: {err_msg}")
+            skipped.append(
+                _make_skipped_entry(
+                    rec,
+                    str(rm_res.get("reason_code") or "git_worktree_remove_failed"),
+                    err_msg,
+                    root_kind=root_kind,
+                )
+            )
+
+    return {
+        "ok": len(errors) == 0,
+        "dry_run": effective_dry_run,
+        "removed": removed,
+        "candidates": candidates,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
 worktree_gc = gc_worktrees
 
 
@@ -1873,6 +2071,7 @@ __all__ = [
     "is_managed_worktree_path",
     "is_smartscripts_junction",
     "main",
+    "reap_merged_or_closed_worktrees",
     "remove_worktree_safe",
     "resolve_canonical_worktree_root",
     "resolve_worktree_path",

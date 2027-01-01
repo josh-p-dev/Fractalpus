@@ -467,3 +467,29 @@ def verify_wave_disjointness(
         timestamp_utc=datetime.now(timezone.utc).isoformat(),
         invalid_claims=tuple(invalid_claim_ids),
     )
+
+
+def audit_and_certify_mega_epic_rollup(
+    mega_epic_id: str,
+    epics: Sequence[Any],
+    claims: Sequence[WaveGlobClaim | Mapping[str, Any]],
+    *,
+    title: str = "",
+    fail_closed_on_invalid: bool = True,
+) -> tuple[DisjointnessAuditReport, Any]:
+    """Run wave disjointness audit and certify a mega-epic portfolio rollup."""
+    from fractalpus.board_cells.portfolio_rollup_certifier import (
+        certify_mega_epic_rollup,
+    )
+
+    report = verify_wave_disjointness(
+        claims,
+        fail_closed_on_invalid=fail_closed_on_invalid,
+    )
+    receipt = certify_mega_epic_rollup(
+        mega_epic_id,
+        epics,
+        title=title,
+        disjointness_report=report,
+    )
+    return report, receipt

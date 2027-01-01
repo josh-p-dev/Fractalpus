@@ -11,13 +11,9 @@ Handles:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
 import contextlib
-from datetime import datetime, timezone
-import errno
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import signal
@@ -27,6 +23,9 @@ import sys
 import sysconfig
 import tempfile
 import time
+from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.plugin_recovery import is_link
@@ -34,6 +33,22 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.upgrade_cells.activation_receipt import (
     probe_all_local_pythons,
     read_activation_receipt,
+)
+from fractalpus.upgrade_cells.path_shadow_healer_cell import (
+    _HOLLOW_PROBE_SCRIPT,
+    _discover_path_executables,
+    _extract_wrapper_python,
+    _probe_python_executable,
+    compute_sha384,
+    extract_version_from_binary,
+    quarantine_shadow_binaries,
+    scan_path_shadow_binaries,
+)
+from fractalpus.upgrade_cells.path_shadow_healer_cell import (
+    heal_hollow_namespaces as _heal_hollow_namespaces_cell,
+)
+from fractalpus.upgrade_cells.path_shadow_healer_cell import (
+    probe_hollow_namespaces as _probe_hollow_namespaces_cell,
 )
 from fractalpus.upgrade_cells.shadow_eviction import (
     evict_shadow_plugin_dirs_resilient,
@@ -437,7 +452,9 @@ def remove_path_resilient(
 
 
 def _default_list_mcp_processes() -> list[dict[str, Any]]:
-    from fractalpus.release_activation_gate import _default_list_mcp_processes as _gate_list
+    from fractalpus.release_activation_gate import (
+        _default_list_mcp_processes as _gate_list,
+    )
 
     return list(_gate_list() or [])
 
@@ -1190,7 +1207,9 @@ def _reconcile_ops_lockfile_unlocked(
         # Check for an explicit repo-scoped receipt first; never trust an unrelated
         # shared plugin receipt to overwrite a downstream repo's pinned provenance.
         try:
-            from fractalpus.upgrade_cells.activation_receipt import REPO_RECEIPT_REL_PATH
+            from fractalpus.upgrade_cells.activation_receipt import (
+                REPO_RECEIPT_REL_PATH,
+            )
 
             repo_receipt_file = root / REPO_RECEIPT_REL_PATH
             if repo_receipt_file.is_file():
@@ -2400,124 +2419,6 @@ def run_zero_touch_convergence_cycle(
     }
 
 
-_HOLLOW_PROBE_SCRIPT = (
-    "import importlib.util, json\n"
-    "res = {'pkg_found': False, 'origin': None, 'submodule_search_locations': [], "
-    "'cli_found': False, 'cli_error': None, 'hollow': False}\n"
-    "try:\n"
-    "    spec = importlib.util.find_spec('fractalpus')\n"
-    "    if spec is not None:\n"
-    "        res['pkg_found'] = True\n"
-    "        res['origin'] = spec.origin\n"
-    "        locs = list(spec.submodule_search_locations or [])\n"
-    "        res['submodule_search_locations'] = [str(p) for p in locs]\n"
-    "except ModuleNotFoundError as exc:\n"
-    "    res['cli_error'] = str(exc)\n"
-    "try:\n"
-    "    cli_spec = importlib.util.find_spec('fractalpus.cli')\n"
-    "    res['cli_found'] = cli_spec is not None\n"
-    "except ModuleNotFoundError as exc:\n"
-    "    res['cli_found'] = False\n"
-    "    res['cli_error'] = str(exc)\n"
-    "res['hollow'] = bool(res['pkg_found'] and res['origin'] is None and not res['cli_found'])\n"
-    "print(json.dumps(res))\n"
-)
-
-
-def _discover_path_executables(path_env: str | None) -> tuple[list[str], list[str]]:
-    raw_path = path_env if path_env is not None else os.environ.get("PATH", "")
-    python_names = ("python.exe", "python3.exe", "python", "python3") if os.name == "nt" else ("python", "python3")
-    cli_names = ("fractalpus.exe", "fractalpus.cmd", "fractalpus.bat", "fractalpus") if os.name == "nt" else ("fractalpus",)
-    pythons: list[str] = []
-    clis: list[str] = []
-    seen_py: set[str] = set()
-    seen_cli: set[str] = set()
-
-    for entry in raw_path.split(os.pathsep):
-        directory = entry.strip().strip('"')
-        if not directory:
-            continue
-        dir_path = Path(directory)
-        if not dir_path.is_dir():
-            continue
-        for name in python_names:
-            cand = dir_path / name
-            if cand.is_file():
-                key = os.path.normcase(str(cand))
-                if key not in seen_py:
-                    seen_py.add(key)
-                    pythons.append(str(cand))
-        for name in cli_names:
-            cand = dir_path / name
-            if cand.is_file():
-                key = os.path.normcase(str(cand))
-                if key not in seen_cli:
-                    seen_cli.add(key)
-                    clis.append(str(cand))
-    return pythons, clis
-
-
-def _extract_wrapper_python(wrapper_path: Path) -> tuple[str | None, str | None]:
-    try:
-        raw = wrapper_path.read_bytes()[:4096]
-    except OSError as exc:
-        return None, f"wrapper_read_error:{wrapper_path}:{exc}"
-    text = raw.decode("utf-8", errors="ignore")
-    first_line = text.splitlines()[0].strip() if text else ""
-    if first_line.startswith("#!"):
-        shebang = first_line[2:].strip()
-        if shebang:
-            parts = shebang.split()
-            if parts:
-                exe = parts[0]
-                if os.path.basename(exe).lower() == "env" and len(parts) > 1:
-                    return parts[1], None
-                return exe, None
-    return None, None
-
-
-def _probe_python_executable(exe: str, timeout_s: float) -> dict[str, Any]:
-    record: dict[str, Any] = {
-        "kind": "python",
-        "executable": exe,
-        "ok": False,
-        "hollow": False,
-        "origin": None,
-        "cli_found": False,
-        "submodule_search_locations": [],
-        "error": None,
-    }
-    try:
-        proc = subprocess.run(
-            [exe, "-B", "-c", _HOLLOW_PROBE_SCRIPT],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            shell=False,
-            check=False,
-            **windows_silent_subprocess_kwargs(),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        record["error"] = f"{type(exc).__name__}: {exc}"
-        return record
-    if proc.returncode != 0:
-        record["error"] = (proc.stderr or proc.stdout or f"exit_code={proc.returncode}").strip()
-        return record
-    try:
-        payload = json.loads((proc.stdout or "").strip().splitlines()[-1])
-    except (ValueError, IndexError) as exc:
-        record["error"] = f"invalid_probe_output: {exc}"
-        return record
-    record["ok"] = True
-    record["origin"] = payload.get("origin")
-    record["cli_found"] = bool(payload.get("cli_found"))
-    record["submodule_search_locations"] = list(payload.get("submodule_search_locations") or [])
-    record["hollow"] = bool(payload.get("hollow"))
-    if payload.get("cli_error"):
-        record["cli_error"] = str(payload["cli_error"])
-    return record
-
-
 def probe_hollow_namespaces(
     *,
     python_executables: list[Path | str] | None = None,
@@ -2526,110 +2427,15 @@ def probe_hollow_namespaces(
     plugins_dir: Path | str | None = None,
     timeout_s: float = 15.0,
 ) -> dict[str, Any]:
-    """Probe Python executables, ``fractalpus`` wrappers on ``PATH``, and ``site-packages`` for hollow PEP-420 namespaces."""
-    probed: list[dict[str, Any]] = []
-    hollow_detected: list[dict[str, Any]] = []
-    skipped_real: list[dict[str, Any]] = []
-    errors: list[str] = []
-
-    path_pythons, path_clis = _discover_path_executables(path_env)
-    py_list: list[str] = []
-    seen_py: set[str] = set()
-    for raw_exe in list(python_executables or []) + path_pythons:
-        exe_str = str(raw_exe)
-        key = os.path.normcase(exe_str)
-        if key in seen_py:
-            continue
-        seen_py.add(key)
-        py_list.append(exe_str)
-
-    for exe in py_list:
-        rec = _probe_python_executable(exe, timeout_s=timeout_s)
-        probed.append(rec)
-        if rec.get("error"):
-            errors.append(f"python_probe_failed:{exe}:{rec['error']}")
-        if rec.get("hollow"):
-            hollow_detected.append(
-                {
-                    "kind": "python",
-                    "executable": exe,
-                    "origin": rec.get("origin"),
-                    "cli_found": rec.get("cli_found"),
-                    "submodule_search_locations": rec.get("submodule_search_locations", []),
-                }
-            )
-
-    for cli_path in path_clis:
-        target_py, wrap_err = _extract_wrapper_python(Path(cli_path))
-        cli_rec: dict[str, Any] = {
-            "kind": "fractalpus_cli",
-            "executable": cli_path,
-            "target_python": target_py,
-            "ok": wrap_err is None,
-            "hollow": False,
-            "error": wrap_err,
-        }
-        if wrap_err is not None:
-            errors.append(wrap_err)
-        elif target_py:
-            target_probe = _probe_python_executable(target_py, timeout_s=timeout_s)
-            cli_rec["ok"] = bool(target_probe.get("ok"))
-            cli_rec["cli_found"] = bool(target_probe.get("cli_found"))
-            cli_rec["hollow"] = bool(target_probe.get("hollow"))
-            if target_probe.get("error"):
-                cli_rec["error"] = target_probe["error"]
-                errors.append(f"wrapper_target_probe_failed:{cli_path}:{target_probe['error']}")
-            if cli_rec["hollow"] or (cli_rec["ok"] and not cli_rec.get("cli_found")):
-                hollow_detected.append(
-                    {
-                        "kind": "fractalpus_cli",
-                        "executable": cli_path,
-                        "target_python": target_py,
-                        "cli_found": bool(cli_rec.get("cli_found")),
-                        "hollow": bool(cli_rec["hollow"]),
-                    }
-                )
-        probed.append(cli_rec)
-
-    sp_dirs = _discover_site_packages_dirs(site_packages_dirs, plugins_dir=plugins_dir)
-    for sp_dir in sp_dirs:
-        pkg_dir = sp_dir / "fractalpus"
-        if not pkg_dir.exists() and not is_link(pkg_dir):
-            continue
-        if is_link(pkg_dir):
-            skipped_real.append({"path": str(pkg_dir), "reason": "symlink"})
-            continue
-        if not pkg_dir.is_dir():
-            continue
-        has_init = (pkg_dir / "__init__.py").is_file()
-        has_cli = (pkg_dir / "cli.py").is_file()
-        if has_init or has_cli:
-            skipped_real.append(
-                {
-                    "path": str(pkg_dir),
-                    "reason": "real_package",
-                    "has_init": has_init,
-                    "has_cli": has_cli,
-                }
-            )
-            continue
-        hollow_entry = {
-            "kind": "site_packages_dir",
-            "site_packages_dir": str(sp_dir),
-            "path": str(pkg_dir),
-            "has_init": False,
-            "has_cli": False,
-        }
-        probed.append(hollow_entry)
-        hollow_detected.append(hollow_entry)
-
-    return {
-        "ok": len(errors) == 0 and len(hollow_detected) == 0,
-        "probed": probed,
-        "hollow_detected": hollow_detected,
-        "skipped_real": skipped_real,
-        "errors": errors,
-    }
+    """Delegate hollow PEP-420 namespace probing to ``path_shadow_healer_cell``."""
+    return _probe_hollow_namespaces_cell(
+        python_executables=python_executables,
+        path_env=path_env,
+        site_packages_dirs=site_packages_dirs,
+        plugins_dir=plugins_dir,
+        timeout_s=timeout_s,
+        discover_site_packages_fn=_discover_site_packages_dirs,
+    )
 
 
 def heal_hollow_namespaces(
@@ -2642,66 +2448,38 @@ def heal_hollow_namespaces(
     dry_run: bool = False,
     move_fn: Callable[[str | Path, str | Path], Any] | None = None,
 ) -> dict[str, Any]:
-    """Safely quarantine hollow PEP-420 ``fractalpus/`` namespace directories."""
-    probe = probe_hollow_namespaces(
+    """Delegate hollow PEP-420 namespace quarantine to ``path_shadow_healer_cell``."""
+    return _heal_hollow_namespaces_cell(
+        site_packages_dirs=site_packages_dirs,
         python_executables=python_executables,
         path_env=path_env,
-        site_packages_dirs=site_packages_dirs,
         plugins_dir=plugins_dir,
+        quarantine_dir=quarantine_dir,
+        dry_run=dry_run,
+        move_fn=move_fn,
+        discover_site_packages_fn=_discover_site_packages_dirs,
     )
-    probed = list(probe["probed"])
-    hollow_detected = list(probe["hollow_detected"])
-    skipped_real = list(probe["skipped_real"])
-    errors = list(probe["errors"])
-    quarantined: list[dict[str, Any]] = []
-    mover = move_fn if move_fn is not None else shutil.move
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
-    for entry in hollow_detected:
-        if entry.get("kind") != "site_packages_dir":
-            continue
-        src = Path(entry["path"])
-        sp_dir = Path(entry["site_packages_dir"])
-        if is_link(src):
-            skipped_real.append({"path": str(src), "reason": "symlink"})
-            continue
-        if (src / "__init__.py").is_file() or (src / "cli.py").is_file():
-            skipped_real.append({"path": str(src), "reason": "real_package"})
-            continue
-        if quarantine_dir is not None:
-            dest_root = Path(quarantine_dir)
-        else:
-            dest_root = sp_dir / ".fractalpus_hollow_quarantine"
-        dest = dest_root / f"{timestamp}_{src.name}"
-        if dry_run:
-            quarantined.append(
-                {
-                    "source": str(src),
-                    "destination": str(dest),
-                    "dry_run": True,
-                }
-            )
-            continue
-        try:
-            dest_root.mkdir(parents=True, exist_ok=True)
-            mover(str(src), str(dest))
-            quarantined.append(
-                {
-                    "source": str(src),
-                    "destination": str(dest),
-                    "dry_run": False,
-                }
-            )
-        except (OSError, shutil.Error, RuntimeError) as exc:
-            errors.append(f"hollow_quarantine_failed:{src}:{type(exc).__name__}: {exc}")
 
-    return {
-        "ok": len(errors) == 0,
-        "healed": len(quarantined) > 0 and not dry_run,
-        "dry_run": bool(dry_run),
-        "probed": probed,
-        "hollow_detected": hollow_detected,
-        "quarantined": quarantined,
-        "skipped_real": skipped_real,
-        "errors": errors,
-    }
+__all__ = [
+    "_HOLLOW_PROBE_SCRIPT",
+    "_discover_path_executables",
+    "_extract_wrapper_python",
+    "_probe_python_executable",
+    "compute_sha384",
+    "detect_dirty_install_states",
+    "extract_version_from_binary",
+    "find_stale_mcp_daemon_pids",
+    "heal_dirty_install",
+    "heal_hollow_namespaces",
+    "probe_hollow_namespaces",
+    "quarantine_shadow_binaries",
+    "reconcile_ops_lockfile",
+    "recycle_mcp_pids",
+    "remove_path_resilient",
+    "repair_hooks_json",
+    "run_zero_touch_convergence_cycle",
+    "scan_path_shadow_binaries",
+    "scan_site_packages_conflicts",
+    "sweep_stale_tilde_temp_dirs",
+]

@@ -1,0 +1,216 @@
+namespace backpressure_s0
+
+@derive(std.Json)
+priv struct SelfTestResponse {
+    pub ok: bool,
+    pub crate: str,
+    pub version: str,
+    pub checks_passed: u64,
+}
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub ok: bool,
+    pub package: str,
+    pub version: str,
+}
+
+priv fn run_self_test() -> u64 {
+    let passed: u64 = 0u64
+
+    // 1. Healthy idle state yields exact 0ms wait and "ready"
+    let d_idle = eval_pacing(1000u64, 0u64, 0u64, 0u64)
+    if d_idle.ok && d_idle.wait_ms == 0u64 && !d_idle.in_cooldown && d_idle.state == "ready" {
+        passed += 1u64
+    }
+
+    // 2. Active Retry-After yields exact wait delay (retry_after_s * 1000)
+    let d_ra = eval_pacing(1000u64, 0u64, 5u64, 400u64)
+    if d_ra.ok
+        && d_ra.retry_after_ms == 5000u64
+        && d_ra.wait_ms == 5000u64
+        && d_ra.next_cooldown_until_ms == 6000u64
+        && d_ra.in_cooldown
+        && d_ra.state == "cooldown"
+    {
+        passed += 1u64
+    }
+
+    // 3. Active cooldown_until_ms dominates shorter retry_after_s
+    let d_cd = eval_pacing(2000u64, 9500u64, 3u64, 0u64)
+    if d_cd.ok
+        && d_cd.existing_remaining_ms == 7500u64
+        && d_cd.wait_ms == 7500u64
+        && d_cd.next_cooldown_until_ms == 9500u64
+        && d_cd.in_cooldown
+    {
+        passed += 1u64
+    }
+
+    // 4. Latency pacing without cooldown yields ewma_latency_ms / 4
+    let d_pace = eval_pacing(10000u64, 9500u64, 0u64, 800u64)
+    if d_pace.ok
+        && !d_pace.in_cooldown
+        && d_pace.latency_pace_ms == 200u64
+        && d_pace.wait_ms == 200u64
+        && d_pace.state == "pacing"
+    {
+        passed += 1u64
+    }
+
+    // 5. Smooth EWMA decay converges strictly to 0ms on healthy responses
+    let e = 100u64
+    let step: u64 = 0u64
+    while e > 0u64 && step < 100u64 {
+        e = decay_ewma_ms(e, 0u64, 1u64, 4u64)
+        step += 1u64
+    }
+    if e == 0u64 {
+        passed += 1u64
+    }
+
+    passed
+}
+
+priv fn read_stdin_bytes() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0u64 {}
+    buf
+}
+
+priv fn parse_u64_flag(args: [str], flag: str, fallback: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag {
+            if i + 1u64 >= args.len() {
+                return .None
+            }
+            let parsed = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            return .Some(parsed)
+        }
+        i += 1u64
+    }
+    .Some(fallback)
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: backpressure_s0 <--version|health|self-test|eval-json|eval>")
+        return 2u8
+    }
+
+    let cmd = args[0]
+    match cmd {
+        "--version" => {
+            std.sys.Stdio.write_out("backpressure_s0 0.1.0\n")?
+            0u8
+        },
+        "-V" => {
+            std.sys.Stdio.write_out("backpressure_s0 0.1.0\n")?
+            0u8
+        },
+        "version" => {
+            std.sys.Stdio.write_out("backpressure_s0 0.1.0\n")?
+            0u8
+        },
+        "health" => {
+            let out = std.json.encode(HealthResponse {
+                ok: true,
+                package: "backpressure_s0",
+                version: "0.1.0",
+            })
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        },
+        "self-test" => {
+            let checks = run_self_test()
+            let ok = checks == 5u64
+            let out = std.json.encode(SelfTestResponse {
+                ok,
+                crate: "backpressure_s0",
+                version: "0.1.0",
+                checks_passed: checks,
+            })
+            std.sys.Stdio.write_out("$out\n")?
+            if ok { 0u8 } else { 1u8 }
+        },
+        "eval-json" => {
+            let buf = read_stdin_bytes()?
+            let raw_opt: Option<str> = try {
+                let text = buf.to_str()?
+                .Some(text)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            match raw_opt {
+                .Some(raw_json) => {
+                    match eval_pacing_json(raw_json) {
+                        .Ok(decision) => {
+                            let out = encode_decision_json(decision)
+                            std.sys.Stdio.write_out("$out\n")?
+                            0u8
+                        },
+                        .Err(msg) => {
+                            let out = encode_error_json("MALFORMED_INPUT", msg)
+                            std.sys.Stdio.write_out("$out\n")?
+                            1u8
+                        },
+                    }
+                },
+                .None => {
+                    let out = encode_error_json("MALFORMED_INPUT", "stdin is not valid UTF-8")
+                    std.sys.Stdio.write_out("$out\n")?
+                    1u8
+                },
+            }
+        },
+        "eval" => {
+            let .Some(now_ms) = parse_u64_flag(args, "--now-ms", 0u64) else {
+                let out = encode_error_json("INVALID_ARG", "invalid --now-ms")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let .Some(cooldown_until_ms) = parse_u64_flag(args, "--cooldown-until-ms", 0u64) else {
+                let out = encode_error_json("INVALID_ARG", "invalid --cooldown-until-ms")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let .Some(retry_after_s) = parse_u64_flag(args, "--retry-after-s", 0u64) else {
+                let out = encode_error_json("INVALID_ARG", "invalid --retry-after-s")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let .Some(ewma_latency_ms) = parse_u64_flag(args, "--ewma-latency-ms", 0u64) else {
+                let out = encode_error_json("INVALID_ARG", "invalid --ewma-latency-ms")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let decision = eval_pacing(now_ms, cooldown_until_ms, retry_after_s, ewma_latency_ms)
+            let out = encode_decision_json(decision)
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        },
+        _ => {
+            std.sys.Stdio.eprintln("backpressure_s0: unknown command '$cmd'")
+            2u8
+        },
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

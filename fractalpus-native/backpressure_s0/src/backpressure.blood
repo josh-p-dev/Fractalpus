@@ -1,0 +1,176 @@
+namespace backpressure_s0
+
+// Pure-Blood S0 deterministic 429/Retry-After cooldown & EWMA latency pacing
+// evaluator. Distinct from backoff_window_s0 (which handles floating-point
+// exponential backoff + RAM/CPU shedding ratios).
+//
+// Exact integer formula (bit-for-bit parity with Python stdlib):
+//   existing_remaining_ms = cooldown_until_ms - now_ms  if cooldown_until_ms > now_ms else 0
+//   retry_after_ms        = min_sat(retry_after_s * 1000, u64.MAX)
+//   cooldown_wait_ms      = max(existing_remaining_ms, retry_after_ms)
+//   next_cooldown_until_ms = min_sat(now_ms + cooldown_wait_ms, u64.MAX)
+//   latency_pace_ms       = ewma_latency_ms / 4
+//   wait_ms               = max(cooldown_wait_ms, latency_pace_ms)
+//   in_cooldown           = cooldown_wait_ms > 0
+//   state                 = "cooldown" if in_cooldown
+//                         else "pacing" if latency_pace_ms > 0
+//                         else "ready"
+//
+// Integer EWMA decay helper (guarantees convergence to 0ms on healthy 0ms samples):
+//   raw = (alpha_num * sample_ms + (alpha_den - alpha_num) * prev_ewma_ms) / alpha_den
+//   if raw == prev_ewma_ms && sample_ms < prev_ewma_ms && prev_ewma_ms > 0:
+//       raw = prev_ewma_ms - 1
+//
+// Zero invented concurrency caps or static worker limits. Zero floats. Zero unsafe effects.
+
+@derive(Eq, Show, std.Json)
+pub struct PacingDecision {
+    pub ok: bool,
+    pub engine: str,
+    pub now_ms: u64,
+    pub cooldown_until_ms: u64,
+    pub retry_after_s: u64,
+    pub ewma_latency_ms: u64,
+    pub existing_remaining_ms: u64,
+    pub retry_after_ms: u64,
+    pub cooldown_wait_ms: u64,
+    pub latency_pace_ms: u64,
+    pub wait_ms: u64,
+    pub next_cooldown_until_ms: u64,
+    pub in_cooldown: bool,
+    pub state: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PacingError {
+    pub ok: bool,
+    pub engine: str,
+    pub error_code: str,
+    pub error: str,
+}
+
+priv fn sat_mul_1000(secs: u64) -> u64 {
+    let limit = std.u64.MAX / 1000u64
+    if secs > limit {
+        std.u64.MAX
+    } else {
+        secs * 1000u64
+    }
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+pub fn decay_ewma_ms(prev_ewma_ms: u64, sample_ms: u64, alpha_num: u64, alpha_den: u64) -> u64 {
+    if alpha_den == 0u64 || alpha_num > alpha_den {
+        return prev_ewma_ms
+    }
+    let keep_num = alpha_den - alpha_num
+    let lhs = if sample_ms > 0u64 && alpha_num > std.u64.MAX / sample_ms {
+        std.u64.MAX
+    } else {
+        alpha_num * sample_ms
+    }
+    let rhs = if prev_ewma_ms > 0u64 && keep_num > std.u64.MAX / prev_ewma_ms {
+        std.u64.MAX
+    } else {
+        keep_num * prev_ewma_ms
+    }
+    let num = sat_add(lhs, rhs)
+    let next = num / alpha_den
+    if next == prev_ewma_ms && sample_ms < prev_ewma_ms && prev_ewma_ms > 0u64 {
+        prev_ewma_ms - 1u64
+    } else {
+        next
+    }
+}
+
+pub fn eval_pacing(now_ms: u64, cooldown_until_ms: u64, retry_after_s: u64, ewma_latency_ms: u64) -> PacingDecision {
+    let existing_remaining_ms = if cooldown_until_ms > now_ms {
+        cooldown_until_ms - now_ms
+    } else {
+        0u64
+    }
+    let retry_after_ms = sat_mul_1000(retry_after_s)
+    let cooldown_wait_ms = max_u64(existing_remaining_ms, retry_after_ms)
+    let next_cooldown_until_ms = sat_add(now_ms, cooldown_wait_ms)
+    let latency_pace_ms = ewma_latency_ms / 4u64
+    let wait_ms = max_u64(cooldown_wait_ms, latency_pace_ms)
+    let in_cooldown = cooldown_wait_ms > 0u64
+    let state = if in_cooldown {
+        "cooldown"
+    } else if latency_pace_ms > 0u64 {
+        "pacing"
+    } else {
+        "ready"
+    }
+    PacingDecision {
+        ok: true,
+        engine: "backpressure_s0",
+        now_ms,
+        cooldown_until_ms,
+        retry_after_s,
+        ewma_latency_ms,
+        existing_remaining_ms,
+        retry_after_ms,
+        cooldown_wait_ms,
+        latency_pace_ms,
+        wait_ms,
+        next_cooldown_until_ms,
+        in_cooldown,
+        state,
+    }
+}
+
+pub fn encode_decision_json(decision: PacingDecision) -> str {
+    std.json.encode(decision)
+}
+
+pub fn encode_error_json(error_code: str, error: str) -> str {
+    std.json.encode(PacingError {
+        ok: false,
+        engine: "backpressure_s0",
+        error_code: error_code.clone(),
+        error: error.clone(),
+    })
+}
+
+priv fn json_field_u64_default(cursor: std.json.Cursor, name: str, fallback: u64) -> u64 {
+    let field = cursor.field(name) catch {
+        std.json.Bad { .. } => return fallback
+    }
+    field.as_u64() catch {
+        std.json.Bad { .. } => fallback
+    }
+}
+
+pub fn eval_pacing_json(raw: str) -> Result<PacingDecision, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("empty JSON payload")
+    }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let _probe = cursor.field("now_ms") catch {
+        std.json.Bad { .. } => {
+            // Confirm payload is at least a valid JSON object by probing retry_after_s
+            let _probe2 = cursor.field("retry_after_s") catch {
+                std.json.Bad { .. } => return .Err("malformed JSON payload")
+            }
+            _probe2
+        }
+    }
+    let now_ms = json_field_u64_default(cursor, "now_ms", 0u64)
+    let cooldown_until_ms = json_field_u64_default(cursor, "cooldown_until_ms", 0u64)
+    let retry_after_s = json_field_u64_default(cursor, "retry_after_s", 0u64)
+    let ewma_latency_ms = json_field_u64_default(cursor, "ewma_latency_ms", 0u64)
+    .Ok(eval_pacing(now_ms, cooldown_until_ms, retry_after_s, ewma_latency_ms))
+}

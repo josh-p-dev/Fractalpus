@@ -16,7 +16,7 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +24,12 @@ from typing import Any
 
 from fractalpus._paths import load_plugin_script
 from fractalpus.routing._model_slugs import MODEL_SLUG_JEV_1_16_0
+from fractalpus.routing.gear_cost_frontier import (
+    GearCostPoint,
+    ParetoFrontierResult,
+    compute_pareto_gear_frontier,
+    select_frontier_gear,
+)
 from fractalpus.routing.s2_arbitrage_verifier import verify_s2_arbitrage_decision
 from fractalpus.routing.subscription_arbitrage import (
     OPENROUTER_FLOOR_MODEL_ID,
@@ -1007,6 +1013,27 @@ class S2FloorArbitrageActivator:
         }
 
 
+def select_pareto_optimal_s2_gear(
+    telemetry_points: ParetoFrontierResult | Iterable[GearCostPoint],
+    *,
+    min_quality: float | None = None,
+    max_unit_cost_usd: float | None = None,
+) -> GearCostPoint | None:
+    """Select the Pareto-optimal S2 gear from quality-vs-cost telemetry."""
+    if isinstance(telemetry_points, ParetoFrontierResult):
+        return select_frontier_gear(
+            telemetry_points,
+            min_quality=min_quality,
+            max_unit_cost_usd=max_unit_cost_usd,
+        )
+    frontier = compute_pareto_gear_frontier(telemetry_points)
+    return select_frontier_gear(
+        frontier,
+        min_quality=min_quality,
+        max_unit_cost_usd=max_unit_cost_usd,
+    )
+
+
 __all__ = [
     "DEFAULT_UNCACHED_UNIT_COST_USD",
     "ELIGIBLE_WORKLOADS",
@@ -1022,4 +1049,5 @@ __all__ = [
     "normalize_workload",
     "resolve_s2_floor_model_slug",
     "route_workload",
+    "select_pareto_optimal_s2_gear",
 ]

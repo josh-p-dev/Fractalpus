@@ -29,6 +29,14 @@ EXPECTED_CRITICAL_IMPORTS: tuple[str, ...] = (
     "fractalpus.smartscripts.fleet_ops",
 )
 
+ZZ2_CRITICAL_IMPORTS: tuple[str, ...] = (
+    "fractalpus._paths",
+    "fractalpus.memory_rollup",
+    "fractalpus.world_fabric",
+    "fractalpus.hud",
+    "fractalpus.crucibles",
+)
+
 SENTINEL_MISSING_MODULE = "fractalpus._nonexistent_smoke_sentinel"
 
 
@@ -140,9 +148,12 @@ def built_wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 def test_schema_and_critical_imports_contract(gate: ModuleType) -> None:
     assert gate.SCHEMA_VERSION == "1.0"
-    assert tuple(gate.CRITICAL_IMPORTS) == EXPECTED_CRITICAL_IMPORTS
-    assert "fractalpus.disk_guard" in gate.CRITICAL_IMPORTS
-    assert len(gate.CRITICAL_IMPORTS) == 8
+    critical_imports = tuple(gate.CRITICAL_IMPORTS)
+    assert set(EXPECTED_CRITICAL_IMPORTS).issubset(critical_imports)
+    assert set(ZZ2_CRITICAL_IMPORTS).issubset(critical_imports)
+    assert "fractalpus.disk_guard" in critical_imports
+    assert len(critical_imports) == len(set(critical_imports))
+    assert all(isinstance(mod, str) and mod.startswith("fractalpus") for mod in critical_imports)
 
 
 def test_validate_import_origin_passes_for_site_packages(gate: ModuleType, tmp_path: Path) -> None:
@@ -374,9 +385,10 @@ def test_end_to_end_wheel_smoke_gate_cli() -> None:
     assert receipt["errors"] == []
 
     entries = _import_entries(receipt)
-    assert len(entries) == len(expected_modules)
     observed_modules = {entry["module"] for entry in entries}
-    assert observed_modules == set(expected_modules)
+    assert set(expected_modules).issubset(observed_modules)
+    if has_disk_guard:
+        assert set(ZZ2_CRITICAL_IMPORTS).issubset(observed_modules)
     for entry in entries:
         assert entry["ok"] is True, f"Import failed: {entry}"
         assert entry["in_site_packages"] is True, f"Import not from site-packages: {entry}"

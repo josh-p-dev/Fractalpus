@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from fractalpus.fs_atomic import atomic_write_json
 from fractalpus.routing.bandit_cells.ledger import (
     _event_key,
     _is_verified_outcome_row,
     _load_budget_actuals,
-    _read_jsonl,
     _resolve_verified_pass_at_1,
     _safe_float,
     measured_cost,
@@ -28,15 +30,146 @@ from fractalpus.routing.bandit_cells.thompson_io_helpers import (
 )
 
 
+def _read_jsonl_with_stats(path: Path) -> tuple[list[dict[str, Any]], int]:
+    """Read UTF-8/UTF-8-SIG JSONL dict rows, skipping malformed lines and counting them."""
+    if not path.is_file():
+        return [], 0
+    rows: list[dict[str, Any]] = []
+    invalid_lines_skipped = 0
+    text = path.read_text(encoding="utf-8-sig")
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            invalid_lines_skipped += 1
+            continue
+        if not isinstance(obj, dict):
+            invalid_lines_skipped += 1
+            continue
+        rows.append(obj)
+    return rows, invalid_lines_skipped
+
+
+def rebuild_thompson_state_from_ledger(
+    ledger_path: str | Path,
+    state_path: str | Path,
+    *,
+    prior_alpha: float = 1.0,
+    prior_beta: float = 1.0,
+) -> dict[str, Any]:
+    """Rebuild ``thompson_state.json`` atomically from a ``routing_ledger.jsonl`` file."""
+    l_path = Path(ledger_path)
+    s_path = Path(state_path)
+    rows, invalid_lines_skipped = _read_jsonl_with_stats(l_path)
+    arms: dict[str, dict[str, Any]] = {}
+    outcome_samples = 0
+
+    for row in rows:
+        role = str(row.get("role") or row.get("role_id") or "default").strip().lower() or "default"
+        gear = str(
+            row.get("gear")
+            or row.get("selected_gear")
+            or row.get("active_gear")
+            or row.get("tier")
+            or "cruise"
+        ).strip().lower() or "cruise"
+        task_family = str(
+            row.get("task_family") or row.get("complexity_bucket") or "general"
+        ).strip().lower() or "general"
+        arm_key = f"{role}|{gear}|{task_family}"
+        entry = arms.setdefault(
+            arm_key,
+            {
+                "alpha": float(prior_alpha),
+                "beta": float(prior_beta),
+                "n_observations": 0,
+                "model": str(row.get("model") or row.get("selected_model") or "").strip(),
+            },
+        )
+        if not entry["model"]:
+            candidate_model = str(row.get("model") or row.get("selected_model") or "").strip()
+            if candidate_model:
+                entry["model"] = candidate_model
+        pass_at_1 = _resolve_verified_pass_at_1(
+            row,
+            fallback_keys=("passed", "pass_at_1", "first_pass_ci", "verified_pass", "outcome"),
+        )
+        if pass_at_1 is not None:
+            outcome_samples += 1
+            entry["n_observations"] += 1
+            if pass_at_1:
+                entry["alpha"] += 1.0
+            else:
+                entry["beta"] += 1.0
+
+    state: dict[str, Any] = {
+        "schema_version": "1.0",
+        "updated_utc": datetime.now(UTC).isoformat(),
+        "source_ledger": str(l_path.name),
+        "total_ledger_rows": len(rows) + invalid_lines_skipped,
+        "valid_lines": len(rows),
+        "sample_count": len(rows),
+        "outcome_samples": outcome_samples,
+        "invalid_lines_skipped": invalid_lines_skipped,
+        "arms": arms,
+    }
+    atomic_write_json(s_path, state)
+    return state
+
+
 class ThompsonIOMixin:
     """Ingestion methods for routing ledgers and ``.ops`` outcome directories."""
 
     def _read_ledger(self, path: Path) -> list[dict[str, Any]]:
         try:
-            return _read_jsonl(path)
+            rows, skipped = _read_jsonl_with_stats(path)
+            self.invalid_lines_skipped = int(getattr(self, "invalid_lines_skipped", 0)) + skipped
+            return rows
         except (OSError, UnicodeError) as exc:
             self.read_errors.append(exc)
             return []
+
+    def persist_thompson_state(self, state_path: str | Path | None = None) -> dict[str, Any] | None:
+        """Persist current bandit posteriors atomically as BOM-less UTF-8 JSON (fail-open)."""
+        target: Path | None
+        if state_path is not None:
+            target = Path(state_path)
+        elif getattr(self, "_ops_dir", None) is not None:
+            target = Path(self._ops_dir) / "routing" / "thompson_state.json"
+        else:
+            return None
+        arms: dict[str, dict[str, Any]] = {}
+        posteriors = getattr(self, "_posteriors", {})
+        for ctx_key, gear_map in posteriors.items():
+            role = getattr(ctx_key, "role", "default") or "default"
+            task_family = getattr(ctx_key, "complexity_bucket", "general") or "general"
+            for gear, post in gear_map.items():
+                arm_key = f"{role}|{gear}|{task_family}"
+                existing = arms.get(arm_key)
+                obs_n = int(getattr(post, "observations", 0))
+                if existing is None or obs_n >= int(existing.get("n_observations", 0)):
+                    arms[arm_key] = {
+                        "alpha": float(getattr(post, "alpha", getattr(self, "prior_alpha", 1.0))),
+                        "beta": float(getattr(post, "beta", getattr(self, "prior_beta", 1.0))),
+                        "n_observations": obs_n,
+                        "model": "",
+                    }
+        state: dict[str, Any] = {
+            "schema_version": "1.0",
+            "updated_utc": datetime.now(UTC).isoformat(),
+            "sample_count": int(getattr(self, "_total_observations", 0)),
+            "routing_ledger_samples": int(getattr(self, "routing_ledger_samples", 0)),
+            "invalid_lines_skipped": int(getattr(self, "invalid_lines_skipped", 0)),
+            "arms": arms,
+        }
+        try:
+            atomic_write_json(target, state)
+        except OSError:
+            return None
+        return state
 
     def _apply_ledger_observations(
         self,
@@ -123,7 +256,7 @@ class ThompsonIOMixin:
                 latest_obs_or_none_by_conv[conv_id_raw] = obs
             else:
                 unkeyed_obs[_event_key(row)] = obs
-        return self._apply_ledger_observations(
+        ingested = self._apply_ledger_observations(
             latest_obs_or_none_by_conv,
             unkeyed_obs,
             ledger_source="routing_ledger",
@@ -131,6 +264,9 @@ class ThompsonIOMixin:
                 {"tier_outcomes", "specialization_role_outcomes", "role_outcomes"}
             ),
         )
+        if getattr(self, "_ops_dir", None) is not None:
+            self.persist_thompson_state()
+        return ingested
 
     def ingest_ops_dir(
         self,

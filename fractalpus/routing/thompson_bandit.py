@@ -118,6 +118,9 @@ from fractalpus.routing.bandit_cells.receipts import (
 from fractalpus.routing.bandit_cells.thompson_core import (
     ContextualThompsonBandit as _ContextualThompsonBanditCore,
 )
+from fractalpus.routing.bandit_cells.thompson_io import (
+    rebuild_thompson_state_from_ledger,
+)
 from fractalpus.routing.thompson_reward_calibrator import (
     CalibratedArmPosterior,
     MergeOutcomeTelemetry,
@@ -335,6 +338,7 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
         self._empirical_receipts: dict[str, EmpiricalOutcomeReceipt] = {}
         self._quality_stats: dict[tuple[BanditContextKey, str], list[float]] = {}
         self._state_version: int = 0
+        self.invalid_lines_skipped: int = 0
         self._pareto_snapshot_cache: dict[
             tuple[str, str, str, str, tuple[str, ...] | None],
             tuple[int, tuple[ParetoPosteriorSnapshot, ...]],
@@ -355,6 +359,8 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
     def load_calibrator_state(self, path: Path | str) -> ThompsonRewardCalibrator:
         self._reward_calibrator = ThompsonRewardCalibrator.load(path)
         self._state_version += 1
+        if getattr(self, "_ops_dir", None) is not None:
+            self.persist_thompson_state()
         return self._reward_calibrator
 
     def observe(self, obs: BanditObservation) -> None:
@@ -373,6 +379,8 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
             )
         )
         self._state_version += 1
+        if getattr(self, "_ops_dir", None) is not None:
+            self.persist_thompson_state()
 
     def select(self, *args: Any, **kwargs: Any) -> BanditSelection:
         if "seed" in kwargs:
@@ -665,6 +673,7 @@ __all__ = [
     "measured_cost",
     "normalize_complexity_bucket",
     "rank_specialization_triples",
+    "rebuild_thompson_state_from_ledger",
     "recommend_tier",
     "record_outcome",
     "resolve_tier_model",

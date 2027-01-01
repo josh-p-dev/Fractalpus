@@ -11,11 +11,21 @@ from ._common import (
     OrganProbeContext,
     _code_root,
     _find_repo_file,
-    _has_nonempty_match,
     _l3_level_from_shared,
     _make_level,
     _rollup_organ,
 )
+from .live_receipt_validator import validate_live_jsonl_receipt
+
+
+def _is_live_shift_injection_receipt(record: dict[str, Any]) -> bool:
+    """Return True iff a specialization JSONL record reflects live overlay injection."""
+    if record.get("overlay_applied") is True:
+        return True
+    raw_score = record.get("causal_synergy_score")
+    if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+        return float(raw_score) > 0.0
+    return False
 
 
 def inspect_live_pcp_cards(
@@ -307,33 +317,82 @@ def audit_specialization_overlays(ctx: OrganProbeContext) -> dict[str, Any]:
                 )
 
     l3 = _l3_level_from_shared(init_res)
-    spec_hits = _has_nonempty_match(repo_root / ".ops" / "specialization", "*.jsonl")
+    spec_dir = repo_root / ".ops" / "specialization"
+    active_json_exists = (spec_dir / "active.json").is_file()
+    jsonl_files = sorted(spec_dir.glob("*.jsonl")) if spec_dir.is_dir() else []
+    receipt_results = [
+        validate_live_jsonl_receipt(
+            jf,
+            predicate=_is_live_shift_injection_receipt,
+        )
+        for jf in jsonl_files
+    ]
+    verified_receipts = [r for r in receipt_results if r["live_verified"]]
+    spec_hits = [Path(r["path"]).name for r in verified_receipts]
     live_stats = inspect_live_pcp_cards(repo_root)
+
     if live_stats["cards_inspected"] > 0 and not live_stats["healthy"]:
         l4 = _make_level(
             "fail",
             f"0/{live_stats['cards_inspected']} live pcp_card.json had overlay_id injected "
             f"(firewall_rejected={live_stats['overlay_firewall_rejected']}); degraded.",
-            {"files": spec_hits, "live_pcp_cards": live_stats},
+            {
+                "files": spec_hits,
+                "live_pcp_cards": live_stats,
+                "live_verified": False,
+                "active_json_present": active_json_exists,
+                "receipt_validations": receipt_results,
+            },
         )
     elif live_stats["cards_inspected"] > 0 and live_stats["healthy"]:
         l4 = _make_level(
             "pass",
             f"Live overlay injection healthy: {live_stats['overlay_injected']}/{live_stats['cards_inspected']} "
             f"pcp_card.json (firewall_rejected={live_stats['overlay_firewall_rejected']}).",
-            {"files": spec_hits, "live_pcp_cards": live_stats},
+            {
+                "files": spec_hits,
+                "live_pcp_cards": live_stats,
+                "live_verified": True,
+                "active_json_present": active_json_exists,
+                "receipt_validations": receipt_results,
+            },
         )
-    elif spec_hits:
+    elif verified_receipts:
+        total_matched = sum(r["matched_records"] for r in verified_receipts)
         l4 = _make_level(
             "pass",
-            f"Found specialization receipt(s): {', '.join(spec_hits)}.",
-            {"files": spec_hits, "live_pcp_cards": live_stats},
+            f"Verified {total_matched} live specialization shift-injection receipt(s) in {', '.join(spec_hits)}.",
+            {
+                "files": spec_hits,
+                "live_pcp_cards": live_stats,
+                "live_verified": True,
+                "active_json_present": active_json_exists,
+                "receipt_validations": receipt_results,
+            },
+        )
+    elif active_json_exists:
+        l4 = _make_level(
+            "unobserved",
+            "active.json is present in .ops/specialization/, but zero live shift-injection receipts were verified.",
+            {
+                "files": [],
+                "live_pcp_cards": live_stats,
+                "live_verified": False,
+                "active_json_present": True,
+                "receipt_validations": receipt_results,
+            },
         )
     else:
         l4 = _make_level(
-            "missing",
-            "No non-empty .ops/specialization/*.jsonl receipts or pcp_card.json files.",
-            {"files": [], "live_pcp_cards": live_stats},
+            "unobserved",
+            "No verified live .ops/specialization/*.jsonl shift-injection receipts or healthy pcp_card.json files.",
+            {
+                "files": [],
+                "live_pcp_cards": live_stats,
+                "live_verified": False,
+                "active_json_present": False,
+                "receipt_validations": receipt_results,
+            },
         )
 
     return _rollup_organ(

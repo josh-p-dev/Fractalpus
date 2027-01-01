@@ -32,6 +32,10 @@ from fractalpus.native_cutover.harness_hook_compiler import (
     sync_harnesses,
     validate_spec,
 )
+from fractalpus.native_cutover.native_benchmark_crucible import (
+    NativeBenchmarkReceipt,
+    run_native_benchmark_crucible,
+)
 
 
 @dataclass(frozen=True)
@@ -333,9 +337,28 @@ def run_cross_harness_parity_crucible(
             temp_ctx.cleanup()
 
 
+def run_native_parity_benchmark(
+    workload_name: str,
+    native_runner: Any,
+    python_runner: Any,
+    *,
+    iterations: int = 100,
+    output_path: Path | None = None,
+) -> NativeBenchmarkReceipt:
+    """Delegate paired native-vs-Python parity benchmarking to the benchmark crucible."""
+    return run_native_benchmark_crucible(
+        workload_name,
+        native_runner,
+        python_runner,
+        iterations=iterations,
+        output_path=output_path,
+    )
+
+
 __all__ = [
     "SUPPORTED_TARGETS",
     "CrossHarnessParityReport",
     "HarnessParityResult",
     "run_cross_harness_parity_crucible",
+    "run_native_parity_benchmark",
 ]

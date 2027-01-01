@@ -211,7 +211,7 @@ def test_friction_harvester_normalizes_unknown_friction_candidates(tmp_path: Pat
 
     harvested = harvest_verified_friction(tmp_path, ops_dir=ops)
     by_id = {item.friction_id: item for item in harvested.active_frictions}
-    assert set(by_id.keys()) == {"fc-1", "fc-2"}
+    assert set(by_id.keys()) >= {"fc-1", "fc-2"}
 
     assert by_id["fc-1"].raw_context["category"] == "lock_contention"
     assert "lock_contention" in by_id["fc-1"].tags

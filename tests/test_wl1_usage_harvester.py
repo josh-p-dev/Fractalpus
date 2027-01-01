@@ -195,3 +195,30 @@ def test_missing_and_empty_files_do_not_crash(tmp_path: Path) -> None:
     assert ledger["estimated_share"] == 0.0
     assert ledger["zero_cost_local_share"] == 0.0
     assert ledger["total_skipped_lines"] == 0
+
+
+def test_scorecard_cmd_harvest_pricing_live_entrypoint(tmp_path: Path, capsys: object) -> None:
+    import argparse
+
+    from fractalpus.commands.scorecard_cmd import cmd_scorecard
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    _write_jsonl(
+        ops_dir / "capability_ledger.jsonl",
+        [json.dumps({"id": "cap-1", "capability": "blood-check", "timestamp": "2026-12-31T00:05:00Z"})],
+    )
+    pricing_path = tmp_path / "pricing.json"
+    pricing_path.write_text(
+        json.dumps({"pricing_snapshot_date": "2026-12-31", "models": {}}),
+        encoding="utf-8",
+    )
+
+    args = argparse.Namespace(repo=str(tmp_path), json=True, harvest_pricing=str(pricing_path))
+    rc = cmd_scorecard(args)
+    assert rc == 0
+    captured = capsys.readouterr()  # type: ignore[union-attr]
+    payload = json.loads(captured.out)
+    assert payload["pricing_snapshot_date"] == "2026-12-31"
+    assert payload["total_events"] == 1
+    assert payload["zero_cost_events"] == 1

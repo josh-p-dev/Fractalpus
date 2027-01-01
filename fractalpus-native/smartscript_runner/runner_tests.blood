@@ -123,3 +123,177 @@ test "bench workflow returns sub-millisecond metrics" {
         assert(resp.sub_millisecond)
     }
 }
+
+test "empty dag is valid with zero waves" {
+    provide { std.sys.Host } {
+        let steps: Vec<StepSpec> = []
+        let dag = validate_dag(steps.view_of())
+        assert(dag.ok)
+        assert(dag.error_code == "")
+        assert(dag.execution_order.len() == 0)
+        assert(dag.waves.len() == 0)
+    }
+}
+
+test "single node dag produces one wave" {
+    provide { std.sys.Host } {
+        let steps: Vec<StepSpec> = [
+            make_step("solo", "echo", [], "", "only")
+        ]
+        let dag = validate_dag(steps.view_of())
+        assert(dag.ok)
+        assert(dag.execution_order.len() == 1)
+        assert(dag.execution_order[0] == "solo")
+        assert(dag.waves.len() == 1)
+        assert(dag.waves[0].len() == 1)
+        assert(dag.waves[0][0] == "solo")
+    }
+}
+
+test "self dependency cycle is rejected" {
+    provide { std.sys.Host } {
+        let steps: Vec<StepSpec> = [
+            make_step("self", "noop", ["self"], "", "")
+        ]
+        let dag = validate_dag(steps.view_of())
+        assert(!dag.ok)
+        assert(dag.error_code == "CYCLE_DETECTED")
+    }
+}
+
+test "three node cycle is rejected" {
+    provide { std.sys.Host } {
+        let steps: Vec<StepSpec> = [
+            make_step("a", "noop", ["c"], "", "")
+            make_step("b", "noop", ["a"], "", "")
+            make_step("c", "noop", ["b"], "", "")
+        ]
+        let dag = validate_dag(steps.view_of())
+        assert(!dag.ok)
+        assert(dag.error_code == "CYCLE_DETECTED")
+    }
+}
+
+test "disconnected components group into parallel waves" {
+    provide { std.sys.Host } {
+        let steps: Vec<StepSpec> = [
+            make_step("a", "noop", [], "", "")
+            make_step("b", "noop", [], "", "")
+            make_step("c", "noop", ["a"], "", "")
+            make_step("d", "noop", ["b"], "", "")
+        ]
+        let dag = validate_dag(steps.view_of())
+        assert(dag.ok)
+        assert(dag.execution_order.len() == 4)
+        assert(dag.waves.len() == 2)
+        assert(dag.waves[0].len() == 2)
+        assert(dag.waves[0][0] == "a")
+        assert(dag.waves[0][1] == "b")
+        assert(dag.waves[1].len() == 2)
+        assert(dag.waves[1][0] == "c")
+        assert(dag.waves[1][1] == "d")
+    }
+}
+
+test "duplicate dependency entry resolves cleanly" {
+    provide { std.sys.Host } {
+        let steps: Vec<StepSpec> = [
+            make_step("a", "noop", [], "", "")
+            make_step("b", "echo", ["a", "a"], "", "dup-ok")
+        ]
+        let dag = validate_dag(steps.view_of())
+        assert(dag.ok)
+        assert(dag.waves.len() == 2)
+        assert(dag.waves[0][0] == "a")
+        assert(dag.waves[1][0] == "b")
+    }
+}
+
+test "canon law 1 rejects all forbidden bypasses case-insensitively" {
+    assert(check_canon_law_1("") is .None)
+    assert(check_canon_law_1("echo hello") is .None)
+    assert(check_canon_law_1("Reaper -RenderProject proj.rpp") is .Some(_))
+    assert(check_canon_law_1("FluidSynth song.sf2") is .Some(_))
+    assert(check_canon_law_1("WM_SETTEXT title") is .Some(_))
+    assert(check_canon_law_1("Runtime.Evaluate js") is .Some(_))
+}
+
+test "execute workflow envelope mode and step kinds" {
+    provide { std.sys.Host } {
+        let wf = WorkflowSpec {
+            schema_version: "smartscript.v2"
+            workflow_id: "wf-envelope"
+            dry_run: false
+            iterations: 3
+            steps: [
+                make_step("n", "noop", [], "", "")
+                make_step("cmd", "command", ["n"], "git status", "")
+                make_step("custom", "other_kind", ["cmd"], "", "")
+            ]
+        }
+        let resp = execute_workflow(wf, false)
+        assert(resp.ok)
+        assert(resp.steps.len() == 3)
+        assert(resp.steps[0].output == "")
+        assert(resp.steps[0].ok)
+        assert(resp.steps[0].exit_code == 0)
+        assert(resp.steps[1].output == "envelope:git status")
+        assert(resp.steps[2].output == "ok:custom")
+    }
+}
+
+test "execute workflow propagates dag validation error" {
+    provide { std.sys.Host } {
+        let wf = WorkflowSpec {
+            schema_version: "smartscript.v2"
+            workflow_id: "wf-bad"
+            dry_run: true
+            iterations: 1
+            steps: [
+                make_step("a", "noop", ["missing"], "", "")
+            ]
+        }
+        let resp = execute_workflow(wf, true)
+        assert(!resp.ok)
+        assert(resp.error_code == "MISSING_DEPENDENCY")
+        assert(resp.steps.len() == 0)
+        assert(resp.execution_order.len() == 0)
+        assert(resp.waves.len() == 0)
+    }
+}
+
+test "validate workflow returns waves without executing steps" {
+    provide { std.sys.Host } {
+        let wf = sample_workflow()
+        let resp = validate_workflow(wf)
+        assert(resp.ok)
+        assert(resp.backend == "blood_native")
+        assert(resp.execution_order.len() == 4)
+        assert(resp.waves.len() == 3)
+        assert(resp.steps.len() == 0)
+    }
+}
+
+test "bench workflow rejects invalid dag and uses spec iterations" {
+    provide { std.sys.Host } {
+        let bad_wf = WorkflowSpec {
+            schema_version: "smartscript.v2"
+            workflow_id: "wf-bad-bench"
+            dry_run: true
+            iterations: 2
+            steps: [
+                make_step("a", "noop", ["a"], "", "")
+            ]
+        }
+        let bad_resp = bench_workflow(bad_wf, 0, true)
+        assert(!bad_resp.ok)
+        assert(bad_resp.error_code == "CYCLE_DETECTED")
+        assert(bad_resp.iterations == 2)
+        assert(!bad_resp.sub_millisecond)
+
+        let ok_wf = sample_workflow()
+        let ok_resp = bench_workflow(ok_wf, 0, true)
+        assert(ok_resp.ok)
+        assert(ok_resp.iterations == 10)
+    }
+}

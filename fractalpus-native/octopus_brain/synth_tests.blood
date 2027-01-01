@@ -324,3 +324,18 @@ test "SecureMap: handles untrusted keys safely" {
     let v = m.get("__proto__")?
     assert v == 1u64
 }
+
+test "normalize_ast_op and is_safe_slug edge cases" {
+    assert normalize_ast_op("") == ""
+    assert normalize_ast_op("   ") == ""
+    assert normalize_ast_op("sub") == "sub"
+    assert is_safe_slug("a")
+    assert is_safe_slug("prim_0-v2.1")
+    assert !is_safe_slug("has space")
+    assert !is_safe_slug("a\\b")
+}
+
+test "classify_tool_tier handles empty hint and uppercase tool names" {
+    assert classify_tool_tier("AST_FOLD", "local") == ToolTier.TierA_PureLocal
+    assert classify_tool_tier("curl_fetch", "") == ToolTier.TierB_RequireHumanApproval
+}

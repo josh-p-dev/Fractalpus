@@ -275,3 +275,33 @@ test "export json and cli batch runner" {
     assert out.contains("\"best_candidate_id\":\"evo-1\"")
     assert out.contains("\"schema_version\":\"fractalpus.map_elites.archive.v1\"")
 }
+
+test "archive_insert accepts exact zero and unit fitness boundaries" {
+    let archive: MapElitesArchive = provide { std.sys.Random.Fixed } { archive_new(2, 2, 2, 2, 13)? }
+    let r_zero: InsertOutcome = archive_insert(mut archive, me_test_entry("fit-zero", 0.0, 0.0, 0.0, 0.0, 0.0, 0))
+    assert r_zero.accepted
+    assert r_zero.reason == "new_niche"
+
+    let r_one: InsertOutcome = archive_insert(mut archive, me_test_entry("fit-one", 1.0, 1.0, 1.0, 1.0, 1.0, 0))
+    assert r_one.accepted
+    assert r_one.reason == "new_niche"
+
+    assert archive_filled_cells(archive) == 2
+    let .Some(best) = archive_best_elite(archive) else {
+        assert false
+        return
+    }
+    assert best.candidate_id == "fit-one"
+}
+
+test "archive_mutate_descriptor with zero step stays bounded" {
+    let .Some(base) = descriptor_new(0.25, 0.5, 0.75, 1.0) else {
+        assert false
+        return
+    }
+    let m: MutatedDescriptor = archive_mutate_descriptor(base, 99, 0.0)
+    assert m.descriptor.speed >= 0.0 && m.descriptor.speed <= 1.0
+    assert m.descriptor.cost >= 0.0 && m.descriptor.cost <= 1.0
+    assert m.descriptor.simplicity >= 0.0 && m.descriptor.simplicity <= 1.0
+    assert m.descriptor.generality >= 0.0 && m.descriptor.generality <= 1.0
+}

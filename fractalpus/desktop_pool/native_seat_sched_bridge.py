@@ -15,8 +15,11 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
+
+from fractalpus.desktop_pool.seat_admission_telemetry import SeatAdmissionTelemetry
 
 ENGINE_NAME = "seat_sched_s0"
 ENGINE_VERSION = "0.1.0"
@@ -244,6 +247,7 @@ def score_and_admit_seat(
     throttle_delay_ms: int = _DEFAULT_THROTTLE_DELAY_MS,
     binary_path: str | Path | None = None,
     force_python: bool = False,
+    telemetry: SeatAdmissionTelemetry | None = None,
 ) -> dict[str, Any]:
     """Score and admit a desktop seat using native S0 when available or pure-stdlib fallback."""
     payload = {
@@ -261,14 +265,34 @@ def score_and_admit_seat(
         "cpu_throttle_pct": float(cpu_throttle_pct),
         "throttle_delay_ms": int(throttle_delay_ms),
     }
+    started = time.perf_counter() if telemetry is not None else 0.0
+    result: dict[str, Any] | None = None
     if not force_python:
         binary = find_seat_sched_binary(binary_path)
         if binary is not None:
             try:
-                return _invoke_native(binary, ["evaluate"], payload=payload)
+                result = _invoke_native(binary, ["evaluate"], payload=payload)
             except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
                 pass
-    return score_and_admit_seat_python(**payload)
+    if result is None:
+        result = score_and_admit_seat_python(**payload)
+    if telemetry is not None:
+        latency_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+        telemetry.record_decision(
+            result,
+            latency_ms=latency_ms,
+            active_seats=payload["active_seats"],
+            requested_seats=payload["requested_seats"],
+        )
+    return result
+
+
+def score_and_admit_seat_with_telemetry(
+    telemetry: SeatAdmissionTelemetry,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Score and admit a desktop seat while recording the decision in ``telemetry``."""
+    return score_and_admit_seat(**kwargs, telemetry=telemetry)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -281,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd in {"self-test", "self_test"}:
         sys.stdout.write(json.dumps(self_test()) + "\n")
         return 0
-    if cmd == "evaluate":
+    if cmd in {"evaluate", "evaluate-with-telemetry"}:
         raw = sys.stdin.read().strip()
         if not raw:
             sys.stdout.write(json.dumps({"ok": False, "error": "empty stdin"}) + "\n")
@@ -290,6 +314,8 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(data, dict):
             sys.stdout.write(json.dumps({"ok": False, "error": "expected JSON object"}) + "\n")
             return 1
+        with_telemetry = cmd == "evaluate-with-telemetry" or bool(data.get("with_telemetry"))
+        telemetry = SeatAdmissionTelemetry() if with_telemetry else None
         result = score_and_admit_seat(
             requested_desktop_index=int(data.get("requested_desktop_index", 0)),
             hdesk_forbidden=bool(data.get("hdesk_forbidden", False)),
@@ -304,8 +330,13 @@ def main(argv: list[str] | None = None) -> int:
             ram_throttle_pct=float(data.get("ram_throttle_pct", _DEFAULT_THROTTLE_PCT)),
             cpu_throttle_pct=float(data.get("cpu_throttle_pct", _DEFAULT_THROTTLE_PCT)),
             throttle_delay_ms=int(data.get("throttle_delay_ms", _DEFAULT_THROTTLE_DELAY_MS)),
+            telemetry=telemetry,
         )
-        sys.stdout.write(json.dumps(result) + "\n")
+        if telemetry is not None:
+            snapshot = telemetry.snapshot()
+            sys.stdout.write(json.dumps({"result": result, "telemetry": snapshot}) + "\n")
+        else:
+            sys.stdout.write(json.dumps(result) + "\n")
         return 0
     sys.stdout.write(json.dumps({"ok": False, "error": f"unknown command: {cmd}"}) + "\n")
     return 1

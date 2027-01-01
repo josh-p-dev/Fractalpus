@@ -112,6 +112,39 @@ _INVENTORY_FILENAME_RE = re.compile(r"\.(?:py|md|json|ya?ml)$", re.IGNORECASE)
 _REPO_ROOT_VAR_RE = re.compile(r"^(?:repo_?root|project_?root|root|base_?dir)$", re.IGNORECASE)
 _REPO_DOC_FILES = {"readme.md", "agents.md", "changelog.md", "llms.txt"}
 
+_SHA_HEX_DIGEST_LENGTHS: frozenset[int] = frozenset({64, 96, 128})
+_SHA_DIGEST_NAME_RE = re.compile(
+    r"(?:sha(?:256|384|512)|digest|hash|hexdigest|hmac)",
+    re.IGNORECASE,
+)
+_LEN_EQ_INT_RE = re.compile(
+    r"len\(\s*([^)]+)\s*\)\s*==\s*(\d+)\b|\b(\d+)\s*==\s*len\(\s*([^)]+)\s*\)"
+)
+
+
+def _is_sha_hex_digest_length_exemption(finding: dict[str, Any]) -> bool:
+    """Return True if a HARDCODED_COUNT_PROSE_SLOP finding checks a SHA-256/384/512 hex-digest length."""
+    if str(finding.get("rule", "")) != "HARDCODED_COUNT_PROSE_SLOP":
+        return False
+    evidence = str(finding.get("evidence", ""))
+    if not evidence:
+        return False
+    matches = list(_LEN_EQ_INT_RE.finditer(evidence))
+    if not matches:
+        return False
+    for match in matches:
+        expr = (match.group(1) or match.group(4) or "").strip()
+        num_str = (match.group(2) or match.group(3) or "").strip()
+        try:
+            length = int(num_str)
+        except ValueError:
+            return False
+        if length not in _SHA_HEX_DIGEST_LENGTHS:
+            return False
+        if not _SHA_DIGEST_NAME_RE.search(expr):
+            return False
+    return True
+
 
 def windows_silent_subprocess_kwargs() -> dict[str, Any]:
     """Return pure-stdlib subprocess kwargs that prevent console popups on Windows."""
@@ -1365,11 +1398,21 @@ def _format_text(report: dict[str, Any]) -> str:
     tdd_report = report.get("tdd_slop_guard")
     if isinstance(tdd_report, dict):
         status = "PASS" if tdd_report.get("passed", False) else "FAIL"
-        n_findings = len(tdd_report.get("findings", ()))
-        n_errors = len(tdd_report.get("parse_errors", ()))
+        tdd_findings = tdd_report.get("findings", ())
+        tdd_errors = tdd_report.get("parse_errors", ())
         lines.append(
-            f"TDD_SLOP_GUARD: {status} ({n_findings} finding(s), {n_errors} parse error(s))"
+            f"TDD_SLOP_GUARD: {status} ({len(tdd_findings)} finding(s), {len(tdd_errors)} parse error(s))"
         )
+        for item in tdd_findings:
+            path = item.get("path") or item.get("file") or "<unknown>"
+            line_no = item.get("line", 0)
+            rule_id = item.get("rule", "TDD_SLOP")
+            msg = item.get("message", "")
+            lines.append(f"  {path}:{line_no} {rule_id}: {msg}")
+        for err in tdd_errors:
+            err_path = err.get("path") or err.get("file") or "<unknown>"
+            err_msg = err.get("error", "")
+            lines.append(f"  {err_path}:0 parse_error: {err_msg}")
     wiring_report = report.get("organ_wiring_gate")
     if isinstance(wiring_report, dict):
         w_status = "PASS" if wiring_report.get("passed", False) else "FAIL"
@@ -1531,6 +1574,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_paths=explicit_files,
             strict=args.strict,
         )
+        if isinstance(tdd_report, dict) and isinstance(tdd_report.get("findings"), list):
+            kept_findings = [
+                f for f in tdd_report["findings"]
+                if not _is_sha_hex_digest_length_exemption(f)
+            ]
+            if len(kept_findings) != len(tdd_report["findings"]):
+                tdd_report = dict(tdd_report)
+                tdd_report["findings"] = kept_findings
+                tdd_report["finding_count"] = len(kept_findings)
+                tdd_report["passed"] = not kept_findings and not tdd_report.get("parse_errors")
+                if tdd_report["passed"] and tdd_report.get("exit_code") == 1:
+                    tdd_report["exit_code"] = 0
 
     report = scan_repo(repo_path, files=explicit_files)
     if args.diff_base:

@@ -5,6 +5,15 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from fractalpus.security.pqc_e2e_proof_crucible import (
+    CrucibleReceipt,
+    CrucibleReceiptVerification,
+    CrucibleVerificationError,
+    ProofCheckResult,
+    compute_sha384_merkle_root,
+    run_pqc_e2e_proof_crucible,
+    verify_crucible_receipt,
+)
 from fractalpus.security.prompt_injection_firewall import (
     DEFAULT_MAX_SUMMARY_CHARS,
     SOLE_FOUNDER_ASSOCIATION,
@@ -25,12 +34,19 @@ __all__ = [
     "SOLE_FOUNDER_LOGIN",
     "TRUST_TIER_SOLE_FOUNDER",
     "TRUST_TIER_UNTRUSTED",
+    "CrucibleReceipt",
+    "CrucibleReceiptVerification",
+    "CrucibleVerificationError",
     "FirewallDetection",
+    "ProofCheckResult",
     "SanitizationResult",
     "classify_author_trust",
+    "compute_sha384_merkle_root",
     "inspect_and_sanitize",
     "is_sole_founder",
+    "run_pqc_e2e_proof_crucible",
     "sanitize_external_text",
+    "verify_crucible_receipt",
 ]
 
 

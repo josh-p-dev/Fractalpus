@@ -61,6 +61,9 @@ from fractalpus.upgrade_cells.cross_os_shim_cell import (
 from fractalpus.upgrade_cells.cross_os_shim_cell import (
     atomic_write_bytes as _atomic_write_bytes,
 )
+from fractalpus.upgrade_cells.native_path_parity import (
+    sync_native_binary_path_parity,
+)
 from fractalpus.upgrade_cells.shadow_eviction import (
     evict_shadow_plugin_dirs_resilient,
     resilient_shadow_eviction_context,
@@ -938,12 +941,20 @@ def sync_native_binary_to_local_bin(
 
         sums_path = dest.parent / "SHA256SUMS.txt"
         sync_windows_native_sha256sums(sums_path, sha, binary_name=dest.name)
+        try:
+            path_parity = sync_native_binary_path_parity(dest)
+        except Exception as exc:  # noqa: BLE001
+            path_parity = {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
         return {
             "ok": True,
             "source": str(src),
             "destination": str(dest),
             "sha256": sha,
             "error": "",
+            "path_parity": path_parity,
         }
     except Exception as exc:  # noqa: BLE001
         return {

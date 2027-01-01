@@ -265,11 +265,11 @@ pub fn test_map_and_isolate_seats() -> u8 {
     if (active_binding_count(map) != 2u64) {
         return 3u8
     }
-    let v1 = validate_route_access(map, "seat-a", r1.bus_id.clone(), 1001u64, 80u64, false)
+    let v1 = validate_route_access(map, "seat-a", r1.bus_id, 1001u64, 80u64, false)
     if (!v1.ok || v1.reason != "ok") {
         return 4u8
     }
-    let v2 = validate_route_access(map, "seat-b", r2.bus_id.clone(), 1002u64, 70u64, false)
+    let v2 = validate_route_access(map, "seat-b", r2.bus_id, 1002u64, 70u64, false)
     if (!v2.ok || v2.reason != "ok") {
         return 5u8
     }
@@ -286,11 +286,11 @@ pub fn test_collision_and_cross_seat_bleed_rejected() -> u8 {
     if (dup.ok || dup.reason != "seat_already_mapped") {
         return 2u8
     }
-    let bleed = validate_route_access(map, "seat-b", r1.bus_id.clone(), 2001u64, 60u64, false)
+    let bleed = validate_route_access(map, "seat-b", r1.bus_id, 2001u64, 60u64, false)
     if (bleed.ok || bleed.reason != "cross_seat_bleed") {
         return 3u8
     }
-    let bad_pid = validate_route_access(map, "seat-a", r1.bus_id.clone(), 9999u64, 60u64, false)
+    let bad_pid = validate_route_access(map, "seat-a", r1.bus_id, 9999u64, 60u64, false)
     if (bad_pid.ok || bad_pid.reason != "owner_pid_mismatch") {
         return 4u8
     }
@@ -346,7 +346,7 @@ pub fn test_gain_guardrails_and_mute() -> u8 {
     if (!r1.ok) {
         return 3u8
     }
-    let empty_seat = validate_route_access(map, "", r1.bus_id.clone(), 4001u64, 50u64, false)
+    let empty_seat = validate_route_access(map, "", r1.bus_id, 4001u64, 50u64, false)
     if (empty_seat.ok || empty_seat.reason != "empty_seat_id") {
         return 4u8
     }
@@ -354,11 +354,11 @@ pub fn test_gain_guardrails_and_mute() -> u8 {
     if (empty_bus.ok || empty_bus.reason != "empty_bus_id") {
         return 5u8
     }
-    let v_bad_gain = validate_route_access(map, "seat-a", r1.bus_id.clone(), 4001u64, 150u64, false)
+    let v_bad_gain = validate_route_access(map, "seat-a", r1.bus_id, 4001u64, 150u64, false)
     if (v_bad_gain.ok || v_bad_gain.reason != "invalid_gain") {
         return 6u8
     }
-    let v_muted = validate_route_access(map, "seat-a", r1.bus_id.clone(), 4001u64, 0u64, true)
+    let v_muted = validate_route_access(map, "seat-a", r1.bus_id, 4001u64, 0u64, true)
     if (!v_muted.ok || v_muted.reason != "muted") {
         return 7u8
     }

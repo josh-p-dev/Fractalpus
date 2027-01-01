@@ -251,17 +251,20 @@ priv fn run_bus_fast_route(args: [str], json: bool) -> RouteResult needs {} {
 }
 
 priv fn run_board_delegate_route(sub: str, tail: [str], json: bool) -> RouteResult needs {} {
-    let args_joined = if tail.is_empty() { "" } else { " " }
+    let tail_joined = std.text.join(tail.to_vec(), " ")
+    let args_joined = if tail.is_empty() { "" } else { " $tail_joined" }
+    let target = "python -m fractalpus board $sub"
+    let hint = "run: $target$args_joined"
     if json {
         return RouteResult {
             exit_code: 0,
-            stdout: "{\"ok\":true,\"command\":\"board.delegate\",\"subcommand\":\"$sub\",\"delegated\":true,\"target\":\"python -m fractalpus board $sub\"}\n",
+            stdout: "{\"ok\":true,\"command\":\"board.delegate\",\"subcommand\":\"$sub\",\"delegated\":true,\"target\":\"$target\",\"hint\":\"$hint\"}\n",
             stderr: "",
         }
     }
     RouteResult {
         exit_code: 0,
-        stdout: "fractalpus-native board: delegating '$sub'$args_joined to python -m fractalpus board $sub\n",
+        stdout: "fractalpus-native board: '$sub'$args_joined is not handled natively; $hint\n",
         stderr: "",
     }
 }

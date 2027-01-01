@@ -29,6 +29,14 @@ from fractalpus.supervisor.common import (
     is_retired_entry,
     is_waiting_parent_entry,
 )
+from fractalpus.supervisor.zombie_watchdog_telemetry import (
+    build_liveness_watchdog_snapshot,
+    classify_heartbeat,
+    classify_lease_expiry,
+    emit_watchdog_telemetry,
+    extract_heartbeat_value,
+    extract_lease_expiry_value,
+)
 
 _BG_TASK_START_RE = re.compile(
     r'background\s+task\s+with\s+task\s+id:\s*(?:\\"|["\'`])?([A-Za-z0-9._:/-]+)',
@@ -280,6 +288,7 @@ def detect_active_background_tasks(
 
     # Signal B: unresolved background task IDs within effective_max_age.
     unresolved_tasks: list[str] = []
+    watchdog_tasks: list[dict[str, Any]] = []
     for tid, meta in active_tasks.items():
         short_tid = tid.rsplit("/", 1)[-1]
         start_ts = meta.get("created_ts")
@@ -289,6 +298,11 @@ def detect_active_background_tasks(
             start_ts = task_file_mtimes_by_key.get(f"{short_tid}.log")
         if start_ts is None:
             start_ts = meta.get("tx_mtime")
+        watchdog_tasks.append({
+            "task_id": tid,
+            "started_at": start_ts,
+            "finished": False,
+        })
         if _is_finite_num(start_ts) and float(start_ts) >= 0 and (ref_now - float(start_ts)) <= effective_max_age:
             unresolved_tasks.append(tid)
 
@@ -339,6 +353,23 @@ def detect_active_background_tasks(
             if best_age is None or age_s < best_age:
                 best_age = age_s
 
+    watchdog_snapshot = build_liveness_watchdog_snapshot(
+        cid,
+        tasks=watchdog_tasks,
+        lease=entry,
+        lease_expires_at=extract_lease_expiry_value(entry),
+        heartbeat_at=extract_heartbeat_value(entry),
+        now_s=ref_now,
+        max_task_age_s=effective_max_age,
+        stale_after_s=float(active_window_s),
+        crash_rescue_after_s=max(float(active_window_s) * 2.0, float(active_window_s)),
+    )
+    emit_watchdog_telemetry(
+        watchdog_snapshot,
+        action="detect_active_background_tasks",
+        receipt_id=f"bg_watchdog:{safe_cid}",
+    )
+
     if recent_task_files or unresolved_tasks or running_tail_step is not None:
         signals: list[str] = []
         if recent_task_files:
@@ -354,7 +385,10 @@ def detect_active_background_tasks(
             "unresolved_task_ids": sorted(set(unresolved_tasks)),
             "running_step": running_tail_step,
             "latest_mtime_age_s": round(best_age, 2) if best_age is not None else None,
+            "watchdog_telemetry": watchdog_snapshot,
         }
+    if watchdog_snapshot.get("has_anomalies"):
+        return False, {"watchdog_telemetry": watchdog_snapshot}
     return False, {}
 
 
@@ -713,6 +747,7 @@ def check_child_liveness(
     check_done_fn: Callable[..., tuple[bool, str]] | None = None,
     brain_roots: list[pathlib.Path] | None = None,
     entry: dict[str, Any] | None = None,
+    now_s: float | None = None,
 ) -> dict[str, Any]:
     """Check whether `cid` has active `/swarm`/subagent activity or live descendant conversations."""
     if isinstance(cid, dict):
@@ -725,6 +760,7 @@ def check_child_liveness(
         active_window_s=grace_seconds,
         max_task_age_s=max_task_age_s,
         entry=entry,
+        now_s=now_s,
     )
     if background_task_busy:
         swarm_busy = True
@@ -751,6 +787,60 @@ def check_child_liveness(
     if cid and shifts_dir is not None and not is_waiting_parent_entry(entry):
         card_for_cid = _load_shift_cards_map(shifts_dir).get(cid)
     waiting_parent = is_waiting_parent_entry(entry, card_for_cid)
+    bg_watchdog = background_task_info.get("watchdog_telemetry") if isinstance(background_task_info, dict) else None
+    if isinstance(bg_watchdog, dict):
+        watchdog_snapshot = dict(bg_watchdog)
+        if card_for_cid is not None:
+            lease_cls = classify_lease_expiry(
+                entry if extract_lease_expiry_value(entry) is not None else card_for_cid,
+                lease_expires_at=extract_lease_expiry_value(entry, card_for_cid),
+                now_s=now_s,
+                subject_id=str(cid or ""),
+            )
+            hb_cls = classify_heartbeat(
+                extract_heartbeat_value(entry, card_for_cid),
+                now_s=now_s,
+                stale_after_s=float(grace_seconds),
+                crash_rescue_after_s=max(float(grace_seconds) * 2.0, float(grace_seconds)),
+                subject_id=str(cid or ""),
+            )
+            watchdog_snapshot["lease"] = lease_cls.to_dict()
+            watchdog_snapshot["heartbeat"] = hb_cls.to_dict()
+            task_anomalies = sum(
+                1
+                for item in watchdog_snapshot.get("task_classifications", [])
+                if isinstance(item, dict) and item.get("is_anomaly")
+            )
+            anomaly_count = (
+                task_anomalies
+                + (1 if lease_cls.is_anomaly else 0)
+                + (1 if hb_cls.is_anomaly else 0)
+            )
+            watchdog_snapshot["anomaly_count"] = anomaly_count
+            watchdog_snapshot["has_anomalies"] = anomaly_count > 0
+            if hb_cls.status == "crash_rescue":
+                watchdog_snapshot["summary_status"] = "crash_rescue"
+            elif anomaly_count > 0:
+                watchdog_snapshot["summary_status"] = "degraded"
+            else:
+                watchdog_snapshot["summary_status"] = "healthy"
+    else:
+        watchdog_snapshot = build_liveness_watchdog_snapshot(
+            cid,
+            tasks=[],
+            lease=entry if extract_lease_expiry_value(entry) is not None else card_for_cid,
+            lease_expires_at=extract_lease_expiry_value(entry, card_for_cid),
+            heartbeat_at=extract_heartbeat_value(entry, card_for_cid),
+            now_s=now_s,
+            max_task_age_s=max_task_age_s,
+            stale_after_s=float(grace_seconds),
+            crash_rescue_after_s=max(float(grace_seconds) * 2.0, float(grace_seconds)),
+        )
+    emit_watchdog_telemetry(
+        watchdog_snapshot,
+        action="check_child_liveness",
+        receipt_id=f"liveness_watchdog:{cid or 'empty'}",
+    )
     reason = (
         "active_background_task"
         if background_task_busy
@@ -774,6 +864,7 @@ def check_child_liveness(
         "active_children": active_descendants,
         "busy": swarm_busy or children_busy or waiting_parent,
         "reason": reason,
+        "watchdog_telemetry": watchdog_snapshot,
     }
     if background_task_busy and background_task_info:
         out["active_background_task"] = background_task_info

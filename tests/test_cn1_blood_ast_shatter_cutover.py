@@ -189,18 +189,31 @@ def test_transitive_import_edge_emits_identical_overlap_blocks(
 def test_parity_mismatch_fails_closed_to_python_reference(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _corrupt_native(*_args: object, **_kwargs: object) -> dict[str, object]:
-        return {
-            "ok": True,
-            "disjoint_verified": True,
-            "partitions": [{"wave_id": "wave-0", "files": ["pkg/WRONG.py"]}],
-        }
+    corrupt_script = tmp_path / "corrupt_conflict_cone_s0.py"
+    corrupt_script.write_text(
+        "import json\n"
+        "print(json.dumps({\n"
+        "    'ok': True,\n"
+        "    'disjoint_verified': True,\n"
+        "    'partitions': [{'wave_id': 'wave-0', 'files': ['pkg/WRONG.py']}],\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / ("corrupt_cone.cmd" if sys.platform == "win32" else "corrupt_cone.sh")
+    if sys.platform == "win32":
+        wrapper.write_text(
+            f'@echo off\n"{sys.executable}" "{corrupt_script}"\n',
+            encoding="utf-8",
+        )
+    else:
+        wrapper.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{corrupt_script}"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
 
     monkeypatch.delenv("FRACTALPUS_CONFLICT_CONE_S0_DISABLE", raising=False)
-    monkeypatch.setattr(
-        "fractalpus.architect._conflict_cone_native_ipc._invoke_conflict_cone_s0",
-        _corrupt_native,
-    )
+    monkeypatch.setenv("FRACTALPUS_CONFLICT_CONE_S0_BIN", str(wrapper))
     res = shatter_disjoint_waves_ipc(["pkg/a.py", "pkg/b.py"], [], repo_root=tmp_path)
     assert res["used_native"] is False
     assert res["engine"] == "python_fallback"

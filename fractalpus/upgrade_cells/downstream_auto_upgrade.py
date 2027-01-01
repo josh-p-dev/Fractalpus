@@ -1097,7 +1097,10 @@ def sync_ops_lockfile_version(
     plugin_version_ok = ("plugin_version" not in data) or (
         str(data.get("plugin_version") or "").strip().lstrip("vV") == ver
     )
-    if norm_old == ver and version_ok and plugin_version_ok:
+    fractalpus_version_ok = ("fractalpus_version" not in data) or (
+        str(data.get("fractalpus_version") or "").strip().lstrip("vV") == ver
+    )
+    if norm_old == ver and version_ok and plugin_version_ok and fractalpus_version_ok:
         return {
             "ok": True,
             "present": True,
@@ -1111,6 +1114,8 @@ def sync_ops_lockfile_version(
     data["installed_version"] = ver
     data["version"] = ver
     data["plugin_version"] = ver
+    if "fractalpus_version" in data:
+        data["fractalpus_version"] = ver
     data["updated_utc"] = stamp
     data["updated_at"] = stamp
     try:
@@ -1502,6 +1507,10 @@ def run_downstream_auto_upgrade(
                     lock_installed != inst_ver
                     or lock_version != inst_ver
                     or lock_plugin_version != inst_ver
+                    or (
+                        "fractalpus_version" in lock_data
+                        and lock_data.get("fractalpus_version") != inst_ver
+                    )
                 )
                 lock_stale_or_missing = (
                     (not lock_path_repo.is_file())

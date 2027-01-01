@@ -12,6 +12,7 @@ import math
 import os
 import posixpath
 import re
+import shutil
 import subprocess
 import time
 from collections import Counter, defaultdict
@@ -19,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.architect._source_paths import _path_within_root
-from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "1.0"
 MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MB cap per file
@@ -956,10 +956,12 @@ def _collect_git_churn(
     if max_commits <= 0:
         return False, 0, touches, partners
 
+    git_exe = shutil.which("git") or "git"
+    resolved_root = Path(repo_root).expanduser().resolve()
     cmd = [
-        "git",
+        git_exe,
         "-C",
-        str(repo_root),
+        str(resolved_root),
         "log",
         "-n",
         str(max_commits),
@@ -969,13 +971,14 @@ def _collect_git_churn(
     try:
         proc = subprocess.run(
             cmd,
+            cwd=str(resolved_root),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=git_timeout_s,
             check=False,
-            **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False, 0, touches, partners

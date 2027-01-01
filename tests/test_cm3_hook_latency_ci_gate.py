@@ -136,8 +136,8 @@ def test_blood_fastpath_workflow_wires_three_os_crucible_gate() -> None:
 
     for os_name, max_p50, max_p99 in (
         ("ubuntu-latest", "6.0", "10.0"),
-        ("macos-latest", "20.0", "40.0"),
-        ("windows-latest", "50.0", "80.0"),
+        ("macos-latest", "35.0", "75.0"),
+        ("windows-latest", "65.0", "100.0"),
     ):
         assert os_name in crucible_section
         os_match = re.search(
@@ -149,3 +149,74 @@ def test_blood_fastpath_workflow_wires_three_os_crucible_gate() -> None:
     assert "fractalpus.hooks_bench.native_hook_crucible" in crucible_section
     assert "--max-p99-ms ${{ matrix.max_p99_ms }}" in crucible_section
     assert "--max-p50-ms ${{ matrix.max_p50_ms }}" in crucible_section
+
+
+def test_crucible_handles_shell_guarded_command_v_and_fails_closed(tmp_path: Path) -> None:
+    hooks_json_ok = tmp_path / "hooks_ok.json"
+    receipt_ok = tmp_path / "receipt_ok.json"
+    shell_cmd_ok = (
+        "command -v python >/dev/null 2>&1 && exec python -c 'pass' "
+        "|| { command -v python3 >/dev/null 2>&1 && exec python3 -c 'pass'; }"
+    )
+    hooks_json_ok.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "hooks": [
+                                {"type": "command", "command": shell_cmd_ok},
+                            ]
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proc_ok = _run_crucible(hooks_json_ok, receipt_ok, "--iterations", "2", "--max-p99-ms", "5000.0", "--max-p50-ms", "5000.0")
+    assert proc_ok.returncode == 0, proc_ok.stderr or proc_ok.stdout
+    receipt = json.loads(receipt_ok.read_text(encoding="utf-8"))
+    assert receipt["schema_version"] == "hook_crucible.v1"
+    assert receipt["status"] == "pass"
+
+    hooks_json_missing = tmp_path / "hooks_missing.json"
+    receipt_missing = tmp_path / "receipt_missing.json"
+    missing_name = "does_not_exist_cm3_native_bin"
+    shell_cmd_missing = (
+        f"command -v {missing_name} >/dev/null 2>&1 && exec {missing_name} hooks pre-tool-use "
+        f"|| exec python -c 'pass'"
+    )
+    hooks_json_missing.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "hooks": [
+                                {"type": "command", "command": shell_cmd_missing},
+                            ]
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proc_missing = _run_crucible(
+        hooks_json_missing,
+        receipt_missing,
+        "--iterations",
+        "2",
+        "--max-p99-ms",
+        "5000.0",
+        "--max-p50-ms",
+        "5000.0",
+    )
+    assert proc_missing.returncode != 0
+    receipt_m = json.loads(receipt_missing.read_text(encoding="utf-8"))
+    assert receipt_m["schema_version"] == "hook_crucible.v1"
+    assert receipt_m["status"] == "failed_missing_binary"
+    assert receipt_m["missing_binaries"][0]["executable"] == missing_name

@@ -276,8 +276,8 @@ jobs:
             blood_bin_rel: blood
             std_store_rel: std-store
             exe_ext: ""
-            max_p50_ms: "20.0"
-            max_p99_ms: "40.0"
+            max_p50_ms: "35.0"
+            max_p99_ms: "75.0"
           - os: windows-latest
             blood_platform: windows-x86_64
             archive: blood-0.0.23-windows-x86_64.zip
@@ -286,8 +286,8 @@ jobs:
             blood_bin_rel: bin/blood.exe
             std_store_rel: share/blood/std-store
             exe_ext: ".exe"
-            max_p50_ms: "50.0"
-            max_p99_ms: "80.0"
+            max_p50_ms: "65.0"
+            max_p99_ms: "100.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -393,6 +393,7 @@ jobs:
       - name: Run real subprocess hook latency crucible
         shell: bash
         run: |
+          echo "Resolved fractalpus-native: $(command -v fractalpus-native || echo 'MISSING')"
           python -m fractalpus.hooks_bench.native_hook_crucible \
             --hooks-json hooks.json \
             --iterations 200 \

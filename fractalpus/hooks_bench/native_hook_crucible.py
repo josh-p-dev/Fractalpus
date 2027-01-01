@@ -984,12 +984,58 @@ def _extract_hooks_json_entries(hooks_data: Any) -> list[dict[str, Any]]:
     return entries_out
 
 
+_POSIX_SHELL_BUILTINS: frozenset[str] = frozenset({"command", "if", "{"})
+_SHELL_GUARD_OP_RE = re.compile(r"(?:&&|\|\||;|>)")
+_COMMAND_V_RE = re.compile(r"\bcommand\s+-v\s+([^\s;&|>]+)")
+_EXEC_BIN_RE = re.compile(r"\bexec\s+([^\s;&|>]+)")
+
+
+def _find_posix_shell_windows() -> str | None:
+    """Locate a native POSIX shell on Windows (Git Bash / MSYS), skipping WSL System32 bash."""
+    for name in ("sh", "bash"):
+        hit = shutil.which(name)
+        if hit and "system32" not in hit.lower():
+            return hit
+    for candidate in (
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "sh.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "usr" / "bin" / "sh.exe",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _is_shell_guarded_command(command: str) -> bool:
+    """Return True when ``command`` uses POSIX shell builtins or control operators."""
+    stripped = command.lstrip()
+    if not stripped:
+        return False
+    first_token = stripped.split(None, 1)[0]
+    if first_token in _POSIX_SHELL_BUILTINS:
+        return True
+    return _SHELL_GUARD_OP_RE.search(stripped) is not None
+
+
 def _resolve_command_executable(command: str | list[str]) -> tuple[str | None, bool]:
     """Return ``(executable_token, exists)`` for a hook command."""
     if isinstance(command, list):
         if not command:
             return None, False
         exe = str(command[0]).strip()
+    elif _is_shell_guarded_command(command):
+        primary = command.split("||", 1)[0].strip()
+        match = _COMMAND_V_RE.search(primary) or _EXEC_BIN_RE.search(primary)
+        if match is not None:
+            exe = match.group(1).strip().strip('"').strip("'")
+        else:
+            try:
+                tokens = shlex.split(primary, posix=(os.name != "nt"))
+            except ValueError:
+                tokens = primary.split()
+            if not tokens:
+                return None, False
+            exe = tokens[0].strip().strip('"').strip("'")
     else:
         primary = command.split("||", 1)[0].strip()
         try:
@@ -1104,14 +1150,22 @@ def benchmark_hooks_json_subprocess(
             + "\n"
         ).encode("utf-8")
 
+        run_cmd: str | list[str] = command
+        run_shell = not is_list
+        if not is_list and os.name == "nt" and isinstance(command, str) and _is_shell_guarded_command(command):
+            posix_shell = _find_posix_shell_windows()
+            if posix_shell:
+                run_cmd = [posix_shell, "-c", command]
+                run_shell = False
+
         samples: list[float] = []
         errors: list[str] = []
         for _ in range(iterations):
             t0 = time.perf_counter()
             try:
                 proc = subprocess.run(
-                    command,
-                    shell=(not is_list),
+                    run_cmd,
+                    shell=run_shell,
                     input=payload_bytes,
                     capture_output=True,
                     check=False,

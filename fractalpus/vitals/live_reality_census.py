@@ -15,6 +15,7 @@ from fractalpus.autopilot.degraded_organ_healer import (
     run_degraded_organ_recovery,
     summarize_recovery_receipts,
 )
+from fractalpus.vitals.census_hook_probe import check_hooks_native_shell_execution
 
 _MAX_NOTICES_BYTES = 1_048_576
 _UTF8_BOM = b"\xef\xbb\xbf"
@@ -657,6 +658,7 @@ def run_live_reality_census(
         _check_capability_ledger_verification(root),
         _check_smartscript_version_bloat(root),
         _check_zero_utf8_bom_json(root),
+        check_hooks_native_shell_execution(root),
     ]
     passed = sum(1 for c in checks if c["status"] == "pass")
     failed = sum(1 for c in checks if c["status"] == "fail")

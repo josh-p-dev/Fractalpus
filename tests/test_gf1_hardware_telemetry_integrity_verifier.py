@@ -69,7 +69,8 @@ def test_valid_sha384_hardware_chain_passes() -> None:
     assert receipt.first_failure_index is None
     assert receipt.first_violation_code is None
     assert receipt.final_hash == chain[-1].entry_hash
-    assert len(receipt.final_hash) == 96
+    assert len(receipt.final_hash) == len(SHA384_GENESIS_DIGEST)
+    assert all(ch in "0123456789abcdef" for ch in receipt.final_hash)
     assert receipt.violations == ()
 
     as_dict = receipt.to_dict()

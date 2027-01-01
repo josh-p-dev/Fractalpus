@@ -31,6 +31,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.federation_v2.fleet_convergence_verifier import (
+    FleetConvergenceError,
+    FleetConvergenceReceipt,
+)
+from fractalpus.federation_v2.fleet_convergence_verifier import (
+    verify_fleet_convergence as _verify_fleet_convergence,
+)
 from fractalpus.federation_v2.hub import (
     canonical_json_bytes,
     compute_content_hash,
@@ -1668,6 +1675,30 @@ class CrossRepoCompoundingHub:
             "elapsed_ms": elapsed_ms,
         }
 
+    def verify_fleet_convergence(
+        self,
+        fleet_repos: Iterable[Mapping[str, Any]],
+        *,
+        ledger_path: str | Path | None = None,
+        expected_version: str | None = None,
+        require_native_binary: bool = False,
+        allowed_tenant_hashes: Iterable[str] | None = None,
+        forbidden_identifiers: Iterable[str] = (),
+        stage: str = "hub_fleet_federation",
+        raise_on_failure: bool = False,
+    ) -> FleetConvergenceReceipt:
+        """Verify tenant isolation and upgrade convergence across a fleet of repos."""
+        return _verify_fleet_convergence(
+            list(fleet_repos),
+            ledger_path=ledger_path,
+            expected_version=expected_version,
+            require_native_binary=require_native_binary,
+            allowed_tenant_hashes=allowed_tenant_hashes,
+            forbidden_identifiers=forbidden_identifiers,
+            stage=stage,
+            raise_on_failure=raise_on_failure,
+        )
+
 
 __all__ = [
     "DEPOT_PROTOCOL_VERSION",
@@ -1678,6 +1709,8 @@ __all__ = [
     "CapsulePublishReceipt",
     "CompoundingPack",
     "CrossRepoCompoundingHub",
+    "FleetConvergenceError",
+    "FleetConvergenceReceipt",
     "PackPublishReceipt",
     "PackPullReport",
     "SmartScriptV2Capsule",

@@ -636,7 +636,7 @@ def _bind_pre_dispatch_context(
                 meta["overlay_id"] = auto_overlay_id or "explicit"
                 meta["overlay_sha256"] = hashlib.sha256(composed_ov.encode("utf-8")).hexdigest()[:16]
                 meta["overlay_firewall_sha256"] = str(getattr(fw_rcpt, "receipt_sha256", "") or "")
-        except Exception as fw_exc:
+        except Exception as fw_exc:  # noqa: BLE001 - pre-existing fail-open firewall guard
             meta["overlay_firewall_rejected"] = str(fw_exc)
             print(
                 f"[pre-dispatch] warn: specialist overlay rejected by RoleBoundaryFirewall ({fw_exc})",
@@ -855,7 +855,7 @@ def _bind_pre_dispatch_context(
                 ):
                     meta["triad_briefing_words"] = int(synth.get("word_count") or 0)
                     sections.insert(0, f"### Synthesized Lane Briefing\n{synth['briefing'].strip()}")
-            except Exception:
+            except Exception:  # noqa: BLE001 - pre-existing fail-open briefing fallback
                 meta.setdefault("triad_briefing_engine", "s0_compact")
         else:
             meta["triad_briefing_engine"] = "s0_compact"
@@ -892,4 +892,62 @@ def _bind_pre_dispatch_context(
         "level": str(norm_bus_lvl or level or "").strip().lower(),
         "gear": str(meta.get("selection_gear") or "cruise").strip().lower(),
     }
-    return bound_prompt, meta, effective_overlay, auto_overlay_id
+    return bound_prompt, meta, effective_overlay, resolved_overlay_id
+
+
+def propagate_overlay_id(
+    *,
+    pre_dispatch_binding: dict[str, Any] | None = None,
+    pcp_card: dict[str, Any] | None = None,
+    selection_receipt: dict[str, Any] | None = None,
+    routing_ledger_row: dict[str, Any] | None = None,
+    routing_ledger_path: str | pathlib.Path | None = None,
+    role: str = "",
+    is_coordinator: bool = False,
+) -> str:
+    """Resolve a non-empty ``overlay_id`` and propagate it across binding, card, receipt, and ledger."""
+
+    def _clean(val: Any) -> str:
+        return val.strip() if isinstance(val, str) else ""
+
+    binding = pre_dispatch_binding if isinstance(pre_dispatch_binding, dict) else {}
+    card = pcp_card if isinstance(pcp_card, dict) else {}
+    receipt = selection_receipt if isinstance(selection_receipt, dict) else {}
+
+    routing_arm = binding.get("routing_arm")
+    routing_arm_overlay = routing_arm.get("overlay_id") if isinstance(routing_arm, dict) else ""
+    card_binding = card.get("pre_dispatch_binding")
+    card_binding_overlay = card_binding.get("overlay_id") if isinstance(card_binding, dict) else ""
+
+    norm_role = (
+        re.sub(r"[^a-z0-9_.-]+", "_", str(role or "default").strip().lower()).strip("_")
+        or "default"
+    )
+    fallback_overlay = f"{'coord' if is_coordinator else 'role'}:{norm_role}"
+
+    resolved_overlay_id = (
+        _clean(binding.get("overlay_id"))
+        or _clean(routing_arm_overlay)
+        or _clean(card_binding_overlay)
+        or _clean(card.get("overlay_id"))
+        or _clean(receipt.get("overlay_id"))
+        or _clean(binding.get("role_id"))
+        or fallback_overlay
+    )
+
+    if isinstance(selection_receipt, dict):
+        selection_receipt["overlay_id"] = resolved_overlay_id
+    if isinstance(pcp_card, dict):
+        pcp_card["overlay_id"] = resolved_overlay_id
+        if isinstance(pcp_card.get("selection_receipt"), dict):
+            pcp_card["selection_receipt"]["overlay_id"] = resolved_overlay_id
+    if isinstance(routing_ledger_row, dict):
+        routing_ledger_row["overlay_id"] = resolved_overlay_id
+        if routing_ledger_path is not None:
+            from fractalpus.octopus_ledger.ledger_schema_v2 import (
+                locked_append_jsonl_line,
+            )
+
+            locked_append_jsonl_line(routing_ledger_path, routing_ledger_row)
+
+    return resolved_overlay_id

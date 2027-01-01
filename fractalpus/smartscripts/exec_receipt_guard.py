@@ -46,6 +46,7 @@ def write_exec_receipt(
     effective: bool | None = None,
     verified: bool = False,
     stage: str | None = None,
+    exit_code: int | None = None,
     tokens_saved_est: int = 0,
     latency_ms: float = 0.0,
     stderr: str = "",
@@ -63,28 +64,41 @@ def write_exec_receipt(
     """
     validated_skill = validate_skill_id(skill_id)
     ts_utc = utc.strip() if isinstance(utc, str) and utc.strip() else _utc_now_iso()
+    has_exit_int = isinstance(exit_code, int) and not isinstance(exit_code, bool)
     is_ok = bool(ok)
-    if not is_ok:
+    if has_exit_int and exit_code != 0:
+        is_ok = False
         effective_val = False
         verified_val = False
+    elif not is_ok:
+        effective_val = False
+        verified_val = False
+    elif has_exit_int and exit_code == 0:
+        effective_val = True
+        verified_val = True
     else:
         effective_val = True if effective is None else bool(effective)
         verified_val = bool(verified)
 
     raw_stage = stage.strip() if isinstance(stage, str) and stage.strip() else None
-    if raw_stage is not None:
-        if not is_ok and raw_stage.lower() in {"verified", "effective"}:
-            stage_val = "failed"
-        else:
+    if not is_ok:
+        if raw_stage is not None and raw_stage.lower() not in {"verified", "effective"}:
             stage_val = raw_stage
+        else:
+            stage_val = "failed"
+    elif has_exit_int and exit_code == 0:
+        if raw_stage is not None and raw_stage.lower() not in {"executed", "invoked", "effective"}:
+            stage_val = raw_stage
+        else:
+            stage_val = "verified"
+    elif raw_stage is not None:
+        stage_val = raw_stage
     elif verified_val:
         stage_val = "verified"
     elif effective_val:
         stage_val = "effective"
-    elif is_ok:
-        stage_val = "executed"
     else:
-        stage_val = "failed"
+        stage_val = "executed"
 
     record: dict[str, Any] = {
         "schema_version": "exec_receipt.v2",
@@ -97,6 +111,8 @@ def write_exec_receipt(
         "latency_ms": float(latency_ms),
         "utc": ts_utc,
     }
+    if exit_code is not None:
+        record["exit_code"] = exit_code
     if not is_ok or stderr:
         record["stderr_tail"] = _bound_stderr_tail(stderr, max_chars=stderr_max_chars)
     if metadata:

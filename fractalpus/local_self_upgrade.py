@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from fractalpus.fs_atomic import atomic_replace_with_retry
 from fractalpus.fs_atomic import atomic_write_bytes as _fs_atomic_write_bytes
@@ -4052,6 +4052,238 @@ def run_local_self_upgrade(
             _append_receipt(final_receipt_path, receipt)
 
         return receipt
+
+
+class SlotStoreProtocol(Protocol):
+    """Duck-typed slot-store interface for Strangler-Fig delegation (CJ-2 #8400)."""
+
+    def stage_release(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+
+    def activate_release(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+
+    def rollback(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+
+
+class RollbackJournalProtocol(Protocol):
+    """Duck-typed rollback journal interface for Strangler-Fig delegation (CJ-2 #8400)."""
+
+    def record(self, event: str, payload: dict[str, Any]) -> Any: ...
+
+
+def _load_default_slot_store(state_dir: Path) -> SlotStoreProtocol:
+    """Lazily import ``fractalpus.upgrade_cells.slot_store.SlotStore``."""
+    from fractalpus.upgrade_cells.slot_store import SlotStore
+
+    return SlotStore(state_dir)
+
+
+def _load_default_rollback_journal(state_dir: Path) -> RollbackJournalProtocol:
+    """Lazily import ``fractalpus.upgrade_cells.rollback_journal.RollbackJournal``."""
+    from fractalpus.upgrade_cells.rollback_journal import RollbackJournal
+
+    return RollbackJournal(state_dir)
+
+
+def _resolve_slot_lock_and_state(
+    *,
+    lock_path: Path | None,
+    state_dir: Path | None,
+) -> tuple[Path, Path]:
+    base_state = (
+        Path(state_dir)
+        if state_dir is not None
+        else plugin_state_dir(_default_plugins_dir())
+    )
+    eff_lock = (
+        Path(lock_path)
+        if lock_path is not None
+        else base_state / "fractalpus.self_upgrade.lock"
+    )
+    return eff_lock, base_state
+
+
+def activate_release_slot(
+    release_id: str,
+    *,
+    lock_path: Path | None = None,
+    state_dir: Path | None = None,
+    source_path: Path | None = None,
+    metadata: dict[str, Any] | None = None,
+    canary_fn: Callable[[str, dict[str, Any]], bool] | None = None,
+    slot_store: SlotStoreProtocol | None = None,
+    rollback_journal: RollbackJournalProtocol | None = None,
+    stale_after_sec: float = 1800.0,
+) -> dict[str, Any]:
+    """Stage, activate, and canary-verify a release slot under the single-flight mutex.
+
+    Delegates slot operations to ``SlotStore`` and ``RollbackJournal`` via lazy import
+    or injected test doubles. When another live thread or process already holds the
+    single-flight mutex, returns ``{"ok": True, "status": "coalesced", "coalesced": True, ...}``.
+    """
+    t0 = time.perf_counter()
+    eff_lock, eff_state = _resolve_slot_lock_and_state(
+        lock_path=lock_path,
+        state_dir=state_dir,
+    )
+    with single_flight_upgrade_mutex(
+        eff_lock,
+        metadata={"release_id": release_id, "op": "activate_release_slot"},
+        stale_after_sec=stale_after_sec,
+    ) as (acquired, holder):
+        if not acquired:
+            return {
+                "schema_version": _SCHEMA_VERSION,
+                "ok": True,
+                "status": "coalesced",
+                "coalesced": True,
+                "release_id": release_id,
+                "holder_pid": holder.get("pid") if isinstance(holder, dict) else None,
+                "holder": dict(holder) if isinstance(holder, dict) else None,
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+            }
+
+        store = slot_store if slot_store is not None else _load_default_slot_store(eff_state)
+        journal = (
+            rollback_journal
+            if rollback_journal is not None
+            else _load_default_rollback_journal(eff_state)
+        )
+        meta = dict(metadata) if metadata is not None else {}
+
+        stage_res = store.stage_release(
+            release_id=release_id,
+            source_path=source_path,
+            metadata=meta,
+        )
+        journal.record(
+            "stage_release",
+            {"release_id": release_id, "stage": stage_res, "ts_utc": _utc_now_iso()},
+        )
+
+        activate_res = store.activate_release(
+            release_id=release_id,
+            metadata=meta,
+        )
+        journal.record(
+            "activate_release",
+            {"release_id": release_id, "activation": activate_res, "ts_utc": _utc_now_iso()},
+        )
+
+        canary_ok = True
+        canary_error: str | None = None
+        if canary_fn is not None:
+            try:
+                canary_ok = bool(canary_fn(release_id, activate_res))
+            except Exception as exc:  # noqa: BLE001
+                canary_ok = False
+                canary_error = f"{type(exc).__name__}: {exc}"
+
+        if not canary_ok:
+            rollback_res = store.rollback(
+                to_release_id=None,
+                reason=canary_error or "canary_failed",
+            )
+            journal.record(
+                "rollback",
+                {
+                    "release_id": release_id,
+                    "reason": canary_error or "canary_failed",
+                    "rollback": rollback_res,
+                    "ts_utc": _utc_now_iso(),
+                },
+            )
+            return {
+                "schema_version": _SCHEMA_VERSION,
+                "ok": False,
+                "status": "rolled_back",
+                "coalesced": False,
+                "rolled_back": True,
+                "canary_ok": False,
+                "canary_error": canary_error,
+                "release_id": release_id,
+                "stage": stage_res,
+                "activation": activate_res,
+                "rollback": rollback_res,
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+            }
+
+        return {
+            "schema_version": _SCHEMA_VERSION,
+            "ok": True,
+            "status": "activated",
+            "coalesced": False,
+            "rolled_back": False,
+            "canary_ok": True,
+            "release_id": release_id,
+            "stage": stage_res,
+            "activation": activate_res,
+            "elapsed_s": round(time.perf_counter() - t0, 3),
+        }
+
+
+def rollback_release_slot(
+    *,
+    to_release_id: str | None = None,
+    reason: str = "manual_rollback",
+    lock_path: Path | None = None,
+    state_dir: Path | None = None,
+    slot_store: SlotStoreProtocol | None = None,
+    rollback_journal: RollbackJournalProtocol | None = None,
+    stale_after_sec: float = 1800.0,
+) -> dict[str, Any]:
+    """Roll back the active release slot under the single-flight upgrade mutex."""
+    t0 = time.perf_counter()
+    eff_lock, eff_state = _resolve_slot_lock_and_state(
+        lock_path=lock_path,
+        state_dir=state_dir,
+    )
+    with single_flight_upgrade_mutex(
+        eff_lock,
+        metadata={"to_release_id": to_release_id, "op": "rollback_release_slot"},
+        stale_after_sec=stale_after_sec,
+    ) as (acquired, holder):
+        if not acquired:
+            return {
+                "schema_version": _SCHEMA_VERSION,
+                "ok": True,
+                "status": "coalesced",
+                "coalesced": True,
+                "to_release_id": to_release_id,
+                "holder_pid": holder.get("pid") if isinstance(holder, dict) else None,
+                "holder": dict(holder) if isinstance(holder, dict) else None,
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+            }
+
+        store = slot_store if slot_store is not None else _load_default_slot_store(eff_state)
+        journal = (
+            rollback_journal
+            if rollback_journal is not None
+            else _load_default_rollback_journal(eff_state)
+        )
+        rollback_res = store.rollback(
+            to_release_id=to_release_id,
+            reason=reason,
+        )
+        journal.record(
+            "rollback",
+            {
+                "to_release_id": to_release_id,
+                "reason": reason,
+                "rollback": rollback_res,
+                "ts_utc": _utc_now_iso(),
+            },
+        )
+        return {
+            "schema_version": _SCHEMA_VERSION,
+            "ok": True,
+            "status": "rolled_back",
+            "coalesced": False,
+            "rolled_back": True,
+            "to_release_id": to_release_id,
+            "reason": reason,
+            "rollback": rollback_res,
+            "elapsed_s": round(time.perf_counter() - t0, 3),
+        }
 
 
 def run_local_self_upgrade_cli(args: argparse.Namespace) -> int:

@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import math
 import pathlib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -220,6 +220,76 @@ def load_role_outcomes(
     return results
 
 
+def iter_role_outcome_summaries(
+    repo_root: pathlib.Path | str,
+    *,
+    role_id: str | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Yield aggregated per-role outcome summaries from ``<repo>/.ops/roles/outcomes.jsonl``.
+
+    Missing or empty ledgers yield zero items. Results are yielded in sorted
+    ``role_id`` order so downstream auditors remain deterministic across platforms.
+    """
+    resolved_root = _resolve_repo_root(repo_root)
+    outcomes = load_role_outcomes(resolved_root, role_id=role_id)
+    if not outcomes:
+        return
+
+    buckets: dict[str, dict[str, Any]] = {}
+    for rec in outcomes:
+        entry = buckets.get(rec.role_id)
+        if entry is None:
+            entry = {
+                "role_id": rec.role_id,
+                "repo_root": str(resolved_root),
+                "invoked": 0,
+                "effective": 0,
+                "verified_pass": 0,
+                "first_pass_ci": 0,
+                "scar_count": 0,
+                "tokens_used": 0,
+                "tokens_saved": 0,
+                "last_recorded_utc": "",
+            }
+            buckets[rec.role_id] = entry
+
+        entry["invoked"] += 1
+        if rec.effective:
+            entry["effective"] += 1
+        if rec.verified_pass:
+            entry["verified_pass"] += 1
+        if rec.first_pass_ci:
+            entry["first_pass_ci"] += 1
+        entry["scar_count"] += max(0, rec.scar_count)
+        entry["tokens_used"] += max(0, rec.tokens_used)
+        entry["tokens_saved"] += rec.tokens_saved
+        if rec.recorded_utc and rec.recorded_utc >= entry["last_recorded_utc"]:
+            entry["last_recorded_utc"] = rec.recorded_utc
+
+    for key in sorted(buckets):
+        yield buckets[key]
+
+
+def run_org_learning_audit(
+    repo_root: pathlib.Path | str,
+    downstream_repos: tuple[pathlib.Path | str, ...] | list[pathlib.Path | str] = (),
+    *,
+    zombie_min_invocations: int = 5,
+    receipt_path: pathlib.Path | str | None = None,
+    write_receipt: bool = True,
+) -> dict[str, Any]:
+    """Run the cross-repo organizational learning uplift auditor from outcomes."""
+    from fractalpus.memory.org_learning_auditor import audit_org_learning
+
+    return audit_org_learning(
+        repo_root,
+        downstream_repos,
+        zombie_min_invocations=zombie_min_invocations,
+        receipt_path=receipt_path,
+        write_receipt=write_receipt,
+    )
+
+
 def _emit_capability_ledger_receipt(
     repo_root: pathlib.Path,
     outcome: RoleOutcomeV1,
@@ -322,7 +392,9 @@ __all__ = [
     "CAPABILITY_LEDGER_REL_PATH",
     "OUTCOMES_REL_PATH",
     "RoleOutcomeV1",
+    "iter_role_outcome_summaries",
     "load_bandit_state",
     "load_role_outcomes",
     "record_role_outcome",
+    "run_org_learning_audit",
 ]

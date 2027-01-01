@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::platform::backend::{
-    AccessibilityNode, ActuationAction, ActuationReceipt, CapturedFrame, OsKind,
-    PermissionDiagnostic, PermissionState, PixelFormat, PointerButton, WindowBounds, WindowInfo,
+    AccessibilityNode, ActuationAction, ActuationReceipt, CapturedFrame, PermissionDiagnostic,
+    PermissionState, PixelFormat, PointerButton, WindowBounds, WindowInfo,
 };
 use crate::platform::PlatformError;
 
@@ -484,16 +484,17 @@ mod native {
     pub fn capture_with_screencapturekit(
         _window_id: Option<u64>,
     ) -> Result<CapturedFrame, PlatformError> {
-        let content = screencapturekit::shareable_content::SCShareableContent::get()
+        let content = screencapturekit::sc_shareable_content::SCShareableContent::get()
             .map_err(|e| PlatformError::OsBackendError(format!("SCShareableContent failed: {e:?}")))?;
         let display = content
             .displays()
             .into_iter()
             .next()
             .ok_or_else(|| PlatformError::DisplayUnavailable("no ScreenCaptureKit display found".to_string()))?;
-        let _filter = screencapturekit::content_filter::SCContentFilter::new()
-            .with_display_excluding_windows(&display, &[]);
-        let _config = screencapturekit::stream::configuration::SCStreamConfiguration::new();
+        let _filter = screencapturekit::sc_content_filter::SCContentFilter::new(
+            screencapturekit::sc_content_filter::InitParams::Display(display),
+        );
+        let _config = screencapturekit::sc_stream_configuration::SCStreamConfiguration::new();
         Err(PlatformError::OsBackendError(
             "SCScreenshotManager live frame capture requires active macOS display session".to_string(),
         ))

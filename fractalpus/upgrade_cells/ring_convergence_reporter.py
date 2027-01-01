@@ -676,3 +676,61 @@ def nodes_from_rollout_receipts(
                 )
             )
     return nodes
+
+
+def report_from_multi_repo_crucible(
+    result: Mapping[str, Any] | Any,
+    *,
+    active_ring: str = "canary",
+    generated_utc: str | None = None,
+) -> RingConvergenceReport:
+    """Build a ``RingConvergenceReport`` from a multi-repo upgrade crucible result."""
+    payload = result.to_dict() if hasattr(result, "to_dict") else result
+    if not isinstance(payload, Mapping):
+        raise TypeError("crucible result must be a mapping or expose to_dict()")
+    target_version = _require_non_empty_str(payload.get("target_version"), "target_version")
+    raw_outcomes = payload.get("outcomes", ())
+    if not isinstance(raw_outcomes, Sequence) or isinstance(raw_outcomes, (str, bytes)):
+        raise TypeError("crucible result outcomes must be a sequence")
+
+    nodes: list[RingNodeStatus] = []
+    for item in raw_outcomes:
+        entry = item.to_dict() if hasattr(item, "to_dict") else item
+        if not isinstance(entry, Mapping):
+            raise TypeError("crucible outcome entry must be a mapping")
+        nodes.append(
+            RingNodeStatus(
+                node_id=str(entry["node_id"]),
+                repo=str(entry["repo"]),
+                ring=str(entry["ring"]),
+                target_version=target_version,
+                current_version=str(entry["resulting_version"]),
+                state=str(entry["state"]),
+                updated_utc=str(entry["updated_utc"]),
+                error=str(entry.get("error", "")),
+            )
+        )
+    return build_ring_convergence_report(
+        nodes,
+        target_version=target_version,
+        active_ring=active_ring,
+        generated_utc=generated_utc or str(payload.get("generated_utc") or "") or None,
+    )
+
+
+def run_and_report_multi_repo_crucible(
+    **kwargs: Any,
+) -> tuple[Any, RingConvergenceReport]:
+    """Execute the FY-2 multi-repo upgrade crucible and return ``(result, report)``."""
+    from fractalpus.crucibles.multi_repo_upgrade_convergence_crucible import (
+        run_multi_repo_upgrade_crucible,
+    )
+
+    active_ring = str(kwargs.pop("active_ring", "canary"))
+    result = run_multi_repo_upgrade_crucible(**kwargs)
+    report = report_from_multi_repo_crucible(
+        result,
+        active_ring=active_ring,
+        generated_utc=result.generated_utc,
+    )
+    return result, report

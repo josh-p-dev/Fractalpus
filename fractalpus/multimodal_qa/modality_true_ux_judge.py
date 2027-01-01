@@ -1952,6 +1952,26 @@ class ModalityTrueUXJudge:
             stop_signal=stop_signal,
         )
 
+    def evaluate_four_gear(
+        self,
+        before_png: bytes,
+        after_png: bytes,
+        *,
+        action_id: str,
+        capture_provenance: str,
+        **kwargs: Any,
+    ) -> Any:
+        """Lazily delegate to ``four_gear_ux_verifier.verify_ux_four_gear``."""
+        from fractalpus.multimodal_qa.four_gear_ux_verifier import verify_ux_four_gear
+
+        return verify_ux_four_gear(
+            before_png,
+            after_png,
+            action_id=action_id,
+            capture_provenance=capture_provenance,
+            **kwargs,
+        )
+
 
 __all__ = [
     "HOSTED_VISION_ALLOWED_PROVENANCES",

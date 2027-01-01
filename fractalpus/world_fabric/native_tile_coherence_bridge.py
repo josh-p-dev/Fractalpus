@@ -13,7 +13,10 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from fractalpus.world_fabric.tile_coherence_validator import TileCoherenceValidator
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 _CRATE_NAME = "tile_coherence_s0"
@@ -219,3 +222,91 @@ def evaluate_tile_coherence(
     result = evaluate_tile_coherence_stdlib(payload)
     result["fallback_reason"] = fallback_reason
     return result
+
+
+def validate_tile_coherence_with_state(
+    payload: dict[str, Any] | str | bytes,
+    *,
+    validator: TileCoherenceValidator | None = None,
+    surface_id: str = "default",
+    seat_id: str = "primary",
+    now_ms: float | None = None,
+    binary_path: str | Path | None = None,
+    timeout_s: float = 2.0,
+) -> dict[str, Any]:
+    """Evaluate tile coherence with Blood S0 plus stateful validator checks."""
+    from fractalpus.world_fabric.tile_coherence_validator import (
+        TileCoherenceValidator,
+        TileFrameStamp,
+    )
+
+    _ = TileFrameStamp
+    native = evaluate_tile_coherence(payload, binary_path=binary_path, timeout_s=timeout_s)
+
+    decoded: Any = payload
+    if isinstance(payload, (str, bytes)):
+        text = payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else payload
+        try:
+            decoded = json.loads(text)
+        except json.JSONDecodeError:
+            decoded = None
+
+    if not isinstance(decoded, dict):
+        merged_reasons: list[str] = []
+        for code in native.get("reason_codes", []):
+            if code != "COHERENT" and code not in merged_reasons:
+                merged_reasons.append(code)
+        if "MALFORMED_INPUT" not in merged_reasons:
+            merged_reasons.append("MALFORMED_INPUT")
+        merged = dict(native)
+        merged.update(
+            {
+                "ok": False,
+                "coherent": False,
+                "action": "invalidate",
+                "reason_codes": merged_reasons,
+                "state_validation": None,
+            }
+        )
+        return merged
+
+    stamp_dict: dict[str, Any] = {
+        "surface_id": surface_id,
+        "tile_id": decoded.get("tile_id", ""),
+        "epoch": decoded.get("frame_epoch", decoded.get("epoch", -1)),
+        "gen": decoded.get("frame_gen", decoded.get("gen", -1)),
+        "content_hash": decoded.get("frame_hash", decoded.get("content_hash", "")),
+        "seat_id": seat_id,
+        "updated_ms": decoded.get("updated_ms", 0),
+        "ttl_ms": decoded.get("ttl_ms", 0),
+        "age_ms": decoded.get("age_ms", None),
+        "force_invalidate": decoded.get("force_invalidate", False),
+    }
+
+    active_validator = validator if validator is not None else TileCoherenceValidator()
+    state_res = active_validator.validate(stamp_dict, now_ms=now_ms)
+
+    ok = bool(native.get("ok", False)) and state_res.ok
+    coherent = bool(native.get("coherent", False)) and state_res.coherent
+    action = "hit" if coherent else "invalidate"
+    if coherent:
+        reason_codes = ["COHERENT"]
+    else:
+        reason_codes = []
+        for code in [*native.get("reason_codes", []), *state_res.reason_codes]:
+            if code != "COHERENT" and code not in reason_codes:
+                reason_codes.append(code)
+
+    merged = dict(native)
+    merged.update(
+        {
+            "ok": ok,
+            "coherent": coherent,
+            "action": action,
+            "reason_codes": reason_codes,
+            "surface_id": state_res.surface_id,
+            "seat_id": state_res.seat_id,
+            "state_validation": state_res.to_dict(),
+        }
+    )
+    return merged

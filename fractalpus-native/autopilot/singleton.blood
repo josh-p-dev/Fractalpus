@@ -53,3 +53,69 @@ pub fn singleton_release(move guard: SingletonGuard) needs { std.sys.Fs } {
     let SingletonGuard { lock, .. } = move guard
     std.sys.Fs.Lock.release(move lock)
 }
+
+/// Canonical hub PID lockfile schema matching `fractalpus.autopilot.cross_os_proc.build_pid_lock_payload`.
+@derive(Eq, Show, std.Json)
+pub struct HubPidPayload {
+    pub pid: i32,
+    pub started_utc: str,
+    pub started_epoch: i64,
+    pub cmdline: Vec<str>,
+    pub repo_dir: str,
+    pub platform: str,
+    pub engine: str,
+}
+
+/// Derive `<dir>/<stem>.pid` from a hub state path (matching Python `resolve_hub_paths`).
+pub fn derive_hub_pid_path(state_path: str) -> str {
+    if state_path.is_empty() {
+        return ""
+    }
+    if state_path.ends_with(".json") && state_path.len() > 5u64 {
+        let stem = state_path.slice(0u64, state_path.len() - 5u64)
+        return "${stem}.pid"
+    }
+    "${state_path}.pid"
+}
+
+/// Atomically write the canonical hub PID lockfile so `autopilot status` sees `status=healthy pid=<real_pid>`.
+pub fn write_hub_pid_file(
+    pid_path: str,
+    pid: i32,
+    started_epoch: i64,
+    repo_dir: str,
+    platform: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if pid_path.is_empty() || pid <= 0 {
+        return
+    }
+    let parent_dir = std.path.parent(pid_path) ?? ""
+    if !parent_dir.is_empty() {
+        std.sys.Fs.make_dir_all(parent_dir)?
+    }
+    let cmdline: Vec<str> = []
+    cmdline.push("fractalpus-native")
+    cmdline.push("autopilot")
+    cmdline.push("hub-run")
+    let payload = HubPidPayload {
+        pid,
+        started_utc: "epoch:${started_epoch}",
+        started_epoch,
+        cmdline,
+        repo_dir: repo_dir.clone(),
+        platform: platform.clone(),
+        engine: "native_blood",
+    }
+    let json = std.json.encode(payload)
+    std.sys.Fs.write_atomic(pid_path, std.bytes.of_str(json).view_of())?
+}
+
+/// Best-effort cleanup of the hub PID lockfile on clean shutdown.
+pub fn remove_hub_pid_file(pid_path: str) needs { std.sys.Fs } {
+    if pid_path.is_empty() {
+        return
+    }
+    std.sys.Fs.remove_file(pid_path) catch {
+        std.sys.IoError { .. } => (),
+    }
+}

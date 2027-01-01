@@ -1,0 +1,49 @@
+namespace autopilot
+
+/// Verify `derive_hub_pid_path` strips `.json` and appends `.pid`.
+pub fn test_derive_hub_pid_path() -> u8 {
+    let p1 = derive_hub_pid_path("autopilot_hub.json")
+    if p1 != "autopilot_hub.pid" {
+        return 1u8
+    }
+    let p2 = derive_hub_pid_path("state/custom")
+    if p2 != "state/custom.pid" {
+        return 2u8
+    }
+    let p3 = derive_hub_pid_path("")
+    if p3 != "" {
+        return 3u8
+    }
+    0u8
+}
+
+/// Verify `HubPidPayload` serializes the canonical PID-file JSON keys expected by `autopilot status`.
+pub fn test_hub_pid_payload_schema() -> u8 {
+    let cmdline: Vec<str> = []
+    cmdline.push("fractalpus-native")
+    cmdline.push("autopilot")
+    cmdline.push("hub-run")
+    let payload = HubPidPayload {
+        pid: 4242,
+        started_utc: "epoch:1700000000",
+        started_epoch: 1700000000,
+        cmdline,
+        repo_dir: "",
+        platform: "win32",
+        engine: "native_blood",
+    }
+    let encoded = std.json.encode(payload)
+    if !encoded.contains("\"pid\":4242") {
+        return 1u8
+    }
+    if !encoded.contains("\"started_utc\":\"epoch:1700000000\"") {
+        return 2u8
+    }
+    if !encoded.contains("\"cmdline\":[") {
+        return 3u8
+    }
+    if !encoded.contains("\"engine\":\"native_blood\"") {
+        return 4u8
+    }
+    0u8
+}

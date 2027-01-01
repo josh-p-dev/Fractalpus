@@ -1039,12 +1039,14 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
         let registry_path: str = ""
         let shifts_dir: str = ""
         let inbox_dir: str = ""
+        let hub_state_path: str = ""
+        let pid_file_path: str = ""
 
         let i: u64 = 1
         while i < args.len() {
             let flag = args[i]
             if flag == "--help" || flag == "-h" {
-                write_stdout_line("Usage: fractalpus-native autopilot hub-run [--once] [--interval <ms>] [--max-ticks <n>] [--registry <path>] [--shifts-dir <dir>] [--inbox-dir <dir>] [--idle-backoff|--no-idle-backoff] [--no-priority] [--help|-h]")
+                write_stdout_line("Usage: fractalpus-native autopilot hub-run [--once] [--interval <ms>] [--max-ticks <n>] [--hub-state <path>] [--pid-file <path>] [--registry <path>] [--shifts-dir <dir>] [--inbox-dir <dir>] [--idle-backoff|--no-idle-backoff] [--no-priority] [--help|-h]")
                 return 0u8
             } else if flag == "--once" {
                 once = true
@@ -1073,6 +1075,14 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
                     max_ticks = parse_u64_arg(val, max_ticks)
                     i += 2
                     continue
+                } else if flag == "--hub-state" {
+                    hub_state_path = val.clone()
+                    i += 2
+                    continue
+                } else if flag == "--pid-file" {
+                    pid_file_path = val.clone()
+                    i += 2
+                    continue
                 } else if flag == "--registry" {
                     registry_path = val.clone()
                     i += 2
@@ -1096,6 +1106,23 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
             prio_rc == 0
         } else {
             false
+        }
+
+        let effective_pid_path = if !pid_file_path.is_empty() {
+            pid_file_path.clone()
+        } else if !hub_state_path.is_empty() {
+            derive_hub_pid_path(hub_state_path)
+        } else {
+            ""
+        }
+        if !effective_pid_path.is_empty() {
+            let (my_pid, _) = std.sys.Fs.temp_seed("autopilot")
+            let started_epoch: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+            write_hub_pid_file(effective_pid_path, my_pid, started_epoch, "", "win32") catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("hub_run_pid_write_io_error")
+                },
+            }
         }
 
         let target_ticks = if once { 1u64 } else { max_ticks }
@@ -1156,6 +1183,9 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
 
             let backoff_ms = next_hub_backoff_ms(active_interval_ms, idle_streak, idle_backoff)
             if target_ticks > 0u64 && ticks_completed >= target_ticks {
+                if !effective_pid_path.is_empty() {
+                    remove_hub_pid_file(effective_pid_path)
+                }
                 write_stdout_line(std.json.encode(HubRunReceipt {
                     ok: true,
                     command: "hub-run",

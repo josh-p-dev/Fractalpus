@@ -100,49 +100,30 @@ from fractalpus.smartscripts._primitives import (
     schema_guard,
 )
 
-SCHEMA_VERSION = "1.0"
+from fractalpus.vitals.dogfood_receipt_evaluator import (
+    EVIDENCE_CLASSES,
+    NON_LIVE_EVIDENCE_CLASSES,
+    ONBOARD_CONCURRENCY_KEYS as _ONBOARD_CONCURRENCY_KEYS,
+    ONBOARD_GHOST_HANDS_KEYS as _ONBOARD_GHOST_HANDS_KEYS,
+    ONBOARD_GITIGNORE_ENTRIES as _ONBOARD_GITIGNORE_ENTRIES,
+    SCHEMA_VERSION,
+    SYNTHETIC_THEATER_ERROR_CODE,
+    DogfoodCycleReport,
+    EngineStageReceipt,
+    EvidenceClass,
+    SyntheticTheaterViolationError,
+    build_dogfood_cycle_report,
+    evaluate_onboarding_payload,
+    summarize_stage_receipt,
+    validate_stage_honesty,
+)
+
 GRAVEYARD_INDEX_FILENAME = "graveyard_scars_index.json"
 BLACKBOARD_FILENAME = "blackboard.json"
 GRAVEYARD_FILENAME = "graveyard.json"
 COGNITIVE_TRACE_FILENAME = "cognitive_traces.jsonl"
 SEEDED_TRACE_FILENAME = "seeded_cognitive_traces.jsonl"
 SYNTHETIC_WAL_FILENAME = "ops_workflows.synthetic.wal.jsonl"
-
-EvidenceClass = Literal[
-    "live_external_receipt",
-    "live_local_os_or_fs",
-    "synthetic_smoke",
-    "mock_only",
-    "degraded",
-]
-EVIDENCE_CLASSES: tuple[str, ...] = (
-    "live_external_receipt",
-    "live_local_os_or_fs",
-    "synthetic_smoke",
-    "mock_only",
-    "degraded",
-)
-NON_LIVE_EVIDENCE_CLASSES: frozenset[str] = frozenset(
-    {"synthetic_smoke", "mock_only", "degraded"}
-)
-SYNTHETIC_THEATER_ERROR_CODE = "SYNTHETIC_THEATER_VIOLATION"
-
-
-class SyntheticTheaterViolationError(RuntimeError):
-    """Raised when a stage claims live_verified=True on non-live evidence."""
-
-
-def validate_stage_honesty(receipt: EngineStageReceipt) -> None:
-    if receipt.evidence_class not in EVIDENCE_CLASSES:
-        raise ValueError(
-            f"Invalid evidence_class {receipt.evidence_class!r} for stage {receipt.engine_id!r}; "
-            f"expected one of {EVIDENCE_CLASSES}"
-        )
-    if receipt.live_verified and receipt.evidence_class in NON_LIVE_EVIDENCE_CLASSES:
-        raise SyntheticTheaterViolationError(
-            f"{SYNTHETIC_THEATER_ERROR_CODE}: stage {receipt.engine_id!r} cannot claim "
-            f"live_verified=True with evidence_class={receipt.evidence_class!r}"
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -248,82 +229,8 @@ DEFAULT_SEED_SCARS: tuple[dict[str, Any], ...] = (
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class EngineStageReceipt:
-    """Structured execution receipt for a single dogfood engine stage."""
-
-    engine_id: str
-    stage_name: str
-    status: str  # "ok" | "degraded" | "error" | "skipped"
-    unit_verified: bool
-    live_verified: bool
-    latency_ms: float
-    metrics: dict[str, Any] = field(default_factory=dict)
-    artifacts: list[str] = field(default_factory=list)
-    measured_benefit: dict[str, Any] = field(default_factory=dict)
-    modeled_benefit: dict[str, Any] = field(default_factory=dict)
-    error: str | None = None
-    evidence_class: EvidenceClass = "synthetic_smoke"
-    synthetic_smoke_ok: bool = False
-    provenance_summary: str = ""
-
-    def __post_init__(self) -> None:
-        validate_stage_honesty(self)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "engine_id": self.engine_id,
-            "stage_name": self.stage_name,
-            "status": self.status,
-            "unit_verified": self.unit_verified,
-            "live_verified": self.live_verified,
-            "latency_ms": round(self.latency_ms, 3),
-            "metrics": self.metrics,
-            "artifacts": list(self.artifacts),
-            "measured_benefit": self.measured_benefit,
-            "modeled_benefit": self.modeled_benefit,
-            "error": self.error,
-            "evidence_class": self.evidence_class,
-            "synthetic_smoke_ok": self.synthetic_smoke_ok,
-            "provenance_summary": self.provenance_summary,
-        }
-
-
-@dataclass(frozen=True)
-class DogfoodCycleReport:
-    """Top-level report returned by :func:`run_self_host_dogfood_cycle`."""
-
-    schema_version: str
-    ts_utc: str
-    repo_root: str
-    ops_dir: str
-    live_mode: bool
-    overall_status: str
-    unit_verified: bool
-    live_verified: bool
-    measured_benefit: dict[str, Any]
-    modeled_benefit: dict[str, Any]
-    stages: list[EngineStageReceipt]
-    honesty_ladder: dict[str, Any]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema_version": self.schema_version,
-            "ts_utc": self.ts_utc,
-            "repo_root": self.repo_root,
-            "ops_dir": self.ops_dir,
-            "live_mode": self.live_mode,
-            "overall_status": self.overall_status,
-            "unit_verified": self.unit_verified,
-            "live_verified": self.live_verified,
-            "measured_benefit": self.measured_benefit,
-            "modeled_benefit": self.modeled_benefit,
-            "stages": [stage.to_dict() for stage in self.stages],
-            "honesty_ladder": self.honesty_ladder,
-        }
-
-    def to_json(self, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent, sort_keys=True, ensure_ascii=False) + "\n"
+# EngineStageReceipt and DogfoodCycleReport are re-exported from
+# fractalpus.vitals.dogfood_receipt_evaluator (ED-2 #8728).
 
 
 # ---------------------------------------------------------------------------
@@ -2010,27 +1917,6 @@ def _run_stage_rsi_empirical_checks(
 # Public API: Downstream Onboarding Defaults Verification
 # ---------------------------------------------------------------------------
 
-_ONBOARD_CONCURRENCY_KEYS: tuple[tuple[str, str], ...] = (
-    ("topology", "max_parallel_l1"),
-    ("topology", "max_parallel_l2_per_l1"),
-    ("topology", "max_parallel_l3_per_l2"),
-    ("topology", "max_subagents_per_l3"),
-    ("topology", "max_workers_per_l2"),
-    ("planning", "default_max_l2_per_l1"),
-)
-_ONBOARD_GHOST_HANDS_KEYS: tuple[str, ...] = (
-    "enabled",
-    "tier_a_autonomous",
-    "tier_b_require_human_confirm",
-    "hard_privacy_rail",
-    "captures_outside_git",
-)
-_ONBOARD_GITIGNORE_ENTRIES: tuple[str, ...] = (
-    ".ops/",
-    ".ops/captures/",
-    "*.gh-capture.png",
-    "*.gh-capture.mp4",
-)
 _ONBOARD_CONSUMER_PYPROJECT = (
     '[project]\n'
     'name = "dogfood-consumer"\n'
@@ -2094,39 +1980,15 @@ def _evaluate_onboarding_payload(
     doctor_clean_ok: bool,
     synthesize_consistent: bool,
 ) -> dict[str, Any]:
-    missing_or_capped_concurrency_keys: list[str] = []
-    for section_name, key in _ONBOARD_CONCURRENCY_KEYS:
-        section = config.get(section_name)
-        if not (isinstance(section, dict) and key in section and section[key] is None):
-            missing_or_capped_concurrency_keys.append(f"{section_name}.{key}")
-    all_6_concurrency_keys_unlimited = len(missing_or_capped_concurrency_keys) == 0
-
-    ghost_hands = config.get("ghost_hands")
-    ghost_hands_failed_keys: list[str] = []
-    if not isinstance(ghost_hands, dict):
-        ghost_hands_failed_keys = [f"ghost_hands.{k}" for k in _ONBOARD_GHOST_HANDS_KEYS]
-    else:
-        for key in _ONBOARD_GHOST_HANDS_KEYS:
-            if ghost_hands.get(key) is not True:
-                ghost_hands_failed_keys.append(f"ghost_hands.{key}")
-    ghost_hands_default_on = len(ghost_hands_failed_keys) == 0
-
-    gitignore_lines = {line.strip() for line in gitignore_text.splitlines()}
-    missing_gitignore_entries = [
-        entry for entry in _ONBOARD_GITIGNORE_ENTRIES if entry not in gitignore_lines
-    ]
-    gitignore_hard_privacy_ok = len(missing_gitignore_entries) == 0
-
-    return {
-        "all_6_concurrency_keys_unlimited": all_6_concurrency_keys_unlimited,
-        "missing_or_capped_concurrency_keys": missing_or_capped_concurrency_keys,
-        "ghost_hands_default_on": ghost_hands_default_on,
-        "ghost_hands_failed_keys": ghost_hands_failed_keys,
-        "gitignore_hard_privacy_ok": gitignore_hard_privacy_ok,
-        "missing_gitignore_entries": missing_gitignore_entries,
-        "doctor_clean_ok": bool(doctor_clean_ok),
-        "synthesize_consistent": bool(synthesize_consistent),
-    }
+    return evaluate_onboarding_payload(
+        config=config,
+        gitignore_text=gitignore_text,
+        doctor_clean_ok=doctor_clean_ok,
+        synthesize_consistent=synthesize_consistent,
+        concurrency_keys=_ONBOARD_CONCURRENCY_KEYS,
+        ghost_hands_keys=_ONBOARD_GHOST_HANDS_KEYS,
+        gitignore_entries=_ONBOARD_GITIGNORE_ENTRIES,
+    )
 
 
 def _run_onboarding_probe_subprocess(
@@ -2717,14 +2579,7 @@ def run_self_host_dogfood_cycle(
         "RSI Empirical Fail-Closed Checks",
         lambda: _run_stage_rsi_empirical_checks(repo_path, ops_path, live_mode),
     )
-    validate_stage_honesty(rsi_empirical_stage)
-    rsi_empirical_summary = {
-        "status": rsi_empirical_stage.status,
-        "unit_verified": rsi_empirical_stage.unit_verified,
-        "live_verified": rsi_empirical_stage.live_verified,
-        "evidence_class": rsi_empirical_stage.evidence_class,
-        "metrics": rsi_empirical_stage.metrics,
-    }
+    rsi_empirical_summary = summarize_stage_receipt(rsi_empirical_stage)
 
     downstream_onboarding_stage = _run_stage_safely(
         "downstream_onboarding_checks",
@@ -2735,14 +2590,7 @@ def run_self_host_dogfood_cycle(
             repo_root=repo_path,
         ),
     )
-    validate_stage_honesty(downstream_onboarding_stage)
-    downstream_onboarding_summary = {
-        "status": downstream_onboarding_stage.status,
-        "unit_verified": downstream_onboarding_stage.unit_verified,
-        "live_verified": downstream_onboarding_stage.live_verified,
-        "evidence_class": downstream_onboarding_stage.evidence_class,
-        "metrics": downstream_onboarding_stage.metrics,
-    }
+    downstream_onboarding_summary = summarize_stage_receipt(downstream_onboarding_stage)
 
     downstream_mission_stage = _run_stage_safely(
         "downstream_repo_mission_dogfood",
@@ -2754,74 +2602,17 @@ def run_self_host_dogfood_cycle(
             repo_root=repo_path,
         ),
     )
-    validate_stage_honesty(downstream_mission_stage)
-    downstream_mission_summary = {
-        "status": downstream_mission_stage.status,
-        "unit_verified": downstream_mission_stage.unit_verified,
-        "live_verified": downstream_mission_stage.live_verified,
-        "evidence_class": downstream_mission_stage.evidence_class,
-        "metrics": downstream_mission_stage.metrics,
-    }
+    downstream_mission_summary = summarize_stage_receipt(downstream_mission_stage)
 
-    statuses = {s.status for s in stages}
-    if "error" in statuses:
-        overall_status = "error"
-    elif "degraded" in statuses:
-        overall_status = "degraded"
-    else:
-        overall_status = "ok"
-
-    unit_verified = all(s.unit_verified for s in stages)
-    live_verified = bool(live_mode and all(s.live_verified for s in stages))
-
-    measured_benefit = {
-        "stages_ok": sum(1 for s in stages if s.status == "ok"),
-        "stages_total": len(stages),
-        "by_stage": {s.engine_id: s.measured_benefit for s in stages},
-        "rsi_empirical_checks": rsi_empirical_summary,
-        "downstream_onboarding_checks": downstream_onboarding_summary,
-        "downstream_repo_mission_dogfood": downstream_mission_summary,
-    }
-    modeled_benefit = {
-        "is_modeled": True,
-        "note": "Modeled estimates are explicitly separated from measured runtime receipts.",
-        "estimated_tokens_saved_total": sum(
-            int(s.modeled_benefit.get("estimated_tokens_saved", 0)) for s in stages
-        ),
-        "by_stage": {s.engine_id: s.modeled_benefit for s in stages},
-    }
-    honesty_ladder = {
-        "intended": True,
-        "implemented": True,
-        "unit_verified": unit_verified,
-        "live_verified": live_verified,
-        "synthetic_smoke_ok": all(s.synthetic_smoke_ok for s in stages),
-        "evidence_classes": {s.engine_id: s.evidence_class for s in stages},
-        "rsi_empirical_checks": rsi_empirical_summary,
-        "downstream_onboarding_checks": downstream_onboarding_summary,
-        "downstream_repo_mission_dogfood": downstream_mission_summary,
-        "merged": False,
-        "notes": (
-            "Synthetic, mock, and degraded stages never report live_verified=True. "
-            "Ghost Hands built-in drivers execute in isolated control-plane simulated mode "
-            "(no physical OS input). Shadow evolution promotes/rejects strictly by "
-            "deterministic held-out rubric."
-        ),
-    }
-
-    return DogfoodCycleReport(
-        schema_version=SCHEMA_VERSION,
-        ts_utc=utc_now_iso(),
-        repo_root=str(repo_path),
-        ops_dir=str(ops_path),
-        live_mode=bool(live_mode),
-        overall_status=overall_status,
-        unit_verified=unit_verified,
-        live_verified=live_verified,
-        measured_benefit=measured_benefit,
-        modeled_benefit=modeled_benefit,
+    return build_dogfood_cycle_report(
+        repo_root=repo_path,
+        ops_dir=ops_path,
+        live_mode=live_mode,
         stages=stages,
-        honesty_ladder=honesty_ladder,
+        rsi_empirical_summary=rsi_empirical_summary,
+        downstream_onboarding_summary=downstream_onboarding_summary,
+        downstream_mission_summary=downstream_mission_summary,
+        ts_utc=utc_now_iso(),
     )
 
 

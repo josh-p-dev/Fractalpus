@@ -77,6 +77,16 @@ class HandoffFidelityReceipt:
     schema_version: str = SCHEMA_VERSION
     outgoing_source: str = "<dict>"
     incoming_source: str = "<dict>"
+    dropped_leases: list[str] = field(default_factory=list)
+    handoff_fidelity_score: float = 1.0
+
+    @property
+    def lost_prs(self) -> int:
+        return len(self.dropped_prs)
+
+    @property
+    def lost_leases(self) -> int:
+        return len(self.dropped_leases)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,6 +95,10 @@ class HandoffFidelityReceipt:
             "status": self.status,
             "dropped_epics": list(self.dropped_epics),
             "dropped_prs": list(self.dropped_prs),
+            "dropped_leases": list(self.dropped_leases),
+            "lost_prs": self.lost_prs,
+            "lost_leases": self.lost_leases,
+            "handoff_fidelity_score": self.handoff_fidelity_score,
             "stale_parent_cids": [dict(item) for item in self.stale_parent_cids],
             "missing_invariants": list(self.missing_invariants),
             "findings": [finding.to_dict() for finding in self.findings],
@@ -274,6 +288,27 @@ def _extract_invariants(state: Mapping[str, Any]) -> dict[str, str]:
     return invariants
 
 
+def _extract_active_leases(state: Mapping[str, Any]) -> set[str]:
+    """Extract active lease identifiers from handoff state."""
+    leases: set[str] = set()
+    for key in ("active_leases", "leases", "open_leases"):
+        raw = state.get(key)
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if isinstance(item, Mapping):
+                if not _is_item_open(item):
+                    continue
+                for id_key in ("lease_id", "id", "resource", "path", "name"):
+                    val = item.get(id_key)
+                    if isinstance(val, str) and val.strip():
+                        leases.add(val.strip())
+                        break
+            elif isinstance(item, str) and item.strip():
+                leases.add(item.strip())
+    return leases
+
+
 def _sort_key_issue(item: str) -> tuple[int, int, str]:
     match = _ISSUE_NUM_RE.match(item)
     if match:
@@ -442,7 +477,22 @@ def verify_handoff_fidelity(
                 )
             )
 
-    # 4. Lost Founder invariants
+    # 4. Dropped active leases
+    out_leases = _extract_active_leases(out_state)
+    in_leases = _extract_active_leases(in_state)
+    dropped_leases = sorted(out_leases - in_leases)
+    for lease in dropped_leases:
+        findings.append(
+            FidelityFinding(
+                category="dropped_lease",
+                severity="error",
+                item=lease,
+                message=f"Active lease {lease!r} present in outgoing handoff is missing in incoming arrival state.",
+                details={"lease": lease},
+            )
+        )
+
+    # 5. Lost Founder invariants
     out_invariants = _extract_invariants(out_state)
     in_invariants = _extract_invariants(in_state)
     missing_invariants = sorted(
@@ -459,12 +509,37 @@ def verify_handoff_fidelity(
             )
         )
 
+    total_tracked = (
+        len(out_epics)
+        + len(out_prs)
+        + len(out_children)
+        + len(out_leases)
+        + len(out_invariants)
+    )
+    total_lost = (
+        len(dropped_epics)
+        + len(dropped_prs)
+        + len(stale_parent_cids)
+        + len(dropped_leases)
+        + len(missing_invariants)
+    )
+    if total_tracked == 0:
+        handoff_fidelity_score = 1.0 if len(findings) == 0 else 0.0
+    else:
+        handoff_fidelity_score = max(
+            0.0,
+            round((total_tracked - min(total_tracked, total_lost)) / total_tracked, 6),
+        )
+    if findings and handoff_fidelity_score >= 1.0:
+        handoff_fidelity_score = 0.0
+
     passed = len(findings) == 0
     status: Literal["PASS", "DRIFT"] = "PASS" if passed else "DRIFT"
     if passed:
         summary = (
             "Lossless shift handoff fidelity verified: "
             f"{len(out_epics)} epic(s), {len(out_prs)} PR(s), "
+            f"{len(out_leases)} lease(s), "
             f"{len(out_children)} child binding(s), and {len(out_invariants)} invariant(s) preserved."
         )
     else:
@@ -473,6 +548,8 @@ def verify_handoff_fidelity(
             parts.append(f"{len(dropped_epics)} dropped epic(s)")
         if dropped_prs:
             parts.append(f"{len(dropped_prs)} dropped PR(s)")
+        if dropped_leases:
+            parts.append(f"{len(dropped_leases)} dropped lease(s)")
         if stale_parent_cids:
             parts.append(f"{len(stale_parent_cids)} stale/mismatched parent CID binding(s)")
         if missing_invariants:
@@ -484,6 +561,8 @@ def verify_handoff_fidelity(
         status=status,
         dropped_epics=dropped_epics,
         dropped_prs=dropped_prs,
+        dropped_leases=dropped_leases,
+        handoff_fidelity_score=handoff_fidelity_score,
         stale_parent_cids=stale_parent_cids,
         missing_invariants=missing_invariants,
         findings=findings,

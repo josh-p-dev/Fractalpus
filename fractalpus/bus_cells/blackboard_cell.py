@@ -466,6 +466,47 @@ def export_blind_excerpt_packet(
     return res
 
 
+def verify_durable_inbox_drain(
+    *,
+    envelope_count: int = 32,
+    reader_threads: int = 4,
+    batch_size: int | None = 4,
+    initial_cursor: int = 0,
+    inject_duplicate_enqueues: bool = True,
+    simulate_partial_ack_retry: bool = True,
+    ops_dir: pathlib.Path | str | None = None,
+) -> dict[str, Any]:
+    """Run durable-inbox drain verification and emit a DecisionEffect receipt."""
+    from .durable_inbox_drain_verifier import run_durable_inbox_drain_verifier
+
+    receipt = run_durable_inbox_drain_verifier(
+        envelope_count=envelope_count,
+        reader_threads=reader_threads,
+        batch_size=batch_size,
+        initial_cursor=initial_cursor,
+        inject_duplicate_enqueues=inject_duplicate_enqueues,
+        simulate_partial_ack_retry=simulate_partial_ack_retry,
+    )
+    _emit_cell_decision_effect(
+        action="verify_durable_inbox_drain",
+        consumer_id="org_bus.durable_inbox_drain_consumer",
+        activation_mechanism="scripts/org_bus.py:verify_durable_inbox_drain",
+        before=f"cursor:{receipt.initial_cursor}",
+        after=f"cursor:{receipt.final_cursor}",
+        receipt_id=receipt.sha384_digest,
+        effective=bool(receipt.passed),
+        ops_dir=ops_dir,
+        detail={
+            "enqueued_count": receipt.enqueued_count,
+            "drained_count": receipt.drained_count,
+            "dropped_count": receipt.dropped_count,
+            "double_consumed_count": receipt.double_consumed_count,
+            "error_codes": list(receipt.error_codes),
+        },
+    )
+    return receipt.to_dict()
+
+
 def register_subparser(sub: Any, org_bus_mod: Any) -> None:
     """Register board-post, board-read, board-clear, and blind-excerpt subparsers."""
     VALID_BLACKBOARD_KINDS = org_bus_mod.VALID_BLACKBOARD_KINDS

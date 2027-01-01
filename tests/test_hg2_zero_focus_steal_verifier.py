@@ -129,7 +129,7 @@ def test_synthetic_bypass_markers_detected_deterministically() -> None:
     assert receipt_a.verified is False
     assert receipt_a.synthetic_bypass_detected is True
     assert receipt_a.focus_regression_detected is False
-    assert {"wm_settext", "runtime.evaluate", "osc_bypass", "blender --background", "fluidsynth"} <= markers
+    assert {"wm_settext", "runtime.evaluate", "osc_bypass", "--background --python", "fluidsynth"} <= markers
     assert receipt_a.to_dict() == receipt_b.to_dict()
 
 

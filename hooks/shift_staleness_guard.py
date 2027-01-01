@@ -11,6 +11,7 @@ rotation threshold at turn start and before tools, alongside these signals:
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import importlib.util
 import json
 import os
@@ -1357,6 +1358,20 @@ def _is_allowed_command(command: str, *, caller_level: str = "L0") -> bool:
 _ZONE_RANK = {"unknown": -1, "green": 0, "yellow": 1, "red": 2}
 
 
+def _compute_thresholds_hash(thresholds: dict[str, Any]) -> str:
+    """Return a deterministic SHA-256 hex digest for effective ``shift_budgets`` thresholds."""
+    normalized: dict[str, Any] = {}
+    for key, val in thresholds.items():
+        if isinstance(val, bool):
+            normalized[str(key)] = val
+        elif isinstance(val, (int, float)):
+            normalized[str(key)] = float(val)
+        else:
+            normalized[str(key)] = val
+    canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _evaluate_shift(
     payload: dict[str, Any], now: float | None = None, *, turn_start: bool = False,
 ) -> tuple[str, list[str], str, bool]:
@@ -1427,23 +1442,38 @@ def _evaluate_shift(
         zone, reasons = evaluate_staleness(
             initial_num_steps=steps, transcript_stats=stats, thresholds=thresholds,
         )
-        comp = int(stats["compactions"])
+        persisted_compactions = _safe_nonneg_int(entry.get("compactions"))
+        comp = max(int(stats["compactions"]), persisted_compactions)
         limit = thresholds.get("pcp_rotation_compactions", 2.0)
         if tier in ("L0", "L1") and comp >= limit and zone != "red":
             zone = "red"
             reasons.insert(0, f"compactions={comp} >= {int(limit)}")
 
-        # The prefix fingerprint advances on append. Preserve high-water marks
-        # for the whole conversation, even when the transcript is omitted.
-        for field in ("level", "last_zone"):
-            previous = str(entry.get(field)).lower()
-            if _ZONE_RANK.get(previous, -1) > _ZONE_RANK.get(zone, -1):
-                zone = previous
-                reasons = entry.get("last_reasons") or [f"persisted_state={zone}"]
+        curr_hash = _compute_thresholds_hash(thresholds)
+        prev_hash = entry.get("shift_budgets_hash")
+        config_changed = prev_hash != curr_hash
+        has_raw_telemetry = (
+            bool(stats.get("has_transcript"))
+            or steps > 0
+            or persisted_compactions > 0
+        )
+
+        # When thresholds are unchanged, preserve high-water marks for the whole
+        # conversation, even when the transcript is omitted. When thresholds change
+        # (or on legacy entries missing shift_budgets_hash), recompute bidirectionally
+        # from raw monotonic counters; only preserve restrictive persisted state if
+        # there is no raw telemetry at all.
+        if (not config_changed) or (not has_raw_telemetry and has_restrictive_persisted):
+            for field in ("level", "last_zone"):
+                previous = str(entry.get(field)).lower()
+                if _ZONE_RANK.get(previous, -1) > _ZONE_RANK.get(zone, -1):
+                    zone = previous
+                    reasons = entry.get("last_reasons") or [f"persisted_state={zone}"]
 
         # Emit RED always, and re-emit YELLOW on every turn start once crossed until rotation.
         emit = (zone == "red") or (turn_start and zone == "yellow")
         entry["level"] = zone
+        entry["shift_budgets_hash"] = curr_hash
         _update_entry_telemetry(entry, eff_steps=steps, tstats=stats, zone=zone, reasons=reasons)
         state[cid_key] = entry
         _atomic_write(sf, state)

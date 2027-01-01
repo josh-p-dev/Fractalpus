@@ -344,6 +344,307 @@ priv fn encode_decay_receipt(r: DecayReceipt) -> str {
     w.finish()
 }
 
+priv fn is_json_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_json_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_json_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 70u8)
+        || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn skip_json_ws(bytes: [u8], pos_in: u64, n: u64) -> u64 {
+    let p = pos_in
+    while p < n && is_json_ws(bytes[p]) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn scan_json_string(bytes: [u8], pos_in: u64, n: u64) -> Option<u64> {
+    if pos_in >= n || bytes[pos_in] != 34u8 {
+        return .None
+    }
+    let p = pos_in + 1u64
+    while p < n {
+        let b = bytes[p]
+        if b == 34u8 {
+            return .Some(p + 1u64)
+        }
+        if b < 32u8 {
+            return .None
+        }
+        if b == 92u8 {
+            p += 1u64
+            if p >= n {
+                return .None
+            }
+            let esc = bytes[p]
+            if esc == 34u8
+                || esc == 92u8
+                || esc == 47u8
+                || esc == 98u8
+                || esc == 102u8
+                || esc == 110u8
+                || esc == 114u8
+                || esc == 116u8
+            {
+                p += 1u64
+            } else if esc == 117u8 {
+                if p + 4u64 >= n {
+                    return .None
+                }
+                if !is_json_hex(bytes[p + 1u64])
+                    || !is_json_hex(bytes[p + 2u64])
+                    || !is_json_hex(bytes[p + 3u64])
+                    || !is_json_hex(bytes[p + 4u64])
+                {
+                    return .None
+                }
+                p += 5u64
+            } else {
+                return .None
+            }
+        } else {
+            p += 1u64
+        }
+    }
+    .None
+}
+
+priv fn scan_json_number(bytes: [u8], pos_in: u64, n: u64) -> Option<u64> {
+    let p = pos_in
+    if p >= n {
+        return .None
+    }
+    if bytes[p] == 45u8 {
+        p += 1u64
+        if p >= n {
+            return .None
+        }
+    }
+    let d = bytes[p]
+    if d == 48u8 {
+        p += 1u64
+    } else if d >= 49u8 && d <= 57u8 {
+        p += 1u64
+        while p < n && is_json_digit(bytes[p]) {
+            p += 1u64
+        }
+    } else {
+        return .None
+    }
+    if p < n && bytes[p] == 46u8 {
+        p += 1u64
+        if p >= n || !is_json_digit(bytes[p]) {
+            return .None
+        }
+        while p < n && is_json_digit(bytes[p]) {
+            p += 1u64
+        }
+    }
+    if p < n && (bytes[p] == 101u8 || bytes[p] == 69u8) {
+        p += 1u64
+        if p < n && (bytes[p] == 43u8 || bytes[p] == 45u8) {
+            p += 1u64
+        }
+        if p >= n || !is_json_digit(bytes[p]) {
+            return .None
+        }
+        while p < n && is_json_digit(bytes[p]) {
+            p += 1u64
+        }
+    }
+    .Some(p)
+}
+
+priv fn scan_json_literal(bytes: [u8], pos_in: u64, n: u64, lit: str) -> Option<u64> {
+    let lb = std.bytes.of_str(lit)
+    let lv = lb.view_of()
+    let ln = lv.len()
+    if pos_in + ln > n {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < ln {
+        if bytes[pos_in + i] != lv[i] {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(pos_in + ln)
+}
+
+// Strict iterative RFC-8259 validator requiring a top-level JSON object
+// with zero trailing non-whitespace bytes. Handles arbitrary nesting depth
+// without recursion or invented caps.
+pub fn validate_json_object(payload: str) -> bool {
+    let bytes = std.bytes.of_str(payload)
+    let bv = bytes.view_of()
+    let n = bv.len()
+    let p = skip_json_ws(bv, 0u64, n)
+    if p >= n || bv[p] != 123u8 {
+        return false
+    }
+    // Stack of open containers: 1u8 = object expecting key or '}',
+    // 2u8 = object expecting ':' after key,
+    // 3u8 = object expecting value,
+    // 4u8 = object expecting ',' or '}',
+    // 5u8 = array expecting value or ']',
+    // 6u8 = array expecting ',' or ']'.
+    let stack: Vec<u8> = [1u8]
+    p += 1u64
+    while stack.len() > 0u64 {
+        p = skip_json_ws(bv, p, n)
+        if p >= n {
+            return false
+        }
+        let top_idx = stack.len() - 1u64
+        let state = stack[top_idx]
+        let b = bv[p]
+
+        if state == 1u8 {
+            if b == 125u8 {
+                try {
+                    let _ = stack.pop()?
+                } catch {
+                    std.NotFound { .. } => return false,
+                }
+                p += 1u64
+            } else if b == 34u8 {
+                match scan_json_string(bv, p, n) {
+                    .Some(np) => {
+                        p = np
+                        stack[top_idx] = 2u8
+                    }
+                    .None => return false,
+                }
+            } else {
+                return false
+            }
+        } else if state == 2u8 {
+            if b != 58u8 {
+                return false
+            }
+            p += 1u64
+            stack[top_idx] = 3u8
+        } else if state == 3u8 || state == 5u8 {
+            if state == 5u8 && b == 93u8 {
+                try {
+                    let _ = stack.pop()?
+                } catch {
+                    std.NotFound { .. } => return false,
+                }
+                p += 1u64
+            } else {
+                let next_state = if state == 3u8 { 4u8 } else { 6u8 }
+                if b == 123u8 {
+                    stack[top_idx] = next_state
+                    stack.push(1u8)
+                    p += 1u64
+                } else if b == 91u8 {
+                    stack[top_idx] = next_state
+                    stack.push(5u8)
+                    p += 1u64
+                } else if b == 34u8 {
+                    match scan_json_string(bv, p, n) {
+                        .Some(np) => {
+                            p = np
+                            stack[top_idx] = next_state
+                        }
+                        .None => return false,
+                    }
+                } else if b == 116u8 {
+                    match scan_json_literal(bv, p, n, "true") {
+                        .Some(np) => {
+                            p = np
+                            stack[top_idx] = next_state
+                        }
+                        .None => return false,
+                    }
+                } else if b == 102u8 {
+                    match scan_json_literal(bv, p, n, "false") {
+                        .Some(np) => {
+                            p = np
+                            stack[top_idx] = next_state
+                        }
+                        .None => return false,
+                    }
+                } else if b == 110u8 {
+                    match scan_json_literal(bv, p, n, "null") {
+                        .Some(np) => {
+                            p = np
+                            stack[top_idx] = next_state
+                        }
+                        .None => return false,
+                    }
+                } else if b == 45u8 || is_json_digit(b) {
+                    match scan_json_number(bv, p, n) {
+                        .Some(np) => {
+                            p = np
+                            stack[top_idx] = next_state
+                        }
+                        .None => return false,
+                    }
+                } else {
+                    return false
+                }
+            }
+        } else if state == 4u8 {
+            if b == 125u8 {
+                try {
+                    let _ = stack.pop()?
+                } catch {
+                    std.NotFound { .. } => return false,
+                }
+                p += 1u64
+            } else if b == 44u8 {
+                p += 1u64
+                p = skip_json_ws(bv, p, n)
+                if p >= n || bv[p] != 34u8 {
+                    return false
+                }
+                match scan_json_string(bv, p, n) {
+                    .Some(np) => {
+                        p = np
+                        stack[top_idx] = 2u8
+                    }
+                    .None => return false,
+                }
+            } else {
+                return false
+            }
+        } else if state == 6u8 {
+            if b == 93u8 {
+                try {
+                    let _ = stack.pop()?
+                } catch {
+                    std.NotFound { .. } => return false,
+                }
+                p += 1u64
+            } else if b == 44u8 {
+                p += 1u64
+                p = skip_json_ws(bv, p, n)
+                if p >= n || bv[p] == 93u8 {
+                    return false
+                }
+                stack[top_idx] = 5u8
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    p = skip_json_ws(bv, p, n)
+    p == n
+}
+
 priv fn cursor_f64_or(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
     let res: Option<f64> = try c.f64_or(key, fallback)
     res ?? fallback
@@ -365,6 +666,10 @@ priv fn cursor_str_or(c: std.json.Cursor, key: str, fallback: str) -> str {
 }
 
 priv fn handle_score_signals_json(payload: str) -> u8 needs { std.sys.Stdio } {
+    if !validate_json_object(payload) {
+        write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"invalid_json\"}")
+        return 1u8
+    }
     let bytes = std.bytes.of_str(payload)
     let root = std.json.Cursor.new(bytes.view_of())
     let kind_opt: Option<std.json.Kind> = try root.kind()
@@ -386,20 +691,39 @@ priv fn handle_score_signals_json(payload: str) -> u8 needs { std.sys.Stdio } {
     let sig_field: Option<Option<std.json.Cursor>> = try root.opt_field("signals")
     match sig_field {
         .Some(.Some(arr_init)) => {
-            let arr = arr_init
-            let elem_opt: Option<Option<std.json.Cursor>> = try arr.next_elem()
-            while elem_opt is .Some(.Some(item)) {
-                signals.push(SignalInput {
-                    pheromone_id: cursor_str_or(item, "pheromone_id", ""),
-                    kind: cursor_str_or(item, "kind", ""),
-                    scope: cursor_str_or(item, "scope", ""),
-                    created_at: cursor_f64_or(item, "created_at", 0.0),
-                    ttl_seconds: cursor_f64_or(item, "ttl_seconds", 0.0),
-                    strength: cursor_f64_or(item, "strength", 0.0),
-                    access_count: cursor_u64_or(item, "access_count", 0u64),
-                    superseded: cursor_bool_or(item, "superseded", false),
-                })
-                elem_opt = try arr.next_elem()
+            let arr_kind: Option<std.json.Kind> = try arr_init.kind()
+            match arr_kind {
+                .Some(std.json.Kind.Array) => {
+                    let arr = arr_init
+                    let elem_opt: Option<Option<std.json.Cursor>> = try arr.next_elem()
+                    while elem_opt is .Some(.Some(item)) {
+                        let item_kind: Option<std.json.Kind> = try item.kind()
+                        match item_kind {
+                            .Some(std.json.Kind.Object) => {
+                                signals.push(SignalInput {
+                                    pheromone_id: cursor_str_or(item, "pheromone_id", ""),
+                                    kind: cursor_str_or(item, "kind", ""),
+                                    scope: cursor_str_or(item, "scope", ""),
+                                    created_at: cursor_f64_or(item, "created_at", 0.0),
+                                    ttl_seconds: cursor_f64_or(item, "ttl_seconds", 0.0),
+                                    strength: cursor_f64_or(item, "strength", 0.0),
+                                    access_count: cursor_u64_or(item, "access_count", 0u64),
+                                    superseded: cursor_bool_or(item, "superseded", false),
+                                })
+                            }
+                            _ => {
+                                write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"invalid_json\"}")
+                                return 1u8
+                            }
+                        }
+                        elem_opt = try arr.next_elem()
+                    }
+                }
+                .Some(std.json.Kind.Null) => {}
+                _ => {
+                    write_stdout_line("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"invalid_json\"}")
+                    return 1u8
+                }
             }
         }
         _ => {}

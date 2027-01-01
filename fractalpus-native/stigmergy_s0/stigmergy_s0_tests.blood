@@ -460,3 +460,55 @@ test "cli_fail_closed_and_negative_ttl" {
         assert(std.text.contains(o_neg_ttl, "\"reason\":\"expired\""))
     }
 }
+
+pub fn test_validate_json_object_escaped_nested_and_whitespace() -> u8 {
+    assert(validate_json_object("{}"))
+    assert(validate_json_object("  { \t\r\n \"k\" : \"v\\\"\\\\\\u0041\\n\\t\" \n }  "))
+    assert(validate_json_object("{\"a\":{\"b\":[1,-2.5,0,1e10,1.5E-3,true,false,null,{}]},\"dup\":1,\"dup\":2}"))
+    assert(!validate_json_object(""))
+    assert(!validate_json_object("[]"))
+    assert(!validate_json_object("123"))
+    assert(!validate_json_object("{\"unterminated\":\"abc"))
+    assert(!validate_json_object("{\"trail_bs\":\"abc\\"))
+    assert(!validate_json_object("{\"bad_esc\":\"\\q\"}"))
+    assert(!validate_json_object("{\"bad_uni\":\"\\u12\"}"))
+    assert(!validate_json_object("{\"bad_uni_hex\":\"\\u123g\"}"))
+    assert(!validate_json_object("{\"a\":1,}"))
+    assert(!validate_json_object("{\"a\":[1,]}"))
+    assert(!validate_json_object("{\"a\":1} trailing"))
+    assert(!validate_json_object("{\"a\":01}"))
+    assert(!validate_json_object("{\"a\":1.}"))
+    assert(!validate_json_object("{\"a\":1e+}"))
+    assert(!validate_json_object("{\"a\":tru}"))
+    assert(!validate_json_object("{\"a\":{\"nested\":1}"))
+    0u8
+}
+
+pub fn test_cli_json_cursor_hardening_fail_closed() -> u8 {
+    let (c_trunc, o_trunc) = test_cli_capture(["score-signals", "{\"now\":100"])
+    assert(c_trunc == 1u8)
+    assert(std.text.contains(o_trunc, "\"error\":\"invalid_json\""))
+
+    let (c_trail, o_trail) = test_cli_capture(["score-signals", "{\"now\":100} garbage"])
+    assert(c_trail == 1u8)
+    assert(std.text.contains(o_trail, "\"error\":\"invalid_json\""))
+
+    let (c_bad_esc, o_bad_esc) = test_cli_capture(["score-signals", "{\"prefix\":\"a\\x\"}"])
+    assert(c_bad_esc == 1u8)
+    assert(std.text.contains(o_bad_esc, "\"error\":\"invalid_json\""))
+
+    let (c_bad_sig_type, o_bad_sig_type) = test_cli_capture(["score-signals", "{\"signals\":\"oops\"}"])
+    assert(c_bad_sig_type == 1u8)
+    assert(std.text.contains(o_bad_sig_type, "\"error\":\"invalid_json\""))
+
+    let (c_bad_elem, o_bad_elem) = test_cli_capture(["score-signals", "{\"signals\":[42]}"])
+    assert(c_bad_elem == 1u8)
+    assert(std.text.contains(o_bad_elem, "\"error\":\"invalid_json\""))
+
+    let esc_payload = " \n { \"now\" : 100 , \"min_strength\" : 0.1 , \"decay_lambda\" : 0 , \"reinforce_alpha\" : 0 , \"prefix\" : \"src/a\" , \"extra\" : { \"nested\" : [ 1 , true , null , \"\\u0041\" ] } , \"signals\" : [ { \"pheromone_id\" : \"p\\\"1\" , \"kind\" : \"attract\" , \"scope\" : \"src/a\" , \"created_at\" : 100 , \"ttl_seconds\" : 60 , \"strength\" : 0.8 , \"access_count\" : 0 , \"superseded\" : false } ] } "
+    let (c_ok, o_ok) = test_cli_capture(["score-signals", esc_payload])
+    assert(c_ok == 0u8)
+    assert(std.text.contains(o_ok, "\"ok\":true"))
+    assert(std.text.contains(o_ok, "\"verdict\":\"attract\""))
+    0u8
+}

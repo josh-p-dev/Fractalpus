@@ -377,6 +377,8 @@ def guarded_reply_discussion(
                 body=marked_body,
                 repo=repo,
             )
+        if isinstance(result.get("response"), Mapping) and result["response"].get("ok") is False:
+            result["ok"] = False
         return result
 
     if post_fn is not None:
@@ -396,6 +398,8 @@ def guarded_reply_discussion(
             repo_slug=repo,
             dry_run=False,
         )
+    if isinstance(result.get("response"), Mapping) and result["response"].get("ok") is False:
+        result["ok"] = False
     return result
 
 

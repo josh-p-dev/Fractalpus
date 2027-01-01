@@ -62,6 +62,8 @@ pub struct ClusterResponse {
     pub total_input: u64 = 0
     pub noise_filtered: u64 = 0
     pub cluster_count: u64 = 0
+    pub total_unique_ids: u64 = 0
+    pub collapsed_duplicate_count: u64 = 0
     pub clusters: Vec<ScarCluster>
 }
 
@@ -120,17 +122,6 @@ priv fn ascii_lower(s: str) -> str {
     out.to_str() catch {
         std.Malformed { .. } => s.clone()
     }
-}
-
-priv fn fnv1a_64(s: str) -> u64 {
-    let h: u64 = 14695981039346656037u64
-    let prime: u64 = 1099511628211u64
-    let i: u64 = 0
-    while (i < s.len()) {
-        h = (h ^ s.byte(i).to_u64()).wrapping_mul(prime)
-        i += 1
-    }
-    h
 }
 
 pub fn is_prose_noise(text: str) -> bool {
@@ -221,6 +212,7 @@ pub fn normalize_error_signature(raw: str) -> str {
 pub fn cluster_scars(items: Vec<ScarInput>) -> ClusterResponse {
     let total: u64 = items.len()
     let noise_filtered: u64 = 0
+    let raw_id_count: u64 = 0
     let clusters: Vec<ScarCluster> = []
 
     let i: u64 = 0
@@ -242,13 +234,17 @@ pub fn cluster_scars(items: Vec<ScarInput>) -> ClusterResponse {
             i += 1
             continue
         }
-        let cid = "sc-${fnv1a_64(sig)}"
+        let cid = cluster_id_for_signature(sig)
+        let has_id = !item.id.trim().is_empty()
+        if (has_id) {
+            raw_id_count += 1
+        }
         let found = false
         let k: u64 = 0
         while (k < clusters.len()) {
             if (clusters[k].signature == sig) {
                 clusters[k].count += 1
-                if (!item.id.trim().is_empty()) {
+                if (has_id) {
                     clusters[k].ids.push(item.id.clone())
                 }
                 found = true
@@ -258,7 +254,7 @@ pub fn cluster_scars(items: Vec<ScarInput>) -> ClusterResponse {
         }
         if (!found) {
             let ids: Vec<str> = []
-            if (!item.id.trim().is_empty()) {
+            if (has_id) {
                 ids.push(item.id.clone())
             }
             clusters.push(ScarCluster {
@@ -272,13 +268,25 @@ pub fn cluster_scars(items: Vec<ScarInput>) -> ClusterResponse {
         i += 1
     }
 
+    let c_idx: u64 = 0
+    while (c_idx < clusters.len()) {
+        clusters[c_idx].ids = collapse_duplicate_ids(clusters[c_idx].ids)
+        c_idx += 1
+    }
+
+    let sorted = sort_clusters_deterministic(clusters)
+    let total_unique_ids = total_unique_cluster_ids(sorted)
+    let collapsed_duplicate_count = count_collapsed_duplicates(raw_id_count, total_unique_ids)
+
     ClusterResponse {
         ok: true
         backend: "native_blood_s0"
         total_input: total
         noise_filtered: noise_filtered
-        cluster_count: clusters.len()
-        clusters: clusters
+        cluster_count: sorted.len()
+        total_unique_ids: total_unique_ids
+        collapsed_duplicate_count: collapsed_duplicate_count
+        clusters: sorted
     }
 }
 
@@ -343,7 +351,7 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
                 ok: true
                 backend: "native_blood_s0"
                 signature: sig.clone()
-                cluster_id: "sc-${fnv1a_64(sig)}"
+                cluster_id: cluster_id_for_signature(sig)
             })
             std.sys.Stdio.write_out(out)?
             std.sys.Stdio.write_out("\n")?

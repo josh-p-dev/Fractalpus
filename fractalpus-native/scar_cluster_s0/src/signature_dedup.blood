@@ -1,0 +1,178 @@
+namespace scar_cluster_s0
+
+pub fn sig_fnv1a_64(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    let i: u64 = 0u64
+    while (i < s.len()) {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(prime)
+        i += 1u64
+    }
+    h
+}
+
+pub fn cluster_id_for_signature(sig: str) -> str {
+    "sc-${sig_fnv1a_64(sig)}"
+}
+
+pub fn collapse_duplicate_ids(ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while (i < ids.len()) {
+        let trimmed = ids[i].trim()
+        if (trimmed.is_empty()) {
+            i += 1u64
+            continue
+        }
+        let seen = false
+        let k: u64 = 0u64
+        while (k < out.len()) {
+            if (out[k] == trimmed) {
+                seen = true
+                break
+            }
+            k += 1u64
+        }
+        if (!seen) {
+            out.push(trimmed.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn count_collapsed_duplicates(raw_count: u64, unique_count: u64) -> u64 {
+    if (raw_count > unique_count) {
+        raw_count - unique_count
+    } else {
+        0u64
+    }
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let min_len = if (a.len() < b.len()) { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while (i < min_len) {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if (ab < bb) {
+            return true
+        }
+        if (ab > bb) {
+            return false
+        }
+        i += 1u64
+    }
+    a.len() < b.len()
+}
+
+priv fn cluster_precedes(a: ScarCluster, b: ScarCluster) -> bool {
+    if (a.count > b.count) {
+        return true
+    }
+    if (a.count < b.count) {
+        return false
+    }
+    if (a.signature != b.signature) {
+        return str_less(a.signature, b.signature)
+    }
+    str_less(a.cluster_id, b.cluster_id)
+}
+
+pub fn sort_clusters_deterministic(clusters: Vec<ScarCluster>) -> Vec<ScarCluster> {
+    let out: Vec<ScarCluster> = []
+    let i: u64 = 0u64
+    while (i < clusters.len()) {
+        out.push(clusters[i].clone())
+        i += 1u64
+    }
+
+    let n = out.len()
+    let a: u64 = 0u64
+    while (a < n) {
+        let best = a
+        let b = a + 1u64
+        while (b < n) {
+            if (cluster_precedes(out[b], out[best])) {
+                best = b
+            }
+            b += 1u64
+        }
+        if (best != a) {
+            let tmp = out[a].clone()
+            let best_val = out[best].clone()
+            out[a] = best_val
+            out[best] = tmp
+        }
+        a += 1u64
+    }
+    out
+}
+
+pub fn total_unique_cluster_ids(clusters: Vec<ScarCluster>) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while (i < clusters.len()) {
+        total += clusters[i].ids.len()
+        i += 1u64
+    }
+    total
+}
+
+pub fn test_signature_dedup_self() -> u8 {
+    let h1 = sig_fnv1a_64("timeout error")
+    let h2 = sig_fnv1a_64("timeout error")
+    assert(h1 == h2)
+    assert(h1 != sig_fnv1a_64("permission error"))
+
+    let cid = cluster_id_for_signature("timeout error")
+    assert(cid == "sc-${h1}")
+
+    let raw_ids: Vec<str> = [" a ", "", "b", "a", "   ", "c", "b"]
+    let unique_ids = collapse_duplicate_ids(raw_ids)
+    assert(unique_ids.len() == 3u64)
+    assert(unique_ids[0] == "a")
+    assert(unique_ids[1] == "b")
+    assert(unique_ids[2] == "c")
+
+    assert(count_collapsed_duplicates(7u64, 3u64) == 4u64)
+    assert(count_collapsed_duplicates(2u64, 5u64) == 0u64)
+
+    let c1 = ScarCluster {
+        cluster_id: "sc-2"
+        signature: "zeta"
+        count: 2u64
+        representative: "zeta"
+        ids: ["id1", "id2"]
+    }
+    let c2 = ScarCluster {
+        cluster_id: "sc-3"
+        signature: "alpha"
+        count: 2u64
+        representative: "alpha"
+        ids: ["id3"]
+    }
+    let c3 = ScarCluster {
+        cluster_id: "sc-1"
+        signature: "gamma"
+        count: 5u64
+        representative: "gamma"
+        ids: ["id4", "id5", "id6"]
+    }
+    let c4 = ScarCluster {
+        cluster_id: "sc-1"
+        signature: "alpha"
+        count: 2u64
+        representative: "alpha"
+        ids: []
+    }
+    let sorted = sort_clusters_deterministic([c1, c2, c3, c4])
+    assert(sorted.len() == 4u64)
+    assert(sorted[0].signature == "gamma")
+    assert(sorted[1].cluster_id == "sc-1")
+    assert(sorted[2].cluster_id == "sc-3")
+    assert(sorted[3].signature == "zeta")
+
+    assert(total_unique_cluster_ids(sorted) == 6u64)
+    0u8
+}

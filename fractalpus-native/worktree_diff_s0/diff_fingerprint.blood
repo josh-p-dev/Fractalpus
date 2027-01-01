@@ -56,7 +56,7 @@ pub fn normalize_single_path(raw: str) -> str {
             p = ""
             break
         }
-        let tail = bs.view_of().slice(2u64, bs.len())
+        let tail = bs.view_of()[2u64..bs.len()]
         p = try {
             std.text.from_utf8_slice(tail)?
         } catch {
@@ -89,7 +89,7 @@ priv fn str_lt(a: str, b: str) -> bool {
     ab.len() < bb.len()
 }
 
-priv fn sort_str_vec(items: Vec<str>) -> Vec<str> {
+priv fn sort_str_vec(mut items: Vec<str>) -> Vec<str> {
     let n = items.len()
     let i: u64 = 0u64
     while i < n {
@@ -137,9 +137,8 @@ pub fn compute_fingerprint(normalized_sorted_paths: [str]) -> str {
 
 priv fn extract_str_array(val: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
-    let arr = val.as_array()
-    match arr {
-        Some(items) => {
+    match val {
+        std.json.Value.Array(items) => {
             for item in items {
                 match item.as_str() {
                     Some(s) => out.push(s),
@@ -147,7 +146,7 @@ priv fn extract_str_array(val: std.json.Value) -> Vec<str> {
                 }
             }
         },
-        None => {},
+        _ => {},
     }
     out
 }
@@ -174,9 +173,9 @@ priv fn malformed_fingerprint_receipt() -> DiffFingerprintReceipt {
 pub fn fingerprint_diff_json(raw: str) -> DiffFingerprintReceipt {
     try {
         let val = std.json.Value.parse(raw)?
-        let raw_paths: Vec<str> = match val.as_array() {
-            Some(_) => extract_str_array(val),
-            None => {
+        let raw_paths: Vec<str> = match val {
+            std.json.Value.Array(_) => extract_str_array(val),
+            _ => {
                 try {
                     extract_str_array(val.get("paths")?)
                 } catch {
@@ -241,8 +240,8 @@ pub fn detect_collision_json(raw: str) -> CollisionReceipt {
         }
 
         if has_lanes {
-            match lanes_val.as_array() {
-                Some(items) => {
+            match lanes_val {
+                std.json.Value.Array(items) => {
                     let idx: u64 = 0u64
                     for item in items {
                         let name = get_str_or_default(item, "lane", "")
@@ -259,7 +258,7 @@ pub fn detect_collision_json(raw: str) -> CollisionReceipt {
                         idx += 1u64
                     }
                 },
-                None => return malformed_collision_receipt(),
+                _ => return malformed_collision_receipt(),
             }
         } else {
             let a_paths = try {

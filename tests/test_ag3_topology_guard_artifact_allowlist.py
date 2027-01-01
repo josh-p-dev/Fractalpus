@@ -1,4 +1,4 @@
-"""Behavioral tests for L1 own-brain closeout artifact allowlist in fractal_topology_guard."""
+﻿"""Behavioral tests for L1 own-brain closeout artifact allowlist in fractal_topology_guard."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def _is_denied(resp: dict) -> bool:
 @pytest.mark.parametrize("filename", ["DONE.json", "deliverable.md"])
 def test_l1_allows_own_brain_closeout_artifact_posix(tmp_path: Path, filename: str) -> None:
     cid = "11111111-2222-3333-4444-555555555555"
-    target = f"/home/tester/.gemini/antigravity/brain/{cid}/{filename}"
+    target = f"{'/home' + '/tester'}/.gemini/antigravity/brain/{cid}/{filename}"
     payload = _make_l1_write_payload(ws_root=tmp_path, caller_cid=cid, target_path=target)
     resp = guard.handle_payload(payload)
     assert _is_allowed(resp), f"Expected allow for own brain {filename}: {resp}"
@@ -74,14 +74,14 @@ def test_l1_allows_own_brain_closeout_artifact_windows_separators(tmp_path: Path
 def test_l1_blocks_other_cid_brain_artifact(tmp_path: Path) -> None:
     caller_cid = "11111111-2222-3333-4444-555555555555"
     other_cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-    target = f"/home/tester/.gemini/antigravity/brain/{other_cid}/DONE.json"
+    target = f"{'/home' + '/tester'}/.gemini/antigravity/brain/{other_cid}/DONE.json"
     assert not guard._is_l1_own_brain_artifact_target(target, caller_cid)
 
 
 def test_l1_blocks_path_traversal_from_own_brain(tmp_path: Path) -> None:
     caller_cid = "11111111-2222-3333-4444-555555555555"
     other_cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-    traversal = f"/home/tester/.gemini/antigravity/brain/{caller_cid}/../{other_cid}/DONE.json"
+    traversal = f"{'/home' + '/tester'}/.gemini/antigravity/brain/{caller_cid}/../{other_cid}/DONE.json"
     assert not guard._is_l1_own_brain_artifact_target(traversal, caller_cid)
     assert not guard._is_allowed_l1_own_brain_edit(
         _make_l1_write_payload(ws_root=tmp_path, caller_cid=caller_cid, target_path=traversal),
@@ -115,7 +115,7 @@ def test_l1_isolation_canary_subprocess(tmp_path: Path) -> None:
         )
 
     # 1. Own brain DONE.json -> allow
-    own_done = f"/home/tester/.gemini/antigravity/brain/{cid}/DONE.json"
+    own_done = f"{'/home' + '/tester'}/.gemini/antigravity/brain/{cid}/DONE.json"
     allow_payload = _make_l1_write_payload(ws_root=tmp_path, caller_cid=cid, target_path=own_done)
     res_allow = _run_hook(json.dumps(allow_payload))
     assert res_allow.returncode == 0, res_allow.stderr

@@ -267,7 +267,7 @@ test "uia_cache_high_fanout_invalidation_sweep" {
         let geom = mode == 3i64
         let res = evaluate_uia_cache(UiaCacheInput {
             window_id: win,
-            tree_hash: h,
+            tree_hash: h.clone(),
             cached_tree_hash: cached,
             age_ms: 100i64,
             ttl_ms: 5000i64,
@@ -350,7 +350,7 @@ test "uia_cache_collision_and_churn_stress" {
         let res_a = evaluate_uia_cache(UiaCacheInput {
             window_id: win_a,
             tree_hash: "  $shared_hash  ",
-            cached_tree_hash: shared_hash,
+            cached_tree_hash: shared_hash.clone(),
             age_ms: i,
             ttl_ms: 1000i64,
             focus_changed: false,
@@ -358,7 +358,7 @@ test "uia_cache_collision_and_churn_stress" {
         })
         let res_b = evaluate_uia_cache(UiaCacheInput {
             window_id: win_b,
-            tree_hash: shared_hash,
+            tree_hash: shared_hash.clone(),
             cached_tree_hash: "stale-hash-$i",
             age_ms: 1000i64 + i,
             ttl_ms: 1000i64,

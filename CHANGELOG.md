@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.72] - 2027-01-01
+
+**Discussion `#9117` Cure (`GK #9122`), Mid-Upgrade Self-Heal & PQC Agility (`GH #9108`), Pure-Blood `policy_pack_s0` (`FX-1`), `GE`/`GL`/`GM` Completions & P0 Circular-Import Cure (`#9176`)** (**29/29 consecutive published green micro-releases!**) shipping **19 merged commits** since `v5.21.71`, completing **6 full Epics**: **`GK #9122` (3/3)**, **`GH #9108` (3/3)**, **`GA #9066` (3/3)**, **`GE #9084` (3/3)**, **`GL #9137` (3/3)**, **`GM #9135` (3/3)**, plus **`FX-1 #9132`**, **`FX-3 #9097`**, and **P0 fix `#9176`**!
+
+### Fixed — Discussion `#9117` Cure (`GK #9122` 3/3), `INVENTED_CAP` Eradication (`GL-1`) & P0 Circular Import (`#9176`)
+- **`GK-1` Friction/Tool/RSI Categorization & Rotation Journal Schema (`#9123`, `#9141`):** Cured `#9117` telemetry categorization and normalized the rotation journal schema.
+- **`GK-2` Honesty Ladder `ImportError`, SmartScript Version-Bloat GC & `DONE.json` Validator (`#9125`, `#9140`):** Fixed `honesty_ladder` `ImportError`, added `.ops/smartscripts` version-bloat GC, and enforced `DONE.json` board validation.
+- **`GK-3` `degraded_organs` Auto-Resolve, PATH-Shadow Warning & Spec-Fetch Retry (`#9126`, `#9136`):** Added live `degraded_organs` auto-resolver, PATH-shadow warning in doctor, and retry handling for `gh_issue_living_spec_fetch`.
+- **P0 Circular-Import Cure (`#9176`):** Broke the circular import in `wave_verifier_live_dispatch` introduced by `#9149`.
+- **`GL-1` Eradicate Production `INVENTED_CAP` Ceilings (`#9142`, `#9157`):** Removed production `INVENTED_CAP` ceilings and restored the `l2.md` parallelism invariant.
+
+### Added & Refactored — Self-Heal, PQC Agility, Pure-Blood `policy_pack_s0`, Memory & Lifecycle (`GH`, `GA`, `FX`, `GE`, `GL`, `GM`)
+- **`GH` Mid-Upgrade Self-Heal, PQC CNSA 2.0 Agility & Bus Fault-Injection (`#9111` `#9147`, `#9112` `#9133`, `#9114` `#9131`):** Mid-upgrade `degraded_organs.jsonl` self-heal verifier, PQC CNSA 2.0 algorithm-agility compliance matrix verifier, and deterministic bus fault-injection & route-recovery verifier (**Epic `GH #9108` 3/3**).
+- **`FX-1` & `FX-3` Pure-Blood `policy_pack_s0` & PQC Handoff Crucible (`#9059` `#9132`, `#9062` `#9097`):** Native Blood S0 `policy_pack_s0` crate and shift-handoff PQC integrity & pheromone replay crucible.
+- **`GA-3` Strangler-Fig Pure Helpers (`#9072`, `#9148`):** Extracted pure helpers from `openrouter_client` and `recorder` (**Epic `GA #9066` 3/3**).
+- **`GE` Context Budget Packer, Tombstone Reconciler & False-Positive Guard (`#9087` `#9150`, `#9090` `#9151`, `#9093` `#9152`):** Role-scoped selective context budget packer, supersession & tombstone reconciler, and degraded-organ false-positive guard (**Epic `GE #9084` 3/3**).
+- **`GL-2` & `GL-3` Upgrade Sentinel Lock & Lifecycle Audit (`#9144` `#9153`, `#9146` `#9156`):** Atomic upgrade-in-progress sentinel lock and call-site invocation edges, cached parallel scan, BOM-less `--json-out`, and `portfolio_rollup` wiring (**Epic `GL #9137` 3/3**).
+- **`GM` Worktree Sweeper, Strangler-Fig & Live Verifier Wiring (`#9139` `#9154`, `#9143` `#9155`, `#9145` `#9149`):** Lease-aware stale & locked worktree sweeper in Autopilot, decomposed `compat_shim` and `daemon_supervisor` helpers, and live dispatch & wiring for Wave 18-19 verifiers (**Epic `GM #9135` 3/3**).
+
 ## [5.21.71] - 2027-01-01
 
 **P0 Cross-OS Windows `hooks.json`, Shift-Staleness Watchdog, Pure-Blood `dag_topo_s0` & Wave-18/19/20 Release** (**28/28 consecutive published green micro-releases!**) shipping **19 merged commits** since `v5.21.70`, completing **P0 Founder Emergency `Epic GB #9078` (3/3)**, **Pure-Blood `dag_topo_s0` (`FT-1 #9063`)**, **`FW #9037` (3/3)**, **`FY #9052` (3/3)**, **`FZ #9065` (3/3)**, **`GD #9088` (3/3)**, **`GA-1/2`**, and **`FX-2 #9130`**!

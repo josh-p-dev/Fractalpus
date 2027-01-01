@@ -41,6 +41,11 @@ from fractalpus.autopilot.cross_os_proc import (
     utc_iso,
     verify_process_ownership,
 )
+from fractalpus.autopilot.heartbeat_quorum_guard import (
+    QuorumGuardDecision,
+    SupervisorHeartbeat,
+    evaluate_heartbeat_quorum,
+)
 from fractalpus.autopilot.multi_repo_fair_scheduler import MultiRepoFairScheduler
 from fractalpus.subprocess_utils import (
     windows_pythonw_executable,
@@ -1029,6 +1034,14 @@ class MultiRepoAutopilotHub:
         enable_rsi_flywheel: bool = True,
         enable_cross_repo_smartscript_sync: bool = True,
         headroom_broker: Any | None = None,
+        quorum_heartbeats_provider: (
+            Callable[[], Sequence[SupervisorHeartbeat | Mapping[str, Any]]] | None
+        ) = None,
+        quorum_size: int | None = None,
+        min_quorum_epoch: int = 0,
+        quorum_epoch: int = 1,
+        quorum_fencing_token: int = 1,
+        enforce_heartbeat_quorum: bool = False,
     ) -> None:
         self.paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
         self.poll_interval = max(0.05, _require_finite_float(poll_interval, "poll_interval"))
@@ -1072,6 +1085,61 @@ class MultiRepoAutopilotHub:
         self._supervisors: dict[str, Any] = {}
         self._hub_pid = os.getpid()
         self._started_utc = utc_iso()
+        self._quorum_heartbeats_provider = quorum_heartbeats_provider
+        self._quorum_size = quorum_size
+        self._min_quorum_epoch = min_quorum_epoch
+        self._quorum_epoch = quorum_epoch
+        self._quorum_fencing_token = quorum_fencing_token
+        self._enforce_heartbeat_quorum = bool(enforce_heartbeat_quorum)
+        self.last_quorum_decision: QuorumGuardDecision | None = None
+
+    def check_heartbeat_quorum(
+        self,
+        heartbeats: Sequence[SupervisorHeartbeat | Mapping[str, Any]] | None = None,
+        *,
+        now_utc: Any = None,
+    ) -> QuorumGuardDecision:
+        """Evaluate heartbeat quorum and split-brain safety for this hub instance."""
+        hub_id = f"hub-{self._hub_pid}"
+        resolved_heartbeats: Sequence[SupervisorHeartbeat | Mapping[str, Any]]
+        use_local_heartbeat = False
+        if heartbeats is not None:
+            resolved_heartbeats = heartbeats
+        elif self._quorum_heartbeats_provider is not None:
+            try:
+                resolved_heartbeats = self._quorum_heartbeats_provider()
+            except Exception as exc:  # noqa: BLE001 — fail closed on provider failure
+                LOGGER.warning("Heartbeat quorum provider failed for %s: %s", hub_id, exc)
+                decision = evaluate_heartbeat_quorum(
+                    [],
+                    now_utc=now_utc,
+                    min_epoch=self._min_quorum_epoch,
+                    quorum_size=self._quorum_size,
+                )
+                self.last_quorum_decision = decision
+                return decision
+        else:
+            use_local_heartbeat = True
+            resolved_heartbeats = (
+                SupervisorHeartbeat(
+                    supervisor_id=hub_id,
+                    epoch=self._quorum_epoch,
+                    fencing_token=self._quorum_fencing_token,
+                    observed_utc=utc_iso(),
+                    is_primary=True,
+                    role="primary",
+                ),
+            )
+
+        decision = evaluate_heartbeat_quorum(
+            resolved_heartbeats,
+            now_utc=now_utc,
+            min_epoch=self._min_quorum_epoch,
+            quorum_size=self._quorum_size,
+            candidate_primary_id=hub_id if use_local_heartbeat else None,
+        )
+        self.last_quorum_decision = decision
+        return decision
 
     def _acquire_lock(self) -> bool:
         self.paths["dir"].mkdir(parents=True, exist_ok=True)
@@ -1431,6 +1499,27 @@ class MultiRepoAutopilotHub:
         ticked_repo_dirs: list[Path] = []
         tick_fn = self._tick_fn or self._default_tick
         state_lock = threading.Lock()
+
+        quorum_decision = self.check_heartbeat_quorum()
+        if not quorum_decision.granted and (
+            self._quorum_heartbeats_provider is not None
+            or self._enforce_heartbeat_quorum
+        ):
+            LOGGER.warning(
+                "Hub heartbeat quorum blocked (reason=%s, split_brain=%s)",
+                quorum_decision.reason,
+                quorum_decision.split_brain_detected,
+            )
+            return [
+                {
+                    "repo_dir": None,
+                    "status": "quorum_blocked",
+                    "granted": False,
+                    "split_brain_detected": quorum_decision.split_brain_detected,
+                    "reason": quorum_decision.reason,
+                    "quorum_decision": quorum_decision.to_dict(),
+                }
+            ]
 
         due_entries: list[tuple[dict[str, Any], Path, str, float]] = []
         for entry in repos:

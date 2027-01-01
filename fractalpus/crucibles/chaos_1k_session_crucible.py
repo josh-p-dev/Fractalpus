@@ -22,6 +22,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.crucibles.board_10k_chaos_crucible import (
+    run_board_10k_chaos_crucible,
+    summarize_board_10k_receipt,
+)
+
 CRUCIBLE_SCHEMA_VERSION = "1.0"
 UTF8_BOM = b"\xef\xbb\xbf"
 
@@ -309,6 +314,15 @@ def run_chaos_1k_session_crucible(
             tracemalloc.stop()
         if owns_root and not keep_root and workspace_root.exists():
             shutil.rmtree(workspace_root, ignore_errors=True)
+
+
+def run_board_10k_summary(*, ticket_count: int = 10_000) -> dict[str, Any]:
+    """Run the 10K-ticket board chaos crucible and return its summary and receipt."""
+    receipt = run_board_10k_chaos_crucible(ticket_count=ticket_count)
+    return {
+        "summary": summarize_board_10k_receipt(receipt),
+        "receipt": receipt.to_dict(),
+    }
 
 
 def _build_parser() -> argparse.ArgumentParser:

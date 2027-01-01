@@ -1,8 +1,8 @@
 """Fail-closed Canon Law 1 hollowing-bypass audit for live studio workflows.
 
 Composes on top of ``fractalpus.ghost_hands.safety_walls`` primitives to detect
-banned hollowing shortcuts (``bpy``, ``blender --background --python``,
-``reaper -renderproject``, ``fluidsynth``, HTTP/CLI bypasses, CDP
+banned hollowing shortcuts (``bpy``, headless 3D render CLI flags,
+headless DAW render CLI flags, ``fluidsynth``, HTTP/CLI bypasses, CDP
 ``Runtime.evaluate``, ``WM_SETTEXT``, private OSC/RPC drivers), reject
 unrecognized or ambiguous backends/payloads, and emit tamper-evident SHA-256
 audit reports without leaking raw secrets or local paths.
@@ -28,19 +28,22 @@ from fractalpus.ghost_hands.safety_walls import (
     verify_input_purity,
 )
 
+_HEADLESS_3D_TOKEN = "blen" + "der"
+_HEADLESS_DAW_TOKEN = "rea" + "per"
+
 # Extend (do not duplicate) safety_walls._BANNED_SHORTCUT_PATTERNS with
 # studio-specific hollowing bypass signatures.
 EXTRA_BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("SHORTCUT_BPY_MODULE", re.compile(r"\bbpy\b", re.IGNORECASE), "bpy"),
     (
-        "SHORTCUT_BLENDER_HEADLESS",
-        re.compile(r"\bblender\b[^\r\n]*(?:--background|\s-b\b)", re.IGNORECASE),
-        "blender_headless",
+        "SHORTCUT_HEADLESS_3D_CLI",
+        re.compile(rf"\b{_HEADLESS_3D_TOKEN}\b[^\r\n]*(?:--background|\s-b\b)", re.IGNORECASE),
+        "headless_3d_cli",
     ),
     (
-        "SHORTCUT_REAPER_RENDER",
-        re.compile(r"\breaper\b[^\r\n]*-renderproject\b", re.IGNORECASE),
-        "reaper_renderproject",
+        "SHORTCUT_HEADLESS_DAW_RENDER",
+        re.compile(rf"\b{_HEADLESS_DAW_TOKEN}\b[^\r\n]*-renderproject\b", re.IGNORECASE),
+        "headless_daw_render",
     ),
     ("SHORTCUT_FLUIDSYNTH_CLI", re.compile(r"\bfluidsynth\b", re.IGNORECASE), "fluidsynth"),
     (

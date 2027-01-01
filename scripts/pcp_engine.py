@@ -1179,13 +1179,33 @@ def render_pcp(
     title_capped = _truncate_field(card.get("title"), MAX_TITLE_CHARS)
     rebound_children = [str(x).strip() for x in (card.get("rebound_children") or []) if str(x).strip()]
     transferred_watches = [str(x).strip() for x in (card.get("transferred_watches") or []) if str(x).strip()]
+    def _cached_issue_ref(raw_issue: Any) -> str:
+        num_str = str(raw_issue or "").strip().lstrip("#")
+        if not num_str:
+            return ""
+        ref = f"#{num_str}"
+        if ws is None or not num_str.isdigit():
+            return ref
+        title = ""
+        try:
+            cache_file = Path(ws) / ".ops" / "github_living_cache" / "issues" / f"{num_str}.json"
+            if cache_file.is_file():
+                cached = json.loads(cache_file.read_text(encoding="utf-8-sig"))
+                if isinstance(cached, dict):
+                    title = " ".join(str(cached.get("title") or "").splitlines()).strip()
+        except (OSError, json.JSONDecodeError, ValueError):
+            title = ""
+        if title:
+            return f"{ref} — {_truncate_field(title, 72)}"
+        return ref
+
     field_map = (
         ("Conversation ID", card.get("conversation_id")),
         ("Level / Role", f"{level_key.upper() if level_key != 'worker' else 'worker'} / {role_key}"),
         ("Slot", slot_capped),
         ("Title", title_capped),
-        ("GitHub Epic", f"#{card['epic_issue']}" if str(card.get("epic_issue") or "").strip().lstrip("#") else ""),
-        ("GitHub Ticket", f"#{card['ticket_issue']}" if str(card.get("ticket_issue") or "").strip().lstrip("#") else ""),
+        ("GitHub Epic", _cached_issue_ref(card.get("epic_issue"))),
+        ("GitHub Ticket", _cached_issue_ref(card.get("ticket_issue"))),
         ("Parent Conversation", card.get("parent_conversation_id")),
         ("Predecessor", card.get("predecessor_cid")),
         ("Successor", card.get("successor_cid")),

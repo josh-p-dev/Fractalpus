@@ -1711,6 +1711,24 @@ def run_downstream_auto_upgrade(
                 receipt["error"] = ""
                 if root is not None and actual_installed:
                     receipt["lockfile_sync"] = sync_ops_lockfile_version(root, actual_installed)
+                if root is not None and root.is_dir():
+                    try:
+                        from fractalpus.upgrade_cells.downstream_migration_verifier import (
+                            verify_downstream_repo_migration,
+                        )
+
+                        receipt["migration_verification"] = verify_downstream_repo_migration(
+                            root,
+                            expected_version=actual_installed or inst_ver,
+                            user_config_path=user_config_path,
+                            apply_migration=False,
+                            verification_level="unit_verified",
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        receipt["migration_verification"] = {
+                            "ok": False,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
             elif cfg.get("verify_canary", True) and receipt["canary_ok"] is not True:
                 receipt["status"] = "failed"
                 receipt["error"] = "canary_not_verified"
@@ -1725,6 +1743,23 @@ def run_downstream_auto_upgrade(
                 receipt["error"] = ""
                 if root is not None and root.is_dir():
                     receipt["lockfile_sync"] = sync_ops_lockfile_version(root, actual_installed)
+                    try:
+                        from fractalpus.upgrade_cells.downstream_migration_verifier import (
+                            verify_downstream_repo_migration,
+                        )
+
+                        receipt["migration_verification"] = verify_downstream_repo_migration(
+                            root,
+                            expected_version=actual_installed,
+                            user_config_path=user_config_path,
+                            apply_migration=False,
+                            verification_level="unit_verified",
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        receipt["migration_verification"] = {
+                            "ok": False,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
                 # Seam 3: sync .ops/CAPABILITY_PLAYBOOK.md, run non-destructive capability migration & write pending consent marker
                 if root is not None and root.is_dir():
                     try:

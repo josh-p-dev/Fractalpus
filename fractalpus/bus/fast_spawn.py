@@ -723,9 +723,92 @@ def fast_spawn(
     )
 
 
+def _resolve_fast_spawn_default_model(
+    args: Any,
+    *,
+    ob: Any = None,
+    pcp_level: str,
+    pcp_role: str,
+    repo_root: Path | None,
+) -> str:
+    """Resolve the effective model slug when omitted on fast-spawn launches."""
+    explicit = str(getattr(args, "model", "") or "").strip()
+    if explicit:
+        return explicit
+    if ob is not None and hasattr(ob, "route_model_for_role"):
+        try:
+            routed = str(
+                ob.route_model_for_role(pcp_level, pcp_role, explicit="", cwd=repo_root) or ""
+            ).strip()
+            if routed:
+                return routed
+        except Exception:  # noqa: BLE001, S110
+            pass
+    try:
+        from scripts.config_loader import (
+            MODEL_SLUG_GEMINI_HELIUM_MEDIUM,
+            load_config,
+            resolve_model,
+        )
+
+        cfg = load_config(repo_root)
+        tier = str(pcp_level or "").strip().lower()
+        tier_key = {
+            "l0": "l0",
+            "l1": "l1",
+            "l2": "l2",
+            "l3": "l3",
+            "worker": "worker",
+        }.get(tier, "worker")
+        resolved = str(resolve_model(tier_key, cfg=cfg) or "").strip()
+        if resolved:
+            return resolved
+        return MODEL_SLUG_GEMINI_HELIUM_MEDIUM
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _resolve_fast_spawn_level_and_role(args: Any, *, ob: Any = None) -> tuple[str, str]:
+    """Resolve ``(level, role)`` for fast-spawn prompt enrichment and model routing."""
+    slot = str(getattr(args, "slot", "") or "").strip()
+    title = str(getattr(args, "title", "") or "").strip()
+    raw_tags = getattr(args, "tags", "") or ""
+    if isinstance(raw_tags, str):
+        tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+    else:
+        tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+    is_sniper = bool(getattr(args, "sniper", False))
+
+    inferred_lvl, inferred_role = "L3", "builder"
+    if ob is not None and hasattr(ob, "_infer_level_and_role"):
+        try:
+            inferred_lvl, inferred_role = ob._infer_level_and_role(
+                slot=slot, tags=tags, title=title
+            )
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    raw_level = str(getattr(args, "level", "") or "").strip() or (
+        "L3" if is_sniper else str(inferred_lvl or "L3")
+    )
+    raw_role = str(getattr(args, "role", "") or "").strip() or (
+        "builder" if is_sniper else str(inferred_role or "builder")
+    )
+    if ob is not None and hasattr(ob, "normalize_bus_level") and hasattr(ob, "_format_level_display"):
+        try:
+            raw_level = ob._format_level_display(ob.normalize_bus_level(raw_level))
+        except Exception:  # noqa: BLE001, S110
+            pass
+    if ob is not None and hasattr(ob, "normalize_composable_role"):
+        try:
+            raw_role = ob.normalize_composable_role(raw_role)
+        except Exception:  # noqa: BLE001, S110
+            pass
+    return raw_level, raw_role
+
+
 def handle_launch_one_fast_spawn(args: Any, *, ob: Any = None) -> int:
     """Bridge ``launch-one --fast-spawn`` / ``FRACTALPUS_FAST_SPAWN=1`` to ``fast_spawn``."""
-    _ = ob
     slot = str(getattr(args, "slot", "") or "").strip()
     title = str(getattr(args, "title", "") or "").strip()
     repo_root_raw = str(getattr(args, "repo_root", "") or "").strip()
@@ -739,10 +822,19 @@ def handle_launch_one_fast_spawn(args: Any, *, ob: Any = None) -> int:
                 prompt = bf_path.read_text(encoding="utf-8")
             except OSError:
                 prompt = ""
+    pcp_level, pcp_role = _resolve_fast_spawn_level_and_role(args, ob=ob)
+    if bool(getattr(args, "auto_role_layer", False)) and ob is not None and hasattr(ob, "build_dry_role_prompt"):
+        prompt = ob.build_dry_role_prompt(prompt, level=pcp_level, role=pcp_role)
     branch_name = str(getattr(args, "branch_name", "") or "").strip() or None
     state_path = str(getattr(args, "daemon_state", "") or "").strip() or None
     rpc_url = str(getattr(args, "rpc_url", "") or "").strip() or None
-    model = str(getattr(args, "model", "") or "").strip()
+    model = _resolve_fast_spawn_default_model(
+        args,
+        ob=ob,
+        pcp_level=pcp_level,
+        pcp_role=pcp_role,
+        repo_root=repo_root,
+    )
     project_id = str(getattr(args, "project_id", "") or "").strip()
     allow_synthetic = bool(getattr(args, "allow_synthetic", False))
     dry_run = bool(getattr(args, "dry_run", False))

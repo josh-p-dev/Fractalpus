@@ -335,7 +335,8 @@ def prepare_manifest_lanes_outside_lock(
                 entry["worktree_pool"] = pool_meta
         brief_text = lf._append_push_closeout_mandate(brief_text, parent_cid=lane_parent_cid)
 
-        explicit_lane_model = str(entry.get("model") or "").strip()
+        raw_lane_model = entry.get("model")
+        explicit_lane_model = "" if raw_lane_model is None else str(raw_lane_model).strip()
         entry.pop("dispatch_policy", None)
         entry.pop("effective_concurrency_cap", None)
         resolved_model, dispatch_policy = lf._route_launch_model(
@@ -351,6 +352,12 @@ def prepare_manifest_lanes_outside_lock(
             slot=slot_name,
             epic=epic_val,
         )
+        if not str(resolved_model or "").strip():
+            from scripts.config_loader import load_config, resolve_model
+
+            cfg = load_config(resolved_cwd)
+            tier_key = norm_bus_lvl if norm_bus_lvl in ("l0", "l1", "l2", "l3") else "worker"
+            resolved_model = str(resolve_model(tier_key, cfg=cfg) or "").strip()
         if norm_bus_lvl == "l0":
             brief_text, lane_goal_meta = lf.apply_l0_goal_prompt(
                 brief_text,

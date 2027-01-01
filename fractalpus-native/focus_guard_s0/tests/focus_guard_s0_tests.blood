@@ -149,6 +149,132 @@ pub fn test_fail_closed_invalid_timestamp_and_json() {
     assert(decoded.reason_code == "MALFORMED_INPUT")
 }
 
+fn make_clear_epoch_input() -> FocusEpochInput {
+    FocusEpochInput {
+        seat_id: "seat-a",
+        desktop_id: "desktop-agent",
+        human_desktop_id: "desktop-human",
+        lease_owner: "seat-a",
+        lease_desktop_id: "desktop-agent",
+        lease_expires_at_ms: 9000i64,
+        expected_epoch: 5i64,
+        observed_epoch: 5i64,
+        last_human_input_ms: 1000i64,
+        requested_at_ms: 5000i64,
+        cooldown_ms: 2000i64,
+        requires_focus: true,
+    }
+}
+
+pub fn test_epoch_clear_allow_advances() {
+    let v = evaluate_focus_epoch(make_clear_epoch_input())
+    assert(v.ok)
+    assert(v.allow)
+    assert(v.decision == "allow")
+    assert(v.reason_code == "CLEAR")
+    assert(v.next_epoch == 6i64)
+    assert(v.cooldown_remaining_ms == 0i64)
+}
+
+pub fn test_epoch_stale_and_regression_block() {
+    let stale = make_clear_epoch_input()
+    stale.expected_epoch = 4i64
+    stale.observed_epoch = 5i64
+    let v_stale = evaluate_focus_epoch(stale)
+    assert(!v_stale.allow)
+    assert(v_stale.decision == "block_stale_epoch")
+    assert(v_stale.reason_code == "STALE_FOCUS_EPOCH")
+    assert(v_stale.next_epoch == 5i64)
+
+    let reg = make_clear_epoch_input()
+    reg.expected_epoch = 6i64
+    reg.observed_epoch = 5i64
+    let v_reg = evaluate_focus_epoch(reg)
+    assert(!v_reg.allow)
+    assert(v_reg.decision == "block_epoch_regression")
+    assert(v_reg.reason_code == "EPOCH_REGRESSION")
+    assert(v_reg.next_epoch == 5i64)
+}
+
+pub fn test_epoch_human_yield_cooldown_and_future_input() {
+    let y = make_clear_epoch_input()
+    y.last_human_input_ms = 4200i64
+    y.requested_at_ms = 5000i64
+    y.cooldown_ms = 2000i64
+    let v_y = evaluate_focus_epoch(y)
+    assert(!v_y.allow)
+    assert(v_y.decision == "yield_human")
+    assert(v_y.reason_code == "RECENT_HUMAN_INPUT")
+    assert(v_y.cooldown_remaining_ms == 1200i64)
+
+    let fut = make_clear_epoch_input()
+    fut.last_human_input_ms = 6000i64
+    fut.requested_at_ms = 5000i64
+    let v_fut = evaluate_focus_epoch(fut)
+    assert(!v_fut.allow)
+    assert(v_fut.decision == "block_invalid_input")
+    assert(v_fut.reason_code == "FUTURE_HUMAN_INPUT")
+}
+
+pub fn test_epoch_lease_and_desktop_isolation() {
+    let mismatch = make_clear_epoch_input()
+    mismatch.lease_owner = "seat-b"
+    let v_m = evaluate_focus_epoch(mismatch)
+    assert(!v_m.allow)
+    assert(v_m.decision == "block_lease_conflict")
+    assert(v_m.reason_code == "LEASE_OWNER_MISMATCH")
+
+    let expired = make_clear_epoch_input()
+    expired.lease_expires_at_ms = 5000i64
+    let v_e = evaluate_focus_epoch(expired)
+    assert(!v_e.allow)
+    assert(v_e.decision == "block_expired_lease")
+    assert(v_e.reason_code == "LEASE_EXPIRED")
+
+    let cross = make_clear_epoch_input()
+    cross.lease_desktop_id = "desktop-other"
+    let v_c = evaluate_focus_epoch(cross)
+    assert(!v_c.allow)
+    assert(v_c.decision == "block_lease_conflict")
+    assert(v_c.reason_code == "DESKTOP_ISOLATION_MISMATCH")
+
+    let steal = make_clear_epoch_input()
+    steal.desktop_id = "desktop-human"
+    steal.lease_desktop_id = "desktop-human"
+    let v_s = evaluate_focus_epoch(steal)
+    assert(!v_s.allow)
+    assert(v_s.decision == "block_focus_steal")
+    assert(v_s.reason_code == "FOCUS_ON_HUMAN_DESKTOP")
+}
+
+pub fn test_epoch_fail_closed_invalid_inputs_and_json() {
+    let bad_ts = make_clear_epoch_input()
+    bad_ts.requested_at_ms = -1i64
+    let v_ts = evaluate_focus_epoch(bad_ts)
+    assert(!v_ts.allow)
+    assert(v_ts.decision == "block_invalid_input")
+    assert(v_ts.reason_code == "INVALID_TIMESTAMP")
+
+    let bad_ep = make_clear_epoch_input()
+    bad_ep.expected_epoch = -1i64
+    let v_ep = evaluate_focus_epoch(bad_ep)
+    assert(!v_ep.allow)
+    assert(v_ep.decision == "block_invalid_input")
+    assert(v_ep.reason_code == "INVALID_EPOCH")
+
+    let fail_json = fail_safe_epoch_json("MALFORMED_INPUT")
+    let decoded = std.json.decode<FocusEpochVerdict>(fail_json) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(!decoded.ok)
+    assert(!decoded.allow)
+    assert(decoded.decision == "block_invalid_input")
+    assert(decoded.reason_code == "MALFORMED_INPUT")
+}
+
 pub fn test_default_cooldown_when_zero_or_negative() -> u8 {
     let inp = make_clear_focus_input()
     inp.cooldown_ms = 0i64

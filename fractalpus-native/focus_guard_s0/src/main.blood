@@ -123,7 +123,7 @@ priv fn fail_safe_json(code: str) -> str {
 
 priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if args.is_empty() {
-        std.sys.Stdio.write_out("usage: focus_guard_s0 <--version|health|--health|eval>\n")?
+        std.sys.Stdio.write_out("usage: focus_guard_s0 <--version|health|--health|eval|epoch-eval>\n")?
         return 0u8
     }
 
@@ -138,7 +138,7 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { st
             ok: true,
             crate: "focus_guard_s0",
             version: "0.1.0",
-            capabilities: ["focus_guard_eval"],
+            capabilities: ["focus_guard_eval", "focus_epoch_eval"],
         })
         std.sys.Stdio.write_out("$out\n")?
         return 0u8
@@ -164,6 +164,29 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { st
             0u8
         } else {
             let out = fail_safe_json("STDIN_READ_ERROR")
+            std.sys.Stdio.write_out("$out\n")?
+            1u8
+        }
+    } else if cmd == "epoch-eval" {
+        let raw_opt = read_stdin_text()?
+        if raw_opt is .Some(raw_json) {
+            if raw_json.trim().is_empty() {
+                let out = fail_safe_epoch_json("EMPTY_INPUT")
+                std.sys.Stdio.write_out("$out\n")?
+                return 1u8
+            }
+            let parsed = std.json.decode<FocusEpochInput>(raw_json) catch {
+                _ => {
+                    let out = fail_safe_epoch_json("MALFORMED_INPUT")
+                    std.sys.Stdio.write_out("$out\n")?
+                    return 1u8
+                }
+            }
+            let out = std.json.encode(evaluate_focus_epoch(parsed))
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            let out = fail_safe_epoch_json("STDIN_READ_ERROR")
             std.sys.Stdio.write_out("$out\n")?
             1u8
         }

@@ -60,20 +60,28 @@ from fractalpus.smartscripts.runtime import (
     SmartScriptRuntime,
     SmartScriptStore,
 )
+from fractalpus.smartscripts.unified_dispatcher import (
+    UnifiedDispatchReceipt,
+    UnifiedSmartScriptDispatcher,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
     "FLEET_OPS_SCHEMA_VERSION",
     "FLEET_SKILL_IDS",
     "FleetScriptSpec",
+    "UnifiedDispatchReceipt",
+    "UnifiedSmartScriptDispatcher",
+    "audit_fleet_pack_reachability",
+    "build_fleet_manifest",
+    "build_fleet_repair_callback",
+    "dispatch_smartscript",
+    "get_fleet_callable_registry",
     "get_fleet_catalog",
     "get_fleet_spec",
-    "build_fleet_manifest",
-    "materialize_fleet_skill",
-    "materialize_fleet_scripts",
-    "get_fleet_callable_registry",
-    "build_fleet_repair_callback",
     "heal_fleet_scripts",
+    "materialize_fleet_scripts",
+    "materialize_fleet_skill",
     "run_fleet_script",
 ]
 
@@ -3673,3 +3681,34 @@ def run_fleet_script(
         auto_heal=auto_heal,
         dry_run=effective_dry_run,
     )
+
+
+def dispatch_smartscript(
+    pack_id: str,
+    inputs: dict[str, Any] | None = None,
+    *,
+    store_dir: Path | str = ".ops/smartscripts",
+    dry_run: bool = False,
+    persist_receipt: bool = False,
+) -> UnifiedDispatchReceipt:
+    """Dispatch any compiled, declarative ``smartscript.v2``, or ``ops_pack`` skill via one contract."""
+    dispatcher = UnifiedSmartScriptDispatcher(store_dir=store_dir)
+    return dispatcher.run(
+        pack_id,
+        inputs,
+        dry_run=dry_run,
+        persist_receipt=persist_receipt,
+    )
+
+
+def audit_fleet_pack_reachability(
+    *,
+    store_dir: Path | str = ".ops/smartscripts",
+    receipt_log_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Audit active, runnable_dormant, broken, and quarantined SmartScript packs."""
+    dispatcher = UnifiedSmartScriptDispatcher(
+        store_dir=store_dir,
+        receipt_log_path=receipt_log_path,
+    )
+    return dispatcher.audit_pack_reachability(receipt_log_path=receipt_log_path)

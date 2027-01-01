@@ -17,6 +17,7 @@ import json
 import math
 import secrets
 import time
+import warnings
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,8 +35,21 @@ from fractalpus.merkle_provenance import (
     scan_hard_privacy_rail,
     verify_release_merkle_bundle,
 )
+from fractalpus.security.pqc_crypto import (
+    BUILTIN_PQC_ALGS,
+    ERR_DEPRECATED_ALG_BLOCKED,
+    ML_DSA_87_ALG,
+    KeyPair,
+    sign_envelope,
+    verify_envelope,
+)
 
 CAPSULE_SCHEMA_VERSION = "1.0"
+PQC_ALGS: frozenset[str] = frozenset((*BUILTIN_PQC_ALGS, ML_DSA_87_ALG))
+
+
+def _sha384_hex(payload: bytes) -> str:
+    return hashlib.sha384(payload).hexdigest()
 
 
 def _utc_now_iso() -> str:
@@ -107,31 +121,75 @@ class CapsuleVerificationReceipt:
 
 
 class CapsuleKeyring:
-    """Pure-stdlib HMAC-SHA256 keyring with extensible ed25519-envelope verifier hook."""
+    """Pure-stdlib PQC-first (SLH-DSA + SHA-384) & HMAC-SHA256 keyring.
+
+    Legacy ``ed25519-envelope`` is deprecated and fails closed with
+    ``DEPRECATED_ALG_BLOCKED`` under default ``pqc_strict=True``.
+    """
 
     def __init__(
         self,
         hmac_keys: Mapping[str, bytes | str] | None = None,
         ed25519_verifiers: Mapping[str, Callable[[bytes, bytes], bool]] | None = None,
+        *,
+        pqc_public_keys: Mapping[str, bytes] | None = None,
+        pqc_verifiers: Mapping[str, Callable[[bytes, bytes], bool]] | None = None,
+        pqc_strict: bool = True,
     ) -> None:
+        self.pqc_strict = bool(pqc_strict)
         self._hmac_keys: dict[str, bytes] = {}
+        self._pqc_public_keys: dict[str, bytes] = {}
+        self._pqc_verifiers: dict[str, Callable[[bytes, bytes], bool]] = {}
         self._ed25519_verifiers: dict[str, Callable[[bytes, bytes], bool]] = {}
         if hmac_keys:
             for key_id, secret in hmac_keys.items():
                 self.add_hmac_key(key_id, secret)
+        if pqc_public_keys:
+            for key_id, pub_key in pqc_public_keys.items():
+                self.register_pqc_public_key(key_id, pub_key)
+        if pqc_verifiers:
+            for key_id, verifier in pqc_verifiers.items():
+                self.register_pqc_verifier(key_id, verifier)
         if ed25519_verifiers:
             for key_id, verifier in ed25519_verifiers.items():
-                self.register_ed25519_verifier(key_id, verifier)
+                self.register_ed25519_verifier(key_id, verifier, pqc_strict=self.pqc_strict)
 
     def add_hmac_key(self, key_id: str, secret: bytes | str) -> None:
         raw = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
         self._hmac_keys[str(key_id)] = raw
 
-    def register_ed25519_verifier(
+    def register_pqc_public_key(self, key_id: str, public_key: bytes) -> None:
+        if not isinstance(public_key, (bytes, bytearray)) or not public_key:
+            raise ValueError("pqc public_key must be non-empty bytes")
+        self._pqc_public_keys[str(key_id)] = bytes(public_key)
+
+    def register_pqc_verifier(
         self,
         key_id: str,
         verifier: Callable[[bytes, bytes], bool],
     ) -> None:
+        if not callable(verifier):
+            raise TypeError("pqc verifier must be callable")
+        self._pqc_verifiers[str(key_id)] = verifier
+
+    def register_ed25519_verifier(
+        self,
+        key_id: str,
+        verifier: Callable[[bytes, bytes], bool],
+        *,
+        pqc_strict: bool | None = None,
+    ) -> None:
+        strict = self.pqc_strict if pqc_strict is None else bool(pqc_strict)
+        if strict:
+            raise ValueError(
+                f"{ERR_DEPRECATED_ALG_BLOCKED}: ed25519-envelope is deprecated "
+                "and blocked under pqc_strict=True"
+            )
+        warnings.warn(
+            "ed25519-envelope is deprecated; migrate to SLH-DSA via fractalpus.security.pqc_crypto",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if not callable(verifier):
             raise TypeError("ed25519 verifier must be callable")
         self._ed25519_verifiers[str(key_id)] = verifier
@@ -142,16 +200,53 @@ class CapsuleKeyring:
             raise KeyError(f"unknown HMAC key_id: {key_id}")
         return hmac.new(secret, payload, hashlib.sha256).hexdigest()
 
-    def verify(self, algorithm: str, key_id: str, payload: bytes, sig_hex: str) -> bool:
+    def verify(
+        self,
+        algorithm: str,
+        key_id: str,
+        payload: bytes,
+        sig_hex: str,
+        *,
+        pqc_strict: bool | None = None,
+    ) -> bool:
         alg = str(algorithm).strip().lower()
         kid = str(key_id)
+        strict = self.pqc_strict if pqc_strict is None else bool(pqc_strict)
         if alg == "hmac-sha256":
             secret = self._hmac_keys.get(kid)
             if secret is None:
                 return False
             expected = hmac.new(secret, payload, hashlib.sha256).hexdigest()
             return hmac.compare_digest(expected, str(sig_hex).lower())
+        if alg in PQC_ALGS:
+            verifier = self._pqc_verifiers.get(kid)
+            try:
+                sig_bytes = bytes.fromhex(str(sig_hex))
+            except ValueError:
+                return False
+            if verifier is not None:
+                try:
+                    return bool(verifier(payload, sig_bytes))
+                except Exception:
+                    return False
+            pub_key = self._pqc_public_keys.get(kid)
+            if pub_key is None:
+                return False
+            try:
+                env_json = sig_bytes.decode("utf-8")
+                digest_sha384 = _sha384_hex(payload).encode("ascii")
+                res = verify_envelope(env_json, pub_key, payload=digest_sha384, pqc_strict=strict)
+                return bool(res.ok)
+            except Exception:
+                return False
         if alg == "ed25519-envelope":
+            if strict:
+                return False
+            warnings.warn(
+                "ed25519-envelope verification is deprecated; migrate to SLH-DSA",
+                DeprecationWarning,
+                stacklevel=2,
+            )
             verifier = self._ed25519_verifiers.get(kid)
             if verifier is None:
                 return False
@@ -164,6 +259,68 @@ class CapsuleKeyring:
             except Exception:
                 return False
         return False
+
+
+def verify_capsule_pqc(
+    payload: bytes,
+    signature: Mapping[str, Any],
+    public_key: bytes | None = None,
+    *,
+    pqc_verifier: Callable[[bytes, bytes], bool] | None = None,
+    pqc_strict: bool = True,
+) -> tuple[bool, str]:
+    """Verify a detached capsule signature using PQC-first (SLH-DSA + SHA-384).
+
+    Returns ``(True, "OK")`` on valid verification, or ``(False, reason_code)``.
+    Legacy ``ed25519-envelope`` fails closed with ``DEPRECATED_ALG_BLOCKED``
+    under default ``pqc_strict=True``.
+    """
+    alg = str(signature.get("algorithm", "")).strip().lower()
+    sig_hex = str(signature.get("sig_hex", "")).strip()
+    if alg == "ed25519-envelope":
+        if pqc_strict:
+            return False, ERR_DEPRECATED_ALG_BLOCKED
+        warnings.warn(
+            "ed25519-envelope is deprecated; migrate to SLH-DSA via fractalpus.security.pqc_crypto",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return False, ERR_DEPRECATED_ALG_BLOCKED
+    if alg not in PQC_ALGS:
+        return False, "ALGORITHM_UNSUPPORTED"
+    if not sig_hex:
+        return False, "SIGNATURE_INVALID"
+    digest_sha384 = _sha384_hex(payload)
+    declared_digest = signature.get("digest_sha384")
+    if declared_digest is not None and not hmac.compare_digest(
+        str(declared_digest).lower(),
+        f"sha384:{digest_sha384}",
+    ):
+        return False, "DIGEST_MISMATCH"
+    try:
+        sig_bytes = bytes.fromhex(sig_hex)
+    except ValueError:
+        return False, "SIGNATURE_INVALID"
+    if callable(pqc_verifier):
+        try:
+            return (True, "OK") if bool(pqc_verifier(payload, sig_bytes)) else (False, "SIGNATURE_INVALID")
+        except Exception:
+            return False, "SIGNATURE_INVALID"
+    if not public_key:
+        return False, "KEY_MISSING"
+    try:
+        env_json = sig_bytes.decode("utf-8")
+        res = verify_envelope(
+            env_json,
+            bytes(public_key),
+            payload=digest_sha384.encode("ascii"),
+            pqc_strict=pqc_strict,
+        )
+        if res.ok:
+            return True, "OK"
+        return False, res.error_code or "SIGNATURE_INVALID"
+    except Exception:
+        return False, "SIGNATURE_INVALID"
 
 
 @dataclass(frozen=True)
@@ -1051,7 +1208,10 @@ def attest_eval_receipt(
     issued_utc: str | None = None,
     algorithm: str = "hmac-sha256",
     key_id: str = "default",
+    pqc_signer: Callable[[bytes], bytes] | None = None,
+    pqc_keypair: KeyPair | None = None,
     ed25519_signer: Callable[[bytes], bytes] | None = None,
+    pqc_strict: bool = True,
 ) -> EvalReceiptCapsule:
     """Sign and bind an evaluation receipt to an ``EvaluatorManifest``, nonce, and TTL."""
     if not isinstance(manifest, EvaluatorManifest):
@@ -1091,26 +1251,50 @@ def attest_eval_receipt(
     bound = replace(draft, capsule_id=capsule_id)
 
     alg = str(algorithm).strip().lower()
+    sig_meta: dict[str, Any] = {
+        "algorithm": alg,
+        "key_id": str(key_id),
+    }
     if alg == "hmac-sha256":
         raw_key = _normalize_signing_key(signing_key)
         if not raw_key:
             raise ValueError("signing_key must be non-empty for hmac-sha256")
         sig_hex = hmac.new(raw_key, bound.signing_bytes(), hashlib.sha256).hexdigest()
+    elif alg in PQC_ALGS:
+        payload_bytes = bound.signing_bytes()
+        digest_sha384 = _sha384_hex(payload_bytes)
+        sig_meta["digest_sha384"] = f"sha384:{digest_sha384}"
+        if pqc_keypair is not None:
+            env = sign_envelope(
+                digest_sha384.encode("ascii"),
+                pqc_keypair,
+                alg=alg,
+                pqc_strict=pqc_strict,
+            )
+            sig_hex = env.to_json().encode("utf-8").hex()
+        elif callable(pqc_signer):
+            sig_hex = bytes(pqc_signer(payload_bytes)).hex()
+        else:
+            raise ValueError(f"pqc_keypair or pqc_signer is required for {alg}")
     elif alg == "ed25519-envelope":
+        if pqc_strict:
+            raise ValueError(
+                f"{ERR_DEPRECATED_ALG_BLOCKED}: ed25519-envelope is deprecated "
+                "and blocked under pqc_strict=True"
+            )
+        warnings.warn(
+            "ed25519-envelope is deprecated; migrate to SLH-DSA via fractalpus.security.pqc_crypto",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if not callable(ed25519_signer):
             raise ValueError("ed25519_signer callable is required for ed25519-envelope")
         sig_hex = bytes(ed25519_signer(bound.signing_bytes())).hex()
     else:
         raise ValueError(f"unsupported algorithm: {algorithm}")
 
-    return replace(
-        bound,
-        signature={
-            "algorithm": alg,
-            "key_id": str(key_id),
-            "sig_hex": sig_hex,
-        },
-    )
+    sig_meta["sig_hex"] = sig_hex
+    return replace(bound, signature=sig_meta)
 
 
 def verify_eval_receipt_capsule(
@@ -1121,7 +1305,10 @@ def verify_eval_receipt_capsule(
     seen_nonces: ReceiptReplayGuard | set[str] | None = None,
     now_utc: str | None = None,
     max_clock_skew_seconds: int = 60,
+    pqc_verifier: Callable[[bytes, bytes], bool] | None = None,
+    pqc_public_key: bytes | None = None,
     ed25519_verifier: Callable[[bytes, bytes], bool] | None = None,
+    pqc_strict: bool = True,
 ) -> EvalReceiptVerificationResult:
     """Fail-closed verification of an ``EvalReceiptCapsule`` against its expected manifest and replay guard."""
     verified_ts = now_utc or _utc_now_iso()
@@ -1279,7 +1466,38 @@ def verify_eval_receipt_capsule(
                 receipt_kind=cap.receipt_kind,
                 nonce=cap.nonce,
             )
+    elif alg in PQC_ALGS:
+        ok, err_code = verify_capsule_pqc(
+            cap.signing_bytes(),
+            cap.signature or {},
+            pqc_public_key,
+            pqc_verifier=pqc_verifier,
+            pqc_strict=pqc_strict,
+        )
+        if not ok:
+            return _fail(
+                err_code,
+                f"{alg} signature verification failed ({err_code})",
+                capsule_id=cap.capsule_id,
+                manifest_digest=cap.manifest_digest,
+                receipt_kind=cap.receipt_kind,
+                nonce=cap.nonce,
+            )
     elif alg == "ed25519-envelope":
+        if pqc_strict:
+            return _fail(
+                ERR_DEPRECATED_ALG_BLOCKED,
+                "ed25519-envelope is deprecated and blocked under pqc_strict=True",
+                capsule_id=cap.capsule_id,
+                manifest_digest=cap.manifest_digest,
+                receipt_kind=cap.receipt_kind,
+                nonce=cap.nonce,
+            )
+        warnings.warn(
+            "ed25519-envelope verification is deprecated; migrate to SLH-DSA",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if not callable(ed25519_verifier):
             return _fail(
                 "SIGNATURE_INVALID",
@@ -1697,28 +1915,54 @@ def sign_release_proof_capsule_v1(
     key_id: str,
     *,
     algorithm: str = "hmac-sha256",
+    pqc_signer: Callable[[bytes], bytes] | None = None,
+    pqc_keypair: KeyPair | None = None,
     ed25519_signer: Callable[[bytes], bytes] | None = None,
+    pqc_strict: bool = True,
 ) -> ProofCarryingCapsuleV1:
-    """Attach a detached signature (``hmac-sha256`` or ``ed25519-envelope``) to a release capsule."""
+    """Attach a detached signature (PQC-first ``SLH-DSA`` + ``SHA-384`` or ``hmac-sha256``)."""
     alg = str(algorithm).strip().lower()
     payload = capsule.signing_bytes()
+    sig_meta: dict[str, Any] = {
+        "algorithm": alg,
+        "key_id": str(key_id),
+    }
     if alg == "hmac-sha256":
         sig_hex = keyring.sign_hmac(key_id, payload)
+    elif alg in PQC_ALGS:
+        digest_sha384 = _sha384_hex(payload)
+        sig_meta["digest_sha384"] = f"sha384:{digest_sha384}"
+        if pqc_keypair is not None:
+            env = sign_envelope(
+                digest_sha384.encode("ascii"),
+                pqc_keypair,
+                alg=alg,
+                pqc_strict=pqc_strict,
+            )
+            sig_hex = env.to_json().encode("utf-8").hex()
+        elif callable(pqc_signer):
+            sig_hex = bytes(pqc_signer(payload)).hex()
+        else:
+            raise ValueError(f"pqc_keypair or pqc_signer is required for {alg}")
     elif alg == "ed25519-envelope":
+        if pqc_strict:
+            raise ValueError(
+                f"{ERR_DEPRECATED_ALG_BLOCKED}: ed25519-envelope is deprecated "
+                "and blocked under pqc_strict=True"
+            )
+        warnings.warn(
+            "ed25519-envelope is deprecated; migrate to SLH-DSA via fractalpus.security.pqc_crypto",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if not callable(ed25519_signer):
             raise ValueError("ed25519_signer callable is required for ed25519-envelope")
         sig_hex = bytes(ed25519_signer(payload)).hex()
     else:
         raise ValueError(f"unsupported signature algorithm: {algorithm}")
 
-    return replace(
-        capsule,
-        signature={
-            "algorithm": alg,
-            "key_id": str(key_id),
-            "sig_hex": sig_hex,
-        },
-    )
+    sig_meta["sig_hex"] = sig_hex
+    return replace(capsule, signature=sig_meta)
 
 
 def verify_release_proof_capsule_v1(

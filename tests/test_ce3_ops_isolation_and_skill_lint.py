@@ -158,3 +158,13 @@ def test_remediate_skill_file_and_dir_on_tmp_path(tmp_path: pathlib.Path) -> Non
     assert summary["files_checked"] == 1
     assert summary["files_changed"] == 0
     assert summary["remaining_violations"] == 0
+
+
+def test_skill_lint_probe_wires_remediator() -> None:
+    """Verify live skill_lint_probe entrypoint runs the remediator smoke check."""
+    from fractalpus.organ_probes.skill_lint_probe import _run_skill_lint_smoke
+
+    ok, detail, evidence = _run_skill_lint_smoke()
+    assert ok is True, detail
+    assert evidence["remediator_ok"] is True
+    assert evidence["files_checked"] == 1

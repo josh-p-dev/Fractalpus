@@ -14,7 +14,7 @@ disable-slash-command: true
 
 > **Hidden legacy skill:** Use [guide](slashCommand;guide) or [fractalpus](slashCommand;fractalpus) instead. Kept for hook and agent references.
 
-Record, compile, shadow-verify, inspect, and run fast, SHA-256-sealed reusable workflows powered by **SmartScripts v2** (`fractalpus smartscripts`). Workflows combine deterministic local steps (`$0`, fast), optional hosted **`jev-1.16.0`** decision gates (`https://api.typesafe.ai/v1/systemone`, paid API — never local or `$0`), and optional OpenRouter `:floor` synthesis (`deepseek/deepseek-v4.1-flash-1214:floor`, `provider.sort="price"`).
+Record, compile, shadow-verify, inspect, and run fast, SHA-256-sealed reusable workflows powered by **SmartScripts v2** (`fractalpus smartscripts`). Workflows combine deterministic local steps (`$0`, fast), optional hosted **`jev-1.16.0`** decision gates (`<JEV_API_BASE>/v1/systemone` from `fractalpus.config.json`, paid API — never local or `$0`), and optional OpenRouter `:floor` synthesis (`deepseek/deepseek-v4.1-flash-1214:floor`, `provider.sort="price"`).
 
 ## 0. Context Inspection, Emergent Interview & Durable Preferences
 

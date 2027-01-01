@@ -16,7 +16,7 @@ Pipe wave friction, sanitized `[recover-intent](slashCommand;recover-intent)` bl
   - `scrub_issue_payload`: fail-closed public/private airlock stripping API secrets (`sk-`, `sk-or-v1-`, `AIza`, `ghp_`, `github_pat_`, `xox`, `Bearer `), Windows/macOS/Linux user-home paths (`<USER_HOME>`), and private vault pointers before any GitHub API call.
   - `compute_dedup_candidates`: fast deterministic token-Jaccard + normalized exact-title candidate narrowing against open GitHub issues.
   - `validate_mega_epic_plan`: enforces `MegaEpicPlanV1` schema, zero duplicate titles, strictly disjoint `disjoint_files` ownership, and `SAFE_LABEL_ALLOWLIST`.
-- **Gear 1 (Hosted `jev-1.16.0` S1 — `https://api.typesafe.ai`, fail-open):**
+- **Gear 1 (Hosted `jev-1.16.0` S1 — `JEV_API_BASE` from `fractalpus.config.json`, fail-open):**
   - `screen_duplicates_jev`: single-request `Noul` fan-out across top candidates (3-outcome `act` / `escalate` / `hold` discipline + `SS-09..SS-11` perturbation awareness).
   - `score_atomicity_and_priority_jev`: cyclically-permuted `Choice` priority (`p0`/`p1`/`p2`, position-bias immune) + `Noul` atomicity scoring.
   - Hosted-Jev honesty: calls Typesafe's hosted HTTPS API with verifiable receipts; fails open to explicit `gear_used="S0_fallback"` when offline or unkeyed.

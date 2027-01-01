@@ -95,6 +95,7 @@ def _run_skill_lint_smoke() -> tuple[bool, str, dict[str, Any]]:
     """Execute a real zero-flag lint_skills_dir smoke check in a temp dir."""
     t0 = time.perf_counter()
     try:
+        from fractalpus.quality.skill_lint_remediator import remediate_skills_dir
         from fractalpus.skills_mesh.native_lint_bridge import (
             lint_skill_content,
             lint_skills_dir,
@@ -112,17 +113,24 @@ def _run_skill_lint_smoke() -> tuple[bool, str, dict[str, Any]]:
             skill_dir.mkdir(parents=True, exist_ok=True)
             (skill_dir / "SKILL.md").write_text(_COMPLIANT_SMOKE_SKILL, encoding="utf-8")
             report = lint_skills_dir(skill_dir.parent)
+            remedy = remediate_skills_dir(skill_dir.parent, apply=False)
             neg = lint_skill_content(
                 "---\nname: neg\ndescription: Fractalpus brand first\n---\n\nRun /bad.\n",
                 path="neg/SKILL.md",
             )
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            ok = bool(report["ok"]) and report["files_checked"] == 1 and not bool(neg["ok"])
+            ok = (
+                bool(report["ok"])
+                and report["files_checked"] == 1
+                and bool(remedy["ok"])
+                and not bool(neg["ok"])
+            )
             evidence: dict[str, Any] = {
                 "runtime_smoke": "native_lint_bridge.lint_skills_dir",
                 "backend": report["backend"],
                 "used_native": report["used_native"],
                 "files_checked": report["files_checked"],
+                "remediator_ok": bool(remedy["ok"]),
                 "negative_violations": len(neg["violations"]),
                 "elapsed_ms": elapsed_ms,
             }

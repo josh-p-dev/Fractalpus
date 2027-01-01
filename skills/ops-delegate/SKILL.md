@@ -21,7 +21,7 @@ Keep `L0`–`L2` coordinators razor-thin by **autonomously** offloading bulk/mec
 | `fractalpus bus close-wave` live consolidation (BAI posteriors + `RoleOutcomeEventV1`) | Synthesis, human SNR, Standing Authority alignment, `<400K` rotations |
 
 ## 2. Adaptive Level-Matched Launch & Rev-80 Gearing
-- **Rev-80 Helium-First Lean Gearing (Zero-Carbon shipped defaults):** `L0` = `gemini-4-neon-xhigh`, `L1` default `gemini-helium-high` (up to `gemini-4-neon-high`), `L2` default `gemini-helium-medium` (ceiling `gemini-4-neon-medium`), `L3` default `gemini-helium-medium` (ceiling `gemini-4-neon-low`), workers/subagents default `gemini-helium-low`.
+- **Rev-80 Helium-First Lean Gearing (Zero-Carbon shipped defaults):** Resolve all tier slugs from `fractalpus.config.json` (`models.l0`, `models.l1`, `models.l2`, `models.l3`, `models.worker`, `models.chief_of_staff` — never hardcode model IDs in skill prose).
 - **Multi-Subsystem Epics (`> topology.sniper_max_files`, default `20`):** Keep strict 4-tier (`l2_enforce_mode: "strict"`, `l2_direct_edit_soft_limit: 0`), zero native `[swarm](slashCommand;swarm)` workers and zero native `invoke_subagent(research)` at L0/L1/L2 (bus manifest fan-out only), `#unlimited` (`null`) default parallelism, and hard `L4+` ceiling.
 - **Isolated Single-Subsystem Tasks (`<= topology.sniper_max_files`, default `20`):** May route via 1-hop `fractalpus bus launch-sniper`.
 - **Direct `L1 chief_of_staff` Ops:** Unblocked without `L1-EXEC GUARD` (`gh pr merge`, `git pull --ff-only`, `git tag`, `git push origin v*`, `git worktree remove/prune`, `fractalpus upgrade`, `borax_stub_audit`, `anti_theater_guard`, `check_public_hygiene`); source code edits remain blocked at L1 and L0 stays razor-thin.

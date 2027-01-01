@@ -111,16 +111,12 @@ def test_atomic_write_and_copy_tolerate_same_content_lock_error(tmp_path: Path) 
     assert dest.read_bytes() == data
 
     lock_err = PermissionError("sharing violation")
-    with mock.patch.object(
-        cross_os_shim_cell, "_fs_atomic_write_bytes", side_effect=lock_err
-    ):
+    with mock.patch.object(os, "replace", side_effect=lock_err):
         cross_os_shim_cell.atomic_write_bytes(dest, data)
 
     with (
         pytest.raises(PermissionError),
-        mock.patch.object(
-            cross_os_shim_cell, "_fs_atomic_write_bytes", side_effect=lock_err
-        ),
+        mock.patch.object(os, "replace", side_effect=lock_err),
     ):
         cross_os_shim_cell.atomic_write_bytes(dest, b"different-bytes")
 

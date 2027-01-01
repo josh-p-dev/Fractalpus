@@ -1,0 +1,242 @@
+namespace fractalpus_hooks
+
+// Pure-Blood S0 resident IPC daemon primitives for fractalpus-hooks.
+// Zero std.Unsafe, zero hardcoded machine paths, zero invented concurrency caps.
+
+pub fn max_frame_bytes() -> u32 {
+    16777216u32
+}
+
+pub struct FrameHeader {
+    pub b0: u8,
+    pub b1: u8,
+    pub b2: u8,
+    pub b3: u8,
+}
+
+pub fn encode_frame_header(payload_len: u32) -> FrameHeader {
+    let b0: u8 = ((payload_len >> 24u32) & 0xFFu32).to_u8()
+    let b1: u8 = ((payload_len >> 16u32) & 0xFFu32).to_u8()
+    let b2: u8 = ((payload_len >> 8u32) & 0xFFu32).to_u8()
+    let b3: u8 = (payload_len & 0xFFu32).to_u8()
+    FrameHeader { b0: b0, b1: b1, b2: b2, b3: b3 }
+}
+
+pub fn decode_frame_header(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    let v0: u32 = b0.to_u32() << 24u32
+    let v1: u32 = b1.to_u32() << 16u32
+    let v2: u32 = b2.to_u32() << 8u32
+    let v3: u32 = b3.to_u32()
+    v0 | v1 | v2 | v3
+}
+
+pub fn is_valid_frame_length(length: u32) -> bool {
+    length > 0u32 && length <= max_frame_bytes()
+}
+
+pub fn format_json_line(payload: str) -> str {
+    let trimmed = payload.trim_end()
+    if trimmed.is_empty() {
+        return "\n"
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 1u64)
+    out.push_str(trimmed)
+    out.push_byte(10u8)
+    out.to_str() ?? "\n"
+}
+
+pub fn is_json_line_frame(frame: str) -> bool {
+    let t = frame.trim()
+    if t.is_empty() {
+        return false
+    }
+    t.starts_with("{") && t.ends_with("}")
+}
+
+priv fn ipc_is_safe_token(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    if s.contains("..") || s.contains("/") || s.contains("\\") || s.contains(":") {
+        return false
+    }
+    loop (i: u64 = 0u64) {
+        if i >= n { break true }
+        let b = s.byte(i)
+        let ok = is_ascii_alnum(b) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { break false }
+        continue(i + 1u64)
+    }
+}
+
+pub struct IpcEndpoint {
+    pub kind: str,
+    pub path: str,
+    pub owner_only: bool,
+    pub mode_octal: u32,
+}
+
+pub fn windows_pipe_endpoint(user_or_hash: str) -> IpcEndpoint {
+    let clean = user_or_hash.trim()
+    let suffix = if ipc_is_safe_token(clean) { clean } else { "default" }
+    let pipe_path = "\\\\.\\pipe\\fractalpus-hooks-" + suffix
+    IpcEndpoint {
+        kind: "named_pipe",
+        path: pipe_path,
+        owner_only: true,
+        mode_octal: 0o600u32,
+    }
+}
+
+pub fn posix_unix_endpoint(runtime_dir: str) -> IpcEndpoint {
+    let base = runtime_dir.trim_end()
+    let trimmed = if base.ends_with("/") {
+        let sub: view str = base[0u64..base.len() - 1u64]
+        sub.to_owned()
+    } else {
+        base.to_owned()
+    }
+    let sock_path = trimmed + "/fractalpus-hooks.sock"
+    IpcEndpoint {
+        kind: "af_unix",
+        path: sock_path,
+        owner_only: true,
+        mode_octal: 0o600u32,
+    }
+}
+
+pub fn validate_ipc_endpoint(ep: IpcEndpoint) -> bool {
+    if !ep.owner_only {
+        return false
+    }
+    let p = ep.path.trim()
+    if p.is_empty() || p.contains("..") {
+        return false
+    }
+    if ep.kind == "named_pipe" {
+        if !p.starts_with("\\\\.\\pipe\\fractalpus-hooks-") {
+            return false
+        }
+        let prefix_len = "\\\\.\\pipe\\fractalpus-hooks-".len()
+        if p.len() <= prefix_len {
+            return false
+        }
+        let tail: view str = p[prefix_len..p.len()]
+        return ipc_is_safe_token(tail.to_owned())
+    }
+    if ep.kind == "af_unix" {
+        if ep.mode_octal != 0o600u32 {
+            return false
+        }
+        if !p.starts_with("/") || !p.ends_with(".sock") {
+            return false
+        }
+        return !p.starts_with("//") && !p.contains("\\")
+    }
+    false
+}
+
+pub struct IpcDaemonState {
+    pub started_ms: u64,
+    pub last_activity_ms: u64,
+    pub idle_timeout_ms: u64,
+    pub requests_served: u64,
+    pub shutting_down: bool,
+}
+
+pub fn new_ipc_daemon_state(now_ms: u64, idle_timeout_ms: u64) -> IpcDaemonState {
+    IpcDaemonState {
+        started_ms: now_ms,
+        last_activity_ms: now_ms,
+        idle_timeout_ms: idle_timeout_ms,
+        requests_served: 0u64,
+        shutting_down: false,
+    }
+}
+
+pub fn record_ipc_activity(state: IpcDaemonState, now_ms: u64) -> IpcDaemonState {
+    let next_last = if now_ms >= state.last_activity_ms { now_ms } else { state.last_activity_ms }
+    IpcDaemonState {
+        started_ms: state.started_ms,
+        last_activity_ms: next_last,
+        idle_timeout_ms: state.idle_timeout_ms,
+        requests_served: state.requests_served + 1u64,
+        shutting_down: state.shutting_down,
+    }
+}
+
+pub fn should_idle_exit(state: IpcDaemonState, now_ms: u64) -> bool {
+    if state.shutting_down {
+        return true
+    }
+    if state.idle_timeout_ms == 0u64 {
+        return false
+    }
+    if now_ms < state.last_activity_ms {
+        return false
+    }
+    (now_ms - state.last_activity_ms) >= state.idle_timeout_ms
+}
+
+pub struct SingleFlightLock {
+    pub pid: u64,
+    pub started_ms: u64,
+    pub endpoint_path: str,
+}
+
+pub fn new_single_flight_lock(pid: u64, started_ms: u64, endpoint_path: str) -> SingleFlightLock {
+    SingleFlightLock {
+        pid: pid,
+        started_ms: started_ms,
+        endpoint_path: endpoint_path,
+    }
+}
+
+pub fn is_stale_pid(holder_pid: u64, holder_alive: bool, self_pid: u64) -> bool {
+    if holder_pid == 0u64 {
+        return true
+    }
+    if holder_pid == self_pid {
+        return false
+    }
+    !holder_alive
+}
+
+pub fn can_acquire_single_flight(existing: SingleFlightLock, holder_alive: bool, self_pid: u64) -> bool {
+    if existing.pid == 0u64 {
+        return true
+    }
+    if existing.pid == self_pid {
+        return true
+    }
+    is_stale_pid(existing.pid, holder_alive, self_pid)
+}
+
+pub fn dispatch_ipc_request(event_name: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ev = ascii_lower(event_name.trim())
+    if ev == "ping" || ev == "status" {
+        let _ok = write_json_line("{\"ok\":true,\"daemon\":\"fractalpus-hooks-ipc\",\"status\":\"alive\"}")
+        return 0u8
+    }
+    if ev == "pretooluse" || ev == "pre-tool-use" || ev == "pre-tool" {
+        return run_pre_tool_use()
+    }
+    if ev == "posttooluse" || ev == "post-tool-use" || ev == "post-tool" {
+        return run_post_tool_use()
+    }
+    if ev == "preinvocation" || ev == "pre-invocation" {
+        return run_pre_invocation()
+    }
+    if ev == "sessionstart" || ev == "session-start" || ev == "session_start" {
+        return run_session_start()
+    }
+    if ev == "stop" || ev == "session-end" || ev == "session_end" {
+        return run_stop()
+    }
+    if ev == "safety" {
+        return run_safety()
+    }
+    let _ok = write_json_line("{\"ok\":false,\"error\":\"unknown ipc request event\"}")
+    2u8
+}

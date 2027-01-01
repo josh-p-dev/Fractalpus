@@ -1098,6 +1098,25 @@ def stop(
     }
 
 
+def _load_canonical_hook_daemon(repo_root: Path | None = None) -> Any | None:
+    """Lazy-load the canonical ``hooks/hook_daemon.py`` module for shared dispatch/fallback."""
+    candidates: list[Path] = []
+    if repo_root is not None:
+        candidates.append(repo_root / "hooks" / "hook_daemon.py")
+    candidates.append(Path(__file__).resolve().parents[2] / "hooks" / "hook_daemon.py")
+    for candidate in candidates:
+        if candidate.is_file():
+            spec = importlib.util.spec_from_file_location("_fp_canonical_hook_daemon", str(candidate))
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                try:
+                    spec.loader.exec_module(module)
+                    return module
+                except (ImportError, OSError, SyntaxError, RuntimeError):
+                    return None
+    return None
+
+
 def dispatch(
     phase: str,
     raw_stdin_bytes: bytes,
@@ -1106,13 +1125,22 @@ def dispatch(
     repo_root: Path | str | None = None,
     timeout_s: float = 1.0,
     connect_timeout_s: float = 0.05,
+    fallback_in_process: bool = False,
 ) -> tuple[bytes, float]:
-    """Dispatch one hook event over loopback IPC and return `(stdout_utf8_bytes, latency_ms)`."""
+    """Dispatch one hook event over loopback IPC and return `(stdout_utf8_bytes, latency_ms)`.
+
+    When ``fallback_in_process=True``, unreachable/dead daemon connections fall back to
+    in-process evaluation so safety blocks are never dropped.
+    """
     if phase not in VALID_PHASES:
         raise ValueError(f"Invalid hook phase {phase!r}; expected one of {VALID_PHASES}")
-    resolved_state = _resolve_state_path(state_path, repo_root)
+    resolved_root = _resolve_repo_root(repo_root)
+    resolved_state = _resolve_state_path(state_path, resolved_root)
     state = load_daemon_state(resolved_state)
     if state is None:
+        if fallback_in_process:
+            resp_obj, latency_ms = _fast_eval_payload(phase, raw_stdin_bytes, optional_guards={})
+            return json.dumps(resp_obj, separators=(",", ":")).encode("utf-8"), latency_ms
         raise RuntimeError(f"Hook daemon state not found at {resolved_state}")
 
     try:
@@ -1128,12 +1156,22 @@ def dispatch(
             "stdin_b64": base64.b64encode(raw_stdin_bytes).decode("ascii"),
         }
 
-    resp, latency_ms = _ipc_request(
-        state,
-        req,
-        connect_timeout_s=connect_timeout_s,
-        timeout_s=timeout_s,
-    )
+    try:
+        resp, latency_ms = _ipc_request(
+            state,
+            req,
+            connect_timeout_s=connect_timeout_s,
+            timeout_s=timeout_s,
+        )
+    except OSError:
+        if fallback_in_process:
+            canonical = _load_canonical_hook_daemon(resolved_root)
+            if canonical is not None and hasattr(canonical, "_fast_eval_payload"):
+                resp_obj, latency_ms = canonical._fast_eval_payload(phase, raw_stdin_bytes, optional_guards={})
+            else:
+                resp_obj, latency_ms = _fast_eval_payload(phase, raw_stdin_bytes, optional_guards={})
+            return json.dumps(resp_obj, separators=(",", ":")).encode("utf-8"), latency_ms
+        raise
     if not resp.get("ok"):
         raise RuntimeError(f"Hook daemon dispatch failed: {resp.get('error', 'unknown error')}")
     stdout_text = resp.get("stdout", "")

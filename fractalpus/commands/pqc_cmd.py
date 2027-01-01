@@ -16,6 +16,10 @@ from fractalpus.security.pqc_crypto import (
     sign_envelope,
     verify_envelope,
 )
+from fractalpus.security.pqc_e2e_proof_crucible import (
+    run_pqc_e2e_proof_crucible,
+    verify_crucible_receipt,
+)
 
 
 def register_parser(subparsers: Any) -> Any:
@@ -49,6 +53,19 @@ def register_parser(subparsers: Any) -> Any:
     p_verify.add_argument("--payload", default=None, help="Optional payload text or @path.")
     p_verify.add_argument("--allow-deprecated", action="store_true", help="Disable pqc_strict guard.")
     p_verify.add_argument("--json", action="store_true", dest="json_output", help="Emit JSON output.")
+
+    p_crucible = sub.add_parser(
+        "crucible",
+        help="Run the CNSA 2.0 (SLH-DSA + SHA-384) E2E proof crucible or verify a receipt.",
+    )
+    p_crucible.add_argument("--alg", default=DEFAULT_PQC_ALG, help="PQC signature algorithm.")
+    p_crucible.add_argument("--out", default=None, help="Optional path to write signed receipt JSON.")
+    p_crucible.add_argument(
+        "--verify-receipt",
+        default=None,
+        help="Verify an existing signed crucible receipt JSON instead of running a new crucible.",
+    )
+    p_crucible.add_argument("--json", action="store_true", dest="json_output", help="Emit JSON output.")
 
     parser.set_defaults(func=cmd_pqc)
     return parser
@@ -138,6 +155,20 @@ def cmd_pqc(args: Any) -> int:
             as_json,
         )
         return 0 if result.ok else 1
+
+    if action == "crucible":
+        verify_path = getattr(args, "verify_receipt", None)
+        if verify_path:
+            raw_receipt = Path(verify_path).read_text(encoding="utf-8")
+            ver = verify_crucible_receipt(raw_receipt)
+            _emit(ver.to_dict(), as_json)
+            return 0 if ver.ok else 1
+        receipt = run_pqc_e2e_proof_crucible(
+            alg=getattr(args, "alg", DEFAULT_PQC_ALG),
+            output_path=getattr(args, "out", None),
+        )
+        _emit(receipt.to_dict(), as_json)
+        return 0 if receipt.all_passed else 1
 
     _emit({"ok": False, "error": f"Unknown pqc action: {action!r}"}, as_json)
     return 2

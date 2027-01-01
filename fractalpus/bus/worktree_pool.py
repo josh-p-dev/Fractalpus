@@ -40,6 +40,10 @@ from fractalpus.infra.volume_pool import (
     discover_local_volumes,
     select_best_volume,
 )
+from fractalpus.scale_ops.worktree_shard_manager import (
+    build_worktree_remove_plan,
+    compute_shard_bucket,
+)
 from fractalpus.storage_io import atomic_write_json
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.worktree_ops import classify_worktree_s0, parse_porcelain_s0
@@ -524,6 +528,7 @@ def resolve_worktree_pool_plan(
     plan["slot"] = effective_slot
     plan["worker_id"] = effective_worker_id
     plan["execution_id"] = effective_exec_id
+    plan["shard_id"], plan["shard_digest"] = compute_shard_bucket(effective_worker_id, 16)
     plan["brief_section"] = format_pool_brief_section(plan)
 
     if record_telemetry:
@@ -908,8 +913,9 @@ def cleanup_retired_lanes(
                     # Unlink any Windows NTFS ReparsePoint junctions / symlinks inside the
                     # worktree BEFORE calling `git worktree remove` so targets are never wiped.
                     unlink_reparse_points(wt)
+                    remove_plan = build_worktree_remove_plan(resolved_root, worktree_path=wt)
                     rc, out, err = _run_command(
-                        ["git", "-C", str(resolved_root), "worktree", "remove", str(wt)],
+                        remove_plan.args,
                         run_cmd=run_cmd,
                     )
                 except (OSError, RuntimeError, ValueError, TypeError) as exc:

@@ -682,7 +682,47 @@ def build_selection_receipt(
     base_sr = dp_src.get("selection_receipt") if isinstance(dp_src, Mapping) else None
     receipt: dict[str, Any] = dict(base_sr) if isinstance(base_sr, Mapping) else {}
 
-    eff_overlay_id = str(overlay_id or "").strip() or _extract_overlay_id(overlay, card_map)
+    card_binding_raw = card_map.get("pre_dispatch_binding")
+    dp_binding_raw = dp_src.get("pre_dispatch_binding") if isinstance(dp_src, Mapping) else None
+    eff_binding = (
+        dict(card_binding_raw)
+        if isinstance(card_binding_raw, Mapping)
+        else (dict(dp_binding_raw) if isinstance(dp_binding_raw, Mapping) else None)
+    )
+    eff_arm = eff_binding.get("routing_arm") if isinstance(eff_binding, dict) else None
+    eff_arm_oid = eff_arm.get("overlay_id") if isinstance(eff_arm, Mapping) else ""
+    explicit_overlay_candidates = (
+        overlay_id,
+        _extract_overlay_id(overlay, card_map),
+        eff_binding.get("overlay_id") if isinstance(eff_binding, dict) else "",
+        eff_arm_oid,
+        card_map.get("overlay_id"),
+        receipt.get("overlay_id"),
+        dp_src.get("overlay_id") if isinstance(dp_src, Mapping) else "",
+        eff_binding.get("role_id") if isinstance(eff_binding, dict) else "",
+    )
+    explicit_overlay_id = next(
+        (str(val).strip() for val in explicit_overlay_candidates if isinstance(val, str) and val.strip()),
+        "",
+    )
+    eff_overlay_id = ""
+    if explicit_overlay_id:
+        card_copy = dict(card_map)
+        receipt_copy = dict(receipt)
+        if not str(receipt_copy.get("overlay_id") or "").strip():
+            receipt_copy["overlay_id"] = explicit_overlay_id
+        try:
+            from fractalpus.bus.launch_cells.context_binding import propagate_overlay_id
+
+            eff_overlay_id = propagate_overlay_id(
+                pre_dispatch_binding=eff_binding,
+                pcp_card=card_copy,
+                selection_receipt=receipt_copy,
+                role=card_role,
+                is_coordinator=card_level in ("l0", "l1", "l2"),
+            )
+        except Exception:
+            eff_overlay_id = explicit_overlay_id
     eff_engine = str(receipt.get("engine") or (dp_src.get("routing_engine") if isinstance(dp_src, Mapping) else "") or "python").strip().lower()
     if eff_engine not in ("native", "python"):
         eff_engine = "python"
@@ -703,7 +743,7 @@ def build_selection_receipt(
         "model": str(receipt.get("model") or card_model),
         "gear": str(receipt.get("gear") or ""),
         "propensity": _bounded_propensity(receipt.get("propensity", 1.0)),
-        "overlay_id": eff_overlay_id or str(receipt.get("overlay_id") or ""),
+        "overlay_id": eff_overlay_id,
         "feature_hash": eff_feature_hash,
         "feature_vector_schema": str(receipt.get("feature_vector_schema") or "1.0"),
         "engine": eff_engine,
@@ -730,6 +770,47 @@ def stamp_selection_receipt_into_card(
     stamped["propensity"] = _bounded_propensity(stamped.get("propensity", 1.0))
     stamped["engine"] = "native" if str(stamped.get("engine") or "").lower() == "native" else "python"
     data["selection_receipt"] = stamped
+
+    card_binding = data.get("pre_dispatch_binding") if isinstance(data.get("pre_dispatch_binding"), dict) else None
+    card_arm = card_binding.get("routing_arm") if isinstance(card_binding, dict) else None
+    card_arm_oid = card_arm.get("overlay_id") if isinstance(card_arm, dict) else ""
+    card_dp = data.get("dispatch_policy") if isinstance(data.get("dispatch_policy"), dict) else None
+    card_dp_sr = card_dp.get("selection_receipt") if isinstance(card_dp, dict) else None
+    card_dp_sr_oid = card_dp_sr.get("overlay_id") if isinstance(card_dp_sr, dict) else ""
+    explicit_candidates = (
+        stamped.get("overlay_id"),
+        card_binding.get("overlay_id") if isinstance(card_binding, dict) else "",
+        card_arm_oid,
+        data.get("overlay_id"),
+        card_dp_sr_oid,
+        card_binding.get("role_id") if isinstance(card_binding, dict) else "",
+    )
+    explicit_overlay_id = next(
+        (str(val).strip() for val in explicit_candidates if isinstance(val, str) and val.strip()),
+        "",
+    )
+    if explicit_overlay_id:
+        card_level = str(data.get("level") or stamped.get("level") or "").strip().lower()
+        card_role = _norm_role(str(data.get("composable_role") or data.get("role") or stamped.get("role") or ""))
+        try:
+            from fractalpus.bus.launch_cells.context_binding import propagate_overlay_id
+
+            propagate_overlay_id(
+                pre_dispatch_binding=card_binding,
+                pcp_card=data,
+                selection_receipt=stamped,
+                role=card_role,
+                is_coordinator=card_level in ("l0", "l1", "l2"),
+            )
+        except Exception:
+            stamped["overlay_id"] = explicit_overlay_id
+            data["overlay_id"] = explicit_overlay_id
+            if isinstance(card_binding, dict):
+                card_binding["overlay_id"] = explicit_overlay_id
+            if isinstance(card_dp_sr, dict):
+                card_dp_sr["overlay_id"] = explicit_overlay_id
+        data["selection_receipt"] = stamped
+
     write_fn = _ob_attr("_atomic_write_json")
     if callable(write_fn):
         write_fn(cp, data)

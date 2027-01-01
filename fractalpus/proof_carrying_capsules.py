@@ -14,14 +14,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import math
 import secrets
 import time
 import warnings
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
+from typing import Any, Literal
 
 from fractalpus import eval_firewall, proof_verifier
 from fractalpus.library_compressor import (
@@ -42,6 +42,27 @@ from fractalpus.security.pqc_crypto import (
     KeyPair,
     sign_envelope,
     verify_envelope,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    extract_artifact_checksums_leaf as _extract_artifact_checksums_leaf,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    is_finite_real as _is_finite_real,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    is_safe_artifact_name as _is_safe_artifact_name,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    is_sha256_hex as _is_sha256_hex,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    parse_sha256sums_text as _parse_sha256sums_text,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    replay_golden_vectors as _replay_golden_vectors,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    sha256_file_hex as _sha256_file_hex,
 )
 
 CAPSULE_SCHEMA_VERSION = "1.0"
@@ -449,185 +470,6 @@ def sign_proof_capsule(
             "sig_hex": sig_hex,
         },
     )
-
-
-class _SandboxBudgetExceeded(RuntimeError):
-    """Raised when AST replay exceeds step or wall-clock budget."""
-
-
-def _eval_ast_sandboxed(
-    node: Any,
-    env: Mapping[str, float],
-    *,
-    max_steps: int,
-    deadline_ns: int,
-) -> float:
-    """Pure-Python bounded AST evaluator with zero builtins/OS/network/file access."""
-    steps = 0
-
-    def _eval(cur: Any) -> float:
-        nonlocal steps
-        steps += 1
-        if steps > max_steps:
-            raise _SandboxBudgetExceeded("max_replay_steps_exceeded")
-        if time.perf_counter_ns() > deadline_ns:
-            raise _SandboxBudgetExceeded("max_replay_budget_ms_exceeded")
-
-        op = str(getattr(cur, "op", "")).lower()
-        args = getattr(cur, "args", ())
-        if op == "const":
-            val = args[0] if args else getattr(cur, "value", 0.0)
-            return float(val)
-        if op == "var":
-            name = str(args[0] if args else getattr(cur, "name", ""))
-            if name not in env:
-                raise KeyError(f"unbound variable: {name}")
-            return float(env[name])
-        if op in ("neg", "abs", "sin", "cos", "tanh", "exp", "sqrt", "not"):
-            child = args[0] if args else getattr(cur, "left", None)
-            val = _eval(child)
-            if op == "neg":
-                return -val
-            if op == "abs":
-                return abs(val)
-            if op == "sin":
-                return math.sin(val)
-            if op == "cos":
-                return math.cos(val)
-            if op == "tanh":
-                return math.tanh(val)
-            if op == "exp":
-                return math.exp(max(-50.0, min(50.0, val)))
-            if op == "sqrt":
-                if val < 0.0:
-                    raise ValueError("sqrt_domain_error")
-                return math.sqrt(val)
-            if op == "not":
-                return 0.0 if val != 0.0 else 1.0
-        if op in (
-            "add",
-            "sub",
-            "mul",
-            "div",
-            "mod",
-            "min",
-            "max",
-            "eq",
-            "ne",
-            "lt",
-            "le",
-            "gt",
-            "ge",
-            "and",
-            "or",
-        ):
-            left = args[0] if len(args) >= 1 else getattr(cur, "left", None)
-            right = args[1] if len(args) >= 2 else getattr(cur, "right", None)
-            lv = _eval(left)
-            rv = _eval(right)
-            if op == "add":
-                return lv + rv
-            if op == "sub":
-                return lv - rv
-            if op == "mul":
-                return lv * rv
-            if op == "div":
-                if abs(rv) < 1e-12:
-                    raise ZeroDivisionError("division_by_zero")
-                return lv / rv
-            if op == "mod":
-                if abs(rv) < 1e-12:
-                    raise ZeroDivisionError("modulo_by_zero")
-                return lv % rv
-            if op == "min":
-                return min(lv, rv)
-            if op == "max":
-                return max(lv, rv)
-            if op == "eq":
-                return 1.0 if lv == rv else 0.0
-            if op == "ne":
-                return 1.0 if lv != rv else 0.0
-            if op == "lt":
-                return 1.0 if lv < rv else 0.0
-            if op == "le":
-                return 1.0 if lv <= rv else 0.0
-            if op == "gt":
-                return 1.0 if lv > rv else 0.0
-            if op == "ge":
-                return 1.0 if lv >= rv else 0.0
-            if op == "and":
-                return 1.0 if (lv != 0.0 and rv != 0.0) else 0.0
-            if op == "or":
-                return 1.0 if (lv != 0.0 or rv != 0.0) else 0.0
-        if op == "if":
-            cond = args[0] if len(args) >= 1 else getattr(cur, "cond", None)
-            then_branch = args[1] if len(args) >= 2 else getattr(cur, "then_branch", None)
-            else_branch = args[2] if len(args) >= 3 else getattr(cur, "else_branch", None)
-            return _eval(then_branch) if _eval(cond) != 0.0 else _eval(else_branch)
-        raise ValueError(f"unsupported_ast_op:{op}")
-
-    result = _eval(node)
-    if not math.isfinite(result):
-        raise ValueError("non_finite_result")
-    return result
-
-
-def _replay_golden_vectors(
-    primitives: Sequence[CompressedPrimitive],
-    proof_certificate: Mapping[str, Any],
-    *,
-    max_replay_steps: int,
-    max_replay_budget_ms: float,
-) -> tuple[bool, int, int, str]:
-    """Replay golden vectors against each primitive AST in an isolated sandbox."""
-    vectors = proof_certificate.get("golden_vectors", ())
-    if not isinstance(vectors, Sequence) or isinstance(vectors, (str, bytes)):
-        return (False, 0, 0, "invalid_golden_vectors")
-
-    prim_by_id = {p.primitive_id: p for p in primitives}
-    prim_by_name = {p.name: p for p in primitives}
-    total = len(vectors)
-    passed = 0
-    deadline_ns = time.perf_counter_ns() + int(max_replay_budget_ms * 1_000_000)
-
-    for vec in vectors:
-        if not isinstance(vec, Mapping):
-            return (False, passed, total, "invalid_golden_vector_entry")
-        target = None
-        if "primitive_id" in vec:
-            target = prim_by_id.get(str(vec["primitive_id"]))
-        elif "primitive_name" in vec:
-            target = prim_by_name.get(str(vec["primitive_name"]))
-        elif len(primitives) == 1:
-            target = primitives[0]
-        if target is None:
-            return (False, passed, total, "golden_vector_target_not_found")
-
-        raw_inputs = vec.get("inputs", {})
-        if isinstance(raw_inputs, Mapping):
-            env = {str(k): float(v) for k, v in raw_inputs.items()}
-        elif isinstance(raw_inputs, Sequence) and not isinstance(raw_inputs, (str, bytes)):
-            env = {f"_hole_{i}": float(v) for i, v in enumerate(raw_inputs)}
-        else:
-            return (False, passed, total, "invalid_golden_vector_inputs")
-        expected = float(vec["expected"])
-        tol = float(vec.get("tol", 1e-6))
-
-        try:
-            actual = _eval_ast_sandboxed(
-                target.body,
-                env,
-                max_steps=max_replay_steps,
-                deadline_ns=deadline_ns,
-            )
-        except Exception as exc:
-            return (False, passed, total, f"replay_error:{exc}")
-
-        if abs(actual - expected) > tol:
-            return (False, passed, total, "golden_vector_mismatch")
-        passed += 1
-
-    return (True, passed, total, "ok")
 
 
 def _import_into_library(
@@ -1620,109 +1462,6 @@ CANONICAL_RELEASE_MERKLE_LEAVES: tuple[str, ...] = (
     "chaos_axis4",
     "pc2_containment",
 )
-
-
-def _is_sha256_hex(value: Any) -> bool:
-    if not isinstance(value, str) or len(value) != 64:
-        return False
-    try:
-        bytes.fromhex(value)
-        return True
-    except ValueError:
-        return False
-
-
-def _is_finite_real(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    return math.isfinite(float(value))
-
-
-def _sha256_file_hex(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _is_safe_artifact_name(name: str) -> bool:
-    if not name or not isinstance(name, str):
-        return False
-    if name in (".", ".."):
-        return False
-    if "/" in name or "\\" in name or ":" in name:
-        return False
-    if Path(name).is_absolute():
-        return False
-    return True
-
-
-def _extract_artifact_checksums_leaf(
-    leaf: Mapping[str, Any],
-) -> tuple[dict[str, str], str | None, list[str]]:
-    """Extract (artifacts_map, sha256sums_sha256, errors) from artifact_checksums leaf."""
-    errors: list[str] = []
-    sha256sums_raw = leaf.get("sha256sums_sha256")
-    sha256sums_expected: str | None = None
-    if sha256sums_raw is not None:
-        if _is_sha256_hex(sha256sums_raw):
-            sha256sums_expected = str(sha256sums_raw).lower()
-        else:
-            errors.append("invalid sha256sums_sha256 digest in artifact_checksums leaf")
-
-    artifacts_map: dict[str, str] = {}
-    nested = leaf.get("artifacts")
-    if isinstance(nested, Mapping):
-        for fname, digest in nested.items():
-            name_s = str(fname)
-            if not _is_safe_artifact_name(name_s):
-                errors.append(f"unsafe artifact filename: {name_s!r}")
-                continue
-            if not _is_sha256_hex(digest):
-                errors.append(f"invalid sha256 digest for artifact {name_s!r}")
-                continue
-            artifacts_map[name_s] = str(digest).lower()
-    else:
-        for fname, digest in leaf.items():
-            name_s = str(fname)
-            if name_s == "sha256sums_sha256":
-                continue
-            if not _is_safe_artifact_name(name_s):
-                errors.append(f"unsafe artifact filename: {name_s!r}")
-                continue
-            if not _is_sha256_hex(digest):
-                errors.append(f"invalid sha256 digest for artifact {name_s!r}")
-                continue
-            artifacts_map[name_s] = str(digest).lower()
-
-    if not artifacts_map and not errors:
-        errors.append("artifact_checksums leaf contains no artifacts")
-    return artifacts_map, sha256sums_expected, errors
-
-
-def _parse_sha256sums_text(text: str) -> tuple[dict[str, str], list[str]]:
-    entries: dict[str, str] = {}
-    errors: list[str] = []
-    for lineno, raw_line in enumerate(text.splitlines(), start=1):
-        line = raw_line.strip()
-        if not line:
-            continue
-        parts = line.split(None, 1)
-        if len(parts) != 2:
-            errors.append(f"malformed SHA256SUMS.txt line {lineno}")
-            continue
-        digest, fname = parts[0].strip().lower(), parts[1].strip()
-        if fname.startswith("*"):
-            fname = fname[1:]
-        if not _is_sha256_hex(digest):
-            errors.append(f"invalid digest on SHA256SUMS.txt line {lineno}")
-            continue
-        if not _is_safe_artifact_name(fname):
-            errors.append(f"unsafe filename on SHA256SUMS.txt line {lineno}: {fname!r}")
-            continue
-        entries[fname] = digest
-    return entries, errors
 
 
 @dataclass(frozen=True)

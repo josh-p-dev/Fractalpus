@@ -42,6 +42,11 @@ from fractalpus.consolidation.auto_retraction_engine import (
     TransitiveAutoRetractionEngine,
 )
 from fractalpus.consolidation.belief_retraction import TTLBeliefRetractionManager
+from fractalpus.consolidation.belief_supersession_reconciler import (
+    DEFAULT_LEDGER_RELPATH,
+    SupersessionResolution,
+    reconcile_contradiction_pairs,
+)
 from fractalpus.consolidation.belief_transaction import (
     BeliefTransactionCoordinator,
     sha256_bytes,
@@ -1847,10 +1852,32 @@ def detect_contradictions(
     summary["blast_radius_claims"] = auto_retraction["impacted_claims_count"]
     summary["zombie_gate_violations"] = zombie_gate["violations_count"]
 
+    reconciliation_summary: dict[str, Any] = {
+        "enabled": bool(record_supersessions and not dry_run),
+        "resolved_count": 0,
+        "needs_human_review_count": 0,
+        "ledger_path": str(root / DEFAULT_LEDGER_RELPATH),
+    }
+    if record_supersessions and not dry_run and conflicts:
+        try:
+            resolutions: list[SupersessionResolution] = reconcile_contradiction_pairs(
+                conflicts,
+                root / DEFAULT_LEDGER_RELPATH,
+            )
+            reconciliation_summary["resolved_count"] = sum(
+                1 for r in resolutions if not r.needs_human_review
+            )
+            reconciliation_summary["needs_human_review_count"] = sum(
+                1 for r in resolutions if r.needs_human_review
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            warnings.append(f"supersession_reconciler_fallback:{type(exc).__name__}:{exc}")
+
     belief_engine = {
         "invariants": invariant_profiles,
         "semantic_fanout": fanout_summary,
         "supersession_ttl": supersession_ttl,
+        "supersession_ledger": reconciliation_summary,
         "auto_retraction": auto_retraction,
         "provenance": provenance,
         "zombie_pr_gate": zombie_gate,

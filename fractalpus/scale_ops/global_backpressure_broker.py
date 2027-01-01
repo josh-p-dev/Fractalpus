@@ -25,6 +25,14 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
+from fractalpus.scale_ops.adaptive_concurrency_governor import (
+    AdaptiveConcurrencyGovernor,
+    ResourceTelemetry,
+)
+from fractalpus.scale_ops.adaptive_concurrency_governor import (
+    recommended_parallelism as governor_recommended_parallelism,
+)
+
 DEFAULT_STATE_FILENAME = "global_backpressure_state.json"
 DEFAULT_BASE_COOLDOWN_S = 1.0
 DEFAULT_MAX_COOLDOWN_S = 60.0
@@ -422,6 +430,38 @@ class GlobalBackpressureBroker:
     def recommended_delay_seconds(self, provider: str) -> float:
         """Return recommended wait time in seconds (0.0 when clear)."""
         return self.recommended_delay_ms(provider) / 1000.0
+
+    def recommended_parallelism(
+        self,
+        provider: str,
+        *,
+        telemetry: ResourceTelemetry | None = None,
+        governor: AdaptiveConcurrencyGovernor | None = None,
+    ) -> int:
+        """Return resource-adaptive parallelism adjusted for provider 429 cooldown."""
+        delay_s = self.recommended_delay_seconds(provider)
+        state = self.get_state(provider)
+        retry_after_s = state.retry_after_s if delay_s > 0.0 else 0.0
+        active_governor = governor if governor is not None else AdaptiveConcurrencyGovernor()
+        if telemetry is not None and governor is None:
+            adjusted = ResourceTelemetry(
+                free_ram_mb=telemetry.free_ram_mb,
+                total_ram_mb=telemetry.total_ram_mb,
+                cpu_util_pct=telemetry.cpu_util_pct,
+                cpu_count=telemetry.cpu_count,
+                free_disk_mb=telemetry.free_disk_mb,
+                active_429_cooldown_s=max(telemetry.active_429_cooldown_s, delay_s),
+                retry_after_s=max(telemetry.retry_after_s, retry_after_s),
+                per_worker_ram_mb=telemetry.per_worker_ram_mb,
+                per_worker_disk_mb=telemetry.per_worker_disk_mb,
+                sampled_utc=telemetry.sampled_utc,
+            )
+            return governor_recommended_parallelism(adjusted)
+        return active_governor.recommend(
+            telemetry=telemetry,
+            active_429_cooldown_s=delay_s,
+            retry_after_s=retry_after_s,
+        )
 
 
 __all__ = [

@@ -477,6 +477,37 @@ def _check_readme_copy_paste_prompts(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def _check_multi_seat_real_computer_crucible() -> dict[str, Any]:
+    """Run the fast pure-stdlib Gen-2 multi-seat real-computer crucible canary."""
+    t0 = time.perf_counter()
+    check_id = "multi_seat_real_computer_crucible"
+    try:
+        from fractalpus.crucibles.multi_seat_real_computer_crucible import (
+            run_multi_seat_canary,
+        )
+
+        result = run_multi_seat_canary()
+        if not isinstance(result, dict):
+            return {
+                "id": check_id,
+                "ok": False,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "detail": f"expected dict, got {type(result).__name__}",
+                "receipt": {},
+            }
+        result.setdefault("id", check_id)
+        result.setdefault("elapsed_ms", round((time.perf_counter() - t0) * 1000.0, 2))
+        return result
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "id": check_id,
+            "ok": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "detail": f"canary raised exception: {exc}",
+            "receipt": {},
+        }
+
+
 def _check_cli_contract_health(repo_root: Path, timeout_s: float) -> dict[str, Any]:
     t0 = time.perf_counter()
     check_id = "cli_contract_health"
@@ -672,6 +703,7 @@ def run_live_contract_canaries(
 
     tasks: list[tuple[str, Any]] = [
         ("readme_copy_paste_prompts", lambda: _check_readme_copy_paste_prompts(root)),
+        ("multi_seat_real_computer_crucible", _check_multi_seat_real_computer_crucible),
     ]
     if not use_warm_py_batch:
         tasks.append(

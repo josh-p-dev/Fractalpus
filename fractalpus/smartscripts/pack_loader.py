@@ -34,6 +34,7 @@ __all__ = [
     "clear_pack_cache",
     "discover_declarative_packs",
     "dispatch_replay_envelope",
+    "execute_bundled_pack",
     "get_packs_dir",
     "get_packs_provenance",
     "load_declarative_pack",
@@ -836,3 +837,131 @@ def load_verified_declarative_pack(
             f"({verification.get('error_code', 'UNKNOWN')}): {verification.get('error', '')}"
         )
     return manifest
+
+
+def execute_bundled_pack(
+    pack_path: Path,
+    pack_data: Mapping[str, Any],
+    *,
+    inputs: Mapping[str, Any] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Execute or dry-run a bundled declarative ``smartscript.v2`` pack manifest."""
+    import importlib
+    import inspect
+    import time
+
+    started = time.perf_counter()
+    resolved_id = str(pack_data.get("id") or pack_data.get("skill_id") or pack_path.stem)
+    resolved_name = str(pack_data.get("name") or resolved_id)
+    raw_stages = pack_data.get("stages")
+    stages = [s for s in raw_stages if isinstance(s, Mapping)] if isinstance(raw_stages, list) else []
+    run_inputs = dict(inputs or {})
+
+    if dry_run:
+        return {
+            "ok": True,
+            "success": True,
+            "skill_id": resolved_id,
+            "name": resolved_name,
+            "version": 0,
+            "source": "bundled_pack",
+            "pack_path": str(pack_path),
+            "dry_run": True,
+            "healed": False,
+            "tokens_used": 0,
+            "latency_ms": round((time.perf_counter() - started) * 1000.0, 3),
+            "stages": [
+                {
+                    "id": str(stage.get("id") or ""),
+                    "kind": str(stage.get("kind") or ""),
+                    "entrypoint": str(stage.get("entrypoint") or ""),
+                    "status": "dry_run",
+                }
+                for stage in stages
+            ],
+            "fallback_reason": "",
+            "error_details": {},
+        }
+
+    stage_results: list[dict[str, Any]] = []
+    for stage in stages:
+        stage_id = str(stage.get("id") or "")
+        entrypoint = str(stage.get("entrypoint") or "").strip()
+        if not entrypoint or ":" not in entrypoint:
+            stage_results.append({"id": stage_id, "status": "skipped", "reason": "no_entrypoint"})
+            continue
+        mod_name, attr_name = entrypoint.split(":", 1)
+        try:
+            module = importlib.import_module(mod_name.strip())
+            fn = getattr(module, attr_name.strip())
+            if not callable(fn):
+                raise TypeError(f"Entrypoint {entrypoint!r} is not callable")
+            sig = inspect.signature(fn)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            call_kwargs = (
+                dict(run_inputs)
+                if accepts_var_kw
+                else {k: v for k, v in run_inputs.items() if k in sig.parameters}
+            )
+            result = fn(**call_kwargs)
+            stage_results.append(
+                {
+                    "id": stage_id,
+                    "entrypoint": entrypoint,
+                    "status": "ok",
+                    "result_type": type(result).__name__,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            elapsed = round((time.perf_counter() - started) * 1000.0, 3)
+            msg = f"stage {stage_id!r} ({entrypoint}) failed: {exc}"
+            return {
+                "ok": False,
+                "success": False,
+                "skill_id": resolved_id,
+                "name": resolved_name,
+                "version": 0,
+                "source": "bundled_pack",
+                "pack_path": str(pack_path),
+                "dry_run": False,
+                "healed": False,
+                "tokens_used": 0,
+                "latency_ms": elapsed,
+                "stages": [
+                    *stage_results,
+                    {
+                        "id": stage_id,
+                        "entrypoint": entrypoint,
+                        "status": "error",
+                        "error": str(exc),
+                    },
+                ],
+                "error": msg,
+                "fallback_reason": "bundled_pack_stage_failed",
+                "error_details": {
+                    "stage_id": stage_id,
+                    "entrypoint": entrypoint,
+                    "error_type": type(exc).__name__,
+                    "message": msg,
+                },
+            }
+
+    return {
+        "ok": True,
+        "success": True,
+        "skill_id": resolved_id,
+        "name": resolved_name,
+        "version": 0,
+        "source": "bundled_pack",
+        "pack_path": str(pack_path),
+        "dry_run": False,
+        "healed": False,
+        "tokens_used": 0,
+        "latency_ms": round((time.perf_counter() - started) * 1000.0, 3),
+        "stages": stage_results,
+        "fallback_reason": "",
+        "error_details": {},
+    }

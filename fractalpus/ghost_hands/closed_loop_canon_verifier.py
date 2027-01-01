@@ -3,8 +3,8 @@
 Enforces Canon Law 1 fail-closed on closed-loop execution traces:
 1. Every hardware write action must be immediately preceded by a fresh
    read-only perception step (no blind open-loop clicks or actions).
-2. Zero banned bypass shortcuts (``WM_SETTEXT``, ``bpy``, ``blender --background``,
-   ``Runtime.evaluate``, ``fluidsynth``, ``reaper -renderproject``, private
+2. Zero banned bypass shortcuts (``WM_SETTEXT``, ``bpy``, headless ``--background``
+   CLI flags, ``Runtime.evaluate``, ``fluidsynth``, ``-renderproject`` flags, private
    OSC/RPC bypasses, and any pattern in ``hardware_choreographer.BANNED_SHORTCUT_PATTERNS``).
 3. Deterministic ``SHA-384`` receipt digest over the canonicalized trace.
 4. Fail-closed violation diagnostics naming exact step indices and reasons.

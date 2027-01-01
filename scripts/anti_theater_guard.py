@@ -487,6 +487,19 @@ def _check_cement_exact_registry_eq(tree: ast.AST, rel_path: str) -> list[dict[s
     return findings
 
 
+_LEGACY_PYYAML_TEST_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        # Reason: pre-existing tests prior to CG-1 #8361; Expiry: remove each entry once migrated to stdlib YAML parsing.
+        "tests/test_awakening_a4_crucible_and_chaos.py",
+        "tests/test_ci_docs_only_pip_cache_guard.py",
+        "tests/test_feedback_skills_and_submitter.py",
+        "tests/test_fractalpus_action_pr_bot.py",
+        "tests/test_github_action_and_replay_cards.py",
+        "tests/test_release_workflow_latency_and_reuse.py",
+    }
+)
+
+
 def _check_test_pyyaml_import(tree: ast.AST, rel_path: str) -> list[dict[str, Any]]:
     """Flag AST ``import yaml`` / ``from yaml import`` inside ``tests/``.
 
@@ -495,6 +508,8 @@ def _check_test_pyyaml_import(tree: ast.AST, rel_path: str) -> list[dict[str, An
     """
     norm = rel_path.replace("\\", "/")
     if not (norm.startswith("tests/") or "/tests/" in norm):
+        return []
+    if norm in _LEGACY_PYYAML_TEST_ALLOWLIST:
         return []
     findings: list[dict[str, Any]] = []
     for node in ast.walk(tree):

@@ -8,54 +8,38 @@ sterile fallback when ``smartscript-depot`` is absent.
 
 from __future__ import annotations
 
-import importlib
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
+
+from fractalpus.bridges.ssdepot_client import (
+    CORE_SYMBOL_NAMES,
+    OPTIONAL_SUBPACKAGES,
+    SYMBOL_SUBPACKAGES,
+    DepotProtocolV1Client,
+)
+from fractalpus.bridges.ssdepot_client import (
+    safe_import_subpackage as _client_safe_import_subpackage,
+)
+
+DEPRECATION_MESSAGE = (
+    "ssdepot_v040_adapter is deprecated; use fractalpus.bridges.ssdepot_client.DepotProtocolV1Client instead."
+)
 
 MISSING_DEPOT_V040_HINT = (
     "Install smartscript-depot>=0.4.0 (for example `pip install smartscript-depot` "
     "or an editable checkout) to unlock live SmartScript Depot v0.4.0 capabilities."
 )
 
-CORE_SYMBOL_NAMES: tuple[str, ...] = (
-    "Depot",
-    "PackRegistry",
-    "SmartScript",
-    "DagExecutor",
-    "DagManifest",
-    "ExecContext",
-    "Comb",
-    "Compose",
-    "Pipe",
-    "Branch",
-    "FanOut",
-    "Judge",
-    "Fence",
-    "Fallback",
-    "compile_expr",
-    "StaticProofCertificateV1",
-    "VerificationPolicy",
-    "verify_manifest_static",
-)
 
-OPTIONAL_SUBPACKAGES: tuple[str, ...] = (
-    "studio",
-    "optimizer",
-    "federation",
-    "verification",
-    "ledger",
-    "causal",
-    "native",
-    "explain",
-)
+def _emit_deprecation() -> None:
+    warnings.warn(DEPRECATION_MESSAGE, DeprecationWarning, stacklevel=3)
 
-SYMBOL_SUBPACKAGES: tuple[str, ...] = (
-    "studio",
-    "optimizer",
-    "federation",
-)
+
+def _default_client() -> DepotProtocolV1Client:
+    return DepotProtocolV1Client(transport="in_process")
 
 
 def _to_plain(value: Any) -> Any:
@@ -82,17 +66,7 @@ def safe_import_subpackage(subpackage: str) -> Any | None:
     and full dotted names starting with ``"smartscript_depot"``. Never raises
     ``ImportError`` or any other import-time exception.
     """
-    raw = str(subpackage or "").strip()
-    if not raw:
-        module_name = "smartscript_depot"
-    elif raw == "smartscript_depot" or raw.startswith("smartscript_depot."):
-        module_name = raw
-    else:
-        module_name = f"smartscript_depot.{raw}"
-    try:
-        return importlib.import_module(module_name)
-    except Exception:  # noqa: BLE001
-        return None
+    return _client_safe_import_subpackage(subpackage)
 
 
 def is_depot_available() -> bool:
@@ -102,11 +76,9 @@ def is_depot_available() -> bool:
 
 def get_depot_version() -> str | None:
     """Return the installed ``smartscript_depot.__version__`` or ``None``."""
-    root = safe_import_subpackage("smartscript_depot")
-    if root is None:
-        return None
-    raw = getattr(root, "__version__", None)
-    return str(raw) if raw is not None else None
+    _emit_deprecation()
+    res = _default_client().call("get_version")
+    return res.get("result") if res.get("ok") else None
 
 
 def get_depot_symbols() -> dict[str, Any]:
@@ -114,36 +86,29 @@ def get_depot_symbols() -> dict[str, Any]:
 
     Missing symbols or subpackages map to ``None``; never raises ``ImportError``.
     """
-    root = safe_import_subpackage("smartscript_depot")
-    symbols: dict[str, Any] = {}
-    for name in CORE_SYMBOL_NAMES:
-        symbols[name] = getattr(root, name, None) if root is not None else None
-    for sub in SYMBOL_SUBPACKAGES:
-        symbols[sub] = safe_import_subpackage(sub) if root is not None else None
-    return symbols
+    _emit_deprecation()
+    res = _default_client().call("get_symbols")
+    if res.get("ok") and isinstance(res.get("result"), dict):
+        return res["result"]
+    return {name: None for name in CORE_SYMBOL_NAMES} | {sub: None for sub in SYMBOL_SUBPACKAGES}
 
 
 def probe_v040_capabilities() -> dict[str, Any]:
     """Return a JSON-serializable capability report for ``smartscript-depot`` v0.4.0."""
-    root = safe_import_subpackage("smartscript_depot")
-    installed = root is not None
-    version = get_depot_version() if installed else None
-
-    symbol_map: dict[str, bool] = {}
-    for name in CORE_SYMBOL_NAMES:
-        symbol_map[name] = bool(installed and getattr(root, name, None) is not None)
-
-    subpackage_map: dict[str, bool] = {}
-    for sub in OPTIONAL_SUBPACKAGES:
-        subpackage_map[sub] = bool(installed and safe_import_subpackage(sub) is not None)
-
+    _emit_deprecation()
+    res = _default_client().call("probe_capabilities")
+    if res.get("ok") and isinstance(res.get("result"), dict):
+        report = dict(res["result"])
+        if not report.get("installed"):
+            report["missing_hint"] = MISSING_DEPOT_V040_HINT
+        return report
     return {
-        "installed": installed,
-        "version": version,
-        "calls_ssdepot": installed,
-        "symbols": symbol_map,
-        "subpackages": subpackage_map,
-        "missing_hint": "" if installed else MISSING_DEPOT_V040_HINT,
+        "installed": False,
+        "version": None,
+        "calls_ssdepot": False,
+        "symbols": {name: False for name in CORE_SYMBOL_NAMES},
+        "subpackages": {sub: False for sub in OPTIONAL_SUBPACKAGES},
+        "missing_hint": MISSING_DEPOT_V040_HINT,
     }
 
 

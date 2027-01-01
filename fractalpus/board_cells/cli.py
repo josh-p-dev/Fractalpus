@@ -11,7 +11,7 @@ from typing import Any
 
 from . import _common
 from ._common import _facade_attr
-from .audit_and_pr import VALID_CLOSING_KEYWORDS, cmd_audit, cmd_pr_closes
+from .audit_and_pr import VALID_CLOSING_KEYWORDS, cmd_audit, cmd_enrich, cmd_pr_closes
 from .drift_helpers import cmd_board
 from .intake_guard import IntakeGuardError, guard_outgoing_payload
 from .lifecycle import (
@@ -673,7 +673,16 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     p_au.add_argument("--json", action="store_true", help="Emit structured JSON report instead of Markdown")
     p_au.add_argument("--summary", action="store_true", help="Emit compact single-line summary output.")
     p_au.add_argument("--strict", action="store_true", help="Exit 1 when any P0/critical drift finding exists")
+    p_au.add_argument("--semantic", action="store_true", default=False, help="Enable batched S1 Jev semantic spec-quality evaluation")
     p_au.set_defaults(func=cmd_audit)
+
+    p_en = sub.add_parser("enrich", help="Synthesize repo-grounded living spec for an issue via S2 + Bucket-A airlock")
+    p_en.add_argument("-R", "--repo", default="", help="Override GitHub repo (owner/name)")
+    p_en.add_argument("--issue", type=int, required=True, help="Target GitHub issue number")
+    p_en.add_argument("--dry-run", action="store_true", default=False, help="Preview enriched markdown with zero GitHub mutation")
+    p_en.add_argument("--apply", action="store_true", default=False, help="Apply enriched markdown via gh issue edit")
+    p_en.add_argument("--json", action="store_true", default=False, help="Emit structured JSON output")
+    p_en.set_defaults(func=cmd_enrich)
 
     p_ap = sub.add_parser("apply-plan", help="Declaratively batch-create Epics, native Sub-Issues, labels, and status transitions")
     p_ap.add_argument("--file", required=True, help="Path to wave plan JSON file, or '-' for stdin (UTF-8-sig / BOM safe)")

@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import pathlib
+import re
+import tempfile
 from typing import Any
 
 from ._common import (
@@ -14,6 +17,82 @@ from ._common import (
     resolve_repo,
     run_gh,
 )
+
+try:
+    from fractalpus.board_cells.spec_quality_guard import enrich_issue_spec_s2
+    _HAS_BT1_ENRICHER = True
+except ImportError:  # pragma: no cover - parallel BT-1 compatibility fallback
+    _HAS_BT1_ENRICHER = False
+
+    def enrich_issue_spec_s2(
+        title: str,
+        body: str,
+        *,
+        labels: list[str] | tuple[str, ...] = (),
+        issue_number: int = 0,
+    ) -> dict[str, Any]:
+        """Fallback living-spec template synthesizer when BT-1 S2 enricher is absent."""
+        clean_title = str(title or "").strip() or f"Issue #{issue_number}"
+        clean_body = str(body or "").strip() or "(no existing body provided)"
+        label_str = ", ".join(str(lb) for lb in labels) if labels else "none"
+        enriched_body = (
+            f"## Context & Problem Statement\n"
+            f"Enriched living specification for **{clean_title}** (`#{issue_number}`, labels: `{label_str}`).\n\n"
+            f"### Original Body\n"
+            f"{clean_body}\n\n"
+            f"## Acceptance Criteria\n"
+            f"- [ ] Root cause addressed within scoped, disjoint files.\n"
+            f"- [ ] Behavioral tests verify both happy path and failure modes.\n"
+            f"- [ ] Public hygiene and CI checks pass with 0 violations.\n\n"
+            f"## Living Memory Update\n"
+            f"- **Decisions Made:** Document key architectural and trade-off decisions.\n"
+            f"- **Surprises / Scars:** Record unexpected behavior or failure modes.\n"
+            f"- **Behavioral Verification:** Attach real command output / test receipts.\n"
+            f"- **Drift Check:** Confirm code, docs, and issue links remain aligned.\n"
+        )
+        return {
+            "ok": True,
+            "enriched_body": enriched_body,
+            "gear_used": "S2_fallback",
+        }
+
+try:
+    from fractalpus.security.github_airlock_gate import (
+        AirlockBlockedError,
+        check_github_egress_airlock,
+    )
+except ImportError:  # pragma: no cover - parallel BT-1 compatibility fallback
+    class AirlockBlockedError(ValueError):
+        """Raised when outgoing GitHub content fails Bucket-A airlock checks."""
+
+        def __init__(self, message: str, violations: list[str] | None = None) -> None:
+            super().__init__(message)
+            self.violations = list(violations or [])
+
+    _AIRLOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+        ("secret_token_prefix", re.compile(r"\b(?:gh" + r"p_|sk" + r"-|AIza)[A-Za-z0-9_-]{12,}\b")),
+        ("win_local_home", re.compile(r"[A-Za-z]:\\" + r"Users\\[^\\\s]+", re.IGNORECASE)),
+        ("posix_local_home", re.compile(r"/(?:Users|home)/" + r"[A-Za-z0-9_.-]+/")),
+    )
+
+    def check_github_egress_airlock(
+        *,
+        title: str = "",
+        body: str = "",
+        action: str = "enrich",
+        block_on_violation: bool = True,
+    ) -> dict[str, Any]:
+        """Lightweight Bucket-A airlock fallback when BT-1 github_airlock_gate is absent."""
+        combined = f"{title}\n{body}"
+        violations = [
+            name for name, pat in _AIRLOCK_PATTERNS if pat.search(combined)
+        ]
+        if violations and block_on_violation:
+            raise AirlockBlockedError(
+                f"GitHub egress airlock blocked {action}: {', '.join(violations)}",
+                violations=violations,
+            )
+        return {"ok": len(violations) == 0, "violations": violations, "gear_used": "S0_fallback"}
 
 VALID_CLOSING_KEYWORDS: tuple[str, ...] = ("Closes", "Fixes", "Resolves")
 
@@ -262,6 +341,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         stale_hours=float(args.stale_hours),
         repo=repo,
         strict=bool(args.strict),
+        semantic=bool(getattr(args, "semantic", False)),
     )
     summary_data = report.get("summary") or {}
     by_sev_data = summary_data.get("by_severity") or {}
@@ -316,3 +396,86 @@ def cmd_audit(args: argparse.Namespace) -> int:
     else:
         print(_render_markdown(report))
     return 1 if report["strict_failed"] else 0
+
+
+def cmd_enrich(args: argparse.Namespace) -> int:
+    """Enrich a hollow or under-specified GitHub issue via S2 + Bucket-A airlock."""
+    _resolve_repo = _facade_attr("resolve_repo", resolve_repo)
+    _run_gh = _facade_attr("run_gh", run_gh)
+    repo = _resolve_repo(getattr(args, "repo", ""))
+    issue_num = int(args.issue)
+    dry_run = bool(getattr(args, "dry_run", False))
+    apply_edit = bool(getattr(args, "apply", False)) and not dry_run
+
+    raw_issue = _run_gh([
+        "issue", "view", str(issue_num), "-R", repo,
+        "--json", "number,title,body,labels,state",
+    ])
+    issue_data = json.loads(raw_issue or "{}")
+    title = str(issue_data.get("title") or "")
+    body = str(issue_data.get("body") or "")
+    labels = [
+        str(lb.get("name") or lb) if isinstance(lb, dict) else str(lb)
+        for lb in (issue_data.get("labels") or [])
+    ]
+
+    enriched = enrich_issue_spec_s2(
+        title,
+        body,
+        labels=labels,
+        issue_number=issue_num,
+    )
+    enriched_body = str(enriched.get("enriched_body") or enriched.get("body") or "")
+    gear_used = str(enriched.get("gear_used") or ("S2" if _HAS_BT1_ENRICHER else "S2_fallback"))
+
+    try:
+        check_github_egress_airlock(
+            title=title,
+            body=enriched_body,
+            action="board-enrich",
+            block_on_violation=True,
+        )
+    except AirlockBlockedError as exc:
+        print(json.dumps({
+            "ok": False,
+            "blocked_by": "github_airlock",
+            "issue": issue_num,
+            "violations": list(getattr(exc, "violations", [])),
+            "error": str(exc),
+        }, indent=2, sort_keys=True))
+        return 2
+
+    if not apply_edit:
+        print(json.dumps({
+            "ok": True,
+            "dry_run": True,
+            "applied": False,
+            "repo": repo,
+            "issue": issue_num,
+            "gear_used": gear_used,
+            "enriched_body": enriched_body,
+        }, indent=2, sort_keys=True))
+        return 0
+
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        suffix=".md",
+        delete=False,
+    ) as tmp:
+        tmp.write(enriched_body)
+        tmp_path = pathlib.Path(tmp.name)
+    try:
+        _run_gh(["issue", "edit", str(issue_num), "-R", repo, "--body-file", str(tmp_path)])
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    print(json.dumps({
+        "ok": True,
+        "dry_run": False,
+        "applied": True,
+        "repo": repo,
+        "issue": issue_num,
+        "gear_used": gear_used,
+    }, indent=2, sort_keys=True))
+    return 0

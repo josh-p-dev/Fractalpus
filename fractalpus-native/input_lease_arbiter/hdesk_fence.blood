@@ -1,4 +1,4 @@
-namespace input_lease_arbiter
+namespace input_lease_arbiter.hdesk_fence
 
 // Per-HDESK monotonic epoch fencing in Pure Blood (XG-2 #7392).
 // Fail-closed validation prevents stale or cross-desktop hardware input writes.

@@ -229,3 +229,82 @@ def test_cli_register_subparser_and_status(
     verify_out = json.loads(capsys.readouterr().out)
     assert verify_out["ok"] is True
     assert cell.HANDOFF_ENVELOPE_VERSION == "1.0"
+
+
+def test_live_org_bus_entrypoint_seal_verify_and_tamper_rejection(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from scripts import org_bus
+
+    payload_path = tmp_path / "payload.json"
+    env_path = tmp_path / "sealed.json"
+    pk_path = tmp_path / "pk.b64"
+    payload_path.write_text(json.dumps(_sample_payload()), encoding="utf-8")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "org_bus",
+            "pqc-handoff",
+            "seal",
+            "--payload",
+            str(payload_path),
+            "--out",
+            str(env_path),
+            "--public-key-out",
+            str(pk_path),
+        ],
+    )
+    seal_rc = org_bus.main()
+    assert seal_rc == 0
+    seal_out = json.loads(capsys.readouterr().out)
+    assert seal_out["ok"] is True
+    assert env_path.is_file()
+    assert pk_path.is_file()
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "org_bus",
+            "pqc-handoff",
+            "verify",
+            "--envelope",
+            str(env_path),
+            "--public-key",
+            str(pk_path),
+        ],
+    )
+    verify_rc = org_bus.main()
+    assert verify_rc == 0
+    verify_out = json.loads(capsys.readouterr().out)
+    assert verify_out["ok"] is True
+
+    tampered = json.loads(env_path.read_text(encoding="utf-8"))
+    tampered["payload"]["shift"] = 99
+    env_path.write_text(json.dumps(tampered), encoding="utf-8")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "org_bus",
+            "pqc-handoff",
+            "verify",
+            "--envelope",
+            str(env_path),
+            "--public-key",
+            str(pk_path),
+        ],
+    )
+    tamper_rc = org_bus.main()
+    assert tamper_rc == 1
+    tamper_out = json.loads(capsys.readouterr().out)
+    assert tamper_out["ok"] is False
+    assert tamper_out["error_code"] == ERR_DIGEST_MISMATCH
+

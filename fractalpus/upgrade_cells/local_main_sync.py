@@ -1121,7 +1121,38 @@ def run_local_main_with_full_sync(
     runner_args.plugins_dir = str(p_dir)
     dry_run = bool(getattr(args, "dry_run", False))
 
+    total_start = time.perf_counter()
+
+    def _ms_since(start: float) -> float:
+        return max(0.0, round((time.perf_counter() - start) * 1000.0, 2))
+
+    stage_timings_raw: dict[str, float] = {
+        "download_ms": 0.0,
+        "wheel_install_ms": 0.0,
+        "plugin_sync_ms": 0.0,
+        "canary_ms": 0.0,
+    }
+    stage_timings_ms: dict[str, float] = {
+        "shadow_eviction_ms": 0.0,
+        "plugin_sync_ms": 0.0,
+        "skill_prune_ms": 0.0,
+        "git_metadata_ms": 0.0,
+        "python_probe_ms": 0.0,
+        "wheel_install_ms": 0.0,
+        "native_sync_ms": 0.0,
+        "canary_ms": 0.0,
+        "receipt_write_ms": 0.0,
+        "lockfile_sync_ms": 0.0,
+        "total_ms": 0.0,
+    }
+
+    # Parse fast-skip flags early so Steps 3/4/6 can short-circuit immediately.
+    force_deps = bool(getattr(args, "force_deps", False))
+    skip_wheel = bool(getattr(args, "skip_wheel", False))
+    skip_native = bool(getattr(args, "skip_native", False))
+
     # Step 1: Resilient shadow-plugin eviction (no mutation during dry-run).
+    shadow_start = time.perf_counter()
     if dry_run:
         shadow_eviction: dict[str, Any] = {
             "ok": True,
@@ -1143,14 +1174,7 @@ def run_local_main_with_full_sync(
                 "error": err_msg,
                 "receipt_paths": {},
             }
-
-    total_start = time.perf_counter()
-    stage_timings_raw: dict[str, float] = {
-        "download_ms": 0.0,
-        "wheel_install_ms": 0.0,
-        "plugin_sync_ms": 0.0,
-        "canary_ms": 0.0,
-    }
+    stage_timings_ms["shadow_eviction_ms"] = _ms_since(shadow_start)
 
     # Step 2: Execute local-main upgrade runner under resilient shadow eviction.
     runner = upgrade_runner or run_local_self_upgrade_cli
@@ -1201,7 +1225,9 @@ def run_local_main_with_full_sync(
                 }
             raise
 
-    stage_timings_raw["plugin_sync_ms"] = round((time.perf_counter() - plugin_sync_start) * 1000.0, 2)
+    plugin_sync_elapsed = _ms_since(plugin_sync_start)
+    stage_timings_raw["plugin_sync_ms"] = plugin_sync_elapsed
+    stage_timings_ms["plugin_sync_ms"] = plugin_sync_elapsed
 
     if rc != 0:
         upgrade_ok = False
@@ -1215,6 +1241,7 @@ def run_local_main_with_full_sync(
         else ""
     )
 
+    skill_prune_start = time.perf_counter()
     if rc == 0 and upgrade_ok and not upgrade_deferred:
         skill_prune = prune_stale_skill_dirs(root, p_dir / "fractalpus", dry_run=dry_run)
     else:
@@ -1231,6 +1258,7 @@ def run_local_main_with_full_sync(
             "warnings": [],
             "skipped": skill_prune_skip,
         }
+    stage_timings_ms["skill_prune_ms"] = _ms_since(skill_prune_start)
 
     extra_calls = evict_ctx.get("calls") or []
     for call_res in extra_calls:
@@ -1271,16 +1299,20 @@ def run_local_main_with_full_sync(
         shadow_eviction["degraded"] = True
 
     # Step 3: Resolve target version, HEAD commit SHA, and dirty status.
-    def _run_git_bounded(*git_args: str, timeout: float = 30.0) -> Any:
+    def _run_git_bounded(*git_args: str, timeout: float = 10.0) -> Any:
         try:
-            return _run_git(root, *git_args, timeout=timeout)
+            return _run_git(root, *git_args, timeout=timeout, retries=0)
         except TypeError:
-            return _run_git(root, *git_args)
+            try:
+                return _run_git(root, *git_args, timeout=timeout)
+            except TypeError:
+                return _run_git(root, *git_args)
 
+    git_meta_start = time.perf_counter()
     target_version = _read_repo_version(root)
     target_sha = ""
     try:
-        sha_proc = _run_git_bounded("rev-parse", "HEAD", timeout=30.0)
+        sha_proc = _run_git_bounded("rev-parse", "HEAD", timeout=10.0)
         if sha_proc.returncode == 0:
             target_sha = (sha_proc.stdout or "").strip()
     except (OSError, subprocess.TimeoutExpired):
@@ -1289,21 +1321,27 @@ def run_local_main_with_full_sync(
     repo_dirty = False
     if target_sha and is_source_checkout:
         try:
-            status_proc = _run_git_bounded("status", "--porcelain", timeout=30.0)
+            status_proc = _run_git_bounded("status", "--porcelain", timeout=10.0)
             if status_proc.returncode == 0 and bool((status_proc.stdout or "").strip()):
                 repo_dirty = True
         except (OSError, subprocess.TimeoutExpired):
             repo_dirty = False
+    stage_timings_ms["git_metadata_ms"] = _ms_since(git_meta_start)
 
-    # Step 4: Probe all local Pythons strictly out-of-CWD.
+    # Step 4: Probe all local Pythons strictly out-of-CWD (skipped when skip_wheel=True and no custom prober).
     canary_start = time.perf_counter()
-    python_site_packages = probe_all_local_pythons(repo_root=root, prober=python_prober)
-    stage_timings_raw["canary_ms"] = round((time.perf_counter() - canary_start) * 1000.0, 2)
+    if skip_wheel and python_prober is None:
+        python_site_packages: dict[str, dict[str, Any]] = {}
+        python_probe_ms = 0.0
+    else:
+        python_site_packages = probe_all_local_pythons(repo_root=root, prober=python_prober)
+        python_probe_ms = _ms_since(canary_start)
+    stage_timings_raw["canary_ms"] = python_probe_ms
+    stage_timings_ms["python_probe_ms"] = python_probe_ms
+    stage_timings_ms["canary_ms"] = python_probe_ms
 
     # Step 5: Ensure wheel is installed across all missing/stale discovered Pythons (real runs only).
     norm_target = target_version.lstrip("v")
-    force_deps = bool(getattr(args, "force_deps", False))
-    skip_wheel = bool(getattr(args, "skip_wheel", False))
     use_no_deps, dep_lock_hash = should_use_no_deps_wheel_install(root, force_deps=force_deps)
     wheel_sync: dict[str, Any] = {
         "attempted": False,
@@ -1316,6 +1354,8 @@ def run_local_main_with_full_sync(
     }
     if skip_wheel:
         wheel_sync["skipped"] = "skip_wheel"
+        if python_prober is None:
+            wheel_sync["python_probe_skipped"] = "skip_wheel"
     elif rc == 0 and not dry_run and not upgrade_deferred and python_prober is None:
         if not python_site_packages:
             discovered = discover_local_python_interpreters(repo_root=root)
@@ -1416,10 +1456,9 @@ def run_local_main_with_full_sync(
                 wheel_sync["ok"] = False
                 wheel_sync["error"] = f"{type(exc).__name__}: {exc}"
             finally:
-                stage_timings_raw["wheel_install_ms"] = round(
-                    (time.perf_counter() - wheel_install_start) * 1000.0,
-                    2,
-                )
+                wheel_elapsed = _ms_since(wheel_install_start)
+                stage_timings_raw["wheel_install_ms"] = wheel_elapsed
+                stage_timings_ms["wheel_install_ms"] = wheel_elapsed
         # Fail-closed post-install verification.
         if wheel_sync["ok"]:
             if not python_site_packages:
@@ -1473,49 +1512,55 @@ def run_local_main_with_full_sync(
             )
 
     # Step 6: Sync freshest native binary to ~/.local/bin (or record skipped/not-found honestly).
-    fresh_bin = find_fresh_native_binary(root)
-    skip_native = bool(getattr(args, "skip_native", False))
+    native_sync_start = time.perf_counter()
     dest_native = default_user_local_bin_native_path(home_dir=home)
-    if (
-        rc == 0
-        and not dry_run
-        and not upgrade_deferred
-        and not skip_native
-        and fresh_bin is not None
-    ):
-        native_sync = sync_native_binary_to_local_bin(fresh_bin, home_dir=home)
-    elif dry_run or skip_native or upgrade_deferred:
-        skip_reason = (
-            "dry_run"
-            if dry_run
-            else ("deferred_active_shifts" if upgrade_deferred else "skip_native")
-        )
+    if skip_native:
         native_sync = {
             "ok": True,
-            "source": str(fresh_bin) if fresh_bin is not None else "",
-            "destination": str(dest_native),
-            "sha256": compute_file_sha256(fresh_bin) if fresh_bin is not None else "",
-            "skipped": skip_reason,
-            "error": "",
-        }
-    elif fresh_bin is None:
-        native_sync = {
-            "ok": False,
             "source": "",
             "destination": str(dest_native),
             "sha256": "",
-            "skipped": "not_found",
-            "error": "no fresh native binary found",
-        }
-    else:
-        native_sync = {
-            "ok": True,
-            "source": str(fresh_bin),
-            "destination": str(dest_native),
-            "sha256": compute_file_sha256(fresh_bin),
-            "skipped": "upgrade_failed",
+            "skipped": "skip_native",
             "error": "",
         }
+    else:
+        fresh_bin = find_fresh_native_binary(root)
+        if (
+            rc == 0
+            and not dry_run
+            and not upgrade_deferred
+            and fresh_bin is not None
+        ):
+            native_sync = sync_native_binary_to_local_bin(fresh_bin, home_dir=home)
+        elif dry_run or upgrade_deferred:
+            skip_reason = "dry_run" if dry_run else "deferred_active_shifts"
+            native_sync = {
+                "ok": True,
+                "source": str(fresh_bin) if fresh_bin is not None else "",
+                "destination": str(dest_native),
+                "sha256": compute_file_sha256(fresh_bin) if fresh_bin is not None else "",
+                "skipped": skip_reason,
+                "error": "",
+            }
+        elif fresh_bin is None:
+            native_sync = {
+                "ok": False,
+                "source": "",
+                "destination": str(dest_native),
+                "sha256": "",
+                "skipped": "not_found",
+                "error": "no fresh native binary found",
+            }
+        else:
+            native_sync = {
+                "ok": True,
+                "source": str(fresh_bin),
+                "destination": str(dest_native),
+                "sha256": compute_file_sha256(fresh_bin),
+                "skipped": "upgrade_failed",
+                "error": "",
+            }
+    stage_timings_ms["native_sync_ms"] = _ms_since(native_sync_start)
 
     # Step 7: Gather metadata and evaluate strict sync outcomes.
     wheel_ok = bool(wheel_sync.get("ok", True))
@@ -1557,21 +1602,28 @@ def run_local_main_with_full_sync(
     write_errors: Any = None
     lockfile_sync: dict[str, Any] = {"ok": True, "updated": False, "reason": "skipped"}
     if not dry_run and overall_ok and not upgrade_deferred:
+        receipt_write_start = time.perf_counter()
         receipt_paths = write_activation_receipts(receipt, repo_root=root, plugins_dir=p_dir)
+        stage_timings_ms["receipt_write_ms"] = _ms_since(receipt_write_start)
         if receipt_paths.get("write_errors"):
             write_errors = receipt_paths["write_errors"]
             overall_ok = False
+        lockfile_start = time.perf_counter()
         lockfile_sync = sync_ops_lockfile(
             root,
             installed_version=target_version,
             commit_sha=target_sha,
         )
+        stage_timings_ms["lockfile_sync_ms"] = _ms_since(lockfile_start)
     elif upgrade_deferred:
         lockfile_sync = {
             "ok": True,
             "updated": False,
             "reason": "deferred_active_shifts",
         }
+
+    stage_timings_ms["canary_ms"] = stage_timings["canary_ms"]
+    stage_timings_ms["total_ms"] = _ms_since(total_start)
 
     failed_steps: list[str] = []
     if rc != 0:
@@ -1633,6 +1685,7 @@ def run_local_main_with_full_sync(
         "lockfile_sync": lockfile_sync,
         "python_site_packages": python_site_packages,
         "stage_timings": stage_timings,
+        "stage_timings_ms": stage_timings_ms,
         "download_ms": stage_timings["download_ms"],
         "wheel_install_ms": stage_timings["wheel_install_ms"],
         "plugin_sync_ms": stage_timings["plugin_sync_ms"],

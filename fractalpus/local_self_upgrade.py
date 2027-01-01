@@ -316,10 +316,10 @@ def _atomic_copy_file(src: Path, dest: Path, *, make_executable: bool = False) -
 def _run_git(
     repo_root: Path,
     *git_args: str,
-    timeout: float = 60.0,
-    retries: int = 1,
+    timeout: float = 15.0,
+    retries: int = 0,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a git subprocess with a 60s default timeout and 1 retry on TimeoutExpired."""
+    """Run a git subprocess with a bounded 15s default timeout and fail-fast retries=0."""
     attempts = max(1, int(retries) + 1)
     for attempt in range(attempts):
         try:
@@ -2380,7 +2380,7 @@ def _default_list_mcp_processes() -> list[dict[str, Any]]:
                 build_powershell_command(ps_script, executable="powershell"),
                 capture_output=True,
                 text=True,
-                timeout=10.0,
+                timeout=5.0,
                 shell=False,
                 creationflags=_NO_WINDOW_FLAGS,
                 check=False,
@@ -2410,7 +2410,7 @@ def _default_list_mcp_processes() -> list[dict[str, Any]]:
             ["ps", "-eo", "pid=,ppid=,args="],
             capture_output=True,
             text=True,
-            timeout=10.0,
+            timeout=5.0,
             shell=False,
             creationflags=_NO_WINDOW_FLAGS,
             check=False,
@@ -3327,12 +3327,27 @@ def run_local_self_upgrade(
 ) -> dict[str, Any]:
     """Execute the full canary-shielded local self-upgrade transaction."""
     t0 = time.perf_counter()
+
+    def _ms_since(start: float) -> float:
+        return max(0.0, round((time.perf_counter() - start) * 1000.0, 2))
+
+    stage_timings_ms: dict[str, float] = {
+        "verify_main_ms": 0.0,
+        "python_discovery_ms": 0.0,
+        "stage_and_canary_ms": 0.0,
+        "wheel_install_ms": 0.0,
+        "native_sync_ms": 0.0,
+        "mcp_recycle_ms": 0.0,
+        "total_ms": 0.0,
+    }
     root = Path(repo_root).expanduser().resolve()
     target_plugins_dir = Path(plugins_dir).expanduser().resolve() if plugins_dir is not None else _default_plugins_dir()
     live_plugin = target_plugins_dir / "fractalpus"
     final_receipt_path = Path(receipt_path).expanduser().resolve() if receipt_path is not None else (root / _RECEIPT_REL_PATH)
 
+    verify_start = time.perf_counter()
     meta = verify_local_main(root, require_main=require_main and is_fractalpus_source_checkout(root))
+    stage_timings_ms["verify_main_ms"] = _ms_since(verify_start)
     merge_sha = meta["merge_commit_sha"]
     short_sha = meta["short_sha"]
     version = meta["version"]
@@ -3410,11 +3425,30 @@ def run_local_self_upgrade(
                 "error": None,
             }
 
-    interpreters = discover_local_python_interpreters(
-        repo_root=root,
-        extra_interpreters=extra_interpreters,
-        probe_where=probe_where,
-    )
+    py_disc_start = time.perf_counter()
+    python_discovery_skipped: str | None = None
+    if skip_wheel:
+        python_discovery_skipped = "skip_wheel"
+        raw_candidates: list[str] = [os.path.realpath(sys.executable)]
+        if extra_interpreters:
+            for item in extra_interpreters:
+                text = str(item).strip()
+                if text:
+                    raw_candidates.append(os.path.realpath(text))
+        seen_py: set[str] = set()
+        interpreters: list[str] = []
+        for cand in raw_candidates:
+            key = os.path.normcase(cand)
+            if key not in seen_py:
+                seen_py.add(key)
+                interpreters.append(cand)
+    else:
+        interpreters = discover_local_python_interpreters(
+            repo_root=root,
+            extra_interpreters=extra_interpreters,
+            probe_where=probe_where,
+        )
+    stage_timings_ms["python_discovery_ms"] = _ms_since(py_disc_start)
     if not interpreters:
         raise RuntimeError("No runnable Python >= 3.10 interpreters discovered.")
 
@@ -3426,6 +3460,7 @@ def run_local_self_upgrade(
         "dirty_checkout": bool(meta.get("dirty")),
         "live_swap_utc": _utc_now_iso(),
         "elapsed_s": 0.0,
+        "stage_timings_ms": stage_timings_ms,
         "interpreters_verified": [],
         "interpreters_skipped": [],
         "native_rebuilt": False,
@@ -3436,6 +3471,8 @@ def run_local_self_upgrade(
         "mcp_recycled_pids": [],
         "error": None,
     }
+    if python_discovery_skipped is not None:
+        receipt["python_discovery_skipped"] = python_discovery_skipped
 
     if dry_run:
         receipt.update(
@@ -3491,11 +3528,13 @@ def run_local_self_upgrade(
             nonlocal mcp_recycled
             if mcp_recycled:
                 return
+            mcp_start = time.perf_counter()
             recycle_info = recycle_stale_mcp_processes(
                 version,
                 process_lister=process_lister,
                 process_killer=process_killer,
             )
+            stage_timings_ms["mcp_recycle_ms"] = _ms_since(mcp_start)
             mcp_recycled = True
             receipt["mcp_recycled_pids"] = list(recycle_info["recycled_pids"])
             if recycle_info["errors"]:
@@ -3939,6 +3978,7 @@ def run_local_self_upgrade(
             if staged_created and (staged.exists() or is_link(staged)):
                 _rmtree_safe(staged)
             receipt["elapsed_s"] = round(time.perf_counter() - t0, 3)
+            stage_timings_ms["total_ms"] = _ms_since(t0)
             _append_receipt(final_receipt_path, receipt)
 
         return receipt

@@ -1,0 +1,414 @@
+namespace lease_broker_s0
+
+@derive(std.Json)
+pub struct PreemptActiveLease {
+    pub holder_cid: str
+    pub seat_id: str
+    pub priority: i64
+    pub acquired_at_ms: i64
+    pub ttl_ms: i64
+    pub globs: Vec<str>
+    pub fencing_token: Option<u64>
+    pub preemptable: Option<bool>
+}
+
+@derive(std.Json)
+pub struct PreemptRequester {
+    pub requester_cid: str
+    pub seat_id: str
+    pub priority: i64
+    pub now_ms: i64
+    pub globs: Vec<str>
+}
+
+@derive(std.Json)
+pub struct PreemptRequest {
+    pub op: Option<str>
+    pub active_leases: Option<Vec<PreemptActiveLease>>
+    pub requester: PreemptRequester
+    pub case_insensitive: Option<bool>
+}
+
+@derive(std.Json)
+pub struct PreemptResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub granted: bool
+    pub reason: str
+    pub fencing_token: u64
+    pub reaped_holders: Vec<str>
+    pub preempted_holders: Vec<str>
+    pub blocking_holders: Vec<str>
+    pub error: Option<str>
+}
+
+priv fn pg_err_response(reason: str, err_msg: str) -> PreemptResponse {
+    PreemptResponse {
+        ok: false
+        backend: "blood_s0"
+        engine: "lease_broker_s0"
+        granted: false
+        reason: reason.clone()
+        fencing_token: 0u64
+        reaped_holders: []
+        preempted_holders: []
+        blocking_holders: []
+        error: .Some(err_msg.clone())
+    }
+}
+
+priv fn pg_push_unique(mut list: Vec<str>, value: str) {
+    for existing in list {
+        if (existing == value) {
+            return
+        }
+    }
+    list.push(value.clone())
+}
+
+priv fn pg_norm_path(raw: str, case_insensitive: bool) -> str {
+    let trimmed = raw.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_slash = false
+    for i in 0..n {
+        let b = bytes[i]
+        let c: u8 = if (b == 92u8) { 47u8 } else { b }
+        if (c == 47u8) {
+            if (!prev_slash) {
+                out.push_byte(47u8)
+                prev_slash = true
+            }
+        } else {
+            let ch = if (case_insensitive && c >= 65u8 && c <= 90u8) { c + 32u8 } else { c }
+            out.push_byte(ch)
+            prev_slash = false
+        }
+    }
+    let cleaned = match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => trimmed.clone()
+    }
+    let cbytes = std.bytes.of_str(cleaned)
+    let clen = cbytes.len()
+    let start: u64 = 0u64
+    loop {
+        if (start + 1u64 < clen && cbytes[start] == 46u8 && cbytes[start + 1u64] == 47u8) {
+            start += 2u64
+        } else if (start < clen && cbytes[start] == 47u8) {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let end = clen
+    while (end > start && cbytes[end - 1u64] == 47u8) {
+        end -= 1u64
+    }
+    if (start == 0u64 && end == clen) {
+        return cleaned
+    }
+    let slice_buf = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        slice_buf.push_byte(cbytes[i])
+    }
+    match (try slice_buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => cleaned
+    }
+}
+
+priv fn pg_is_dir_hint(raw: str) -> bool {
+    let trimmed = raw.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    if (n == 0u64) {
+        return false
+    }
+    let last = bytes[n - 1u64]
+    last == 47u8 || last == 92u8
+}
+
+priv fn pg_has_wildcard(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (b == 42u8 || b == 63u8) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pg_is_prefix(prefix: str, target: str) -> bool {
+    let pb = std.bytes.of_str(prefix)
+    let tb = std.bytes.of_str(target)
+    let m = pb.len()
+    let n = tb.len()
+    if (m == 0u64 || n <= m) {
+        return false
+    }
+    if (tb[m] != 47u8) {
+        return false
+    }
+    for i in 0..m {
+        if (pb[i] != tb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pg_split_segs(path: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let bytes = std.bytes.of_str(path)
+    let cur = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (b == 47u8) {
+            if (cur.len() > 0u64) {
+                let res = try cur.to_str()
+                if (res is .Ok(s)) {
+                    segs.push(s)
+                }
+                cur = std.bytes.Bytes.new()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if (cur.len() > 0u64) {
+        let res = try cur.to_str()
+        if (res is .Ok(s)) {
+            segs.push(s)
+        }
+    }
+    segs
+}
+
+priv fn pg_seg_may_overlap(pat_a: str, pat_b: str) -> bool {
+    let ab = std.bytes.of_str(pat_a)
+    let bb = std.bytes.of_str(pat_b)
+    let m = ab.len()
+    let n = bb.len()
+    let cols = n + 1u64
+    let dp: Vec<bool> = Vec.filled((m + 1u64) * cols, false)
+    dp[0u64] = true
+    for i in 1u64..(m + 1u64) {
+        if (ab[i - 1u64] == 42u8) {
+            dp[i * cols] = dp[(i - 1u64) * cols]
+        }
+    }
+    for j in 1u64..(n + 1u64) {
+        if (bb[j - 1u64] == 42u8) {
+            dp[j] = dp[j - 1u64]
+        }
+    }
+    for i in 1u64..(m + 1u64) {
+        let ca = ab[i - 1u64]
+        for j in 1u64..(n + 1u64) {
+            let cb = bb[j - 1u64]
+            let ok = false
+            if (ca == 42u8 && (dp[(i - 1u64) * cols + j] || dp[i * cols + (j - 1u64)])) {
+                ok = true
+            }
+            if (!ok && cb == 42u8 && (dp[i * cols + (j - 1u64)] || dp[(i - 1u64) * cols + j])) {
+                ok = true
+            }
+            if (!ok && (ca == 63u8 || cb == 63u8 || ca == cb) && dp[(i - 1u64) * cols + (j - 1u64)]) {
+                ok = true
+            }
+            dp[i * cols + j] = ok
+        }
+    }
+    dp[m * cols + n]
+}
+
+priv fn pg_globs_overlap_segs(segs_a: [str], segs_b: [str]) -> bool {
+    let m = segs_a.len()
+    let n = segs_b.len()
+    let cols = n + 1u64
+    let dp: Vec<bool> = Vec.filled((m + 1u64) * cols, false)
+    dp[0u64] = true
+    for i in 1u64..(m + 1u64) {
+        if (segs_a[i - 1u64] == "**") {
+            dp[i * cols] = dp[(i - 1u64) * cols]
+        }
+    }
+    for j in 1u64..(n + 1u64) {
+        if (segs_b[j - 1u64] == "**") {
+            dp[j] = dp[j - 1u64]
+        }
+    }
+    for i in 1u64..(m + 1u64) {
+        let sa = segs_a[i - 1u64]
+        for j in 1u64..(n + 1u64) {
+            let sb = segs_b[j - 1u64]
+            let ok = false
+            if (sa == "**" && (dp[(i - 1u64) * cols + j] || dp[i * cols + (j - 1u64)])) {
+                ok = true
+            }
+            if (!ok && sb == "**" && (dp[i * cols + (j - 1u64)] || dp[(i - 1u64) * cols + j])) {
+                ok = true
+            }
+            if (!ok && pg_seg_may_overlap(sa, sb) && dp[(i - 1u64) * cols + (j - 1u64)]) {
+                ok = true
+            }
+            dp[i * cols + j] = ok
+        }
+    }
+    dp[m * cols + n]
+}
+
+priv fn pg_glob_pair_conflicts(raw_a: str, raw_b: str, case_insensitive: bool) -> bool {
+    let na = pg_norm_path(raw_a, case_insensitive)
+    let nb = pg_norm_path(raw_b, case_insensitive)
+    if (na.is_empty() || nb.is_empty()) {
+        return false
+    }
+    if (na == nb) {
+        return true
+    }
+    let da = pg_is_dir_hint(raw_a)
+    let db = pg_is_dir_hint(raw_b)
+    if (!pg_has_wildcard(na) && !pg_has_wildcard(nb)) {
+        if (da && pg_is_prefix(na, nb)) {
+            return true
+        }
+        if (db && pg_is_prefix(nb, na)) {
+            return true
+        }
+        return false
+    }
+    let sa = pg_split_segs(na)
+    if (da) {
+        sa.push("**")
+    }
+    let sb = pg_split_segs(nb)
+    if (db) {
+        sb.push("**")
+    }
+    pg_globs_overlap_segs(sa.view_of(), sb.view_of())
+}
+
+priv fn pg_leases_conflict(active: PreemptActiveLease, req: PreemptRequester, case_insensitive: bool) -> bool {
+    let a_seat = active.seat_id.trim()
+    let r_seat = req.seat_id.trim()
+    if (!a_seat.is_empty() && !r_seat.is_empty() && a_seat == r_seat) {
+        return true
+    }
+    for ag in active.globs {
+        for rg in req.globs {
+            if (pg_glob_pair_conflicts(ag, rg, case_insensitive)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn check_preemption(req: PreemptRequest) -> PreemptResponse {
+    let requester_cid = req.requester.requester_cid.trim()
+    if (requester_cid.is_empty()) {
+        return pg_err_response("INVALID_REQUEST", "EMPTY_REQUESTER_CID")
+    }
+    let req_seat = req.requester.seat_id.trim()
+    if (req_seat.is_empty()) {
+        return pg_err_response("INVALID_REQUEST", "EMPTY_SEAT_ID")
+    }
+    if (req.requester.now_ms < 0i64) {
+        return pg_err_response("INVALID_REQUEST", "NEGATIVE_NOW_MS")
+    }
+
+    let case_insensitive = if (req.case_insensitive is .Some(ci)) { ci } else { false }
+    let active_list: Vec<PreemptActiveLease> = if (req.active_leases is .Some(al)) { al } else { [] }
+
+    let max_fencing_token: u64 = 0u64
+    let reaped_holders: Vec<str> = []
+    let candidate_preempted: Vec<str> = []
+    let blocking_holders: Vec<str> = []
+
+    let i64_max: i64 = 9223372036854775807i64
+
+    for lease in active_list {
+        if (lease.ttl_ms < 0i64) {
+            return pg_err_response("INVALID_LEASE", "NEGATIVE_TTL_MS")
+        }
+        if (lease.acquired_at_ms < 0i64) {
+            return pg_err_response("INVALID_LEASE", "NEGATIVE_ACQUIRED_AT_MS")
+        }
+        if (lease.fencing_token is .Some(tok)) {
+            if (tok > max_fencing_token) {
+                max_fencing_token = tok
+            }
+        }
+
+        let holder = lease.holder_cid.trim()
+        let is_expired = if (lease.acquired_at_ms <= i64_max - lease.ttl_ms) {
+            req.requester.now_ms >= lease.acquired_at_ms + lease.ttl_ms
+        } else {
+            false
+        }
+
+        if (is_expired) {
+            pg_push_unique(mut reaped_holders, holder)
+            continue
+        }
+
+        if (holder == requester_cid) {
+            continue
+        }
+
+        if (!pg_leases_conflict(lease, req.requester, case_insensitive)) {
+            continue
+        }
+
+        let can_preempt = if (lease.preemptable is .Some(p)) { p } else { true }
+        if (can_preempt && req.requester.priority > lease.priority) {
+            pg_push_unique(mut candidate_preempted, holder)
+        } else {
+            pg_push_unique(mut blocking_holders, holder)
+        }
+    }
+
+    if (blocking_holders.len() > 0u64) {
+        return PreemptResponse {
+            ok: true
+            backend: "blood_s0"
+            engine: "lease_broker_s0"
+            granted: false
+            reason: "BLOCKED_CONFLICT"
+            fencing_token: max_fencing_token
+            reaped_holders: reaped_holders
+            preempted_holders: []
+            blocking_holders: blocking_holders
+            error: .None
+        }
+    }
+
+    let next_token = max_fencing_token + 1u64
+    let reason = if (candidate_preempted.len() > 0u64 && reaped_holders.len() > 0u64) {
+        "GRANTED_AFTER_REAP_AND_PREEMPT"
+    } else if (candidate_preempted.len() > 0u64) {
+        "GRANTED_BY_PREEMPTION"
+    } else if (reaped_holders.len() > 0u64) {
+        "GRANTED_AFTER_EXPIRY_REAP"
+    } else {
+        "GRANTED"
+    }
+
+    PreemptResponse {
+        ok: true
+        backend: "blood_s0"
+        engine: "lease_broker_s0"
+        granted: true
+        reason: reason
+        fencing_token: next_token
+        reaped_holders: reaped_holders
+        preempted_holders: candidate_preempted
+        blocking_holders: []
+        error: .None
+    }
+}

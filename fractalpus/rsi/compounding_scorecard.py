@@ -80,7 +80,7 @@ def _extract_float(entry: Mapping[str, Any], keys: tuple[str, ...]) -> float | N
     for key in keys:
         if key in entry and entry[key] is not None:
             val = entry[key]
-            if isinstance(val, bool) or not isinstance(val, (int, float)):
+            if isinstance(val, bool) or not isinstance(val, (int, float, str)):
                 continue
             try:
                 num = float(val)

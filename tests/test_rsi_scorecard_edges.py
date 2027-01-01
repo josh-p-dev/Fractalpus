@@ -38,6 +38,8 @@ class TestCompoundingScorecardEdges:
             "nan": float("nan"),
             "inf": float("inf"),
             "ninf": float("-inf"),
+            "str_nan": "nan",
+            "str_inf": "inf",
             "str_num": "12.5",
             "str_bad": "abc",
             "none": None,
@@ -45,8 +47,9 @@ class TestCompoundingScorecardEdges:
             "dict": {"a": 1},
             "valid": 3.5,
         }
-        for bad_key in ("bool_t", "bool_f", "nan", "inf", "ninf", "str_num", "str_bad", "none", "list", "dict"):
+        for bad_key in ("bool_t", "bool_f", "nan", "inf", "ninf", "str_nan", "str_inf", "str_bad", "none", "list", "dict"):
             assert cs._extract_float(entry, (bad_key,)) is None
+        assert cs._extract_float(entry, ("str_num",)) == 12.5
         assert cs._extract_float(entry, ("valid",)) == 3.5
 
     def test_read_jsonl_tail_rejects_invalid_tail_bytes_and_dir_path(self, tmp_path: Path) -> None:
@@ -146,10 +149,12 @@ class TestCompoundingScorecardEdges:
 
 
 class TestWaveScorecardEdges:
-    def test_as_int_and_as_float_reject_bool_strings_and_non_finite(self) -> None:
-        for bad in (True, False, None, "5", "3.14", "", [1], {"a": 1}, float("nan"), float("inf"), float("-inf")):
+    def test_as_int_and_as_float_reject_bool_non_numeric_and_non_finite(self) -> None:
+        for bad in (True, False, None, "abc", "nan", "inf", "-inf", "", [1], {"a": 1}, float("nan"), float("inf"), float("-inf")):
             assert ws._as_int(bad) is None
             assert ws._as_float(bad) is None
+        assert ws._as_int("5") == 5
+        assert ws._as_float("3.14") == 3.14
         assert ws._as_int(4.5) is None
         assert ws._as_int(4.0) == 4
         assert ws._as_int(7) == 7
@@ -198,8 +203,8 @@ class TestWaveScorecardEdges:
                 {"canary_5of5_ok": True, "lag_min": 8.0},
             ]  # type: ignore[arg-type]
         )
-        assert res["verified_host_upgrades_count"] == 1
-        assert res["host_self_upgrade_lag_min"] == 8.0
+        assert res["verified_host_upgrades_count"] == 2
+        assert res["host_self_upgrade_lag_min"] == 6.0
 
     def test_zero_dollar_smartscript_kpi_handles_non_sequence_inputs(self) -> None:
         res = ws._compute_zero_dollar_smartscript_kpi("bad", {"not": "seq"})  # type: ignore[arg-type]

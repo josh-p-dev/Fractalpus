@@ -221,7 +221,7 @@ def _observed_savings(row: Mapping[str, Any]) -> dict[str, float]:
 
 
 def _as_int(value: Any, default: int | None = None) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return default
     if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
         return default
@@ -232,7 +232,7 @@ def _as_int(value: Any, default: int | None = None) -> int | None:
 
 
 def _as_float(value: Any, default: float | None = None) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return default
     try:
         num = float(value)

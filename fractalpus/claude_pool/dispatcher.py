@@ -259,7 +259,7 @@ def _validate_dependencies(missions: Sequence[ClaudeMissionSpec]) -> dict[str, l
     for m in missions:
         raw_deps = m.depends_on
         if not isinstance(raw_deps, (tuple, list)):
-            raise ValueError(f"{m.slot}: depends_on must be a list of slot names")
+            raise TypeError(f"{m.slot}: depends_on must be a list of slot names")
         resolved: list[str] = []
         seen: set[str] = set()
         for dep in raw_deps:
@@ -306,7 +306,7 @@ def validate_disjoint_missions(missions: Sequence[ClaudeMissionSpec]) -> None:
         if m.mode not in _VALID_MODES:
             raise ValueError(f"{m.slot}: invalid mode {m.mode!r} (expected one of {sorted(_VALID_MODES)})")
         if not isinstance(m.owned_globs, (tuple, list)):
-            raise ValueError(f"{m.slot}: owned_globs must be a list of relative patterns")
+            raise TypeError(f"{m.slot}: owned_globs must be a list of relative patterns")
         if m.mode == "challenger" and not m.owned_globs:
             raise ValueError(f"{m.slot}: a writable challenger mission requires owned_globs")
         for raw in m.owned_globs:
@@ -410,7 +410,7 @@ def _run_one(
         except subprocess.TimeoutExpired:
             exit_code = 124
             timed_out = True
-        except Exception as exc:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             stderr_text = str(exc)
             exit_code = 1
     else:
@@ -604,6 +604,7 @@ def run_claude_pool(
 def _git_merge_base(cwd: Path, base_ref: str) -> str:
     proc = subprocess.run(
         ["git", "merge-base", base_ref, "HEAD"],
+        check=False,
         cwd=cwd,
         capture_output=True,
         text=True,

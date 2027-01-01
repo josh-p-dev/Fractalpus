@@ -69,6 +69,7 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("Invalid base ref")
         base = subprocess.run(
             ["git", "merge-base", args.base, "HEAD"],
+            check=False,
             cwd=args.cwd,
             capture_output=True,
             **headless_subprocess_kwargs(),
@@ -92,7 +93,7 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
     if isinstance(data, list):
         data = {"missions": data}
     if not isinstance(data, dict) or not isinstance(data.get("missions"), list):
-        raise ValueError("Expected a JSON array of missions or an object with a missions array")
+        raise TypeError("Expected a JSON array of missions or an object with a missions array")
     return run_claude_pool(
         [ClaudeMissionSpec(**m) for m in data["missions"]],
         repo_root=Path.cwd(),

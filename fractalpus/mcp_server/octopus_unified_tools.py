@@ -409,7 +409,7 @@ def _handle_astra_sniper(args: dict[str, Any], repo_root: Path) -> dict[str, Any
                         claude_exe = str(discover_claude())
                     except FileNotFoundError:
                         claude_exe = None
-        except Exception:
+        except (ImportError, OSError, AttributeError, RuntimeError):
             claude_portable = None
     except Exception:
         portable = None

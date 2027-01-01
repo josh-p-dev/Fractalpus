@@ -80,7 +80,7 @@ def _build_prompt(request: MultimodalS2Request) -> str:
 def _load_portable_module() -> Any | None:
     try:
         return load_plugin_script("invoke_claude_portable")
-    except Exception:
+    except (ImportError, OSError, AttributeError, RuntimeError):
         return None
 
 

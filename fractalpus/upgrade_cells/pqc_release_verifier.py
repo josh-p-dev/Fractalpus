@@ -33,6 +33,11 @@ from fractalpus.security.pqc_crypto import (
     sign_envelope,
     verify_envelope,
 )
+from fractalpus.upgrade_cells.release_asset_bundle_verifier import (
+    ReleaseAssetBundleInput,
+    ReleaseBundleVerificationReceipt,
+    verify_release_asset_bundle,
+)
 
 SHA384SUMS_SIG_FILENAME: Final[str] = f"{SHA384SUMS_FILENAME}.sig.json"
 
@@ -315,3 +320,29 @@ def verify_release_artifact_pre_activation(
         )
 
     return result
+
+
+def verify_cross_repo_release_asset_bundle(
+    bundle_input: ReleaseAssetBundleInput | Path | str,
+    public_key: bytes | None = None,
+    *,
+    manifest_path: Path | str | None = None,
+    sbom_path: Path | str | None = None,
+    signature_bundle_path: Path | str | None = None,
+    expected_assets: tuple[str, ...] | None = None,
+    pqc_strict: bool = True,
+    repo_name: str | None = None,
+    release_tag: str | None = None,
+) -> ReleaseBundleVerificationReceipt:
+    """Verify a cross-repo release bundle (SHA-384 manifest + CycloneDX 1.5 SBOM + Cosign/PQC)."""
+    return verify_release_asset_bundle(
+        bundle_input,
+        public_key=public_key,
+        manifest_path=manifest_path,
+        sbom_path=sbom_path,
+        signature_bundle_path=signature_bundle_path,
+        expected_assets=expected_assets,
+        pqc_strict=pqc_strict,
+        repo_name=repo_name,
+        release_tag=release_tag,
+    )

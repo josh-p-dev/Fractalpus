@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.66] - 2027-01-01
+
+**Wave-9/10 Pure-Blood S0 Native Indexing/Census, Canary Rings, PQC Standing Authority & Strangler-Fig Release** (**23/23 consecutive published green micro-releases!**) shipping **16 merged commits** since `v5.21.65`, completing **6 full Epics**: **`EK #8781` (Pure-Blood `ledger_indexer_s0` + `census_scanner_s0`)**, **`ER #8826` (3/3)**, **`ES #8827` (3/3)**, **`EQ #8811` (3/3)**, **`EU #8846` (3/3)**, and **`EW #8852` (3/3)**, plus **`ET-2 #8860`** & **`ET-3 #8863`**!
+
+### Added — Pure-Blood S0 Native Cutover (`EK-1`, `EK-2`)
+- **`EK-1` Pure-Blood `ledger_indexer_s0` (`#8783`, `#8804`):** Native Blood 100K-row JSONL ledger indexer wired into `fractalpus-native` CLI.
+- **`EK-2` Pure-Blood `census_scanner_s0` (`#8784`, `#8806`):** Native Blood BOM/row-size census scanner wired into `fractalpus-native` CLI and `census_cmd.py`.
+
+### Added & Refactored — Canary Rings (`ER`), Memory/PCP (`ES`), Security/Merkle (`EQ`), Onboarding/RSI (`EU`), Routing/Strangler-Fig (`EW`) & Scale Ops (`ET`)
+- **`ER` Staged Canary Ring Rollout & Post-Upgrade Parity Gate (`#8828` `#8839`, `#8832` `#8850`):** Staged canary ring rollout controller and post-upgrade wheel subpackage parity, isolated multi-Python import, and SHA-384 manifest gate (completing **Epic `ER #8826` 3/3**).
+- **`ES` PCP Fidelity Auditor & Memory Strangler-Fig (`#8831` `#8838`, `#8833` `#8843`):** Automated PCP directive & hard-wall fidelity auditor and strangler-fig extraction of `memory_cone_injector` & `federated_tablets` (completing **Epic `ES #8827` 3/3**).
+- **`EQ` Merkle Audit Ledger & PQC Standing Authority Verifier (`#8812` `#8835`, `#8813` `#8825`):** SHA-384 Merkle-chained append-only org audit ledger and PQC-first standing authority & 5-hard-walls verifier (completing **Epic `EQ #8811` 3/3**).
+- **`EU` Zero-Touch First-Run Auto-Repair, Postmortem Synthesizer & Goose Digest (`#8847` `#8859`, `#8848` `#8862`, `#8849` `#8861`):** Zero-touch cross-OS first-run doctor & auto-repair, Bucket-A scrubbed MAST postmortem synthesizer, and Goose plain-English release digest generator (**Epic `EU #8846` 3/3**).
+- **`EW` IPS/DR Policy Evaluator, Compaction Calibrator & Strangler-Fig (`#8854` `#8871`, `#8855` `#8869`, `#8858` `#8875`):** Counterfactual IPS/SNIPS/DR offline policy evaluator, self-calibrating shift compaction & context-budget calibrator, and `strangler_cells` cellular extraction from `local_self_upgrade.py` & `capability_discovery.py` (**Epic `EW #8852` 3/3**).
+- **`ET-2` & `ET-3` (`#8844` `#8860`, `#8845` `#8863`):** Bus dead-letter queue with idempotent handoff replay and global `429`/`Retry-After` adaptive backpressure broker.
+
 ## [5.21.65] - 2027-01-01
 
 **Wave-8 Fleet Telemetry, SmartScripts Canary/Strangler-Fig & Multi-Seat Desktop-Pool Release** (**22/22 consecutive published green micro-releases!**) shipping **15 merged commits** since `v5.21.64`, completing **Wave-8 Epic `EN #8795` (3/3)**, **Epic `EO #8796` (3/3)**, **Epic `EP` (3/3)**, **wheel-parity fix `#8822`**, **`EL-1`/`EL-3`**, **`EQ-3`**, **`ER-2`**, and **CNSA 2.0 native self-test harness `#8805`**!

@@ -30,6 +30,7 @@ from fractalpus.ghost_hands import (
     closed_loop_agent,
     mosaic_recorder,
     multi_seat_spine,
+    orchestrator_determinism_verifier,
     perception,
     safety_walls,
     seat_runtime,
@@ -46,69 +47,35 @@ __all__ = [
     "status",
 ]
 
-# Canon Law 1: hard-banned hollowing/non-hardware mutation shortcuts.
-_FORBIDDEN_HOLLOWING_ACTIONS: frozenset[str] = frozenset(
-    {
-        "bpy",
-        "python_script_bypass",
-        "background_script_bypass",
-        "fluidsynth",
-        "headless_render",
-        "renderproject",
-        "wm_settext",
-        "cdp_eval",
-        "runtime_evaluate",
-        "dom_inject",
-        "script_inject",
-        "osc_bypass",
-        "osc_send",
-        "rpc_bypass",
-        "rpc_call",
-        "curl_download",
-        "urllib_download",
-        "ax_write",
-        "uia_write",
-    }
-)
-_FORBIDDEN_HOLLOWING_FLAGS: frozenset[str] = frozenset(
-    {
-        "hollowing",
-        "bypass_hardware",
-        "allow_ax_write",
-        "use_bpy",
-        "use_cdp_eval",
-        "use_wm_settext",
-        "use_osc_bypass",
-        "use_rpc_bypass",
-    }
-)
-_HOLLOWING_MODE_KEYS: tuple[str, ...] = ("mutation_mode", "backend", "transport")
+# Canon Law 1: single source of truth delegated to orchestrator_determinism_verifier.
+_FORBIDDEN_HOLLOWING_ACTIONS = orchestrator_determinism_verifier.FORBIDDEN_HOLLOWING_ACTIONS
+_FORBIDDEN_HOLLOWING_FLAGS = orchestrator_determinism_verifier.FORBIDDEN_HOLLOWING_FLAGS
+_HOLLOWING_MODE_KEYS = orchestrator_determinism_verifier.HOLLOWING_MODE_KEYS
 
 
 def _check_canon_law1_hardware_action(
     action_type: str,
     metadata: Mapping[str, Any],
+    *,
+    step_index: int = 0,
+    intent: str = "",
+    target: str = "",
+    surface: str = "desktop",
 ) -> str | None:
     """Return a refusal reason if a task requests a forbidden hollowing shortcut."""
-    normalized_action = action_type.strip().lower()
-    if normalized_action in _FORBIDDEN_HOLLOWING_ACTIONS:
-        return (
-            f"Canon Law 1 violation: action_type '{normalized_action}' is a "
-            "forbidden non-hardware hollowing shortcut."
-        )
-    for flag in _FORBIDDEN_HOLLOWING_FLAGS:
-        if metadata.get(flag) is True:
-            return (
-                f"Canon Law 1 violation: metadata flag '{flag}=True' requests a "
-                "forbidden non-hardware hollowing shortcut."
-            )
-    for key in _HOLLOWING_MODE_KEYS:
-        val = metadata.get(key)
-        if isinstance(val, str) and val.strip().lower() in _FORBIDDEN_HOLLOWING_ACTIONS:
-            return (
-                f"Canon Law 1 violation: metadata {key}='{val.strip().lower()}' is a "
-                "forbidden non-hardware hollowing shortcut."
-            )
+    step = orchestrator_determinism_verifier.OrchestratorStepRecord(
+        step_index=step_index,
+        seat_id="",
+        agent_id="",
+        action_type=action_type,
+        intent=intent,
+        target=target,
+        surface=surface,
+        metadata=metadata,
+    )
+    violations = orchestrator_determinism_verifier.detect_step_bypass_violations(step)
+    if violations:
+        return violations[0].message
     return None
 
 
@@ -162,6 +129,7 @@ class OrchestratorRunReport:
     results: list[dict[str, Any]] = field(default_factory=list)
     mosaic_receipt: dict[str, Any] | None = None
     safety_summary: dict[str, Any] = field(default_factory=dict)
+    determinism_receipt: dict[str, Any] | None = None
     elapsed_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
@@ -258,6 +226,7 @@ class GhostHandsOrchestrator:
                 "mosaic_recorder",
                 "safety_walls",
                 "multi_seat_spine",
+                "orchestrator_determinism_verifier",
             ],
             "active_seats": self.seat_manager.list_seats(),
             "headroom_budget": budget,
@@ -356,7 +325,14 @@ class GhostHandsOrchestrator:
 
             raw_metadata = raw_task.get("metadata")
             metadata = dict(raw_metadata) if isinstance(raw_metadata, Mapping) else {}
-            hollowing_reason = _check_canon_law1_hardware_action(action_type, metadata)
+            hollowing_reason = _check_canon_law1_hardware_action(
+                action_type,
+                metadata,
+                step_index=idx,
+                intent=intent,
+                target=target,
+                surface=surface,
+            )
             if hollowing_reason is not None:
                 failed += 1
                 seat_results.append(
@@ -512,6 +488,7 @@ class GhostHandsOrchestrator:
         observer_factory: Callable[[str], Callable[[], closed_loop_agent.ObservationFrame]] | None = None,
         actuator_factory: Callable[[str], Callable[[closed_loop_agent.InputActionSpec, dict[str, Any]], dict[str, Any]]] | None = None,
         output_path: str | Path | None = None,
+        baseline_sha384: str | None = None,
     ) -> OrchestratorRunReport:
         """Execute a batch of agent actions concurrently across isolated seats.
 
@@ -525,12 +502,36 @@ class GhostHandsOrchestrator:
             free_ram_reserve_mb=self.config.free_ram_reserve_mb,
         )
         seat_groups: dict[str, list[tuple[int, Mapping[str, Any]]]] = {}
+        step_records: list[orchestrator_determinism_verifier.OrchestratorStepRecord] = []
         for idx, raw_task in enumerate(tasks):
             if not isinstance(raw_task, Mapping):
                 raise TypeError(f"tasks[{idx}] must be a mapping, got {type(raw_task).__name__}")
             agent_id = str(raw_task.get("agent_id") or f"agent-{idx}")
             seat_id = str(raw_task.get("seat_id") or agent_id)
+            raw_metadata = raw_task.get("metadata")
+            step_records.append(
+                orchestrator_determinism_verifier.OrchestratorStepRecord(
+                    step_index=idx,
+                    seat_id=seat_id,
+                    agent_id=agent_id,
+                    action_type=str(raw_task.get("action_type") or "click"),
+                    intent=str(raw_task.get("intent") or ""),
+                    target=str(raw_task.get("target") or ""),
+                    surface=str(raw_task.get("surface") or "desktop"),
+                    command=str(raw_task.get("command") or ""),
+                    args=tuple(str(a) for a in (raw_task.get("args") or ())),
+                    metadata=dict(raw_metadata) if isinstance(raw_metadata, Mapping) else {},
+                    hardware_verified=bool(raw_task.get("hardware_verified", True)),
+                )
+            )
             seat_groups.setdefault(seat_id, []).append((idx, raw_task))
+
+        determinism_receipt: orchestrator_determinism_verifier.OrchestratorDeterminismReceipt | None = None
+        if step_records:
+            determinism_receipt = orchestrator_determinism_verifier.verify_orchestrator_determinism(
+                step_records,
+                baseline_sha384=baseline_sha384,
+            )
 
         results_by_idx: dict[int, dict[str, Any]] = {}
         seat_frames: list[mosaic_recorder.SeatFrameInput] = []
@@ -595,7 +596,7 @@ class GhostHandsOrchestrator:
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return OrchestratorRunReport(
-            ok=failed == 0,
+            ok=failed == 0 and (determinism_receipt is None or determinism_receipt.ok),
             run_id=run_id,
             task_count=len(tasks),
             succeeded_count=succeeded,
@@ -606,6 +607,9 @@ class GhostHandsOrchestrator:
             results=results,
             mosaic_receipt=mosaic_receipt_dict,
             safety_summary=self.safety_gate.summary(),
+            determinism_receipt=(
+                determinism_receipt.to_dict() if determinism_receipt is not None else None
+            ),
             elapsed_ms=elapsed_ms,
         )
 
@@ -622,6 +626,7 @@ def run_multi_agent_task(
     observer_factory: Callable[[str], Callable[[], closed_loop_agent.ObservationFrame]] | None = None,
     actuator_factory: Callable[[str], Callable[[closed_loop_agent.InputActionSpec, dict[str, Any]], dict[str, Any]]] | None = None,
     output_path: str | Path | None = None,
+    baseline_sha384: str | None = None,
 ) -> OrchestratorRunReport:
     """Convenience wrapper to run a multi-agent task batch through the orchestrator."""
     orch = GhostHandsOrchestrator(config=config)
@@ -630,6 +635,7 @@ def run_multi_agent_task(
         observer_factory=observer_factory,
         actuator_factory=actuator_factory,
         output_path=output_path,
+        baseline_sha384=baseline_sha384,
     )
 
 

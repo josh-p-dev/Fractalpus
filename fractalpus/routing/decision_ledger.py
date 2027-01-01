@@ -194,10 +194,49 @@ def record_routing_ledger_outcome(
     verified_non_pr_outcome: bool = False,
     verifier_verdict: str = "",
     overlay_id: str = "",
+    propensity: float | None = None,
+    candidate_probs: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Append a routing outcome record to ``routing_ledger.jsonl`` and return its dict."""
     ok = bool(passed)
     cost = _require_non_negative_finite_float(token_cost_usd, "token_cost_usd")
+    validated_propensity: float | None = None
+    if propensity is not None:
+        if isinstance(propensity, bool):
+            raise ValueError("propensity must be a finite float in (0.0, 1.0], not bool")
+        try:
+            parsed_prop = float(propensity)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("propensity must be a finite float in (0.0, 1.0]") from exc
+        if not math.isfinite(parsed_prop) or parsed_prop <= 0.0 or parsed_prop > 1.0:
+            raise ValueError(f"propensity must be in (0.0, 1.0], got {parsed_prop}")
+        validated_propensity = parsed_prop
+
+    validated_candidate_probs: dict[str, float] | None = None
+    if candidate_probs is not None:
+        if not isinstance(candidate_probs, Mapping):
+            raise ValueError("candidate_probs must be a mapping")
+        validated_candidate_probs = {}
+        for k, v in candidate_probs.items():
+            clean_key = _clean_str(k)
+            if not clean_key:
+                raise ValueError("candidate_probs keys must be non-empty strings")
+            if isinstance(v, bool):
+                raise ValueError(  # noqa: TRY004
+                    f"candidate_probs[{clean_key!r}] must be a finite float in [0.0, 1.0], not bool"
+                )
+            try:
+                parsed_p = float(v)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"candidate_probs[{clean_key!r}] must be a finite float in [0.0, 1.0]"
+                ) from exc
+            if not math.isfinite(parsed_p) or parsed_p < 0.0 or parsed_p > 1.0:
+                raise ValueError(
+                    f"candidate_probs[{clean_key!r}] must be in [0.0, 1.0], got {parsed_p}"
+                )
+            validated_candidate_probs[clean_key] = parsed_p
+
     clean_model = _clean_str(model)
     clean_sha = _clean_str(candidate_sha)
     clean_verdict = _clean_str(verifier_verdict)
@@ -248,6 +287,10 @@ def record_routing_ledger_outcome(
         "timestamp_utc": now_iso,
         "metadata": _copy_metadata(metadata),
     }
+    if validated_propensity is not None:
+        payload["propensity"] = validated_propensity
+    if validated_candidate_probs is not None:
+        payload["candidate_probs"] = validated_candidate_probs
     target = resolve_routing_ledger_path(ops_dir, ledger_path=ledger_path)
     _append_record(target, payload)
     if eff_verified:
@@ -763,6 +806,43 @@ def join_decision_ledger(
         return dict(payload)
 
 
+def evaluate_routing_ledger_policy(
+    target_policy_prob: Any = None,
+    *,
+    reward_model: Any = None,
+    estimator: str = "ips",
+    clip_weight: float = 10.0,
+    confidence_level: float = 0.95,
+    ops_dir: Path | str | None = None,
+    ledger_path: Path | str | None = None,
+    strict: bool = False,
+) -> Any:
+    """Evaluate a target policy against propensity-logged rows in ``routing_ledger.jsonl``."""
+    from fractalpus.routing.ips_policy_evaluator import (
+        evaluate_doubly_robust_policy,
+        evaluate_ips_policy,
+        load_propensity_records,
+    )
+
+    target = resolve_routing_ledger_path(ops_dir, ledger_path=ledger_path)
+    records = load_propensity_records(target, strict=strict)
+    if estimator == "dr":
+        return evaluate_doubly_robust_policy(
+            records,
+            target_policy_prob,
+            reward_model,
+            clip_weight=clip_weight,
+            confidence_level=confidence_level,
+        )
+    return evaluate_ips_policy(
+        records,
+        target_policy_prob,
+        clip_weight=clip_weight,
+        confidence_level=confidence_level,
+        estimator=estimator,
+    )
+
+
 __all__ = [
     "DECISION_LEDGER_FILENAME",
     "ROUTING_LEDGER_FILENAME",
@@ -771,6 +851,7 @@ __all__ = [
     "DecisionContractV1",
     "DecisionEffectV1",
     "compute_behavioral_delta_score",
+    "evaluate_routing_ledger_policy",
     "join_decision_ledger",
     "record_decision_contract",
     "record_decision_effect",

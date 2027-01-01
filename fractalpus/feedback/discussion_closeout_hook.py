@@ -19,7 +19,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from fractalpus.feedback import discussion_sync, intake_dispatcher
+from fractalpus.feedback import (
+    discussion_reply_guard,
+    discussion_sync,
+    intake_dispatcher,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _UNAVAILABLE_HELPER_RESULT: dict[str, Any] = {
@@ -174,6 +178,40 @@ def are_all_linked_issues_closed(issues: Sequence[dict[str, Any]]) -> tuple[bool
     return (len(open_nums) == 0), open_nums
 
 
+def _post_guarded_discussion_comment(
+    *,
+    repo_root: str | Path,
+    discussion_number: int,
+    body: str,
+    kind: str,
+    dedup_key: str,
+    repo_slug: str,
+    runner: Any = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    def _post_fn(*, discussion_number: int, body: str, repo: str | None = None) -> dict[str, Any]:
+        return discussion_sync.post_discussion_comment(
+            repo_root=repo_root,
+            discussion_number=discussion_number,
+            body=body,
+            kind=kind,
+            dedup_key=dedup_key,
+            repo_slug=repo or repo_slug,
+            runner=runner,
+            dry_run=dry_run,
+        )
+
+    return discussion_reply_guard.guarded_reply_discussion(
+        discussion_number=discussion_number,
+        kind=kind,
+        body=body,
+        repo=repo_slug,
+        repo_root=repo_root,
+        dry_run=dry_run,
+        post_fn=_post_fn,
+    )
+
+
 def handle_board_create_discussion_hook(
     *,
     repo_root: str | Path,
@@ -198,7 +236,7 @@ def handle_board_create_discussion_hook(
             summary=summary,
         )
         try:
-            res = discussion_sync.post_discussion_comment(
+            res = _post_guarded_discussion_comment(
                 repo_root=repo_root,
                 discussion_number=dnum,
                 body=body,
@@ -242,7 +280,7 @@ def handle_board_close_discussion_hook(
                 summary=summary,
                 is_final=False,
             )
-            comment_res = discussion_sync.post_discussion_comment(
+            comment_res = _post_guarded_discussion_comment(
                 repo_root=repo_root,
                 discussion_number=dnum,
                 body=shipped_body,
@@ -268,7 +306,7 @@ def handle_board_close_discussion_hook(
                     summary=summary,
                     is_final=True,
                 )
-                final_res = discussion_sync.post_discussion_comment(
+                final_res = _post_guarded_discussion_comment(
                     repo_root=repo_root,
                     discussion_number=dnum,
                     body=final_body,
@@ -341,7 +379,7 @@ def handle_release_closeout_discussion(
         summary=summary,
         is_final=True,
     )
-    final_res = discussion_sync.post_discussion_comment(
+    final_res = _post_guarded_discussion_comment(
         repo_root=repo_root,
         discussion_number=disc_num,
         body=final_body,

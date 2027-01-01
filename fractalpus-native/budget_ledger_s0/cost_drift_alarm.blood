@@ -233,7 +233,7 @@ priv fn make_scope_verdict(
 
     DriftVerdict {
         scope_kind: scope_kind.clone()
-        scope_id: scope_id
+        scope_id: scope_id.clone()
         entry_count: entry_count
         metered_count: metered_count
         unmetered_count: unmetered_count

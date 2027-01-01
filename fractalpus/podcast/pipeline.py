@@ -10,6 +10,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import wave
 from array import array
 from collections.abc import Callable, Mapping, Sequence
@@ -27,6 +29,7 @@ from fractalpus.quality.deliverable_qa_gate import (
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _NATIVE_TIMEOUT_S = 15.0
+_OS_NATIVE_SAPI_LOCK = threading.Lock()
 _CHAPTER_RE = re.compile(r"^##\s+(.+)$")
 _H1_RE = re.compile(r"^#(?!#)\s+")
 _HR_RE = re.compile(r"^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$")
@@ -1036,6 +1039,32 @@ def verify_manifest(
     )
 
     missing_segments = max(int(manifest.get("missing_segments") or 0), ch_missing_sum)
+    raw_missing_indices = manifest.get("missing_segment_indices")
+    missing_segment_indices = (
+        [int(i) for i in raw_missing_indices if isinstance(i, int) and not isinstance(i, bool)]
+        if isinstance(raw_missing_indices, list)
+        else []
+    )
+    raw_missing_details = manifest.get("missing_segment_details")
+    missing_segment_details = (
+        [dict(d) for d in raw_missing_details if isinstance(d, Mapping)]
+        if isinstance(raw_missing_details, list)
+        else []
+    )
+    missing_detail_reason = ""
+    if missing_segments > 0 and (missing_segment_indices or missing_segment_details):
+        if missing_segment_details:
+            parts = []
+            for detail in missing_segment_details[:8]:
+                ch_id = detail.get("chapter_id") or "?"
+                seg_idx = detail.get("segment_index")
+                err = detail.get("error") or "failed"
+                parts.append(f"{ch_id}[{seg_idx}]: {err}")
+            missing_detail_reason = (
+                f"missing_segment_details: indices={missing_segment_indices} ({'; '.join(parts)})"
+            )
+        else:
+            missing_detail_reason = f"missing_segment_indices: {missing_segment_indices}"
     if effective_expected is not None and effective_expected >= 2:
         if distinct_active_voices < effective_expected:
             policy_reasons.append(
@@ -1089,6 +1118,13 @@ def verify_manifest(
             native["reasons"] = native_reasons
             native["ok"] = bool(native.get("ok", True)) and len(native_reasons) == 0
             native["missing_segments"] = missing_segments
+            if missing_segment_indices:
+                native["missing_segment_indices"] = missing_segment_indices
+            if missing_segment_details:
+                native["missing_segment_details"] = missing_segment_details
+            if missing_detail_reason and missing_detail_reason not in native_reasons:
+                native_reasons.append(missing_detail_reason)
+                native["reasons"] = native_reasons
             native["voice_counts"] = voice_counts
             native["distinct_active_voices"] = distinct_active_voices
             native["expected_voices"] = effective_expected
@@ -1111,6 +1147,8 @@ def verify_manifest(
         )
     if missing_segments > 0:
         reasons.append(f"missing_segments: {missing_segments}")
+        if missing_detail_reason:
+            reasons.append(missing_detail_reason)
     if silent_chapters > 0:
         reasons.append(f"silent_chapters: {silent_chapters}")
     reasons.extend(policy_reasons)
@@ -1122,6 +1160,8 @@ def verify_manifest(
         "min_seconds": min_seconds,
         "actual_duration_seconds": round(actual_seconds, 3),
         "missing_segments": missing_segments,
+        "missing_segment_indices": missing_segment_indices,
+        "missing_segment_details": missing_segment_details,
         "silent_chapters": silent_chapters,
         "voice_counts": voice_counts,
         "distinct_active_voices": distinct_active_voices,
@@ -1545,6 +1585,227 @@ def generate_show_notes(
     return "\n".join(lines)
 
 
+def synthesize_os_native_segment_with_retry(
+    text: str,
+    out_wav: Path,
+    *,
+    speed: float = 1.0,
+    max_retries: int = 2,
+    backoff_seconds: float = 0.1,
+    segment_synth: Callable[..., bool] | None = None,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+    lock: threading.Lock | None = None,
+) -> dict[str, Any]:
+    """Synthesize a single OS-native TTS segment under a serializing lock with bounded retry."""
+    if segment_synth is None:
+        from fractalpus.podcast.tts_providers.os_native_tts import _synth_segment_os
+
+        synth_fn: Callable[..., bool] = _synth_segment_os
+    else:
+        synth_fn = segment_synth
+
+    eff_lock = lock if lock is not None else _OS_NATIVE_SAPI_LOCK
+    eff_retries = max(0, int(max_retries))
+    total_allowed = 1 + eff_retries
+    last_error = ""
+
+    for attempt in range(1, total_allowed + 1):
+        try:
+            with eff_lock:
+                ok = bool(synth_fn(text, out_wav, speed=speed))
+            valid_wav = out_wav.is_file() and out_wav.stat().st_size > 44
+            if ok and valid_wav:
+                return {
+                    "ok": True,
+                    "attempts": attempt,
+                    "recovered": attempt > 1,
+                    "error": None,
+                }
+            if not ok:
+                last_error = "synth_returned_false"
+            else:
+                last_error = "invalid_or_empty_wav"
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+
+        if attempt < total_allowed and backoff_seconds > 0:
+            sleep_fn(float(backoff_seconds) * attempt)
+
+    return {
+        "ok": False,
+        "attempts": total_allowed,
+        "recovered": False,
+        "error": last_error or "os_native_segment_failed",
+    }
+
+
+def synthesize_os_native_cues_reliable(
+    cues: Mapping[str, Any],
+    out_dir: Path | str,
+    *,
+    speed: float = 1.0,
+    max_retries: int = 2,
+    backoff_seconds: float = 0.1,
+    segment_synth: Callable[..., bool] | None = None,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+    backend: str | None = None,
+    lock: threading.Lock | None = None,
+) -> dict[str, Any]:
+    """Synthesize CueSheetV1 via OS-native TTS with serialization, bounded retry, and diagnostics."""
+    from fractalpus.podcast.tts_providers import (
+        measure_wav_duration,
+        stitch_wav_files_stdlib,
+    )
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    chapters = cues.get("chapters") if isinstance(cues.get("chapters"), list) else []
+    chapter_results: list[dict[str, Any]] = []
+    voice_counts: dict[str, int] = {}
+    missing_segments = 0
+    missing_segment_indices: list[int] = []
+    missing_segment_details: list[dict[str, Any]] = []
+    recovered_segments = 0
+    total_attempts = 0
+    total_duration = 0.0
+    global_seg_index = 0
+
+    for c_idx, ch in enumerate(chapters, start=1):
+        if not isinstance(ch, Mapping):
+            continue
+        ch_id = str(ch.get("id") or f"ch_{c_idx:02d}")
+        segments = [
+            s
+            for s in (ch.get("segments") or [])
+            if isinstance(s, Mapping) and str(s.get("text") or "").strip()
+        ]
+        if not segments:
+            continue
+        seg_wavs: list[Path] = []
+        for s_idx, seg in enumerate(segments):
+            seg_path = out / f"{ch_id}_s{s_idx:03d}.wav"
+            res = synthesize_os_native_segment_with_retry(
+                str(seg.get("text") or ""),
+                seg_path,
+                speed=speed,
+                max_retries=max_retries,
+                backoff_seconds=backoff_seconds,
+                segment_synth=segment_synth,
+                sleep_fn=sleep_fn,
+                lock=lock,
+            )
+            total_attempts += int(res["attempts"])
+            if res["ok"]:
+                seg_wavs.append(seg_path)
+                voice_counts["os_native"] = voice_counts.get("os_native", 0) + 1
+                if res["recovered"]:
+                    recovered_segments += 1
+            else:
+                missing_segments += 1
+                missing_segment_indices.append(global_seg_index)
+                missing_segment_details.append(
+                    {
+                        "chapter_id": ch_id,
+                        "segment_index": s_idx,
+                        "attempts": int(res["attempts"]),
+                        "error": str(res["error"] or "os_native_segment_failed"),
+                    }
+                )
+            global_seg_index += 1
+
+        ch_wav = out / f"{ch_id}.wav"
+        dur = 0.0
+        if len(seg_wavs) == 1:
+            ch_wav.write_bytes(seg_wavs[0].read_bytes())
+            dur = measure_wav_duration(ch_wav)
+        elif seg_wavs:
+            dur = stitch_wav_files_stdlib(seg_wavs, ch_wav)
+        total_duration += dur
+        chapter_results.append(
+            {
+                "id": ch_id,
+                "title": str(ch.get("title") or ch_id),
+                "wav_path": str(ch_wav) if seg_wavs else "",
+                "duration_seconds": round(dur, 3),
+                "segment_count": len(segments),
+                "missing_segments": sum(
+                    1 for d in missing_segment_details if d["chapter_id"] == ch_id
+                ),
+            }
+        )
+
+    return {
+        "ok": missing_segments == 0 and len(chapter_results) > 0,
+        "provider_id": "os_native",
+        "provider_kind": "local",
+        "backend": backend or "os_native",
+        "chapters": chapter_results,
+        "missing_segments": missing_segments,
+        "missing_segment_indices": missing_segment_indices,
+        "missing_segment_details": missing_segment_details,
+        "recovered_segments": recovered_segments,
+        "total_attempts": total_attempts,
+        "silent_chapters": 0,
+        "voice_counts": voice_counts,
+        "actual_duration_seconds": round(total_duration, 3),
+    }
+
+
+class _ReliableOSNativeTTSProvider:
+    """Adapter wrapping OSNativeTTSProvider with SAPI lock serialization and bounded retry."""
+
+    provider_id: str = "os_native"
+    kind: str = "local"
+    supports_multispeaker: bool = False
+
+    def __init__(self, base_provider: Any | None = None) -> None:
+        if base_provider is None:
+            from fractalpus.podcast.tts_providers.os_native_tts import (
+                OSNativeTTSProvider,
+            )
+
+            self._base = OSNativeTTSProvider()
+        else:
+            self._base = base_provider
+
+    def probe(self) -> dict[str, Any]:
+        return dict(self._base.probe())
+
+    def synthesize_cues(
+        self,
+        cues: Mapping[str, Any],
+        out_dir: Path | str,
+        voice_map: Mapping[str, str],
+        speed: float = 1.0,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        del voice_map
+        probe_info = self.probe()
+        if not probe_info.get("available"):
+            return {
+                "ok": False,
+                "provider_id": self.provider_id,
+                "provider_kind": self.kind,
+                "error": str(probe_info.get("reason") or "os_native_tts_unavailable"),
+                "chapters": [],
+                "missing_segments": 1,
+                "missing_segment_indices": [],
+                "missing_segment_details": [],
+                "actual_duration_seconds": 0.0,
+            }
+        return synthesize_os_native_cues_reliable(
+            cues,
+            out_dir,
+            speed=speed,
+            max_retries=int(kwargs.get("os_native_max_retries", 2)),
+            backoff_seconds=float(kwargs.get("os_native_backoff_seconds", 0.1)),
+            segment_synth=kwargs.get("os_native_segment_synth"),
+            sleep_fn=kwargs.get("os_native_sleep_fn", time.sleep),
+            backend=str(probe_info.get("backend") or "os_native"),
+        )
+
+
 def render_episode(
     script_path: Path | str,
     out_dir: Path | str,
@@ -1757,7 +2018,10 @@ def render_episode(
     (out / "cuesheet.json").write_text(cue_json, encoding="utf-8")
     (out / "episode_script.md").write_text(markdown_text, encoding="utf-8")
 
-    from fractalpus.podcast.tts_providers.router import synthesize_with_router
+    from fractalpus.podcast.tts_providers.router import (
+        build_default_providers,
+        synthesize_with_router,
+    )
 
     merged_tts_kwargs: dict[str, Any] = {
         "cue_path": cue_path,
@@ -1767,15 +2031,58 @@ def render_episode(
     if isinstance(tts_kwargs, Mapping):
         merged_tts_kwargs.update(tts_kwargs)
 
+    effective_providers: Mapping[str, Any] | None = tts_providers
+    if effective_providers is None:
+        default_map = build_default_providers()
+        if "os_native" in default_map:
+            default_map["os_native"] = _ReliableOSNativeTTSProvider(default_map["os_native"])
+        effective_providers = default_map
+
     manifest, tts_routing_receipt = synthesize_with_router(
         cue_sheet,
         out,
         voice_map=cue_sheet.get("speaker_voice_map") or {},
         preference=tts_provider,
         speed=speed,
-        providers=tts_providers,
+        providers=effective_providers,
         tts_kwargs=merged_tts_kwargs,
     )
+
+    missing_seg_count = int(manifest.get("missing_segments") or 0)
+    if missing_seg_count > 0:
+        missing_indices = list(manifest.get("missing_segment_indices") or [])
+        missing_details = list(manifest.get("missing_segment_details") or [])
+        synth_manifest_path = out / "synth_manifest.json"
+        synth_manifest_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        verification = verify_manifest(
+            manifest,
+            min_minutes=min_minutes,
+            expected_voices=len(set(voice_list)),
+            cue_sheet=cue_sheet,
+        )
+        verification["ok"] = False
+        failed_receipt = {
+            "ok": False,
+            "error": "missing_segments",
+            "missing_segments": missing_seg_count,
+            "missing_segment_indices": missing_indices,
+            "missing_segment_details": missing_details,
+            "script_path": str(src),
+            "out_dir": str(out),
+            "podcast_wav": None,
+            "podcast_mp3": None,
+            "tts_routing_receipt": tts_routing_receipt,
+            "manifest": manifest,
+            "verification": verification,
+        }
+        (out / "podcast_receipt.json").write_text(
+            json.dumps(failed_receipt, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        return failed_receipt
 
     chapter_wavs = [
         Path(ch["wav_path"])

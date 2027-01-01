@@ -10,6 +10,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.autopilot.degraded_organ_healer import (
+    extract_degraded_findings_from_census,
+    run_degraded_organ_recovery,
+    summarize_recovery_receipts,
+)
+
 _MAX_NOTICES_BYTES = 1_048_576
 _UTF8_BOM = b"\xef\xbb\xbf"
 _DEAD_SWITCH_TARGETS = (
@@ -633,7 +639,11 @@ def _check_zero_utf8_bom_json(repo_root: Path) -> dict[str, Any]:
     )
 
 
-def run_live_reality_census(repo_root: str | Path = ".") -> dict[str, Any]:
+def run_live_reality_census(
+    repo_root: str | Path = ".",
+    *,
+    auto_recover: bool = False,
+) -> dict[str, Any]:
     """Run all 10 Live Reality Census checks and return a structured report."""
     root = Path(repo_root).resolve()
     checks = [
@@ -651,6 +661,12 @@ def run_live_reality_census(repo_root: str | Path = ".") -> dict[str, Any]:
     passed = sum(1 for c in checks if c["status"] == "pass")
     failed = sum(1 for c in checks if c["status"] == "fail")
     warnings = sum(1 for c in checks if c["status"] in ("warn", "unobserved"))
+    degraded_findings = extract_degraded_findings_from_census(checks)
+    recovery_receipts = run_degraded_organ_recovery(
+        degraded_findings,
+        repo_root=root,
+        auto_execute=auto_recover,
+    )
     return {
         "checks": checks,
         "passed": passed,
@@ -659,6 +675,7 @@ def run_live_reality_census(repo_root: str | Path = ".") -> dict[str, Any]:
         "overall_ok": failed == 0,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "repo_root": str(root),
+        "degraded_organ_recovery": summarize_recovery_receipts(recovery_receipts),
     }
 
 
@@ -676,4 +693,10 @@ def format_census_report(report: dict[str, Any]) -> str:
     for check in report["checks"]:
         tag = check["status"].upper().ljust(10)
         lines.append(f"  [{tag}] {check['id']}: {check['detail']}")
+    recovery = report.get("degraded_organ_recovery")
+    if isinstance(recovery, dict) and recovery.get("total", 0) > 0:
+        lines.append(
+            "  [RECOVERY  ] "
+            f"total={recovery['total']} healed={recovery['healed']} escalated={recovery['escalated']}"
+        )
     return "\n".join(lines)

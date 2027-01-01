@@ -203,6 +203,7 @@ class CockpitActionDispatcher:
         target: str = "default",
         reason: str = "",
         metadata: dict[str, Any] | None = None,
+        dry_run: bool = False,
     ) -> ActionResult:
         """Validate credentials, apply action to state, and append audit entry."""
         normalized_action = action.strip().lower() if isinstance(action, str) else ""
@@ -223,6 +224,16 @@ class CockpitActionDispatcher:
                 status_code=400,
                 action=normalized_action,
                 reason=f"unsupported_action:{normalized_action}",
+                actor=actor,
+                target=target,
+            )
+
+        if dry_run:
+            return ActionResult(
+                ok=True,
+                status_code=200,
+                action=normalized_action,
+                reason=reason or f"{normalized_action}_dry_run",
                 actor=actor,
                 target=target,
             )

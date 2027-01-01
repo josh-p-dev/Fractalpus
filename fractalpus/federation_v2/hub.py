@@ -15,6 +15,9 @@ from typing import Any
 from fractalpus.federation_v2.sanitizer import (
     collect_auto_forbidden_identifiers,
 )
+from fractalpus.federation_v2.tenant_isolation_guard import (
+    assert_tenant_isolated,
+)
 from fractalpus.federation_v2.types import (
     AIRGAP_ENV,
     DEFAULT_HUB_DIR,
@@ -395,6 +398,13 @@ def publish_item(
         forbidden_identifiers=all_forbidden,
         source_repo_path=repo,
     )
+    assert_tenant_isolated(
+        federated.to_dict(),
+        stage="publish",
+        expected_source_repo_hash=source_repo_hash,
+        forbidden_identifiers=all_forbidden,
+        source_repo_path=repo,
+    )
 
     items_dir = resolved_hub / "items"
     item_path = items_dir / f"{content_hash}.json"
@@ -513,6 +523,13 @@ def pull_items(
                     stage="pull",
                     forbidden_identifiers=all_forbidden,
                     source_repo_path=repo,
+                )
+                assert_tenant_isolated(
+                    item_dict,
+                    stage="pull",
+                    target_repo_hash=compute_repo_hash(repo),
+                    forbidden_identifiers=all_forbidden,
+                    target_repo_path=repo,
                 )
             except BucketAViolationError as exc:
                 rejected_violations.append(

@@ -332,6 +332,7 @@ def descend_context(
     path: str | Path | None = None,
     *,
     allowed_scopes: Sequence[str] | None = None,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Execute ``depot://context/descend`` via ``ContextDescendEngine``."""
     root = _safe_import("smartscript_depot")
@@ -366,13 +367,15 @@ def descend_context(
 
     scopes = tuple(allowed_scopes) if allowed_scopes else ("workspace", "architecture")
     scope_set = frozenset(scopes)
-    budget = contracts_mod.ContextBudget(
-        max_nodes=16,
-        max_depth=3,
-        max_model_calls=0,
-        max_tokens=2048,
-        deadline_ms=2000,
-    )
+    budget_kwargs: dict[str, Any] = {
+        "max_nodes": 16,
+        "max_depth": 3,
+        "max_model_calls": 0,
+        "deadline_ms": 2000,
+    }
+    if max_tokens is not None:
+        budget_kwargs["max_tokens"] = int(max_tokens)
+    budget = contracts_mod.ContextBudget(**budget_kwargs)
     need = contracts_mod.ContextNeed(
         slot="fractalpus.depot.descend",
         mode="optional",

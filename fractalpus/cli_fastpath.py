@@ -1552,7 +1552,7 @@ class _HandsBootstrapAdapter:
         *,
         urls: list[str] | None = None,
         query: str = "",
-        max_tabs: int = 16,
+        max_tabs: int | None = None,
         mode: str = "auto",
         repo_root: Any = ".",
         dry_run: bool = False,

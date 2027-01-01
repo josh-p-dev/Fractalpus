@@ -462,7 +462,7 @@ def generate_next_wave_plan(
     shift_report: Mapping[str, Any] | None = None,
     repo_root: Path | str | None = None,
     dry_run: bool = True,
-    max_lanes: int = 12,
+    max_lanes: int | None = None,
 ) -> dict[str, Any]:
     """Synthesize a strictly disjoint, repo-grounded, SHA-256-sealed ``next_wave_plan.json``."""
     del shift_report  # Reserved for caller parity.

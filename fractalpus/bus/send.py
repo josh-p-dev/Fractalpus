@@ -48,6 +48,104 @@ def _validate_ttl_s(ttl_s: Any) -> str | None:
     return None
 
 
+def check_recipient_liveness(
+    recipient: str,
+    *,
+    ops_dir: pathlib.Path | str | None = None,
+) -> dict[str, Any]:
+    """Check Comms v2 directory liveness for *recipient* by role_key, conversation_id, or slot.
+
+    Returns ``{"ok": True, ...}`` for active or unregistered recipients (fail-open
+    when the directory cannot be read), and ``{"ok": False, ...}`` with an
+    actionable ``hint`` when the recipient is explicitly retired or archived.
+    """
+    target = str(recipient or "").strip()
+    if not target:
+        return {"ok": True, "recipient": target, "found": False, "status": "", "archived": False}
+
+    try:
+        from fractalpus.comms.directory import load_directory
+
+        directory = load_directory(ops_dir=ops_dir)
+    except Exception:  # noqa: BLE001 — fail-open only when directory cannot be loaded
+        return {
+            "ok": True,
+            "recipient": target,
+            "found": False,
+            "status": "",
+            "archived": False,
+            "directory_unavailable": True,
+        }
+
+    entries = directory.get("entries") if isinstance(directory, dict) else None
+    if not isinstance(entries, dict):
+        return {"ok": True, "recipient": target, "found": False, "status": "", "archived": False}
+
+    target_lower = target.lower()
+    matched_entry: dict[str, Any] | None = None
+    matched_key = ""
+    for key, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        role_key = str(entry.get("role_key") or key or "").strip()
+        cid = str(entry.get("conversation_id") or "").strip()
+        slot = str(entry.get("slot") or "").strip()
+        if (
+            str(key).strip().lower() == target_lower
+            or role_key.lower() == target_lower
+            or (cid and cid.lower() == target_lower)
+            or (slot and slot.lower() == target_lower)
+        ):
+            matched_entry = entry
+            matched_key = role_key or str(key).strip()
+            break
+
+    if matched_entry is None:
+        return {"ok": True, "recipient": target, "found": False, "status": "", "archived": False}
+
+    status = str(matched_entry.get("status") or "").strip().lower()
+    archived = matched_entry.get("archived") is True
+
+    if archived:
+        return {
+            "ok": False,
+            "error": f"Recipient '{target}' ({matched_key}) is archived and cannot receive pushes",
+            "error_code": "recipient_archived",
+            "recipient": target,
+            "matched_role_key": matched_key,
+            "status": status or "archived",
+            "archived": True,
+            "hint": (
+                f"Target an active recipient CID or rebind '{matched_key}' via "
+                "`fractalpus bus directory rebind --role-key <role> --new-cid <active_cid>`."
+            ),
+        }
+
+    if status == "retired":
+        return {
+            "ok": False,
+            "error": f"Recipient '{target}' ({matched_key}) is retired and cannot receive pushes",
+            "error_code": "recipient_retired",
+            "recipient": target,
+            "matched_role_key": matched_key,
+            "status": "retired",
+            "archived": False,
+            "hint": (
+                f"Target an active recipient CID or rebind '{matched_key}' via "
+                "`fractalpus bus directory rebind --role-key <role> --new-cid <active_cid>`."
+            ),
+        }
+
+    return {
+        "ok": True,
+        "recipient": target,
+        "matched_role_key": matched_key,
+        "found": True,
+        "status": status,
+        "archived": False,
+    }
+
+
 def _emit_bus_decision_effect(
     *,
     action: str,
@@ -134,6 +232,26 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
     ops_dir = str(getattr(args, "ops_dir", "") or "").strip() or None
 
     if not to and not kind:
+        legacy_target = str(
+            getattr(args, "conversation_id", "") or getattr(args, "cid_pos", "") or ""
+        ).strip()
+        if legacy_target:
+            liveness = check_recipient_liveness(legacy_target, ops_dir=ops_dir)
+            if not liveness.get("ok"):
+                _emit_bus_decision_effect(
+                    action="handle_send_legacy",
+                    consumer_id="org_bus.legacy_send_consumer",
+                    activation_mechanism="fractalpus.bus.send:_handle_send",
+                    before=f"send:{legacy_target}",
+                    after=f"send:rejected:{liveness.get('error_code')}",
+                    receipt_id=f"send:liveness:{legacy_target}",
+                    effective=False,
+                    crash=True,
+                    ops_dir=ops_dir,
+                    detail={"error_code": liveness.get("error_code"), "status": liveness.get("status")},
+                )
+                _emit_json(liveness)
+                return 2
         rc = int(resolve_org_bus(org_bus_mod).cmd_send(args))
         _emit_bus_decision_effect(
             action="handle_send_legacy",
@@ -215,6 +333,24 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
         )
         _emit_json({"ok": False, "error": ttl_err})
         return 2
+
+    if to:
+        liveness = check_recipient_liveness(to, ops_dir=ops_dir)
+        if not liveness.get("ok"):
+            _emit_bus_decision_effect(
+                action="handle_send",
+                consumer_id="fractalpus.comms.router_consumer",
+                activation_mechanism="fractalpus.bus.send:_handle_send",
+                before=f"send:{to}",
+                after=f"send:rejected:{liveness.get('error_code')}",
+                receipt_id=f"send:liveness:{to}",
+                effective=False,
+                crash=True,
+                ops_dir=ops_dir,
+                detail={"error_code": liveness.get("error_code"), "status": liveness.get("status")},
+            )
+            _emit_json(liveness)
+            return 2
 
     from fractalpus.comms.router import send_comms_message
 

@@ -1,0 +1,392 @@
+namespace dirty_tile_s0
+
+@derive(Copy)
+pub struct QuadTileCoord {
+    pub col: u64,
+    pub row: u64,
+}
+
+@derive(Copy)
+pub struct QuadRect {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+    pub level: u64,
+    pub dirty_tiles: u64,
+}
+
+@derive(Copy)
+pub struct MergeSummary {
+    pub input_tiles: u64,
+    pub output_rects: u64,
+    pub merged_count: u64,
+    pub coverage_tiles: u64,
+}
+
+priv fn next_pow2(n: u64) -> u64 {
+    if (n <= 1) {
+        return 1
+    }
+    let p: u64 = 1
+    while (p < n) {
+        p = p * 2
+    }
+    p
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if (a < b) { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if (a > b) { a } else { b }
+}
+
+pub fn merge_quadtree_with_threshold(
+    grid_cols: u64,
+    grid_rows: u64,
+    tile_size: u64,
+    dirty_mask: [bool],
+    min_children_to_merge: u64,
+) -> Vec<QuadRect> {
+    let final_rects: Vec<QuadRect> = []
+    if (grid_cols == 0 || grid_rows == 0 || dirty_mask.len() == 0) {
+        return final_rects
+    }
+
+    let ts: u64 = if (tile_size == 0) { 64 } else { tile_size }
+    let threshold: u64 = if (min_children_to_merge == 0) { 3 } else { min_children_to_merge }
+    let side: u64 = next_pow2(max_u64(grid_cols, grid_rows))
+
+    let cur_dim: u64 = side
+    let cur_span: u64 = 1
+    let cur_level: u64 = 0
+
+    let cur_active: Vec<bool> = []
+    let cur_rects: Vec<QuadRect> = []
+    let total_cells: u64 = cur_dim * cur_dim
+
+    for r in 0..cur_dim {
+        for c in 0..cur_dim {
+            let is_dirty: bool = false
+            if (r < grid_rows && c < grid_cols) {
+                let idx: u64 = r * grid_cols + c
+                if (idx < dirty_mask.len() && dirty_mask[idx]) {
+                    is_dirty = true
+                }
+            }
+            cur_active.push(is_dirty)
+            if (is_dirty) {
+                cur_rects.push(QuadRect {
+                    x: c * ts,
+                    y: r * ts,
+                    w: ts,
+                    h: ts,
+                    level: 0,
+                    dirty_tiles: 1,
+                })
+            } else {
+                cur_rects.push(QuadRect {
+                    x: 0,
+                    y: 0,
+                    w: 0,
+                    h: 0,
+                    level: 0,
+                    dirty_tiles: 0,
+                })
+            }
+        }
+    }
+
+    while (cur_span < side && cur_dim >= 2) {
+        let next_dim: u64 = cur_dim / 2
+        let next_span: u64 = cur_span * 2
+        let next_level: u64 = cur_level + 1
+        let next_active: Vec<bool> = []
+        let next_rects: Vec<QuadRect> = []
+
+        for pr in 0..next_dim {
+            for pc in 0..next_dim {
+                let r0: u64 = pr * 2
+                let c0: u64 = pc * 2
+
+                let i00: u64 = r0 * cur_dim + c0
+                let i01: u64 = r0 * cur_dim + (c0 + 1)
+                let i10: u64 = (r0 + 1) * cur_dim + c0
+                let i11: u64 = (r0 + 1) * cur_dim + (c0 + 1)
+
+                let dirty_children: u64 = 0
+                let sum_dirty: u64 = 0
+
+                if (cur_active[i00]) {
+                    dirty_children += 1
+                    sum_dirty += cur_rects[i00].dirty_tiles
+                }
+                if (cur_active[i01]) {
+                    dirty_children += 1
+                    sum_dirty += cur_rects[i01].dirty_tiles
+                }
+                if (cur_active[i10]) {
+                    dirty_children += 1
+                    sum_dirty += cur_rects[i10].dirty_tiles
+                }
+                if (cur_active[i11]) {
+                    dirty_children += 1
+                    sum_dirty += cur_rects[i11].dirty_tiles
+                }
+
+                if (dirty_children >= threshold) {
+                    let x0: u64 = pc * next_span
+                    let y0: u64 = pr * next_span
+                    let x1: u64 = min_u64(x0 + next_span, grid_cols)
+                    let y1: u64 = min_u64(y0 + next_span, grid_rows)
+                    let w_tiles: u64 = if (x1 > x0) { x1 - x0 } else { 0 }
+                    let h_tiles: u64 = if (y1 > y0) { y1 - y0 } else { 0 }
+
+                    next_active.push(w_tiles > 0 && h_tiles > 0)
+                    next_rects.push(QuadRect {
+                        x: x0 * ts,
+                        y: y0 * ts,
+                        w: w_tiles * ts,
+                        h: h_tiles * ts,
+                        level: next_level,
+                        dirty_tiles: sum_dirty,
+                    })
+                } else {
+                    if (cur_active[i00]) {
+                        final_rects.push(cur_rects[i00])
+                    }
+                    if (cur_active[i01]) {
+                        final_rects.push(cur_rects[i01])
+                    }
+                    if (cur_active[i10]) {
+                        final_rects.push(cur_rects[i10])
+                    }
+                    if (cur_active[i11]) {
+                        final_rects.push(cur_rects[i11])
+                    }
+                    next_active.push(false)
+                    next_rects.push(QuadRect {
+                        x: 0,
+                        y: 0,
+                        w: 0,
+                        h: 0,
+                        level: next_level,
+                        dirty_tiles: 0,
+                    })
+                }
+            }
+        }
+
+        cur_dim = next_dim
+        cur_span = next_span
+        cur_level = next_level
+        cur_active = next_active
+        cur_rects = next_rects
+    }
+
+    for i in 0..cur_active.len() {
+        if (cur_active[i]) {
+            final_rects.push(cur_rects[i])
+        }
+    }
+
+    let _unused: u64 = total_cells
+    final_rects
+}
+
+pub fn merge_quadtree_rects(
+    grid_cols: u64,
+    grid_rows: u64,
+    tile_size: u64,
+    dirty_mask: [bool],
+) -> Vec<QuadRect> {
+    merge_quadtree_with_threshold(grid_cols, grid_rows, tile_size, dirty_mask, 3)
+}
+
+pub fn summarize_merge(input_tiles: u64, rects: [QuadRect]) -> MergeSummary {
+    let output_rects: u64 = rects.len()
+    let coverage_tiles: u64 = 0
+    for i in 0..rects.len() {
+        coverage_tiles += rects[i].dirty_tiles
+    }
+    let merged_count: u64 = if (input_tiles > output_rects) {
+        input_tiles - output_rects
+    } else {
+        0
+    }
+    MergeSummary {
+        input_tiles: input_tiles,
+        output_rects: output_rects,
+        merged_count: merged_count,
+        coverage_tiles: coverage_tiles,
+    }
+}
+
+pub fn is_idempotent_merge(
+    grid_cols: u64,
+    grid_rows: u64,
+    tile_size: u64,
+    dirty_mask: [bool],
+) -> bool {
+    let ts: u64 = if (tile_size == 0) { 64 } else { tile_size }
+    let first = merge_quadtree_rects(grid_cols, grid_rows, ts, dirty_mask)
+    if (first.len() == 0) {
+        return true
+    }
+
+    let rebuilt: Vec<bool> = []
+    let total: u64 = grid_cols * grid_rows
+    for _i in 0..total {
+        rebuilt.push(false)
+    }
+
+    for i in 0..first.len() {
+        let r = first[i]
+        let c_start: u64 = r.x / ts
+        let r_start: u64 = r.y / ts
+        let c_end: u64 = min_u64(c_start + r.w / ts, grid_cols)
+        let r_end: u64 = min_u64(r_start + r.h / ts, grid_rows)
+        for row in r_start..r_end {
+            for col in c_start..c_end {
+                let idx: u64 = row * grid_cols + col
+                if (idx < rebuilt.len()) {
+                    rebuilt[idx] = true
+                }
+            }
+        }
+    }
+
+    let second = merge_quadtree_rects(grid_cols, grid_rows, ts, rebuilt)
+    if (first.len() != second.len()) {
+        return false
+    }
+    for i in 0..first.len() {
+        let a = first[i]
+        let b = second[i]
+        if (a.x != b.x || a.y != b.y || a.w != b.w || a.h != b.h || a.level != b.level) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn test_empty_grid() -> u8 {
+    let empty: Vec<bool> = []
+    let r1 = merge_quadtree_rects(0, 0, 64, empty)
+    if (r1.len() != 0) {
+        return 1u8
+    }
+    let r2 = merge_quadtree_rects(4, 4, 64, empty)
+    if (r2.len() != 0) {
+        return 2u8
+    }
+    let s = summarize_merge(0, r1)
+    if (s.input_tiles != 0 || s.output_rects != 0 || s.merged_count != 0 || s.coverage_tiles != 0) {
+        return 3u8
+    }
+    0u8
+}
+
+pub fn test_single_dirty_tile() -> u8 {
+    let mask: Vec<bool> = [
+        false, false, false, false,
+        false, true, false, false,
+        false, false, false, false,
+        false, false, false, false,
+    ]
+    let rects = merge_quadtree_rects(4, 4, 32, mask)
+    if (rects.len() != 1) {
+        return 1u8
+    }
+    let r = rects[0]
+    if (r.x != 32 || r.y != 32 || r.w != 32 || r.h != 32 || r.level != 0 || r.dirty_tiles != 1) {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_sparse_disjoint_preserved() -> u8 {
+    let mask: Vec<bool> = [
+        true, false, false, false,
+        false, false, false, false,
+        false, false, false, false,
+        false, false, false, true,
+    ]
+    let rects = merge_quadtree_rects(4, 4, 64, mask)
+    if (rects.len() != 2) {
+        return 1u8
+    }
+    let s = summarize_merge(2, rects)
+    if (s.output_rects != 2 || s.merged_count != 0 || s.coverage_tiles != 2) {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_dense_quadrant_collapse() -> u8 {
+    let mask: Vec<bool> = [
+        true, true, false, false,
+        true, false, false, false,
+        false, false, false, false,
+        false, false, false, false,
+    ]
+    let rects = merge_quadtree_rects(4, 4, 64, mask)
+    if (rects.len() != 1) {
+        return 1u8
+    }
+    let r = rects[0]
+    if (r.x != 0 || r.y != 0 || r.w != 128 || r.h != 128 || r.level != 1 || r.dirty_tiles != 3) {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_full_frame_saturation() -> u8 {
+    let mask: Vec<bool> = [
+        true, true, true, true,
+        true, true, true, true,
+        true, true, true, true,
+        true, true, true, true,
+    ]
+    let rects = merge_quadtree_rects(4, 4, 64, mask)
+    if (rects.len() != 1) {
+        return 1u8
+    }
+    let r = rects[0]
+    if (r.x != 0 || r.y != 0 || r.w != 256 || r.h != 256 || r.level != 2 || r.dirty_tiles != 16) {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_odd_dimensions() -> u8 {
+    let mask: Vec<bool> = [
+        true, true, true,
+        true, true, true,
+        true, true, true,
+    ]
+    let rects = merge_quadtree_rects(3, 3, 64, mask)
+    if (rects.len() != 1) {
+        return 1u8
+    }
+    let r = rects[0]
+    if (r.x != 0 || r.y != 0 || r.w != 192 || r.h != 192 || r.dirty_tiles != 9) {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_idempotent_remerge() -> u8 {
+    let mask: Vec<bool> = [
+        true, true, false, false,
+        true, true, false, false,
+        false, false, true, true,
+        false, false, true, false,
+    ]
+    if (!is_idempotent_merge(4, 4, 64, mask)) {
+        return 1u8
+    }
+    0u8
+}

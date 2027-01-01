@@ -7,6 +7,7 @@ extern crate self as fractalpus_ghost_hands;
 pub mod seat;
 pub mod platform;
 pub mod perception;
+pub mod privacy_shield;
 pub mod router;
 pub mod tier_contract;
 pub mod trace;

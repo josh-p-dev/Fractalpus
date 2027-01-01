@@ -1051,14 +1051,14 @@ def test_pass1_astra_regressions_cross_repo_json_creds_u2028_and_fail_closed_gat
         ensure_airgap_exclude(target_repo)
     assert _git(target_repo, "rm", "--cached", "-f", str(audit_tracked.relative_to(target_repo))).returncode == 0
 
-    # 6. Auto mode without OpenRouter key degrades honestly to dyad_manifest_ready (no fake regex S2)
+    # 6. Auto mode without OpenRouter key fails closed (no fake green receipt / no fake regex S2)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY_FILE", raising=False)
     monkeypatch.setattr("fractalpus.intent_archaeology.audit_pipeline.resolve_openrouter_key", lambda **_kw: None)
     auto_audit = run_audit_pipeline(target_repo, mode="auto")
-    assert auto_audit["ok"] is True
-    assert auto_audit["mode_executed"] == "dyad_manifest_ready"
+    assert auto_audit["ok"] is False
     assert auto_audit["s2_executed"] is False
+    assert auto_audit["error"] == "openrouter_key_missing"
     assert auto_audit["s2_status"] == "openrouter_key_missing"
 
 

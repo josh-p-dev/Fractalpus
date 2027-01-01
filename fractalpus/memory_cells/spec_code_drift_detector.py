@@ -28,6 +28,12 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from fractalpus.memory_cells.living_issue_sync_verifier import (
+    LivingIssueSyncRecord,
+    MultiRepoSyncReport,
+    verify_living_issue_memory_sync,
+)
+
 SCHEMA_VERSION: str = "fi2.spec_code_drift_detector.v1"
 CLOSED_STATES: frozenset[str] = frozenset({"closed", "done", "merged", "resolved"})
 
@@ -407,13 +413,6 @@ def detect_batch_spec_drift(
         detect_spec_to_code_drift(issue, repo_root_or_paths, now_utc=now_utc)
         for issue in issues
     )
-
-
-from fractalpus.memory_cells.living_issue_sync_verifier import (
-    LivingIssueSyncRecord,
-    MultiRepoSyncReport,
-    verify_living_issue_memory_sync,
-)
 
 
 def verify_spec_and_memory_sync(

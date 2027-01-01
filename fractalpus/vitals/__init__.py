@@ -88,6 +88,16 @@ from fractalpus.vitals.scoreboard_publisher import (
     publish_scoreboard,
     render_scoreboard_markdown,
 )
+from fractalpus.vitals.wave_verifier_live_dispatch import (
+    SCHEMA_VERSION as WAVE_VERIFIER_DISPATCH_SCHEMA_VERSION,
+)
+from fractalpus.vitals.wave_verifier_live_dispatch import (
+    VerifierReceipt,
+    VerifierSpec,
+    WaveVerifierBatchReceipt,
+    build_default_wave_verifier_registry,
+    dispatch_wave_verifiers,
+)
 
 __all__ = [
     "ALARM_REMEDIATION_HINTS",
@@ -115,11 +125,16 @@ __all__ = [
     "SLO_BUNDLE_SCHEMA_VERSION",
     "TERMINAL_WITNESS_STAGES",
     "UNMEASURED",
+    "WAVE_VERIFIER_DISPATCH_SCHEMA_VERSION",
     "DegradedOrganDiagnostic",
     "DegradedOrganReconcileResult",
     "LatencyHistogram",
     "SignedSloTelemetryBundle",
     "SloBundleVerificationResult",
+    "VerifierReceipt",
+    "VerifierSpec",
+    "WaveVerifierBatchReceipt",
+    "build_default_wave_verifier_registry",
     "check_board_drift",
     "check_compounding_hooks_unwired",
     "check_plugin_version_drift",
@@ -132,6 +147,7 @@ __all__ = [
     "compute_baseline_diff",
     "compute_latency_histogram",
     "dedup_done_audit_receipts",
+    "dispatch_wave_verifiers",
     "emit_summary",
     "evaluate_foom_thresholds",
     "export_signed_slo_bundle",

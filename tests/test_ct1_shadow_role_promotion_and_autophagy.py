@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -151,7 +152,7 @@ def test_positive_replay_lift_promotes_draft_shadow_active_with_receipts(tmp_pat
     assert sq_res["promoted"] is True
     assert sq_res["lifecycle_state"] == LIFECYCLE_ACTIVE
     assert sq_res["verified_lift"] > 0.0
-    assert len(sq_res["receipt_sha256"]) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", sq_res["receipt_sha256"]) is not None
 
 
 def test_autophagy_reaper_retires_expired_zero_hit_and_preserves_active_and_immutable() -> None:
@@ -195,7 +196,7 @@ def test_autophagy_reaper_retires_expired_zero_hit_and_preserves_active_and_immu
 
     delegated = reap_expired_roles(roles, now=now, dry_run=False)
     assert [r["entity_id"] for r in delegated["retired"]] == ["expired-unused"]
-    assert len(delegated["receipt_sha256"]) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", delegated["receipt_sha256"]) is not None
 
 
 def test_illegal_lifecycle_transitions_rejected_fail_closed() -> None:

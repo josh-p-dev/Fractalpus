@@ -829,15 +829,38 @@ def _is_package_install_path(path: Path) -> bool:
     return any(part.lower() in {"site-packages", "dist-packages"} for part in path.parts)
 
 
-def _resolve_default_repo_root() -> Path:
-    """Resolve the default repo root without falling back to site-packages."""
+def resolve_repo_root(repo_root: str | Path | None = None) -> Path:
+    """Resolve the repository root, failing closed if it lands inside site-packages."""
+    if repo_root is not None:
+        candidate = Path(repo_root).resolve()
+        if _is_package_install_path(candidate):
+            raise ValueError(
+                f"Refusing site-packages/dist-packages as repo root: {candidate}"
+            )
+        return candidate
     env_root = os.environ.get("FRACTALPUS_REPO_ROOT")
     if env_root:
-        return Path(env_root).resolve()
+        candidate = Path(env_root).resolve()
+        if _is_package_install_path(candidate):
+            raise ValueError(
+                f"FRACTALPUS_REPO_ROOT resolves inside site-packages/dist-packages: {candidate}"
+            )
+        return candidate
     module_root = Path(__file__).resolve().parents[2]
     if _is_package_install_path(module_root):
-        return Path.cwd().resolve()
+        cwd_root = Path.cwd().resolve()
+        if _is_package_install_path(cwd_root):
+            raise ValueError(
+                f"Cannot resolve repo root: both module ({module_root}) and cwd ({cwd_root}) "
+                "land inside site-packages/dist-packages."
+            )
+        return cwd_root
     return module_root
+
+
+def _resolve_default_repo_root() -> Path:
+    """Resolve the default repo root without falling back to site-packages."""
+    return resolve_repo_root(None)
 
 
 def run_organ_census(
@@ -853,7 +876,7 @@ def run_organ_census(
 ) -> dict[str, Any]:
     """Run a dynamic capability census across Python modules and Blood native crates."""
     t0 = time.perf_counter()
-    root = Path(repo_root).resolve() if repo_root is not None else _resolve_default_repo_root()
+    root = resolve_repo_root(repo_root)
     resolved_ledger = (
         Path(ledger_path)
         if ledger_path is not None

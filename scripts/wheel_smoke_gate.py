@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import venv
+import zipfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -36,6 +37,11 @@ CRITICAL_IMPORTS: tuple[str, ...] = (
     "fractalpus.rsi",
     "fractalpus.rsi.immutable_rails",
     "fractalpus.smartscripts.fleet_ops",
+    "fractalpus._paths",
+    "fractalpus.memory_rollup",
+    "fractalpus.world_fabric",
+    "fractalpus.hud",
+    "fractalpus.crucibles",
 )
 
 _EXCERPT_LIMIT = 500
@@ -102,7 +108,10 @@ _IMPORT_PROBE_SCRIPT = (
     "            'module_file': None,\n"
     "            'error': f'{type(exc).__name__}: {exc}',\n"
     "        })\n"
-    "print(json.dumps({'site_packages': site_packages, 'results': results}))\n"
+    "scripts_modules = sorted(\n"
+    "    m for m in sys.modules if m == 'scripts' or m.startswith('scripts.')\n"
+    ")\n"
+    "print(json.dumps({'site_packages': site_packages, 'results': results, 'scripts_modules': scripts_modules}))\n"
 )
 
 
@@ -272,6 +281,73 @@ def validate_import_origin(
         "in_repo_root": in_repo_root,
         "in_staged_src": in_staged_src,
         "error": "; ".join(reasons) if reasons else None,
+    }
+
+
+def detect_scripts_leakage(module_names: Sequence[str]) -> dict[str, Any]:
+    """Fail closed if any top-level ``scripts`` or ``scripts.*`` module leaked into sys.modules."""
+    leaked = sorted(
+        {
+            str(name)
+            for name in module_names
+            if isinstance(name, str) and (name == "scripts" or name.startswith("scripts."))
+        }
+    )
+    return {
+        "ok": len(leaked) == 0,
+        "leaked_modules": leaked,
+        "error": f"scripts leakage detected in sys.modules: {', '.join(leaked)}" if leaked else None,
+    }
+
+
+def _discover_wheel_package_data(wheel_path: Path) -> list[str]:
+    """Derive non-code package data entries dynamically from a wheel archive."""
+    data_entries: list[str] = []
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename.replace("\\", "/")
+            if not name.startswith("fractalpus/"):
+                continue
+            parts = name.split("/")
+            if "__pycache__" in parts or any(p.endswith(".dist-info") for p in parts):
+                continue
+            if name.endswith((".py", ".pyc", ".pyo")):
+                continue
+            data_entries.append(name)
+    return sorted(set(data_entries))
+
+
+def validate_package_data(
+    site_packages_dirs: Sequence[Path],
+    expected_relative_paths: Sequence[str] | None = None,
+    *,
+    wheel_path: Path | None = None,
+) -> dict[str, Any]:
+    """Verify expected package data files exist inside venv site-packages."""
+    resolved_sites = [Path(p).resolve() for p in site_packages_dirs]
+    if expected_relative_paths is not None:
+        expected = sorted({str(p).replace("\\", "/").lstrip("/") for p in expected_relative_paths if p})
+    elif wheel_path is not None and Path(wheel_path).is_file():
+        expected = _discover_wheel_package_data(Path(wheel_path).resolve())
+    else:
+        expected = []
+
+    missing: list[str] = []
+    for rel in expected:
+        if not any((site_dir / rel).is_file() for site_dir in resolved_sites):
+            missing.append(rel)
+
+    return {
+        "ok": len(missing) == 0,
+        "checked_count": len(expected),
+        "missing": missing,
+        "error": (
+            f"missing package data files in site-packages ({len(missing)}): {', '.join(missing[:10])}"
+            if missing
+            else None
+        ),
     }
 
 
@@ -535,6 +611,17 @@ def run_wheel_smoke_gate(
     imports_report: list[dict[str, Any]] = []
     commands_report: list[dict[str, Any]] = []
     site_packages_strs: list[str] = []
+    scripts_leakage_report: dict[str, Any] = {
+        "ok": True,
+        "leaked_modules": [],
+        "error": None,
+    }
+    package_data_report: dict[str, Any] = {
+        "ok": True,
+        "checked_count": 0,
+        "missing": [],
+        "error": None,
+    }
     resolved_wheel: Path | None = None
     venv_python: Path | None = None
     empty_cwd: Path | None = None
@@ -546,6 +633,8 @@ def run_wheel_smoke_gate(
             len(errors) == 0
             and len(imports_report) == len(target_modules)
             and all(bool(item.get("ok")) for item in imports_report)
+            and bool(scripts_leakage_report.get("ok"))
+            and bool(package_data_report.get("ok"))
             and len(commands_report) > 0
             and all(bool(item.get("ok")) for item in commands_report)
         )
@@ -558,6 +647,8 @@ def run_wheel_smoke_gate(
             "empty_cwd": str(empty_cwd) if empty_cwd is not None else None,
             "temp_root": str(tmp_root) if tmp_root is not None else None,
             "imports": imports_report,
+            "scripts_leakage": scripts_leakage_report,
+            "package_data": package_data_report,
             "commands": commands_report,
             "elapsed_ms": elapsed_ms,
             "errors": errors,
@@ -682,6 +773,20 @@ def run_wheel_smoke_gate(
             imports_report.append(record)
             if not record["ok"]:
                 errors.append(f"import check failed for {mod_name}: {record['error']}")
+
+        raw_scripts_mods = probe_payload.get("scripts_modules")
+        scripts_leakage_report = detect_scripts_leakage(
+            raw_scripts_mods if isinstance(raw_scripts_mods, list) else []
+        )
+        if not scripts_leakage_report["ok"]:
+            errors.append(str(scripts_leakage_report["error"]))
+
+        package_data_report = validate_package_data(
+            site_packages_paths,
+            wheel_path=resolved_wheel,
+        )
+        if not package_data_report["ok"]:
+            errors.append(str(package_data_report["error"]))
 
         if venv_fractalpus is None:
             errors.append(f"could not locate fractalpus CLI entrypoint in {active_venv_dir}")

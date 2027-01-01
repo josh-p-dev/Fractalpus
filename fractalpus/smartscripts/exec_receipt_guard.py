@@ -43,6 +43,9 @@ def write_exec_receipt(
     *,
     skill_id: str,
     ok: bool = True,
+    effective: bool | None = None,
+    verified: bool = False,
+    stage: str | None = None,
     tokens_saved_est: int = 0,
     latency_ms: float = 0.0,
     stderr: str = "",
@@ -54,19 +57,47 @@ def write_exec_receipt(
 
     - Rejects blank or ``"unknown"`` ``skill_id`` with ``ValueError`` (zero writes).
     - Persists real ``tokens_saved_est`` (preserving ``> 0`` savings).
+    - Enforces honest ``effective``/``verified``/``stage`` semantics (never emits
+      ``verified=True`` or ``effective=True`` on a failed run).
     - Attaches bounded ``stderr_tail`` on failure (``H2-A5``).
     """
     validated_skill = validate_skill_id(skill_id)
     ts_utc = utc.strip() if isinstance(utc, str) and utc.strip() else _utc_now_iso()
+    is_ok = bool(ok)
+    if not is_ok:
+        effective_val = False
+        verified_val = False
+    else:
+        effective_val = True if effective is None else bool(effective)
+        verified_val = bool(verified)
+
+    raw_stage = stage.strip() if isinstance(stage, str) and stage.strip() else None
+    if raw_stage is not None:
+        if not is_ok and raw_stage.lower() in {"verified", "effective"}:
+            stage_val = "failed"
+        else:
+            stage_val = raw_stage
+    elif verified_val:
+        stage_val = "verified"
+    elif effective_val:
+        stage_val = "effective"
+    elif is_ok:
+        stage_val = "executed"
+    else:
+        stage_val = "failed"
+
     record: dict[str, Any] = {
         "schema_version": "exec_receipt.v2",
         "skill_id": validated_skill,
-        "ok": bool(ok),
+        "ok": is_ok,
+        "effective": effective_val,
+        "verified": verified_val,
+        "stage": stage_val,
         "tokens_saved_est": int(tokens_saved_est),
         "latency_ms": float(latency_ms),
         "utc": ts_utc,
     }
-    if not record["ok"] or stderr:
+    if not is_ok or stderr:
         record["stderr_tail"] = _bound_stderr_tail(stderr, max_chars=stderr_max_chars)
     if metadata:
         record["metadata"] = dict(metadata)

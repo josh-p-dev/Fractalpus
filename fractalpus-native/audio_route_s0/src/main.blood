@@ -118,19 +118,19 @@ pub fn validate_audio_routes(req: ValidateRequest) -> ValidateResponse needs {} 
     }
 }
 
-pub fn new_per_seat_bus_map() -> audio_route_s0.per_seat_bus_map.PerSeatBusMap needs {} {
-    audio_route_s0.per_seat_bus_map.new_bus_map()
+pub fn new_per_seat_bus_map() -> audio_route_s0.PerSeatBusMap needs {} {
+    audio_route_s0.new_bus_map()
 }
 
 pub fn validate_per_seat_bus_access(
-    map: audio_route_s0.per_seat_bus_map.PerSeatBusMap,
+    map: audio_route_s0.PerSeatBusMap,
     seat_id: str,
     target_bus_id: str,
     caller_pid: u64,
     gain_pct: u64,
     muted: bool,
-) -> audio_route_s0.per_seat_bus_map.BusRouteResult needs {} {
-    audio_route_s0.per_seat_bus_map.validate_route_access(
+) -> audio_route_s0.BusRouteResult needs {} {
+    audio_route_s0.validate_route_access(
         map,
         seat_id,
         target_bus_id,

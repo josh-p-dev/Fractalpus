@@ -8,15 +8,22 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from fractalpus.humanizer.receipt_density_gate import (
+    ReceiptDensityVerdict,
+    evaluate_receipt_density,
+)
+
 __all__ = [
     "METAPHOR_FAMILIES",
     "ProseSlopAuditor",
+    "ReceiptDensityVerdict",
     "audit_mobile_scannable_prose",
     "audit_prose_slop",
     "audit_s0_leaks_only",
     "audit_source_grounding",
     "audit_taste_jev_s1",
     "enforce_anti_slop_gate",
+    "evaluate_receipt_density",
     "gate_podcast_turn",
     "repair_slop_deterministic",
     "resolve_jev_model_slug",
@@ -1447,6 +1454,8 @@ def audit_mobile_scannable_prose(
             f"unanchored_hedge_count={unanchored_hedge_count} exceeds max={max_unanchored_hedges}"
         )
 
+    receipt_verdict = evaluate_receipt_density(content)
+
     return {
         "ok": len(reasons) == 0,
         "gate": "mobile_scannable_prose",
@@ -1456,4 +1465,12 @@ def audit_mobile_scannable_prose(
         "total_findings": len(findings),
         "findings": findings,
         "reasons": reasons,
+        "receipt_density": {
+            "passed": receipt_verdict.passed,
+            "receipt_density": receipt_verdict.receipt_density,
+            "jargon_ratio": receipt_verdict.jargon_ratio,
+            "offending_terms": list(receipt_verdict.offending_terms),
+            "receipt_count": receipt_verdict.receipt_count,
+            "word_count": receipt_verdict.word_count,
+        },
     }

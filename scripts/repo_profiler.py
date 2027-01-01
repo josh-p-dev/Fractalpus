@@ -87,7 +87,16 @@ SKIP_DIRS: frozenset[str] = frozenset({
     ".pytest_cache",
     ".next",
     ".tox",
+    ".worktrees",
+    "worktrees",
 })
+
+
+def _is_worktree_rel_path(rel_path: str) -> bool:
+    parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    if any(p in {".worktrees", "worktrees"} for p in parts):
+        return True
+    return any(parts[i] == ".ops" and parts[i + 1] == "worktrees" for i in range(len(parts) - 1))
 
 _DOCKER_COMPOSE_RE = re.compile(
     r"^(?:docker-)?compose(?:[.-][A-Za-z0-9_-]+)?\.ya?ml$",
@@ -484,11 +493,17 @@ def _walk_repo_files(root: Path, max_depth: int) -> list[str]:
     depth_limit = max(0, int(max_depth))
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         rel_dir = Path(dirpath).relative_to(root)
-        cur_depth = 0 if str(rel_dir) == "." else len(rel_dir.parts)
+        rel_parts = () if str(rel_dir) == "." else rel_dir.parts
+        cur_depth = len(rel_parts)
         if cur_depth >= depth_limit:
             dirnames[:] = []
         else:
-            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in SKIP_DIRS
+                and not (d == "worktrees" and rel_parts and rel_parts[-1] == ".ops")
+            )
         for name in sorted(filenames):
             if str(rel_dir) == ".":
                 rel_files.append(name)
@@ -912,6 +927,8 @@ def _detect_nested_packages(
     extra_fws: set[str] = set()
 
     for rel_dir in sorted(dir_files):
+        if _is_worktree_rel_path(rel_dir):
+            continue
         files = dir_files[rel_dir]
         pkg_dir = root / rel_dir
         dir_base = rel_dir.rsplit("/", 1)[-1]
@@ -1603,8 +1620,39 @@ def profile_repo(repo_root: str | Path, *, max_depth: int = 3) -> dict[str, Any]
         "suggested_rules": suggested_rules,
         "is_fractalpus_self": is_self,
         "pre_pr_verify": pre_pr_verify,
-        "polyglot_onboarding": _preview_onboarding(root),
+        "polyglot_onboarding": _filter_worktree_onboarding(_preview_onboarding(root)),
     }
+
+
+def _filter_worktree_onboarding(value: Any) -> Any:
+    """Drop orphan worktree entries leaked from polyglot_onboard preview."""
+    if isinstance(value, dict):
+        return {
+            key: _filter_worktree_onboarding(item)
+            for key, item in value.items()
+            if not (
+                isinstance(key, str)
+                and (_is_worktree_rel_path(key) or _is_worktree_rel_path(key.split(":", 1)[-1]))
+            )
+        }
+    if isinstance(value, list):
+        filtered: list[Any] = []
+        for item in value:
+            if isinstance(item, dict):
+                marker = item.get("root") or item.get("path")
+                if isinstance(marker, str) and _is_worktree_rel_path(marker):
+                    continue
+                filtered.append(_filter_worktree_onboarding(item))
+            elif isinstance(item, str) and (
+                _is_worktree_rel_path(item)
+                or ".worktrees" in item
+                or "worktrees/" in item.replace("\\", "/")
+            ):
+                continue
+            else:
+                filtered.append(_filter_worktree_onboarding(item))
+        return filtered
+    return value
 
 
 def compact_profile_summary(profile: dict[str, Any]) -> dict[str, Any]:

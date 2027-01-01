@@ -56,6 +56,8 @@ DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
         ".eggs",
         ".ops",
         ".godot",
+        ".worktrees",
+        "worktrees",
     }
 )
 
@@ -370,10 +372,14 @@ def build_repo_snapshot(
         rel_dir = os.path.relpath(dirpath, root)
         is_top = rel_dir == "."
 
+        rel_parts = () if is_top else tuple(rel_dir.replace("\\", "/").split("/"))
+
         # Prune heavy vendor/build directories in-place
         dirnames[:] = sorted(
             d for d in dirnames
-            if d not in skip_dirs and not d.endswith(".egg-info")
+            if d not in skip_dirs
+            and not d.endswith(".egg-info")
+            and not (d == "worktrees" and rel_parts and rel_parts[-1] == ".ops")
         )
         if is_top:
             top_dirs = list(dirnames)

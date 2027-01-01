@@ -552,6 +552,65 @@ def _is_reparse_or_symlink(path: str | Path) -> bool:
     return False
 
 
+def is_smartscripts_junction(wt_path: str | Path) -> bool:
+    """Return True if ``<wt_path>/.ops/smartscripts`` is a symlink or NTFS junction."""
+    return _is_reparse_or_symlink(Path(wt_path) / ".ops" / "smartscripts")
+
+
+def guard_worktree_smartscripts_junction(
+    wt_path: str | Path,
+    *,
+    unlink: bool = False,
+) -> dict[str, Any]:
+    """Guard against Windows NTFS junctions / symlinks on ``.ops/smartscripts``.
+
+    Prevents ``git worktree remove`` from traversing a junction into the primary
+    SmartScripts store. When ``unlink=True``, safely unlinks ONLY the reparse
+    point via ``os.rmdir`` (or ``os.unlink`` for file symlinks) — never
+    recursively deleting target contents.
+    """
+    junction_path = Path(wt_path) / ".ops" / "smartscripts"
+    if not _is_reparse_or_symlink(junction_path):
+        return {
+            "safe": True,
+            "is_junction": False,
+            "unlinked": False,
+            "path": os.fspath(junction_path),
+            "reason": "no_junction",
+        }
+    if not unlink:
+        return {
+            "safe": False,
+            "is_junction": True,
+            "unlinked": False,
+            "path": os.fspath(junction_path),
+            "reason": (
+                f"refusing worktree removal: {junction_path} is a symlink or NTFS junction; "
+                "unlink it safely before removing the worktree to protect the primary store"
+            ),
+        }
+    try:
+        try:
+            os.rmdir(junction_path)
+        except NotADirectoryError:
+            os.unlink(junction_path)
+        return {
+            "safe": True,
+            "is_junction": True,
+            "unlinked": True,
+            "path": os.fspath(junction_path),
+            "reason": "junction_unlinked_safely",
+        }
+    except OSError as exc:
+        return {
+            "safe": False,
+            "is_junction": True,
+            "unlinked": False,
+            "path": os.fspath(junction_path),
+            "reason": f"failed to unlink junction {junction_path}: {exc}",
+        }
+
+
 def _parse_worktree_porcelain(output: str) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
@@ -1150,6 +1209,9 @@ def _evaluate_worktree_safety(
         return "worktree_locked", str(rec.get("locked_reason") or "worktree is locked")
     if _is_reparse_or_symlink(wt_path):
         return "symlink_or_reparse", "worktree path is a symlink or reparse point"
+    ss_guard = guard_worktree_smartscripts_junction(wt_path, unlink=False)
+    if not ss_guard["safe"]:
+        return "smartscripts_junction", ss_guard["reason"]
     if _is_under_root(cwd_path, wt_path):
         return "protected_cwd", "current working directory is inside worktree"
 
@@ -1332,6 +1394,12 @@ def remove_worktree_safe(
     if _is_reparse_or_symlink(target_path):
         result["reason_code"] = "symlink_or_reparse"
         result["error"] = "worktree path is a symlink or reparse point"
+        return result
+
+    ss_guard = guard_worktree_smartscripts_junction(target_path, unlink=False)
+    if not ss_guard["safe"]:
+        result["reason_code"] = "smartscripts_junction"
+        result["error"] = ss_guard["reason"]
         return result
 
     list_proc = _run_git(["worktree", "list", "--porcelain"], cwd=repo_path)
@@ -1801,7 +1869,9 @@ __all__ = [
     "classify_worktree_root_kind",
     "format_summary",
     "gc_worktrees",
+    "guard_worktree_smartscripts_junction",
     "is_managed_worktree_path",
+    "is_smartscripts_junction",
     "main",
     "remove_worktree_safe",
     "resolve_canonical_worktree_root",

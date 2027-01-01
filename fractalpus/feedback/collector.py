@@ -36,7 +36,7 @@ def _read_json_safe(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else None
     except (OSError, json.JSONDecodeError, ValueError):
         return None
@@ -447,6 +447,27 @@ def _collect_scars_from_json(path: Path, summaries: list[str]) -> int:
     return 0
 
 
+def normalize_capability_ledger_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Normalize capability ledger record field aliases across schema versions."""
+    cap_name = ""
+    for key in ("capability_id", "capability", "name"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            cap_name = val.strip()
+            break
+    outcome = ""
+    for key in ("outcome", "status"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            outcome = val.strip().lower()
+            break
+    return {
+        **entry,
+        "capability_id": cap_name,
+        "outcome": outcome,
+    }
+
+
 def _read_capability_ledger_summary(ops_dir: Path) -> dict[str, Any]:
     """Safely read token-savings accounting from ``.ops/(telemetry/)capability_ledger.json(l)``."""
     summary: dict[str, Any] = {
@@ -519,18 +540,19 @@ def _read_capability_ledger_summary(ops_dir: Path) -> dict[str, Any]:
         read_any = False
         for jsonl_path in candidate_files:
             try:
-                with jsonl_path.open(encoding="utf-8", errors="ignore") as fh:
+                with jsonl_path.open(encoding="utf-8-sig", errors="ignore") as fh:
                     read_any = True
                     for line in fh:
                         stripped = line.strip()
                         if not stripped:
                             continue
                         try:
-                            obj = json.loads(stripped)
+                            raw_obj = json.loads(stripped)
                         except (json.JSONDecodeError, ValueError):
                             continue
-                        if not isinstance(obj, dict):
+                        if not isinstance(raw_obj, dict):
                             continue
+                        obj = normalize_capability_ledger_entry(raw_obj)
                         ev_id = obj.get("event_id")
                         if isinstance(ev_id, str) and ev_id:
                             if ev_id in seen_event_ids:
@@ -542,13 +564,14 @@ def _read_capability_ledger_summary(ops_dir: Path) -> dict[str, Any]:
                             if isinstance(obj.get("event_type"), str)
                             else ""
                         )
+                        outcome = str(obj.get("outcome") or "").strip().lower()
                         if isinstance(obj.get("invoked"), int) and not isinstance(obj.get("invoked"), bool):
                             invoked += obj["invoked"]
-                        elif ev_type == "invoked":
+                        elif ev_type == "invoked" or outcome in {"invoked", "called", "ran"}:
                             invoked += 1
                         if isinstance(obj.get("effective"), int) and not isinstance(obj.get("effective"), bool):
                             effective += obj["effective"]
-                        elif ev_type == "effective":
+                        elif ev_type == "effective" or outcome in {"effective", "success", "ok", "passed"}:
                             effective += 1
                         if isinstance(obj.get("time_saved_ms"), (int, float)) and not isinstance(
                             obj.get("time_saved_ms"), bool
@@ -1042,6 +1065,8 @@ def load_feedback_draft(draft_path: Path) -> dict[str, Any]:
     }
 
 
+count_smartscripts = _count_smartscript_files
+
 __all__ = [
     "SystemSpecsLevel",
     "build_feedback_draft",
@@ -1050,10 +1075,12 @@ __all__ = [
     "collect_ops_signals",
     "collect_runtime_metadata",
     "collect_system_specs",
+    "count_smartscripts",
     "gather_feedback_evidence",
     "get_load_average_safe",
     "list_feedback_drafts",
     "load_feedback_draft",
+    "normalize_capability_ledger_entry",
     "redact_and_verify_feedback",
     "save_feedback_draft",
 ]

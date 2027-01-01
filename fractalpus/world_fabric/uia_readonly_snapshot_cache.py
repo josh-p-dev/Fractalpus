@@ -18,6 +18,12 @@ from fractalpus.world_fabric.native_uia_cache_bridge import (
     DEFAULT_TTL_MS,
     evaluate_uia_cache,
 )
+from fractalpus.world_fabric.uia_pixel_fusion_matcher import (
+    FusionMatchPolicy,
+    FusionMatchVerdict,
+    UIAElementObservation,
+    match_element_observation,
+)
 
 DEFAULT_ESTIMATED_CAPTURE_COST_USD = 0.002
 
@@ -289,6 +295,117 @@ class UIAReadOnlySnapshotCache:
         """Remove all cached snapshots."""
         with self._lock:
             self._entries.clear()
+
+    def validate_element_fusion(
+        self,
+        *,
+        window_id: str,
+        tree_hash: str,
+        element_id: str,
+        observed: UIAElementObservation | Mapping[str, Any] | None,
+        seat_id: str = "default",
+        ttl_ms: int | None = None,
+        focus_changed: bool = False,
+        geometry_changed: bool = False,
+        frame_epoch: int | None = None,
+        policy: FusionMatchPolicy | None = None,
+    ) -> dict[str, Any]:
+        """Validate a live read-only observation against a cached snapshot element."""
+        win_key = str(window_id).strip()
+        tree_key = str(tree_hash).strip()
+        elem_key = str(element_id).strip()
+
+        cached = self.get_snapshot(
+            window_id=win_key,
+            tree_hash=tree_key,
+            seat_id=seat_id,
+            ttl_ms=ttl_ms,
+            focus_changed=focus_changed,
+            geometry_changed=geometry_changed,
+            frame_epoch=frame_epoch,
+        )
+        cache_verdict = str(cached.get("cache_verdict", "miss"))
+        if not cached.get("ok"):
+            status = "stale" if cache_verdict == "stale" else "missing"
+            reasons = tuple(str(r) for r in cached.get("reason_codes", [])) or (
+                "CACHE_STALE" if status == "stale" else "CACHE_MISS",
+            )
+            verdict = FusionMatchVerdict(
+                ok=False,
+                read_only=True,
+                status=status,
+                confidence=0.0,
+                element_id=elem_key,
+                reasons=reasons,
+                position_delta_px=None,
+                size_delta_px=None,
+                iou=None,
+                hamming_distance=None,
+                hash_agreement=None,
+                age_ms=cached.get("age_ms"),
+            )
+            return {
+                "ok": False,
+                "read_only": True,
+                "status": verdict.status,
+                "confidence": verdict.confidence,
+                "reasons": list(verdict.reasons),
+                "cache_verdict": cache_verdict,
+                "window_id": win_key,
+                "tree_hash": tree_key,
+                "element_id": elem_key,
+                "position_delta_px": None,
+                "size_delta_px": None,
+                "iou": None,
+                "hamming_distance": None,
+                "hash_agreement": None,
+                "age_ms": cached.get("age_ms"),
+                "receipt": verdict.to_dict(),
+            }
+
+        snapshot = cached.get("snapshot")
+        expected_record: Any = None
+        if isinstance(snapshot, Mapping):
+            elements = snapshot.get("elements")
+            if isinstance(elements, Mapping):
+                expected_record = elements.get(elem_key)
+            elif isinstance(elements, (list, tuple)):
+                for item in elements:
+                    if isinstance(item, Mapping) and str(item.get("element_id", "")).strip() == elem_key:
+                        expected_record = item
+                        break
+
+        verdict = match_element_observation(
+            expected_record,
+            observed,
+            policy=policy,
+        )
+        return {
+            "ok": verdict.ok,
+            "read_only": True,
+            "status": verdict.status,
+            "confidence": verdict.confidence,
+            "reasons": list(verdict.reasons),
+            "cache_verdict": cache_verdict,
+            "window_id": win_key,
+            "tree_hash": tree_key,
+            "element_id": verdict.element_id or elem_key,
+            "position_delta_px": (
+                list(verdict.position_delta_px)
+                if verdict.position_delta_px is not None
+                else None
+            ),
+            "size_delta_px": (
+                list(verdict.size_delta_px)
+                if verdict.size_delta_px is not None
+                else None
+            ),
+            "iou": verdict.iou,
+            "hamming_distance": verdict.hamming_distance,
+            "hash_agreement": verdict.hash_agreement,
+            "age_ms": verdict.age_ms,
+            "receipt": verdict.to_dict(),
+        }
 
     def snapshot_stats(self) -> dict[str, Any]:
         """Return thread-safe telemetry counters for cache effectiveness."""

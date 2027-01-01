@@ -244,3 +244,29 @@ jobs:
         with:
           path: ${{ runner.temp }}/blood-db
           key: ${{ env.FP_BLOOD_PLATFORM }}-blood-fastpath-db-${{ hashFiles('fractalpus-native/**/*.blood', 'fractalpus-native/**/package.lock', 'fractalpus-native/workspace.blood') }}
+
+  hook-latency-crucible:
+    name: Hook Latency Crucible (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run real subprocess hook latency crucible
+        shell: bash
+        run: |
+          python -m fractalpus.hooks_bench.native_hook_crucible \
+            --hooks-json hooks.json \
+            --iterations 200 \
+            --max-p99-ms 10.0 \
+            --max-p50-ms 4.0 \
+            --output "${RUNNER_TEMP}/hook_crucible_receipt.json"

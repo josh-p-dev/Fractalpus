@@ -11,12 +11,16 @@ zero fabricated latency numbers.
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
+import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Sequence
 from datetime import datetime, timezone
@@ -868,20 +872,414 @@ def run_zero_python_native_hook_audit(
 
 __all__ = [
     "DAEMON_SUPPORTED_EVENTS",
+    "DEFAULT_CRUCIBLE_ITERATIONS",
     "DEFAULT_DIRECT_BINARY_SLA_MS",
+    "DEFAULT_MAX_P50_MS",
+    "DEFAULT_MAX_P99_MS",
     "DEFAULT_SLA_MS",
     "EVENT_TO_NATIVE_SUBCMD",
+    "HOOK_CRUCIBLE_SCHEMA_VERSION",
     "HOOK_EVENTS",
     "REQUIRED_PARITY_PLATFORMS",
     "SCHEMA_VERSION",
     "audit_hooks_json_zero_python",
+    "benchmark_hooks_json_subprocess",
+    "build_arg_parser",
     "build_hook_event_payload",
     "compute_latency_stats",
     "discover_native_binary",
     "evaluate_cross_os_parity",
     "get_hook_bench_status",
+    "main",
     "normalize_platform",
     "run_hook_latency_crucible",
     "run_zero_python_native_hook_audit",
     "validate_protojson_stdout",
 ]
+
+HOOK_CRUCIBLE_SCHEMA_VERSION = "hook_crucible.v1"
+DEFAULT_CRUCIBLE_ITERATIONS = 200
+DEFAULT_MAX_P99_MS = 10.0
+DEFAULT_MAX_P50_MS = 4.0
+
+
+def _write_json_atomic(output_path: str | Path, payload: dict[str, Any]) -> Path:
+    """Write JSON atomically via a temporary file in the same directory + ``os.replace``."""
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _extract_hooks_json_entries(hooks_data: Any) -> list[dict[str, Any]]:
+    """Extract normalized hook command entries from a parsed ``hooks.json`` document.
+
+    Supports:
+    - ``{"hooks": {"<Event>": [{"hooks": [{"command": ...}]}]}}``
+    - ``{"<Event>": [{"command": ...}]}``
+    - ``{"<group>": {"enabled": true, "<Event>": [...]}}`` (disabled groups skipped)
+    """
+    entries_out: list[dict[str, Any]] = []
+    if not isinstance(hooks_data, dict):
+        return entries_out
+
+    def _collect_event(event_name: str, items: Any) -> None:
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if isinstance(item, str) and item.strip():
+                entries_out.append({"event": event_name, "command": item.strip(), "is_list": False})
+                continue
+            if not isinstance(item, dict):
+                continue
+            nested = item.get("hooks")
+            if isinstance(nested, list):
+                for hook in nested:
+                    if isinstance(hook, dict) and "command" in hook:
+                        cmd = hook["command"]
+                        if isinstance(cmd, list) and cmd:
+                            entries_out.append({"event": event_name, "command": [str(x) for x in cmd], "is_list": True})
+                        elif isinstance(cmd, str) and cmd.strip():
+                            entries_out.append({"event": event_name, "command": cmd.strip(), "is_list": False})
+            elif "command" in item:
+                cmd = item["command"]
+                if isinstance(cmd, list) and cmd:
+                    entries_out.append({"event": event_name, "command": [str(x) for x in cmd], "is_list": True})
+                elif isinstance(cmd, str) and cmd.strip():
+                    entries_out.append({"event": event_name, "command": cmd.strip(), "is_list": False})
+
+    if isinstance(hooks_data.get("hooks"), dict):
+        for event_name, items in hooks_data["hooks"].items():
+            _collect_event(str(event_name), items)
+        return entries_out
+
+    for key, value in hooks_data.items():
+        if isinstance(value, list):
+            _collect_event(str(key), value)
+        elif isinstance(value, dict):
+            if value.get("enabled") is False:
+                continue
+            for sub_key, sub_val in value.items():
+                if sub_key == "enabled":
+                    continue
+                if isinstance(sub_val, list):
+                    _collect_event(str(sub_key), sub_val)
+    return entries_out
+
+
+def _resolve_command_executable(command: str | list[str]) -> tuple[str | None, bool]:
+    """Return ``(executable_token, exists)`` for a hook command."""
+    if isinstance(command, list):
+        if not command:
+            return None, False
+        exe = str(command[0]).strip()
+    else:
+        primary = command.split("||", 1)[0].strip()
+        try:
+            tokens = shlex.split(primary, posix=(os.name != "nt"))
+        except ValueError:
+            tokens = primary.split()
+        if not tokens:
+            return None, False
+        exe = tokens[0].strip().strip('"').strip("'")
+
+    if not exe:
+        return None, False
+    candidate = Path(exe)
+    if candidate.is_file():
+        return exe, True
+    if any(sep in exe for sep in ("/", "\\")) or candidate.is_absolute():
+        return exe, False
+    return exe, shutil.which(exe) is not None
+
+
+def benchmark_hooks_json_subprocess(
+    hooks_json_path: str | Path,
+    *,
+    iterations: int = DEFAULT_CRUCIBLE_ITERATIONS,
+    max_p99_ms: float = DEFAULT_MAX_P99_MS,
+    max_p50_ms: float = DEFAULT_MAX_P50_MS,
+    timeout_s: float = 10.0,
+    cwd: str | Path | None = None,
+) -> dict[str, Any]:
+    """Benchmark exact ``hooks.json`` commands via real wall-clock ``subprocess.run``.
+
+    Fails closed (``status="failed_missing_binary"``) when any hook references a
+    missing binary path instead of silently skipping it.
+    """
+    if isinstance(iterations, bool) or not isinstance(iterations, int) or iterations < 1:
+        raise ValueError(f"iterations must be a positive integer, got {iterations!r}")
+    if isinstance(max_p99_ms, bool) or not isinstance(max_p99_ms, (int, float)) or float(max_p99_ms) <= 0:
+        raise ValueError(f"max_p99_ms must be a positive number, got {max_p99_ms!r}")
+    if isinstance(max_p50_ms, bool) or not isinstance(max_p50_ms, (int, float)) or float(max_p50_ms) <= 0:
+        raise ValueError(f"max_p50_ms must be a positive number, got {max_p50_ms!r}")
+
+    path = Path(hooks_json_path)
+    p99_budget = float(max_p99_ms)
+    p50_budget = float(max_p50_ms)
+    base_cwd = str(Path(cwd).resolve()) if cwd is not None else str(path.resolve().parent)
+
+    if not path.is_file():
+        return {
+            "schema_version": HOOK_CRUCIBLE_SCHEMA_VERSION,
+            "timestamp_utc": _utc_now_iso(),
+            "platform": normalize_platform(),
+            "hooks_json": str(path),
+            "iterations": iterations,
+            "max_p99_ms": p99_budget,
+            "max_p50_ms": p50_budget,
+            "status": "failed_missing_binary",
+            "p50_ms": None,
+            "p95_ms": None,
+            "p99_ms": None,
+            "cold_ms": None,
+            "warm_ms": None,
+            "missing_binaries": [{"event": "hooks.json", "executable": str(path), "reason": "file_not_found"}],
+            "hooks": [],
+            "diagnostics": [f"hooks.json not found: {path}"],
+        }
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    entries = _extract_hooks_json_entries(data)
+    missing_binaries: list[dict[str, Any]] = []
+    hook_results: list[dict[str, Any]] = []
+    all_samples: list[float] = []
+    cold_samples: list[float] = []
+    warm_samples: list[float] = []
+    diagnostics: list[str] = []
+    budget_ok = True
+
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+    for entry in entries:
+        event_name = entry["event"]
+        command = entry["command"]
+        is_list = bool(entry["is_list"])
+        exe_token, exe_exists = _resolve_command_executable(command)
+        if not exe_exists:
+            missing_binaries.append({
+                "event": event_name,
+                "executable": exe_token or "",
+                "command": command,
+                "reason": "binary_not_found",
+            })
+            hook_results.append({
+                "event": event_name,
+                "command": command,
+                "status": "failed_missing_binary",
+                "p50_ms": None,
+                "p95_ms": None,
+                "p99_ms": None,
+                "cold_ms": None,
+                "warm_ms": None,
+                "errors": [f"missing binary: {exe_token}"],
+            })
+            continue
+
+        payload_bytes = (
+            json.dumps(
+                build_hook_event_payload(
+                    event_name if event_name in HOOK_EVENTS else "PreToolUse",
+                    repo_root=base_cwd,
+                ),
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+
+        samples: list[float] = []
+        errors: list[str] = []
+        for _ in range(iterations):
+            t0 = time.perf_counter()
+            try:
+                proc = subprocess.run(
+                    command,
+                    shell=(not is_list),
+                    input=payload_bytes,
+                    capture_output=True,
+                    check=False,
+                    timeout=timeout_s,
+                    cwd=base_cwd,
+                    creationflags=creationflags,
+                )
+            except FileNotFoundError as exc:
+                missing_binaries.append({
+                    "event": event_name,
+                    "executable": exe_token or str(exc.filename or ""),
+                    "command": command,
+                    "reason": f"FileNotFoundError: {exc}",
+                })
+                errors.append(f"FileNotFoundError: {exc}")
+                break
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{type(exc).__name__}: {exc}")
+                continue
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            samples.append(elapsed_ms)
+            if proc.returncode != 0:
+                stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+                errors.append(f"exit_{proc.returncode}: {stderr_text or 'non-zero exit'}")
+
+        if not samples:
+            budget_ok = False
+            hook_results.append({
+                "event": event_name,
+                "command": command,
+                "status": "fail",
+                "p50_ms": None,
+                "p95_ms": None,
+                "p99_ms": None,
+                "cold_ms": None,
+                "warm_ms": None,
+                "errors": errors[:5],
+            })
+            continue
+
+        stats = compute_latency_stats(samples)
+        cold_ms = round(samples[0], 4)
+        warm_slice = samples[1:] if len(samples) > 1 else samples
+        warm_ms = round(sum(warm_slice) / len(warm_slice), 4)
+        p50_val = stats["p50_ms"]
+        p95_val = stats["p95_ms"]
+        p99_val = stats["p99_ms"]
+
+        hook_ok = (
+            p99_val is not None
+            and p50_val is not None
+            and p99_val <= p99_budget
+            and p50_val <= p50_budget
+            and not errors
+        )
+        if not hook_ok:
+            budget_ok = False
+            if p99_val is not None and p99_val > p99_budget:
+                diagnostics.append(f"{event_name} p99_ms={p99_val} exceeded max_p99_ms={p99_budget}")
+            if p50_val is not None and p50_val > p50_budget:
+                diagnostics.append(f"{event_name} p50_ms={p50_val} exceeded max_p50_ms={p50_budget}")
+
+        all_samples.extend(samples)
+        cold_samples.append(cold_ms)
+        warm_samples.extend(warm_slice)
+        hook_results.append({
+            "event": event_name,
+            "command": command,
+            "status": "pass" if hook_ok else "fail",
+            "samples": len(samples),
+            "p50_ms": p50_val,
+            "p95_ms": p95_val,
+            "p99_ms": p99_val,
+            "cold_ms": cold_ms,
+            "warm_ms": warm_ms,
+            "errors": errors[:5],
+        })
+
+    if missing_binaries:
+        status = "failed_missing_binary"
+        diagnostics.append(f"Detected {len(missing_binaries)} missing hook binary path(s)")
+    elif not entries:
+        status = "pass"
+        diagnostics.append("No enabled hook entries found in hooks.json")
+    elif budget_ok:
+        status = "pass"
+    else:
+        status = "fail"
+
+    agg = compute_latency_stats(all_samples)
+    overall_cold = round(max(cold_samples), 4) if cold_samples else None
+    overall_warm = round(sum(warm_samples) / len(warm_samples), 4) if warm_samples else None
+
+    return {
+        "schema_version": HOOK_CRUCIBLE_SCHEMA_VERSION,
+        "timestamp_utc": _utc_now_iso(),
+        "platform": normalize_platform(),
+        "hooks_json": str(path),
+        "iterations": iterations,
+        "max_p99_ms": p99_budget,
+        "max_p50_ms": p50_budget,
+        "status": status,
+        "p50_ms": agg["p50_ms"],
+        "p95_ms": agg["p95_ms"],
+        "p99_ms": agg["p99_ms"],
+        "cold_ms": overall_cold,
+        "warm_ms": overall_warm,
+        "missing_binaries": missing_binaries,
+        "hooks": hook_results,
+        "diagnostics": diagnostics,
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI parser for ``python -m fractalpus.hooks_bench.native_hook_crucible``."""
+    parser = argparse.ArgumentParser(
+        prog="native_hook_crucible",
+        description="Real subprocess hook latency crucible and regression gate.",
+    )
+    parser.add_argument(
+        "--hooks-json",
+        dest="hooks_json",
+        default="hooks.json",
+        help="Path to hooks.json to benchmark (default: hooks.json).",
+    )
+    parser.add_argument(
+        "--iterations",
+        type=int,
+        default=DEFAULT_CRUCIBLE_ITERATIONS,
+        help=f"Subprocess benchmark iterations per hook (default: {DEFAULT_CRUCIBLE_ITERATIONS}).",
+    )
+    parser.add_argument(
+        "--max-p99-ms",
+        dest="max_p99_ms",
+        type=float,
+        default=DEFAULT_MAX_P99_MS,
+        help=f"Maximum allowed p99 latency in milliseconds (default: {DEFAULT_MAX_P99_MS}).",
+    )
+    parser.add_argument(
+        "--max-p50-ms",
+        dest="max_p50_ms",
+        type=float,
+        default=DEFAULT_MAX_P50_MS,
+        help=f"Maximum allowed p50 latency in milliseconds (default: {DEFAULT_MAX_P50_MS}).",
+    )
+    parser.add_argument(
+        "--output",
+        dest="output",
+        default=None,
+        help="Optional path to write the atomic JSON receipt.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for the real subprocess hook latency crucible."""
+    args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
+    receipt = benchmark_hooks_json_subprocess(
+        args.hooks_json,
+        iterations=args.iterations,
+        max_p99_ms=args.max_p99_ms,
+        max_p50_ms=args.max_p50_ms,
+    )
+    if args.output:
+        _write_json_atomic(args.output, receipt)
+    print(json.dumps(receipt, indent=2))
+    return 0 if receipt.get("status") == "pass" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

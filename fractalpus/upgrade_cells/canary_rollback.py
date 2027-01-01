@@ -38,6 +38,7 @@ DEFAULT_CANARY_PROBES: tuple[str, ...] = (
     "hook_dry_run",
     "bus_status",
 )
+RELEASE_ASSET_VERIFIER_DEPOT_URI: str = "depot://library/release-asset-verifier"
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SUMS_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
@@ -1771,9 +1772,76 @@ def rollback_generation_byte_for_byte(
     return receipt
 
 
+def run_release_asset_verifier_three_gear(
+    artifacts: Sequence[Path | str] | Mapping[str, Path | str],
+    sums_text: str,
+    *,
+    depot_uri: str = RELEASE_ASSET_VERIFIER_DEPOT_URI,
+    s1_gate_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    s2_heal_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """3-gear ``depot://library/release-asset-verifier`` integration hook.
+
+    - Gear S0 (deterministic): fail-closed SHA-256 verification via
+      :func:`verify_release_artifacts`.
+    - Gear S1 (calibrated gating): optional Jev 1.16.0 gating callback
+      receiving the S0 result dict. When omitted, no fake local-Jev score is
+      fabricated; ``s1_status`` is reported as ``"not_configured"``.
+    - Gear S2 (reasoning/healing fallback): optional DeepSeek V4.1-1214:floor
+      healing callback invoked only when S0 fails or S1 requests escalation.
+    """
+    s0_result = verify_release_artifacts(artifacts, sums_text)
+    s1_result: dict[str, Any] = {
+        "invoked": False,
+        "status": "not_configured",
+        "proceed": bool(s0_result.get("ok")),
+        "escalate_s2": not bool(s0_result.get("ok")),
+    }
+    if s1_gate_fn is not None:
+        raw_s1 = s1_gate_fn(s0_result)
+        s1_payload = dict(raw_s1) if isinstance(raw_s1, Mapping) else {"proceed": bool(raw_s1)}
+        s1_result = {
+            **s1_payload,
+            "invoked": True,
+            "status": str(s1_payload.get("status") or ("ok" if s1_payload.get("proceed") else "escalate")),
+            "proceed": bool(s1_payload.get("proceed", False)),
+            "escalate_s2": bool(s1_payload.get("escalate_s2", not s1_payload.get("proceed", False))),
+        }
+
+    s2_result: dict[str, Any] = {
+        "invoked": False,
+        "status": "not_needed",
+    }
+    needs_s2 = (not bool(s0_result.get("ok"))) or bool(s1_result.get("escalate_s2"))
+    if needs_s2 and s2_heal_fn is not None:
+        raw_s2 = s2_heal_fn(
+            {
+                "depot_uri": depot_uri,
+                "s0": s0_result,
+                "s1": s1_result,
+            }
+        )
+        s2_payload = dict(raw_s2) if isinstance(raw_s2, Mapping) else {"ok": bool(raw_s2)}
+        s2_result = {
+            **s2_payload,
+            "invoked": True,
+            "status": str(s2_payload.get("status") or ("ok" if s2_payload.get("ok") else "failed")),
+        }
+
+    ok = bool(s0_result.get("ok")) and bool(s1_result.get("proceed"))
+    return {
+        "ok": ok,
+        "depot_uri": depot_uri,
+        "s0": s0_result,
+        "s1": s1_result,
+        "s2": s2_result,
+    }
+
+
 __all__ = [
     "DEFAULT_CANARY_PROBES",
     "DEFAULT_LEGACY_SKILLS",
+    "RELEASE_ASSET_VERIFIER_DEPOT_URI",
     "apply_upgrade_with_canary_rollback",
     "create_install_backup",
     "evaluate_active_shift_gate",
@@ -1786,6 +1854,7 @@ __all__ = [
     "rollback_generation_byte_for_byte",
     "run_five_point_canary",
     "run_live_contract_canary_probe",
+    "run_release_asset_verifier_three_gear",
     "safe_extract_zip",
     "sync_atomic_sha256sums_for_cut",
     "verify_artifact_sha256",

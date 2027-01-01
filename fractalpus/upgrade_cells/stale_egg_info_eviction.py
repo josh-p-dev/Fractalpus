@@ -216,3 +216,15 @@ def evict_stale_untracked_egg_info_dirs(
     result["skipped_missing"] = skipped_missing
     result["failed"] = failed
     return result
+
+
+def is_stale_egg_info_converged(repo_root: Path | str) -> dict[str, Any]:
+    """Read-only convergence check for in-repo non-symlink ``*.egg-info`` directories."""
+    resolved_root = Path(repo_root).resolve()
+    candidates, skipped_symlinks, skipped_outside = _scan_egg_info_candidates(resolved_root)
+    return {
+        "converged": len(candidates) == 0,
+        "remaining": [str(p.relative_to(resolved_root).as_posix()) for p in candidates],
+        "skipped_symlinks_count": len(skipped_symlinks),
+        "skipped_outside_count": len(skipped_outside),
+    }

@@ -13,6 +13,11 @@ from ._common import (
     _load_org_config, _split_repo_owner_name, config_loader, graphql,
     resolve_repo, roadmap_sync, run_gh,
 )
+from .duplicate_scope_detector import (
+    IssueScopeDescriptor,
+    ScopeCollisionReport,
+    detect_duplicate_scopes,
+)
 from .intake_guard import (
     check_duplicate_before_create,
     guard_outgoing_payload,
@@ -264,6 +269,34 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
     return 0
 
 
+def check_cross_repo_scope_collisions(
+    title: str,
+    *,
+    repo: str,
+    owned_paths: tuple[str, ...] | list[str] = (),
+    peer_scopes: tuple[IssueScopeDescriptor | dict[str, Any], ...] | list[IssueScopeDescriptor | dict[str, Any]] = (),
+    title_similarity_threshold: float = 0.60,
+    include_closed: bool = False,
+    body: str = "",
+    labels: tuple[str, ...] | list[str] = (),
+) -> ScopeCollisionReport:
+    """Evaluate a candidate issue scope against peer scopes for duplicates or path collisions."""
+    candidate = IssueScopeDescriptor(
+        repo=repo,
+        issue_number=0,
+        title=title,
+        owned_paths=tuple(owned_paths),
+        labels=tuple(labels),
+        state="open",
+        body=body,
+    )
+    return detect_duplicate_scopes(
+        (candidate, *peer_scopes),
+        title_similarity_threshold=title_similarity_threshold,
+        include_closed=include_closed,
+    )
+
+
 def cmd_create(args: argparse.Namespace) -> int:
     _resolve_repo = _facade_attr("resolve_repo", resolve_repo)
     _roadmap_sync = _facade_attr("roadmap_sync", roadmap_sync)
@@ -315,6 +348,18 @@ def cmd_create(args: argparse.Namespace) -> int:
                 f"Spec quality gate rejected issue create ({reasons}). "
                 "Add repo path + before/after delta, pass --auto-enrich, or use --hotfix --reason \"...\"."
             )
+    owned_paths = tuple(getattr(args, "owned_paths", None) or ())
+    peer_scopes = tuple(getattr(args, "peer_scopes", None) or ())
+    scope_collision_report: ScopeCollisionReport | None = None
+    if owned_paths or peer_scopes:
+        scope_collision_report = check_cross_repo_scope_collisions(
+            title,
+            repo=repo,
+            owned_paths=owned_paths,
+            peer_scopes=peer_scopes,
+            body=body,
+            labels=labels,
+        )
     if getattr(args, "dry_run", False):
         out: dict[str, Any] = {
             "dry_run": True, "action": "create", "repo": repo, "title": title,
@@ -324,9 +369,17 @@ def cmd_create(args: argparse.Namespace) -> int:
         }
         if spec_quality_receipt is not None:
             out["spec_quality"] = spec_quality_receipt
+        if scope_collision_report is not None:
+            out["scope_collision_report"] = scope_collision_report.to_dict()
         print(json.dumps(out))
         return 0
     allow_dup = bool(getattr(args, "allow_duplicate", False))
+    if scope_collision_report is not None and scope_collision_report.has_collisions and not allow_dup:
+        details = "; ".join(c.evidence for c in scope_collision_report.collisions)
+        raise ValueError(
+            f"Cross-repo duplicate/scope collision detected: {details}. "
+            "Resolve overlapping scope or pass --allow-duplicate."
+        )
     _check_dup(
         title,
         body,

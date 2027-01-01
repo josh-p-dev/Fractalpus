@@ -13,6 +13,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.feedback.telemetry_schema_normalizer import (
+    classify_friction_category,
+    classify_rsi_event_type,
+    count_valid_shift_handoffs,
+    normalize_rotation_journal_entry,
+    normalize_tool_telemetry_status,
+)
+
 _FORBIDDEN_FILENAMES = frozenset({".env", "id_rsa", "id_ed25519", "credentials.json"})
 _FORBIDDEN_EXTENSIONS = frozenset({".pem", ".key", ".p12", ".pfx", ".secret"})
 _LIVE_WINDOW_HOURS = 72
@@ -339,10 +347,18 @@ def _synthesize_ergonomics(ops_dir: Path) -> dict[str, Any]:
     for path in sorted(paths):
         for row in _safe_read_jsonl(path):
             total_events += 1
+            inferred_cat = classify_friction_category(row)
+            inferred_rsi = classify_rsi_event_type(row)
             blob = " ".join(
-                str(row.get(k, ""))
-                for k in ("event", "kind", "type", "category", "hook", "reason", "error", "message", "detail")
-                if row.get(k) is not None
+                [
+                    *(
+                        str(row.get(k, ""))
+                        for k in ("event", "kind", "type", "category", "hook", "reason", "error", "message", "detail")
+                        if row.get(k) is not None
+                    ),
+                    inferred_cat,
+                    inferred_rsi,
+                ]
             ).lower()
             matched = False
             for key, _label, keywords in _ERGONOMICS_RULES:
@@ -624,6 +640,49 @@ def _synthesize_recommendations(
     return recs
 
 
+def _synthesize_telemetry_normalization(ops_dir: Path) -> dict[str, Any]:
+    """Normalize friction, tool telemetry, RSI events, and rotation journal records."""
+    friction_rows = _safe_read_jsonl(ops_dir / "runtime" / "friction_candidates.jsonl")
+    friction_categories: dict[str, int] = {}
+    for row in friction_rows:
+        cat = classify_friction_category(row)
+        friction_categories[cat] = friction_categories.get(cat, 0) + 1
+
+    tool_rows: list[dict[str, Any]] = []
+    for tool_path in (
+        ops_dir / "post_tool_use_telemetry.jsonl",
+        ops_dir / "runtime" / "post_tool_use_telemetry.jsonl",
+    ):
+        tool_rows.extend(_safe_read_jsonl(tool_path))
+    tool_status_counts: dict[str, int] = {"ok": 0, "error": 0, "denied": 0}
+    for row in tool_rows:
+        status = normalize_tool_telemetry_status(row)
+        tool_status_counts[status] = tool_status_counts.get(status, 0) + 1
+
+    rsi_rows = _safe_read_jsonl(ops_dir / "rsi" / "events.jsonl")
+    rsi_event_types: dict[str, int] = {}
+    for row in rsi_rows:
+        etype = classify_rsi_event_type(row)
+        rsi_event_types[etype] = rsi_event_types.get(etype, 0) + 1
+
+    rotation_rows = _safe_read_jsonl(ops_dir / "bus_inbox" / "_rotation_journal.jsonl")
+    normalized_rotations = [normalize_rotation_journal_entry(row) for row in rotation_rows]
+    empty_placeholder_count = sum(1 for item in normalized_rotations if item["is_empty_placeholder"])
+    shift_handoffs_count = count_valid_shift_handoffs(rotation_rows)
+
+    return {
+        "friction_categories": friction_categories,
+        "tool_status_counts": tool_status_counts,
+        "rsi_event_types": rsi_event_types,
+        "rotation_journal": {
+            "total_records": len(rotation_rows),
+            "valid_handoffs": shift_handoffs_count,
+            "empty_placeholders": empty_placeholder_count,
+        },
+        "shift_handoffs_count": shift_handoffs_count,
+    }
+
+
 def synthesize_deep_feedback(
     repo_root: Path,
     *,
@@ -657,6 +716,18 @@ def synthesize_deep_feedback(
             "degraded_organs_count": {"live": 0, "historical": 0, "total_organs": 0, "total_records": 0},
             "memory_cone_highlights": [],
             "source_counts": empty_source_counts,
+            "shift_handoffs_count": 0,
+            "telemetry_normalization": {
+                "friction_categories": {},
+                "tool_status_counts": {"ok": 0, "error": 0, "denied": 0},
+                "rsi_event_types": {},
+                "rotation_journal": {
+                    "total_records": 0,
+                    "valid_handoffs": 0,
+                    "empty_placeholders": 0,
+                },
+                "shift_handoffs_count": 0,
+            },
             "recommendations": [],
             "context_summary": {
                 "ops_signals_present": ops_signals is not None,
@@ -684,6 +755,8 @@ def synthesize_deep_feedback(
         "memory_cone_files": memory_cone_files,
         "degraded_organs_records": int(degraded_organs.get("total_records", 0)),
     }
+    telemetry_normalization = _synthesize_telemetry_normalization(ops_dir)
+    shift_handoffs_count = int(telemetry_normalization["shift_handoffs_count"])
     recommendations = _synthesize_recommendations(scar_families, ergonomics, degraded_organs)
 
     return {
@@ -695,6 +768,8 @@ def synthesize_deep_feedback(
         "degraded_organs_count": degraded_organs_count,
         "memory_cone_highlights": memory_cone_highlights,
         "source_counts": source_counts,
+        "shift_handoffs_count": shift_handoffs_count,
+        "telemetry_normalization": telemetry_normalization,
         "recommendations": recommendations,
         "context_summary": {
             "ops_signals_present": ops_signals is not None,

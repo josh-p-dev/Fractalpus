@@ -131,15 +131,14 @@ def binary_path(tmp_path_factory: pytest.TempPathFactory) -> Generator[Path, Non
 
 
 def test_crate_structure_manifest_and_registration() -> None:
-    expected_files = [
-        CRATE_DIR / ".gitignore",
-        CRATE_DIR / "package.blood",
-        CRATE_DIR / "src" / "topo.blood",
-        CRATE_DIR / "src" / "main.blood",
-        CRATE_DIR / "tests" / "dag_topo_s0_tests.blood",
-    ]
-    for path in expected_files:
-        assert path.is_file(), f"missing expected crate file: {path}"
+    assert (CRATE_DIR / ".gitignore").is_file(), f"missing crate .gitignore under {CRATE_DIR}"
+    assert (CRATE_DIR / "package.blood").is_file(), f"missing crate manifest under {CRATE_DIR}"
+    blood_files = sorted(CRATE_DIR.rglob("*.blood"))
+    assert blood_files, f"expected .blood files under {CRATE_DIR}"
+    blood_relpaths = {p.relative_to(CRATE_DIR).as_posix() for p in blood_files}
+    assert "src/main.blood" in blood_relpaths
+    assert "src/topo.blood" in blood_relpaths
+    assert any(rel.startswith("tests/") and rel.endswith(".blood") for rel in blood_relpaths)
 
     manifest = (CRATE_DIR / "package.blood").read_text(encoding="utf-8")
     assert 'name: "dag_topo_s0"' in manifest

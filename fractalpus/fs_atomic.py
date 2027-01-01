@@ -5,9 +5,6 @@ Pure Python 3.10+ standard library implementation with zero external dependencie
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from datetime import datetime, timezone
 import errno
 import json
 import os
@@ -16,6 +13,9 @@ import secrets
 import socket
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -190,45 +190,44 @@ def atomic_file_lock(
     start = time.monotonic()
     deadline = start + max(0.0, float(timeout_s))
     last_err: BaseException | None = None
-    fh = open(lock_path, "a+b")
     locked = False
-    try:
-        fd = fh.fileno()
-        attempt = 0
-        while True:
-            try:
-                _try_lock_fd(fd)
-                locked = True
-                break
-            except OSError as exc:
-                last_err = exc
-                if not is_transient_fs_error(exc):
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    waited_s = time.monotonic() - start
-                    meta = _read_holder_meta(holder_path)
-                    holder_pid = meta.get("pid") if isinstance(meta, dict) else "unknown"
-                    raise TimeoutError(
-                        f"Failed to acquire lock {lock_path} "
-                        f"(holder_pid={holder_pid}, waited_s={waited_s:.3f}, "
-                        f"last_error={last_err!r})"
-                    ) from exc
-                exp_delay = min(
-                    float(max_delay_s),
-                    float(base_delay_s) * (2 ** min(attempt, 8)),
-                )
-                jitter = random.uniform(0.0, exp_delay * 0.5)
-                delay = min(exp_delay + jitter, max(0.0, remaining))
-                time.sleep(delay)
-                attempt += 1
-        _write_holder_meta(holder_path)
-        yield lock_path
-    finally:
-        if locked:
-            _cleanup_holder_meta(holder_path)
-            _unlock_fd(fh.fileno())
-        fh.close()
+    with open(lock_path, "a+b") as fh:
+        try:
+            fd = fh.fileno()
+            attempt = 0
+            while True:
+                try:
+                    _try_lock_fd(fd)
+                    locked = True
+                    break
+                except OSError as exc:
+                    last_err = exc
+                    if not is_transient_fs_error(exc):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        waited_s = time.monotonic() - start
+                        meta = _read_holder_meta(holder_path)
+                        holder_pid = meta.get("pid") if isinstance(meta, dict) else "unknown"
+                        raise TimeoutError(
+                            f"Failed to acquire lock {lock_path} "
+                            f"(holder_pid={holder_pid}, waited_s={waited_s:.3f}, "
+                            f"last_error={last_err!r})"
+                        ) from exc
+                    exp_delay = min(
+                        float(max_delay_s),
+                        float(base_delay_s) * (2 ** min(attempt, 8)),
+                    )
+                    jitter = random.uniform(0.0, exp_delay * 0.5)
+                    delay = min(exp_delay + jitter, max(0.0, remaining))
+                    time.sleep(delay)
+                    attempt += 1
+            _write_holder_meta(holder_path)
+            yield lock_path
+        finally:
+            if locked:
+                _cleanup_holder_meta(holder_path)
+                _unlock_fd(fh.fileno())
 
 
 acquire_file_lock = atomic_file_lock

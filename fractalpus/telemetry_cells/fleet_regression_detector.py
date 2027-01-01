@@ -23,6 +23,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.telemetry_cells.tenant_quota_telemetry import (
+    BackpressureRecommendationV1,
+    TenantQuotaTelemetryAggregator,
+    TenantUtilizationSummaryV1,
+)
+
 __all__ = [
     "DEFAULT_CRITICAL_Z_THRESHOLD",
     "DEFAULT_EWMA_ALPHA",
@@ -36,6 +42,7 @@ __all__ = [
     "RollingStats",
     "TelemetrySampleV1",
     "detect_fleet_regressions",
+    "ingest_tenant_quota_telemetry",
 ]
 
 DEFAULT_EWMA_ALPHA: float = 0.3
@@ -285,6 +292,38 @@ def _extract_observations(
     return subsystem, ts, observations
 
 
+def _expand_tenant_quota_feed(
+    tenant_feed: Any,
+) -> list[TelemetrySampleV1 | Mapping[str, Any]]:
+    """Expand duck-typed tenant quota feeds into telemetry sample records."""
+    if tenant_feed is None:
+        return []
+    if isinstance(
+        tenant_feed,
+        (
+            TenantQuotaTelemetryAggregator,
+            TenantUtilizationSummaryV1,
+            BackpressureRecommendationV1,
+        ),
+    ):
+        return tenant_feed.to_telemetry_samples()
+    to_samples = getattr(tenant_feed, "to_telemetry_samples", None)
+    if callable(to_samples):
+        return list(to_samples())
+    if isinstance(tenant_feed, Mapping):
+        return [tenant_feed]
+    if isinstance(tenant_feed, Iterable) and not isinstance(tenant_feed, (str, bytes)):
+        expanded: list[TelemetrySampleV1 | Mapping[str, Any]] = []
+        for item in tenant_feed:
+            item_to_samples = getattr(item, "to_telemetry_samples", None)
+            if callable(item_to_samples):
+                expanded.extend(item_to_samples())
+            else:
+                expanded.append(item)
+        return expanded
+    return []
+
+
 class FleetRegressionDetector:
     """Streaming anomaly and regression detector keyed by ``(subsystem, metric)``."""
 
@@ -368,6 +407,16 @@ class FleetRegressionDetector:
 
         return alerts
 
+    def update_tenant_quota(
+        self,
+        tenant_feed: Any,
+    ) -> list[RegressionAlertV1]:
+        """Ingest a duck-typed tenant quota feed and return any triggered alerts."""
+        alerts: list[RegressionAlertV1] = []
+        for sample in _expand_tenant_quota_feed(tenant_feed):
+            alerts.extend(self.update_sample(sample))
+        return alerts
+
     def detect(
         self,
         samples: Iterable[TelemetrySampleV1 | Mapping[str, Any]],
@@ -383,6 +432,16 @@ class FleetRegressionDetector:
         )
 
 
+def ingest_tenant_quota_telemetry(
+    tenant_feed: Any,
+    *,
+    detector: FleetRegressionDetector | None = None,
+) -> list[RegressionAlertV1]:
+    """Ingest tenant quota telemetry into ``detector`` (or a fresh instance)."""
+    active_detector = detector if detector is not None else FleetRegressionDetector()
+    return active_detector.update_tenant_quota(tenant_feed)
+
+
 def detect_fleet_regressions(
     samples: Iterable[TelemetrySampleV1 | Mapping[str, Any]],
     *,
@@ -393,6 +452,7 @@ def detect_fleet_regressions(
     critical_z_threshold: float = DEFAULT_CRITICAL_Z_THRESHOLD,
     min_std: float | None = None,
     zero_var_epsilon: float = DEFAULT_ZERO_VAR_EPSILON,
+    tenant_quota_telemetry: Any | None = None,
 ) -> FleetRegressionReportV1:
     """Detect latency and error-rate regressions across a stream of fleet samples."""
     detector = FleetRegressionDetector(
@@ -404,4 +464,9 @@ def detect_fleet_regressions(
         min_std=min_std,
         zero_var_epsilon=zero_var_epsilon,
     )
-    return detector.detect(samples)
+    report = detector.detect(samples)
+    if tenant_quota_telemetry is not None:
+        report.regressions.extend(detector.update_tenant_quota(tenant_quota_telemetry))
+        report.baseline_sample_count = detector.baseline_sample_count
+        report.evaluated_sample_count = detector.evaluated_sample_count
+    return report

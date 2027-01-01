@@ -54,17 +54,17 @@ def validate_curated_portal_packs(repo_root: Path | str | None = None) -> dict[s
 
 try:
     import smartscript_depot as _ssd
-    from smartscript_depot.core.registry import load_manifest_from_file as _depot_load_manifest_from_file
+    from smartscript_depot.core.registry import (
+        load_manifest_from_file as _depot_load_manifest_from_file,
+    )
     from smartscript_depot.core.verdicts import (
         AlignmentVerdict as _DepotAlignmentVerdict,
-        ConstitutionalVerdictV1 as _DepotConstitutionalVerdictV1,
-        canonical_json_dumps as _depot_canonical_json_dumps,
     )
-    from smartscript_depot.frontier.distill import (
-        TraceEventV1 as _DepotTraceEventV1,
-        check_airlock as _depot_check_airlock,
-        compile_motif_to_manifest as _depot_compile_motif_to_manifest,
-        mine_repeated_motifs as _depot_mine_repeated_motifs,
+    from smartscript_depot.core.verdicts import (
+        ConstitutionalVerdictV1 as _DepotConstitutionalVerdictV1,
+    )
+    from smartscript_depot.core.verdicts import (
+        canonical_json_dumps as _depot_canonical_json_dumps,
     )
 
     HAS_SMARTSCRIPT_DEPOT: bool = True
@@ -74,10 +74,29 @@ except ImportError:  # pragma: no cover - optional dependency fallback
     _depot_load_manifest_from_file = None  # type: ignore[assignment]
     _DepotAlignmentVerdict = _DepotConstitutionalVerdictV1 = None  # type: ignore[assignment,misc]
     _depot_canonical_json_dumps = None  # type: ignore[assignment]
-    _DepotTraceEventV1 = None  # type: ignore[assignment,misc]
-    _depot_check_airlock = _depot_compile_motif_to_manifest = _depot_mine_repeated_motifs = None  # type: ignore[assignment]
     HAS_SMARTSCRIPT_DEPOT = False
     SMARTSCRIPT_DEPOT_VERSION = None
+
+if HAS_SMARTSCRIPT_DEPOT:
+    try:
+        from smartscript_depot.frontier.distill import (
+            TraceEventV1 as _DepotTraceEventV1,
+        )
+        from smartscript_depot.frontier.distill import (
+            check_airlock as _depot_check_airlock,
+        )
+        from smartscript_depot.frontier.distill import (
+            compile_motif_to_manifest as _depot_compile_motif_to_manifest,
+        )
+        from smartscript_depot.frontier.distill import (
+            mine_repeated_motifs as _depot_mine_repeated_motifs,
+        )
+    except ImportError:  # pragma: no cover - pruned/optional frontier module
+        _DepotTraceEventV1 = None  # type: ignore[assignment,misc]
+        _depot_check_airlock = _depot_compile_motif_to_manifest = _depot_mine_repeated_motifs = None  # type: ignore[assignment]
+else:
+    _DepotTraceEventV1 = None  # type: ignore[assignment,misc]
+    _depot_check_airlock = _depot_compile_motif_to_manifest = _depot_mine_repeated_motifs = None  # type: ignore[assignment]
 
 __all__ = [
     "HAS_SMARTSCRIPT_DEPOT", "SMARTSCRIPT_DEPOT_VERSION", "VALID_MODES",

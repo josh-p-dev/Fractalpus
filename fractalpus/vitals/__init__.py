@@ -29,6 +29,10 @@ from fractalpus.vitals.common import (
     get_remediation_hint,
     load_raw_jev_overlay,
 )
+from fractalpus.vitals.degraded_organ_reconciler import (
+    DegradedOrganReconcileResult,
+    reconcile_degraded_organs,
+)
 from fractalpus.vitals.degraded_organs_drilldown import (
     DRILLDOWN_SCHEMA_VERSION,
     DegradedOrganDiagnostic,
@@ -100,6 +104,7 @@ __all__ = [
     "TERMINAL_WITNESS_STAGES",
     "UNMEASURED",
     "DegradedOrganDiagnostic",
+    "DegradedOrganReconcileResult",
     "check_board_drift",
     "check_compounding_hooks_unwired",
     "check_plugin_version_drift",
@@ -124,6 +129,7 @@ __all__ = [
     "get_remediation_hint",
     "load_raw_jev_overlay",
     "publish_scoreboard",
+    "reconcile_degraded_organs",
     "reconcile_observer_events",
     "record_eligible_event",
     "record_witnessed_event",

@@ -1,4 +1,4 @@
-﻿"""Behavioral tests for L1 own-brain closeout artifact allowlist in fractal_topology_guard."""
+"""Behavioral tests for L1 own-brain closeout artifact allowlist in fractal_topology_guard."""
 
 from __future__ import annotations
 

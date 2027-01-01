@@ -15,6 +15,7 @@ from fractalpus.budget.ledger import (
     HOSTED_JEV_MODEL_ID,
     HOSTED_JEV_PRICING_BASIS,
 )
+from fractalpus.immune.antibody_ledger import mint_or_reinforce_antibodies
 from fractalpus.immune.challenger_synthesizer import synthesize_challenger_packet
 from fractalpus.immune.friction_harvester import harvest_verified_friction
 from fractalpus.rsi._io import atomic_write_json, utc_now_iso
@@ -239,6 +240,11 @@ def run_immune_cycle(
         negative_ledger_path=negative_ledger_path,
     )
 
+    antibody_summary = mint_or_reinforce_antibodies(
+        resolved_ops,
+        harvest.active_frictions,
+    )
+
     receipts_path = resolved_ops / "jev_receipts.jsonl"
     packets: list[dict[str, Any]] = []
     skipped_immutable = list(harvest.skipped_immutable_rail)
@@ -290,6 +296,7 @@ def run_immune_cycle(
         "pricing_basis": HOSTED_JEV_PRICING_BASIS,
         "packet_count": len(packets),
         "packets": packets,
+        "antibody_summary": antibody_summary,
         "harvest": harvest.to_dict(),
         "skipped_immutable_rail": skipped_immutable,
         "compaction_report": compaction_report,
@@ -306,6 +313,9 @@ def run_immune_cycle(
             "output_path": str(report_path),
             "active_friction_count": len(harvest.active_frictions),
             "packet_count": len(packets),
+            "antibody_minted": antibody_summary["minted"],
+            "antibody_reinforced": antibody_summary["reinforced"],
+            "antibody_active_count": antibody_summary["active_count"],
             "skipped_superseded_count": len(harvest.skipped_superseded),
             "skipped_negative_ledger_count": len(harvest.skipped_negative_ledger),
             "skipped_unverified_count": len(harvest.skipped_unverified),
@@ -329,6 +339,7 @@ def run_immune_cycle(
         detail={
             "packet_count": len(packets),
             "active_friction_count": len(harvest.active_frictions),
+            "antibody_active_count": antibody_summary["active_count"],
             "run_shield": bool(run_shield),
             "compact_memory": bool(compact_memory),
         },

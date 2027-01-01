@@ -22,6 +22,7 @@ __all__ = [
     "ReadinessValidationResult",
     "WindowsReadinessSnapshot",
     "build_readiness_recovery_plan",
+    "evaluate_cc0_staging_readiness",
     "evaluate_creative_seat_readiness",
     "find_gh_cli",
     "probe_cpu_load",
@@ -515,3 +516,21 @@ def build_readiness_recovery_plan(
         "actions_by_seat": actions_by_seat,
         "recovery_queue": recovery_queue,
     }
+
+
+def evaluate_cc0_staging_readiness(
+    plan: Any,
+    *,
+    browser_available: bool = True,
+    hardware_input_ready: bool = True,
+) -> dict[str, Any]:
+    """Evaluate readiness for a parallel private Chrome CC0 staging plan."""
+    from fractalpus.ghost_hands.parallel_chrome_cc0_installer import (
+        evaluate_cc0_lane_readiness,
+    )
+
+    return evaluate_cc0_lane_readiness(
+        plan,
+        browser_available=browser_available,
+        hardware_input_ready=hardware_input_ready,
+    )

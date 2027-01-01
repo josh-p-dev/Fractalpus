@@ -1707,7 +1707,21 @@ def _hands_is_policy_paused_or_blocked(payload: dict[str, Any]) -> bool:
 def _hands_exit_code(subcmd: str, payload: dict[str, Any]) -> int:
     if subcmd in ("status", "policy", "attach"):
         return 0
-    if subcmd in ("desktop", "act", "windows", "capture", "browse"):
+    if subcmd == "capture":
+        if isinstance(payload, dict):
+            if (
+                not payload.get("error")
+                and payload.get("ok") is not False
+                and (
+                    payload.get("ok") is True
+                    or (payload.get("captured") is True and payload.get("task_success") is True)
+                )
+            ):
+                return 0
+            if _hands_is_policy_paused_or_blocked(payload):
+                return 2
+        return 1
+    if subcmd in ("desktop", "act", "windows", "browse"):
         if isinstance(payload, dict) and payload.get("ok") is True:
             return 0
         if isinstance(payload, dict) and _hands_is_policy_paused_or_blocked(payload):
@@ -1938,6 +1952,14 @@ def _handle_hands(args: argparse.Namespace, *, get_cli_mod: Any = None) -> int:
             desktop_tier=args.tier,
             out_path=args.out,
         )
+        if (
+            isinstance(payload, dict)
+            and payload.get("captured") is True
+            and payload.get("task_success") is True
+            and not payload.get("error")
+            and payload.get("ok") is not False
+        ):
+            payload.setdefault("ok", True)
     elif subcmd == "browse":
         payload = ab.dispatch_hands_browse(
             urls=args.urls,

@@ -637,6 +637,54 @@ def _verify_wheel_file_sha256(wheel_path: Path, expected_sha256: str) -> tuple[b
     return True, actual
 
 
+def _is_checksum_manifest_name(name: str) -> bool:
+    lower = str(name or "").strip().lower()
+    return (
+        lower in ("sha256sums.txt", "checksums.txt", "sha384sums", "sha384sums.txt")
+        or lower.endswith("-sha256sums.txt")
+    )
+
+
+def _normalize_manifest_filename(raw_name: str) -> str:
+    cleaned = str(raw_name or "").strip().lstrip("*").replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if "/" in cleaned:
+        cleaned = cleaned.rsplit("/", 1)[-1]
+    return cleaned
+
+
+def _parse_checksum_manifest(text: str, wheel_name: str) -> tuple[str, str]:
+    """Parse SHA256SUMS/SHA384SUMS manifest for *wheel_name*.
+
+    Returns ``(digest_hex, error)``. Fails closed on duplicate/conflicting entries.
+    """
+    target = _normalize_manifest_filename(wheel_name).lower()
+    if not target:
+        return "", "missing_wheel_name"
+    found: str | None = None
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest_raw, fname_raw = parts[0].strip().lower(), parts[1].strip()
+        fname = _normalize_manifest_filename(fname_raw).lower()
+        if fname != target:
+            continue
+        if not _SHA256_HEX_RE.match(digest_raw):
+            continue
+        if found is None:
+            found = digest_raw
+        elif not hmac.compare_digest(found, digest_raw):
+            return "", f"conflicting_manifest_digest:{wheel_name}"
+    if not found:
+        return "", f"wheel_not_in_manifest:{wheel_name}"
+    return found, ""
+
+
 def _release_has_sha256_asset(body: dict[str, Any]) -> bool:
     """Return True iff release JSON advertises a wheel with a valid 64-hex SHA-256 digest or checksum manifest."""
     assets = body.get("assets")
@@ -653,7 +701,7 @@ def _release_has_sha256_asset(body: dict[str, Any]) -> bool:
             has_wheel = True
             if digest.lower().startswith("sha256:") and _SHA256_HEX_RE.match(digest[7:].strip()):
                 return True
-        if name in ("sha256sums.txt", "checksums.txt") or name.endswith("-sha256sums.txt"):
+        if _is_checksum_manifest_name(name):
             has_sums = True
     return has_wheel and has_sums
 
@@ -700,10 +748,7 @@ def fetch_latest_github_release(
                         wheel_name = a_name
                         wheel_url = a_url
                         wheel_sha256 = a_sha
-                if (
-                    a_lower in ("sha256sums.txt", "checksums.txt")
-                    or a_lower.endswith("-sha256sums.txt")
-                ) and not checksums_url:
+                if _is_checksum_manifest_name(a_lower) and not checksums_url:
                     checksums_url = a_url
             return {
                 "ok": bool(tag),
@@ -1835,11 +1880,30 @@ def run_downstream_auto_upgrade(
         backup_preserved_path = str(up_res.get("backup_preserved_path") or "")
         if backup_preserved_path:
             receipt["backup_preserved_path"] = backup_preserved_path
-        receipt["wheel_sha256"] = str(up_res.get("wheel_sha256") or "")
+        installer_sha = _normalize_sha256_hex(str(up_res.get("wheel_sha256") or ""))
+        expected_sha = _normalize_sha256_hex(
+            resolved_expected_sha or str(fetch_res.get("wheel_sha256") or "")
+        )
+        explicit_verified = (
+            up_res.get("wheel_sha256_verified")
+            if "wheel_sha256_verified" in up_res
+            else None
+        )
+        if explicit_verified is True:
+            installer_wheel_ok = not (
+                installer_sha and expected_sha and not hmac.compare_digest(installer_sha, expected_sha)
+            )
+        elif explicit_verified is False:
+            installer_wheel_ok = False
+        elif expected_sha and (not installer_sha or hmac.compare_digest(installer_sha, expected_sha)):
+            installer_wheel_ok = True
+        else:
+            installer_wheel_ok = False
+        resolved_receipt_sha = installer_sha or (expected_sha if installer_wheel_ok else "")
+        receipt["wheel_sha256"] = resolved_receipt_sha
         receipt["verified_wheel_path"] = str(up_res.get("verified_wheel_path") or "")
-        receipt["wheel_sha256_verified"] = up_res.get("wheel_sha256_verified") is True
+        receipt["wheel_sha256_verified"] = bool(installer_wheel_ok)
         actual_installed = str(up_res.get("installed_version") or "").strip().lstrip("vV")
-        installer_wheel_ok = up_res.get("wheel_sha256_verified") is True
         installer_changed = up_res.get("changed") is True
         if up_res.get("ok") is True:
             if not installer_wheel_ok:
@@ -1948,9 +2012,7 @@ def run_downstream_auto_upgrade(
 
         if receipt.get("status") in ("upgraded", "metadata_sync_only"):
             _ensure_canary_if_needed(receipt)
-            _write_dual_state(receipt)
-        else:
-            write_state(state_path, receipt)
+        _write_dual_state(receipt)
         return receipt
 
 

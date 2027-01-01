@@ -735,17 +735,26 @@ def _gh_run_native(args: argparse.Namespace, command: str) -> int:
         if gh_daemon_meta:
             parsed.update(gh_daemon_meta)
         effective_exit_code = int(proc.returncode)
+        injected_ok = False
         if command == "capture":
-            effective_exit_code = (
-                0
-                if parsed.get("captured") is True and parsed.get("task_success") is True
-                else 1
+            capture_ok = (
+                parsed.get("captured") is True
+                and parsed.get("task_success") is True
+                and not parsed.get("error")
+                and parsed.get("ok") is not False
             )
+            if capture_ok:
+                if "ok" not in parsed:
+                    parsed["ok"] = True
+                    injected_ok = True
+                effective_exit_code = 0
+            else:
+                effective_exit_code = 1
         _gh_append_outcome(
             ol_path,
             _gh_build_outcome_record(command, parsed, exit_code=effective_exit_code),
         )
-        if gh_daemon_meta:
+        if gh_daemon_meta or injected_ok:
             print(json.dumps(parsed))
         elif stdout_text:
             sys.stdout.write(stdout_text if stdout_text.endswith("\n") else stdout_text + "\n")

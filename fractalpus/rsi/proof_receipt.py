@@ -838,6 +838,8 @@ def evaluate_proof_bundle(
 
 def render_proof_receipt_markdown(receipt: Mapping[str, Any]) -> str:
     """Render a proof receipt mapping into a concise Markdown report."""
+    if not isinstance(receipt, Mapping):
+        raise TypeError("receipt must be a Mapping")
     verdict = str(receipt.get("verdict", "UNKNOWN"))
     schema_version = str(receipt.get("schema_version", SCHEMA_VERSION))
     run_id = receipt.get("run_id") or "<none>"
@@ -997,6 +999,8 @@ def build_zero_bounce_proof_receipt(
             f"verification_rung must be one of {sorted(VALID_VERIFICATION_RUNGS)}, got {verification_rung!r}"
         )
 
+    if three_gear_execution is not None and not isinstance(three_gear_execution, Mapping):
+        raise TypeError("three_gear_execution must be a Mapping or None")
     tg_in = three_gear_execution if isinstance(three_gear_execution, Mapping) else {}
     three_gear = {
         "engine_model": "3-Gear Cognitive Engine (S0 Blood + S1 Jev 1.16.0 + S2 DeepSeek V4.1-1214)",
@@ -1034,6 +1038,26 @@ def validate_proof_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
         errors.append("missing_run_id")
     if _non_empty_str(receipt.get("evaluated_at_utc")) is None:
         errors.append("missing_evaluated_at_utc")
+
+    if receipt.get("schema_version") == SCHEMA_VERSION:
+        req_window = receipt.get("required_window_seconds")
+        if not _is_real_number(req_window) or float(req_window) < 0.0:
+            errors.append("invalid_required_window_seconds")
+        min_scars = receipt.get("min_distinct_scars")
+        if not _is_strict_int(min_scars) or min_scars < 0:
+            errors.append("invalid_min_distinct_scars")
+        if not isinstance(receipt.get("conditions"), Mapping):
+            errors.append("invalid_conditions")
+        verdict = receipt.get("verdict")
+        proven = receipt.get("proven")
+        if not isinstance(proven, bool):
+            errors.append("invalid_proven")
+        elif proven is not (verdict == "PROVEN"):
+            errors.append("proven_verdict_mismatch")
+        if not isinstance(receipt.get("missing_rungs"), list):
+            errors.append("invalid_missing_rungs")
+        if not isinstance(receipt.get("failed_checks"), list):
+            errors.append("invalid_failed_checks")
 
     if receipt.get("schema_version") == "zero_bounce_proof_receipt.v1":
         if _non_empty_str(receipt.get("scope")) is None:

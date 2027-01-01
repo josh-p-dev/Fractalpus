@@ -118,7 +118,7 @@ pub fn normalize_paths(raw_paths: [str]) -> Vec<str> {
             out.push(norm)
         }
     }
-    sort_str_vec(out)
+    sort_str_vec(mut out)
 }
 
 pub fn compute_fingerprint(normalized_sorted_paths: [str]) -> str {
@@ -138,7 +138,7 @@ pub fn compute_fingerprint(normalized_sorted_paths: [str]) -> str {
 priv fn extract_str_array(val: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
     match val {
-        std.json.Value.Array(items) => {
+        std.json.Value.Arr { value: items } => {
             for item in items {
                 match item.as_str() {
                     Some(s) => out.push(s),
@@ -174,7 +174,7 @@ pub fn fingerprint_diff_json(raw: str) -> DiffFingerprintReceipt {
     try {
         let val = std.json.Value.parse(raw)?
         let raw_paths: Vec<str> = match val {
-            std.json.Value.Array(_) => extract_str_array(val),
+            std.json.Value.Arr { .. } => extract_str_array(val),
             _ => {
                 try {
                     extract_str_array(val.get("paths")?)
@@ -241,7 +241,7 @@ pub fn detect_collision_json(raw: str) -> CollisionReceipt {
 
         if has_lanes {
             match lanes_val {
-                std.json.Value.Array(items) => {
+                std.json.Value.Arr { value: items } => {
                     let idx: u64 = 0u64
                     for item in items {
                         let name = get_str_or_default(item, "lane", "")

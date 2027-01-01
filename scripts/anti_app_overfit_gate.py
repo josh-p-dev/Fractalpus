@@ -15,6 +15,7 @@ import argparse
 import ast
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -243,9 +244,126 @@ def _scan_click_coords(rel_path: str, text: str, violations: list[dict[str, Any]
                 _check_click_coords_value(rel_path, name, node.value, node.lineno, violations)
 
 
-def scan_repo(repo_root: Path) -> list[dict[str, Any]]:
-    """Scan ``fractalpus/ghost_hands/`` and ``docker/`` under ``repo_root``."""
+def _flatten_changed_files(raw_groups: list[list[str]] | None) -> list[str]:
+    if not raw_groups:
+        return []
+    result: list[str] = []
+    for group in raw_groups:
+        for item in group:
+            for part in item.split(","):
+                stripped = part.strip()
+                if stripped:
+                    result.append(stripped)
+    return result
+
+
+def _git_diff_files(repo_root: Path, base: str) -> list[str]:
+    """Return changed file paths (relative to ``repo_root``) via ``git diff``."""
+    candidates = [base]
+    if base == "origin/main":
+        candidates.append("HEAD")
+    for ref in candidates:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "diff", "--name-only", "--diff-filter=ACMR", ref],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return []
+
+
+def _resolve_target_files(
+    repo_root: Path,
+    changed_files: list[str],
+    scan_prefixes: tuple[str, ...],
+) -> list[Path]:
+    """Resolve and filter explicit/diff file paths against ``scan_prefixes``."""
+    root_resolved = repo_root.resolve()
+    seen: set[Path] = set()
+    resolved: list[Path] = []
+    for raw in changed_files:
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = root_resolved / candidate
+        try:
+            file_path = candidate.resolve()
+            rel_path = file_path.relative_to(root_resolved).as_posix()
+        except (OSError, ValueError):
+            continue
+        if any(part in SKIP_DIRS for part in Path(rel_path).parts):
+            continue
+        if not any(rel_path.startswith(prefix) for prefix in scan_prefixes):
+            continue
+        if not file_path.is_file() or file_path in seen:
+            continue
+        seen.add(file_path)
+        resolved.append(file_path)
+    return sorted(resolved)
+
+
+def _scan_file(repo_root: Path, file_path: Path, violations: list[dict[str, Any]]) -> None:
+    rel_path = file_path.relative_to(repo_root).as_posix()
+
+    # Rule 1a: Forbidden app-specific names in relative file paths/names
+    path_match = FORBIDDEN_APP_RE.search(rel_path)
+    if path_match:
+        violations.append(
+            _make_violation(
+                rel_path,
+                0,
+                "forbidden_app_name",
+                f"forbidden app name '{path_match.group(0)}' in path",
+            )
+        )
+
+    # Rule 3: App-specific Dockerfiles under docker/
+    if rel_path.startswith("docker/") and _is_dockerfile(file_path) and rel_path != ALLOWED_DOCKERFILE:
+        violations.append(
+            _make_violation(
+                rel_path,
+                0,
+                "disallowed_dockerfile",
+                f"only '{ALLOWED_DOCKERFILE}' is allowed under docker/",
+            )
+        )
+
+    text = _read_text_if_nonbinary(file_path)
+    if text is None:
+        return
+
+    # Rule 1b: Forbidden app-specific names in file contents
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        match = FORBIDDEN_APP_RE.search(line)
+        if match:
+            violations.append(
+                _make_violation(
+                    rel_path,
+                    lineno,
+                    "forbidden_app_name",
+                    f"forbidden app name '{match.group(0)}' in content",
+                )
+            )
+
+    # Rule 2: Hardcoded (x, y) click coordinate tables under fractalpus/ghost_hands/
+    if rel_path.startswith("fractalpus/ghost_hands/") and file_path.suffix == ".py":
+        _scan_click_coords(rel_path, text, violations)
+
+
+def scan_repo(repo_root: Path, changed_files: list[str] | None = None) -> list[dict[str, Any]]:
+    """Scan ``fractalpus/ghost_hands/`` and ``docker/`` under ``repo_root``.
+
+    When ``changed_files`` is not ``None``, scan only those files (still
+    restricted to the gate's scan roots and preserving all rules).
+    """
     violations: list[dict[str, Any]] = []
+    if changed_files is not None:
+        scan_prefixes = ("fractalpus/ghost_hands/", "docker/")
+        for file_path in _resolve_target_files(repo_root, changed_files, scan_prefixes):
+            _scan_file(repo_root, file_path, violations)
+        return violations
+
     scan_roots = (
         repo_root / "fractalpus" / "ghost_hands",
         repo_root / "docker",
@@ -253,51 +371,7 @@ def scan_repo(repo_root: Path) -> list[dict[str, Any]]:
 
     for scan_root in scan_roots:
         for file_path in _iter_files(scan_root):
-            rel_path = file_path.relative_to(repo_root).as_posix()
-
-            # Rule 1a: Forbidden app-specific names in relative file paths/names
-            path_match = FORBIDDEN_APP_RE.search(rel_path)
-            if path_match:
-                violations.append(
-                    _make_violation(
-                        rel_path,
-                        0,
-                        "forbidden_app_name",
-                        f"forbidden app name '{path_match.group(0)}' in path",
-                    )
-                )
-
-            # Rule 3: App-specific Dockerfiles under docker/
-            if rel_path.startswith("docker/") and _is_dockerfile(file_path) and rel_path != ALLOWED_DOCKERFILE:
-                violations.append(
-                    _make_violation(
-                        rel_path,
-                        0,
-                        "disallowed_dockerfile",
-                        f"only '{ALLOWED_DOCKERFILE}' is allowed under docker/",
-                    )
-                )
-
-            text = _read_text_if_nonbinary(file_path)
-            if text is None:
-                continue
-
-            # Rule 1b: Forbidden app-specific names in file contents
-            for lineno, line in enumerate(text.splitlines(), start=1):
-                match = FORBIDDEN_APP_RE.search(line)
-                if match:
-                    violations.append(
-                        _make_violation(
-                            rel_path,
-                            lineno,
-                            "forbidden_app_name",
-                            f"forbidden app name '{match.group(0)}' in content",
-                        )
-                    )
-
-            # Rule 2: Hardcoded (x, y) click coordinate tables under fractalpus/ghost_hands/
-            if rel_path.startswith("fractalpus/ghost_hands/") and file_path.suffix == ".py":
-                _scan_click_coords(rel_path, text, violations)
+            _scan_file(repo_root, file_path, violations)
 
     return violations
 
@@ -327,6 +401,23 @@ def main(argv: list[str] | None = None) -> int:
         help="Repository root to scan (defaults to parent of scripts/).",
     )
     parser.add_argument(
+        "--changed-files",
+        nargs="+",
+        action="append",
+        default=None,
+        help="Scan only the given file paths (space- or comma-separated; repeatable).",
+    )
+    parser.add_argument(
+        "--git-diff",
+        action="store_true",
+        help="Scan only files changed according to git diff against --base.",
+    )
+    parser.add_argument(
+        "--base",
+        default="origin/main",
+        help="Git base ref for --git-diff (defaults to origin/main, falling back to HEAD).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -335,7 +426,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     repo_root = args.repo_root.resolve()
-    violations = scan_repo(repo_root)
+    changed_files: list[str] | None = None
+    if args.changed_files is not None or args.git_diff:
+        changed_files = _flatten_changed_files(args.changed_files)
+        if args.git_diff:
+            changed_files.extend(_git_diff_files(repo_root, args.base))
+    violations = scan_repo(repo_root, changed_files=changed_files)
 
     if args.as_json:
         print(json.dumps(_build_report(repo_root, violations), indent=2))

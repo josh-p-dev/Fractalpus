@@ -204,5 +204,5 @@ def test_atomic_export_and_swarm_timeline_wiring(tmp_path: Path) -> None:
     delegated = export_multi_repo_incidents(_sample_streams())
     assert delegated.event_count == 5
     bridged = to_timeline_events(_sample_streams())
-    assert len(bridged) == 5
+    assert len(bridged) == delegated.event_count
     assert bridged[0].lane == "repo-alpha"

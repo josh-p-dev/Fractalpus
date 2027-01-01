@@ -13,6 +13,11 @@ import time
 from typing import Any, Callable
 import zlib
 
+from .frame_delta_confidence_calibrator import (
+    DEFAULT_NOISE_FLOOR_MAD,
+    DEFAULT_NOISE_FLOOR_RATIO,
+    calibrate_frame_delta_confidence,
+)
 from .types import (
     HOSTED_JEV_ALLOWED_PROVENANCES,
     QADecision,
@@ -1987,6 +1992,9 @@ def grade_visual_frame_pair(
     min_mean_abs_diff: float = 0.005,
     pixel_diff_threshold: float = 0.02,
     min_variance: float = 1e-4,
+    noise_floor_ratio: float | None = None,
+    noise_floor_mad: float | None = None,
+    receipt_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Fail-closed frame-pair visual grading gate with strict privacy rails."""
     t0 = time.monotonic()
@@ -1997,6 +2005,8 @@ def grade_visual_frame_pair(
     after_ref = scrub_local_path(str(after_path))
     bp = Path(before_path)
     ap = Path(after_path)
+    floor_ratio = DEFAULT_NOISE_FLOOR_RATIO if noise_floor_ratio is None else noise_floor_ratio
+    floor_mad = DEFAULT_NOISE_FLOOR_MAD if noise_floor_mad is None else noise_floor_mad
 
     issues: list[str] = []
     if not bp.is_file():
@@ -2004,6 +2014,14 @@ def grade_visual_frame_pair(
     if not ap.is_file():
         issues.append("after_file_not_found")
     if issues:
+        cal = calibrate_frame_delta_confidence(
+            None,
+            None,
+            noise_floor_ratio=floor_ratio,
+            noise_floor_mad=floor_mad,
+            provenance=prov,
+            receipt_path=receipt_path,
+        )
         return {
             "ok": False,
             "status": "HOLD",
@@ -2016,6 +2034,7 @@ def grade_visual_frame_pair(
             "dimensions": None,
             "issues": tuple(scrub_local_path(i) for i in issues),
             "checks": {"before_valid": bp.is_file(), "after_valid": ap.is_file()},
+            "confidence_calibration": cal.to_dict(),
             "summary": scrub_local_path(
                 f"HOLD: missing frame(s) for diff gate ({', '.join(issues)})."
             ),
@@ -2027,6 +2046,14 @@ def grade_visual_frame_pair(
         after_bytes = ap.read_bytes()
     except OSError as exc:
         err = scrub_local_path(str(exc))
+        cal = calibrate_frame_delta_confidence(
+            None,
+            None,
+            noise_floor_ratio=floor_ratio,
+            noise_floor_mad=floor_mad,
+            provenance=prov,
+            receipt_path=receipt_path,
+        )
         return {
             "ok": False,
             "status": "HOLD",
@@ -2039,6 +2066,7 @@ def grade_visual_frame_pair(
             "dimensions": None,
             "issues": (f"frame_read_error:{err}",),
             "checks": {"before_valid": False, "after_valid": False},
+            "confidence_calibration": cal.to_dict(),
             "summary": scrub_local_path(f"HOLD: unable to read frame pair ({err})."),
             "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
         }
@@ -2050,6 +2078,14 @@ def grade_visual_frame_pair(
         min_mean_abs_diff=min_mean_abs_diff,
         pixel_diff_threshold=pixel_diff_threshold,
         min_variance=min_variance,
+    )
+    cal = calibrate_frame_delta_confidence(
+        metrics["changed_pixel_ratio"],
+        metrics["mean_abs_diff"],
+        noise_floor_ratio=floor_ratio,
+        noise_floor_mad=floor_mad,
+        provenance=prov,
+        receipt_path=receipt_path,
     )
     ok = bool(metrics["ok"])
     status: QAStatus = "PASS" if ok else "FAIL"
@@ -2075,6 +2111,7 @@ def grade_visual_frame_pair(
         "after_is_blank": metrics["after_is_blank"],
         "issues": safe_issues,
         "checks": scrub_value(metrics["checks"]),
+        "confidence_calibration": cal.to_dict(),
         "summary": scrub_local_path(summary),
         "latency_ms": round((time.monotonic() - t0) * 1000.0, 3),
     }

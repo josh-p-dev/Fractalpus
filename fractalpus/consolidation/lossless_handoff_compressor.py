@@ -30,7 +30,7 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 SCHEMA_VERSION = "CompressedHandoffCapsuleV1"
 VERIFICATION_SCHEMA_VERSION = "LosslessVerificationResultV1"
 ORGAN_ID = "fractalpus.consolidation.lossless_handoff_compressor"
-DEFAULT_MAX_BYTES = 4096
+DEFAULT_MAX_BYTES = 32768
 DEFAULT_BUDGET_MS = 500.0
 DAG_PATH = "smartscripts/handoff_and_scope_3gear.smartscript.json"
 S2_CACHE_REL_PATH = Path(".ops/cache/handoff_3gear_s2.json")

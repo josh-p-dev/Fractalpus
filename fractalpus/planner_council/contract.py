@@ -707,12 +707,13 @@ def validate_plan_seal_native(
     """Validate plan-council seal hash and quorum via `plan_seal_s0` native bridge."""
     from fractalpus.planner_council.native_plan_seal_bridge import evaluate_plan_seal
 
+    unique_seats = {str(s).strip().lower() for s in council_seats if str(s).strip()}
     return evaluate_plan_seal(
         {
             "work_id": str(work_id).strip(),
             "expected_hash": str(expected_hash).strip().lower(),
             "computed_hash": str(computed_hash).strip().lower(),
-            "council_seat_count": len(tuple(s for s in council_seats if str(s).strip())),
+            "council_seat_count": len(unique_seats),
             "required_quorum": int(required_quorum),
             "has_independent_verifier": bool(str(independent_verifier).strip()),
             "skeptic_verdict": str(a2_skeptic_verdict).strip().upper(),
@@ -1577,6 +1578,7 @@ __all__ = [
     "requires_plan_contract",
     "seal_plan_contract",
     "validate_plan_contract_dict",
+    "validate_plan_seal_native",
     "validate_recall_citations",
     "verify_plan_contract",
 ]

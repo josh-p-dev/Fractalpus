@@ -1277,6 +1277,9 @@ def run_planner_council(**kwargs: Any) -> CouncilRunResult:
         "openrouter_client",
         "model",
         "allow_live_clients",
+        "llm_timeout_seconds",
+        "astra_timeout_seconds",
+        "git_timeout_seconds",
     }
     engine_kwargs = {k: v for k, v in kwargs.items() if k in engine_keys}
     run_kwargs = {k: v for k, v in kwargs.items() if k not in engine_keys}

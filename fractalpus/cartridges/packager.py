@@ -7,9 +7,11 @@ machine paths, emails, or IP patterns.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -714,12 +716,15 @@ def sign_cartridge(
     *,
     algorithm: str = "hmac-sha256",
     ed25519_signer: Callable[[bytes], bytes] | None = None,
+    pqc_signer: Callable[[bytes], bytes | str | dict[str, Any]] | None = None,
+    pqc_strict: bool = False,
 ) -> CartridgeV1:
     """Attach a detached cryptographic signature binding body + bundle_sha256 + merkle_root."""
     kid = str(key_id).strip()
     if not kid:
         raise ValueError("key_id must be a non-empty string")
     alg = str(algorithm).strip().lower()
+    pqc_algs = frozenset({"slh-dsa-shake-256f", "slh-dsa-sha2-256f", "slh-dsa-sha384"})
 
     sealed = (
         cartridge
@@ -728,22 +733,56 @@ def sign_cartridge(
     )
     payload_bytes = sealed.signing_bytes()
 
-    if alg == "hmac-sha256":
+    if ed25519_signer is not None or alg == "ed25519-envelope":
+        if pqc_strict:
+            raise ValueError(
+                "Legacy ed25519_signer is blocked under pqc_strict=True; "
+                "use pqc_signer (SLH-DSA + SHA-384)."
+            )
+        warnings.warn(
+            "ed25519_signer is deprecated; migrate to pqc_signer (SLH-DSA + SHA-384).",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        if not callable(ed25519_signer):
+            raise ValueError("ed25519_signer callable is required for ed25519-envelope signing")
+        alg = "ed25519-envelope"
+        sig_hex = bytes(ed25519_signer(payload_bytes)).hex()
+        new_sig: dict[str, Any] = {
+            "algorithm": alg,
+            "key_id": kid,
+            "sig_hex": sig_hex,
+        }
+    elif pqc_signer is not None or alg in pqc_algs:
+        if not callable(pqc_signer):
+            raise ValueError(f"pqc_signer callable is required for PQC signing algorithm: {algorithm!r}")
+        payload_sha384 = hashlib.sha384(payload_bytes).hexdigest()
+        raw_sig = pqc_signer(payload_bytes)
+        if isinstance(raw_sig, bytes):
+            sig_hex = raw_sig.hex()
+        elif isinstance(raw_sig, dict):
+            sig_hex = json.dumps(raw_sig, sort_keys=True, separators=(",", ":"))
+        else:
+            sig_hex = str(raw_sig)
+        alg = alg if alg in pqc_algs else "slh-dsa-shake-256f"
+        new_sig = {
+            "algorithm": alg,
+            "key_id": kid,
+            "sig_hex": sig_hex,
+            "payload_sha384": payload_sha384,
+            "pqc": True,
+        }
+    elif alg == "hmac-sha256":
         if keyring is None:
             raise ValueError("keyring is required for hmac-sha256 cartridge signing")
         sig_hex = str(keyring.sign_hmac(kid, payload_bytes))
-    elif alg == "ed25519-envelope":
-        if not callable(ed25519_signer):
-            raise ValueError("ed25519_signer callable is required for ed25519-envelope signing")
-        sig_hex = bytes(ed25519_signer(payload_bytes)).hex()
+        new_sig = {
+            "algorithm": alg,
+            "key_id": kid,
+            "sig_hex": sig_hex,
+        }
     else:
         raise ValueError(f"Unsupported cartridge signature algorithm: {algorithm!r}")
-
-    new_sig: dict[str, str] = {
-        "algorithm": alg,
-        "key_id": kid,
-        "sig_hex": sig_hex,
-    }
     did_change = (
         cartridge.signature != new_sig
         or cartridge.bundle_sha256 != sealed.bundle_sha256
@@ -780,6 +819,8 @@ def export_cartridge(
     key_id: str | None = None,
     algorithm: str = "hmac-sha256",
     ed25519_signer: Callable[[bytes], bytes] | None = None,
+    pqc_signer: Callable[[bytes], bytes | str | dict[str, Any]] | None = None,
+    pqc_strict: bool = False,
     attach_merkle: bool = False,
     ast_witnesses: Sequence[Mapping[str, Any]] = (),
     portable_project_out: Path | str | None = None,
@@ -901,6 +942,8 @@ def export_cartridge(
             str(key_id),
             algorithm=algorithm,
             ed25519_signer=ed25519_signer,
+            pqc_signer=pqc_signer,
+            pqc_strict=pqc_strict,
         )
     else:
         signed = sealed

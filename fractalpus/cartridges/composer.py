@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+import warnings
 
 from fractalpus.specialization._storage import (
     _locked_append_jsonl,
@@ -487,6 +488,8 @@ def compose_cartridges(
     key_id: str | None = None,
     algorithm: str = "hmac-sha256",
     ed25519_signer: Callable[[bytes], bytes] | None = None,
+    pqc_signer: Callable[[bytes], bytes] | None = None,
+    pqc_strict: bool = False,
     attach_merkle: bool = False,
     ast_witnesses: Sequence[Mapping[str, Any]] = (),
 ) -> CartridgeV1:
@@ -600,8 +603,21 @@ def compose_cartridges(
             str(key_id),
             algorithm=algorithm,
             ed25519_signer=ed25519_signer,
+            pqc_signer=pqc_signer,
+            pqc_strict=pqc_strict,
         )
     else:
+        if ed25519_signer is not None:
+            if pqc_strict:
+                raise ValueError(
+                    "Legacy ed25519_signer is blocked under pqc_strict=True; "
+                    "use pqc_signer (SLH-DSA + SHA-384)."
+                )
+            warnings.warn(
+                "ed25519_signer is deprecated; migrate to pqc_signer (SLH-DSA + SHA-384).",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         signed = sealed
 
     out_path = Path(output_path)

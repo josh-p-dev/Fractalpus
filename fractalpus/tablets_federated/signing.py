@@ -19,6 +19,16 @@ from fractalpus.proof_carrying_capsules import (
     CapsuleKeyring,
     ProofCarryingCapsule,
 )
+from fractalpus.security.pqc_crypto import (
+    BUILTIN_PQC_ALGS,
+    DEFAULT_PQC_ALG,
+    DEPRECATED_ALGS,
+    ERR_DEPRECATED_ALG_BLOCKED,
+    ML_DSA_87_ALG,
+    KeyPair,
+    sign_envelope,
+    verify_envelope,
+)
 from fractalpus.tablets_federated.schema import (
     CAPSULE_KIND,
     SIGNATURE_SCHEMES,
@@ -49,6 +59,8 @@ __all__ = [
 
 
 _HEX_DIGITS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
+_PQC_SCHEMES: frozenset[str] = frozenset({*BUILTIN_PQC_ALGS, ML_DSA_87_ALG, "slh-dsa-sha384"})
+_LEGACY_SCHEMES: frozenset[str] = frozenset({*DEPRECATED_ALGS, "ed25519-envelope", "hmac-sha256"})
 
 
 def _is_valid_hex(value: Any, *, exact_len: int | None = None) -> bool:
@@ -80,6 +92,8 @@ class TabletTrustPolicy:
     require_signature: bool = True
     allow_expired: bool = False
     forbidden_patterns: tuple[str, ...] = ()
+    pqc_strict: bool = False
+    quorum_threshold: int = 1
 
 
 @dataclass(frozen=True)
@@ -113,22 +127,32 @@ class TabletVerificationResult:
 
 
 class TabletKeyring:
-    """Keyring composing ``CapsuleKeyring`` with optional ``ed25519-envelope`` signers."""
+    """Keyring composing ``CapsuleKeyring`` with PQC (``SLH-DSA`` + ``SHA-384``) and legacy signers."""
 
     def __init__(
         self,
         hmac_keys: Mapping[str, bytes | str] | None = None,
         ed25519_signers: Mapping[str, Callable[[bytes], bytes]] | None = None,
         ed25519_verifiers: Mapping[str, Callable[[bytes, bytes], bool]] | None = None,
+        pqc_signers: Mapping[str, KeyPair | Callable[[bytes], bytes]] | None = None,
+        pqc_verifiers: Mapping[str, bytes | Callable[[bytes, bytes], bool]] | None = None,
     ) -> None:
         self._capsule_keyring = CapsuleKeyring(
             hmac_keys=hmac_keys,
             ed25519_verifiers=ed25519_verifiers,
         )
         self._ed25519_signers: dict[str, Callable[[bytes], bytes]] = {}
+        self._pqc_signers: dict[str, KeyPair | Callable[[bytes], bytes]] = {}
+        self._pqc_verifiers: dict[str, bytes | Callable[[bytes, bytes], bool]] = {}
         if ed25519_signers:
             for key_id, signer in ed25519_signers.items():
                 self.register_ed25519_signer(key_id, signer)
+        if pqc_signers:
+            for key_id, signer in pqc_signers.items():
+                self.register_pqc_signer(key_id, signer)
+        if pqc_verifiers:
+            for key_id, verifier in pqc_verifiers.items():
+                self.register_pqc_verifier(key_id, verifier)
 
     @property
     def capsule_keyring(self) -> CapsuleKeyring:
@@ -166,12 +190,67 @@ class TabletKeyring:
             raise TabletSigningError("key_id must be non-empty")
         self._capsule_keyring.register_ed25519_verifier(kid, verifier)
 
-    def sign(self, scheme: str, key_id: str, payload: bytes) -> str:
+    def register_pqc_signer(
+        self,
+        key_id: str,
+        signer: KeyPair | Callable[[bytes], bytes],
+    ) -> None:
+        """Register a PQC signing ``KeyPair`` or callable under *key_id*."""
+        kid = str(key_id).strip()
+        if not kid:
+            raise TabletSigningError("key_id must be non-empty")
+        if not isinstance(signer, KeyPair) and not callable(signer):
+            raise TypeError("pqc signer must be a KeyPair or callable")
+        self._pqc_signers[kid] = signer
+
+    def register_pqc_verifier(
+        self,
+        key_id: str,
+        verifier: bytes | Callable[[bytes, bytes], bool],
+    ) -> None:
+        """Register a PQC public key ``bytes`` or verification callable under *key_id*."""
+        kid = str(key_id).strip()
+        if not kid:
+            raise TabletSigningError("key_id must be non-empty")
+        if not isinstance(verifier, (bytes, bytearray)) and not callable(verifier):
+            raise TypeError("pqc verifier must be bytes or callable")
+        self._pqc_verifiers[kid] = bytes(verifier) if isinstance(verifier, bytearray) else verifier
+
+    def sign(
+        self,
+        scheme: str,
+        key_id: str,
+        payload: bytes,
+        *,
+        pqc_strict: bool = False,
+    ) -> str:
         """Sign *payload* using *scheme* and *key_id*, returning lowercase hex."""
         alg = str(scheme).strip().lower()
         kid = str(key_id).strip()
         if not kid:
             raise TabletSigningError("key_id must be non-empty")
+        if pqc_strict and alg in _LEGACY_SCHEMES:
+            raise TabletSigningError(
+                f"{ERR_DEPRECATED_ALG_BLOCKED}: {alg} is blocked when pqc_strict=True"
+            )
+        if alg in _PQC_SCHEMES:
+            signer = self._pqc_signers.get(kid)
+            if signer is None:
+                raise TabletSigningError(f"unknown PQC signer key_id: {kid}")
+            try:
+                if isinstance(signer, KeyPair):
+                    env = sign_envelope(payload, signer, alg=signer.alg, pqc_strict=True)
+                    return env.to_json().encode("utf-8").hex().lower()
+                sig_bytes = signer(payload)
+            except TabletSigningError:
+                raise
+            except Exception as exc:
+                raise TabletSigningError(f"PQC signer failed for {kid}: {exc}") from exc
+            if not isinstance(sig_bytes, (bytes, bytearray, memoryview)):
+                raise TabletSigningError(
+                    f"PQC signer for {kid} must return bytes-like output"
+                )
+            return bytes(sig_bytes).hex().lower()
         if alg == "hmac-sha256":
             try:
                 return self._capsule_keyring.sign_hmac(kid, payload).lower()
@@ -192,8 +271,16 @@ class TabletKeyring:
             return bytes(sig_bytes).hex().lower()
         raise TabletSigningError(f"unsupported signature scheme: {scheme!r}")
 
-    def verify(self, scheme: str, key_id: str, payload: bytes, sig_hex: str) -> bool:
-        """Verify *sig_hex* over *payload* using the underlying ``CapsuleKeyring``."""
+    def verify(
+        self,
+        scheme: str,
+        key_id: str,
+        payload: bytes,
+        sig_hex: str,
+        *,
+        pqc_strict: bool = False,
+    ) -> bool:
+        """Verify *sig_hex* over *payload* using PQC verifiers or ``CapsuleKeyring``."""
         if (
             not isinstance(scheme, str)
             or not scheme.strip()
@@ -203,10 +290,109 @@ class TabletKeyring:
             or not _is_valid_hex(sig_hex)
         ):
             return False
+        alg = scheme.strip().lower()
+        if pqc_strict and alg in _LEGACY_SCHEMES:
+            return False
+        if alg in _PQC_SCHEMES:
+            verifier = self._pqc_verifiers.get(key_id.strip())
+            if verifier is None:
+                return False
+            try:
+                sig_bytes = bytes.fromhex(sig_hex)
+                if isinstance(verifier, bytes):
+                    env_json = sig_bytes.decode("utf-8")
+                    res = verify_envelope(env_json, verifier, payload=payload, pqc_strict=True)
+                    return bool(res.ok)
+                return bool(verifier(payload, sig_bytes))
+            except Exception:  # noqa: BLE001 - fail closed on verifier error
+                return False
         try:
             return bool(self._capsule_keyring.verify(scheme, key_id, payload, sig_hex))
         except Exception:  # noqa: BLE001 - fail closed on verifier error
             return False
+
+    def sign_quorum(
+        self,
+        payload: bytes,
+        key_ids: Sequence[str],
+        *,
+        scheme: str = DEFAULT_PQC_ALG,
+        pqc_strict: bool = True,
+    ) -> dict[str, Any]:
+        """Sign *payload* with multiple distinct signers and a ``SHA-384`` digest."""
+        alg = str(scheme).strip().lower()
+        if pqc_strict and alg in _LEGACY_SCHEMES:
+            raise TabletSigningError(
+                f"{ERR_DEPRECATED_ALG_BLOCKED}: {alg} is blocked when pqc_strict=True"
+            )
+        seen: set[str] = set()
+        signatures: list[dict[str, str]] = []
+        digest_sha384 = hashlib.sha384(payload).hexdigest()
+        for raw_kid in key_ids:
+            kid = str(raw_kid).strip()
+            if not kid:
+                raise TabletSigningError("key_id must be non-empty")
+            if kid in seen:
+                raise TabletSigningError(f"duplicate signer key_id in quorum: {kid}")
+            seen.add(kid)
+            sig_hex = self.sign(alg, kid, payload, pqc_strict=pqc_strict)
+            signatures.append({"key_id": kid, "alg": alg, "sig_hex": sig_hex})
+        return {
+            "scheme": alg,
+            "digest_sha384": digest_sha384,
+            "signatures": signatures,
+        }
+
+    def verify_quorum(
+        self,
+        payload: bytes,
+        quorum_envelope: Mapping[str, Any],
+        *,
+        threshold: int = 2,
+        trusted_key_ids: Sequence[str] = (),
+        pqc_strict: bool = True,
+    ) -> tuple[bool, str]:
+        """Verify a multi-signer PQC quorum envelope (fail-closed)."""
+        if not isinstance(threshold, int) or isinstance(threshold, bool) or threshold < 1:
+            return False, "invalid_quorum_threshold"
+        if not isinstance(quorum_envelope, Mapping):
+            return False, "malformed_quorum_envelope"
+        scheme = str(quorum_envelope.get("scheme", "")).strip().lower()
+        if not scheme:
+            return False, "missing_quorum_scheme"
+        if pqc_strict and scheme in _LEGACY_SCHEMES:
+            return False, f"{ERR_DEPRECATED_ALG_BLOCKED}:{scheme}"
+        expected_digest = quorum_envelope.get("digest_sha384")
+        if expected_digest is not None:
+            actual_digest = hashlib.sha384(payload).hexdigest()
+            if not isinstance(expected_digest, str) or expected_digest.lower() != actual_digest:
+                return False, "digest_sha384_mismatch"
+        entries = quorum_envelope.get("signatures")
+        if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes, bytearray)):
+            return False, "malformed_quorum_signatures"
+        trusted = {str(k).strip() for k in trusted_key_ids if str(k).strip()}
+        seen: set[str] = set()
+        valid_count = 0
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                return False, "malformed_quorum_entry"
+            kid = str(entry.get("key_id", "")).strip()
+            alg = str(entry.get("alg", scheme)).strip().lower()
+            sig_hex = entry.get("sig_hex", "")
+            if not kid:
+                return False, "missing_key_id"
+            if kid in seen:
+                return False, "duplicate_signer_id"
+            seen.add(kid)
+            if pqc_strict and alg in _LEGACY_SCHEMES:
+                return False, f"{ERR_DEPRECATED_ALG_BLOCKED}:{alg}"
+            if trusted and kid not in trusted:
+                continue
+            if self.verify(alg, kid, payload, sig_hex, pqc_strict=pqc_strict):
+                valid_count += 1
+        if valid_count < threshold:
+            return False, "insufficient_quorum"
+        return True, "ok"
 
 
 def sign_tablet_capsule(
@@ -462,6 +648,14 @@ def verify_tablet_capsule(
             budget_bytes=budget_bytes,
         )
     parsed_scheme = parsed.signature_scheme.strip().lower()
+    if trust_policy.pqc_strict and parsed_scheme in _LEGACY_SCHEMES:
+        return _reject(
+            f"{ERR_DEPRECATED_ALG_BLOCKED}:{parsed_scheme}",
+            capsule_id=parsed.capsule_id,
+            tablet_id=tablet.tablet_id,
+            signature_scheme=parsed.signature_scheme,
+            budget_bytes=budget_bytes,
+        )
     allowed_schemes = {str(s).strip().lower() for s in trust_policy.allowed_schemes}
     if parsed_scheme not in allowed_schemes:
         return _reject(

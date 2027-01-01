@@ -111,11 +111,15 @@ pub fn write_hub_pid_file(
 }
 
 /// Best-effort cleanup of the hub PID lockfile on clean shutdown.
-pub fn remove_hub_pid_file(pid_path: str) needs { std.sys.Fs } {
+/// Returns `true` when the file was removed, `false` if absent or removal failed.
+pub fn remove_hub_pid_file(pid_path: str) -> bool needs { std.sys.Fs } {
     if pid_path.is_empty() {
-        return
+        return false
     }
-    std.sys.Fs.remove(pid_path) catch {
-        std.sys.IoError { .. } => (),
+    try {
+        std.sys.Fs.remove(pid_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
     }
 }

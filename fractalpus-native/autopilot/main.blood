@@ -1184,7 +1184,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.C
             let backoff_ms = next_hub_backoff_ms(active_interval_ms, idle_streak, idle_backoff)
             if target_ticks > 0u64 && ticks_completed >= target_ticks {
                 if !effective_pid_path.is_empty() {
-                    remove_hub_pid_file(effective_pid_path)
+                    let _ = remove_hub_pid_file(effective_pid_path)
                 }
                 write_stdout_line(std.json.encode(HubRunReceipt {
                     ok: true,

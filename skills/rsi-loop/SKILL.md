@@ -1,9 +1,6 @@
 ---
 name: rsi-loop
-description: >-
-  Closed-loop operational RSI across waves/shifts: Observe MAST-tagged
-  friction, Diagnose (Programs vs Intelligence), Patch with Reason+Expiry,
-  and Verify compounding ROI.
+description: Closed-loop operational RSI across waves/shifts. Observe MAST-tagged friction, Diagnose (Programs vs Intelligence), Patch with Reason+Expiry, and Verify compounding ROI. (Fractalpus)
 autonomic_hooks: ["post_wave", "on_retire", "friction_harvest"]
 produces: ["IntentGapBundleV1", "MicroMindBlueprintV1"]
 consumes: ["TruthCheckReceiptV1", "TrialBriefV1"]

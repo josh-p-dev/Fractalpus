@@ -1,6 +1,6 @@
 ---
 name: brainstorm
-description: Divergent Box A+Z brainstorming swarm grounded in an emergent repo interview, 5 parallel scout lenses, adversarial falsification, and 1-tap handoffs to planning and execution.
+description: Divergent Box A+Z brainstorming swarm grounded in an emergent repo interview. 5 parallel scout lenses, adversarial falsification, and 1-tap handoffs to planning and execution. (Fractalpus)
 disable-slash-command: true
 ---
 

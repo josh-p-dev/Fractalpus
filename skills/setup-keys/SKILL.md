@@ -1,8 +1,6 @@
 ---
 name: setup-keys
-description: >-
-  Configure OpenRouter and Jev API keys securely without echoing secrets to
-  your terminal, shell history, or git.
+description: Configure OpenRouter and Jev API keys securely without echoing secrets to your. Terminal, shell history, or git. (Fractalpus)
 disable-slash-command: true
 ---
 
@@ -74,7 +72,7 @@ fractalpus doctor --json
   fractalpus keys route --task bulk_logs --explain --json
   fractalpus keys route --task general --privacy privacy_strict --json
   ```
-- **Hosted Jev note:** `jev-1.16.0` calls Typesafe AI's hosted HTTPS API (`https://api.typesafe.ai`). It is never local-only or `$0` — only local deterministic checks run offline at `$0`.
+- **Hosted Jev note:** `jev-1.16.0` calls Typesafe AI's hosted HTTPS API (`JEV_API_BASE` from `fractalpus.config.json`). It is never local-only or `$0` — only local deterministic checks run offline at `$0`.
 
 ## 4. Key Lookup Order
 

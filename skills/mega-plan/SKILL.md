@@ -1,6 +1,6 @@
 ---
 name: mega-plan
-description: Ultra-planning swarm with an emergent repo interview, parallel read-only scouts, cross-family skeptic falsification, and a frozen strictly disjoint GitHub Epic and Sub-Issue roadmap.
+description: Ultra-planning swarm with an emergent repo interview. Parallel read-only scouts, cross-family skeptic falsification, and a frozen strictly disjoint GitHub Epic and Sub-Issue roadmap. (Fractalpus)
 disable-slash-command: true
 ---
 

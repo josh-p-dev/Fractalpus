@@ -1,9 +1,6 @@
 ---
 name: astra-sniper
-description: >-
-  Dispatch scoped cross-harness peer sniper missions (models.peer_sniper) via
-  Codex CLI (scripts/invoke_astra_portable.py) for PR red-teaming, eval audits,
-  root-cause forensics, and multimodal QA.
+description: Dispatch scoped cross-harness peer sniper missions (models.peer_sniper) via. Codex CLI (scripts/invoke_astra_portable.py) for PR red-teaming, eval audits, root-cause forensics, and multimodal QA. (Fractalpus)
 disable-slash-command: true
 ---
 

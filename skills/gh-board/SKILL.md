@@ -1,6 +1,6 @@
 ---
 name: gh-board
-description: GitHub Epics, native Sub-Issues, labels (level:L0..L3), and ticket transitions via fractalpus board.
+description: GitHub Epics, native Sub-Issues, labels (level:L0..L3). And ticket transitions via fractalpus board. (Fractalpus)
 disable-slash-command: true
 ---
 

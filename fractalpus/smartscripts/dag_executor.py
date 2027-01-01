@@ -102,6 +102,12 @@ from fractalpus.smartscripts.native_portal_bridge import (
     PortalStepReceipt,
     execute_v2_s0_node,
 )
+from fractalpus.smartscripts.parallel_fanout_executor import (
+    FanoutExecutionReceipt,
+    HeadroomSample,
+    compute_dynamic_fanout_width,
+    execute_parallel_fanout_wave,
+)
 from fractalpus.smartscripts.trajectory_cerebellum import (
     CerebellumError,
     CompiledPlaybook,
@@ -239,6 +245,8 @@ __all__ = [
     "SMARTSCRIPT_DEPOT_VERSION",
     "BreakerTrippedError",
     "DagExecutionError",
+    "FanoutExecutionReceipt",
+    "HeadroomSample",
     "HybridDagExecutor",
     "NodeExecutionReceipt",
     "SmartScriptDagReceipt",
@@ -255,10 +263,13 @@ __all__ = [
     "bind_parameters",
     "compose_dag_smartscript",
     "compute_acyclic_depth",
+    "compute_dynamic_fanout_width",
     "compute_execution_waves",
     "detect_call_graph_cycles",
     "estimate_embedded_s2_cost_usd",
+    "execute_dag_wave_with_backpressure",
     "execute_depot_manifest",
+    "execute_parallel_fanout_wave",
     "execute_step",
     "execute_step_once",
     "get_skill_status",
@@ -723,6 +734,31 @@ def compute_execution_waves(plan: DagPlan) -> list[tuple[DagNode, ...]]:
         for deps in remaining.values():
             deps.difference_update(ready_set)
     return waves
+
+
+def execute_dag_wave_with_backpressure(
+    wave: Sequence[DagNode],
+    runner: Callable[[DagNode], Any],
+    *,
+    wave_id: str = "wave-0",
+    sample: HeadroomSample | None = None,
+    requested_width: int | None = None,
+    receipt_path: str | Path | None = None,
+) -> FanoutExecutionReceipt:
+    """Execute a dependency-resolved DAG wave using RAM/CPU-governed parallel fanout."""
+    tasks: list[Callable[[], Any]] = [partial(runner, node) for node in wave]
+    node_ids = [node.id for node in wave]
+    eff_requested = max(1, int(requested_width if requested_width is not None else max(1, len(wave))))
+    if sample is not None:
+        compute_dynamic_fanout_width(sample, eff_requested)
+    return execute_parallel_fanout_wave(
+        tasks,
+        wave_id=wave_id,
+        node_ids=node_ids,
+        sample=sample,
+        requested_width=eff_requested,
+        receipt_path=receipt_path,
+    )
 
 
 def render_dag_ascii(plan: DagPlan | Mapping[str, Any]) -> str:

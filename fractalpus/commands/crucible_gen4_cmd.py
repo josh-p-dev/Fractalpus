@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
@@ -82,6 +82,9 @@ def _cmd_status(args: argparse.Namespace) -> int:
         seal_error = str(exc)
         seal_info = {"verified": False, "error": seal_error}
 
+    from fractalpus.crucibles.bus_scale_directory_crucible import (
+        run_bus_scale_directory_crucible,
+    )
     from fractalpus.crucibles.multi_project_stress import (
         run_multi_project_stress_crucible,
     )
@@ -100,6 +103,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "seal_status": "verified" if seal_ok else "mismatch",
         "seal": seal_info,
         "multi_project_stress_entry": run_multi_project_stress_crucible.__name__,
+        "bus_scale_directory_entry": run_bus_scale_directory_crucible.__name__,
     }
     if seal_error is not None:
         payload["seal_error"] = seal_error
@@ -154,7 +158,7 @@ def _cmd_solve(args: argparse.Namespace) -> int:
     except (HoldoutV2SealError, Gen4CanaryLeakError, FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         print(f"crucible-gen4 solve error: {exc}", file=sys.stderr)
         return 2
-    except Exception as exc:
+    except (OSError, RuntimeError, TypeError) as exc:
         print(f"crucible-gen4 solve error: {exc}", file=sys.stderr)
         return 2
 
@@ -269,6 +273,39 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_bus_scale(args: argparse.Namespace) -> int:
+    from fractalpus.crucibles.bus_scale_directory_crucible import (
+        run_bus_scale_directory_crucible,
+    )
+
+    try:
+        result = run_bus_scale_directory_crucible(
+            writer_processes=getattr(args, "writers", None),
+            reader_processes=getattr(args, "readers", None),
+            mutations_per_worker=int(getattr(args, "ops_per_worker", 8)),
+            reads_per_worker=int(getattr(args, "reads_per_worker", 12)),
+        )
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        if getattr(args, "json_out", False):
+            _emit_json({"passed": False, "error_type": type(exc).__name__, "error": str(exc)})
+        else:
+            print(f"crucible-gen4 bus-scale error: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "json_out", False):
+        _emit_json(result.to_dict())
+    else:
+        print(
+            f"crucible-gen4 bus-scale passed={result.passed} "
+            f"ops={result.total_operations} writers={result.writer_processes} "
+            f"readers={result.reader_processes} corruption={result.corruption_count} "
+            f"lost_updates={result.lost_updates_count} p50_ms={result.p50_ms:.2f} "
+            f"p95_ms={result.p95_ms:.2f} max_ms={result.max_ms:.2f} "
+            f"ops_per_sec={result.ops_per_sec:.2f}"
+        )
+    return 0 if result.passed else 2
+
+
 def cmd_crucible_gen4(args: argparse.Namespace) -> int:
     sub = getattr(args, "crucible_gen4_subcommand", None) or "status"
     if sub == "status":
@@ -279,6 +316,8 @@ def cmd_crucible_gen4(args: argparse.Namespace) -> int:
         return _cmd_seal_check(args)
     if sub == "ablate":
         return _cmd_ablate(args)
+    if sub == "bus-scale":
+        return _cmd_bus_scale(args)
     print(f"crucible-gen4 error: unknown subcommand {sub!r}", file=sys.stderr)
     return 2
 
@@ -340,6 +379,17 @@ def register_parser(
     p_ablate.add_argument("--no-canary", action="store_true", help="Skip #365 canary wipe check during ablation.")
     p_ablate.add_argument("--json", dest="json_out", action="store_true", help="Emit structured JSON.")
     p_ablate.set_defaults(func=cmd_crucible_gen4)
+
+    p_bus_scale = sub.add_parser(
+        "bus-scale",
+        help="Run concurrent multi-process bus-directory scale stress crucible.",
+    )
+    p_bus_scale.add_argument("--writers", type=int, default=None, help="Number of writer child processes.")
+    p_bus_scale.add_argument("--readers", type=int, default=None, help="Number of reader child processes.")
+    p_bus_scale.add_argument("--ops-per-worker", type=int, default=8, help="Mutations per writer process.")
+    p_bus_scale.add_argument("--reads-per-worker", type=int, default=12, help="Iterations per reader process.")
+    p_bus_scale.add_argument("--json", dest="json_out", action="store_true", help="Emit structured JSON.")
+    p_bus_scale.set_defaults(func=cmd_crucible_gen4)
 
     p.set_defaults(func=cmd_crucible_gen4)
     return p

@@ -37,6 +37,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from fractalpus.smartscripts.depot_harness_bridge import (
+    route_failure_to_upgrade,
+)
 from fractalpus.smartscripts.ghost_hands_motor_nodes import (
     DeoptPolicy,
     hw_click,
@@ -742,6 +745,16 @@ def run_depot_v040_e2e_crucible(
             result["live_status"] = live_four_tier["status"]
             result["live_four_tier"] = live_four_tier
             result["ok"] = bool(all_ok and live_four_tier["ok"])
+            if not live_four_tier["ok"]:
+                result["upgrade_route"] = route_failure_to_upgrade(
+                    {
+                        "pack_id": "depot_v040_crucible",
+                        "ok": False,
+                        "exit_code": 1,
+                        "status": str(live_four_tier.get("status") or "failed"),
+                        "error": "; ".join(str(e) for e in live_four_tier.get("errors", [])),
+                    }
+                ).to_dict()
         return result
     finally:
         if tmp_ctx is not None:

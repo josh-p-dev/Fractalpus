@@ -201,3 +201,45 @@ test "elegance score clamps at zero" {
     let r = test_score_elegance("clamped.py", bad_lines)
     assert(r.score == 0)
 }
+
+test "elegance empty and comment-only files score 100 with zero loc" {
+    let r_empty = test_score_elegance("empty.blood", "")
+    assert(r_empty.passed)
+    assert(r_empty.score == 100)
+    assert(r_empty.loc == 0)
+    assert(r_empty.max_fn_loc == 0)
+    assert(r_empty.duplicate_blocks == 0)
+    assert(!r_empty.god_file)
+    assert(r_empty.issues.is_empty())
+
+    let r_comments = test_score_elegance("comments.py", "# line 1\n\n// line 2\n   \n")
+    assert(r_comments.passed)
+    assert(r_comments.score == 100)
+    assert(r_comments.loc == 0)
+}
+
+test "elegance exact threshold boundaries do not trigger warnings" {
+    let exact_800 = repeat_lines("x = 1", 800)
+    let r_800 = test_score_elegance("b800.py", exact_800)
+    assert(r_800.passed)
+    assert(r_800.loc == 800)
+    assert(!has_issue_code(r_800, "large_file", "p2"))
+
+    let fn_60 = make_python_fn("edge_fn", 59)
+    let r_fn = test_score_elegance("edge.py", fn_60)
+    assert(r_fn.passed)
+    assert(r_fn.max_fn_loc == 60)
+    assert(!has_issue_code(r_fn, "function_too_long", "p2"))
+}
+
+test "elegance json payload handles empty string and whitespace" {
+    provide { std.sys.Random.Fixed } {
+        let empty = score_elegance_json_payload("")
+        assert(empty.contains("\"passed\":false"))
+        assert(empty.contains("\"code\":\"invalid_json\""))
+
+        let ws = score_elegance_json_payload("   \n\t ")
+        assert(ws.contains("\"passed\":false"))
+        assert(ws.contains("\"code\":\"invalid_json\""))
+    }
+}

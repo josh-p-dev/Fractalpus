@@ -209,3 +209,38 @@ test "verify_proof_causal_json_payload secure map verification" {
         assert(res_err.contains("invalid_json"))
     }
 }
+
+test "verify_capsule_digest empty payload matches NIST empty sha256" {
+    let empty_digest = sha256_hex("")
+    let ok_res = verify_capsule_digest("cap-empty", "", empty_digest)
+    assert(ok_res.valid)
+    assert(ok_res.reason == "ok")
+
+    let bad_res = verify_capsule_digest("cap-empty", "x", empty_digest)
+    assert(!bad_res.valid)
+    assert(bad_res.reason == "sha256 digest mismatch")
+}
+
+test "merkle_root_hex is order sensitive" {
+    let ab: Vec<str> = ["a", "b"]
+    let ba: Vec<str> = ["b", "a"]
+    assert(merkle_root_hex(ab) != merkle_root_hex(ba))
+}
+
+test "diff_causal_logs empty logs are identical and empty vs nonempty reports extra" {
+    let empty_left: Vec<CausalLogEvent> = []
+    let empty_right: Vec<CausalLogEvent> = []
+    let same = diff_causal_logs(empty_left, empty_right)
+    assert(same.identical)
+    assert(same.left_count == 0u64)
+    assert(same.right_count == 0u64)
+    assert(same.first_divergence_seq.is_none())
+    assert(same.left_root == same.right_root)
+    assert(same.diffs.is_empty())
+
+    let non_empty: Vec<CausalLogEvent> = [mk_ev(0u64, "a", "op0", "h0", "ok")]
+    let extra = diff_causal_logs(empty_left, non_empty)
+    assert(!extra.identical)
+    assert(extra.first_divergence_seq is .Some(seq) && seq == 0u64)
+    assert(extra.diffs[0u64].kind == "EXTRA_RIGHT")
+}

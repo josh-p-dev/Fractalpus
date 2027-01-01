@@ -141,3 +141,55 @@ test "hygiene_fast batch latency under 10ms" {
         assert decoded.files_checked == 3
     }
 }
+
+test "hygiene_fast allows empty file content" {
+    let findings = scan_diff_content("src/empty.py", "")
+    assert findings.is_empty()
+}
+
+test "hygiene_fast reports accurate line numbers across mixed findings" {
+    let marker = hf_test_cat2("<<<<", "<<< HEAD")
+    let tok = hf_test_cat2("AKIA", "0123456789ABCDEF")
+    let content = hf_test_cat3("ok = 1\n", hf_test_cat2(marker, "\nok = 2\n"), hf_test_cat2("k = ", tok))
+    let findings = scan_diff_content("src/mixed.py", content)
+    assert findings.len() == 2
+    assert findings[0].code == "CONFLICT_MARKER"
+    assert findings[0].line == 2
+    assert findings[1].code == "SECRET_TOKEN"
+    assert findings[1].line == 4
+}
+
+test "hygiene_fast batch json empty files array passes" {
+    let raw = scan_diff_batch_json("{\"files\":[]}")
+    let decoded = std.json.decode<HygieneReport>(raw) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert decoded.ok
+    assert decoded.files_checked == 0
+    assert decoded.findings.is_empty()
+}
+
+test "hygiene_fast batch json fails closed on empty and whitespace input" {
+    let raw_empty = scan_diff_batch_json("")
+    let dec_empty = std.json.decode<HygieneReport>(raw_empty) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert !dec_empty.ok
+    assert hf_test_has_code(dec_empty.findings, "MALFORMED_JSON")
+
+    let raw_ws = scan_diff_batch_json("   \n  ")
+    let dec_ws = std.json.decode<HygieneReport>(raw_ws) catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert !dec_ws.ok
+    assert hf_test_has_code(dec_ws.findings, "MALFORMED_JSON")
+}

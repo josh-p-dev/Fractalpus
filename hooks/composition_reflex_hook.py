@@ -108,7 +108,14 @@ _STOP_WORDS: frozenset[str] = frozenset({
 })
 
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]*")
-_ALREADY_PORTAL_RE = re.compile(r"(?i)\bfractalpus\s+do\s+[a-z0-9][a-z0-9_-]*")
+_ALREADY_PORTAL_RE = re.compile(
+    r"(?i)\b(?:fractalpus\s+(?:do|smartscripts\s+run)|smartscript_depot\s+run)\s+[a-z0-9:_/-]+"
+)
+_MULTI_STEP_CHAIN_RE = re.compile(r"(?:&&|\|\||;|\|)")
+_OPS_CHAIN_RE = re.compile(
+    r"(?i)\b(?:git\s+(?:push|pull|merge|rebase|worktree|tag|cherry-pick)|"
+    r"gh\s+(?:pr|issue|release)|fractalpus\s+(?:board|train|bus\s+retire))\b"
+)
 _QUOTED_STR_RE = re.compile(r"""(?:"[^"]*"|'[^']*')""")
 _HEX_HASH_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
 _WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"'<>|]+")
@@ -158,6 +165,8 @@ class PortalRecord:
     keywords: frozenset[str] = field(default_factory=frozenset)
     prefixes: frozenset[str] = field(default_factory=frozenset)
     category: str = ""
+    depot_uri: str = ""
+    parameters: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -197,6 +206,9 @@ class ExtractedPortalDraftV1:
     parameters: list[dict[str, Any]]
     steps: list[dict[str, Any]]
     redacted: bool = True
+    s0: dict[str, Any] = field(default_factory=dict)
+    s1_gate: dict[str, Any] = field(default_factory=dict)
+    s2_fast: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -289,6 +301,14 @@ def _extract_command_tokens(command: str) -> tuple[list[str], set[str]]:
     return heads, tokens
 
 
+def _default_depot_packs_dir() -> Path:
+    return Path.home() / ".smartscript-depot" / "packs"
+
+
+def _is_multi_step_shell_chain(command: str) -> bool:
+    return bool(_MULTI_STEP_CHAIN_RE.search(command))
+
+
 def _resolve_depot_dir(repo_root: Path) -> Path | None:
     env_dir = os.environ.get("FRACTALPUS_SMARTSCRIPT_DEPOT_DIR", "").strip()
     if env_dir:
@@ -320,9 +340,18 @@ def _resolve_depot_dir(repo_root: Path) -> Path | None:
 class PortalIndex:
     """mtime-validated in-memory inverted index over compiled SmartScript portals."""
 
-    def __init__(self, repo_root: Path | str, *, depot_dir: Path | str | None = None) -> None:
+    def __init__(
+        self,
+        repo_root: Path | str,
+        *,
+        depot_dir: Path | str | None = None,
+        depot_pack_dirs: tuple[Path | str, ...] | list[Path | str] | None = None,
+    ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self._explicit_depot_dir = Path(depot_dir).resolve() if depot_dir is not None else None
+        self._explicit_depot_pack_dirs: tuple[Path, ...] = tuple(
+            Path(p).resolve() for p in (depot_pack_dirs or ())
+        )
         self._portals: dict[str, PortalRecord] = {}
         self._inverted: dict[str, set[str]] = {}
         self._prefix_index: dict[str, set[str]] = {}
@@ -337,14 +366,31 @@ class PortalIndex:
             ("repo_packs", self.repo_root / "smartscripts" / "packs", True),
             ("repo_root_smartscripts", self.repo_root / "smartscripts", False),
         ]
-        depot = self._explicit_depot_dir or _resolve_depot_dir(self.repo_root)
-        if depot is not None and depot.is_dir():
-            roots.append(("smartscript_depot", depot, True))
+        seen_depot: set[str] = set()
+        depot_candidates: list[Path] = []
+        if self._explicit_depot_dir is not None:
+            depot_candidates.append(self._explicit_depot_dir)
+        else:
+            env_depot = _resolve_depot_dir(self.repo_root)
+            if env_depot is not None:
+                depot_candidates.append(env_depot)
+        depot_candidates.extend(self._explicit_depot_pack_dirs)
+        default_packs = _default_depot_packs_dir()
+        if default_packs.is_dir():
+            depot_candidates.append(default_packs)
+        for cand in depot_candidates:
+            if not cand.is_dir():
+                continue
+            key = str(cand.resolve())
+            if key in seen_depot:
+                continue
+            seen_depot.add(key)
+            roots.append(("smartscript_depot", cand, True))
         return roots
 
     def _compute_dir_mtimes(self) -> dict[str, int]:
         mtimes: dict[str, int] = {}
-        for _, root_dir, recursive in self._scan_roots():
+        for source_label, root_dir, recursive in self._scan_roots():
             if not root_dir.is_dir():
                 continue
             try:
@@ -355,6 +401,19 @@ class PortalIndex:
                 try:
                     for sub in root_dir.iterdir():
                         if sub.is_dir():
+                            try:
+                                mtimes[str(sub)] = sub.stat().st_mtime_ns
+                            except OSError:
+                                pass
+                            if source_label == "smartscript_depot":
+                                for mname in ("manifest.json", "pack.json"):
+                                    mpath = sub / mname
+                                    if mpath.is_file():
+                                        try:
+                                            mtimes[str(mpath)] = mpath.stat().st_mtime_ns
+                                        except OSError:
+                                            pass
+                        elif source_label == "smartscript_depot" and sub.name.endswith(".json"):
                             try:
                                 mtimes[str(sub)] = sub.stat().st_mtime_ns
                             except OSError:
@@ -384,6 +443,12 @@ class PortalIndex:
             try:
                 if source_label == "ops_smartscripts":
                     files = sorted(root_dir.glob("*.json"))
+                elif source_label == "smartscript_depot":
+                    seen_files: dict[str, Path] = {}
+                    for pattern in ("*.smartscript.json", "manifest.json", "pack.json"):
+                        for f in root_dir.rglob(pattern):
+                            seen_files[str(f)] = f
+                    files = sorted(seen_files.values())
                 elif recursive:
                     files = sorted(root_dir.rglob("*.smartscript.json"))
                 else:
@@ -479,6 +544,25 @@ class PortalIndex:
         except ValueError:
             rel_path = str(fpath).replace("\\", "/")
 
+        depot_uri = ""
+        if source_label == "smartscript_depot":
+            raw_uri = str(data.get("depot_uri") or data.get("uri") or "").strip()
+            depot_uri = raw_uri if raw_uri.startswith("depot://") else f"depot://{portal_id}"
+
+        param_names: list[str] = []
+        for pkey in ("parameters", "params"):
+            pvals = data.get(pkey)
+            if isinstance(pvals, list):
+                for item in pvals:
+                    if isinstance(item, dict) and item.get("name"):
+                        param_names.append(str(item["name"]).strip())
+                    elif isinstance(item, str) and item.strip():
+                        param_names.append(item.strip())
+                break
+            if isinstance(pvals, dict):
+                param_names.extend(str(k).strip() for k in pvals if str(k).strip())
+                break
+
         return PortalRecord(
             portal_id=portal_id,
             name=name,
@@ -488,6 +572,8 @@ class PortalIndex:
             keywords=frozenset(keywords),
             prefixes=frozenset(prefixes),
             category=category,
+            depot_uri=depot_uri,
+            parameters=tuple(param_names),
         )
 
     @property
@@ -556,10 +642,23 @@ class PortalIndex:
             return None
 
         rec = self._portals[best_pid]
+        param_hint = ""
+        if rec.parameters:
+            param_hint = " " + " ".join(f"--input {p}=..." for p in rec.parameters[:4])
+        is_chain = _is_multi_step_shell_chain(cmd_str)
+        if rec.depot_uri:
+            prefer_cmd = f"smartscript_depot run {rec.depot_uri}{param_hint}"
+        elif is_chain:
+            prefer_cmd = f"fractalpus smartscripts run {rec.portal_id}{param_hint}"
+        else:
+            prefer_cmd = f"fractalpus do {rec.portal_id}"
+        ops_hint = ""
+        if is_chain and _OPS_CHAIN_RE.search(cmd_str):
+            ops_hint = " Or delegate multi-step ops to `chief_of_staff`."
         nudge = (
             f"[COMPOSITION-REFLEX] Existing portal `{rec.portal_id}` matches this command "
             f"(confidence={best_score:.2f}, elapsed={elapsed_ms:.3f}ms, path={rec.path}). "
-            f"Prefer: `fractalpus do {rec.portal_id}`"
+            f"Prefer: `{prefer_cmd}`.{ops_hint}"
         )
         return PortalMatch(
             portal_id=rec.portal_id,
@@ -576,15 +675,17 @@ def get_portal_index(
     repo_root: Path | str,
     *,
     depot_dir: Path | str | None = None,
+    depot_pack_dirs: tuple[Path | str, ...] | list[Path | str] | None = None,
     check_mtime: bool = True,
 ) -> PortalIndex:
     """Return a cached, mtime-validated ``PortalIndex`` for ``repo_root``."""
     resolved = str(Path(repo_root).resolve())
     depot_key = str(Path(depot_dir).resolve()) if depot_dir is not None else ""
-    cache_key = f"{resolved}|{depot_key}"
+    extra_key = "|".join(str(Path(p).resolve()) for p in (depot_pack_dirs or ()))
+    cache_key = f"{resolved}|{depot_key}|{extra_key}"
     idx = _PORTAL_INDEX_CACHE.get(cache_key)
     if idx is None:
-        idx = PortalIndex(resolved, depot_dir=depot_dir)
+        idx = PortalIndex(resolved, depot_dir=depot_dir, depot_pack_dirs=depot_pack_dirs)
         _PORTAL_INDEX_CACHE[cache_key] = idx
     elif check_mtime:
         idx.refresh(force=False)
@@ -867,8 +968,27 @@ class CompositionReflexController:
                 "params": {p["name"]: f"{{{{{p['name']}}}}}" for p in params},
             }
         ]
+        s0_hook: dict[str, Any] = {
+            "kind": "shell_command",
+            "step_index": 0,
+            "modality": "cli",
+            "action": safe_cmd,
+            "timeout_sec": 30,
+            "on_failure": "escalate_s1",
+        }
+        s1_gate_hook: dict[str, Any] = {
+            "enabled": True,
+            "escalation_condition": "s0_nonzero_exit_or_ambiguous_output",
+            "action": "classify_and_route",
+            "fallback": "s2_fast",
+        }
+        s2_fast_hook: dict[str, Any] = {
+            "enabled": True,
+            "escalation_condition": "s1_gate_escalate_or_novel_failure",
+            "action": "synthesize_recovery_plan",
+        }
         return ExtractedPortalDraftV1(
-            schema_version="smartscript.v2",
+            schema_version="smartscript.v2.1",
             portal_id=portal_id,
             workflow_name=f"Reflex Extracted: {portal_id}",
             description=f"Auto-extracted SmartScript draft for recurring command pattern ({occurrence_count}x).",
@@ -877,6 +997,9 @@ class CompositionReflexController:
             parameters=params,
             steps=steps,
             redacted=True,
+            s0=s0_hook,
+            s1_gate=s1_gate_hook,
+            s2_fast=s2_fast_hook,
         )
 
     def verify_draft(self, draft: ExtractedPortalDraftV1) -> ReflexVerificationResult:
@@ -884,9 +1007,22 @@ class CompositionReflexController:
         serialized = json.dumps(draft.to_dict(), sort_keys=True, ensure_ascii=False)
         errors: list[str] = []
 
-        schema_ok = draft.schema_version == "smartscript.v2" and bool(draft.portal_id.strip())
+        schema_ok = draft.schema_version in ("smartscript.v2.1", "smartscript.v2") and bool(draft.portal_id.strip())
         if not schema_ok:
             errors.append("invalid_schema_or_portal_id")
+
+        multi_tier_ok = True
+        if draft.schema_version == "smartscript.v2.1":
+            multi_tier_ok = (
+                isinstance(draft.s0, dict)
+                and bool(draft.s0)
+                and isinstance(draft.s1_gate, dict)
+                and bool(draft.s1_gate)
+                and isinstance(draft.s2_fast, dict)
+                and bool(draft.s2_fast)
+            )
+            if not multi_tier_ok:
+                errors.append("missing_multitier_hooks")
 
         steps_ok = isinstance(draft.steps, list) and len(draft.steps) > 0 and all(
             isinstance(s, dict) and bool(str(s.get("action") or "").strip()) for s in draft.steps
@@ -911,6 +1047,7 @@ class CompositionReflexController:
 
         checks = {
             "schema_ok": schema_ok,
+            "multi_tier_ok": multi_tier_ok,
             "steps_ok": steps_ok,
             "no_secret_leak": no_secret_leak,
             "no_local_user_path": no_local_user_path,

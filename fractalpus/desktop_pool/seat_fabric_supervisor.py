@@ -34,6 +34,11 @@ from fractalpus.desktop_pool.human_yield_motion_verifier import (
     MotionSample,
     verify_human_yield_and_motion,
 )
+from fractalpus.desktop_pool.zorder_collision_arbiter import (
+    ArbitrationVerdict,
+    SeatWindowState,
+    ZOrderCollisionArbiter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +224,7 @@ class SeatFabricSupervisor:
         backpressure_probe: Callable[[], BackpressureSignal] | None = None,
         pid_alive_fn: Callable[[int], bool] | None = None,
         motion_envelope_config: MotionEnvelopeConfig | None = None,
+        zorder_arbiter: ZOrderCollisionArbiter | None = None,
     ) -> None:
         self._clock = clock
         self._profile_pool = (
@@ -245,6 +251,9 @@ class SeatFabricSupervisor:
             if motion_envelope_config is not None
             else MotionEnvelopeConfig()
         )
+        self._zorder_arbiter = (
+            zorder_arbiter if zorder_arbiter is not None else ZOrderCollisionArbiter()
+        )
 
         self._lock = threading.RLock()
         self._seats: dict[str, SeatLeaseRecord] = {}
@@ -265,6 +274,10 @@ class SeatFabricSupervisor:
     @property
     def fabric_bridge(self) -> DesktopPoolFabricSyncBridge:
         return self._fabric_bridge
+
+    @property
+    def zorder_arbiter(self) -> ZOrderCollisionArbiter:
+        return self._zorder_arbiter
 
     def _now(self) -> float:
         now = float(self._clock())
@@ -615,6 +628,7 @@ class SeatFabricSupervisor:
         with self._lock:
             rec = self._seats.pop(seat_id, None)
             self._listeners.pop(seat_id, None)
+            self._zorder_arbiter.remove_window(seat_id)
         if rec is None:
             return {"ok": True, "released": False, "seat_id": seat_id}
         try:
@@ -684,6 +698,7 @@ class SeatFabricSupervisor:
             with self._lock:
                 self._seats.clear()
                 self._listeners.clear()
+                self._zorder_arbiter.clear()
             self._profile_pool.teardown_all()
         return {
             "ok": True,
@@ -732,6 +747,39 @@ class SeatFabricSupervisor:
                 return tuple(self._yield_motion_verdicts)
             clean_seat_id = seat_id.strip()
             return tuple(v for v in self._yield_motion_verdicts if v.seat_id == clean_seat_id)
+
+    def register_seat_window(self, state: SeatWindowState) -> SeatWindowState:
+        """Register or update a seat's window geometry and z-order state."""
+        return self._zorder_arbiter.register_window(state)
+
+    def remove_seat_window(self, seat_id: str) -> bool:
+        """Remove a seat's tracked window state from the z-order arbiter."""
+        return self._zorder_arbiter.remove_window(seat_id)
+
+    def arbitrate_seat_input_dispatch(
+        self,
+        seat_id: str,
+        *,
+        require_foreground: bool = True,
+        foreground_owner: str | None = None,
+        receipt_path: Path | str | None = None,
+        timestamp_ms: float | None = None,
+    ) -> ArbitrationVerdict:
+        """Arbitrate pre-dispatch focus and z-order safety for a seat."""
+        return self._zorder_arbiter.arbitrate_dispatch(
+            seat_id,
+            require_foreground=require_foreground,
+            foreground_owner=foreground_owner,
+            receipt_path=receipt_path,
+            timestamp_ms=timestamp_ms,
+        )
+
+    def recent_zorder_verdicts(
+        self,
+        seat_id: str | None = None,
+    ) -> tuple[ArbitrationVerdict, ...]:
+        """Return recorded z-order/focus arbitration verdicts."""
+        return self._zorder_arbiter.recent_verdicts(seat_id=seat_id)
 
     def snapshot(self) -> SupervisorSnapshot:
         """Return a point-in-time snapshot of supervisor state."""

@@ -84,7 +84,7 @@ priv fn evaluate_backpressure_yield(inp: BackpressureInput) -> BackpressureVerdi
     BackpressureVerdict {
         ok: true,
         backend: "native_blood_s0",
-        verdict: verdict,
+        verdict: verdict.clone(),
         allow: is_allow,
         reason_codes: reasons,
         retry_after_ms: ra_ms,

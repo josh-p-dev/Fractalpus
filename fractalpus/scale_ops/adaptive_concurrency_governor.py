@@ -14,11 +14,21 @@ import os
 import platform
 import shutil
 import subprocess
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .multi_provider_backpressure_crucible import (
+    DEFAULT_PROVIDERS,
+    MultiProviderCrucibleReceipt,
+    PressureWindow,
+    ProviderBurstWindow,
+    ProviderCrucibleMetrics,
+    ProviderSpec,
+    run_multi_provider_backpressure_crucible,
+)
 from .worktree_volume_balancer import (
     VolumeBalancePlan,
     VolumeSnapshot,
@@ -311,6 +321,79 @@ class AdaptiveConcurrencyGovernor:
         self._critical_ram_used_pct = float(critical_ram_used_pct)
         self._critical_disk_mb = float(critical_disk_mb)
         self._cpu_scale_factor = float(cpu_scale_factor)
+        self._provider_cooldown_until: dict[str, float] = {}
+
+    def record_provider_429(
+        self,
+        provider: str,
+        *,
+        retry_after_s: float,
+        now_s: float | None = None,
+    ) -> float:
+        """Record an isolated ``429``/``Retry-After`` cooldown window for ``provider``."""
+        key = provider.strip().lower()
+        if not key:
+            raise ValueError("provider name must be non-empty")
+        now = time.monotonic() if now_s is None else float(now_s)
+        duration = max(0.0, float(retry_after_s))
+        until = max(self._provider_cooldown_until.get(key, now), now + duration)
+        self._provider_cooldown_until[key] = until
+        return max(0.0, until - now)
+
+    def provider_cooldown_remaining(
+        self,
+        provider: str,
+        *,
+        now_s: float | None = None,
+    ) -> float:
+        """Return remaining cooldown seconds for ``provider`` (0.0 when healthy)."""
+        key = provider.strip().lower()
+        until = self._provider_cooldown_until.get(key)
+        if until is None:
+            return 0.0
+        now = time.monotonic() if now_s is None else float(now_s)
+        remaining = until - now
+        if remaining <= 0.0:
+            self._provider_cooldown_until.pop(key, None)
+            return 0.0
+        return remaining
+
+    def recommend_for_provider(
+        self,
+        provider: str,
+        telemetry: ResourceTelemetry | None = None,
+        *,
+        now_s: float | None = None,
+        active_429_cooldown_s: float = 0.0,
+        retry_after_s: float = 0.0,
+    ) -> int:
+        """Return safe parallelism for ``provider`` with isolated cooldown tracking."""
+        cooldown = max(
+            self.provider_cooldown_remaining(provider, now_s=now_s),
+            max(0.0, float(active_429_cooldown_s)),
+        )
+        return self.recommend(
+            telemetry,
+            active_429_cooldown_s=cooldown,
+            retry_after_s=retry_after_s,
+        )
+
+    def run_backpressure_crucible(
+        self,
+        *,
+        providers: Sequence[ProviderSpec] | None = None,
+        pressure_windows: Sequence[PressureWindow] | None = None,
+        total_ticks: int = 24,
+        tick_duration_s: float = 1.0,
+    ) -> MultiProviderCrucibleReceipt:
+        """Execute the deterministic multi-provider 429 & OS-headroom crucible."""
+        return run_multi_provider_backpressure_crucible(
+            providers=providers,
+            pressure_windows=pressure_windows,
+            total_ticks=total_ticks,
+            tick_duration_s=tick_duration_s,
+            governor=self,
+        )
 
     def recommend(
         self,
@@ -372,13 +455,20 @@ class AdaptiveConcurrencyGovernor:
 
 
 __all__ = [
+    "DEFAULT_PROVIDERS",
     "AdaptiveConcurrencyGovernor",
+    "MultiProviderCrucibleReceipt",
+    "PressureWindow",
+    "ProviderBurstWindow",
+    "ProviderCrucibleMetrics",
+    "ProviderSpec",
     "ResourceTelemetry",
     "VolumeBalancePlan",
     "VolumeSnapshot",
     "WorktreeEntry",
     "plan_disk_floor_reclaim",
     "recommended_parallelism",
+    "run_multi_provider_backpressure_crucible",
     "sample_resource_telemetry",
     "select_target_volume",
 ]

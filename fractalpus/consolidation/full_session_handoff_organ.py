@@ -34,6 +34,11 @@ from fractalpus.budget.ledger import (
     OPENROUTER_ENDPOINT,
 )
 from fractalpus.consolidation.handoff_ground_truth import collect_handoff_ground_truth
+from fractalpus.consolidation.handoff_s0_fast_fallback import (
+    DEFAULT_S2_TIMEOUT_SECONDS,
+    FALLBACK_MODE_S0_FAST_LOSSLESS,
+    build_s0_fast_lossless_handoff,
+)
 from fractalpus.consolidation.lossless_handoff_compressor import (
     compute_anchor_digest,
     extract_irreducible_anchors,
@@ -51,6 +56,8 @@ ORGAN_ID = "fractalpus.consolidation.full_session_handoff_organ"
 S1_GATE_SCOPE = "handoff_capsule_semantic_fidelity_gate"
 
 __all__ = [
+    "DEFAULT_S2_TIMEOUT_SECONDS",
+    "FALLBACK_MODE_S0_FAST_LOSSLESS",
     "ORGAN_ID",
     "S1_GATE_SCOPE",
     "SCHEMA_VERSION",
@@ -835,59 +842,7 @@ def _extract_openrouter_content(resp: Any) -> str:
 
 def _deterministic_s2_fallback(s0: Mapping[str, Any], reason: str) -> dict[str, Any]:
     """Deterministic fallback synthesis when live S2 is disabled, unkeyed, or failed."""
-    post_mortem: list[dict[str, str]] = []
-    for err in s0.get("tool_errors", []):
-        post_mortem.append(
-            {
-                "failure_mode": f"Tool error at step {err.get('step_index')} ({err.get('reason')})",
-                "evidence": str(err.get("text", "")),
-                "turn_1_upgrade": "Verify preconditions and inspect exact error receipt before retrying.",
-            }
-        )
-    for hd in s0.get("hook_denials", []):
-        post_mortem.append(
-            {
-                "failure_mode": f"Hook denial at step {hd.get('step_index')} ({', '.join(hd.get('tokens') or [])})",
-                "evidence": str(hd.get("text", "")),
-                "turn_1_upgrade": "Respect guardrails and route mutations through sanctioned lane/tier.",
-            }
-        )
-    for ed in s0.get("escaped_detections", []):
-        post_mortem.append(
-            {
-                "failure_mode": f"Escaped detection at step {ed.get('step_index')}",
-                "evidence": str(ed.get("text", "")),
-                "turn_1_upgrade": "Eliminate the root cause of human intervention before resuming autonomous flow.",
-            }
-        )
-    if not post_mortem:
-        post_mortem.append(
-            {
-                "failure_mode": "No explicit runtime errors recorded in harvested transcript",
-                "evidence": f"Harvested {s0.get('total_records_harvested', 0)} records cleanly (S2 status: {reason}).",
-                "turn_1_upgrade": "Execute Turn-1 checklist directly while preserving all verbatim Founder directives.",
-            }
-        )
-
-    checklist: list[str] = [
-        "Re-read all verbatim Founder directives in Section 1 before taking action.",
-        "Address every post-mortem upgrade in Section 2 on Turn 1.",
-    ]
-    extra = s0.get("extra_context")
-    if isinstance(extra, Mapping) and extra:
-        checklist.append("Reconcile live extra_context state recorded in Section 4.")
-
-    return {
-        "executive_summary": (
-            f"Deterministic S0-backed handoff for session {s0.get('outgoing_cid', '')} "
-            f"(S2 fallback reason: {reason}). Preserved {s0.get('verbatim_user_turns_total', 0)} "
-            f"verbatim Founder turns across {s0.get('total_records_harvested', 0)} harvested records."
-        ),
-        "behavioral_post_mortem": post_mortem,
-        "architectural_decisions": [],
-        "rejected_dead_ends": [],
-        "live_state_and_checklist": checklist,
-    }
+    return build_s0_fast_lossless_handoff(s0, reason)
 
 
 _S2_MAP_REDUCE_CHAR_THRESHOLD = 450_000
@@ -899,6 +854,7 @@ def _call_s2_single_prompt(
     *,
     s2_model: str,
     openrouter_fn: Any = None,
+    timeout_seconds: float = DEFAULT_S2_TIMEOUT_SECONDS,
 ) -> tuple[str | None, str]:
     """Send a single S2 prompt via injected openrouter_fn or live OpenRouter HTTP."""
     messages = [
@@ -924,6 +880,8 @@ def _call_s2_single_prompt(
                 )
             except TypeError:
                 raw_resp = openrouter_fn(prompt)
+            if raw_resp is None:
+                return None, "error:empty_response"
             return _extract_openrouter_content(raw_resp), "ok"
         except Exception as exc:
             return None, f"error:{type(exc).__name__}"
@@ -950,11 +908,13 @@ def _call_s2_single_prompt(
         },
     )
     try:
-        with urllib_request.urlopen(req, timeout=120.0) as resp:
+        with urllib_request.urlopen(req, timeout=timeout_seconds) as resp:
             resp_raw = resp.read().decode("utf-8", errors="replace")
         resp_obj = json.loads(resp_raw)
         return _extract_openrouter_content(resp_obj), "ok"
-    except (urllib_error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+    except TimeoutError:
+        return None, f"timeout:{timeout_seconds}s"
+    except (urllib_error.URLError, json.JSONDecodeError, OSError) as exc:
         return None, f"error:{type(exc).__name__}"
 
 
@@ -1038,8 +998,11 @@ def _render_handoff_markdown(
         f"- **Total Records Harvested:** {s0.get('total_records_harvested', 0)}",
         f"- **Truncated Fields Resolved from `transcript_full.jsonl`:** {s0.get('truncated_fields_resolved_count', 0)}",
         f"- **Verbatim Founder Turns:** {s0.get('verbatim_user_turns_total', 0)}",
-        "",
     ]
+    if s2.get("fallback_mode"):
+        lines.append(f"- **Fallback Mode:** `{s2.get('fallback_mode')}`")
+        lines.append(f"- **Fallback Reason:** `{s2.get('fallback_reason') or 'unknown'}`")
+    lines.append("")
 
     exec_summary = str(s2.get("executive_summary") or "").strip()
     if exec_summary:
@@ -1168,8 +1131,25 @@ def _render_handoff_markdown(
     lines.extend([_MANDATORY_SECTIONS[4], ""])
     lines.append(f"- **Transcript Directory:** `{s0.get('transcript_dir') or 'unavailable'}`")
     lines.append(f"- **Total Indexed Steps:** {len(s0.get('step_index_map') or [])}")
-    lines.append("")
     step_map = s0.get("step_index_map") or []
+    tp = s2.get("transcript_pointers") if isinstance(s2.get("transcript_pointers"), Mapping) else {}
+    first_line = tp.get("first_line")
+    last_line = tp.get("last_line")
+    if first_line is None or last_line is None:
+        line_nums = [
+            entry.get("transcript_line")
+            for entry in step_map
+            if isinstance(entry, Mapping)
+            and isinstance(entry.get("transcript_line"), int)
+            and not isinstance(entry.get("transcript_line"), bool)
+            and entry.get("transcript_line") > 0
+        ]
+        if line_nums:
+            first_line = min(line_nums)
+            last_line = max(line_nums)
+    if first_line is not None and last_line is not None:
+        lines.append(f"- **Transcript Line Range:** `{first_line}`–`{last_line}`")
+    lines.append("")
     if step_map:
         lines.append("| Step | Type | Source | Line | Full Override | Created At |")
         lines.append("| --- | --- | --- | --- | --- | --- |")
@@ -1582,6 +1562,8 @@ def synthesize_lossless_shift_handoff(
         "fidelity_passed": fidelity_passed,
         "s1_status": str(s1_result["status"]),
         "s2_status": str(s2_status),
+        "fallback_mode": s2.get("fallback_mode") or None,
+        "fallback_reason": s2.get("fallback_reason") or "",
         "repair_passes": int(repair_passes),
         "anchor_digest": str(s0["anchor_digest"]),
         "total_records_harvested": int(s0["total_records_harvested"]),

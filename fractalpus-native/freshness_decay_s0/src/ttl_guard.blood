@@ -1,0 +1,241 @@
+namespace freshness_decay_s0
+
+@derive(std.Json)
+pub struct TtlGuardInput {
+    pub seat_id: str,
+    pub written_at_seconds: f64,
+    pub now_seconds: f64,
+    pub ttl_seconds: f64,
+    pub max_clock_skew_seconds: f64,
+    pub min_writer_seat_epoch: u64,
+    pub entry_epoch: u64,
+}
+
+@derive(std.Json)
+pub struct TtlGuardReceipt {
+    pub ok: bool,
+    pub backend: str,
+    pub seat_id: str,
+    pub decision: str,
+    pub stale: bool,
+    pub age_seconds: f64,
+    pub remaining_seconds: f64,
+    pub ttl_seconds: f64,
+    pub reason: str,
+    pub error: str,
+}
+
+priv fn ttl_is_finite(x: f64) -> bool {
+    !std.f64.is_nan(x) && !std.f64.is_infinite(x)
+}
+
+priv fn make_ttl_error_receipt(seat_id: str, msg: str) -> TtlGuardReceipt {
+    TtlGuardReceipt {
+        ok: false,
+        backend: "blood_s0",
+        seat_id: seat_id.clone(),
+        decision: "",
+        stale: true,
+        age_seconds: 0.0,
+        remaining_seconds: 0.0,
+        ttl_seconds: 0.0,
+        reason: "",
+        error: msg.clone(),
+    }
+}
+
+pub fn evaluate_ttl_guard(inp: TtlGuardInput) -> TtlGuardReceipt {
+    if !ttl_is_finite(inp.written_at_seconds)
+        || !ttl_is_finite(inp.now_seconds)
+        || !ttl_is_finite(inp.ttl_seconds)
+        || !ttl_is_finite(inp.max_clock_skew_seconds)
+    {
+        return make_ttl_error_receipt(inp.seat_id, "non_finite_numeric_field")
+    }
+    if inp.ttl_seconds <= 0.0 {
+        return make_ttl_error_receipt(inp.seat_id, "invalid_ttl_seconds")
+    }
+    if inp.max_clock_skew_seconds < 0.0 {
+        return make_ttl_error_receipt(inp.seat_id, "invalid_max_clock_skew")
+    }
+
+    let raw_age = inp.now_seconds - inp.written_at_seconds
+    if raw_age < -inp.max_clock_skew_seconds {
+        return TtlGuardReceipt {
+            ok: true,
+            backend: "blood_s0",
+            seat_id: inp.seat_id.clone(),
+            decision: "reject_clock_skew",
+            stale: true,
+            age_seconds: 0.0,
+            remaining_seconds: 0.0,
+            ttl_seconds: inp.ttl_seconds,
+            reason: "future_timestamp_exceeds_clock_skew",
+            error: "",
+        }
+    }
+
+    let age_seconds = if raw_age < 0.0 { 0.0 } else { raw_age }
+
+    if inp.entry_epoch < inp.min_writer_seat_epoch {
+        return TtlGuardReceipt {
+            ok: true,
+            backend: "blood_s0",
+            seat_id: inp.seat_id.clone(),
+            decision: "reject_epoch_stale",
+            stale: true,
+            age_seconds: age_seconds,
+            remaining_seconds: 0.0,
+            ttl_seconds: inp.ttl_seconds,
+            reason: "entry_epoch_below_seat_minimum",
+            error: "",
+        }
+    }
+
+    if age_seconds >= inp.ttl_seconds {
+        return TtlGuardReceipt {
+            ok: true,
+            backend: "blood_s0",
+            seat_id: inp.seat_id.clone(),
+            decision: "reject_stale",
+            stale: true,
+            age_seconds: age_seconds,
+            remaining_seconds: 0.0,
+            ttl_seconds: inp.ttl_seconds,
+            reason: "ttl_expired",
+            error: "",
+        }
+    }
+
+    TtlGuardReceipt {
+        ok: true,
+        backend: "blood_s0",
+        seat_id: inp.seat_id.clone(),
+        decision: "allow_fresh",
+        stale: false,
+        age_seconds: age_seconds,
+        remaining_seconds: inp.ttl_seconds - age_seconds,
+        ttl_seconds: inp.ttl_seconds,
+        reason: "within_ttl",
+        error: "",
+    }
+}
+
+pub fn evaluate_ttl_guard_json(raw_json: str) -> TtlGuardReceipt {
+    let decoded = try {
+        std.json.decode<TtlGuardInput>(raw_json)?
+    } catch {
+        std.json.Bad { .. } => return make_ttl_error_receipt("", "malformed_json"),
+    }
+    evaluate_ttl_guard(decoded)
+}
+
+pub fn test_ttl_guard_allow_and_expire() -> u8 {
+    let fresh = evaluate_ttl_guard(TtlGuardInput {
+        seat_id: "seat-a",
+        written_at_seconds: 100.0,
+        now_seconds: 112.5,
+        ttl_seconds: 30.0,
+        max_clock_skew_seconds: 2.0,
+        min_writer_seat_epoch: 1u64,
+        entry_epoch: 1u64,
+    })
+    assert(fresh.ok)
+    assert(!fresh.stale)
+    assert(fresh.decision == "allow_fresh")
+    assert(fresh.reason == "within_ttl")
+    assert(std.f64.abs(fresh.age_seconds - 12.5) < 1e-9)
+    assert(std.f64.abs(fresh.remaining_seconds - 17.5) < 1e-9)
+
+    let expired = evaluate_ttl_guard(TtlGuardInput {
+        seat_id: "seat-a",
+        written_at_seconds: 100.0,
+        now_seconds: 130.0,
+        ttl_seconds: 30.0,
+        max_clock_skew_seconds: 2.0,
+        min_writer_seat_epoch: 1u64,
+        entry_epoch: 1u64,
+    })
+    assert(expired.ok)
+    assert(expired.stale)
+    assert(expired.decision == "reject_stale")
+    assert(expired.reason == "ttl_expired")
+    assert(std.f64.abs(expired.remaining_seconds - 0.0) < 1e-9)
+    0u8
+}
+
+pub fn test_ttl_guard_skew_and_epoch() -> u8 {
+    let within_skew = evaluate_ttl_guard(TtlGuardInput {
+        seat_id: "seat-b",
+        written_at_seconds: 101.0,
+        now_seconds: 100.0,
+        ttl_seconds: 30.0,
+        max_clock_skew_seconds: 2.0,
+        min_writer_seat_epoch: 0u64,
+        entry_epoch: 0u64,
+    })
+    assert(within_skew.ok)
+    assert(!within_skew.stale)
+    assert(within_skew.decision == "allow_fresh")
+    assert(std.f64.abs(within_skew.age_seconds - 0.0) < 1e-9)
+
+    let bad_skew = evaluate_ttl_guard(TtlGuardInput {
+        seat_id: "seat-b",
+        written_at_seconds: 105.0,
+        now_seconds: 100.0,
+        ttl_seconds: 30.0,
+        max_clock_skew_seconds: 2.0,
+        min_writer_seat_epoch: 0u64,
+        entry_epoch: 0u64,
+    })
+    assert(bad_skew.ok)
+    assert(bad_skew.stale)
+    assert(bad_skew.decision == "reject_clock_skew")
+    assert(bad_skew.reason == "future_timestamp_exceeds_clock_skew")
+
+    let old_epoch = evaluate_ttl_guard(TtlGuardInput {
+        seat_id: "seat-c",
+        written_at_seconds: 100.0,
+        now_seconds: 105.0,
+        ttl_seconds: 30.0,
+        max_clock_skew_seconds: 2.0,
+        min_writer_seat_epoch: 5u64,
+        entry_epoch: 4u64,
+    })
+    assert(old_epoch.ok)
+    assert(old_epoch.stale)
+    assert(old_epoch.decision == "reject_epoch_stale")
+    assert(old_epoch.reason == "entry_epoch_below_seat_minimum")
+    0u8
+}
+
+pub fn test_ttl_guard_invalid_inputs() -> u8 {
+    let bad_ttl = evaluate_ttl_guard(TtlGuardInput {
+        seat_id: "seat-d",
+        written_at_seconds: 100.0,
+        now_seconds: 105.0,
+        ttl_seconds: 0.0,
+        max_clock_skew_seconds: 2.0,
+        min_writer_seat_epoch: 0u64,
+        entry_epoch: 0u64,
+    })
+    assert(!bad_ttl.ok)
+    assert(bad_ttl.error == "invalid_ttl_seconds")
+
+    let bad_skew = evaluate_ttl_guard(TtlGuardInput {
+        seat_id: "seat-d",
+        written_at_seconds: 100.0,
+        now_seconds: 105.0,
+        ttl_seconds: 30.0,
+        max_clock_skew_seconds: -1.0,
+        min_writer_seat_epoch: 0u64,
+        entry_epoch: 0u64,
+    })
+    assert(!bad_skew.ok)
+    assert(bad_skew.error == "invalid_max_clock_skew")
+
+    let bad_json = evaluate_ttl_guard_json("{}")
+    assert(!bad_json.ok)
+    assert(bad_json.error == "malformed_json")
+    0u8
+}

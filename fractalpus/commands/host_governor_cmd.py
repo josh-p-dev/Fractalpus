@@ -73,6 +73,11 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Optional path to shared JSON state file for --broker.",
     )
+    parser.add_argument(
+        "--queue-status",
+        action="store_true",
+        help="Report ExclusiveResourceQueue readiness and telemetry summary.",
+    )
 
 
 def register_parser(
@@ -90,9 +95,31 @@ def register_parser(
 def cmd_host_governor(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "as_json", False))
     use_broker = bool(getattr(args, "broker", False))
+    use_queue_status = bool(getattr(args, "queue_status", False))
     sample_interval = float(
         getattr(args, "sample_interval", DEFAULT_SAMPLE_INTERVAL_SECONDS)
     )
+
+    if use_queue_status:
+        from fractalpus.runtime.exclusive_resource_queue import (
+            ExclusiveResourceQueue,
+        )
+
+        with ExclusiveResourceQueue(autostart=False) as queue:
+            receipts = queue.receipts()
+        queue_payload: dict[str, Any] = {
+            "ok": True,
+            "organ": "exclusive_resource_queue",
+            "receipt_count": len(receipts),
+            "status": "ready",
+        }
+        if as_json:
+            print(json.dumps(queue_payload, indent=2))
+        else:
+            print(
+                f"host-governor queue_status=ready receipt_count={len(receipts)}"
+            )
+        return 0
 
     if use_broker:
         try:

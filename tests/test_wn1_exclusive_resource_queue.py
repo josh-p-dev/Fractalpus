@@ -203,3 +203,18 @@ def test_no_invented_cap_constants() -> None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id.startswith(banned_prefixes):
             raise AssertionError(f"Found banned INVENTED_CAP identifier: {node.id}")
+
+
+def test_host_governor_queue_status_cli(capsys) -> None:
+    """host-governor --queue-status --json wires and reports ExclusiveResourceQueue readiness."""
+    import json
+
+    from fractalpus.commands import host_governor_cmd
+
+    rc = host_governor_cmd.main(["--queue-status", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["organ"] == "exclusive_resource_queue"
+    assert payload["status"] == "ready"
+    assert payload["receipt_count"] == 0

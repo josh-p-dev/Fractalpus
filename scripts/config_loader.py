@@ -131,8 +131,8 @@ class ConfigError(ValueError):
 DEFAULT_OPERATIONAL_CAPS: dict[str, int] = {
     "stall_seconds": 300,
     "reservation_ttl_seconds": 120,
-    "unbranched_cmd_steps_limit": 8,
-    "default_tool_spool_threshold_bytes": 16384,
+    "unbranched_cmd_steps_limit": 25,
+    "default_tool_spool_threshold_bytes": 65536,
 }
 
 # Minimal fallback ONLY if plugin fractalpus.config.json is deleted/unreadable.
@@ -177,23 +177,24 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "allow_overrides": [],
     },
     "shift_budgets": {
-        "yellow_steps": 900,
-        "red_steps": 1050,
-        "yellow_turns": 150,
-        "red_turns": 175,
-        "yellow_context_pct": 0.32,
-        "red_context_pct": 0.40,
+        "yellow_steps": 3500,
+        "red_steps": 4500,
+        "yellow_turns": 600,
+        "red_turns": 800,
+        "yellow_context_pct": 0.75,
+        "red_context_pct": 0.85,
         "context_window_tokens": 1_000_000,
-        "yellow_age_hours": 4.0,
-        "red_age_hours": 8.0,
-        "yellow_transcript_mb": 1.5,
-        "red_transcript_mb": 2.5,
-        "pcp_rotation_compactions": 1,
-        "red_compactions": 1,
-        "max_pcp_chars": 16384,
-        "max_single_pin_chars": 800,
-        "max_pins_block_chars": 3200,
-        "max_current_chars": 8192,
+        "context_first_when_tokens_present": True,
+        "yellow_age_hours": 8.0,
+        "red_age_hours": 12.0,
+        "yellow_transcript_mb": 16.0,
+        "red_transcript_mb": 24.0,
+        "pcp_rotation_compactions": 2,
+        "red_compactions": 3,
+        "max_pcp_chars": 32768,
+        "max_single_pin_chars": 1600,
+        "max_pins_block_chars": 6400,
+        "max_current_chars": 16384,
     },
     "operational_caps": copy.deepcopy(DEFAULT_OPERATIONAL_CAPS),
     "paths": {
@@ -254,7 +255,12 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
             "**/deliverable.md",
             "**/DONE.json",
             "**/*_brief.md",
+            "**/briefs/**",
+            "**/implementation_plan.md",
+            "**/walkthrough.md",
+            "**/.gemini/antigravity/brain/**",
         ],
+        "sniper_max_files": None,
         "max_parallel_l1": None,
         "max_parallel_l2_per_l1": None,
         "max_workers_per_l2": None,
@@ -1576,18 +1582,48 @@ def validate_shift_budgets_by_level(raw_budgets: Any) -> list[str]:
     return errors
 
 
+def resolve_context_window_tokens(
+    model_name: str | None = None,
+    *,
+    cfg: dict[str, Any] | None = None,
+    cwd: str | Path | None = None,
+) -> int:
+    """Resolve context window size dynamically for *model_name* (default 1M)."""
+    loaded = cfg if cfg is not None else load_config(cwd)
+    sb = loaded.get("shift_budgets") if isinstance(loaded, dict) else None
+    configured = sb.get("context_window_tokens") if isinstance(sb, dict) else None
+    if isinstance(configured, (int, float)) and not isinstance(configured, bool) and configured > 0:
+        default_window = int(configured)
+    else:
+        default_window = int(_FALLBACK_DEFAULTS["shift_budgets"]["context_window_tokens"])
+    if not model_name:
+        return default_window
+    low = str(model_name).strip().lower()
+    if "gemini" in low or "neon" in low or "helium" in low or "carbon" in low:
+        return max(default_window, 1_000_000)
+    if "deepseek" in low:
+        return max(default_window, 1_048_576)
+    return default_window
+
+
 def resolve_shift_budgets(
     cwd: str | Path | None = None,
     cfg: dict[str, Any] | None = None,
     level: str | None = None,
 ) -> dict[str, float]:
     loaded = cfg if cfg is not None else load_config(cwd)
-    base = {k: float(v) for k, v in _FALLBACK_DEFAULTS["shift_budgets"].items()}
+    base = {k: float(v) for k, v in _FALLBACK_DEFAULTS["shift_budgets"].items() if not isinstance(v, bool)}
+    base["context_first_when_tokens_present"] = (
+        1.0 if bool(_FALLBACK_DEFAULTS["shift_budgets"].get("context_first_when_tokens_present", True)) else 0.0
+    )
     ov = loaded.get("shift_budgets")
     if isinstance(ov, dict):
         for k in base:
-            if k in ov and isinstance(ov[k], (int, float)) and not isinstance(ov[k], bool):
-                base[k] = float(ov[k])
+            if k in ov:
+                if isinstance(ov[k], bool):
+                    base[k] = 1.0 if ov[k] else 0.0
+                elif isinstance(ov[k], (int, float)):
+                    base[k] = float(ov[k])
     norm_level = normalize_shift_budget_level(level)
     if norm_level is not None:
         by_level = ov.get("by_level") if isinstance(ov, dict) else None
@@ -1595,8 +1631,11 @@ def resolve_shift_budgets(
             for raw_lvl, tier_ov in by_level.items():
                 if normalize_shift_budget_level(raw_lvl) == norm_level and isinstance(tier_ov, dict):
                     for k in base:
-                        if k in tier_ov and isinstance(tier_ov[k], (int, float)) and not isinstance(tier_ov[k], bool):
-                            base[k] = float(tier_ov[k])
+                        if k in tier_ov:
+                            if isinstance(tier_ov[k], bool):
+                                base[k] = 1.0 if tier_ov[k] else 0.0
+                            elif isinstance(tier_ov[k], (int, float)):
+                                base[k] = float(tier_ov[k])
                     break
     return base
 

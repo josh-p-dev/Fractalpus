@@ -130,24 +130,24 @@ DEFAULT_GEARS_CONFIG: dict[str, dict[str, Any]] = {
 }
 
 DEFAULT_SHIFT_BUDGETS_CONFIG: dict[str, Any] = {
-    "yellow_steps": 150,
-    "red_steps": 200,
-    "yellow_turns": 30,
-    "red_turns": 40,
-    "yellow_context_pct": 0.35,
-    "red_context_pct": 0.5,
-    "yellow_age_hours": 2.0,
-    "red_age_hours": 4.0,
-    "yellow_transcript_mb": 2.0,
-    "red_transcript_mb": 5.0,
-    "pcp_rotation_compactions": 1,
-    "red_compactions": 2,
-    "by_level": {
-        "L0": {"yellow_turns": 50, "red_turns": 60},
-        "L1": {"yellow_turns": 30, "red_turns": 40},
-        "L2": {"yellow_turns": 30, "red_turns": 40},
-        "L3": {"yellow_turns": 30, "red_turns": 40},
-    },
+    "yellow_steps": 3500,
+    "red_steps": 4500,
+    "yellow_turns": 600,
+    "red_turns": 800,
+    "yellow_context_pct": 0.75,
+    "red_context_pct": 0.85,
+    "context_window_tokens": 1_000_000,
+    "context_first_when_tokens_present": True,
+    "yellow_age_hours": 8.0,
+    "red_age_hours": 12.0,
+    "yellow_transcript_mb": 16.0,
+    "red_transcript_mb": 24.0,
+    "pcp_rotation_compactions": 2,
+    "red_compactions": 3,
+    "max_pcp_chars": 32768,
+    "max_single_pin_chars": 1600,
+    "max_pins_block_chars": 6400,
+    "max_current_chars": 16384,
 }
 
 _JEV_ROI_EXPLAINER = (
@@ -804,10 +804,16 @@ def _build_fractalpus_config(
         },
         "shift_budgets": {
             **{k: v for k, v in DEFAULT_SHIFT_BUDGETS_CONFIG.items() if k != "by_level"},
-            "by_level": {
-                lvl: dict(vals)
-                for lvl, vals in DEFAULT_SHIFT_BUDGETS_CONFIG["by_level"].items()
-            },
+            **(
+                {
+                    "by_level": {
+                        lvl: dict(vals)
+                        for lvl, vals in DEFAULT_SHIFT_BUDGETS_CONFIG["by_level"].items()
+                    }
+                }
+                if "by_level" in DEFAULT_SHIFT_BUDGETS_CONFIG
+                else {}
+            ),
         },
         "topology": topology,
         "planning": planning,

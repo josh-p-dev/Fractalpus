@@ -69,47 +69,24 @@
     ]
   },
   "shift_budgets": {
-    "yellow_steps": 900,
-    "red_steps": 1050,
-    "yellow_turns": 150,
-    "red_turns": 175,
-    "yellow_context_pct": 0.32,
-    "red_context_pct": 0.40,
+    "yellow_steps": 3500,
+    "red_steps": 4500,
+    "yellow_turns": 600,
+    "red_turns": 800,
+    "yellow_context_pct": 0.75,
+    "red_context_pct": 0.85,
     "context_window_tokens": 1000000,
-    "yellow_transcript_mb": 1.5,
-    "red_transcript_mb": 2.5,
-    "pcp_rotation_compactions": 1,
-    "red_compactions": 1,
-    "max_pcp_chars": 16384,
-    "max_single_pin_chars": 800,
-    "max_pins_block_chars": 3200,
-    "max_current_chars": 8192,
-    "by_level": {
-      "L0": {
-        "yellow_turns": 150,
-        "red_turns": 175,
-        "yellow_steps": 900,
-        "red_steps": 1050
-      },
-      "L1": {
-        "yellow_turns": 150,
-        "red_turns": 175,
-        "yellow_steps": 900,
-        "red_steps": 1050
-      },
-      "L2": {
-        "yellow_turns": 150,
-        "red_turns": 175,
-        "yellow_steps": 900,
-        "red_steps": 1050
-      },
-      "L3": {
-        "yellow_turns": 150,
-        "red_turns": 175,
-        "yellow_steps": 900,
-        "red_steps": 1050
-      }
-    }
+    "context_first_when_tokens_present": true,
+    "yellow_age_hours": 8.0,
+    "red_age_hours": 12.0,
+    "yellow_transcript_mb": 16.0,
+    "red_transcript_mb": 24.0,
+    "pcp_rotation_compactions": 2,
+    "red_compactions": 3,
+    "max_pcp_chars": 32768,
+    "max_single_pin_chars": 1600,
+    "max_pins_block_chars": 6400,
+    "max_current_chars": 16384
   },
   "paths": {
     "worktree_root": "",
@@ -165,6 +142,7 @@
     "max_subagents_per_l3": null,
     "l2_direct_edit_soft_limit": 0,
     "l2_enforce_mode": "strict",
+    "sniper_max_files": null,
     "auto_pin_levels": ["l0"]
   },
   "adaptive_topology": {

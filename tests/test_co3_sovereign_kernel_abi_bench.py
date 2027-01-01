@@ -26,7 +26,8 @@ def test_run_benchmark_receipt_structure_and_digest() -> None:
     assert receipt["lib_probe_status"] == "not_provided"
     assert receipt["cpu_count"] >= 0
     assert isinstance(receipt["sha256"], str)
-    assert len(receipt["sha256"]) == 64
+    assert bytes.fromhex(receipt["sha256"])
+    assert receipt["sha256"] == receipt["sha256"].lower()
     int(receipt["sha256"], 16)
     assert receipt["sha256"] == compute_receipt_sha256(receipt)
 

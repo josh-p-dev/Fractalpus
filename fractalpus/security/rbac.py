@@ -14,6 +14,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 
+from fractalpus.security.tenant_quota_guardrails import (
+    TenantQuotaExceededError,
+    TenantQuotaGuardrails,
+    validate_tenant_id,
+)
+
 __all__ = [
     "ROLE_CAPABILITIES",
     "AuthDecision",
@@ -66,6 +72,7 @@ class ScopedToken:
     capabilities: frozenset[str]
     expires_utc: str | None = None
     label: str = ""
+    tenant_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -111,8 +118,14 @@ class RBACTokenRegistry:
     never from unsigned request headers such as ``X-Role``.
     """
 
-    def __init__(self, tokens: Iterable[ScopedToken] = ()) -> None:
+    def __init__(
+        self,
+        tokens: Iterable[ScopedToken] = (),
+        *,
+        quota_guard: TenantQuotaGuardrails | None = None,
+    ) -> None:
         self._tokens: list[ScopedToken] = list(tokens)
+        self._quota_guard: TenantQuotaGuardrails | None = quota_guard
 
     @classmethod
     def create_default(cls, admin_token: str) -> RBACTokenRegistry:
@@ -131,6 +144,7 @@ class RBACTokenRegistry:
         ttl_seconds: float | None = None,
         capabilities: Iterable[str] | None = None,
         label: str = "",
+        tenant_id: str = "",
     ) -> ScopedToken:
         """Register a scoped token in the registry and return its record."""
         clean_token = str(token or "").strip()
@@ -149,12 +163,16 @@ class RBACTokenRegistry:
                 .isoformat()
                 .replace("+00:00", "Z")
             )
+        clean_tenant = str(tenant_id or "").strip()
+        if clean_tenant:
+            clean_tenant = validate_tenant_id(clean_tenant)
         entry = ScopedToken(
             token=clean_token,
             role=resolved_role,
             capabilities=resolved_caps,
             expires_utc=resolved_expires,
             label=label,
+            tenant_id=clean_tenant,
         )
         self._tokens.append(entry)
         return entry
@@ -165,6 +183,8 @@ class RBACTokenRegistry:
         required_capability: str,
         *,
         now: datetime | None = None,
+        projected_usd: float | None = None,
+        approved: bool = False,
     ) -> AuthDecision:
         """Verify *provided_token* against *required_capability* in constant time."""
         candidate = str(provided_token or "").strip()
@@ -215,6 +235,35 @@ class RBACTokenRegistry:
                 capability=required_capability,
                 message=f"Forbidden: role does not grant capability {required_capability}",
             )
+
+        if projected_usd is not None and self._quota_guard is not None:
+            try:
+                quota_decision = self._quota_guard.record_spend(
+                    matched.tenant_id,
+                    projected_usd,
+                    approved=approved,
+                    now=now,
+                )
+            except TenantQuotaExceededError as exc:
+                status = 403 if exc.error_code == "approval_required" else 429
+                return AuthDecision(
+                    allowed=False,
+                    status_code=status,
+                    error_code=exc.error_code,
+                    role=matched.role,
+                    capability=required_capability,
+                    message=str(exc),
+                )
+            if not quota_decision.allowed:
+                status = 403 if quota_decision.error_code == "approval_required" else 429
+                return AuthDecision(
+                    allowed=False,
+                    status_code=status,
+                    error_code=quota_decision.error_code,
+                    role=matched.role,
+                    capability=required_capability,
+                    message=quota_decision.reason,
+                )
 
         return AuthDecision(
             allowed=True,

@@ -21,6 +21,10 @@ from fractalpus.smartscripts.recorder import (
     VALID_PROVENANCES,
     emit_capability_ledger_event,
 )
+from fractalpus.smartscripts.v2_telemetry_verifier import (
+    verify_ledger_telemetry,
+    verify_telemetry_record,
+)
 
 __all__ = [
     "DEFAULT_BASELINE_LATENCY_MS",
@@ -406,18 +410,22 @@ def record_execution_outcome(
     )
 
     if execution_mode == "dry_run":
+        dry_run_savings = {
+            "tokens_saved": 0,
+            "ms_saved": 0.0,
+            "usd_saved": 0.0,
+            "pricing_basis": SAVINGS_PRICING_BASIS,
+        }
         return {
             "emitted_states": [],
             "skipped_states": ["dry_run"],
-            "savings": {
-                "tokens_saved": 0,
-                "ms_saved": 0.0,
-                "usd_saved": 0.0,
-                "pricing_basis": SAVINGS_PRICING_BASIS,
-            },
+            "savings": dry_run_savings,
             "ledger_path": str(target_ledger),
             "execution_id": execution_id,
             "receipt_id": receipt_id,
+            "telemetry_verification": verify_telemetry_record(
+                {**rec, **dry_run_savings, "execution_mode": execution_mode},
+            ),
         }
 
     savings = _compute_savings(
@@ -498,6 +506,20 @@ def record_execution_outcome(
         "ledger_path": str(target_ledger),
         "execution_id": execution_id,
         "receipt_id": receipt_id,
+        "telemetry_verification": verify_telemetry_record(
+            {
+                **rec,
+                "capability_id": skill_id,
+                "execution_mode": execution_mode,
+                "provenance": provenance,
+                "success": success,
+                "latency_ms": latency_ms,
+                "tokens_saved": savings["tokens_saved"],
+                "ms_saved": savings["ms_saved"],
+                "usd_saved": savings["usd_saved"],
+            },
+            receipt=rec,
+        ),
     }
 
 
@@ -1101,6 +1123,7 @@ def summarize_capability_ledger(
         "legacy_stub_rows_skipped": legacy_stub_rows_skipped,
         "noop_rows_suppressed": noop_rows_suppressed,
         "plumbing_rows_coalesced": plumbing_rows_coalesced,
+        "telemetry_verification": verify_ledger_telemetry(ledger_entries, receipts),
     }
 
     with _SUMMARY_CACHE_LOCK:

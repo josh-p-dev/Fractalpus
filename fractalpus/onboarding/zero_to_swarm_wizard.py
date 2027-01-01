@@ -48,6 +48,7 @@ from fractalpus.onboarding.starter_config import (
     build_starter_config,
     sanitize_github_repo_slug,
 )
+from fractalpus.onboarding.studio_profile_bootstrap import bootstrap_studio_profile
 from fractalpus.onboarding_cells.profile_activation import has_explicit_user_opt_out
 
 API_KEY_ENV_VARS: tuple[str, ...] = (
@@ -97,9 +98,10 @@ class QuickstartResult:
     doctor_summary: str
     first_swarm_hint: str
     warnings: tuple[str, ...]
+    studio_profile: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "ok": self.ok,
             "repo_root": self.repo_root,
             "profile": self.profile,
@@ -116,6 +118,9 @@ class QuickstartResult:
             "first_swarm_hint": self.first_swarm_hint,
             "warnings": list(self.warnings),
         }
+        if self.studio_profile is not None:
+            payload["studio_profile"] = dict(self.studio_profile)
+        return payload
 
 
 def _parse_github_slug(raw: str) -> str:
@@ -570,7 +575,20 @@ def run_zero_to_swarm_wizard(
     except (OSError, ValueError, RuntimeError, TypeError) as exc:
         warnings.append(f"living architecture map generation failed: {exc}")
 
-    # 4. Optional doctor verification.
+    # 4. Studio profile readiness check (Canon Law 1 + Tier B + Bucket-A hygiene).
+    studio_receipt_dict: dict[str, Any] | None = None
+    try:
+        studio_receipt = bootstrap_studio_profile(
+            root,
+            profile_name=selection.profile,
+            write_profile=False,
+        )
+        studio_receipt_dict = studio_receipt.to_dict()
+        warnings.extend(studio_receipt.warnings)
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        warnings.append(f"studio profile bootstrap warning: {exc}")
+
+    # 5. Optional doctor verification.
     doctor_ok: bool | None
     doctor_summary: str
     if skip_doctor:
@@ -600,6 +618,7 @@ def run_zero_to_swarm_wizard(
         doctor_summary=doctor_summary,
         first_swarm_hint=first_swarm_hint,
         warnings=tuple(warnings),
+        studio_profile=studio_receipt_dict,
     )
 
     if not non_interactive:

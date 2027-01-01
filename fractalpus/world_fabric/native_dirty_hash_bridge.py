@@ -191,3 +191,84 @@ def compute_dirty_hash_delta(
     result = _python_compute_delta(previous, current)
     result["fallback_reason"] = fallback_reason
     return result
+
+
+def apply_dirty_hash_delta_to_cache(
+    cache: Any,
+    previous: Sequence[Mapping[str, Any]],
+    current: Sequence[Mapping[str, Any]],
+    *,
+    surface_id: str | None = None,
+    prev_epoch: int | None = None,
+    curr_epoch: int | None = None,
+    binary_path: str | Path | None = None,
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Compute dirty-tile delta and selectively invalidate dirty entries in ``cache``."""
+    delta = compute_dirty_hash_delta(
+        previous,
+        current,
+        prev_epoch=prev_epoch,
+        curr_epoch=curr_epoch,
+        binary_path=binary_path,
+        timeout_s=timeout_s,
+    )
+    if not delta.get("ok"):
+        return {
+            "ok": False,
+            "read_only": True,
+            "error": delta.get("error", "DELTA_FAILED"),
+            "engine": delta.get("engine", ENGINE_NAME),
+            "backend": delta.get("backend", BACKEND_PYTHON),
+            "surface_id": surface_id,
+            "invalidated_tile_ids": [],
+            "invalidated_count": 0,
+            "added_tile_ids": [],
+            "preserved_count": 0,
+            "dirty_ratio": 0.0,
+            "delta": delta,
+        }
+
+    dirty_items = delta.get("dirty", [])
+    to_invalidate = sorted(
+        {
+            str(item["tile_id"])
+            for item in dirty_items
+            if isinstance(item, Mapping) and item.get("change") in ("modified", "removed")
+        }
+    )
+    added_tile_ids = sorted(
+        {
+            str(item["tile_id"])
+            for item in dirty_items
+            if isinstance(item, Mapping) and item.get("change") == "added"
+        }
+    )
+
+    invalidation = cache.invalidate_tiles(
+        to_invalidate,
+        surface_id=surface_id,
+        reason="dirty_hash_delta",
+    )
+    invalidated_count = (
+        int(invalidation.get("invalidated_count", len(to_invalidate)))
+        if isinstance(invalidation, Mapping)
+        else len(to_invalidate)
+    )
+    stats_fn = getattr(cache, "stats", None)
+    cache_stats = stats_fn() if callable(stats_fn) else None
+
+    return {
+        "ok": True,
+        "read_only": True,
+        "engine": delta.get("engine", ENGINE_NAME),
+        "backend": delta.get("backend", BACKEND_PYTHON),
+        "surface_id": surface_id,
+        "invalidated_tile_ids": to_invalidate,
+        "invalidated_count": invalidated_count,
+        "added_tile_ids": added_tile_ids,
+        "preserved_count": int(delta.get("unchanged_count", 0)),
+        "dirty_ratio": float(delta.get("dirty_ratio", 0.0)),
+        "delta": delta,
+        "cache_stats": cache_stats,
+    }

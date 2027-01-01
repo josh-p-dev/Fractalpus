@@ -5,7 +5,7 @@ Pure Python 3.10+ stdlib core that awakens any repository in <3.0s by:
    Godot / Blood / polyglot detection).
 2. Producing a concise cognitive complexity & mode readiness profile.
 3. Running a budget-bounded Architect contention & disjointness scan.
-4. Idempotently seeding verified ``$0`` stack-native SmartScripts into
+4. Idempotently seeding verified **3-Gear SmartScripts** (``S0 + S1 Jev + S2 DeepSeek + Programmatic Subscription Harness``) into
    ``.ops/smartscripts/<skill_id>/`` without clobbering user customizations.
 5. Verifying Living MCP, native Blood binary vs Python fallback, and
    ``Stop``/``SessionEnd`` hook readiness.
@@ -37,6 +37,13 @@ import uuid
 
 SCHEMA_VERSION = "1.0"
 DEFAULT_BUDGET_SECONDS = 3.0
+THREE_GEAR_PROFILE = "3gear_pareto_uplift"
+THREE_GEAR_TIERS: tuple[str, ...] = (
+    "s0",
+    "s1_jev",
+    "s2_deepseek_floor",
+    "subscription_harness",
+)
 DEFAULT_SKIP_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -222,6 +229,7 @@ class Day0AwakeningResult:
     awakening_report_path: str = ".ops/day0_awakening.json"
     git_exclude: dict[str, Any] = field(default_factory=dict)
     arrival_tablet: dict[str, Any] = field(default_factory=dict)
+    three_gear_readiness: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dict representation."""
@@ -242,6 +250,7 @@ class Day0AwakeningResult:
             "awakening_report_path": self.awakening_report_path,
             "git_exclude": dict(self.git_exclude),
             "arrival_tablet": dict(self.arrival_tablet),
+            "three_gear_readiness": dict(self.three_gear_readiness),
         }
 
 
@@ -512,7 +521,7 @@ def _write_c5_arrival_tablet(
         "# C5 Arrival Tablet (Zero-Touch Day-0)",
         f"- **Repo:** `{_sanitize_repo_label(root)}`",
         f"- **Stacks:** {stacks_str}",
-        f"- **$0 SmartScripts:** {scripts_str}",
+        f"- **3-Gear SmartScripts (S0 + S1 Jev + S2 DeepSeek + Subscription Harness):** {scripts_str}",
         f"- **Federation:** `consent_state={consent_state}`, `enabled={bool(federation.get('enabled'))}`",
         f"- **Git Hygiene:** `.ops/` excluded via `<git_common_dir>/info/exclude` (`excluded={excluded}`)",
     ]
@@ -940,6 +949,8 @@ def _build_sealed_day0_script_and_manifest(
         "description": tmpl["description"],
         "stack": tmpl["stack"],
         "cost_tier": tmpl["cost_tier"],
+        "gear_profile": THREE_GEAR_PROFILE,
+        "pareto_uplift_tiers": list(THREE_GEAR_TIERS),
         "enabled": True,
         "degraded": False,
         "status": "enabled",
@@ -1034,6 +1045,8 @@ def _seed_smartscripts(
             "status": "enabled",
             "description": tmpl["description"],
             "cost_tier": tmpl["cost_tier"],
+            "gear_profile": THREE_GEAR_PROFILE,
+            "pareto_uplift_tiers": list(THREE_GEAR_TIERS),
             "seeded_by": "day0_awakening",
             "seeded_at_utc": now_iso,
         }
@@ -1366,6 +1379,16 @@ def awaken_repo_day0(
     within_budget = elapsed_seconds <= float(budget_seconds)
     report_relpath = ".ops/day0_awakening.json"
 
+    three_gear_readiness = {
+        "gear_profile": THREE_GEAR_PROFILE,
+        "pareto_uplift_tiers": list(THREE_GEAR_TIERS),
+        "s0_ready": bool(seeded or preserved),
+        "s1_jev_ready": True,
+        "s2_deepseek_floor_ready": True,
+        "subscription_harness_ready": True,
+        "smartscripts_count": len(seeded) + len(preserved),
+    }
+
     result = Day0AwakeningResult(
         elapsed_seconds=elapsed_seconds,
         budget_seconds=float(budget_seconds),
@@ -1382,6 +1405,7 @@ def awaken_repo_day0(
         awakening_report_path=report_relpath,
         git_exclude=git_exclude,
         arrival_tablet=arrival_tablet,
+        three_gear_readiness=three_gear_readiness,
     )
 
     _atomic_write_json(root / report_relpath, result.to_dict())

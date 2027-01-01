@@ -7,6 +7,10 @@ escalations.
 Uses a data-driven fitted Pareto cost band (never a blind 0.5 cutoff) and a
 3-outcome consequential gate (``act`` / ``escalate`` / ``hold``) with an
 injectable judge callable that satisfies ``run_perturbation_suite`` (SS-09..SS-11).
+
+Targets **3-Gear Pareto Uplift** pipelines (``S0 + S1 Jev 1.16.0 + S2 DeepSeek
+V4.1-1214:floor + subscription_harness``) rather than flattening expensive
+successes into brittle S0-only zero-cost scripts.
 """
 
 from __future__ import annotations
@@ -158,6 +162,21 @@ def fit_pareto_cost_band(records: Sequence[Mapping[str, Any]]) -> ParetoCostBand
     )
 
 
+def _build_pareto_uplift_tiers(
+    costs: Mapping[str, float],
+    band: ParetoCostBand,
+) -> list[str]:
+    """Select the 3-Gear Pareto Uplift tier stack for an expensive success."""
+    tiers = ["s0", "s1_jev", "s2_deepseek_floor"]
+    if (
+        costs.get("turns", 0.0) > band.turns_p75
+        or costs.get("tokens", 0.0) > band.tokens_p75
+        or costs.get("escalations", 0.0) > band.escalations_p75
+    ):
+        tiers.append("subscription_harness")
+    return tiers
+
+
 def evaluate_expensive_success(
     record: Mapping[str, Any],
     judge_fn: JudgeFn | None = None,
@@ -167,7 +186,8 @@ def evaluate_expensive_success(
     """Evaluate a single task/wave record through the 3-outcome consequential gate.
 
     Returns ``outcome`` / ``decision`` in ``{"act", "escalate", "hold"}``:
-    - ``act``: auto-compile ``$0`` SmartScript / tablet compression.
+    - ``act``: promote to a **3-Gear Pareto Uplift** pipeline
+      (``S0 + S1 Jev 1.16.0 + S2 DeepSeek V4.1-1214:floor + subscription_harness``).
     - ``escalate``: queue structural Strangler/RSI ticket (or fail-closed when
       judge is uncertain, unavailable, or absent).
     - ``hold``: within fitted Pareto cost band OR judge rejects intervention.
@@ -203,15 +223,21 @@ def evaluate_expensive_success(
             "decision": "hold",
             "outcome": "hold",
             "recommended_action": "within_pareto_cost_band",
+            "recommended_gear_profile": "hold_within_band",
+            "target_pipeline": "none",
+            "pareto_uplift_tiers": [],
             "excess_reasons": excess_reasons,
             "costs": costs,
             "pareto_band": band.to_dict(),
             "judge_status": "not_needed_within_band",
         }
 
+    uplift_tiers = _build_pareto_uplift_tiers(costs, band)
+    uplift_pipeline = "+".join(uplift_tiers)
+
     # Consequential judgment point: judge_fn MUST decide whether this expensive
-    # success should be compiled into a $0 SmartScript (act), held (hold), or
-    # escalated for structural RSI/Strangler work (escalate).
+    # success should be promoted to a 3-Gear Pareto Uplift pipeline (act),
+    # held (hold), or escalated for structural RSI/Strangler work (escalate).
     if judge_fn is None:
         return {
             "task_id": task_id,
@@ -220,6 +246,9 @@ def evaluate_expensive_success(
             "decision": "escalate",
             "outcome": "escalate",
             "recommended_action": "queue_structural_rsi_ticket",
+            "recommended_gear_profile": "structural_rsi_escalation",
+            "target_pipeline": uplift_pipeline,
+            "pareto_uplift_tiers": uplift_tiers,
             "excess_reasons": excess_reasons,
             "costs": costs,
             "pareto_band": band.to_dict(),
@@ -231,7 +260,11 @@ def evaluate_expensive_success(
         "costs": costs,
         "pareto_band": band.to_dict(),
         "excess_reasons": excess_reasons,
-        "question": "Can this expensive success be safely compressed into a $0 SmartScript/tablet?",
+        "pareto_uplift_tiers": uplift_tiers,
+        "question": (
+            "Can this expensive success be safely promoted to a 3-Gear Pareto Uplift "
+            "pipeline (S0 + S1 Jev 1.16.0 + S2 DeepSeek V4.1-1214:floor + subscription harness)?"
+        ),
     }
     try:
         verdict_raw = judge_fn(judge_payload)
@@ -243,6 +276,9 @@ def evaluate_expensive_success(
             "decision": "escalate",
             "outcome": "escalate",
             "recommended_action": "queue_structural_rsi_ticket",
+            "recommended_gear_profile": "structural_rsi_escalation",
+            "target_pipeline": uplift_pipeline,
+            "pareto_uplift_tiers": uplift_tiers,
             "excess_reasons": excess_reasons,
             "costs": costs,
             "pareto_band": band.to_dict(),
@@ -257,6 +293,9 @@ def evaluate_expensive_success(
             "decision": "escalate",
             "outcome": "escalate",
             "recommended_action": "queue_structural_rsi_ticket",
+            "recommended_gear_profile": "structural_rsi_escalation",
+            "target_pipeline": uplift_pipeline,
+            "pareto_uplift_tiers": uplift_tiers,
             "excess_reasons": excess_reasons,
             "costs": costs,
             "pareto_band": band.to_dict(),
@@ -270,14 +309,23 @@ def evaluate_expensive_success(
     if verdict in {"hold", "reject", "no", "false"} or covers_goal is False or missing_gate is True:
         decision: Decision = "hold"
         recommended_action = "hold_no_compression"
+        recommended_gear_profile = "hold_no_uplift"
+        target_pipeline = "none"
+        result_tiers: list[str] = []
         judge_status = "judge_rejected"
     elif verdict in {"proceed", "act", "yes", "true", "approve"} and covers_goal is not False:
         decision = "act"
-        recommended_action = "compile_zero_dollar_smartscript_or_tablet"
+        recommended_action = "promote_to_three_gear_pareto_uplift"
+        recommended_gear_profile = "3gear_pareto_uplift"
+        target_pipeline = uplift_pipeline
+        result_tiers = uplift_tiers
         judge_status = "judge_affirmed"
     else:
         decision = "escalate"
         recommended_action = "queue_structural_rsi_ticket"
+        recommended_gear_profile = "structural_rsi_escalation"
+        target_pipeline = uplift_pipeline
+        result_tiers = uplift_tiers
         judge_status = "judge_uncertain_escalate"
 
     return {
@@ -287,6 +335,9 @@ def evaluate_expensive_success(
         "decision": decision,
         "outcome": decision,
         "recommended_action": recommended_action,
+        "recommended_gear_profile": recommended_gear_profile,
+        "target_pipeline": target_pipeline,
+        "pareto_uplift_tiers": result_tiers,
         "excess_reasons": excess_reasons,
         "costs": costs,
         "pareto_band": band.to_dict(),
@@ -358,6 +409,8 @@ def scan_expensive_successes(
         "records_scanned": len(loaded),
         "expensive_success_count": len(detected),
         "pareto_band": band.to_dict(),
+        "pareto_uplift_count": counts["act"],
+        "recommended_gear_profile": "3gear_pareto_uplift",
         "decision_counts": counts,
         "findings": detected,
     }

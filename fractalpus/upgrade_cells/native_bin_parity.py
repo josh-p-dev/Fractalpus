@@ -214,3 +214,12 @@ def discover_and_check_python_skew(
             if ver:
                 discovered[exe] = ver
     return detect_python_wheel_skew(discovered)
+
+
+def verify_live_parity_drift(**kwargs: Any) -> Any:
+    """Delegate live post-upgrade parity drift verification to ``live_wheel_hook_parity_drift_verifier``."""
+    from fractalpus.upgrade_cells.live_wheel_hook_parity_drift_verifier import (
+        verify_live_wheel_hook_parity_drift,
+    )
+
+    return verify_live_wheel_hook_parity_drift(**kwargs)

@@ -626,6 +626,7 @@ def evaluate_benchmark_regression(
     blood_parity: Mapping[str, Any] | str | Path | None = None,
     min_blood_speedup_x: float = 1.0,
     require_discovered_s0: bool = False,
+    multi_seat_scaling: Mapping[str, Any] | None = None,
 ) -> BenchmarkGateReport:
     """Evaluate a benchmark receipt (and optional baseline) fail-closed."""
     tol = tolerances if tolerances is not None else RegressionTolerances()
@@ -752,6 +753,28 @@ def evaluate_benchmark_regression(
             for reason in blood_eval.reasons:
                 remediation.append(f"Resolve Blood Control Crates parity failure: {reason}")
 
+    if multi_seat_scaling is not None:
+        from fractalpus.benchmarks.multi_seat_scaling_harness import (
+            evaluate_multi_seat_scaling_report,
+        )
+
+        scaling_eval = evaluate_multi_seat_scaling_report(
+            multi_seat_scaling,
+            require_live=require_live,
+        )
+        details["multi_seat_scaling"] = scaling_eval.to_dict()
+        if scaling_eval.compounding_deltas:
+            axis_deltas["scaling_max_throughput_gain_x"] = max(
+                d.throughput_gain_x for d in scaling_eval.compounding_deltas
+            )
+            axis_deltas["scaling_max_reuse_delta"] = max(
+                d.shared_state_reuse_delta for d in scaling_eval.compounding_deltas
+            )
+        if not scaling_eval.passed:
+            failed_axes.append("multi_seat_scaling")
+            for reason in scaling_eval.reasons:
+                remediation.append(f"Resolve multi-seat scaling failure: {reason}")
+
     passed = len(failed_axes) == 0
     verdict = "pass" if passed else "block"
     deduped_remediation = _dedupe_preserve_order(remediation)
@@ -803,6 +826,7 @@ def run_continuous_e2e_benchmark_gate(
     blood_parity: Mapping[str, Any] | str | Path | None = None,
     min_blood_speedup_x: float = 1.0,
     require_discovered_s0: bool = False,
+    multi_seat_scaling: Mapping[str, Any] | None = None,
 ) -> BenchmarkGateReport:
     """Coerce inputs and run the continuous E2E benchmark gate fail-closed."""
     resolved_root = str(Path(repo_root).resolve())
@@ -842,6 +866,7 @@ def run_continuous_e2e_benchmark_gate(
             blood_parity=blood_parity,
             min_blood_speedup_x=min_blood_speedup_x,
             require_discovered_s0=require_discovered_s0,
+            multi_seat_scaling=multi_seat_scaling,
         )
     except Exception as exc:  # noqa: BLE001
         return BenchmarkGateReport(

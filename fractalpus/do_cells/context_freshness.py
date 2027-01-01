@@ -6,10 +6,10 @@ and the repository ``HEAD`` commit SHA using pure filesystem reads.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 import hashlib
-from pathlib import Path
 import time
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 try:
@@ -35,6 +35,8 @@ try:
         DefaultLocalJudge,
         DescendReceipt,
         MerkleFreshnessChecker,
+    )
+    from smartscript_depot.context.descend import (
         compute_merkle_root as _depot_compute_merkle_root,
     )
 except ImportError:
@@ -47,9 +49,12 @@ except ImportError:
     MerkleFreshnessChecker = None  # type: ignore[assignment,misc]
     _depot_compute_merkle_root = None  # type: ignore[assignment]
 
+_DEPOT_CORE_ACTIVE: bool = _DEPOT_VERSION is not None
+_DEPOT_KERNEL_ACTIVE: bool = _depot_compute_cache_key is not None
 _DEPOT_ACTIVE: bool = (
     MerkleFreshnessChecker is not None and _depot_compute_merkle_root is not None
 )
+_DEPOT_CONTEXT_ACTIVE: bool = _DEPOT_ACTIVE
 _DESCENT_URI = "depot://context/descend"
 
 CELL_META: dict[str, Any] = {
@@ -84,16 +89,7 @@ def _fallback_compute_cache_key(
     schema_ver: str,
 ) -> str:
     """Stdlib SHA-256 fallback when smartscript_depot.constitution.kernel is unavailable."""
-    payload = "|".join(
-        (
-            schema_ver,
-            artifact_sha,
-            context_bundle_sha,
-            constitution_dag_sha,
-            prompt_sha,
-            model_id,
-        )
-    )
+    payload = f"{schema_ver}|{artifact_sha}|{context_bundle_sha}|{constitution_dag_sha}|{prompt_sha}|{model_id}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -159,7 +155,7 @@ def _lookup_packed_ref(git_dirs: list[Path], ref_name: str) -> str:
                 continue
             for line in packed_path.read_text(encoding="utf-8", errors="replace").splitlines():
                 stripped = line.strip()
-                if not stripped or stripped.startswith("#") or stripped.startswith("^"):
+                if not stripped or stripped.startswith(("#", "^")):
                     continue
                 parts = stripped.split(None, 1)
                 if len(parts) == 2 and parts[1] == ref_name:

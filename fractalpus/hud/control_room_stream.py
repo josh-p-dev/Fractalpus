@@ -16,6 +16,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.hud.sidebar_tentacle_hud import (
+    load_sidebar_tentacle_hud,
+    render_sidebar_tentacle_hud,
+)
 from fractalpus.slash_command_format import format_slash_command
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -1664,7 +1668,15 @@ def _compute_ops_dir_signature(ops_dirs: Sequence[Path]) -> tuple[tuple[str, int
     for ops_dir in ops_dirs:
         if not ops_dir.is_dir():
             continue
-        for name in ("bus_directory.json", "pr_snapshot.json", "board_snapshot.json", "alerts.jsonl"):
+        for name in (
+            "bus_directory.json",
+            "pr_snapshot.json",
+            "board_snapshot.json",
+            "alerts.jsonl",
+            "pcp_card.json",
+            "SHIFT_HANDOFF.json",
+            "DONE.json",
+        ):
             p = ops_dir / name
             try:
                 st = p.stat()
@@ -1692,6 +1704,7 @@ def build_mission_control_frame(
     *,
     ops_dirs: Sequence[str | Path] | None = None,
     snapshot: dict[str, Any] | None = None,
+    sidebar_hud: dict[str, Any] | None = None,
     world_state: dict[str, Any] | None = None,
     smartscript_ledger: dict[str, Any] | None = None,
     leases: dict[str, Any] | list[Any] | None = None,
@@ -1705,6 +1718,9 @@ def build_mission_control_frame(
 
     if snapshot is None:
         snapshot = collect_control_room_snapshot(root, ops_dirs=ops_dirs)
+    if sidebar_hud is None:
+        primary_ops_dir = resolved_ops_dirs[0] if resolved_ops_dirs else root / ".ops"
+        sidebar_hud = load_sidebar_tentacle_hud(primary_ops_dir)
 
     summary = snapshot.get("summary") if isinstance(snapshot.get("summary"), dict) else {}
     overall_badge = _redact_bucket_a(_clean_str(summary.get("overall_badge")) or "running")
@@ -1719,6 +1735,7 @@ def build_mission_control_frame(
         "timestamp_utc": _utc_now_iso(),
         "overall_badge": overall_badge,
         "tentacles_summary": tentacles_summary,
+        "sidebar_hud": sidebar_hud,
         "world_state_fabric": fabric,
         "smartscript_ledger": smartscript,
         "leases": lease_info,
@@ -1750,6 +1767,11 @@ def render_mission_control_frame(frame: dict[str, Any]) -> str:
         f"$0 SmartScript hit rate: {ss_hit_str}",
         f"Active desktop/browser leases: {leases_summary}",
     ]
+    sidebar_hud = frame.get("sidebar_hud")
+    if isinstance(sidebar_hud, dict):
+        sidebar_text = render_sidebar_tentacle_hud(sidebar_hud)
+        if sidebar_text:
+            lines.append(sidebar_text)
     return _redact_bucket_a("\n".join(lines))
 
 
@@ -1774,6 +1796,7 @@ class ControlRoomFrameStreamer:
         self._json_cache: dict[str, tuple[int, int, Any]] = {}
         self._snapshot_sig: tuple[tuple[str, int, int], ...] | None = None
         self._snapshot_cache: dict[str, Any] | None = None
+        self._sidebar_hud_cache: dict[str, Any] | None = None
         self._frame_index = 0
 
     def next_frame(self) -> dict[str, Any]:
@@ -1782,11 +1805,16 @@ class ControlRoomFrameStreamer:
             self._snapshot_cache = collect_control_room_snapshot(
                 self._repo_root, ops_dirs=self._ops_dirs
             )
+            primary_ops_dir = (
+                self._resolved_ops_dirs[0] if self._resolved_ops_dirs else self._repo_root / ".ops"
+            )
+            self._sidebar_hud_cache = load_sidebar_tentacle_hud(primary_ops_dir)
             self._snapshot_sig = sig
         frame = build_mission_control_frame(
             self._repo_root,
             ops_dirs=self._ops_dirs,
             snapshot=self._snapshot_cache,
+            sidebar_hud=self._sidebar_hud_cache,
             world_state=self._world_state,
             smartscript_ledger=self._smartscript_ledger,
             leases=self._leases,
@@ -1831,9 +1859,11 @@ __all__ = [
     "emit_control_room_jsonl",
     "format_control_room_jsonl",
     "format_seat_telemetry_events",
+    "load_sidebar_tentacle_hud",
     "render_control_room_plain_english",
     "render_control_room_view",
     "render_mission_control_frame",
+    "render_sidebar_tentacle_hud",
     "sanitize_seat_telemetry",
     "stream_control_room_events",
     "stream_mission_control_frames",

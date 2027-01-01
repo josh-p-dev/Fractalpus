@@ -32,6 +32,22 @@ from fractalpus.scale_ops.adaptive_concurrency_governor import (
 from fractalpus.scale_ops.adaptive_concurrency_governor import (
     recommended_parallelism as governor_recommended_parallelism,
 )
+from fractalpus.scale_ops.dlq_backpressure_replay_crucible import (
+    DEFAULT_DUPLICATE_INJECTION_COUNT as _CRUCIBLE_DEFAULT_DUP_COUNT,
+)
+from fractalpus.scale_ops.dlq_backpressure_replay_crucible import (
+    DEFAULT_ENVELOPE_COUNT as _CRUCIBLE_DEFAULT_ENVELOPE_COUNT,
+)
+from fractalpus.scale_ops.dlq_backpressure_replay_crucible import (
+    DEFAULT_PROVIDER as _CRUCIBLE_DEFAULT_PROVIDER,
+)
+from fractalpus.scale_ops.dlq_backpressure_replay_crucible import (
+    CooldownWave,
+    DlqBackpressureCrucibleReceipt,
+)
+from fractalpus.scale_ops.dlq_backpressure_replay_crucible import (
+    run_dlq_backpressure_replay_crucible as _run_dlq_backpressure_replay_crucible,
+)
 from fractalpus.scale_ops.github_quota_allocator import (
     GitHubQuotaSnapshot,
     QuotaAllocationDecision,
@@ -497,6 +513,42 @@ class GlobalBackpressureBroker:
             secondary_throttled=secondary_throttled,
         )
 
+    def run_dlq_backpressure_replay_crucible(
+        self,
+        *,
+        envelope_count: int = _CRUCIBLE_DEFAULT_ENVELOPE_COUNT,
+        duplicate_injection_count: int = _CRUCIBLE_DEFAULT_DUP_COUNT,
+        provider: str = _CRUCIBLE_DEFAULT_PROVIDER,
+        cooldown_waves: Sequence[CooldownWave] | None = None,
+        state_dir: str | Path | None = None,
+    ) -> DlqBackpressureCrucibleReceipt:
+        """Run the deterministic DLQ handoff replay under 429/Retry-After crucible."""
+        return _run_dlq_backpressure_replay_crucible(
+            envelope_count=envelope_count,
+            duplicate_injection_count=duplicate_injection_count,
+            provider=provider,
+            cooldown_waves=cooldown_waves,
+            state_dir=state_dir,
+        )
+
+
+def run_dlq_backpressure_replay_crucible(
+    *,
+    envelope_count: int = _CRUCIBLE_DEFAULT_ENVELOPE_COUNT,
+    duplicate_injection_count: int = _CRUCIBLE_DEFAULT_DUP_COUNT,
+    provider: str = _CRUCIBLE_DEFAULT_PROVIDER,
+    cooldown_waves: Sequence[CooldownWave] | None = None,
+    state_dir: str | Path | None = None,
+) -> DlqBackpressureCrucibleReceipt:
+    """Module-level helper delegating to ``dlq_backpressure_replay_crucible``."""
+    return _run_dlq_backpressure_replay_crucible(
+        envelope_count=envelope_count,
+        duplicate_injection_count=duplicate_injection_count,
+        provider=provider,
+        cooldown_waves=cooldown_waves,
+        state_dir=state_dir,
+    )
+
 
 __all__ = [
     "DEFAULT_BASE_COOLDOWN_S",
@@ -507,9 +559,12 @@ __all__ = [
     "DEFAULT_MAX_COOLDOWN_S",
     "DEFAULT_STATE_FILENAME",
     "DEFAULT_ZERO_SNAP_MS",
+    "CooldownWave",
+    "DlqBackpressureCrucibleReceipt",
     "GlobalBackpressureBroker",
     "ProviderBackpressureState",
     "default_state_path",
     "is_secondary_rate_limit_403",
     "parse_retry_after_seconds",
+    "run_dlq_backpressure_replay_crucible",
 ]

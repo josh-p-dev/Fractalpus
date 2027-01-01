@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import subprocess
 import sys
@@ -8,6 +10,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from fractalpus.bus import register_all_bus_commands
 from fractalpus.bus.hardware_resource_leases import (
     HardwareResourceLeaseManager,
     LeaseReceipt,
@@ -199,3 +202,66 @@ def test_distinct_resources_do_not_block(tmp_path: Path) -> None:
     assert r_rust.acquired is True
     assert r_gpu.resource == "gpu-render"
     assert r_rust.resource == "compiler-rust"
+
+
+def test_bus_cli_lease_subcommand_lifecycle(tmp_path: Path, capsys) -> None:
+    parser = argparse.ArgumentParser(prog="bus")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    registered = register_all_bus_commands(subparsers)
+    assert "hw-lease" in registered
+
+    lease_dir = str(tmp_path / "cli-leases")
+    my_pid = str(os.getpid())
+
+    def _run(argv: list[str]) -> tuple[int, dict | list | None]:
+        args = parser.parse_args(argv)
+        rc = args.func(args)
+        out = capsys.readouterr().out.strip()
+        return rc, json.loads(out)
+
+    # Acquire
+    rc, data = _run(["hw-lease", "acquire", "gpu-cli", "--owner-id", "cli-a", "--pid", my_pid, "--ttl-s", "30", "--lease-dir", lease_dir])
+    assert rc == 0
+    assert isinstance(data, dict)
+    assert data["acquired"] is True
+    assert data["holder_id"] == "cli-a"
+    lease_id = data["lease_id"]
+
+    # Contention
+    rc_busy, busy = _run(["hw-lease", "acquire", "gpu-cli", "--owner-id", "cli-b", "--pid", my_pid, "--ttl-s", "30", "--lease-dir", lease_dir])
+    assert rc_busy == 1
+    assert isinstance(busy, dict)
+    assert busy["acquired"] is False
+    assert busy["holder_id"] == "cli-a"
+
+    # Inspect
+    rc_ins, ins = _run(["hw-lease", "inspect", "gpu-cli", "--lease-dir", lease_dir])
+    assert rc_ins == 0
+    assert isinstance(ins, dict)
+    assert ins["lease_id"] == lease_id
+
+    # Renew
+    rc_ren, ren = _run(["hw-lease", "renew", "gpu-cli", "--lease-id", lease_id, "--owner-id", "cli-a", "--pid", my_pid, "--ttl-s", "60", "--lease-dir", lease_dir])
+    assert rc_ren == 0
+    assert isinstance(ren, dict)
+    assert ren["acquired"] is True
+    assert ren["ttl_s"] == 60.0
+
+    # Release
+    rc_rel, rel = _run(["hw-lease", "release", "gpu-cli", "--lease-id", lease_id, "--owner-id", "cli-a", "--pid", my_pid, "--lease-dir", lease_dir])
+    assert rc_rel == 0
+    assert rel == {"released": True, "resource": "gpu-cli"}
+
+    # Inspect after release
+    rc_none, none_data = _run(["hw-lease", "inspect", "gpu-cli", "--lease-dir", lease_dir])
+    assert rc_none == 0
+    assert none_data is None
+
+    # Reap stale
+    dead = str(_dead_pid())
+    rc_dead, _ = _run(["hw-lease", "acquire", "gpu-dead", "--owner-id", "dead", "--pid", dead, "--ttl-s", "60", "--lease-dir", lease_dir])
+    assert rc_dead == 0
+    rc_reap, reap_data = _run(["hw-lease", "reap", "--lease-dir", lease_dir])
+    assert rc_reap == 0
+    assert isinstance(reap_data, dict)
+    assert "gpu-dead" in reap_data["reaped"]

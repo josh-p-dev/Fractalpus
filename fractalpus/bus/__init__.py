@@ -428,31 +428,12 @@ def get_bus_command_registry() -> dict[str, BusCommandSpec]:
     return dict(_REGISTRY)
 
 
-from fractalpus.bus.hardware_resource_leases import (
-    HardwareResourceLeaseManager,
-    LeaseReceipt,
-    acquire_lease,
-    inspect_lease,
-    is_pid_alive,
-    reap_stale_leases,
-    release_lease,
-    renew_lease,
-)
-
 __all__ = [
     "BusCommandSpec",
-    "HardwareResourceLeaseManager",
-    "LeaseReceipt",
-    "acquire_lease",
     "discover_bus_commands",
     "get_bus_command_registry",
-    "inspect_lease",
-    "is_pid_alive",
-    "reap_stale_leases",
     "register_all_bus_commands",
     "register_bus_command",
-    "release_lease",
-    "renew_lease",
     "resolve_org_bus",
     "set_org_bus_module",
 ]

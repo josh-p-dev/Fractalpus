@@ -453,3 +453,105 @@ def inspect_lease(
 
 def reap_stale_leases(*, lease_dir: Path | str | None = None) -> list[str]:
     return HardwareResourceLeaseManager(lease_dir=lease_dir).reap_stale()
+
+
+def cmd_lease(args: Any) -> int:
+    """CLI handler for ``bus lease <acquire|renew|release|inspect|reap>``."""
+    action = args.lease_action
+    lease_dir = getattr(args, "lease_dir", None)
+    if action == "acquire":
+        meta = json.loads(args.metadata) if getattr(args, "metadata", None) else None
+        receipt = acquire_lease(
+            args.resource,
+            owner_id=getattr(args, "owner_id", None),
+            pid=getattr(args, "pid", None),
+            ttl_s=getattr(args, "ttl_s", None),
+            metadata=meta,
+            lease_dir=lease_dir,
+        )
+        print(json.dumps(receipt.to_dict()))
+        return 0 if receipt.acquired else 1
+    if action == "renew":
+        receipt = renew_lease(
+            args.resource,
+            lease_id=getattr(args, "lease_id", None),
+            owner_id=getattr(args, "owner_id", None),
+            pid=getattr(args, "pid", None),
+            ttl_s=getattr(args, "ttl_s", None),
+            lease_dir=lease_dir,
+        )
+        print(json.dumps(receipt.to_dict()))
+        return 0 if receipt.acquired else 1
+    if action == "release":
+        released = release_lease(
+            args.resource,
+            lease_id=getattr(args, "lease_id", None),
+            owner_id=getattr(args, "owner_id", None),
+            pid=getattr(args, "pid", None),
+            lease_dir=lease_dir,
+        )
+        print(json.dumps({"released": released, "resource": args.resource}))
+        return 0 if released else 1
+    if action == "inspect":
+        receipt = inspect_lease(args.resource, lease_dir=lease_dir)
+        print(json.dumps(receipt.to_dict() if receipt is not None else None))
+        return 0
+    if action == "reap":
+        reaped = reap_stale_leases(lease_dir=lease_dir)
+        print(json.dumps({"reaped": reaped}))
+        return 0
+    raise ValueError(f"Unknown lease action: {action!r}")
+
+
+def register_lease(subparsers: Any) -> None:
+    """Register the ``hw-lease`` bus subcommand."""
+    parser = subparsers.add_parser(
+        "hw-lease",
+        allow_abbrev=False,
+        help="Manage cross-process hardware and build resource leases",
+    )
+    lease_sub = parser.add_subparsers(dest="lease_action", required=True)
+
+    p_acq = lease_sub.add_parser("acquire", help="Acquire an exclusive resource lease")
+    p_acq.add_argument("resource")
+    p_acq.add_argument("--owner-id", dest="owner_id", default=None)
+    p_acq.add_argument("--pid", type=int, default=None)
+    p_acq.add_argument("--ttl-s", dest="ttl_s", type=float, default=None)
+    p_acq.add_argument("--metadata", default=None, help="Inline JSON metadata object")
+    p_acq.add_argument("--lease-dir", dest="lease_dir", default=None)
+    p_acq.set_defaults(func=cmd_lease)
+
+    p_ren = lease_sub.add_parser("renew", help="Renew an active resource lease")
+    p_ren.add_argument("resource")
+    p_ren.add_argument("--lease-id", dest="lease_id", default=None)
+    p_ren.add_argument("--owner-id", dest="owner_id", default=None)
+    p_ren.add_argument("--pid", type=int, default=None)
+    p_ren.add_argument("--ttl-s", dest="ttl_s", type=float, default=None)
+    p_ren.add_argument("--lease-dir", dest="lease_dir", default=None)
+    p_ren.set_defaults(func=cmd_lease)
+
+    p_rel = lease_sub.add_parser("release", help="Release a held resource lease")
+    p_rel.add_argument("resource")
+    p_rel.add_argument("--lease-id", dest="lease_id", default=None)
+    p_rel.add_argument("--owner-id", dest="owner_id", default=None)
+    p_rel.add_argument("--pid", type=int, default=None)
+    p_rel.add_argument("--lease-dir", dest="lease_dir", default=None)
+    p_rel.set_defaults(func=cmd_lease)
+
+    p_ins = lease_sub.add_parser("inspect", help="Inspect current lease state")
+    p_ins.add_argument("resource")
+    p_ins.add_argument("--lease-dir", dest="lease_dir", default=None)
+    p_ins.set_defaults(func=cmd_lease)
+
+    p_reap = lease_sub.add_parser("reap", help="Reap expired or dead-PID leases")
+    p_reap.add_argument("--lease-dir", dest="lease_dir", default=None)
+    p_reap.set_defaults(func=cmd_lease)
+
+
+from fractalpus.bus import BusCommandSpec
+
+BUS_COMMAND_SPEC = BusCommandSpec(
+    names=("hw-lease",),
+    register=register_lease,
+    help="Manage cross-process hardware and build resource leases",
+)

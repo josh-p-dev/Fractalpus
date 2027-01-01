@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.crucibles.canon_law1_e2e_pipeline import (
+    format_canon_law1_summary,
+    run_canon_law1_e2e_pipeline,
+)
 
 
 def _format_human(action: str, result: dict[str, Any]) -> str:
@@ -56,14 +60,25 @@ def _emit(action: str, result: dict[str, Any], as_json: bool) -> int:
 
 
 def cmd_studio(args: argparse.Namespace) -> int:
-    import importlib
-
-    studio = importlib.import_module("fractalpus.bridges.ssdepot_v030_studio")
     as_json = bool(getattr(args, "json", False))
     raw_action = getattr(args, "studio_command", None)
     export_html = getattr(args, "export_html", None)
     repo_root_raw = getattr(args, "repo_root", None)
     repo_root = Path(repo_root_raw) if repo_root_raw else None
+    action = str(raw_action or "launch")
+
+    if action in ("verify-canon-law1", "verify"):
+        bundle_path = getattr(args, "bundle", None)
+        receipt = run_canon_law1_e2e_pipeline(bundle_path, repo_root=repo_root)
+        if as_json:
+            print(receipt.to_json(indent=2))
+        else:
+            print(format_canon_law1_summary(receipt))
+        return 0 if receipt.passed else 1
+
+    import importlib
+
+    studio = importlib.import_module("fractalpus.bridges.ssdepot_v030_studio")
 
     if raw_action is None and export_html:
         result = studio.export_studio_html(
@@ -72,8 +87,6 @@ def cmd_studio(args: argparse.Namespace) -> int:
             title=getattr(args, "title", None),
         )
         return _emit("export", result, as_json)
-
-    action = str(raw_action or "launch")
 
     if action in ("inspect", "status"):
         result = studio.inspect_studio(repo_root=repo_root)
@@ -146,6 +159,16 @@ def register_parser(
     p_export.add_argument("--title", default=None, help="Custom HTML title for exported Studio snapshot.")
     p_export.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON.")
     p_export.set_defaults(func=cmd_studio, studio_command="export")
+
+    p_verify = studio_sub.add_parser(
+        "verify-canon-law1",
+        aliases=["verify"],
+        help="Run the end-to-end Canon Law 1 verification pipeline on a JSON bundle.",
+    )
+    p_verify.add_argument("--bundle", required=True, help="Path to the Canon Law 1 JSON bundle.")
+    p_verify.add_argument("--repo-root", default=None, help="Repository root for resolving relative artifact paths.")
+    p_verify.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON.")
+    p_verify.set_defaults(func=cmd_studio, studio_command="verify-canon-law1")
 
     return p_studio
 

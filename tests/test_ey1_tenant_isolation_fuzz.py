@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import unicodedata
 from pathlib import Path
 
 from fractalpus.commands.cli_cells.downstream_crucible_cell import (
@@ -58,7 +60,8 @@ def test_falsification_bypass_privacy_check() -> None:
 def test_derive_tenant_namespace_hash_canonicalizes_unicode() -> None:
     h_nfc = derive_tenant_namespace_hash("Caf\u00e9")
     h_nfd = derive_tenant_namespace_hash("  cafe\u0301  ")
-    assert len(h_nfc) == 96
+    expected = hashlib.sha384(unicodedata.normalize("NFKC", "caf\u00e9").encode("utf-8")).hexdigest()
+    assert h_nfc == expected
     assert h_nfc == h_nfd
 
 

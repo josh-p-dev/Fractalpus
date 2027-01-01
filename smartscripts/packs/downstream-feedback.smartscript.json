@@ -23,6 +23,33 @@
       "kind": "readonly_parallel_gather",
       "entrypoint": "fractalpus.feedback.collector:gather_feedback_evidence",
       "depends_on": ["stage_1_context_and_interview"],
+      "parameters": {
+        "gearing": {
+          "type": "string",
+          "description": "Execution gearing tier (e.g., standard, deep, swarm). When gearing=swarm, dispatch parallel read-only specialist lanes before assembling the draft."
+        },
+        "focus_areas": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "User-selected feedback focus areas for parallel read-only investigation."
+        },
+        "depth": {
+          "type": "string",
+          "description": "Audit depth (quick, standard, deep)."
+        },
+        "redaction_tier": {
+          "type": "string",
+          "description": "Redaction strictness level (standard, strict, paranoid)."
+        },
+        "system_specs_level": {
+          "type": "string",
+          "description": "System specs disclosure level (none, os_only, full_specs)."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional user notes or synthesized read-only specialist findings."
+        }
+      },
       "description": "Read-only parallel fan-out across .ops/ scars, friction/hook telemetry, SmartScripts, upgrade/CLI ergonomics, and project-specific pain points using user-selected gearing."
     },
     {

@@ -45,15 +45,29 @@ Execute the modular `downstream-feedback` SmartScript (`smartscripts/packs/downs
 
 Keep all gathering strictly read-only.
 
+### Parallel Read-Only Specialist Fan-Out Contract (`gearing=swarm` or Multi-Area `focus_areas`)
+When the user selects `gearing=swarm` **or** chooses multiple `focus_areas`:
+- Dispatch parallel read-only specialist lanes **before** assembling the draft (scars/incidents, friction/hook telemetry, SmartScripts ergonomics, CLI/upgrade ergonomics, and any additional user-selected `focus_areas`).
+- **Never** silently collapse `gearing=swarm` to a single bare `fractalpus feedback draft` call.
+- Fold the specialist lane findings into `--notes` / structured evidence before generating the local draft.
+
 ## Step 4: Deterministic Redaction, Local Draft & Review Preview
 
 Generate and save the redacted draft locally under the gitignored `.ops/feedback/` directory:
 
 ```bash
-fractalpus feedback draft --depth <depth> --redaction <standard|strict|paranoid> --specs <none|os_only|full_specs> --output .ops/feedback/<timestamp>_feedback.md
+fractalpus feedback draft --depth <depth> --gearing <gearing> --focus-areas <comma-separated> --redaction <standard|strict|paranoid> --specs <none|os_only|full_specs> --notes "<optional user notes>" --output .ops/feedback/<timestamp>_feedback.md
 ```
 
-(Include any custom redaction terms and focus areas captured during the interview.)
+(Include any custom redaction terms captured during the interview; you may also pass repeatable `--focus <area>` flags in place of `--focus-areas <comma-separated>`.)
+
+Before any public submission, re-run fail-closed verification:
+
+```bash
+fractalpus feedback verify --file <path>
+```
+
+`fractalpus feedback verify --file <path>` honors the draft's embedded `redaction_tier` (`strict`/`paranoid`) by default (pass `--redaction <standard|strict|paranoid>` to override explicitly). If ANY leak is detected, **STOP immediately** and report only the leak category and line number.
 
 Display BOTH of the following for the user to inspect:
 

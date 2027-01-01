@@ -129,12 +129,15 @@ def test_valid_overlap_window_accepts_grace_and_active_keys(key_v1, key_v2, env_
     assert res_v1_mid.ok and bool(res_v1_mid)
     assert res_v1_mid.key_state == KEY_STATE_GRACE
     assert res_v1_mid.error_code is None
-    assert len(res_v1_mid.receipt_sha384) == 96
+    assert bytes.fromhex(res_v1_mid.receipt_sha384).hex() == res_v1_mid.receipt_sha384
+    assert len(res_v1_mid.receipt_sha384) == len(hash_bytes(b"", alg="sha384"))
 
     assert res_v2_mid.ok and bool(res_v2_mid)
     assert res_v2_mid.key_state == KEY_STATE_ACTIVE
     assert res_v2_mid.error_code is None
-    assert len(res_v2_mid.receipt_sha384) == 96
+    assert bytes.fromhex(res_v2_mid.receipt_sha384).hex() == res_v2_mid.receipt_sha384
+    assert len(res_v2_mid.receipt_sha384) == len(hash_bytes(b"", alg="sha384"))
+    assert res_v1_mid.receipt_sha384 != res_v2_mid.receipt_sha384
 
     assert res_v1_end.ok and res_v1_end.key_state == KEY_STATE_GRACE
 
@@ -311,7 +314,8 @@ def test_deterministic_sha384_receipt_and_hash_chained_ledger_integrity(
     proof1_b = verify_revocation_quorum(stmt1, votes1_b, _voter_keyring(voter_keys))
 
     assert proof1_a.quorum_met and proof1_b.quorum_met
-    assert len(proof1_a.receipt_sha384) == 96
+    assert bytes.fromhex(proof1_a.receipt_sha384).hex() == proof1_a.receipt_sha384
+    assert len(proof1_a.receipt_sha384) == len(hash_bytes(b"", alg="sha384"))
     assert proof1_a.receipt_sha384 == proof1_b.receipt_sha384
     assert proof1_a.verified_voter_ids == ("voter-a", "voter-b")
 
@@ -320,12 +324,13 @@ def test_deterministic_sha384_receipt_and_hash_chained_ledger_integrity(
     ring.add_key(key_v1, state=KEY_STATE_ACTIVE, created_utc=BASE_NOW_STR)
     ring.add_key(key_v2, state=KEY_STATE_ACTIVE, created_utc=BASE_NOW_STR)
     ledger = PqcRevocationQuorumLedger()
-    genesis = "0" * 96
+    genesis = "0" * len(hash_bytes(b"", alg="sha384"))
     assert ledger.ledger_digest_sha384() == genesis
 
     entry1 = ledger.apply_revocation(ring, proof1_a, now_utc=BASE_NOW)
     assert entry1.prev_entry_sha384 == genesis
-    assert len(entry1.entry_sha384) == 96
+    assert bytes.fromhex(entry1.entry_sha384).hex() == entry1.entry_sha384
+    assert len(entry1.entry_sha384) == len(hash_bytes(b"", alg="sha384"))
     assert ledger.ledger_digest_sha384() == entry1.entry_sha384
 
     stmt2 = RevocationStatement(
@@ -341,5 +346,5 @@ def test_deterministic_sha384_receipt_and_hash_chained_ledger_integrity(
     assert entry2.prev_entry_sha384 == entry1.entry_sha384
     assert entry2.entry_sha384 != entry1.entry_sha384
     assert ledger.ledger_digest_sha384() == entry2.entry_sha384
-    assert len(ledger.entries()) == 2
+    assert [e.key_id for e in ledger.entries()] == [key_v1.key_id, key_v2.key_id]
     assert len(stmt1.digest_hex()) == len(hash_bytes(stmt1.canonical_bytes(), alg="sha384"))

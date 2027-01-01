@@ -23,6 +23,12 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.merge_train_cells.zero_stall_coordinator import (
+    CandidatePR,
+    ZeroStallReceipt,
+    build_zero_stall_receipt,
+    plan_zero_stall_trains,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
@@ -31,6 +37,7 @@ __all__ = [
     "SpeculativeCumulativeGateResult",
     "clear_merge_tree_cache",
     "run_speculative_cumulative_gate",
+    "run_zero_stall_multi_train_gate",
     "synthesize_cumulative_merge_tree",
     "verify_cumulative_tree",
 ]
@@ -991,4 +998,36 @@ def run_speculative_cumulative_gate(
             bisect_trace=bisect_trace,
             touched_files=touched_files,
         )
+    )
+
+
+def run_zero_stall_multi_train_gate(
+    repo_root: Path,
+    base_ref: str,
+    candidates: Sequence[CandidatePR],
+    *,
+    train_names: Sequence[str] | None = None,
+    verify_cmd: str | Sequence[str] | Callable[[Path], tuple[int, str, str]] | None = None,
+    timeout: int = 180,
+    extra_env: dict[str, str] | None = None,
+) -> ZeroStallReceipt:
+    """Plan disjoint parallel trains and execute each train via ``run_speculative_cumulative_gate``."""
+    start_ns = time.monotonic_ns()
+    plan = plan_zero_stall_trains(candidates, train_names=train_names)
+    train_results: dict[str, SpeculativeCumulativeGateResult] = {}
+
+    for train in plan.trains:
+        train_results[train.train_name] = run_speculative_cumulative_gate(
+            repo_root,
+            base_ref,
+            train.pr_refs,
+            verify_cmd=verify_cmd,
+            timeout=timeout,
+            extra_env=extra_env,
+        )
+
+    return build_zero_stall_receipt(
+        plan,
+        train_results=train_results,
+        duration_ms=_elapsed_ms(start_ns),
     )

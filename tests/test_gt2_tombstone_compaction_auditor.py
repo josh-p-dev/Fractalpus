@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timezone
 
 from fractalpus.memory_cells.supersession_tombstone_reconciler import (
@@ -27,7 +28,7 @@ def test_empty_graph_passes_deterministically() -> None:
     assert receipt.status == "passed"
     assert receipt.digests_match is True
     assert receipt.before_active_digest == receipt.after_active_digest
-    assert len(receipt.before_active_digest) == 96  # SHA-384 hex length
+    assert len(receipt.before_active_digest) == hashlib.sha384().digest_size * 2
     assert receipt.before_node_count == 0
     assert receipt.after_node_count == 0
     assert receipt.nodes_removed == 0
@@ -74,7 +75,7 @@ def test_lossless_compaction_preserves_sha384_digest_with_exact_metrics() -> Non
     assert receipt.status == "passed"
     assert receipt.digests_match is True
     assert receipt.before_active_digest == receipt.after_active_digest
-    assert len(receipt.before_active_digest) == 96
+    assert len(receipt.before_active_digest) == hashlib.sha384().digest_size * 2
     assert receipt.before_node_count == 3
     assert receipt.after_node_count == 1
     assert receipt.nodes_removed == 2

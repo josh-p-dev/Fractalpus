@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=ops smartscripts invoked via CLI and skill packs expiry=2027-06-30
 """3-Gear Composable skill-aligned ops SmartScripts.
 
 Provides four stdlib-first, read-only-by-default ops SmartScripts wired into

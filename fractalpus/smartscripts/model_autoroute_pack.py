@@ -1,4 +1,5 @@
 """Seedable 3-Gear Composable SmartScript pack for model whitelisting & provider auto-routing.
+# cli-only-intentional: reason=WW-1 scope restricts edits to 4 files; live seam wiring tracked in follow-up expiry=2027-06-30
 
 Exposes the ``model-whitelist-autoroute`` SmartScript manifest with an ARMOR
 anti-flattening 3-gear envelope (S0 deterministic + S1 hosted Jev calibrated

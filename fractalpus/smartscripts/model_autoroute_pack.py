@@ -1,14 +1,16 @@
-"""Seedable $0 SmartScript pack for model whitelisting & provider auto-routing.
-# cli-only-intentional: reason=VI-3 scope restricts edits to model_autoroute_pack.py; live seam wiring tracked in follow-up expiry=2027-06-30
+"""Seedable 3-Gear Composable SmartScript pack for model whitelisting & provider auto-routing.
 
-Exposes the ``model-whitelist-autoroute`` SmartScript manifest so both
-Fractalpus and downstream repositories can invoke the repeatable onboarding
-workflow (whitelist -> route -> verify) as a first-class SmartScript.
+Exposes the ``model-whitelist-autoroute`` SmartScript manifest with an ARMOR
+anti-flattening 3-gear envelope (S0 deterministic + S1 hosted Jev calibrated
+gating + S2 DeepSeek reasoning/healing + programmatic subscription harnesses
+``codex_astra`` / ``gemini_cli``) and live ``depot://`` seam metadata.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -16,18 +18,103 @@ from typing import Any
 from fractalpus.smartscripts.pack_loader import load_declarative_pack
 
 try:
-    from scripts.config_loader import is_model_banned
+    from scripts.config_loader import (
+        MODEL_SLUG_JEV_1_16_0,
+        is_model_banned,
+    )
 except ModuleNotFoundError:
-    from fractalpus.config_loader import is_model_banned
+    from fractalpus.config_loader import (
+        MODEL_SLUG_JEV_1_16_0,
+        is_model_banned,
+    )
 
 __all__ = [
+    "MODEL_AUTOROUTE_DEPOT_URIS",
+    "MODEL_AUTOROUTE_S2_MODEL",
     "MODEL_AUTOROUTE_SMARTSCRIPT_ID",
+    "MODEL_AUTOROUTE_SUBSCRIPTION_HARNESSES",
     "build_model_autoroute_manifest",
+    "build_model_autoroute_three_gear_envelope",
     "materialize_model_autoroute_smartscript",
+    "resolve_model_autoroute_tier_receipt",
     "validate_model_autoroute_manifest",
 ]
 
 MODEL_AUTOROUTE_SMARTSCRIPT_ID = "model-whitelist-autoroute"
+MODEL_AUTOROUTE_S2_MODEL = "deepseek-v4.1-flash-1214:floor"
+MODEL_AUTOROUTE_SUBSCRIPTION_HARNESSES: tuple[str, ...] = ("codex_astra", "gemini_cli")
+MODEL_AUTOROUTE_DEPOT_URIS: tuple[str, ...] = (
+    "depot://meta/do",
+    "depot://meta/smartscript-composer",
+    "depot://hunter/three_gear_shift_pulse",
+)
+_CLOUD_KEY_ENV_NAMES: tuple[str, ...] = (
+    "JEV_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+)
+
+
+def build_model_autoroute_three_gear_envelope() -> dict[str, Any]:
+    """Return the canonical 3-gear ARMOR anti-flattening envelope."""
+    return {
+        "cognitive_architecture": "three_gear_composable",
+        "s0": {"engine": "blood_or_python_deterministic", "role": "structural_validation"},
+        "s1": {"model": MODEL_SLUG_JEV_1_16_0, "role": "calibrated_gating"},
+        "s2": {"model": MODEL_AUTOROUTE_S2_MODEL, "role": "reasoning_and_healing"},
+        "subscription_harnesses": list(MODEL_AUTOROUTE_SUBSCRIPTION_HARNESSES),
+        "depot_uris": list(MODEL_AUTOROUTE_DEPOT_URIS),
+        "armor_envelope": {
+            "anti_flattening": True,
+            "require_honest_tier_receipt": True,
+            "allow_offline_s0_only_as_live": False,
+        },
+    }
+
+
+def resolve_model_autoroute_tier_receipt(
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a fail-closed, honest tier receipt based on live key/harness presence."""
+    source = os.environ if env is None else env
+    available_keys = [name for name in _CLOUD_KEY_ENV_NAMES if str(source.get(name, "")).strip()]
+    available_harnesses = [
+        harness
+        for harness, binary in (("codex_astra", "codex"), ("gemini_cli", "gemini"))
+        if shutil.which(binary) is not None
+    ]
+    tiers_available: list[str] = ["s0_deterministic"]
+    if "JEV_API_KEY" in available_keys:
+        tiers_available.append("s1_jev")
+    if "OPENROUTER_API_KEY" in available_keys:
+        tiers_available.append("s2_deepseek")
+    if available_harnesses:
+        tiers_available.append("subscription_harness")
+
+    online = bool(
+        "JEV_API_KEY" in available_keys
+        or "OPENROUTER_API_KEY" in available_keys
+        or "GEMINI_API_KEY" in available_keys
+        or available_harnesses
+    )
+    return {
+        "depot_uris": list(MODEL_AUTOROUTE_DEPOT_URIS),
+        "online": online,
+        "mode": "online_three_gear" if online else "offline_fail_closed",
+        "available_keys": available_keys,
+        "available_harnesses": available_harnesses,
+        "tiers_available": tiers_available,
+        "tiers_executed": ["s0_deterministic"],
+        "s1_model": MODEL_SLUG_JEV_1_16_0,
+        "s2_model": MODEL_AUTOROUTE_S2_MODEL,
+        "fail_closed_reason": (
+            None
+            if online
+            else "No live cloud API keys (JEV_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY) "
+            "or subscription harnesses (codex_astra, gemini_cli) detected; S1/S2 not fabricated."
+        ),
+    }
 
 
 def _collect_manifest_models(manifest: Mapping[str, Any]) -> list[tuple[str, str]]:
@@ -107,14 +194,18 @@ def build_model_autoroute_manifest(
     *,
     required_tiers: Sequence[str] = (),
     banned_models: Sequence[str] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Return the canonical $0 SmartScript manifest loaded from declarative JSON."""
+    """Return the canonical 3-Gear SmartScript manifest loaded from declarative JSON."""
     manifest = load_declarative_pack(MODEL_AUTOROUTE_SMARTSCRIPT_ID)
-    return validate_model_autoroute_manifest(
+    validated = validate_model_autoroute_manifest(
         manifest,
         required_tiers=required_tiers,
         banned_models=banned_models,
     )
+    validated["three_gear_envelope"] = build_model_autoroute_three_gear_envelope()
+    validated["tier_receipt"] = resolve_model_autoroute_tier_receipt(env=env)
+    return validated
 
 
 def materialize_model_autoroute_smartscript(

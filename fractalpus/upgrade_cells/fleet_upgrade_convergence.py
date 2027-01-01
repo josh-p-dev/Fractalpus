@@ -18,6 +18,11 @@ from typing import Any
 
 import fractalpus
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.upgrade_cells.convergence_receipt_ledger import (
+    append_convergence_receipt,
+    build_convergence_receipt,
+    detect_split_brain,
+)
 
 SCHEMA_VERSION = "fleet_upgrade_convergence.v1"
 
@@ -186,6 +191,8 @@ def audit_repo_convergence(
     manifest_relpaths: Sequence[str] | None = None,
     remediate: bool = False,
     remediate_hook: Callable[[Path, dict[str, Any]], bool] | None = None,
+    native_binary_version: str | None = None,
+    native_binary_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Audit a single downstream repository for self-upgrade convergence."""
     root = Path(repo_path)
@@ -201,6 +208,8 @@ def audit_repo_convergence(
             "remediation_status": "remediation_required",
             "wheel_version": None,
             "plugin_version": None,
+            "native_binary_version": native_binary_version,
+            "native_binary_sha256": native_binary_sha256,
             "version_drift": True,
             "plugin_manifest_drift": True,
             "cli_ok": False,
@@ -320,6 +329,8 @@ def audit_repo_convergence(
         "remediation_status": "converged" if ok else "remediation_required",
         "wheel_version": wheel_version,
         "plugin_version": plugin_version,
+        "native_binary_version": native_binary_version,
+        "native_binary_sha256": native_binary_sha256,
         "version_drift": version_drift,
         "plugin_manifest_drift": plugin_manifest_drift,
         "cli_ok": cli_ok,
@@ -351,6 +362,10 @@ def verify_fleet_convergence(
     manifest_relpaths: Sequence[str] | None = None,
     remediate: bool = False,
     remediate_hook: Callable[[Path, dict[str, Any]], bool] | None = None,
+    ledger_path: str | Path | None = None,
+    native_binary_version: str | None = None,
+    native_binary_sha256: str | None = None,
+    require_native_binary: bool = False,
 ) -> dict[str, Any]:
     """Verify autonomous self-upgrade convergence across the downstream fleet."""
     resolved_target = (
@@ -369,6 +384,8 @@ def verify_fleet_convergence(
                 manifest_relpaths=manifest_relpaths,
                 remediate=remediate,
                 remediate_hook=remediate_hook,
+                native_binary_version=native_binary_version,
+                native_binary_sha256=native_binary_sha256,
             )
         )
 
@@ -380,17 +397,49 @@ def verify_fleet_convergence(
         len(item["script_import_warnings"]) for item in repo_results
     )
 
+    receipt = build_convergence_receipt(
+        resolved_target,
+        repo_results,
+        native_binary_version=native_binary_version,
+        native_binary_sha256=native_binary_sha256,
+        require_native_binary=require_native_binary,
+    )
+    sb = detect_split_brain(receipt, require_native_binary=require_native_binary)
+
+    ledger_written = False
+    ledger_write_failed = False
+    if ledger_path is not None:
+        try:
+            append_convergence_receipt(ledger_path, receipt)
+            ledger_written = True
+        except (OSError, ValueError, TypeError):
+            ledger_write_failed = True
+
+    overall_ok = (
+        drifted_count == 0
+        and not sb["split_brain"]
+        and not ledger_write_failed
+    )
+
     return {
         "schema_version": SCHEMA_VERSION,
         "target_version": normalize_version(resolved_target),
         "checked_at": datetime.now(timezone.utc).isoformat(),
-        "ok": drifted_count == 0,
+        "ok": overall_ok,
         "fleet_size": fleet_size,
         "converged_count": converged_count,
         "drifted_count": drifted_count,
         "total_nul_files": total_nul_files,
         "total_script_import_warnings": total_script_import_warnings,
         "repos": repo_results,
+        "convergence_receipt": {
+            "receipt_id": receipt["receipt_id"],
+            "split_brain": sb["split_brain"],
+            "partial_upgrade": sb["partial_upgrade"],
+            "split_brain_reasons": sb["reasons"],
+            "ledger_written": ledger_written,
+            "ledger_path": str(ledger_path) if ledger_path is not None else None,
+        },
     }
 
 

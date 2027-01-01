@@ -45,7 +45,7 @@ pub const VERDICT_CLEAN_COMPLETE: u8 = 0u8
 pub const VERDICT_HONEST_ESCALATION: u8 = 1u8
 pub const VERDICT_BLOCKED_FAILED: u8 = 2u8
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct EscalationDecision {
     pub current_tier: u8
     pub next_tier: u8

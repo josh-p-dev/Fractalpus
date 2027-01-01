@@ -50,6 +50,121 @@ DEFAULT_RELEASE_TRAIN_CONFIG: dict[str, Any] = {
 
 _BREAKING_RE = re.compile(r"^[a-zA-Z]+(?:\([^)]*\))?!:")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_ORIGIN_DISCUSSION_RE = re.compile(r"\bOrigin-Discussion:\s*#(\d+)\b", re.IGNORECASE)
+_GH_REMOTE_RE = re.compile(r"github\.com[:/]([^/]+/[^/\s]+?)(?:\.git)?$", re.IGNORECASE)
+
+
+def _infer_repo_slug(repo_root: Path) -> str:
+    """Best-effort ``owner/repo`` lookup from ``origin`` remote URL."""
+    res = _run_git(repo_root, ["config", "--get", "remote.origin.url"])
+    if res.returncode != 0:
+        return ""
+    match = _GH_REMOTE_RE.search(res.stdout.strip())
+    return match.group(1) if match else ""
+
+
+def _extract_discussion_numbers_from_commits(commits: list[dict[str, Any]]) -> list[int]:
+    """Extract unique positive ``Origin-Discussion: #<N>`` numbers from commit text."""
+    found: list[int] = []
+    seen: set[int] = set()
+    for commit in commits:
+        text = "\n".join(
+            str(commit.get(k) or "")
+            for k in ("subject", "body", "message")
+            if commit.get(k)
+        )
+        for raw_num in _ORIGIN_DISCUSSION_RE.findall(text):
+            num = int(raw_num)
+            if num > 0 and num not in seen:
+                seen.add(num)
+                found.append(num)
+    return found
+
+
+def _close_discussions_for_release(
+    *,
+    repo_root: Path,
+    release_tag: str,
+    commits: list[dict[str, Any]],
+    prev_state: Mapping[str, Any],
+    repo_slug: str = "",
+    discussion_numbers: list[int] | tuple[int, ...] | None = None,
+    pr_numbers: tuple[int, ...] = (),
+    merge_shas: tuple[str, ...] = (),
+    dry_run: bool = False,
+    closeout_handler: Callable[..., dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Invoke ``handle_release_closeout_discussion`` idempotently for each unique discussion."""
+    raw_prev_keys = prev_state.get("closed_discussion_keys")
+    closed_keys: list[str] = (
+        [str(k) for k in raw_prev_keys if isinstance(k, str)]
+        if isinstance(raw_prev_keys, list)
+        else []
+    )
+    closed_set = set(closed_keys)
+
+    if discussion_numbers is not None:
+        targets = list(dict.fromkeys(int(n) for n in discussion_numbers if int(n) > 0))
+    else:
+        targets = _extract_discussion_numbers_from_commits(commits)
+
+    if not targets:
+        return [], closed_keys
+
+    slug = repo_slug.strip() or _infer_repo_slug(repo_root)
+    handler = closeout_handler
+    if handler is None:
+        from fractalpus.feedback.discussion_closeout_hook import (
+            handle_release_closeout_discussion,
+        )
+
+        handler = handle_release_closeout_discussion
+
+    receipts: list[dict[str, Any]] = []
+    for disc_num in targets:
+        key = f"{release_tag}:{disc_num}"
+        if key in closed_set:
+            receipts.append(
+                {
+                    "discussion_number": disc_num,
+                    "release_tag": release_tag,
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "already_processed",
+                }
+            )
+            continue
+        try:
+            res = handler(
+                repo_root=repo_root,
+                repo_slug=slug,
+                discussion_number=disc_num,
+                release_tag=release_tag,
+                summary=f"Shipped in {release_tag}.",
+                pr_numbers=pr_numbers,
+                merge_shas=merge_shas,
+                force=False,
+                runner=None,
+                dry_run=dry_run,
+            )
+        except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError) as exc:
+            receipts.append(
+                {
+                    "discussion_number": disc_num,
+                    "release_tag": release_tag,
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            continue
+        entry = dict(res) if isinstance(res, dict) else {"ok": bool(res)}
+        entry.setdefault("discussion_number", disc_num)
+        entry.setdefault("release_tag", release_tag)
+        receipts.append(entry)
+        if entry.get("ok") is True and key not in closed_set:
+            closed_set.add(key)
+            closed_keys.append(key)
+    return receipts, closed_keys
 
 
 def _utc_iso(ts: float | None = None) -> str:
@@ -841,6 +956,8 @@ def run_release_train_tick(
     release_executor: Callable[[Path, str, str], dict[str, Any]] | None = None,
     publication_checker: Callable[[Path, str, str], Mapping[str, Any]] | None = None,
     organ_wiring_checker: Callable[[Path], Mapping[str, Any]] | None = None,
+    discussion_numbers: list[int] | tuple[int, ...] | None = None,
+    discussion_closeout_handler: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute one fail-closed continuous micro-release train evaluation tick."""
     root = Path(repo_root).resolve()
@@ -1104,6 +1221,13 @@ def run_release_train_tick(
         new_publication_state = prev_state.get("publication_state")
         new_pending_version = prev_state.get("pending_version")
         new_pending_sha = prev_state.get("pending_sha")
+        discussion_closeouts: list[dict[str, Any]] = []
+        raw_prev_closed = prev_state.get("closed_discussion_keys")
+        closed_discussion_keys: list[str] = (
+            [str(k) for k in raw_prev_closed if isinstance(k, str)]
+            if isinstance(raw_prev_closed, list)
+            else []
+        )
 
         if should_cut:
             if dry_run:
@@ -1128,7 +1252,7 @@ def run_release_train_tick(
                             wiring_res = dict(wiring_check_fn(root, target_sha=target_sha))
                         except TypeError:
                             wiring_res = dict(wiring_check_fn(root))
-                except Exception as exc:
+                except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError) as exc:
                     wiring_res = {
                         "ok": False,
                         "reason": f"organ_wiring_exception:{type(exc).__name__}: {exc}",
@@ -1145,7 +1269,7 @@ def run_release_train_tick(
                     executor = release_executor or _default_release_executor
                     try:
                         exec_res = executor(root, next_version, target_sha)
-                    except Exception as exc:
+                    except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError) as exc:
                         ok = False
                         exec_error = f"{type(exc).__name__}: {exc}"
                         action_taken = "release_failed"
@@ -1161,6 +1285,18 @@ def run_release_train_tick(
                                 new_last_released_sha = target_sha
                                 new_pending_version = None
                                 new_pending_sha = None
+                                discussion_closeouts, closed_discussion_keys = (
+                                    _close_discussions_for_release(
+                                        repo_root=root,
+                                        release_tag=next_tag,
+                                        commits=snap["commits"],
+                                        prev_state=prev_state,
+                                        discussion_numbers=discussion_numbers,
+                                        merge_shas=(target_sha,),
+                                        dry_run=dry_run,
+                                        closeout_handler=discussion_closeout_handler,
+                                    )
+                                )
                             else:
                                 action_taken = "publication_pending"
                                 status_str = "pending"
@@ -1208,6 +1344,8 @@ def run_release_train_tick(
             "trigger_reason": trigger_reason,
             "skip_reason": skip_reason,
             "status": status_str,
+            "discussion_closeouts": discussion_closeouts,
+            "closed_discussion_keys": closed_discussion_keys,
             "plan": plan,
             "error": exec_error,
         }

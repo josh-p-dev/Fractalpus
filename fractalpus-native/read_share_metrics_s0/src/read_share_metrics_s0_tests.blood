@@ -106,3 +106,194 @@ test "score_read_share_metrics_clamping" {
 pub fn test_read_share_metrics_s0_live_entrypoint() -> u8 needs { std.sys.Stdio } {
     read_share_metrics_s0.run_cli_args(["--version"])
 }
+
+pub fn test_negative_inputs_sanitized() -> u8 {
+    let res = score_read_share_metrics(ReadShareMetricsInput {
+        total_lookups: -10i64,
+        hits: -5i64,
+        stale_read_faults: -2i64,
+        cross_agent_reuse_hits: -3i64,
+        solo_hits: -4i64,
+        active_agents: -1i64,
+        unique_keys: -7i64,
+        total_latency_ms: -10.0,
+        total_cold_latency_ms: -50.0,
+        total_cost_usd: -1.0,
+        total_cold_cost_usd: -2.0,
+        bytes_served: -100i64,
+        cold_baseline_bytes: -200i64,
+    })
+    if !res.ok { return 1u8 }
+    if res.valid_hits != 0i64 { return 2u8 }
+    if res.hit_rate_n != 0.0 { return 3u8 }
+    if res.hit_rate_1 != 0.0 { return 4u8 }
+    if res.read_share_lift != 0.0 { return 5u8 }
+    if res.cross_agent_reuse_ratio != 0.0 { return 6u8 }
+    if res.fan_out_multiplier != 1.0 { return 7u8 }
+    if res.latency_reduction_pct != 0.0 { return 8u8 }
+    if res.cost_reduction_pct != 0.0 { return 9u8 }
+    if res.coherency_fault_rate != 0.0 { return 10u8 }
+    if !res.coherency_verified { return 11u8 }
+    if res.bytes_saved != 0i64 { return 12u8 }
+    0u8
+}
+
+pub fn test_clamp_ratio_and_safe_div_edges() -> u8 {
+    let nan = 0.0 / 0.0
+    if clamp_ratio(nan, 0.0, 1.0) != 0.0 { return 1u8 }
+    if clamp_ratio(-0.5, 0.0, 1.0) != 0.0 { return 2u8 }
+    if clamp_ratio(1.5, 0.0, 1.0) != 1.0 { return 3u8 }
+    if clamp_ratio(0.0, 0.0, 1.0) != 0.0 { return 4u8 }
+    if clamp_ratio(1.0, 0.0, 1.0) != 1.0 { return 5u8 }
+    if clamp_ratio(0.42, 0.0, 1.0) != 0.42 { return 6u8 }
+    if safe_div(10.0, 0.0) != 0.0 { return 7u8 }
+    if safe_div(10.0, -2.0) != 0.0 { return 8u8 }
+    if safe_div(10.0, 4.0) != 2.5 { return 9u8 }
+    0u8
+}
+
+pub fn test_determinism_repeated_scoring() -> u8 {
+    let a = score_read_share_metrics(ReadShareMetricsInput {
+        total_lookups: 100i64,
+        hits: 75i64,
+        stale_read_faults: 3i64,
+        cross_agent_reuse_hits: 30i64,
+        solo_hits: 25i64,
+        active_agents: 5i64,
+        unique_keys: 10i64,
+        total_latency_ms: 40.0,
+        total_cold_latency_ms: 200.0,
+        total_cost_usd: 0.4,
+        total_cold_cost_usd: 2.0,
+        bytes_served: 4000i64,
+        cold_baseline_bytes: 10000i64,
+    })
+    let b = score_read_share_metrics(ReadShareMetricsInput {
+        total_lookups: 100i64,
+        hits: 75i64,
+        stale_read_faults: 3i64,
+        cross_agent_reuse_hits: 30i64,
+        solo_hits: 25i64,
+        active_agents: 5i64,
+        unique_keys: 10i64,
+        total_latency_ms: 40.0,
+        total_cold_latency_ms: 200.0,
+        total_cost_usd: 0.4,
+        total_cold_cost_usd: 2.0,
+        bytes_served: 4000i64,
+        cold_baseline_bytes: 10000i64,
+    })
+    if a.valid_hits != b.valid_hits { return 1u8 }
+    if a.hit_rate_n != b.hit_rate_n { return 2u8 }
+    if a.hit_rate_1 != b.hit_rate_1 { return 3u8 }
+    if a.read_share_lift != b.read_share_lift { return 4u8 }
+    if a.cross_agent_reuse_ratio != b.cross_agent_reuse_ratio { return 5u8 }
+    if a.fan_out_multiplier != b.fan_out_multiplier { return 6u8 }
+    if a.latency_reduction_pct != b.latency_reduction_pct { return 7u8 }
+    if a.cost_reduction_pct != b.cost_reduction_pct { return 8u8 }
+    if a.coherency_fault_rate != b.coherency_fault_rate { return 9u8 }
+    if a.coherency_verified != b.coherency_verified { return 10u8 }
+    if a.bytes_saved != b.bytes_saved { return 11u8 }
+    0u8
+}
+
+pub fn test_large_values_no_overflow() -> u8 {
+    let res = score_read_share_metrics(ReadShareMetricsInput {
+        total_lookups: 1000000000000i64,
+        hits: 1000000000000i64,
+        stale_read_faults: 0i64,
+        cross_agent_reuse_hits: 500000000000i64,
+        solo_hits: 250000000000i64,
+        active_agents: 1000i64,
+        unique_keys: 500000000000i64,
+        total_latency_ms: 1000.0,
+        total_cold_latency_ms: 10000.0,
+        total_cost_usd: 10.0,
+        total_cold_cost_usd: 100.0,
+        bytes_served: 1000000000i64,
+        cold_baseline_bytes: 5000000000i64,
+    })
+    if !res.ok { return 1u8 }
+    if res.valid_hits != 1000000000000i64 { return 2u8 }
+    if res.hit_rate_n != 1.0 { return 3u8 }
+    if res.hit_rate_1 != 0.25 { return 4u8 }
+    if !approx_eq(res.read_share_lift, 0.75) { return 5u8 }
+    if res.cross_agent_reuse_ratio != 0.5 { return 6u8 }
+    if res.fan_out_multiplier != 2.0 { return 7u8 }
+    if res.bytes_saved != 4000000000i64 { return 8u8 }
+    if !res.coherency_verified { return 9u8 }
+    0u8
+}
+
+pub fn test_coherency_verified_boundary() -> u8 {
+    let clean = score_read_share_metrics(ReadShareMetricsInput {
+        total_lookups: 10i64,
+        hits: 10i64,
+        stale_read_faults: 0i64,
+        cross_agent_reuse_hits: 0i64,
+        solo_hits: 10i64,
+        active_agents: 1i64,
+        unique_keys: 10i64,
+        total_latency_ms: 10.0,
+        total_cold_latency_ms: 10.0,
+        total_cost_usd: 1.0,
+        total_cold_cost_usd: 1.0,
+        bytes_served: 100i64,
+        cold_baseline_bytes: 100i64,
+    })
+    if !clean.coherency_verified { return 1u8 }
+    if clean.coherency_fault_rate != 0.0 { return 2u8 }
+    if clean.bytes_saved != 0i64 { return 3u8 }
+    let dirty = score_read_share_metrics(ReadShareMetricsInput {
+        total_lookups: 10i64,
+        hits: 10i64,
+        stale_read_faults: 1i64,
+        cross_agent_reuse_hits: 0i64,
+        solo_hits: 10i64,
+        active_agents: 1i64,
+        unique_keys: 10i64,
+        total_latency_ms: 10.0,
+        total_cold_latency_ms: 10.0,
+        total_cost_usd: 1.0,
+        total_cold_cost_usd: 1.0,
+        bytes_served: 100i64,
+        cold_baseline_bytes: 100i64,
+    })
+    if dirty.coherency_verified { return 4u8 }
+    if dirty.coherency_fault_rate != 0.1 { return 5u8 }
+    if dirty.valid_hits != 9i64 { return 6u8 }
+    0u8
+}
+
+pub fn test_cost_and_latency_regression_negative_pct() -> u8 {
+    let res = score_read_share_metrics(ReadShareMetricsInput {
+        total_lookups: 10i64,
+        hits: 5i64,
+        stale_read_faults: 0i64,
+        cross_agent_reuse_hits: 0i64,
+        solo_hits: 5i64,
+        active_agents: 2i64,
+        unique_keys: 5i64,
+        total_latency_ms: 150.0,
+        total_cold_latency_ms: 100.0,
+        total_cost_usd: 3.0,
+        total_cold_cost_usd: 2.0,
+        bytes_served: 500i64,
+        cold_baseline_bytes: 200i64,
+    })
+    if res.latency_reduction_pct != -50.0 { return 1u8 }
+    if res.cost_reduction_pct != -50.0 { return 2u8 }
+    if res.bytes_saved != 0i64 { return 3u8 }
+    0u8
+}
+
+pub fn test_cli_edge_commands() -> u8 {
+    provide { std.sys.Stdio.Capture } {
+        if read_share_metrics_s0.run_cli_args([]) != 0u8 { return 1u8 }
+        if read_share_metrics_s0.run_cli_args(["-V"]) != 0u8 { return 2u8 }
+        if read_share_metrics_s0.run_cli_args(["version"]) != 0u8 { return 3u8 }
+        if read_share_metrics_s0.run_cli_args(["--health"]) != 0u8 { return 4u8 }
+        if read_share_metrics_s0.run_cli_args(["unknown"]) != 2u8 { return 5u8 }
+    }
+    0u8
+}

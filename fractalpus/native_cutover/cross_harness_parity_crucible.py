@@ -21,6 +21,11 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.mcp_server.server import MCP_PROTOCOL_VERSION, MCPServer
+from fractalpus.native_cutover.five_harness_capability_auditor import (
+    FiveHarnessCapabilityAuditReport,
+    audit_five_harness_capabilities,
+    default_five_harness_capability_matrix,
+)
 from fractalpus.native_cutover.harness_hook_compiler import (
     _CANONICAL_EVENT_MAP,
     SUPPORTED_TARGETS,
@@ -355,10 +360,29 @@ def run_native_parity_benchmark(
     )
 
 
+def run_five_harness_capability_audit(
+    capability_matrix: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    required_hooks: Sequence[str] | None = None,
+    required_mcp_capabilities: Sequence[str] | None = None,
+) -> FiveHarnessCapabilityAuditReport:
+    """Run the 5-harness capability matrix audit (defaults to the compliant matrix)."""
+    matrix = default_five_harness_capability_matrix() if capability_matrix is None else capability_matrix
+    return audit_five_harness_capabilities(
+        matrix,
+        required_hooks=required_hooks,
+        required_mcp_capabilities=required_mcp_capabilities,
+    )
+
+
 __all__ = [
     "SUPPORTED_TARGETS",
     "CrossHarnessParityReport",
+    "FiveHarnessCapabilityAuditReport",
     "HarnessParityResult",
+    "audit_five_harness_capabilities",
+    "default_five_harness_capability_matrix",
     "run_cross_harness_parity_crucible",
+    "run_five_harness_capability_audit",
     "run_native_parity_benchmark",
 ]

@@ -12,12 +12,17 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from fractalpus.world_fabric.native_read_share_metrics_bridge import (
     score_ledger_summary,
+)
+from fractalpus.world_fabric.visual_audio_assertion_verifier import (
+    VisualAudioAssertionReceipt,
+    verify_visual_audio_assertion_receipt,
 )
 
 SUPERLINEAR_ROI_RECEIPT_SCHEMA = "SuperlinearRoiReceiptV1"
@@ -148,10 +153,11 @@ class SuperlinearRoiReceipt:
     peak_fan_out_multiplier: float
     peak_read_share_lift: float
     receipt_digest: str
+    visual_audio_assertion: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this receipt to a JSON-compatible dictionary."""
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "curve_name": self.curve_name,
             "points": [p.to_dict() for p in self.points],
@@ -172,6 +178,9 @@ class SuperlinearRoiReceipt:
             "peak_read_share_lift": self.peak_read_share_lift,
             "receipt_digest": self.receipt_digest,
         }
+        if self.visual_audio_assertion is not None:
+            payload["visual_audio_assertion"] = self.visual_audio_assertion
+        return payload
 
 
 def _validate_summary(summary: dict[str, Any]) -> dict[str, Any]:
@@ -296,6 +305,7 @@ def build_superlinear_roi_receipt(
     *,
     curve_name: str = "desktop_seat_scaling",
     prefer_native: bool = True,
+    visual_audio_assertion: VisualAudioAssertionReceipt | Mapping[str, Any] | None = None,
 ) -> SuperlinearRoiReceipt:
     """Build a deterministic ``SuperlinearRoiReceipt`` from seat-scale summaries."""
     if not isinstance(curve_name, str) or not curve_name.strip():
@@ -358,6 +368,11 @@ def build_superlinear_roi_receipt(
         "peak_fan_out_multiplier": peak_fan_out_multiplier,
         "peak_read_share_lift": peak_read_share_lift,
     }
+    verified_assertion_dict: dict[str, Any] | None = None
+    if visual_audio_assertion is not None:
+        verified_assertion = verify_visual_audio_assertion_receipt(visual_audio_assertion)
+        verified_assertion_dict = verified_assertion.to_dict()
+        body_for_digest["visual_audio_assertion"] = verified_assertion_dict
     digest = compute_receipt_digest(body_for_digest)
 
     return SuperlinearRoiReceipt(
@@ -380,6 +395,7 @@ def build_superlinear_roi_receipt(
         peak_fan_out_multiplier=peak_fan_out_multiplier,
         peak_read_share_lift=peak_read_share_lift,
         receipt_digest=digest,
+        visual_audio_assertion=verified_assertion_dict,
     )
 
 

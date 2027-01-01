@@ -181,6 +181,62 @@ def _has_active_owner_or_lock(wt_path: Path) -> bool:
     return False
 
 
+def _is_commit_merged_into(repo_root: Path, commit_or_ref: str, base_ref: str) -> bool:
+    if not commit_or_ref or not base_ref:
+        return False
+    anc = _run_git_safe(["merge-base", "--is-ancestor", commit_or_ref, base_ref], cwd=repo_root)
+    if anc.returncode == 0:
+        return True
+    cherry = _run_git_safe(["cherry", base_ref, commit_or_ref], cwd=repo_root)
+    if cherry.returncode == 0:
+        lines = [ln.strip() for ln in cherry.stdout.splitlines() if ln.strip()]
+        if lines and all(ln.startswith("-") for ln in lines):
+            return True
+    base_tree = _run_git_safe(["rev-parse", f"{base_ref}^{{tree}}"], cwd=repo_root)
+    if base_tree.returncode == 0 and base_tree.stdout.strip():
+        mt = _run_git_safe(["merge-tree", "--write-tree", base_ref, commit_or_ref], cwd=repo_root)
+        if mt.returncode == 0:
+            first_line = next((ln.strip() for ln in mt.stdout.splitlines() if ln.strip()), "")
+            if first_line and first_line == base_tree.stdout.strip():
+                return True
+    return False
+
+
+def _collect_active_shift_bindings(repo_root: Path) -> tuple[set[str], set[str]]:
+    """Return ``(active_worktree_paths, active_branches)`` from shift cards (stdlib-only)."""
+    active_paths: set[str] = set()
+    active_branches: set[str] = set()
+    active_statuses = {"active", "running", "in_progress", "in-progress", "open"}
+    for shifts_dir in (
+        repo_root / ".ops" / "shifts",
+        repo_root.parent / f"{repo_root.name}-ops" / "shifts",
+    ):
+        if not shifts_dir.is_dir():
+            continue
+        for p in shifts_dir.rglob("*.json"):
+            if not p.is_file() or "quarantine" in p.parts:
+                continue
+            obj, err = _read_json(p)
+            if err or not isinstance(obj, dict):
+                continue
+            if obj.get("retired") is True:
+                continue
+            status = str(obj.get("status") or "").strip().lower()
+            if obj.get("active") is not True and status not in active_statuses:
+                continue
+            for key in ("worktree", "worktree_path", "workspace_root"):
+                wt_val = obj.get(key)
+                if isinstance(wt_val, str) and wt_val.strip():
+                    active_paths.add(_norm_path(wt_val.strip()))
+            for key in ("branch", "branch_name", "git_branch"):
+                br_val = obj.get(key)
+                if isinstance(br_val, str) and br_val.strip():
+                    short = br_val.strip().removeprefix("refs/heads/").lower()
+                    if short:
+                        active_branches.add(short)
+    return active_paths, active_branches
+
+
 def reap_stale_worktrees(
     repo_root: Path | str,
     *,
@@ -221,6 +277,7 @@ def reap_stale_worktrees(
             "errors": errors,
         }
 
+    active_shift_paths, active_shift_branches = _collect_active_shift_bindings(root)
     entries = _parse_worktree_porcelain(list_proc.stdout)
     for idx, entry in enumerate(entries):
         wt_path_str = str(entry.get("path") or "").strip()
@@ -228,6 +285,7 @@ def reap_stale_worktrees(
             continue
         wt_path = Path(wt_path_str)
         norm_wt = _norm_path(wt_path)
+        branch_short = str(entry.get("branch") or "").strip().lower()
 
         if idx == 0:
             skipped.append(wt_path_str)
@@ -244,6 +302,10 @@ def reap_stale_worktrees(
         if norm_cwd == norm_wt or norm_cwd.startswith(norm_wt + os.sep):
             skipped.append(wt_path_str)
             reasons[wt_path_str] = "current_working_directory"
+            continue
+        if norm_wt in active_shift_paths or (branch_short and branch_short in active_shift_branches):
+            skipped.append(wt_path_str)
+            reasons[wt_path_str] = "active_shift_binding"
             continue
         if not wt_path.exists():
             needs_prune = True
@@ -271,11 +333,7 @@ def reap_stale_worktrees(
             reasons[wt_path_str] = "missing_head"
             continue
 
-        anc_proc = _run_git_safe(
-            ["merge-base", "--is-ancestor", head, resolved_base],
-            cwd=root,
-        )
-        if anc_proc.returncode != 0:
+        if not _is_commit_merged_into(root, head, resolved_base):
             skipped.append(wt_path_str)
             reasons[wt_path_str] = "unmerged_worktree"
             continue

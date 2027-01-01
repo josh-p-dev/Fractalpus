@@ -871,7 +871,7 @@ def _load_bindings(
 
                 if not _is_card_active(card_data):
                     continue
-                for key in ("workspace_root", "worktree_path"):
+                for key in ("workspace_root", "worktree_path", "worktree"):
                     _add_binding_path(shift_paths, card_data.get(key), fpath.parent)
                 branch = card_data.get("branch")
                 if isinstance(branch, str) and branch.strip():
@@ -937,6 +937,41 @@ def _extract_pid_from_file(path: Path) -> int | None:
             val = int(pid_val.strip())
             return val if val > 0 else None
     return None
+
+
+def _is_commit_merged_into(repo_path: Path, head: str, base_ref: str) -> bool:
+    if not head or not base_ref:
+        return False
+    anc = _run_git(["merge-base", "--is-ancestor", head, base_ref], cwd=repo_path)
+    if anc.returncode == 0:
+        return True
+    cherry = _run_git(["cherry", base_ref, head], cwd=repo_path)
+    if cherry.returncode == 0:
+        lines = [ln.strip() for ln in cherry.stdout.splitlines() if ln.strip()]
+        if lines and all(ln.startswith("-") for ln in lines):
+            return True
+    base_tree = _run_git(["rev-parse", f"{base_ref}^{{tree}}"], cwd=repo_path)
+    if base_tree.returncode == 0 and base_tree.stdout.strip():
+        mt = _run_git(["merge-tree", "--write-tree", base_ref, head], cwd=repo_path)
+        if mt.returncode == 0:
+            first_line = next((ln.strip() for ln in mt.stdout.splitlines() if ln.strip()), "")
+            if first_line and first_line == base_tree.stdout.strip():
+                return True
+    return False
+
+
+def _has_active_owner_or_lock(wt_path: Path) -> bool:
+    for rel in (".worktree.lock", "owner.json", ".ops/owner.json"):
+        if (wt_path / rel).exists():
+            return True
+    locks_dir = wt_path / ".ops" / "locks"
+    if locks_dir.is_dir():
+        try:
+            if any(locks_dir.glob("*.lock")):
+                return True
+        except OSError:
+            return True
+    return False
 
 
 def _has_live_pid_in_ops(wt_path: Path) -> int | None:
@@ -1145,6 +1180,9 @@ def _evaluate_worktree_safety(
     if not wt_path.exists():
         return "missing_path", "worktree directory does not exist on disk"
 
+    if _has_active_owner_or_lock(wt_path):
+        return "active_owner_or_lock", "worktree has an active owner or lock marker"
+
     if not skip_pid_probe:
         live_pid = _has_live_pid_in_ops(wt_path)
         if live_pid is not None:
@@ -1199,8 +1237,7 @@ def _evaluate_worktree_safety(
                 return "unpushed_commits", "failed to compute commits ahead of upstream"
 
         if head:
-            anc = _run_git(["merge-base", "--is-ancestor", head, remote_ref], cwd=repo_path)
-            if anc.returncode != 0:
+            if not _is_commit_merged_into(repo_path, head, remote_ref):
                 if not has_upstream:
                     return "unpushed_commits", f"branch has no upstream and is not merged into {remote_ref}"
                 return "unmerged", f"HEAD {head[:12]} is not an ancestor of {remote_ref}"

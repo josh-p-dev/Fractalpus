@@ -166,6 +166,20 @@ def _is_release_worktree(branch_short: str, wt_path: Path) -> bool:
     return name_low.startswith(("release", "rel-"))
 
 
+def _has_active_owner_or_lock(wt_path: Path) -> bool:
+    for rel in (".worktree.lock", "owner.json", ".ops/owner.json"):
+        if (wt_path / rel).exists():
+            return True
+    locks_dir = wt_path / ".ops" / "locks"
+    if locks_dir.is_dir():
+        try:
+            if any(locks_dir.glob("*.lock")):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _resolve_base_ref(repo_root: Path, base_ref: str | None) -> str | None:
     if base_ref and base_ref.strip():
         candidates = [base_ref.strip()]
@@ -186,7 +200,21 @@ def _is_commit_merged_into(repo_root: Path, commit_or_ref: str, base_ref: str) -
         return False
     try:
         proc = _run_git(repo_root, ["merge-base", "--is-ancestor", commit_or_ref, base_ref])
-        return proc.returncode == 0
+        if proc.returncode == 0:
+            return True
+        cherry = _run_git(repo_root, ["cherry", base_ref, commit_or_ref])
+        if cherry.returncode == 0:
+            lines = [ln.strip() for ln in cherry.stdout.splitlines() if ln.strip()]
+            if lines and all(ln.startswith("-") for ln in lines):
+                return True
+        base_tree = _run_git(repo_root, ["rev-parse", f"{base_ref}^{{tree}}"])
+        if base_tree.returncode == 0 and base_tree.stdout.strip():
+            mt = _run_git(repo_root, ["merge-tree", "--write-tree", base_ref, commit_or_ref])
+            if mt.returncode == 0:
+                first_line = next((ln.strip() for ln in mt.stdout.splitlines() if ln.strip()), "")
+                if first_line and first_line == base_tree.stdout.strip():
+                    return True
+        return False
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -281,6 +309,19 @@ def scan_and_repair_worktrees(
             )
             continue
 
+        if _has_active_owner_or_lock(wt_path):
+            if branch_short:
+                remaining_checked_out_branches.add(branch_short)
+            skips.append(
+                SafetySkip(
+                    category="worktree",
+                    code="worktree_leased_protected",
+                    path=raw_path,
+                    reason="Worktree has an active owner or lock marker; preserved.",
+                )
+            )
+            continue
+
         is_prunable = bool(entry.get("prunable")) or (not wt_path.exists())
         if is_prunable:
             if dry_run and branch_short:
@@ -342,6 +383,7 @@ def scan_and_repair_worktrees(
                 rm_proc = _run_git(repo_root, ["worktree", "remove", raw_path])
                 if rm_proc.returncode == 0:
                     applied = True
+                    needs_prune = True
                 else:
                     if branch_short:
                         remaining_checked_out_branches.add(branch_short)
@@ -389,6 +431,7 @@ def scan_and_repair_worktrees(
                 rm_proc = _run_git(repo_root, ["worktree", "remove", raw_path])
                 if rm_proc.returncode == 0:
                     applied = True
+                    needs_prune = True
                 else:
                     if branch_short:
                         remaining_checked_out_branches.add(branch_short)
@@ -407,6 +450,55 @@ def scan_and_repair_worktrees(
                 RepairAction(
                     category="worktree",
                     code="stale_merged_release_worktree",
+                    path=raw_path,
+                    action="git_worktree_remove",
+                    detail=detail,
+                    applied=applied,
+                )
+            )
+        elif (
+            branch_short
+            and branch_short not in {"main", "master"}
+            and not entry.get("detached")
+            and effective_base is not None
+            and branch_short not in live_branch_refs
+            and _is_commit_merged_into(repo_root, head_sha or branch_short, effective_base)
+        ):
+            detail = f"Clean linked worktree merged into {effective_base}."
+            findings.append(
+                FaultFinding(
+                    category="worktree",
+                    code="stale_merged_worktree",
+                    path=raw_path,
+                    detail=detail,
+                    severity="warn",
+                    safe_to_repair=True,
+                )
+            )
+            applied = False
+            if not dry_run:
+                rm_proc = _run_git(repo_root, ["worktree", "remove", raw_path])
+                if rm_proc.returncode == 0:
+                    applied = True
+                    needs_prune = True
+                else:
+                    if branch_short:
+                        remaining_checked_out_branches.add(branch_short)
+                    skips.append(
+                        SafetySkip(
+                            category="worktree",
+                            code="worktree_remove_failed",
+                            path=raw_path,
+                            reason=f"git worktree remove failed: {(rm_proc.stderr or rm_proc.stdout).strip()}",
+                        )
+                    )
+                    continue
+            elif branch_short:
+                remaining_checked_out_branches.add(branch_short)
+            repairs.append(
+                RepairAction(
+                    category="worktree",
+                    code="stale_merged_worktree",
                     path=raw_path,
                     action="git_worktree_remove",
                     detail=detail,

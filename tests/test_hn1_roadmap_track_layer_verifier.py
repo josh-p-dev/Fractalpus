@@ -7,6 +7,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from fractalpus import board_cells
+from fractalpus.board_cells import __main__ as board_cells_main
 from fractalpus.board_cells.roadmap_track_layer import build_replenishment_plan
 from fractalpus.board_cells.roadmap_track_layer_verifier import (
     ALLOWED_TRACK_TRANSITIONS,
@@ -370,3 +374,60 @@ def test_report_and_finding_to_dict_are_json_serializable() -> None:
     assert isinstance(roundtrip["findings"], list)
     assert isinstance(roundtrip["summary"], dict)
     assert isinstance(roundtrip["timestamp_utc"], str)
+
+
+# ---------------------------------------------------------------------------
+# Live package & CLI entrypoint wiring
+# ---------------------------------------------------------------------------
+
+
+def test_board_cells_live_entrypoint_resolves_and_verifies_plan(tmp_path: Path) -> None:
+    """Verify fractalpus.board_cells dynamically discovers and invokes the verifier."""
+    assert "roadmap_track_layer_verifier" in board_cells.discover_cell_names()
+    cell_mod = board_cells.load_cell("roadmap_track_layer_verifier")
+    assert cell_mod.verify_track_transition is board_cells.verify_track_transition
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    (ops_dir / "MISSION.json").write_text(
+        json.dumps(
+            {
+                "mission_id": "entrypoint-test-1",
+                "status": "active",
+                "scope_repo": "example/repo",
+                "superseded_by": None,
+                "objectives": ["Verify live board_cells entrypoint resolves verifier."],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    plan = board_cells.build_replenishment_plan(
+        repo="example/repo",
+        repo_root=tmp_path,
+        ops_dir=ops_dir,
+        low_water_mark=4,
+        signals=["mission"],
+        open_issues=[],
+        closed_issues=[],
+    )
+    ok_report = board_cells.verify_track_layer_plan(copy.deepcopy(plan))
+    assert ok_report.ok
+    assert ok_report.error_count == 0
+
+    tampered = copy.deepcopy(plan)
+    tampered["runway"]["deficit"] = tampered["runway"]["deficit"] + 7
+    bad_report = board_cells.verify_track_layer_plan(tampered)
+    assert not bad_report.ok
+    assert "runway_deficit_mismatch" in _codes(bad_report)
+
+
+def test_board_cells_cli_entrypoint_help(capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify fractalpus.board_cells.__main__.main executes cleanly for --help."""
+    try:
+        rc = board_cells_main.main(["--help"])
+    except SystemExit as exc:
+        rc = exc.code if isinstance(exc.code, int) else 0
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "usage:" in captured.out.lower()

@@ -54,6 +54,12 @@ from fractalpus.routing.intervention_credit import (
     WarningTrustState,
     apply_intervention_credit_to_bandit,
 )
+from fractalpus.routing.smartscript_tier_router import (
+    SmartScriptTaskSpec,
+    SmartScriptTierReceipt,
+    SmartScriptTierRouter,
+    TierAvailabilitySignal,
+)
 from fractalpus.routing.subscription_arbitrage import (
     ArbitrageDecision,
     ArbitrageOutcome,
@@ -490,6 +496,7 @@ class CanonicalRouter:
         s1_advisor: SemanticRouteAdvisor | None = None,
         trust_store: dict[str, WarningTrustState] | None = None,
         prompt_cache: DistilledPromptCache | None = None,
+        smartscript_tier_router: SmartScriptTierRouter | None = None,
     ) -> None:
         self.bandit: ContextualThompsonBandit = bandit or ContextualThompsonBandit()
         self.arbitrage_router: SubscriptionArbitrageRouter = (
@@ -501,6 +508,9 @@ class CanonicalRouter:
         self.s1_advisor: SemanticRouteAdvisor | None = s1_advisor
         self._trust_store: dict[str, WarningTrustState] | None = trust_store
         self.prompt_cache: DistilledPromptCache = prompt_cache or DistilledPromptCache()
+        self.smartscript_tier_router: SmartScriptTierRouter = (
+            smartscript_tier_router or SmartScriptTierRouter()
+        )
         self._route_counts: dict[str, int] = {
             "total": 0,
             "s0": 0,
@@ -634,6 +644,22 @@ class CanonicalRouter:
     def prompt_cache_stats(self) -> PromptCacheStats:
         """Return statistics for ``self.prompt_cache``."""
         return self.prompt_cache.stats()
+
+    def route_smartscript_tier(
+        self,
+        task: SmartScriptTaskSpec,
+        *,
+        signals: Mapping[str, TierAvailabilitySignal] | None = None,
+        s1_confidence: float | None = None,
+        s2_confidence: float | None = None,
+    ) -> SmartScriptTierReceipt:
+        """Route a SmartScript task tier via ``self.smartscript_tier_router``."""
+        return self.smartscript_tier_router.select_tier(
+            task,
+            signals=signals,
+            s1_confidence=s1_confidence,
+            s2_confidence=s2_confidence,
+        )
 
     def apply_intervention_credit(
         self,
@@ -954,6 +980,10 @@ __all__ = [
     "S0SubstrateLayer",
     "S1SemanticAdvisorLayer",
     "S2BanditCreditLayer",
+    "SmartScriptTaskSpec",
+    "SmartScriptTierReceipt",
+    "SmartScriptTierRouter",
+    "TierAvailabilitySignal",
     "TopologyRouteResult",
     "assert_model_not_banned",
     "build_default_router",

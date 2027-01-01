@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from fractalpus.security.cnsa2_digest import is_valid_digest_hex
 from fractalpus.security.pqc_crypto import (
     ERR_DEPRECATED_ALG_BLOCKED,
     ERR_SIGNATURE_INVALID,
@@ -70,12 +71,12 @@ def test_dual_key_grace_window_both_verify(key_v1, key_v2) -> None:
     assert res_v1.ok is True
     assert res_v1.key_state == KEY_STATE_GRACE
     assert res_v1.digest_alg == "sha384"
-    assert len(res_v1.payload_digest_hex) == 96
+    assert is_valid_digest_hex(res_v1.payload_digest_hex, "sha384")
 
     assert res_v2.ok is True
     assert res_v2.key_state == KEY_STATE_ACTIVE
     assert res_v2.digest_alg == "sha512"
-    assert len(res_v2.payload_digest_hex) == 128
+    assert is_valid_digest_hex(res_v2.payload_digest_hex, "sha512")
 
 
 def test_grace_window_expired_fails_closed(key_v1, key_v2) -> None:

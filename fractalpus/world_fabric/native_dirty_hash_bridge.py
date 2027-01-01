@@ -137,25 +137,26 @@ def compute_dirty_hash_delta(
     timeout_s: float = 5.0,
 ) -> dict[str, Any]:
     """Compute perceptual dirty-tile digest delta using native S0 when available."""
-    if prev_epoch is not None and curr_epoch is not None:
-        if prev_epoch < 0 or curr_epoch < 0:
-            return {
-                "ok": False,
-                "backend": BACKEND_PYTHON,
-                "engine": ENGINE_NAME,
-                "read_only": True,
-                "error": "INVALID_EPOCH",
-                "dirty": [],
-            }
-        if curr_epoch < prev_epoch:
-            return {
-                "ok": False,
-                "backend": BACKEND_PYTHON,
-                "engine": ENGINE_NAME,
-                "read_only": True,
-                "error": "STALE_EPOCH",
-                "dirty": [],
-            }
+    if (prev_epoch is not None and prev_epoch < 0) or (
+        curr_epoch is not None and curr_epoch < 0
+    ):
+        return {
+            "ok": False,
+            "backend": BACKEND_PYTHON,
+            "engine": ENGINE_NAME,
+            "read_only": True,
+            "error": "INVALID_EPOCH",
+            "dirty": [],
+        }
+    if prev_epoch is not None and curr_epoch is not None and curr_epoch < prev_epoch:
+        return {
+            "ok": False,
+            "backend": BACKEND_PYTHON,
+            "engine": ENGINE_NAME,
+            "read_only": True,
+            "error": "STALE_EPOCH",
+            "dirty": [],
+        }
 
     resolved = Path(binary_path) if binary_path is not None else find_dirty_hash_binary()
     fallback_reason = "binary_not_found"

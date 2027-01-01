@@ -19,13 +19,16 @@ INTEGRITY_SCHEMA = "fractalpus.slot_integrity.v1"
 INTEGRITY_ALGORITHM = "sha384"
 MANIFEST_FILENAME = ".slot_integrity.sha384.json"
 QUARANTINE_DIR_NAME = ".quarantine"
+CURRENT_POINTER_FILENAME = "current.ptr"
+PREVIOUS_POINTER_FILENAME = "previous.ptr"
+CUTOVER_JOURNAL_FILENAME = ".cutover_journal.json"
 REASON_OK = "OK"
 REASON_SLOT_CORRUPTED = "SLOT_CORRUPTED"
 
 _CHUNK_SIZE = 65536
 _SHA384_HEX_LEN = 96
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
-_POINTER_NAMES = frozenset({"current", "current.ptr", "previous.ptr"})
+_POINTER_NAMES = frozenset({"current", CURRENT_POINTER_FILENAME, PREVIOUS_POINTER_FILENAME})
 
 
 def _utc_now_iso() -> str:
@@ -634,3 +637,12 @@ def gc_superseded_slots(
         active_version=active_version,
         rollback_version=rollback_version,
     )
+
+
+def run_slot_cutover_crucible(work_dir: Path | None = None) -> Any:
+    """Run the zero-downtime A/B slot cutover and healing crucible."""
+    from fractalpus.upgrade_cells.zero_downtime_slot_cutover_crucible import (
+        run_zero_downtime_slot_cutover_crucible,
+    )
+
+    return run_zero_downtime_slot_cutover_crucible(work_dir)

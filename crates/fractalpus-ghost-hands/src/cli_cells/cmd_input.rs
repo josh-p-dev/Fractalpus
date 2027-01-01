@@ -193,3 +193,69 @@ pub(crate) fn cmd_input(args: InputCliArgs) -> ExitCode {
         ExitCode::from(2)
     }
 }
+
+#[cfg(test)]
+mod ay3_tests {
+    use fractalpus_ghost_hands::platform::{UniversalInputAction, WM_CHAR};
+
+    use super::super::args_core::parse_args;
+    use super::super::input_codec::encode_universal_for_window_message;
+    use super::super::types::Command;
+    use super::build_text_receipt;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn action_text_parses_unicode_encodes_wm_char_and_builds_receipt() {
+        let sample = "Hi, ! 🚀";
+        let cmd = match parse_args(&s(&[
+            "input", "--hwnd", "owned-demo", "--action", "text", "--text", sample, "--json",
+        ]))
+        .unwrap()
+        {
+            Command::Input(a) => a,
+            other => panic!("unexpected command: {other:?}"),
+        };
+        assert_eq!(cmd.action, "text");
+        assert_eq!(cmd.text.as_deref(), Some(sample));
+
+        // Missing or empty --text is rejected for --action text.
+        assert!(parse_args(&s(&["input", "--hwnd", "owned-demo", "--action", "text"])).is_err());
+        assert!(parse_args(&s(&[
+            "input", "--hwnd", "owned-demo", "--action", "text", "--text", ""
+        ]))
+        .is_err());
+
+        // UTF-16 surrogate pair for 🚀 produces 2 WM_CHAR units (total 8 UTF-16 units for 7 chars).
+        let encoded = encode_universal_for_window_message(&UniversalInputAction::TypeUnicode {
+            text: sample.to_string(),
+        });
+        assert_eq!(sample.chars().count(), 7);
+        assert_eq!(sample.encode_utf16().count(), 8);
+        assert_eq!(encoded.len(), 8);
+        assert!(encoded.iter().all(|m| m.msg == WM_CHAR));
+        let expected_units: Vec<usize> = sample.encode_utf16().map(|u| u as usize).collect();
+        let actual_units: Vec<usize> = encoded.iter().map(|m| m.wparam).collect();
+        assert_eq!(actual_units, expected_units);
+
+        // Receipt check for window_message and foreground_copilot modes.
+        let receipt_wm = build_text_receipt(&cmd, sample, true, Some(encoded.len()));
+        assert_eq!(receipt_wm["command"], "input");
+        assert_eq!(receipt_wm["action"], "text");
+        assert_eq!(receipt_wm["transport"], "wm_char");
+        assert_eq!(receipt_wm["char_count"], 7);
+        assert_eq!(receipt_wm["chars_sent"], 7);
+        assert_eq!(receipt_wm["utf16_units"], 8);
+        assert_eq!(receipt_wm["encoded_messages"], 8);
+        assert_eq!(receipt_wm["dispatched"], true);
+
+        let mut copilot_cmd = cmd.clone();
+        copilot_cmd.mode = "foreground_copilot".to_string();
+        let receipt_fc = build_text_receipt(&copilot_cmd, sample, false, None);
+        assert_eq!(receipt_fc["transport"], "send_input_unicode");
+        assert_eq!(receipt_fc["chars_sent"], 0);
+        assert_eq!(receipt_fc["dispatched"], false);
+    }
+}

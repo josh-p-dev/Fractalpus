@@ -75,3 +75,59 @@ OPTIONS:
     -V, --version   Print version information (supports --json)
     --json          Emit machine-readable JSON output"
 }
+
+#[cfg(test)]
+mod ay3_tests {
+    use std::process::ExitCode;
+
+    use super::super::args_core::parse_args;
+    use super::super::cmd_input::cmd_input;
+    use super::super::types::Command;
+    use super::{help_text, input_help_text, is_help_request};
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn subcommand_help_routing_and_input_help_exit_zero() {
+        // Top-level and non-input subcommand help requests return true.
+        assert!(is_help_request(&s(&["--help"])));
+        assert!(is_help_request(&s(&["-h"])));
+        assert!(is_help_request(&s(&["help"])));
+        assert!(is_help_request(&s(&["status", "--help"])));
+        assert!(is_help_request(&s(&["capture", "-h"])));
+        assert!(is_help_request(&s(&["desktop-matrix", "--help"])));
+
+        // `input -h` / `input --help` routes through parse_input_args -> cmd_input.
+        assert!(!is_help_request(&s(&["input", "--help"])));
+        assert!(!is_help_request(&s(&["input", "-h"])));
+
+        let help_cmd = match parse_args(&s(&["input", "--help"])).unwrap() {
+            Command::Input(a) => a,
+            other => panic!("unexpected command: {other:?}"),
+        };
+        assert_eq!(help_cmd.action, "help");
+        assert!(!help_cmd.json);
+        assert_eq!(cmd_input(help_cmd), ExitCode::SUCCESS);
+
+        let help_json_cmd = match parse_args(&s(&["input", "-h", "--json"])).unwrap() {
+            Command::Input(a) => a,
+            other => panic!("unexpected command: {other:?}"),
+        };
+        assert_eq!(help_json_cmd.action, "help");
+        assert!(help_json_cmd.json);
+        assert_eq!(cmd_input(help_json_cmd), ExitCode::SUCCESS);
+
+        let ih = input_help_text();
+        assert!(ih.contains("--action"));
+        assert!(ih.contains("--text"));
+        assert!(ih.contains("--modifiers"));
+        assert!(ih.contains("--arm-foreground-copilot"));
+        assert!(ih.contains("--json"));
+
+        let gh = help_text();
+        assert!(gh.contains("--action text"));
+        assert!(gh.contains("--modifiers"));
+    }
+}

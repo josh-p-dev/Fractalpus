@@ -210,3 +210,38 @@ pub(crate) fn parse_input_args(rest: &[String], has_json: bool) -> Result<Comman
         kill_switch_path,
     }))
 }
+
+#[cfg(test)]
+mod ay3_tests {
+    use super::super::args_core::parse_args;
+    use super::super::types::Command;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn modifiers_normalization_and_unknown_rejection() {
+        // Case-insensitive alias normalization.
+        let cmd = match parse_args(&s(&[
+            "input", "--hwnd", "42", "--action", "key_press",
+            "--modifiers", "Control,SHIFT,Menu,Meta,rctrl", "--vk", "s",
+        ]))
+        .unwrap()
+        {
+            Command::Input(a) => a,
+            other => panic!("unexpected command: {other:?}"),
+        };
+        assert_eq!(
+            cmd.modifiers,
+            vec!["ctrl", "shift", "alt", "lwin", "rctrl"]
+        );
+
+        // Unknown modifier is rejected.
+        assert!(parse_args(&s(&[
+            "input", "--hwnd", "42", "--action", "key_chord",
+            "--modifiers", "ctrl,bogusmod", "--vk", "s",
+        ]))
+        .is_err());
+    }
+}

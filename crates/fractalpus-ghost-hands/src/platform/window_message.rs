@@ -1195,3 +1195,62 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod ay3_tests {
+    use super::{
+        encode_action, EncodedWindowMessage, ModifierReleaseGuard, WindowMessageAction,
+        WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
+
+    #[test]
+    fn modifiers_chord_ordering_and_raii_drop_release() {
+        // Chord ordering: press modifiers -> primary down/up -> release modifiers in reverse order.
+        let chord = WindowMessageAction::KeyChord {
+            modifiers: vec![0x11, 0x10, 0x12], // ctrl, shift, alt
+            vk: 0x53,                          // S
+        };
+        let encoded = encode_action(&chord);
+        assert_eq!(encoded.len(), 8);
+        let seq: Vec<(u32, usize)> = encoded.iter().map(|m| (m.msg, m.wparam)).collect();
+        assert_eq!(
+            seq,
+            vec![
+                (WM_KEYDOWN, 0x11),
+                (WM_KEYDOWN, 0x10),
+                (WM_SYSKEYDOWN, 0x12),
+                (WM_SYSKEYDOWN, 0x53),
+                (WM_SYSKEYUP, 0x53),
+                (WM_SYSKEYUP, 0x12),
+                (WM_KEYUP, 0x10),
+                (WM_KEYUP, 0x11),
+            ]
+        );
+
+        // RAII Drop guarantee: simulated mid-sequence error / early return still releases
+        // all already-pressed modifiers in exact reverse order.
+        let mut emitted: Vec<EncodedWindowMessage> = Vec::new();
+        let simulated_result: Result<(), &'static str> = (|| {
+            let mut guard = ModifierReleaseGuard::new(|msg| emitted.push(msg));
+            guard.press_modifier(0x11, true); // ctrl
+            guard.press_modifier(0x10, true); // shift
+            guard.press_modifier(0x12, true); // alt
+            assert_eq!(guard.held_count(), 3);
+            Err("simulated_mid_sequence_failure")
+        })();
+        assert_eq!(simulated_result, Err("simulated_mid_sequence_failure"));
+
+        let emitted_seq: Vec<(u32, usize)> = emitted.iter().map(|m| (m.msg, m.wparam)).collect();
+        assert_eq!(
+            emitted_seq,
+            vec![
+                (WM_KEYDOWN, 0x11),
+                (WM_KEYDOWN, 0x10),
+                (WM_SYSKEYDOWN, 0x12),
+                (WM_SYSKEYUP, 0x12),
+                (WM_KEYUP, 0x10),
+                (WM_KEYUP, 0x11),
+            ]
+        );
+    }
+}

@@ -17,6 +17,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from fractalpus.desktop_pool.input_pacing_slo_monitor import (
+    InputPacingSample,
+    InputPacingSLOConfig,
+    InputPacingSLOReceipt,
+    evaluate_input_pacing_slo,
+)
+
 __all__ = [
     "ALLOWED_HARDWARE_ORIGINS",
     "BANNED_BYPASS_DRIVERS",
@@ -213,9 +220,10 @@ class HumanYieldMotionVerdict:
     motion_receipt: MotionEnvelopeReceipt
     anomalies: tuple[str, ...]
     reasons: tuple[str, ...]
+    pacing_slo_receipt: InputPacingSLOReceipt | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "passed": self.passed,
             "seat_id": self.seat_id,
             "yield_receipt": self.yield_receipt.to_dict(),
@@ -223,6 +231,9 @@ class HumanYieldMotionVerdict:
             "anomalies": list(self.anomalies),
             "reasons": list(self.reasons),
         }
+        if self.pacing_slo_receipt is not None:
+            payload["pacing_slo_receipt"] = self.pacing_slo_receipt.to_dict()
+        return payload
 
 
 def verify_human_input_yield(
@@ -410,8 +421,10 @@ def verify_human_yield_and_motion(
     samples: Sequence[MotionSample],
     *,
     config: MotionEnvelopeConfig | None = None,
+    pacing_samples: Sequence[InputPacingSample] | None = None,
+    pacing_slo_config: InputPacingSLOConfig | None = None,
 ) -> HumanYieldMotionVerdict:
-    """Combine yield-latency and hardware-motion envelope checks into a single verdict."""
+    """Combine yield-latency, hardware-motion envelope, and optional pacing SLO checks."""
     resolved = config if config is not None else MotionEnvelopeConfig()
     yield_receipt = verify_human_input_yield(
         event,
@@ -419,16 +432,39 @@ def verify_human_yield_and_motion(
     )
     motion_receipt = verify_hardware_motion_envelope(samples, config=resolved)
 
-    combined_anomalies = tuple(dict.fromkeys((*yield_receipt.anomalies, *motion_receipt.anomalies)))
+    seat_id = event.seat_id if isinstance(event.seat_id, str) else ""
+    pacing_receipt: InputPacingSLOReceipt | None = None
+    if pacing_samples is not None:
+        slo_cfg = (
+            pacing_slo_config
+            if pacing_slo_config is not None
+            else InputPacingSLOConfig(human_yield_slo_ms=resolved.max_yield_latency_ms)
+        )
+        pacing_receipt = evaluate_input_pacing_slo(
+            pacing_samples,
+            config=slo_cfg,
+            seat_id=seat_id,
+        )
+
+    anomaly_parts: list[str] = [*yield_receipt.anomalies, *motion_receipt.anomalies]
     reasons: list[str] = []
     if not yield_receipt.passed:
         reasons.append(yield_receipt.reason)
     if not motion_receipt.passed:
         reasons.append(motion_receipt.reason)
+    if pacing_receipt is not None:
+        anomaly_parts.extend(pacing_receipt.anomalies)
+        if not pacing_receipt.passed:
+            reasons.append(pacing_receipt.reason)
+
+    combined_anomalies = tuple(dict.fromkeys(anomaly_parts))
     combined_reasons = tuple(dict.fromkeys(reasons))
 
-    passed = yield_receipt.passed and motion_receipt.passed
-    seat_id = event.seat_id if isinstance(event.seat_id, str) else ""
+    passed = (
+        yield_receipt.passed
+        and motion_receipt.passed
+        and (pacing_receipt is None or pacing_receipt.passed)
+    )
     return HumanYieldMotionVerdict(
         passed=passed,
         seat_id=seat_id,
@@ -436,4 +472,5 @@ def verify_human_yield_and_motion(
         motion_receipt=motion_receipt,
         anomalies=combined_anomalies,
         reasons=combined_reasons,
+        pacing_slo_receipt=pacing_receipt,
     )

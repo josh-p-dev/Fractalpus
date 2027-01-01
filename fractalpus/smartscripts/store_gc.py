@@ -14,12 +14,17 @@ import shlex
 import shutil
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from fractalpus.smartscripts.healer import sync_health_record_fields
+from fractalpus.smartscripts_cells.effectiveness_drift_monitor import (
+    STATUS_INVALID_INPUT,
+    evaluate_effectiveness_drift,
+    load_drift_samples_from_store,
+)
 
 __all__ = [
     "is_noise_skill_id",
@@ -1376,6 +1381,9 @@ def run_store_gc(
     max_total_files: int | None = 199,
     max_canary_receipts: int = 2,
     max_migration_backups: int = 2,
+    drift_baseline_samples: Sequence[Any] | None = None,
+    drift_recent_samples: Sequence[Any] | None = None,
+    check_effectiveness_drift: bool = False,
 ) -> dict[str, Any]:
     """Garbage-collect noise/stale SmartScript dirs and repair missing manifest seals."""
     t0 = time.perf_counter()
@@ -1693,7 +1701,33 @@ def run_store_gc(
                 }
             )
 
-    return {
+    effectiveness_drift: dict[str, Any] | None = None
+    if drift_baseline_samples is not None or drift_recent_samples is not None:
+        drift_report = evaluate_effectiveness_drift(
+            drift_baseline_samples if drift_baseline_samples is not None else (),
+            drift_recent_samples if drift_recent_samples is not None else (),
+        )
+        effectiveness_drift = drift_report.to_dict()
+    elif check_effectiveness_drift:
+        loaded_baseline, loaded_recent, load_errors = load_drift_samples_from_store(store_path)
+        if load_errors:
+            effectiveness_drift = {
+                "drifted": False,
+                "status": STATUS_INVALID_INPUT,
+                "affected_pack_ids": [],
+                "workspace_deltas": {},
+                "recommended_action": "none",
+                "reasons": list(load_errors),
+                "invalid_sample_count": len(load_errors),
+                "baseline_sample_count": len(loaded_baseline),
+                "recent_sample_count": len(loaded_recent),
+            }
+        else:
+            effectiveness_drift = evaluate_effectiveness_drift(
+                loaded_baseline, loaded_recent
+            ).to_dict()
+
+    result: dict[str, Any] = {
         "ok": len(errors) == 0,
         "dry_run": bool(dry_run),
         "store_dir": str(store_dir),
@@ -1721,3 +1755,6 @@ def run_store_gc(
         "errors": errors,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
+    if effectiveness_drift is not None:
+        result["effectiveness_drift"] = effectiveness_drift
+    return result

@@ -207,6 +207,7 @@ class StackProfileReport:
     recommended_specialists: list[str] = field(default_factory=list)
     onboarding_readiness: dict[str, Any] = field(default_factory=dict)
     detection_receipt: dict[str, Any] = field(default_factory=dict)
+    runtime_capabilities: dict[str, Any] = field(default_factory=dict)
 
     def onboarding_hints(self) -> dict[str, Any]:
         """Return zero-ceremony Ghost Hands, Automatic Transmission, MCP, and /exorcise hints."""
@@ -219,7 +220,7 @@ class StackProfileReport:
 
     def to_dict(self) -> dict[str, Any]:
         readiness = self.onboarding_hints()
-        return {
+        payload: dict[str, Any] = {
             "repo_root": self.repo_root,
             "elapsed_ms": round(self.elapsed_ms, 2),
             "total_files_scanned": self.total_files_scanned,
@@ -237,6 +238,9 @@ class StackProfileReport:
             "onboarding_readiness": readiness,
             "detection_receipt": dict(self.detection_receipt),
         }
+        if self.runtime_capabilities:
+            payload["runtime_capabilities"] = dict(self.runtime_capabilities)
+        return payload
 
     def to_init_overlay(self) -> dict[str, Any]:
         """Return a ready-to-merge ``.ops/fractalpus.json`` stack/commands/risk overlay."""
@@ -503,6 +507,7 @@ def profile_repo(
     skip_dirs: frozenset[str] = DEFAULT_SKIP_DIRS,
     ops_dir: str | Path | None = None,
     emit_ledger: bool = True,
+    include_runtime_capabilities: bool = False,
 ) -> StackProfileReport:
     """Profile once. Init creates .ops before dispatch, while fresh previews stay read-only."""
     t0 = time.perf_counter()
@@ -547,6 +552,13 @@ def profile_repo(
         brownfield_signals=brownfield_signals,
         discovered_rule_files=discovered_rule_files,
     )
+    runtime_caps: dict[str, Any] = {}
+    if include_runtime_capabilities:
+        from fractalpus.stack_profiler.runtime_capability_probe import (
+            probe_runtime_capabilities,
+        )
+
+        runtime_caps = probe_runtime_capabilities().to_dict()
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     report = StackProfileReport(
@@ -570,6 +582,7 @@ def profile_repo(
         recommended_specialists=_dedupe_preserve(specialists),
         onboarding_readiness=readiness,
         detection_receipt=detection_receipt,
+        runtime_capabilities=runtime_caps,
     )
     if record_session:
         selected_commands = {

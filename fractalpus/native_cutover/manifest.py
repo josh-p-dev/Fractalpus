@@ -27,6 +27,9 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from fractalpus.fs_atomic import atomic_replace_with_retry
+from fractalpus.fs_atomic import atomic_write_text as _fs_atomic_write_text
+
 SCHEMA_VERSION: str = "1.0"
 BLOOD_TOOLCHAIN_VERSION: str = "0.0.23"
 BLOOD_TOOLCHAIN_TAG: str = "v0.0.23"
@@ -647,26 +650,8 @@ def _validate_safe_filename(filename: str) -> str:
 
 def _atomic_write_text(path: Path | str, content: str) -> Path:
     dest = Path(path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent)
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(str(tmp_path), str(dest))
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    _fs_atomic_write_text(dest, normalized, encoding="utf-8")
     return dest
 
 
@@ -1310,17 +1295,17 @@ def sync_native_directory_bundle(
                 if os.name != "nt":
                     os.chmod(tmp_path, 0o755)
                 try:
-                    os.replace(str(tmp_path), str(dest_binary))
+                    atomic_replace_with_retry(tmp_path, dest_binary)
                 except OSError:
                     aside = root / f"{installed_name}.old.{os.getpid()}.{secrets.token_hex(4)}"
                     if dest_binary.exists():
-                        os.replace(str(dest_binary), str(aside))
+                        atomic_replace_with_retry(dest_binary, aside)
                     try:
-                        os.replace(str(tmp_path), str(dest_binary))
+                        atomic_replace_with_retry(tmp_path, dest_binary)
                     except Exception:
                         if aside.exists() and not dest_binary.exists():
                             try:
-                                os.replace(str(aside), str(dest_binary))
+                                atomic_replace_with_retry(aside, dest_binary)
                             except OSError:
                                 pass
                         raise
@@ -1417,6 +1402,288 @@ def sync_native_directory_bundle(
         "sums_paths": receipt["updated_sums_files"],
         "manifest_path": receipt["manifest_path"],
         "verification": verification,
+    }
+
+
+def _dedupe_paths(paths: Sequence[Path]) -> tuple[Path, ...]:
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for path in paths:
+        key = os.path.normcase(os.path.abspath(str(path)))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(path)
+    return tuple(deduped)
+
+
+def discover_native_sync_locations(
+    *,
+    home_dir: Path | str | None = None,
+    python_prefix: Path | str | None = None,
+    plugin_root: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    extra_dirs: Sequence[Path | str] | None = None,
+) -> tuple[Path, ...]:
+    """Dynamically discover all standard host locations for native binaries.
+
+    Includes:
+    - ``~/.local/bin``
+    - active Python prefix ``Scripts`` (Windows) or ``bin`` (POSIX) directory
+    - plugin ``.ops/native``
+    - repo ``.ops/native``
+    """
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    prefix = Path(python_prefix) if python_prefix is not None else Path(sys.prefix)
+    prefix_bin_name = "Scripts" if os.name == "nt" else "bin"
+
+    candidates: list[Path] = [
+        home / ".local" / "bin",
+        prefix / prefix_bin_name,
+    ]
+
+    if python_prefix is None and sys.executable:
+        exec_dir = Path(sys.executable).resolve().parent
+        candidates.append(exec_dir)
+
+    if plugin_root is not None:
+        candidates.append(Path(plugin_root) / ".ops" / "native")
+    else:
+        env_plugin = os.environ.get("FRACTALPUS_PLUGIN_DIR", "").strip()
+        if env_plugin:
+            candidates.append(Path(env_plugin) / ".ops" / "native")
+        else:
+            candidates.append(
+                home / ".gemini" / "config" / "plugins" / "fractalpus" / ".ops" / "native"
+            )
+
+    if repo_root is not None:
+        candidates.append(Path(repo_root) / ".ops" / "native")
+    else:
+        candidates.append(Path.cwd() / ".ops" / "native")
+
+    if extra_dirs:
+        for extra in extra_dirs:
+            candidates.append(Path(extra))
+
+    return _dedupe_paths(candidates)
+
+
+def refresh_native_sha256sums_atomic(
+    directory: Path | str,
+    *,
+    target: str = UNIFIED_BINARY_TARGET,
+    platform_name: str | None = None,
+    sha256: str | None = None,
+    binary_path: Path | str | None = None,
+    extra_entries: Mapping[str, str] | None = None,
+    timeout_seconds: float = 30.0,
+) -> dict[str, Any]:
+    """Atomically refresh ``fractalpus-native-SHA256SUMS.txt`` via ``fractalpus.fs_atomic``."""
+    validated_target = _validate_target(target)
+    validated_platform = (
+        resolve_host_platform()
+        if platform_name is None
+        else _validate_platform(platform_name)
+    )
+    asset_name = asset_name_for(validated_target, validated_platform)
+    installed_name = installed_binary_name(validated_target, validated_platform)
+    root = Path(directory)
+    sums_path = root / SHA256SUMS_FILENAME
+
+    bin_candidate = Path(binary_path) if binary_path is not None else root / installed_name
+    if binary_path is None and not bin_candidate.is_file():
+        asset_candidate = root / asset_name
+        if asset_candidate.is_file():
+            bin_candidate = asset_candidate
+
+    with slot_manifest_lock(root, timeout_seconds=timeout_seconds):
+        if bin_candidate.is_file():
+            digest = sha256_file(bin_candidate)
+        elif sha256 is not None:
+            digest = _validate_sha256_hex(sha256, context="sha256")
+        else:
+            raise ValueError(
+                f"Cannot refresh {SHA256SUMS_FILENAME} without binary or sha256: {bin_candidate}"
+            )
+
+        merged_pairs: dict[str, str] = {}
+        if sums_path.is_file():
+            try:
+                existing = parse_sha256sums(sums_path)
+            except (OSError, ValueError):
+                existing = {}
+            merged_pairs.update(existing)
+
+        merged_pairs[asset_name] = digest
+        merged_pairs[installed_name] = digest
+        if extra_entries:
+            for extra_name, extra_digest in extra_entries.items():
+                merged_pairs[_validate_safe_filename(str(extra_name))] = _validate_sha256_hex(
+                    str(extra_digest), context=f"checksum for {extra_name}"
+                )
+
+        content = "".join(f"{merged_pairs[name]}  {name}\n" for name in sorted(merged_pairs))
+        _fs_atomic_write_text(sums_path, content, encoding="utf-8")
+
+    return {
+        "ok": True,
+        "directory": str(root),
+        "sums_path": str(sums_path),
+        "asset_name": asset_name,
+        "installed_name": installed_name,
+        "sha256": digest,
+        "entries": dict(merged_pairs),
+    }
+
+
+def sync_native_binary_all_locations(
+    source_binary: Path | str,
+    *,
+    target: str = UNIFIED_BINARY_TARGET,
+    platform_name: str | None = None,
+    locations: Sequence[Path | str] | None = None,
+    home_dir: Path | str | None = None,
+    python_prefix: Path | str | None = None,
+    plugin_root: Path | str | None = None,
+    repo_root: Path | str | None = None,
+    extra_dirs: Sequence[Path | str] | None = None,
+    version: str = "0.0.0",
+    commit_sha: str = "",
+    generation_id: str | None = None,
+    verify: bool = True,
+    create_missing: bool = True,
+    timeout_seconds: float = 30.0,
+) -> dict[str, Any]:
+    """Sync a native binary across all host locations and atomically refresh SHA256SUMS.
+
+    Updates ``~/.local/bin``, active Python prefix ``bin``/``Scripts``, plugin
+    ``.ops/native``, and repo ``.ops/native`` (or an explicit ``locations`` list),
+    ensuring identical SHA-256 digests and consistent
+    ``fractalpus-native-SHA256SUMS.txt`` files across every synced location.
+    """
+    src_path = Path(source_binary)
+    if not src_path.is_file():
+        return {
+            "ok": False,
+            "reason": "source_binary_absent",
+            "source_binary": str(src_path),
+            "source_sha256": None,
+            "generation_id": None,
+            "sha256_consistent": False,
+            "synced_count": 0,
+            "skipped_count": 0,
+            "failed_count": 0,
+            "locations_synced": [],
+            "locations_skipped": [],
+            "locations_failed": [],
+            "results": {},
+        }
+
+    validated_target = _validate_target(target)
+    validated_platform = (
+        resolve_host_platform()
+        if platform_name is None
+        else _validate_platform(platform_name)
+    )
+    source_sha256 = sha256_file(src_path)
+    gen_id = (generation_id or "").strip() or generate_manifest_generation_id()
+
+    if locations is not None:
+        target_dirs = _dedupe_paths([Path(loc) for loc in locations])
+    else:
+        target_dirs = discover_native_sync_locations(
+            home_dir=home_dir,
+            python_prefix=python_prefix,
+            plugin_root=plugin_root,
+            repo_root=repo_root,
+            extra_dirs=extra_dirs,
+        )
+
+    results: dict[str, dict[str, Any]] = {}
+    locations_synced: list[str] = []
+    locations_skipped: list[str] = []
+    locations_failed: list[str] = []
+
+    for loc in target_dirs:
+        loc_key = str(loc)
+        if not create_missing and not loc.exists():
+            results[loc_key] = {
+                "ok": True,
+                "status": "skipped",
+                "reason": "location_absent",
+                "slot": loc_key,
+            }
+            locations_skipped.append(loc_key)
+            continue
+        if loc.exists() and not loc.is_dir():
+            results[loc_key] = {
+                "ok": False,
+                "status": "failed",
+                "reason": "location_not_directory",
+                "slot": loc_key,
+            }
+            locations_failed.append(loc_key)
+            continue
+        try:
+            bundle = sync_native_directory_bundle(
+                loc,
+                source_binary=src_path,
+                target=validated_target,
+                platform_name=validated_platform,
+                version=version,
+                commit_sha=commit_sha,
+                generation_id=gen_id,
+                verify=verify,
+                timeout_seconds=timeout_seconds,
+            )
+            sums_refresh = refresh_native_sha256sums_atomic(
+                loc,
+                target=validated_target,
+                platform_name=validated_platform,
+                sha256=bundle.get("sha256") or source_sha256,
+                binary_path=Path(bundle["binary_path"]),
+                timeout_seconds=timeout_seconds,
+            )
+            bundle["prefixed_sums_refreshed"] = bool(sums_refresh.get("ok"))
+            bundle["prefixed_sums_path"] = sums_refresh.get("sums_path")
+            bundle["status"] = "synced" if bundle.get("ok") else "failed"
+            results[loc_key] = bundle
+            if bundle.get("ok") and hmac.compare_digest(
+                str(bundle.get("sha256") or ""), source_sha256
+            ):
+                locations_synced.append(loc_key)
+            else:
+                locations_failed.append(loc_key)
+        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+            results[loc_key] = {
+                "ok": False,
+                "status": "failed",
+                "reason": f"sync_error:{type(exc).__name__}:{exc}",
+                "slot": loc_key,
+            }
+            locations_failed.append(loc_key)
+
+    sha256_consistent = bool(locations_synced) and all(
+        hmac.compare_digest(str(results[k].get("sha256") or ""), source_sha256)
+        for k in locations_synced
+    )
+    all_ok = not locations_failed and bool(locations_synced) and sha256_consistent
+    return {
+        "ok": all_ok,
+        "reason": "ok" if all_ok else ("partial_or_failed" if locations_failed else "no_locations_synced"),
+        "source_binary": str(src_path),
+        "source_sha256": source_sha256,
+        "generation_id": gen_id,
+        "target": validated_target,
+        "platform": validated_platform,
+        "sha256_consistent": sha256_consistent,
+        "synced_count": len(locations_synced),
+        "skipped_count": len(locations_skipped),
+        "failed_count": len(locations_failed),
+        "locations_synced": locations_synced,
+        "locations_skipped": locations_skipped,
+        "locations_failed": locations_failed,
+        "results": results,
     }
 
 
@@ -3074,10 +3341,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Verify existing manifest and SHA256SUMS without regenerating",
     )
+    parser.add_argument(
+        "--sync-all",
+        action="store_true",
+        help="Sync --source-binary across all discovered host native binary locations",
+    )
+    parser.add_argument(
+        "--source-binary",
+        default="",
+        help="Path to native binary to sync when --sync-all is specified",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     dist_dir = Path(args.dist_dir)
+    if args.sync_all:
+        src = Path(args.source_binary) if args.source_binary else (dist_dir / installed_binary_name(UNIFIED_BINARY_TARGET))
+        sync_res = sync_native_binary_all_locations(
+            src,
+            version=args.version or "0.0.0",
+            commit_sha=args.commit_sha,
+            repo_root=Path.cwd(),
+        )
+        if args.json:
+            print(json.dumps(sync_res, indent=2))
+        else:
+            print(
+                f"Synced {sync_res['synced_count']} location(s), "
+                f"skipped {sync_res['skipped_count']}, failed {sync_res['failed_count']}"
+            )
+        return 0 if sync_res.get("ok") else 1
     if args.verify_only:
         results = verify_manifest_directory(dist_dir)
         all_ok = bool(results) and all(r.verified for r in results.values())

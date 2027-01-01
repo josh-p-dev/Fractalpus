@@ -24,6 +24,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from fractalpus.world_fabric.cross_seat_grounding_router import (
+    CrossSeatGroundingRouter,
+)
 from fractalpus.world_fabric.freshness_decay import (
     MODEL_SLUG_JEV_1_16_0,
     FreshnessSignals,
@@ -169,6 +172,7 @@ class JevGroundingFanoutCache:
         cache: SharedGroundingCache | None = None,
         *,
         ledger: ReadShareLedger | None = None,
+        cross_seat_router: CrossSeatGroundingRouter | None = None,
         cold_baseline_cost_usd: float = 0.002,
         cold_baseline_latency_ms: float = 250.0,
         clock: Callable[[], float] = time.monotonic,
@@ -190,6 +194,11 @@ class JevGroundingFanoutCache:
                 cold_baseline_cost_usd=cold_baseline_cost_usd,
                 clock=clock,
             )
+        )
+        self._cross_seat_router = (
+            cross_seat_router
+            if cross_seat_router is not None
+            else CrossSeatGroundingRouter(clock=clock)
         )
         self._cold_baseline_cost_usd = float(cold_baseline_cost_usd)
         self._cold_baseline_latency_ms = float(cold_baseline_latency_ms)
@@ -219,6 +228,11 @@ class JevGroundingFanoutCache:
         """Return the backing ``ReadShareLedger``."""
         return self._cache.ledger
 
+    @property
+    def cross_seat_router(self) -> CrossSeatGroundingRouter:
+        """Return the backing ``CrossSeatGroundingRouter``."""
+        return self._cross_seat_router
+
     def get_or_resolve(
         self,
         surface_id: str,
@@ -229,57 +243,87 @@ class JevGroundingFanoutCache:
         frame_version: int = 0,
         signals: FreshnessSignals | None = None,
         now_ts: float | None = None,
+        observation: dict[str, Any] | None = None,
+        tile_record: Any | None = None,
     ) -> FanoutGroundingResult:
         """Return a cached grounding box or issue one single-flight hosted Jev call."""
         sid = _validate_non_empty_str("surface_id", surface_id)
         qkey = _validate_non_empty_str("query_key", query_key)
         seat = _validate_non_empty_str("seat_id", seat_id)
         fver = _validate_non_negative_int("frame_version", frame_version)
-        flight_key = (sid, qkey, fver)
         t0 = time.perf_counter()
+
+        decision = self._cross_seat_router.route(
+            seat_id=seat,
+            surface_id=sid,
+            query_key=qkey,
+            frame_version=fver,
+            observation=observation,
+            tile_record=tile_record,
+        )
+        route_sid = decision.logical_surface_id if observation is not None else sid
+        flight_key = (route_sid, qkey, fver)
 
         waiter_flight: _InFlightCall | None = None
         leader_flight: _InFlightCall | None = None
 
         with self._lock:
-            stored_ver = self._stored_versions.get((sid, qkey))
-            if stored_ver == fver:
-                lookup = self._cache.get(
-                    sid,
-                    qkey,
-                    agent_id=seat,
-                    signals=signals,
-                    now_ts=now_ts,
-                    cold_baseline_latency_ms=self._cold_baseline_latency_ms,
-                    cold_baseline_cost_usd=self._cold_baseline_cost_usd,
+            if decision.action == "invalidate_and_refresh":
+                self._cache.invalidate_surface(
+                    route_sid,
+                    reason=decision.invalidated_reason or "cross_seat_invalidation",
                 )
-                if lookup.hit and lookup.entry is not None:
-                    latency_ms = (time.perf_counter() - t0) * 1000.0
-                    self._hits += 1
-                    self._total_lookups += 1
-                    self._total_latency_ms += latency_ms
-                    self._estimated_cost_saved_usd += self._cold_baseline_cost_usd
-                    if lookup.cross_agent_reuse:
-                        self._cross_seat_reuse_hits += 1
-                    receipt = self._latest_receipts.get((sid, qkey))
-                    return FanoutGroundingResult(
-                        surface_id=sid,
-                        query_key=qkey,
-                        frame_version=fver,
-                        seat_id=seat,
-                        bbox=lookup.entry.bbox,
-                        label=lookup.entry.label,
-                        confidence=lookup.entry.confidence,
-                        hit=True,
-                        coalesced=False,
-                        cross_seat_reuse=lookup.cross_agent_reuse,
-                        populator_seat_id=lookup.populator_agent_id or seat,
-                        latency_ms=latency_ms,
-                        cost_usd=0.0,
-                        model=MODEL_SLUG_JEV_1_16_0,
-                        execution_mode="hosted_api",
-                        receipt=receipt,
+                for key in [k for k in self._stored_versions if k[0] == route_sid]:
+                    self._stored_versions.pop(key, None)
+                    self._latest_receipts.pop(key, None)
+                if decision.previous_logical_surface_id is not None:
+                    prev_sid = decision.previous_logical_surface_id
+                    self._cache.invalidate_surface(
+                        prev_sid,
+                        reason=decision.invalidated_reason or "surface_recycled",
                     )
+                    for key in [k for k in self._stored_versions if k[0] == prev_sid]:
+                        self._stored_versions.pop(key, None)
+                        self._latest_receipts.pop(key, None)
+            else:
+                stored_ver = self._stored_versions.get((route_sid, qkey))
+                if stored_ver == fver:
+                    lookup = self._cache.get(
+                        route_sid,
+                        qkey,
+                        agent_id=seat,
+                        signals=signals,
+                        now_ts=now_ts,
+                        cold_baseline_latency_ms=self._cold_baseline_latency_ms,
+                        cold_baseline_cost_usd=self._cold_baseline_cost_usd,
+                    )
+                    if lookup.hit and lookup.entry is not None:
+                        latency_ms = (time.perf_counter() - t0) * 1000.0
+                        self._hits += 1
+                        self._total_lookups += 1
+                        self._total_latency_ms += latency_ms
+                        self._estimated_cost_saved_usd += self._cold_baseline_cost_usd
+                        if lookup.cross_agent_reuse:
+                            self._cross_seat_reuse_hits += 1
+                        receipt = self._latest_receipts.get((route_sid, qkey))
+                        return FanoutGroundingResult(
+                            surface_id=sid,
+                            query_key=qkey,
+                            frame_version=fver,
+                            seat_id=seat,
+                            bbox=lookup.entry.bbox,
+                            label=lookup.entry.label,
+                            confidence=lookup.entry.confidence,
+                            hit=True,
+                            coalesced=False,
+                            cross_seat_reuse=lookup.cross_agent_reuse,
+                            populator_seat_id=lookup.populator_agent_id or seat,
+                            latency_ms=latency_ms,
+                            cost_usd=0.0,
+                            model=MODEL_SLUG_JEV_1_16_0,
+                            execution_mode="hosted_api",
+                            receipt=receipt,
+                        )
 
             existing = self._inflight.get(flight_key)
             if existing is not None:
@@ -344,7 +388,7 @@ class JevGroundingFanoutCache:
             )
             with self._lock:
                 self._cache.put(
-                    sid,
+                    route_sid,
                     qkey,
                     response.bbox,
                     agent_id=seat,
@@ -359,8 +403,8 @@ class JevGroundingFanoutCache:
                     },
                     now_ts=now_ts,
                 )
-                self._stored_versions[(sid, qkey)] = fver
-                self._latest_receipts[(sid, qkey)] = receipt
+                self._stored_versions[(route_sid, qkey)] = fver
+                self._latest_receipts[(route_sid, qkey)] = receipt
                 self._receipts.append(receipt)
                 self._hosted_jev_calls += 1
                 total_latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -368,6 +412,19 @@ class JevGroundingFanoutCache:
                 self._total_latency_ms += total_latency_ms
                 leader_flight.response = response
                 leader_flight.receipt = receipt
+            self._cross_seat_router.record_resolved(
+                seat_id=seat,
+                surface_id=sid,
+                query_key=qkey,
+                logical_surface_id=route_sid,
+                tile_record=tile_record,
+                payload={
+                    "bbox": list(response.bbox),
+                    "label": response.label,
+                    "confidence": response.confidence,
+                },
+                frame_version=fver,
+            )
             return FanoutGroundingResult(
                 surface_id=sid,
                 query_key=qkey,
@@ -414,6 +471,10 @@ class JevGroundingFanoutCache:
             for bid in result.invalidated_box_ids:
                 self._stored_versions.pop((sid, bid), None)
                 self._latest_receipts.pop((sid, bid), None)
+            if result.invalidated_box_ids:
+                self._cross_seat_router.invalidate_region(
+                    sid, result.invalidated_box_ids, reason=reason
+                )
             return list(result.invalidated_box_ids)
 
     def invalidate_surface(
@@ -429,6 +490,7 @@ class JevGroundingFanoutCache:
             for key in [k for k in self._stored_versions if k[0] == sid]:
                 self._stored_versions.pop(key, None)
                 self._latest_receipts.pop(key, None)
+            self._cross_seat_router.invalidate_surface(sid, reason=reason)
             return count
 
     def snapshot_metrics(self) -> JevGroundingFanoutMetrics:

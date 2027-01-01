@@ -5,17 +5,215 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 BLOOD_FASTPATH_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "blood-fastpath.yml"
+_BLOCK_SCALAR_MARKERS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
+
+
+def _indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _strip_comment(value: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(value):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double and (idx == 0 or value[idx - 1].isspace()):
+            return value[:idx].rstrip()
+    return value.rstrip()
+
+
+def _parse_scalar(raw: str) -> Any:
+    text = _strip_comment(raw.strip())
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+        inner = text[1:-1]
+        return inner.replace("''", "'") if text[0] == "'" else inner
+    if text.lower() == "true":
+        return True
+    if text.lower() == "false":
+        return False
+    if text.lstrip("-").isdigit() and text != "-":
+        return int(text)
+    return text
+
+
+def _split_kv(text: str) -> tuple[str, str] | None:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(text):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == ":" and not in_single and not in_double and (idx + 1 == len(text) or text[idx + 1].isspace()):
+            return text[:idx].strip(), text[idx + 1 :].strip()
+    return None
+
+
+def _is_ignored(line: str) -> bool:
+    stripped = line.strip()
+    return not stripped or stripped.startswith("#")
+
+
+def _consume_block_scalar(lines: list[str], start: int, key_indent: int) -> tuple[str, int]:
+    idx = start
+    raw_lines: list[str] = []
+    block_indent: int | None = None
+    while idx < len(lines):
+        line = lines[idx]
+        if not line.strip():
+            raw_lines.append("")
+            idx += 1
+            continue
+        indent = _indent_of(line)
+        if indent <= key_indent:
+            break
+        if block_indent is None:
+            block_indent = indent
+        raw_lines.append(line[block_indent:] if len(line) >= block_indent else line.lstrip(" "))
+        idx += 1
+    return "\n".join(raw_lines).rstrip("\n"), idx
+
+
+def _consume_mapping(lines: list[str], start: int, parent_indent: int) -> tuple[dict[str, Any], int]:
+    mapping: dict[str, Any] = {}
+    idx = start
+    while idx < len(lines):
+        line = lines[idx]
+        if _is_ignored(line):
+            idx += 1
+            continue
+        indent = _indent_of(line)
+        if indent <= parent_indent:
+            break
+        kv = _split_kv(line.strip())
+        if kv is None:
+            idx += 1
+            continue
+        sub_key, sub_val = kv
+        if sub_val in _BLOCK_SCALAR_MARKERS:
+            block, idx = _consume_block_scalar(lines, idx + 1, indent)
+            mapping[sub_key] = block
+        elif not sub_val:
+            nested, idx = _consume_mapping(lines, idx + 1, indent)
+            mapping[sub_key] = nested
+        else:
+            mapping[sub_key] = _parse_scalar(sub_val)
+            idx += 1
+    return mapping, idx
+
+
+def _parse_steps(lines: list[str], start: int, steps_indent: int) -> tuple[list[dict[str, Any]], int]:
+    steps: list[dict[str, Any]] = []
+    idx = start
+    step_indent: int | None = None
+    while idx < len(lines):
+        line = lines[idx]
+        if _is_ignored(line):
+            idx += 1
+            continue
+        indent = _indent_of(line)
+        stripped = line.strip()
+        if indent < steps_indent or (indent == steps_indent and not stripped.startswith("-")):
+            break
+        if not stripped.startswith("-"):
+            idx += 1
+            continue
+        if step_indent is None:
+            step_indent = indent
+        if indent != step_indent:
+            idx += 1
+            continue
+        step: dict[str, Any] = {}
+        after_dash = stripped[1:].lstrip(" ")
+        first_kv_indent = len(line) - len(after_dash)
+        idx += 1
+        if after_dash:
+            kv = _split_kv(after_dash)
+            if kv is not None:
+                key, val = kv
+                if val in _BLOCK_SCALAR_MARKERS:
+                    step[key], idx = _consume_block_scalar(lines, idx, step_indent)
+                elif not val:
+                    step[key], idx = _consume_mapping(lines, idx, first_kv_indent)
+                else:
+                    step[key] = _parse_scalar(val)
+        while idx < len(lines):
+            sub_line = lines[idx]
+            if _is_ignored(sub_line):
+                idx += 1
+                continue
+            sub_indent = _indent_of(sub_line)
+            if sub_indent <= step_indent:
+                break
+            kv = _split_kv(sub_line.strip())
+            if kv is None:
+                idx += 1
+                continue
+            key, val = kv
+            if val in _BLOCK_SCALAR_MARKERS:
+                step[key], idx = _consume_block_scalar(lines, idx + 1, sub_indent)
+            elif not val:
+                step[key], idx = _consume_mapping(lines, idx + 1, sub_indent)
+            else:
+                step[key] = _parse_scalar(val)
+                idx += 1
+        steps.append(step)
+    return steps, idx
 
 
 def _load_workflow(path: Path) -> dict[str, Any]:
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert isinstance(data, dict), f"{path.name} must parse to a YAML mapping"
-    return data
+    lines = path.read_text(encoding="utf-8").splitlines()
+    jobs: dict[str, dict[str, Any]] = {}
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if not _is_ignored(line) and _indent_of(line) == 0 and line.strip() == "jobs:":
+            idx += 1
+            break
+        idx += 1
+    job_indent: int | None = None
+    while idx < len(lines):
+        line = lines[idx]
+        if _is_ignored(line):
+            idx += 1
+            continue
+        indent = _indent_of(line)
+        if indent == 0:
+            break
+        if job_indent is None:
+            job_indent = indent
+        if indent != job_indent:
+            idx += 1
+            continue
+        kv = _split_kv(line.strip())
+        if kv is None:
+            idx += 1
+            continue
+        job_name = kv[0]
+        job: dict[str, Any] = {}
+        idx += 1
+        while idx < len(lines):
+            sub_line = lines[idx]
+            if _is_ignored(sub_line):
+                idx += 1
+                continue
+            sub_indent = _indent_of(sub_line)
+            if sub_indent <= job_indent:
+                break
+            sub_kv = _split_kv(sub_line.strip())
+            if sub_kv is not None and sub_kv[0] == "steps" and not sub_kv[1]:
+                job["steps"], idx = _parse_steps(lines, idx + 1, sub_indent)
+            else:
+                idx += 1
+        jobs[job_name] = job
+    assert jobs, f"{path.name} must define a non-empty jobs mapping"
+    return {"jobs": jobs}
 
 
 def _find_steps(workflow: dict[str, Any], job_name: str) -> list[dict[str, Any]]:

@@ -24,6 +24,8 @@ from fractalpus.stack_profiler import profile_repo as _profile_stack_repo
 SKIP_DIRS: frozenset[str] = frozenset(
     {
         ".git",
+        ".worktrees",
+        "worktrees",
         "node_modules",
         ".venv",
         "venv",
@@ -594,8 +596,8 @@ def detect_polyglot_stacks(repo_path: Path) -> list[dict[str, Any]]:
     """Scan *repo_path* (including nested subpackages) for language stacks.
 
     Skips common build, cache, and dependency directories (`.git`,
-    `node_modules`, `.venv`, `venv`, `target`, `dist`, `build`, `__pycache__`,
-    `.pytest_cache`, `.next`, `.tox`).
+    `.worktrees`, `worktrees`, `node_modules`, `.venv`, `venv`, `target`,
+    `dist`, `build`, `__pycache__`, `.pytest_cache`, `.next`, `.tox`).
 
     Augments nested Python/TS/JS/Rust/Go discovery with universal cellular
     stack_profiler adapters (`cpp_cmake`, `unity`, `blender`,

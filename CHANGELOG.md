@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.57] - 2027-01-01
+
+**63-Commit Sovereign Swarm Mega-Release** (**16/16 consecutive green micro-releases**) shipping **63 merged commits** since `v5.21.56` across **Pure-Blood AST IPC**, **Rust Ghost Hands Privacy Shield**, **Ed25519 Crypto-Agility**, **4-Way Native Binary Parity**, **Unified Capability Ledger**, and **12+ completed Epics** (`BQ`, `BR`, `BP`, `CF`, `CI`, `CK`, `CL`, `CO`, `CP`, `CR`, `CS`, `DE`).
+
+### Added — Pure-Blood AST IPC, Ghost Hands Privacy Shield & Crypto-Agility (`CN`, `CY`, `CU`, `CO`, `DC`)
+- **`CN-1` Pure-Blood AST Conflict-Cone IPC (`#8341`, `#8510`):** Strangler-Fig decomposition of `ast_conflict_cones.py` into modular extractors plus Pure-Blood `conflict_cone_ipc.blood`.
+- **`CY-1` & `CY-2` Ghost Hands Privacy Shield & Tier-B Safety Walls (`#8439` `#8547`, `#8446` `#8552`):** Added Rust pixel-level privacy capture shield (`privacy_shield.rs`) and extracted cellular Tier-B safety wall policy evaluators.
+- **`CU-1` RFC 8032 Ed25519 Verifier (`#8424`, `#8529`):** Zero-dependency crypto-agile Ed25519 signature verifier.
+- **`CO` Native Hooks, Latency Report & SovereignKernelABI (`#8340` `#8411`, `#8346` `#8406`, `#8348` `#8482`):** Direct native `hooks.json` cutover, `<5ms` latency report generator, and `SovereignKernelABI` read-only C-ABI benchmark harness.
+- **`DC-3` Blind Witness & `DE` Ouroboros Gauntlet (`#8467` `#8521`, `#8473` `#8519`, `#8475` `#8525`, `#8485` `#8528`):** Independent blind witness evaluator for `bus retire`, paired P0 vs P1 polyglot gauntlet, confirmatory `e>=20` receipt generator, and Ghost Studio Canon Law 1 league ledger.
+
+### Fixed & Hardened — Parity, Ledgers, Bus Store, Backpressure & Packaging (`CE`, `CH`, `CI`, `CK`, `CP`, `CR`, `CS`, `DH`)
+- **`CH-2` & `CH-3` 4-Way Native Binary Parity & Config Hygiene (`#8388` `#8459`, `#8390` `#8514`):** Added 4-way native binary parity, manifest version/size/SHA256 verification, Python skew checks, bin pruning, and obsolete config cleanup.
+- **`CE-2` & `CE-3` Capability Ledger & `SKILL.md` Hygiene (`#8354` `#8511`, `#8355` `#8428`):** Unified `capability_ledger` schema with locked writes and `exec_receipt` `skill_id` guard; isolated pytest from prod `degraded_organs.jsonl` and fixed 63 `SKILL.md` lint violations.
+- **`CI` Thin Bootstrappers (`#8395` `#8512`, `#8397` `#8488`):** Shrunk `install.sh` and `install.ps1` to thin native bootstrappers.
+- **`CP` & `CR` SQLite WAL Bus Store & Resource Leases (`#8365` `#8419`, `#8368` `#8421`, `#8373` `#8470`, `#8374` `#8413`):** Pure-stdlib SQLite WAL bus state store, comms dead-endpoint circuit breaker, single-flight upgrade mutex, shared 429/OS headroom backpressure bus, and hardware/build resource leases.
+- **`DH-3`, `CK`, `CS`, `CF`, `BQ`, `BR`, `BP`, `CZ-2`, `CJ-3`, `DD-3`:** Exorcised silent `except` blocks with AST ratchet gate (`#8533`), federated `depot://` resolver & `depot.lock.json` (`#8530`), unified `DepotProtocolV1Client` (`#8532`), Tier-0 glob cone compactor (`#8481`), yellow `handoff_prewarm` trigger (`#8415`), `staleness_guard.blood` `2/600/800` SSOT sync (`#8420`), Goose Mode Web/TUI cockpit (`#8520`, `#8531`), polyglot 8-stack profiler adapters (`#8527`), and clean-room cross-OS release upgrade crucible (`#8534`).
+
 ## [5.21.56] - 2027-01-01
 
 **Wheel Packaging Parity, Dead-Switch Purge & Downstream Auto-Upgrade Cure** (**15/15 consecutive green micro-releases**) shipping **10+ merged commits** since `v5.21.55`, completing **Epic `CD #8314` (3/3)**, **Epic `CB #8303` (3/3)**, **Epic `BZ #8301` (3/3)**, **`CC-1 #8322` & `CC-2 #8325`**, and **`BY-1 #8290`**.

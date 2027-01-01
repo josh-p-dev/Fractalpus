@@ -128,3 +128,26 @@ def test_dz3_no_top_level_smartscript_depot_import() -> None:
                 assert alias.name != "smartscript_depot"
         elif isinstance(node, ast.ImportFrom):
             assert (node.module or "") != "smartscript_depot"
+
+
+def test_dz3_downstream_role_sync_cli_entrypoint(tmp_path: Path, capsys) -> None:
+    from fractalpus.roles import downstream_role_sync
+
+    work_dir = tmp_path / "sync_work"
+    receipt_path = tmp_path / "sync_cli_receipt.json"
+    rc = downstream_role_sync.main(
+        [
+            "depot-crucible",
+            "--work-dir",
+            str(work_dir),
+            "--receipt-path",
+            str(receipt_path),
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["passed"] is True
+    assert payload["roles_synced"] >= 1
+    assert payload["routed_chars"] <= 600
+    assert receipt_path.is_file()

@@ -44,6 +44,7 @@ __all__ = [
     "assert_stage_b_not_activated",
     "check_hardware_input_purity",
     "compute_perceptual_delta",
+    "run_hardware_studio_session",
 ]
 
 STAGE_B_ISSUE: str = "#5610"
@@ -392,3 +393,25 @@ class HardwareChoreographer:
             receipts=tuple(receipts),
             stage_b_paused=STAGE_B_PAUSED,
         )
+
+
+def run_hardware_studio_session(
+    session_id: str,
+    seats: Sequence[Any],
+    adapters: Mapping[str, Any],
+    *,
+    stage: str = "stage_a",
+    auto_launch_stage_b: bool = False,
+    stop_on_failure: bool = False,
+) -> Any:
+    """Delegate execution to :func:`fractalpus.ghost_hands.hardware_studio_session.run_studio_session`."""
+    from fractalpus.ghost_hands.hardware_studio_session import run_studio_session
+
+    return run_studio_session(
+        session_id,
+        seats,
+        adapters,
+        stage=stage,
+        auto_launch_stage_b=auto_launch_stage_b,
+        stop_on_failure=stop_on_failure,
+    )

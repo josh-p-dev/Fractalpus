@@ -64,6 +64,10 @@ from fractalpus.crucible_gen4.slim_tablet_bon_solver import (
     run_lost_civ_canary_wipe_check,
     verify_holdout_v2_seal,
 )
+from fractalpus.crucible_gen4.world_state_bench import (
+    DEFAULT_READER_COUNTS as _DEFAULT_WS_READER_COUNTS,
+    run_benchmark as _run_world_state_benchmark,
+)
 from fractalpus.effective_work import (
     DECISION_CONTRACT_SCHEMA,
     DECISION_EFFECT_SCHEMA,
@@ -1689,6 +1693,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def run_world_state_read_share_bench(
+    reader_counts: Sequence[int] = _DEFAULT_WS_READER_COUNTS,
+    *,
+    source_latency_ms: float = 5.0,
+    cache_ttl_ms: float = 200.0,
+    provenance: str = PROVENANCE_SYNTHETIC,
+) -> dict[str, Any]:
+    """Run the shared world-state read-share benchmark from the live runner."""
+    return _run_world_state_benchmark(
+        reader_counts=reader_counts,
+        source_latency_ms=source_latency_ms,
+        cache_ttl_ms=cache_ttl_ms,
+        provenance=provenance,
+    ).to_dict()
+
+
 __all__ = [
     "DEFAULT_JEV_MODEL",
     "DEFAULT_LIVE_RECEIPT_PATH",
@@ -1702,6 +1722,7 @@ __all__ = [
     "load_receipt",
     "main",
     "run_368_v2_live",
+    "run_world_state_read_share_bench",
     "sanitize_receipt_for_public",
     "score_candidate_code",
 ]

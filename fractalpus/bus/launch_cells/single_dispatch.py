@@ -288,6 +288,8 @@ def dispatch_launch_one_lane(
                     squad_id=str(pre_spec_one.get("squad_id") or getattr(args, "squad_id", "") or ""),
                     hat_ids=list(pre_spec_one.get("hat_ids") or getattr(args, "hat_ids", ()) or ()),
                     specialist_id=str(pre_spec_one.get("specialist_id") or getattr(args, "specialist_id", "") or ""),
+                    epic_issue=epic_val,
+                    ticket_issue=raw_issue,
                 )
             )
             if norm_bus_lvl == "l0":

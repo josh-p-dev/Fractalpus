@@ -224,9 +224,13 @@ pub fn pack_train_batches(req: BatchPackRequest) -> BatchPackResponse {
         let k: u64 = 0
         while (k < num_lanes) {
             if (lane_prs[k].len() > 0) {
+                let pr_nums: Vec<i64> = Vec.with_capacity(lane_prs[k].len())
+                for pn in lane_prs[k] {
+                    pr_nums.push(pn)
+                }
                 assignments.push(LaneBatchAssignment {
                     lane_id: req.lanes[k].lane_id.clone()
-                    pr_numbers: lane_prs[k]
+                    pr_numbers: pr_nums
                 })
             }
             k += 1

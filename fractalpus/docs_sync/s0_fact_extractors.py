@@ -31,25 +31,47 @@ DEFAULT_LEVEL_COUNT = 5
 DEFAULT_SKILL_COUNT = 17
 DEFAULT_SCRIPT_COUNT = 56
 
-_FALLBACK_MODEL_L0 = "gemini-4-neon-xhigh"
-_FALLBACK_MODEL_L1 = "gemini-4-neon-medium"
-_FALLBACK_MODEL_L2 = "gemini-helium-high"
-_FALLBACK_MODEL_L3 = "gemini-helium-medium"
-_FALLBACK_MODEL_WORKER = "gemini-helium-low"
-_FALLBACK_MODEL_PEER_SNIPER = "gpt-6.3-astra"
+def _load_default_fallback_models() -> dict[str, Any]:
+    """Load default model slugs from ``fractalpus.config.json`` (no shadow literals)."""
+    base: dict[str, Any] = {
+        "l0": "",
+        "l1": "",
+        "l2": "",
+        "l3": "",
+        "l3_subagent": "",
+        "worker": "",
+        "subagent": "",
+        "peer_sniper": "",
+        "peer_sniper_enabled": False,
+        "role_overrides": {},
+    }
+    cfg_path = Path(__file__).resolve().parent.parent.parent / "fractalpus.config.json"
+    if not cfg_path.is_file():
+        return base
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return base
+    models = data.get("models") if isinstance(data, dict) else None
+    if isinstance(models, dict):
+        for key in ("l0", "l1", "l2", "l3", "l3_subagent", "worker", "subagent", "peer_sniper"):
+            val = models.get(key)
+            if isinstance(val, str) and val.strip():
+                base[key] = val.strip()
+        if isinstance(models.get("peer_sniper_enabled"), bool):
+            base["peer_sniper_enabled"] = models["peer_sniper_enabled"]
+        if isinstance(models.get("role_overrides"), dict):
+            base["role_overrides"] = dict(models["role_overrides"])
+    return base
 
-_FALLBACK_MODELS: dict[str, Any] = {
-    "l0": _FALLBACK_MODEL_L0,
-    "l1": _FALLBACK_MODEL_L1,
-    "l2": _FALLBACK_MODEL_L2,
-    "l3": _FALLBACK_MODEL_L3,
-    "l3_subagent": _FALLBACK_MODEL_WORKER,
-    "worker": _FALLBACK_MODEL_WORKER,
-    "subagent": _FALLBACK_MODEL_WORKER,
-    "peer_sniper": _FALLBACK_MODEL_PEER_SNIPER,
-    "peer_sniper_enabled": False,
-    "role_overrides": {},
-}
+
+_FALLBACK_MODELS: dict[str, Any] = _load_default_fallback_models()
+_FALLBACK_MODEL_L0 = str(_FALLBACK_MODELS["l0"])
+_FALLBACK_MODEL_L1 = str(_FALLBACK_MODELS["l1"])
+_FALLBACK_MODEL_L2 = str(_FALLBACK_MODELS["l2"])
+_FALLBACK_MODEL_L3 = str(_FALLBACK_MODELS["l3"])
+_FALLBACK_MODEL_WORKER = str(_FALLBACK_MODELS["worker"])
+_FALLBACK_MODEL_PEER_SNIPER = str(_FALLBACK_MODELS["peer_sniper"])
 
 _DEFAULT_BANNED_MODELS_UNIVERSAL: tuple[str, ...] = (
     "flash_lite",

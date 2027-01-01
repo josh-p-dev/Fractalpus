@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
-
-import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "blood-fastpath.yml"
@@ -124,17 +123,19 @@ def test_crucible_fails_closed_on_missing_binary(tmp_path: Path) -> None:
 
 def test_blood_fastpath_workflow_wires_three_os_crucible_gate() -> None:
     assert WORKFLOW_PATH.is_file()
-    data = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
-    jobs = data["jobs"]
-    assert "detect-blood-only" in jobs
-    assert "blood-fastpath" in jobs
-    assert "hook-latency-crucible" in jobs
+    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert re.search(r"^  detect-blood-only:\s*$", text, re.MULTILINE)
+    assert re.search(r"^  blood-fastpath:\s*$", text, re.MULTILINE)
+    crucible_match = re.search(r"^  hook-latency-crucible:\s*$", text, re.MULTILINE)
+    assert crucible_match is not None
 
-    crucible_job = jobs["hook-latency-crucible"]
-    os_matrix = set(crucible_job["strategy"]["matrix"]["os"])
-    assert {"ubuntu-latest", "macos-latest", "windows-latest"}.issubset(os_matrix)
+    crucible_section = text[crucible_match.start() :]
+    next_job_match = re.search(r"^  [a-zA-Z0-9_-]+:\s*$", crucible_section[len(crucible_match.group(0)) :], re.MULTILINE)
+    if next_job_match is not None:
+        crucible_section = crucible_section[: len(crucible_match.group(0)) + next_job_match.start()]
 
-    step_runs = "\n".join(str(step.get("run", "")) for step in crucible_job.get("steps", []))
-    assert "fractalpus.hooks_bench.native_hook_crucible" in step_runs
-    assert "--max-p99-ms 10.0" in step_runs
-    assert "--max-p50-ms 4.0" in step_runs
+    for os_name in ("ubuntu-latest", "macos-latest", "windows-latest"):
+        assert os_name in crucible_section
+    assert "fractalpus.hooks_bench.native_hook_crucible" in crucible_section
+    assert "--max-p99-ms 10.0" in crucible_section
+    assert "--max-p50-ms 4.0" in crucible_section

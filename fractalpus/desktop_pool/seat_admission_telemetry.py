@@ -11,11 +11,17 @@ import json
 import math
 import threading
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from fractalpus.desktop_pool.seat_memory_governor import (
+    SeatGovernorDecision,
+    SeatMemoryGovernor,
+    SeatMemorySample,
+)
 
 _VALID_DECISIONS = frozenset({"admit", "throttle", "backoff", "reject"})
 _DEFAULT_RAM_THROTTLE_PCT = 85.0
@@ -169,9 +175,17 @@ def evaluate_pressure_signal(
 class SeatAdmissionTelemetry:
     """Thread-safe recorder and aggregator for seat-admission receipts."""
 
-    def __init__(self, *, sink_path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        sink_path: str | Path | None = None,
+        governor: SeatMemoryGovernor | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._receipts: list[SeatAdmissionReceipt] = []
+        self._governor: SeatMemoryGovernor | None = governor
+        self._watermark_alerts: int = 0
+        self._reclaim_candidates_total: int = 0
         self._sink_path: Path | None = Path(sink_path) if sink_path is not None else None
         if self._sink_path is not None:
             self._sink_path.parent.mkdir(parents=True, exist_ok=True)
@@ -270,10 +284,92 @@ class SeatAdmissionTelemetry:
             timestamp=timestamp,
         )
 
+    def evaluate_memory_governed_pressure(
+        self,
+        requested_seats: int,
+        *,
+        ram_used_pct: float = 0.0,
+        cpu_used_pct: float = 0.0,
+        latency_ms: float = 0.0,
+        retry_after_ms: int = 0,
+        rate_limited: bool = False,
+        seats: Sequence[SeatMemorySample] = (),
+    ) -> SeatGovernorDecision:
+        """Evaluate memory-governed admission using the attached or default governor."""
+        governor = self._governor if self._governor is not None else SeatMemoryGovernor()
+        return governor.evaluate_admission(
+            requested_seats,
+            ram_used_pct=ram_used_pct,
+            cpu_used_pct=cpu_used_pct,
+            latency_ms=latency_ms,
+            retry_after_ms=retry_after_ms,
+            rate_limited=rate_limited,
+            seats=seats,
+        )
+
+    def record_governed_admission(
+        self,
+        *,
+        requested_seats: int,
+        active_seats: int = 0,
+        allocated_desktop_index: int = 0,
+        backend: str = "python_fallback",
+        ram_used_pct: float = 0.0,
+        cpu_used_pct: float = 0.0,
+        latency_ms: float = 0.0,
+        retry_after_ms: int = 0,
+        rate_limited: bool = False,
+        seats: Sequence[SeatMemorySample] = (),
+        desktop_1_protected: bool = True,
+        wait_age_seconds: float = 0.0,
+        timestamp: str | None = None,
+    ) -> tuple[SeatAdmissionReceipt, SeatGovernorDecision]:
+        """Evaluate admission with ``SeatMemoryGovernor`` and record its receipt."""
+        gov_decision = self.evaluate_memory_governed_pressure(
+            requested_seats,
+            ram_used_pct=ram_used_pct,
+            cpu_used_pct=cpu_used_pct,
+            latency_ms=latency_ms,
+            retry_after_ms=retry_after_ms,
+            rate_limited=rate_limited,
+            seats=seats,
+        )
+        reason = (
+            gov_decision.pressure_reasons[0]
+            if gov_decision.pressure_reasons
+            else "healthy"
+        )
+        receipt = self.record(
+            decision=gov_decision.decision,
+            reason=reason,
+            backend=backend,
+            admitted=gov_decision.admitted_seats > 0,
+            active_seats=active_seats,
+            requested_seats=gov_decision.requested_seats,
+            admitted_seats=gov_decision.admitted_seats,
+            allocated_desktop_index=allocated_desktop_index,
+            ram_used_pct=gov_decision.ram_used_pct,
+            cpu_used_pct=gov_decision.cpu_used_pct,
+            retry_after_ms=gov_decision.retry_after_ms,
+            rate_limited=gov_decision.rate_limited,
+            recommended_delay_ms=gov_decision.recommended_delay_ms,
+            latency_ms=gov_decision.latency_ms,
+            desktop_1_protected=desktop_1_protected,
+            wait_age_seconds=wait_age_seconds,
+            timestamp=timestamp,
+        )
+        with self._lock:
+            if gov_decision.watermark_level != "healthy":
+                self._watermark_alerts += 1
+            self._reclaim_candidates_total += len(gov_decision.reclaim_seat_ids)
+        return receipt, gov_decision
+
     def snapshot(self) -> dict[str, Any]:
         """Return an aggregated snapshot of all recorded admission receipts."""
         with self._lock:
             items = list(self._receipts)
+            watermark_alerts = self._watermark_alerts
+            reclaim_candidates_total = self._reclaim_candidates_total
 
         total = len(items)
         decisions = Counter(r.decision for r in items)
@@ -312,6 +408,8 @@ class SeatAdmissionTelemetry:
             "rate_limit_events": sum(
                 1 for r in items if r.rate_limited or r.reason == "rate_limited_429"
             ),
+            "watermark_alerts": watermark_alerts,
+            "reclaim_candidates_total": reclaim_candidates_total,
             "has_invented_cap": False,
         }
 

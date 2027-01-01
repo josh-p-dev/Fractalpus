@@ -41,6 +41,7 @@ __all__ = [
     "SmartScriptManifest",
     "SmartScriptStep",
     "compile_action_trajectories",
+    "compile_wal_motif_with_shadow_receipt",
     "default_fractalpus_version_compat",
     "generate_script_source",
     "mint_patched_version",
@@ -2078,3 +2079,25 @@ def verify_sealed_playbook(playbook_or_path: Any) -> tuple[bool, str]:
         return ok, str(reason)
     except Exception as exc:
         return False, f"playbook verification error: {type(exc).__name__}: {exc}"
+
+
+def compile_wal_motif_with_shadow_receipt(
+    steps: Sequence[Any],
+    *,
+    motif_id: str = "wal-motif",
+    shadow_replay: Any = None,
+    expected_shadow_digest: str | None = None,
+    receipt_path: Path | str | None = None,
+) -> Any:
+    """Delegate WAL motif compilation and shadow verification to the dedicated module."""
+    from fractalpus.smartscripts.wal_motif_shadow_compiler import (
+        compile_wal_motif_with_shadow_receipt as _impl,
+    )
+
+    return _impl(
+        steps,
+        motif_id=motif_id,
+        shadow_replay=shadow_replay,
+        expected_shadow_digest=expected_shadow_digest,
+        receipt_path=receipt_path,
+    )

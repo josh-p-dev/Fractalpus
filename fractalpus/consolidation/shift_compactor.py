@@ -11,13 +11,10 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
 import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import sqlite3
@@ -25,9 +22,19 @@ import sys
 import tarfile
 import tempfile
 import time
-from typing import Any, Callable, Sequence
 import uuid
+from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
 
+from fractalpus.consolidation.override_ledger import (
+    active_overrides,
+    compute_ledger_digest,
+    render_active_overrides_block,
+    strip_revoked_override_holds,
+)
 from fractalpus.memory_rollup import compact_scope, rollup_status
 
 SCHEMA_VERSION = "1.0"
@@ -88,13 +95,13 @@ def _derive_date_partition(data: dict[str, Any] | None, fallback_mtime: float | 
 def _parse_decimal(value: Any) -> Decimal:
     """Safely parse a numeric/TEXT decimal value into a finite Decimal (0 on invalid)."""
     if value is None or isinstance(value, bool):
-        return Decimal("0")
+        return Decimal(0)
     try:
         dec = Decimal(str(value).strip())
     except (InvalidOperation, ValueError):
-        return Decimal("0")
+        return Decimal(0)
     if not dec.is_finite():
-        return Decimal("0")
+        return Decimal(0)
     return dec
 
 
@@ -515,8 +522,7 @@ def compact_retired_shifts(
             index_lines.append(json.dumps(entry_obj, separators=(",", ":")))
 
         with open(index_path, "a", encoding="utf-8") as idx_fh:
-            for line in index_lines:
-                idx_fh.write(line + "\n")
+            idx_fh.writelines(line + "\n" for line in index_lines)
             idx_fh.flush()
             os.fsync(idx_fh.fileno())
 
@@ -689,9 +695,12 @@ def prune_bus_watches(
 
             if reason is None and explicit_pid is None:
                 manifest_path = watch.get("manifest_path")
-                if isinstance(manifest_path, str) and manifest_path.strip() != "":
-                    if not Path(manifest_path.strip()).exists():
-                        reason = "missing_manifest_no_live_pid"
+                if (
+                    isinstance(manifest_path, str)
+                    and manifest_path.strip() != ""
+                    and not Path(manifest_path.strip()).exists()
+                ):
+                    reason = "missing_manifest_no_live_pid"
                 if reason is None:
                     ts = _parse_utc_timestamp(watch.get("updated_utc")) or _parse_utc_timestamp(
                         watch.get("created_utc")
@@ -782,8 +791,8 @@ def _read_budget_ledger(db_path: Path) -> tuple[dict[str, Any], bool]:
 
         if "reservations" in tables:
             by_state: dict[str, int] = {}
-            est_total = Decimal("0")
-            act_total = Decimal("0")
+            est_total = Decimal(0)
+            act_total = Decimal(0)
             res_count = 0
             for state, est_raw, act_raw in conn.execute(
                 "SELECT state, estimated_usd, actual_usd FROM reservations"
@@ -803,7 +812,7 @@ def _read_budget_ledger(db_path: Path) -> tuple[dict[str, Any], bool]:
                 has_records = True
 
         if "window_spend" in tables:
-            spent_total = Decimal("0")
+            spent_total = Decimal(0)
             rows: list[dict[str, Any]] = []
             for scope_key, window_id, spent_raw in conn.execute(
                 "SELECT scope_key, window_id, spent_usd FROM window_spend"
@@ -864,7 +873,7 @@ def _read_jev_receipts(path: Path) -> tuple[dict[str, Any], bool]:
 
     total_calls = 0
     cache_hits = 0
-    cost_total = Decimal("0")
+    cost_total = Decimal(0)
     error_count = 0
     fallback_count = 0
     by_caller_scope: dict[str, int] = {}
@@ -1029,6 +1038,34 @@ def _sanitize_memory_scope_id(raw_scope: str) -> str:
     return cleaned or "default"
 
 
+def inject_overrides_into_handoff(
+    handoff_text: str,
+    *,
+    ops_dir: Path | str,
+    now_utc: datetime | str | None = None,
+) -> dict[str, Any]:
+    """Strip revoked/expired override holds and pin active overrides above narrative prose."""
+    cleaned_text, stripped_count = strip_revoked_override_holds(
+        handoff_text,
+        ops_dir=ops_dir,
+        now_utc=now_utc,
+    )
+    active = active_overrides(ops_dir=ops_dir, now_utc=now_utc)
+    digest = compute_ledger_digest(active)
+    pinned_block = render_active_overrides_block(ops_dir=ops_dir, now_utc=now_utc)
+    if pinned_block:
+        combined = f"{pinned_block}\n\n{cleaned_text}" if cleaned_text.strip() else f"{pinned_block}\n"
+    else:
+        combined = cleaned_text
+    return {
+        "handoff_text": combined,
+        "active_overrides": active,
+        "override_ledger_digest": digest,
+        "pinned_overrides_block": pinned_block,
+        "stripped_override_holds_count": stripped_count,
+    }
+
+
 def run_shift_compaction(
     ops_dir: Path | str,
     shifts_dir: Path | str,
@@ -1037,6 +1074,8 @@ def run_shift_compaction(
     dry_run: bool = True,
     ttl_hours: float = 12.0,
     pid_alive_fn: Callable[[int], bool] | None = None,
+    handoff_text: str | None = None,
+    now_utc: datetime | str | None = None,
 ) -> dict[str, Any]:
     """Run shift compaction, bus-watch pruning, memory rollup check, and telemetry aggregation."""
     ops_path = Path(ops_dir)
@@ -1070,7 +1109,21 @@ def run_shift_compaction(
             "error": f"{type(exc).__name__}: {exc}",
         }
 
-    return {
+    active_ovrs = active_overrides(ops_dir=ops_path, now_utc=now_utc)
+    ovr_digest = compute_ledger_digest(active_ovrs)
+    pinned_block = render_active_overrides_block(ops_dir=ops_path, now_utc=now_utc)
+    stripped_count = 0
+    processed_handoff: str | None = None
+    if handoff_text is not None:
+        injected = inject_overrides_into_handoff(
+            handoff_text,
+            ops_dir=ops_path,
+            now_utc=now_utc,
+        )
+        processed_handoff = injected["handoff_text"]
+        stripped_count = injected["stripped_override_holds_count"]
+
+    report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_utc": _utc_now_iso(),
         "dry_run": dry_run,
@@ -1088,7 +1141,14 @@ def run_shift_compaction(
         ),
         "cost_efficiency": compute_cost_efficiency_receipt(ops_dir),
         "memory_rollup": memory_rollup_info,
+        "active_overrides": active_ovrs,
+        "override_ledger_digest": ovr_digest,
+        "pinned_overrides_block": pinned_block,
+        "stripped_override_holds_count": stripped_count,
     }
+    if processed_handoff is not None:
+        report["handoff_text"] = processed_handoff
+    return report
 
 
 def _resolve_default_shifts_dir(ops_dir: Path) -> Path:
@@ -1136,7 +1196,11 @@ def _format_text_report(report: dict[str, Any]) -> str:
             f"smartscripts_exec={ce['smartscripts_exec_receipts']['total_executions']}"
         ),
     ]
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    pinned_block = report.get("pinned_overrides_block") or ""
+    if pinned_block:
+        return f"{pinned_block}\n\n{body}"
+    return body
 
 
 def main(argv: Sequence[str] | None = None) -> int:

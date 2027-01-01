@@ -13,25 +13,46 @@ Pure Python 3.10+ stdlib module implementing an honest 3-tier execution ladder:
   3. ``"python_ref"``   — pure Python reference implementation matching the frozen
                           ``SovereignKernelABI v1`` mathematical contract.
                           Always reports ``hardware_accelerated=False``.
+
+Exorcise Triage Status (#8498):
+  - ``status``: ``retained_reference_bridge``
+  - ``owner_issue``: ``#8498``
+  - ``reason``: Active tests (``test_mg12_mojo_sovereign_kernel_abi.py``,
+    ``test_mojo_honest_fallback_receipts.py``) verify the 3-tier ``mojo_cabi`` /
+    ``blood_native`` / ``python_ref`` ABI contract; ``hardware_accelerated`` stays
+    ``False`` without a verified native cdll.
+  - ``review_expiry``: ``2027-06-30``
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
 import ctypes
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import platform as _platform
 import shutil
 import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 SOVEREIGN_KERNEL_ABI_VERSION: int = 1
+
+EXORCISE_TRIAGE_STATUS: dict[str, str] = {
+    "status": "retained_reference_bridge",
+    "owner_issue": "#8498",
+    "reason": (
+        "Active tests (test_mg12_mojo_sovereign_kernel_abi.py, "
+        "test_mojo_honest_fallback_receipts.py) verify the 3-tier mojo_cabi / "
+        "blood_native / python_ref ABI contract; hardware_accelerated stays False "
+        "without a verified native cdll"
+    ),
+    "review_expiry": "2027-06-30",
+}
 
 EngineKind = Literal["mojo_cabi", "blood_native", "python_ref"]
 
@@ -1062,7 +1083,7 @@ class SovereignKernelBridge:
                     out_err,
                     ctypes.c_uint64(1),
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 if self._strict_cabi_errors:
                     raise SovereignKernelError(
                         FP_MOJO_ERR_INVALID_ARG,
@@ -1183,7 +1204,7 @@ class SovereignKernelBridge:
                     out_err,
                     ctypes.c_uint64(1),
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 if self._strict_cabi_errors:
                     raise SovereignKernelError(
                         FP_MOJO_ERR_INVALID_ARG,
@@ -1312,7 +1333,7 @@ class SovereignKernelBridge:
                     out_err,
                     ctypes.c_uint64(1),
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 if self._strict_cabi_errors:
                     raise SovereignKernelError(
                         FP_MOJO_ERR_INVALID_ARG,
@@ -1425,7 +1446,7 @@ class SovereignKernelBridge:
                     out_err,
                     ctypes.c_uint64(1),
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 if self._strict_cabi_errors:
                     raise SovereignKernelError(
                         FP_MOJO_ERR_INVALID_ARG,
@@ -1564,7 +1585,7 @@ class SovereignKernelBridge:
                     out_err,
                     ctypes.c_uint64(1),
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 if self._strict_cabi_errors:
                     raise SovereignKernelError(
                         FP_MOJO_ERR_INVALID_ARG,
@@ -1677,8 +1698,6 @@ class SovereignKernelBridge:
 
 
 __all__ = [
-    "BatchBrierEValueResult",
-    "BatchCosineResult",
     "CAP_ALL_V1",
     "CAP_BATCH_BRIER_EVALUE_F64",
     "CAP_BATCH_COSINE_F32",
@@ -1688,7 +1707,6 @@ __all__ = [
     "CAP_SIMD_SCAN_SECRETS",
     "CAP_SIMD_TOKEN_ESTIMATE",
     "DEFAULT_PROVENANCE_LOG_RELPATH",
-    "EngineKind",
     "FNV1A_64_OFFSET",
     "FNV1A_64_PRIME",
     "FP_MOJO_ERR_BUFFER_TOO_SMALL",
@@ -1697,13 +1715,16 @@ __all__ = [
     "FP_MOJO_ERR_NULL_DATA",
     "FP_MOJO_ERR_NULL_OUT",
     "FP_MOJO_OK",
+    "REQUIRED_CABI_SYMBOLS",
+    "SOVEREIGN_KERNEL_ABI_VERSION",
+    "BatchBrierEValueResult",
+    "BatchCosineResult",
+    "EngineKind",
     "FramePrehashResult",
     "JargonDensityResult",
     "KernelExecutionReceipt",
     "MojoEnvironmentProbe",
     "PPRStepResult",
-    "REQUIRED_CABI_SYMBOLS",
-    "SOVEREIGN_KERNEL_ABI_VERSION",
     "ScanSecretsResult",
     "SovereignKernelBridge",
     "SovereignKernelError",

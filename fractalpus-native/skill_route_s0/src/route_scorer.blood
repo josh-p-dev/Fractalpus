@@ -74,9 +74,7 @@ priv fn rs_normalize(s: str) -> str needs {} {
         i = i + 1u64
     }
 
-    out.to_str() catch {
-        std.Malformed { .. } => ""
-    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn rs_split_tokens(s: str) -> Vec<str> needs {} {
@@ -90,9 +88,7 @@ priv fn rs_split_tokens(s: str) -> Vec<str> needs {} {
         if (rs_is_lower_alnum(lc)) {
             cur.push_byte(lc)
         } else if (cur.len() > 0u64) {
-            let tok = cur.to_str() catch {
-                std.Malformed { .. } => ""
-            }
+            let tok = std.text.from_utf8_lossy(cur.view_of())
             if (!tok.is_empty()) {
                 tokens.push(tok)
             }
@@ -102,9 +98,7 @@ priv fn rs_split_tokens(s: str) -> Vec<str> needs {} {
     }
 
     if (cur.len() > 0u64) {
-        let tok = cur.to_str() catch {
-            std.Malformed { .. } => ""
-        }
+        let tok = std.text.from_utf8_lossy(cur.view_of())
         if (!tok.is_empty()) {
             tokens.push(tok)
         }

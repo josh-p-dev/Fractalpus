@@ -1,4 +1,4 @@
-# wiring-exempt: reason=Exorcise P4-C disjoint lane (#3613) owns blood_subtractive_parity_gate.py; CI workflow and sovereign/__init__.py wiring queued in post-merge integration wave expiry=2027-03-31
+# wiring-exempt: reason=Exorcise P4-C disjoint lane (#3613) owns blood_subtractive_parity_gate.py; #8498 adds --audit-workspace-crates parity gate mode; CI workflow and sovereign/__init__.py wiring queued in post-merge integration wave expiry=2027-06-30
 """Fail-closed subtractive parity gate for Blood cutover PRs.
 
 Ensures that any PR claiming a Blood parity cutover actually deletes or thins
@@ -23,6 +23,20 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "BloodSubtractiveParityReceiptV1"
 RUNTIME_PARITY_SCHEMA_VERSION = "PureBloodSubtractiveRuntimeParityReceiptV1"
+WORKSPACE_PARITY_SCHEMA_VERSION = "BloodWorkspaceCrateParityReceiptV1"
+
+# #8498: tile_cohere_s0 (batch frame epoch + torn_frame_guard) and tile_coherence_s0
+# (single-tile TTL/gen cache hit/invalidate) are actively wired with distinct APIs.
+# Review expiry: 2027-06-30.
+DOCUMENTED_DISTINCT_CRATE_SIBLINGS: frozenset[tuple[str, str]] = frozenset(
+    {("tile_cohere_s0", "tile_coherence_s0")}
+)
+
+_EXCLUDED_SCAN_DIRS: frozenset[str] = frozenset({"target", ".git", ".blood", "build"})
+_WORKSPACE_MEMBERS_RE = re.compile(r"members\s*:\s*\[(?P<body>.*?)\]", re.DOTALL)
+_QUOTED_STRING_RE = re.compile(r'"([^"]+)"')
+_PACKAGE_BLOCK_RE = re.compile(r"Package\s*\{(?P<body>[^}]*)\}", re.DOTALL)
+_PACKAGE_NAME_RE = re.compile(r'\bname\s*:\s*"([^"]+)"')
 
 _BRACE_RENAME_RE = re.compile(r"^(?P<prefix>.*?)\{(?P<old>.*?) => (?P<new>.*?)\}(?P<suffix>.*)$")
 
@@ -1037,15 +1051,244 @@ def verify_pure_blood_subtractive_parity(
     )
 
 
+@dataclass(frozen=True)
+class WorkspaceCrateParityReceiptV1:
+    """Deterministic receipt for Blood workspace.blood crate parity."""
+
+    passed: bool
+    verdict: Literal["PASS", "FAIL"]
+    native_root: str
+    workspace_members_count: int
+    production_crates_count: int
+    excluded_negative_test_crates: tuple[str, ...]
+    unlinked_non_test_crates: tuple[str, ...]
+    duplicate_crate_stems: tuple[str, ...]
+    violations: tuple[CutoverViolation, ...]
+    receipt_sha256: str
+    timestamp_utc: str
+    schema_version: str = WORKSPACE_PARITY_SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "passed": self.passed,
+            "verdict": self.verdict,
+            "native_root": self.native_root,
+            "workspace_members_count": self.workspace_members_count,
+            "production_crates_count": self.production_crates_count,
+            "excluded_negative_test_crates": list(self.excluded_negative_test_crates),
+            "unlinked_non_test_crates": list(self.unlinked_non_test_crates),
+            "duplicate_crate_stems": list(self.duplicate_crate_stems),
+            "violations": [v.to_dict() for v in self.violations],
+            "receipt_sha256": self.receipt_sha256,
+            "timestamp_utc": self.timestamp_utc,
+        }
+
+
+def is_negative_compile_test_crate(rel_posix_path: str) -> bool:
+    """Return True if any path segment is a negative compile-test crate directory."""
+    norm = _normalize_posix_path(rel_posix_path)
+    for seg in norm.split("/"):
+        if seg in ("neg_compile_test", "negative_compile") or seg.startswith("neg_"):
+            return True
+    return False
+
+
+def _strip_line_comments(text: str) -> str:
+    return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+
+
+def parse_workspace_members(workspace_text: str) -> tuple[str, ...]:
+    """Parse ``members: [...]`` literal strings from ``workspace.blood``."""
+    stripped = _strip_line_comments(workspace_text)
+    match = _WORKSPACE_MEMBERS_RE.search(stripped)
+    if not match:
+        return ()
+    return tuple(_normalize_posix_path(m.group(1)) for m in _QUOTED_STRING_RE.finditer(match.group("body")))
+
+
+def parse_package_name(package_text: str) -> str | None:
+    """Parse ``name: "..."`` from ``Package { ... }`` in ``package.blood``."""
+    stripped = _strip_line_comments(package_text)
+    pkg_match = _PACKAGE_BLOCK_RE.search(stripped)
+    haystack = pkg_match.group("body") if pkg_match else stripped
+    name_match = _PACKAGE_NAME_RE.search(haystack)
+    return name_match.group(1).strip() if name_match else None
+
+
+def _normalize_crate_stem(name: str) -> str:
+    stem = name.strip().lower().replace("-", "_")
+    stem = stem.removesuffix("_s0")
+    stem = stem.replace("coherence", "cohere")
+    return stem
+
+
+def audit_workspace_crate_parity(
+    native_root: str | Path,
+    *,
+    workspace_file: str | Path | None = None,
+    allowed_distinct_pairs: frozenset[tuple[str, str]] | None = None,
+) -> WorkspaceCrateParityReceiptV1:
+    """Audit ``workspace.blood`` member parity against ``package.blood`` crates on disk."""
+    root = Path(native_root)
+    ws_path = Path(workspace_file) if workspace_file is not None else root / "workspace.blood"
+    allowed_pairs = (
+        DOCUMENTED_DISTINCT_CRATE_SIBLINGS
+        if allowed_distinct_pairs is None
+        else frozenset(tuple(sorted(pair)) for pair in allowed_distinct_pairs)
+    )
+    normalized_allowed = frozenset(
+        (pair[0], pair[1]) if pair[0] <= pair[1] else (pair[1], pair[0])
+        for pair in allowed_pairs
+    )
+
+    workspace_text = ws_path.read_text(encoding="utf-8")
+    members = parse_workspace_members(workspace_text)
+    member_set: set[str] = set()
+    violations: list[CutoverViolation] = []
+
+    seen_members: set[str] = set()
+    for member in members:
+        norm = _normalize_posix_path(member)
+        if norm in seen_members:
+            violations.append(
+                CutoverViolation(
+                    code="DUPLICATE_WORKSPACE_MEMBER",
+                    crate_name=norm,
+                    path=norm,
+                    message=f"Duplicate workspace member entry '{norm}' in workspace.blood.",
+                )
+            )
+        seen_members.add(norm)
+        member_set.add(norm)
+
+    excluded_neg: list[str] = []
+    production_crates: list[tuple[str, str]] = []  # (rel_dir, package_name)
+
+    for pkg_path in sorted(root.rglob("package.blood")):
+        rel_parts = pkg_path.relative_to(root).parts
+        if any(part in _EXCLUDED_SCAN_DIRS for part in rel_parts):
+            continue
+        rel_dir = pkg_path.parent.relative_to(root).as_posix()
+        norm_dir = "." if rel_dir in ("", ".") else _normalize_posix_path(rel_dir)
+        if is_negative_compile_test_crate(norm_dir):
+            excluded_neg.append(norm_dir)
+            continue
+        pkg_text = pkg_path.read_text(encoding="utf-8", errors="replace")
+        pkg_name = parse_package_name(pkg_text) or Path(norm_dir).name
+        production_crates.append((norm_dir, pkg_name))
+
+    unlinked: list[str] = []
+    for norm_dir, pkg_name in production_crates:
+        if norm_dir not in member_set:
+            unlinked.append(norm_dir)
+            violations.append(
+                CutoverViolation(
+                    code="UNLINKED_NON_TEST_CRATE",
+                    crate_name=pkg_name,
+                    path=norm_dir,
+                    message=(
+                        f"Non-test crate '{norm_dir}' (package '{pkg_name}') is missing "
+                        "from workspace.blood members."
+                    ),
+                )
+            )
+
+    by_name: dict[str, list[str]] = {}
+    for norm_dir, pkg_name in production_crates:
+        by_name.setdefault(pkg_name, []).append(norm_dir)
+    for pkg_name, dirs in sorted(by_name.items()):
+        if len(dirs) > 1:
+            violations.append(
+                CutoverViolation(
+                    code="DUPLICATE_CRATE_NAME",
+                    crate_name=pkg_name,
+                    path=dirs[0],
+                    message=(
+                        f"Duplicate Package.name '{pkg_name}' across crates: "
+                        f"{', '.join(sorted(dirs))}."
+                    ),
+                )
+            )
+
+    duplicate_stems: list[str] = []
+    by_stem: dict[str, list[str]] = {}
+    for norm_dir, pkg_name in production_crates:
+        stem = _normalize_crate_stem(pkg_name)
+        by_stem.setdefault(stem, []).append(pkg_name)
+    for stem, names in sorted(by_stem.items()):
+        unique_names = sorted(set(names))
+        if len(unique_names) < 2:
+            continue
+        for idx in range(len(unique_names)):
+            for jdx in range(idx + 1, len(unique_names)):
+                pair = (unique_names[idx], unique_names[jdx])
+                if pair in normalized_allowed:
+                    continue
+                duplicate_stems.append(f"{pair[0]}:{pair[1]}")
+                violations.append(
+                    CutoverViolation(
+                        code="DUPLICATE_CRATE_STEM",
+                        crate_name=pair[0],
+                        path=None,
+                        message=(
+                            f"Crate stem collision ({stem!r}) between "
+                            f"'{pair[0]}' and '{pair[1]}'."
+                        ),
+                    )
+                )
+
+    passed = len(violations) == 0
+    verdict: Literal["PASS", "FAIL"] = "PASS" if passed else "FAIL"
+    deterministic_payload: dict[str, Any] = {
+        "schema_version": WORKSPACE_PARITY_SCHEMA_VERSION,
+        "passed": passed,
+        "verdict": verdict,
+        "native_root": _normalize_posix_path(str(root)),
+        "workspace_members_count": len(members),
+        "production_crates_count": len(production_crates),
+        "excluded_negative_test_crates": sorted(excluded_neg),
+        "unlinked_non_test_crates": sorted(unlinked),
+        "duplicate_crate_stems": sorted(duplicate_stems),
+        "violations": [v.to_dict() for v in violations],
+    }
+    receipt_sha256 = _compute_receipt_sha256(deterministic_payload)
+
+    return WorkspaceCrateParityReceiptV1(
+        schema_version=WORKSPACE_PARITY_SCHEMA_VERSION,
+        passed=passed,
+        verdict=verdict,
+        native_root=_normalize_posix_path(str(root)),
+        workspace_members_count=len(members),
+        production_crates_count=len(production_crates),
+        excluded_negative_test_crates=tuple(sorted(excluded_neg)),
+        unlinked_non_test_crates=tuple(sorted(unlinked)),
+        duplicate_crate_stems=tuple(sorted(duplicate_stems)),
+        violations=tuple(violations),
+        receipt_sha256=receipt_sha256,
+        timestamp_utc=_utc_now_iso(),
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Fail-closed subtractive parity gate for Blood cutover PRs."
     )
     parser.add_argument("--repo-root", default=".", help="Path to git repository root.")
-    parser.add_argument("--base-ref", required=True, help="Base git ref for comparison.")
+    parser.add_argument("--base-ref", default=None, help="Base git ref for comparison.")
     parser.add_argument("--head-ref", default="HEAD", help="Head git ref for comparison.")
     parser.add_argument("--manifest", default=None, help="Path to JSON parity manifest.")
     parser.add_argument("--json-out", default=None, help="Optional path to write JSON receipt.")
+    parser.add_argument(
+        "--audit-workspace-crates",
+        action="store_true",
+        help="Audit fractalpus-native/workspace.blood crate parity instead of git diff.",
+    )
+    parser.add_argument(
+        "--native-root",
+        default=None,
+        help="Path to fractalpus-native directory (defaults to <repo-root>/fractalpus-native).",
+    )
     parser.add_argument(
         "--no-pr-wide-net-reduction",
         action="store_true",
@@ -1057,6 +1300,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SystemExit as exc:
         code = exc.code
         return int(code) if isinstance(code, int) else 2
+
+    if args.audit_workspace_crates:
+        native_root = (
+            Path(args.native_root)
+            if args.native_root is not None
+            else Path(args.repo_root) / "fractalpus-native"
+        )
+        try:
+            ws_receipt = audit_workspace_crate_parity(native_root)
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"error": str(exc)}, sort_keys=True))
+            return 2
+        rendered = _canonical_json(ws_receipt.to_dict())
+        print(rendered)
+        if args.json_out:
+            out_path = Path(args.json_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered + "\n", encoding="utf-8")
+        return 0 if ws_receipt.passed else 1
+
+    if not args.base_ref:
+        print(json.dumps({"error": "--base-ref is required unless --audit-workspace-crates is set"}, sort_keys=True))
+        return 2
 
     try:
         receipt = verify_git_range(

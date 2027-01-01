@@ -15,6 +15,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.memory_cells.compression_fidelity_scorer import (
+    CompressionFidelityInput,
+    CompressionFidelityReport,
+    score_compression_fidelity,
+)
+
 __all__ = [
     "DEFAULT_SIMILARITY_THRESHOLD",
     "RECALL_SCHEMA_VERSION",
@@ -23,6 +29,7 @@ __all__ = [
     "RecallEntry",
     "deduplicate_recall_records",
     "normalize_signature",
+    "score_deduplicated_recall_fidelity",
     "token_similarity",
     "tokenize_recall_text",
 ]
@@ -414,4 +421,60 @@ def deduplicate_recall_records(
         canonical_entries=tuple(canonical_entries),
         preserved_failure_reasons=tuple(sorted(all_reasons)),
         cluster_map=cluster_map,
+    )
+
+
+def _format_recall_record_text(record: Mapping[str, Any] | RecallEntry) -> str:
+    if isinstance(record, RecallEntry):
+        parts = [
+            record.entry_id,
+            record.title,
+            record.summary,
+            record.failure_reason,
+        ]
+    elif isinstance(record, Mapping):
+        parts = [
+            _first_nonempty_str(record, ("entry_id", "issue_id", "id")),
+            _first_nonempty_str(record, ("title", "heading")),
+            _first_nonempty_str(record, ("summary", "body", "content", "text", "snippet")),
+            _first_nonempty_str(record, ("failure_reason", "failure_mode", "reason", "error")),
+        ]
+        dup_ids = record.get("duplicate_ids")
+        if isinstance(dup_ids, Iterable) and not isinstance(dup_ids, (str, bytes)):
+            parts.extend(str(item) for item in dup_ids if str(item).strip())
+        preserved_reasons = record.get("preserved_failure_reasons")
+        if isinstance(preserved_reasons, Iterable) and not isinstance(
+            preserved_reasons, (str, bytes)
+        ):
+            parts.extend(str(item) for item in preserved_reasons if str(item).strip())
+    else:
+        return ""
+    return "\n".join(part for part in parts if part)
+
+
+def score_deduplicated_recall_fidelity(
+    original_records: Iterable[Mapping[str, Any] | RecallEntry],
+    deduplicated_payload: DeduplicatedRecallPayload,
+    *,
+    mandatory_anchors: Iterable[str] = (),
+    source_id: str = "",
+) -> CompressionFidelityReport:
+    """Score verbatim fact preservation across recall deduplication."""
+    original_text = "\n\n".join(
+        text
+        for record in original_records
+        if (text := _format_recall_record_text(record))
+    )
+    compressed_text = "\n\n".join(
+        text
+        for entry in deduplicated_payload.canonical_entries
+        if (text := _format_recall_record_text(entry))
+    )
+    return score_compression_fidelity(
+        CompressionFidelityInput(
+            original_text=original_text,
+            compressed_text=compressed_text,
+            mandatory_anchors=tuple(mandatory_anchors),
+            source_id=source_id,
+        )
     )

@@ -1,6 +1,6 @@
 namespace pr_queue_rank_s0
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 pub struct StarvationPrInput {
     pub pr_number: i64
     pub base_priority: i64

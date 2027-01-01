@@ -326,3 +326,213 @@ test "wasapi_meter_s0 empty and json roundtrip" {
 test "wasapi_meter_s0 negative peak and stale disabled" {
     assert(test_wasapi_meter_s0_negative_peak_and_stale_disabled() == 0u8)
 }
+
+pub fn test_clip_drift_sustained_vs_transient_and_leaks() -> u8 {
+    let target_pids = Vec<u64>.new()
+    target_pids.push(100u64)
+
+    let samples = Vec<wasapi_meter_s0.DriftSample>.new()
+    samples.push(wasapi_meter_s0.DriftSample {
+        pid: 100u64,
+        session_id: "seat-a-1",
+        peak: 0.99,
+        muted: false,
+        channel: "seat-a",
+        timestamp_ms: 900i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.DriftSample {
+        pid: 100u64,
+        session_id: "seat-a-2",
+        peak: 0.995,
+        muted: false,
+        channel: "seat-a",
+        timestamp_ms: 920i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.DriftSample {
+        pid: 100u64,
+        session_id: "seat-a-3",
+        peak: 1.0,
+        muted: false,
+        channel: "seat-a",
+        timestamp_ms: 940i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.DriftSample {
+        pid: 200u64,
+        session_id: "seat-b-transient",
+        peak: 0.99,
+        muted: true,
+        channel: "seat-b",
+        timestamp_ms: 950i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.DriftSample {
+        pid: 200u64,
+        session_id: "seat-b-recover",
+        peak: 0.1,
+        muted: true,
+        channel: "seat-b",
+        timestamp_ms: 960i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.DriftSample {
+        pid: 300u64,
+        session_id: "seat-c-leak",
+        peak: 0.25,
+        muted: false,
+        channel: "seat-c",
+        timestamp_ms: 980i64,
+        state: "active",
+    })
+
+    let resp = wasapi_meter_s0.detect_clip_and_drift(wasapi_meter_s0.DriftRequest {
+        now_ms: 1000i64,
+        stale_after_ms: 500i64,
+        noise_floor: 0.01,
+        clip_threshold: 0.98,
+        sustained_clip_min: 3u64,
+        target_pids: target_pids,
+        samples: samples,
+    })
+    assert(resp.ok)
+    assert(resp.sustained_clip_pids.len() == 1u64)
+    assert(resp.sustained_clip_pids[0] == 100u64)
+    assert(resp.transient_clip_pids.len() == 1u64)
+    assert(resp.transient_clip_pids[0] == 200u64)
+    assert(resp.leak_pids.len() == 1u64)
+    assert(resp.leak_pids[0] == 300u64)
+    assert(resp.regressed_timestamp_pids.is_empty())
+    assert(resp.future_timestamp_pids.is_empty())
+    assert(resp.stale_drift_pids.is_empty())
+    assert(resp.invalid_pids.is_empty())
+    assert(!resp.isolation_ok)
+    0u8
+}
+
+pub fn test_clip_drift_regressed_future_and_stale_timestamps() -> u8 {
+    let target_pids = Vec<u64>.new()
+    target_pids.push(10u64)
+
+    let samples = Vec<wasapi_meter_s0.DriftSample>.new()
+    samples.push(wasapi_meter_s0.DriftSample {
+        pid: 10u64,
+        session_id: "ts-1",
+        peak: 0.2,
+        muted: false,
+        channel: "seat-0",
+        timestamp_ms: 950i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.DriftSample {
+        pid: 10u64,
+        session_id: "ts-regressed",
+        peak: 0.2,
+        muted: false,
+        channel: "seat-0",
+        timestamp_ms: 910i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.DriftSample {
+        pid: 20u64,
+        session_id: "ts-future",
+        peak: 0.0,
+        muted: true,
+        channel: "seat-1",
+        timestamp_ms: 1250i64,
+        state: "active",
+    })
+    samples.push(wasapi_meter_s0.DriftSample {
+        pid: 30u64,
+        session_id: "ts-stale",
+        peak: 0.0,
+        muted: true,
+        channel: "seat-2",
+        timestamp_ms: 100i64,
+        state: "active",
+    })
+
+    let resp = wasapi_meter_s0.detect_clip_and_drift(wasapi_meter_s0.DriftRequest {
+        now_ms: 1000i64,
+        stale_after_ms: 500i64,
+        noise_floor: 0.01,
+        clip_threshold: 0.99,
+        sustained_clip_min: 2u64,
+        target_pids: target_pids,
+        samples: samples,
+    })
+    assert(resp.ok)
+    assert(resp.regressed_timestamp_pids.len() == 1u64)
+    assert(resp.regressed_timestamp_pids[0] == 10u64)
+    assert(resp.future_timestamp_pids.len() == 1u64)
+    assert(resp.future_timestamp_pids[0] == 20u64)
+    assert(resp.stale_drift_pids.len() == 1u64)
+    assert(resp.stale_drift_pids[0] == 30u64)
+    assert(resp.max_drift_ms == 900i64)
+    assert(!resp.isolation_ok)
+    0u8
+}
+
+pub fn test_clip_drift_fail_closed_thresholds_and_nan() -> u8 {
+    let bad_clip = wasapi_meter_s0.detect_clip_and_drift(wasapi_meter_s0.DriftRequest {
+        now_ms: 1000i64,
+        stale_after_ms: 500i64,
+        noise_floor: 0.01,
+        clip_threshold: 0.0,
+        sustained_clip_min: 2u64,
+        target_pids: Vec<u64>.new(),
+        samples: Vec<wasapi_meter_s0.DriftSample>.new(),
+    })
+    assert(!bad_clip.ok)
+    assert(!bad_clip.isolation_ok)
+
+    let bad_min = wasapi_meter_s0.detect_clip_and_drift(wasapi_meter_s0.DriftRequest {
+        now_ms: 1000i64,
+        stale_after_ms: 500i64,
+        noise_floor: 0.01,
+        clip_threshold: 0.99,
+        sustained_clip_min: 0u64,
+        target_pids: Vec<u64>.new(),
+        samples: Vec<wasapi_meter_s0.DriftSample>.new(),
+    })
+    assert(!bad_min.ok)
+    assert(!bad_min.isolation_ok)
+
+    let bad_samples = Vec<wasapi_meter_s0.DriftSample>.new()
+    bad_samples.push(wasapi_meter_s0.DriftSample {
+        pid: 404u64,
+        session_id: "nan-sample",
+        peak: 0.0 / 0.0,
+        muted: false,
+        channel: "seat-x",
+        timestamp_ms: 990i64,
+        state: "active",
+    })
+    let nan_resp = wasapi_meter_s0.detect_clip_and_drift(wasapi_meter_s0.DriftRequest {
+        now_ms: 1000i64,
+        stale_after_ms: 500i64,
+        noise_floor: 0.01,
+        clip_threshold: 0.99,
+        sustained_clip_min: 2u64,
+        target_pids: Vec<u64>.new(),
+        samples: bad_samples,
+    })
+    assert(nan_resp.ok)
+    assert(nan_resp.invalid_pids.len() == 1u64)
+    assert(nan_resp.invalid_pids[0] == 404u64)
+    assert(!nan_resp.isolation_ok)
+    0u8
+}
+
+test "clip_drift sustained vs transient and leaks" {
+    assert(test_clip_drift_sustained_vs_transient_and_leaks() == 0u8)
+}
+
+test "clip_drift regressed future and stale timestamps" {
+    assert(test_clip_drift_regressed_future_and_stale_timestamps() == 0u8)
+}
+
+test "clip_drift fail-closed thresholds and nan" {
+    assert(test_clip_drift_fail_closed_thresholds_and_nan() == 0u8)
+}

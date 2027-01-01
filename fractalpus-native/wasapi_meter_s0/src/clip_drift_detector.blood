@@ -1,0 +1,232 @@
+namespace wasapi_meter_s0
+
+@derive(std.Json)
+pub struct DriftSample {
+    pub pid: u64
+    pub session_id: str
+    pub peak: f64
+    pub muted: bool
+    pub channel: str
+    pub timestamp_ms: i64
+    pub state: str
+}
+
+@derive(std.Json)
+pub struct DriftRequest {
+    pub now_ms: i64
+    pub stale_after_ms: i64
+    pub noise_floor: f64
+    pub clip_threshold: f64
+    pub sustained_clip_min: u64
+    pub target_pids: Vec<u64>
+    pub samples: Vec<DriftSample>
+}
+
+@derive(std.Json)
+pub struct DriftResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub sustained_clip_pids: Vec<u64>
+    pub transient_clip_pids: Vec<u64>
+    pub regressed_timestamp_pids: Vec<u64>
+    pub future_timestamp_pids: Vec<u64>
+    pub stale_drift_pids: Vec<u64>
+    pub leak_pids: Vec<u64>
+    pub invalid_pids: Vec<u64>
+    pub max_drift_ms: i64
+    pub isolation_ok: bool
+    pub error: str
+}
+
+priv fn cd_contains_pid(pids: Vec<u64>, target: u64) -> bool needs {} {
+    let i: u64 = 0
+    while (i < pids.len()) {
+        if (pids[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn cd_push_unique_pid(mut pids: Vec<u64>, pid: u64) needs {} {
+    if (!cd_contains_pid(pids, pid)) {
+        pids.push(pid)
+    }
+}
+
+priv fn cd_find_pid_index(pids: Vec<u64>, target: u64) -> i64 needs {} {
+    let i: u64 = 0
+    while (i < pids.len()) {
+        if (pids[i] == target) {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1i64
+}
+
+priv fn cd_is_valid_peak(peak: f64) -> bool needs {} {
+    if (peak != peak) {
+        return false
+    }
+    peak >= 0.0 && peak <= 1.0
+}
+
+priv fn cd_is_valid_thresholds(req: DriftRequest) -> bool needs {} {
+    if (req.clip_threshold != req.clip_threshold) {
+        return false
+    }
+    if (req.clip_threshold <= 0.0 || req.clip_threshold > 1.0) {
+        return false
+    }
+    if (req.noise_floor != req.noise_floor) {
+        return false
+    }
+    if (req.noise_floor < 0.0 || req.noise_floor > 1.0) {
+        return false
+    }
+    if (req.stale_after_ms < 0i64) {
+        return false
+    }
+    if (req.sustained_clip_min == 0u64) {
+        return false
+    }
+    true
+}
+
+priv fn cd_err_response(msg: str) -> DriftResponse needs {} {
+    DriftResponse {
+        ok: false,
+        backend: "blood_s0",
+        engine: "wasapi_meter_s0",
+        sustained_clip_pids: Vec<u64>.new(),
+        transient_clip_pids: Vec<u64>.new(),
+        regressed_timestamp_pids: Vec<u64>.new(),
+        future_timestamp_pids: Vec<u64>.new(),
+        stale_drift_pids: Vec<u64>.new(),
+        leak_pids: Vec<u64>.new(),
+        invalid_pids: Vec<u64>.new(),
+        max_drift_ms: 0i64,
+        isolation_ok: false,
+        error: msg.clone(),
+    }
+}
+
+pub fn detect_clip_and_drift(req: DriftRequest) -> DriftResponse needs {} {
+    if (!cd_is_valid_thresholds(req)) {
+        return cd_err_response("INVALID_THRESHOLD: clip_threshold in (0,1], noise_floor in [0,1], stale_after_ms >= 0, sustained_clip_min >= 1 required")
+    }
+
+    let sustained_clip_pids = Vec<u64>.new()
+    let transient_clip_pids = Vec<u64>.new()
+    let regressed_timestamp_pids = Vec<u64>.new()
+    let future_timestamp_pids = Vec<u64>.new()
+    let stale_drift_pids = Vec<u64>.new()
+    let leak_pids = Vec<u64>.new()
+    let invalid_pids = Vec<u64>.new()
+
+    let tracked_pids = Vec<u64>.new()
+    let prev_timestamps = Vec<i64>.new()
+    let cur_clip_streaks = Vec<u64>.new()
+    let max_clip_streaks = Vec<u64>.new()
+
+    let max_drift_ms: i64 = 0i64
+
+    let i: u64 = 0
+    while (i < req.samples.len()) {
+        let s = req.samples[i]
+        let idx = cd_find_pid_index(tracked_pids, s.pid)
+        let pid_idx: u64 = 0u64
+
+        if (idx < 0i64) {
+            pid_idx = tracked_pids.len()
+            tracked_pids.push(s.pid)
+            prev_timestamps.push(s.timestamp_ms)
+            cur_clip_streaks.push(0u64)
+            max_clip_streaks.push(0u64)
+        } else {
+            pid_idx = idx.to_u64()
+            if (s.timestamp_ms < prev_timestamps[pid_idx]) {
+                cd_push_unique_pid(mut regressed_timestamp_pids, s.pid)
+            }
+            prev_timestamps[pid_idx] = s.timestamp_ms
+        }
+
+        if (s.timestamp_ms > req.now_ms) {
+            cd_push_unique_pid(mut future_timestamp_pids, s.pid)
+            let skew = s.timestamp_ms - req.now_ms
+            if (skew > max_drift_ms) {
+                max_drift_ms = skew
+            }
+        } else {
+            let age = req.now_ms - s.timestamp_ms
+            if (age > max_drift_ms) {
+                max_drift_ms = age
+            }
+            if (age > req.stale_after_ms) {
+                cd_push_unique_pid(mut stale_drift_pids, s.pid)
+            }
+        }
+
+        let valid_peak = cd_is_valid_peak(s.peak)
+        let is_active = s.state == "active"
+
+        if (!valid_peak) {
+            cd_push_unique_pid(mut invalid_pids, s.pid)
+            cur_clip_streaks[pid_idx] = 0u64
+        } else {
+            if (s.peak >= req.clip_threshold) {
+                let next_streak = cur_clip_streaks[pid_idx] + 1u64
+                cur_clip_streaks[pid_idx] = next_streak
+                if (next_streak > max_clip_streaks[pid_idx]) {
+                    max_clip_streaks[pid_idx] = next_streak
+                }
+            } else {
+                cur_clip_streaks[pid_idx] = 0u64
+            }
+
+            if (is_active && !s.muted && s.peak > req.noise_floor && !cd_contains_pid(req.target_pids, s.pid)) {
+                cd_push_unique_pid(mut leak_pids, s.pid)
+            }
+        }
+
+        i += 1
+    }
+
+    let j: u64 = 0
+    while (j < tracked_pids.len()) {
+        let p = tracked_pids[j]
+        let peak_streak = max_clip_streaks[j]
+        if (peak_streak >= req.sustained_clip_min) {
+            cd_push_unique_pid(mut sustained_clip_pids, p)
+        } else if (peak_streak > 0u64) {
+            cd_push_unique_pid(mut transient_clip_pids, p)
+        }
+        j += 1
+    }
+
+    let isolation_ok = leak_pids.is_empty()
+        && invalid_pids.is_empty()
+        && sustained_clip_pids.is_empty()
+        && regressed_timestamp_pids.is_empty()
+        && future_timestamp_pids.is_empty()
+        && stale_drift_pids.is_empty()
+
+    DriftResponse {
+        ok: true,
+        backend: "blood_s0",
+        engine: "wasapi_meter_s0",
+        sustained_clip_pids: sustained_clip_pids,
+        transient_clip_pids: transient_clip_pids,
+        regressed_timestamp_pids: regressed_timestamp_pids,
+        future_timestamp_pids: future_timestamp_pids,
+        stale_drift_pids: stale_drift_pids,
+        leak_pids: leak_pids,
+        invalid_pids: invalid_pids,
+        max_drift_ms: max_drift_ms,
+        isolation_ok: isolation_ok,
+        error: "",
+    }
+}

@@ -575,6 +575,18 @@ class ProjectContext:
             "hot_modules": list(self.hot_modules),
         }
 
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.to_dict().get(key, default)
+
+    def __getitem__(self, key: str) -> Any:
+        return self.to_dict()[key]
+
+    def __contains__(self, key: object) -> bool:
+        return key in self.to_dict()
+
+    def keys(self) -> Any:
+        return self.to_dict().keys()
+
 
 def inspect_project_context(repo_root: Path) -> ProjectContext:
     """Safely inspect live repository context without exposing secrets."""

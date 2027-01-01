@@ -254,9 +254,11 @@ class PreMergeGateSpec:
     target_globs: tuple[str, ...]
     check_kind: str
     check_config: dict[str, Any] = field(default_factory=dict)
+    source_scar_ids: tuple[str, ...] = ()
+    gear_spec: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "gate_id": self.gate_id,
             "family": self.family,
             "reason": self.reason,
@@ -272,6 +274,11 @@ class PreMergeGateSpec:
             "check_kind": self.check_kind,
             "check_config": dict(self.check_config),
         }
+        if self.source_scar_ids:
+            payload["source_scar_ids"] = list(self.source_scar_ids)
+        if self.gear_spec:
+            payload["gear_spec"] = dict(self.gear_spec)
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PreMergeGateSpec:
@@ -312,6 +319,8 @@ class PreMergeGateSpec:
             target_globs=tuple(str(g) for g in data.get("target_globs", ())),
             check_kind=str(data.get("check_kind", "pattern_forbidden")),
             check_config=dict(raw_cfg or {}),
+            source_scar_ids=tuple(str(s) for s in data.get("source_scar_ids", ()) if str(s).strip()),
+            gear_spec=dict(data["gear_spec"]) if isinstance(data.get("gear_spec"), Mapping) else {},
         )
 
 
@@ -770,6 +779,43 @@ def _digest_with_receipt(value: Any) -> tuple[str, dict[str, Any]]:
     }
 
 
+DEFAULT_S1_JEV_MODEL = "jev-1.16.0"
+DEFAULT_S2_SYNTHESIS_MODEL = "deepseek-v4.1-flash-1214:floor"
+DEFAULT_MAX_GATE_RUNTIME_MS = 2000
+
+
+def build_three_gear_spec(
+    *,
+    check_kind: str,
+    confidence_threshold: float = 0.75,
+    max_runtime_ms: int = DEFAULT_MAX_GATE_RUNTIME_MS,
+) -> dict[str, Any]:
+    """Build the 3-gear SmartScript gate contract (S0 invariant, S1 Jev, S2 DeepSeek)."""
+    return {
+        "schema_version": "smartscript.3gear.v1",
+        "s0": {
+            "gear": "S0",
+            "engine": "blood_s0_or_python_stdlib",
+            "check_kind": str(check_kind),
+            "max_runtime_ms": int(max_runtime_ms),
+            "offline_deterministic": True,
+        },
+        "s1": {
+            "gear": "S1",
+            "model": DEFAULT_S1_JEV_MODEL,
+            "mode": "calibrated_gating",
+            "confidence_threshold": float(confidence_threshold),
+            "offline_fallback": "defer_to_s0_receipt",
+        },
+        "s2": {
+            "gear": "S2",
+            "model": DEFAULT_S2_SYNTHESIS_MODEL,
+            "mode": "ephemeral_synthesis_harness",
+            "offline_fallback": "skip_synthesis",
+        },
+    }
+
+
 def synthesize_pre_merge_gates(
     sources: Sequence[Path | str],
     *,
@@ -780,6 +826,7 @@ def synthesize_pre_merge_gates(
     now_utc: str | None = None,
     existing_gates: Sequence[PreMergeGateSpec] = (),
     prune: bool = False,
+    dry_run: bool = False,
     ops_dir: Path | str | None = None,
     provenance: str = "live_execution",
 ) -> dict[str, Any]:
@@ -849,6 +896,7 @@ def synthesize_pre_merge_gates(
                 target_globs=cluster.target_globs,
                 check_kind=cluster.check_kind,
                 check_config={"pattern": cluster.family} if cluster.check_kind == "pattern_forbidden" else {},
+                gear_spec=build_three_gear_spec(check_kind=cluster.check_kind),
             )
         )
 
@@ -897,29 +945,142 @@ def synthesize_pre_merge_gates(
         "min_occurrences": int(min_occurrences),
         "cluster_count": len(clusters),
         "synthesized_count": len(synthesized),
+        "dry_run": bool(dry_run),
         "gates": [g.to_dict() for g in final_gates],
         "s0_receipts": s0_receipts,
     }
     if prune_report is not None:
         payload["prune_report"] = prune_report.to_dict()
 
-    _emit_gate_telemetry(
-        event="synthesize_pre_merge_gates",
-        consumer_id="fractalpus.rsi.pre_merge_gate_runner",
-        activation_mechanism=f"{_ORGAN_ID}:synthesize_pre_merge_gates",
-        before=f"gates={len(existing_gates)}",
-        after=f"gates={len(final_gates)}",
-        receipt_id=f"synth:{digest_hex[:12]}",
-        effective=bool(synthesized or prune_report),
-        ops_dir=ops_dir,
-        provenance=provenance,
-        detail={
-            "cluster_count": len(clusters),
-            "synthesized_count": len(synthesized),
-            "s0_receipts": s0_receipts,
-        },
-    )
+    if not dry_run:
+        _emit_gate_telemetry(
+            event="synthesize_pre_merge_gates",
+            consumer_id="fractalpus.rsi.pre_merge_gate_runner",
+            activation_mechanism=f"{_ORGAN_ID}:synthesize_pre_merge_gates",
+            before=f"gates={len(existing_gates)}",
+            after=f"gates={len(final_gates)}",
+            receipt_id=f"synth:{digest_hex[:12]}",
+            effective=bool(synthesized or prune_report),
+            ops_dir=ops_dir,
+            provenance=provenance,
+            detail={
+                "cluster_count": len(clusters),
+                "synthesized_count": len(synthesized),
+                "s0_receipts": s0_receipts,
+            },
+        )
     return payload
+
+
+def compile_scar_to_gate_specs(
+    scars: Sequence[Any],
+    *,
+    min_recurrence: int = 2,
+    expiry_days: int = DEFAULT_EXPIRY_DAYS,
+    expiry_waves: int = DEFAULT_EXPIRES_AFTER_WAVES,
+    current_wave: int = 0,
+    now_utc: str | None = None,
+) -> list[PreMergeGateSpec]:
+    """Compile recurring causal scars into idempotent 3-gear ``PreMergeGateSpec`` items.
+
+    Accepts ``CausalNode``-like objects or mappings with ``node_id``/``scar_id``,
+    ``claim``, ``file_scope``/``target_globs``, and ``recurrence_count``/``hit_count``.
+    """
+    if isinstance(min_recurrence, bool) or not isinstance(min_recurrence, int) or min_recurrence < 1:
+        raise ValueError(f"min_recurrence must be >= 1, got {min_recurrence!r}")
+    now_dt = _parse_iso_utc(now_utc) or datetime.now(timezone.utc)
+    created_iso = _format_iso_utc(now_dt)
+    expires_iso = _format_iso_utc(now_dt + timedelta(days=int(expiry_days)))
+
+    by_key: dict[tuple[str, str, tuple[str, ...]], dict[str, Any]] = {}
+    for raw in scars:
+        if isinstance(raw, Mapping):
+            scar_id = str(raw.get("node_id") or raw.get("scar_id") or raw.get("id") or "").strip()
+            claim = str(raw.get("claim") or raw.get("symptom") or raw.get("title") or "").strip()
+            raw_scope = raw.get("file_scope") or raw.get("target_globs") or raw.get("globs") or ()
+            rec_raw = raw.get("recurrence_count")
+            if rec_raw is None:
+                rec_raw = raw.get("hit_count", 1)
+            meta = raw.get("metadata") if isinstance(raw.get("metadata"), Mapping) else {}
+        else:
+            scar_id = str(getattr(raw, "node_id", "") or "").strip()
+            claim = str(getattr(raw, "claim", "") or "").strip()
+            raw_scope = getattr(raw, "file_scope", ()) or ()
+            rec_raw = getattr(raw, "recurrence_count", 1)
+            meta_attr = getattr(raw, "metadata", {})
+            meta = meta_attr if isinstance(meta_attr, Mapping) else {}
+
+        if not claim:
+            continue
+        recurrence = int(rec_raw) if isinstance(rec_raw, int) and not isinstance(rec_raw, bool) else 1
+        if recurrence < min_recurrence:
+            continue
+
+        clean_claim = sanitize_public_text(claim)
+        mast_tag = _normalize_mast_tag(meta.get("mast_tag") or "ci_failure")
+        family, check_kind, signature = classify_failure_family(clean_claim, mast_tag)
+        globs = _extract_target_globs(
+            clean_claim,
+            [str(g) for g in raw_scope] if isinstance(raw_scope, (list, tuple)) else None,
+        )
+        key = (family, signature, globs)
+        bucket = by_key.get(key)
+        if bucket is None:
+            by_key[key] = {
+                "family": family,
+                "check_kind": check_kind,
+                "signature": signature,
+                "globs": globs,
+                "count": recurrence,
+                "scar_ids": {scar_id} if scar_id else set(),
+                "mast_tags": {mast_tag},
+                "sample": clean_claim,
+            }
+        else:
+            bucket["count"] += recurrence
+            if scar_id:
+                bucket["scar_ids"].add(scar_id)
+            bucket["mast_tags"].add(mast_tag)
+
+    specs: list[PreMergeGateSpec] = []
+    for key in sorted(by_key):
+        entry = by_key[key]
+        gate_hash = sha256_canonical_json({
+            "family": entry["family"],
+            "signature": entry["signature"],
+            "check_kind": entry["check_kind"],
+            "target_globs": list(entry["globs"]),
+        })[:12]
+        gate_id = f"gate-{entry['family']}-{gate_hash}"
+        scar_ids = tuple(sorted(entry["scar_ids"]))
+        mast_tags = tuple(sorted(entry["mast_tags"]))
+        check_config: dict[str, Any] = {}
+        if entry["check_kind"] == "pattern_forbidden":
+            check_config = {"pattern": entry["family"]}
+        specs.append(
+            PreMergeGateSpec(
+                gate_id=gate_id,
+                family=entry["family"],
+                reason=(
+                    f"Compiled from {len(scar_ids) or 1} recurring scar(s) "
+                    f"(recurrence={entry['count']}, family='{entry['family']}')."
+                ),
+                created_at_utc=created_iso,
+                expires_at_utc=expires_iso,
+                expires_after_waves=int(expiry_waves),
+                created_wave=int(current_wave),
+                status="active",
+                superseded_by=None,
+                evidence_count=int(entry["count"]),
+                mast_tags=mast_tags,
+                target_globs=entry["globs"],
+                check_kind=entry["check_kind"],
+                check_config=check_config,
+                source_scar_ids=scar_ids,
+                gear_spec=build_three_gear_spec(check_kind=entry["check_kind"]),
+            )
+        )
+    return specs
 
 
 def load_gate_specs(path: Path | str) -> list[PreMergeGateSpec]:

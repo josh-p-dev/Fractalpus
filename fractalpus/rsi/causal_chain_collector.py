@@ -36,10 +36,39 @@ __all__ = [
     "SCARS_TRIAGED_REL_PATH",
     "SCAR_COMPILATION_RECEIPTS_REL_PATH",
     "collect_real_scar_causal_chains",
+    "link_root_cause_context",
     "load_previously_consumed_evidence_ids",
     "mark_evidence_ids_consumed",
     "record_real_causal_chain_receipt",
 ]
+
+
+def link_root_cause_context(
+    record: Mapping[str, Any],
+    *,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return a sanitized copy of ``record`` enriched with root-cause context.
+
+    Links repo label (basename only, never machine-local absolute paths),
+    missing Blood effect detection, and a normalized failure signature without
+    fabricating any missing causal-chain rungs.
+    """
+    enriched: dict[str, Any] = dict(record)
+    if repo_root is not None:
+        repo_name = Path(repo_root).name.strip()
+        if repo_name:
+            enriched.setdefault("repo_label", repo_name)
+    root_cause = _non_empty_str(enriched.get("normalized_root_cause")) or ""
+    if root_cause:
+        norm_rc = " ".join(root_cause.lower().split())
+        enriched["failure_signature"] = norm_rc[:120]
+        enriched["missing_blood_effect"] = (
+            "blood" in norm_rc and ("effect" in norm_rc or "missing" in norm_rc or "wiring" in norm_rc)
+        )
+    else:
+        enriched["missing_blood_effect"] = False
+    return enriched
 
 
 def _utc_now() -> datetime:

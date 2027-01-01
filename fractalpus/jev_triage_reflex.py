@@ -29,7 +29,7 @@ from typing import Any
 
 SCHEMA_VERSION = "1.0"
 DEFAULT_MODEL = "jev-1.16.0"
-MAX_STATE_PAYLOAD_BYTES = 1500
+MAX_STATE_PAYLOAD_BYTES = 8192
 DEFAULT_TRACES_PATH = Path(".ops") / "cognitive_traces.jsonl"
 DEFAULT_RECEIPTS_PATH = Path(".ops") / "jev_receipts.jsonl"
 ISSUE_CLOSE_RE = re.compile(

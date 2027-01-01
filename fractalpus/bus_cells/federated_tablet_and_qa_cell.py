@@ -59,7 +59,7 @@ except Exception as _exc:
     scan_tablet_hygiene = None  # type: ignore[assignment]
 
 _AUDIO_EXTS = frozenset({".wav", ".mp3"})
-_DEFAULT_TABLETS_MAX_CHARS = 1000
+_DEFAULT_TABLETS_MAX_CHARS = 8000
 _STATUS_RANK: dict[str, int] = {"PASS": 1, "ESCALATE": 2, "HOLD": 3, "FAIL": 4}
 _DECISION_RANK: dict[str, int] = {"act": 1, "escalate": 2, "hold": 3}
 

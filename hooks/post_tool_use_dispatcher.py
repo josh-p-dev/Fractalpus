@@ -167,7 +167,7 @@ _JIT_DISTILLER_TOOLS: frozenset[str] = frozenset({
     "terminal",
 })
 _OPT_OUT_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
-_SPOOL_FAST_THRESHOLD_BYTES: int = 4096
+_SPOOL_FAST_THRESHOLD_BYTES: int = 32_768
 _COMPOSITION_FAST_RE = re.compile(
     r"(?:&&|\|\||;|\|)|"
     r"(?i:\b(?:git\s+(?:push|pull|merge|rebase|worktree|tag|cherry-pick)|"
@@ -268,8 +268,8 @@ def _load_hook_accelerators() -> Any | None:
         return None
 
 
-_SPOOL_MAX_READ_BYTES = 65536
-_SPOOL_HALF_READ_BYTES = 32768
+_SPOOL_MAX_READ_BYTES = 524_288
+_SPOOL_HALF_READ_BYTES = 262_144
 _SPOOL_URI_RE = re.compile(
     r"(?:file://[^\s\"'<>|`)\]]*\.system_generated[^\s\"'<>|`)\]]*|"
     r"[A-Za-z]:[/\\][^\s\"'<>|`)\]]*\.system_generated[^\s\"'<>|`)\]]*|"
@@ -324,7 +324,7 @@ def _read_bounded_spool_file(path: Path, threshold_bytes: int) -> str:
         return ""
 
 
-def _extract_oversized_tool_text(payload: dict[str, Any], threshold_bytes: int = 4096) -> str:
+def _extract_oversized_tool_text(payload: dict[str, Any], threshold_bytes: int = _SPOOL_FAST_THRESHOLD_BYTES) -> str:
     """Fast-path extraction of raw tool output text (inline or ``.system_generated`` spool)."""
     candidate_texts: list[str] = []
     for key in ("output_file", "spool_path", "outputFile", "spoolPath"):

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.70] - 2027-01-01
+
+**Wheel Parity Crucible, Canon Law 1 Latency Crucible, PQC Zero-Tolerance Verifier & Wave-16/17/18 Release** (**27/27 consecutive published green micro-releases!**) shipping **17 merged commits** since `v5.21.69`, completing **7 full Epics**: **`FO #8981` (3/3)**, **`FP #8993` (3/3)**, **`FQ #9000` (3/3)**, **`FR #9008` (3/3)**, **`FS #9007` (3/3)**, **`FU #9026` (3/3)**, and **`FV #9036` (3/3)**, plus **`FT-3 #9047`**!
+
+### Added & Refactored — Crucibles & PQC (`FV`), Autopilot (`FR`), Board/Memory/Strangler-Fig (`FO`, `FS`, `FU`), Bus/Supervisor (`FP`) & Depot (`FQ`, `FT-3`)
+- **`FV` Wheel Parity Crucible, Canon Law 1 Latency Crucible & PQC Zero-Tolerance Verifier (`#9038` `#9048`, `#9040` `#9050`, `#9042` `#9060`):** Wheel subpackage `__init__.py` parity crucible, 3-OS Canon Law 1 latency & read-only a11y crucible, and live PQC-first key-rotation & zero-tolerance verifier (**Epic `FV #9036` 3/3**).
+- **`FR` DR SHA-384 Snapshot Verifier, RSS-Leak Watchdog & Ring Convergence Reporter (`#9012` `#9033`, `#9014` `#9029`, `#9016` `#9044`):** DR SHA-384 snapshot & point-in-time restore verifier, cross-OS adaptive daemon RSS-leak watchdog, and ring convergence reporter (**Epic `FR #9008` 3/3**).
+- **`FS` Cross-Repo Collision Detector, Compression Fidelity Scorer & Strangler-Fig (`#9010` `#9032`, `#9013` `#9034`, `#9015` `#9035`):** Cross-repo duplicate-issue & scope-collision detector, compression fidelity scorer, and smartscripts CLI / speciation pure-helper extraction (**Epic `FS #9007` 3/3**).
+- **`FU` 5-Harness Capability Auditor, ROI Attribution & Strangler-Fig (`#9030` `#9045`, `#9031` `#9046`, `#9028` `#9049`):** 5-harness capability & hook-parity auditor, fail-closed ROI attribution ledger verifier, and `reflex_harvester` / `prompt_retirement_auditor` pure-helper extraction (**Epic `FU #9026` 3/3**).
+- **`FO-3`, `FP-1/3`, `FQ-3` & `FT-3` (`#9027`, `#9017`, `#9019`, `#9021`, `#9047`):** `proof_verifier` / `ci_local` strangler-fig extraction (**`FO #8981` 3/3**), directory lease consensus verifier & cross-OS exact-PID zombie reaper verifier (**`FP #8993` 3/3**), PQC-gated shadow-verify pack promotion orchestrator (**`FQ #9000` 3/3**), and cross-OS sandbox determinism / SHA-384 replay verifier.
+
 ## [5.21.69] - 2027-01-01
 
 **Pure-Blood `merkle_proof_s0`, 500-Worktree Shard Manager, 10K-Ticket Chaos Crucible & Wave-15 Release** (**26/26 consecutive published green micro-releases!**) shipping **17 merged commits** since `v5.21.68`, completing **`FL #8965` (Pure-Blood `merkle_proof_s0`)**, **`FK #8958` (3/3)**, **`FM` (3/3)**, **`FN #8980` (3/3)**, **`FD #8913` (`FD-3`)**, **`ET-1`**, **`FO-1/2`**, and **`FQ-1/2`**!

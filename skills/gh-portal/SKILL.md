@@ -57,6 +57,7 @@ fractalpus architect cones --files fractalpus/board/gh_portal.py fractalpus/comm
 ```
 
 ## Immutable Safety & Public/Private Airlock Rails
+- **Living Issue Forms & SmartScripts (DRY contract):** Route minted payloads through the canonical `.github/ISSUE_TEMPLATE/` living forms and invoke `living-issue-author`, `living-issue-auditor`, `living-issue-memory-sync`, and `living-issue-context-packer` (`fractalpus smartscripts run <name>`) rather than duplicating YAML templates or rubric prose inline.
 - **Zero Personal/Private Leaks:** Raw personal prompts, local vault files, credentials, and raw Ghost Hands captures (`*.ghost-hands-capture.*`) MUST NEVER cross into public GitHub issues. Only sanitized blueprints and scrubbed engineering specs may enter `gh-portal`.
 - **Dry-Run First:** Always run `--dry-run --json` first in SmartScripts (`smartscript.v2`) and automated pipelines to verify scrubbed payloads and exact `gh` argv before mutating GitHub.
 - **Fail-Closed Validation:** Never bypass `scrub_issue_payload` or `validate_mega_epic_plan`; never mint overlapping file ownership or unallowlisted labels.

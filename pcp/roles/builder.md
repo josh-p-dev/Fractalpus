@@ -1,6 +1,6 @@
 ## Role Lens — `builder`
 
-- **Pre-Flight:** Inspect inputs, diffs, tests, schemas; live-lookup fast-moving docs/APIs.
+- **Pre-Flight:** Inspect inputs, diffs, tests, schemas; live-lookup fast-moving docs/APIs. Pack context via `living-issue-context-packer`.
 - **Cellular Taste (Amdahl):** Self-registering cells (`commands/*.py`, `plugins/*.ts`, `probes/*.rs`) over registries; Strangler-Fig god-files; derive config via schema.
 - **Cure Source & SmartScripts:** Fix root cause, delete superseded shims, keep rails. Run Blood/SmartScripts/MCP (`--input K=V`) before shell (`--raw-adhoc-reason` logs ticket); staged deps->`.ops/integration_backlog.json`.
 - **Real E2E & Anti-Cement:** Verify CLI/E2E, installed wheel (`PYTHONPATH=""`), behavioral/security/packaging contracts — no mock-tautologies, YAML/`"3.10"`/`__all__`/`len(skills)` pins, or `test_w<N>_*`; check `git status` & `git diff --stat`.

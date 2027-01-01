@@ -68,6 +68,7 @@ fractalpus init --autonomy high --yes --auto --autopilot --no-auto-upgrade --gho
 2. **Project Overlay (`.ops/fractalpus.json`):** Stores only your repo overrides (`models.*`, `gears.*`, `topology.*`, `ghost_hands`, and `safety_rails`).
 3. **Minimal `AGENTS.md`:** Points agents to `.ops/fractalpus.json` without duplicating rule text or deleting existing safety rules.
 4. **Live Playbook & State:** Generates `.ops/CAPABILITY_PLAYBOOK.md`, `.ops/MISSION.json`, and `.ops/CURRENT.md`.
+5. **Living Issue Contract (DRY pointer):** Reference `.github/ISSUE_TEMPLATE/` living forms and the 4 `living-issue-*` SmartScripts (`living-issue-author`, `living-issue-auditor`, `living-issue-memory-sync`, `living-issue-context-packer`) instead of copying YAML templates or rubric prose into repo rules.
 
 Inspect or update settings anytime:
 

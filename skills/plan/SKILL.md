@@ -75,6 +75,7 @@ Classify every item as `REALIZED_LIVE`, `HOLLOWED_OUT`, `DROPPED`, or `REPEATED_
    - **Read-Only Dependencies:** Upstream interfaces or prerequisites.
    - **Invariants:** Non-negotiable behavioral, security, or compatibility rules.
    - **Verification Contract:** Exact commands and assertions proving completion.
+   - **Living Issue Contract (DRY pointer):** Author and audit Epics/Sub-Issues against `.github/ISSUE_TEMPLATE/` living forms via `fractalpus smartscripts run <name>` (`living-issue-author`, `living-issue-auditor`, `living-issue-memory-sync`, `living-issue-context-packer`); do not duplicate YAML templates or rubric prose here.
 
 ```bash
 fractalpus architect cones . --json

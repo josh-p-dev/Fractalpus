@@ -5,8 +5,15 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
+
+from fractalpus.world_fabric.adaptive_decay_calibrator import (
+    AdaptiveDecayCalibrator,
+    DecayCalibrationReceipt,
+    compute_calibrated_half_life,
+    compute_calibrated_pixel_decay_rate,
+)
 
 try:
     from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
@@ -333,6 +340,38 @@ class FreshnessPolicy:
         key = str(source or "").strip().lower()
         return self.source_weights.get(key, self.default_source_weight)
 
+    def calibrated_for_churn(
+        self,
+        dirty_tile_churn_rate: float = 0.0,
+        *,
+        sensitivity: float = 1.0,
+        calibrator: AdaptiveDecayCalibrator | None = None,
+    ) -> FreshnessPolicy:
+        """Return a copy of this policy with half-life and pixel decay calibrated to churn."""
+        if calibrator is not None:
+            receipt = calibrator.current_receipt()
+            calibrated_half_life = receipt.calibrated_half_life_seconds
+            churn_for_pixel = receipt.ema_churn_rate
+            sens_for_pixel = receipt.sensitivity
+        else:
+            calibrated_half_life = compute_calibrated_half_life(
+                self.half_life_seconds,
+                dirty_tile_churn_rate,
+                sensitivity=sensitivity,
+            )
+            churn_for_pixel = dirty_tile_churn_rate
+            sens_for_pixel = sensitivity
+        calibrated_pixel = compute_calibrated_pixel_decay_rate(
+            self.pixel_decay_rate,
+            churn_for_pixel,
+            sensitivity=sens_for_pixel,
+        )
+        return replace(
+            self,
+            half_life_seconds=calibrated_half_life,
+            pixel_decay_rate=calibrated_pixel,
+        )
+
     def evaluate(
         self,
         entry: CachedGroundingEntry,
@@ -592,8 +631,14 @@ def evaluate_entry_freshness_native(
 class FreshnessBoundedGroundingCache:
     """Thread-safe cache for reusing freshness-bounded grounding decisions."""
 
-    def __init__(self, policy: FreshnessPolicy | None = None) -> None:
+    def __init__(
+        self,
+        policy: FreshnessPolicy | None = None,
+        *,
+        churn_calibrator: AdaptiveDecayCalibrator | None = None,
+    ) -> None:
         self._policy = policy if policy is not None else FreshnessPolicy()
+        self._churn_calibrator = churn_calibrator
         self._lock = threading.RLock()
         self._entries: dict[
             str, tuple[CachedGroundingEntry, FreshnessSignals | None]
@@ -615,6 +660,29 @@ class FreshnessBoundedGroundingCache:
             self._entries[entry.entry_id] = (entry, signals)
             self._memo.pop(entry.entry_id, None)
 
+    def _active_policy_unlocked(self) -> FreshnessPolicy:
+        if self._churn_calibrator is None:
+            return self._policy
+        return self._policy.calibrated_for_churn(calibrator=self._churn_calibrator)
+
+    def record_churn(
+        self,
+        dirty_tile_churn_rate: float,
+        *,
+        observed_at: float | None = None,
+    ) -> DecayCalibrationReceipt:
+        """Record a dirty-tile churn observation on the attached calibrator."""
+        with self._lock:
+            if self._churn_calibrator is None:
+                self._churn_calibrator = AdaptiveDecayCalibrator(
+                    baseline_half_life_seconds=self._policy.half_life_seconds,
+                    baseline_pixel_decay_rate=self._policy.pixel_decay_rate,
+                )
+            return self._churn_calibrator.observe(
+                dirty_tile_churn_rate,
+                observed_at=observed_at,
+            )
+
     def get_or_evaluate(
         self,
         entry_id: str,
@@ -634,6 +702,7 @@ class FreshnessBoundedGroundingCache:
                 if signals is not None
                 else (stored_signals if stored_signals is not None else FreshnessSignals())
             )
+            active_policy = self._active_policy_unlocked()
             memo_key = (
                 entry.cached_at,
                 entry.base_confidence,
@@ -643,12 +712,14 @@ class FreshnessBoundedGroundingCache:
                 sig.input_mutations,
                 sig.elapsed_seconds,
                 now_ts,
+                active_policy.half_life_seconds,
+                active_policy.pixel_decay_rate,
             )
             cached = self._memo.get(entry_id)
             if cached is not None and cached[0] == memo_key:
                 self._hits += 1
                 return cached[1]
-            decision = self._policy.evaluate(entry, sig, now_ts=now_ts)
+            decision = active_policy.evaluate(entry, sig, now_ts=now_ts)
             self._recomputations += 1
             if decision.decision == DECISION_EVICT_STALE:
                 self._evictions += 1
@@ -683,7 +754,8 @@ class FreshnessBoundedGroundingCache:
                     if signals is not None
                     else (stored_signals if stored_signals is not None else FreshnessSignals())
                 )
-                decision = self._policy.evaluate(entry, sig, now_ts=now_ts)
+                active_policy = self._active_policy_unlocked()
+                decision = active_policy.evaluate(entry, sig, now_ts=now_ts)
                 if decision.decision == DECISION_EVICT_STALE:
                     self._entries.pop(entry_id, None)
                     self._memo.pop(entry_id, None)

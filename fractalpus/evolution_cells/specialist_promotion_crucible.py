@@ -15,11 +15,16 @@ import json
 import pathlib
 import random
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.evolution_cells.persona_drift_guard import (
+    PersonaDriftReport,
+    PersonaScorecard,
+    evaluate_persona_drift,
+)
 from fractalpus.fs_atomic import atomic_write_json
 
 SCHEMA_VERSION = "promotion_receipt.v1"
@@ -112,6 +117,7 @@ class PromotionDecision:
     num_draws: int
     reason: str
     receipt_path: str | None = None
+    persona_drift_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -219,6 +225,11 @@ def evaluate_promotion_candidate(
     prior_beta: float = 1.0,
     receipt_path: pathlib.Path | str | None = None,
     now_utc: datetime | None = None,
+    baseline_scorecards: Sequence[PersonaScorecard | Mapping[str, Any]] | None = None,
+    candidate_scorecards: Sequence[PersonaScorecard | Mapping[str, Any]] | None = None,
+    max_repo_regression: float = 0.0,
+    max_cross_repo_variance: float = 0.05,
+    required_invariants: Iterable[str] | None = None,
 ) -> PromotionDecision:
     """Evaluate a specialist role via Thompson-bandit posteriors and transition state.
 
@@ -301,6 +312,28 @@ def evaluate_promotion_candidate(
                     action = ACTION_HOLD
                     reason = "insufficient_posterior_uplift"
 
+    drift_report_dict: dict[str, Any] | None = None
+    if baseline_scorecards is not None or candidate_scorecards is not None:
+        drift_report: PersonaDriftReport = evaluate_persona_drift(
+            baseline_scorecards or (),
+            candidate_scorecards or (),
+            role_id=safe_role,
+            max_repo_regression=max_repo_regression,
+            max_cross_repo_variance=max_cross_repo_variance,
+            required_invariants=required_invariants,
+            now_utc=now_utc,
+        )
+        drift_report_dict = drift_report.to_dict()
+        if not drift_report.approved:
+            if action == ACTION_PROMOTE:
+                next_state = normalized_state
+                action = ACTION_HOLD
+                reason = "persona_drift_blocked"
+            elif action == ACTION_RETAIN:
+                next_state = STATE_QUARANTINED
+                action = ACTION_QUARANTINE
+                reason = "persona_drift_blocked"
+
     decision_path_str: str | None = None
     decision = PromotionDecision(
         schema_version=SCHEMA_VERSION,
@@ -316,6 +349,7 @@ def evaluate_promotion_candidate(
         num_draws=int(num_draws),
         reason=reason,
         receipt_path=None,
+        persona_drift_report=drift_report_dict,
     )
     if receipt_path is not None:
         target = pathlib.Path(receipt_path)

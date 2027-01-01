@@ -7,9 +7,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-from setuptools import find_packages
+import pytest
 
-from scripts.check_wheel_packaging import check_wheel_packaging
+from scripts.check_wheel_packaging import (
+    DEFAULT_EXCLUDE,
+    DEFAULT_INCLUDE,
+    _stdlib_find_packages,
+    check_wheel_packaging,
+    find_packages,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check_wheel_packaging.py"
@@ -102,3 +108,61 @@ def test_nested_orphan_parent_caught(tmp_path: Path) -> None:
     report = check_wheel_packaging(tmp_path)
     assert report["ok"] is False
     assert "fractalpus.orphan_parent.child" in report["missing_packages"]
+
+
+def test_stdlib_find_packages_fallback_discovers_subpackages_and_skips_orphan(
+    tmp_path: Path,
+) -> None:
+    found_repo = set(
+        _stdlib_find_packages(
+            where=str(REPO_ROOT),
+            include=list(DEFAULT_INCLUDE),
+            exclude=list(DEFAULT_EXCLUDE),
+        )
+    )
+    missing = [pkg for pkg in PREVIOUSLY_DROPPED_SUBPACKAGES if pkg not in found_repo]
+    assert missing == [], f"Expected subpackages missing from stdlib fallback: {missing}"
+
+    (tmp_path / "fractalpus").mkdir()
+    (tmp_path / "fractalpus" / "__init__.py").write_text('"""Root."""\n', encoding="utf-8")
+
+    good_pkg = tmp_path / "fractalpus" / "good_pkg"
+    good_pkg.mkdir()
+    (good_pkg / "__init__.py").write_text('"""Good."""\n', encoding="utf-8")
+    (good_pkg / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    orphan_pkg = tmp_path / "fractalpus" / "orphan_pkg"
+    orphan_pkg.mkdir()
+    (orphan_pkg / "mod.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    nested_child = tmp_path / "fractalpus" / "orphan_parent" / "child"
+    nested_child.mkdir(parents=True)
+    (nested_child / "__init__.py").write_text('"""Child."""\n', encoding="utf-8")
+
+    found_tmp = set(
+        _stdlib_find_packages(
+            where=str(tmp_path),
+            include=list(DEFAULT_INCLUDE),
+            exclude=list(DEFAULT_EXCLUDE),
+        )
+    )
+    assert found_tmp == {"fractalpus", "fractalpus.good_pkg"}
+
+
+def test_setuptools_matches_stdlib_fallback() -> None:
+    setuptools = pytest.importorskip("setuptools")
+    from_setuptools = set(
+        setuptools.find_packages(
+            where=str(REPO_ROOT),
+            include=list(DEFAULT_INCLUDE),
+            exclude=list(DEFAULT_EXCLUDE),
+        )
+    )
+    from_stdlib = set(
+        _stdlib_find_packages(
+            where=str(REPO_ROOT),
+            include=list(DEFAULT_INCLUDE),
+            exclude=list(DEFAULT_EXCLUDE),
+        )
+    )
+    assert from_stdlib == from_setuptools

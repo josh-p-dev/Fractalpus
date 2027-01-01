@@ -3,12 +3,52 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from setuptools import find_packages
+
+def _stdlib_find_packages(
+    where: str = ".",
+    exclude: Sequence[str] = (),
+    include: Sequence[str] = ("*",),
+) -> list[str]:
+    """Pure-stdlib fallback mirroring setuptools.find_packages().
+
+    Recursively discovers directories under ``where`` containing ``__init__.py``,
+    descending only into directories that are themselves packages, and filters
+    dotted package names by ``include`` / ``exclude`` glob patterns.
+    """
+    root = Path(where).resolve()
+    if not root.is_dir():
+        return []
+
+    found: list[str] = []
+
+    def _walk(directory: Path, prefix: str) -> None:
+        for entry in sorted(directory.iterdir()):
+            if not entry.is_dir() or entry.name == "__pycache__":
+                continue
+            if not (entry / "__init__.py").is_file():
+                continue
+            dotted = f"{prefix}.{entry.name}" if prefix else entry.name
+            included = any(fnmatch.fnmatchcase(dotted, pat) for pat in include)
+            excluded = any(fnmatch.fnmatchcase(dotted, pat) for pat in exclude)
+            if included and not excluded:
+                found.append(dotted)
+            _walk(entry, dotted)
+
+    _walk(root, "")
+    return found
+
+
+try:
+    from setuptools import find_packages
+except ImportError:
+    find_packages = _stdlib_find_packages  # type: ignore[assignment]
 
 DEFAULT_EXCLUDE = ("benchmarks*", "tests*")
 DEFAULT_INCLUDE = ("fractalpus*",)

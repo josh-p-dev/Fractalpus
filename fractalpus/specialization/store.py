@@ -7,14 +7,26 @@ inside mutating telemetry methods to keep the DAG strictly acyclic.
 
 from __future__ import annotations
 
+import json
+import os
+import tempfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
+
+from fractalpus.vitals.bom_and_jsonl_compactor import (
+    UTF8_BOM,
+    _compact_json_object,
+    _serialized_len,
+)
 
 from ._helpers import _clamp, _utc_now_iso
 from ._storage import (
+    _get_path_lock,
     _locked_append_jsonl,
     _locked_read_jsonl,
     _locked_rewrite_jsonl,
+    _storage_file_lock,
     _strict_locked_read_jsonl,
 )
 from .bandit import ContextualSpecializationBandit
@@ -36,12 +48,151 @@ from .worktree_store import (
     resolve_shared_specialization_dir,
 )
 
-
 __all__ = [
-    "_recompute_scorecard",
-    "validate_attributed_role_outcome",
     "SpecializationStore",
+    "_recompute_scorecard",
+    "compact_squads_jsonl",
+    "validate_attributed_role_outcome",
 ]
+
+
+_SQUADS_MAX_ROW_BYTES: int = 4096
+
+
+def _atomic_replace_bytes(target: Path, data: bytes) -> None:
+    """Atomically replace ``target`` with ``data`` via a temp file in the same directory."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_squads_", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _clamp_squad_row(
+    row: Mapping[str, Any],
+    max_row_bytes: int = _SQUADS_MAX_ROW_BYTES,
+) -> dict[str, Any]:
+    """Ensure a squad row fits within ``max_row_bytes`` UTF-8 bytes when compactly serialized."""
+    raw = dict(row)
+    if _serialized_len(raw) <= max_row_bytes:
+        return raw
+    return _compact_json_object(raw, max_row_bytes)
+
+
+def compact_squads_jsonl(
+    path: str | Path,
+    *,
+    max_row_bytes: int = _SQUADS_MAX_ROW_BYTES,
+) -> dict[str, Any]:
+    """Idempotently strip UTF-8 BOM and compact oversized rows in a squads JSONL file."""
+    target = Path(path)
+    if not target.is_file():
+        return {
+            "ok": True,
+            "path": str(target),
+            "rows_total": 0,
+            "rows_compacted": 0,
+            "max_row_bytes_before": 0,
+            "max_row_bytes_after": 0,
+            "bytes_before": 0,
+            "bytes_after": 0,
+            "invalid_lines": 0,
+        }
+
+    lock_cm = (
+        _storage_file_lock(target)
+        if _storage_file_lock is not None
+        else _get_path_lock(target)
+    )
+    with lock_cm:
+        if not target.is_file():
+            return {
+                "ok": True,
+                "path": str(target),
+                "rows_total": 0,
+                "rows_compacted": 0,
+                "max_row_bytes_before": 0,
+                "max_row_bytes_after": 0,
+                "bytes_before": 0,
+                "bytes_after": 0,
+                "invalid_lines": 0,
+            }
+
+        raw = target.read_bytes()
+        bytes_before = len(raw)
+        has_bom = raw.startswith(UTF8_BOM)
+        text = (raw[len(UTF8_BOM) :] if has_bom else raw).decode("utf-8", errors="replace")
+
+        out_lines: list[str] = []
+        rows_total = 0
+        rows_compacted = 0
+        invalid_lines = 0
+        max_before = 0
+        max_after = 0
+        changed = has_bom
+
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            rows_total += 1
+            raw_line_bytes = len(stripped.encode("utf-8"))
+            max_before = max(max_before, raw_line_bytes)
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                invalid_lines += 1
+                max_after = max(max_after, raw_line_bytes)
+                out_lines.append(stripped)
+                continue
+
+            compact_line = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False)
+            b_compact = len(compact_line.encode("utf-8"))
+
+            if isinstance(parsed, dict) and b_compact > max_row_bytes:
+                compacted = _clamp_squad_row(parsed, max_row_bytes)
+                new_line = json.dumps(compacted, separators=(",", ":"), ensure_ascii=False)
+                b_after = len(new_line.encode("utf-8"))
+                out_lines.append(new_line)
+                max_after = max(max_after, b_after)
+                rows_compacted += 1
+                changed = True
+            elif raw_line_bytes > max_row_bytes:
+                out_lines.append(compact_line)
+                max_after = max(max_after, b_compact)
+                rows_compacted += 1
+                changed = True
+            else:
+                out_lines.append(stripped)
+                max_after = max(max_after, raw_line_bytes)
+
+        if changed:
+            payload = ("\n".join(out_lines) + ("\n" if out_lines else "")).encode("utf-8")
+            _atomic_replace_bytes(target, payload)
+            bytes_after = len(payload)
+        else:
+            bytes_after = bytes_before
+
+    return {
+        "ok": True,
+        "path": str(target),
+        "rows_total": rows_total,
+        "rows_compacted": rows_compacted,
+        "max_row_bytes_before": max_before,
+        "max_row_bytes_after": max_after,
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_after,
+        "invalid_lines": invalid_lines,
+    }
 
 
 _BANNED_ATTRIBUTION_PAIRS: frozenset[tuple[str, str]] = frozenset(
@@ -272,11 +423,22 @@ class SpecializationStore:
     def save_squads_jsonl(
         self, squads: Sequence[SquadBlueprintV1 | Mapping[str, Any]]
     ) -> Path:
-        """Atomically persist squad blueprints to squads.jsonl."""
-        payload = [
-            s.to_dict() if isinstance(s, SquadBlueprintV1) else dict(s) for s in squads
-        ]
-        _locked_rewrite_jsonl(self.squads_path, payload)
+        """Atomically persist squad blueprints to squads.jsonl with <=4KB compact rows."""
+        lines: list[str] = []
+        for s in squads:
+            rec = _clamp_squad_row(
+                s.to_dict() if isinstance(s, SquadBlueprintV1) else s,
+                _SQUADS_MAX_ROW_BYTES,
+            )
+            lines.append(json.dumps(rec, separators=(",", ":"), ensure_ascii=False))
+        payload = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+        lock_cm = (
+            _storage_file_lock(self.squads_path)
+            if _storage_file_lock is not None
+            else _get_path_lock(self.squads_path)
+        )
+        with lock_cm:
+            _atomic_replace_bytes(self.squads_path, payload)
         return self.squads_path
 
     def load_negative_ledger(self) -> list[dict[str, Any]]:

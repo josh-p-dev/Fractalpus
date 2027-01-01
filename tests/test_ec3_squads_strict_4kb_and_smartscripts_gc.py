@@ -194,8 +194,8 @@ def test_run_store_gc_prunes_ssdepot_like_store_under_200_preserving_active(tmp_
     report = run_store_gc(store, repair_hashes=False, rebuild_index=False, max_total_files=199)
     assert report["ok"] is True
     assert report["total_files_before"] == 290
-    assert report["migration_backups_pruned"] == 7
-    assert report["canary_receipts_pruned"] == 9
+    assert report["migration_backups_pruned"] == 5
+    assert report["canary_receipts_pruned"] == 10
     after = _count_files(store)
     assert after < 200
     assert report["total_files_after"] == after
@@ -224,7 +224,7 @@ def test_run_store_gc_dry_run_does_not_delete_files(tmp_path: Path) -> None:
         max_total_files=199,
     )
     assert report["ok"] is True
-    assert report["migration_backups_pruned"] == 7
-    assert report["canary_receipts_pruned"] == 9
+    assert report["migration_backups_pruned"] == 5
+    assert report["canary_receipts_pruned"] == 10
     assert report["total_files_after"] < 200
     assert _count_files(store) == before

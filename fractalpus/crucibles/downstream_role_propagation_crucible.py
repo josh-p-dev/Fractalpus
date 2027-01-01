@@ -163,7 +163,7 @@ def _make_role(
 ) -> RoleSpecV1:
     return RoleSpecV1(
         role_id=role_id,
-        version="1.0.0",
+        version=SCHEMA_VERSION,
         origin="repo_ops",
         base_role=base_role,
         domain_globs=("src/**/*.py",),

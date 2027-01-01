@@ -46,7 +46,7 @@ def _write_bound_packet(
         "slot": "l3_bu2_test",
         "level": "L3",
         "role": "builder",
-        "model": "gemini-helium-medium",
+        "model": "test-model",
         "status": "completed",
         "deliverable_path": str(deliv),
         "completed_utc": "2027-01-01T08:00:00Z",

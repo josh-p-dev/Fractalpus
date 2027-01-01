@@ -18,6 +18,7 @@ import importlib
 import importlib.util
 import json
 import os
+import posixpath
 import sys
 import types
 from pathlib import Path
@@ -279,6 +280,98 @@ def _parse_optional_positive_int(raw: Any) -> int | None:
     return val if val > 0 else None
 
 
+_L1_OWN_BRAIN_ALLOWED_FILENAMES: frozenset[str] = frozenset({"done.json", "deliverable.md"})
+_L1_BLOCKED_SOURCE_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".blood",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".rs",
+        ".go",
+        ".java",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".cs",
+        ".sh",
+        ".ps1",
+    }
+)
+
+
+def _is_l1_own_brain_artifact_target(raw_target: str, caller_cid: str) -> bool:
+    """Return True iff `raw_target` is an allowed closeout artifact inside caller's own brain dir.
+
+    Enforces:
+    - Cross-OS separator normalization (`/` and `\\`).
+    - Case-insensitive matching on Windows (`os.name == "nt"`).
+    - Strict rejection of any `..` traversal segment.
+    - Exact scoping to `.gemini/antigravity/brain/<caller_cid>/`.
+    - Explicit block on source-code file extensions.
+    """
+    if not raw_target or not caller_cid:
+        return False
+    if caller_cid in (".", "..") or "/" in caller_cid or "\\" in caller_cid:
+        return False
+
+    slash_path = raw_target.strip().replace("\\", "/")
+    if not slash_path:
+        return False
+    raw_parts = [seg for seg in slash_path.split("/") if seg]
+    if any(seg == ".." for seg in raw_parts):
+        return False
+
+    norm_path = posixpath.normpath(slash_path)
+    parts = [seg for seg in norm_path.split("/") if seg and seg != "."]
+    if any(seg == ".." for seg in parts):
+        return False
+
+    low_parts = [seg.lower() for seg in parts]
+    cid_key = os.path.normcase(caller_cid)
+
+    for idx in range(len(low_parts) - 4):
+        if (
+            low_parts[idx] == ".gemini"
+            and low_parts[idx + 1] == "antigravity"
+            and low_parts[idx + 2] == "brain"
+        ):
+            target_cid = parts[idx + 3]
+            if os.path.normcase(target_cid) != cid_key:
+                return False
+            rel_parts = parts[idx + 4 :]
+            if not rel_parts:
+                return False
+            filename_lower = rel_parts[-1].lower()
+            suffix_lower = posixpath.splitext(filename_lower)[1]
+            if suffix_lower in _L1_BLOCKED_SOURCE_SUFFIXES:
+                return False
+            if len(rel_parts) == 1 and filename_lower in _L1_OWN_BRAIN_ALLOWED_FILENAMES:
+                return True
+            return filename_lower in _L1_OWN_BRAIN_ALLOWED_FILENAMES
+    return False
+
+
+def _is_allowed_l1_own_brain_edit(
+    payload: dict[str, Any],
+    extracted_targets: list[str],
+) -> bool:
+    """Return True iff every target path is an allowed artifact inside the L1 caller's own brain dir."""
+    if not extracted_targets:
+        return False
+    caller_cid = _extract_caller_id(payload)
+    if not caller_cid:
+        return False
+    return all(_is_l1_own_brain_artifact_target(target, caller_cid) for target in extracted_targets)
+
+
 def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Route `PreToolUse` and `PreInvocation` hook payloads through registered guard cells."""
     ws_root = _resolve_workspace_root(payload)
@@ -301,6 +394,9 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
         velocity_tier = _resolve_velocity_tier(payload, ws_root)
         is_cmd = _is_command_tool(tool_name)
         is_direct_edit = tool_name.strip().lower() in _DIRECT_EDIT_TOOLS_LOWER
+        extracted_targets = _extract_target_paths(tool_name, args) if is_direct_edit else []
+        if is_direct_edit and level == "L1" and _is_allowed_l1_own_brain_edit(payload, extracted_targets):
+            return _allow_response(harness)
         ctx = _guards.GuardContext(
             payload=payload,
             ws_root=ws_root,
@@ -317,7 +413,7 @@ def handle_payload(payload: dict[str, Any]) -> dict[str, Any]:
             is_cmd=is_cmd,
             cmd_text=_extract_command_text(args) if is_cmd else "",
             is_direct_edit=is_direct_edit,
-            extracted_targets=_extract_target_paths(tool_name, args) if is_direct_edit else [],
+            extracted_targets=extracted_targets,
         )
         res = _guards.run_phase("PreToolUse", ctx)
         return res if res is not None else _allow_response(harness)

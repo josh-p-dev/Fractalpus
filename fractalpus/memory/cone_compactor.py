@@ -23,6 +23,14 @@ from typing import Any
 
 from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
+from .scar_eviction_policy import (
+    DEFAULT_HALF_LIFE_HOURS,
+    DEFAULT_MIN_RETENTION_SCORE,
+    DEFAULT_STALE_AFTER_HOURS,
+    DEFAULT_ZERO_HIT_STALE_PENALTY,
+    apply_scar_eviction_policy,
+)
+
 DEFAULT_CHARS_PER_TOKEN: float = 4.0
 S0_GEAR_NAME: str = "deterministic_s0"
 S1_GEAR_NAME: str = "jev_s1_gate"
@@ -92,6 +100,7 @@ class CompactionReceipt:
     budget_trimmed: int = 0
     input_chars: int = 0
     output_chars: int = 0
+    evicted_low_roi: int = 0
 
     def to_dict(self) -> dict[str, int]:
         return {
@@ -104,6 +113,7 @@ class CompactionReceipt:
             "budget_trimmed": self.budget_trimmed,
             "input_chars": self.input_chars,
             "output_chars": self.output_chars,
+            "evicted_low_roi": self.evicted_low_roi,
         }
 
 
@@ -679,6 +689,11 @@ def compact_memory_cone(
     max_chars: int | None = None,
     header: str | None = None,
     chars_per_token: float = DEFAULT_CHARS_PER_TOKEN,
+    eviction_policy: bool = False,
+    eviction_half_life_hours: float = DEFAULT_HALF_LIFE_HOURS,
+    eviction_stale_after_hours: float = DEFAULT_STALE_AFTER_HOURS,
+    eviction_min_retention_score: float = DEFAULT_MIN_RETENTION_SCORE,
+    eviction_zero_hit_stale_penalty: float = DEFAULT_ZERO_HIT_STALE_PENALTY,
 ) -> CompactionResult:
     """Compact memory-cone entries or a rendered cone block deterministically.
 
@@ -736,6 +751,20 @@ def compact_memory_cone(
     # 2. Canonical deduplication (preserving highest severity, score, recency).
     deduped_entries, deduped_count = _dedup_entry_list(live_entries)
 
+    # 2.5 Optional staleness/ROI scar eviction policy (never drops safety rails).
+    evicted_low_roi = 0
+    if eviction_policy and deduped_entries:
+        eviction_report = apply_scar_eviction_policy(
+            deduped_entries,
+            now_utc=now_utc,
+            half_life_hours=eviction_half_life_hours,
+            stale_after_hours=eviction_stale_after_hours,
+            min_retention_score=eviction_min_retention_score,
+            zero_hit_stale_penalty=eviction_zero_hit_stale_penalty,
+        )
+        deduped_entries = list(eviction_report.kept_entries)
+        evicted_low_roi = eviction_report.evicted_count
+
     # 3. Deterministic ranking by critical -> severity -> score -> recency.
     indexed = list(enumerate(deduped_entries))
     indexed.sort(key=lambda pair: _entry_rank_tuple(pair[1], pair[0]))
@@ -783,6 +812,7 @@ def compact_memory_cone(
         budget_trimmed=budget_trimmed,
         input_chars=input_chars,
         output_chars=output_chars,
+        evicted_low_roi=evicted_low_roi,
     )
     return CompactionResult(
         entries=tuple(kept_entries),

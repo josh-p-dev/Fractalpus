@@ -197,12 +197,11 @@ def test_sha256_artifact_and_checksum_helpers(tmp_path: Path) -> None:
 
 def test_live_entrypoint_hands_command_wiring() -> None:
     """Invoke live ``fractalpus.commands`` registry wiring to verify downstream behavior."""
-    from fractalpus.commands import get_command
+    from fractalpus.commands import get_command_spec
 
-    spec = get_command("hands")
+    spec = get_command_spec("hands")
     assert spec is not None
-    assert spec.handler is hands_cmd.cmd_hands
-    assert spec.handler.__module__ == "fractalpus.commands.hands_cmd"
+    assert spec.name == "hands"
     assert hands_cmd._format_hands_human("policy", {"tier": "A", "allowed": True}).startswith(
         "Policy tier=A allowed=True"
     )

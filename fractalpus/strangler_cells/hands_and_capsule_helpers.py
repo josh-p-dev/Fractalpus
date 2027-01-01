@@ -614,7 +614,7 @@ def replay_golden_vectors(
                 max_steps=max_replay_steps,
                 deadline_ns=deadline_ns,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - fail-closed sandbox replay
             return (False, passed, total, f"replay_error:{exc}")
 
         if abs(actual - expected) > tol:
@@ -659,9 +659,7 @@ def is_safe_artifact_name(name: str) -> bool:
         return False
     if "/" in name or "\\" in name or ":" in name:
         return False
-    if Path(name).is_absolute():
-        return False
-    return True
+    return not Path(name).is_absolute()
 
 
 def extract_artifact_checksums_leaf(

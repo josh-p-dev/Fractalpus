@@ -44,6 +44,12 @@ from fractalpus.security.pqc_crypto import (
     verify_envelope,
 )
 from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    SandboxBudgetExceeded as _SandboxBudgetExceeded,  # noqa: F401
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    eval_ast_sandboxed as _eval_ast_sandboxed,  # noqa: F401
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
     extract_artifact_checksums_leaf as _extract_artifact_checksums_leaf,
 )
 from fractalpus.strangler_cells.hands_and_capsule_helpers import (

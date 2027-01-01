@@ -40,6 +40,9 @@ from fractalpus.strangler_cells.hands_and_capsule_helpers import (
     gh_parse_daemon_addr as _gh_parse_daemon_addr,
 )
 from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    gh_parse_hwnd_int as _gh_parse_hwnd_int,  # noqa: F401
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
     gh_parse_json_stdout as _gh_parse_json_stdout,
 )
 from fractalpus.strangler_cells.hands_and_capsule_helpers import (

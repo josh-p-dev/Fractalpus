@@ -691,6 +691,40 @@ class FreshnessBoundedGroundingCache:
                     pruned.append(entry_id)
             return sorted(pruned)
 
+    def reap_stale_with_profile(
+        self,
+        *,
+        seat_id: str = "default",
+        app_kind: str = "default",
+        fps: float | None = None,
+        churn_rate: float = 0.0,
+        now_ts: float | None = None,
+        signals: FreshnessSignals | None = None,
+    ) -> dict[str, Any]:
+        """Delegate stale-entry reaping to ``SeatFreshnessReaper`` using an app profile."""
+        from fractalpus.world_fabric.seat_freshness_reaper import SeatFreshnessReaper
+
+        reaper = SeatFreshnessReaper()
+        with self._lock:
+            for entry, stored_signals in self._entries.values():
+                reaper.register(
+                    seat_id,
+                    entry,
+                    app_kind=app_kind,
+                    signals=stored_signals,
+                    fps=fps,
+                    churn_rate=churn_rate,
+                )
+            signals_map = {seat_id: signals} if signals is not None else None
+            receipt = reaper.reap_stale(now_ts=now_ts, signals_by_seat=signals_map)
+            seat_summary = receipt.per_seat.get(seat_id.strip())
+            if seat_summary is not None:
+                for entry_id in seat_summary.evicted_entry_ids:
+                    self._entries.pop(entry_id, None)
+                    self._memo.pop(entry_id, None)
+                    self._evictions += 1
+        return receipt.to_dict()
+
     def clear(self) -> None:
         """Clear all stored entries and memoized decisions."""
         with self._lock:

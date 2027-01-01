@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.50] - 2027-01-01
+
+Landmark **v5.21.50** micro-release shipping **13 merged commits** since `v5.21.49`, completing **Epic `AZ #8094` (3/3 — Discussion `#8078`)**, **Epic `AX #8089` (3/3)**, **Epic `AW` (3/3)**, **Epic `AV #8083` (`AV-2 #8113`)**, **`BA-2 #8142`**, **`#8131`**, and **`#8132`**.
+
+### Fixed — Daemon-Preserving Retire, MCP Inbox, Redactor & Version Skew (`AZ`, `AW`, `AV-2`)
+- **`AZ-1` Repo-Scoped `recover-intent` & `exorcise` (`#8095`, `#8133`):** Added repo-scoped `recover-intent` and `exorcise` with partial-receipt timeouts.
+- **`AZ-2` Push-Guaranteed Bus Contract (`#8097`, `#8128`):** Added push-guaranteed live/dry-run contract & recipient liveness check.
+- **`AZ-3` Daemon-Preserving Retire & Junction Guard (`#8098`, `#8141`):** Daemon-preserving retire, feedback ledger normalization & NTFS junction guard.
+- **`AW-1` Unmask `org_bus` ImportError & `parity.version_skew` (`#8088`, `#8129`):** Unmasked `org_bus` `ImportError` and added `parity.version_skew` doctor check.
+- **`AW-2` Downstream Arrival Tablets Parity (`#8090`, `#8127`):** Downstream parity for arrival tablets & JSONL store.
+- **`AW-3` Explicit Workspace & Spool Diagnostics (`#8092`, `#8130`):** Honored explicit workspace and diagnosed spool corruption in MCP `bus_inbox`.
+- **`AV-2` Strict `repo_slug` Prose Slash-Pairs (`#8085`, `#8113`):** Preserved English prose slash-pairs in strict `repo_slug` redactor.
+
+### Added — Lock Diagnostics, Override Ledger, Symbol Parity & Sub-Second Gate Scoping
+- **Windows Lock Backoff & Override Ledger (`AX #8089`):** Added bounded Windows lock retry + holder-PID diagnostics & `utf-8-sig` BOM hardening (`#8117`), staleness config-hash & bidirectional zone recompute (`#8140`), and cross-shift pinned override ledger & compactor injection (`#8138`).
+- **Fastpath Parity, Foreground TTL & Gate Scoping (`#8100`, `#8101`, `BA-2`):** Added `cli_fastpath` symbol parity contract + JSON error envelopes + `ghost_hands_cli_version` (`#8131`), short-TTL `--arm-foreground` CLI flag cited in `safety_walls` (`#8132`), and sub-second `--changed-files`/`--git-diff` scoping for gates (`#8142`).
+
 ## [5.21.49] - 2027-01-01
 
 Autonomous Supervisor, World-Fabric & Multi-Seat micro-release shipping **13 merged commits** since `v5.21.48`, completing **Epic `AT #8072` (3/3)**, **Epic `AU #8079` (3/3)**, **Epic `AJ #7992` (3/3)**, **Epic `AQ #8047` (3/3)**, **`AV-1 #8115`**, **`AV-3 #8112`**, and Canon Law 1 lease/telemetry/occlusion modules.

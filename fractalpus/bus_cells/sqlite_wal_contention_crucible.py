@@ -542,3 +542,33 @@ def _execute_crucible(
         diagnostics=tuple(diagnostics),
         timestamp_utc=_utc_now_iso(),
     )
+
+
+def verify_sqlite_wal_contention_failover(
+    *,
+    db_path: pathlib.Path | str | None = None,
+    writer_threads: int = 8,
+    reader_threads: int = 4,
+    writes_per_thread: int = 12,
+    busy_timeout_ms: int = 5000,
+    retry_backoff_ms: float = 5.0,
+    retry_attempts: int = 20,
+    synchronous: str = "NORMAL",
+    hold_exclusive_lock_ms: int = 0,
+) -> Any:
+    """Live entrypoint helper delegating to ``wal_contention_failover_verifier``."""
+    from fractalpus.bus_cells.wal_contention_failover_verifier import (
+        run_wal_contention_failover_verifier,
+    )
+
+    return run_wal_contention_failover_verifier(
+        db_path=db_path,
+        writer_threads=writer_threads,
+        reader_threads=reader_threads,
+        writes_per_thread=writes_per_thread,
+        busy_timeout_ms=busy_timeout_ms,
+        retry_backoff_ms=retry_backoff_ms,
+        retry_attempts=retry_attempts,
+        synchronous=synchronous,
+        hold_exclusive_lock_ms=hold_exclusive_lock_ms,
+    )

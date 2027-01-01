@@ -114,3 +114,19 @@ test "run_cli_args handles version, self-test, and unknown command" {
         test_run_cli_args_entrypoint()
     }
 }
+
+test "route_scorer exact, prefix, and keyword scoring" {
+    assert(test_route_scorer_exact_prefix_keyword() == 0u8)
+}
+
+test "route_scorer tie breaking and disabled candidates" {
+    assert(test_route_scorer_tie_break_and_disabled() == 0u8)
+}
+
+test "route_scorer penalties, negative clamping, and empty list" {
+    assert(test_route_scorer_penalty_and_empty() == 0u8)
+}
+
+test "route_scorer malformed json returns invalid_json error" {
+    assert(test_route_scorer_malformed_json() == 0u8)
+}

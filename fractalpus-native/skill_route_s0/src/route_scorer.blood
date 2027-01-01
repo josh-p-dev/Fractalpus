@@ -1,0 +1,385 @@
+namespace skill_route_s0
+
+@derive(std.Json)
+pub struct RouteCandidate {
+    pub name: str
+    pub priority: i64
+    pub keywords: Vec<str>
+    pub enabled: bool
+    pub latency_ms: i64
+    pub cost_units: i64
+}
+
+@derive(std.Json)
+pub struct ScoreRoutesInput {
+    pub query: str
+    pub tokens: Vec<str>
+    pub candidates: Vec<RouteCandidate>
+}
+
+@derive(std.Json)
+pub struct ScoredRoute {
+    pub name: str
+    pub score: i64
+    pub exact_match: bool
+    pub prefix_match: bool
+    pub keyword_hits: i64
+    pub penalty: i64
+}
+
+@derive(std.Json)
+pub struct ScoreRoutesResponse {
+    pub ok: bool
+    pub ranked: Vec<ScoredRoute>
+    pub best_route: str
+    pub engine: str
+}
+
+// --- Pure Normalization & Tokenization Helpers ---
+
+priv fn rs_is_space(c: u8) -> bool needs {} {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn rs_to_lower_byte(c: u8) -> u8 needs {} {
+    if (c >= 65u8 && c <= 90u8) { c + 32u8 } else { c }
+}
+
+priv fn rs_is_lower_alnum(c: u8) -> bool needs {} {
+    (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+}
+
+priv fn rs_normalize(s: str) -> str needs {} {
+    let out = std.bytes.Bytes.new()
+    let len = s.len()
+    let i = 0u64
+
+    // Skip leading ASCII whitespace
+    while (i < len && rs_is_space(s.byte(i))) {
+        i = i + 1u64
+    }
+
+    let pending_space = false
+    while (i < len) {
+        let c = s.byte(i)
+        if (rs_is_space(c)) {
+            pending_space = true
+        } else {
+            if (pending_space && out.len() > 0u64) {
+                out.push_byte(32u8)
+            }
+            pending_space = false
+            out.push_byte(rs_to_lower_byte(c))
+        }
+        i = i + 1u64
+    }
+
+    out.to_str() catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn rs_split_tokens(s: str) -> Vec<str> needs {} {
+    let tokens = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    let i = 0u64
+    let len = s.len()
+
+    while (i < len) {
+        let lc = rs_to_lower_byte(s.byte(i))
+        if (rs_is_lower_alnum(lc)) {
+            cur.push_byte(lc)
+        } else if (cur.len() > 0u64) {
+            let tok = cur.to_str() catch {
+                std.Malformed { .. } => ""
+            }
+            if (!tok.is_empty()) {
+                tokens.push(tok)
+            }
+            cur = std.bytes.Bytes.new()
+        }
+        i = i + 1u64
+    }
+
+    if (cur.len() > 0u64) {
+        let tok = cur.to_str() catch {
+            std.Malformed { .. } => ""
+        }
+        if (!tok.is_empty()) {
+            tokens.push(tok)
+        }
+    }
+
+    tokens
+}
+
+priv fn rs_vec_contains(items: Vec<str>, target: str) -> bool needs {} {
+    let i = 0u64
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn rs_starts_with(s: str, prefix: str) -> bool needs {} {
+    let p_len = prefix.len()
+    if (p_len > s.len()) {
+        return false
+    }
+    let i = 0u64
+    while (i < p_len) {
+        if (s.byte(i) != prefix.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn rs_str_lt(a: str, b: str) -> bool needs {} {
+    let min_len = if (a.len() < b.len()) { a.len() } else { b.len() }
+    let i = 0u64
+    while (i < min_len) {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if (ca != cb) {
+            return ca < cb
+        }
+        i = i + 1u64
+    }
+    a.len() < b.len()
+}
+
+priv fn rs_should_come_before(a: ScoredRoute, b: ScoredRoute) -> bool needs {} {
+    if (a.score != b.score) {
+        return a.score > b.score
+    }
+    rs_str_lt(a.name, b.name)
+}
+
+priv fn rs_collect_query_tokens(input: ScoreRoutesInput) -> Vec<str> needs {} {
+    let unique = Vec.new()
+    let q_toks = rs_split_tokens(input.query)
+    let i = 0u64
+    while (i < q_toks.len()) {
+        let t = q_toks[i].clone()
+        if (!rs_vec_contains(unique, t)) {
+            unique.push(t)
+        }
+        i = i + 1u64
+    }
+
+    let j = 0u64
+    while (j < input.tokens.len()) {
+        let t_toks = rs_split_tokens(input.tokens[j])
+        let k = 0u64
+        while (k < t_toks.len()) {
+            let t = t_toks[k].clone()
+            if (!rs_vec_contains(unique, t)) {
+                unique.push(t)
+            }
+            k = k + 1u64
+        }
+        j = j + 1u64
+    }
+
+    unique
+}
+
+priv fn rs_collect_candidate_terms(cand: RouteCandidate) -> Vec<str> needs {} {
+    let terms = Vec.new()
+    let name_toks = rs_split_tokens(cand.name)
+    let i = 0u64
+    while (i < name_toks.len()) {
+        let t = name_toks[i].clone()
+        if (!rs_vec_contains(terms, t)) {
+            terms.push(t)
+        }
+        i = i + 1u64
+    }
+
+    let j = 0u64
+    while (j < cand.keywords.len()) {
+        let norm_kw = rs_normalize(cand.keywords[j])
+        if (!norm_kw.is_empty() && !rs_vec_contains(terms, norm_kw)) {
+            terms.push(norm_kw)
+        }
+        let kw_toks = rs_split_tokens(cand.keywords[j])
+        let k = 0u64
+        while (k < kw_toks.len()) {
+            let t = kw_toks[k].clone()
+            if (!rs_vec_contains(terms, t)) {
+                terms.push(t)
+            }
+            k = k + 1u64
+        }
+        j = j + 1u64
+    }
+
+    terms
+}
+
+// --- Public JSON Entrypoint ---
+
+pub fn score_routes_json(raw_json: str) -> str needs {} {
+    let input = std.json.decode<ScoreRoutesInput>(raw_json) catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(ErrorResponse {
+                ok: false,
+                error: "invalid_json",
+            })
+        }
+    }
+
+    let norm_query = rs_normalize(input.query)
+    let query_tokens = rs_collect_query_tokens(input)
+    let ranked = Vec.new()
+
+    let ci = 0u64
+    while (ci < input.candidates.len()) {
+        let c = input.candidates[ci].clone()
+        if (c.enabled) {
+            let norm_name = rs_normalize(c.name)
+            let exact_match = !norm_query.is_empty() && norm_name == norm_query
+            let prefix_match = !exact_match
+                && !norm_query.is_empty()
+                && !norm_name.is_empty()
+                && (rs_starts_with(norm_name, norm_query) || rs_starts_with(norm_query, norm_name))
+
+            let exact_bonus = if (exact_match) { 1000i64 } else { 0i64 }
+            let prefix_bonus = if (prefix_match) { 400i64 } else { 0i64 }
+
+            let cand_terms = rs_collect_candidate_terms(c)
+            let keyword_hits = 0i64
+            let ti = 0u64
+            while (ti < query_tokens.len()) {
+                if (rs_vec_contains(cand_terms, query_tokens[ti])) {
+                    keyword_hits = keyword_hits + 1i64
+                }
+                ti = ti + 1u64
+            }
+
+            let keyword_bonus = keyword_hits * 150i64
+            let base_priority = c.priority * 10i64
+            let lat = if (c.latency_ms > 0i64) { c.latency_ms } else { 0i64 }
+            let cost = if (c.cost_units > 0i64) { c.cost_units } else { 0i64 }
+            let penalty = (lat / 50i64) + (cost * 5i64)
+            let score = base_priority + exact_bonus + prefix_bonus + keyword_bonus - penalty
+
+            ranked.push(ScoredRoute {
+                name: c.name.clone(),
+                score: score,
+                exact_match: exact_match,
+                prefix_match: prefix_match,
+                keyword_hits: keyword_hits,
+                penalty: penalty,
+            })
+        }
+        ci = ci + 1u64
+    }
+
+    // Insertion sort: higher score first, then lexicographically smaller name.
+    let si = 1u64
+    while (si < ranked.len()) {
+        let key = ranked[si].clone()
+        let sj = si
+        while (sj > 0u64 && rs_should_come_before(key, ranked[sj - 1u64])) {
+            ranked[sj] = ranked[sj - 1u64].clone()
+            sj = sj - 1u64
+        }
+        ranked[sj] = key
+        si = si + 1u64
+    }
+
+    let best_route = if (ranked.len() > 0u64) { ranked[0].name.clone() } else { "" }
+
+    std.json.encode(ScoreRoutesResponse {
+        ok: true,
+        ranked: ranked,
+        best_route: best_route,
+        engine: "skill_route_s0.route_scorer",
+    })
+}
+
+// --- Self-Contained Test Functions (invoked from skill_route_s0_tests.blood) ---
+
+pub fn test_route_scorer_exact_prefix_keyword() -> u8 needs {} {
+    let raw = "{\"query\":\"  PODCAST  \",\"tokens\":[\"deep-dive\",\"podcast\"],\"candidates\":[{\"name\":\"podcast\",\"priority\":5,\"keywords\":[\"audio\",\"deep-dive\"],\"enabled\":true,\"latency_ms\":100,\"cost_units\":2},{\"name\":\"podcast-mini\",\"priority\":5,\"keywords\":[\"audio\"],\"enabled\":true,\"latency_ms\":50,\"cost_units\":1},{\"name\":\"notes\",\"priority\":20,\"keywords\":[\"deep-dive\"],\"enabled\":true,\"latency_ms\":0,\"cost_units\":0}]}"
+    let res = score_routes_json(raw)
+    let parsed = std.json.decode<ScoreRoutesResponse>(res) catch {
+        std.json.Bad { .. } => return 1u8
+    }
+    if (!parsed.ok) { return 2u8 }
+    if (parsed.engine != "skill_route_s0.route_scorer") { return 3u8 }
+    if (parsed.ranked.len() != 3u64) { return 4u8 }
+    if (parsed.best_route != "podcast") { return 5u8 }
+
+    // podcast: base=50, exact=1000, prefix=0, kw_hits=3 (podcast, deep, dive) => 450, penalty=(100/50)+(2*5)=12 => 1488
+    let r0 = parsed.ranked[0].clone()
+    if (r0.name != "podcast" || !r0.exact_match || r0.prefix_match || r0.keyword_hits != 3i64 || r0.penalty != 12i64 || r0.score != 1488i64) {
+        return 6u8
+    }
+
+    // podcast-mini: base=50, exact=0, prefix=400, kw_hits=1 (podcast) => 150, penalty=(50/50)+(1*5)=6 => 594
+    let r1 = parsed.ranked[1].clone()
+    if (r1.name != "podcast-mini" || r1.exact_match || !r1.prefix_match || r1.keyword_hits != 1i64 || r1.penalty != 6i64 || r1.score != 594i64) {
+        return 7u8
+    }
+
+    // notes: base=200, exact=0, prefix=0, kw_hits=2 (deep, dive) => 300, penalty=0 => 500
+    let r2 = parsed.ranked[2].clone()
+    if (r2.name != "notes" || r2.exact_match || r2.prefix_match || r2.keyword_hits != 2i64 || r2.penalty != 0i64 || r2.score != 500i64) {
+        return 8u8
+    }
+    0u8
+}
+
+pub fn test_route_scorer_tie_break_and_disabled() -> u8 needs {} {
+    let raw = "{\"query\":\"sync\",\"tokens\":[],\"candidates\":[{\"name\":\"zeta\",\"priority\":10,\"keywords\":[\"sync\"],\"enabled\":true,\"latency_ms\":0,\"cost_units\":0},{\"name\":\"alpha\",\"priority\":10,\"keywords\":[\"sync\"],\"enabled\":true,\"latency_ms\":0,\"cost_units\":0},{\"name\":\"disabled-exact\",\"priority\":100,\"keywords\":[\"sync\"],\"enabled\":false,\"latency_ms\":0,\"cost_units\":0}]}"
+    let res = score_routes_json(raw)
+    let parsed = std.json.decode<ScoreRoutesResponse>(res) catch {
+        std.json.Bad { .. } => return 1u8
+    }
+    if (!parsed.ok) { return 2u8 }
+    if (parsed.ranked.len() != 2u64) { return 3u8 }
+    if (parsed.best_route != "alpha") { return 4u8 }
+    if (parsed.ranked[0].name != "alpha" || parsed.ranked[1].name != "zeta") { return 5u8 }
+    if (parsed.ranked[0].score != 250i64 || parsed.ranked[1].score != 250i64) { return 6u8 }
+    0u8
+}
+
+pub fn test_route_scorer_penalty_and_empty() -> u8 needs {} {
+    let raw_empty = "{\"query\":\"hello\",\"tokens\":[],\"candidates\":[]}"
+    let res_empty = score_routes_json(raw_empty)
+    let p_empty = std.json.decode<ScoreRoutesResponse>(res_empty) catch {
+        std.json.Bad { .. } => return 1u8
+    }
+    if (!p_empty.ok || p_empty.ranked.len() != 0u64 || p_empty.best_route != "") {
+        return 2u8
+    }
+
+    let raw_pen = "{\"query\":\"\",\"tokens\":[],\"candidates\":[{\"name\":\"fast\",\"priority\":5,\"keywords\":[],\"enabled\":true,\"latency_ms\":-100,\"cost_units\":-5},{\"name\":\"slow\",\"priority\":5,\"keywords\":[],\"enabled\":true,\"latency_ms\":250,\"cost_units\":3}]}"
+    let res_pen = score_routes_json(raw_pen)
+    let p_pen = std.json.decode<ScoreRoutesResponse>(res_pen) catch {
+        std.json.Bad { .. } => return 3u8
+    }
+    if (!p_pen.ok || p_pen.ranked.len() != 2u64) { return 4u8 }
+    if (p_pen.best_route != "fast") { return 5u8 }
+    if (p_pen.ranked[0].penalty != 0i64 || p_pen.ranked[0].score != 50i64) { return 6u8 }
+    // slow: lat=250/50=5, cost=3*5=15 => penalty=20, score=50-20=30
+    if (p_pen.ranked[1].penalty != 20i64 || p_pen.ranked[1].score != 30i64) { return 7u8 }
+    0u8
+}
+
+pub fn test_route_scorer_malformed_json() -> u8 needs {} {
+    let res = score_routes_json("{not valid json")
+    let err = std.json.decode<ErrorResponse>(res) catch {
+        std.json.Bad { .. } => return 1u8
+    }
+    if (err.ok) { return 2u8 }
+    if (err.error != "invalid_json") { return 3u8 }
+    0u8
+}

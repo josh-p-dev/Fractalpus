@@ -18,6 +18,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.ghost_hands.canon_law1_latency_crucible import (
+    CanonLaw1CrucibleReceipt,
+    CanonLaw1Violation,
+    HardwareActionSample,
+    OSLatencyMetrics,
+    run_canon_law1_latency_crucible,
+)
 from fractalpus.ghost_hands.safety_walls import (
     _BANNED_SHORTCUT_PATTERNS,
     BANNED_INPUT_BACKENDS,
@@ -330,12 +337,35 @@ def assert_canon_law1_clean(
     return report
 
 
+def audit_canon_law1_latency_crucible(
+    samples: Sequence[HardwareActionSample],
+    *,
+    p95_threshold_ms: float | Mapping[str, float] | None = None,
+    p99_threshold_ms: float | Mapping[str, float] | None = None,
+    required_os: Sequence[str] = ("windows", "macos", "linux"),
+) -> CanonLaw1CrucibleReceipt:
+    """Run the 3-OS Canon Law 1 latency crucible reusing ``ALL_BYPASS_PATTERNS``."""
+    return run_canon_law1_latency_crucible(
+        samples,
+        p95_threshold_ms=p95_threshold_ms,
+        p99_threshold_ms=p99_threshold_ms,
+        required_os=required_os,
+        bypass_patterns=ALL_BYPASS_PATTERNS,
+    )
+
+
 __all__ = [
     "ALL_BYPASS_PATTERNS",
     "EXTRA_BYPASS_PATTERNS",
     "ActionAuditVerdict",
     "CanonLaw1AuditReport",
+    "CanonLaw1CrucibleReceipt",
+    "CanonLaw1Violation",
+    "HardwareActionSample",
+    "OSLatencyMetrics",
     "assert_canon_law1_clean",
     "audit_action_payload",
+    "audit_canon_law1_latency_crucible",
     "audit_studio_workflow",
+    "run_canon_law1_latency_crucible",
 ]

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.75] - 2027-01-01
+
+**P0 `claude -p` Downstream Superpower (`CL #9296` 3/3) + `GZ`/`HC`/`HD`/`HF`/`GX`/`HG` Completions, `GG-2/3`, `HH-2`, `HJ-2/3` & `HB-2`** (**32/32 consecutive published green micro-releases!**) shipping **24 merged commits** since `v5.21.74`!
+
+### Added — P0 Founder Priority `claude -p` Downstream Superpower (`CL #9296` 3/3)
+- **`CL-1` Portable `claude -p` Runner & `peer_reviewer` Repair (`#9297`, `#9330`):** Added `scripts/invoke_claude_portable.py` and repaired cross-OS `peer_reviewer.py` execution.
+- **`CL-2` Parallel `claude-pool`, S2 Provider & Unified MCP Parity (`#9298`, `#9319`):** Added `fractalpus claude-pool`, `s2_providers/claude_code.py`, and unified MCP `astra_sniper` `provider` parity.
+- **`CL-3` Downstream Auto-Detection & What/How/Why Onboarding (`#9299`, `#9309`):** Added downstream `claude` CLI auto-detection, `(Recommended)` setup integration, What/How/Why onboarding, and `skills/claude-sniper/SKILL.md`.
+
+### Added & Refactored — Security, Focus/Yield Bridges, Wave-Plan Integrity, Scale Crucibles & Strangler-Fig
+- **`GZ` FIPS 204/205, Bus Session-Pool Failover & Drift Verifier (`#9230` `#9258`, `#9231` `#9263`):** FIPS 204/205 boundary & malformed-envelope verifier and bus directory session-pool failover & stale-endpoint eviction verifier (completing **`GZ #9229` 3/3** with `GZ-3 #9266`).
+- **`HC` Focus/Yield Bridges & Strangler-Fig (`#9237` `#9280`, `#9239` `#9308`, `#9242` `#9278`):** Native focus-guard bridge parity & focus-theft fail-closed verifier, yield-gate bridge failover & human-interrupt latency verifier, and `live_probes` / MCP `ghost_hands` helper extraction (**Epic `HC #9234` 3/3**).
+- **`HD` Egress Redaction, Glob Fencing & Downgrade Verifier (`#9253` `#9300`, `#9254` `#9302`, `#9257` `#9304`):** Bucket-A egress redaction completeness & SHA-384 attestation verifier, glob-reservation conflict & concurrent-claim fencing verifier, and monotonic version & epoch-replay downgrade verifier (**Epic `HD #9252` 3/3**).
+- **`HF` Wave-Plan Disjointness, Glob Matrix & Lease Integrity (`#9259` `#9305`, `#9261` `#9303`, `#9264` `#9306`):** Wave-plan disjointness & dependency graph verifier, glob-overlap conflict matrix & normalization verifier, and relations & lease-expiry integrity verifier (**Epic `HF #9256` 3/3**).
+- **`GX-1` PCP Directive Retention Verifier (`#9213`, `#9335`):** Hard-wall non-regression verifier (completing **`GX #9210` 3/3**).
+- **`GG-2` & `GG-3` Scale Crucibles (`#9102` `#9255`, `#9105` `#9249`):** DLQ handoff replay 429/Retry-After stress crucible and 100K-event fleet lifecycle soak & SHA-384 integrity crucible.
+- **`HG-1/2/3`, `HB-2`, `HH-2` & `HJ-2/3` (`#9314`, `#9315`, `#9307`, `#9277`, `#9312`, `#9317`, `#9316`):** Native HDesk lease-bridge Canon Law 1 verifier, zero-focus-steal proof hardware-isolation verifier (`#9272`), `upgrade_cmd` & `merge_batch_planner` strangler-fig helpers (**Epic `HG #9269` 3/3**), 7-section living-issue spec quality gate, CNSA 2.0 signed policy-pack integrity verifier, `subIssues` GraphQL sync verifier, and GraphQL fetch retry/backpressure verifier.
+
 ## [5.21.74] - 2027-01-01
 
 **PQC CBOM / Quorum / Fleet Canary (`GV #9206`), Canon Law 1 Browser-Farm / Orchestrator / Strangler (`GY #9211`), Zero-Downtime Slot Cutover (`GR-3`), Hardware Telemetry (`GF-1`), Role-Isolation (`GX-2`), `anti_theater_guard` RSI (`GX-3`) & Roadmap Claim Reconciler (`HB-3`)** (**31/31 consecutive published green micro-releases!**) shipping **11 merged commits** since `v5.21.73`, completing **`GV #9206` (3/3)**, **`GY #9211` (3/3)**, and **`GR #9188` (3/3)**!

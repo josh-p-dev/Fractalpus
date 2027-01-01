@@ -1,4 +1,4 @@
-# Fractalpus (`5.21.74`)
+# Fractalpus (`5.21.75`)
 
 > **Multi-level agent organization OS** (*Octopus fractalis agenticus*). **Pragmatic 3-Substrate** stack: pure Python 3.10+ stdlib control plane (`schema_version: "1.0"`) + dual-mode native Blood (`fractalpus-native/`, SHA-256 3-OS binaries with fail-closed Python fallback) + Rust Ghost Hands (`crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x16` DRY PCP context recovery, 3-Layer Anti-Brick Shield, Living MCP Server, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry. **Codex/Astra and Jev are strictly optional/opt-in and never block users without Codex installed.**
 > **Start here:** Run `/fractalpus <goal>` in any normal Antigravity chat to bootstrap a dedicated `[L0]` project lead, or read [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
@@ -6,7 +6,7 @@
 ## Quickstart & Release Wheel
 
 ```bash
-pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.74/fractalpus-5.21.74-py3-none-any.whl
+pip install https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.75/fractalpus-5.21.75-py3-none-any.whl
 # Or latest release / git+https://github.com/josh-p-dev/Fractalpus.git: https://github.com/josh-p-dev/Fractalpus/releases/latest
 # Track main: pip install "fractalpus @ git+https://github.com/josh-p-dev/Fractalpus.git@main"
 fractalpus install --mode copy
@@ -235,7 +235,7 @@ Unified Living CLI: `fractalpus --help` groups commands into 15 domain verbs (pa
 `fractalpus wheel-purity` · `fractalpus wire` · `fractalpus wire-mesh` · `fractalpus witness-audit` · `fractalpus work-market` · `fractalpus worktree`
 <!-- FRACTALPUS:AUTOGEN:CLI_COMMANDS:END -->
 
-## 47 Bundled Skills (`skills/*/SKILL.md`)
+## 48 Bundled Skills (`skills/*/SKILL.md`)
 
 `astra-sniper`, `auto-composer`, `blood`, `bloodshot`, `borax-party`, `chief-of-staff`, `compose-now`, `exorcise`, `gh-board`, `gh-portal`, `ghost-hands`, `humanizer`, `hunt-smartscripts`, `init-org`, `jev`, `l0`, `l1`, `l2`, `l3`, `ops-delegate` (`/ops-delegate`), `pcp`, `peer-reviewer`, `podcast`, `recover-intent`, `research-plan`, `rsi-loop`, `setup-keys`, `shatter`, `shift-handoff`, `upgrade`.
 
@@ -247,14 +247,14 @@ Evolved from v2.8.0's 5x8 (40-pair) PCP matrix to 5x16 (80-pair) with `mutation_
 - **Composition:** `Base + Level + Role + Project + Pins`. `models.role_overrides` defaults to `{}` (QualityMaxx defaults: `l0=gemini-4-neon-xhigh`, `l1=gemini-4-neon-high`, `l2=gemini-4-neon-medium`, `l3=gemini-helium-high`, `l3_subagent`/`worker`/`subagent=gemini-helium-medium`, `peer_sniper=gemini-4-neon-medium`; banned universal: `flash_lite, flash-lite, claude, anthropic, opus, sonnet, haiku, hydrogen`).
 
 <!-- FRACTALPUS:AUTOGEN:START -->
-## Live `v5.21.74` Capabilities & Parity Snapshot
+## Live `v5.21.75` Capabilities & Parity Snapshot
 
-- **Parity & Sync:** `v5.21.74` · `226` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `47` bundled skills · `92` scripts · `104` native Blood crates (`fractalpus-native/`) · `12` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
+- **Parity & Sync:** `v5.21.75` · `226` top-level CLI commands · `5` PCP levels × `16` core PCP roles · `48` bundled skills · `93` scripts · `104` native Blood crates (`fractalpus-native/`) · `12` registered organ probes · synced via `scripts/sync_living_docs.py` (offline CI gate).
 - **Model Tier Defaults (`fractalpus.config.json`):** L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` (`gear_default=cruise`).
 - **Parallelism Default:** `#unlimited` (`null`) across all tiers (`max_parallel_l1`, `max_parallel_l2_per_l1`, `max_workers_per_l2`, `max_parallel_l3_per_l2`, `max_subagents_per_l3`, `default_max_l2_per_l1`), plus coupling-based 1-hop sniper fast path.
 - **Hosted vs. Local Tier Split:** `jev-1.16.0` is a **hosted HTTPS API** (`https://api.typesafe.ai`, strictly optional with deterministic offline parity); only local deterministic tiers (**UIA / DXGI / DOM / SmartScripts**) run at `$0` local.
 - **Capability Index (`fractalpus.capability_discovery`):** `smartscripts_count=0`, `enabled_capabilities_count=0` (verify live receipts via `fractalpus capabilities --verify-live`).
-- **`v5.21.74` Highlights (`CHANGELOG.md`):** **`GV-1`, `GV-2` & `GV-3` (`#9207` `#9245`, `#9208` `#9247`, `#9212` `#9269`):** PQC CNSA 2.0 CBOM compliance verifier, quorum… · **`GY-1`, `GY-2` & `GY-3` (`#9214` `#9248`, `#9219` `#9250`, `#9224` `#9274`):** Canon Law 1 browser-farm hardware-only input verifier… · **`GR-3` Zero-Downtime Slot-Store Cutover Crucible (`#9204`):** Atomic cutover & interrupted-upgrade healing crucible (**Epic `GR #9188`…
+- **`v5.21.75` Highlights (`CHANGELOG.md`):** **`CL-1` Portable `claude -p` Runner & `peer_reviewer` Repair (`#9297`, `#9330`):** Added `scripts/invoke_claude_portable.py` and repaired… · **`CL-2` Parallel `claude-pool`, S2 Provider & Unified MCP Parity (`#9298`, `#9319`):** Added `fractalpus claude-pool`… · **`CL-3` Downstream Auto-Detection & What/How/Why Onboarding (`#9299`, `#9309`):** Added downstream `claude` CLI auto-detection…
 - **Release History:** Older release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 <!-- FRACTALPUS:AUTOGEN:END -->
 
@@ -273,7 +273,7 @@ Deterministic 6-layer precedence (lowest to highest):
 6. `FRACTALPUS_*` env vars (`ANTIGRAVITY_PROJECT_ID`)
 
 - **Auto-detect & Assets:** `init --auto` populates `github.repo` via `origin` auto-detect. `assets/logo.svg` is bundled as `share/fractalpus/assets/logo.svg`.
-- **Live Scripts (`92` `scripts/*.py` modules):** Highlights include `rsi_metrics.py`, `pcp_engine.py`, `check_public_hygiene.py`, `check_release_parity.py`, `anti_theater_guard.py`, `borax_stub_audit.py`, `config_loader.py`, `fractalpus_cli.py`, `org_bus.py`, `org_bus_supervisor.py`, `org_vitals.py`, `gh_board.py`, `ci_router.py`, `merge_train.py`, `behavioral_crosscheck.py`, `repo_profiler.py`, `migrations.py`, `peer_reviewer.py`, `gear_shifting.py`, `jev_adapter.py`, `jev_gates.py`, `jev_tile_search.py`, `jev_watch.py`, `graveyard_graph.py`, `routing_bandit.py`, `rsi_propose.py`, `live_activation_verify.py`, `clean_room_acceptance.py`, and `invoke_astra_portable.py`.
+- **Live Scripts (`93` `scripts/*.py` modules):** Highlights include `rsi_metrics.py`, `pcp_engine.py`, `check_public_hygiene.py`, `check_release_parity.py`, `anti_theater_guard.py`, `borax_stub_audit.py`, `config_loader.py`, `fractalpus_cli.py`, `org_bus.py`, `org_bus_supervisor.py`, `org_vitals.py`, `gh_board.py`, `ci_router.py`, `merge_train.py`, `behavioral_crosscheck.py`, `repo_profiler.py`, `migrations.py`, `peer_reviewer.py`, `gear_shifting.py`, `jev_adapter.py`, `jev_gates.py`, `jev_tile_search.py`, `jev_watch.py`, `graveyard_graph.py`, `routing_bandit.py`, `rsi_propose.py`, `live_activation_verify.py`, `clean_room_acceptance.py`, and `invoke_astra_portable.py`.
 
 ## Docs Index
 
@@ -283,7 +283,7 @@ Deterministic 6-layer precedence (lowest to highest):
 - **Vitals, Jev & Ghost Hands:** [`docs/META_RSI_VITALS.md`](docs/reference/META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](docs/reference/borax_anti_stub_enforcer.md), [`docs/JEV-SETUP.md`](docs/guide/JEV-SETUP.md), [`docs/JEV_HOT_LOOP.md`](docs/reference/JEV_HOT_LOOP.md), [`docs/JEV_LIVE_INTEGRATION.md`](docs/reference/JEV_LIVE_INTEGRATION.md), [`docs/ghost-hands/README.md`](docs/ghost-hands/README.md)
 
 <!-- FRACTALPUS:AUTOGEN:SKILL_MANIFEST:START -->
-Auto-discovered **47** bundled skills (`skills/*/SKILL.md`):
+Auto-discovered **48** bundled skills (`skills/*/SKILL.md`):
 
 - `ambitionmaxx` — Crush sandbagging, push frontier ambition, and verify results live. (Fractalpus)
 - `anti-monkey-paw` — Red-team code for fake tests, silent fallbacks, and side effects. (Fractalpus)
@@ -292,6 +292,7 @@ Auto-discovered **47** bundled skills (`skills/*/SKILL.md`):
 - `borax-party` — Run Fractalpus anti-slop Borax Hunts, Prior-Art Pyramid ascension. Fast honest falsification rituals, and Swarm Cup culture in any project.…
 - `brainstorm` — Divergent Box A+Z brainstorming swarm grounded in an emergent repo interview. 5 parallel scout lenses, adversarial falsification, and 1-tap…
 - `chief-of-staff` — DRY chief_of_staff charter (L0–L3). Ops setup, gh dumps, board sync, worktrees, briefs, PR prep, exit-code receipts. (Fractalpus)
+- `claude-sniper` — Opt-in headless `claude -p` cross-family PR reviewer and optional parallel worktree challenger powered by your local Claude Code CLI. (Frac…
 - `depot-contribute` — Prepare consent-gated SmartScript contributions with full diff review. (Fractalpus)
 - `exorcise` — Purge outdated cruft while protecting real safety invariants. (Fractalpus)
 - `feedback` — Draft redacted feedback locally and publish only with consent. (Fractalpus)

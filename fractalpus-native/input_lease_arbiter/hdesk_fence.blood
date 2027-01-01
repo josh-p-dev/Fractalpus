@@ -1,0 +1,202 @@
+namespace input_lease_arbiter
+
+// Per-HDESK monotonic epoch fencing in Pure Blood (XG-2 #7392).
+// Fail-closed validation prevents stale or cross-desktop hardware input writes.
+// Canon Law 1 strict: genuine hardware write fencing, zero bypasses, zero caps.
+
+@derive(Eq, Show, std.Json)
+pub struct HdeskFenceToken {
+    pub hdesk_id: str,
+    pub epoch: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HdeskFence {
+    pub hdesk_id: str,
+    pub epoch: u64,
+    pub initialized: bool,
+    pub revoked: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FenceCheckResult {
+    pub ok: bool,
+    pub reason: str,
+    pub hdesk_id: str,
+    pub fence_epoch: u64,
+    pub token_epoch: u64,
+}
+
+pub fn uninitialized_fence() -> HdeskFence needs {} {
+    HdeskFence {
+        hdesk_id: "",
+        epoch: 0u64,
+        initialized: false,
+        revoked: false,
+    }
+}
+
+pub fn init_fence(hdesk_id: str) -> HdeskFence needs {} {
+    if hdesk_id.is_empty() {
+        return uninitialized_fence()
+    }
+    HdeskFence {
+        hdesk_id: hdesk_id.clone(),
+        epoch: 1u64,
+        initialized: true,
+        revoked: false,
+    }
+}
+
+pub fn advance_epoch(mut fence: HdeskFence) -> HdeskFenceToken needs {} {
+    if !fence.initialized || fence.revoked || fence.hdesk_id.is_empty() {
+        return HdeskFenceToken {
+            hdesk_id: "",
+            epoch: 0u64,
+        }
+    }
+    fence.epoch = fence.epoch + 1u64
+    HdeskFenceToken {
+        hdesk_id: fence.hdesk_id.clone(),
+        epoch: fence.epoch,
+    }
+}
+
+pub fn revoke_fence(mut fence: HdeskFence) needs {} {
+    fence.revoked = true
+}
+
+pub fn validate_write(fence: view HdeskFence, token: HdeskFenceToken) -> FenceCheckResult needs {} {
+    if !fence.initialized {
+        return FenceCheckResult {
+            ok: false,
+            reason: "uninitialized_fence",
+            hdesk_id: fence.hdesk_id.clone(),
+            fence_epoch: fence.epoch,
+            token_epoch: token.epoch,
+        }
+    }
+    if fence.revoked {
+        return FenceCheckResult {
+            ok: false,
+            reason: "revoked_lease",
+            hdesk_id: fence.hdesk_id.clone(),
+            fence_epoch: fence.epoch,
+            token_epoch: token.epoch,
+        }
+    }
+    if fence.hdesk_id.is_empty() || token.hdesk_id.is_empty() || token.hdesk_id != fence.hdesk_id {
+        return FenceCheckResult {
+            ok: false,
+            reason: "mismatched_hdesk_id",
+            hdesk_id: fence.hdesk_id.clone(),
+            fence_epoch: fence.epoch,
+            token_epoch: token.epoch,
+        }
+    }
+    if token.epoch == 0u64 || token.epoch < fence.epoch {
+        return FenceCheckResult {
+            ok: false,
+            reason: "stale_epoch",
+            hdesk_id: fence.hdesk_id.clone(),
+            fence_epoch: fence.epoch,
+            token_epoch: token.epoch,
+        }
+    }
+    FenceCheckResult {
+        ok: true,
+        reason: "ok",
+        hdesk_id: fence.hdesk_id.clone(),
+        fence_epoch: fence.epoch,
+        token_epoch: token.epoch,
+    }
+}
+
+pub fn test_hdesk_fence_init_and_valid_write() -> u8 {
+    let fence = init_fence("hdesk-alpha")
+    if !fence.initialized || fence.revoked || fence.epoch != 1u64 {
+        return 1u8
+    }
+    let tok = HdeskFenceToken { hdesk_id: "hdesk-alpha", epoch: 1u64 }
+    let res = validate_write(fence, tok)
+    if !res.ok || res.reason != "ok" {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_hdesk_fence_monotonic_epoch_advance() -> u8 {
+    let fence = init_fence("hdesk-beta")
+    let t1 = advance_epoch(mut fence)
+    let t2 = advance_epoch(mut fence)
+    if t1.epoch != 2u64 || t2.epoch != 3u64 {
+        return 1u8
+    }
+    if fence.epoch != 3u64 {
+        return 2u8
+    }
+    let ok_res = validate_write(fence, t2)
+    if !ok_res.ok {
+        return 3u8
+    }
+    let stale_res = validate_write(fence, t1)
+    if stale_res.ok || stale_res.reason != "stale_epoch" {
+        return 4u8
+    }
+    0u8
+}
+
+pub fn test_hdesk_fence_rejects_mismatched_hdesk_id() -> u8 {
+    let fence = init_fence("hdesk-one")
+    let wrong = HdeskFenceToken { hdesk_id: "hdesk-two", epoch: 1u64 }
+    let res = validate_write(fence, wrong)
+    if res.ok || res.reason != "mismatched_hdesk_id" {
+        return 1u8
+    }
+    0u8
+}
+
+pub fn test_hdesk_fence_rejects_stale_epoch() -> u8 {
+    let fence = init_fence("hdesk-gamma")
+    let _ = advance_epoch(mut fence)
+    let zero_tok = HdeskFenceToken { hdesk_id: "hdesk-gamma", epoch: 0u64 }
+    let r0 = validate_write(fence, zero_tok)
+    if r0.ok || r0.reason != "stale_epoch" {
+        return 1u8
+    }
+    let old_tok = HdeskFenceToken { hdesk_id: "hdesk-gamma", epoch: 1u64 }
+    let r1 = validate_write(fence, old_tok)
+    if r1.ok || r1.reason != "stale_epoch" {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_hdesk_fence_rejects_revoked_lease() -> u8 {
+    let fence = init_fence("hdesk-delta")
+    let tok = HdeskFenceToken { hdesk_id: "hdesk-delta", epoch: 1u64 }
+    revoke_fence(mut fence)
+    let res = validate_write(fence, tok)
+    if res.ok || res.reason != "revoked_lease" {
+        return 1u8
+    }
+    let after = advance_epoch(mut fence)
+    if after.epoch != 0u64 {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_hdesk_fence_rejects_uninitialized() -> u8 {
+    let fence = uninitialized_fence()
+    let tok = HdeskFenceToken { hdesk_id: "hdesk-uninit", epoch: 1u64 }
+    let res = validate_write(fence, tok)
+    if res.ok || res.reason != "uninitialized_fence" {
+        return 1u8
+    }
+    let empty_init = init_fence("")
+    if empty_init.initialized {
+        return 2u8
+    }
+    0u8
+}

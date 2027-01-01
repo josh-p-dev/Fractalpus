@@ -74,10 +74,16 @@ def test_peer_review_explain_and_status_no_api_calls(tmp_path: Path, capsys) -> 
     repo = tmp_path / "repo"
     repo.mkdir()
 
+    empty_plugin = tmp_path / "empty_plugin"
+    (empty_plugin / "scripts").mkdir(parents=True)
+    (empty_plugin / "scripts" / "peer_reviewer.py").write_text(
+        '"""Minimal plugin stub without peer reviewer hooks."""\n',
+        encoding="utf-8",
+    )
     with (
         patch.object(subprocess, "run", side_effect=AssertionError("must not invoke subprocess")),
         patch.object(consent_discovery, "discover_local_claude_cli", return_value="/fake/claude"),
-        patch.object(jev_ci_peer_cell, "_load_peer_reviewer_module", return_value=None),
+        patch.object(jev_ci_peer_cell, "find_plugin_root", return_value=empty_plugin),
     ):
         rc_ex = jev_ci_peer_cell.cmd_peer_review_explain(argparse.Namespace(json=True))
         out_ex = json.loads(capsys.readouterr().out)
@@ -103,7 +109,13 @@ def test_peer_review_explain_and_status_no_api_calls(tmp_path: Path, capsys) -> 
 def test_peer_review_enable_claude_code_persists_consent(tmp_path: Path, capsys) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
-    with patch.object(jev_ci_peer_cell, "_load_peer_reviewer_module", return_value=None):
+    empty_plugin = tmp_path / "empty_plugin"
+    (empty_plugin / "scripts").mkdir(parents=True)
+    (empty_plugin / "scripts" / "peer_reviewer.py").write_text(
+        '"""Minimal plugin stub without peer reviewer hooks."""\n',
+        encoding="utf-8",
+    )
+    with patch.object(jev_ci_peer_cell, "find_plugin_root", return_value=empty_plugin):
         rc = jev_ci_peer_cell.cmd_peer_review_enable(
             argparse.Namespace(
                 provider="claude-code",

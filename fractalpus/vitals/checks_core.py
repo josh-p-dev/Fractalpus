@@ -555,7 +555,9 @@ def _iter_compiled_guards_fingerprint_paths(repo_root: Path) -> list[Path]:
             sorted(
                 p
                 for p in ops_dir.iterdir()
-                if p.is_file() and p.suffix in {".json", ".jsonl"}
+                if p.is_file()
+                and p.suffix in {".json", ".jsonl"}
+                and p.name != _COMPILED_GUARDS_CACHE_NAME
             )
         )
     cells_dir = repo_root / "fractalpus" / "rsi_propose_cells"
@@ -588,7 +590,7 @@ def _load_compiled_guards_cache(repo_root: Path, fp: list[list[Any]]) -> dict[st
     mem_hit = _COMPILED_GUARDS_MEM_CACHE.get(root_key)
     if mem_hit is not None and mem_hit[0] == key:
         return dict(mem_hit[1])
-    cache_path = repo_root / ".ops" / ".cache" / _COMPILED_GUARDS_CACHE_NAME
+    cache_path = repo_root / ".ops" / _COMPILED_GUARDS_CACHE_NAME
     try:
         if not cache_path.is_file():
             return None
@@ -606,22 +608,22 @@ def _load_compiled_guards_cache(repo_root: Path, fp: list[list[Any]]) -> dict[st
 
 
 def _save_compiled_guards_cache(repo_root: Path, fp: list[list[Any]], result: dict[str, Any]) -> None:
-    """Persist compiled-guards vitals keyed by input fingerprint."""
+    """Persist compiled-guards vitals atomically keyed by input fingerprint."""
     root_key = str(repo_root.resolve())
     _COMPILED_GUARDS_MEM_CACHE[root_key] = (_fp_key(fp), dict(result))
     ops_dir = repo_root / ".ops"
     try:
         if not ops_dir.is_dir():
             return
-        cache_dir = ops_dir / ".cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        target = cache_dir / _COMPILED_GUARDS_CACHE_NAME
-        tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-        tmp.write_text(
-            json.dumps({"fingerprint": fp, "result": result}, separators=(",", ":")),
-            encoding="utf-8",
+        from fractalpus.fs_atomic import atomic_write_json
+
+        target = ops_dir / _COMPILED_GUARDS_CACHE_NAME
+        atomic_write_json(
+            target,
+            {"fingerprint": fp, "result": result},
+            indent=2,
+            sort_keys=False,
         )
-        tmp.replace(target)
     except Exception:  # noqa: BLE001, S110
         pass
 

@@ -309,6 +309,17 @@ pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
         return if receipt.ok { 0u8 } else { 2u8 }
     }
 
+    if cmd == "half-life" || cmd == "half_life" {
+        let raw = if args.len() > 1u64 {
+            args[1u64].clone()
+        } else {
+            read_stdin_text()
+        }
+        let receipt = evaluate_half_life_json(raw)
+        write_stdout_line(std.json.encode(receipt))
+        return if receipt.ok { 0u8 } else { 2u8 }
+    }
+
     let err = make_error_receipt("unknown_command")
     write_stdout_line(std.json.encode(err))
     2u8

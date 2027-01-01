@@ -1,0 +1,218 @@
+namespace freshness_decay_s0
+
+@derive(std.Json, Copy)
+pub struct HalfLifeEvalInput {
+    pub base_confidence: f64,
+    pub source_weight: f64,
+    pub elapsed_seconds: f64,
+    pub half_life_seconds: f64,
+    pub fresh_threshold: f64,
+    pub verify_threshold: f64,
+}
+
+@derive(std.Json)
+pub struct HalfLifeEvalReceipt {
+    pub ok: bool,
+    pub backend: str,
+    pub decision: str,
+    pub effective_confidence: f64,
+    pub base_confidence: f64,
+    pub source_weight: f64,
+    pub age_factor: f64,
+    pub half_lives_elapsed: f64,
+    pub elapsed_seconds: f64,
+    pub half_life_seconds: f64,
+    pub reason: str,
+    pub error: str,
+}
+
+priv fn hl_is_finite(x: f64) -> bool {
+    !std.f64.is_nan(x) && !std.f64.is_infinite(x)
+}
+
+priv fn hl_clamp01(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0
+    }
+    if x > 1.0 {
+        return 1.0
+    }
+    x
+}
+
+priv fn make_hl_error_receipt(msg: str) -> HalfLifeEvalReceipt {
+    HalfLifeEvalReceipt {
+        ok: false,
+        backend: "blood_s0",
+        decision: "",
+        effective_confidence: 0.0,
+        base_confidence: 0.0,
+        source_weight: 0.0,
+        age_factor: 0.0,
+        half_lives_elapsed: 0.0,
+        elapsed_seconds: 0.0,
+        half_life_seconds: 0.0,
+        reason: "",
+        error: msg.clone(),
+    }
+}
+
+pub fn evaluate_half_life(inp: HalfLifeEvalInput) -> HalfLifeEvalReceipt {
+    if !hl_is_finite(inp.base_confidence)
+        || !hl_is_finite(inp.source_weight)
+        || !hl_is_finite(inp.elapsed_seconds)
+        || !hl_is_finite(inp.half_life_seconds)
+        || !hl_is_finite(inp.fresh_threshold)
+        || !hl_is_finite(inp.verify_threshold)
+    {
+        return make_hl_error_receipt("non_finite_numeric_field")
+    }
+    if inp.half_life_seconds <= 0.0 {
+        return make_hl_error_receipt("invalid_half_life")
+    }
+    if inp.elapsed_seconds < 0.0 {
+        return make_hl_error_receipt("negative_elapsed_seconds")
+    }
+
+    let base_confidence = hl_clamp01(inp.base_confidence)
+    let source_weight = hl_clamp01(inp.source_weight)
+    let fresh_threshold = hl_clamp01(inp.fresh_threshold)
+    let verify_threshold = hl_clamp01(inp.verify_threshold)
+
+    if fresh_threshold < verify_threshold {
+        return make_hl_error_receipt("fresh_below_verify_threshold")
+    }
+
+    let ln2 = 0.6931471805599453
+    let half_lives_elapsed = inp.elapsed_seconds / inp.half_life_seconds
+    let age_factor = if inp.elapsed_seconds <= 0.0 {
+        1.0
+    } else {
+        std.f64.exp(-(ln2 * inp.elapsed_seconds) / inp.half_life_seconds)
+    }
+
+    let effective_confidence = hl_clamp01(base_confidence * source_weight * age_factor)
+
+    let decision = ""
+    let reason = ""
+    if effective_confidence < verify_threshold {
+        decision = "evict_stale"
+        reason = "below_verify_threshold"
+    } else if effective_confidence >= fresh_threshold {
+        decision = "hit_fresh"
+        reason = "fresh_and_stable"
+    } else {
+        decision = "verify_gear1"
+        reason = "below_fresh_threshold"
+    }
+
+    HalfLifeEvalReceipt {
+        ok: true,
+        backend: "blood_s0",
+        decision: decision,
+        effective_confidence: effective_confidence,
+        base_confidence: base_confidence,
+        source_weight: source_weight,
+        age_factor: age_factor,
+        half_lives_elapsed: half_lives_elapsed,
+        elapsed_seconds: inp.elapsed_seconds,
+        half_life_seconds: inp.half_life_seconds,
+        reason: reason,
+        error: "",
+    }
+}
+
+pub fn evaluate_half_life_json(raw_json: str) -> HalfLifeEvalReceipt {
+    let decoded = try {
+        std.json.decode<HalfLifeEvalInput>(raw_json)?
+    } catch {
+        std.json.Bad { .. } => return make_hl_error_receipt("malformed_json"),
+    }
+    evaluate_half_life(decoded)
+}
+
+pub fn test_half_life_eval_accuracy() -> u8 {
+    let r0 = evaluate_half_life(HalfLifeEvalInput {
+        base_confidence: 1.0,
+        source_weight: 1.0,
+        elapsed_seconds: 0.0,
+        half_life_seconds: 30.0,
+        fresh_threshold: 0.78,
+        verify_threshold: 0.42,
+    })
+    assert(r0.ok)
+    assert(r0.decision == "hit_fresh")
+    assert(r0.reason == "fresh_and_stable")
+    assert(std.f64.abs(r0.age_factor - 1.0) < 1e-9)
+    assert(std.f64.abs(r0.half_lives_elapsed - 0.0) < 1e-9)
+
+    let r1 = evaluate_half_life(HalfLifeEvalInput {
+        base_confidence: 1.0,
+        source_weight: 1.0,
+        elapsed_seconds: 30.0,
+        half_life_seconds: 30.0,
+        fresh_threshold: 0.78,
+        verify_threshold: 0.42,
+    })
+    assert(r1.ok)
+    assert(r1.decision == "verify_gear1")
+    assert(r1.reason == "below_fresh_threshold")
+    assert(std.f64.abs(r1.age_factor - 0.5) < 1e-9)
+    assert(std.f64.abs(r1.half_lives_elapsed - 1.0) < 1e-9)
+    assert(std.f64.abs(r1.effective_confidence - 0.5) < 1e-9)
+
+    let r2 = evaluate_half_life(HalfLifeEvalInput {
+        base_confidence: 1.0,
+        source_weight: 1.0,
+        elapsed_seconds: 60.0,
+        half_life_seconds: 30.0,
+        fresh_threshold: 0.78,
+        verify_threshold: 0.42,
+    })
+    assert(r2.ok)
+    assert(r2.decision == "evict_stale")
+    assert(r2.reason == "below_verify_threshold")
+    assert(std.f64.abs(r2.age_factor - 0.25) < 1e-9)
+    assert(std.f64.abs(r2.half_lives_elapsed - 2.0) < 1e-9)
+    0u8
+}
+
+pub fn test_half_life_eval_invalid_inputs() -> u8 {
+    let bad_hl = evaluate_half_life(HalfLifeEvalInput {
+        base_confidence: 0.9,
+        source_weight: 1.0,
+        elapsed_seconds: 0.0,
+        half_life_seconds: 0.0,
+        fresh_threshold: 0.78,
+        verify_threshold: 0.42,
+    })
+    assert(!bad_hl.ok)
+    assert(bad_hl.error == "invalid_half_life")
+
+    let neg_elapsed = evaluate_half_life(HalfLifeEvalInput {
+        base_confidence: 0.9,
+        source_weight: 1.0,
+        elapsed_seconds: -1.0,
+        half_life_seconds: 30.0,
+        fresh_threshold: 0.78,
+        verify_threshold: 0.42,
+    })
+    assert(!neg_elapsed.ok)
+    assert(neg_elapsed.error == "negative_elapsed_seconds")
+
+    let bad_thresh = evaluate_half_life(HalfLifeEvalInput {
+        base_confidence: 0.9,
+        source_weight: 1.0,
+        elapsed_seconds: 0.0,
+        half_life_seconds: 30.0,
+        fresh_threshold: 0.3,
+        verify_threshold: 0.5,
+        })
+    assert(!bad_thresh.ok)
+    assert(bad_thresh.error == "fresh_below_verify_threshold")
+
+    let bad_json = evaluate_half_life_json("{}")
+    assert(!bad_json.ok)
+    assert(bad_json.error == "malformed_json")
+    0u8
+}

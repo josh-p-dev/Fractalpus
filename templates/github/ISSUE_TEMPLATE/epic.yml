@@ -1,0 +1,75 @@
+name: Living Epic
+description: Strategic epic with grounded problem context, architecture, sub-issues, and living decision log.
+title: "[EPIC] "
+labels:
+  - epic
+  - status:backlog
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This epic is a living GitHub memory anchor. Keep sections grounded with exact `file:line` references, command receipts, and explicit decision records.
+  - type: textarea
+    id: strategic_objective
+    attributes:
+      label: Strategic Objective
+      description: Clear statement of the mission outcome and why it matters now.
+      placeholder: State the strategic outcome and measurable success definition.
+    validations:
+      required: true
+  - type: textarea
+    id: user_story_and_why
+    attributes:
+      label: User Story & Why
+      description: Who benefits, what capability unlocks, and what pain is removed.
+      placeholder: As a <role>, I want <capability>, so that <value>.
+    validations:
+      required: true
+  - type: textarea
+    id: problem_context
+    attributes:
+      label: Problem Context (file:line)
+      description: Grounded codebase evidence with exact file:line citations and reproduction notes.
+      placeholder: |
+        - `path/to/file.py:42` — observed behavior and root cause.
+    validations:
+      required: true
+  - type: textarea
+    id: architectural_design
+    attributes:
+      label: Architectural Design & Rejected Alternatives
+      description: Proposed design, key invariants, and alternatives considered and rejected.
+      placeholder: |
+        ### Chosen Design
+        ...
+        ### Rejected Alternatives
+        - Option A — reason rejected.
+    validations:
+      required: true
+  - type: textarea
+    id: child_sub_issues
+    attributes:
+      label: Child Sub-Issues & Owned Globs
+      description: Disjoint child sub-issues linking back to this epic with strictly non-overlapping owned globs.
+      placeholder: |
+        - [ ] `#<M>` — `<slot>`: `path/to/owned/**`
+    validations:
+      required: true
+  - type: textarea
+    id: behavioral_acceptance
+    attributes:
+      label: Behavioral Acceptance
+      description: End-to-end behavioral acceptance criteria and verification commands.
+      placeholder: |
+        - [ ] Command receipt: `pytest -q ...`
+    validations:
+      required: true
+  - type: textarea
+    id: living_decision_log
+    attributes:
+      label: Living Decision Log
+      description: Append timestamped architectural or scope decisions as the epic evolves (Reason + Expiry).
+      placeholder: |
+        - `YYYY-MM-DD`: Decision — Reason (Expiry: `YYYY-MM-DD` or condition).
+    validations:
+      required: false

@@ -48,6 +48,15 @@ _PLAYBOOK_SECTION = (
     "- **Quality/Races/Media:** `verify-falsify`, `bon-mav race`, "
     "`humanizer`, `podcast`.\n"
 )
+_LIVING_MEMORY_HEADING = "### Living GitHub Memory"
+_LIVING_MEMORY_SECTION = (
+    "### Living GitHub Memory\n"
+    "- **Issue Templates (non-clobbering):** `.github/ISSUE_TEMPLATE/` "
+    "(`epic.yml`, `sub_issue.yml`, `decision.yml`, `config.yml`).\n"
+    "- **SmartScripts:** `living-issue-author`, `living-issue-auditor`, "
+    "`living-issue-memory-sync`, `living-issue-context-packer` "
+    "(seeded automatically via `init` / `upgrade`, offline fail-open).\n"
+)
 _TRANSPORT_ERROR_TOKENS = (
     "download_sha256sums_failed",
     "download_manifest_failed",
@@ -425,6 +434,35 @@ def _inject_four_system_playbook(repo_dir: Path) -> bool:
     return True
 
 
+def _inject_living_github_memory_block(repo_dir: Path) -> bool:
+    """Idempotently inject the Living GitHub Memory block before MANAGED:END."""
+    agents_path = repo_dir / "AGENTS.md"
+    if not agents_path.is_file():
+        return False
+    try:
+        with agents_path.open("r", encoding="utf-8", newline="") as handle:
+            text = handle.read()
+    except (OSError, UnicodeError):
+        return False
+    if text.count(_MANAGED_START_MARKER) != 1 or text.count(_MANAGED_END_MARKER) != 1:
+        return False
+    start_idx = text.find(_MANAGED_START_MARKER)
+    end_idx = text.find(_MANAGED_END_MARKER)
+    if start_idx >= end_idx:
+        return False
+    if _LIVING_MEMORY_HEADING in text:
+        return False
+    eol = "\r\n" if "\r\n" in text else "\n"
+    before = text[:end_idx]
+    after = text[end_idx:]
+    prefix = before.rstrip("\r\n")
+    section = _LIVING_MEMORY_SECTION.replace("\n", eol)
+    updated = f"{prefix}{eol}{eol}{section}{after}"
+    with agents_path.open("w", encoding="utf-8", newline="") as handle:
+        handle.write(updated)
+    return True
+
+
 def _apply_post_init_keys_and_playbook(repo_dir: Path, *, is_json: bool) -> None:
     """Fast (<5ms), zero-network, fail-soft key gitignore, playbook & status step."""
     try:
@@ -442,6 +480,11 @@ def _apply_post_init_keys_and_playbook(repo_dir: Path, *, is_json: bool) -> None
 
     try:
         _inject_four_system_playbook(repo_dir)
+    except Exception:
+        pass
+
+    try:
+        _inject_living_github_memory_block(repo_dir)
     except Exception:
         pass
 
@@ -516,6 +559,19 @@ def _seed_repos_for_upgrade(
                 )
 
                 summary = seed_default_smartscripts(repo_dir)
+                try:
+                    from fractalpus.smartscripts.living_issue_pack_seeder import (
+                        stamp_living_issue_templates,
+                    )
+
+                    summary["living_issue_templates"] = stamp_living_issue_templates(
+                        repo_dir, force=False
+                    )
+                    summary["living_memory_block_injected"] = (
+                        _inject_living_github_memory_block(repo_dir)
+                    )
+                except Exception:
+                    pass
                 repos_result[str(repo_dir)] = summary
                 if isinstance(summary, dict) and summary.get("ok", True):
                     seeded_count += 1
@@ -533,7 +589,21 @@ def _seed_repos_for_upgrade(
     try:
         from fractalpus.smartscripts.fleet_starter_pack import seed_default_smartscripts
 
-        return seed_default_smartscripts(repo_dir)
+        summary = seed_default_smartscripts(repo_dir)
+        try:
+            from fractalpus.smartscripts.living_issue_pack_seeder import (
+                stamp_living_issue_templates,
+            )
+
+            summary["living_issue_templates"] = stamp_living_issue_templates(
+                repo_dir, force=False
+            )
+            summary["living_memory_block_injected"] = (
+                _inject_living_github_memory_block(repo_dir)
+            )
+        except Exception:
+            pass
+        return summary
     except Exception as exc:
         return {"ok": False, "warning": str(exc)}
 

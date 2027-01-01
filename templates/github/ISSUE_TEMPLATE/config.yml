@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Living Issue Standards
+    url: https://github.com/josh-p-dev/Fractalpus/blob/main/templates/github/ISSUE_TEMPLATE/epic.yml
+    about: Follow the Living Epic, Sub-Issue, and Decision templates to keep GitHub issues grounded as durable project memory.
+  - name: Living Sub-Issue Template
+    url: https://github.com/josh-p-dev/Fractalpus/blob/main/templates/github/ISSUE_TEMPLATE/sub_issue.yml
+    about: Use strictly disjoint owned globs, grounded file:line evidence, and explicit verification commands.
+  - name: Living Decision Record Template
+    url: https://github.com/josh-p-dev/Fractalpus/blob/main/templates/github/ISSUE_TEMPLATE/decision.yml
+    about: Capture architectural choices with Context, Options Considered, Decision, Reason + Expiry, and Consequences.

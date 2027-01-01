@@ -258,7 +258,8 @@ def prepare_manifest_lanes_outside_lock(
         no_gh = bool(explicit_no_gh or ((not is_l3) and parent_issue_val and not ticket_val))
         allow_peer_takeover = bool(args.allow_peer_takeover or entry.get("allow_peer_takeover"))
 
-        gh_key = (pcp_level, epic_val, ticket_val, parent_issue_val, no_gh, allow_peer_takeover)
+        is_hotfix = bool(getattr(args, "hotfix", False) or entry.get("hotfix") or snap_manifest.get("hotfix"))
+        gh_key = (pcp_level, epic_val, ticket_val, parent_issue_val, no_gh, allow_peer_takeover, is_hotfix)
         prev_pf = verified_preflight.get(slot_name)
         if prev_pf is None or prev_pf["gh_key"] != gh_key:
             ob._enforce_gh_issue_binding(
@@ -268,6 +269,7 @@ def prepare_manifest_lanes_outside_lock(
                 ticket_issue=ticket_val,
                 parent_issue=parent_issue_val,
                 no_gh_issue=no_gh,
+                hotfix=is_hotfix,
                 cwd=resolved_cwd,
             )
             ob._enforce_peer_swarm_fairness(

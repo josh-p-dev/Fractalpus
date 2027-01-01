@@ -26,6 +26,7 @@ from fractalpus.mission_control.html import render_dashboard_html
 from fractalpus.mission_control.multi_repo_cockpit import collect_multi_repo_cockpit
 
 STRICT_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+NO_CACHE_CONTROL = "no-store, no-cache, must-revalidate, max-age=0"
 
 
 def is_loopback_host(host: str) -> bool:
@@ -148,6 +149,11 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         # Keep stdout/stderr clean during interactive sessions and tests.
         return
 
+    def _send_no_cache_headers(self) -> None:
+        self.send_header("Cache-Control", NO_CACHE_CONTROL)
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
+
     def _send_bytes(
         self,
         status: int,
@@ -158,7 +164,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self._send_no_cache_headers()
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
@@ -182,7 +188,7 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
 
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
+        self._send_no_cache_headers()
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Accel-Buffering", "no")
         if bounded:

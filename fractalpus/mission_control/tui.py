@@ -33,8 +33,22 @@ def render_tui(snapshot: dict[str, Any], *, use_color: bool = True) -> str:
     lines: list[str] = []
     title = _paint("FRACTALPUS MISSION CONTROL", f"{_BOLD}{_CYAN}", use_color=use_color)
     ts = str(snapshot.get("generated_utc") or "")
+    freshness = snapshot.get("freshness")
+    freshness_label = ""
+    if isinstance(freshness, str) and freshness.strip():
+        freshness_label = freshness.strip()
+    elif isinstance(freshness, dict):
+        parts: list[str] = []
+        f_status = str(freshness.get("status") or "").strip()
+        if f_status:
+            parts.append(f_status)
+        f_age = freshness.get("age_s")
+        if f_age is not None and f_age != "":
+            parts.append(f"age={f_age}s")
+        freshness_label = " ".join(parts)
+    header_meta = f"{ts}  [{freshness_label}]" if freshness_label else ts
     root = str(snapshot.get("repo_root") or "")
-    lines.append(f"{title}  {_paint(ts, _DIM, use_color=use_color)}")
+    lines.append(f"{title}  {_paint(header_meta, _DIM, use_color=use_color)}")
     lines.append(_paint(f"repo: {root}", _DIM, use_color=use_color))
     lines.append(_paint("=" * 72, _CYAN, use_color=use_color))
 
@@ -169,6 +183,60 @@ def render_tui(snapshot: dict[str, Any], *, use_color: bool = True) -> str:
         suffix = f" (+{len(packs) - 8} more)" if len(packs) > 8 else ""
         lines.append(f"  {names}{suffix}")
 
+    # 5b. 3-Gear SmartScript Provenance
+    raw_prov = snapshot.get("smartscript_provenance")
+    if raw_prov is None:
+        raw_prov = ss.get("provenance") if isinstance(ss, dict) else None
+    if raw_prov is None:
+        raw_prov = ss.get("recent_runs") if isinstance(ss, dict) else None
+    if isinstance(raw_prov, dict):
+        prov_entries = (
+            raw_prov.get("entries")
+            or raw_prov.get("runs")
+            or raw_prov.get("items")
+            or []
+        )
+    elif isinstance(raw_prov, list):
+        prov_entries = raw_prov
+    else:
+        prov_entries = []
+    if not isinstance(prov_entries, list):
+        prov_entries = []
+    lines.append("")
+    lines.append(
+        f"{_paint('[3-Gear SmartScript Provenance]', f'{_BOLD}{_CYAN}', use_color=use_color)}  "
+        f"count={len(prov_entries)}"
+    )
+    if not prov_entries:
+        lines.append(_paint("  none recorded", _DIM, use_color=use_color))
+    else:
+        for entry in prov_entries[:8]:
+            if not isinstance(entry, dict):
+                continue
+            gear = str(entry.get("gear") or entry.get("tier") or "-").strip()
+            script_name = str(
+                entry.get("script")
+                or entry.get("script_name")
+                or entry.get("id")
+                or entry.get("name")
+                or "unknown"
+            ).strip()
+            result = str(
+                entry.get("status")
+                or entry.get("last_result")
+                or entry.get("result")
+                or "unknown"
+            ).strip()
+            res_low = result.lower()
+            res_col = (
+                _GREEN
+                if res_low in {"ok", "pass", "passed", "success", "succeeded", "completed"}
+                else (_RED if res_low in {"error", "fail", "failed", "blocked"} else _YELLOW)
+            )
+            lines.append(
+                f"  [{gear}] {script_name}  {_paint(result, res_col, use_color=use_color)}"
+            )
+
     # 6. Ghost Hands Status & PiP Mosaic Leases
     gh = snapshot.get("ghost_hands") or {}
     gh_state = str(gh.get("state") or "unknown")
@@ -192,6 +260,81 @@ def render_tui(snapshot: dict[str, Any], *, use_color: bool = True) -> str:
                 f"  - {lease.get('lease_id')}  surface={lease.get('surface') or 'browser'}  "
                 f"hdesk={lease.get('hdesk_name') or '-'}  tab={lease.get('tab_group_id') or '-'}  "
                 f"[{tier_b} | {ctrl}]{watch_part}"
+            )
+
+    # 6b. Concurrent Real-Computer Runs
+    raw_cr = snapshot.get("computer_runs")
+    if raw_cr is None and isinstance(gh, dict):
+        raw_cr = gh.get("computer_runs")
+    cr_dict = raw_cr if isinstance(raw_cr, dict) else {}
+    if isinstance(raw_cr, dict):
+        cr_runs = raw_cr.get("runs") or raw_cr.get("items") or []
+    elif isinstance(raw_cr, list):
+        cr_runs = raw_cr
+    else:
+        cr_runs = []
+    if not isinstance(cr_runs, list):
+        cr_runs = []
+
+    read_share_obj = snapshot.get("read_share") if isinstance(snapshot.get("read_share"), dict) else {}
+    read_share_hit_rate = snapshot.get("read_share_hit_rate")
+    if read_share_hit_rate is None:
+        read_share_hit_rate = read_share_obj.get("hit_rate")
+    if read_share_hit_rate is None:
+        read_share_hit_rate = cr_dict.get("read_share_hit_rate")
+
+    hub_obj = snapshot.get("hub") if isinstance(snapshot.get("hub"), dict) else {}
+    hub_status = snapshot.get("hub_status")
+    if hub_status is None:
+        hub_status = hub_obj.get("status")
+    if hub_status is None:
+        hub_status = cr_dict.get("hub_status")
+
+    cr_meta_parts = [f"count={len(cr_runs)}"]
+    if read_share_hit_rate is not None and read_share_hit_rate != "":
+        cr_meta_parts.append(f"read_share_hit_rate={read_share_hit_rate}")
+    if hub_status is not None and str(hub_status).strip() != "":
+        cr_meta_parts.append(f"hub_status={hub_status}")
+    lines.append("")
+    lines.append(
+        f"{_paint('[Concurrent Real-Computer Runs]', f'{_BOLD}{_CYAN}', use_color=use_color)}  "
+        + "  ".join(cr_meta_parts)
+    )
+    if not cr_runs:
+        lines.append(_paint("  none active", _DIM, use_color=use_color))
+    else:
+        for run in cr_runs[:8]:
+            if not isinstance(run, dict):
+                continue
+            run_id = str(
+                run.get("run_id")
+                or run.get("seat_id")
+                or run.get("lease_id")
+                or run.get("id")
+                or "unknown"
+            ).strip()
+            desktop = str(
+                run.get("desktop")
+                or run.get("hdesk_name")
+                or run.get("hdesk")
+                or "-"
+            ).strip()
+            st = str(run.get("status") or run.get("state") or "unknown").strip()
+            st_low = st.lower()
+            st_col = (
+                _GREEN
+                if st_low in {"active", "running", "healthy", "ok"}
+                else (_RED if st_low in {"error", "failed", "blocked"} else _YELLOW)
+            )
+            lane = str(
+                run.get("lane")
+                or run.get("active_lane")
+                or run.get("surface")
+                or "-"
+            ).strip()
+            lines.append(
+                f"  - {run_id}  desktop={desktop}  "
+                f"status={_paint(st, st_col, use_color=use_color)}  lane={lane}"
             )
 
     # 7. Worktrees

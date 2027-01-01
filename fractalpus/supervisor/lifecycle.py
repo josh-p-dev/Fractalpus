@@ -62,6 +62,18 @@ from fractalpus.supervisor.cards import (
 from fractalpus.supervisor.watch import (
     _normalize_registry_payload,
 )
+from fractalpus.supervisor.shift_graph_auditor import (
+    ShiftGraphAuditReport,
+    ShiftNode,
+    audit_shift_graph,
+)
+
+
+def audit_shift_graph_for_lifecycle(
+    nodes: Iterable[ShiftNode | Mapping[str, Any]],
+) -> ShiftGraphAuditReport:
+    """Delegate cross-tier L0-L3 shift graph auditing from supervisor lifecycle."""
+    return audit_shift_graph(nodes)
 
 def _parse_iso_epoch(raw: Any) -> float | None:
     text = str(raw or "").strip()

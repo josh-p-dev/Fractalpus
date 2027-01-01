@@ -306,6 +306,34 @@ def _cmd_bus_scale(args: argparse.Namespace) -> int:
     return 0 if result.passed else 2
 
 
+def _cmd_goose_cockpit(args: argparse.Namespace) -> int:
+    from fractalpus.crucibles.goose_cockpit_live_e2e_crucible import (
+        run_goose_cockpit_live_e2e_crucible,
+    )
+
+    try:
+        receipt = run_goose_cockpit_live_e2e_crucible(
+            receipt_path=getattr(args, "receipt", None),
+        )
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        if getattr(args, "json_out", False):
+            _emit_json({"ok": False, "error_type": type(exc).__name__, "error": str(exc)})
+        else:
+            print(f"crucible-gen4 goose-cockpit error: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "json_out", False):
+        _emit_json(receipt.to_dict())
+    else:
+        print(
+            f"crucible-gen4 goose-cockpit ok={receipt.ok} "
+            f"repos={receipt.repos_rendered} xss_neutralized={receipt.xss_neutralized} "
+            f"cdn={receipt.external_cdn_tags} jargon_leaks={receipt.jargon_leaks} "
+            f"xray_ok={receipt.xray_drilldown_ok} eta_8277_absent={receipt.eta_8277_absent}"
+        )
+    return 0 if receipt.ok else 2
+
+
 def cmd_crucible_gen4(args: argparse.Namespace) -> int:
     sub = getattr(args, "crucible_gen4_subcommand", None) or "status"
     if sub == "status":
@@ -318,6 +346,8 @@ def cmd_crucible_gen4(args: argparse.Namespace) -> int:
         return _cmd_ablate(args)
     if sub == "bus-scale":
         return _cmd_bus_scale(args)
+    if sub == "goose-cockpit":
+        return _cmd_goose_cockpit(args)
     print(f"crucible-gen4 error: unknown subcommand {sub!r}", file=sys.stderr)
     return 2
 
@@ -390,6 +420,14 @@ def register_parser(
     p_bus_scale.add_argument("--reads-per-worker", type=int, default=12, help="Iterations per reader process.")
     p_bus_scale.add_argument("--json", dest="json_out", action="store_true", help="Emit structured JSON.")
     p_bus_scale.set_defaults(func=cmd_crucible_gen4)
+
+    p_goose = sub.add_parser(
+        "goose-cockpit",
+        help="Run live multi-repo Goose cockpit E2E smoke crucible.",
+    )
+    p_goose.add_argument("--receipt", default=None, help="Optional path to write the atomic JSON receipt.")
+    p_goose.add_argument("--json", dest="json_out", action="store_true", help="Emit structured JSON.")
+    p_goose.set_defaults(func=cmd_crucible_gen4)
 
     p.set_defaults(func=cmd_crucible_gen4)
     return p

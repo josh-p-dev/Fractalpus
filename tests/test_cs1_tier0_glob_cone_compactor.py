@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from fractalpus.memory.cone_compactor import (
@@ -124,7 +125,7 @@ def test_tier0_digest_determinism_and_dedup_suppression() -> None:
         contract_hash="sha256:deadbeef",
     )
     assert first.digest_sha256 == second.digest_sha256
-    assert len(first.digest_sha256) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", first.digest_sha256)
     assert first.deduped_suppressed is False
 
     suppressed_by_last = compact_tier0_cone(
@@ -176,7 +177,7 @@ def test_inject_tier0_cone_preserves_full_ceiling_constant(tmp_path: Path) -> No
     )
     assert len(res.block) <= TIER0_CONE_MAX_CHARS
     assert "contract_hash=sha256:contract999" in res.block
-    assert len(res.digest_sha256) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", res.digest_sha256)
     assert res.deduped_suppressed is False
 
     dup = inject_tier0_cone(

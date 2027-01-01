@@ -1094,6 +1094,30 @@ class BrowserFarm:
             "violation_count": violation_count,
         }
 
+    def run_private_cc0_workflow(
+        self,
+        asset: Any,
+        *,
+        hardware_driver: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
+        dry_run: bool = True,
+        binary_path: str | Path | None = None,
+        staging_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Delegate a private Chrome CC0 asset workflow through this farm's invariants."""
+        from fractalpus.ghost_hands.private_chrome_cc0_workflow import (
+            run_private_cc0_workflow as _run_cc0_workflow,
+        )
+
+        result = _run_cc0_workflow(
+            asset,
+            farm=self,
+            hardware_driver=hardware_driver,
+            dry_run=dry_run,
+            binary_path=binary_path,
+            staging_dir=staging_dir,
+        )
+        return result.to_dict()
+
 
 def dispatch_browser_farm(
     action: str,

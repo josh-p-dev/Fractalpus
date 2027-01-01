@@ -175,3 +175,37 @@ def test_pure_stdlib_isolation() -> None:
                 assert not alias.name.startswith("fractalpus")
         elif isinstance(node, ast.ImportFrom) and node.module:
             assert not node.module.startswith("fractalpus")
+
+
+def test_autopilot_daemon_supervisor_discovers_and_runs_github_living_sync(tmp_path: Path) -> None:
+    from fractalpus.autopilot.daemon_supervisor import discover_autopilot_subsystems
+
+    discovered = discover_autopilot_subsystems(strict=False)
+    assert "github_living_sync" in discovered
+    spec = discovered["github_living_sync"]
+    assert spec["name"] == "github_living_sync"
+    assert spec["cadence_sec"] == 180.0
+    assert spec["timeout_sec"] == 30.0
+    assert callable(spec["run"])
+
+    payload = json.dumps(
+        {
+            "number": 8256,
+            "title": "Discovered Sync Issue",
+            "body": "## Acceptance Criteria\n- Live entrypoint discovery works.",
+            "state": "open",
+        }
+    )
+
+    def fake_get(_url: str, _headers: dict[str, str]):
+        return 200, {"ETag": '"etag-discovered"', "X-RateLimit-Remaining": "4500"}, payload
+
+    res = spec["run"](
+        tmp_path,
+        {"repo": "josh-p-dev/Fractalpus", "issue_number": 8256, "http_get": fake_get},
+    )
+    assert res["status"] == "synced"
+    assert res["written"] == 1
+    cached = cache.read_cached_issue(tmp_path, 8256)
+    assert cached["cache_status"] == "ok"
+    assert cached["title"] == "Discovered Sync Issue"

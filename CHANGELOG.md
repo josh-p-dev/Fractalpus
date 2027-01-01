@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.40] - 2027-01-01
+
+Landmark release shipping **61 merged commits** since `v5.21.39`, including ALL 4 P0 `.39 -> .40` release gates (`YE-1` `#7602`, `YE-2` `#7605`, `YE-3` `#7629`, `YA-1` `#7586`) plus full Gen-2 waves `XV`, `XW`, `XX`, `XY`, `YA`, `YC`, `YD`, `YG`, and `YH`.
+
+### Fixed — P0 Live-Host & Native Delegation Gates (`YE`, `YA`)
+- **`YE-1` Live `autopilot status` PID Alignment (`#7602`):** Truthfully report live `native_blood` hub PID, `alive=True`, and prevent stale duplicate hub processes.
+- **`YE-2` `smartscripts doctor` & `stats` Reconciliation (`#7605`):** Reconcile `capability_index.json` split-brain (`stale=false`) and fix `smartscripts stats` corrupt/empty JSON warning.
+- **`YE-3` Wheel `scripts.config_loader` Imports (`#7629`):** Switch all 25 wheel-packaged `scripts.config_loader` imports to `fractalpus.config_loader` for zero `RuntimeWarning` on isolated installs.
+- **`YA-1` Native `board` Delegation (`#7586`):** Delegate `fractalpus board` subcommands cleanly through the native `fractalpus` binary.
+
+### Added — Gen-2 Waves (`XV`, `XW`, `XX`, `XY`, `YC`, `YD`, `YG`, `YH`)
+- **Multi-Seat Live Spine, Scaling Harness & Cockpit (`XW`, `YD`):** Multi-seat scaling harness, live world-state cockpit, and runtime verification.
+- **4-Gear Real-Computer Runner, Onboarding & Verification Pack (`XY`, `YG`, `YH`):** 4-Gear real-computer runner, onboarding/routes/narrator, and Canon Law 1 verification pack gates.
+- **Pure-Blood Train/Shatter, Release/Handoff/Docs-Sync & RSI (`XX`, `YC`, `XV`):** Pure-Blood batch packer & shatter parity, release/handoff/docs-sync upgrades, and live RSI fixes.
+
 ## [5.21.39] - 2027-01-01
 
 Supersedes unpublished `v5.21.38` (blocked by live isolated-venv gate catch on `#7473`). Ships **14 additional commits** on top of `v5.21.38` (**75+ total since `v5.21.36`**).

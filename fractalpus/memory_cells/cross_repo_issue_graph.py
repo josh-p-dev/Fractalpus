@@ -9,13 +9,18 @@ from __future__ import annotations
 import heapq
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json
+from fractalpus.memory_cells.spec_code_drift_detector import (
+    IssueSpecSnapshot,
+    SpecDriftReport,
+    detect_spec_to_code_drift,
+)
 
 SCHEMA_VERSION: str = "es1.cross_repo_issue_graph.v1"
 
@@ -249,6 +254,9 @@ def _coerce_node(
                 blocks.append(ref)
 
     meta = raw.get("metadata")
+    metadata_dict = dict(meta) if isinstance(meta, Mapping) else {}
+    if body and "body" not in metadata_dict:
+        metadata_dict["body"] = body
     return CrossRepoIssueNode(
         issue_ref=issue_ref,
         repo=repo,
@@ -257,7 +265,7 @@ def _coerce_node(
         title=str(raw.get("title", "")),
         depends_on=tuple(depends_on),
         blocks=tuple(blocks),
-        metadata=dict(meta) if isinstance(meta, Mapping) else {},
+        metadata=metadata_dict,
     )
 
 
@@ -416,12 +424,54 @@ def load_graph_json(path: Path | str) -> CrossRepoGraphReport:
     return CrossRepoGraphReport.from_dict(data)
 
 
+def audit_graph_spec_drift(
+    graph_or_nodes: CrossRepoGraphReport | Mapping[str, CrossRepoIssueNode] | Sequence[CrossRepoIssueNode],
+    repo_root_or_paths: Path | str | Collection[str],
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, SpecDriftReport]:
+    """Audit living-issue nodes in a graph for spec-to-code drift.
+
+    Accepts a :class:`CrossRepoGraphReport`, a mapping of
+    ``issue_ref -> CrossRepoIssueNode``, or a sequence of
+    :class:`CrossRepoIssueNode` instances. Returns a dict mapping each
+    ``issue_ref`` (sorted ascending) to its :class:`SpecDriftReport`.
+    """
+    if isinstance(graph_or_nodes, CrossRepoGraphReport):
+        nodes_map: Mapping[str, CrossRepoIssueNode] = graph_or_nodes.nodes
+    elif isinstance(graph_or_nodes, Mapping):
+        nodes_map = graph_or_nodes
+    else:
+        nodes_map = {node.issue_ref: node for node in graph_or_nodes}
+
+    reports: dict[str, SpecDriftReport] = {}
+    for issue_ref in sorted(nodes_map.keys()):
+        node = nodes_map[issue_ref]
+        snapshot = IssueSpecSnapshot.from_body(
+            node.number,
+            str(node.metadata.get("body", "")),
+            title=node.title,
+            state=node.status,
+            repo=node.repo,
+        )
+        reports[issue_ref] = detect_spec_to_code_drift(
+            snapshot,
+            repo_root_or_paths,
+            now_utc=now_utc,
+        )
+    return reports
+
+
 __all__ = [
     "SCHEMA_VERSION",
     "CrossRepoCycleError",
     "CrossRepoGraphReport",
     "CrossRepoIssueNode",
+    "IssueSpecSnapshot",
+    "SpecDriftReport",
+    "audit_graph_spec_drift",
     "build_cross_repo_issue_graph",
+    "detect_spec_to_code_drift",
     "export_graph_json",
     "load_graph_json",
     "normalize_issue_ref",

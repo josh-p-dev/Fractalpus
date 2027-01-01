@@ -246,6 +246,54 @@ def _resolve_common_git_dir(ws_root: Path) -> Path | None:
     return None
 
 
+def _resolve_git_toplevel(path: Path) -> Path | None:
+    """Resolve the active git worktree root via ``git rev-parse --show-toplevel``."""
+    target = path if path.is_dir() else path.parent
+    if not target.exists():
+        for anc in target.parents:
+            if anc.exists():
+                target = anc
+                break
+        else:
+            return None
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(target),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            creationflags=_WIN32_NO_WINDOW,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return Path(proc.stdout.strip()).resolve()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return None
+
+
+def _resolve_active_worktree_root(ws_root: Path | None, raw_targets: Sequence[str] = ()) -> Path | None:
+    """Resolve the active linked git worktree root for contracts, merge-base & target normalization.
+
+    Checks target paths first (when ``cwd`` is the main repo root but edits target a linked
+    worktree), then ``git rev-parse --show-toplevel`` on ``ws_root``, falling back cleanly
+    to ``ws_root``.
+    """
+    if ws_root is not None:
+        for raw_t in raw_targets:
+            text = str(raw_t or "").strip().strip('"').strip("'")
+            if not text:
+                continue
+            wt_root = _resolve_linked_worktree_root(text, ws_root)
+            if wt_root is not None:
+                return wt_root
+        toplevel = _resolve_git_toplevel(ws_root)
+        if toplevel is not None:
+            return toplevel
+    return ws_root
+
+
 def _resolve_linked_worktree_root(target_path_str: str, ws_root: Path) -> Path | None:
     """If ``target_path_str`` lies inside a verified linked git worktree of ``ws_root``,
     return that worktree root; otherwise return ``None`` (fail-closed)."""
@@ -1145,7 +1193,7 @@ def _resolve_merge_base_sha(payload: Mapping[str, Any], ws_root: Path | None) ->
                 cwd=str(ws_root),
                 capture_output=True,
                 text=True,
-                timeout=2,
+                timeout=5,
                 check=False,
                 creationflags=_WIN32_NO_WINDOW,
             )
@@ -1429,9 +1477,11 @@ def evaluate_pre_tool_use(
     if not raw_targets:
         return None
 
+    active_wt_root = _resolve_active_worktree_root(ws_root, raw_targets)
+
     norm_targets: list[str] = []
     for raw_t in raw_targets:
-        norm = normalize_guard_path(raw_t, ws_root=ws_root)
+        norm = normalize_guard_path(raw_t, ws_root=active_wt_root)
         if not norm:
             continue
         # Protected trust boundaries are ALWAYS denied (never exempt via .ops/** or override).
@@ -1552,18 +1602,25 @@ def evaluate_pre_tool_use(
                 return None
 
             # Tier-2: fail-closed unless valid, non-expired PlanContractV1 matches.
-            expected_work_id = _resolve_expected_work_id(payload, ws_root)
-            repo = _resolve_repo_id(payload, ws_root)
-            merge_base_sha = _resolve_merge_base_sha(payload, ws_root)
-            if merge_base_sha is None and (ws_root / ".git").exists():
+            git_root = active_wt_root if active_wt_root is not None else ws_root
+            expected_work_id = _resolve_expected_work_id(payload, git_root)
+            repo = _resolve_repo_id(payload, git_root)
+            merge_base_sha = _resolve_merge_base_sha(payload, git_root)
+            if merge_base_sha is None and (git_root / ".git").exists():
                 return _format_deny(
                     harness,
                     REASON_CONTRACT_BASE_SHA_DRIFT,
                     "Unable to resolve git merge-base SHA for Tier-2 PlanContractV1 verification (fail-closed).",
                 )
 
+            contracts_dir = git_root / DEFAULT_CONTRACTS_REL_DIR
+            if not contracts_dir.is_dir() and ws_root is not None and ws_root != git_root:
+                main_contracts_dir = ws_root / DEFAULT_CONTRACTS_REL_DIR
+                if main_contracts_dir.is_dir():
+                    contracts_dir = main_contracts_dir
+
             c_ok, c_reason, c_detail = _verify_any_contract(
-                ws_root / DEFAULT_CONTRACTS_REL_DIR,
+                contracts_dir,
                 expected_work_id=expected_work_id,
                 repo=repo,
                 current_base_sha=merge_base_sha,

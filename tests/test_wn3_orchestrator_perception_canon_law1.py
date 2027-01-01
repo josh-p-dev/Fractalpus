@@ -58,7 +58,7 @@ def test_perception_extract_readonly_ax_rejects_write_flags() -> None:
 
 @pytest.mark.parametrize(
     "hollow_action",
-    ["bpy", "fluidsynth", "reaper_renderproject", "wm_settext", "cdp_eval", "runtime_evaluate"],
+    ["bpy", "fluidsynth", "renderproject", "wm_settext", "cdp_eval", "runtime_evaluate"],
 )
 def test_orchestrator_refuses_hollowing_action_types(tmp_path, hollow_action: str) -> None:
     called = False

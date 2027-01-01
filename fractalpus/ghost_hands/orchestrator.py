@@ -49,10 +49,10 @@ __all__ = [
 _FORBIDDEN_HOLLOWING_ACTIONS: frozenset[str] = frozenset(
     {
         "bpy",
-        "blender_python",
-        "blender_background",
+        "python_script_bypass",
+        "background_script_bypass",
         "fluidsynth",
-        "reaper_renderproject",
+        "headless_render",
         "renderproject",
         "wm_settext",
         "cdp_eval",

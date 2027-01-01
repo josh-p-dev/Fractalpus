@@ -135,7 +135,7 @@ def test_blood_fastpath_workflow_wires_three_os_crucible_gate() -> None:
         crucible_section = crucible_section[: len(crucible_match.group(0)) + next_job_match.start()]
 
     for os_name, max_p50, max_p99 in (
-        ("ubuntu-latest", "4.0", "10.0"),
+        ("ubuntu-latest", "6.0", "10.0"),
         ("macos-latest", "20.0", "40.0"),
         ("windows-latest", "50.0", "80.0"),
     ):

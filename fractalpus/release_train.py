@@ -27,6 +27,11 @@ def _load_compat_shim():
     existing = _sys.modules.get(_SHIM_NAME)
     if existing is not None:
         return existing
+    pkg = _sys.modules.get("fractalpus.release_train")
+    if pkg is not None and getattr(pkg, "__file__", None) and hasattr(pkg, "__path__"):
+        import fractalpus.release_train.compat_shim as _cs
+
+        return _cs
     spec = _importlib_util.spec_from_file_location(_SHIM_NAME, _SHIM_PATH)
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load compat shim from {_SHIM_PATH}")

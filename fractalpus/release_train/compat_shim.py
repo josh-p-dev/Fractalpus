@@ -3,17 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator
-from contextlib import contextmanager
 import copy
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
 import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import platform
 import random
 import re
@@ -23,8 +17,14 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+from typing import Any
 
 # Legacy ghost_hands.binary_installer retired in 8-module core reset.
 DEFAULT_GITHUB_REPO = "josh-p-dev/Fractalpus"
@@ -1769,7 +1769,7 @@ class ReleaseTrainController:
                     scope=f"release:{self.config.version}",
                     run_id=run_id,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - fail-closed lock acquisition boundary
                 lock_code = getattr(
                     exc,
                     "exit_code",
@@ -1841,7 +1841,7 @@ class ReleaseTrainController:
                 exit_code=0,
                 proof_capsule_path=self.proof_capsule_path,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - fail-closed release execution boundary
             err_msg = str(exc)
             self._cleanup_worktree()
             self._rollback_refs()
@@ -1999,7 +1999,7 @@ def export_stage_telemetry(
 def _normalize_tag_version(tag: str | None) -> str | None:
     if not tag:
         return None
-    return tag[1:] if tag.startswith("v") else tag
+    return tag.removeprefix("v")
 
 
 def _read_pyproject_version(repo_root: Path) -> str | None:
@@ -2408,7 +2408,7 @@ def collect_release_train_status(
             build_sha256_manifest,
             verify_sha256_manifest,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - fail-closed optional module import
         extra_blockers.append(
             f"Failed to import fractalpus.rsi.immutable_rails (fail-closed): {exc}"
         )
@@ -2417,7 +2417,7 @@ def collect_release_train_status(
         if manifest_path.exists():
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except Exception as exc:
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
                 extra_blockers.append(
                     f"Corrupt or unreadable immutable rail manifest at {manifest_path}: {exc}"
                 )
@@ -2433,7 +2433,7 @@ def collect_release_train_status(
                             manifest,
                             ops_dir=root / ".ops",
                         )
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 - fail-closed manifest verification
                         extra_blockers.append(
                             f"Immutable rail manifest verification failed: {exc}"
                         )
@@ -2460,7 +2460,7 @@ def collect_release_train_status(
             else:
                 try:
                     build_sha256_manifest(root)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - fail-closed rail file read
                     extra_blockers.append(
                         f"Failed to read core immutable rail files: {exc}"
                     )
@@ -2640,9 +2640,7 @@ def _is_safe_artifact_filename(filename: str) -> bool:
         return False
     if "/" in filename or "\\" in filename:
         return False
-    if Path(filename).is_absolute():
-        return False
-    return True
+    return not Path(filename).is_absolute()
 
 
 def _parse_sha256sums(sha_file: Path) -> tuple[dict[str, str], str | None]:
@@ -2650,7 +2648,7 @@ def _parse_sha256sums(sha_file: Path) -> tuple[dict[str, str], str | None]:
         return {}, "sha256sums_missing"
     try:
         text = sha_file.read_text(encoding="utf-8")
-    except Exception as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return {}, f"sha256sums_unreadable:{exc}"
     entries: dict[str, str] = {}
     for raw_line in text.splitlines():
@@ -2662,8 +2660,7 @@ def _parse_sha256sums(sha_file: Path) -> tuple[dict[str, str], str | None]:
             return {}, f"malformed_line:{line!r}"
         digest = parts[0].strip().lower()
         filename = parts[1].strip()
-        if filename.startswith("*"):
-            filename = filename[1:]
+        filename = filename.removeprefix("*")
         if not _SHA256_HEX_RE.fullmatch(digest):
             return {}, f"invalid_sha256:{filename}"
         if not _is_safe_artifact_filename(filename):
@@ -2681,7 +2678,7 @@ def _load_keyring_from_json(keyring_path: Path) -> Any:
 
     raw = json.loads(keyring_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
-        raise ValueError(f"Keyring JSON must be an object: {keyring_path}")
+        raise ValueError(f"Keyring JSON must be an object: {keyring_path}")  # noqa: TRY004 - preserve ValueError API contract
     if isinstance(raw.get("hmac_keys"), dict):
         keys_map = raw["hmac_keys"]
     elif isinstance(raw.get("keys"), dict):
@@ -2691,7 +2688,7 @@ def _load_keyring_from_json(keyring_path: Path) -> Any:
     hmac_keys: dict[str, str] = {}
     for kid, secret in keys_map.items():
         if not isinstance(kid, str) or not isinstance(secret, str):
-            raise ValueError(f"Invalid keyring entry for key_id={kid!r}")
+            raise ValueError(f"Invalid keyring entry for key_id={kid!r}")  # noqa: TRY004 - preserve ValueError API contract
         hmac_keys[kid] = secret
     return CapsuleKeyring(hmac_keys=hmac_keys)
 
@@ -2841,7 +2838,7 @@ def verify_native_blood_release_manifest(
     if cap_path is not None:
         try:
             cap_data = json.loads(cap_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError, ValueError):
             return _result(
                 verified=False,
                 tampered=True,
@@ -2974,7 +2971,7 @@ def _verify_dist_cli(args: argparse.Namespace) -> int:
         if args.keyring_json:
             try:
                 keyring = _load_keyring_from_json(Path(args.keyring_json))
-            except Exception as exc:
+            except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
                 errors.append(f"failed to load keyring: {exc}")
 
         cap_path: Path | None = None
@@ -2994,7 +2991,7 @@ def _verify_dist_cli(args: argparse.Namespace) -> int:
             capsule_path_used = str(cap_path)
             try:
                 cap_data = json.loads(cap_path.read_text(encoding="utf-8"))
-            except Exception as exc:
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
                 errors.append(f"proof capsule JSON parse failed: {exc}")
                 capsule_verified = False
             else:
@@ -3030,8 +3027,7 @@ def _verify_dist_cli(args: argparse.Namespace) -> int:
                             errors.append(
                                 f"capsule verification failed: {cap_receipt.reject_reason}"
                             )
-                            for err in cap_receipt.errors:
-                                errors.append(err)
+                            errors.extend(cap_receipt.errors)
 
     ok = len(errors) == 0
     payload = {

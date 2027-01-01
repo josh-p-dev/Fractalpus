@@ -196,10 +196,17 @@ else:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+def _ledger_lock_path(path_str: str) -> str:
+    """Return ``path_str`` unchanged if it already ends with ``.lock`` (case-insensitive)."""
+    if path_str.lower().endswith(".lock"):
+        return path_str
+    return path_str + ".lock"
+
+
 @contextmanager
 def _ledger_lock(path_str: str) -> Iterator[None]:
     """Share Blood's stable sidecar across ledger opens, writes and closes."""
-    lock_path = path_str + ".lock"
+    lock_path = _ledger_lock_path(path_str)
     handle = _open_ledger_lock(lock_path)
     try:
         deadline = time.monotonic() + 5.0

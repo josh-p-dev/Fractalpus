@@ -142,13 +142,20 @@ def _fallback_file_lock(lock_path: Path, timeout_s: float = 0.5) -> Iterator[Non
                 pass
 
 
+def _ensure_lock_path(target: Path) -> Path:
+    """Return ``target`` unchanged if it already ends with ``.lock`` (case-insensitive)."""
+    if target.name.lower().endswith(".lock"):
+        return target
+    return target.parent / f"{target.name}.lock"
+
+
 def _fallback_append_jsonl_locked(
     path: Path, record: dict[str, Any], lock_timeout_s: float = 0.5
 ) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
-    lock_file = target.parent / f"{target.name}.lock"
+    lock_file = _ensure_lock_path(target)
     with _fallback_file_lock(lock_file, timeout_s=lock_timeout_s):
         with target.open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(line)

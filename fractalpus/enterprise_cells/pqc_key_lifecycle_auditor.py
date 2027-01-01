@@ -24,6 +24,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.enterprise_cells.pqc_deprecation_auditor import (
+    PQCDeprecationAuditReport,
+    audit_pqc_algorithm_deprecation,
+)
 from fractalpus.fs_atomic import atomic_write_json
 
 PQC_KEY_LIFECYCLE_SCHEMA_VERSION = "fractalpus.pqc.key_lifecycle_audit.v1"
@@ -59,6 +63,8 @@ __all__ = [
     "PQC_KEY_LIFECYCLE_SCHEMA_VERSION",
     "KeyLifecycleAuditReport",
     "PQCKeyRecord",
+    "audit_key_records_deprecation",
+    "audit_pqc_algorithm_deprecation",
     "audit_pqc_key_lifecycle",
     "persist_key_lifecycle_receipt",
 ]
@@ -230,6 +236,44 @@ def persist_key_lifecycle_receipt(report: KeyLifecycleAuditReport, receipt_path:
     target.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(target, report.to_dict())
     return target
+
+
+def audit_key_records_deprecation(
+    records: Sequence[PQCKeyRecord | Mapping[str, Any]],
+    *,
+    now: datetime | None = None,
+    require_digest: bool = True,
+    receipt_path: Path | str | None = None,
+) -> PQCDeprecationAuditReport:
+    """Audit key lifecycle records for deprecated classical/weak algorithms via :mod:`pqc_deprecation_auditor`."""
+    usage_records: list[dict[str, Any]] = []
+    for entry in records:
+        if isinstance(entry, PQCKeyRecord):
+            usage_records.append(
+                {
+                    "component_id": entry.key_id,
+                    "algorithm": entry.algorithm,
+                    "digest_algorithm": entry.digest_algorithm,
+                    "usage_context": entry.role,
+                }
+            )
+        elif isinstance(entry, Mapping):
+            usage_records.append(
+                {
+                    "component_id": entry.get("key_id", entry.get("component_id")),
+                    "algorithm": entry.get("algorithm"),
+                    "digest_algorithm": entry.get("digest_algorithm", "SHA-384"),
+                    "usage_context": entry.get("role"),
+                }
+            )
+        else:
+            usage_records.append(entry)  # type: ignore[arg-type]
+    return audit_pqc_algorithm_deprecation(
+        usage_records,
+        now=now,
+        require_digest=require_digest,
+        receipt_path=receipt_path,
+    )
 
 
 def _parse_optional_timestamp(

@@ -43,7 +43,9 @@ def _parse_timestamp(value: Any) -> datetime | None:
             ts = float(value)
             if not math.isfinite(ts):
                 return None
-            # Treat millisecond epoch values cleanly.
+            # Reject negative epoch timestamps and treat millisecond epochs cleanly.
+            if ts < 0.0:
+                return None
             if ts > 1e12:
                 ts /= 1000.0
             return datetime.fromtimestamp(ts, tz=timezone.utc)
@@ -78,11 +80,11 @@ def _extract_float(entry: Mapping[str, Any], keys: tuple[str, ...]) -> float | N
     for key in keys:
         if key in entry and entry[key] is not None:
             val = entry[key]
-            if isinstance(val, bool):
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
                 continue
             try:
                 num = float(val)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             if not math.isfinite(num):
                 continue
@@ -168,6 +170,10 @@ def _read_jsonl_tail(path: Path, tail_bytes: int = DEFAULT_TAIL_BYTES) -> list[d
     When the file exceeds ``tail_bytes``, seek to ``size - tail_bytes`` and skip
     the potentially truncated first line.
     """
+    if isinstance(tail_bytes, bool) or not isinstance(tail_bytes, int) or tail_bytes < 0:
+        return []
+    if not path.is_file():
+        return []
     try:
         st = os.stat(path)
     except OSError:
@@ -969,10 +975,10 @@ def _normalize_reuse_savings(raw: Any) -> dict[str, float]:
         normalized: dict[str, float] = {}
         for key in _REUSE_SAVINGS_FIELDS:
             val = raw.get(key)
-            if val is not None and not isinstance(val, bool):
+            if val is not None and not isinstance(val, bool) and isinstance(val, (int, float)):
                 try:
                     num = float(val)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     normalized[key] = 0.0
                     continue
                 if not math.isfinite(num) or num < 0.0:
@@ -1197,7 +1203,18 @@ class LongitudinalScorecard:
 def _coerce_snapshot(item: Mapping[str, Any] | CycleMetricsSnapshot) -> CycleMetricsSnapshot:
     if isinstance(item, CycleMetricsSnapshot):
         return item
-    return CycleMetricsSnapshot.from_mapping(item)
+    if isinstance(item, Mapping):
+        return CycleMetricsSnapshot.from_mapping(item)
+    return CycleMetricsSnapshot(cycle_id="")
+
+
+def _safe_epsilon(value: Any, default: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    num = float(value)
+    if not math.isfinite(num) or num < 0.0:
+        return default
+    return num
 
 
 def _derive_cycle_id(rec: Mapping[str, Any], default: str = "default") -> str:
@@ -1617,9 +1634,18 @@ def evaluate_regression_watchdog(
     absolute_epsilon: float = 0.0,
 ) -> dict[str, Any]:
     """Evaluate consecutive-cycle regression and pendulum oscillation alerts."""
-    if isinstance(min_consecutive_cycles, bool) or min_consecutive_cycles < 1:
+    if isinstance(min_consecutive_cycles, bool) or not isinstance(min_consecutive_cycles, int) or min_consecutive_cycles < 1:
         min_consecutive_cycles = 1
-    snapshots = [_coerce_snapshot(c) for c in cycles]
+    rel_eps = _safe_epsilon(relative_epsilon, 1e-6)
+    abs_eps = _safe_epsilon(absolute_epsilon, 0.0)
+    if not isinstance(cycles, Sequence) or isinstance(cycles, (str, bytes)):
+        snapshots: list[CycleMetricsSnapshot] = []
+    else:
+        snapshots = [
+            _coerce_snapshot(c)
+            for c in cycles
+            if isinstance(c, (CycleMetricsSnapshot, Mapping))
+        ]
     alerts: list[RegressionAlert] = []
     pendulum_alerts: list[RegressionAlert] = []
     checked_metrics: list[str] = []
@@ -1641,8 +1667,8 @@ def evaluate_regression_watchdog(
                 values[idx - 1],
                 values[idx],
                 pref,
-                relative_epsilon,
-                absolute_epsilon,
+                rel_eps,
+                abs_eps,
             ):
                 streak += 1
             else:
@@ -1671,7 +1697,7 @@ def evaluate_regression_watchdog(
 
         # 2. Pendulum / oscillation detection (>= 3 alternating significant transitions)
         signs: list[int] = [
-            _transition_sign(values[i - 1], values[i], relative_epsilon, absolute_epsilon)
+            _transition_sign(values[i - 1], values[i], rel_eps, abs_eps)
             for i in range(1, len(values))
         ]
         # Build trailing run of strictly alternating non-zero signs
@@ -1743,7 +1769,14 @@ def compute_longitudinal_scorecard(
     now = _utc_now(now_utc)
 
     if cycles is not None:
-        snapshots = [_coerce_snapshot(c) for c in cycles]
+        if not isinstance(cycles, Sequence) or isinstance(cycles, (str, bytes)):
+            snapshots = []
+        else:
+            snapshots = [
+                _coerce_snapshot(c)
+                for c in cycles
+                if isinstance(c, (CycleMetricsSnapshot, Mapping))
+            ]
     else:
         snapshots = load_rsi_cycle_snapshots(root, tail_bytes=tail_bytes, _cap_records=_cap_records)
 

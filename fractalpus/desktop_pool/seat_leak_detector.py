@@ -448,3 +448,26 @@ def build_seat_health_report_from_leases(
             )
         )
     return detect_seat_leaks(snapshots, pid_liveness_fn=pid_liveness_fn)
+
+
+def apply_leak_report_to_scheduler(
+    report: SeatLeakReport,
+    scheduler: Any,
+    *,
+    drain_queued: bool = True,
+) -> Any:
+    """Apply a ``SeatLeakReport`` to a ``SeatWorkStealingScheduler``.
+
+    Imports ``seat_work_stealing_scheduler`` inside the function body to avoid
+    circular top-level imports while maintaining real runtime wiring.
+    """
+    from fractalpus.desktop_pool.seat_work_stealing_scheduler import (
+        SeatWorkStealingScheduler,
+    )
+
+    if not isinstance(scheduler, SeatWorkStealingScheduler):
+        raise TypeError(
+            f"Expected SeatWorkStealingScheduler, got {type(scheduler).__name__}"
+        )
+    return scheduler.update_health_from_leak_report(report, drain_queued=drain_queued)
+

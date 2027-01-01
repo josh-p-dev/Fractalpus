@@ -160,6 +160,7 @@ def discover_autopilot_subsystems(
 
 
 from . import downstream_auto_upgrade as downstream_auto_upgrade
+from . import github_living_sync as github_living_sync
 from . import smartscript_crystallizer as smartscript_crystallizer
 
 __all__ = [

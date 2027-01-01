@@ -291,4 +291,136 @@ test "unchanged_frame_fast_path" {
     )
     assert(changed.ok && !changed.skipped_unchanged && changed.epoch == 2u64)
     assert(ring.head_seq == 2u64)
+
+    // Reverting to an earlier (non-last) frame must push again.
+    let reverted = world_ring_shm.ring_shm.ring_push_if_changed(
+        mut ring,
+        "seat-0",
+        10i64,
+        20i64,
+        64u64,
+        64u64,
+        "same",
+        128u64,
+        4u64,
+        true,
+    )
+    assert(reverted.ok && !reverted.skipped_unchanged && reverted.epoch == 3u64)
+    assert(ring.head_seq == 3u64)
+}
+
+test "u64_to_hex16_boundary_values" {
+    assert(world_ring_shm.ring_shm.u64_to_hex16(0u64) == "0000000000000000")
+    assert(world_ring_shm.ring_shm.u64_to_hex16(0xffffffffffffffffu64) == "ffffffffffffffff")
+    assert(world_ring_shm.ring_shm.u64_to_hex16(0x0123456789abcdefu64) == "0123456789abcdef")
+}
+
+test "dirty_tile_hash_sensitivity" {
+    let base = world_ring_shm.ring_shm.dirty_tile_hash("seat-0", 1i64, 2i64, 64u64, 32u64, "d0")
+    assert(base != world_ring_shm.ring_shm.dirty_tile_hash("seat-1", 1i64, 2i64, 64u64, 32u64, "d0"))
+    assert(base != world_ring_shm.ring_shm.dirty_tile_hash("seat-0", -1i64, 2i64, 64u64, 32u64, "d0"))
+    assert(base != world_ring_shm.ring_shm.dirty_tile_hash("seat-0", 1i64, 3i64, 64u64, 32u64, "d0"))
+    assert(base != world_ring_shm.ring_shm.dirty_tile_hash("seat-0", 1i64, 2i64, 65u64, 32u64, "d0"))
+    assert(base != world_ring_shm.ring_shm.dirty_tile_hash("seat-0", 1i64, 2i64, 64u64, 33u64, "d0"))
+    assert(base != world_ring_shm.ring_shm.dirty_tile_hash("seat-0", 1i64, 2i64, 64u64, 32u64, "d1"))
+}
+
+test "layout_and_offset_edge_cases" {
+    // Zero RAM and zero bps fall back to MIN_RING_SLOTS and DEFAULT_RAM_BUDGET_FRACTION_BPS
+    let z = world_ring_shm.ring_shm.compute_layout(0u64, 0u64)
+    assert(z.ram_budget_fraction_bps == world_ring_shm.ring_shm.DEFAULT_RAM_BUDGET_FRACTION_BPS)
+    assert(z.budget_bytes == 0u64)
+    assert(z.capacity == world_ring_shm.ring_shm.MIN_RING_SLOTS)
+    assert(z.total_bytes == 64u64 + 16u64 * 128u64)
+
+    // Zero capacity offset returns header bytes
+    assert(world_ring_shm.ring_shm.slot_offset_bytes(0u64, 0u64) == world_ring_shm.ring_shm.HEADER_BYTES)
+    assert(world_ring_shm.ring_shm.slot_offset_bytes(99u64, 0u64) == world_ring_shm.ring_shm.HEADER_BYTES)
+
+    // Exact boundary above MIN_RING_SLOTS: budget = 64 + 17 * 128 = 2240 at 10000 bps (100%)
+    let b17 = world_ring_shm.ring_shm.compute_layout(2240u64, 10000u64)
+    assert(b17.capacity == 17u64)
+    assert(b17.total_bytes == 2240u64)
+}
+
+test "ring_new_zero_capacity_and_empty_reads" {
+    let ring = world_ring_shm.ring_shm.ring_new(0u64)
+    assert(ring.capacity == world_ring_shm.ring_shm.MIN_RING_SLOTS)
+    assert(ring.head_seq == 0u64)
+    assert(ring.tail_seq == 0u64)
+    assert(ring.epoch == 0u64)
+    match world_ring_shm.ring_shm.ring_read_slot(ring, 0u64) {
+        .Some(_) => assert(false),
+        .None => (),
+    }
+    match world_ring_shm.ring_shm.ring_read_slot(ring, 100u64) {
+        .Some(_) => assert(false),
+        .None => (),
+    }
+}
+
+test "ring_read_slot_modulo_wrap_and_push_if_changed_canon_law" {
+    let ring = world_ring_shm.ring_shm.ring_new(4u64)
+    let bad = world_ring_shm.ring_shm.ring_push_if_changed(
+        mut ring,
+        "seat-bad",
+        0i64,
+        0i64,
+        32u64,
+        32u64,
+        "mutate",
+        64u64,
+        1u64,
+        false,
+    )
+    assert(!bad.ok)
+    assert(!bad.skipped_unchanged)
+    assert(bad.error == "canon_law_1_perception_only_violation")
+    assert(ring.head_seq == 0u64)
+    assert(ring.epoch == 0u64)
+
+    let ok_p = world_ring_shm.ring_shm.ring_push(mut ring, "seat-a", 0i64, 0i64, 16u64, 16u64, "x", 32u64, 7u64, true)
+    assert(ok_p.ok)
+    // Reading index 4 modulo capacity 4 returns slot 0
+    let .Some(s) = world_ring_shm.ring_shm.ring_read_slot(ring, 4u64) else {
+        assert(false)
+        return
+    }
+    assert(s.epoch == 1u64)
+    assert(s.seat_id == "seat-a")
+}
+
+test "verify_epoch_order_edge_cases" {
+    let empty: Vec<u64> = []
+    let r_empty = world_ring_shm.ring_shm.verify_epoch_order(empty.view_of(), 16u64)
+    assert(r_empty.ok && r_empty.monotonic && !r_empty.wrap_overwrite && r_empty.count == 0u64)
+
+    let single: Vec<u64> = [42u64]
+    let r_single = world_ring_shm.ring_shm.verify_epoch_order(single.view_of(), 16u64)
+    assert(r_single.ok && r_single.monotonic && r_single.span == 0u64 && r_single.count == 1u64)
+
+    let regressed: Vec<u64> = [10u64, 5u64]
+    let r_reg = world_ring_shm.ring_shm.verify_epoch_order(regressed.view_of(), 16u64)
+    assert(!r_reg.ok && !r_reg.monotonic && r_reg.out_of_order_index == 1i64)
+
+    // capacity == 0 disables wrap_overwrite check
+    let wide: Vec<u64> = [1u64, 1000u64]
+    let r_wide = world_ring_shm.ring_shm.verify_epoch_order(wide.view_of(), 0u64)
+    assert(r_wide.ok && r_wide.monotonic && !r_wide.wrap_overwrite && r_wide.span == 999u64)
+
+    // span == capacity - 1 is valid; span == capacity is wrap overwrite
+    let edge_ok: Vec<u64> = [1u64, 16u64]
+    let r_edge = world_ring_shm.ring_shm.verify_epoch_order(edge_ok.view_of(), 16u64)
+    assert(r_edge.ok && !r_edge.wrap_overwrite && r_edge.span == 15u64)
+}
+
+test "reader_new_zero_start_and_empty_poll" {
+    let ring = world_ring_shm.ring_shm.ring_new(4u64)
+    let cursor = world_ring_shm.ring_shm.reader_new("r0", 0u64)
+    assert(cursor.next_epoch == 1u64)
+    assert(cursor.evicted_count == 0u64)
+
+    let p = world_ring_shm.ring_shm.ring_reader_poll(ring, mut cursor)
+    assert(p.ok && !p.has_slot && !p.evicted && p.skipped_count == 0u64)
+    assert(p.next_epoch == 1u64)
 }

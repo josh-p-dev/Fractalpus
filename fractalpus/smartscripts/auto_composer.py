@@ -2690,3 +2690,274 @@ def compose_multimodal_s0_s1_s2_dag(
             "motor": motor_kind,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# WP-2 (#7282): 3-Gear (S0+S1+S2) SmartScript-First Gate & Sequence Crystallizer
+# ---------------------------------------------------------------------------
+
+_THREE_GEAR_SMARTSCRIPT_PATTERNS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
+    ("py-test", r"\bpytest\b", ("S0", "S1", "S2"), "fractalpus smartscript run py-test"),
+    ("py-lint", r"\bruff\s+check\b", ("S0", "S1", "S2"), "fractalpus smartscript run py-lint"),
+    ("blood-check", r"\bblood\s+check\b", ("S0", "S1", "S2"), "fractalpus smartscript run blood-check"),
+    ("blood-test", r"\bblood\s+test\b", ("S0", "S1", "S2"), "fractalpus smartscript run blood-test"),
+    ("pre-pr-verify", r"\bpre[_-]pr[_-]verify\b", ("S0", "S1", "S2"), "fractalpus smartscript run pre-pr-verify"),
+    ("ci-unblock", r"\bgh\s+run\s+(?:view|list)\b", ("S0", "S1", "S2"), "fractalpus smartscript run ci-unblock"),
+    ("merge-closeout", r"\bgh\s+pr\s+merge\b", ("S0", "S1", "S2"), "fractalpus smartscript run merge-closeout"),
+    ("issue-and-link", r"\bgh\s+issue\s+create\b", ("S0", "S1", "S2"), "fractalpus smartscript run issue-and-link"),
+    ("node-test", r"\bnpm\s+test\b|\bvitest\b", ("S0", "S1", "S2"), "fractalpus smartscript run node-test"),
+)
+
+_COMPILED_REDIRECT_PATTERNS: tuple[tuple[str, re.Pattern[str], tuple[str, ...], str], ...] = tuple(
+    (sid, re.compile(pat, re.IGNORECASE), gears, inv)
+    for sid, pat, gears, inv in _THREE_GEAR_SMARTSCRIPT_PATTERNS
+)
+
+
+def _normalize_command_step(cmd: str) -> str:
+    """Normalize whitespace in a CLI command without executing it."""
+    return " ".join(str(cmd).strip().split())
+
+
+def detect_smartscript_redirect(
+    commands: Sequence[str],
+    *,
+    min_occurrences: int = 2,
+    known_scripts: Sequence[tuple[str, str, tuple[str, ...], str]] | None = None,
+    depot_namespace: str = "fractalpus",
+) -> list[dict[str, Any]]:
+    """Detect repeated raw CLI commands matching existing 3-Gear SmartScripts.
+
+    Returns a list of structured redirect dicts ready for inline
+    ``[USE-SMARTSCRIPT]`` emission. Pure S0 inspection — never executes commands
+    and never labels 3-Gear SmartScripts as ``"$0"``.
+    """
+    if min_occurrences < 1:
+        raise ValueError(f"min_occurrences must be >= 1, got {min_occurrences!r}")
+    norm_cmds = [_normalize_command_step(c) for c in commands if str(c).strip()]
+    if not norm_cmds:
+        return []
+
+    matchers = (
+        tuple(
+            (sid, re.compile(pat, re.IGNORECASE), tuple(gears), inv)
+            for sid, pat, gears, inv in known_scripts
+        )
+        if known_scripts is not None
+        else _COMPILED_REDIRECT_PATTERNS
+    )
+
+    redirects: list[dict[str, Any]] = []
+    for sid, regex, gears, invocation in matchers:
+        matched = [c for c in norm_cmds if regex.search(c)]
+        if len(matched) < min_occurrences:
+            continue
+        gear_mix = "+".join(gears) if gears else "S0+S1+S2"
+        depot_ref = f"depot://{depot_namespace}/{sid}@v1"
+        message = (
+            f"[USE-SMARTSCRIPT] Repeated raw command ({len(matched)}x) matches "
+            f"3-Gear SmartScript '{sid}' [{gear_mix}: S0 deterministic + "
+            f"S1 {HOSTED_JEV_MODEL_ID} + S2 {OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL}]. "
+            f"Invoke: {invocation} ({depot_ref})"
+        )
+        redirects.append(
+            {
+                "smartscript_id": sid,
+                "occurrences": len(matched),
+                "matched_commands": matched,
+                "gears": list(gears),
+                "gear_mix": gear_mix,
+                "s1_model": HOSTED_JEV_MODEL_ID,
+                "s2_model": OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+                "suggested_invocation": invocation,
+                "depot_ref": depot_ref,
+                "message": message,
+            }
+        )
+    return redirects
+
+
+def format_use_smartscript_redirect(redirect: Mapping[str, Any]) -> str:
+    """Render an inline ``[USE-SMARTSCRIPT]`` redirect line from a redirect dict."""
+    msg = redirect.get("message")
+    if isinstance(msg, str) and msg.startswith("[USE-SMARTSCRIPT]"):
+        return msg
+    sid = str(redirect.get("smartscript_id") or "unknown")
+    gear_mix = str(redirect.get("gear_mix") or "S0+S1+S2")
+    invocation = str(redirect.get("suggested_invocation") or f"fractalpus smartscript run {sid}")
+    occurrences = int(redirect.get("occurrences") or 1)
+    depot_ref = str(redirect.get("depot_ref") or f"depot://fractalpus/{sid}@v1")
+    return (
+        f"[USE-SMARTSCRIPT] Repeated raw command ({occurrences}x) matches "
+        f"3-Gear SmartScript '{sid}' [{gear_mix}]. Invoke: {invocation} ({depot_ref})"
+    )
+
+
+def detect_recurring_sequences(
+    commands: Sequence[str],
+    *,
+    min_steps: int = 2,
+    min_occurrences: int = 2,
+) -> list[dict[str, Any]]:
+    """Detect recurring contiguous 2+ step CLI sequences without executing them."""
+    if min_steps < 2:
+        raise ValueError(f"min_steps must be >= 2, got {min_steps!r}")
+    if min_occurrences < 2:
+        raise ValueError(f"min_occurrences must be >= 2, got {min_occurrences!r}")
+
+    norm_cmds = [_normalize_command_step(c) for c in commands if str(c).strip()]
+    if len(norm_cmds) < min_steps:
+        return []
+
+    counts: dict[tuple[str, ...], int] = {}
+    max_len = min(len(norm_cmds), 6)
+    for win_len in range(min_steps, max_len + 1):
+        for i in range(len(norm_cmds) - win_len + 1):
+            seq = tuple(norm_cmds[i : i + win_len])
+            counts[seq] = counts.get(seq, 0) + 1
+
+    recurring = [
+        {"sequence": list(seq), "step_count": len(seq), "occurrences": count}
+        for seq, count in counts.items()
+        if count >= min_occurrences
+    ]
+    recurring.sort(key=lambda item: (-item["occurrences"], -item["step_count"], item["sequence"]))
+    return recurring
+
+
+def assert_three_gear_manifest(manifest: Mapping[str, Any]) -> None:
+    """Anti-flattening guard: verify a SmartScript manifest contains S0, S1, and S2 gears."""
+    if not isinstance(manifest, Mapping):
+        raise TypeError("SmartScript manifest must be a mapping")
+    gears = manifest.get("gears")
+    if not isinstance(gears, Mapping):
+        raise TypeError("Anti-flattening violation: manifest missing 'gears' mapping (S0+S1+S2 required)")
+    missing_gears = [g for g in ("s0", "s1", "s2") if not isinstance(gears.get(g), Mapping)]
+    if missing_gears:
+        raise ValueError(
+            f"Anti-flattening violation: manifest missing gear(s) {missing_gears}; "
+            "SmartScripts must compose S0+S1+S2 (never S0-only macros)"
+        )
+    nodes = manifest.get("nodes")
+    if not isinstance(nodes, Sequence) or isinstance(nodes, (str, bytes)):
+        raise TypeError("Anti-flattening violation: manifest missing 'nodes' sequence")
+    kinds = {
+        str(n.get("kind") or "").strip().lower()
+        for n in nodes
+        if isinstance(n, Mapping)
+    }
+    if "jev_s1" not in kinds:
+        raise ValueError("Anti-flattening violation: manifest DAG missing S1 'jev_s1' node")
+    if not ({"embedded_s2", "multimodal_s2"} & kinds):
+        raise ValueError(
+            "Anti-flattening violation: manifest DAG missing S2 'embedded_s2'/'multimodal_s2' node"
+        )
+
+
+def crystallize_sequence_to_three_gear(
+    sequence: Sequence[str],
+    *,
+    smartscript_id: str | None = None,
+    occurrences: int = 2,
+    description: str = "",
+    depot_namespace: str = "local",
+) -> dict[str, Any]:
+    """Compile a recurring 2+ step sequence into a TRUE 3-Gear (S0+S1+S2) SmartScript manifest.
+
+    Enforces ARMOR anti-flattening: always emits explicit S0 (deterministic
+    execution & receipts), S1 (hosted ``jev-1.16.0`` calibrated gating), and
+    S2 (``deepseek-v4.1-flash-1214:floor`` diagnosis/healing/review) nodes and
+    a ``depot://`` interoperability reference. Pure deterministic compilation —
+    never executes the sequence steps.
+    """
+    steps = [_normalize_command_step(s) for s in sequence if str(s).strip()]
+    if len(steps) < 2:
+        raise ValueError("crystallize_sequence_to_three_gear requires at least 2 non-empty steps")
+
+    digest = hashlib.sha256("\n".join(steps).encode("utf-8")).hexdigest()[:8]
+    raw_slug = smartscript_id or f"seq-{digest}"
+    slug = _validate_save_slug(raw_slug)
+    depot_ref = f"depot://{depot_namespace}/{slug}@v1"
+
+    nodes: list[dict[str, Any]] = []
+    prev_id: str | None = None
+    for idx, cmd in enumerate(steps):
+        nid = f"s0_step_{idx}"
+        nodes.append(
+            {
+                "id": nid,
+                "kind": "det",
+                "gear": "s0",
+                "depends_on": [prev_id] if prev_id else [],
+                "spec": {
+                    "command": cmd,
+                    "effect_class": "read_or_verify",
+                    "description": f"S0 deterministic step {idx + 1}: {cmd}",
+                },
+            }
+        )
+        prev_id = nid
+
+    s1_id = "s1_jev_gate"
+    nodes.append(
+        {
+            "id": s1_id,
+            "kind": "jev_s1",
+            "gear": "s1",
+            "depends_on": [prev_id] if prev_id else [],
+            "spec": {
+                "wire_type": "choice",
+                "model_id": HOSTED_JEV_MODEL_ID,
+                "prompt": f"Verify 3-Gear sequence '{slug}' outputs, detect anomalies, and route pass/heal/escalate.",
+                "sanitizes_taint": True,
+            },
+        }
+    )
+
+    s2_id = "s2_diagnose_and_heal"
+    nodes.append(
+        {
+            "id": s2_id,
+            "kind": "embedded_s2",
+            "gear": "s2",
+            "depends_on": [s1_id],
+            "spec": {
+                "model": OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+                "prompt_template": f"Diagnose any anomaly or failure in SmartScript '{slug}', propose minimal fix, and summarize receipts.",
+                "output_schema": "json_object",
+            },
+        }
+    )
+
+    manifest: dict[str, Any] = {
+        "schema_version": AUTO_COMPOSER_SCHEMA_VERSION,
+        "plan_id": slug,
+        "id": slug,
+        "name": slug,
+        "description": description or f"Crystallized 3-Gear SmartScript from {len(steps)}-step sequence ({occurrences}x observed)",
+        "depot_ref": depot_ref,
+        "occurrences": int(occurrences),
+        "gears": {
+            "s0": {
+                "kind": "deterministic",
+                "step_count": len(steps),
+                "steps": list(steps),
+            },
+            "s1": {
+                "kind": "jev_s1",
+                "model_id": HOSTED_JEV_MODEL_ID,
+                "wire_types": ["noul", "choice", "score"],
+            },
+            "s2": {
+                "kind": "openrouter_floor",
+                "model_id": OPENROUTER_DEEPSEEK_V41_1214_FAST_MODEL,
+                "role": "diagnose_heal_synthesize",
+            },
+        },
+        "nodes": nodes,
+    }
+    manifest["expr"] = build_plan_depot_expr(manifest)
+    manifest["anti_flattening_verified"] = True
+    assert_three_gear_manifest(manifest)
+    return manifest
+

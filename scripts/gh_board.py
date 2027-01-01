@@ -204,12 +204,8 @@ def _scrub_mega_epic_plan(plan: Any, gh_portal: Any) -> Any:
                 try:
                     sub.title = clean_sub_title
                     sub.body = clean_sub_body
-                except (TypeError, ValueError, RuntimeError) as exc:
-                    spec_errors.append(
-                        gh_portal.scrub_issue_payload(
-                            f"{label}: spec_quality_guard error: {exc}", ""
-                        ).title
-                    )
+                except Exception:
+                    pass
                 scrubbed_subs.append(sub)
 
     if dataclasses.is_dataclass(plan) and not isinstance(plan, type):

@@ -24,9 +24,27 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import timezone
 from pathlib import Path
 from typing import Any
+
+from fractalpus.memory_cells.cone_and_tablet_helpers import (
+    IntegrityError,
+    _BUNDLE_ID_RE,
+    _HEX64_RE,
+    _ISO_UTC_RE,
+    _PLACEHOLDER_USERS,
+    _is_placeholder_user,
+    _is_valid_ipv4_octets,
+    _parse_iso_utc,
+    _require_non_empty_str,
+    _require_str_list,
+    _signature_message_bytes,
+    _utc_now_iso,
+    _validate_signature_shape,
+    canonical_json_bytes,
+    compute_bundle_id,
+)
 
 SCHEMA_VERSION = "1.0"
 ARTIFACT_TYPES: tuple[str, ...] = ("knowledge_tablet", "graveyard_scar", "eval_receipt")
@@ -73,14 +91,6 @@ __all__ = [
     "verify_web_asset_contract_capsule",
 ]
 
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-_BUNDLE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_ISO_UTC_RE = re.compile(
-    r"^(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})T"
-    r"(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
-    r"(?:\.(?P<frac>\d{1,6}))?Z$"
-)
-
 _REQUIRED_BUNDLE_KEYS: frozenset[str] = frozenset({
     "schema_version",
     "artifact_type",
@@ -91,18 +101,6 @@ _REQUIRED_BUNDLE_KEYS: frozenset[str] = frozenset({
     "scope_tags",
     "payload",
     "bundle_id",
-})
-
-_PLACEHOLDER_USERS: frozenset[str] = frozenset({
-    "user",
-    "username",
-    "name",
-    "you",
-    "your-user",
-    "your_user",
-    "yourname",
-    "runner",
-    "runneradmin",
 })
 
 _SENSITIVE_KEY_NAMES: frozenset[str] = frozenset({
@@ -240,10 +238,6 @@ class HygieneViolationError(ValueError):
         super().__init__(message)
 
 
-class IntegrityError(ValueError):
-    """Raised when bundle schema, timestamp, content hash, or signature validation fails."""
-
-
 @dataclass
 class VerificationResult:
     """Outcome returned by a local verifier callback."""
@@ -284,92 +278,6 @@ class PruneReport:
     expired_ids: list[str]
     superseded_ids: list[str]
     active_remaining: int
-
-
-def canonical_json_bytes(obj: Any) -> bytes:
-    """Serialize ``obj`` as deterministic UTF-8 canonical JSON bytes."""
-    try:
-        encoded = json.dumps(
-            obj,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-            allow_nan=False,
-        )
-    except (TypeError, ValueError) as exc:
-        raise IntegrityError(f"Value is not canonical JSON serializable: {exc}") from exc
-    return encoded.encode("utf-8")
-
-
-def compute_bundle_id(unsigned_body: Mapping[str, Any]) -> str:
-    """Compute the SHA-256 content-addressed bundle identifier."""
-    if not isinstance(unsigned_body, Mapping):
-        raise IntegrityError("unsigned_body must be a mapping")
-    digest = hashlib.sha256(canonical_json_bytes(dict(unsigned_body))).hexdigest()
-    return f"sha256:{digest}"
-
-
-def _utc_now_iso() -> str:
-    """Return current UTC timestamp formatted as YYYY-MM-DDTHH:MM:SSZ."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_iso_utc(value: Any, field_name: str) -> datetime:
-    """Parse a strict ISO-8601 UTC timestamp ending in ``Z``."""
-    if not isinstance(value, str) or not value:
-        raise IntegrityError(f"{field_name} must be a non-empty ISO-8601 UTC string ending in 'Z'")
-    match = _ISO_UTC_RE.match(value)
-    if not match:
-        raise IntegrityError(f"{field_name} must be a strict ISO-8601 UTC timestamp ending in 'Z'")
-    frac = match.group("frac")
-    microsecond = int(frac.ljust(6, "0")) if frac is not None else 0
-    try:
-        return datetime(
-            year=int(match.group("year")),
-            month=int(match.group("month")),
-            day=int(match.group("day")),
-            hour=int(match.group("hour")),
-            minute=int(match.group("minute")),
-            second=int(match.group("second")),
-            microsecond=microsecond,
-            tzinfo=timezone.utc,
-        )
-    except ValueError as exc:
-        raise IntegrityError(f"{field_name} is not a valid calendar UTC timestamp: {exc}") from exc
-
-
-def _require_non_empty_str(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise IntegrityError(f"{field_name} must be a non-empty string")
-    return value
-
-
-def _require_str_list(value: Any, field_name: str, *, allow_empty: bool) -> list[str]:
-    if not isinstance(value, (list, tuple)):
-        raise IntegrityError(f"{field_name} must be a list of non-empty strings")
-    if not allow_empty and len(value) == 0:
-        raise IntegrityError(f"{field_name} must be a non-empty list of non-empty strings")
-    result: list[str] = []
-    for idx, item in enumerate(value):
-        if not isinstance(item, str) or not item.strip():
-            raise IntegrityError(f"{field_name}[{idx}] must be a non-empty string")
-        result.append(item)
-    return result
-
-
-def _validate_signature_shape(signature: Any) -> dict[str, Any]:
-    if not isinstance(signature, Mapping):
-        raise IntegrityError("signature must be a mapping")
-    alg = signature.get("algorithm")
-    key_id = signature.get("key_id")
-    digest = signature.get("digest")
-    if alg != "hmac-sha256":
-        raise IntegrityError("signature.algorithm must be 'hmac-sha256'")
-    if not isinstance(key_id, str) or not key_id.strip():
-        raise IntegrityError("signature.key_id must be a non-empty string")
-    if not isinstance(digest, str) or not _HEX64_RE.match(digest):
-        raise IntegrityError("signature.digest must be a 64-char lowercase hex string")
-    return {"algorithm": "hmac-sha256", "key_id": key_id, "digest": digest}
 
 
 def _validate_payload(artifact_type: str, payload: Any) -> dict[str, Any]:
@@ -615,26 +523,6 @@ class FederatedBundle:
         )
 
 
-def _is_placeholder_user(username: str) -> bool:
-    if username.startswith("<") and username.endswith(">") and len(username) > 2:
-        return True
-    return username.strip("<>").lower() in _PLACEHOLDER_USERS
-
-
-def _is_valid_ipv4_octets(ip_text: str) -> bool:
-    parts = ip_text.split(".")
-    if len(parts) != 4:
-        return False
-    for part in parts:
-        try:
-            octet = int(part)
-        except ValueError:
-            return False
-        if not (0 <= octet <= 255):
-            return False
-    return True
-
-
 def _scan_text(
     text: str,
     field_path: str,
@@ -770,13 +658,6 @@ def scan_bundle_hygiene(
     violations: list[HygieneViolation] = []
     _scan_recursive(target, "$", compiled_custom, violations)
     return violations
-
-
-def _signature_message_bytes(bundle: FederatedBundle) -> bytes:
-    return canonical_json_bytes({
-        "bundle_id": bundle.bundle_id,
-        "unsigned_body": bundle.unsigned_body(),
-    })
 
 
 class PublisherKeyring:

@@ -11,17 +11,18 @@ import importlib.util
 import sys
 import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ._common import OrganProbeContext
 
 __all__ = [
     "OrganProbeContext",
-    "register_organ_probe",
     "discover_organ_probes",
     "get_organ_probe_registry",
     "get_organs_registry",
+    "register_organ_probe",
 ]
 
 _REGISTRY_LOCK = threading.Lock()
@@ -79,7 +80,7 @@ def register_organ_probe(
             audit_fn=fn,
             dogfood_fn=dogfood_fn,
         )
-        setattr(fn, "_organ_probe_spec", record)
+        fn._organ_probe_spec = record
         buf = getattr(_SCAN_STATE, "buffer", None)
         if buf is not None:
             buf.append(record)
@@ -100,7 +101,7 @@ def _load_default_module(module_name: str, *, reload: bool = False) -> Any:
 
 
 def _load_custom_module(py_file: Path, package_dir: Path) -> Any:
-    digest = hashlib.sha1(f"{package_dir}:{py_file}".encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha384(f"{package_dir}:{py_file}".encode()).hexdigest()[:12]
     unique_name = f"_fractalpus_custom_organ_probe_{py_file.stem}_{digest}_{uuid.uuid4().hex[:8]}"
     existing = sys.modules.get(unique_name)
     if existing is not None:

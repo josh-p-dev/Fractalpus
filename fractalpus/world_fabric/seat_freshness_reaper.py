@@ -11,6 +11,7 @@ import math
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from fractalpus.world_fabric.freshness_decay import (
@@ -21,6 +22,11 @@ from fractalpus.world_fabric.freshness_decay import (
     CachedGroundingEntry,
     FreshnessPolicy,
     FreshnessSignals,
+)
+from fractalpus.world_fabric.stale_seat_eviction_auditor import (
+    EvictionAuditReceipt,
+    audit_eviction_snapshot,
+    persist_audit_receipt,
 )
 
 EXECUTION_MODE_HOSTED_API = "hosted_api"
@@ -238,6 +244,7 @@ class SeatReapReceipt:
     model_slug: str = MODEL_SLUG_JEV_1_16_0
     execution_mode: str = EXECUTION_MODE_HOSTED_API
     is_local: bool = False
+    audit_receipt: EvictionAuditReceipt | None = None
 
     def __post_init__(self) -> None:
         if self.is_local:
@@ -253,7 +260,7 @@ class SeatReapReceipt:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this reap receipt to a JSON-safe dictionary."""
-        return {
+        data: dict[str, Any] = {
             "evicted_count": self.evicted_count,
             "verified_count": self.verified_count,
             "fresh_count": self.fresh_count,
@@ -263,6 +270,9 @@ class SeatReapReceipt:
             "execution_mode": self.execution_mode,
             "is_local": self.is_local,
         }
+        if self.audit_receipt is not None:
+            data["audit_receipt"] = self.audit_receipt.to_dict()
+        return data
 
 
 @dataclass
@@ -375,6 +385,7 @@ class SeatFreshnessReaper:
         *,
         now_ts: float | None = None,
         signals_by_seat: Mapping[str, FreshnessSignals] | None = None,
+        audit_log_path: Path | str | None = None,
     ) -> SeatReapReceipt:
         """Evaluate all tracked seats and evict entries decided as stale."""
         validated_now = _validate_optional_now_ts(now_ts)
@@ -385,6 +396,8 @@ class SeatFreshnessReaper:
         total_fresh = 0
         total_evaluated = 0
         per_seat: dict[str, PerSeatReapSummary] = {}
+        evicted_by_seat: dict[str, tuple[str, ...]] = {}
+        live_entries_by_seat: dict[str, dict[str, CachedGroundingEntry]] = {}
 
         with self._lock:
             for seat_id in sorted(self._seats.keys()):
@@ -417,19 +430,36 @@ class SeatFreshnessReaper:
                     elif decision.decision == DECISION_HIT_FRESH:
                         seat_fresh += 1
 
+                evicted_tuple = tuple(sorted(seat_evicted))
+                evicted_by_seat[seat_id] = evicted_tuple
+                live_entries_by_seat[seat_id] = {
+                    eid: e for eid, (e, _sig) in state.entries.items()
+                }
                 per_seat[seat_id] = PerSeatReapSummary(
                     seat_id=seat_id,
                     app_kind=state.app_kind,
                     evaluated_count=seat_evaluated,
-                    evicted_count=len(seat_evicted),
+                    evicted_count=len(evicted_tuple),
                     verified_count=seat_verified,
                     fresh_count=seat_fresh,
-                    evicted_entry_ids=tuple(sorted(seat_evicted)),
+                    evicted_entry_ids=evicted_tuple,
                 )
-                total_evicted += len(seat_evicted)
+                total_evicted += len(evicted_tuple)
                 total_verified += seat_verified
                 total_fresh += seat_fresh
                 total_evaluated += seat_evaluated
+
+        audit_receipt = audit_eviction_snapshot(
+            evicted_by_seat=evicted_by_seat,
+            live_entries_by_seat=live_entries_by_seat,
+            total_evaluated=total_evaluated,
+            reap_timestamp=validated_now,
+            model_slug=MODEL_SLUG_JEV_1_16_0,
+            execution_mode=EXECUTION_MODE_HOSTED_API,
+            is_local=False,
+        )
+        if audit_log_path is not None:
+            persist_audit_receipt(audit_receipt, audit_log_path)
 
         return SeatReapReceipt(
             evicted_count=total_evicted,
@@ -440,6 +470,7 @@ class SeatFreshnessReaper:
             model_slug=MODEL_SLUG_JEV_1_16_0,
             execution_mode=EXECUTION_MODE_HOSTED_API,
             is_local=False,
+            audit_receipt=audit_receipt,
         )
 
 

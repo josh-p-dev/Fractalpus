@@ -2251,6 +2251,17 @@ def assert_hardware_input_only(receipt: Mapping[str, Any] | str | Path) -> Input
     return verdict
 
 
+def audit_canon_law1_workflow(
+    actions: Sequence[Mapping[str, Any] | str],
+    *,
+    receipt: Mapping[str, Any] | str | Path | None = None,
+) -> Any:
+    """Delegate studio workflow action auditing to ``canon_law1_bypass_audit``."""
+    from fractalpus.ghost_hands.canon_law1_bypass_audit import audit_studio_workflow
+
+    return audit_studio_workflow(actions, receipt=receipt)
+
+
 # ---------------------------------------------------------------------------
 # Hard Local-Only Privacy Rail & #000000 Redaction
 # ---------------------------------------------------------------------------

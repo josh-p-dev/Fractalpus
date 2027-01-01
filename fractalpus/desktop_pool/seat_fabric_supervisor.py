@@ -14,7 +14,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,13 @@ from fractalpus.desktop_pool.chrome_profile_pool import (
 )
 from fractalpus.desktop_pool.fabric_sync_bridge import (
     DesktopPoolFabricSyncBridge,
+)
+from fractalpus.desktop_pool.human_yield_motion_verifier import (
+    HumanYieldEvent,
+    HumanYieldMotionVerdict,
+    MotionEnvelopeConfig,
+    MotionSample,
+    verify_human_yield_and_motion,
 )
 
 __all__ = [
@@ -204,6 +211,7 @@ class SeatFabricSupervisor:
         clock: Callable[[], float] = time.time,
         backpressure_probe: Callable[[], BackpressureSignal] | None = None,
         pid_alive_fn: Callable[[int], bool] | None = None,
+        motion_envelope_config: MotionEnvelopeConfig | None = None,
     ) -> None:
         self._clock = clock
         self._profile_pool = (
@@ -225,11 +233,17 @@ class SeatFabricSupervisor:
         )
         self._backpressure_probe = backpressure_probe
         self._pid_alive_fn = pid_alive_fn
+        self._motion_envelope_config = (
+            motion_envelope_config
+            if motion_envelope_config is not None
+            else MotionEnvelopeConfig()
+        )
 
         self._lock = threading.RLock()
         self._seats: dict[str, SeatLeaseRecord] = {}
         self._listeners: dict[str, Callable[[DirtyTileBroadcastReceipt], Any]] = {}
         self._invalidation_log: list[DirtyTileBroadcastReceipt] = []
+        self._yield_motion_verdicts: list[HumanYieldMotionVerdict] = []
         self._invalidation_seq = 0
         self._broadcast_count = 0
         self._admitted_admissions = 0
@@ -639,6 +653,48 @@ class SeatFabricSupervisor:
             "released_count": released,
             "active_seat_count": 0,
         }
+
+    def verify_seat_human_yield_motion(
+        self,
+        seat_id: str,
+        event: HumanYieldEvent,
+        motion_samples: Sequence[MotionSample],
+        *,
+        config: MotionEnvelopeConfig | None = None,
+    ) -> HumanYieldMotionVerdict:
+        """Verify <16ms human-input-yield and hardware motion envelope for a seat."""
+        clean_seat_id = seat_id.strip() if isinstance(seat_id, str) else ""
+        bound_event = (
+            event
+            if event.seat_id == clean_seat_id
+            else HumanYieldEvent(
+                human_input_ts_ms=event.human_input_ts_ms,
+                agent_yield_ts_ms=event.agent_yield_ts_ms,
+                seat_id=clean_seat_id,
+                input_origin=event.input_origin,
+                source_driver=event.source_driver,
+                yielded=event.yielded,
+            )
+        )
+        verdict = verify_human_yield_and_motion(
+            bound_event,
+            motion_samples,
+            config=config if config is not None else self._motion_envelope_config,
+        )
+        with self._lock:
+            self._yield_motion_verdicts.append(verdict)
+        return verdict
+
+    def recent_yield_motion_verdicts(
+        self,
+        seat_id: str | None = None,
+    ) -> tuple[HumanYieldMotionVerdict, ...]:
+        """Return recorded human-yield/motion verdicts, optionally filtered by seat_id."""
+        with self._lock:
+            if seat_id is None:
+                return tuple(self._yield_motion_verdicts)
+            clean_seat_id = seat_id.strip()
+            return tuple(v for v in self._yield_motion_verdicts if v.seat_id == clean_seat_id)
 
     def snapshot(self) -> SupervisorSnapshot:
         """Return a point-in-time snapshot of supervisor state."""

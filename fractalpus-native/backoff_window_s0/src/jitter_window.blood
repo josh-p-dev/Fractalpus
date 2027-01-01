@@ -1,0 +1,325 @@
+namespace backoff_window_s0
+
+@derive(std.Json)
+pub struct JitterWindowRequest {
+    pub op: str
+    pub attempt: u64
+    pub base_delay_ms: f64
+    pub max_delay_ms: f64
+    pub jitter_ratio: f64
+    pub has_retry_after_ms: bool
+    pub retry_after_ms: f64
+    pub http_429: bool
+    pub ram_pressure: f64
+    pub cpu_pressure: f64
+    pub latency_ratio: f64
+    pub seed: u64
+}
+
+@derive(std.Json)
+pub struct JitterWindowResponse {
+    pub ok: bool
+    pub engine: str
+    pub backend: str
+    pub used_native: bool
+    pub attempt: u64
+    pub raw_delay_ms: f64
+    pub window_min_ms: f64
+    pub window_max_ms: f64
+    pub delay_ms: f64
+    pub retry_after_honored: bool
+    pub pressure_multiplier: f64
+    pub pressure_state: str
+    pub should_shed: bool
+    pub recommended_scale_factor: f64
+    pub seed: u64
+    pub error: str
+    pub error_code: str
+}
+
+priv fn jw_splitmix64_next(state: u64) -> u64 {
+    let z = state.wrapping_add(0x9E3779B97F4A7C15u64)
+    let a = (z ^ (z >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let b = (a ^ (a >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    b ^ (b >> 31u64)
+}
+
+priv fn jw_prng_unit_f64(seed: u64) -> f64 {
+    let mixed = jw_splitmix64_next(seed)
+    let bucket = mixed % 1000000u64
+    bucket.to_f64() / 1000000.0
+}
+
+priv fn jw_err(code: str, msg: str) -> JitterWindowResponse {
+    JitterWindowResponse {
+        ok: false
+        engine: "backoff_window_s0"
+        backend: "native_blood_s0"
+        used_native: true
+        attempt: 0u64
+        raw_delay_ms: 0.0
+        window_min_ms: 0.0
+        window_max_ms: 0.0
+        delay_ms: 0.0
+        retry_after_honored: false
+        pressure_multiplier: 1.0
+        pressure_state: "error"
+        should_shed: false
+        recommended_scale_factor: 1.0
+        seed: 0u64
+        error: msg.clone()
+        error_code: code.clone()
+    }
+}
+
+priv fn jw_has_field(cursor: std.json.Cursor, name: str) -> bool {
+    let c = cursor.field(name) catch {
+        std.json.Bad { .. } => return false
+    }
+    let _ = c
+    true
+}
+
+priv fn jw_strict_f64(cursor: std.json.Cursor, name: str, default_val: f64) -> Option<f64> {
+    let c = cursor.field(name) catch {
+        std.json.Bad { .. } => return .Some(default_val)
+    }
+    let v = c.as_f64() catch {
+        std.json.Bad { .. } => return .None
+    }
+    if (!is_finite_f64(v)) {
+        return .None
+    }
+    .Some(v)
+}
+
+priv fn jw_strict_u64(cursor: std.json.Cursor, name: str, default_val: u64) -> Option<u64> {
+    let c = cursor.field(name) catch {
+        std.json.Bad { .. } => return .Some(default_val)
+    }
+    let v = c.as_u64() catch {
+        std.json.Bad { .. } => return .None
+    }
+    .Some(v)
+}
+
+priv fn jw_is_json_object(trimmed: str) -> bool {
+    trimmed.starts_with("{") && trimmed.ends_with("}")
+}
+
+pub fn parse_and_compute_jitter_window_json(raw: str) -> JitterWindowResponse {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty() || !jw_is_json_object(trimmed)) {
+        return jw_err("INVALID_JSON", "request must be a non-empty JSON object")
+    }
+
+    let cursor = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+    let op = json_field_str(cursor, "op") ?? "jitter_window"
+
+    let attempt_opt = jw_strict_u64(cursor, "attempt", 0u64)
+    let attempt = if (attempt_opt is .Some(v)) {
+        v
+    } else {
+        return jw_err("INVALID_FIELD", "attempt must be a non-negative integer")
+    }
+
+    let base_opt = jw_strict_f64(cursor, "base_delay_ms", 100.0)
+    let base_delay_ms = if (base_opt is .Some(v)) {
+        v
+    } else {
+        return jw_err("INVALID_FIELD", "base_delay_ms must be a finite number")
+    }
+    if (base_delay_ms < 0.0) {
+        return jw_err("INVALID_FIELD", "base_delay_ms must be non-negative")
+    }
+
+    let max_opt = jw_strict_f64(cursor, "max_delay_ms", 60000.0)
+    let max_delay_ms = if (max_opt is .Some(v)) {
+        v
+    } else {
+        return jw_err("INVALID_FIELD", "max_delay_ms must be a finite number")
+    }
+    if (max_delay_ms < 0.0) {
+        return jw_err("INVALID_FIELD", "max_delay_ms must be non-negative")
+    }
+
+    let jitter_opt = jw_strict_f64(cursor, "jitter_ratio", 0.25)
+    let jitter_ratio = if (jitter_opt is .Some(v)) {
+        v
+    } else {
+        return jw_err("INVALID_FIELD", "jitter_ratio must be a finite number")
+    }
+    if (jitter_ratio < 0.0 || jitter_ratio > 1.0) {
+        return jw_err("INVALID_FIELD", "jitter_ratio must be in [0.0, 1.0]")
+    }
+
+    let has_retry_after = jw_has_field(cursor, "retry_after_ms")
+    let retry_after_ms: f64 = 0.0
+    if (has_retry_after) {
+        let ra_opt = jw_strict_f64(cursor, "retry_after_ms", 0.0)
+        retry_after_ms = if (ra_opt is .Some(v)) {
+            v
+        } else {
+            return jw_err("INVALID_FIELD", "retry_after_ms must be a finite number")
+        }
+        if (retry_after_ms < 0.0) {
+            return jw_err("INVALID_FIELD", "retry_after_ms must be non-negative")
+        }
+    }
+
+    let ram_opt = jw_strict_f64(cursor, "ram_pressure", 0.0)
+    let ram_pressure = if (ram_opt is .Some(v)) {
+        v
+    } else {
+        return jw_err("INVALID_FIELD", "ram_pressure must be a finite number")
+    }
+    if (ram_pressure < 0.0) {
+        return jw_err("INVALID_FIELD", "ram_pressure must be non-negative")
+    }
+
+    let cpu_opt = jw_strict_f64(cursor, "cpu_pressure", 0.0)
+    let cpu_pressure = if (cpu_opt is .Some(v)) {
+        v
+    } else {
+        return jw_err("INVALID_FIELD", "cpu_pressure must be a finite number")
+    }
+    if (cpu_pressure < 0.0) {
+        return jw_err("INVALID_FIELD", "cpu_pressure must be non-negative")
+    }
+
+    let lat_opt = jw_strict_f64(cursor, "latency_ratio", 1.0)
+    let latency_ratio = if (lat_opt is .Some(v)) {
+        v
+    } else {
+        return jw_err("INVALID_FIELD", "latency_ratio must be a finite number")
+    }
+    if (latency_ratio < 0.0) {
+        return jw_err("INVALID_FIELD", "latency_ratio must be non-negative")
+    }
+
+    let seed_opt = jw_strict_u64(cursor, "seed", 1u64)
+    let seed = if (seed_opt is .Some(v)) {
+        v
+    } else {
+        return jw_err("INVALID_FIELD", "seed must be a non-negative integer")
+    }
+
+    let http_429 = json_field_bool(cursor, "http_429") ?? false
+
+    compute_jitter_window(JitterWindowRequest {
+        op: op
+        attempt: attempt
+        base_delay_ms: base_delay_ms
+        max_delay_ms: max_delay_ms
+        jitter_ratio: jitter_ratio
+        has_retry_after_ms: has_retry_after
+        retry_after_ms: retry_after_ms
+        http_429: http_429
+        ram_pressure: ram_pressure
+        cpu_pressure: cpu_pressure
+        latency_ratio: latency_ratio
+        seed: seed
+    })
+}
+
+pub fn compute_jitter_window(req: JitterWindowRequest) -> JitterWindowResponse {
+    if (!is_finite_f64(req.base_delay_ms) || req.base_delay_ms < 0.0) {
+        return jw_err("INVALID_FIELD", "base_delay_ms must be finite and non-negative")
+    }
+    if (!is_finite_f64(req.max_delay_ms) || req.max_delay_ms < 0.0) {
+        return jw_err("INVALID_FIELD", "max_delay_ms must be finite and non-negative")
+    }
+    if (!is_finite_f64(req.jitter_ratio) || req.jitter_ratio < 0.0 || req.jitter_ratio > 1.0) {
+        return jw_err("INVALID_FIELD", "jitter_ratio must be finite and in [0.0, 1.0]")
+    }
+    if (req.has_retry_after_ms && (!is_finite_f64(req.retry_after_ms) || req.retry_after_ms < 0.0)) {
+        return jw_err("INVALID_FIELD", "retry_after_ms must be finite and non-negative")
+    }
+    if (!is_finite_f64(req.ram_pressure) || req.ram_pressure < 0.0) {
+        return jw_err("INVALID_FIELD", "ram_pressure must be finite and non-negative")
+    }
+    if (!is_finite_f64(req.cpu_pressure) || req.cpu_pressure < 0.0) {
+        return jw_err("INVALID_FIELD", "cpu_pressure must be finite and non-negative")
+    }
+    if (!is_finite_f64(req.latency_ratio) || req.latency_ratio < 0.0) {
+        return jw_err("INVALID_FIELD", "latency_ratio must be finite and non-negative")
+    }
+
+    let ram = clamp_f64(req.ram_pressure, 0.0, 1.0)
+    let cpu = clamp_f64(req.cpu_pressure, 0.0, 1.0)
+    let peak_pressure = max_f64(ram, cpu)
+    let latency = max_f64(1.0, req.latency_ratio)
+
+    let base_pm: f64 = 1.0
+    if (peak_pressure >= 0.9) {
+        base_pm = 4.0
+    } else if (peak_pressure >= 0.75) {
+        base_pm = 2.0
+    } else if (peak_pressure >= 0.5) {
+        base_pm = 1.5
+    }
+    let pressure_multiplier = max_f64(base_pm, latency)
+
+    let raw_unclamped = req.base_delay_ms * pow2_u64(req.attempt) * pressure_multiplier
+    let raw_delay_ms = min_f64(raw_unclamped, req.max_delay_ms)
+
+    let window_min_ms = raw_delay_ms * (1.0 - req.jitter_ratio)
+    let window_max_ms = raw_delay_ms
+    let unit = jw_prng_unit_f64(req.seed ^ req.attempt.wrapping_mul(0x9E3779B97F4A7C15u64))
+    let delay_ms = window_min_ms + (window_max_ms - window_min_ms) * unit
+
+    let retry_after_honored = false
+    if (req.has_retry_after_ms && (req.http_429 || req.retry_after_ms > 0.0)) {
+        if (req.retry_after_ms > delay_ms) {
+            delay_ms = req.retry_after_ms
+        }
+        if (req.retry_after_ms > window_min_ms) {
+            window_min_ms = req.retry_after_ms
+        }
+        if (req.retry_after_ms > window_max_ms) {
+            window_max_ms = req.retry_after_ms
+        }
+        retry_after_honored = true
+    }
+
+    let pressure_state = if (req.http_429 || retry_after_honored) {
+        "rate_limited"
+    } else if (peak_pressure >= 0.85 || latency >= 3.0) {
+        "backpressure"
+    } else if (peak_pressure >= 0.5 || latency > 1.5) {
+        "elevated"
+    } else {
+        "clear"
+    }
+
+    let should_shed = req.http_429 || peak_pressure >= 0.9 || latency >= 4.0
+    let recommended_scale_factor = if (should_shed) {
+        0.25
+    } else if (pressure_state == "backpressure") {
+        0.5
+    } else if (pressure_state == "elevated") {
+        0.75
+    } else {
+        1.0
+    }
+
+    JitterWindowResponse {
+        ok: true
+        engine: "backoff_window_s0"
+        backend: "native_blood_s0"
+        used_native: true
+        attempt: req.attempt
+        raw_delay_ms: raw_delay_ms
+        window_min_ms: window_min_ms
+        window_max_ms: window_max_ms
+        delay_ms: delay_ms
+        retry_after_honored: retry_after_honored
+        pressure_multiplier: pressure_multiplier
+        pressure_state: pressure_state
+        should_shed: should_shed
+        recommended_scale_factor: recommended_scale_factor
+        seed: req.seed
+        error: ""
+        error_code: ""
+    }
+}

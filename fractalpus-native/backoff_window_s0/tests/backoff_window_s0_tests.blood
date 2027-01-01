@@ -358,3 +358,59 @@ pub fn test_jitter_scheduler_pressure_and_latency_scaling() -> u8 {
     if (r.retry_after_honored) { return 7u8 }
     0u8
 }
+
+pub fn test_jitter_window_determinism_bounds_and_retry_after() -> u8 {
+    let raw = "{\"op\":\"jitter_window\",\"attempt\":3,\"base_delay_ms\":200.0,\"max_delay_ms\":10000.0,\"jitter_ratio\":0.25,\"retry_after_ms\":5000.0,\"http_429\":true,\"ram_pressure\":0.2,\"cpu_pressure\":0.2,\"latency_ratio\":1.0,\"seed\":99}"
+    let r1 = parse_and_compute_jitter_window_json(raw)
+    let r2 = parse_and_compute_jitter_window_json(raw)
+    if (!r1.ok || !r2.ok) { return 1u8 }
+    if (r1.delay_ms != r2.delay_ms) { return 2u8 }
+    if (!r1.retry_after_honored) { return 3u8 }
+    if (r1.delay_ms < 5000.0) { return 4u8 }
+    if (r1.window_min_ms < 5000.0 || r1.window_max_ms < 5000.0) { return 5u8 }
+    if (r1.pressure_state != "rate_limited") { return 6u8 }
+    if (!r1.should_shed || r1.recommended_scale_factor != 0.25) { return 7u8 }
+    0u8
+}
+
+pub fn test_jitter_window_rejects_malformed_and_invalid_fields() -> u8 {
+    let bad_json = parse_and_compute_jitter_window_json("[]")
+    if (bad_json.ok || bad_json.error_code != "INVALID_JSON") { return 1u8 }
+
+    let neg_base = parse_and_compute_jitter_window_json("{\"op\":\"jitter_window\",\"base_delay_ms\":-1.0}")
+    if (neg_base.ok || neg_base.error_code != "INVALID_FIELD") { return 2u8 }
+
+    let bad_jitter = parse_and_compute_jitter_window_json("{\"op\":\"jitter_window\",\"jitter_ratio\":1.5}")
+    if (bad_jitter.ok || bad_jitter.error_code != "INVALID_FIELD") { return 3u8 }
+
+    let neg_ra = parse_and_compute_jitter_window_json("{\"op\":\"jitter_window\",\"retry_after_ms\":-5.0}")
+    if (neg_ra.ok || neg_ra.error_code != "INVALID_FIELD") { return 4u8 }
+
+    let neg_lat = parse_and_compute_jitter_window_json("{\"op\":\"jitter_window\",\"latency_ratio\":-0.1}")
+    if (neg_lat.ok || neg_lat.error_code != "INVALID_FIELD") { return 5u8 }
+    0u8
+}
+
+pub fn test_jitter_window_exponential_and_pressure_scaling() -> u8 {
+    let r = compute_jitter_window(JitterWindowRequest {
+        op: "jitter_window"
+        attempt: 2u64
+        base_delay_ms: 100.0
+        max_delay_ms: 60000.0
+        jitter_ratio: 0.5
+        has_retry_after_ms: false
+        retry_after_ms: 0.0
+        http_429: false
+        ram_pressure: 0.9
+        cpu_pressure: 0.2
+        latency_ratio: 2.0
+        seed: 7u64
+    })
+    if (!r.ok) { return 1u8 }
+    if (r.pressure_multiplier != 4.0) { return 2u8 }
+    if (r.raw_delay_ms != 1600.0) { return 3u8 }
+    if (r.window_min_ms != 800.0 || r.window_max_ms != 1600.0) { return 4u8 }
+    if (r.delay_ms < 800.0 || r.delay_ms > 1600.0) { return 5u8 }
+    if (!r.should_shed || r.recommended_scale_factor != 0.25) { return 6u8 }
+    0u8
+}

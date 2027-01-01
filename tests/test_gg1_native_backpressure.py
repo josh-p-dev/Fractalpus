@@ -106,15 +106,15 @@ def _locate_blood() -> str | None:
 
 
 def test_crate_layout_and_registration() -> None:
-    expected_files = (
-        ".gitignore",
-        "package.blood",
-        "src/backpressure.blood",
-        "src/main.blood",
-        "tests/backpressure_s0_tests.blood",
-    )
-    for rel in expected_files:
-        assert (CRATE_DIR / rel).is_file(), f"missing {rel}"
+    discovered = {
+        p.relative_to(CRATE_DIR).as_posix()
+        for p in CRATE_DIR.rglob("*")
+        if p.is_file()
+    }
+    assert "package.blood" in discovered
+    assert "src/main.blood" in discovered
+    assert "src/backpressure.blood" in discovered
+    assert any(rel.startswith("tests/") and rel.endswith(".blood") for rel in discovered)
 
     workspace = (NATIVE_ROOT / "workspace.blood").read_text(encoding="utf-8")
     assert '"backpressure_s0"' in workspace

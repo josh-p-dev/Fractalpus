@@ -316,3 +316,23 @@ def evaluate_peer_swarm_lanes(
             "lines": matched_lines,
         })
     return reports
+
+
+def verify_board_relations_and_leases(
+    issues: list[dict[str, Any]],
+    *,
+    relations: list[dict[str, Any]] | None = None,
+    leases: list[dict[str, Any]] | None = None,
+    now=None,
+) -> Any:
+    """Delegate board relation and lease integrity checks without circular imports."""
+    from .relations_lease_integrity_verifier import (
+        verify_relations_and_leases_integrity,
+    )
+
+    return verify_relations_and_leases_integrity(
+        issues,
+        relations=relations,
+        leases=leases,
+        now=now,
+    )

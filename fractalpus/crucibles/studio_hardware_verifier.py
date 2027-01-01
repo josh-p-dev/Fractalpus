@@ -16,51 +16,15 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from fractalpus.crucibles.hardware_input_audit import (
+    DEFAULT_DESKTOP_1_IDS,
+    GENUINE_HARDWARE_SOURCES,
+    GENUINE_INPUT_EVENT_TYPES,
+    HardwareInputProvenanceAuditor,  # noqa: F401
+    audit_hardware_input_stream,
+)
+
 DEFAULT_ALLOWED_CAPTURE_PREFIXES: tuple[str, ...] = (".ops/captures/", ".ops/")
-
-GENUINE_HARDWARE_SOURCES: frozenset[str] = frozenset(
-    {
-        "sendinput",
-        "win32_sendinput",
-        "uinput",
-        "evdev",
-        "cgevent",
-        "quartz_cgevent",
-        "xdotool_xtest",
-        "hid_device",
-        "os_hardware_input",
-    }
-)
-
-GENUINE_INPUT_EVENT_TYPES: frozenset[str] = frozenset(
-    {
-        "mouse_move",
-        "mouse_down",
-        "mouse_up",
-        "mouse_click",
-        "mouse_drag",
-        "mouse_wheel",
-        "key_down",
-        "key_up",
-        "key_press",
-        "key_combo",
-        "touch_down",
-        "touch_move",
-        "touch_up",
-        "pen_input",
-    }
-)
-
-DEFAULT_DESKTOP_1_IDS: frozenset[str] = frozenset(
-    {
-        "desktop-1",
-        "desktop_1",
-        "desktop1",
-        "primary",
-        "1",
-        "0",
-    }
-)
 
 FOCUS_THEFT_EVENT_TYPES: frozenset[str] = frozenset(
     {
@@ -336,6 +300,40 @@ class StudioHardwareVerifier:
                     ),
                 )
             )
+
+        # 1b-audit. Wire in hardware input provenance auditor without duplicating
+        # violations already recorded for the same (rule_id, evidence).
+        seen_violation_keys = {(v.rule_id, v.evidence) for v in violations}
+        seen_rule_ids = {v.rule_id for v in violations}
+        provenance_receipt = audit_hardware_input_stream(
+            evidence.hardware_inputs,
+            action_traces=evidence.action_traces,
+            require_non_empty=False,
+            desktop_1_ids=self.desktop_1_ids,
+        )
+        for finding in provenance_receipt.findings:
+            key = (finding.rule_id, finding.evidence)
+            if key in seen_violation_keys or (
+                finding.event_index is None and finding.rule_id in seen_rule_ids
+            ):
+                continue
+            if finding.rule_id.startswith("HOLLOW_"):
+                category = "canon_law_1_hollowing"
+            elif finding.rule_id == "INPUT_DESKTOP_1_TARGET":
+                category = "focus_isolation"
+            else:
+                category = "canon_law_1_input"
+            violations.append(
+                Violation(
+                    rule_id=finding.rule_id,
+                    category=category,
+                    message=finding.message,
+                    severity=finding.severity,
+                    evidence=finding.evidence,
+                )
+            )
+            seen_violation_keys.add(key)
+            seen_rule_ids.add(finding.rule_id)
 
         # 1c. Require at least 1 valid artifact + any required_artifact_kinds
         valid_artifacts = [

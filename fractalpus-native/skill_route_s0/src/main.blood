@@ -32,7 +32,7 @@ priv fn write_stdin_error() -> u8 needs { std.sys.Stdio } fails { std.sys.IoErro
 
 priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if (args.is_empty()) {
-        std.sys.Stdio.write_out("usage: skill_route_s0 <--version|self-test|health|parse-nl|resolve-policy|check-secrets>\n")?
+        std.sys.Stdio.write_out("usage: skill_route_s0 <--version|self-test|health|parse-nl|resolve-policy|check-secrets|score-routes>\n")?
         return 0u8
     }
 
@@ -72,6 +72,14 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { st
         let raw_opt = read_stdin_text()?
         if (raw_opt is .Some(raw_json)) {
             return write_json_result(check_secrets_json(raw_json))?
+        }
+        return write_stdin_error()?
+    }
+
+    if (cmd == "score-routes" || cmd == "route-score") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            return write_json_result(score_routes_json(raw_json))?
         }
         return write_stdin_error()?
     }

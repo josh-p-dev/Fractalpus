@@ -1,0 +1,266 @@
+namespace pqc_sha384_s0
+
+// Pure-Blood FIPS 180-4 SHA-384 implementation (primary CNSA 2.0, no std.crypto).
+
+priv fn sha384_k(i: u64) -> u64 {
+    match i {
+        0 => 0x428a2f98d728ae22u64,
+        1 => 0x7137449123ef65cdu64,
+        2 => 0xb5c0fbcfec4d3b2fu64,
+        3 => 0xe9b5dba58189dbbcu64,
+        4 => 0x3956c25bf348b538u64,
+        5 => 0x59f111f1b605d019u64,
+        6 => 0x923f82a4af194f9bu64,
+        7 => 0xab1c5ed5da6d8118u64,
+        8 => 0xd807aa98a3030242u64,
+        9 => 0x12835b0145706fbeu64,
+        10 => 0x243185be4ee4b28cu64,
+        11 => 0x550c7dc3d5ffb4e2u64,
+        12 => 0x72be5d74f27b896fu64,
+        13 => 0x80deb1fe3b1696b1u64,
+        14 => 0x9bdc06a725c71235u64,
+        15 => 0xc19bf174cf692694u64,
+        16 => 0xe49b69c19ef14ad2u64,
+        17 => 0xefbe4786384f25e3u64,
+        18 => 0x0fc19dc68b8cd5b5u64,
+        19 => 0x240ca1cc77ac9c65u64,
+        20 => 0x2de92c6f592b0275u64,
+        21 => 0x4a7484aa6ea6e483u64,
+        22 => 0x5cb0a9dcbd41fbd4u64,
+        23 => 0x76f988da831153b5u64,
+        24 => 0x983e5152ee66dfabu64,
+        25 => 0xa831c66d2db43210u64,
+        26 => 0xb00327c898fb213fu64,
+        27 => 0xbf597fc7beef0ee4u64,
+        28 => 0xc6e00bf33da88fc2u64,
+        29 => 0xd5a79147930aa725u64,
+        30 => 0x06ca6351e003826fu64,
+        31 => 0x142929670a0e6e70u64,
+        32 => 0x27b70a8546d22ffcu64,
+        33 => 0x2e1b21385c26c926u64,
+        34 => 0x4d2c6dfc5ac42aedu64,
+        35 => 0x53380d139d95b3dfu64,
+        36 => 0x650a73548baf63deu64,
+        37 => 0x766a0abb3c77b2a8u64,
+        38 => 0x81c2c92e47edaee6u64,
+        39 => 0x92722c851482353bu64,
+        40 => 0xa2bfe8a14cf10364u64,
+        41 => 0xa81a664bbc423001u64,
+        42 => 0xc24b8b70d0f89791u64,
+        43 => 0xc76c51a30654be30u64,
+        44 => 0xd192e819d6ef5218u64,
+        45 => 0xd69906245565a910u64,
+        46 => 0xf40e35855771202au64,
+        47 => 0x106aa07032bbd1b8u64,
+        48 => 0x19a4c116b8d2d0c8u64,
+        49 => 0x1e376c085141ab53u64,
+        50 => 0x2748774cdf8eeb99u64,
+        51 => 0x34b0bcb5e19b48a8u64,
+        52 => 0x391c0cb3c5c95a63u64,
+        53 => 0x4ed8aa4ae3418acbu64,
+        54 => 0x5b9cca4f7763e373u64,
+        55 => 0x682e6ff3d6b2b8a3u64,
+        56 => 0x748f82ee5defb2fcu64,
+        57 => 0x78a5636f43172f60u64,
+        58 => 0x84c87814a1f0ab72u64,
+        59 => 0x8cc702081a6439ecu64,
+        60 => 0x90befffa23631e28u64,
+        61 => 0xa4506cebde82bde9u64,
+        62 => 0xbef9a3f7b2c67915u64,
+        63 => 0xc67178f2e372532bu64,
+        64 => 0xca273eceea26619cu64,
+        65 => 0xd186b8c721c0c207u64,
+        66 => 0xeada7dd6cde0eb1eu64,
+        67 => 0xf57d4f7fee6ed178u64,
+        68 => 0x06f067aa72176fbau64,
+        69 => 0x0a637dc5a2c898a6u64,
+        70 => 0x113f9804bef90daeu64,
+        71 => 0x1b710b35131c471bu64,
+        72 => 0x28db77f523047d84u64,
+        73 => 0x32caab7b40c72493u64,
+        74 => 0x3c9ebe0a15c9bebcu64,
+        75 => 0x431d67c49c100d4cu64,
+        76 => 0x4cc5d4becb3e42b6u64,
+        77 => 0x597f299cfc657e2au64,
+        78 => 0x5fcb6fab3ad6faecu64,
+        _ => 0x6c44198c4a475817u64,
+    }
+}
+
+@overflow(wrap)
+priv fn rotr64(x: u64, n: u64) -> u64 {
+    (x >> n) | (x << (64u64 - n))
+}
+
+priv fn sha384_big_s0(x: u64) -> u64 {
+    rotr64(x, 28u64) ^ rotr64(x, 34u64) ^ rotr64(x, 39u64)
+}
+
+priv fn sha384_big_s1(x: u64) -> u64 {
+    rotr64(x, 14u64) ^ rotr64(x, 18u64) ^ rotr64(x, 41u64)
+}
+
+@overflow(wrap)
+priv fn sha384_small_s0(x: u64) -> u64 {
+    rotr64(x, 1u64) ^ rotr64(x, 8u64) ^ (x >> 7u64)
+}
+
+@overflow(wrap)
+priv fn sha384_small_s1(x: u64) -> u64 {
+    rotr64(x, 19u64) ^ rotr64(x, 61u64) ^ (x >> 6u64)
+}
+
+@overflow(wrap)
+priv fn read_u64_be(data: [u8], off: u64) -> u64 {
+    let b0 = data[off].to_u64()
+    let b1 = data[off + 1u64].to_u64()
+    let b2 = data[off + 2u64].to_u64()
+    let b3 = data[off + 3u64].to_u64()
+    let b4 = data[off + 4u64].to_u64()
+    let b5 = data[off + 5u64].to_u64()
+    let b6 = data[off + 6u64].to_u64()
+    let b7 = data[off + 7u64].to_u64()
+    (b0 << 56u64)
+        | (b1 << 48u64)
+        | (b2 << 40u64)
+        | (b3 << 32u64)
+        | (b4 << 24u64)
+        | (b5 << 16u64)
+        | (b6 << 8u64)
+        | b7
+}
+
+@overflow(wrap)
+priv fn sha384_compress_block(block: [u8], off: u64, mut h: Vec<u64>) {
+    let w: Vec<u64> = Vec.filled<u64>(80u64, 0u64)
+    loop (i: u64 = 0u64) {
+        if i >= 16u64 {
+            break
+        }
+        w[i] = read_u64_be(block, off + i * 8u64)
+        continue(i + 1u64)
+    }
+    loop (i: u64 = 16u64) {
+        if i >= 80u64 {
+            break
+        }
+        let s0 = sha384_small_s0(w[i - 15u64])
+        let s1 = sha384_small_s1(w[i - 2u64])
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+        continue(i + 1u64)
+    }
+
+    let a: u64 = h[0]
+    let b: u64 = h[1]
+    let c: u64 = h[2]
+    let d: u64 = h[3]
+    let e: u64 = h[4]
+    let f: u64 = h[5]
+    let g: u64 = h[6]
+    let hh: u64 = h[7]
+
+    loop (i: u64 = 0u64) {
+        if i >= 80u64 {
+            break
+        }
+        let s1 = sha384_big_s1(e)
+        let ch = (e & f) ^ ((e ^ 0xffffffffffffffffu64) & g)
+        let temp1 = hh + s1 + ch + sha384_k(i) + w[i]
+        let s0 = sha384_big_s0(a)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = s0 + maj
+
+        hh = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+        continue(i + 1u64)
+    }
+
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+    h[5] = h[5] + f
+    h[6] = h[6] + g
+    h[7] = h[7] + hh
+}
+
+priv fn hex_nibble_lower_64(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn hex_encode_lower_64(data: [u8]) -> str {
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n * 2u64)
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = data[i]
+        out.push_byte(hex_nibble_lower_64((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_nibble_lower_64(b & 0x0fu8))
+        continue(i + 1u64)
+    }
+    out.to_str() ?? ""
+}
+
+/// Compute the 96-character lowercase hexadecimal FIPS 180-4 SHA-384 digest of `data`.
+pub fn sha384_bytes(data: [u8]) -> str {
+    let h: Vec<u64> = [
+        0xcbbb9d5dc1059ed8u64,
+        0x629a292a367cd507u64,
+        0x9159015a3070dd17u64,
+        0x152fecd8f70e5939u64,
+        0x67332667ffc00b31u64,
+        0x8eb44a8768581511u64,
+        0xdb0c2e0d64f98fa7u64,
+        0x47b5481dbefa4fa4u64,
+    ]
+    let msg_len = data.len()
+    let bit_len_lo = msg_len * 8u64
+    let bit_len_hi = msg_len >> 61u64
+
+    let padded = std.bytes.Bytes.with_capacity(msg_len + 144u64)
+    padded.push_bytes(data)
+    padded.push_byte(0x80u8)
+    loop () {
+        if (padded.len() % 128u64) == 112u64 {
+            break
+        }
+        padded.push_byte(0u8)
+    }
+    padded.push_u64_be(bit_len_hi)
+    padded.push_u64_be(bit_len_lo)
+
+    let pv = padded.view_of()
+    let total = pv.len()
+    loop (off: u64 = 0u64) {
+        if off >= total {
+            break
+        }
+        sha384_compress_block(pv, off, mut h)
+        continue(off + 128u64)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    loop (i: u64 = 0u64) {
+        if i >= 6u64 {
+            break
+        }
+        out.push_u64_be(h[i])
+        continue(i + 1u64)
+    }
+    hex_encode_lower_64(out.view_of())
+}
+
+/// Compute the 96-character lowercase hexadecimal FIPS 180-4 SHA-384 digest of UTF-8 string `s`.
+pub fn sha384_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    sha384_bytes(raw.view_of())
+}

@@ -165,6 +165,7 @@ def resolve_tier_models(repo_root: Path | None = None) -> dict[str, str]:
         "s0": "blood-s0-local",
         "s1": s1_model,
         "s2": s2_model,
+        "subscription_harness": "subscription-harness-subsidized",
         "smartscript": "smartscript-federated",
     }
 
@@ -231,19 +232,24 @@ class TierMixMetrics:
     s0_count: int = 0
     s1_count: int = 0
     s2_count: int = 0
+    subscription_harness_count: int = 0
     smartscript_count: int = 0
     s0_share: float = 0.0
     s1_share: float = 0.0
     s2_share: float = 0.0
+    subscription_harness_share: float = 0.0
     smartscript_share: float = 0.0
     s0_cost_usd: float = 0.0
     s1_cost_usd: float = 0.0
     s2_cost_usd: float = 0.0
+    subscription_harness_cost_usd: float = 0.0
     smartscript_cost_usd: float = 0.0
     s0_avg_latency_ms: float = 0.0
     s1_avg_latency_ms: float = 0.0
     s2_avg_latency_ms: float = 0.0
+    subscription_harness_avg_latency_ms: float = 0.0
     smartscript_avg_latency_ms: float = 0.0
+    three_gear_coverage_share: float = 0.0
 
 
 @dataclass
@@ -307,6 +313,7 @@ class DashboardSnapshot:
     shifts: list[ShiftMetrics]
     compounding_deltas: list[CompoundingDelta]
     latest_delta: CompoundingDelta | None
+    three_gear_pareto_summary: dict[str, Any] = field(default_factory=dict)
 
 
 def _require_finite_float(value: Any, name: str, *, allow_negative: bool = True) -> float:
@@ -488,6 +495,8 @@ def _normalize_tier(raw_tier: str, default_tier: str) -> str:
         return "s1"
     if val in {"s2", "floor", "s2_floor", "arbitrage"}:
         return "s2"
+    if val in {"subscription_harness", "subscription", "harness", "subsidized", "sub_harness"}:
+        return "subscription_harness"
     if val in {"smartscript", "smart_script", "script", "federated"}:
         return "smartscript"
     return default_tier
@@ -722,9 +731,9 @@ def collect_repo_receipts(
 
 
 def _compute_tier_mix(records: Sequence[ReceiptRecord]) -> TierMixMetrics:
-    counts = {"s0": 0, "s1": 0, "s2": 0, "smartscript": 0}
-    costs = {"s0": 0.0, "s1": 0.0, "s2": 0.0, "smartscript": 0.0}
-    lat_sums = {"s0": 0.0, "s1": 0.0, "s2": 0.0, "smartscript": 0.0}
+    counts = {"s0": 0, "s1": 0, "s2": 0, "subscription_harness": 0, "smartscript": 0}
+    costs = {"s0": 0.0, "s1": 0.0, "s2": 0.0, "subscription_harness": 0.0, "smartscript": 0.0}
+    lat_sums = {"s0": 0.0, "s1": 0.0, "s2": 0.0, "subscription_harness": 0.0, "smartscript": 0.0}
     for rec in records:
         tier = rec.tier if rec.tier in counts else "s1"
         counts[tier] += 1
@@ -732,29 +741,38 @@ def _compute_tier_mix(records: Sequence[ReceiptRecord]) -> TierMixMetrics:
         lat_sums[tier] += rec.latency_ms
 
     total = sum(counts.values())
+
     def _share(t: str) -> float:
         return (counts[t] / total) if total > 0 else 0.0
 
     def _avg_lat(t: str) -> float:
         return (lat_sums[t] / counts[t]) if counts[t] > 0 else 0.0
 
+    three_gear_total = counts["s0"] + counts["s1"] + counts["s2"] + counts["subscription_harness"]
+    three_gear_coverage = (three_gear_total / total) if total > 0 else 0.0
+
     return TierMixMetrics(
         s0_count=counts["s0"],
         s1_count=counts["s1"],
         s2_count=counts["s2"],
+        subscription_harness_count=counts["subscription_harness"],
         smartscript_count=counts["smartscript"],
         s0_share=_share("s0"),
         s1_share=_share("s1"),
         s2_share=_share("s2"),
+        subscription_harness_share=_share("subscription_harness"),
         smartscript_share=_share("smartscript"),
         s0_cost_usd=costs["s0"],
         s1_cost_usd=costs["s1"],
         s2_cost_usd=costs["s2"],
+        subscription_harness_cost_usd=costs["subscription_harness"],
         smartscript_cost_usd=costs["smartscript"],
         s0_avg_latency_ms=_avg_lat("s0"),
         s1_avg_latency_ms=_avg_lat("s1"),
         s2_avg_latency_ms=_avg_lat("s2"),
+        subscription_harness_avg_latency_ms=_avg_lat("subscription_harness"),
         smartscript_avg_latency_ms=_avg_lat("smartscript"),
+        three_gear_coverage_share=three_gear_coverage,
     )
 
 
@@ -903,6 +921,29 @@ def build_dashboard_snapshot(
     live_total = sum(1 for r in all_receipts if r.provenance == "live_verified")
     unit_total = len(all_receipts) - live_total
 
+    overall_tier_mix = _compute_tier_mix(all_receipts)
+    active_tiers = [
+        name
+        for name, cnt in (
+            ("s0", overall_tier_mix.s0_count),
+            ("s1", overall_tier_mix.s1_count),
+            ("s2", overall_tier_mix.s2_count),
+            ("subscription_harness", overall_tier_mix.subscription_harness_count),
+        )
+        if cnt > 0
+    ]
+    three_gear_pareto_summary: dict[str, Any] = {
+        "framing": "3gear_pareto_uplift",
+        "s0_count": overall_tier_mix.s0_count,
+        "s1_count": overall_tier_mix.s1_count,
+        "s2_count": overall_tier_mix.s2_count,
+        "subscription_harness_count": overall_tier_mix.subscription_harness_count,
+        "smartscript_count": overall_tier_mix.smartscript_count,
+        "three_gear_tiers_active": active_tiers,
+        "three_gear_coverage_share": overall_tier_mix.three_gear_coverage_share,
+        "pareto_uplift_ready": len(active_tiers) >= 3,
+    }
+
     return DashboardSnapshot(
         generated_at=datetime.now(tz=timezone.utc).isoformat(),
         repo_labels=repo_labels,
@@ -924,10 +965,11 @@ def build_dashboard_snapshot(
         live_verified_count=live_total,
         unit_verified_count=unit_total,
         provenance=_aggregate_provenance(live_total, unit_total),
-        tier_mix=_compute_tier_mix(all_receipts),
+        tier_mix=overall_tier_mix,
         shifts=shifts,
         compounding_deltas=deltas,
         latest_delta=latest_delta,
+        three_gear_pareto_summary=three_gear_pareto_summary,
     )
 
 
@@ -950,6 +992,7 @@ def render_dashboard_markdown(snapshot: DashboardSnapshot) -> str:
         f"- **Throughput:** {snapshot.overall_pr_throughput_per_hour:.3f} PR/hr | **Cost/Task:** ${snapshot.overall_usd_per_task:.6f}",
         f"- **Arbitrage Savings:** ${snapshot.total_arbitrage_savings_usd:.6f} ({snapshot.total_arbitrage_savings_pct:.2f}%)",
         f"- **SmartScript $0 Hit Ratio:** {snapshot.overall_smartscript_zero_dollar_hit_ratio:.2%}",
+        f"- **3-Gear Pareto Uplift Coverage:** {snapshot.tier_mix.three_gear_coverage_share:.2%} (active tiers: {', '.join(snapshot.three_gear_pareto_summary.get('three_gear_tiers_active', [])) or 'none'})",
         "",
         "## Tier Mix",
         "",
@@ -958,6 +1001,7 @@ def render_dashboard_markdown(snapshot: DashboardSnapshot) -> str:
         f"| S0 | {snapshot.tier_mix.s0_count} | {snapshot.tier_mix.s0_share:.2%} | ${snapshot.tier_mix.s0_cost_usd:.6f} | {snapshot.tier_mix.s0_avg_latency_ms:.2f} |",
         f"| S1 | {snapshot.tier_mix.s1_count} | {snapshot.tier_mix.s1_share:.2%} | ${snapshot.tier_mix.s1_cost_usd:.6f} | {snapshot.tier_mix.s1_avg_latency_ms:.2f} |",
         f"| S2 | {snapshot.tier_mix.s2_count} | {snapshot.tier_mix.s2_share:.2%} | ${snapshot.tier_mix.s2_cost_usd:.6f} | {snapshot.tier_mix.s2_avg_latency_ms:.2f} |",
+        f"| Subscription Harness | {snapshot.tier_mix.subscription_harness_count} | {snapshot.tier_mix.subscription_harness_share:.2%} | ${snapshot.tier_mix.subscription_harness_cost_usd:.6f} | {snapshot.tier_mix.subscription_harness_avg_latency_ms:.2f} |",
         f"| SmartScript | {snapshot.tier_mix.smartscript_count} | {snapshot.tier_mix.smartscript_share:.2%} | ${snapshot.tier_mix.smartscript_cost_usd:.6f} | {snapshot.tier_mix.smartscript_avg_latency_ms:.2f} |",
         "",
         "## Shifts",

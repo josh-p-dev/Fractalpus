@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.depot.airgap_policy_sync import load_synced_krl_snapshot_dict
 from fractalpus.enterprise_cells.pqc_rollover_drift_gate import (
     PqcDriftReport,
     PqcRolloverPolicy,
@@ -62,6 +63,7 @@ class TrustChainPolicy:
     krl_trusted_keys: Mapping[str, bytes | str] | None = None
     krl_secret: bytes | str | None = None
     receipt_path: Path | None = None
+    airgap_state_path: Path | str | None = None
     enforce_pqc_drift_gate: bool = False
     pqc_drift_policy: PqcRolloverPolicy | None = None
 
@@ -340,6 +342,7 @@ def check_trust_chain_and_krl(
     policy: TrustChainPolicy | None = None,
     now: datetime | None = None,
     receipt_path: Path | str | None = None,
+    airgap_state_path: Path | str | None = None,
 ) -> TrustChainCheckResult:
     """Evaluate trust-chain policy, key epochs, and fail-closed KRL revocation."""
     effective_policy = policy or TrustChainPolicy()
@@ -367,6 +370,9 @@ def check_trust_chain_and_krl(
         effective_krl = payload.get("krl")
 
     effective_receipt = receipt_path if receipt_path is not None else effective_policy.receipt_path
+    effective_airgap_path = (
+        airgap_state_path if airgap_state_path is not None else effective_policy.airgap_state_path
+    )
 
     def _finalize(
         *,
@@ -390,6 +396,23 @@ def check_trust_chain_and_krl(
         if effective_receipt is not None:
             persist_krl_receipt(res, effective_receipt)
         return res
+
+    synced_krl_dict: Mapping[str, Any] | None = None
+    if effective_airgap_path is not None:
+        ag_path = Path(effective_airgap_path)
+        if ag_path.is_file():
+            try:
+                loaded_synced = load_synced_krl_snapshot_dict(ag_path)
+            except (ValueError, TypeError, OSError) as exc:
+                return _finalize(
+                    ok=False,
+                    reason="krl_invalid",
+                    errors=(f"Corrupt air-gap sync state: {exc}",),
+                )
+            if effective_krl is None:
+                effective_krl = loaded_synced
+            else:
+                synced_krl_dict = loaded_synced
 
     krl_sha: str | None = None
     if effective_krl is not None:
@@ -426,6 +449,45 @@ def check_trust_chain_and_krl(
             epoch = snapshot.key_epochs[effective_key_id]
             ep_ok, ep_reason, ep_err = _check_epoch_window(
                 epoch.get("not_before"), epoch.get("not_after"), current, effective_key_id
+            )
+            if not ep_ok:
+                return _finalize(
+                    ok=False,
+                    reason=ep_reason,
+                    errors=(ep_err or ep_reason,),
+                    krl_sha256=krl_sha,
+                )
+
+    if synced_krl_dict is not None:
+        try:
+            synced_snapshot = parse_krl_snapshot(synced_krl_dict)
+        except (ValueError, TypeError) as exc:
+            return _finalize(
+                ok=False,
+                reason="krl_invalid",
+                errors=(f"Corrupt air-gap sync state: {exc}",),
+                krl_sha256=krl_sha,
+            )
+
+        if effective_key_id and effective_key_id in synced_snapshot.revoked_key_ids:
+            return _finalize(
+                ok=False,
+                reason="revoked_key_id",
+                errors=(f"Signing key {effective_key_id!r} is revoked in synced air-gap KRL",),
+                krl_sha256=krl_sha,
+            )
+
+        if (
+            effective_policy.enforce_key_epochs
+            and effective_key_id
+            and effective_key_id in synced_snapshot.key_epochs
+        ):
+            synced_epoch = synced_snapshot.key_epochs[effective_key_id]
+            ep_ok, ep_reason, ep_err = _check_epoch_window(
+                synced_epoch.get("not_before"),
+                synced_epoch.get("not_after"),
+                current,
+                effective_key_id,
             )
             if not ep_ok:
                 return _finalize(

@@ -43,6 +43,7 @@ from fractalpus.intent_archaeology.airgap import (
     resolve_airgap_dir,
     scrub_secrets_and_paths,
 )
+from fractalpus.intent_archaeology.drift_auditor import audit_mission_scope_drift
 from fractalpus.intent_archaeology.harvesters import HarvestedPromptV1
 
 try:
@@ -1212,6 +1213,8 @@ def run_audit_pipeline(
             drift_reqs,
             receipt_verification=rv if isinstance(rv, Mapping) else None,
         )
+
+    payload["mission_drift"] = audit_mission_scope_drift(root).to_dict()
 
     audit_out_path = airgap_dir / AUDIT_REPORT_JSON_FILENAME
     report_md_path = airgap_dir / INTENT_GAP_REPORT_FILENAME

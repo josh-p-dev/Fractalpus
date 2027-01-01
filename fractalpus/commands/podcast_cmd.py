@@ -212,6 +212,46 @@ def cmd_podcast(args: argparse.Namespace) -> int:
         print(json.dumps(receipt, indent=2, sort_keys=True))
         return 0 if receipt.get("ok") else 1
 
+    if subcmd == "verify-pipeline":
+        from fractalpus.humanizer.podcast_pipeline_verifier import (
+            verify_podcast_pipeline,
+            write_pipeline_receipt,
+        )
+
+        script_text = Path(str(args.script)).read_text(encoding="utf-8")
+        source_arg = getattr(args, "source", None)
+        source_text = _read_text(source_arg) if source_arg else ""
+        audio_arg = getattr(args, "audio", None)
+        audio_paths = [str(audio_arg)] if audio_arg else None
+        manifest_arg = getattr(args, "manifest", None)
+        manifest = (
+            json.loads(Path(str(manifest_arg)).read_text(encoding="utf-8"))
+            if manifest_arg
+            else None
+        )
+        cost_receipt_arg = getattr(args, "cost_receipt", None)
+        cost_receipt = (
+            json.loads(Path(str(cost_receipt_arg)).read_text(encoding="utf-8"))
+            if cost_receipt_arg
+            else None
+        )
+        verdict = verify_podcast_pipeline(
+            script_text=script_text,
+            source_text=source_text,
+            audio_paths=audio_paths,
+            manifest=manifest,
+            tts_provider=getattr(args, "tts_provider", None),
+            reported_cost_usd=getattr(args, "reported_cost_usd", None),
+            cost_receipt=cost_receipt,
+            min_duration_seconds=float(getattr(args, "min_duration_seconds", 0.1)),
+            max_speaker_share=float(getattr(args, "max_speaker_share", 0.8)),
+        )
+        out_arg = getattr(args, "out", None)
+        if out_arg:
+            write_pipeline_receipt(verdict, str(out_arg))
+        print(json.dumps(verdict, indent=2, sort_keys=True))
+        return 0 if verdict.get("ok") else 1
+
     print(json.dumps({"ok": False, "error": f"unknown podcast subcommand: {subcmd}"}))
     return 2
 
@@ -321,6 +361,22 @@ def register_parser(subparsers: argparse._SubParsersAction) -> argparse.Argument
     p_wrap.add_argument("--tts-provider", default="auto")
     p_wrap.add_argument("--dry-run", action="store_true")
     p_wrap.add_argument("--json", action="store_true")
+
+    p_vp = sub.add_parser(
+        "verify-pipeline",
+        help="Run the 6-stage podcast pipeline verifier and emit a verdict receipt",
+    )
+    p_vp.add_argument("--script", required=True)
+    p_vp.add_argument("--source", default=None)
+    p_vp.add_argument("--audio", default=None)
+    p_vp.add_argument("--manifest", default=None)
+    p_vp.add_argument("--tts-provider", default=None)
+    p_vp.add_argument("--reported-cost-usd", type=float, default=None)
+    p_vp.add_argument("--cost-receipt", default=None)
+    p_vp.add_argument("--min-duration-seconds", type=float, default=0.1)
+    p_vp.add_argument("--max-speaker-share", type=float, default=0.8)
+    p_vp.add_argument("--out", default=None)
+    p_vp.add_argument("--json", action="store_true")
 
     p.set_defaults(func=cmd_podcast)
     return p

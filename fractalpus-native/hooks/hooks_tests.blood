@@ -669,9 +669,9 @@ test "integration: burst urgent alerts overflow without loss across multiple dra
     provide { std.sys.Random.Fixed, std.sys.MemFs() } {
         std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
         let path = "/repo/.ops/bus_inbox/cid-huge.jsonl"
-        let big = std.bytes.Bytes.with_capacity(3000)
+        let big = std.bytes.Bytes.with_capacity(17000)
         loop (i: u64 = 0) {
-            if i >= 3000 { break }
+            if i >= 17000 { break }
             big.push_byte(121)
             continue(i + 1)
         }
@@ -694,7 +694,7 @@ test "integration: burst urgent alerts overflow without loss across multiple dra
         let d2 = drain_urgent_inbox(ev)
         assert d2.contains("HUGE_HEAD")
         assert !d2.contains("AFTER_HUGE")
-        assert d2.len() <= 2432
+        assert d2.len() <= 16416
         assert !fs_exists(path)
     }
 }
@@ -1980,7 +1980,7 @@ test "p2_19: single postCompact true increments once and L1 stays below RED" {
 
 test "p2_20: budgeted urgent inbox preserves overflow second message" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
-        let filler = bb1_repeat_ascii(120, 15000)
+        let filler = bb1_repeat_ascii(120, 16300)
         std.sys.Fs.make_dir_all("/p2_20/.ops/bus_inbox")?
         std.sys.write_text(
             "/p2_20/.ops/bus_inbox/cid-b.jsonl",

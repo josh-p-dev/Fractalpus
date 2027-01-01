@@ -13,13 +13,14 @@ Pure Python 3.10+ stdlib + internal ``fractalpus`` imports (``python -I`` safe).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
 import hashlib
 import json
-from pathlib import Path
+import math
 import re
 import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fractalpus.multimodal_qa import inspect_html_text
@@ -104,12 +105,49 @@ _GUI_COST_STATIC_PROMPT_USD: dict[str, float] = {
     "ghost_06_render_dashboard": 0.016,
 }
 
+_CANON_LAW_1_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("bpy_shortcut", re.compile(r"(?i)\bbpy\b")),
+    ("blender_background", re.compile(r"(?i)\bblender\b[^\n]*--background\b")),
+    ("fluidsynth_cli", re.compile(r"(?i)\bfluidsynth\b")),
+    ("reaper_renderproject", re.compile(r"(?i)\breaper\b[^\n]*-renderproject\b")),
+    ("cdp_runtime_evaluate", re.compile(r"(?i)\bRuntime\.evaluate\b")),
+    ("cdp_evaluate_shortcut", re.compile(r"(?i)\bcdp_evaluate\b")),
+    ("wm_settext", re.compile(r"(?i)\bWM_SETTEXT\b")),
+)
+_ARTIFACT_PATH_KEYS: frozenset[str] = frozenset(
+    {"screenshot_path", "visual_artifacts", "pixel_artifacts", "ledger_path"}
+)
+_GENUINE_OS_INPUT_ACTIONS: frozenset[str] = frozenset(
+    {
+        "mouse",
+        "mouse_move",
+        "move",
+        "click",
+        "left_click",
+        "right_click",
+        "double_click",
+        "drag",
+        "scroll",
+        "wheel",
+        "key",
+        "key_down",
+        "key_up",
+        "key_press",
+        "keyboard",
+        "type",
+        "hotkey",
+        "press",
+    }
+)
+
 __all__ = [
     "ARENA_ID",
     "ARM_IDS",
     "DEFAULT_KEY_ID",
     "build_ghost_studio_capsule",
     "run_arena",
+    "score_ghost_studio_run",
+    "validate_canon_law_1_receipt",
 ]
 
 
@@ -952,7 +990,7 @@ def _default_keyring(seed: int, key_id: str) -> TabletKeyring:
     from fractalpus.tablets_federated.signing import TabletKeyring
 
     material = hashlib.sha256(
-        f"ouro05-synthetic-{ARENA_ID}-{seed}".encode("utf-8")
+        f"ouro05-synthetic-{ARENA_ID}-{seed}".encode()
     ).digest()
     return TabletKeyring(hmac_keys={key_id: material})
 
@@ -1373,3 +1411,186 @@ def run_arena(
         )
 
     return _summarize_result(arm_id, provenance, tasks)
+
+
+def _iter_receipt_strings(value: Any, *, _skip_keys: frozenset[str] = _ARTIFACT_PATH_KEYS) -> list[str]:
+    """Recursively collect non-artifact string values from a receipt mapping."""
+    found: list[str] = []
+    if isinstance(value, str):
+        found.append(value)
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            if str(key) in _skip_keys:
+                continue
+            found.extend(_iter_receipt_strings(item, _skip_keys=_skip_keys))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found.extend(_iter_receipt_strings(item, _skip_keys=_skip_keys))
+    return found
+
+
+def _extract_visual_artifact_paths(receipt: Mapping[str, Any]) -> list[str]:
+    """Collect declared screenshot/visual/pixel artifact paths from a receipt."""
+    paths: list[str] = []
+    for key in ("screenshot_path", "visual_artifacts", "pixel_artifacts"):
+        raw = receipt.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, (str, Path)):
+            paths.append(str(raw).strip())
+        elif isinstance(raw, (list, tuple)):
+            for item in raw:
+                if item is not None:
+                    paths.append(str(item).strip())
+    return paths
+
+
+def _extract_genuine_input_events(receipt: Mapping[str, Any]) -> list[Any]:
+    """Return OS hardware input events whose action matches genuine input primitives."""
+    raw_events: list[Any] = []
+    for key in ("hardware_input_log", "input_events", "os_input_events"):
+        val = receipt.get(key)
+        if isinstance(val, (list, tuple)):
+            raw_events.extend(val)
+
+    genuine: list[Any] = []
+    for event in raw_events:
+        if isinstance(event, Mapping):
+            action = str(
+                event.get("action")
+                or event.get("type")
+                or event.get("kind")
+                or event.get("event")
+                or ""
+            ).strip().lower()
+            if action in _GENUINE_OS_INPUT_ACTIONS:
+                genuine.append(event)
+        elif isinstance(event, str):
+            low = event.strip().lower()
+            if any(tok in low for tok in _GENUINE_OS_INPUT_ACTIONS):
+                genuine.append(event)
+    return genuine
+
+
+def validate_canon_law_1_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate Canon Law 1 provenance: no headless CLI shortcuts, real pixels, OS input."""
+    violations: list[dict[str, str]] = []
+    for text in _iter_receipt_strings(receipt):
+        for rule_id, pattern in _CANON_LAW_1_FORBIDDEN_PATTERNS:
+            match = pattern.search(text)
+            if match:
+                violations.append({"rule": rule_id, "match": match.group(0)})
+
+    if violations:
+        return {
+            "ok": False,
+            "disqualified": True,
+            "reason": "canon_law_1_violation",
+            "violations": violations,
+        }
+
+    artifact_paths = _extract_visual_artifact_paths(receipt)
+    if not artifact_paths:
+        return {
+            "ok": False,
+            "disqualified": True,
+            "reason": "missing_visual_artifact",
+            "missing_paths": [],
+        }
+
+    missing_paths = [p for p in artifact_paths if not p or not Path(p).is_file()]
+    if missing_paths:
+        return {
+            "ok": False,
+            "disqualified": True,
+            "reason": "missing_visual_artifact",
+            "missing_paths": missing_paths,
+        }
+
+    genuine_inputs = _extract_genuine_input_events(receipt)
+    if not genuine_inputs:
+        return {
+            "ok": False,
+            "disqualified": True,
+            "reason": "missing_hardware_input_log",
+        }
+
+    return {
+        "ok": True,
+        "disqualified": False,
+        "reason": None,
+        "hardware_input_count": len(genuine_inputs),
+        "visual_artifact_count": len(artifact_paths),
+    }
+
+
+def score_ghost_studio_run(
+    receipt: Mapping[str, Any],
+    *,
+    base_score: float | None = None,
+    ledger_path: Path | str | None = None,
+    commit_sha: str = "",
+) -> dict[str, Any]:
+    """Score a Ghost Studio Arena run under Canon Law 1 and optionally append to ledger."""
+    from fractalpus.epistemic.p3_trial_harness import append_league_ledger_entry
+
+    validation = validate_canon_law_1_receipt(receipt)
+    resolved_sha = str(commit_sha or receipt.get("commit_sha") or "HEAD").strip()
+    provenance = str(receipt.get("provenance") or "live_execution").strip()
+
+    if not validation["ok"]:
+        result: dict[str, Any] = {
+            "arena_id": ARENA_ID,
+            "disqualified": True,
+            "reason": validation["reason"],
+            "score": 0.0,
+            "validation": validation,
+        }
+        if ledger_path is not None:
+            result["ledger_entry"] = append_league_ledger_entry(
+                ledger_path,
+                arena=ARENA_ID,
+                score=0.0,
+                commit_sha=resolved_sha,
+                disqualified=True,
+                reason=validation["reason"],
+                provenance=provenance,
+                metadata={"validation": validation},
+            )
+        return result
+
+    if base_score is not None:
+        raw_score = float(base_score)
+    elif not isinstance(receipt.get("score"), bool) and isinstance(
+        receipt.get("score"), (int, float)
+    ):
+        raw_score = float(receipt["score"])
+    elif isinstance(receipt.get("checks"), Mapping) and receipt["checks"]:
+        checks = receipt["checks"]
+        raw_score = sum(1 for val in checks.values() if bool(val)) / float(len(checks))
+    else:
+        raw_score = 1.0
+
+    score = round(raw_score, 6) if (math.isfinite(raw_score) and raw_score > 0.0) else 0.01
+    result = {
+        "arena_id": ARENA_ID,
+        "disqualified": False,
+        "reason": None,
+        "score": score,
+        "validation": validation,
+    }
+    if ledger_path is not None:
+        result["ledger_entry"] = append_league_ledger_entry(
+            ledger_path,
+            arena=ARENA_ID,
+            score=score,
+            commit_sha=resolved_sha,
+            disqualified=False,
+            reason=None,
+            provenance=provenance,
+            metadata={
+                "hardware_input_count": validation["hardware_input_count"],
+                "visual_artifact_count": validation["visual_artifact_count"],
+            },
+        )
+    return result

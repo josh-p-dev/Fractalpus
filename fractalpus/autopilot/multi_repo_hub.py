@@ -40,6 +40,7 @@ from fractalpus.autopilot.cross_os_proc import (
     utc_iso,
     verify_process_ownership,
 )
+from fractalpus.autopilot.multi_repo_fair_scheduler import MultiRepoFairScheduler
 from fractalpus.subprocess_utils import (
     windows_pythonw_executable,
     windows_silent_subprocess_kwargs,
@@ -1054,6 +1055,7 @@ class MultiRepoAutopilotHub:
         self._repo_fault_streaks: dict[str, int] = {}
         self._last_served: dict[str, float] = {}
         self._repo_retry_after: dict[str, float] = {}
+        self._fair_scheduler = MultiRepoFairScheduler()
         self._repo_in_flight: dict[str, threading.Thread] = {}
         self._supervisors: dict[str, Any] = {}
         self._hub_pid = os.getpid()
@@ -1391,16 +1393,14 @@ class MultiRepoAutopilotHub:
         for stale_key in list(self._repo_retry_after.keys()):
             if stale_key not in active_keys:
                 self._repo_retry_after.pop(stale_key, None)
-
-        repos = sorted(
-            (r for r in repos if r.get("repo_dir")),
-            key=lambda r: (
-                self._last_served.get(_normalize_repo_key(r["repo_dir"]), 0.0),
-                _normalize_repo_key(r["repo_dir"]),
-            ),
-        )
+        self._fair_scheduler.prune_unenrolled(active_keys)
 
         now = time.monotonic()
+        repos = self._fair_scheduler.order_repos(
+            [r for r in repos if r.get("repo_dir")],
+            key_fn=_normalize_repo_key,
+            now=now,
+        )
         receipts: list[dict[str, Any]] = []
         ticked_repo_dirs: list[Path] = []
         tick_fn = self._tick_fn or self._default_tick
@@ -1514,7 +1514,21 @@ class MultiRepoAutopilotHub:
                     LOGGER.warning("Headroom broker arbitration failed for %s: %s", repo_dir, exc)
                     arb = None
 
-            self._last_served[key] = time.monotonic()
+            served_at = time.monotonic()
+            self._last_served[key] = served_at
+            pacing_mult = (
+                float(getattr(arb, "pacing_multiplier", 1.0) or 1.0)
+                if arb is not None
+                else 1.0
+            )
+            fair_decision = self._fair_scheduler.record_served(
+                key,
+                now=served_at,
+                retry_after_s=retry_after_s,
+                rate_limit_429_count=rl_429,
+                ram_backpressure=ram_bp,
+                pacing_multiplier=pacing_mult,
+            )
 
             rsi_flywheel_receipt: dict[str, Any] | None = None
             if self.enable_rsi_flywheel:
@@ -1566,6 +1580,7 @@ class MultiRepoAutopilotHub:
                 "retry_after_seconds": round(retry_after_s, 3),
                 "rate_limit_429_count": rl_429,
                 "backpressure_active": bool(ram_bp or retry_after_s > 0.0 or rl_429 > 0),
+                **fair_decision.to_receipt_fields(),
             }
             if arb is not None:
                 repo_receipt["headroom_pressure_level"] = getattr(arb, "pressure_level", None)

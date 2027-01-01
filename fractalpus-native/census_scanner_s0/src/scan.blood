@@ -121,11 +121,16 @@ pub fn scan_tree(root: str, max_row_bytes: u64) -> ScanReceipt needs { std.sys.F
     let stack_rel: Vec<str> = [""]
 
     while (stack_abs.len() > 0u64) {
-        let idx = stack_abs.len() - 1u64
-        let cur_abs = stack_abs[idx].clone()
-        let cur_rel = stack_rel[idx].clone()
-        let _ = try stack_abs.pop()
-        let _ = try stack_rel.pop()
+        let abs_res = try stack_abs.pop()
+        let cur_abs = match (abs_res) {
+            .Ok(v) => v
+            .Err(_) => { continue }
+        }
+        let rel_res = try stack_rel.pop()
+        let cur_rel = match (rel_res) {
+            .Ok(v) => v
+            .Err(_) => { continue }
+        }
 
         let entries = std.sys.Fs.list(cur_abs) catch {
             std.sys.IoError { .. } => {

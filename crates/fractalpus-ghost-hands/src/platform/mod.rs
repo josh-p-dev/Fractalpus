@@ -5,6 +5,7 @@ pub mod human_interrupt;
 pub mod input_boundary;
 pub mod linux;
 pub mod macos;
+pub mod macos_live;
 pub mod mp4_ring_muxer;
 pub mod topology;
 pub mod uia_channel;

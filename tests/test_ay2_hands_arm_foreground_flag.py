@@ -183,7 +183,7 @@ def test_hands_cli_policy_enriches_denial_and_armed_payload(capsys: pytest.Captu
     }
 
     with (
-        patch.object(hands_cmd, "_load_autonomic_bootstrap", return_value=argparse.Namespace(
+        patch.object(hands_cmd, "load_autonomic_bootstrap", return_value=argparse.Namespace(
             evaluate_hands_policy=lambda **_kw: fake_denied,
         )),
     ):
@@ -219,7 +219,7 @@ def test_hands_cli_policy_enriches_denial_and_armed_payload(capsys: pytest.Captu
         return {"ok": True, "allowed": True}
 
     with (
-        patch.object(hands_cmd, "_load_autonomic_bootstrap", return_value=argparse.Namespace(
+        patch.object(hands_cmd, "load_autonomic_bootstrap", return_value=argparse.Namespace(
             evaluate_hands_policy=_fake_eval,
         )),
     ):

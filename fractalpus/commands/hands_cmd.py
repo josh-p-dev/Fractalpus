@@ -1334,6 +1334,10 @@ def _load_autonomic_bootstrap() -> Any:
     return None
 
 
+def load_autonomic_bootstrap() -> Any:
+    return _load_autonomic_bootstrap()
+
+
 def _hands_is_policy_paused_or_blocked(payload: dict[str, Any]) -> bool:
     if (
         bool(payload.get("kill_switch_engaged"))
@@ -1843,7 +1847,7 @@ def cmd_hands(args: argparse.Namespace) -> int:
         else:
             print(_format_hands_human(subcmd, payload))
         return exit_code
-    ab = _load_autonomic_bootstrap()
+    ab = load_autonomic_bootstrap()
     if ab is None:
         err = {
             "ok": False,

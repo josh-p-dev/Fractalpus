@@ -15,15 +15,22 @@ Enforces the sole-founder identity rule:
 
 from __future__ import annotations
 
+import argparse
+import ast
+import fnmatch
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+
+from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SOLE_FOUNDER_LOGIN = "josh-p-dev"
 SOLE_FOUNDER_ASSOCIATION = "OWNER"
@@ -40,6 +47,13 @@ REASON_ALLOWED_SOLE_FOUNDER = "sole_founder_same_repo_pr"
 REASON_ALLOWED_FOUNDER_APPROVAL = "explicit_founder_approval_verified"
 REASON_BLOCKED_UNTRUSTED = "untrusted_external_or_fork_pr_requires_founder_approval"
 REASON_BLOCKED_SHA_MISMATCH = "founder_approval_sha_mismatch_reblocked"
+
+REASON_MISSING_TRUSTED_BASE = "missing_trusted_base"
+REASON_IMMUTABLE_RAIL_MODIFIED = "immutable_rail_modified"
+REASON_IMMUTABLE_RAIL_APPROVED = "immutable_rail_approved_by_maintainer_label"
+REASON_NO_IMMUTABLE_RAILS_TOUCHED = "no_immutable_rails_touched"
+DEFAULT_TRUSTED_RAIL_MANIFEST_PATH = "fractalpus/rsi/immutable_rails_cells/constants.py"
+MAINTAINER_APPROVAL_LABELS: tuple[str, ...] = ("policy-change-reviewed",)
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _APPROVAL_REL_DIR = Path(".ops") / "security" / "founder_pr_approvals"
@@ -558,19 +572,401 @@ def require_founder_pr_approval(
     return decision
 
 
+@dataclass(frozen=True)
+class TrustedBaseRailDecision:
+    """Immutable decision returned by :func:`evaluate_trusted_base_immutable_rails`."""
+
+    ok: bool
+    exit_code: int
+    reason: str
+    base_sha: str
+    head_sha: str
+    manifest_source: str
+    changed_files: tuple[str, ...]
+    touched_rails: tuple[str, ...]
+    pr_labels: tuple[str, ...]
+    approval_label_matched: str = ""
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "exit_code": self.exit_code,
+            "reason": self.reason,
+            "base_sha": self.base_sha,
+            "head_sha": self.head_sha,
+            "manifest_source": self.manifest_source,
+            "changed_files": list(self.changed_files),
+            "touched_rails": list(self.touched_rails),
+            "pr_labels": list(self.pr_labels),
+            "approval_label_matched": self.approval_label_matched,
+            "details": dict(self.details),
+        }
+
+
+def _normalize_rel_path(raw: str) -> str:
+    text = raw.replace("\\", "/").strip()
+    while text.startswith("./"):
+        text = text[2:]
+    return text.lstrip("/")
+
+
+def _parse_pr_labels(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return ()
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError:
+                return tuple(part.strip() for part in text.split(",") if part.strip())
+            if isinstance(parsed, list):
+                return tuple(str(item).strip() for item in parsed if str(item).strip())
+            return ()
+        return tuple(part.strip() for part in text.split(",") if part.strip())
+    if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        return tuple(str(item).strip() for item in raw if str(item).strip())
+    return ()
+
+
+def _git_run(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        **windows_silent_subprocess_kwargs(),
+    )
+
+
+def _resolve_commit(repo_root: Path, ref: str) -> str | None:
+    cleaned = str(ref or "").strip()
+    if not cleaned:
+        return None
+    proc = _git_run(repo_root, ["rev-parse", "--verify", "--quiet", f"{cleaned}^{{commit}}"])
+    if proc.returncode != 0:
+        return None
+    resolved = proc.stdout.strip()
+    return resolved or None
+
+
+def _extract_ast_string_collection(tree: ast.Module, name: str) -> tuple[str, ...]:
+    for node in tree.body:
+        target_name = ""
+        value_node: ast.AST | None = None
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == name:
+                    target_name = target.id
+                    value_node = node.value
+                    break
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == name
+        ):
+            target_name = node.target.id
+            value_node = node.value
+        if target_name and value_node is not None:
+            try:
+                value = ast.literal_eval(value_node)
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                return ()
+            if isinstance(value, (tuple, list, set, frozenset)):
+                return tuple(
+                    _normalize_rel_path(item)
+                    for item in value
+                    if isinstance(item, str) and item.strip()
+                )
+    return ()
+
+
+def load_trusted_rail_manifest_from_base(
+    repo_root: Path | str,
+    base_sha: str,
+    *,
+    rail_file: str = DEFAULT_TRUSTED_RAIL_MANIFEST_PATH,
+) -> tuple[dict[str, tuple[str, ...]] | None, str, str, dict[str, Any]]:
+    """Load the immutable-rail manifest strictly from ``base_sha`` via ``git show``."""
+    repo = Path(repo_root)
+    norm_rail_file = _normalize_rel_path(rail_file)
+    resolved_base = _resolve_commit(repo, base_sha)
+    if not resolved_base:
+        return (
+            None,
+            "",
+            "",
+            {"error": "base_commit_not_found", "base_sha": str(base_sha or "").strip()},
+        )
+
+    manifest_source = f"git_show:{resolved_base}:{norm_rail_file}"
+    show_proc = _git_run(repo, ["show", f"{resolved_base}:{norm_rail_file}"])
+    if show_proc.returncode != 0:
+        return (
+            None,
+            resolved_base,
+            manifest_source,
+            {
+                "error": "manifest_not_found_in_base",
+                "stderr": show_proc.stderr.strip(),
+            },
+        )
+
+    try:
+        tree = ast.parse(show_proc.stdout, filename=norm_rail_file)
+    except SyntaxError as exc:
+        return (
+            None,
+            resolved_base,
+            manifest_source,
+            {"error": "manifest_ast_parse_failed", "detail": str(exc)},
+        )
+
+    exact_set: set[str] = {
+        norm_rail_file,
+        "fractalpus.config.json",
+        ".ops/fractalpus.json",
+    }
+    for sym in (
+        "IMMUTABLE_EXACT_FILES",
+        "_ALL_PR_WATCHED_EXACT_FILES",
+        "_PROTECTED_GUARD_FILES",
+    ):
+        exact_set.update(_extract_ast_string_collection(tree, sym))
+
+    prefix_set: set[str] = {".github/workflows/"}
+    prefix_set.update(_extract_ast_string_collection(tree, "IMMUTABLE_PREFIXES"))
+
+    glob_set: set[str] = set(_extract_ast_string_collection(tree, "IMMUTABLE_GLOBS"))
+
+    manifest = {
+        "exact_files": tuple(sorted(exact_set)),
+        "prefixes": tuple(sorted(prefix_set)),
+        "globs": tuple(sorted(glob_set)),
+    }
+    return (manifest, resolved_base, manifest_source, {})
+
+
+def _matches_trusted_rail(path: str, manifest: Mapping[str, tuple[str, ...]]) -> bool:
+    norm = _normalize_rel_path(path)
+    if norm in manifest.get("exact_files", ()):
+        return True
+    for prefix in manifest.get("prefixes", ()):
+        if prefix and norm.startswith(prefix):
+            return True
+    posix = PurePosixPath(norm)
+    for pattern in manifest.get("globs", ()):
+        if not pattern:
+            continue
+        if fnmatch.fnmatchcase(norm, pattern):
+            return True
+        if pattern.startswith("**/") and fnmatch.fnmatchcase(norm, pattern[3:]):
+            return True
+        try:
+            if posix.match(pattern):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def evaluate_trusted_base_immutable_rails(
+    repo_root: Path | str,
+    base_sha: str,
+    head_sha: str = "HEAD",
+    *,
+    pr_labels: Any = None,
+    rail_file: str = DEFAULT_TRUSTED_RAIL_MANIFEST_PATH,
+    approval_labels: Sequence[str] = MAINTAINER_APPROVAL_LABELS,
+) -> TrustedBaseRailDecision:
+    """Verify PR diff against the trusted base commit's immutable-rail manifest."""
+    repo = Path(repo_root)
+    labels = _parse_pr_labels(pr_labels)
+    manifest, resolved_base, manifest_source, load_details = (
+        load_trusted_rail_manifest_from_base(repo, base_sha, rail_file=rail_file)
+    )
+    if manifest is None or not resolved_base:
+        return TrustedBaseRailDecision(
+            ok=False,
+            exit_code=1,
+            reason=REASON_MISSING_TRUSTED_BASE,
+            base_sha=str(base_sha or "").strip(),
+            head_sha=str(head_sha or "").strip(),
+            manifest_source=manifest_source,
+            changed_files=(),
+            touched_rails=(),
+            pr_labels=labels,
+            details=load_details,
+        )
+
+    resolved_head = _resolve_commit(repo, head_sha)
+    if not resolved_head:
+        return TrustedBaseRailDecision(
+            ok=False,
+            exit_code=1,
+            reason=REASON_MISSING_TRUSTED_BASE,
+            base_sha=resolved_base,
+            head_sha=str(head_sha or "").strip(),
+            manifest_source=manifest_source,
+            changed_files=(),
+            touched_rails=(),
+            pr_labels=labels,
+            details={"error": "head_commit_not_found", "head_sha": str(head_sha or "").strip()},
+        )
+
+    diff_proc = _git_run(
+        repo,
+        ["-c", "core.quotepath=false", "diff", "--name-only", f"{resolved_base}...{resolved_head}"],
+    )
+    if diff_proc.returncode != 0:
+        return TrustedBaseRailDecision(
+            ok=False,
+            exit_code=1,
+            reason=REASON_MISSING_TRUSTED_BASE,
+            base_sha=resolved_base,
+            head_sha=resolved_head,
+            manifest_source=manifest_source,
+            changed_files=(),
+            touched_rails=(),
+            pr_labels=labels,
+            details={"error": "git_diff_failed", "stderr": diff_proc.stderr.strip()},
+        )
+
+    changed_files = tuple(
+        sorted(
+            {
+                _normalize_rel_path(line)
+                for line in diff_proc.stdout.splitlines()
+                if line.strip()
+            }
+        )
+    )
+    touched_rails = tuple(
+        path for path in changed_files if _matches_trusted_rail(path, manifest)
+    )
+    if not touched_rails:
+        return TrustedBaseRailDecision(
+            ok=True,
+            exit_code=0,
+            reason=REASON_NO_IMMUTABLE_RAILS_TOUCHED,
+            base_sha=resolved_base,
+            head_sha=resolved_head,
+            manifest_source=manifest_source,
+            changed_files=changed_files,
+            touched_rails=(),
+            pr_labels=labels,
+        )
+
+    allowed_label_set = {lbl.strip() for lbl in approval_labels if str(lbl).strip()}
+    matched_label = next((lbl for lbl in labels if lbl in allowed_label_set), "")
+    if matched_label:
+        return TrustedBaseRailDecision(
+            ok=True,
+            exit_code=0,
+            reason=REASON_IMMUTABLE_RAIL_APPROVED,
+            base_sha=resolved_base,
+            head_sha=resolved_head,
+            manifest_source=manifest_source,
+            changed_files=changed_files,
+            touched_rails=touched_rails,
+            pr_labels=labels,
+            approval_label_matched=matched_label,
+        )
+
+    return TrustedBaseRailDecision(
+        ok=False,
+        exit_code=1,
+        reason=REASON_IMMUTABLE_RAIL_MODIFIED,
+        base_sha=resolved_base,
+        head_sha=resolved_head,
+        manifest_source=manifest_source,
+        changed_files=changed_files,
+        touched_rails=touched_rails,
+        pr_labels=labels,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for trusted-base immutable-rail diff verification."""
+    parser = argparse.ArgumentParser(
+        description="Zero-Trust PR Origin Gate & Trusted-Base Immutable Rails Verifier"
+    )
+    parser.add_argument(
+        "--check-immutable-rails",
+        action="store_true",
+        help="Verify changed files against the trusted base commit immutable-rail manifest.",
+    )
+    parser.add_argument("--repo-root", default=".", help="Path to git repository root.")
+    parser.add_argument("--base-sha", default="", help="Trusted base commit SHA or ref.")
+    parser.add_argument("--head-sha", default="HEAD", help="PR head commit SHA or ref.")
+    parser.add_argument(
+        "--pr-labels",
+        default="",
+        help="PR labels as JSON array string or comma-separated list.",
+    )
+    parser.add_argument(
+        "--rail-file",
+        default=DEFAULT_TRUSTED_RAIL_MANIFEST_PATH,
+        help="Path to immutable-rail constants manifest inside the trusted base commit.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit JSON decision payload to stdout.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if not args.check_immutable_rails:
+        parser.error("--check-immutable-rails is required for CLI invocation")
+
+    decision = evaluate_trusted_base_immutable_rails(
+        args.repo_root,
+        args.base_sha,
+        args.head_sha,
+        pr_labels=args.pr_labels,
+        rail_file=args.rail_file,
+    )
+    if args.as_json:
+        sys.stdout.write(json.dumps(decision.to_dict(), indent=2, sort_keys=True) + "\n")
+    else:
+        status = "OK" if decision.ok else "BLOCKED"
+        sys.stdout.write(f"{status}: {decision.reason}\n")
+    return decision.exit_code
+
+
 __all__ = [
     "BLOCKED_ACTIONS",
     "DEFAULT_BASE_REPO_FULL_NAME",
+    "DEFAULT_TRUSTED_RAIL_MANIFEST_PATH",
+    "MAINTAINER_APPROVAL_LABELS",
     "REASON_ALLOWED_FOUNDER_APPROVAL",
     "REASON_ALLOWED_SOLE_FOUNDER",
     "REASON_BLOCKED_SHA_MISMATCH",
     "REASON_BLOCKED_UNTRUSTED",
+    "REASON_IMMUTABLE_RAIL_APPROVED",
+    "REASON_IMMUTABLE_RAIL_MODIFIED",
+    "REASON_MISSING_TRUSTED_BASE",
+    "REASON_NO_IMMUTABLE_RAILS_TOUCHED",
     "SOLE_FOUNDER_ASSOCIATION",
     "SOLE_FOUNDER_LOGIN",
     "PROriginGateDecision",
     "PROriginGateError",
+    "TrustedBaseRailDecision",
     "evaluate_pr_origin_gate",
+    "evaluate_trusted_base_immutable_rails",
     "load_founder_pr_approval_receipt",
+    "load_trusted_rail_manifest_from_base",
+    "main",
     "require_founder_pr_approval",
     "write_founder_pr_approval_receipt",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

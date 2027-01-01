@@ -60,7 +60,10 @@ pub fn normalize_single_path(raw: str) -> str {
         p = try {
             std.text.from_utf8_slice(tail)?
         } catch {
-            std.Malformed { .. } => "",
+            std.Malformed { .. } => {
+                let _fallback = p
+                break
+            },
         }
     }
     p.trim()

@@ -24,6 +24,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.bus.adaptive_pressure_governor import (
+    AdaptivePressureGovernor,
+    GovernorDecision,
+    PressureTelemetry,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _DB_FILENAME = "machine_leases.sqlite3"
@@ -500,6 +505,48 @@ def inspect_machine_pressure(
     return result
 
 
+def evaluate_machine_backpressure(
+    *,
+    requested_concurrency: int = 1,
+    estimated_ram_per_worker_mb: float = 0.0,
+    latency_ms: float = 0.0,
+    recent_429_count: int = 0,
+    retry_after_seconds: float = 0.0,
+    governor: AdaptivePressureGovernor | None = None,
+    lease_dir: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+    pressure_sampler: Callable[[], Mapping[str, Any]] | None = None,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+) -> dict[str, Any]:
+    """Sample live OS pressure and evaluate adaptive backpressure guidance."""
+    snapshot = inspect_machine_pressure(
+        lease_dir=lease_dir,
+        env=env,
+        pressure_sampler=pressure_sampler,
+        pid_alive_fn=pid_alive_fn,
+    )
+    active_governor = AdaptivePressureGovernor() if governor is None else governor
+    telemetry = PressureTelemetry(
+        total_ram_mb=float(snapshot.get("total_ram_mb", 0.0)),
+        avail_ram_mb=float(snapshot.get("effective_avail_ram_mb", 0.0)),
+        cpu_busy_ratio=float(snapshot.get("cpu_busy_ratio", 0.0)),
+        estimated_ram_per_worker_mb=estimated_ram_per_worker_mb,
+        latency_ms=latency_ms,
+        recent_429_count=recent_429_count,
+        retry_after_seconds=retry_after_seconds,
+    )
+    decision: GovernorDecision = active_governor.evaluate(
+        telemetry,
+        requested_concurrency=requested_concurrency,
+    )
+    return {
+        "ok": True,
+        "decision": decision.to_dict(),
+        "telemetry": telemetry.to_dict(),
+        "pressure": snapshot,
+    }
+
+
 def acquire_machine_lease(
     workload_kind: str,
     *,
@@ -515,6 +562,7 @@ def acquire_machine_lease(
     pid_alive_fn: Callable[[int], bool] | None = None,
     pid: int | None = None,
     process_token: str | None = None,
+    governor: AdaptivePressureGovernor | None = None,
 ) -> dict[str, Any]:
     """Acquire a machine-wide workload lease when live OS headroom permits."""
     _, db_path = _resolve_db_path(lease_dir, env)
@@ -538,6 +586,14 @@ def acquire_machine_lease(
     min_free_ratio = _require_unit_ratio("min_free_ram_ratio", min_free_ram_ratio)
     max_cpu_ratio = _require_unit_ratio("max_cpu_busy_ratio", max_cpu_busy_ratio)
 
+    active_governor = (
+        AdaptivePressureGovernor(
+            min_free_ram_ratio=min_free_ratio,
+            high_cpu_busy_ratio=max_cpu_ratio,
+        )
+        if governor is None
+        else governor
+    )
     start_mono = time.monotonic()
     deadline = start_mono + timeout
     backoff = 0.05
@@ -546,6 +602,7 @@ def acquire_machine_lease(
     last_effective_avail = 0.0
     last_reserved_ram = 0.0
     last_cpu_busy = 0.0
+    last_decision: GovernorDecision | None = None
 
     while True:
         attempts += 1
@@ -592,11 +649,26 @@ def acquire_machine_lease(
                     if total_ram_mb > 0.0
                     else True
                 )
+                telemetry = PressureTelemetry(
+                    total_ram_mb=total_ram_mb,
+                    avail_ram_mb=effective_avail_ram_mb,
+                    cpu_busy_ratio=cpu_busy_ratio,
+                    estimated_ram_per_worker_mb=est_ram,
+                    latency_ms=float(pressure.get("latency_ms", 0.0) or 0.0),
+                    recent_429_count=int(pressure.get("recent_429_count", 0) or 0),
+                    retry_after_seconds=float(pressure.get("retry_after_seconds", 0.0) or 0.0),
+                )
+                decision = active_governor.evaluate(
+                    telemetry,
+                    requested_concurrency=1,
+                )
+                last_decision = decision
                 admitted = (
                     sample_finite
                     and effective_avail_ram_mb >= est_ram
                     and post_ratio_ok
                     and cpu_busy_ratio <= max_cpu_ratio
+                    and decision.retry_after_seconds <= 0.0
                 )
 
                 last_effective_avail = effective_avail_ram_mb
@@ -641,6 +713,7 @@ def acquire_machine_lease(
                         "attempts": attempts,
                         "effective_avail_ram_mb": effective_avail_ram_mb,
                         "reserved_ram_mb": reserved_ram_mb,
+                        "governor_decision": decision.to_dict(),
                     }
 
                 conn.execute("ROLLBACK")
@@ -663,10 +736,18 @@ def acquire_machine_lease(
                 "effective_avail_ram_mb": last_effective_avail,
                 "reserved_ram_mb": last_reserved_ram,
                 "cpu_busy_ratio": last_cpu_busy,
+                "governor_decision": (
+                    last_decision.to_dict() if last_decision is not None else None
+                ),
             }
 
         jitter = random.uniform(0.8, 1.2)
-        sleep_step = min(remaining, 1.0, backoff * jitter)
+        gov_backoff = (
+            max(last_decision.retry_after_seconds, last_decision.backoff_seconds)
+            if last_decision is not None
+            else 0.0
+        )
+        sleep_step = min(remaining, 1.0, max(backoff * jitter, gov_backoff))
         time.sleep(max(0.0, sleep_step))
         backoff = min(1.0, backoff * 2.0)
 
@@ -748,6 +829,7 @@ def machine_pressure_lease(
 
 __all__ = [
     "acquire_machine_lease",
+    "evaluate_machine_backpressure",
     "inspect_machine_pressure",
     "machine_pressure_lease",
     "reclaim_dead_leases",

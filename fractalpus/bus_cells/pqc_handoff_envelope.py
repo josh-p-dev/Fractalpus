@@ -408,6 +408,23 @@ def _cmd_pqc_handoff(args: argparse.Namespace) -> int:
             )
         )
         return 0
+    if action == "crucible":
+        from fractalpus.crucibles.shift_handoff_pheromone_crucible import (
+            run_shift_handoff_pheromone_crucible,
+        )
+
+        receipt = run_shift_handoff_pheromone_crucible(
+            hops=args.hops,
+            alg=args.alg,
+            digest_alg=args.digest_alg,
+            pqc_strict=not args.allow_legacy,
+            receipt_out=args.receipt_out or None,
+            tamper_hop=args.tamper_hop,
+            drop_pheromone_hop=args.drop_pheromone_hop,
+            drift_epic_hop=args.drift_epic_hop,
+        )
+        print(json.dumps(receipt.to_dict(), sort_keys=True))
+        return receipt.exit_code
     print(json.dumps({"ok": False, "error_code": ERR_BACKEND_UNAVAILABLE}))
     return 1
 
@@ -445,6 +462,47 @@ def register_subparser(subparsers: Any, org_bus_mod: Any = None) -> None:
         help="Disable pqc_strict mode (still blocks unsupported/invalid signatures).",
     )
     verify_p.set_defaults(func=_cmd_pqc_handoff)
+
+    crucible_p = actions.add_parser(
+        "crucible",
+        help="Run the multi-hop PQC shift-handoff context integrity & pheromone replay crucible.",
+    )
+    crucible_p.add_argument("--hops", type=int, default=5, help="Number of handoff hops.")
+    crucible_p.add_argument("--alg", default=DEFAULT_PQC_ALG, help="PQC signature algorithm.")
+    crucible_p.add_argument(
+        "--digest-alg",
+        default=DEFAULT_DIGEST_ALG,
+        help="CNSA 2.0 digest algorithm.",
+    )
+    crucible_p.add_argument(
+        "--receipt-out",
+        default="",
+        help="Optional output path for BOM-less UTF-8 JSON receipt.",
+    )
+    crucible_p.add_argument(
+        "--allow-legacy",
+        action="store_true",
+        help="Disable pqc_strict mode.",
+    )
+    crucible_p.add_argument(
+        "--tamper-hop",
+        type=int,
+        default=None,
+        help="Inject a 1-byte tamper at the given 1-indexed hop.",
+    )
+    crucible_p.add_argument(
+        "--drop-pheromone-hop",
+        type=int,
+        default=None,
+        help="Inject a dropped pheromone at the given 1-indexed hop.",
+    )
+    crucible_p.add_argument(
+        "--drift-epic-hop",
+        type=int,
+        default=None,
+        help="Inject active epic state drift at the given 1-indexed hop.",
+    )
+    crucible_p.set_defaults(func=_cmd_pqc_handoff)
 
 
 __all__ = [

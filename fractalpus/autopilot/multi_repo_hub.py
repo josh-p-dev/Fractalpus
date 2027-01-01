@@ -8,6 +8,7 @@ and post-tick memory hygiene.
 
 from __future__ import annotations
 
+import concurrent.futures
 import ctypes
 import gc
 import json
@@ -786,8 +787,21 @@ def stop_hub(
     paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
     paths["dir"].mkdir(parents=True, exist_ok=True)
     lock_check = inspect_pid_lock(paths["pid"])
+    target_pid: int | None = int(lock_check.pid) if lock_check.is_active and lock_check.pid is not None else None
+    lock_data: Mapping[str, Any] | None = lock_check.data if target_pid is not None else None
 
-    if not lock_check.is_active or lock_check.pid is None:
+    if target_pid is None:
+        try:
+            from fractalpus.autopilot.native_hub_bridge import inspect_hub_pid_lock
+
+            native_lock = inspect_hub_pid_lock(paths["pid"])
+            if native_lock.get("active") and native_lock.get("pid"):
+                target_pid = int(native_lock["pid"])
+                lock_data = native_lock.get("data") if isinstance(native_lock.get("data"), Mapping) else None
+        except (ImportError, OSError, ValueError, RuntimeError):
+            pass
+
+    if target_pid is None:
         try:
             paths["pid"].unlink(missing_ok=True)
         except OSError:
@@ -802,8 +816,6 @@ def stop_hub(
             "stopped_pid": None,
             "status": "stopped",
         }
-
-    target_pid = int(lock_check.pid)
     try:
         paths["stop"].write_text(utc_iso(), encoding="utf-8")
     except OSError:
@@ -816,7 +828,7 @@ def stop_hub(
         time.sleep(0.05)
 
     if is_pid_alive(target_pid):
-        _terminate_hub_pid(target_pid, lock_check.data)
+        _terminate_hub_pid(target_pid, lock_data)
         term_deadline = time.monotonic() + 2.0
         while time.monotonic() < term_deadline:
             if not is_pid_alive(target_pid):
@@ -1404,7 +1416,9 @@ class MultiRepoAutopilotHub:
         receipts: list[dict[str, Any]] = []
         ticked_repo_dirs: list[Path] = []
         tick_fn = self._tick_fn or self._default_tick
+        state_lock = threading.Lock()
 
+        due_entries: list[tuple[dict[str, Any], Path, str, float]] = []
         for entry in repos:
             if self._stop_event.is_set() or self.paths["stop"].is_file():
                 break
@@ -1417,6 +1431,14 @@ class MultiRepoAutopilotHub:
             due_at = self._next_due.get(key, 0.0)
             if now < due_at:
                 continue
+            due_entries.append((entry, repo_dir, key, interval))
+
+        def _process_repo_entry(
+            item: tuple[dict[str, Any], Path, str, float],
+        ) -> tuple[Path, dict[str, Any]] | None:
+            entry, repo_dir, key, interval = item
+            if self._stop_event.is_set() or self.paths["stop"].is_file():
+                return None
 
             tick_count = int(entry.get("tick_count") or 0) + 1
             errors = list(entry.get("last_errors") or [])[-MAX_REPO_ERROR_HISTORY:]
@@ -1458,17 +1480,6 @@ class MultiRepoAutopilotHub:
                     raw_status = str(res.get("status") or "running") if isinstance(res, dict) else "running"
                     status = "degraded" if raw_status in {"degraded", "error", "failed"} else "running"
 
-            if status == "running":
-                self._repo_fault_streaks.pop(key, None)
-                fault_streak = 0
-                next_delay = interval
-            else:
-                fault_streak = int(self._repo_fault_streaks.get(key, 0)) + 1
-                self._repo_fault_streaks[key] = fault_streak
-                next_delay = interval * (2 ** min(fault_streak, 4))
-                if timed_out and effective_timeout is not None:
-                    next_delay = max(next_delay, effective_timeout)
-
             retry_after_s = 0.0
             rl_429 = 0
             ram_bp = False
@@ -1489,46 +1500,58 @@ class MultiRepoAutopilotHub:
                     rl_429 = 0
                 ram_bp = bool(res.get("ram_backpressure") or res.get("should_backpressure"))
 
-            if retry_after_s > 0.0:
-                next_delay = max(next_delay, retry_after_s)
-                self._repo_retry_after[key] = retry_after_s
-            else:
-                self._repo_retry_after.pop(key, None)
+            with state_lock:
+                if status == "running":
+                    self._repo_fault_streaks.pop(key, None)
+                    fault_streak = 0
+                    next_delay = interval
+                else:
+                    fault_streak = int(self._repo_fault_streaks.get(key, 0)) + 1
+                    self._repo_fault_streaks[key] = fault_streak
+                    next_delay = interval * (2 ** min(fault_streak, 4))
+                    if timed_out and effective_timeout is not None:
+                        next_delay = max(next_delay, effective_timeout)
 
-            arb: Any = None
-            if self._headroom_broker is not None:
-                try:
-                    arb = self._headroom_broker.arbitrate(
-                        key,
-                        repo_path=str(repo_dir),
-                        retry_after_seconds=retry_after_s,
-                        rate_limit_429_count=rl_429,
-                    )
-                    if arb is not None and getattr(arb, "should_backpressure", False):
-                        next_delay = max(
-                            next_delay,
-                            interval * float(getattr(arb, "pacing_multiplier", 1.0) or 1.0),
+                if retry_after_s > 0.0:
+                    next_delay = max(next_delay, retry_after_s)
+                    self._repo_retry_after[key] = retry_after_s
+                else:
+                    self._repo_retry_after.pop(key, None)
+
+                arb: Any = None
+                if self._headroom_broker is not None:
+                    try:
+                        arb = self._headroom_broker.arbitrate(
+                            key,
+                            repo_path=str(repo_dir),
+                            retry_after_seconds=retry_after_s,
+                            rate_limit_429_count=rl_429,
                         )
-                        ram_bp = True
-                except Exception as exc:  # noqa: BLE001 — fail-open headroom arbitration
-                    LOGGER.warning("Headroom broker arbitration failed for %s: %s", repo_dir, exc)
-                    arb = None
+                        if arb is not None and getattr(arb, "should_backpressure", False):
+                            next_delay = max(
+                                next_delay,
+                                interval * float(getattr(arb, "pacing_multiplier", 1.0) or 1.0),
+                            )
+                            ram_bp = True
+                    except Exception as exc:  # noqa: BLE001 — fail-open headroom arbitration
+                        LOGGER.warning("Headroom broker arbitration failed for %s: %s", repo_dir, exc)
+                        arb = None
 
-            served_at = time.monotonic()
-            self._last_served[key] = served_at
-            pacing_mult = (
-                float(getattr(arb, "pacing_multiplier", 1.0) or 1.0)
-                if arb is not None
-                else 1.0
-            )
-            fair_decision = self._fair_scheduler.record_served(
-                key,
-                now=served_at,
-                retry_after_s=retry_after_s,
-                rate_limit_429_count=rl_429,
-                ram_backpressure=ram_bp,
-                pacing_multiplier=pacing_mult,
-            )
+                served_at = time.monotonic()
+                self._last_served[key] = served_at
+                pacing_mult = (
+                    float(getattr(arb, "pacing_multiplier", 1.0) or 1.0)
+                    if arb is not None
+                    else 1.0
+                )
+                fair_decision = self._fair_scheduler.record_served(
+                    key,
+                    now=served_at,
+                    retry_after_s=retry_after_s,
+                    rate_limit_429_count=rl_429,
+                    ram_backpressure=ram_bp,
+                    pacing_multiplier=pacing_mult,
+                )
 
             rsi_flywheel_receipt: dict[str, Any] | None = None
             if self.enable_rsi_flywheel:
@@ -1538,7 +1561,8 @@ class MultiRepoAutopilotHub:
                 )
 
             duration_ms = (time.perf_counter() - started) * 1000.0
-            self._next_due[key] = time.monotonic() + next_delay
+            with state_lock:
+                self._next_due[key] = time.monotonic() + next_delay
 
             try:
                 write_hub_repo_heartbeat(
@@ -1556,17 +1580,17 @@ class MultiRepoAutopilotHub:
                 LOGGER.warning("Failed to write hub heartbeat for %s: %s", repo_dir, exc)
 
             try:
-                self._update_repo_telemetry(
-                    key,
-                    status=status,
-                    tick_count=tick_count,
-                    last_tick_utc=tick_utc,
-                    errors=errors,
-                )
+                with state_lock:
+                    self._update_repo_telemetry(
+                        key,
+                        status=status,
+                        tick_count=tick_count,
+                        last_tick_utc=tick_utc,
+                        errors=errors,
+                    )
             except (OSError, ValueError, TypeError) as exc:
                 LOGGER.warning("Failed to update hub registry for %s: %s", repo_dir, exc)
 
-            ticked_repo_dirs.append(repo_dir)
             repo_receipt: dict[str, Any] = {
                 "repo_dir": str(repo_dir),
                 "status": status,
@@ -1587,7 +1611,22 @@ class MultiRepoAutopilotHub:
                 repo_receipt["pacing_multiplier"] = getattr(arb, "pacing_multiplier", 1.0)
             if rsi_flywheel_receipt is not None:
                 repo_receipt["rsi_flywheel"] = rsi_flywheel_receipt
-            receipts.append(repo_receipt)
+            return (repo_dir, repo_receipt)
+
+        if len(due_entries) == 1:
+            one_result = _process_repo_entry(due_entries[0])
+            if one_result is not None:
+                ticked_repo_dirs.append(one_result[0])
+                receipts.append(one_result[1])
+        elif len(due_entries) > 1:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=len(due_entries),
+                thread_name_prefix="hub-repo-tick",
+            ) as executor:
+                for out in executor.map(_process_repo_entry, due_entries):
+                    if out is not None:
+                        ticked_repo_dirs.append(out[0])
+                        receipts.append(out[1])
 
         if receipts and self.enable_cross_repo_smartscript_sync:
             sync_receipt = self._sync_enrolled_repos_smartscripts(ticked_repo_dirs)

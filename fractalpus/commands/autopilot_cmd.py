@@ -596,11 +596,19 @@ def register_parser(
         default=False,
         help="Run a standalone single-repo daemon instead of enrolling in the shared multi-repo hub.",
     )
-    p_start.add_argument(
+    hub_engine_grp = p_start.add_mutually_exclusive_group()
+    hub_engine_grp.add_argument(
         "--python-hub",
+        dest="python_hub",
         action="store_true",
-        default=False,
-        help="Opt out of the native Blood daemon and force the Python hub daemon.",
+        default=True,
+        help="Run the Python multi-repo hub daemon (default).",
+    )
+    hub_engine_grp.add_argument(
+        "--native-hub",
+        dest="python_hub",
+        action="store_false",
+        help="Opt in to the native Blood hub daemon instead of the default Python hub.",
     )
     p_start.set_defaults(autopilot_func=cmd_autopilot_start)
 

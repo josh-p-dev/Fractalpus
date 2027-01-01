@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.47] - 2027-01-01
+
+Honesty, Census & Persistent Grounding micro-release shipping **7 merged commits** since `v5.21.46`, completing **P0 Epic `AL #8001` (4/4)** and **Epic `AK #7995` (3/3)**.
+
+### Fixed — P0 Epic `AL #8001` (Honesty, Census, Concurrency & Atomic Receipts)
+- **`AL-1` Live-Verified Artifact Gate (`#8002`, `#8026`):** Require verified artifact before emitting `live_verified` crucible receipts.
+- **`AL-2` Census & Worktree Walk Cure (`#8003`, `#8024`):** Prevent `site-packages` `.ops` writes and prune `.worktrees` top-down in census/auditors.
+- **`AL-3` Zero Invented Worker Caps (`#8004`, `#8025`):** Removed invented `ThreadPool` worker caps across concurrency paths.
+- **`AL-4` Atomic Broadcast Receipts (`#8005`, `#8028`):** Stopped swallowing broadcast errors in `desktop_pool` and switched receipt writes to atomic writes.
+
+### Added — Persistent Grounding, Trajectory Drift & Seat Memory Governor (`AK #7995`)
+- **`AK-1` Persistent Cross-Seat Grounding Index (`#7996`, `#8029`):** Added persistent cross-seat grounding index in `world_fabric`.
+- **`AK-2` Trajectory Drift Verifier (`#7998`, `#8030`):** Added deterministic Canon Law 1 trajectory drift verifier & smoke P0 fixes.
+- **`AK-3` Hardware-Pressure Seat Memory Governor (`#7999`, `#8015`):** Added hardware-pressure `SeatMemoryGovernor` in `desktop_pool`.
+
 ## [5.21.46] - 2027-01-01
 
 Forensic Self-Ops Cure & Multi-Seat Soak micro-release shipping **12 merged commits** since `v5.21.45`, completing **Epic `AH #7967` (3/3 Forensic Self-Ops Cure)**, **P0 Epic `AG #7961` (3/3)**, **Epic `AD #7948` (3/3)**, **`AC-3 #7949`**, **`AE-1 #7954`**, and **`AE-3 #7957`**.

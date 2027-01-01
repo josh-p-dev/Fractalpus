@@ -16,7 +16,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
 
 GENUINE_HARDWARE_SOURCES: frozenset[str] = frozenset(
@@ -172,7 +172,7 @@ def _normalize_event(event: Any) -> dict[str, Any]:
 
 
 def _parse_timestamp_epoch(raw: Any) -> tuple[float | None, str | None]:
-    """Parse ISO-8601 UTC string or numeric epoch into float seconds.
+    """Parse ISO-8601 timezone.utc string or numeric epoch into float seconds.
 
     Returns (epoch_seconds, error_message). Empty/None returns (None, None).
     """
@@ -197,7 +197,7 @@ def _parse_timestamp_epoch(raw: Any) -> tuple[float | None, str | None]:
         return None, f"Unparseable timestamp: {text!r}"
 
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
+        dt = dt.replace(tzinfo=timezone.utc)
     return dt.timestamp(), None
 
 

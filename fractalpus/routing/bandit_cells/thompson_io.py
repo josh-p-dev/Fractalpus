@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -107,7 +107,7 @@ def rebuild_thompson_state_from_ledger(
 
     state: dict[str, Any] = {
         "schema_version": "1.0",
-        "updated_utc": datetime.now(UTC).isoformat(),
+        "updated_utc": datetime.now(timezone.utc).isoformat(),
         "source_ledger": str(l_path.name),
         "total_ledger_rows": len(rows) + invalid_lines_skipped,
         "valid_lines": len(rows),
@@ -159,7 +159,7 @@ class ThompsonIOMixin:
                     }
         state: dict[str, Any] = {
             "schema_version": "1.0",
-            "updated_utc": datetime.now(UTC).isoformat(),
+            "updated_utc": datetime.now(timezone.utc).isoformat(),
             "sample_count": int(getattr(self, "_total_observations", 0)),
             "routing_ledger_samples": int(getattr(self, "routing_ledger_samples", 0)),
             "invalid_lines_skipped": int(getattr(self, "invalid_lines_skipped", 0)),

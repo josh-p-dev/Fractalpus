@@ -26,7 +26,7 @@ import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -206,8 +206,8 @@ def _parse_utc_iso(value: str) -> datetime | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _approval_receipt_path(repo_dir: Path | str, pr_number: int) -> Path:
@@ -259,7 +259,7 @@ def write_founder_pr_approval_receipt(
         "approver_login": str(approver_login).strip(),
         "approver_association": str(approver_association).strip(),
         "approved": bool(approved),
-        "written_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "written_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
     if expires_at_utc is not None:
         payload["expires_at_utc"] = str(expires_at_utc).strip()
@@ -465,10 +465,10 @@ def evaluate_pr_origin_gate(
 
     if now_utc is not None:
         effective_now = (
-            now_utc.replace(tzinfo=UTC) if now_utc.tzinfo is None else now_utc
-        ).astimezone(UTC)
+            now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc
+        ).astimezone(timezone.utc)
     else:
-        effective_now = datetime.now(UTC)
+        effective_now = datetime.now(timezone.utc)
 
     candidates: list[tuple[Mapping[str, Any], str, bool]] = []
     if isinstance(approval_receipt, Mapping):

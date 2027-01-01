@@ -19,7 +19,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from fractalpus.desktop_pool.popup_focus_immunity_soak import (
@@ -38,7 +38,7 @@ _DESKTOP_GENERIC_ALL = 0x10000000
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _probe_process_handle_count() -> int | None:

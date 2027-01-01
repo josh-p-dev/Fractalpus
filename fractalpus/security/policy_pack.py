@@ -14,7 +14,7 @@ import os
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
 
@@ -105,13 +105,13 @@ def _parse_iso_utc(raw: str) -> datetime:
     except ValueError as exc:
         raise PolicyPackError(ERR_POLICY_EXPIRED, f"Malformed expires_utc: {raw!r}") from exc
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _is_expired(expires_utc: str, now_utc: datetime | None = None) -> tuple[bool, str]:
     exp = _parse_iso_utc(expires_utc)
-    now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+    now = now_utc.astimezone(timezone.utc) if now_utc is not None else datetime.now(timezone.utc)
     if now >= exp:
         return True, f"Policy expired at {exp.isoformat()} (now={now.isoformat()})"
     return False, ""

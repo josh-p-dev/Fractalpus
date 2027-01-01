@@ -7,7 +7,7 @@ import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
 
 TIER_B_CATEGORIES: frozenset[str] = frozenset(
@@ -114,8 +114,8 @@ class CrucibleReceipt:
 
 
 def utc_now_iso() -> str:
-    """Return the current UTC timestamp as an ISO-8601 string."""
-    return datetime.now(UTC).isoformat()
+    """Return the current timezone.utc timestamp as an ISO-8601 string."""
+    return datetime.now(timezone.utc).isoformat()
 
 
 def detect_seat_bleed(seats: Sequence[SeatLease]) -> list[BleedEvent]:

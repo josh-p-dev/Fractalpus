@@ -10,7 +10,7 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -114,7 +114,7 @@ def write_unified_manifest(
         "sha256": digest,
         "binary_name": bin_file.name,
         "binary_path": str(bin_file),
-        "updated_utc": datetime.now(UTC).isoformat(),
+        "updated_utc": datetime.now(timezone.utc).isoformat(),
     }
     if binary_dirs is not None:
         parity = verify_native_binary_parity(binary_dirs, expected_sha256=digest)

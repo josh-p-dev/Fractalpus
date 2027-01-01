@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +31,8 @@ ALLOWED_TRANSITIONS: dict[str | None, frozenset[str]] = {
 
 
 def _utc_now_iso() -> str:
-    """Return current UTC timestamp in ISO-8601 format."""
-    return datetime.now(UTC).isoformat()
+    """Return current timezone.utc timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:

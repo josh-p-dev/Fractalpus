@@ -8,7 +8,7 @@ import os
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +28,8 @@ def _sha256_hex(payload: Any) -> str:
 
 
 def _utc_now_iso() -> str:
-    """Return current UTC timestamp in ISO-8601 format."""
-    return datetime.now(UTC).isoformat()
+    """Return current timezone.utc timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _is_strict_int(value: Any) -> bool:

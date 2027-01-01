@@ -27,7 +27,7 @@ import tarfile
 import time
 import uuid
 import zipfile
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Final
 
@@ -68,7 +68,7 @@ class BundleSecurityError(ValueError):
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _detect_bundle_format(bundle_path: Path) -> str | None:

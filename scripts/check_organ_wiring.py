@@ -3095,7 +3095,11 @@ def _is_rs_test_or_entry(rel_path: str) -> bool:
     if any(parts[i] == "src" and parts[i + 1] == "bin" for i in range(len(parts) - 1)):
         return True
     name = Path(norm).name.lower()
-    return name in {"main.rs", "lib.rs", "mod.rs", "build.rs", "tests.rs"} or name.endswith("_test.rs")
+    return (
+        name in {"main.rs", "lib.rs", "mod.rs", "build.rs", "tests.rs"}
+        or name.startswith(("test_", "tests_"))
+        or name.endswith(("_test.rs", "_tests.rs"))
+    )
 
 
 def _check_rs_file_wiring(root: Path, rel_path: str) -> dict[str, Any]:

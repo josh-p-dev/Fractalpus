@@ -15,7 +15,7 @@ pub struct DriftLedgerEntry {
     pub provenance_source: str
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct DriftThresholds {
     pub cost_overrun_usd: f64
     pub cost_underrun_usd: f64

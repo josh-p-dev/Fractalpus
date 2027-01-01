@@ -21,6 +21,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -470,7 +471,11 @@ def score_intervention_outcome(
     credits ``prevented_failure_positive_intervention`` instead of penalizing
     the predictor as a false positive.
     """
+    if isinstance(predicted_risk, bool) or not isinstance(predicted_risk, (int, float)):
+        raise ValueError(f"predicted_risk must be a finite number in [0.0, 1.0], got {predicted_risk!r}")
     risk = float(predicted_risk)
+    if not math.isfinite(risk) or not (0.0 <= risk <= 1.0):
+        raise ValueError(f"predicted_risk must be a finite number in [0.0, 1.0], got {predicted_risk!r}")
     high_risk = risk >= 0.7
     normalized_outcome = str(final_outcome).strip().lower()
     succeeded = normalized_outcome in {

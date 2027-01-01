@@ -436,6 +436,9 @@ def grade_blind_witness(
     ``audit_consequential_intelligence`` / ``run_perturbation_suite`` can directly
     audit this grader for consequentiality.
     """
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"payload must be a mapping, got {type(payload).__name__}")
+
     raw_spec = payload.get("spec") if "spec" in payload else payload.get("contract", {})
     grounding = ground_expectations(raw_spec if raw_spec is not None else {})
 
@@ -900,11 +903,10 @@ def _default_s2_openrouter_client(witness_payload: dict[str, Any]) -> Mapping[st
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"openrouter_s2_error:{type(exc).__name__}") from exc
 
-    content = (
-        parsed.get("choices", [{}])[0].get("message", {}).get("content", "{}")
-        if isinstance(parsed, Mapping)
-        else "{}"
-    )
+    choices = parsed.get("choices") if isinstance(parsed, Mapping) else None
+    first_choice = choices[0] if isinstance(choices, Sequence) and not isinstance(choices, (str, bytes)) and choices else {}
+    message = first_choice.get("message") if isinstance(first_choice, Mapping) else None
+    content = message.get("content", "{}") if isinstance(message, Mapping) else "{}"
     result = json.loads(content) if isinstance(content, str) else {}
     if isinstance(result, dict):
         result.setdefault("model", parsed.get("model", model) if isinstance(parsed, Mapping) else model)

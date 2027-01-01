@@ -26,6 +26,10 @@ from fractalpus.federation_consent.consent_store import (
     canonicalize_repo_ref,
     load_consent_record,
 )
+from fractalpus.federation_consent.receipt_airlock import (
+    is_airlock_receipt,
+    verify_airlock_receipt,
+)
 from fractalpus.security.smartscript_share_consent import (
     verify_verbatim_smartscript_share_consent,
 )
@@ -293,7 +297,15 @@ class ConsentGatedFederation:
         """Enforce fail-closed consent, airgap, and peer allowlist with zero disk writes."""
         record = load_consent_record(repo_root, global_consent_path=global_consent_path)
         allowed, reason = _check_consent_and_peer(record, peer_repo)
-        if allowed and (consent_receipt is not None or bypass_flags):
+        if allowed and is_airlock_receipt(consent_receipt):
+            verdict = verify_airlock_receipt(
+                consent_receipt,
+                expected_source_repo=source_repo_name or Path(repo_root).name,
+                expected_target_repo=str(peer_repo) if peer_repo is not None else None,
+            )
+            if not verdict.allowed:
+                allowed, reason = False, verdict.reason
+        elif allowed and (consent_receipt is not None or bypass_flags):
             ok, share_reason = verify_verbatim_smartscript_share_consent(
                 consent_receipt,
                 source_repo_name=source_repo_name or Path(repo_root).name,

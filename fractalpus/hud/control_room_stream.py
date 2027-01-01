@@ -20,6 +20,10 @@ from fractalpus.hud.sidebar_tentacle_hud import (
     load_sidebar_tentacle_hud,
     render_sidebar_tentacle_hud,
 )
+from fractalpus.hud.world_fabric_hud_bridge import (
+    collect_world_fabric_hud_telemetry,
+    render_world_fabric_hud_summary,
+)
 from fractalpus.slash_command_format import format_slash_command
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -1708,6 +1712,9 @@ def build_mission_control_frame(
     world_state: dict[str, Any] | None = None,
     smartscript_ledger: dict[str, Any] | None = None,
     leases: dict[str, Any] | list[Any] | None = None,
+    grounding_cache: Any = None,
+    coherence_validator: Any = None,
+    fabric_snapshot: dict[str, Any] | None = None,
     frame_index: int = 0,
     _cache: dict[str, tuple[int, int, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -1728,6 +1735,14 @@ def build_mission_control_frame(
     fabric = _summarize_world_state(resolved_ops_dirs, world_state, _cache, now_ts)
     smartscript = _summarize_smartscript_ledger(resolved_ops_dirs, smartscript_ledger, _cache)
     lease_info = _summarize_leases(resolved_ops_dirs, leases, _cache)
+    world_fabric_telemetry = collect_world_fabric_hud_telemetry(
+        root,
+        ops_dirs=ops_dirs,
+        grounding_cache=grounding_cache,
+        coherence_validator=coherence_validator,
+        fabric_snapshot=fabric_snapshot if fabric_snapshot is not None else world_state,
+        _cache=_cache,
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1737,6 +1752,7 @@ def build_mission_control_frame(
         "tentacles_summary": tentacles_summary,
         "sidebar_hud": sidebar_hud,
         "world_state_fabric": fabric,
+        "world_fabric_telemetry": world_fabric_telemetry,
         "smartscript_ledger": smartscript,
         "leases": lease_info,
     }
@@ -1767,6 +1783,9 @@ def render_mission_control_frame(frame: dict[str, Any]) -> str:
         f"$0 SmartScript hit rate: {ss_hit_str}",
         f"Active desktop/browser leases: {leases_summary}",
     ]
+    fabric_telemetry = frame.get("world_fabric_telemetry")
+    if isinstance(fabric_telemetry, dict):
+        lines.append(render_world_fabric_hud_summary(fabric_telemetry))
     sidebar_hud = frame.get("sidebar_hud")
     if isinstance(sidebar_hud, dict):
         sidebar_text = render_sidebar_tentacle_hud(sidebar_hud)
@@ -1786,6 +1805,8 @@ class ControlRoomFrameStreamer:
         world_state: dict[str, Any] | None = None,
         smartscript_ledger: dict[str, Any] | None = None,
         leases: dict[str, Any] | list[Any] | None = None,
+        grounding_cache: Any = None,
+        coherence_validator: Any = None,
     ) -> None:
         self._repo_root = Path(repo_root)
         self._ops_dirs = ops_dirs
@@ -1793,6 +1814,8 @@ class ControlRoomFrameStreamer:
         self._world_state = world_state
         self._smartscript_ledger = smartscript_ledger
         self._leases = leases
+        self._grounding_cache = grounding_cache
+        self._coherence_validator = coherence_validator
         self._json_cache: dict[str, tuple[int, int, Any]] = {}
         self._snapshot_sig: tuple[tuple[str, int, int], ...] | None = None
         self._snapshot_cache: dict[str, Any] | None = None
@@ -1818,6 +1841,8 @@ class ControlRoomFrameStreamer:
             world_state=self._world_state,
             smartscript_ledger=self._smartscript_ledger,
             leases=self._leases,
+            grounding_cache=self._grounding_cache,
+            coherence_validator=self._coherence_validator,
             frame_index=self._frame_index,
             _cache=self._json_cache,
         )

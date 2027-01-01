@@ -11,13 +11,14 @@ crucible JSON reports, and failing CI receipts while filtering out:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 import json
 import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.feedback.telemetry_schema_normalizer import classify_friction_category
 from fractalpus.immune.negative_ledger_antibodies import (
     normalize_root_cause_fingerprint,
     normalize_root_cause_text,
@@ -152,7 +153,7 @@ def _emit_friction_harvester_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError):
         return None
     organ_id = "fractalpus.immune.friction_harvester"
     consumer_id = "fractalpus.immune.challenger_synthesizer_consumer"
@@ -192,7 +193,7 @@ def _emit_friction_harvester_decision_effect(
             detail={"surface": surface, "event": event, "action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except (OSError, RuntimeError, TypeError, ValueError):
         return None
 
 
@@ -794,6 +795,10 @@ def harvest_verified_friction(
                 recurrence_int = max(1, int(recurrence))
             except (TypeError, ValueError):
                 recurrence_int = 1
+            normalized_category = classify_friction_category(rec)
+            raw_ctx = dict(rec)
+            raw_ctx["category"] = normalized_category
+            merged_tags = tuple(dict.fromkeys((*(tags or ("friction_candidate",)), normalized_category)))
             candidate = VerifiedFriction(
                 friction_id=fid,
                 source="friction_candidate",
@@ -804,8 +809,8 @@ def harvest_verified_friction(
                 receipt_sha256=receipt_hash,
                 evidence_path=str(candidates_path),
                 recurrence_count=recurrence_int,
-                tags=tags or ("friction_candidate",),
-                raw_context=dict(rec),
+                tags=merged_tags,
+                raw_context=raw_ctx,
             )
             _record_candidate(candidate, **common_kwargs)
 

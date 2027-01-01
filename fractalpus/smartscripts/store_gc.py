@@ -12,13 +12,13 @@ import os
 import re
 import shlex
 import shutil
-import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.fs_atomic import atomic_write_text as _fs_atomic_write_text
 from fractalpus.smartscripts.healer import sync_health_record_fields
 from fractalpus.smartscripts_cells.effectiveness_drift_monitor import (
     STATUS_INVALID_INPUT,
@@ -29,6 +29,7 @@ from fractalpus.smartscripts_cells.effectiveness_drift_monitor import (
 __all__ = [
     "is_noise_skill_id",
     "prune_old_script_versions",
+    "prune_version_bloat",
     "repair_manifest_integrity",
     "run_store_gc",
 ]
@@ -129,28 +130,7 @@ def _validate_store_path(value: Any, name: str) -> Path:
 
 
 def _atomic_write_text(path: Path, text: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        dir=str(path.parent),
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    return path
+    return _fs_atomic_write_text(path, text)
 
 
 def _read_json_dict_checked(path: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -904,6 +884,32 @@ def _collect_version_files(skill_dir: Path) -> dict[int, list[Path]]:
     return version_files
 
 
+def _collect_pinned_versions(
+    skill_dir: Path,
+    active_data: Mapping[str, Any] | None,
+    version_files: Mapping[int, list[Path]],
+) -> set[int]:
+    """Return all version numbers pinned in ``active.json`` or ``vN.manifest.json``."""
+    pinned: set[int] = set()
+    if isinstance(active_data, Mapping):
+        raw_pinned = active_data.get("pinned_versions")
+        if isinstance(raw_pinned, list):
+            for item in raw_pinned:
+                if isinstance(item, bool):
+                    continue
+                if isinstance(item, int) and item in version_files:
+                    pinned.add(item)
+                elif isinstance(item, str):
+                    text = item.strip().lower().removeprefix("v")
+                    if text.isdigit() and int(text) in version_files:
+                        pinned.add(int(text))
+    for ver in version_files:
+        manifest = _safe_read_json_dict(skill_dir / f"v{ver}.manifest.json")
+        if _is_pinned(manifest):
+            pinned.add(ver)
+    return pinned
+
+
 def _prune_skill_dir_versions(
     skill_dir: Path,
     active_data: Mapping[str, Any] | None,
@@ -919,6 +925,8 @@ def _prune_skill_dir_versions(
             "bytes_reclaimed": 0,
             "kept_versions": [],
             "removed_versions": [],
+            "pinned_versions_preserved": [],
+            "active_version_preserved": None,
         }
 
     all_versions = sorted(version_files)
@@ -926,13 +934,18 @@ def _prune_skill_dir_versions(
     keep: set[int] = set(all_versions[-keep_n:])
 
     active_ver = _parse_active_version(active_data)
+    active_preserved: int | None = None
     if active_ver is not None and active_ver in version_files:
         keep.add(active_ver)
+        active_preserved = active_ver
         active_manifest = _safe_read_json_dict(skill_dir / f"v{active_ver}.manifest.json")
         if isinstance(active_manifest, Mapping):
             parent_ver = active_manifest.get("parent_version")
             if type(parent_ver) is int and parent_ver in version_files:
                 keep.add(parent_ver)
+
+    pinned_versions = _collect_pinned_versions(skill_dir, active_data, version_files)
+    keep.update(pinned_versions)
 
     pruned_files: list[str] = []
     bytes_reclaimed = 0
@@ -980,7 +993,29 @@ def _prune_skill_dir_versions(
         "bytes_reclaimed": bytes_reclaimed,
         "kept_versions": sorted(keep),
         "removed_versions": removed_versions,
+        "pinned_versions_preserved": sorted(pinned_versions),
+        "active_version_preserved": active_preserved,
     }
+
+
+def prune_version_bloat(
+    store_dir: str | Path = ".ops/smartscripts",
+    *,
+    keep_latest: int = 1,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Deterministically prune superseded ``.ops/smartscripts`` version bloat.
+
+    Preserves the latest ``keep_latest`` versions, the active version (and its
+    ``parent_version``), and any version marked ``pinned: true`` in its manifest
+    or listed under ``pinned_versions`` in ``active.json``. Never deletes files
+    by raw age without version/pin awareness.
+    """
+    return prune_old_script_versions(
+        store_dir,
+        keep_latest=keep_latest,
+        dry_run=dry_run,
+    )
 
 
 def prune_old_script_versions(

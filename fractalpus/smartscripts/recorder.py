@@ -38,6 +38,23 @@ from fractalpus.smartscripts._primitives import (
     VerificationReceipt,
     WorkflowTrajectory,
 )
+from fractalpus.strangler_cells.client_and_recorder_helpers import (
+    _HOLLOWING_SHORTCUT_PATTERNS,
+    _SENSITIVE_KEY_RE,
+    RECORDER_SECRET_PATTERNS as _SECRET_PATTERNS,
+    _is_deferred_write_error,
+    _iter_strings,
+    _normalize_roi_norm_milli,
+    _redact_obj,
+    _redact_sensitive_values,
+    _redact_text,
+    _validate_exact_int,
+    _validate_finite_non_negative_float,
+    _validate_non_empty_action,
+    _validate_unit_interval_float,
+    assert_hardware_input_write,
+    detect_hollowing_shortcut,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 if TYPE_CHECKING:
@@ -121,77 +138,6 @@ def reset_deferred_write_failures() -> int:
         return previous
 
 
-def _is_deferred_write_error(exc: BaseException) -> bool:
-    """Return True for non-fatal permission errors (e.g. Windows EPERM/EACCES)."""
-    if isinstance(exc, PermissionError):
-        return True
-    if isinstance(exc, OSError):
-        if exc.errno in {errno.EPERM, errno.EACCES}:
-            return True
-        if getattr(exc, "winerror", None) == 5:
-            return True
-    return False
-
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"), "REDACTED"),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{16,}"), "REDACTED"),
-    (re.compile(r"\bghp_[A-Za-z0-9]{16,}"), "REDACTED"),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}"), "REDACTED"),
-    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{8,}"), "REDACTED"),
-    (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1REDACTED"),
-    (re.compile(r"(?i)\b(AWS_SECRET(?:_ACCESS_KEY)?\s*[=:]\s*)[^\s'\"]+"), r"\1REDACTED"),
-    (re.compile(r"(?i)\b([A-Z0-9_]*(?:_TOKEN|_KEY|_SECRET)\s*=\s*)[^\s'\"]+"), r"\1REDACTED"),
-    (re.compile(r"(?i)\b(password\s*[=:]\s*)[^\s'\"]+"), r"\1REDACTED"),
-    # Bucket-A privacy: redact machine-local home directory usernames (Windows/macOS/Linux)
-    (re.compile(r"(?i)([A-Za-z]:\\Users\\)[^\\/'\"\s]+"), r"\1<LOCAL_USER>"),
-    (re.compile(r"(?i)([A-Za-z]:/Users/)[^\\/'\"\s]+"), r"\1<LOCAL_USER>"),
-    (re.compile(r"(/Users/)[^/'\"\s]+"), r"\1<LOCAL_USER>"),
-    (re.compile(r"(/home/)[^/'\"\s]+"), r"\1<LOCAL_USER>"),
-)
-_SENSITIVE_KEY_RE = re.compile(
-    r"(?i)(?:^|_)(?:token|key|secret|password|passwd|auth|authorization|api_key|apikey|access_key|aws_secret)$"
-)
-
-
-def _redact_text(text: str) -> str:
-    if not text:
-        return text
-    result = text
-    for pat, repl in _SECRET_PATTERNS:
-        result = pat.sub(repl, result)
-    return result
-
-
-def _redact_obj(obj: Any) -> Any:
-    if isinstance(obj, str):
-        return _redact_text(obj)
-    if isinstance(obj, dict):
-        redacted: dict[Any, Any] = {}
-        for k, v in obj.items():
-            if isinstance(k, str) and _SENSITIVE_KEY_RE.search(k) and isinstance(v, str) and v:
-                redacted[k] = "REDACTED"
-            else:
-                redacted[k] = _redact_obj(v)
-        return redacted
-    if isinstance(obj, list):
-        return [_redact_obj(item) for item in obj]
-    if isinstance(obj, tuple):
-        return tuple(_redact_obj(item) for item in obj)
-    return obj
-
-
-def _redact_sensitive_values(obj: Any) -> Any:
-    if isinstance(obj, str):
-        return "REDACTED" if obj else ""
-    if isinstance(obj, dict):
-        return {k: _redact_sensitive_values(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_redact_sensitive_values(item) for item in obj]
-    if isinstance(obj, tuple):
-        return tuple(_redact_sensitive_values(item) for item in obj)
-    return obj
-
-
 def _serialize_conditions(conditions: Sequence[Any] | None) -> list[dict[str, Any]]:
     if conditions is None:
         return []
@@ -242,84 +188,6 @@ def _deserialize_conditions(raw: Any) -> list[SkillCondition]:
     return conditions
 
 
-def _normalize_roi_norm_milli(
-    roi: Sequence[int] | None,
-) -> tuple[int, int, int, int] | None:
-    if roi is None:
-        return None
-    if isinstance(roi, (str, bytes, bytearray, Mapping)) or not isinstance(roi, Sequence):
-        raise ValueError("roi_norm_milli must be a sequence of exactly 4 ints")
-    if len(roi) != 4:
-        raise ValueError(f"roi_norm_milli must have length 4, got {len(roi)}")
-    coords: list[int] = []
-    for idx, coord in enumerate(roi):
-        if type(coord) is not int:
-            raise ValueError(
-                f"roi_norm_milli[{idx}] must be an exact int (non-bool), got {coord!r}"
-            )
-        if not (0 <= coord <= 1000):
-            raise ValueError(
-                f"roi_norm_milli[{idx}] must be in [0, 1000], got {coord}"
-            )
-        coords.append(coord)
-    return (coords[0], coords[1], coords[2], coords[3])
-
-
-_HOLLOWING_SHORTCUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("blender_headless_python", re.compile(r"(?i)\bblender\b.*\s(?:--background|-b)\b.*\s(?:--python|-P)\b")),
-    ("reaper_renderproject", re.compile(r"(?i)\breaper\b.*\s-renderproject\b")),
-    ("fluidsynth_cli", re.compile(r"(?i)\bfluidsynth\b")),
-    ("cdp_runtime_evaluate", re.compile(r"(?i)\bRuntime\.evaluate\b")),
-    ("wm_settext_bypass", re.compile(r"(?i)\bWM_SETTEXT\b")),
-)
-
-
-def _iter_strings(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, Mapping):
-        items: list[str] = []
-        for k, v in value.items():
-            if isinstance(k, str):
-                items.append(k)
-            items.extend(_iter_strings(v))
-        return items
-    if isinstance(value, (list, tuple)):
-        items = []
-        for entry in value:
-            items.extend(_iter_strings(entry))
-        return items
-    return []
-
-
-def detect_hollowing_shortcut(
-    action: str,
-    params: Mapping[str, Any] | None = None,
-) -> str | None:
-    """Return the matched Canon Law 1 hollowing shortcut label, or ``None``."""
-    candidates = [str(action)]
-    if params is not None:
-        candidates.extend(_iter_strings(params))
-    for text in candidates:
-        for label, pattern in _HOLLOWING_SHORTCUT_PATTERNS:
-            if pattern.search(text):
-                return label
-    return None
-
-
-def assert_hardware_input_write(
-    action: str,
-    params: Mapping[str, Any] | None = None,
-) -> None:
-    """Fail closed if a Ghost Hands action attempts a Canon Law 1 hollowing bypass."""
-    matched = detect_hollowing_shortcut(action, params)
-    if matched is not None:
-        raise ValueError(
-            f"Canon Law 1 violation: hollowing shortcut {matched!r} rejected for "
-            f"action {action!r}; Ghost Hands writes must use genuine OS hardware input"
-        )
-
-
 def validate_recorded_step_graph(
     steps: Sequence[RecordedStep],
 ) -> list[RecordedStep]:
@@ -357,12 +225,6 @@ def validate_recorded_step_graph(
     return validated
 
 
-def _validate_non_empty_action(action: str) -> str:
-    if not isinstance(action, str) or not action.strip():
-        raise ValueError("action must be a non-empty string")
-    return action.strip()
-
-
 _VALID_HYBRID_NODE_TIERS: frozenset[str] = frozenset(
     {"local_code", "system1_jev", "system2_escalate"}
 )
@@ -375,34 +237,6 @@ _VALID_SYSTEM1_JUDGE_ACTIONS: frozenset[str] = frozenset(
 _VALID_SYSTEM2_ESCALATE_ACTIONS: frozenset[str] = frozenset(
     {"escalate", "plan", "heal", "solve", "recover"}
 )
-
-
-def _validate_exact_int(value: Any, name: str, *, min_value: int | None = None) -> int:
-    if type(value) is not int:
-        raise ValueError(f"{name} must be an exact int (non-bool), got {value!r}")
-    if min_value is not None and value < min_value:
-        raise ValueError(f"{name} must be >= {min_value}, got {value}")
-    return value
-
-
-def _validate_finite_non_negative_float(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a non-bool finite number >= 0, got {value!r}")
-    number = float(value)
-    if not math.isfinite(number) or number < 0.0:
-        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
-    return number
-
-
-def _validate_unit_interval_float(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(
-            f"{name} must be a non-bool int or float in [0.0, 1.0], got {value!r}"
-        )
-    number = float(value)
-    if not math.isfinite(number) or not (0.0 <= number <= 1.0):
-        raise ValueError(f"{name} must be finite and in [0.0, 1.0], got {value!r}")
-    return number
 
 
 def _utc_now_iso() -> str:

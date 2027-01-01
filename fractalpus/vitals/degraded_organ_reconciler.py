@@ -19,6 +19,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.vitals.shelfware_false_positive_guard import (
+    FalsePositiveGuardReport,
+    OrganProbeEvidence,
+    evaluate_degraded_organ_false_positives,
+)
+
 DEGRADED_ORGANS_LOG = "degraded_organs.jsonl"
 DEGRADED_ORGANS_RESOLVED_LOG = "degraded_organs.resolved.jsonl"
 RESOLUTION_REASON_IMPORTABLE = "module_importable_find_spec"
@@ -203,10 +209,77 @@ def reconcile_degraded_organs(
     )
 
 
+def audit_degraded_organ_false_positives(
+    ops_dir: Path | str,
+    *,
+    probe_evidence: dict[str, OrganProbeEvidence] | None = None,
+    run_live_probe: bool = True,
+) -> FalsePositiveGuardReport:
+    """Evaluate ``degraded_organs.jsonl`` rows via the false-positive guard.
+
+    Each JSON object row is normalized into an alert dict (extracting any
+    referenced ``No module named '<mod>'`` module path when ``module_path`` is
+    not explicitly present) and passed to
+    :func:`evaluate_degraded_organ_false_positives`.
+    """
+    log_path = Path(ops_dir) / DEGRADED_ORGANS_LOG
+    if not log_path.is_file():
+        return evaluate_degraded_organ_false_positives(
+            [],
+            probe_evidence=probe_evidence,
+            run_live_probe=run_live_probe,
+        )
+
+    raw_text = log_path.read_text(encoding="utf-8", errors="replace")
+    alerts: list[dict[str, Any]] = []
+    for raw_line in raw_text.splitlines():
+        if not raw_line.strip():
+            continue
+        try:
+            entry = json.loads(raw_line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+
+        error_text = _extract_error_text(entry)
+        module_path = str(
+            entry.get("module_path")
+            or entry.get("module")
+            or _extract_missing_module(error_text)
+            or ""
+        ).strip()
+        organ_id = str(
+            entry.get("organ_id") or entry.get("organ") or module_path or "unknown"
+        ).strip()
+        raw_callable = entry.get("callable_name") or entry.get("callable")
+        callable_name = (
+            str(raw_callable).strip()
+            if isinstance(raw_callable, str) and raw_callable.strip()
+            else None
+        )
+        alerts.append(
+            {
+                "organ_id": organ_id,
+                "module_path": module_path,
+                "callable_name": callable_name,
+                "reported_degraded": True,
+                "reported_reason": error_text,
+            }
+        )
+
+    return evaluate_degraded_organ_false_positives(
+        alerts,
+        probe_evidence=probe_evidence,
+        run_live_probe=run_live_probe,
+    )
+
+
 __all__ = [
     "DEGRADED_ORGANS_LOG",
     "DEGRADED_ORGANS_RESOLVED_LOG",
     "RESOLUTION_REASON_IMPORTABLE",
     "DegradedOrganReconcileResult",
+    "audit_degraded_organ_false_positives",
     "reconcile_degraded_organs",
 ]

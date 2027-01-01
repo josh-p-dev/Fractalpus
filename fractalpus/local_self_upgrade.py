@@ -1265,17 +1265,23 @@ def _install_single_wheel_and_verify(
         "error": None,
     }
     try:
-        inst = subprocess.run(
-            [exe, "-m", "pip", "install", "--force-reinstall", "--no-deps", str(whl)],
-            cwd=tmp_cwd,
-            env=clean_env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            shell=False,
-            check=False,
-            **windows_silent_subprocess_kwargs(),
+        from fractalpus.upgrade_cells.upgrade_sentinel_lock import (
+            upgrade_in_progress_lock,
         )
+
+        _sentinel_ops = Path.cwd() / ".ops"
+        with upgrade_in_progress_lock(_sentinel_ops if _sentinel_ops.is_dir() else None):
+            inst = subprocess.run(
+                [exe, "-m", "pip", "install", "--force-reinstall", "--no-deps", str(whl)],
+                cwd=tmp_cwd,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                shell=False,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
         row["install_rc"] = inst.returncode
         if inst.returncode != 0:
             err_text = (inst.stderr or inst.stdout or "").strip()[-400:]

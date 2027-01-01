@@ -89,6 +89,27 @@ from fractalpus.vitals.scoreboard_publisher import (
     render_scoreboard_markdown,
 )
 
+_WAVE_VERIFIER_LAZY_EXPORTS: dict[str, str] = {
+    "WAVE_VERIFIER_DISPATCH_SCHEMA_VERSION": "SCHEMA_VERSION",
+    "VerifierReceipt": "VerifierReceipt",
+    "VerifierSpec": "VerifierSpec",
+    "WaveVerifierBatchReceipt": "WaveVerifierBatchReceipt",
+    "build_default_wave_verifier_registry": "build_default_wave_verifier_registry",
+    "dispatch_wave_verifiers": "dispatch_wave_verifiers",
+}
+
+
+def __getattr__(name: str) -> object:
+    target_name = _WAVE_VERIFIER_LAZY_EXPORTS.get(name)
+    if target_name is not None:
+        from fractalpus.vitals import wave_verifier_live_dispatch
+
+        value = getattr(wave_verifier_live_dispatch, target_name)
+        globals()[name] = value
+        return value
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
 __all__ = [
     "ALARM_REMEDIATION_HINTS",
     "BOARD_AUDIT_CACHE_RELPATH",
@@ -115,11 +136,16 @@ __all__ = [
     "SLO_BUNDLE_SCHEMA_VERSION",
     "TERMINAL_WITNESS_STAGES",
     "UNMEASURED",
+    "WAVE_VERIFIER_DISPATCH_SCHEMA_VERSION",
     "DegradedOrganDiagnostic",
     "DegradedOrganReconcileResult",
     "LatencyHistogram",
     "SignedSloTelemetryBundle",
     "SloBundleVerificationResult",
+    "VerifierReceipt",
+    "VerifierSpec",
+    "WaveVerifierBatchReceipt",
+    "build_default_wave_verifier_registry",
     "check_board_drift",
     "check_compounding_hooks_unwired",
     "check_plugin_version_drift",
@@ -132,6 +158,7 @@ __all__ = [
     "compute_baseline_diff",
     "compute_latency_histogram",
     "dedup_done_audit_receipts",
+    "dispatch_wave_verifiers",
     "emit_summary",
     "evaluate_foom_thresholds",
     "export_signed_slo_bundle",

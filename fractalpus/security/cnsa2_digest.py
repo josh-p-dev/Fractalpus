@@ -392,3 +392,23 @@ def verify_dual_checksums(
         verified_files=tuple(verified),
         details={"file_count": len(verified), "algorithms": ["sha384", "sha256"]},
     )
+
+
+def verify_cnsa2_algorithm_agility_matrix(
+    *,
+    pqc_strict: bool = True,
+    approved_algorithms: Iterable[str] | None = None,
+    deprecated_algorithms: Iterable[str] | None = None,
+    probe_payload: bytes = b"cnsa2-pqc-agility-probe",
+) -> Any:
+    """Run the CNSA 2.0 PQC algorithm-agility matrix via lazy import."""
+    from fractalpus.security.pqc_algorithm_agility_matrix import (
+        run_pqc_algorithm_agility_matrix,
+    )
+
+    return run_pqc_algorithm_agility_matrix(
+        pqc_strict=pqc_strict,
+        approved_algorithms=approved_algorithms,
+        deprecated_algorithms=deprecated_algorithms,
+        probe_payload=probe_payload,
+    )

@@ -14,12 +14,20 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.memory_cells.selective_budget_packer import (
+    MemoryPackItem,
+    PackedContextReceipt,
+    format_packed_context,
+    pack_selective_context_budget,
+)
+
 __all__ = [
     "COMPRESSION_FIDELITY_SCHEMA_VERSION",
     "DEFAULT_ANCHOR_CATEGORIES",
     "CompressionFidelityInput",
     "CompressionFidelityReport",
     "extract_mandatory_anchors",
+    "pack_and_score_context_budget",
     "score_compression_fidelity",
 ]
 
@@ -316,3 +324,53 @@ def score_compression_fidelity(
         diagnostics=tuple(diagnostics),
         scored_at_utc=datetime.now(timezone.utc).isoformat(),
     )
+
+
+def pack_and_score_context_budget(
+    items: Iterable[MemoryPackItem],
+    budget: int,
+    *,
+    target_role: str | None = None,
+    include_unscoped: bool = True,
+    mandatory_anchors: Iterable[str] = (),
+    anchor_categories: Iterable[str] = DEFAULT_ANCHOR_CATEGORIES,
+    source_id: str = "",
+    separator: str = "\n\n",
+    metadata: Mapping[str, Any] | None = None,
+) -> tuple[PackedContextReceipt, CompressionFidelityReport]:
+    """Pack role-scoped memory items within ``budget`` and score anchor fidelity."""
+    materialized = tuple(items)
+    receipt = pack_selective_context_budget(
+        materialized,
+        budget,
+        target_role=target_role,
+        include_unscoped=include_unscoped,
+    )
+    packed_text = format_packed_context(receipt, separator=separator)
+
+    source_parts: list[str] = []
+    if receipt.ok:
+        filtered = set(receipt.role_filtered_ids)
+        source_parts = [
+            item.content
+            for item in materialized
+            if isinstance(item, MemoryPackItem)
+            and item.id not in filtered
+            and item.content
+        ]
+    else:
+        source_parts = [
+            item.content
+            for item in materialized
+            if isinstance(item, MemoryPackItem) and item.content
+        ]
+
+    report = score_compression_fidelity(
+        original_text=separator.join(source_parts),
+        compressed_text=packed_text,
+        mandatory_anchors=mandatory_anchors,
+        anchor_categories=anchor_categories,
+        source_id=source_id,
+        metadata=metadata,
+    )
+    return receipt, report

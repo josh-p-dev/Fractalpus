@@ -20,6 +20,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.memory_cells.supersession_tombstone_reconciler import (
+    MemorySupersessionNode,
+    TombstoneReconciliationReceipt,
+    reconcile_memory_supersessions,
+)
+
 SCHEMA_VERSION: str = "fw1.living_issue_sync_verifier.v1"
 CLOSED_STATES: frozenset[str] = frozenset({"closed", "done", "merged", "resolved"})
 
@@ -176,25 +182,45 @@ class MultiRepoSyncReport:
         )
 
 
+def verify_living_issue_supersessions(
+    nodes: Sequence[MemorySupersessionNode | Mapping[str, Any]],
+    *,
+    now_utc: datetime | None = None,
+) -> TombstoneReconciliationReceipt:
+    """Reconcile living-issue supersession chains and tombstones."""
+    return reconcile_memory_supersessions(nodes, now_utc=now_utc)
+
+
 def verify_living_issue_memory_sync(
     records: Sequence[LivingIssueSyncRecord | Mapping[str, Any]],
     *,
     now_utc: datetime | None = None,
+    supersession_nodes: Sequence[MemorySupersessionNode | Mapping[str, Any]] | None = None,
 ) -> MultiRepoSyncReport:
     """Verify closed-issue PR SHA, decision log, and cross-repo link consistency.
 
     Fail-closed: returns ``synced=False`` with deterministic sorted,
     deduplicated issue IDs and reason diagnostics whenever any check fails.
     """
-    checked_at_utc = (now_utc or datetime.now(timezone.utc)).isoformat()
+    effective_now = now_utc or datetime.now(timezone.utc)
+    checked_at_utc = effective_now.isoformat()
     normalized: list[LivingIssueSyncRecord] = [
         item if isinstance(item, LivingIssueSyncRecord) else LivingIssueSyncRecord.from_dict(item)
         for item in records
     ]
+    reasons: list[str] = []
+    supersession_ok = True
+    if supersession_nodes is not None:
+        ss_receipt = reconcile_memory_supersessions(supersession_nodes, now_utc=effective_now)
+        if not ss_receipt.reconciled:
+            supersession_ok = False
+            reasons.extend(f"supersession: {err}" for err in ss_receipt.errors)
+
     if not normalized:
         return MultiRepoSyncReport(
-            synced=True,
+            synced=supersession_ok,
             checked_count=0,
+            reasons=tuple(sorted(reasons)),
             checked_at_utc=checked_at_utc,
             schema_version=SCHEMA_VERSION,
         )
@@ -207,7 +233,6 @@ def verify_living_issue_memory_sync(
     missing_decision_log: set[str] = set()
     broken_links: set[str] = set()
     stale_open_parents: set[str] = set()
-    reasons: list[str] = []
 
     for rec in normalized:
         iid = rec.issue_id
@@ -253,7 +278,7 @@ def verify_living_issue_memory_sync(
                 desynced.add(iid)
                 reasons.append(f"{iid}: broken linked_issue_id link -> {linked_id}")
 
-    synced = not desynced
+    synced = (not desynced) and supersession_ok
     return MultiRepoSyncReport(
         synced=synced,
         checked_count=len(normalized),
@@ -273,6 +298,9 @@ __all__ = [
     "CLOSED_STATES",
     "SCHEMA_VERSION",
     "LivingIssueSyncRecord",
+    "MemorySupersessionNode",
     "MultiRepoSyncReport",
+    "TombstoneReconciliationReceipt",
     "verify_living_issue_memory_sync",
+    "verify_living_issue_supersessions",
 ]

@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from .server import MCPServer, serve_stdio
+from .session_multiplexer import (
+    MultiplexedMCPHTTPTransport,
+    SessionMultiplexer,
+    SessionRecord,
+)
 from .tools import (
     MCPToolError,
     MCPToolSpec,
@@ -18,6 +23,9 @@ __all__ = [
     "MCPServer",
     "MCPToolError",
     "MCPToolSpec",
+    "MultiplexedMCPHTTPTransport",
+    "SessionMultiplexer",
+    "SessionRecord",
     "call_tool",
     "get_tool",
     "list_tools",

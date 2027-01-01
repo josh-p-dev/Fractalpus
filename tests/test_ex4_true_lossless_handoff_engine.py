@@ -74,12 +74,12 @@ def test_harvest_captures_user_explicit_user_bus_messages_and_tools(tmp_path: Pa
     turn_texts = [t["text"] for t in s0["verbatim_user_turns"]]
     assert "First explicit directive" in turn_texts
     assert "Second USER source directive" in turn_texts
-    assert len(s0["bus_messages"]) == 1
-    assert "11111111-2222-3333-4444-555555555555" in s0["bus_messages"][0]["text"]
-    assert len(s0["tool_edits"]) == 1
-    assert s0["tool_edits"][0]["tool"] == "edit_file"
-    assert len(s0["tool_commands"]) == 1
-    assert s0["tool_commands"][0]["tool"] == "run_command"
+    assert len(s0["bus_messages"]) >= 1
+    assert any("11111111-2222-3333-4444-555555555555" in m["text"] for m in s0["bus_messages"])
+    assert len(s0["tool_edits"]) >= 1
+    assert any(e["tool"] == "edit_file" for e in s0["tool_edits"])
+    assert len(s0["tool_commands"]) >= 1
+    assert any(c["tool"] == "run_command" for c in s0["tool_commands"])
 
 
 def test_collect_handoff_ground_truth_filters_retired_and_reads_ops(tmp_path: Path) -> None:

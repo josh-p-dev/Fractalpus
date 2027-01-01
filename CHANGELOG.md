@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.56] - 2027-01-01
+
+**Wheel Packaging Parity, Dead-Switch Purge & Downstream Auto-Upgrade Cure** (**15/15 consecutive green micro-releases**) shipping **10+ merged commits** since `v5.21.55`, completing **Epic `CD #8314` (3/3)**, **Epic `CB #8303` (3/3)**, **Epic `BZ #8301` (3/3)**, **`CC-1 #8322` & `CC-2 #8325`**, and **`BY-1 #8290`**.
+
+### Fixed — Wheel Packaging Parity, Dead-Switch Purge & Downstream Auto-Upgrade (`CC`, `BY`)
+- **`BY-1` Autopilot Hub & Downstream Auto-Upgrade Cure (`#8290`, `#8324`):** Unstarved the autopilot hub and fixed live downstream auto-upgrade triggers.
+- **`CC-1` 11 Dropped PEP-420 Wheel Subpackages (`#8322`, `#8330`):** Packaged 11 previously dropped PEP-420 subpackages in the wheel (`benchmarks`, `board`, `oracle_cells`, `pilots`, `quality`, etc.) and added `scripts/check_wheel_packaging.py` parity gate.
+- **`CC-2` Dead-Switch Purge & `hooks.json` Guard (`#8325`, `#8331`):** Removed 4 `FRACTALPUS_ENABLE_*` dead-switches, enforced `hooks.json` empty-`{}` rejection, and purged `skills_mesh` stubs.
+
+### Added & Fixed — Bloat GC, Wiring Gates, Role Integration & Discussion Auto-Reply (`CD`, `CB`, `BZ`)
+- **`CD-1` SmartScript vN GC & `bus status` Cure (`#8315`, `#8335`):** Added SmartScript vN GC, `bus status` discovery/BOM/error handling, and JSONL quarantine.
+- **`CD-2` `hands seats/spine` CLI & Reachability Gate (`#8316`, `#8332`):** Wired `seat_scheduler` & `multi_seat_spine` into `hands` CLI and added `scripts/check_organ_wiring.py` reachability gate.
+- **`CD-3` Wave-2 Role Integration & `board close --sha` (`#8318`, `#8336`):** Wired Wave-2 self-evolving role integration, `board close --sha`, and `spec_quality_guard` cure.
+- **`CB-1` Verified Routing Outcomes & Bandit Hydration (`#8305`, `#8310`):** Emitted complete verified routing outcomes and hydrated the specialization bandit on boot (completing **Epic `CB #8303` 3/3**).
+- **`BZ-1` & `BZ-2` Discussion Auto-Reply Loop (`#8302` `#8311`, `#8304` `#8312`):** Added idempotent airlocked discussion reply guard & intake subsystem (completing **Epic `BZ #8301` 3/3**).
+
 ## [5.21.55] - 2027-01-01
 
 **Self-Evolving Specialist Roles & Verified Ledger Micro-Release** (**14/14 consecutive green micro-releases**) shipping **6 merged commits** since `v5.21.54`, completing **P0 Epic `CA #8297` (3/3)** plus **`CB-2 #8307`**, **`CB-3 #8308`**, and **`BZ-3 #8306`**.

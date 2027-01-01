@@ -21,6 +21,11 @@ from ._shared import (
     record_degraded_organ,
     select_specialist as _FALLBACK_SELECT_SPECIALIST,
 )
+from .overlay_attribution_auditor import (
+    AttributionCoverageReport,
+    OverlayLaunchRecord,
+    audit_overlay_attribution_coverage,
+)
 
 try:
     from fractalpus.economics.cage_cal import (
@@ -803,3 +808,32 @@ def _record_role_outcome_event(
     except Exception as exc:
         record_degraded_organ("specialization_store", exc, context=f"_record_role_outcome_event:{conversation_id}", ops_dir=ops_dir)
         return False
+
+
+def audit_routing_overlay_attribution(
+    launches: Sequence[OverlayLaunchRecord | Mapping[str, Any]],
+    *,
+    ops_dir: pathlib.Path | None = None,
+    ledger_entries: Sequence[Mapping[str, Any]] | None = None,
+    ledger_path: pathlib.Path | str | None = None,
+    outcomes: Sequence[Mapping[str, Any]] | None = None,
+    outcomes_path: pathlib.Path | str | None = None,
+    min_coverage_ratio: float = 1.0,
+) -> AttributionCoverageReport:
+    """Delegate overlay attribution coverage auditing using ops_dir defaults when provided."""
+    eff_ledger_path = ledger_path
+    eff_outcomes_path = outcomes_path
+    if ops_dir is not None:
+        ops_p = pathlib.Path(ops_dir)
+        if eff_ledger_path is None and ledger_entries is None:
+            eff_ledger_path = ops_p / "routing_ledger.jsonl"
+        if eff_outcomes_path is None and outcomes is None:
+            eff_outcomes_path = ops_p / "tier_outcomes.jsonl"
+    return audit_overlay_attribution_coverage(
+        launches,
+        ledger_entries,
+        ledger_path=eff_ledger_path,
+        outcomes=outcomes,
+        outcomes_path=eff_outcomes_path,
+        min_coverage_ratio=min_coverage_ratio,
+    )

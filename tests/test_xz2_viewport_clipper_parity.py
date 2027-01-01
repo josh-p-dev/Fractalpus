@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -13,10 +14,18 @@ CRATE_DIR = REPO_ROOT / "fractalpus-native" / "hwnd_bounds_s0"
 
 
 def _find_blood() -> str | None:
+    found = shutil.which("blood")
+    if found:
+        return found
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidate = Path(local_app_data) / "Programs" / "Blood" / "bin" / "blood.exe"
+        if candidate.is_file():
+            return str(candidate)
     try:
         from fractalpus.blood_locator import find_blood
     except ImportError:
-        return shutil.which("blood")
+        return None
     return find_blood()
 
 

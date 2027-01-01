@@ -174,24 +174,24 @@ pub fn clip_window_multi_monitor(inp: ViewportClipInput) -> ViewportClipResult {
     let visible_count = 0i64
     let any_clamped = false
 
-    let i = 0i64
-    let n = inp.monitors.len() as i64
+    let i = 0
+    let n = inp.monitors.len()
     while i < n {
-        let mon = inp.monitors[i as usize]
-        let slice = clip_to_viewport(inp.left, inp.top, inp.right, inp.bottom, mon, i)
+        let mon = inp.monitors[i]
+        let slice = clip_to_viewport(inp.left, inp.top, inp.right, inp.bottom, mon, i.to_i64())
         if slice.is_visible {
             visible_count = visible_count + 1i64
             total_visible_area = total_visible_area + slice.visible_area
             if slice.visible_area > best_area {
                 best_area = slice.visible_area
-                primary_monitor_index = i
+                primary_monitor_index = i.to_i64()
             }
             if slice.is_clamped {
                 any_clamped = true
             }
         }
         slices.push(slice)
-        i = i + 1i64
+        i = i + 1
     }
 
     let is_offscreen = is_minimized || is_degenerate || visible_count == 0i64

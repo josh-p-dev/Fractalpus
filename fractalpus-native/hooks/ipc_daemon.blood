@@ -7,6 +7,7 @@ pub fn max_frame_bytes() -> u32 {
     16777216u32
 }
 
+@derive(Copy)
 pub struct FrameHeader {
     pub b0: u8,
     pub b1: u8,
@@ -145,6 +146,7 @@ pub fn validate_ipc_endpoint(ep: IpcEndpoint) -> bool {
     false
 }
 
+@derive(Copy)
 pub struct IpcDaemonState {
     pub started_ms: u64,
     pub last_activity_ms: u64,

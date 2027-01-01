@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -225,13 +226,92 @@ def _age_and_stale(
     return round(age, 2), bool(explicit_stale or age > stale_after_s)
 
 
+_INDEX_SCHEMA = CACHE_SCHEMA
+_IPC_ADDR_ENV = "FRACTALPUS_DIRECTORY_IPC_ADDR"
+_IPC_PORT_ENV = "FRACTALPUS_DIRECTORY_IPC_PORT"
+_IPC_TIMEOUT_S = 0.05
+
+
+def _ipc_endpoint() -> tuple[str, int] | None:
+    raw_addr = os.environ.get(_IPC_ADDR_ENV, "").strip()
+    if raw_addr and ":" in raw_addr:
+        host, _, port_str = raw_addr.rpartition(":")
+        try:
+            port = int(port_str)
+        except ValueError:
+            return None
+        if host and port > 0:
+            return (host, port)
+    raw_port = os.environ.get(_IPC_PORT_ENV, "").strip()
+    if raw_port:
+        try:
+            port = int(raw_port)
+        except ValueError:
+            return None
+        if port > 0:
+            return ("127.0.0.1", port)
+    return None
+
+
+def _ipc_call(payload: dict[str, Any]) -> dict[str, Any] | None:
+    endpoint = _ipc_endpoint()
+    if endpoint is None:
+        return None
+    host, port = endpoint
+    try:
+        wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        with socket.create_connection((host, port), timeout=_IPC_TIMEOUT_S) as sock:
+            sock.settimeout(_IPC_TIMEOUT_S)
+            sock.sendall(wire)
+            chunks: list[bytes] = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                nl = chunk.find(b"\n")
+                if nl != -1:
+                    chunks.append(chunk[:nl])
+                    break
+                chunks.append(chunk)
+        raw = b"".join(chunks).decode("utf-8").strip()
+        if not raw:
+            return None
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def read_cached_issue(repo_root: str | Path, issue_number: int) -> dict[str, Any]:
     """Lockless atomic read of ``<cache_dir>/issues/<issue_number>.json``.
 
-    Readers NEVER acquire a lock. Corrupt/truncated JSON returns
-    ``cache_status="corrupt"`` cleanly with zero exception.
+    Queries the resident directory IPC index first when configured and falls
+    back seamlessly to lockless atomic disk reads. Readers NEVER acquire a lock.
+    Corrupt/truncated JSON returns ``cache_status="corrupt"`` cleanly with zero
+    exception.
     """
     num = int(issue_number)
+    ipc_resp = _ipc_call({"op": "living_issue", "issue_number": num})
+    if isinstance(ipc_resp, dict) and ipc_resp.get("ok") is True and isinstance(ipc_resp.get("issue"), dict):
+        data = ipc_resp["issue"]
+        body = str(data.get("body") or "")
+        body_sha = str(data.get("body_sha256") or _sha256_text(body))
+        fetched_at = str(data.get("fetched_at_utc") or "")
+        comments = data.get("comments") if isinstance(data.get("comments"), list) else []
+        explicit_stale = bool(data.get("stale", False))
+        age_s, stale = _age_and_stale(fetched_at, explicit_stale=explicit_stale)
+        return {
+            "cache_status": "ok",
+            "issue_number": int(data.get("issue_number", num)),
+            "title": str(data.get("title") or ""),
+            "body": body,
+            "body_sha256": body_sha,
+            "comments": comments,
+            "fetched_at_utc": fetched_at,
+            "stale": stale,
+            "cache_age_s": age_s,
+        }
+
     cache_dir = resolve_living_cache_dir(repo_root)
     path = _issue_path(cache_dir, num)
     status, data = _read_json_safe(path)
@@ -314,13 +394,17 @@ def write_cached_issue(
     index_obj["issues"] = issues_map
     index_obj["updated_at_utc"] = _utc_now_iso()
     _atomic_write_json(_index_path(cache_dir), index_obj)
+    _ipc_call({"op": "invalidate", "kind": "living_issue", "issue_number": num, "issue": record})
 
     return out_path
 
 
 def get_cached_issue_title(repo_root: str | Path, issue_number: int) -> str:
-    """Fast O(1) title lookup from ``index.json`` with fallback to ``issues/<N>.json``."""
+    """Fast O(1) title lookup from IPC / ``index.json`` with fallback to ``issues/<N>.json``."""
     num = int(issue_number)
+    ipc_resp = _ipc_call({"op": "living_issue_title", "issue_number": num})
+    if isinstance(ipc_resp, dict) and ipc_resp.get("ok") is True and isinstance(ipc_resp.get("title"), str):
+        return ipc_resp["title"]
     cache_dir = resolve_living_cache_dir(repo_root)
     idx_status, idx_data = _read_json_safe(_index_path(cache_dir))
     if idx_status == "ok" and idx_data is not None:

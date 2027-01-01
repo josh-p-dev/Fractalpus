@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -134,7 +135,7 @@ class TestDiscoverClaudeCli:
         unix_target: Path,
     ) -> None:
         monkeypatch.setattr(icp.shutil, "which", lambda *_a, **_kw: None)
-        monkeypatch.setattr(icp, "_is_usable_exe", lambda p: p == unix_target)
+        monkeypatch.setattr(Path, "is_file", lambda self: self == unix_target)
 
         found = icp.discover_claude_cli(
             explicit=None,
@@ -145,7 +146,7 @@ class TestDiscoverClaudeCli:
 
     def test_returns_none_when_not_found(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(icp.shutil, "which", lambda *_a, **_kw: None)
-        monkeypatch.setattr(icp, "_is_usable_exe", lambda _p: False)
+        monkeypatch.setattr(Path, "is_file", lambda _self: False)
 
         found = icp.discover_claude_cli(
             explicit=None,
@@ -179,7 +180,6 @@ def test_large_prompt_over_16kb_piped_via_stdin_not_argv(
             stderr="",
         )
 
-    monkeypatch.setattr(icp, "_check_banned_model", lambda *_a, **_kw: (False, None))
     monkeypatch.setattr(icp.subprocess, "run", fake_run)
 
     receipt = icp.run_claude(
@@ -187,6 +187,7 @@ def test_large_prompt_over_16kb_piped_via_stdin_not_argv(
         cwd=tmp_path,
         mode="audit",
         claude_exe=str(fake_exe),
+        policy_root=tmp_path,
     )
 
     assert receipt.exit_code == 0
@@ -280,7 +281,6 @@ class TestAtomicOutputAndScarContract:
                 stderr="claude execution failed",
             )
 
-        monkeypatch.setattr(icp, "_check_banned_model", lambda *_a, **_kw: (False, None))
         monkeypatch.setattr(icp.subprocess, "run", fake_fail)
 
         r1 = icp.run_claude(
@@ -288,6 +288,7 @@ class TestAtomicOutputAndScarContract:
             cwd=tmp_path,
             output_path=out_new,
             claude_exe=str(fake_exe),
+            policy_root=tmp_path,
         )
         assert r1.exit_code == 2
         assert r1.status == "failed"
@@ -332,7 +333,6 @@ class TestAtomicOutputAndScarContract:
                 stderr="",
             )
 
-        monkeypatch.setattr(icp, "_check_banned_model", lambda *_a, **_kw: (False, None))
         monkeypatch.setattr(icp.subprocess, "run", fake_ok)
 
         receipt = icp.run_claude(
@@ -341,6 +341,7 @@ class TestAtomicOutputAndScarContract:
             mode="review",
             output_path=out_file,
             claude_exe=str(fake_exe),
+            policy_root=tmp_path,
         )
 
         assert receipt.exit_code == 0
@@ -396,18 +397,19 @@ def test_banned_models_rejected_before_spawning_claude(
         spawned = True
         raise AssertionError("subprocess.run must not be called for a banned model")
 
-    class _FakeConfigLoader:
-        @staticmethod
-        def load_config(_root: Path) -> dict[str, Any]:
-            return {"banned_models": {"universal_substrings": ["forbidden-model"]}}
-
-        @staticmethod
-        def is_model_banned(model: str, **_kw: Any) -> tuple[bool, str | None]:
-            if "forbidden-model" in model.lower():
-                return True, "forbidden-model"
-            return False, None
-
-    monkeypatch.setattr(icp, "_try_load_config_loader", lambda: _FakeConfigLoader)
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps(
+            {
+                "banned_models": {
+                    "mode": "replace",
+                    "universal_substrings": ["forbidden-model"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     monkeypatch.setattr(icp.subprocess, "run", fail_if_spawned)
 
     r_primary = icp.run_claude(
@@ -415,6 +417,7 @@ def test_banned_models_rejected_before_spawning_claude(
         cwd=tmp_path,
         model="forbidden-model-v1",
         claude_exe=str(fake_exe),
+        policy_root=tmp_path,
     )
     assert r_primary.exit_code == 1
     assert r_primary.status == "blocked_banned_model"
@@ -427,6 +430,7 @@ def test_banned_models_rejected_before_spawning_claude(
         model="allowed-model",
         fallback_model="forbidden-model-v2",
         claude_exe=str(fake_exe),
+        policy_root=tmp_path,
     )
     assert r_fallback.exit_code == 1
     assert r_fallback.status == "blocked_banned_model"
@@ -436,20 +440,11 @@ def test_banned_models_rejected_before_spawning_claude(
 def test_peer_reviewer_can_discover_claude_delegates_to_portable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class _FoundPortable:
-        @staticmethod
-        def discover_claude_cli() -> str:
-            return "/synthetic/bin/claude"
-
-    monkeypatch.setattr(pr, "_get_claude_portable", lambda: _FoundPortable)
+    monkeypatch.setitem(sys.modules, "invoke_claude_portable", icp)
+    monkeypatch.setattr(icp, "discover_claude_cli", lambda **_kw: "/synthetic/bin/claude")
     assert pr._can_discover_claude() is True
 
-    class _MissingPortable:
-        @staticmethod
-        def discover_claude_cli() -> None:
-            return None
-
-    monkeypatch.setattr(pr, "_get_claude_portable", lambda: _MissingPortable)
+    monkeypatch.setattr(icp, "discover_claude_cli", lambda **_kw: None)
     monkeypatch.delenv("CLAUDE_CLI_PATH", raising=False)
     monkeypatch.setattr(pr.shutil, "which", lambda *_a, **_kw: None)
     assert pr._can_discover_claude() is False
@@ -499,17 +494,9 @@ def test_peer_reviewer_run_with_claude_code_captures_full_telemetry(
         ],
     )
 
-    class _StubClaudePortable:
-        @staticmethod
-        def discover_claude_cli() -> str:
-            return "/synthetic/bin/claude"
-
-        @staticmethod
-        def run_claude(**_kw: Any) -> icp.ClaudeRunReceipt:
-            return fake_receipt
-
-    monkeypatch.setattr(pr, "_get_claude_portable", lambda: _StubClaudePortable)
-    monkeypatch.setattr(pr, "_maybe_ingest_astra_scars", lambda *_a, **_kw: None)
+    monkeypatch.setitem(sys.modules, "invoke_claude_portable", icp)
+    monkeypatch.setattr(icp, "discover_claude_cli", lambda **_kw: "/synthetic/bin/claude")
+    monkeypatch.setattr(icp, "run_claude", lambda *_a, **_kw: fake_receipt)
 
     res = pr.run_peer_review(
         tmp_path,

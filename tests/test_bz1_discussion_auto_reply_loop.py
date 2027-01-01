@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from fractalpus.autopilot import subsystems as autopilot_subsystems
+from fractalpus.autopilot import daemon_supervisor
 from fractalpus.autopilot.subsystems import discussion_intake
 from fractalpus.feedback import discussion_closeout_hook, discussion_reply_guard
 
@@ -143,15 +143,14 @@ def test_discussion_intake_subsystem_spec_registered(tmp_path: Path, monkeypatch
     assert float(spec["cadence_sec"]) > 0
     assert callable(spec["run"])
 
-    # Verify auto-discovery in autopilot subsystems registry if exposed
-    discover = getattr(autopilot_subsystems, "discover_subsystems", None)
-    if callable(discover):
-        discovered = discover()
-        names = {
-            item.get("name") if isinstance(item, dict) else getattr(item, "name", None)
-            for item in (discovered.values() if isinstance(discovered, dict) else discovered)
-        }
-        assert "discussion_intake" in names
+    # Verify live entrypoint auto-discovery via daemon_supervisor
+    discovered = daemon_supervisor.discover_autopilot_subsystems()
+    assert "discussion_intake" in discovered
+    discovered_spec = discovered["discussion_intake"]
+    assert discovered_spec["name"] == "discussion_intake"
+    assert float(discovered_spec["cadence_sec"]) > 0
+    assert float(discovered_spec["timeout_sec"]) > 0
+    assert callable(discovered_spec["run"])
 
     captured: dict[str, Any] = {}
 

@@ -431,6 +431,13 @@ def _is_pid_alive(pid: int) -> bool:
     """Return True if a process with the given PID appears to be alive."""
     if pid <= 0:
         return False
+    if os.name == "nt":
+        try:
+            from fractalpus.autopilot.cross_os_proc import is_pid_alive
+
+            return bool(is_pid_alive(pid))
+        except (ImportError, OSError, ValueError, RuntimeError):
+            return False
     try:
         os.kill(pid, 0)
         return True

@@ -764,6 +764,8 @@ def _terminate_hub_pid(pid: int, lock_data: Mapping[str, Any] | None) -> bool:
         return True
     except (ImportError, OSError, ValueError, RuntimeError) as exc:
         LOGGER.debug("psutil terminate failed for hub PID %s: %s", pid, exc)
+    if os.name == "nt":
+        return False
     try:
         sig = getattr(signal, "SIGTERM", signal.SIGINT)
         os.kill(pid, sig)

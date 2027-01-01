@@ -166,6 +166,55 @@ def _is_compliant_call(
     return _has_allow_comment(lines, call.lineno, end_line)
 
 
+def _collect_os_kill_imports(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """Return (os module aliases, direct kill function aliases)."""
+    os_aliases: set[str] = set()
+    kill_aliases: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os":
+                    os_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "os":
+            for alias in node.names:
+                if alias.name == "kill":
+                    kill_aliases.add(alias.asname or alias.name)
+
+    return os_aliases, kill_aliases
+
+
+def _match_os_kill_call(
+    call: ast.Call,
+    os_aliases: set[str],
+    kill_aliases: set[str],
+) -> str | None:
+    func = call.func
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        if func.value.id in os_aliases and func.attr == "kill":
+            return f"{func.value.id}.kill"
+    elif isinstance(func, ast.Name) and func.id in kill_aliases:
+        return func.id
+    return None
+
+
+def _scope_has_windows_kill_guard(scope: ast.AST) -> bool:
+    """Return True if *scope* checks Windows platform (os.name == 'nt', sys.platform == 'win32') or uses OpenProcess."""
+    for node in ast.walk(scope):
+        if isinstance(node, ast.Attribute) and node.attr == "OpenProcess":
+            return True
+        if isinstance(node, ast.Compare):
+            left_is_os_name = isinstance(node.left, ast.Attribute) and node.left.attr == "name"
+            left_is_platform = isinstance(node.left, ast.Attribute) and node.left.attr == "platform"
+            for comp in node.comparators:
+                if isinstance(comp, ast.Constant) and isinstance(comp.value, str):
+                    if left_is_os_name and comp.value == "nt":
+                        return True
+                    if left_is_platform and comp.value == "win32":
+                        return True
+    return False
+
+
 def scan_file(path: Path) -> list[dict[str, Any]]:
     try:
         source = path.read_text(encoding="utf-8", errors="replace")
@@ -179,7 +228,8 @@ def scan_file(path: Path) -> list[dict[str, Any]]:
 
     lines = source.splitlines()
     module_aliases, func_aliases = _collect_imports(tree)
-    if not module_aliases and not func_aliases:
+    os_aliases, kill_aliases = _collect_os_kill_imports(tree)
+    if not module_aliases and not func_aliases and not os_aliases and not kill_aliases:
         return []
 
     violations: list[dict[str, Any]] = []
@@ -187,6 +237,7 @@ def scan_file(path: Path) -> list[dict[str, Any]]:
 
     def _visit_scope(scope: ast.AST) -> None:
         kwargs_vars, flag_vars = _collect_scope_bindings(scope)
+        has_win_kill_guard = _scope_has_windows_kill_guard(scope)
 
         def _walk_body(node: ast.AST) -> None:
             for child in ast.iter_child_nodes(node):
@@ -204,6 +255,18 @@ def scan_file(path: Path) -> list[dict[str, Any]]:
                                 "message": f"{call_name} missing windows_silent_subprocess_kwargs() or CREATE_NO_WINDOW",
                             }
                         )
+                    kill_name = _match_os_kill_call(child, os_aliases, kill_aliases)
+                    if kill_name and not has_win_kill_guard:
+                        end_line = getattr(child, "end_lineno", child.lineno) or child.lineno
+                        if not _has_allow_comment(lines, child.lineno, end_line):
+                            violations.append(
+                                {
+                                    "file": display_path,
+                                    "line": child.lineno,
+                                    "call": kill_name,
+                                    "message": f"{kill_name} missing Windows os.name == 'nt' / sys.platform == 'win32' guard",
+                                }
+                            )
                 _walk_body(child)
 
         _walk_body(scope)

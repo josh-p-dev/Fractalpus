@@ -511,6 +511,13 @@ def evaluate_orphan_reap_s0(
 
 def _is_pid_alive_safe(pid: int) -> bool:
     """Best-effort OS process liveness probe for an exact positive PID."""
+    if os.name == "nt":
+        try:
+            from fractalpus.autopilot.cross_os_proc import is_pid_alive
+
+            return bool(is_pid_alive(pid))
+        except (ImportError, OSError, ValueError, RuntimeError):
+            return False
     try:
         os.kill(pid, 0)
         return True

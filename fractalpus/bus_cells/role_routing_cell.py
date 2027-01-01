@@ -23,6 +23,11 @@ from ._shared import (
     pcp_engine,
     record_degraded_organ,
 )
+from .bus_fault_injection_verifier import (
+    BusFaultInjectionSuiteReport,
+    FaultScenarioReceipt,  # noqa: F401
+    run_bus_fault_injection_suite,
+)
 from .directory_lease_verifier import (
     LEASE_FENCE_CONFLICT,  # noqa: F401
     LeaseVerificationResult,
@@ -1148,3 +1153,10 @@ def verify_role_directory_leases(
         entries_or_path,
         baseline_rotation_seq=baseline_rotation_seq,
     )
+
+
+def verify_bus_fault_injection(
+    route_fn: Any | None = None,
+) -> BusFaultInjectionSuiteReport:
+    """Execute the deterministic bus fault-injection and route-recovery verifier suite."""
+    return run_bus_fault_injection_suite(route_fn=route_fn)

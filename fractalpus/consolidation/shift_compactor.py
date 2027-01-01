@@ -23,12 +23,17 @@ import tarfile
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from fractalpus.consolidation.compaction_budget_calibrator import (
+    CalibratedCompactionBudget,
+    GrowthTelemetrySample,
+    calibrate_compaction_budget,
+)
 from fractalpus.consolidation.override_ledger import (
     active_overrides,
     compute_ledger_digest,
@@ -1066,6 +1071,30 @@ def inject_overrides_into_handoff(
     }
 
 
+def evaluate_shift_compaction_budget(
+    samples: Sequence[GrowthTelemetrySample | Mapping[str, Any]],
+    *,
+    window_tokens: int,
+    ewma_alpha: float = 0.35,
+    base_watermark_ratio: float = 0.85,
+    min_watermark_ratio: float = 0.35,
+    base_safety_margin_ratio: float = 0.08,
+    lookahead_turns: float = 3.0,
+    now_utc: datetime | str | None = None,
+) -> CalibratedCompactionBudget:
+    parsed_now = _parse_utc_timestamp(now_utc) if isinstance(now_utc, str) else now_utc
+    return calibrate_compaction_budget(
+        samples,
+        window_tokens=window_tokens,
+        ewma_alpha=ewma_alpha,
+        base_watermark_ratio=base_watermark_ratio,
+        min_watermark_ratio=min_watermark_ratio,
+        base_safety_margin_ratio=base_safety_margin_ratio,
+        lookahead_turns=lookahead_turns,
+        now_utc=parsed_now,
+    )
+
+
 def run_shift_compaction(
     ops_dir: Path | str,
     shifts_dir: Path | str,
@@ -1076,6 +1105,8 @@ def run_shift_compaction(
     pid_alive_fn: Callable[[int], bool] | None = None,
     handoff_text: str | None = None,
     now_utc: datetime | str | None = None,
+    telemetry_samples: Sequence[GrowthTelemetrySample | Mapping[str, Any]] | None = None,
+    context_window_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Run shift compaction, bus-watch pruning, memory rollup check, and telemetry aggregation."""
     ops_path = Path(ops_dir)
@@ -1148,6 +1179,13 @@ def run_shift_compaction(
     }
     if processed_handoff is not None:
         report["handoff_text"] = processed_handoff
+    if context_window_tokens is not None:
+        compaction_budget = evaluate_shift_compaction_budget(
+            telemetry_samples if telemetry_samples is not None else (),
+            window_tokens=context_window_tokens,
+            now_utc=now_utc,
+        )
+        report["compaction_budget"] = compaction_budget.to_dict()
     return report
 
 
@@ -1196,6 +1234,15 @@ def _format_text_report(report: dict[str, Any]) -> str:
             f"smartscripts_exec={ce['smartscripts_exec_receipts']['total_executions']}"
         ),
     ]
+    cb = report.get("compaction_budget")
+    if isinstance(cb, dict):
+        lines.append(
+            f"  compaction_budget ({cb.get('calibration_mode')}): "
+            f"tokens={cb.get('current_tokens')}/{cb.get('window_tokens')} "
+            f"watermark={cb.get('trigger_watermark_tokens')} "
+            f"({cb.get('trigger_watermark_ratio')}) "
+            f"should_compact={cb.get('should_compact')}"
+        )
     body = "\n".join(lines)
     pinned_block = report.get("pinned_overrides_block") or ""
     if pinned_block:

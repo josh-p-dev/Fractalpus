@@ -4,6 +4,7 @@ namespace share_hit_s0
 // Pure deterministic value types using integer basis points (bps, 0..10000).
 // No mutexes, no global mutable state, no concurrency caps.
 
+@derive(Copy)
 pub struct CacheEntry {
     key_hash: i64
     epoch: i64
@@ -15,6 +16,7 @@ pub struct CacheEntry {
     ttl_epochs: i64
 }
 
+@derive(Copy)
 pub struct CacheStats {
     total_requests: i64
     local_hits: i64

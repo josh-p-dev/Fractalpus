@@ -68,6 +68,7 @@ SAFE_LABEL_ALLOWLIST: frozenset[str] = frozenset(
         "status:in-progress",
         "status:in-review",
         "status:blocked",
+        "needs:enrichment",
         "gear:S0",
         "gear:S1",
         "gear:S2",
@@ -563,6 +564,98 @@ def _load_board_gate_helpers() -> tuple[Any, Any]:
     return verify_plan_glob_disjointness, analyze_epic_code_drift
 
 
+try:
+    from fractalpus.security.github_airlock_gate import (
+        AirlockBlockedError,
+        check_github_egress_airlock,
+    )
+except ImportError:  # pragma: no cover - fallback when BT-1 is not yet merged
+    class AirlockBlockedError(ValueError):  # type: ignore[no-redef]
+        """Raised when outbound GitHub content fails the Bucket-A airlock."""
+
+    def check_github_egress_airlock(text: str, *, context: str = "") -> dict[str, Any]:
+        clean, hits = _scrub_text(text)
+        if hits:
+            raise AirlockBlockedError(
+                f"airlock blocked ({context or 'github_egress'}): {', '.join(hits)}"
+            )
+        return {"ok": True, "redactions": [], "clean_text": clean}
+
+
+try:
+    from fractalpus.board_cells.spec_quality_guard import evaluate_spec_quality_s0
+except ImportError:  # pragma: no cover - fallback when BT-1 is not yet merged
+    evaluate_spec_quality_s0 = None  # type: ignore[assignment]
+
+REQUIRED_PLAN_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("User Story", ("user story",)),
+    ("Problem Evidence", ("problem evidence",)),
+    (
+        "Architectural Invariants & Rejected Alternatives",
+        ("architectural invariants", "rejected alternatives"),
+    ),
+    (
+        "Behavioral Acceptance Criteria",
+        ("behavioral acceptance criteria", "acceptance criteria"),
+    ),
+    ("Verification Contract", ("verification contract",)),
+)
+
+_HOLLOW_PROXY_AC_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*(?:[-*+]\s*(?:\[[ xX]\]\s*)?)?tests?\s+pass(?:es|ed|ing)?\.?\s*$", re.IGNORECASE),
+    re.compile(r"^\s*(?:[-*+]\s*(?:\[[ xX]\]\s*)?)?code\s+is\s+clean\.?\s*$", re.IGNORECASE),
+    re.compile(r"^\s*(?:[-*+]\s*(?:\[[ xX]\]\s*)?)?pytest\s+pass(?:es|ed|ing)?\.?\s*$", re.IGNORECASE),
+    re.compile(r"^\s*(?:[-*+]\s*(?:\[[ xX]\]\s*)?)?works?\s+as\s+expected\.?\s*$", re.IGNORECASE),
+)
+
+SIBLING_BOILERPLATE_JACCARD_THRESHOLD: float = 0.65
+
+
+def _validate_rich_spec_sections(label: str, body: str) -> list[str]:
+    """Validate structured living-plan sections and reject hollow proxy AC lines."""
+    errors: list[str] = []
+    lowered = body.lower()
+    for section_name, markers in REQUIRED_PLAN_SECTIONS:
+        if not any(marker in lowered for marker in markers):
+            errors.append(f"{label} missing required section: {section_name}")
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        for pat in _HOLLOW_PROXY_AC_PATTERNS:
+            if pat.match(line):
+                errors.append(f"{label} contains hollow proxy acceptance criterion: {line!r}")
+                break
+    return errors
+
+
+def _check_sibling_boilerplate(sub_issues: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Reject duplicate or near-identical sibling sub-issue bodies (SLOP-3)."""
+    errors: list[str] = []
+    token_sets: list[frozenset[str]] = [
+        _tokenize(str(item.get("body") or "")) if isinstance(item, Mapping) else frozenset()
+        for item in sub_issues
+    ]
+    for i in range(len(token_sets)):
+        tokens_i = token_sets[i]
+        if not tokens_i:
+            continue
+        for j in range(i + 1, len(token_sets)):
+            tokens_j = token_sets[j]
+            if not tokens_j:
+                continue
+            union = tokens_i | tokens_j
+            if not union:
+                continue
+            jaccard = len(tokens_i & tokens_j) / len(union)
+            if jaccard > SIBLING_BOILERPLATE_JACCARD_THRESHOLD:
+                errors.append(
+                    f"SLOP-3 sibling boilerplate detected between sub_issues[{i}] and "
+                    f"sub_issues[{j}] (jaccard={jaccard:.3f} > {SIBLING_BOILERPLATE_JACCARD_THRESHOLD:.2f})"
+                )
+    return errors
+
+
 def validate_mega_epic_plan(
     plan: Mapping[str, Any] | MegaEpicPlanV1,
     *,
@@ -578,6 +671,15 @@ def validate_mega_epic_plan(
     errors, exact_sibling_overlaps, normalized_sub_issues = _validate_plan_schema(data)
     if not normalized_sub_issues:
         return errors
+
+    epic_body = data.get("epic_body")
+    if isinstance(epic_body, str) and epic_body.strip():
+        errors.extend(_validate_rich_spec_sections("epic_body", epic_body))
+    for idx, item in enumerate(normalized_sub_issues):
+        sub_body = item.get("body") if isinstance(item, Mapping) else None
+        if isinstance(sub_body, str) and sub_body.strip():
+            errors.extend(_validate_rich_spec_sections(f"sub_issues[{idx}].body", sub_body))
+    errors.extend(_check_sibling_boilerplate(normalized_sub_issues))
 
     verify_plan_glob_disjointness, analyze_epic_code_drift = _load_board_gate_helpers()
     glob_result = verify_plan_glob_disjointness(normalized_sub_issues, open_epics=open_epics)
@@ -1426,24 +1528,43 @@ def _call_openrouter_deepseek(
 def _deterministic_fallback_plan(clean_intent: str) -> MegaEpicPlanV1:
     lines = [ln.strip(" -*\t") for ln in clean_intent.splitlines() if ln.strip()]
     headline = (lines[0] if lines else "Composable GitHub Workstream")[:90]
+    summary = clean_intent.strip() or headline
     epic_title = f"[MEGA] {headline}"
     epic_body = (
-        "## Strategic Objective\n"
-        f"{clean_intent.strip() or headline}\n\n"
-        "## Adoption & Acceptance Criteria\n"
-        "- All sub-issues have disjoint file ownership and passing tests.\n"
-        "- Secrets and machine-local paths are scrubbed before GitHub mutation.\n"
+        "<!-- needs:enrichment gear_used=s0_deterministic -->\n"
+        "## User Story\n"
+        f"As a repository operator, I need a structured plan for: {headline}.\n\n"
+        "## Problem Evidence\n"
+        f"Deterministic S0 fallback generated because S2 planner was unavailable or failed validation.\n"
+        f"Raw intent summary: {summary}\n\n"
+        "## Architectural Invariants & Rejected Alternatives\n"
+        "- Invariant: Disjoint file ownership and Bucket-A secret/path scrubbing before GitHub mutation.\n"
+        "- Rejected: Silently masquerading a fallback stub as a completed S2 plan.\n\n"
+        "## Behavioral Acceptance Criteria\n"
+        "- [ ] Enrich this draft via S2 planner or human review before autonomous dispatch.\n"
+        "- [ ] Sub-issue file globs are verified disjoint against open epics.\n\n"
+        "## Verification Contract\n"
+        "- Run `fractalpus board plan-epic --dry-run` after enrichment and confirm zero validation errors.\n"
     )
     sub = SubIssueSpec(
         title=f"[S0] Implement {headline[:72]}",
         body=(
-            "## Scope\n"
-            f"{clean_intent.strip() or headline}\n\n"
-            "## Acceptance Criteria\n"
-            "- [ ] Implementation matches specification with deterministic tests.\n"
-            "- [ ] Lint and hygiene checks pass.\n"
+            "<!-- needs:enrichment gear_used=s0_deterministic -->\n"
+            "## User Story\n"
+            f"As a builder, I need an enriched implementation spec for: {headline[:72]}.\n\n"
+            "## Problem Evidence\n"
+            f"Generated by deterministic S0 fallback; requires enrichment before coding.\n"
+            f"Scope summary: {summary}\n\n"
+            "## Architectural Invariants & Rejected Alternatives\n"
+            "- Invariant: Follow existing module boundaries and keep changes strictly scoped.\n"
+            "- Rejected: Executing directly from an unenriched stub issue.\n\n"
+            "## Behavioral Acceptance Criteria\n"
+            "- [ ] Replace this fallback marker with concrete behavioral assertions before launch.\n"
+            "- [ ] Confirm outbound issue text passes Bucket-A airlock scrubbing.\n\n"
+            "## Verification Contract\n"
+            "- Verify target CLI/API behavior with focused regression tests and zero airlock violations.\n"
         ),
-        labels=("type:feature", "priority:P1", "level:L2", "status:ready"),
+        labels=("type:feature", "priority:P1", "level:L2", "status:ready", "needs:enrichment"),
         priority="p1",
         disjoint_files=(),
         gear_tag="S0",
@@ -1453,8 +1574,8 @@ def _deterministic_fallback_plan(clean_intent: str) -> MegaEpicPlanV1:
         epic_title=epic_title,
         epic_body=epic_body,
         sub_issues=(sub,),
-        labels=("type:mega-epic", "level:L0", "status:ready"),
-        gear_used="S0_fallback",
+        labels=("type:mega-epic", "level:L0", "status:ready", "needs:enrichment"),
+        gear_used="s0_deterministic",
     )
 
 
@@ -1514,6 +1635,11 @@ def plan_mega_epic(
         '{"epic_title": str, "epic_body": str, "labels": [...], "sub_issues": '
         '[{"title": str, "body": str, "labels": [...], "priority": "p0"|"p1"|"p2", '
         '"disjoint_files": [...], "gear_tag": "S0"|"S1"|"S2"}]}. '
+        "Every epic_body and every sub_issue body MUST include these structured Markdown sections: "
+        "## User Story, ## Problem Evidence, ## Architectural Invariants & Rejected Alternatives, "
+        "## Behavioral Acceptance Criteria (NO standalone proxy lines like 'tests pass', "
+        "'code is clean', 'pytest passes', or 'works as expected'), and ## Verification Contract. "
+        "Sibling sub-issue bodies MUST be distinct (no boilerplate duplication). "
         f"Allowed labels ONLY: {sorted(SAFE_LABEL_ALLOWLIST)}."
     )
     existing_summary = [

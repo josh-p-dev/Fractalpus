@@ -204,8 +204,12 @@ def _scrub_mega_epic_plan(plan: Any, gh_portal: Any) -> Any:
                 try:
                     sub.title = clean_sub_title
                     sub.body = clean_sub_body
-                except Exception:
-                    pass
+                except (TypeError, ValueError, RuntimeError) as exc:
+                    spec_errors.append(
+                        gh_portal.scrub_issue_payload(
+                            f"{label}: spec_quality_guard error: {exc}", ""
+                        ).title
+                    )
                 scrubbed_subs.append(sub)
 
     if dataclasses.is_dataclass(plan) and not isinstance(plan, type):
@@ -260,10 +264,104 @@ def cmd_plan_epic(args: argparse.Namespace) -> int:
     errors = gh_portal.validate_mega_epic_plan(plan)
     if errors:
         clean_errors = [gh_portal.scrub_issue_payload(str(err), "").title for err in errors]
-        print(json.dumps({"ok": False, "validation_errors": clean_errors}, indent=2, sort_keys=True))
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "validation_errors": clean_errors,
+                    "suggested_flags": ["--auto-enrich", "--hotfix"],
+                    "hint": (
+                        "Spec quality or schema validation failed. Re-run with --auto-enrich "
+                        "to enrich the plan or --hotfix for urgent minimal hotfixes."
+                    ),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
         return 2
 
     if bool(getattr(args, "mint", False)) and not dry_run:
+        # Parallel-CI compatible BT-1 airlock & spec-quality guard imports.
+        try:
+            from fractalpus.security.github_airlock_gate import (
+                AirlockBlockedError as _AirlockBlockedError,
+            )
+            from fractalpus.security.github_airlock_gate import (
+                check_github_egress_airlock as _check_airlock,
+            )
+        except ImportError:
+            _AirlockBlockedError = gh_portal.AirlockBlockedError  # type: ignore[misc,assignment]
+            _check_airlock = gh_portal.check_github_egress_airlock
+        try:
+            from fractalpus.board_cells.spec_quality_guard import (
+                evaluate_spec_quality_s0 as _eval_spec_s0,
+            )
+        except ImportError:
+            _eval_spec_s0 = None
+
+        bypass_hotfix = bool(getattr(args, "hotfix", False))
+        airlock_errors: list[str] = []
+        spec_errors: list[str] = []
+        items_to_check: list[tuple[str, str, str]] = [
+            ("epic", str(plan.epic_title), str(plan.epic_body))
+        ]
+        for idx, sub_issue in enumerate(getattr(plan, "sub_issues", []) or []):
+            items_to_check.append((f"sub_issues[{idx}]", str(sub_issue.title), str(sub_issue.body)))
+        for label, item_title, item_body in items_to_check:
+            try:
+                _check_airlock(f"{item_title}\n{item_body}", context=f"plan_epic:{label}")
+            except _AirlockBlockedError as exc:
+                airlock_errors.append(
+                    gh_portal.scrub_issue_payload(f"{label}: {exc}", "").title
+                )
+            if _eval_spec_s0 is not None and not bypass_hotfix:
+                try:
+                    spec_res = _eval_spec_s0(item_title, item_body)
+                    if isinstance(spec_res, dict) and not spec_res.get("ok", True):
+                        for err in spec_res.get("errors", ()):
+                            spec_errors.append(
+                                gh_portal.scrub_issue_payload(f"{label}: {err}", "").title
+                            )
+                except (TypeError, ValueError, RuntimeError) as exc:
+                    spec_errors.append(
+                        gh_portal.scrub_issue_payload(
+                            f"{label}: spec_quality_guard error: {exc}", ""
+                        ).title
+                    )
+        if airlock_errors:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "blocked_by": "github_airlock_gate",
+                        "airlock_errors": airlock_errors,
+                        "suggested_flags": ["--auto-enrich", "--hotfix"],
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 2
+        if spec_errors and not bypass_hotfix:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "blocked_by": "spec_quality_guard",
+                        "validation_errors": spec_errors,
+                        "suggested_flags": ["--auto-enrich", "--hotfix"],
+                        "hint": (
+                            "Spec quality guard rejected one or more planned issues. "
+                            "Re-run with --auto-enrich or --hotfix."
+                        ),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 2
+
         bypass_atomicity = bool(
             getattr(args, "force", False) or getattr(args, "allow_non_atomic", False)
         )
@@ -518,6 +616,18 @@ def _build_parser(prog: str | None = None) -> argparse.ArgumentParser:
                 action="store_true",
                 default=False,
                 help="Bypass atomicity gate when minting",
+            )
+            p_pe.add_argument(
+                "--auto-enrich",
+                action="store_true",
+                default=False,
+                help="Signal automatic S2 enrichment when plan validation fails",
+            )
+            p_pe.add_argument(
+                "--hotfix",
+                action="store_true",
+                default=False,
+                help="Bypass non-airlock spec quality checks for urgent hotfixes",
             )
             p_pe.add_argument(
                 "--json",

@@ -348,9 +348,9 @@ def test_performance_ten_thousand_dict_and_dataclass_records() -> None:
     assert dc_report.elapsed_ms < 100.0
 
 
-def test_source_hygiene_no_invented_caps_no_datetime_utc_no_init() -> None:
-    assert _INIT_PATH.exists() is False, (
-        f"Unexpected __init__.py found at {_INIT_PATH}; telemetry_cells must stay namespace package"
+def test_source_hygiene_no_invented_caps_no_datetime_utc_and_init_parity() -> None:
+    assert _INIT_PATH.is_file(), (
+        f"Missing __init__.py at {_INIT_PATH}; telemetry_cells requires explicit __init__.py for wheel-packaging parity"
     )
     assert _ENGINE_PATH.is_file(), f"Missing engine module at {_ENGINE_PATH}"
     source = _ENGINE_PATH.read_text(encoding="utf-8")

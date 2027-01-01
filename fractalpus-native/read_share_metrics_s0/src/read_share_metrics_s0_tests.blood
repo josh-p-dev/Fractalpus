@@ -297,3 +297,105 @@ pub fn test_cli_edge_commands() -> u8 {
     }
     0u8
 }
+
+pub fn test_fanout_roi_empty_input() -> u8 {
+    let seats: Vec<FanoutSeatSample> = Vec.new()
+    let res = accumulate_fanout_roi(FanoutRoiInput { seats: seats })
+    if !res.ok { return 1u8 }
+    if res.backend != "native_blood_s0" { return 2u8 }
+    if res.seats_observed != 0i64 { return 3u8 }
+    if res.total_reads != 0i64 { return 4u8 }
+    if res.total_valid_hits != 0i64 { return 5u8 }
+    if res.aggregate_hit_rate != 0.0 { return 6u8 }
+    if res.fanout_speedup_factor != 1.0 { return 7u8 }
+    if res.cost_saved_usd != 0.0 { return 8u8 }
+    if res.coherency_ratio != 1.0 { return 9u8 }
+    if !res.coherency_verified { return 10u8 }
+    if res.bytes_saved != 0i64 { return 11u8 }
+    if res.superlinear_lift { return 12u8 }
+    0u8
+}
+
+pub fn test_fanout_roi_multi_seat_superlinear() -> u8 {
+    let seats: Vec<FanoutSeatSample> = Vec.new()
+    seats.push(FanoutSeatSample {
+        reads: 100i64,
+        hits: 80i64,
+        stale_read_faults: 0i64,
+        cross_seat_reuse_hits: 50i64,
+        solo_hits: 30i64,
+        latency_ms: 25.0,
+        cold_latency_ms: 100.0,
+        cost_usd: 0.25,
+        cold_cost_usd: 1.0,
+        bytes_served: 400i64,
+        cold_baseline_bytes: 1000i64,
+    })
+    seats.push(FanoutSeatSample {
+        reads: 100i64,
+        hits: 90i64,
+        stale_read_faults: 0i64,
+        cross_seat_reuse_hits: 60i64,
+        solo_hits: 20i64,
+        latency_ms: 25.0,
+        cold_latency_ms: 100.0,
+        cost_usd: 0.25,
+        cold_cost_usd: 1.0,
+        bytes_served: 300i64,
+        cold_baseline_bytes: 1000i64,
+    })
+    let res = accumulate_fanout_roi(FanoutRoiInput { seats: seats })
+    if !res.ok { return 1u8 }
+    if res.seats_observed != 2i64 { return 2u8 }
+    if res.total_reads != 200i64 { return 3u8 }
+    if res.total_shared_hits != 170i64 { return 4u8 }
+    if res.total_valid_hits != 170i64 { return 5u8 }
+    if res.total_cross_seat_reuse_hits != 110i64 { return 6u8 }
+    if !approx_eq(res.aggregate_hit_rate, 0.85) { return 7u8 }
+    if !approx_eq(res.fanout_speedup_factor, 4.0) { return 8u8 }
+    if !approx_eq(res.cost_saved_usd, 1.5) { return 9u8 }
+    if !approx_eq(res.cost_reduction_pct, 75.0) { return 10u8 }
+    if !res.coherency_verified { return 11u8 }
+    if res.bytes_saved != 1300i64 { return 12u8 }
+    if !res.superlinear_lift { return 13u8 }
+    0u8
+}
+
+pub fn test_fanout_roi_stale_fault_deduction() -> u8 {
+    let seats: Vec<FanoutSeatSample> = Vec.new()
+    seats.push(FanoutSeatSample {
+        reads: 20i64,
+        hits: 10i64,
+        stale_read_faults: 4i64,
+        cross_seat_reuse_hits: 5i64,
+        solo_hits: 6i64,
+        latency_ms: 50.0,
+        cold_latency_ms: 100.0,
+        cost_usd: 0.5,
+        cold_cost_usd: 1.0,
+        bytes_served: 500i64,
+        cold_baseline_bytes: 1000i64,
+    })
+    seats.push(FanoutSeatSample {
+        reads: 20i64,
+        hits: 5i64,
+        stale_read_faults: 9i64,
+        cross_seat_reuse_hits: 2i64,
+        solo_hits: 5i64,
+        latency_ms: 50.0,
+        cold_latency_ms: 50.0,
+        cost_usd: 0.5,
+        cold_cost_usd: 0.5,
+        bytes_served: 600i64,
+        cold_baseline_bytes: 500i64,
+    })
+    let res = accumulate_fanout_roi(FanoutRoiInput { seats: seats })
+    if !res.ok { return 1u8 }
+    if res.total_shared_hits != 15i64 { return 2u8 }
+    if res.total_valid_hits != 6i64 { return 3u8 }
+    if res.total_stale_faults != 13i64 { return 4u8 }
+    if !approx_eq(res.coherency_ratio, 0.4) { return 5u8 }
+    if res.coherency_verified { return 6u8 }
+    if res.superlinear_lift { return 7u8 }
+    0u8
+}

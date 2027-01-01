@@ -1,0 +1,180 @@
+namespace read_share_metrics_s0
+
+@derive(std.Json)
+pub struct FanoutSeatSample {
+    pub reads: i64
+    pub hits: i64
+    pub stale_read_faults: i64
+    pub cross_seat_reuse_hits: i64
+    pub solo_hits: i64
+    pub latency_ms: f64
+    pub cold_latency_ms: f64
+    pub cost_usd: f64
+    pub cold_cost_usd: f64
+    pub bytes_served: i64
+    pub cold_baseline_bytes: i64
+}
+
+@derive(std.Json)
+pub struct FanoutRoiInput {
+    pub seats: Vec<FanoutSeatSample>
+}
+
+@derive(std.Json)
+pub struct FanoutRoiSummary {
+    pub ok: bool
+    pub backend: str
+    pub seats_observed: i64
+    pub total_reads: i64
+    pub total_shared_hits: i64
+    pub total_valid_hits: i64
+    pub total_stale_faults: i64
+    pub total_cross_seat_reuse_hits: i64
+    pub aggregate_hit_rate: f64
+    pub fanout_speedup_factor: f64
+    pub cost_saved_usd: f64
+    pub cost_reduction_pct: f64
+    pub coherency_ratio: f64
+    pub coherency_verified: bool
+    pub bytes_saved: i64
+    pub roi_composite_score: f64
+    pub superlinear_lift: bool
+}
+
+priv fn non_neg_i64(val: i64) -> i64 {
+    if val > 0i64 { val } else { 0i64 }
+}
+
+priv fn non_neg_f64(val: f64) -> f64 {
+    if val == val && val > 0.0 { val } else { 0.0 }
+}
+
+pub fn accumulate_fanout_roi(inp: FanoutRoiInput) -> FanoutRoiSummary {
+    let n = inp.seats.len()
+    if n == 0 {
+        return FanoutRoiSummary {
+            ok: true,
+            backend: "native_blood_s0",
+            seats_observed: 0i64,
+            total_reads: 0i64,
+            total_shared_hits: 0i64,
+            total_valid_hits: 0i64,
+            total_stale_faults: 0i64,
+            total_cross_seat_reuse_hits: 0i64,
+            aggregate_hit_rate: 0.0,
+            fanout_speedup_factor: 1.0,
+            cost_saved_usd: 0.0,
+            cost_reduction_pct: 0.0,
+            coherency_ratio: 1.0,
+            coherency_verified: true,
+            bytes_saved: 0i64,
+            roi_composite_score: 0.0,
+            superlinear_lift: false,
+        }
+    }
+
+    let total_reads = 0i64
+    let total_shared_hits = 0i64
+    let total_valid_hits = 0i64
+    let total_stale_faults = 0i64
+    let total_cross_seat_reuse_hits = 0i64
+    let total_solo_hits = 0i64
+    let total_latency_ms = 0.0
+    let total_cold_latency_ms = 0.0
+    let total_cost_usd = 0.0
+    let total_cold_cost_usd = 0.0
+    let total_bytes_served = 0i64
+    let total_cold_bytes = 0i64
+
+    let i = 0
+    while i < n {
+        let s = inp.seats[i]
+        let reads = non_neg_i64(s.reads)
+        let hits = non_neg_i64(s.hits)
+        let stale = non_neg_i64(s.stale_read_faults)
+        let reuse = non_neg_i64(s.cross_seat_reuse_hits)
+        let solo = non_neg_i64(s.solo_hits)
+        let raw_valid = hits - stale
+        let valid = if raw_valid > 0i64 { raw_valid } else { 0i64 }
+
+        total_reads = total_reads + reads
+        total_shared_hits = total_shared_hits + hits
+        total_valid_hits = total_valid_hits + valid
+        total_stale_faults = total_stale_faults + stale
+        total_cross_seat_reuse_hits = total_cross_seat_reuse_hits + reuse
+        total_solo_hits = total_solo_hits + solo
+        total_latency_ms = total_latency_ms + non_neg_f64(s.latency_ms)
+        total_cold_latency_ms = total_cold_latency_ms + non_neg_f64(s.cold_latency_ms)
+        total_cost_usd = total_cost_usd + non_neg_f64(s.cost_usd)
+        total_cold_cost_usd = total_cold_cost_usd + non_neg_f64(s.cold_cost_usd)
+        total_bytes_served = total_bytes_served + non_neg_i64(s.bytes_served)
+        total_cold_bytes = total_cold_bytes + non_neg_i64(s.cold_baseline_bytes)
+        i = i + 1
+    }
+
+    let seats_observed = n.to_i64()
+    let aggregate_hit_rate = clamp_ratio(
+        safe_div(total_valid_hits.to_f64(), total_reads.to_f64()),
+        0.0,
+        1.0,
+    )
+    let fanout_speedup_factor = if total_latency_ms > 0.0 && total_cold_latency_ms > 0.0 {
+        total_cold_latency_ms / total_latency_ms
+    } else {
+        1.0
+    }
+    let cost_saved_usd = if total_cold_cost_usd > total_cost_usd {
+        total_cold_cost_usd - total_cost_usd
+    } else {
+        0.0
+    }
+    let cost_reduction_pct = if total_cold_cost_usd > 0.0 {
+        ((total_cold_cost_usd - total_cost_usd) / total_cold_cost_usd) * 100.0
+    } else {
+        0.0
+    }
+    let coherency_ratio = if total_shared_hits > 0i64 {
+        clamp_ratio(
+            safe_div(total_valid_hits.to_f64(), total_shared_hits.to_f64()),
+            0.0,
+            1.0,
+        )
+    } else {
+        1.0
+    }
+    let coherency_verified = total_stale_faults == 0i64
+    let bytes_saved = if total_cold_bytes > total_bytes_served {
+        total_cold_bytes - total_bytes_served
+    } else {
+        0i64
+    }
+    let cost_norm = clamp_ratio(cost_reduction_pct / 100.0, 0.0, 1.0)
+    let roi_composite_score = clamp_ratio(
+        aggregate_hit_rate * 0.4 + coherency_ratio * 0.3 + cost_norm * 0.3,
+        0.0,
+        1.0,
+    )
+    let superlinear_lift = seats_observed > 1i64
+        && total_valid_hits > total_solo_hits
+        && fanout_speedup_factor > 1.0
+
+    FanoutRoiSummary {
+        ok: true,
+        backend: "native_blood_s0",
+        seats_observed: seats_observed,
+        total_reads: total_reads,
+        total_shared_hits: total_shared_hits,
+        total_valid_hits: total_valid_hits,
+        total_stale_faults: total_stale_faults,
+        total_cross_seat_reuse_hits: total_cross_seat_reuse_hits,
+        aggregate_hit_rate: aggregate_hit_rate,
+        fanout_speedup_factor: fanout_speedup_factor,
+        cost_saved_usd: cost_saved_usd,
+        cost_reduction_pct: cost_reduction_pct,
+        coherency_ratio: coherency_ratio,
+        coherency_verified: coherency_verified,
+        bytes_saved: bytes_saved,
+        roi_composite_score: roi_composite_score,
+        superlinear_lift: superlinear_lift,
+    }
+}

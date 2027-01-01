@@ -178,3 +178,28 @@ def test_timestamp_utc_is_valid_timezone_aware_iso8601(tmp_path: Path) -> None:
     parsed = datetime.fromisoformat(report.timestamp_utc)
     assert parsed.tzinfo is not None
     assert parsed.utcoffset() == timezone.utc.utcoffset(parsed)
+
+
+def test_package_consumer_entrypoint_repairs_and_protects_secrets(
+    tmp_path: Path,
+) -> None:
+    from fractalpus.onboarding_cells import FirstRunRepairReport as PackageReport
+    from fractalpus.onboarding_cells import (
+        run_first_run_auto_repair as package_run_repair,
+    )
+
+    before = _populate_workspace(tmp_path)
+    report = package_run_repair(tmp_path)
+
+    assert isinstance(report, PackageReport)
+    assert report.ok is True
+    assert report.repairs_applied >= 2
+    config_path = tmp_path / ".ops" / "config.json"
+    assert not config_path.read_bytes().startswith(UTF8_BOM)
+    assert json.loads(config_path.read_text(encoding="utf-8")) == {"mode": "local"}
+    assert (tmp_path / ".env").read_bytes() == before[".env"]
+    assert (tmp_path / ".ops" / "credentials.json").read_bytes() == before[
+        ".ops/credentials.json"
+    ]
+    assert _skipped_contains(report.skipped_paths, ".env")
+    assert _skipped_contains(report.skipped_paths, "credentials.json")

@@ -38,6 +38,7 @@ _TS_FIELDS: tuple[str, ...] = (
     "healthy_utc",
 )
 _OBSERVED_TS_FIELDS: tuple[str, ...] = (
+    "utc",
     "updated_utc",
     "generated_utc",
     "generated_at_utc",

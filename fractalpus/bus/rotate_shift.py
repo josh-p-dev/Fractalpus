@@ -12,6 +12,10 @@ from fractalpus.bus.directory import (
     FORWARDING_ALIASES_FILENAME,
     register_forwarding_alias,
 )
+from fractalpus.consolidation.rotation_hydration_verifier import (
+    RotationHydrationError,
+    verify_rotation_hydration,
+)
 
 TERMINAL_CHILD_STATUSES = frozenset({"archived", "retired", "closed"})
 _PROTECTED_NEW_CARD_KEYS = frozenset({"conversation_id", "rotated_from"})
@@ -182,6 +186,7 @@ def rotate_shift(
     new_cid: str,
     *,
     handoff_capsule: dict[str, Any] | None = None,
+    prewarm_handoff: dict[str, Any] | None = None,
     handoff_dir: pathlib.Path | str | None = None,
     new_card_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -286,6 +291,16 @@ def rotate_shift(
 
         _atomic_write_json(handoff_json_path, snapshot)
         _atomic_write_text(handoff_md_path, handoff_md)
+        hydration_source = prewarm_handoff if prewarm_handoff is not None else capsule
+        hydration_receipt = verify_rotation_hydration(
+            hydration_source,
+            snapshot,
+            rotated_card=new_card,
+            old_cid=old_cid,
+            new_cid=new_cid,
+        )
+        if not hydration_receipt.passed:
+            raise RotationHydrationError(hydration_receipt)
         alias_result = register_forwarding_alias(shifts_path, old_cid, new_cid)
     except BaseException as exc:
         rollback_errors = _restore_backups(backups)
@@ -304,6 +319,7 @@ def rotate_shift(
         "rebound_children": snapshot["rebound_children"],
         "alias": alias_result,
         "snapshot": snapshot,
+        "hydration_receipt": hydration_receipt.to_dict(),
     }
 
 

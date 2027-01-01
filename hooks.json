@@ -4,7 +4,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "fractalpus-native hooks session-start",
+        "command": "fractalpus-native hooks session-start --fallback ./hooks/session_start.py",
         "timeout": 5
       }
     ]

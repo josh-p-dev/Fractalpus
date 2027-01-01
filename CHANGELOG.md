@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.42] - 2027-01-01
+
+Quick-Strike & Gen-2 micro-release shipping **19 merged commits** since `v5.21.41`, completing ALL 3 Quick-Strike epics (**`ZF #7760`**, **`ZG #7764`**, **`ZH #7768`** — 9/9 PRs), **`Epic ZE #7746`**, **`Epic YL #7606`**, **`ZK-1 #7777`**, **`ZK-2 #7778`**, **`ZD-1 #7742`**, and **`YK-1 #7607`**.
+
+### Fixed — Quick-Strike Epics (`ZF`, `ZG`, `ZH`)
+- **`ZF-1` Handoff Prewarm Kwarg Parity (`#7761`, `#7779`):** Aligned `handoff_prewarm.py` `conversation_id` kwarg when calling `synthesize_lossless_shift_handoff`.
+- **`ZF-2` SmartScripts Health & Attribution Parity (`#7762`, `#7801`):** Unified `health.json`/`active.json` fields, failure tails, and `skill_id` attribution across `blood-check`, `blood-test`, and `retire-and-prune`.
+- **`ZF-3` Lockfile Sync & Upgrade Single-Flight Mutex (`#7763`, `#7797`):** Synced legacy `version`/`plugin_version` keys in `.ops/fractalpus.lock.json` during upgrade and added a `local_self_upgrade` single-flight mutex.
+- **`ZG-1` Dead-Endpoint Circuit Breaker (`#7765`, `#7813`):** Added `WinError 10061` / `ECONNREFUSED` dead-endpoint circuit breaker in the `commsPush` router.
+- **`ZG-2` Fail-Closed Root Checkout Guard (`#7766`, `#7793`):** Made `hooks/guards/root_checkout_guard.py` fail closed on empty caller level and removed the dead L1 exemption.
+- **`ZG-3` Stack Profiler Worktree Exclusion (`#7767`, `#7785`):** Excluded orphan `.worktrees/` and `worktrees/` directories from the stack/repo profiler.
+- **`ZH-1` Strict Redaction Prose-Slash Fix (`#7769`, `#7790`):** Reduced `repo_slug` prose-slash false positives in `feedback verify --redaction strict`.
+- **`ZH-2` Feedback Collector Ledger & CLI/Skill Parity (`#7770`, `#7787`):** Fixed `tokens_saved_est` / rotated `.prev.jsonl` rollup plus `--swarm`/`--gearing` CLI and `SKILL.md` `--focus` parity.
+- **`ZH-3` Degraded-Organ UTC Timestamp Reader & Test Isolation (`#7771`, `#7789`):** Fixed degraded-organ UTC timestamp reader mismatch and guarded pytest cwd writes from polluting production `.ops/degraded_organs.jsonl`.
+
+### Added — World-State Fabric, Worktree Consolidation, Epistemic & S0 Modules
+- **World-State Fabric (`ZE-1 #7747`, `ZE-2 #7748`, `ZE-3 #7749`, `ZD-1 #7742`):** Added cross-seat `surface_identity_tracker.py` (`#7794`), `dirty_region_hash_cache.py` (`#7791`), DPI-aware `viewport_bounds_normalizer.py` (`#7788`), and stateful `TileCoherenceValidator` with bridge wiring (`#7786`).
+- **Worktree Hygiene (`ZK-1 #7777`, `ZK-2 #7778`):** Consolidated linked worktree root onto `.ops/worktrees/` (`#7811`) and added auto-pruning of merged local branches and stale release worktrees in `autopilot`/`doctor` (`#7812`).
+- **Epistemic, Merkle, Immune & S0 (`YL #7606`, `YK-1 #7607`):** Added calibrated abstention policy (`#7795`), deterministic Merkle chain integrity auditor (`#7798`), Reason+Expiry antibody freshness gate (`#7799`), and `cone_overlap_matrix` S0 module with parity tests (`#7802`).
+
 ## [5.21.41] - 2027-01-01
 
 Landmark release shipping **58 merged commits** since `v5.21.40`, covering ALL 8 Shift-41 epics (`YV`, `YW`, `YX`, `YY`, `YZ`, `ZA`, `ZB`, `ZC`) and ALL Shift-40 epics (`YN`-`YU`).

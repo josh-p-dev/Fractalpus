@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, Literal, TypeVar
 
 DEFAULT_HOSTED_JEV_MODEL = "jev-1.16.0"
@@ -183,6 +183,7 @@ class _CacheEntry:
     expires_at: float
     last_access: float
     estimated_bytes: int
+    rect: tuple[int, int, int, int] | None = None
 
 
 @dataclasses.dataclass
@@ -252,6 +253,9 @@ class PerceptualDedupBroker:
         self._estimated_latency_saved_ms = 0.0
         self._estimated_cost_saved_usd = 0.0
         self._coherence_broker: Any = None
+        self._occlusion_bus: Any = None
+        self._occlusion_subscription_id: str | None = None
+        self._occlusion_seat_id: str = "default"
 
     @property
     def jev_model(self) -> str:
@@ -261,6 +265,66 @@ class PerceptualDedupBroker:
     def coherence_broker(self) -> Any:
         """Return the attached multi-seat coherence broker, if any."""
         return self._coherence_broker
+
+    @property
+    def occlusion_bus(self) -> Any:
+        """Return the attached cross-seat occlusion invalidation bus, if any."""
+        return self._occlusion_bus
+
+    def attach_occlusion_bus(self, bus: Any, *, seat_id: str = "default") -> Any:
+        """Attach an :class:`OcclusionInvalidationBus` and subscribe this broker."""
+        from fractalpus.world_fabric.occlusion_invalidation_bus import (
+            InvalidationReceipt,
+            OcclusionEvent,
+        )
+
+        normalized_seat = _validate_non_empty_str("seat_id", seat_id)
+        if self._occlusion_bus is not None and self._occlusion_subscription_id is not None:
+            self._occlusion_bus.unsubscribe(self._occlusion_subscription_id)
+
+        def _handle_occlusion(event: OcclusionEvent) -> InvalidationReceipt:
+            whole_surface = not event.occluded_rects
+            if whole_surface:
+                invalidated_keys = self._invalidate_surface_keys(event.target_surface_id)
+            else:
+                invalidated_keys = self.invalidate_region(
+                    event.target_surface_id, event.occluded_rects
+                )
+            with self._lock:
+                kept_warm = len(self._cache)
+            return InvalidationReceipt(
+                event_id=event.event_id,
+                sequence=event.sequence,
+                subscriber_seat_id=normalized_seat,
+                surface_id=event.target_surface_id,
+                invalidated_tile_keys=tuple(invalidated_keys),
+                invalidated_count=len(invalidated_keys),
+                kept_warm_count=kept_warm,
+                whole_surface=whole_surface,
+                timestamp=float(self._clock()),
+            )
+
+        sub_id = bus.subscribe(normalized_seat, _handle_occlusion)
+        self._occlusion_bus = bus
+        self._occlusion_subscription_id = sub_id
+        self._occlusion_seat_id = normalized_seat
+        return bus
+
+    def create_occlusion_bus(self, *, seat_id: str = "default", **kwargs: Any) -> Any:
+        """Create, attach, and return an :class:`OcclusionInvalidationBus`."""
+        from fractalpus.world_fabric.occlusion_invalidation_bus import (
+            OcclusionInvalidationBus,
+        )
+
+        bus = OcclusionInvalidationBus(**kwargs)
+        return self.attach_occlusion_bus(bus, seat_id=seat_id)
+
+    def detach_occlusion_bus(self) -> None:
+        """Detach and unsubscribe from the current occlusion invalidation bus."""
+        if self._occlusion_bus is not None and self._occlusion_subscription_id is not None:
+            self._occlusion_bus.unsubscribe(self._occlusion_subscription_id)
+        self._occlusion_bus = None
+        self._occlusion_subscription_id = None
 
     def attach_coherence_broker(self, broker: Any) -> Any:
         """Attach an existing multi-seat coherence broker to this dedup broker."""
@@ -509,6 +573,7 @@ class PerceptualDedupBroker:
                     expires_at=completed_at + ttl_s,
                     last_access=completed_at,
                     estimated_bytes=est_bytes,
+                    rect=digest.rect,
                 )
                 prior = self._remove_entry_locked(slot_key)
                 del prior
@@ -552,8 +617,8 @@ class PerceptualDedupBroker:
                 return 1
             return 0
 
-    def invalidate_surface(self, surface_id: str) -> int:
-        """Invalidate all tiles for a surface and fence any in-flight leaders on it."""
+    def _invalidate_surface_keys(self, surface_id: str) -> list[str]:
+        """Invalidate all tiles for a surface and return their tile keys."""
         s_id = _validate_non_empty_str("surface_id", surface_id)
         with self._lock:
             next_surface_gen = self._surface_generations.get(s_id, 0) + 1
@@ -566,7 +631,51 @@ class PerceptualDedupBroker:
             for key in matching_keys:
                 self._remove_entry_locked(key)
             self._invalidated_entries += len(matching_keys)
-            return len(matching_keys)
+            return [key[1] for key in matching_keys]
+
+    def invalidate_surface(self, surface_id: str) -> int:
+        """Invalidate all tiles for a surface and fence any in-flight leaders on it."""
+        return len(self._invalidate_surface_keys(surface_id))
+
+    def invalidate_region(
+        self,
+        surface_id: str,
+        rects: Sequence[tuple[int, int, int, int]],
+    ) -> list[str]:
+        """Invalidate only cached tiles on ``surface_id`` intersecting ``rects``.
+
+        Tiles with ``rect=None`` are conservatively invalidated. Unaffected
+        tiles remain warm in cache. In-flight leaders for affected tiles are
+        fenced by bumping each tile's generation counter.
+        """
+        from fractalpus.world_fabric.occlusion_invalidation_bus import (
+            rects_intersect,
+            validate_rect,
+        )
+
+        s_id = _validate_non_empty_str("surface_id", surface_id)
+        validated_rects = tuple(validate_rect(r, name="rect") for r in rects)
+        if not validated_rects:
+            return self._invalidate_surface_keys(s_id)
+
+        invalidated_keys: list[str] = []
+        with self._lock:
+            matching_keys = [
+                key
+                for key, entry in self._cache.items()
+                if key[0] == s_id
+                and (
+                    entry.rect is None
+                    or any(rects_intersect(entry.rect, occ) for occ in validated_rects)
+                )
+            ]
+            for key in matching_keys:
+                next_gen = self._current_generation_locked(key[0], key[1]) + 1
+                self._tile_generations[key] = next_gen
+                self._remove_entry_locked(key)
+                self._invalidated_entries += 1
+                invalidated_keys.append(key[1])
+        return invalidated_keys
 
     def evict_expired(self, *, now: float | None = None) -> int:
         """Evict all entries whose TTL has elapsed at ``now``."""

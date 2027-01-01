@@ -251,10 +251,54 @@ class PerceptualDedupBroker:
         self._avoided_hosted_jev_calls = 0
         self._estimated_latency_saved_ms = 0.0
         self._estimated_cost_saved_usd = 0.0
+        self._coherence_broker: Any = None
 
     @property
     def jev_model(self) -> str:
         return self._jev_model
+
+    @property
+    def coherence_broker(self) -> Any:
+        """Return the attached multi-seat coherence broker, if any."""
+        return self._coherence_broker
+
+    def attach_coherence_broker(self, broker: Any) -> Any:
+        """Attach an existing multi-seat coherence broker to this dedup broker."""
+        self._coherence_broker = broker
+        return broker
+
+    def create_coherence_broker(self, **kwargs: Any) -> Any:
+        """Create, attach, and return a :class:`MultiSeatCoherenceBroker`."""
+        from fractalpus.world_fabric.multi_seat_coherence_broker import (
+            MultiSeatCoherenceBroker,
+        )
+
+        kwargs.setdefault("estimated_call_latency_ms", self._estimated_call_latency_ms)
+        kwargs.setdefault("estimated_call_cost_usd", self._estimated_call_cost_usd)
+        kwargs.setdefault("jev_model", self._jev_model)
+        kwargs.setdefault("clock", self._clock)
+        broker = MultiSeatCoherenceBroker(self, **kwargs)
+        self._coherence_broker = broker
+        return broker
+
+    def resolve_with_coherence(
+        self,
+        digest: FrameTileDigest,
+        compute: Callable[[], _T],
+        *,
+        expected_epoch: int | None = None,
+    ) -> Any:
+        """Resolve a digest through the attached coherence broker."""
+        if self._coherence_broker is None:
+            raise RuntimeError(
+                "No coherence broker attached; call attach_coherence_broker() "
+                "or create_coherence_broker() first."
+            )
+        return self._coherence_broker.resolve_and_fanout(
+            digest,
+            compute,
+            expected_epoch=expected_epoch,
+        )
 
     def _current_generation_locked(self, surface_id: str, tile_key: str) -> int:
         slot_key = (surface_id, tile_key)

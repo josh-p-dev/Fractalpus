@@ -193,3 +193,106 @@ pub fn test_hwnd_empty_args_returns_zero() -> u8 {
     }
     0u8
 }
+
+pub fn test_viewport_clip_single_monitor_full_and_clamped() -> u8 {
+    let mons: Vec<MonitorRect> = Vec.new()
+    mons.push(MonitorRect { left: 0i64, top: 0i64, right: 1920i64, bottom: 1080i64 })
+    let full = clip_window_multi_monitor(ViewportClipInput {
+        left: 100i64, top: 100i64, right: 1100i64, bottom: 600i64,
+        monitors: mons,
+    })
+    if (!full.ok || full.is_offscreen || full.is_spanning) { return 1u8 }
+    if (full.primary_monitor_index != 0i64) { return 2u8 }
+    if (full.window_area != 500000i64 || full.total_visible_area != 500000i64) { return 3u8 }
+    if (full.visible_coverage_bps != 10000i64) { return 4u8 }
+    if (full.flags[0] != "OK") { return 5u8 }
+
+    let mons2: Vec<MonitorRect> = Vec.new()
+    mons2.push(MonitorRect { left: 0i64, top: 0i64, right: 1920i64, bottom: 1080i64 })
+    let clamped = clip_window_multi_monitor(ViewportClipInput {
+        left: 1520i64, top: 100i64, right: 2320i64, bottom: 600i64,
+        monitors: mons2,
+    })
+    if (!clamped.ok || clamped.is_offscreen || clamped.is_spanning) { return 6u8 }
+    if (clamped.primary_monitor_index != 0i64) { return 7u8 }
+    if (clamped.window_area != 400000i64 || clamped.total_visible_area != 200000i64) { return 8u8 }
+    if (clamped.visible_coverage_bps != 5000i64) { return 9u8 }
+    if (clamped.slices[0].visible_left != 1520i64 || clamped.slices[0].visible_right != 1920i64) { return 10u8 }
+    if (clamped.flags[0] != "CLAMPED") { return 11u8 }
+    0u8
+}
+
+pub fn test_viewport_clip_multi_monitor_spanning() -> u8 {
+    let mons: Vec<MonitorRect> = Vec.new()
+    mons.push(MonitorRect { left: 0i64, top: 0i64, right: 1920i64, bottom: 1080i64 })
+    mons.push(MonitorRect { left: 1920i64, top: 0i64, right: 3840i64, bottom: 1080i64 })
+    let res = clip_window_multi_monitor(ViewportClipInput {
+        left: 1620i64, top: 100i64, right: 2620i64, bottom: 600i64,
+        monitors: mons,
+    })
+    if (!res.ok || res.is_offscreen || !res.is_spanning) { return 1u8 }
+    if (res.primary_monitor_index != 1i64) { return 2u8 }
+    if (res.window_area != 500000i64 || res.total_visible_area != 500000i64) { return 3u8 }
+    if (res.visible_coverage_bps != 10000i64) { return 4u8 }
+    if (res.slices[0].visible_area != 150000i64) { return 5u8 }
+    if (res.slices[1].visible_area != 350000i64) { return 6u8 }
+    if (res.flags[0] != "SPANNING") { return 7u8 }
+    0u8
+}
+
+pub fn test_viewport_clip_negative_origin_secondary_monitor() -> u8 {
+    let mons: Vec<MonitorRect> = Vec.new()
+    mons.push(MonitorRect { left: -1920i64, top: 0i64, right: 0i64, bottom: 1080i64 })
+    mons.push(MonitorRect { left: 0i64, top: 0i64, right: 1920i64, bottom: 1080i64 })
+    let res = clip_window_multi_monitor(ViewportClipInput {
+        left: -1200i64, top: 100i64, right: -200i64, bottom: 600i64,
+        monitors: mons,
+    })
+    if (!res.ok || res.is_offscreen || res.is_spanning) { return 1u8 }
+    if (res.primary_monitor_index != 0i64) { return 2u8 }
+    if (res.total_visible_area != 500000i64 || res.visible_coverage_bps != 10000i64) { return 3u8 }
+    if (!res.slices[0].is_visible || res.slices[1].is_visible) { return 4u8 }
+    0u8
+}
+
+pub fn test_viewport_clip_offscreen_minimized_inverted_degenerate_empty() -> u8 {
+    let mons: Vec<MonitorRect> = Vec.new()
+    mons.push(MonitorRect { left: 0i64, top: 0i64, right: 1920i64, bottom: 1080i64 })
+    let off = clip_window_multi_monitor(ViewportClipInput {
+        left: 2500i64, top: 0i64, right: 3000i64, bottom: 400i64,
+        monitors: mons,
+    })
+    if (!off.is_offscreen || off.primary_monitor_index != -1i64 || off.visible_coverage_bps != 0i64) { return 1u8 }
+
+    let mons2: Vec<MonitorRect> = Vec.new()
+    mons2.push(MonitorRect { left: 0i64, top: 0i64, right: 1920i64, bottom: 1080i64 })
+    let min_res = clip_window_multi_monitor(ViewportClipInput {
+        left: -32000i64, top: -32000i64, right: -31840i64, bottom: -31972i64,
+        monitors: mons2,
+    })
+    if (!min_res.is_minimized || !min_res.is_offscreen || min_res.primary_monitor_index != -1i64) { return 2u8 }
+
+    let mons3: Vec<MonitorRect> = Vec.new()
+    mons3.push(MonitorRect { left: 0i64, top: 0i64, right: 1920i64, bottom: 1080i64 })
+    let inv = clip_window_multi_monitor(ViewportClipInput {
+        left: 500i64, top: 400i64, right: 200i64, bottom: 300i64,
+        monitors: mons3,
+    })
+    if (!inv.is_inverted || !inv.is_degenerate || !inv.is_offscreen || inv.window_area != 0i64) { return 3u8 }
+
+    let empty_mons: Vec<MonitorRect> = Vec.new()
+    let empty_res = clip_window_multi_monitor(ViewportClipInput {
+        left: 100i64, top: 100i64, right: 500i64, bottom: 400i64,
+        monitors: empty_mons,
+    })
+    if (!empty_res.is_offscreen || empty_res.primary_monitor_index != -1i64 || empty_res.total_visible_area != 0i64) { return 4u8 }
+    0u8
+}
+
+pub fn test_viewport_clip_cli_wiring() -> u8 {
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(["clip"])
+        if (code != 1u8) { return 1u8 }
+    }
+    0u8
+}

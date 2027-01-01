@@ -9,8 +9,6 @@ monkeypatching on ``scripts.fractalpus_cli`` continues to work seamlessly.
 from __future__ import annotations
 
 import argparse
-import datetime as _dt
-import importlib.util
 import json
 import os
 import shutil
@@ -22,6 +20,40 @@ from typing import Any
 
 from fractalpus.commands import CommandSpec, register_command
 from fractalpus.commands._shared import get_cli_module
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    format_hands_human as _format_hands_human,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    gh_binary_names as _gh_binary_names,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    gh_build_outcome_record as _gh_build_outcome_record,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    gh_get_caller_tier as _gh_get_caller_tier,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    gh_hwnd_is_allowlisted as _gh_hwnd_is_allowlisted,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import gh_median as _gh_median
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    gh_parse_daemon_addr as _gh_parse_daemon_addr,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    gh_parse_hwnd_int as _gh_parse_hwnd_int,  # noqa: F401
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    gh_parse_json_stdout as _gh_parse_json_stdout,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    gh_resolve_path as _gh_resolve_path,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    gh_utc_now_iso as _gh_utc_now_iso,
+)
+from fractalpus.strangler_cells.hands_and_capsule_helpers import (
+    positive_int as _positive_int,
+)
 
 # ---------------------------------------------------------------------------
 # Ghost Hands constants
@@ -75,44 +107,6 @@ def _gh_is_kill_switch_engaged(ks_path: Path) -> bool:
     return False
 
 
-def _gh_parse_hwnd_int(raw: str) -> int | None:
-    s = raw.strip().lower()
-    try:
-        if s.startswith("0x"):
-            return int(s, 16)
-        return int(s, 10)
-    except ValueError:
-        return None
-
-
-def _gh_hwnd_is_allowlisted(raw_hwnd: str, allowlist: list[str]) -> bool:
-    norm = raw_hwnd.strip().lower()
-    if not norm:
-        return False
-    if norm == "owned-demo":
-        return True
-    norm_int = _gh_parse_hwnd_int(norm)
-    for entry in allowlist:
-        cand = str(entry).strip().lower()
-        if not cand:
-            continue
-        if cand == norm:
-            return True
-        if norm_int is not None:
-            cand_int = _gh_parse_hwnd_int(cand)
-            if cand_int is not None and cand_int == norm_int:
-                return True
-    return False
-
-
-def _gh_get_caller_tier() -> str | None:
-    for env_key in ("FRACTALPUS_LEVEL", "PCP_LEVEL"):
-        val = os.environ.get(env_key, "").strip().upper()
-        if val:
-            return val
-    return None
-
-
 def _gh_check_authorization(
     args: argparse.Namespace,
     ctx: dict[str, Any],
@@ -149,17 +143,6 @@ def _gh_check_authorization(
             return "target_not_allowlisted"
 
     return None
-
-
-def _gh_utc_now_iso() -> str:
-    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
-
-def _gh_resolve_path(raw: str, repo_root: Path) -> Path:
-    p = Path(raw).expanduser()
-    if p.is_absolute():
-        return p
-    return repo_root / p
 
 
 def _gh_load_context(args: argparse.Namespace) -> dict[str, Any]:
@@ -239,12 +222,6 @@ def _gh_load_context(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def _gh_binary_names() -> tuple[str, ...]:
-    if sys.platform == "win32" or os.name == "nt":
-        return ("ghost-hands-cli.exe", "ghost-hands-cli")
-    return ("ghost-hands-cli", "ghost-hands-cli.exe")
-
-
 def _gh_resolve_binary(repo_root: Path) -> Path | None:
     """Discover ``ghost-hands-cli(.exe)`` in cross-OS priority order."""
     for env_key in ("FRACTALPUS_GHOST_HANDS_CLI_BIN", "FRACTALPUS_GHOST_HANDS_BIN"):
@@ -276,26 +253,6 @@ def _gh_resolve_binary(repo_root: Path) -> Path | None:
     return None
 
 
-def _gh_parse_daemon_addr(raw: str) -> tuple[str, int] | None:
-    """Parse ``host:port`` (including ``[ipv6]:port``) into ``(host, port)`` or ``None``."""
-    text = str(raw or "").strip()
-    if not text or ":" not in text:
-        return None
-    host_raw, port_raw = text.rsplit(":", 1)
-    host = host_raw.strip()
-    if host.startswith("[") and host.endswith("]"):
-        host = host[1:-1].strip()
-    if not host or any(ch.isspace() for ch in host):
-        return None
-    try:
-        port = int(port_raw.strip())
-    except ValueError:
-        return None
-    if port < 1 or port > 65535:
-        return None
-    return (host, port)
-
-
 def _gh_probe_daemon(host: str, port: int, *, timeout: float = 0.5) -> dict[str, Any]:
     """Probe ``gh_daemon`` via persistent loopback client (retired in 8-module core reset)."""
     raise RuntimeError("legacy daemon_client retired in ghost_hands 8-module core reset")
@@ -306,81 +263,6 @@ def _gh_append_outcome(outcomes_path: Path, record: dict[str, Any]) -> None:
     line = json.dumps(record, ensure_ascii=False) + "\n"
     with outcomes_path.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(line)
-
-
-def _gh_build_outcome_record(
-    command: str,
-    payload: dict[str, Any],
-    *,
-    exit_code: int | None = None,
-) -> dict[str, Any]:
-    raw_latency = payload.get("action_latency_ms", 0.0)
-    if isinstance(raw_latency, bool) or not isinstance(raw_latency, (int, float)):
-        latency = 0.0
-    else:
-        latency = float(raw_latency)
-
-    record: dict[str, Any] = {
-        "timestamp_utc": str(payload.get("timestamp_utc") or _gh_utc_now_iso()),
-        "command": str(payload.get("command") or command),
-        "backend": str(payload.get("backend") or "unknown"),
-        "task_success": bool(payload.get("task_success") is True),
-        "action_latency_ms": latency,
-        "dirty_rect_hit": bool(payload.get("dirty_rect_hit") is True),
-        "preempted": bool(payload.get("preempted") is True),
-        "abstained": bool(payload.get("abstained") is True),
-    }
-    for key in (
-        "mode",
-        "reason",
-        "wndproc_clicks",
-        "wndproc_keys",
-        "dirty_tiles_count",
-        "ok",
-        "exit_code",
-        "gh_daemon_keepalive",
-        "gh_daemon_fallback",
-        "gh_daemon_error",
-    ):
-        if key in payload:
-            record[key] = payload[key]
-    if exit_code is not None and "exit_code" not in record:
-        record["exit_code"] = exit_code
-    return record
-
-
-def _gh_parse_json_stdout(stdout_text: str) -> dict[str, Any] | None:
-    stripped = stdout_text.strip()
-    if not stripped:
-        return None
-    try:
-        parsed = json.loads(stripped)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    for line in reversed(stripped.splitlines()):
-        cand = line.strip()
-        if not cand.startswith("{"):
-            continue
-        try:
-            parsed = json.loads(cand)
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            continue
-    return None
-
-
-def _gh_median(values: list[float]) -> float | None:
-    if not values:
-        return None
-    ordered = sorted(values)
-    n = len(ordered)
-    mid = n // 2
-    if n % 2 == 1:
-        return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) / 2.0
 
 
 def cmd_ghost_hands_kill_switch(args: argparse.Namespace) -> int:
@@ -1583,16 +1465,6 @@ def _sanitize_hands_payload(payload: dict[str, Any], ab: Any) -> dict[str, Any]:
     return out
 
 
-def _positive_int(raw: str) -> int:
-    try:
-        value = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise argparse.ArgumentTypeError(f"must be a positive integer, got {raw!r}") from exc
-    if value <= 0:
-        raise argparse.ArgumentTypeError(f"must be a positive integer (>= 1), got {value}")
-    return value
-
-
 def _hands_exit_code(subcmd: str, payload: dict[str, Any]) -> int:
     if subcmd in ("status", "policy", "attach"):
         return 0
@@ -1612,248 +1484,6 @@ def _hands_exit_code(subcmd: str, payload: dict[str, Any]) -> int:
     if _hands_is_policy_paused_or_blocked(payload):
         return 2
     return 1
-
-
-def _format_hands_human(subcmd: str, payload: dict[str, Any]) -> str:
-    lines: list[str] = []
-
-    if subcmd == "status":
-        hint = payload.get("readiness_hint") or payload.get("hint") or payload.get("summary")
-        is_ready = payload.get("ready")
-        if is_ready is None:
-            is_ready = payload.get("ok")
-        lines.append(f"Ghost Hands Status: {hint if hint is not None else ('ready' if is_ready else 'check readiness')}")
-
-        desktop = payload.get("desktop")
-        if not isinstance(desktop, dict):
-            desktop = payload.get("universal_desktop")
-        if not isinstance(desktop, dict):
-            desktop = {}
-        raw_tiers = desktop.get("tiers") if desktop.get("tiers") is not None else payload.get("tiers")
-
-        gh_cli_avail = desktop.get("ghost_hands_cli_available")
-        if gh_cli_avail is None:
-            gh_cli_avail = desktop.get("gh_cli_available")
-        if gh_cli_avail is None:
-            gh_cli_avail = desktop.get("native_cli_available")
-        gh_cli_path = desktop.get("ghost_hands_cli_path") or desktop.get("gh_cli_path") or desktop.get("native_cli_path")
-        if gh_cli_avail is not None:
-            gh_cli_str = f"{bool(gh_cli_avail)} ({gh_cli_path})" if gh_cli_path else str(bool(gh_cli_avail))
-        else:
-            gh_cli_str = str(
-                desktop.get(
-                    "ghost_hands_cli",
-                    desktop.get("gh_cli", payload.get("ghost_hands_cli", payload.get("gh_cli", "unknown"))),
-                )
-            )
-
-        ghd_avail = desktop.get("ghost_handsd_available")
-        if ghd_avail is None:
-            ghd_avail = desktop.get("gh_daemon_available")
-        if ghd_avail is None:
-            ghd_avail = desktop.get("daemon_available")
-        ghd_path = desktop.get("ghost_handsd_path") or desktop.get("gh_daemon_path") or desktop.get("daemon_path")
-        if ghd_avail is not None:
-            ghd_str = f"{bool(ghd_avail)} ({ghd_path})" if ghd_path else str(bool(ghd_avail))
-        else:
-            ghd_str = str(
-                desktop.get(
-                    "ghost_handsd",
-                    desktop.get("gh_daemon", payload.get("ghost_handsd", payload.get("gh_daemon", "unknown"))),
-                )
-            )
-
-        native_backend = desktop.get("native_backend_available")
-        if native_backend is None:
-            native_backend = desktop.get("native_backend")
-        if native_backend is None:
-            native_backend = desktop.get("backend_available", payload.get("native_backend", "unknown"))
-
-        lines.append("Universal Desktop Matrix:")
-        lines.append(f"  platform           : {desktop.get('platform') or payload.get('platform') or sys.platform}")
-        lines.append(f"  ghost-hands-cli    : {gh_cli_str}")
-        lines.append(f"  ghost-handsd       : {ghd_str}")
-        lines.append(f"  native_backend     : {native_backend}")
-        for tier_name, tier_label in (
-            ("isolated_hdesk", "Isolated HDESK"),
-            ("watchable_os_desktop", "Watchable Virtual Desktops 2..N"),
-            ("foreground_copilot", "Foreground Co-Pilot"),
-        ):
-            lookup_names = (tier_name, "watchable_vd") if tier_name == "watchable_os_desktop" else (tier_name,)
-            if isinstance(raw_tiers, dict):
-                tier_val = next((raw_tiers[n] for n in lookup_names if n in raw_tiers), desktop.get(tier_name, "unknown"))
-            elif isinstance(raw_tiers, (list, tuple, set)):
-                tier_val = "available" if any(n in raw_tiers for n in lookup_names) else "unavailable"
-            else:
-                tier_val = next((desktop[n] for n in lookup_names if n in desktop), "unknown")
-            lines.append(f"  tier {tier_label:31s}: {tier_val}")
-
-        browser = payload.get("browser") if isinstance(payload.get("browser"), dict) else {}
-        binary = browser.get("binary_path") or browser.get("binary_name") or "none"
-        cdp_live = bool(browser.get("cdp_live", payload.get("cdp_live", False)))
-        cdp_endpoint = (
-            browser.get("cdp_endpoint")
-            or browser.get("endpoint")
-            or (
-                f"{browser.get('cdp_host') or browser.get('host')}:{browser.get('cdp_port') or browser.get('port')}"
-                if (browser.get("cdp_host") or browser.get('host')) and (browser.get("cdp_port") or browser.get('port'))
-                else "none"
-            )
-        )
-        lines.append("Dual-Mode Real Browser:")
-        lines.append(f"  binary             : {binary}")
-        lines.append(f"  cdp_endpoint       : {cdp_endpoint} (live={cdp_live})")
-        if browser.get("persistent_profile_dir"):
-            lines.append(f"  profile_dir        : {browser['persistent_profile_dir']}")
-        if browser.get("attach_launch_hint"):
-            lines.append(f"  attach_launch_hint : {browser['attach_launch_hint']}")
-
-        modules = payload.get("modules") if isinstance(payload.get("modules"), dict) else {}
-        lines.append("Ghost Hands Modules:")
-        if modules:
-            for mod_name, mod_state in modules.items():
-                lines.append(f"  {mod_name:20s}: {mod_state}")
-        else:
-            lines.append("  (none reported)")
-
-        authority = payload.get("authority") if isinstance(payload.get("authority"), dict) else {}
-        lines.append("Kill-Switch & Tier A/B Policy:")
-        if authority:
-            for k, v in authority.items():
-                val_str = str(v).replace("ghost_hands_kill_switch", "ghost_hands_kill_switch").replace("gh_outcomes", "ghost_hands_outcomes")
-                lines.append(f"  {k:20s}: {val_str}")
-        else:
-            lines.append(f"  kill_switch_engaged : {bool(payload.get('kill_switch_engaged', False))}")
-
-        probe_ms = payload.get("probe_ms")
-        from_cache = payload.get("from_cache")
-        timing_parts: list[str] = []
-        if probe_ms is not None:
-            timing_parts.append(f"probe_ms={probe_ms}")
-        if from_cache is not None:
-            timing_parts.append(f"from_cache={bool(from_cache)}")
-        if timing_parts:
-            lines.append("Timing: " + " ".join(timing_parts))
-        return "\n".join(lines)
-
-    if subcmd == "attach":
-        cdp_live = bool(payload.get("cdp_live"))
-        if cdp_live:
-            endpoint = (
-                payload.get("cdp_endpoint")
-                or payload.get("endpoint")
-                or (
-                    f"{payload.get('host')}:{payload.get('port')}"
-                    if payload.get("host") and payload.get("port")
-                    else "unknown"
-                )
-            )
-            lines.append(f"Live CDP endpoint discovered: {endpoint}")
-            if payload.get("browser_version"):
-                lines.append(f"  browser_version : {payload['browser_version']}")
-            if payload.get("ws_debugger_url"):
-                lines.append(f"  ws_debugger_url : {payload['ws_debugger_url']}")
-        else:
-            shortcut = payload.get("launch_shortcut") or payload.get("attach_launch_hint") or ""
-            lines.append("No live Chrome/Edge CDP endpoint detected.")
-            if shortcut:
-                lines.append(f"Launch: {shortcut}")
-            endpoint = payload.get("cdp_endpoint") or payload.get("endpoint")
-            if endpoint:
-                lines.append(f"  cdp_endpoint : {endpoint}")
-            host = payload.get("host")
-            port = payload.get("port")
-            if host or port:
-                lines.append(f"  target   : {host or '127.0.0.1'}:{port or 9222}")
-            if payload.get("guidance"):
-                lines.append(f"  guidance : {payload['guidance']}")
-        return "\n".join(lines)
-
-    if subcmd == "gauntlet":
-        lines.append(
-            f"gauntlet: ok={bool(payload.get('ok'))} "
-            f"output_dir={payload.get('output_dir', '')}"
-        )
-        return "\n".join(lines)
-
-    if subcmd == "chaos-probes":
-        probes = payload.get("probes") if isinstance(payload.get("probes"), dict) else {}
-        lines.append(f"chaos-probes: ok={bool(payload.get('ok'))} count={len(probes)}")
-        for name, result in probes.items():
-            p_ok = result.get("ok") if isinstance(result, dict) else bool(result)
-            lines.append(f"  {name}: ok={p_ok}")
-        return "\n".join(lines)
-
-    if subcmd == "facade":
-        lines.append(
-            f"facade: ok={bool(payload.get('ok'))} "
-            f"cli={payload.get('ghost_hands_cli_path', '')} "
-            f"cdp_live={payload.get('cdp_live', 'unknown')}"
-        )
-        return "\n".join(lines)
-
-    if subcmd == "policy":
-        lines.append(f"Policy tier={payload.get('tier', 'unknown')} allowed={payload.get('allowed', 'unknown')}")
-        lines.append(f"  requires_human_handoff : {bool(payload.get('requires_human_handoff', False))}")
-        lines.append(f"  rule_id                : {payload.get('rule_id', '')}")
-        lines.append(f"  reason                 : {payload.get('reason', '')}")
-        if payload.get("handoff_hint"):
-            lines.append(f"  handoff_hint           : {payload['handoff_hint']}")
-        return "\n".join(lines)
-
-    header_parts = [f"hands {subcmd}: ok={bool(payload.get('ok'))}"]
-    for key in ("surface", "tier", "desktop_tier", "app", "goal", "mode", "backend"):
-        val = (payload.get("resolved_surface") or payload.get("surface")) if key == "surface" else payload.get(key)
-        if val not in (None, ""):
-            header_parts.append(f"{key}={val}")
-    lines.append(" ".join(header_parts))
-
-    policy = payload.get("policy") if isinstance(payload.get("policy"), dict) else None
-    if policy is not None:
-        p_tier = policy.get("tier", "unknown")
-        p_allowed = policy.get("allowed", "unknown")
-        p_handoff = bool(policy.get("requires_human_handoff", False))
-        lines.append(f"  policy  : tier={p_tier} allowed={p_allowed} requires_human_handoff={p_handoff}")
-    if payload.get("kill_switch_engaged"):
-        lines.append("  kill_switch_engaged: True")
-    paused_count = payload.get("paused_tier_b_count")
-    if paused_count:
-        lines.append(f"  paused_tier_b_count: {paused_count}")
-    elif payload.get("paused_tier_b"):
-        lines.append(f"  paused_tier_b      : {payload['paused_tier_b']}")
-    handoffs = payload.get("handoffs")
-    if isinstance(handoffs, list) and handoffs:
-        lines.append(f"  handoffs ({len(handoffs)}):")
-        for item in handoffs:
-            lines.append(f"    - {item}")
-    elif handoffs:
-        lines.append(f"  handoffs: {handoffs}")
-
-    if subcmd == "windows":
-        windows = payload.get("windows")
-        if isinstance(windows, list):
-            lines.append(f"  windows ({len(windows)}):")
-            for win in windows:
-                if isinstance(win, dict):
-                    hwnd = win.get("hwnd", "")
-                    title = win.get("title") or win.get("name") or ""
-                    proc = win.get("app") or win.get("process") or win.get("class_name") or ""
-                    parts = [p for p in (str(hwnd) if hwnd != "" else "", str(proc), str(title)) if p]
-                    lines.append("    - " + " | ".join(parts))
-                else:
-                    lines.append(f"    - {win}")
-
-    if subcmd == "capture":
-        if payload.get("captured") is not None:
-            lines.append(f"  captured : {payload['captured']}")
-        if payload.get("out_path"):
-            lines.append(f"  out_path : {payload['out_path']}")
-
-    if payload.get("guidance"):
-        lines.append(f"  guidance : {payload['guidance']}")
-    if payload.get("error"):
-        lines.append(f"  error    : {payload['error']}")
-    return "\n".join(lines)
 
 
 def cmd_hands(args: argparse.Namespace) -> int:

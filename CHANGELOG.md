@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.71] - 2027-01-01
+
+**P0 Cross-OS Windows `hooks.json`, Shift-Staleness Watchdog, Pure-Blood `dag_topo_s0` & Wave-18/19/20 Release** (**28/28 consecutive published green micro-releases!**) shipping **19 merged commits** since `v5.21.70`, completing **P0 Founder Emergency `Epic GB #9078` (3/3)**, **Pure-Blood `dag_topo_s0` (`FT-1 #9063`)**, **`FW #9037` (3/3)**, **`FY #9052` (3/3)**, **`FZ #9065` (3/3)**, **`GD #9088` (3/3)**, **`GA-1/2`**, and **`FX-2 #9130`**!
+
+### Fixed — P0 Cross-OS Hooks, Native PATH Parity & Shift-Staleness Watchdog (`GB #9078` 3/3)
+- **`GB-1` Cross-OS `hooks.json` & Permanent CI Gate (`#9075`, `#9129`):** Replaced POSIX-only hook commands with cross-OS `cmd.exe` + `sh` compatible commands and locked in a permanent CI gate.
+- **`GB-2` Live OS-Shell `hooks.json` Census Probe & Native PATH Parity Sync (`#9076`, `#9134`):** Added live OS-shell hook execution probing to `fractalpus census` and automatic native binary PATH parity syncing (incl. `miniconda3`).
+- **`GB-3` Rich S0 Lossless Handoff Fallback & Shift-Staleness Watchdog (`#9077`, `#9116`):** Added rich S0 lossless handoff fallback and L0 shift-staleness watchdog alerting in Autopilot.
+
+### Added & Refactored — Pure-Blood `dag_topo_s0` (`FT-1`), Evolution/Memory (`FW`), Crucibles/Security (`FY`, `FZ`, `GD`), Vitals (`GA`) & Scale (`FX-2`)
+- **`FT-1` Pure-Blood `dag_topo_s0` (`#9023`, `#9063`):** Native Blood wave DAG cycle & glob-overlap verifier crate wired into `fractalpus-native` CLI.
+- **`FW` Living-Issue Sync, Role Evolution Telemetry & Strangler-Fig (`#9039` `#9056`, `#9041` `#9058`, `#9043` `#9073`):** Living-issue sync verifier, cross-shift role evolution telemetry verifier, and pure-helper extraction from `dual_blade_scope_scorer` & `wave_compiler` (**Epic `FW #9037` 3/3**).
+- **`FY` Strangler-Fig, Multi-Repo Upgrade Crucible & Honesty Ladder Auditor (`#9053` `#9074`, `#9054` `#9080`, `#9055` `#9079`):** `rsi/lineage.py` & `cognitive_profiler.py` helper extraction, multi-repo upgrade convergence & rollback crucible, and live Honesty Ladder SHA-384 receipt auditor (**Epic `FY #9052` 3/3**).
+- **`FZ` SQLite-WAL Crucible, Focus/Human-Yield Gate & Asset Verifier (`#9067` `#9113`, `#9069` `#9115`, `#9071` `#9120`):** SQLite-WAL contention stress crucible, 3-OS window-focus & human-yield safety gate crucible, and cross-repo release asset SHA-384 + CycloneDX SBOM + Cosign bundle verifier (**Epic `FZ #9065` 3/3**).
+- **`GD` PQC Rotation Window, Quorum Failover & Slot-Store GC (`#9091` `#9119`, `#9094` `#9121`, `#9096` `#9124`):** PQC CNSA 2.0 key-rotation grace-window & revocation verifier, quorum lease failover & split-brain recovery verifier, and SHA-384 slot-store integrity verifier & safe multi-slot GC (**Epic `GD #9088` 3/3**).
+- **`GA-1`, `GA-2` & `FX-2` (`#9128`, `#9127`, `#9130`):** Live selective role-context economy crucible, live zero-dead-switch CLI reachability auditor, and multi-worktree disk-floor adaptive GC.
+
 ## [5.21.70] - 2027-01-01
 
 **Wheel Parity Crucible, Canon Law 1 Latency Crucible, PQC Zero-Tolerance Verifier & Wave-16/17/18 Release** (**27/27 consecutive published green micro-releases!**) shipping **17 merged commits** since `v5.21.69`, completing **7 full Epics**: **`FO #8981` (3/3)**, **`FP #8993` (3/3)**, **`FQ #9000` (3/3)**, **`FR #9008` (3/3)**, **`FS #9007` (3/3)**, **`FU #9026` (3/3)**, and **`FV #9036` (3/3)**, plus **`FT-3 #9047`**!

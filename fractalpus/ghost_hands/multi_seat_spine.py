@@ -47,6 +47,9 @@ from fractalpus.ghost_hands.hardware_choreographer import (
     assert_stage_b_not_activated,
     check_hardware_input_purity,
 )
+from fractalpus.ghost_hands.spine_latency_collector import (
+    SpineLatencyCollector,
+)
 from fractalpus.world_fabric.dirty_tile_index import FrameDiffResult
 from fractalpus.world_fabric.shared_grounding_cache import (
     GroundingLookupResult,
@@ -208,6 +211,7 @@ class MultiSeatSpine:
         *,
         profile_pool: ChromeProfilePool | None = None,
         grounding_cache: SharedGroundingCache | None = None,
+        latency_collector: SpineLatencyCollector | None = None,
         stage: str = "stage_a",
         auto_launch_stage_b: bool = False,
         clock: Callable[[], float] = time.time,
@@ -215,6 +219,9 @@ class MultiSeatSpine:
         assert_stage_b_not_activated(stage=stage, auto_launch_stage_b=auto_launch_stage_b)
         self.profile_pool = profile_pool if profile_pool is not None else ChromeProfilePool(clock=clock)
         self.grounding_cache = grounding_cache if grounding_cache is not None else SharedGroundingCache()
+        self.latency_collector = (
+            latency_collector if latency_collector is not None else SpineLatencyCollector(clock=clock)
+        )
         self._clock = clock
 
     def pause_seat_tier_b(
@@ -292,12 +299,15 @@ class MultiSeatSpine:
         )
 
     def snapshot(self, *, verification_level: str = "unit_verified") -> dict[str, Any]:
-        """Return an honest combined snapshot of grounding cache and profile pool state."""
+        """Return an honest combined snapshot of grounding cache, profile pool, and telemetry state."""
         return {
             "stage_b_issue": STAGE_B_ISSUE,
             "stage_b_paused": STAGE_B_PAUSED,
             "grounding": self.grounding_cache.snapshot(verification_level=verification_level).to_dict(),
             "pool": self.profile_pool.snapshot(),
+            "latency_telemetry": self.latency_collector.snapshot(
+                verification_level=verification_level
+            ).to_dict(),
         }
 
     def run_seat(
@@ -446,6 +456,20 @@ class MultiSeatSpine:
             if not report.ok:
                 needs_reap = True
 
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            self.latency_collector.record_heartbeat(
+                spec.seat_id,
+                status="healthy" if report.ok else "degraded",
+                details={"agent_id": spec.agent_id, "surface_id": spec.surface_id},
+            )
+            self.latency_collector.record_latency(
+                spec.seat_id,
+                action_kind="run_seat",
+                latency_ms=elapsed_ms,
+                ok=report.ok,
+                status=report.status.value,
+            )
+
             return SeatExecutionReceipt(
                 seat_id=spec.seat_id,
                 agent_id=spec.agent_id,
@@ -460,7 +484,7 @@ class MultiSeatSpine:
                 choreography_report=report,
                 perceptual_deltas=deltas,
                 lease_released=True,
-                elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                elapsed_ms=elapsed_ms,
             )
         except Exception as exc:  # noqa: BLE001 — surface structured receipt and still release lease
             needs_reap = True

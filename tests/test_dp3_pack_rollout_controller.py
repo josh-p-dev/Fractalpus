@@ -190,3 +190,29 @@ def test_idempotent_evaluations_and_terminal_transitions(tmp_path: Path) -> None
     assert lockfile.read_bytes() == lock_bytes_after_rb
     assert lockfile.stat().st_mtime_ns == lock_mtime_after_rb
     assert receipt_path.read_bytes() == receipt_bytes_after_rb
+
+
+def test_canary_entrypoint_evaluates_pack_rollout_and_cli_help(tmp_path: Path) -> None:
+    from fractalpus.smartscripts import __main__ as smartscripts_main
+
+    lockfile = _write_lockfile(
+        tmp_path / "depot.lock.json",
+        {"alpha-pack": {"sha256": PREVIOUS_SHA256}},
+    )
+    state_dir = tmp_path / "rollouts"
+    controller = PackRolloutController(lockfile_path=lockfile, state_dir=state_dir)
+    controller.stage_rollout("alpha-pack", candidate_sha256=CANDIDATE_SHA256, min_samples=5)
+
+    canary = smartscripts_canary.SmartScriptCanary(repo_root=tmp_path)
+    record = canary.evaluate_pack_rollout(
+        lockfile,
+        "alpha-pack",
+        [True, True, True, True, True],
+        state_dir=state_dir,
+    )
+    assert record.state == STATE_PROMOTED
+    assert _read_lockfile(lockfile)["packs"]["alpha-pack"]["sha256"] == CANDIDATE_SHA256
+
+    assert hasattr(smartscripts_main, "main")
+    assert smartscripts_main.main(["--help"]) == 0
+

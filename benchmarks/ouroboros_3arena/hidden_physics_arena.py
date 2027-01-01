@@ -10,15 +10,15 @@ Pure Python 3.10+ standard library + internal ``fractalpus`` imports
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from fractions import Fraction
 import hashlib
 import json
 import math
-from pathlib import Path
 import random
 import shutil
 import time
+from collections.abc import Callable, Mapping, Sequence
+from fractions import Fraction
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -53,7 +53,10 @@ __all__ = [
     "ARM_IDS",
     "DEFAULT_KEY_ID",
     "WAVE2_COMPLEXITY_MULTIPLIER",
+    "HiddenPhysicsHoldoutSession",
     "build_hidden_physics_capsule",
+    "create_isolated_holdout_workspace",
+    "derive_holdout_seed",
     "run_arena",
     "run_two_wave_experiment",
 ]
@@ -64,7 +67,7 @@ __all__ = [
 
 
 def _task_rng(seed: int, tag: str) -> random.Random:
-    digest = hashlib.sha256(f"{ARENA_ID}:{int(seed)}:{tag}".encode("utf-8")).digest()
+    digest = hashlib.sha256(f"{ARENA_ID}:{int(seed)}:{tag}".encode()).digest()
     return random.Random(int.from_bytes(digest[:8], "big"))
 
 
@@ -84,7 +87,7 @@ def _build_default_keyring(
     from fractalpus.tablets_federated.signing import TabletKeyring, TabletTrustPolicy
 
     material = hashlib.sha256(
-        f"ouro05-synthetic-{ARENA_ID}-{int(seed)}".encode("utf-8")
+        f"ouro05-synthetic-{ARENA_ID}-{int(seed)}".encode()
     ).digest()
     keyring = TabletKeyring(hmac_keys={key_id: material})
     trust_policy = TabletTrustPolicy(trusted_key_ids=(key_id,))
@@ -2271,3 +2274,127 @@ def run_two_wave_experiment(
         "tasks_wiped": wiped["tasks"],
         "provenance": canonical_prov,
     }
+
+
+def derive_holdout_seed(base_seed: int, *, salt: str = "holdout_v1") -> int:
+    """Derive a deterministic holdout seed via SHA-256 domain separation."""
+    material = f"{ARENA_ID}:holdout:{int(base_seed)}:{salt}".encode()
+    digest = hashlib.sha256(material).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+class HiddenPhysicsHoldoutSession:
+    """Verifier-side holdout session isolating ground truth from solver workspaces.
+
+    Only public ``challenge.json`` files are materialized into the solver directory.
+    ``wave1_params``, ``expected``, ``ground_truth``, and the holdout seed remain
+    strictly in verifier-side memory.
+    """
+
+    def __init__(self, *, base_seed: int = 42, salt: str = "holdout_v1") -> None:
+        self._base_seed = int(base_seed)
+        self._salt = str(salt)
+        self._holdout_seed = derive_holdout_seed(self._base_seed, salt=self._salt)
+        tasks = _generate_all_tasks(self._holdout_seed)
+        self._tasks_by_id: dict[str, dict[str, Any]] = {
+            str(task["task_id"]): task for task in tasks
+        }
+
+    @property
+    def holdout_seed(self) -> int:
+        return self._holdout_seed
+
+    @property
+    def task_ids(self) -> tuple[str, ...]:
+        return tuple(self._tasks_by_id.keys())
+
+    def materialize_solver_workspace(self, solver_dir: str | Path) -> dict[str, Path]:
+        """Write ONLY public ``challenge.json`` files into *solver_dir*."""
+        root = Path(solver_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        written: dict[str, Path] = {}
+        for task_id, task in self._tasks_by_id.items():
+            task_dir = root / task_id
+            task_dir.mkdir(parents=True, exist_ok=True)
+            challenge_path = task_dir / "challenge.json"
+            challenge_path.write_text(
+                json.dumps(task["challenge"], indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            written[task_id] = challenge_path
+        return written
+
+    def evaluate_submission(
+        self, task_id: str, solution: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Grade a submitted solution dict against isolated ground truth."""
+        if task_id not in self._tasks_by_id:
+            raise KeyError(f"Unknown holdout task_id: {task_id!r}")
+        task = self._tasks_by_id[task_id]
+        ok, score, detail = _VERIFIERS[task_id](
+            task["wave1_params"], task["challenge"], solution, task["expected"]
+        )
+        return {
+            "task_id": task_id,
+            "passed": bool(ok),
+            "score": float(score),
+            "detail": str(detail),
+        }
+
+    def evaluate_workspace(self, solver_dir: str | Path) -> dict[str, Any]:
+        """Grade all ``<task_id>/solution.json`` submissions in *solver_dir*."""
+        root = Path(solver_dir)
+        results: list[dict[str, Any]] = []
+        for task_id in self._tasks_by_id:
+            sol_path = root / task_id / "solution.json"
+            if not sol_path.is_file():
+                results.append(
+                    {
+                        "task_id": task_id,
+                        "passed": False,
+                        "score": 0.0,
+                        "detail": "solution.json missing",
+                    }
+                )
+                continue
+            try:
+                sol = json.loads(sol_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                results.append(
+                    {
+                        "task_id": task_id,
+                        "passed": False,
+                        "score": 0.0,
+                        "detail": f"invalid JSON: {exc}",
+                    }
+                )
+                continue
+            if not isinstance(sol, Mapping):
+                results.append(
+                    {
+                        "task_id": task_id,
+                        "passed": False,
+                        "score": 0.0,
+                        "detail": "solution must be a JSON object",
+                    }
+                )
+                continue
+            results.append(self.evaluate_submission(task_id, sol))
+        count = len(results) or 1
+        return {
+            "pass_rate": sum(1 for r in results if r["passed"]) / count,
+            "mean_score": sum(float(r["score"]) for r in results) / count,
+            "tasks": results,
+        }
+
+
+def create_isolated_holdout_workspace(
+    solver_dir: str | Path,
+    *,
+    base_seed: int = 42,
+    salt: str = "holdout_v1",
+) -> HiddenPhysicsHoldoutSession:
+    """Create a holdout session and materialize only public challenges in *solver_dir*."""
+    session = HiddenPhysicsHoldoutSession(base_seed=base_seed, salt=salt)
+    session.materialize_solver_workspace(solver_dir)
+    return session

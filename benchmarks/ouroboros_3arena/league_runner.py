@@ -15,13 +15,14 @@ imports (``python -I`` safe).
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
 import hashlib
+import hmac
 import json
 import math
+import time
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import time
 from typing import Any
 
 from fractalpus.arena_v2.evalue_gate_v2 import PairedBettingMartingale
@@ -40,6 +41,8 @@ from fractalpus.tablets_federated.signing import (
 )
 
 SCHEMA_VERSION = "1.0"
+CONFIRMATORY_E_THRESHOLD = 20.0
+CONFIRMATORY_RECEIPT_SCHEMA = "ouroboros.confirmatory_receipt.v1"
 LEAGUE_ORGAN_ID = "benchmarks.ouroboros_3arena.league_runner"
 LEAGUE_CONSUMER_ID = "fractalpus.arena_v2.promotion_gate"
 ARM_IDS: tuple[str, ...] = (
@@ -64,14 +67,21 @@ _ARENA_KEY_IDS: dict[str, str] = {
 __all__ = [
     "ARENA_IDS",
     "ARM_IDS",
+    "CONFIRMATORY_E_THRESHOLD",
+    "CONFIRMATORY_RECEIPT_SCHEMA",
     "LEAGUE_CONSUMER_ID",
     "LEAGUE_ORGAN_ID",
     "SCHEMA_VERSION",
+    "SequentialEValueAccumulator",
+    "accumulate_sequential_evalue",
+    "build_confirmatory_receipt",
+    "classify_confirmatory_run",
     "compute_evalue_contrast",
     "evaluate_league_promotion",
     "main",
     "record_league_decision_effect",
     "run_3arena_league",
+    "verify_confirmatory_receipt",
 ]
 
 
@@ -84,12 +94,260 @@ def _validate_alpha(alpha: float) -> float:
     return alpha_f
 
 
+_LOG_E_MAX = 700.0
+_LOG_E_MIN = -700.0
+
+
+def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
+    """Serialize a mapping to canonical UTF-8 JSON for hashing/signing."""
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+class SequentialEValueAccumulator:
+    """Anytime-valid sequential e-value accumulator with safe log-space math.
+
+    Accumulates ``e_value = prod(lr_i)`` over non-negative finite likelihood
+    ratios. Under ``H0`` (``E[lr_i] <= 1``), Ville's inequality guarantees
+    ``P(exists t: e_t >= 1/alpha) <= alpha`` (e.g. ``<= 0.05`` at ``e >= 20``).
+    """
+
+    def __init__(self, *, threshold: float = CONFIRMATORY_E_THRESHOLD) -> None:
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+            raise TypeError(f"threshold must be a positive finite number, got {threshold!r}")
+        thr_f = float(threshold)
+        if not math.isfinite(thr_f) or thr_f <= 0.0:
+            raise ValueError(f"threshold must be > 0 and finite, got {threshold!r}")
+        self.threshold = thr_f
+        self._log_e = 0.0
+        self._e_value = 1.0
+        self.n = 0
+        self.trajectory: list[dict[str, Any]] = []
+
+    @property
+    def e_value(self) -> float:
+        return self._e_value
+
+    @property
+    def is_confirmatory(self) -> bool:
+        return self._e_value >= self.threshold
+
+    def update_lr(self, likelihood_ratio: float) -> float:
+        """Multiply the running e-value by a single non-negative finite likelihood ratio."""
+        if isinstance(likelihood_ratio, bool) or not isinstance(likelihood_ratio, (int, float)):
+            raise TypeError(
+                f"likelihood_ratio must be a non-negative finite number, got {likelihood_ratio!r}"
+            )
+        lr = float(likelihood_ratio)
+        if not math.isfinite(lr) or lr < 0.0:
+            raise ValueError(
+                f"likelihood_ratio must be finite and >= 0, got {likelihood_ratio!r}"
+            )
+        if lr == 0.0 or self._e_value == 0.0:
+            self._log_e = _LOG_E_MIN
+            self._e_value = 0.0
+        else:
+            self._log_e = max(_LOG_E_MIN, min(_LOG_E_MAX, self._log_e + math.log(lr)))
+            self._e_value = math.exp(self._log_e)
+        self.n += 1
+        self.trajectory.append(
+            {
+                "step": self.n,
+                "likelihood_ratio": lr,
+                "e_value": self._e_value,
+            }
+        )
+        return self._e_value
+
+    def update_outcome(
+        self,
+        outcome: bool | float,
+        *,
+        null_prob: float = 0.5,
+        alt_prob: float = 0.75,
+        lam: float | None = None,
+    ) -> float:
+        """Update with a binary/bounded outcome in ``[0, 1]`` using a valid e-factor.
+
+        When ``lam`` is provided, uses the betting-martingale factor
+        ``1 + lam * (outcome - null_prob)`` (valid e-value under ``E[X] <= null_prob``).
+        Otherwise uses the Bernoulli likelihood ratio ``alt_prob / null_prob`` for ``1``
+        and ``(1 - alt_prob) / (1 - null_prob)`` for ``0`` (linearly interpolated for
+        fractional outcomes in ``[0, 1]``).
+        """
+        x = 1.0 if isinstance(outcome, bool) and outcome else (0.0 if isinstance(outcome, bool) else float(outcome))
+        if not math.isfinite(x) or not (0.0 <= x <= 1.0):
+            raise ValueError(f"outcome must be in [0, 1], got {outcome!r}")
+        if not (0.0 < null_prob < 1.0):
+            raise ValueError(f"null_prob must be in (0, 1), got {null_prob!r}")
+        if lam is not None:
+            lam_f = float(lam)
+            if not math.isfinite(lam_f) or not (0.0 < lam_f < (1.0 / null_prob)):
+                raise ValueError(
+                    f"lam must be in (0, 1/null_prob={1.0 / null_prob:.3f}), got {lam!r}"
+                )
+            lr = 1.0 + lam_f * (x - null_prob)
+        else:
+            if not (0.0 < alt_prob < 1.0):
+                raise ValueError(f"alt_prob must be in (0, 1), got {alt_prob!r}")
+            lr_win = alt_prob / null_prob
+            lr_loss = (1.0 - alt_prob) / (1.0 - null_prob)
+            lr = x * lr_win + (1.0 - x) * lr_loss
+        return self.update_lr(lr)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "n": self.n,
+            "e_value": self._e_value,
+            "threshold": self.threshold,
+            "is_confirmatory": self.is_confirmatory,
+            "trajectory": [dict(step) for step in self.trajectory],
+        }
+
+
+def accumulate_sequential_evalue(
+    likelihood_ratios: Sequence[float],
+    *,
+    threshold: float = CONFIRMATORY_E_THRESHOLD,
+) -> dict[str, Any]:
+    """Accumulate a sequence of non-negative finite likelihood ratios into an e-value summary."""
+    acc = SequentialEValueAccumulator(threshold=threshold)
+    for lr in likelihood_ratios:
+        acc.update_lr(lr)
+    return acc.to_dict()
+
+
+def classify_confirmatory_run(
+    e_value: float,
+    *,
+    mode: str = "dry_run",
+    dry_run: bool | None = None,
+    provenance: str = "synthetic_test",
+    threshold: float = CONFIRMATORY_E_THRESHOLD,
+) -> tuple[str, str, bool]:
+    """Return ``(classification, effective_provenance, dry_run_guarded)``.
+
+    Refuses to stamp ``confirmatory`` or ``live_verified`` when running in
+    ``dry_run`` mode, when ``dry_run=True``, or when ``provenance`` is not
+    ``"live_execution"``.
+    """
+    norm_mode = str(mode).strip().lower()
+    if norm_mode not in {"live", "dry_run"}:
+        raise ValueError(f"mode must be 'live' or 'dry_run', got {mode!r}")
+    is_dry_run = (norm_mode == "dry_run") if dry_run is None else bool(dry_run)
+    if norm_mode == "dry_run":
+        is_dry_run = True
+    is_live_prov = str(provenance).strip() == "live_execution"
+    if is_dry_run or not is_live_prov:
+        return "dry_run_only", "dry_run_only", True
+    e_val = float(e_value)
+    if not math.isfinite(e_val):
+        raise ValueError(f"e_value must be finite, got {e_value!r}")
+    if e_val >= float(threshold):
+        return "confirmatory", "live_verified", False
+    return "exploratory", "live_verified", False
+
+
+def build_confirmatory_receipt(
+    *,
+    contrasts: Mapping[str, Mapping[str, Any]],
+    mode: str = "dry_run",
+    dry_run: bool | None = None,
+    provenance: str = "synthetic_test",
+    seed: int = 42,
+    e_threshold: float = CONFIRMATORY_E_THRESHOLD,
+    e_value: float | None = None,
+    hmac_key: bytes | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a tamper-evident confirmatory receipt with SHA-256 content hash."""
+    norm_mode = str(mode).strip().lower()
+    if norm_mode not in {"live", "dry_run"}:
+        raise ValueError(f"mode must be 'live' or 'dry_run', got {mode!r}")
+    if e_value is None:
+        if "B-A" in contrasts and "e_value" in contrasts["B-A"]:
+            eff_e = float(contrasts["B-A"]["e_value"])
+        elif contrasts:
+            eff_e = max(float(v.get("e_value", 0.0)) for v in contrasts.values())
+        else:
+            eff_e = 1.0
+    else:
+        eff_e = float(e_value)
+    classification, eff_prov, guarded = classify_confirmatory_run(
+        eff_e,
+        mode=norm_mode,
+        dry_run=dry_run,
+        provenance=provenance,
+        threshold=e_threshold,
+    )
+    contrast_summary = {
+        str(k): {
+            "e_value": float(v.get("e_value", 0.0)),
+            "threshold": float(v.get("threshold", e_threshold)),
+            "rejected_null": bool(v.get("rejected_null", False)),
+            "n": int(v.get("n", 0)),
+        }
+        for k, v in sorted(contrasts.items())
+    }
+    payload: dict[str, Any] = {
+        "schema_version": CONFIRMATORY_RECEIPT_SCHEMA,
+        "seed": int(seed),
+        "mode": norm_mode,
+        "dry_run_guarded": guarded,
+        "input_provenance": str(provenance),
+        "provenance": eff_prov,
+        "classification": classification,
+        "e_value": eff_e,
+        "e_threshold": float(e_threshold),
+        "contrasts": contrast_summary,
+        "metadata": dict(metadata) if metadata else {},
+    }
+    digest = hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+    receipt = dict(payload)
+    receipt["content_hash"] = digest
+    if hmac_key is not None:
+        receipt["signature"] = hmac.new(
+            bytes(hmac_key), _canonical_json_bytes(payload), hashlib.sha256
+        ).hexdigest()
+    return receipt
+
+
+def verify_confirmatory_receipt(
+    receipt: Mapping[str, Any],
+    *,
+    hmac_key: bytes | None = None,
+) -> tuple[bool, str]:
+    """Verify SHA-256 content hash (and optional HMAC-SHA256 signature) of a receipt."""
+    if not isinstance(receipt, Mapping):
+        return False, "receipt must be a mapping"
+    claimed_hash = receipt.get("content_hash")
+    if not isinstance(claimed_hash, str) or not claimed_hash:
+        return False, "missing content_hash"
+    claimed_sig = receipt.get("signature")
+    payload = {
+        k: v
+        for k, v in receipt.items()
+        if k not in {"content_hash", "signature"}
+    }
+    expected_hash = hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+    if not hmac.compare_digest(claimed_hash, expected_hash):
+        return False, "content_hash mismatch (receipt tampered)"
+    if hmac_key is not None:
+        if not isinstance(claimed_sig, str) or not claimed_sig:
+            return False, "missing HMAC signature"
+        expected_sig = hmac.new(
+            bytes(hmac_key), _canonical_json_bytes(payload), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(claimed_sig, expected_sig):
+            return False, "HMAC signature mismatch"
+    return True, "ok"
+
+
 def _build_synthetic_keyring(seed: int) -> tuple[TabletKeyring, TabletTrustPolicy]:
     """Construct a deterministic HMAC-SHA256 keyring with zero static secrets."""
     hmac_keys: dict[str, bytes] = {}
     key_ids = tuple(_ARENA_KEY_IDS.values())
     for key_id in key_ids:
-        material = f"ouro05-synthetic:{seed}:{key_id}".encode("utf-8")
+        material = f"ouro05-synthetic:{seed}:{key_id}".encode()
         hmac_keys[key_id] = hashlib.sha256(material).digest()
     keyring = TabletKeyring(hmac_keys=hmac_keys)
     trust_policy = TabletTrustPolicy(trusted_key_ids=key_ids)
@@ -510,10 +768,20 @@ def run_3arena_league(
     provenance: str = "synthetic_test",
     record_ledger: bool = True,
     alpha: float = 0.05,
+    mode: str = "dry_run",
+    dry_run: bool | None = None,
+    e_threshold: float = CONFIRMATORY_E_THRESHOLD,
+    receipt_out: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run all 5 arms across the 3 Ouroboros arenas and aggregate e-value contrasts."""
     canonical_prov = normalize_provenance(provenance, strict=True)
     alpha_f = _validate_alpha(alpha)
+    norm_mode = str(mode).strip().lower()
+    if norm_mode not in {"live", "dry_run"}:
+        raise ValueError(f"mode must be 'live' or 'dry_run', got {mode!r}")
+    eff_dry_run = (norm_mode == "dry_run") if dry_run is None else bool(dry_run)
+    if norm_mode == "dry_run":
+        eff_dry_run = True
     t0 = time.perf_counter()
 
     if workspace_root is None:
@@ -546,6 +814,22 @@ def run_3arena_league(
         record_ledger=record_ledger,
     )
 
+    confirmatory_receipt = build_confirmatory_receipt(
+        contrasts=contrasts,
+        mode=norm_mode,
+        dry_run=eff_dry_run,
+        provenance=canonical_prov,
+        seed=seed,
+        e_threshold=e_threshold,
+    )
+    if receipt_out is not None:
+        out_path = Path(receipt_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(confirmatory_receipt, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
     return {
         "schema_version": SCHEMA_VERSION,
         "provenance": canonical_prov,
@@ -554,6 +838,7 @@ def run_3arena_league(
         "arenas": arenas,
         "contrasts": contrasts,
         "summary": summary,
+        "confirmatory_receipt": confirmatory_receipt,
         "decision_effect_recorded": decision["decision_effect_recorded"],
         "decision_contract": decision["decision_contract"],
         "decision_effect": decision["decision_effect"],
@@ -604,6 +889,22 @@ def _build_parser() -> argparse.ArgumentParser:
         default=0.05,
         help="Significance level alpha in (0, 1) for e-value contrasts.",
     )
+    parser.add_argument(
+        "--mode",
+        choices=("live", "dry_run"),
+        default="dry_run",
+        help="Execution mode for confirmatory receipt classification.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Force dry-run guard so receipts cap at dry_run_only.",
+    )
+    parser.add_argument(
+        "--receipt-out",
+        default=None,
+        help="Optional path to write the tamper-evident confirmatory JSON receipt.",
+    )
     return parser
 
 
@@ -611,6 +912,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for the OURO05 3-arena league runner."""
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    eff_mode = "dry_run" if args.dry_run else args.mode
     result = run_3arena_league(
         workspace_root=args.workspace_root,
         repo_root=args.repo_root,
@@ -618,6 +920,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         provenance=args.provenance,
         record_ledger=not args.no_ledger,
         alpha=args.alpha,
+        mode=eff_mode,
+        dry_run=True if args.dry_run else None,
+        receipt_out=args.receipt_out,
     )
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))

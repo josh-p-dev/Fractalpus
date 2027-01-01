@@ -343,6 +343,24 @@ def cmd_done(args: argparse.Namespace) -> int:
     commit_sha = str(getattr(args, "commit_sha", "") or "").strip()
     if commit_sha:
         payload["commit_sha"] = commit_sha
+    raw_lm = getattr(args, "living_memory", "")
+    if isinstance(raw_lm, dict):
+        payload["living_memory"] = dict(raw_lm)
+    elif isinstance(raw_lm, str) and raw_lm.strip():
+        try:
+            parsed_lm = json.loads(raw_lm)
+            if isinstance(parsed_lm, dict):
+                payload["living_memory"] = parsed_lm
+        except (ValueError, TypeError):
+            pass
+    if getattr(args, "auto_enrich_closeout", False) and not payload.get("living_memory"):
+        from fractalpus.bus.finish import auto_enrich_closeout
+
+        payload["living_memory"] = auto_enrich_closeout(
+            repo_root=str(getattr(args, "repo_root", "") or pathlib.Path.cwd()),
+            deliverable_path=deliv_raw or None,
+            receipts=payload.get("verification"),
+        )
 
     tmp_path: pathlib.Path | None = None
     with ob._manifest_file_lock(out_path):
@@ -804,5 +822,7 @@ def register_subparser(sub: Any, org_bus_mod: Any) -> None:
     p_done.add_argument("--gh-issue-updated", action="store_true")
     p_done.add_argument("--pr-url", default="")
     p_done.add_argument("--commit-sha", default="")
+    p_done.add_argument("--living-memory", dest="living_memory", default="")
+    p_done.add_argument("--auto-enrich-closeout", dest="auto_enrich_closeout", action="store_true")
     p_done.add_argument("--out", default="")
     p_done.set_defaults(func=org_bus_mod.cmd_done)

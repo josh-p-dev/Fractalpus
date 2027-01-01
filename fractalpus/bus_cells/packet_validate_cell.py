@@ -307,6 +307,22 @@ def validate_json_packet(
                     f"missing_pr_sha_citation:include `commit_sha`/`head_sha`/`merge_sha`/`sha` "
                     f"(or `gh_comment_url`) when a PR is opened for bound issue #{bound_ticket}"
                 )
+            if (
+                enforce_strict
+                and bound_ticket
+                and not inherited_l3_parent_ticket
+                and card_data.get("no_gh_issue") is not True
+            ):
+                from fractalpus.bus.finish import validate_living_memory
+
+                lm = data.get("living_memory")
+                if lm is None:
+                    errs.append(
+                        f"missing_living_memory:bound issue #{bound_ticket} requires structured `living_memory` in DONE.json"
+                    )
+                else:
+                    for lm_err in validate_living_memory(lm):
+                        errs.append(f"invalid_living_memory:{lm_err}")
         # F-16: Deliverable-aware validation
         exp_delivs: list[str] = []
         raw_exp_done = data.get("expected_deliverables")

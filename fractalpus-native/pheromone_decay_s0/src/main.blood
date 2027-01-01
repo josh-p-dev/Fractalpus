@@ -65,17 +65,8 @@ priv fn make_error_receipt(msg: str) -> DecayBatchReceipt {
     }
 }
 
-priv fn is_finite(x: f64) -> bool {
-    !std.f64.is_nan(x) && !std.f64.is_infinite(x)
-}
-
 pub fn decay_weight(weight: f64, age_s: f64, half_life_s: f64) -> f64 {
-    if age_s <= 0.0 {
-        return weight
-    }
-    let ln2 = 0.6931471805599453
-    let exponent = -(ln2 * age_s) / half_life_s
-    weight * std.f64.exp(exponent)
+    half_life_decay_weight(weight, age_s, half_life_s)
 }
 
 priv fn should_come_before(a: DecayedEntry, b: DecayedEntry) -> bool {
@@ -122,7 +113,7 @@ pub fn evaluate_batch(batch: DecayBatchInput) -> DecayBatchReceipt {
     let active: Vec<DecayedEntry> = []
 
     for entry in batch.entries {
-        if !is_finite(entry.weight) || !is_finite(entry.age_s) || !is_finite(entry.half_life_s) || !is_finite(entry.floor_threshold) {
+        if !is_finite_f64(entry.weight) || !is_finite_f64(entry.age_s) || !is_finite_f64(entry.half_life_s) || !is_finite_f64(entry.floor_threshold) {
             return make_error_receipt("non_finite_numeric_field")
         }
         if entry.half_life_s <= 0.0 {
@@ -133,7 +124,7 @@ pub fn evaluate_batch(batch: DecayBatchInput) -> DecayBatchReceipt {
         }
         evaluated += 1u64
         let decayed = decay_weight(entry.weight, entry.age_s, entry.half_life_s)
-        if decayed < entry.floor_threshold {
+        if should_prune_entry(decayed, entry.floor_threshold) {
             pruned += 1u64
         } else {
             active.push(DecayedEntry {
@@ -220,6 +211,69 @@ pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
         let receipt = evaluate_batch_json(raw)
         write_stdout_line(std.json.encode(receipt))
         return if receipt.ok { 0u8 } else { 2u8 }
+    }
+
+    if cmd == "score-weighted" || cmd == "half-life-score" {
+        let raw = if args.len() > 1u64 {
+            args[1u64].clone()
+        } else {
+            read_stdin_text()
+        }
+        let decoded = try {
+            std.json.decode<DecayBatchInput>(raw)?
+        } catch {
+            std.json.Bad { .. } => {
+                let err = make_error_receipt("malformed_json")
+                write_stdout_line(std.json.encode(err))
+                return 2u8
+            },
+        }
+        let evaluated: u64 = 0u64
+        let pruned: u64 = 0u64
+        let active: Vec<DecayedEntry> = []
+        for entry in decoded.entries {
+            if !is_finite_f64(entry.weight) || !is_finite_f64(entry.age_s) || !is_finite_f64(entry.half_life_s) || !is_finite_f64(entry.floor_threshold) {
+                let err = make_error_receipt("non_finite_numeric_field")
+                write_stdout_line(std.json.encode(err))
+                return 2u8
+            }
+            if entry.half_life_s <= 0.0 {
+                let err = make_error_receipt("invalid_half_life")
+                write_stdout_line(std.json.encode(err))
+                return 2u8
+            }
+            if entry.id.trim().is_empty() {
+                let err = make_error_receipt("empty_id")
+                write_stdout_line(std.json.encode(err))
+                return 2u8
+            }
+            evaluated += 1u64
+            let weighted = staleness_weighted_score(entry.weight, entry.age_s, entry.half_life_s)
+            if should_prune_entry(weighted, entry.floor_threshold) {
+                pruned += 1u64
+            } else {
+                active.push(DecayedEntry {
+                    id: entry.id.clone(),
+                    kind: entry.kind.clone(),
+                    weight: entry.weight,
+                    decayed_weight: weighted,
+                    age_s: entry.age_s,
+                    half_life_s: entry.half_life_s,
+                    floor_threshold: entry.floor_threshold,
+                })
+            }
+        }
+        sort_decayed(mut active)
+        let receipt = DecayBatchReceipt {
+            ok: true,
+            engine: "blood_s0",
+            evaluated: evaluated,
+            pruned: pruned,
+            active: active,
+            error: "",
+        }
+        write_stdout_line(std.json.encode(receipt))
+        return 0u8
     }
 
     let err = make_error_receipt("unknown_command")

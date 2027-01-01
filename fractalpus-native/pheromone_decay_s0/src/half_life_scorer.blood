@@ -1,0 +1,97 @@
+namespace pheromone_decay_s0
+
+pub fn is_finite_f64(x: f64) -> bool {
+    !std.f64.is_nan(x) && !std.f64.is_infinite(x)
+}
+
+pub fn half_life_decay_factor(age_s: f64, half_life_s: f64) -> f64 {
+    if !is_finite_f64(age_s) || !is_finite_f64(half_life_s) || half_life_s <= 0.0 {
+        return 0.0
+    }
+    if age_s <= 0.0 {
+        return 1.0
+    }
+    let ln2 = 0.6931471805599453
+    let exponent = -(ln2 * age_s) / half_life_s
+    std.f64.exp(exponent)
+}
+
+pub fn staleness_multiplier(age_s: f64, half_life_s: f64) -> f64 {
+    if !is_finite_f64(age_s) || !is_finite_f64(half_life_s) || half_life_s <= 0.0 {
+        return 0.0
+    }
+    if age_s <= 0.0 {
+        return 1.0
+    }
+    1.0 / (1.0 + (age_s / half_life_s))
+}
+
+pub fn half_life_decay_weight(weight: f64, age_s: f64, half_life_s: f64) -> f64 {
+    if !is_finite_f64(weight) || !is_finite_f64(age_s) || !is_finite_f64(half_life_s) || half_life_s <= 0.0 {
+        return 0.0
+    }
+    if age_s <= 0.0 {
+        return weight
+    }
+    weight * half_life_decay_factor(age_s, half_life_s)
+}
+
+pub fn staleness_weighted_score(weight: f64, age_s: f64, half_life_s: f64) -> f64 {
+    if !is_finite_f64(weight) || !is_finite_f64(age_s) || !is_finite_f64(half_life_s) || half_life_s <= 0.0 {
+        return 0.0
+    }
+    half_life_decay_weight(weight, age_s, half_life_s) * staleness_multiplier(age_s, half_life_s)
+}
+
+pub fn should_prune_entry(decayed_weight: f64, floor_threshold: f64) -> bool {
+    if !is_finite_f64(decayed_weight) || !is_finite_f64(floor_threshold) {
+        return true
+    }
+    decayed_weight < floor_threshold
+}
+
+pub fn test_half_life_scorer_self() -> u8 {
+    if (!is_finite_f64(0.0) || !is_finite_f64(42.5)) {
+        return 1u8
+    }
+    if (std.f64.abs(half_life_decay_factor(0.0, 60.0) - 1.0) > 1e-9) {
+        return 2u8
+    }
+    if (std.f64.abs(half_life_decay_factor(60.0, 60.0) - 0.5) > 1e-9) {
+        return 3u8
+    }
+    if (std.f64.abs(half_life_decay_factor(120.0, 60.0) - 0.25) > 1e-9) {
+        return 4u8
+    }
+    if (std.f64.abs(half_life_decay_factor(-5.0, 60.0) - 1.0) > 1e-9) {
+        return 5u8
+    }
+    if (half_life_decay_factor(10.0, 0.0) != 0.0) {
+        return 6u8
+    }
+    if (std.f64.abs(staleness_multiplier(0.0, 60.0) - 1.0) > 1e-9) {
+        return 7u8
+    }
+    if (std.f64.abs(staleness_multiplier(60.0, 60.0) - 0.5) > 1e-9) {
+        return 8u8
+    }
+    if (std.f64.abs(staleness_multiplier(180.0, 60.0) - 0.25) > 1e-9) {
+        return 9u8
+    }
+    if (staleness_multiplier(10.0, -1.0) != 0.0) {
+        return 10u8
+    }
+    if (std.f64.abs(half_life_decay_weight(2.0, 60.0, 60.0) - 1.0) > 1e-9) {
+        return 11u8
+    }
+    if (std.f64.abs(staleness_weighted_score(2.0, 60.0, 60.0) - 0.5) > 1e-9) {
+        return 12u8
+    }
+    if (std.f64.abs(staleness_weighted_score(1.0, 0.0, 60.0) - 1.0) > 1e-9) {
+        return 13u8
+    }
+    if (!should_prune_entry(0.49, 0.5) || should_prune_entry(0.5, 0.5)) {
+        return 14u8
+    }
+    0u8
+}

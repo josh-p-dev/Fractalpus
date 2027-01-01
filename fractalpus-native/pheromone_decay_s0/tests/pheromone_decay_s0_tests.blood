@@ -206,3 +206,28 @@ test "pheromone_decay_s0_wk1_hardening_invariants" {
     assert(test_decay_json_contract_and_error_receipts() == 0u8)
     assert(test_cli_version_and_decay_batch_alias() == 0u8)
 }
+
+test "pheromone_decay_s0_half_life_scorer_self" {
+    assert(test_half_life_scorer_self() == 0u8)
+}
+
+test "pheromone_decay_s0_cli_score_weighted" {
+    let payload = "{\"entries\":[{\"id\":\"sw-1\",\"weight\":2.0,\"age_s\":60.0,\"half_life_s\":60.0,\"floor_threshold\":0.1,\"kind\":\"attract\"}]}"
+    let args1: Vec<str> = ["score-weighted", payload.clone()]
+    let code1 = provide { std.sys.Stdio.Capture } {
+        run_cli_args(args1.view_of())
+    }
+    assert(code1 == 0u8)
+
+    let args2: Vec<str> = ["half-life-score", payload]
+    let code2 = provide { std.sys.Stdio.Capture } {
+        run_cli_args(args2.view_of())
+    }
+    assert(code2 == 0u8)
+
+    let bad_args: Vec<str> = ["score-weighted", "{not json"]
+    let bad_code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(bad_args.view_of())
+    }
+    assert(bad_code == 2u8)
+}

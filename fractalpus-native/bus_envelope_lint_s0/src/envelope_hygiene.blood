@@ -1,0 +1,526 @@
+namespace bus_envelope_lint_s0
+
+@derive(std.Json)
+pub struct HygieneResponse {
+    pub ok: bool = true
+    pub clean: bool = true
+    pub valid: bool = true
+    pub violations: Vec<str>
+    pub severity: str = "none"
+    pub backend: str = "native_blood_s0"
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if (b >= 65u8 && b <= 90u8) {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn match_sk_token(s: str, i: u64, n: u64) -> bool {
+    if (i + 3 > n) {
+        return false
+    }
+    s.byte(i) == 115u8 && s.byte(i + 1) == 107u8 && s.byte(i + 2) == 45u8
+}
+
+priv fn match_ghp_token(s: str, i: u64, n: u64) -> bool {
+    if (i + 4 > n) {
+        return false
+    }
+    s.byte(i) == 103u8
+        && s.byte(i + 1) == 104u8
+        && s.byte(i + 2) == 112u8
+        && s.byte(i + 3) == 95u8
+}
+
+priv fn match_aws_key(s: str, i: u64, n: u64) -> bool {
+    if (i + 4 > n) {
+        return false
+    }
+    s.byte(i) == 65u8
+        && s.byte(i + 1) == 75u8
+        && s.byte(i + 2) == 73u8
+        && s.byte(i + 3) == 65u8
+}
+
+priv fn match_pem_block(s: str, i: u64, n: u64) -> bool {
+    if (i + 11 > n) {
+        return false
+    }
+    s.byte(i) == 45u8
+        && s.byte(i + 1) == 45u8
+        && s.byte(i + 2) == 45u8
+        && s.byte(i + 3) == 45u8
+        && s.byte(i + 4) == 45u8
+        && s.byte(i + 5) == 66u8
+        && s.byte(i + 6) == 69u8
+        && s.byte(i + 7) == 71u8
+        && s.byte(i + 8) == 73u8
+        && s.byte(i + 9) == 78u8
+        && s.byte(i + 10) == 32u8
+}
+
+priv fn match_bearer_token(s: str, i: u64, n: u64) -> bool {
+    if (i + 7 > n) {
+        return false
+    }
+    s.byte(i) == 66u8
+        && s.byte(i + 1) == 101u8
+        && s.byte(i + 2) == 97u8
+        && s.byte(i + 3) == 114u8
+        && s.byte(i + 4) == 101u8
+        && s.byte(i + 5) == 114u8
+        && s.byte(i + 6) == 32u8
+}
+
+priv fn match_win_users_path(s: str, i: u64, n: u64) -> bool {
+    if (i + 9 > n) {
+        return false
+    }
+    if (!is_ascii_alpha(s.byte(i)) || s.byte(i + 1) != 58u8) {
+        return false
+    }
+    let sep1 = s.byte(i + 2)
+    let sep2 = s.byte(i + 8)
+    let seps_ok = (sep1 == 92u8 && sep2 == 92u8) || (sep1 == 47u8 && sep2 == 47u8)
+    if (!seps_ok) {
+        return false
+    }
+    to_ascii_lower(s.byte(i + 3)) == 117u8
+        && to_ascii_lower(s.byte(i + 4)) == 115u8
+        && to_ascii_lower(s.byte(i + 5)) == 101u8
+        && to_ascii_lower(s.byte(i + 6)) == 114u8
+        && to_ascii_lower(s.byte(i + 7)) == 115u8
+}
+
+priv fn match_macos_users_path(s: str, i: u64, n: u64) -> bool {
+    if (i + 7 > n) {
+        return false
+    }
+    if (i > 0) {
+        let prev = s.byte(i - 1)
+        if (is_ascii_alnum(prev) || prev == 58u8) {
+            return false
+        }
+    }
+    s.byte(i) == 47u8
+        && s.byte(i + 1) == 85u8
+        && s.byte(i + 2) == 115u8
+        && s.byte(i + 3) == 101u8
+        && s.byte(i + 4) == 114u8
+        && s.byte(i + 5) == 115u8
+        && s.byte(i + 6) == 47u8
+}
+
+priv fn has_jsonl_after_newline(s: str, i: u64, n: u64) -> bool {
+    let j: u64 = i + 1
+    while (j < n) {
+        let next = s.byte(j)
+        if (next == 32u8 || next == 9u8 || next == 10u8 || next == 13u8) {
+            j += 1
+        } else {
+            return next == 123u8
+        }
+    }
+    false
+}
+
+priv fn scan_field_hygiene(
+    field: str,
+    s: str,
+    is_header: bool,
+    is_id_field: bool,
+    mut out: Vec<str>,
+) {
+    let n = s.len()
+    let has_nul = false
+    let has_ansi = false
+    let has_hdr_nl = false
+    let has_jsonl = false
+    let has_ctrl = false
+    let has_space_id = false
+    let has_sk = false
+    let has_ghp = false
+    let has_aws = false
+    let has_pem = false
+    let has_bearer = false
+    let has_win_users = false
+    let has_mac_users = false
+
+    let i: u64 = 0
+    while (i < n) {
+        let b = s.byte(i)
+        if (b == 0u8) {
+            has_nul = true
+        } else if (b == 27u8) {
+            has_ansi = true
+        } else if (b == 10u8 || b == 13u8) {
+            if (is_header) {
+                has_hdr_nl = true
+                if (!has_jsonl && has_jsonl_after_newline(s, i, n)) {
+                    has_jsonl = true
+                }
+            }
+        } else if (b < 32u8 || b == 127u8) {
+            if (is_header) {
+                has_ctrl = true
+            } else if (b != 9u8) {
+                has_ctrl = true
+            }
+        } else if (b == 32u8 && is_id_field) {
+            has_space_id = true
+        }
+
+        if (!has_sk && b == 115u8 && match_sk_token(s, i, n)) {
+            has_sk = true
+        }
+        if (!has_ghp && b == 103u8 && match_ghp_token(s, i, n)) {
+            has_ghp = true
+        }
+        if (!has_aws && b == 65u8 && match_aws_key(s, i, n)) {
+            has_aws = true
+        }
+        if (!has_pem && b == 45u8 && match_pem_block(s, i, n)) {
+            has_pem = true
+        }
+        if (!has_bearer && b == 66u8 && match_bearer_token(s, i, n)) {
+            has_bearer = true
+        }
+        if (!has_win_users && is_ascii_alpha(b) && match_win_users_path(s, i, n)) {
+            has_win_users = true
+        }
+        if (!has_mac_users && b == 47u8 && match_macos_users_path(s, i, n)) {
+            has_mac_users = true
+        }
+
+        i += 1
+    }
+
+    if (has_nul) {
+        out.push("nul_byte:${field}")
+    }
+    if (has_ansi) {
+        out.push("ansi_escape:${field}")
+    }
+    if (has_hdr_nl) {
+        out.push("header_newline_injection:${field}")
+    }
+    if (has_jsonl) {
+        out.push("jsonl_injection:${field}")
+    }
+    if (has_ctrl) {
+        out.push("control_char:${field}")
+    }
+    if (has_space_id) {
+        out.push("malformed_id:${field}")
+    }
+    if (has_sk) {
+        out.push("secret_leak:sk_token:${field}")
+    }
+    if (has_ghp) {
+        out.push("secret_leak:ghp_token:${field}")
+    }
+    if (has_aws) {
+        out.push("secret_leak:aws_key:${field}")
+    }
+    if (has_pem) {
+        out.push("secret_leak:pem_block:${field}")
+    }
+    if (has_bearer) {
+        out.push("secret_leak:bearer_token:${field}")
+    }
+    if (has_win_users) {
+        out.push("host_path_leak:windows_users:${field}")
+    }
+    if (has_mac_users) {
+        out.push("host_path_leak:macos_users:${field}")
+    }
+}
+
+priv fn compute_severity(violations: [str]) -> str {
+    let has_high = false
+    let i: u64 = 0
+    while (i < violations.len()) {
+        let v = violations[i]
+        if (v.starts_with("secret_leak:")
+            || v.starts_with("nul_byte:")
+            || v.starts_with("jsonl_injection:"))
+        {
+            return "critical"
+        }
+        if (v.starts_with("header_newline_injection:")
+            || v.starts_with("ansi_escape:")
+            || v.starts_with("host_path_leak:"))
+        {
+            has_high = true
+        }
+        i += 1
+    }
+    if (has_high) {
+        "high"
+    } else if (violations.len() > 0) {
+        "medium"
+    } else {
+        "none"
+    }
+}
+
+pub fn lint_envelope_hygiene(env: EnvelopePayload) -> HygieneResponse {
+    let violations: Vec<str> = []
+    scan_field_hygiene("id", env.id, true, true, mut violations)
+    scan_field_hygiene("sender", env.sender, true, true, mut violations)
+    scan_field_hygiene("recipient", env.recipient, true, true, mut violations)
+    scan_field_hygiene("kind", env.kind, true, false, mut violations)
+    scan_field_hygiene("priority", env.priority, true, false, mut violations)
+    scan_field_hygiene("timestamp", env.timestamp, true, false, mut violations)
+    scan_field_hygiene("body", env.body, false, false, mut violations)
+
+    if (!env.sender.trim().is_empty()
+        && !env.recipient.trim().is_empty()
+        && env.sender == env.recipient)
+    {
+        violations.push("self_loop:sender_eq_recipient")
+    }
+    if (env.raw_line_bytes > 0 && env.raw_line_bytes < env.body.len()) {
+        violations.push("malformed_metadata:raw_line_bytes_lt_body")
+    }
+
+    let clean = violations.len() == 0
+    let severity = compute_severity(violations.view_of())
+    HygieneResponse {
+        ok: true
+        clean: clean
+        valid: clean
+        violations: violations
+        severity: severity
+        backend: "native_blood_s0"
+    }
+}
+
+priv fn make_clean_env(body: str) -> EnvelopePayload {
+    EnvelopePayload {
+        id: "msg-1"
+        sender: "l2-coord"
+        recipient: "l3-worker"
+        kind: "directive"
+        priority: "high"
+        timestamp: "2026-12-31T02:00:00Z"
+        body: body.clone()
+        raw_line_bytes: 0
+    }
+}
+
+pub fn test_hygiene_clean_and_body_whitespace() -> u8 {
+    let resp = lint_envelope_hygiene(make_clean_env("line1\n\tline2\r\nline3"))
+    if (!resp.ok || !resp.clean || !resp.valid || resp.violations.len() != 0) {
+        return 1u8
+    }
+    if (resp.severity != "none" || resp.backend != "native_blood_s0") {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_hygiene_nul_ansi_and_control_chars() -> u8 {
+    let nul_env = make_clean_env("ok\u{0000}bad")
+    let nul_resp = lint_envelope_hygiene(nul_env)
+    if (nul_resp.clean || nul_resp.severity != "critical" || nul_resp.violations.len() != 1) {
+        return 1u8
+    }
+    if (nul_resp.violations[0] != "nul_byte:body") {
+        return 2u8
+    }
+
+    let ansi_env = EnvelopePayload {
+        id: "msg-\u{001b}[31m"
+        sender: "l2-coord"
+        recipient: "l3-worker"
+        kind: "directive"
+        priority: "high"
+        timestamp: "2026-12-31T02:00:00Z"
+        body: "plain"
+        raw_line_bytes: 0
+    }
+    let ansi_resp = lint_envelope_hygiene(ansi_env)
+    if (ansi_resp.clean || ansi_resp.severity != "high" || ansi_resp.violations.len() != 1) {
+        return 3u8
+    }
+    if (ansi_resp.violations[0] != "ansi_escape:id") {
+        return 4u8
+    }
+
+    let ctrl_env = EnvelopePayload {
+        id: "msg-1"
+        sender: "l2-coord\tlol"
+        recipient: "l3-worker"
+        kind: "directive"
+        priority: "high"
+        timestamp: "2026-12-31T02:00:00Z"
+        body: "bell\u{0007}del\u{007f}"
+        raw_line_bytes: 0
+    }
+    let ctrl_resp = lint_envelope_hygiene(ctrl_env)
+    if (ctrl_resp.clean || ctrl_resp.severity != "medium" || ctrl_resp.violations.len() != 2) {
+        return 5u8
+    }
+    if (ctrl_resp.violations[0] != "control_char:sender") {
+        return 6u8
+    }
+    if (ctrl_resp.violations[1] != "control_char:body") {
+        return 7u8
+    }
+    0u8
+}
+
+pub fn test_hygiene_header_newline_and_jsonl_injection() -> u8 {
+    let nl_env = EnvelopePayload {
+        id: "msg-1"
+        sender: "l2-coord\nspoof"
+        recipient: "l3-worker"
+        kind: "directive"
+        priority: "high"
+        timestamp: "2026-12-31T02:00:00Z"
+        body: "ok"
+        raw_line_bytes: 0
+    }
+    let nl_resp = lint_envelope_hygiene(nl_env)
+    if (nl_resp.severity != "high" || nl_resp.violations.len() != 1) {
+        return 1u8
+    }
+    if (nl_resp.violations[0] != "header_newline_injection:sender") {
+        return 2u8
+    }
+
+    let jsonl_env = EnvelopePayload {
+        id: "msg-1"
+        sender: "l2-coord"
+        recipient: "l3-worker\r\n  {\"id\":\"evil\"}"
+        kind: "directive"
+        priority: "high"
+        timestamp: "2026-12-31T02:00:00Z"
+        body: "ok"
+        raw_line_bytes: 0
+    }
+    let jsonl_resp = lint_envelope_hygiene(jsonl_env)
+    if (jsonl_resp.severity != "critical" || jsonl_resp.violations.len() != 3) {
+        return 3u8
+    }
+    if (jsonl_resp.violations[0] != "header_newline_injection:recipient") {
+        return 4u8
+    }
+    if (jsonl_resp.violations[1] != "jsonl_injection:recipient") {
+        return 5u8
+    }
+    if (jsonl_resp.violations[2] != "malformed_id:recipient") {
+        return 6u8
+    }
+    0u8
+}
+
+pub fn test_hygiene_secrets_and_paths() -> u8 {
+    let sk = "sk"
+    sk.push("-live-demo")
+    let ghp = "ghp"
+    ghp.push("_demo1234")
+    let aws = "AK"
+    aws.push("IAEXAMPLE")
+    let pem = "-----"
+    pem.push("BEG")
+    pem.push("IN PRIVATE KEY-----")
+    let br = "Bear"
+    br.push("er tok")
+    let payload = "${sk} ${ghp} ${aws} ${pem} ${br}"
+    let sec_resp = lint_envelope_hygiene(make_clean_env(payload))
+    if (sec_resp.severity != "critical" || sec_resp.violations.len() != 5) {
+        return 1u8
+    }
+    if (sec_resp.violations[0] != "secret_leak:sk_token:body") {
+        return 2u8
+    }
+    if (sec_resp.violations[1] != "secret_leak:ghp_token:body") {
+        return 3u8
+    }
+    if (sec_resp.violations[2] != "secret_leak:aws_key:body") {
+        return 4u8
+    }
+    if (sec_resp.violations[3] != "secret_leak:pem_block:body") {
+        return 5u8
+    }
+    if (sec_resp.violations[4] != "secret_leak:bearer_token:body") {
+        return 6u8
+    }
+
+    let win = "C:"
+    win.push("\\Us")
+    win.push("ers\\alice")
+    let mac = "/Us"
+    mac.push("ers/carol/.env")
+    let path_resp = lint_envelope_hygiene(make_clean_env("${win} and ${mac}"))
+    if (path_resp.severity != "high" || path_resp.violations.len() != 2) {
+        return 7u8
+    }
+    if (path_resp.violations[0] != "host_path_leak:windows_users:body") {
+        return 8u8
+    }
+    if (path_resp.violations[1] != "host_path_leak:macos_users:body") {
+        return 9u8
+    }
+    0u8
+}
+
+pub fn test_hygiene_cross_field_and_malformed_id() -> u8 {
+    let env = EnvelopePayload {
+        id: "bad id"
+        sender: "same-agent"
+        recipient: "same-agent"
+        kind: "directive"
+        priority: "high"
+        timestamp: "2026-12-31T02:00:00Z"
+        body: "0123456789"
+        raw_line_bytes: 5
+    }
+    let resp = lint_envelope_hygiene(env)
+    if (resp.clean || resp.severity != "medium" || resp.violations.len() != 3) {
+        return 1u8
+    }
+    if (resp.violations[0] != "malformed_id:id") {
+        return 2u8
+    }
+    if (resp.violations[1] != "self_loop:sender_eq_recipient") {
+        return 3u8
+    }
+    if (resp.violations[2] != "malformed_metadata:raw_line_bytes_lt_body") {
+        return 4u8
+    }
+    0u8
+}
+
+test "envelope_hygiene_clean" {
+    assert(test_hygiene_clean_and_body_whitespace() == 0u8)
+}
+
+test "envelope_hygiene_nul_ansi_ctrl" {
+    assert(test_hygiene_nul_ansi_and_control_chars() == 0u8)
+}
+
+test "envelope_hygiene_injection" {
+    assert(test_hygiene_header_newline_and_jsonl_injection() == 0u8)
+}
+
+test "envelope_hygiene_secrets_and_paths" {
+    assert(test_hygiene_secrets_and_paths() == 0u8)
+}
+
+test "envelope_hygiene_cross_field" {
+    assert(test_hygiene_cross_field_and_malformed_id() == 0u8)
+}

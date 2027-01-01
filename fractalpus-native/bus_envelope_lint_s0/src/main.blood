@@ -262,6 +262,15 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
             } else {
                 write_err("MISSING_CARD", "lint_card op requires 'card' object")?
             }
+        } else if (req.op == "envelope_hygiene" || req.op == "lint_hygiene") {
+            if (req.envelope is .Some(env)) {
+                let out = std.json.encode(lint_envelope_hygiene(env))
+                std.sys.Stdio.write_out(out)?
+                std.sys.Stdio.write_out("\n")?
+                0
+            } else {
+                write_err("MISSING_ENVELOPE", "envelope_hygiene op requires 'envelope' object")?
+            }
         } else {
             write_err("UNKNOWN_OP", "unknown op: ${req.op}")?
         }

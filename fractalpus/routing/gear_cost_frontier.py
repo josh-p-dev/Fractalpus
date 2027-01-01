@@ -13,6 +13,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from .cold_start_prior_calibrator import (
+    ColdStartPrior,
+    HistoricalArmSummary,
+    calibrate_cold_start_prior,
+)
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -227,9 +233,48 @@ def select_frontier_gear(
     return min(satisfying, key=_point_sort_key)
 
 
+def build_cold_start_gear_point(
+    gear_id: str,
+    history: Iterable[HistoricalArmSummary],
+    *,
+    tier: str,
+    context_key: str,
+    base_alpha: float = 1.0,
+    base_beta: float = 1.0,
+    damping_factor: float = 0.25,
+    prior_strength_scale: float = 10.0,
+    default_unit_cost_usd: float = 0.0,
+    latency_ms: float | None = None,
+) -> tuple[GearCostPoint, ColdStartPrior]:
+    """Calibrate a cold-start prior and project it onto a ``GearCostPoint``."""
+    prior = calibrate_cold_start_prior(
+        history,
+        tier=tier,
+        context_key=context_key,
+        base_alpha=base_alpha,
+        base_beta=base_beta,
+        damping_factor=damping_factor,
+        prior_strength_scale=prior_strength_scale,
+        default_unit_cost_usd=default_unit_cost_usd,
+    )
+    point = GearCostPoint(
+        gear_id=gear_id,
+        unit_cost_usd=prior.prior_expected_cost_usd,
+        quality_score=prior.expected_quality,
+        latency_ms=latency_ms,
+        sample_count=max(1, math.ceil(prior.effective_sample_weight)),
+        observed_at_utc=prior.calibrated_at_utc,
+    )
+    return point, prior
+
+
 __all__ = [
+    "ColdStartPrior",
     "GearCostPoint",
+    "HistoricalArmSummary",
     "ParetoFrontierResult",
+    "build_cold_start_gear_point",
+    "calibrate_cold_start_prior",
     "compute_pareto_gear_frontier",
     "select_frontier_gear",
 ]

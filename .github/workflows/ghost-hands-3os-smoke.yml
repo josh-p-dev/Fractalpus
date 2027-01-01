@@ -1,18 +1,23 @@
 name: Ghost Hands 3-OS Smoke Crucible
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths:
       - "fractalpus/crucibles/ghost_hands_3os_smoke.py"
       - "crates/fractalpus-ghost-hands/**"
+      - "fractalpus/ghost_hands/**"
       - ".github/workflows/ghost-hands-3os-smoke.yml"
-  pull_request:
-    paths:
-      - "fractalpus/crucibles/ghost_hands_3os_smoke.py"
-      - "crates/fractalpus-ghost-hands/**"
-      - ".github/workflows/ghost-hands-3os-smoke.yml"
-  workflow_dispatch:
+  schedule:
+    - cron: "15 8 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   smoke-3os:
@@ -40,7 +45,7 @@ jobs:
         shell: bash
         run: |
           if [ -f "crates/fractalpus-ghost-hands/Cargo.toml" ]; then
-            cargo check --manifest-path crates/fractalpus-ghost-hands/Cargo.toml
+            cargo check --manifest-path crates/fractalpus-ghost-hands/Cargo.toml --bin ghost-hands-cli --bin ghost-handsd
           else
             echo "crates/fractalpus-ghost-hands/Cargo.toml not present; skipping cargo check"
           fi
@@ -72,8 +77,20 @@ jobs:
           if receipt.get("ok") is not True or receipt.get("bypass_hits", 1) > 0:
               sys.stderr.write(f"Smoke gate failed: {receipt}\n")
               sys.exit(1)
+          if receipt.get("mocked") is True or receipt.get("skipped") is True:
+              sys.stderr.write(f"Smoke receipt must not be mocked or skipped: {receipt}\n")
+              sys.exit(1)
           print("Smoke gate passed:", receipt["os"], receipt["backend"])
           PY
+
+      - name: Run 3-OS smoke pytest verification
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a python -m pytest tests/test_ghost_hands_3os_smoke.py -v
+          else
+            python -m pytest tests/test_ghost_hands_3os_smoke.py -v
+          fi
 
       - name: Upload smoke JSON receipt artifact
         if: always()

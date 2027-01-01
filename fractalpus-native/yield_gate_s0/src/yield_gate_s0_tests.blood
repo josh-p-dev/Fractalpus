@@ -185,3 +185,94 @@ pub fn test_wm3_yield_determinism_and_fail_closed() -> u8 {
     if (decoded.ok || decoded.allow || decoded.verdict != "yield") { return 3u8 }
     0u8
 }
+
+fn make_clear_backpressure_input() -> BackpressureInput {
+    BackpressureInput {
+        ram_used_pct: 40i64,
+        ram_pressure_pct: 85i64,
+        latency_ms: 100i64,
+        baseline_latency_ms: 100i64,
+        latency_slope_pct: 50i64,
+        http_status: 200i64,
+        retry_after_ms: 0i64,
+        retry_after_sec: 0i64,
+        pause_wall: false,
+        prev_state: "allow",
+        consecutive_pressure_ticks: 0i64,
+    }
+}
+
+pub fn test_backpressure_clear_allow() {
+    let v = evaluate_backpressure_yield(make_clear_backpressure_input())
+    assert(v.ok)
+    assert(v.allow)
+    assert(v.verdict == "allow")
+    assert(v.backend == "native_blood_s0")
+    assert(v.reason_codes[0] == "CLEAR")
+    assert(v.retry_after_ms == 0i64)
+    assert(v.consecutive_pressure_ticks == 0i64)
+}
+
+pub fn test_backpressure_ram_pressure_yields() {
+    let inp = make_clear_backpressure_input()
+    inp.ram_used_pct = 90i64
+    let v = evaluate_backpressure_yield(inp)
+    assert(v.ok)
+    assert(!v.allow)
+    assert(v.verdict == "yield")
+    assert(v.reason_codes[0] == "RAM_PRESSURE")
+    assert(v.consecutive_pressure_ticks == 1i64)
+}
+
+pub fn test_backpressure_latency_spike_yields() {
+    let inp = make_clear_backpressure_input()
+    inp.latency_ms = 200i64
+    inp.baseline_latency_ms = 100i64
+    let v = evaluate_backpressure_yield(inp)
+    assert(v.ok)
+    assert(!v.allow)
+    assert(v.verdict == "yield")
+    assert(v.reason_codes[0] == "LATENCY_SPIKE")
+    assert(v.consecutive_pressure_ticks == 1i64)
+}
+
+pub fn test_backpressure_429_retry_after_backoff() {
+    let inp = make_clear_backpressure_input()
+    inp.http_status = 429i64
+    inp.retry_after_sec = 5i64
+    inp.consecutive_pressure_ticks = 2i64
+    let v = evaluate_backpressure_yield(inp)
+    assert(v.ok)
+    assert(!v.allow)
+    assert(v.verdict == "backoff")
+    assert(v.reason_codes[0] == "HTTP_429_RETRY_AFTER")
+    assert(v.retry_after_ms == 5000i64)
+    assert(v.consecutive_pressure_ticks == 3i64)
+}
+
+pub fn test_backpressure_pause_wall_overrides_all() {
+    let inp = make_clear_backpressure_input()
+    inp.pause_wall = true
+    inp.http_status = 429i64
+    inp.ram_used_pct = 95i64
+    let v = evaluate_backpressure_yield(inp)
+    assert(v.ok)
+    assert(!v.allow)
+    assert(v.verdict == "pause")
+    assert(v.reason_codes[0] == "PAUSE_WALL")
+}
+
+pub fn test_backpressure_fail_closed_json() {
+    let fail_json = fail_safe_backpressure_json("MALFORMED_INPUT")
+    let decoded = std.json.decode<BackpressureVerdict>(fail_json) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(!decoded.ok)
+    assert(!decoded.allow)
+    assert(decoded.verdict == "yield")
+    assert(decoded.retry_after_ms == -1i64)
+    assert(decoded.reason_codes[0] == "MALFORMED_INPUT")
+}

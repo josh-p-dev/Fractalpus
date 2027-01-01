@@ -52,11 +52,26 @@ from fractalpus.smartscripts.triad_composer import execute_triad_smartscript
 
 __all__ = [
     "CRUCIBLE_SCHEMA_VERSION",
+    "FORBIDDEN_LIVE_FALLBACK_PROVENANCE",
+    "LIVE_FOUR_TIER_SCHEMA_VERSION",
+    "S0_ALLOWED_PROVENANCE",
+    "S0_MAX_LATENCY_MS",
     "format_crucible_report_text",
     "run_depot_v040_e2e_crucible",
+    "verify_live_four_tier_receipts",
 ]
 
 CRUCIBLE_SCHEMA_VERSION: str = "depot_v040_crucible_receipt.v1"
+LIVE_FOUR_TIER_SCHEMA_VERSION: str = "depot_v040_live_four_tier_receipt.v1"
+S0_ALLOWED_PROVENANCE: frozenset[str] = frozenset({"s0_deterministic", "blood_s0"})
+S0_MAX_LATENCY_MS: float = 10.0
+FORBIDDEN_LIVE_FALLBACK_PROVENANCE: frozenset[str] = frozenset(
+    {
+        "s1_deterministic_fallback",
+        "s2_deterministic_fallback",
+        "s2_5_deterministic_fallback",
+    }
+)
 
 
 def _require_finite_ms(value: Any, *, label: str = "latency_ms") -> float:
@@ -392,11 +407,254 @@ def _stage_vision_motor_roundtrip(sd: Any, work_repo: Path) -> tuple[dict[str, A
     return stage_receipt, roundtrip_ok
 
 
+def _require_non_empty_str(value: Any) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else None
+    return None
+
+
+def _is_non_negative_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value)) and float(value) >= 0.0
+
+
+def _verify_single_live_tier(
+    tier_key: str,
+    raw: Any,
+    *,
+    s0_max_latency_ms: float,
+) -> tuple[dict[str, Any], list[str], bool]:
+    """Validate one tier receipt for live 4-tier verification.
+
+    Returns ``(tier_summary, errors, is_fallback_violation)``.
+    """
+    if not isinstance(raw, Mapping):
+        return (
+            {
+                "tier": tier_key,
+                "status": "missing",
+                "ok": False,
+                "provenance": None,
+                "latency_ms": None,
+                "errors": [f"{tier_key}: missing or non-mapping receipt"],
+            },
+            [f"{tier_key}: missing or non-mapping receipt"],
+            False,
+        )
+
+    provenance = _require_non_empty_str(raw.get("provenance"))
+    explicit_status = _require_non_empty_str(raw.get("status"))
+    verdict = _require_non_empty_str(raw.get("verdict"))
+    latency_raw = raw.get("latency_ms")
+    if latency_raw is None and tier_key == "s2_5":
+        latency_raw = raw.get("wall_latency_ms")
+    latency_ms = float(latency_raw) if _is_non_negative_number(latency_raw) else None
+
+    errors: list[str] = []
+    fallback_violation = False
+
+    if provenance in FORBIDDEN_LIVE_FALLBACK_PROVENANCE:
+        fallback_violation = True
+        errors.append(
+            f"{tier_key}: forbidden deterministic fallback provenance {provenance!r} in live mode"
+        )
+    if (
+        (explicit_status and explicit_status.upper() == "ALIGNED")
+        or (verdict and verdict.upper() == "ALIGNED")
+    ) and (
+        fallback_violation
+        or provenance is None
+        or provenance in FORBIDDEN_LIVE_FALLBACK_PROVENANCE
+    ):
+        fallback_violation = True
+        errors.append(
+            f"{tier_key}: silent fake ALIGNED fallback detected in live mode"
+        )
+
+    if explicit_status == "intelligence_unavailable" and not fallback_violation:
+        summary: dict[str, Any] = {
+            "tier": tier_key,
+            "status": "intelligence_unavailable",
+            "ok": False,
+            "provenance": provenance,
+            "latency_ms": latency_ms,
+            "reason": _require_non_empty_str(raw.get("reason")),
+            "errors": [],
+        }
+        return summary, [], False
+
+    if tier_key == "s0":
+        if provenance not in S0_ALLOWED_PROVENANCE:
+            errors.append(
+                f"s0: expected provenance in {sorted(S0_ALLOWED_PROVENANCE)}, got {provenance!r}"
+            )
+        if latency_ms is None:
+            errors.append("s0: missing or invalid latency_ms")
+        elif latency_ms >= s0_max_latency_ms:
+            errors.append(
+                f"s0: latency_ms={latency_ms} exceeds threshold < {s0_max_latency_ms}ms"
+            )
+        summary = {
+            "tier": tier_key,
+            "status": "ok" if not errors else ("fallback_violation" if fallback_violation else "failed"),
+            "ok": not errors,
+            "provenance": provenance,
+            "latency_ms": latency_ms,
+            "errors": errors,
+        }
+        return summary, errors, fallback_violation
+
+    if tier_key == "s1":
+        if provenance != "s1_jev_live":
+            errors.append(f"s1: expected provenance 's1_jev_live', got {provenance!r}")
+        jev_call_id = _require_non_empty_str(raw.get("jev_call_id"))
+        if not jev_call_id:
+            errors.append("s1: missing non-empty jev_call_id")
+        cost_usd = float(raw["cost_usd"]) if _is_non_negative_number(raw.get("cost_usd")) else None
+        summary = {
+            "tier": tier_key,
+            "status": "ok" if not errors else ("fallback_violation" if fallback_violation else "failed"),
+            "ok": not errors,
+            "provenance": provenance,
+            "jev_call_id": jev_call_id,
+            "latency_ms": latency_ms,
+            "cost_usd": cost_usd,
+            "errors": errors,
+        }
+        return summary, errors, fallback_violation
+
+    if tier_key == "s2":
+        if provenance != "s2_openrouter_live":
+            errors.append(
+                f"s2: expected provenance 's2_openrouter_live', got {provenance!r}"
+            )
+        token_usage = raw.get("token_usage")
+        has_tokens = False
+        if isinstance(token_usage, Mapping):
+            has_tokens = any(
+                _is_non_negative_number(token_usage.get(k))
+                for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+            )
+        elif _is_non_negative_number(raw.get("total_tokens")):
+            has_tokens = True
+        if not has_tokens:
+            errors.append("s2: missing real token usage fields")
+        cost_val = raw.get("cost_usd", raw.get("cost"))
+        has_cost = _is_non_negative_number(cost_val)
+        if not has_cost:
+            errors.append("s2: missing real cost field (cost_usd or cost)")
+        summary = {
+            "tier": tier_key,
+            "status": "ok" if not errors else ("fallback_violation" if fallback_violation else "failed"),
+            "ok": not errors,
+            "provenance": provenance,
+            "latency_ms": latency_ms,
+            "token_usage": dict(token_usage) if isinstance(token_usage, Mapping) else raw.get("total_tokens"),
+            "cost_usd": float(cost_val) if has_cost else None,
+            "errors": errors,
+        }
+        return summary, errors, fallback_violation
+
+    # s2_5
+    if provenance != "s2_5_harness_live":
+        errors.append(
+            f"s2_5: expected provenance 's2_5_harness_live', got {provenance!r}"
+        )
+    harness = _require_non_empty_str(raw.get("harness"))
+    if not harness:
+        errors.append("s2_5: missing non-empty harness name")
+    exit_code_raw = raw.get("exit_code")
+    if isinstance(exit_code_raw, bool) or not isinstance(exit_code_raw, int):
+        errors.append("s2_5: missing integer exit_code")
+        exit_code = None
+    else:
+        exit_code = exit_code_raw
+    artifact_ref = _require_non_empty_str(raw.get("artifact_ref"))
+    if latency_ms is None and not artifact_ref:
+        errors.append("s2_5: missing wall latency_ms/wall_latency_ms or artifact_ref")
+    summary = {
+        "tier": tier_key,
+        "status": "ok" if not errors else ("fallback_violation" if fallback_violation else "failed"),
+        "ok": not errors,
+        "provenance": provenance,
+        "harness": harness,
+        "exit_code": exit_code,
+        "latency_ms": latency_ms,
+        "artifact_ref": artifact_ref,
+        "errors": errors,
+    }
+    return summary, errors, fallback_violation
+
+
+def verify_live_four_tier_receipts(
+    tier_receipts: Mapping[str, Any],
+    *,
+    s0_max_latency_ms: float = S0_MAX_LATENCY_MS,
+) -> dict[str, Any]:
+    """Verify live 4-tier (S0, S1, S2, S2.5) receipts with anti-flattening gate.
+
+    Explicitly rejects fake deterministic fallbacks in live mode and separates
+    ``live_verified``, ``intelligence_unavailable``, and ``fallback_violation``.
+    """
+    if not isinstance(tier_receipts, Mapping):
+        raise TypeError(
+            f"tier_receipts must be a mapping, got {type(tier_receipts).__name__}"
+        )
+    max_s0_ms = _require_finite_ms(s0_max_latency_ms, label="s0_max_latency_ms")
+
+    tiers_out: dict[str, dict[str, Any]] = {}
+    all_errors: list[str] = []
+    fallback_violations: list[str] = []
+    unavailable_tiers: list[str] = []
+
+    for tier_key in ("s0", "s1", "s2", "s2_5"):
+        summary, errs, is_fallback = _verify_single_live_tier(
+            tier_key,
+            tier_receipts.get(tier_key),
+            s0_max_latency_ms=max_s0_ms,
+        )
+        tiers_out[tier_key] = summary
+        if errs:
+            all_errors.extend(errs)
+        if is_fallback:
+            fallback_violations.append(tier_key)
+        if summary.get("status") == "intelligence_unavailable":
+            unavailable_tiers.append(tier_key)
+
+    if fallback_violations:
+        status = "fallback_violation"
+        ok = False
+    elif all_errors:
+        status = "verification_failed"
+        ok = False
+    elif unavailable_tiers:
+        status = "intelligence_unavailable"
+        ok = False
+    else:
+        status = "live_verified"
+        ok = True
+
+    return {
+        "schema_version": LIVE_FOUR_TIER_SCHEMA_VERSION,
+        "status": status,
+        "ok": ok,
+        "s0_max_latency_ms": max_s0_ms,
+        "tiers": tiers_out,
+        "fallback_violations": fallback_violations,
+        "unavailable_tiers": unavailable_tiers,
+        "errors": all_errors,
+    }
+
+
 def run_depot_v040_e2e_crucible(
     repo_root: Path | None = None,
     *,
     sterile_temp: bool = True,
     simulate_depot_absent: bool = False,
+    live_mode: bool = False,
+    tier_receipts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute the 5-stage ``smartscript-depot`` v0.4.0 E2E parity crucible."""
     if not isinstance(sterile_temp, bool):
@@ -405,6 +663,8 @@ def run_depot_v040_e2e_crucible(
         raise TypeError(
             f"simulate_depot_absent must be a bool, got {type(simulate_depot_absent).__name__}"
         )
+    if not isinstance(live_mode, bool):
+        raise TypeError(f"live_mode must be a bool, got {type(live_mode).__name__}")
     if repo_root is not None:
         if isinstance(repo_root, str):
             if not repo_root.strip():
@@ -463,7 +723,7 @@ def run_depot_v040_e2e_crucible(
         total_latency_ms = _require_finite_ms(
             round((time.perf_counter() - t_start) * 1000.0, 3), label="total_latency_ms"
         )
-        return {
+        result: dict[str, Any] = {
             "schema_version": CRUCIBLE_SCHEMA_VERSION,
             "ok": all_ok,
             "calls_ssdepot": calls_ssdepot,
@@ -476,6 +736,13 @@ def run_depot_v040_e2e_crucible(
             "zero_duplicate_plumbing_verified": zero_duplicate_plumbing_verified,
             "total_latency_ms": total_latency_ms,
         }
+        if live_mode:
+            live_four_tier = verify_live_four_tier_receipts(tier_receipts or {})
+            result["live_mode"] = True
+            result["live_status"] = live_four_tier["status"]
+            result["live_four_tier"] = live_four_tier
+            result["ok"] = bool(all_ok and live_four_tier["ok"])
+        return result
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
@@ -502,4 +769,22 @@ def format_crucible_report_text(receipt: Mapping[str, Any]) -> str:
             if lat is not None:
                 lat = _require_finite_ms(lat, label=f"stages.{name}.latency_ms")
             lines.append(f"  - {name}: {status} ({lat}ms)")
+    live = receipt.get("live_four_tier")
+    if isinstance(live, Mapping):
+        lines.append(f"  Live 4-Tier Verification: {live.get('status', 'unknown')}")
+        tiers = live.get("tiers", {})
+        if isinstance(tiers, Mapping):
+            for tkey in ("s0", "s1", "s2", "s2_5"):
+                tinfo = tiers.get(tkey)
+                if not isinstance(tinfo, Mapping):
+                    continue
+                tstatus = tinfo.get("status", "unknown")
+                tprov = tinfo.get("provenance")
+                tlat = tinfo.get("latency_ms")
+                lat_part = f"{tlat}ms" if tlat is not None else "n/a"
+                lines.append(f"    - {tkey}: {tstatus} (provenance={tprov}, latency={lat_part})")
+        errors = live.get("errors", [])
+        if isinstance(errors, list) and errors:
+            for err in errors:
+                lines.append(f"    ! {err}")
     return "\n".join(lines)

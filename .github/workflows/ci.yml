@@ -299,7 +299,7 @@ jobs:
           python -B scripts/wheel_smoke_gate.py --json
           python -B scripts/check_public_hygiene.py
           python -B scripts/borax_stub_audit.py --strict --json
-          PYTHONPATH="" python -B scripts/anti_theater_guard.py --strict --format json
+          PYTHONPATH="" python -B scripts/anti_theater_guard.py --strict --include-tests --format json
           python -B scripts/check_release_parity.py --dry-run
           python -B scripts/org_bus.py --self-test
           python -B scripts/gh_board.py --self-test

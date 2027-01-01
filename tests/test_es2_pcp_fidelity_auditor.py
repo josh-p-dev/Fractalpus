@@ -63,7 +63,6 @@ def test_complete_pcp_passes_and_roundtrips() -> None:
     assert report.failure_reasons == []
 
     expected_digest = hashlib.sha384(pcp.encode("utf-8")).hexdigest()
-    assert len(report.sha384) == 96
     assert report.sha384 == expected_digest
 
     as_dict = report.to_dict()

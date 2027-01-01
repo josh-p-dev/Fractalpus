@@ -109,6 +109,7 @@ Workspace {
     "squad_spec_s0",
     "stack_detect_s0",
     "census_scanner_s0",
+    "ledger_indexer_s0",
   ],
   toolchain: "0.0.23",
 }

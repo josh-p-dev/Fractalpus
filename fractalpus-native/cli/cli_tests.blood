@@ -728,3 +728,19 @@ test "stdio capture run_cli census-scan and census_scanner_s0 health" {
         }
     }
 }
+
+test "stdio capture ledger_indexer_s0 health" {
+    provide { std.sys.Host, RawSys, AuditedCrypto.Live, std.tasks.PoolTasks, autopilot.Win32Kernel32 } {
+        provide { std.sys.Stdio.Capture } {
+            try {
+                let code = ledger_indexer_s0.run_cli_args(["health"])
+                assert(code == 0u8)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert(std.text.contains(out, "\"package\":\"ledger_indexer_s0\""))
+                assert(std.text.contains(out, "\"ok\":true"))
+            } catch {
+                std.Malformed { .. } => assert(false)
+            }
+        }
+    }
+}

@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.vitals.zero_drift_import_cycle_gate import audit_import_cycles
+
 CALLSITE_WIRING_HONESTY_SCHEMA_VERSION: str = "gp3.callsite_wiring_honesty_gate.v1"
 
 
@@ -337,9 +339,51 @@ def audit_callsite_wiring_honesty(
     )
 
 
+def audit_callsite_and_import_cycles(
+    source_or_path: str | Path,
+    cycle_root: str | Path | None = None,
+    *,
+    target_symbols: Iterable[str] | None = None,
+    module_prefixes: Iterable[str] | None = None,
+    package_name: str = "",
+    path_label: str = "",
+) -> dict[str, Any]:
+    """Run call-site wiring honesty together with AST import-cycle regression audit."""
+    callsite_report = audit_callsite_wiring_honesty(
+        source_or_path,
+        target_symbols=target_symbols,
+        module_prefixes=module_prefixes,
+        path_label=path_label,
+    )
+    resolved_cycle_root: Path | None = None
+    if cycle_root is not None:
+        resolved_cycle_root = Path(cycle_root)
+    elif isinstance(source_or_path, Path):
+        resolved_cycle_root = (
+            source_or_path if source_or_path.is_dir() else source_or_path.parent
+        )
+    else:
+        candidate = Path(str(source_or_path))
+        if "\n" not in str(source_or_path) and candidate.exists():
+            resolved_cycle_root = candidate if candidate.is_dir() else candidate.parent
+
+    cycle_report = (
+        audit_import_cycles(resolved_cycle_root, package_name=package_name)
+        if resolved_cycle_root is not None
+        else None
+    )
+    ok = callsite_report.honest and (cycle_report is None or cycle_report.cycle_free)
+    return {
+        "ok": ok,
+        "callsite": callsite_report.to_dict(),
+        "import_cycles": cycle_report.to_dict() if cycle_report is not None else None,
+    }
+
+
 __all__ = [
     "CALLSITE_WIRING_HONESTY_SCHEMA_VERSION",
     "CallSiteHonestyReport",
     "LaunderedImportFinding",
+    "audit_callsite_and_import_cycles",
     "audit_callsite_wiring_honesty",
 ]

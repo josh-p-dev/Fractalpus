@@ -1,0 +1,142 @@
+namespace tile_cohere_s0
+
+@derive(std.Json)
+pub struct SeatTileSnapshot {
+    pub seat_id: str
+    pub tile_key: str
+    pub tile_epoch: i64
+    pub frame_version: i64
+    pub digest: str
+}
+
+@derive(std.Json)
+pub struct TornFrameRequest {
+    pub pre_epoch: i64
+    pub post_epoch: i64
+    pub previous_epoch: i64
+    pub tiles: Vec<SeatTileSnapshot>
+}
+
+@derive(std.Json)
+pub struct OffendingTile {
+    pub seat_id: str
+    pub tile_key: str
+    pub tile_epoch: i64
+    pub frame_version: i64
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct TornFrameVerdict {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub accepted: bool
+    pub verdict: str
+    pub pre_epoch: i64
+    pub post_epoch: i64
+    pub epoch_monotonic: bool
+    pub coherent_count: u64
+    pub offending_count: u64
+    pub offending_tiles: Vec<OffendingTile>
+    pub reason_codes: Vec<str>
+}
+
+priv fn push_unique_reason(mut reasons: Vec<str>, code: str) needs {} {
+    let i: u64 = 0
+    while (i < reasons.len()) {
+        if (reasons[i] == code) {
+            return
+        }
+        i += 1
+    }
+    reasons.push(code.clone())
+}
+
+pub fn evaluate_torn_frame(req: TornFrameRequest) -> TornFrameVerdict needs {} {
+    let epoch_monotonic = req.pre_epoch >= req.previous_epoch && req.post_epoch >= req.previous_epoch
+    let torn_epoch = req.pre_epoch != req.post_epoch
+    let reason_codes = Vec<str>.new()
+    if (!epoch_monotonic) {
+        push_unique_reason(mut reason_codes, "epoch_regression")
+    }
+    if (torn_epoch) {
+        push_unique_reason(mut reason_codes, "torn_epoch_mismatch")
+    }
+
+    let version_split = false
+    let has_ref_version = false
+    let ref_version: i64 = 0i64
+    let v_idx: u64 = 0
+    while (v_idx < req.tiles.len()) {
+        let entry = req.tiles[v_idx]
+        if (!has_ref_version) {
+            ref_version = entry.frame_version
+            has_ref_version = true
+        } else if (entry.frame_version != ref_version) {
+            version_split = true
+        }
+        v_idx += 1
+    }
+    if (version_split) {
+        push_unique_reason(mut reason_codes, "seat_version_split")
+    }
+
+    let offending_tiles = Vec<OffendingTile>.new()
+    let coherent_count: u64 = 0u64
+    let i: u64 = 0
+    while (i < req.tiles.len()) {
+        let entry = req.tiles[i]
+        if (entry.digest.is_empty()) {
+            push_unique_reason(mut reason_codes, "missing_digest")
+            offending_tiles.push(OffendingTile {
+                seat_id: entry.seat_id.clone(),
+                tile_key: entry.tile_key.clone(),
+                tile_epoch: entry.tile_epoch,
+                frame_version: entry.frame_version,
+                reason: "missing_digest",
+            })
+        } else if (entry.tile_epoch != req.pre_epoch || entry.tile_epoch != req.post_epoch) {
+            push_unique_reason(mut reason_codes, "dirty_tile_skew")
+            offending_tiles.push(OffendingTile {
+                seat_id: entry.seat_id.clone(),
+                tile_key: entry.tile_key.clone(),
+                tile_epoch: entry.tile_epoch,
+                frame_version: entry.frame_version,
+                reason: "dirty_tile_skew",
+            })
+        } else {
+            coherent_count += 1u64
+        }
+        i += 1
+    }
+
+    let offending_count = offending_tiles.len()
+    let accepted = epoch_monotonic && !torn_epoch && offending_count == 0u64 && !version_split
+    let verdict = if (accepted) {
+        "accepted"
+    } else if (!epoch_monotonic) {
+        "epoch_regression"
+    } else if (torn_epoch) {
+        "torn_epoch_mismatch"
+    } else if (version_split) {
+        "seat_version_split"
+    } else {
+        reason_codes[0].clone()
+    }
+
+    TornFrameVerdict {
+        ok: true,
+        backend: "blood_s0",
+        engine: "tile_cohere_s0",
+        accepted: accepted,
+        verdict: verdict,
+        pre_epoch: req.pre_epoch,
+        post_epoch: req.post_epoch,
+        epoch_monotonic: epoch_monotonic,
+        coherent_count: coherent_count,
+        offending_count: offending_count,
+        offending_tiles: offending_tiles,
+        reason_codes: reason_codes,
+    }
+}

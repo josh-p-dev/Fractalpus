@@ -132,7 +132,7 @@ priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoErro
 
 priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if (args.is_empty()) {
-        std.sys.Stdio.write_out("usage: tile_cohere_s0 <--version|self-test|check>\n")?
+        std.sys.Stdio.write_out("usage: tile_cohere_s0 <--version|self-test|check|torn-frame-check>\n")?
         return 0u8
     }
 
@@ -160,6 +160,19 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { st
                 std.json.Bad { .. } => return write_err("INVALID_JSON: failed to decode check request")?
             }
             let resp = check_coherence(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            write_err("IO_ERROR: failed to read stdin")?
+        }
+    } else if (cmd == "torn-frame-check") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<TornFrameRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON: failed to decode torn-frame-check request")?
+            }
+            let resp = evaluate_torn_frame(req)
             let out = std.json.encode(resp)
             std.sys.Stdio.write_out("$out\n")?
             0u8

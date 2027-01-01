@@ -253,3 +253,149 @@ pub fn test_tile_cohere_s0_cli_unknown_cmd_and_json_roundtrip() -> u8 {
 test "tile_cohere_s0 cli unknown cmd and json roundtrip" {
     assert(test_tile_cohere_s0_cli_unknown_cmd_and_json_roundtrip() == 0u8)
 }
+
+pub fn test_torn_frame_clean_coherent() {
+    let tiles = Vec<tile_cohere_s0.SeatTileSnapshot>.new()
+    tiles.push(tile_cohere_s0.SeatTileSnapshot {
+        seat_id: "seat-a",
+        tile_key: "0,0",
+        tile_epoch: 10i64,
+        frame_version: 42i64,
+        digest: "sha256:aaa",
+    })
+    tiles.push(tile_cohere_s0.SeatTileSnapshot {
+        seat_id: "seat-b",
+        tile_key: "1,0",
+        tile_epoch: 10i64,
+        frame_version: 42i64,
+        digest: "sha256:bbb",
+    })
+    let resp = tile_cohere_s0.evaluate_torn_frame(tile_cohere_s0.TornFrameRequest {
+        pre_epoch: 10i64,
+        post_epoch: 10i64,
+        previous_epoch: 9i64,
+        tiles: tiles,
+    })
+    assert(resp.ok)
+    assert(resp.accepted)
+    assert(resp.verdict == "accepted")
+    assert(resp.epoch_monotonic)
+    assert(resp.coherent_count == 2u64)
+    assert(resp.offending_count == 0u64)
+    assert(resp.reason_codes.len() == 0u64)
+}
+
+pub fn test_torn_frame_epoch_mismatch() {
+    let tiles = Vec<tile_cohere_s0.SeatTileSnapshot>.new()
+    tiles.push(tile_cohere_s0.SeatTileSnapshot {
+        seat_id: "seat-a",
+        tile_key: "0,0",
+        tile_epoch: 10i64,
+        frame_version: 42i64,
+        digest: "sha256:aaa",
+    })
+    let resp = tile_cohere_s0.evaluate_torn_frame(tile_cohere_s0.TornFrameRequest {
+        pre_epoch: 10i64,
+        post_epoch: 11i64,
+        previous_epoch: 9i64,
+        tiles: tiles,
+    })
+    assert(resp.ok)
+    assert(!resp.accepted)
+    assert(resp.verdict == "torn_epoch_mismatch")
+    assert(resp.epoch_monotonic)
+    assert(resp.reason_codes.len() >= 1u64)
+}
+
+pub fn test_torn_frame_dirty_tile_skew_and_missing_digest() {
+    let tiles = Vec<tile_cohere_s0.SeatTileSnapshot>.new()
+    tiles.push(tile_cohere_s0.SeatTileSnapshot {
+        seat_id: "seat-a",
+        tile_key: "0,0",
+        tile_epoch: 9i64,
+        frame_version: 42i64,
+        digest: "sha256:aaa",
+    })
+    tiles.push(tile_cohere_s0.SeatTileSnapshot {
+        seat_id: "seat-b",
+        tile_key: "1,0",
+        tile_epoch: 10i64,
+        frame_version: 42i64,
+        digest: "",
+    })
+    let resp = tile_cohere_s0.evaluate_torn_frame(tile_cohere_s0.TornFrameRequest {
+        pre_epoch: 10i64,
+        post_epoch: 10i64,
+        previous_epoch: 9i64,
+        tiles: tiles,
+    })
+    assert(resp.ok)
+    assert(!resp.accepted)
+    assert(resp.coherent_count == 0u64)
+    assert(resp.offending_count == 2u64)
+    assert(resp.offending_tiles[0].reason == "dirty_tile_skew")
+    assert(resp.offending_tiles[1].reason == "missing_digest")
+}
+
+pub fn test_torn_frame_epoch_regression_and_version_split() {
+    let reg_tiles = Vec<tile_cohere_s0.SeatTileSnapshot>.new()
+    reg_tiles.push(tile_cohere_s0.SeatTileSnapshot {
+        seat_id: "seat-a",
+        tile_key: "0,0",
+        tile_epoch: 8i64,
+        frame_version: 42i64,
+        digest: "sha256:aaa",
+    })
+    let reg_resp = tile_cohere_s0.evaluate_torn_frame(tile_cohere_s0.TornFrameRequest {
+        pre_epoch: 8i64,
+        post_epoch: 8i64,
+        previous_epoch: 10i64,
+        tiles: reg_tiles,
+    })
+    assert(reg_resp.ok)
+    assert(!reg_resp.accepted)
+    assert(!reg_resp.epoch_monotonic)
+    assert(reg_resp.verdict == "epoch_regression")
+
+    let split_tiles = Vec<tile_cohere_s0.SeatTileSnapshot>.new()
+    split_tiles.push(tile_cohere_s0.SeatTileSnapshot {
+        seat_id: "seat-a",
+        tile_key: "0,0",
+        tile_epoch: 10i64,
+        frame_version: 42i64,
+        digest: "sha256:aaa",
+    })
+    split_tiles.push(tile_cohere_s0.SeatTileSnapshot {
+        seat_id: "seat-b",
+        tile_key: "1,0",
+        tile_epoch: 10i64,
+        frame_version: 43i64,
+        digest: "sha256:bbb",
+    })
+    let split_resp = tile_cohere_s0.evaluate_torn_frame(tile_cohere_s0.TornFrameRequest {
+        pre_epoch: 10i64,
+        post_epoch: 10i64,
+        previous_epoch: 9i64,
+        tiles: split_tiles,
+    })
+    assert(split_resp.ok)
+    assert(!split_resp.accepted)
+    assert(split_resp.epoch_monotonic)
+    assert(split_resp.verdict == "seat_version_split")
+}
+
+test "torn frame clean coherent" {
+    test_torn_frame_clean_coherent()
+}
+
+test "torn frame epoch mismatch" {
+    test_torn_frame_epoch_mismatch()
+}
+
+test "torn frame dirty tile skew and missing digest" {
+    test_torn_frame_dirty_tile_skew_and_missing_digest()
+}
+
+test "torn frame epoch regression and version split" {
+    test_torn_frame_epoch_regression_and_version_split()
+}

@@ -136,14 +136,15 @@ pub fn test_wt3_router_transport_contracts() -> u8 {
             ttl_s: .None,
             schema_version: "1.0",
         }
-        let .Ok(env) = try bus_comms.envelope.make_envelope(
+        let env_opt: Option<bus_comms.envelope.CommsEnvelopeV1> = try bus_comms.envelope.make_envelope(
             "#pr-ready",
             "pr-ready",
             .None,
             "wt3 transport check",
             payload,
             meta,
-        ) else {
+        )
+        let .Some(env) = env_opt else {
             return 31u8
         }
 

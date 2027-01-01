@@ -438,6 +438,25 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { st
         }
     }
 
+    if (cmd == "cost-drift" || cmd == "cost_drift_alarm") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<CostDriftRequest>(raw_json) catch {
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.write_out("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"invalid_json\"}\n")?
+                    return 1
+                }
+            }
+            let out = std.json.encode(evaluate_cost_drift(req))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        } else {
+            std.sys.Stdio.write_out("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"invalid_utf8\"}\n")?
+            return 1
+        }
+    }
+
     std.sys.Stdio.write_out("{\"ok\":false,\"engine\":\"blood_s0\",\"error\":\"unknown_subcommand\"}\n")?
     1
 }

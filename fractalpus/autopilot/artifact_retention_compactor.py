@@ -461,6 +461,32 @@ def verify_compaction_dr_snapshot(
     )
 
 
+def run_retention_and_dr_verification(
+    root_path: str | Path,
+    policy: ArtifactRetentionPolicy,
+    *,
+    workspaces: dict[str, str | Path] | None = None,
+    staging_root: str | Path | None = None,
+    snapshot_id: str | None = None,
+    now_utc: datetime | None = None,
+) -> tuple[RetentionCompactionReceipt, DRRestoreVerificationReceipt | None]:
+    """Execute artifact compaction planning/execution and optional DR snapshot verification."""
+    compaction_receipt = execute_artifact_compaction(
+        root_path,
+        policy,
+        now_utc=now_utc,
+    )
+    dr_receipt: DRRestoreVerificationReceipt | None = None
+    if workspaces and staging_root is not None:
+        dr_receipt = verify_compaction_dr_snapshot(
+            workspaces,
+            staging_root,
+            snapshot_id=snapshot_id,
+            now_utc=now_utc,
+        )
+    return compaction_receipt, dr_receipt
+
+
 __all__ = [
     "ArtifactRetentionPolicy",
     "ArtifactRetentionSafetyError",
@@ -471,6 +497,7 @@ __all__ = [
     "create_dr_snapshot_manifest",
     "execute_artifact_compaction",
     "plan_artifact_compaction",
+    "run_retention_and_dr_verification",
     "verify_compaction_dr_snapshot",
     "verify_point_in_time_restore",
 ]

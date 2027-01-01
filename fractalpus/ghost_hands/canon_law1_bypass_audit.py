@@ -277,8 +277,12 @@ def audit_studio_workflow(
     actions: Sequence[Mapping[str, Any] | str],
     *,
     receipt: Mapping[str, Any] | str | Path | None = None,
+    latency_samples: Sequence[HardwareActionSample] | None = None,
+    p95_threshold_ms: float | Mapping[str, float] | None = None,
+    p99_threshold_ms: float | Mapping[str, float] | None = None,
+    required_os: Sequence[str] = ("windows", "macos", "linux"),
 ) -> CanonLaw1AuditReport:
-    """Audit a sequence of studio workflow actions (and optional purity receipt)."""
+    """Audit a sequence of studio workflow actions (and optional purity receipt / latency samples)."""
     verdicts: list[ActionAuditVerdict] = []
     if not isinstance(actions, Sequence) or isinstance(actions, (str, bytes)) or not actions:
         empty_digest = _sha256_text("EMPTY_WORKFLOW")
@@ -306,6 +310,35 @@ def audit_studio_workflow(
         else:
             rule = r_verdict.violations[0] if r_verdict.violations else "INPUT_PURITY_VIOLATION"
             verdicts.append(_block(len(verdicts), rule, "input purity receipt failed", r_digest))
+
+    if latency_samples is not None:
+        crucible_receipt = audit_canon_law1_latency_crucible(
+            latency_samples,
+            p95_threshold_ms=p95_threshold_ms,
+            p99_threshold_ms=p99_threshold_ms,
+            required_os=required_os,
+        )
+        c_digest = _sha256_text(_canonical_json(crucible_receipt.to_dict()))
+        if crucible_receipt.compliant:
+            verdicts.append(
+                ActionAuditVerdict(
+                    index=len(verdicts),
+                    allowed=True,
+                    exit_code=0,
+                    rule_code="OK_LATENCY_CRUCIBLE",
+                    reason="verified Canon Law 1 latency crucible",
+                    payload_sha256=c_digest,
+                )
+            )
+        else:
+            verdicts.append(
+                _block(
+                    len(verdicts),
+                    "LATENCY_CRUCIBLE_VIOLATION",
+                    "Canon Law 1 latency crucible failed",
+                    c_digest,
+                )
+            )
 
     allowed_count = sum(1 for v in verdicts if v.allowed)
     blocked_count = len(verdicts) - allowed_count

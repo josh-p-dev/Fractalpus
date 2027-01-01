@@ -7,16 +7,38 @@ Tier 2 promotion and demotion decisions. Uses only the Python standard library.
 
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from decimal import Decimal, ROUND_CEILING
-import hashlib
 import json
 import math
 import os
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
+
+from fractalpus.strangler_cells.lineage_and_profiler_helpers import (
+    _PROFILE_SKIP_DIRS,  # noqa: F401
+    _canonical_type_encode,  # noqa: F401
+    _detect_stack_idioms_and_layout,
+    _extract_clean_str_tuple,
+    _first_non_empty_str,
+    _load_repo_scars,
+    _require_finite_float,
+    _require_non_empty_str,
+    _require_non_neg_float_field,
+    _require_non_neg_int_field,
+    _require_non_negative_float,
+    _require_non_negative_int,
+    _require_str_list,
+    _safe_non_neg_float,  # noqa: F401
+    _safe_optional_duration_ms,
+    _to_non_negative_microdollars,
+    canonical_digest,  # noqa: F401
+    canonical_json,
+    safe_exc_str,
+    utc_now_iso,
+)
 
 SCHEMA_VERSION = "1.0"
 VALID_TIERS = ("T1", "T2", "T3", "T4")
@@ -54,203 +76,6 @@ DEMOTION_WINDOW_SIZE = 20
 DEMOTION_MAX_BAILOUT_RATE = 0.15
 
 
-def canonical_json(payload: Any) -> str:
-    """Serialize *payload* to deterministic, compact, ASCII-safe JSON."""
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-
-
-def _canonical_type_encode(value: Any) -> Any:
-    """Recursively tag Python values so distinct types never collide in digests."""
-    if value is None:
-        return ["N"]
-    if isinstance(value, bool):
-        return ["B", value]
-    if isinstance(value, int):
-        return ["I", value]
-    if isinstance(value, float):
-        if math.isnan(value):
-            return ["F", "nan"]
-        if math.isinf(value):
-            return ["F", "inf" if value > 0 else "-inf"]
-        return ["F", value.hex()]
-    if isinstance(value, str):
-        return ["S", value]
-    if isinstance(value, bytes):
-        return ["Y", value.hex()]
-    if isinstance(value, list):
-        return ["L", [_canonical_type_encode(v) for v in value]]
-    if isinstance(value, tuple):
-        return ["T", [_canonical_type_encode(v) for v in value]]
-    if isinstance(value, (set, frozenset)):
-        tag = "SET" if isinstance(value, set) else "FSET"
-        encoded_items = []
-        for v in value:
-            ev = _canonical_type_encode(v)
-            encoded_items.append([canonical_json(ev), ev])
-        encoded_items.sort(key=lambda item: item[0])
-        return [tag, encoded_items]
-    if isinstance(value, dict):
-        encoded_pairs = []
-        for k, v in value.items():
-            ek = _canonical_type_encode(k)
-            encoded_pairs.append([canonical_json(ek), ek, _canonical_type_encode(v)])
-        encoded_pairs.sort(key=lambda item: item[0])
-        return ["D", encoded_pairs]
-    return value
-
-
-def canonical_digest(payload: Any) -> str:
-    """Return lowercase SHA-256 hex digest of type-tagged canonical JSON."""
-    encoded = canonical_json(_canonical_type_encode(payload))
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
-def safe_exc_str(exc: BaseException) -> str:
-    """Format *exc* without allowing broken __str__/__repr__ to escape."""
-    exc_type = type(exc).__name__
-    try:
-        return f"{exc_type}: {exc}"
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        return f"{exc_type}: {repr(exc)}"
-    except Exception:  # noqa: BLE001
-        return exc_type
-
-
-def utc_now_iso() -> str:
-    """Return the current UTC timestamp as an ISO-8601 string ending in 'Z'."""
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def _require_non_empty_str(value: Any, name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{name} must be a non-empty string")
-    return value
-
-
-def _require_str_list(value: Any, name: str) -> list[str]:
-    if not isinstance(value, (list, tuple)):
-        raise ValueError(f"{name} must be a list or tuple of strings")
-    result: list[str] = []
-    for item in value:
-        if not isinstance(item, str):
-            raise ValueError(f"{name} entries must be strings")
-        result.append(item)
-    return result
-
-
-def _require_non_negative_int(value: Any, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be a non-bool int")
-    if value < 0:
-        raise ValueError(f"{name} must be non-negative")
-    return value
-
-
-def _require_non_negative_float(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{name} must be a finite non-negative number")
-    result = float(value)
-    if not math.isfinite(result) or result < 0.0:
-        raise ValueError(f"{name} must be finite and non-negative")
-    return result
-
-
-def _require_finite_float(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{name} must be a finite number")
-    result = float(value)
-    if not math.isfinite(result):
-        raise ValueError(f"{name} must be finite")
-    return result
-
-
-def _safe_non_neg_float(value: Any, default: float = 0.0) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return default
-    result = float(value)
-    if not math.isfinite(result) or result < 0.0:
-        return default
-    return result
-
-
-def _safe_optional_duration_ms(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    result = float(value)
-    if not math.isfinite(result) or result < 0.0:
-        return None
-    return result
-
-
-def _require_non_neg_int_field(value: Any, name: str, *, default: int = 0) -> int:
-    if value is None:
-        return default
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return default
-    if isinstance(value, float) and not math.isfinite(value):
-        raise ValueError(f"{name} must be finite")
-    if value < 0:
-        raise ValueError(f"{name} must be non-negative")
-    return int(value)
-
-
-def _require_non_neg_float_field(value: Any, name: str, *, default: float = 0.0) -> float:
-    if value is None:
-        return default
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return default
-    result = float(value)
-    if not math.isfinite(result):
-        raise ValueError(f"{name} must be finite")
-    if result < 0.0:
-        raise ValueError(f"{name} must be non-negative")
-    return result
-
-
-def _first_non_empty_str(*candidates: Any) -> str:
-    for value in candidates:
-        if isinstance(value, str):
-            stripped = value.strip()
-            if stripped:
-                return stripped
-    return ""
-
-
-def _extract_clean_str_tuple(value: Any, *, drop_none: bool = True) -> tuple[str, ...]:
-    if value is None:
-        return ()
-    if isinstance(value, str):
-        stripped = value.strip()
-        if not stripped or (drop_none and stripped == "none"):
-            return ()
-        return (stripped,)
-    if isinstance(value, (list, tuple)):
-        out: list[str] = []
-        for item in value:
-            if isinstance(item, str):
-                stripped = item.strip()
-                if stripped and not (drop_none and stripped == "none"):
-                    out.append(stripped)
-        return tuple(out)
-    return ()
-
-
-def _to_non_negative_microdollars(value: int | Decimal, name: str) -> int:
-    if isinstance(value, bool) or isinstance(value, float):
-        raise TypeError(f"{name} must be int or Decimal, not {type(value).__name__}")
-    if isinstance(value, int):
-        if value < 0:
-            raise ValueError(f"{name} must be non-negative")
-        return value
-    if isinstance(value, Decimal):
-        if not value.is_finite():
-            raise ValueError(f"{name} must be a finite Decimal")
-        if value < 0:
-            raise ValueError(f"{name} must be non-negative")
-        return int(value.to_integral_value(rounding=ROUND_CEILING))
-    raise TypeError(f"{name} must be int or Decimal, not {type(value).__name__}")
 
 
 @dataclass
@@ -283,7 +108,7 @@ class BindingClassification:
     def from_dict(cls, data: Mapping[str, Any]) -> BindingClassification:
         """Construct a validated BindingClassification from a mapping."""
         if not isinstance(data, Mapping):
-            raise ValueError("binding_classification must be a mapping")
+            raise ValueError("binding_classification must be a mapping")  # noqa: TRY004
         return cls(
             constants=data.get("constants", []),
             inputs=data.get("inputs", []),
@@ -386,7 +211,7 @@ class CognitiveTraceRecord:
     def from_dict(cls, data: Mapping[str, Any]) -> CognitiveTraceRecord:
         """Construct a validated CognitiveTraceRecord from a mapping."""
         if not isinstance(data, Mapping):
-            raise ValueError("trace record must be a mapping")
+            raise ValueError("trace record must be a mapping")  # noqa: TRY004
         binding_raw = data.get("binding_classification")
         binding = (
             binding_raw
@@ -1616,9 +1441,7 @@ class CognitiveProfiler:
             elif s.dimension == "topology" and (
                 s.causal_direction in ("regression_driver", "win_driver")
                 or abs(s.lift_vs_baseline) >= 0.05
-            ):
-                action = "tune_topology"
-            elif s.dimension == "role" and (
+            ) or s.dimension == "role" and (
                 s.causal_direction == "regression_driver" or s.lift_vs_baseline < -0.05
             ):
                 action = "tune_topology"
@@ -1934,160 +1757,7 @@ class CognitiveProfiler:
         return list(report["rsi_signals"])
 
 
-_PROFILE_SKIP_DIRS = frozenset({
-    ".git",
-    ".ops",
-    ".venv",
-    "venv",
-    "node_modules",
-    "__pycache__",
-    "target",
-    "dist",
-    "build",
-    ".tox",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".next",
-})
 
-
-def _load_repo_scars(ops_dir: Path) -> list[dict[str, Any]]:
-    """Load scar records from ``.ops/scars*.jsonl`` and ``.ops/scars.json``."""
-    scars: list[dict[str, Any]] = []
-    if not ops_dir.is_dir():
-        return scars
-
-    for path in sorted(ops_dir.glob("scars*.jsonl")):
-        if not path.is_file():
-            continue
-        try:
-            with path.open("rb") as fh:
-                for line_no, raw_bytes in enumerate(fh, start=1):
-                    if line_no == 1 and raw_bytes.startswith(b"\xef\xbb\xbf"):
-                        raw_bytes = raw_bytes[3:]
-                    text = raw_bytes.decode("utf-8", errors="ignore").strip()
-                    if not text:
-                        continue
-                    try:
-                        parsed = json.loads(text)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(parsed, dict):
-                        scars.append(parsed)
-        except OSError:
-            continue
-
-    scars_json = ops_dir / "scars.json"
-    if scars_json.is_file():
-        try:
-            data = json.loads(scars_json.read_text(encoding="utf-8-sig", errors="ignore"))
-            if isinstance(data, list):
-                scars.extend(item for item in data if isinstance(item, dict))
-            elif isinstance(data, dict):
-                entries = data.get("scars") or data.get("items") or data.get("records")
-                if isinstance(entries, list):
-                    scars.extend(item for item in entries if isinstance(item, dict))
-                elif data:
-                    scars.append(data)
-        except (OSError, json.JSONDecodeError):
-            pass
-
-    return scars
-
-
-def _detect_stack_idioms_and_layout(root: Path) -> tuple[list[str], dict[str, Any]]:
-    """Detect repository stack/build/test idioms and structural layout hints."""
-    idioms: list[str] = []
-    has_tests_dir = (root / "tests").is_dir() or (root / "test").is_dir()
-    workflows_dir = root / ".github" / "workflows"
-    has_ci = False
-    if workflows_dir.is_dir():
-        try:
-            has_ci = any(
-                p.is_file() and p.suffix.lower() in {".yml", ".yaml"}
-                for p in workflows_dir.iterdir()
-            )
-        except OSError:
-            has_ci = False
-
-    if (root / "pyproject.toml").is_file():
-        idioms.append("python:pyproject")
-    if (root / "setup.py").is_file():
-        idioms.append("python:setup_py")
-    if (root / "setup.cfg").is_file():
-        idioms.append("python:setup_cfg")
-    if (root / "requirements.txt").is_file():
-        idioms.append("python:requirements")
-    if (root / "Cargo.toml").is_file():
-        idioms.append("rust:cargo")
-    if (root / "package.json").is_file():
-        idioms.append("node:package_json")
-    if (root / "tsconfig.json").is_file():
-        idioms.append("node:tsconfig")
-    if (root / "go.mod").is_file():
-        idioms.append("go:mod")
-    if has_tests_dir:
-        idioms.append("pytest:tests_dir")
-    if has_ci:
-        idioms.append("ci:github_workflows")
-    if (root / "AGENTS.md").is_file():
-        idioms.append("docs:agents_md")
-    if (root / ".ops" / "fractalpus.json").is_file():
-        idioms.append("fractalpus:ops")
-
-    # Bounded scan for *.blood files and untested Python source modules
-    has_blood = False
-    py_source_stems: list[str] = []
-    test_stems: set[str] = set()
-    max_dirs = 64
-    visited_dirs = 0
-
-    for current, dirnames, filenames in os.walk(root):
-        visited_dirs += 1
-        if visited_dirs > max_dirs:
-            break
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in _PROFILE_SKIP_DIRS and not d.startswith(".")
-        )
-        cur_path = Path(current)
-        try:
-            rel_parts = cur_path.relative_to(root).parts
-        except ValueError:
-            rel_parts = ()
-        in_tests = bool(rel_parts and rel_parts[0] in {"tests", "test"})
-
-        for fname in sorted(filenames):
-            if fname.endswith(".blood"):
-                has_blood = True
-            elif fname.endswith(".py"):
-                stem = fname[:-3]
-                if in_tests or stem.startswith("test_") or stem.endswith("_test"):
-                    norm = stem
-                    if norm.startswith("test_"):
-                        norm = norm[5:]
-                    elif norm.endswith("_test"):
-                        norm = norm[:-5:]
-                    test_stems.add(norm)
-                elif stem not in {"__init__", "__main__", "setup", "conftest"}:
-                    if len(py_source_stems) < 50:
-                        py_source_stems.append(stem)
-
-    if has_blood:
-        idioms.append("blood:native")
-
-    untested_modules = sorted(
-        {stem for stem in py_source_stems if stem not in test_stems}
-    )
-
-    layout = {
-        "has_tests_dir": has_tests_dir,
-        "has_ci": has_ci,
-        "has_blood": has_blood,
-        "py_source_count": len(py_source_stems),
-        "untested_modules": untested_modules[:10],
-    }
-    return idioms, layout
 
 
 def profile_repo_cognitive_state(

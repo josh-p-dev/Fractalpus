@@ -7,18 +7,18 @@ Python 3.10+ standard library only.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from decimal import Decimal, ROUND_CEILING
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from decimal import ROUND_CEILING, Decimal
+from pathlib import Path
+from typing import Any
 
 from fractalpus.rsi import _io
-
 
 # ---------------------------------------------------------------------------
 # Helpers extracted from fractalpus/rsi/lineage.py
@@ -110,16 +110,18 @@ def verify_lineage_record(record: Mapping[str, Any]) -> tuple[bool, tuple[str, .
 
     for hash_field in ("diff_sha256", "eval_receipt_sha256"):
         raw_hash = record.get(hash_field)
-        if raw_hash is not None:
-            if not isinstance(raw_hash, str) or not _HEX_SHA256_RE.match(raw_hash.strip()):
-                reasons.append(f"invalid_{hash_field}")
+        if raw_hash is not None and (
+            not isinstance(raw_hash, str) or not _HEX_SHA256_RE.match(raw_hash.strip())
+        ):
+            reasons.append(f"invalid_{hash_field}")
 
     jev_score = record.get("jev_critique_score")
-    if jev_score is not None:
-        if isinstance(jev_score, bool) or not isinstance(jev_score, (int, float)):
-            reasons.append("invalid_jev_critique_score")
-        elif not math.isfinite(float(jev_score)):
-            reasons.append("invalid_jev_critique_score")
+    if jev_score is not None and (
+        isinstance(jev_score, bool)
+        or not isinstance(jev_score, (int, float))
+        or not math.isfinite(float(jev_score))
+    ):
+        reasons.append("invalid_jev_critique_score")
 
     fitness_vec = record.get("holdout_fitness_vector")
     if fitness_vec is not None:
@@ -245,10 +247,7 @@ def _check_multi_surface_sprawl(target_surface: str, diff_or_patch: Mapping[str,
         key_lower = key.lower()
         for other in other_surfaces:
             if (
-                key_lower == other
-                or key_lower.startswith(f"{other}.")
-                or key_lower.startswith(f"{other}/")
-                or key_lower.startswith(f"{other}:")
+                key_lower == other or key_lower.startswith((f"{other}.", f"{other}/", f"{other}:"))
             ):
                 raise ValueError(
                     f"multi_surface_sprawl: key {key!r} targets surface {other!r}, "
@@ -343,12 +342,10 @@ def verify_split_isolation(
         if tid in train_set:
             if "split_leakage_train_id_in_eval" not in reasons:
                 reasons.append("split_leakage_train_id_in_eval")
-        elif tid not in heldout_set:
-            if "eval_task_not_in_heldout" not in reasons:
-                reasons.append("eval_task_not_in_heldout")
-    if heldout_set - set(canonical_ids):
-        if "incomplete_heldout_coverage" not in reasons:
-            reasons.append("incomplete_heldout_coverage")
+        elif tid not in heldout_set and "eval_task_not_in_heldout" not in reasons:
+            reasons.append("eval_task_not_in_heldout")
+    if heldout_set - set(canonical_ids) and "incomplete_heldout_coverage" not in reasons:
+        reasons.append("incomplete_heldout_coverage")
     return len(reasons) == 0, tuple(reasons)
 
 
@@ -450,7 +447,7 @@ def _normalize_evotrace_line(line: str) -> str | None:
     norm = line.strip()
     if not norm:
         return None
-    if norm.startswith("#") or norm.startswith("//"):
+    if norm.startswith(("#", "//")):
         return None
     if len(norm) < 8:
         return None
@@ -535,10 +532,10 @@ def safe_exc_str(exc: BaseException) -> str:
     exc_type = type(exc).__name__
     try:
         return f"{exc_type}: {exc}"
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
     try:
-        return f"{exc_type}: {repr(exc)}"
+        return f"{exc_type}: {exc!r}"
     except Exception:  # noqa: BLE001
         return exc_type
 
@@ -556,11 +553,11 @@ def _require_non_empty_str(value: Any, name: str) -> str:
 
 def _require_str_list(value: Any, name: str) -> list[str]:
     if not isinstance(value, (list, tuple)):
-        raise ValueError(f"{name} must be a list or tuple of strings")
+        raise ValueError(f"{name} must be a list or tuple of strings")  # noqa: TRY004
     result: list[str] = []
     for item in value:
         if not isinstance(item, str):
-            raise ValueError(f"{name} entries must be strings")
+            raise ValueError(f"{name} entries must be strings")  # noqa: TRY004
         result.append(item)
     return result
 
@@ -663,7 +660,7 @@ def _extract_clean_str_tuple(value: Any, *, drop_none: bool = True) -> tuple[str
 
 
 def _to_non_negative_microdollars(value: int | Decimal, name: str) -> int:
-    if isinstance(value, bool) or isinstance(value, float):
+    if isinstance(value, (bool, float)):
         raise TypeError(f"{name} must be int or Decimal, not {type(value).__name__}")
     if isinstance(value, int):
         if value < 0:
@@ -769,8 +766,7 @@ def _detect_stack_idioms_and_layout(root: Path) -> tuple[list[str], dict[str, An
     max_dirs = 64
     visited_dirs = 0
 
-    for current, dirnames, filenames in os.walk(root):
-        visited_dirs += 1
+    for visited_dirs, (current, dirnames, filenames) in enumerate(os.walk(root), start=1):
         if visited_dirs > max_dirs:
             break
         dirnames[:] = sorted(
@@ -795,9 +791,11 @@ def _detect_stack_idioms_and_layout(root: Path) -> tuple[list[str], dict[str, An
                     elif norm.endswith("_test"):
                         norm = norm[:-5:]
                     test_stems.add(norm)
-                elif stem not in {"__init__", "__main__", "setup", "conftest"}:
-                    if len(py_source_stems) < 50:
-                        py_source_stems.append(stem)
+                elif (
+                    stem not in {"__init__", "__main__", "setup", "conftest"}
+                    and len(py_source_stems) < 50
+                ):
+                    py_source_stems.append(stem)
 
     if has_blood:
         idioms.append("blood:native")

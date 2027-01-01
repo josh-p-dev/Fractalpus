@@ -163,3 +163,14 @@ def test_profiler_scars_and_stack_detection(tmp_path: Path) -> None:
     (ops_dir / "scars.jsonl").write_text(json.dumps({"id": "scar-1"}) + "\n", encoding="utf-8")
     scars = helpers._load_repo_scars(ops_dir)
     assert scars == [{"id": "scar-1"}]
+
+
+def test_live_entrypoint_rsi_cli_help(capsys: pytest.CaptureFixture[str]) -> None:
+    """Live entrypoint ``fractalpus.rsi.__main__`` loads extracted helpers and responds."""
+    from fractalpus.rsi import __main__ as rsi_main
+
+    rc = rsi_main.main(["--help"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "usage:" in captured.out.lower()
+    assert lineage.verify_lineage_chain is helpers.verify_lineage_chain

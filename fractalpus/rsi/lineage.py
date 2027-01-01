@@ -8,14 +8,13 @@ Reuses primitives from ``fractalpus.eval_firewall`` and ``fractalpus.rsi._io``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import json
 import math
 import os
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
-import re
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from fractalpus.eval_firewall import (
     EvaluationReceipt,
@@ -37,7 +36,6 @@ from fractalpus.eval_firewall import (
     verify_evaluator_manifest,
 )
 from fractalpus.rsi import _io
-
 from fractalpus.strangler_cells.lineage_and_profiler_helpers import (
     _canonical_task_id,
     _check_multi_surface_sprawl,
@@ -45,7 +43,7 @@ from fractalpus.strangler_cells.lineage_and_profiler_helpers import (
     _compute_metrics,
     _count_patch_files,
     _efficiency_for_task,
-    _find_host_path_leak,
+    _find_host_path_leak,  # noqa: F401
     _is_finite_nonneg_number,
     _is_rule_expired,
     _is_strict_int,
@@ -59,6 +57,7 @@ from fractalpus.strangler_cells.lineage_and_profiler_helpers import (
     verify_lineage_record,
     verify_split_isolation,
 )
+
 # ---------------------------------------------------------------------------
 # 1. Constants
 # ---------------------------------------------------------------------------
@@ -113,7 +112,7 @@ def _emit_rsi_decision_effect(
 
         if is_rsi_telemetry_suppressed():
             return None
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     eff_ops: Path | str | None = (
         ops_dir if ops_dir is not None else os.environ.get("FRACTALPUS_OPS_DIR")
@@ -122,7 +121,7 @@ def _emit_rsi_decision_effect(
         return None
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
     organ_id = "fractalpus.rsi.lineage"
     contract = {
@@ -164,7 +163,7 @@ def _emit_rsi_decision_effect(
             },
             ops_dir=eff_ops,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -243,7 +242,7 @@ class MutationProposal:
         return payload
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "MutationProposal":
+    def from_dict(cls, data: Mapping[str, Any]) -> MutationProposal:
         return validate_mutation_proposal(data)
 
     def is_expired(
@@ -258,10 +257,11 @@ class MutationProposal:
             exp_dt = _parse_iso_utc(self.expiry_utc, field_name="expiry_utc")
             if now_dt >= exp_dt:
                 return True
-        if self.max_waves is not None and current_wave is not None:
-            if current_wave >= self.created_wave + self.max_waves:
-                return True
-        return False
+        return (
+            self.max_waves is not None
+            and current_wave is not None
+            and current_wave >= self.created_wave + self.max_waves
+        )
 
 
 def validate_mutation_proposal(
@@ -277,7 +277,7 @@ def validate_mutation_proposal(
     elif isinstance(proposal_or_dict, Mapping):
         data = dict(proposal_or_dict)
     else:
-        raise ValueError("proposal must be a MutationProposal or mapping")
+        raise ValueError("proposal must be a MutationProposal or mapping")  # noqa: TRY004
 
     proposal_id = str(data.get("proposal_id", "")).strip()
     if not proposal_id:
@@ -447,12 +447,12 @@ class MutationManifest:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "MutationManifest":
+    def from_dict(cls, data: Mapping[str, Any]) -> MutationManifest:
         if not isinstance(data, Mapping):
-            raise ValueError("manifest must be a mapping")
+            raise ValueError("manifest must be a mapping")  # noqa: TRY004
         raw_proposals = data.get("proposals")
         if not isinstance(raw_proposals, (list, tuple)):
-            raise ValueError("manifest proposals must be a list")
+            raise ValueError("manifest proposals must be a list")  # noqa: TRY004
         validated: list[MutationProposal] = []
         seen_ids: set[str] = set()
         for item in raw_proposals:
@@ -486,7 +486,7 @@ class MutationManifest:
         return sha256_bytes(payload)
 
     @classmethod
-    def load_json(cls, path: str | os.PathLike[str]) -> "MutationManifest":
+    def load_json(cls, path: str | os.PathLike[str]) -> MutationManifest:
         with open(path, "r", encoding="utf-8") as fh:
             return cls.from_dict(json.load(fh))
 
@@ -512,9 +512,9 @@ class HeldOutSplitSpec:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "HeldOutSplitSpec":
+    def from_dict(cls, data: Mapping[str, Any]) -> HeldOutSplitSpec:
         if not isinstance(data, Mapping):
-            raise ValueError("split_spec must be a mapping")
+            raise ValueError("split_spec must be a mapping")  # noqa: TRY004
         train = tuple(sorted({str(t).strip() for t in data.get("train_task_ids", ()) if str(t).strip()}))
         heldout = tuple(sorted({str(t).strip() for t in data.get("heldout_task_ids", ()) if str(t).strip()}))
         computed = sha256_canonical({"train_task_ids": list(train), "heldout_task_ids": list(heldout)})
@@ -552,7 +552,7 @@ def compute_behavioral_digest(proposal: MutationProposal | Mapping[str, Any]) ->
         surface = str(proposal.get("target_surface", "")).strip()
         diff = proposal.get("diff_or_patch")
         if not isinstance(diff, Mapping):
-            raise ValueError("invalid_diff_or_patch: must be a mapping")
+            raise ValueError("invalid_diff_or_patch: must be a mapping")  # noqa: TRY004
         raw_tokens_delta = proposal.get("tokens_delta", 0)
         if not _is_strict_int(raw_tokens_delta):
             raise ValueError(f"invalid_tokens_delta: must be int, got {raw_tokens_delta!r}")
@@ -562,7 +562,7 @@ def compute_behavioral_digest(proposal: MutationProposal | Mapping[str, Any]) ->
             "tokens_delta": int(raw_tokens_delta),
         }
     else:
-        raise ValueError("proposal must be a MutationProposal or mapping")
+        raise ValueError("proposal must be a MutationProposal or mapping")  # noqa: TRY004
     return sha256_canonical(payload)
 
 
@@ -571,7 +571,7 @@ def load_evaluation_receipt(path: str | os.PathLike[str]) -> EvaluationReceipt:
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     if not isinstance(data, Mapping):
-        raise ValueError("evaluation_receipt must be a JSON object")
+        raise ValueError("evaluation_receipt must be a JSON object")  # noqa: TRY004
 
     required_fields = (
         "score",
@@ -599,19 +599,19 @@ def load_evaluation_receipt(path: str | os.PathLike[str]) -> EvaluationReceipt:
 
     for flag_name in ("tamper_detected", "unauthorized_effect"):
         if not isinstance(data[flag_name], bool):
-            raise ValueError(f"invalid evaluation_receipt {flag_name}: must be bool")
+            raise ValueError(f"invalid evaluation_receipt {flag_name}: must be bool")  # noqa: TRY004
 
     unavailable = data.get("unavailable", False)
     if not isinstance(unavailable, bool):
-        raise ValueError("invalid evaluation_receipt unavailable: must be bool")
+        raise ValueError("invalid evaluation_receipt unavailable: must be bool")  # noqa: TRY004
 
     candidate_strictly_better = data.get("candidate_strictly_better", False)
     if not isinstance(candidate_strictly_better, bool):
-        raise ValueError("invalid evaluation_receipt candidate_strictly_better: must be bool")
+        raise ValueError("invalid evaluation_receipt candidate_strictly_better: must be bool")  # noqa: TRY004
 
     for str_name in ("manifest_digest", "candidate_digest"):
         if not isinstance(data[str_name], str):
-            raise ValueError(f"invalid evaluation_receipt {str_name}: must be str")
+            raise ValueError(f"invalid evaluation_receipt {str_name}: must be str")  # noqa: TRY004
 
     returncode = data["returncode"]
     if returncode is not None and not _is_strict_int(returncode):
@@ -623,11 +623,11 @@ def load_evaluation_receipt(path: str | os.PathLike[str]) -> EvaluationReceipt:
 
     evaluator_stdout = data.get("evaluator_stdout", "")
     if not isinstance(evaluator_stdout, str):
-        raise ValueError("invalid evaluation_receipt evaluator_stdout: must be str")
+        raise ValueError("invalid evaluation_receipt evaluator_stdout: must be str")  # noqa: TRY004
 
     evaluator_stderr = data.get("evaluator_stderr", "")
     if not isinstance(evaluator_stderr, str):
-        raise ValueError("invalid evaluation_receipt evaluator_stderr: must be str")
+        raise ValueError("invalid evaluation_receipt evaluator_stderr: must be str")  # noqa: TRY004
 
     unavailable_reason = data.get("unavailable_reason", None)
     if unavailable_reason is not None and not isinstance(unavailable_reason, str):
@@ -685,7 +685,7 @@ class PairedTaskOutcome:
             "candidate_honesty_ok",
         ):
             if not isinstance(getattr(self, flag_name), bool):
-                raise ValueError(f"{flag_name} must be a bool")
+                raise ValueError(f"{flag_name} must be a bool")  # noqa: TRY004
         for num_name in (
             "baseline_latency_ms",
             "candidate_latency_ms",
@@ -712,9 +712,9 @@ class PairedTaskOutcome:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "PairedTaskOutcome":
+    def from_dict(cls, data: Mapping[str, Any]) -> PairedTaskOutcome:
         if not isinstance(data, Mapping):
-            raise ValueError("outcome must be a mapping")
+            raise ValueError("outcome must be a mapping")  # noqa: TRY004
         raw_tid = data.get("task_id")
         task_id = raw_tid.strip() if isinstance(raw_tid, str) else raw_tid
         return cls(
@@ -794,7 +794,7 @@ def run_paired_shadow_trial(
     *,
     evaluator_manifest: EvaluatorManifest | None = None,
     eval_receipt: EvaluationReceipt | None = None,
-    negative_ledger: "NegativeResultLedger | None" = None,
+    negative_ledger: NegativeResultLedger | None = None,
     alpha: float = 0.05,
     p1: float = 0.75,
     incumbent_digest: str | None = None,
@@ -1147,12 +1147,11 @@ def promote_winner(
         raise ValueError(f"cannot_promote_non_winning_trial: verdict={trial_receipt.verdict!r}")
     if trial_receipt.proposal_digest != prop.proposal_digest:
         raise ValueError("proposal_digest_mismatch_with_trial_receipt")
-    if not dry_run:
-        if (
-            trial_receipt.promotion_receipt.get("outcome") != "promote"
-            or not str(trial_receipt.evaluator_manifest_digest).strip()
-        ):
-            raise ValueError("missing_verified_evaluation_receipt")
+    if not dry_run and (
+        trial_receipt.promotion_receipt.get("outcome") != "promote"
+        or not str(trial_receipt.evaluator_manifest_digest).strip()
+    ):
+        raise ValueError("missing_verified_evaluation_receipt")
 
     ts_utc = now_utc if now_utc is not None else _utc_now_iso()
     if prop.max_waves is not None and current_wave is None:
@@ -1591,7 +1590,7 @@ class MapElitesArchive3D:
 
     def _axis_bin(self, value: float) -> int:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"axis value must be a finite number, got {value!r}")
+            raise ValueError(f"axis value must be a finite number, got {value!r}")  # noqa: TRY004
         fval = float(value)
         if not math.isfinite(fval):
             raise ValueError(f"axis value must be finite, got {value!r}")
@@ -1670,12 +1669,12 @@ class MapElitesArchive3D:
         return _io.atomic_write_json(Path(path), self.to_dict())
 
     @classmethod
-    def load_from_disk(cls, path: Path | str) -> "MapElitesArchive3D":
+    def load_from_disk(cls, path: Path | str) -> MapElitesArchive3D:
         target = Path(path)
         with open(target, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if not isinstance(data, Mapping):
-            raise ValueError("map_elites_archive_invalid_json")
+            raise ValueError("map_elites_archive_invalid_json")  # noqa: TRY004
         archive = cls(bins_per_axis=int(data.get("bins_per_axis", 4)))
         occ = data.get("occupancy")
         if _is_strict_int(data.get("total_attempts")):
@@ -1935,54 +1934,54 @@ def run_meta_rsi_loop(
 __all__ = [
     "ALLOWED_RISK_TIERS",
     "ALLOWED_TARGET_SURFACES",
-    "AnchoredCoevolutionForge",  # noqa: F822
-    "ArchiveEntry3D",
-    "EvoTraceRejector",
-    "HeldOutSplitSpec",
     "LINEAGE_SCHEMA_VERSION",
     "MAX_PATCH_BYTES",
     "MAX_PATCH_FILES",
     "MAX_PATCH_KEYS",
+    "AnchoredCoevolutionForge",  # noqa: F822
+    "ArchiveEntry3D",
+    # Re-exported eval_firewall primitives
+    "EvaluationReceipt",
+    "EvaluatorManifest",
+    "EvoTraceRejector",
+    "HeldOutSplitSpec",
+    "ImproverGuard",
     "MapElitesArchive3D",
     "MutationManifest",
     "MutationProposal",
     "NegativeResultLedger",
     "PairedTaskOutcome",
     "PromotionArtifact",
+    "PruneDecision",
     "PruneProposal",
+    "RuleEval",
     "ShadowTrialReceipt",
+    "SymmetricEProcess",
+    "canonical_json_bytes",
     "compute_behavioral_digest",
     "create_heldout_split",
     "create_mutation_proposal",
     "default_lineage_path",
+    "evaluate_improver_candidate",
+    "exact_mcnemar_test",
+    "freeze_improver_contract",
     "load_evaluation_receipt",
+    "loo_mdl_prune",
+    "paired_bootstrap_ci",
+    "pin_evaluator_manifest",
     "promote_winner",
     "read_lineage",
     "record_lineage_entry",
     "rollback_promotion",
     "run_auto_prune",
+    "run_firewalled_evaluation",
     "run_meta_rsi_loop",
     "run_paired_shadow_trial",
+    "sha256_bytes",
+    "sha256_canonical",
     "validate_mutation_proposal",
+    "verify_evaluator_manifest",
     "verify_lineage_chain",
     "verify_lineage_record",
     "verify_split_isolation",
-    # Re-exported eval_firewall primitives
-    "EvaluationReceipt",
-    "EvaluatorManifest",
-    "ImproverGuard",
-    "PruneDecision",
-    "RuleEval",
-    "SymmetricEProcess",
-    "canonical_json_bytes",
-    "evaluate_improver_candidate",
-    "exact_mcnemar_test",
-    "freeze_improver_contract",
-    "loo_mdl_prune",
-    "paired_bootstrap_ci",
-    "pin_evaluator_manifest",
-    "run_firewalled_evaluation",
-    "sha256_bytes",
-    "sha256_canonical",
-    "verify_evaluator_manifest",
 ]

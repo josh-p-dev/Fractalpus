@@ -7,20 +7,19 @@ Tier 2 promotion and demotion decisions. Uses only the Python standard library.
 
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from decimal import Decimal, ROUND_CEILING
-import hashlib
 import json
 import math
 import os
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
 
 from fractalpus.strangler_cells.lineage_and_profiler_helpers import (
-    _PROFILE_SKIP_DIRS,
-    _canonical_type_encode,
+    _PROFILE_SKIP_DIRS,  # noqa: F401
+    _canonical_type_encode,  # noqa: F401
     _detect_stack_idioms_and_layout,
     _extract_clean_str_tuple,
     _first_non_empty_str,
@@ -32,14 +31,15 @@ from fractalpus.strangler_cells.lineage_and_profiler_helpers import (
     _require_non_negative_float,
     _require_non_negative_int,
     _require_str_list,
-    _safe_non_neg_float,
+    _safe_non_neg_float,  # noqa: F401
     _safe_optional_duration_ms,
     _to_non_negative_microdollars,
-    canonical_digest,
+    canonical_digest,  # noqa: F401
     canonical_json,
     safe_exc_str,
     utc_now_iso,
 )
+
 SCHEMA_VERSION = "1.0"
 VALID_TIERS = ("T1", "T2", "T3", "T4")
 VALID_GUARD_RESULTS = ("pass", "bailout", "not_applicable")
@@ -108,7 +108,7 @@ class BindingClassification:
     def from_dict(cls, data: Mapping[str, Any]) -> BindingClassification:
         """Construct a validated BindingClassification from a mapping."""
         if not isinstance(data, Mapping):
-            raise ValueError("binding_classification must be a mapping")
+            raise ValueError("binding_classification must be a mapping")  # noqa: TRY004
         return cls(
             constants=data.get("constants", []),
             inputs=data.get("inputs", []),
@@ -211,7 +211,7 @@ class CognitiveTraceRecord:
     def from_dict(cls, data: Mapping[str, Any]) -> CognitiveTraceRecord:
         """Construct a validated CognitiveTraceRecord from a mapping."""
         if not isinstance(data, Mapping):
-            raise ValueError("trace record must be a mapping")
+            raise ValueError("trace record must be a mapping")  # noqa: TRY004
         binding_raw = data.get("binding_classification")
         binding = (
             binding_raw
@@ -1441,9 +1441,7 @@ class CognitiveProfiler:
             elif s.dimension == "topology" and (
                 s.causal_direction in ("regression_driver", "win_driver")
                 or abs(s.lift_vs_baseline) >= 0.05
-            ):
-                action = "tune_topology"
-            elif s.dimension == "role" and (
+            ) or s.dimension == "role" and (
                 s.causal_direction == "regression_driver" or s.lift_vs_baseline < -0.05
             ):
                 action = "tune_topology"

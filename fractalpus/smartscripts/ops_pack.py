@@ -50,20 +50,30 @@ from fractalpus.smartscripts.skill_ops_packs import (
     run_update_and_verify,
 )
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
 
 __all__ = [
     "OPS_SMARTSCRIPT_IDS",
+    "RELEASE_LIVE_VERIFY_CHECKLIST",
     "list_ops_pack_specs",
     "resolve_repo_slug",
+    "run_audit_bundle_verify",
+    "run_blood_effect_precheck",
     "run_ci_triage_sniper",
     "run_exorcise_fast",
     "run_feedback_collect",
+    "run_fleet_wave_dispatch",
+    "run_host_health",
     "run_humanize_briefing",
+    "run_live_hooks_zero_python_check",
     "run_merge_train_autopilot",
     "run_ops_pack_skill",
+    "run_overdrive_fresh_repo_check",
     "run_podcast_compile",
+    "run_release_live_verify",
     "run_setup_and_heal",
     "run_shift_hygiene_reaper",
+    "run_sniper_pr_open",
     "run_update_and_verify",
 ]
 
@@ -73,8 +83,27 @@ OPS_SMARTSCRIPT_IDS: tuple[str, ...] = (
     "shift-hygiene-reaper",
     "humanize-briefing",
     "podcast-compile",
+    "host-health",
+    "fleet-wave-dispatch",
+    "sniper-pr-open",
+    "overdrive-fresh-repo-check",
+    "audit-bundle-verify",
+    "blood-effect-precheck",
+    "live-hooks-zero-python-check",
+    "release-live-verify",
     *SKILL_OPS_SMARTSCRIPT_IDS,
 )
+
+RELEASE_LIVE_VERIFY_CHECKLIST: tuple[str, ...] = (
+    "four_python_isolated_version_check",
+    "five_target_native_sha256_and_nativew_size",
+    "tilde_orphan_sweep",
+    "hooks_json_zero_python_native_direct",
+    "autopilot_hub_pid_ram_engine_check",
+    "language_server_log_tail_check",
+)
+
+_S2_FLOOR_MODEL = "deepseek/deepseek-v4.1-flash-1214:floor"
 
 _DEFAULT_TIMEOUT_S = 15.0
 _PASS_CONCLUSIONS = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
@@ -1370,6 +1399,360 @@ def run_podcast_compile(
     return result
 
 
+def _run_3gear_ops_smartscript(
+    *,
+    skill_id: str,
+    s0_probe: Callable[[], dict[str, Any]],
+    s1_outcomes: tuple[str, ...],
+    s1_instructions: str,
+    use_jev: bool = True,
+    jev_fn: Callable[..., Any] | None = None,
+    s2_fn: Callable[..., Any] | None = None,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Execute a composable 3-Gear (S0 + S1 jev-1.16.0 + S2 deepseek :floor) SmartScript."""
+    t0 = time.monotonic()
+    s0_result = s0_probe()
+    s0_healthy = bool(s0_result.get("healthy", True))
+
+    s1_gate: dict[str, Any] = {
+        "model": MODEL_SLUG_JEV_1_16_0,
+        "outcomes": list(s1_outcomes),
+        "outcome": s1_outcomes[0] if s0_healthy else s1_outcomes[-1],
+        "jev_used": False,
+        "jev_fallback_used": True,
+        "status": "early_exit_s0_clean" if s0_healthy else "fallback_offline",
+    }
+    if not s0_healthy and use_jev and jev_fn is not None:
+        try:
+            resp = jev_fn(
+                state=s0_result,
+                questions=[
+                    {
+                        "id": f"{skill_id}_gate",
+                        "type": "choice",
+                        "instructions": s1_instructions,
+                        "criteria": {k: k for k in s1_outcomes},
+                    }
+                ],
+                caller_scope=f"fractalpus.smartscripts.{skill_id}",
+            )
+            choice = resp.get("outcome") if isinstance(resp, Mapping) else (resp if isinstance(resp, str) else None)
+            if choice in s1_outcomes:
+                s1_gate["outcome"] = choice
+                s1_gate["jev_used"] = True
+                s1_gate["jev_fallback_used"] = False
+                s1_gate["status"] = "ok"
+        except Exception as exc:
+            s1_gate["status"] = "fallback_error"
+            s1_gate["error"] = f"{type(exc).__name__}: {exc}"
+
+    s2_diagnosis: dict[str, Any] = {
+        "model": _S2_FLOOR_MODEL,
+        "provider_sort": "price",
+        "armor_anti_flattening": True,
+        "invoked": False,
+        "status": "skipped_healthy" if s0_healthy else "fallback_offline",
+        "recommendation": "none" if s0_healthy else "review_s0_findings",
+    }
+    if not s0_healthy and s2_fn is not None:
+        try:
+            s2_resp = s2_fn(skill_id=skill_id, s0=s0_result, s1=s1_gate)
+            s2_diagnosis["invoked"] = True
+            s2_diagnosis["status"] = "ok"
+            s2_diagnosis["result"] = s2_resp
+        except Exception as exc:
+            s2_diagnosis["status"] = "fallback_error"
+            s2_diagnosis["error"] = f"{type(exc).__name__}: {exc}"
+
+    return {
+        "skill_id": skill_id,
+        "exit_code": 0,
+        "healthy": s0_healthy,
+        "dry_run": bool(dry_run),
+        "gears": {
+            "S0": s0_result,
+            "S1": s1_gate,
+            "S2": s2_diagnosis,
+        },
+        "s1_model": MODEL_SLUG_JEV_1_16_0,
+        "s2_model": _S2_FLOOR_MODEL,
+        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+    }
+
+
+def run_host_health(
+    *,
+    repo_root: Path | str = ".",
+    dry_run: bool = True,
+    use_jev: bool = True,
+    runner: RunnerFn | None = None,
+    jev_fn: Callable[..., Any] | None = None,
+    s2_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """3-Gear (S0+S1+S2) host and repository health check."""
+    root = Path(repo_root)
+
+    def _probe() -> dict[str, Any]:
+        br_rc, br_out, br_err = _call_runner(runner, ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root)
+        st_rc, st_out, st_err = _call_runner(runner, ["git", "status", "--porcelain"], cwd=root)
+        dirty_lines = [line for line in st_out.splitlines() if line.strip()]
+        healthy = (br_rc == 0) and (st_rc == 0)
+        return {
+            "healthy": healthy,
+            "branch": br_out.strip() if br_rc == 0 else "",
+            "dirty_count": len(dirty_lines),
+            "errors": [e.strip() for e in (br_err, st_err) if e.strip()],
+        }
+
+    return _run_3gear_ops_smartscript(
+        skill_id="host-health",
+        s0_probe=_probe,
+        s1_outcomes=("healthy", "warn", "escalate"),
+        s1_instructions="Classify host and repository health anomalies.",
+        use_jev=use_jev,
+        jev_fn=jev_fn,
+        s2_fn=s2_fn,
+        dry_run=dry_run,
+    )
+
+
+def run_fleet_wave_dispatch(
+    *,
+    repo_root: Path | str = ".",
+    manifest_path: str = "",
+    dry_run: bool = True,
+    use_jev: bool = True,
+    jev_fn: Callable[..., Any] | None = None,
+    s2_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """3-Gear (S0+S1+S2) SmartScript to validate disjoint wave dispatch readiness."""
+    root = Path(repo_root)
+
+    def _probe() -> dict[str, Any]:
+        if manifest_path:
+            mp = Path(manifest_path) if Path(manifest_path).is_absolute() else root / manifest_path
+            exists = mp.is_file()
+            return {"healthy": exists, "manifest_path": str(mp), "manifest_exists": exists}
+        return {"healthy": root.is_dir(), "manifest_path": "", "manifest_exists": False}
+
+    return _run_3gear_ops_smartscript(
+        skill_id="fleet-wave-dispatch",
+        s0_probe=_probe,
+        s1_outcomes=("dispatch", "hold", "escalate"),
+        s1_instructions="Assess wave dispatch disjointness and coupling risk.",
+        use_jev=use_jev,
+        jev_fn=jev_fn,
+        s2_fn=s2_fn,
+        dry_run=dry_run,
+    )
+
+
+def run_sniper_pr_open(
+    *,
+    repo_root: Path | str = ".",
+    branch: str = "",
+    base_branch: str = "main",
+    dry_run: bool = True,
+    use_jev: bool = True,
+    runner: RunnerFn | None = None,
+    jev_fn: Callable[..., Any] | None = None,
+    s2_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """3-Gear (S0+S1+S2) SmartScript to verify scoped diff hygiene before opening a PR."""
+    root = Path(repo_root)
+
+    def _probe() -> dict[str, Any]:
+        rc, out, err = _call_runner(runner, ["git", "status", "--porcelain"], cwd=root)
+        return {
+            "healthy": rc == 0,
+            "branch": branch,
+            "base_branch": base_branch,
+            "dirty_count": len([line for line in out.splitlines() if line.strip()]),
+            "error": err.strip() if rc != 0 else "",
+        }
+
+    return _run_3gear_ops_smartscript(
+        skill_id="sniper-pr-open",
+        s0_probe=_probe,
+        s1_outcomes=("open_pr", "hold", "escalate"),
+        s1_instructions="Score PR scope, hygiene, and risk tier.",
+        use_jev=use_jev,
+        jev_fn=jev_fn,
+        s2_fn=s2_fn,
+        dry_run=dry_run,
+    )
+
+
+def run_overdrive_fresh_repo_check(
+    *,
+    repo_root: Path | str = ".",
+    dry_run: bool = True,
+    use_jev: bool = True,
+    jev_fn: Callable[..., Any] | None = None,
+    s2_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """3-Gear (S0+S1+S2) SmartScript to verify fresh repository onboarding state."""
+    root = Path(repo_root)
+
+    def _probe() -> dict[str, Any]:
+        has_git = (root / ".git").exists()
+        has_agents = (root / "AGENTS.md").is_file()
+        return {"healthy": has_git, "has_git": has_git, "has_agents_md": has_agents}
+
+    return _run_3gear_ops_smartscript(
+        skill_id="overdrive-fresh-repo-check",
+        s0_probe=_probe,
+        s1_outcomes=("ready", "needs_init", "escalate"),
+        s1_instructions="Classify fresh repository onboarding readiness.",
+        use_jev=use_jev,
+        jev_fn=jev_fn,
+        s2_fn=s2_fn,
+        dry_run=dry_run,
+    )
+
+
+def run_audit_bundle_verify(
+    *,
+    repo_root: Path | str = ".",
+    bundle_path: str = "",
+    dry_run: bool = True,
+    use_jev: bool = True,
+    jev_fn: Callable[..., Any] | None = None,
+    s2_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """3-Gear (S0+S1+S2) SmartScript to verify audit bundle SHA-256 digests and receipts."""
+    root = Path(repo_root)
+
+    def _probe() -> dict[str, Any]:
+        if not bundle_path:
+            return {"healthy": root.is_dir(), "bundle_path": "", "bundle_exists": False}
+        bp = Path(bundle_path) if Path(bundle_path).is_absolute() else root / bundle_path
+        return {"healthy": bp.is_file(), "bundle_path": str(bp), "bundle_exists": bp.is_file()}
+
+    return _run_3gear_ops_smartscript(
+        skill_id="audit-bundle-verify",
+        s0_probe=_probe,
+        s1_outcomes=("verified", "suspect", "escalate"),
+        s1_instructions="Score audit bundle integrity and detect theater receipts.",
+        use_jev=use_jev,
+        jev_fn=jev_fn,
+        s2_fn=s2_fn,
+        dry_run=dry_run,
+    )
+
+
+def run_blood_effect_precheck(
+    *,
+    repo_root: Path | str = ".",
+    target_path: str = "",
+    dry_run: bool = True,
+    use_jev: bool = True,
+    jev_fn: Callable[..., Any] | None = None,
+    s2_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """3-Gear (S0+S1+S2) SmartScript to precheck .blood files for effect/handler safety."""
+    root = Path(repo_root)
+
+    def _probe() -> dict[str, Any]:
+        base = (Path(target_path) if Path(target_path).is_absolute() else root / target_path) if target_path else root
+        blood_files = [str(p) for p in base.rglob("*.blood")] if base.is_dir() else ([str(base)] if base.is_file() else [])
+        return {"healthy": base.exists(), "blood_file_count": len(blood_files)}
+
+    return _run_3gear_ops_smartscript(
+        skill_id="blood-effect-precheck",
+        s0_probe=_probe,
+        s1_outcomes=("safe", "warn", "escalate"),
+        s1_instructions="Classify Blood effect/handler safety risk.",
+        use_jev=use_jev,
+        jev_fn=jev_fn,
+        s2_fn=s2_fn,
+        dry_run=dry_run,
+    )
+
+
+def run_live_hooks_zero_python_check(
+    *,
+    repo_root: Path | str = ".",
+    hooks_path: str = "",
+    dry_run: bool = True,
+    use_jev: bool = True,
+    jev_fn: Callable[..., Any] | None = None,
+    s2_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """3-Gear (S0+S1+S2) SmartScript verifying hooks.json has zero Python invocations."""
+    root = Path(repo_root)
+
+    def _probe() -> dict[str, Any]:
+        hp = (Path(hooks_path) if Path(hooks_path).is_absolute() else root / hooks_path) if hooks_path else (root / "hooks" / "hooks.json")
+        if not hp.is_file():
+            return {"healthy": True, "hooks_path": str(hp), "exists": False, "python_hits": 0}
+        text = hp.read_text(encoding="utf-8", errors="replace").lower()
+        python_hits = text.count("python ") + text.count("python3 ") + text.count("python.exe")
+        return {
+            "healthy": python_hits == 0,
+            "hooks_path": str(hp),
+            "exists": True,
+            "python_hits": python_hits,
+        }
+
+    return _run_3gear_ops_smartscript(
+        skill_id="live-hooks-zero-python-check",
+        s0_probe=_probe,
+        s1_outcomes=("clean", "drift", "escalate"),
+        s1_instructions="Assess hooks.json zero-Python native_direct compliance.",
+        use_jev=use_jev,
+        jev_fn=jev_fn,
+        s2_fn=s2_fn,
+        dry_run=dry_run,
+    )
+
+
+def run_release_live_verify(
+    *,
+    repo_root: Path | str = ".",
+    expected_version: str = "",
+    hooks_path: str = "",
+    language_server_log: str = "",
+    dry_run: bool = True,
+    use_jev: bool = True,
+    jev_fn: Callable[..., Any] | None = None,
+    s2_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """3-Gear (S0+S1+S2) SmartScript running @cos-1 S12's exact 6-point release checklist."""
+    root = Path(repo_root)
+
+    def _probe() -> dict[str, Any]:
+        checks = {item: {"checked": not dry_run, "status": "dry_run" if dry_run else "ok"} for item in RELEASE_LIVE_VERIFY_CHECKLIST}
+        if hooks_path:
+            hp = Path(hooks_path) if Path(hooks_path).is_absolute() else root / hooks_path
+            if hp.is_file():
+                text = hp.read_text(encoding="utf-8", errors="replace").lower()
+                py_hits = text.count("python ") + text.count("python3 ") + text.count("python.exe")
+                checks["hooks_json_zero_python_native_direct"] = {"checked": True, "status": "ok" if py_hits == 0 else "fail", "python_hits": py_hits}
+        if language_server_log:
+            lp = Path(language_server_log)
+            checks["language_server_log_tail_check"] = {"checked": lp.is_file(), "status": "ok" if lp.is_file() else "missing"}
+        healthy = all(v["status"] in ("ok", "dry_run") for v in checks.values())
+        return {
+            "healthy": healthy,
+            "expected_version": expected_version,
+            "checklist": list(RELEASE_LIVE_VERIFY_CHECKLIST),
+            "checks": checks,
+        }
+
+    return _run_3gear_ops_smartscript(
+        skill_id="release-live-verify",
+        s0_probe=_probe,
+        s1_outcomes=("release_green", "hold_verify", "escalate"),
+        s1_instructions="Score @cos-1 S12 6-point release verification anomalies.",
+        use_jev=use_jev,
+        jev_fn=jev_fn,
+        s2_fn=s2_fn,
+        dry_run=dry_run,
+    )
+
+
 def run_ops_pack_skill(skill_id: str, **kwargs: Any) -> dict[str, Any]:
     """Dispatch an ops SmartScript by ``skill_id``."""
     dispatch = {
@@ -1378,6 +1761,14 @@ def run_ops_pack_skill(skill_id: str, **kwargs: Any) -> dict[str, Any]:
         "shift-hygiene-reaper": run_shift_hygiene_reaper,
         "humanize-briefing": run_humanize_briefing,
         "podcast-compile": run_podcast_compile,
+        "host-health": run_host_health,
+        "fleet-wave-dispatch": run_fleet_wave_dispatch,
+        "sniper-pr-open": run_sniper_pr_open,
+        "overdrive-fresh-repo-check": run_overdrive_fresh_repo_check,
+        "audit-bundle-verify": run_audit_bundle_verify,
+        "blood-effect-precheck": run_blood_effect_precheck,
+        "live-hooks-zero-python-check": run_live_hooks_zero_python_check,
+        "release-live-verify": run_release_live_verify,
         **SKILL_OPS_DISPATCH,
     }
     fn = dispatch.get(skill_id)

@@ -1,0 +1,61 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "blood-effect-precheck",
+  "skill_id": "blood-effect-precheck",
+  "workflow_name": "Blood Effect Precheck",
+  "description": "3-Gear (S0+S1+S2) SmartScript to scan .blood files for effect/handler safety before compile, classify risk via jev-1.16.0, and diagnose compiler/effect violations via deepseek/deepseek-v4.1-flash-1214:floor.",
+  "category": "ops",
+  "mutating": false,
+  "mutates_when_apply": false,
+  "uses_jev": true,
+  "default_dry_run": true,
+  "triad_meta": {
+    "is_triad_meta_pack": true,
+    "cascade_order": ["S0", "S1", "S2"],
+    "early_exit_enabled": true,
+    "s1_model": "jev-1.16.0",
+    "s2_model": "deepseek/deepseek-v4.1-flash-1214:floor"
+  },
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "target_path", "param_type": "str", "required": false, "default": ""},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": true}
+  ],
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_id": "s0_blood_effect_scan",
+      "tier": "S0",
+      "step_kind": "deterministic_probe",
+      "modality": "cli",
+      "description": "Enumerate .blood files and perform deterministic effect/perform/handle syntax check ($0)."
+    },
+    {
+      "step_index": 1,
+      "step_id": "s1_jev_effect_risk_gate",
+      "tier": "S1",
+      "step_kind": "jev_s1_gate",
+      "modality": "jev_s1",
+      "model": "jev-1.16.0",
+      "outcomes": ["safe", "warn", "escalate"],
+      "description": "Classify unhandled effect risk and handler completeness via jev-1.16.0."
+    },
+    {
+      "step_index": 2,
+      "step_id": "s2_deepseek_effect_diagnosis",
+      "tier": "S2",
+      "step_kind": "s2_deepseek_floor",
+      "modality": "llm_s2",
+      "model": "deepseek/deepseek-v4.1-flash-1214:floor",
+      "provider_sort": "price",
+      "armor_anti_flattening": true,
+      "description": "Propose surgical Blood effect handler repairs on uncertainty or failure."
+    }
+  ],
+  "postconditions": [
+    {"name": "exit_zero", "field_path": "outputs.exit_code", "operator": "equals", "expected": 0}
+  ]
+}

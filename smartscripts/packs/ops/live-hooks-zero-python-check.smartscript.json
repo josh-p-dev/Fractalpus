@@ -1,0 +1,61 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "live-hooks-zero-python-check",
+  "skill_id": "live-hooks-zero-python-check",
+  "workflow_name": "Live Hooks Zero-Python Check",
+  "description": "3-Gear (S0+S1+S2) SmartScript to verify hooks.json contains zero Python invocations and uses native_direct, triage drift via jev-1.16.0, and diagnose hook regressions via deepseek/deepseek-v4.1-flash-1214:floor.",
+  "category": "ops",
+  "mutating": false,
+  "mutates_when_apply": false,
+  "uses_jev": true,
+  "default_dry_run": true,
+  "triad_meta": {
+    "is_triad_meta_pack": true,
+    "cascade_order": ["S0", "S1", "S2"],
+    "early_exit_enabled": true,
+    "s1_model": "jev-1.16.0",
+    "s2_model": "deepseek/deepseek-v4.1-flash-1214:floor"
+  },
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "hooks_path", "param_type": "str", "required": false, "default": ""},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": true}
+  ],
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_id": "s0_hooks_zero_python_probe",
+      "tier": "S0",
+      "step_kind": "deterministic_probe",
+      "modality": "cli",
+      "description": "Parse hooks.json and assert zero python/python3 invocations and native_direct routing ($0)."
+    },
+    {
+      "step_index": 1,
+      "step_id": "s1_jev_hooks_drift_gate",
+      "tier": "S1",
+      "step_kind": "jev_s1_gate",
+      "modality": "jev_s1",
+      "model": "jev-1.16.0",
+      "outcomes": ["clean", "drift", "escalate"],
+      "description": "Assess hook routing anomaly severity and Windows flash risk via jev-1.16.0."
+    },
+    {
+      "step_index": 2,
+      "step_id": "s2_deepseek_hooks_heal",
+      "tier": "S2",
+      "step_kind": "s2_deepseek_floor",
+      "modality": "llm_s2",
+      "model": "deepseek/deepseek-v4.1-flash-1214:floor",
+      "provider_sort": "price",
+      "armor_anti_flattening": true,
+      "description": "Synthesize surgical hooks.json migration to native_direct on drift or failure."
+    }
+  ],
+  "postconditions": [
+    {"name": "exit_zero", "field_path": "outputs.exit_code", "operator": "equals", "expected": 0}
+  ]
+}

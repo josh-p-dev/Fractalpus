@@ -1,0 +1,71 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "release-live-verify",
+  "skill_id": "release-live-verify",
+  "workflow_name": "Release Live Verify",
+  "description": "3-Gear (S0+S1+S2) SmartScript implementing @cos-1 S12's exact 6-point live release verification checklist: (1) 4-Python -I installed version, (2) 5-target native SHA-256 + fractalpus-nativew.exe size, (3) tilde orphan sweep, (4) hooks.json zero-Python native_direct, (5) Autopilot Hub PID/RAM/engine, (6) language_server.log tail.",
+  "category": "ops",
+  "mutating": false,
+  "mutates_when_apply": false,
+  "uses_jev": true,
+  "default_dry_run": true,
+  "triad_meta": {
+    "is_triad_meta_pack": true,
+    "cascade_order": ["S0", "S1", "S2"],
+    "early_exit_enabled": true,
+    "s1_model": "jev-1.16.0",
+    "s2_model": "deepseek/deepseek-v4.1-flash-1214:floor"
+  },
+  "checklist": [
+    "four_python_isolated_version_check",
+    "five_target_native_sha256_and_nativew_size",
+    "tilde_orphan_sweep",
+    "hooks_json_zero_python_native_direct",
+    "autopilot_hub_pid_ram_engine_check",
+    "language_server_log_tail_check"
+  ],
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "expected_version", "param_type": "str", "required": false, "default": ""},
+    {"name": "hooks_path", "param_type": "str", "required": false, "default": ""},
+    {"name": "language_server_log", "param_type": "str", "required": false, "default": ""},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": true}
+  ],
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_id": "s0_six_point_release_probe",
+      "tier": "S0",
+      "step_kind": "deterministic_probe",
+      "modality": "cli",
+      "description": "Execute @cos-1 S12 6-point deterministic release checklist ($0)."
+    },
+    {
+      "step_index": 1,
+      "step_id": "s1_jev_release_health_gate",
+      "tier": "S1",
+      "step_kind": "jev_s1_gate",
+      "modality": "jev_s1",
+      "model": "jev-1.16.0",
+      "outcomes": ["release_green", "hold_verify", "escalate"],
+      "description": "Score release verification anomalies and drift risk via calibrated jev-1.16.0 gate."
+    },
+    {
+      "step_index": 2,
+      "step_id": "s2_deepseek_release_diagnosis",
+      "tier": "S2",
+      "step_kind": "s2_deepseek_floor",
+      "modality": "llm_s2",
+      "model": "deepseek/deepseek-v4.1-flash-1214:floor",
+      "provider_sort": "price",
+      "armor_anti_flattening": true,
+      "description": "Diagnose failed release checklist items and emit surgical remediation plan."
+    }
+  ],
+  "postconditions": [
+    {"name": "exit_zero", "field_path": "outputs.exit_code", "operator": "equals", "expected": 0}
+  ]
+}

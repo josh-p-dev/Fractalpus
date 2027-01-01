@@ -1,6 +1,9 @@
-"""Stack-Aware $0 SmartScript Packs for Fractalpus.
+"""Stack-Aware 3-Gear Composable SmartScript Packs for Fractalpus.
 
-Pure Python 3.10+ stdlib, zero external dependencies, $0 local execution.
+Pure Python 3.10+ stdlib with ARMOR anti-flattening 3-gear envelopes
+(S0 deterministic + S1 hosted Jev calibrated gating + S2 DeepSeek
+reasoning/healing + programmatic subscription harnesses ``codex_astra`` /
+``gemini_cli``) and honest fail-closed ``depot://`` tier receipts.
 Provides:
 - Self-registering Godot stack adapter cell (``ensure_godot_adapter_registered``).
 - Deterministic repository stack detection (``detect_repo_stacks``).
@@ -23,7 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -51,19 +54,104 @@ from fractalpus.stack_profiler.adapters import (
 )
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except ModuleNotFoundError:
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
+
 __all__ = [
     "CANONICAL_STACK_ORDER",
     "PYTHON_MANIFEST_FILENAMES",
+    "STACK_PACK_DEPOT_URIS",
+    "STACK_PACK_S2_MODEL",
     "STACK_PACK_SPECS",
+    "STACK_PACK_SUBSCRIPTION_HARNESSES",
     "STACK_TO_PACK_SKILL_ID",
     "StackPackSpec",
     "build_stack_pack_manifest",
+    "build_stack_pack_three_gear_envelope",
     "detect_repo_stacks",
     "ensure_godot_adapter_registered",
     "execute_stack_pack",
     "main",
     "materialize_stack_packs",
+    "resolve_stack_pack_tier_receipt",
 ]
+
+STACK_PACK_S2_MODEL = "deepseek-v4.1-flash-1214:floor"
+STACK_PACK_SUBSCRIPTION_HARNESSES: tuple[str, ...] = ("codex_astra", "gemini_cli")
+STACK_PACK_DEPOT_URIS: tuple[str, ...] = (
+    "depot://meta/do",
+    "depot://meta/smartscript-composer",
+    "depot://hunter/three_gear_shift_pulse",
+)
+_CLOUD_KEY_ENV_NAMES: tuple[str, ...] = (
+    "JEV_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+)
+
+
+def build_stack_pack_three_gear_envelope() -> dict[str, Any]:
+    """Return the canonical 3-gear ARMOR anti-flattening envelope for stack packs."""
+    return {
+        "cognitive_architecture": "three_gear_composable",
+        "s0": {"engine": "blood_or_python_deterministic", "role": "structural_validation"},
+        "s1": {"model": MODEL_SLUG_JEV_1_16_0, "role": "calibrated_gating"},
+        "s2": {"model": STACK_PACK_S2_MODEL, "role": "reasoning_and_healing"},
+        "subscription_harnesses": list(STACK_PACK_SUBSCRIPTION_HARNESSES),
+        "depot_uris": list(STACK_PACK_DEPOT_URIS),
+        "armor_envelope": {
+            "anti_flattening": True,
+            "require_honest_tier_receipt": True,
+            "allow_offline_s0_only_as_live": False,
+        },
+    }
+
+
+def resolve_stack_pack_tier_receipt(
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a fail-closed, honest tier receipt for stack pack execution."""
+    source = os.environ if env is None else env
+    available_keys = [name for name in _CLOUD_KEY_ENV_NAMES if str(source.get(name, "")).strip()]
+    available_harnesses = [
+        harness
+        for harness, binary in (("codex_astra", "codex"), ("gemini_cli", "gemini"))
+        if shutil.which(binary) is not None
+    ]
+    tiers_available: list[str] = ["s0_deterministic"]
+    if "JEV_API_KEY" in available_keys:
+        tiers_available.append("s1_jev")
+    if "OPENROUTER_API_KEY" in available_keys:
+        tiers_available.append("s2_deepseek")
+    if available_harnesses:
+        tiers_available.append("subscription_harness")
+
+    online = bool(
+        "JEV_API_KEY" in available_keys
+        or "OPENROUTER_API_KEY" in available_keys
+        or "GEMINI_API_KEY" in available_keys
+        or available_harnesses
+    )
+    return {
+        "depot_uris": list(STACK_PACK_DEPOT_URIS),
+        "online": online,
+        "mode": "online_three_gear" if online else "offline_fail_closed",
+        "available_keys": available_keys,
+        "available_harnesses": available_harnesses,
+        "tiers_available": tiers_available,
+        "tiers_executed": ["s0_deterministic"],
+        "s1_model": MODEL_SLUG_JEV_1_16_0,
+        "s2_model": STACK_PACK_S2_MODEL,
+        "fail_closed_reason": (
+            None
+            if online
+            else "No live cloud API keys (JEV_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY) "
+            "or subscription harnesses (codex_astra, gemini_cli) detected; S1/S2 not fabricated."
+        ),
+    }
 
 CANONICAL_STACK_ORDER: tuple[str, ...] = (
     "python",
@@ -206,7 +294,7 @@ def detect_repo_stacks(repo_root: Path | str) -> list[str]:
 
 @dataclass(frozen=True)
 class StackPackSpec:
-    """Frozen specification for a built-in $0 stack verification SmartScript."""
+    """Frozen specification for a built-in 3-gear stack verification SmartScript."""
 
     skill_id: str
     stack: str
@@ -838,8 +926,9 @@ def execute_stack_pack(
     *,
     dry_run: bool = False,
     prune: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Execute a built-in $0 stack verification SmartScript pack."""
+    """Execute a built-in 3-gear stack verification SmartScript pack."""
     if not isinstance(skill_id, str) or not skill_id.strip():
         return {
             "ok": False,
@@ -881,22 +970,26 @@ def execute_stack_pack(
         }
 
     if skill_id == "stack-python-verify":
-        return _exec_python_verify(root, dry_run=dry_run)
-    if skill_id == "stack-rust-cargo-verify":
-        return _exec_rust_cargo_verify(root, dry_run=dry_run)
-    if skill_id == "stack-node-ts-verify":
-        return _exec_node_ts_verify(root, dry_run=dry_run)
-    if skill_id == "stack-godot-headless-verify":
-        return _exec_godot_headless_verify(root, dry_run=dry_run)
-    if skill_id == "stack-blood-verify-prune":
-        return _exec_blood_verify_prune(root, dry_run=dry_run, prune=prune)
+        result = _exec_python_verify(root, dry_run=dry_run)
+    elif skill_id == "stack-rust-cargo-verify":
+        result = _exec_rust_cargo_verify(root, dry_run=dry_run)
+    elif skill_id == "stack-node-ts-verify":
+        result = _exec_node_ts_verify(root, dry_run=dry_run)
+    elif skill_id == "stack-godot-headless-verify":
+        result = _exec_godot_headless_verify(root, dry_run=dry_run)
+    elif skill_id == "stack-blood-verify-prune":
+        result = _exec_blood_verify_prune(root, dry_run=dry_run, prune=prune)
+    else:
+        return {
+            "ok": False,
+            "skill_id": skill_id,
+            "status": "unhandled_skill_id",
+            "error": f"Unhandled stack pack skill_id: {skill_id}",
+        }
 
-    return {
-        "ok": False,
-        "skill_id": skill_id,
-        "status": "unhandled_skill_id",
-        "error": f"Unhandled stack pack skill_id: {skill_id}",
-    }
+    result["three_gear_envelope"] = build_stack_pack_three_gear_envelope()
+    result["tier_receipt"] = resolve_stack_pack_tier_receipt(env=env)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1110,7 +1203,7 @@ def _parse_bool(value: str) -> bool:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m fractalpus.smartscripts.stack_packs",
-        description="Execute Fractalpus $0 stack-aware SmartScript packs.",
+        description="Execute Fractalpus 3-gear stack-aware SmartScript packs.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

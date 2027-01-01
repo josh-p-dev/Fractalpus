@@ -281,3 +281,25 @@ test "SecureMap handles long special-char and json-injection keys safely" {
     assert ap_out.starts_with("{")
     assert ap_out.ends_with("}")
 }
+
+test "cp_check_budget zero budget boundary" {
+    let c_zero_zero = cp_check_budget(0, 0)
+    assert c_zero_zero.budget_microusd == 0
+    assert c_zero_zero.spent_microusd == 0
+    assert c_zero_zero.remaining_microusd == 0
+    assert !c_zero_zero.budget_exceeded
+
+    let c_one_over = cp_check_budget(1, 0)
+    assert c_one_over.spent_microusd == 1
+    assert c_one_over.remaining_microusd == 0
+    assert c_one_over.budget_exceeded
+}
+
+test "ap_score_organ_verdict handles zero-budget and exact boundary window" {
+    let v_zero = ap_score_organ_verdict("fractalpus/experimental/quiet.py", 1, 1, 0, 0, 0, 0, 3, 14, 3, 14)
+    assert v_zero != "keep_immutable_rail"
+    let v_under_days = ap_score_organ_verdict("fractalpus/experimental/young.py", 1, 1, 10, 0, 500, 500, 10, 13, 3, 14)
+    assert v_under_days == "observe_more"
+    let v_under_waves = ap_score_organ_verdict("fractalpus/experimental/new.py", 1, 1, 10, 0, 500, 500, 2, 30, 3, 14)
+    assert v_under_waves == "observe_more"
+}

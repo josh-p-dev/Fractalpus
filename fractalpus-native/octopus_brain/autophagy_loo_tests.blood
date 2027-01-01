@@ -200,3 +200,37 @@ test "cli autophagy-loo end-to-end health help suspended receipt and errors" {
         }
     }
 }
+
+test "autophagy_loo empty and whitespace-only ledger returns zero events" {
+    provide { std.sys.Random.Fixed } {
+        let empty: [str] = []
+        let out_empty: str = ap_loo_score_ledger_jsonl(empty, 0.001, 3u64)?
+        assert out_empty.contains("\"ok\":true")
+        assert out_empty.contains("\"suspended\":true")
+        assert out_empty.contains("\"total_events\":0")
+        assert out_empty.contains("\"valid_events\":0")
+        assert out_empty.contains("\"malformed_events\":0")
+        assert out_empty.contains("\"delete_candidates\":[]")
+
+        let ws_only: [str] = ["", "   ", "\t"]
+        let out_ws: str = ap_loo_score_ledger_jsonl(ws_only, 0.001, 3u64)?
+        assert out_ws.contains("\"ok\":true")
+        assert out_ws.contains("\"total_events\":0")
+        assert out_ws.contains("\"valid_events\":0")
+        assert out_ws.contains("\"malformed_events\":0")
+        assert out_ws.contains("\"deletion_count\":0")
+    }
+}
+
+test "autophagy_loo cli empty stdin with zero min-waves succeeds cleanly" {
+    provide { std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let r = loo_test_run_cli(["autophagy-loo", "-", "--lambda-tokens", "0.001", "--min-waves", "0"], "")?
+            assert r.code == 0u8
+            assert r.stderr.is_empty()
+            assert r.stdout.contains("\"ok\":true")
+            assert r.stdout.contains("\"suspended\":true")
+            assert r.stdout.contains("\"delete_candidates\":[]")
+        }
+    }
+}

@@ -11,6 +11,7 @@ import os
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,11 +37,14 @@ __all__ = [
     "LeakageError",
     "Pheromone",
     "PheromoneKind",
+    "PheromoneTriageResult",
     "PrivacyViolationError",
     "compute_decay_s0",
+    "convert_repel_to_fix",
     "normalize_scope",
     "resolve_stigmergy_s0_binary",
     "sanitize_public_text",
+    "triage_repel_pheromone",
     "validate_no_secrets",
 ]
 
@@ -168,8 +172,11 @@ def _compute_decay_python(
     dt = max(0.0, n - c)
     if dt == 0.0:
         return s_bound, "zero_dt"
-    denom = 1.0 + ra * math.log(1.0 + max(0, access_count))
-    decayed = s_bound * math.exp(-(dl * dt) / denom)
+    denom = 1.0 + ra * math.log1p(max(0, int(access_count)))
+    exponent = (dl * dt) / denom
+    if not math.isfinite(exponent) or exponent > 709.0:
+        return 0.0, "decayed"
+    decayed = s_bound * math.exp(-exponent)
     return max(0.0, min(s_bound, _clamp_strength(decayed))), "decayed"
 
 
@@ -383,7 +390,7 @@ class Pheromone:
         return self.created_at + self.ttl_seconds
 
     def is_expired(self, now: float | None = None) -> bool:
-        ts = time.time() if now is None else float(now)
+        ts = time.time() if now is None else _validate_finite(now, "now")
         return ts >= self.expires_at
 
     def effective_strength(
@@ -397,7 +404,7 @@ class Pheromone:
 
         Returns 0.0 when superseded or expired.
         """
-        ts = time.time() if now is None else float(now)
+        ts = time.time() if now is None else _validate_finite(now, "now")
         val, reason, engine = compute_decay_s0(
             strength=self.strength,
             created_at=self.created_at,
@@ -430,6 +437,10 @@ class Pheromone:
         strength_boost: float = 0.0,
     ) -> Pheromone:
         """Return a reinforced copy with incremented access_count and refreshed TTL."""
+        if self.superseded_by is not None:
+            raise ValueError(
+                f"cannot reinforce superseded pheromone {self.pheromone_id!r} (superseded_by={self.superseded_by!r})"
+            )
         ts = time.time() if now is None else _validate_finite(now, "now")
         refresh_window = (
             self.ttl_seconds
@@ -475,6 +486,70 @@ class Pheromone:
             effective=True,
         )
         return updated
+
+    def convert_repel_to_fix(
+        self,
+        *,
+        fix_summary: str,
+        evidence: str | None = None,
+        author_cid: str = "",
+        worktree_id: str = "",
+        ttl_seconds: float | None = None,
+        strength: float = 1.0,
+        tags: tuple[str, ...] | list[str] = (),
+        created_at: float | None = None,
+        pheromone_id: str | None = None,
+    ) -> tuple[Pheromone, Pheromone]:
+        """Convert a resolved ``repel`` pheromone into a verified ``attract`` fix pheromone.
+
+        Returns ``(superseded_repel, fix_attract)`` preserving provenance via
+        ``superseded_by``, linked tags, and evidence.
+        """
+        if self.kind != "repel":
+            raise ValueError(
+                f"convert_repel_to_fix requires kind='repel', got {self.kind!r}"
+            )
+        if self.superseded_by is not None:
+            raise ValueError(
+                f"repel pheromone {self.pheromone_id!r} is already superseded by {self.superseded_by!r}"
+            )
+        clean_summary = str(fix_summary).strip()
+        if not clean_summary:
+            raise ValueError("fix_summary must be non-empty")
+        provenance_token = f"resolved_from:{self.pheromone_id}"
+        raw_evidence = str(evidence).strip() if evidence is not None else ""
+        if raw_evidence and provenance_token not in raw_evidence:
+            combined_evidence = f"{raw_evidence} ({provenance_token})"
+        elif raw_evidence:
+            combined_evidence = raw_evidence
+        else:
+            combined_evidence = provenance_token
+        merged_tags = (*self.tags, "resolved-repel", f"fixes:{self.pheromone_id}", *tags)
+        fix_attract = Pheromone.create(
+            kind="attract",
+            scope=self.scope,
+            summary=clean_summary,
+            evidence=combined_evidence,
+            author_cid=author_cid or self.author_cid,
+            worktree_id=worktree_id or self.worktree_id,
+            ttl_seconds=self.ttl_seconds if ttl_seconds is None else ttl_seconds,
+            strength=strength,
+            tags=merged_tags,
+            created_at=created_at,
+            pheromone_id=pheromone_id,
+        )
+        superseded_repel = self.supersede(fix_attract.pheromone_id)
+        _emit_stigmergy_decision_effect(
+            organ_id=_ORGAN_ID,
+            action="convert_repel_to_fix",
+            consumer_id="fractalpus.stigmergic_board.board",
+            activation_mechanism="fractalpus/stigmergic_board/pheromone.py:Pheromone.convert_repel_to_fix",
+            before=f"repel:{self.pheromone_id}",
+            after=f"attract:{fix_attract.pheromone_id}",
+            receipt_id=f"convert:{self.pheromone_id}:{fix_attract.pheromone_id}",
+            effective=True,
+        )
+        return superseded_repel, fix_attract
 
     def to_dict(self, *, now: float | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -525,3 +600,160 @@ class Pheromone:
             effective=True,
         )
         return ph
+
+
+def convert_repel_to_fix(
+    pheromone: Pheromone,
+    *,
+    fix_summary: str,
+    evidence: str | None = None,
+    author_cid: str = "",
+    worktree_id: str = "",
+    ttl_seconds: float | None = None,
+    strength: float = 1.0,
+    tags: tuple[str, ...] | list[str] = (),
+    created_at: float | None = None,
+    pheromone_id: str | None = None,
+) -> tuple[Pheromone, Pheromone]:
+    """Module-level wrapper for :meth:`Pheromone.convert_repel_to_fix`."""
+    return pheromone.convert_repel_to_fix(
+        fix_summary=fix_summary,
+        evidence=evidence,
+        author_cid=author_cid,
+        worktree_id=worktree_id,
+        ttl_seconds=ttl_seconds,
+        strength=strength,
+        tags=tags,
+        created_at=created_at,
+        pheromone_id=pheromone_id,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PheromoneTriageResult:
+    """Result of 3-gear (S0 + S1 + S2) repel pheromone triage."""
+
+    action: Literal["keep", "decay", "convert_to_fix", "escalate"]
+    gear_used: Literal["S0", "S1", "S2"]
+    confidence: float
+    reason: str
+    superseded_repel: Pheromone | None = None
+    fix_pheromone: Pheromone | None = None
+    escalation_model: str | None = None
+
+
+def triage_repel_pheromone(
+    pheromone: Pheromone,
+    *,
+    now: float | None = None,
+    s1_gate: Callable[[Pheromone, dict[str, Any]], dict[str, Any]] | None = None,
+    s2_reasoner: Callable[[Pheromone, dict[str, Any]], dict[str, Any]] | None = None,
+    s1_confidence_threshold: float = 0.75,
+    escalation_model: str | None = None,
+) -> PheromoneTriageResult:
+    """Composable 3-gear triage for ``repel`` pheromones.
+
+    Follows the ``depot://library/ci-failure-triage`` pattern:
+    - S0 (deterministic): validates kind and handles already-superseded/expired repels.
+    - S1 (calibrated gating hook): evaluates confidence-gated disposition.
+    - S2 (reasoning/healing hook): invoked when S1 is unavailable, uncertain, or escalates.
+    """
+    if pheromone.kind != "repel":
+        raise ValueError(
+            f"triage_repel_pheromone requires kind='repel', got {pheromone.kind!r}"
+        )
+    ts = time.time() if now is None else _validate_finite(now, "now")
+    threshold = _clamp_strength(_validate_finite(s1_confidence_threshold, "s1_confidence_threshold"))
+
+    if pheromone.superseded_by is not None:
+        return PheromoneTriageResult(
+            action="decay",
+            gear_used="S0",
+            confidence=1.0,
+            reason="already_superseded",
+        )
+    if pheromone.is_expired(ts):
+        return PheromoneTriageResult(
+            action="decay",
+            gear_used="S0",
+            confidence=1.0,
+            reason="expired",
+        )
+
+    eff = pheromone.effective_strength(ts)
+    context: dict[str, Any] = {
+        "now": ts,
+        "effective_strength": eff,
+        "scope": pheromone.scope,
+        "access_count": pheromone.access_count,
+        "tags": list(pheromone.tags),
+    }
+
+    if s1_gate is not None:
+        s1_out = s1_gate(pheromone, context)
+        s1_action = str(s1_out.get("action", "escalate")).strip()
+        s1_conf = _clamp_strength(_validate_finite(float(s1_out.get("confidence", 0.0)), "confidence"))
+        s1_reason = str(s1_out.get("reason", "s1_evaluated")).strip() or "s1_evaluated"
+        if s1_conf >= threshold and s1_action in ("keep", "decay", "convert_to_fix"):
+            if s1_action == "convert_to_fix":
+                fix_summary = str(s1_out.get("fix_summary", "")).strip()
+                if fix_summary:
+                    sup, fix = pheromone.convert_repel_to_fix(
+                        fix_summary=fix_summary,
+                        evidence=s1_out.get("evidence"),
+                        created_at=ts,
+                    )
+                    return PheromoneTriageResult(
+                        action="convert_to_fix",
+                        gear_used="S1",
+                        confidence=s1_conf,
+                        reason=s1_reason,
+                        superseded_repel=sup,
+                        fix_pheromone=fix,
+                    )
+            else:
+                return PheromoneTriageResult(
+                    action=s1_action,  # type: ignore[arg-type]
+                    gear_used="S1",
+                    confidence=s1_conf,
+                    reason=s1_reason,
+                )
+
+    if s2_reasoner is not None:
+        s2_out = s2_reasoner(pheromone, context)
+        s2_action = str(s2_out.get("action", "keep")).strip()
+        s2_conf = _clamp_strength(_validate_finite(float(s2_out.get("confidence", 0.85)), "confidence"))
+        s2_reason = str(s2_out.get("reason", "s2_reasoned")).strip() or "s2_reasoned"
+        if s2_action == "convert_to_fix":
+            fix_summary = str(s2_out.get("fix_summary", "")).strip()
+            if fix_summary:
+                sup, fix = pheromone.convert_repel_to_fix(
+                    fix_summary=fix_summary,
+                    evidence=s2_out.get("evidence"),
+                    created_at=ts,
+                )
+                return PheromoneTriageResult(
+                    action="convert_to_fix",
+                    gear_used="S2",
+                    confidence=s2_conf,
+                    reason=s2_reason,
+                    superseded_repel=sup,
+                    fix_pheromone=fix,
+                    escalation_model=escalation_model,
+                )
+        if s2_action in ("keep", "decay", "escalate"):
+            return PheromoneTriageResult(
+                action=s2_action,  # type: ignore[arg-type]
+                gear_used="S2",
+                confidence=s2_conf,
+                reason=s2_reason,
+                escalation_model=escalation_model,
+            )
+
+    return PheromoneTriageResult(
+        action="escalate",
+        gear_used="S0",
+        confidence=0.0,
+        reason="requires_s1_s2_triage",
+        escalation_model=escalation_model,
+    )

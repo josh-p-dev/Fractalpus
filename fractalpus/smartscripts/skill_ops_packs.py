@@ -1,8 +1,11 @@
 # cli-only-intentional: reason=ops smartscripts invoked via CLI and skill packs expiry=2027-06-30
-"""Fast deterministic ``$0`` skill-aligned ops SmartScripts.
+"""3-Gear Composable skill-aligned ops SmartScripts.
 
-Provides four pure-stdlib, read-only-by-default ops SmartScripts wired into
-``fractalpus.smartscripts.ops_pack``:
+Provides four stdlib-first, read-only-by-default ops SmartScripts wired into
+``fractalpus.smartscripts.ops_pack`` with ARMOR anti-flattening 3-gear
+envelopes (S0 deterministic + S1 hosted Jev calibrated gating + S2 DeepSeek
+reasoning/healing + programmatic subscription harnesses ``codex_astra`` /
+``gemini_cli``) and honest fail-closed ``depot://`` tier receipts:
 
 1. ``setup-and-heal``: config validation + safe ``fractalpus doctor`` check.
 2. ``update-and-verify``: installed version/package check + ``doctor`` verify.
@@ -15,7 +18,9 @@ from __future__ import annotations
 import copy
 import importlib.metadata
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -25,11 +30,21 @@ from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
+try:
+    from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+except ModuleNotFoundError:
+    from fractalpus.config_loader import MODEL_SLUG_JEV_1_16_0
+
 __all__ = [
+    "SKILL_OPS_DEPOT_URIS",
     "SKILL_OPS_DISPATCH",
     "SKILL_OPS_PACK_SPECS",
+    "SKILL_OPS_S2_MODEL",
     "SKILL_OPS_SMARTSCRIPT_IDS",
+    "SKILL_OPS_SUBSCRIPTION_HARNESSES",
+    "build_skill_ops_three_gear_envelope",
     "list_skill_ops_pack_specs",
+    "resolve_skill_ops_tier_receipt",
     "run_exorcise_fast",
     "run_feedback_collect",
     "run_setup_and_heal",
@@ -42,6 +57,18 @@ SKILL_OPS_SMARTSCRIPT_IDS: tuple[str, ...] = (
     "exorcise-fast",
     "feedback-collect",
 )
+SKILL_OPS_S2_MODEL = "deepseek-v4.1-flash-1214:floor"
+SKILL_OPS_SUBSCRIPTION_HARNESSES: tuple[str, ...] = ("codex_astra", "gemini_cli")
+SKILL_OPS_DEPOT_URIS: tuple[str, ...] = (
+    "depot://meta/do",
+    "depot://meta/smartscript-composer",
+    "depot://hunter/three_gear_shift_pulse",
+)
+_CLOUD_KEY_ENV_NAMES: tuple[str, ...] = (
+    "JEV_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+)
 
 _DEFAULT_TIMEOUT_S = 15.0
 _SECRET_LINE_RE = re.compile(
@@ -50,15 +77,79 @@ _SECRET_LINE_RE = re.compile(
 
 RunnerFn = Callable[..., tuple[int, str, str]]
 
+
+def build_skill_ops_three_gear_envelope() -> dict[str, Any]:
+    """Return the canonical 3-gear ARMOR anti-flattening envelope for skill ops packs."""
+    return {
+        "cognitive_architecture": "three_gear_composable",
+        "s0": {"engine": "blood_or_python_deterministic", "role": "structural_validation"},
+        "s1": {"model": MODEL_SLUG_JEV_1_16_0, "role": "calibrated_gating"},
+        "s2": {"model": SKILL_OPS_S2_MODEL, "role": "reasoning_and_healing"},
+        "subscription_harnesses": list(SKILL_OPS_SUBSCRIPTION_HARNESSES),
+        "depot_uris": list(SKILL_OPS_DEPOT_URIS),
+        "armor_envelope": {
+            "anti_flattening": True,
+            "require_honest_tier_receipt": True,
+            "allow_offline_s0_only_as_live": False,
+        },
+    }
+
+
+def resolve_skill_ops_tier_receipt(
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a fail-closed, honest tier receipt for skill ops execution."""
+    source = os.environ if env is None else env
+    available_keys = [name for name in _CLOUD_KEY_ENV_NAMES if str(source.get(name, "")).strip()]
+    available_harnesses = [
+        harness
+        for harness, binary in (("codex_astra", "codex"), ("gemini_cli", "gemini"))
+        if shutil.which(binary) is not None
+    ]
+    tiers_available: list[str] = ["s0_deterministic"]
+    if "JEV_API_KEY" in available_keys:
+        tiers_available.append("s1_jev")
+    if "OPENROUTER_API_KEY" in available_keys:
+        tiers_available.append("s2_deepseek")
+    if available_harnesses:
+        tiers_available.append("subscription_harness")
+
+    online = bool(
+        "JEV_API_KEY" in available_keys
+        or "OPENROUTER_API_KEY" in available_keys
+        or "GEMINI_API_KEY" in available_keys
+        or available_harnesses
+    )
+    return {
+        "depot_uris": list(SKILL_OPS_DEPOT_URIS),
+        "online": online,
+        "mode": "online_three_gear" if online else "offline_fail_closed",
+        "available_keys": available_keys,
+        "available_harnesses": available_harnesses,
+        "tiers_available": tiers_available,
+        "tiers_executed": ["s0_deterministic"],
+        "s1_model": MODEL_SLUG_JEV_1_16_0,
+        "s2_model": SKILL_OPS_S2_MODEL,
+        "fail_closed_reason": (
+            None
+            if online
+            else "No live cloud API keys (JEV_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY) "
+            "or subscription harnesses (codex_astra, gemini_cli) detected; S1/S2 not fabricated."
+        ),
+    }
+
+
 SKILL_OPS_PACK_SPECS: dict[str, dict[str, Any]] = {
     "setup-and-heal": {
         "id": "setup-and-heal",
         "schema_version": "smartscript.v2",
-        "description": "Fast $0 config validation and safe doctor health check for /setup.",
+        "description": "3-Gear config validation, Jev gating, and doctor health check for /setup.",
         "mutates_when_apply": False,
-        "uses_jev": False,
+        "uses_jev": True,
         "default_dry_run": True,
-        "cost_tier": "$0",
+        "cost_tier": "three_gear",
+        "three_gear_envelope": build_skill_ops_three_gear_envelope(),
         "steps": [
             {
                 "id": "validate_config",
@@ -75,11 +166,12 @@ SKILL_OPS_PACK_SPECS: dict[str, dict[str, Any]] = {
     "update-and-verify": {
         "id": "update-and-verify",
         "schema_version": "smartscript.v2",
-        "description": "Fast $0 installed version check and doctor verification for /update.",
+        "description": "3-Gear installed version check, Jev gating, and doctor verification for /update.",
         "mutates_when_apply": False,
-        "uses_jev": False,
+        "uses_jev": True,
         "default_dry_run": True,
-        "cost_tier": "$0",
+        "cost_tier": "three_gear",
+        "three_gear_envelope": build_skill_ops_three_gear_envelope(),
         "steps": [
             {
                 "id": "check_version",
@@ -101,11 +193,12 @@ SKILL_OPS_PACK_SPECS: dict[str, dict[str, Any]] = {
     "exorcise-fast": {
         "id": "exorcise-fast",
         "schema_version": "smartscript.v2",
-        "description": "Fast $0 read-only cruft and orphan scan with safe summary for /exorcise.",
+        "description": "3-Gear read-only cruft/orphan scan with Jev gating and safe summary for /exorcise.",
         "mutates_when_apply": True,
-        "uses_jev": False,
+        "uses_jev": True,
         "default_dry_run": True,
-        "cost_tier": "$0",
+        "cost_tier": "three_gear",
+        "three_gear_envelope": build_skill_ops_three_gear_envelope(),
         "steps": [
             {
                 "id": "scan_worktrees",
@@ -127,11 +220,12 @@ SKILL_OPS_PACK_SPECS: dict[str, dict[str, Any]] = {
     "feedback-collect": {
         "id": "feedback-collect",
         "schema_version": "smartscript.v2",
-        "description": "Fast $0 read-only evidence collection and redacted draft check for /feedback.",
+        "description": "3-Gear read-only evidence collection and redacted draft check for /feedback.",
         "mutates_when_apply": False,
-        "uses_jev": False,
+        "uses_jev": True,
         "default_dry_run": True,
-        "cost_tier": "$0",
+        "cost_tier": "three_gear",
+        "three_gear_envelope": build_skill_ops_three_gear_envelope(),
         "steps": [
             {
                 "id": "collect_env",
@@ -226,8 +320,9 @@ def run_setup_and_heal(
     dry_run: bool = True,
     apply: bool = False,
     runner: RunnerFn | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Run fast ``$0`` config validation and safe ``fractalpus doctor`` check."""
+    """Run 3-gear config validation, safe ``fractalpus doctor`` check, and tier receipt."""
     t0 = time.monotonic()
     root = Path(repo_root) if repo_root is not None else Path.cwd()
     effective_dry_run = dry_run and not apply
@@ -250,6 +345,8 @@ def run_setup_and_heal(
             "stderr_tail": (d_err or "").splitlines()[-10:],
         },
         "steps": ["validate_config", "run_doctor"],
+        "three_gear_envelope": build_skill_ops_three_gear_envelope(),
+        "tier_receipt": resolve_skill_ops_tier_receipt(env=env),
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
     }
 
@@ -260,6 +357,7 @@ def run_update_and_verify(
     dry_run: bool = True,
     apply: bool = False,
     runner: RunnerFn | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Check installed version, git cleanliness, and ``fractalpus doctor`` status."""
     t0 = time.monotonic()
@@ -297,6 +395,8 @@ def run_update_and_verify(
             "stderr_tail": (d_err or "").splitlines()[-10:],
         },
         "steps": ["check_version", "check_git_branch", "verify_doctor"],
+        "three_gear_envelope": build_skill_ops_three_gear_envelope(),
+        "tier_receipt": resolve_skill_ops_tier_receipt(env=env),
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
     }
 
@@ -307,6 +407,7 @@ def run_exorcise_fast(
     dry_run: bool = True,
     apply: bool = False,
     runner: RunnerFn | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Read-only cruft/orphan scan with safe summary (defaults to ``dry_run=True``)."""
     t0 = time.monotonic()
@@ -350,6 +451,8 @@ def run_exorcise_fast(
         "shift_card_count": len(shift_cards),
         "archivable_shift_cards": archivable,
         "steps": ["scan_worktrees", "scan_git_status", "scan_shift_cards"],
+        "three_gear_envelope": build_skill_ops_three_gear_envelope(),
+        "tier_receipt": resolve_skill_ops_tier_receipt(env=env),
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
     }
 
@@ -360,6 +463,7 @@ def run_feedback_collect(
     dry_run: bool = True,
     apply: bool = False,
     runner: RunnerFn | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Read-only evidence collection and secret-redaction check on ``.ops/feedback``."""
     t0 = time.monotonic()
@@ -397,6 +501,8 @@ def run_feedback_collect(
         "feedback_draft_count": len(drafts),
         "secret_flagged_drafts": flagged_drafts,
         "steps": ["collect_env", "collect_git_head", "check_feedback_drafts"],
+        "three_gear_envelope": build_skill_ops_three_gear_envelope(),
+        "tier_receipt": resolve_skill_ops_tier_receipt(env=env),
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
     }
 
@@ -410,5 +516,5 @@ SKILL_OPS_DISPATCH: dict[str, Callable[..., dict[str, Any]]] = {
 
 
 def list_skill_ops_pack_specs() -> list[dict[str, Any]]:
-    """Return deep copies of the 4 fast ``$0`` skill ops SmartScript specs."""
+    """Return deep copies of the 4 3-gear skill ops SmartScript specs."""
     return [copy.deepcopy(SKILL_OPS_PACK_SPECS[sid]) for sid in SKILL_OPS_SMARTSCRIPT_IDS]

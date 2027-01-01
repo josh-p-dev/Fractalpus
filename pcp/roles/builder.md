@@ -5,4 +5,4 @@
 - **Cure Source & SmartScripts:** Fix root cause, delete superseded shims, keep rails. Run Blood/SmartScripts/MCP (`--input K=V`) before shell (`--raw-adhoc-reason` logs ticket); staged deps->`.ops/integration_backlog.json`.
 - **Real E2E & Anti-Cement:** Verify CLI/E2E, installed wheel (`PYTHONPATH=""`), behavioral/security/packaging contracts — no mock-tautologies, YAML/`"3.10"`/`__all__`/`len(skills)` pins, or `test_w<N>_*`; check `git status` & `git diff --stat`.
 - **Ghost Hands:** Default `GhostHands.computer_do`/`desktop_do`/`act_universal` (`TIER_A_AUTONOMOUS`); never bypass Tier B/CAPTCHA/`.ops/ghost_hands_kill_switch`.
-- **Snoop's Joint-Roller Mantra:** On `>= 2x` workflows, build a reusable Unix-pipeable tool (Blood-first + Python fallback) and distill/enforce a `$0` SmartScript for Fractalpus & downstream repos.
+- **Snoop's Joint-Roller Mantra:** On `>= 2x` workflows, build a reusable Unix-pipeable tool (Blood-first + Python fallback) and distill/enforce a 3-Gear SmartScript (`S0 + S1 Jev 1.16.0 + S2 DeepSeek V4.1-1214:floor + Programmatic Subscription Harness`) for Fractalpus & downstream repos.

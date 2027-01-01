@@ -19,8 +19,10 @@ pass-2-rewritten theater:
   5. ``autonomous_reap_false_positive_count``: reaps where the target was
      ``RUNNING``, ``rescue_rc not in (0, None)``, or subsequent activity /
      DONE.json production occurred.
-  6. ``zero_dollar_smartscript_share``: ``non_noop_zero_dollar_ops /
-     total_mechanical_ops`` counting only ``execution_mode in {"system1",
+  6. ``three_gear_smartscript_share`` (compat alias: ``zero_dollar_smartscript_share``):
+     non-noop 3-Gear SmartScript ops (``S0 + S1 Jev 1.16.0 + S2 DeepSeek
+     V4.1-1214:floor + Programmatic Subscription Harness``) over
+     ``total_mechanical_ops``, counting only ``execution_mode in {"system1",
      "native_blood"}`` with ``success is True``, ``non_noop is not False``,
      and ``dry_run is not True``.
 
@@ -724,7 +726,10 @@ def _compute_zero_dollar_smartscript_kpi(
     *,
     wave_id: str | None = None,
 ) -> dict[str, Any]:
-    """Compute non-noop $0 SmartScript share over all live non-dry-run mechanical ops."""
+    """Compute non-noop 3-Gear SmartScript share over all live non-dry-run mechanical ops.
+
+    Retains backward-compatible ``zero_dollar_*`` keys alongside ``three_gear_*`` keys.
+    """
     zero_dollar_ops = 0
     total_mechanical_ops = 0
 
@@ -758,6 +763,8 @@ def _compute_zero_dollar_smartscript_kpi(
         else None
     )
     return {
+        "three_gear_smartscript_share": share,
+        "three_gear_ops_count": zero_dollar_ops,
         "zero_dollar_smartscript_share": share,
         "zero_dollar_ops_count": zero_dollar_ops,
         "total_mechanical_ops_count": total_mechanical_ops,
@@ -1125,7 +1132,11 @@ def format_scorecard_banner(
     live_n = _as_int(scorecard.get("live_effective_organs_count"), 0) or 0
     upgrade_lag = _fmt_min(scorecard.get("host_self_upgrade_lag_min"))
     false_reaps = _as_int(scorecard.get("autonomous_reap_false_positive_count"), 0) or 0
-    zero_share = _fmt_pct(scorecard.get("zero_dollar_smartscript_share"))
+    three_gear_share = _fmt_pct(
+        scorecard.get("three_gear_smartscript_share")
+        if scorecard.get("three_gear_smartscript_share") is not None
+        else scorecard.get("zero_dollar_smartscript_share")
+    )
 
     base = (
         f"[RSI-SCORECARD {wave_id}] "
@@ -1134,7 +1145,7 @@ def format_scorecard_banner(
         f"organ_eff={organ_eff}({live_n} live) | "
         f"upgrade_lag={upgrade_lag} | "
         f"false_reaps={false_reaps} | "
-        f"$0_share={zero_share}"
+        f"3g_share={three_gear_share}"
     )
 
     autophagy = scorecard.get("autophagy_due")

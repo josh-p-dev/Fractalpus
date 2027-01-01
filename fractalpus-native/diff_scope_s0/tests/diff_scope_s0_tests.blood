@@ -111,3 +111,46 @@ test "forbidden glob overrides owned glob and single-segment star respects slash
     assert(resp.conflicts.len() == 1)
     assert(resp.conflicts[0] == "src/secret.py")
 }
+
+pub fn test_diff_scope_s0_normalization_and_empty_owned_fail_closed() -> u8 {
+    let norm = check_scope(CheckScopeRequest {
+        op: "check_scope"
+        changed_paths: ["./src\\core\\mod.py", "src/core/sub\\leaf.py"]
+        owned_globs: ["src\\core\\**"]
+        forbidden_globs: .None
+    })
+    assert(norm.ok)
+    assert(norm.in_scope.len() == 2)
+    assert(norm.in_scope[0] == "src/core/mod.py")
+    assert(norm.in_scope[1] == "src/core/sub/leaf.py")
+    assert(norm.out_of_scope.len() == 0)
+    assert(norm.conflicts.len() == 0)
+
+    let empty_owned = check_scope(CheckScopeRequest {
+        op: "check_scope"
+        changed_paths: ["src/a.py", "./docs/b.md"]
+        owned_globs: []
+        forbidden_globs: .None
+    })
+    assert(!empty_owned.ok)
+    assert(empty_owned.in_scope.len() == 0)
+    assert(empty_owned.out_of_scope.len() == 2)
+    assert(empty_owned.conflicts.len() == 0)
+    0u8
+}
+
+pub fn test_diff_scope_s0_forbidden_overrides_owned() -> u8 {
+    let resp = check_scope(CheckScopeRequest {
+        op: "check_scope"
+        changed_paths: ["pkg/ok.py", "pkg/forbidden.py"]
+        owned_globs: ["pkg/**"]
+        forbidden_globs: .Some(["pkg/forbidden.py"])
+    })
+    assert(!resp.ok)
+    assert(resp.in_scope.len() == 1)
+    assert(resp.in_scope[0] == "pkg/ok.py")
+    assert(resp.out_of_scope.len() == 0)
+    assert(resp.conflicts.len() == 1)
+    assert(resp.conflicts[0] == "pkg/forbidden.py")
+    0u8
+}

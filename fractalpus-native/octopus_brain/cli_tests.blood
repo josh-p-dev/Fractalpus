@@ -237,3 +237,29 @@ test "cli error handling for unknown command, missing file, and bad flag values"
         }
     }
 }
+
+test "cli compress empty stdin returns zero corpus receipt" {
+    provide { std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let r = run_cli_captured(["compress", "-"], "")?
+            assert r.code == 0u8
+            assert r.stderr.is_empty()
+            assert r.stdout.contains("\"schema_version\":\"fractalpus.octopus_brain.compress.v1\"")
+            assert r.stdout.contains("\"corpus_size\":0")
+        }
+    }
+}
+
+test "cli profile empty stdin reports zero spend and valid receipt" {
+    provide { std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let r = run_cli_captured(["profile", "--budget", "100"], "")?
+            assert r.code == 0u8
+            assert r.stderr.is_empty()
+            assert r.stdout.contains("\"total_lines\":0")
+            assert r.stdout.contains("\"spent_microusd\":0")
+            assert r.stdout.contains("\"remaining_microusd\":100")
+            assert r.stdout.contains("\"budget_exceeded\":false")
+        }
+    }
+}

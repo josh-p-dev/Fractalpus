@@ -89,3 +89,36 @@ pub fn test_deterministic_digest_and_tamper_rejection() -> u8 {
     assert(pem_v.reason_codes[0] == "PEM_PRIVATE_KEY")
     0u8
 }
+
+pub fn test_hash_determinism_and_dynamic_token_verdicts() -> u8 {
+    let v1 = evaluate_airlock_hash(AirlockHashInput {
+        text: "deterministic airlock payload",
+        label: "run_1",
+    })
+    let v2 = evaluate_airlock_hash(AirlockHashInput {
+        text: "deterministic airlock payload",
+        label: "run_2",
+    })
+    assert(v1.clean && v2.clean)
+    assert(v1.digest_fnv1a64 == v2.digest_fnv1a64)
+    assert(v1.byte_len == v2.byte_len)
+
+    let mutated = evaluate_airlock_hash(AirlockHashInput {
+        text: "deterministic airlock payloaD",
+        label: "run_1",
+    })
+    assert(mutated.clean)
+    assert(mutated.digest_fnv1a64 != v1.digest_fnv1a64)
+
+    let prefix_a = "s"
+    let prefix_b = "k-"
+    let body = "0123456789abcdef0123456789abcdef"
+    let synth_tok = "$prefix_a$prefix_b$body"
+    let dirty = evaluate_airlock_hash(AirlockHashInput {
+        text: "token=$synth_tok",
+        label: "dyn_dirty",
+    })
+    assert(!dirty.clean)
+    assert(dirty.findings_count >= 1i64)
+    0u8
+}

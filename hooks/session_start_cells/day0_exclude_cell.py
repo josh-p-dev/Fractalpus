@@ -460,7 +460,7 @@ def write_c5_arrival_tablet(
         "# C5 Arrival Tablet (Zero-Touch Day-0)",
         f"- **Repo:** `{root.name or '.'}`",
         f"- **Stacks:** {stacks_str}",
-        f"- **$0 SmartScripts:** {scripts_str}",
+        f"- **3-Gear SmartScripts:** {scripts_str}",
         f"- **Federation:** `consent_state={consent_state}`, `enabled={bool(federation.get('enabled'))}`",
         f"- **Git Hygiene:** `.ops/` excluded via `<git_common_dir>/info/exclude` (`excluded={excluded}`)",
     ]
@@ -604,7 +604,7 @@ def build_turn1_arrival_block(awakening: dict[str, Any]) -> str:
     tablet_bytes = int((awakening.get("arrival_tablet") or {}).get("bytes", 0))
     return (
         "[Turn-1 Day-0 Arrival] Zero-touch awakening complete "
-        f"({elapsed:.3f}s, stacks=[{stacks}], $0 SmartScripts=[{seeded}], "
+        f"({elapsed:.3f}s, stacks=[{stacks}], 3-Gear SmartScripts=[{seeded}], "
         f"tablet={tablet_bytes}B, federation={consent}, git-clean=.ops/ excluded)."
     )
 
@@ -659,7 +659,7 @@ def build_session2_inherited_context(repo_root: Path) -> str:
 
     parts: list[str] = ["[Inherited Repo Memory]"]
     if promoted_scripts:
-        parts.append("Promoted $0 SmartScripts: " + ", ".join(promoted_scripts[:5]))
+        parts.append("Promoted 3-Gear SmartScripts: " + ", ".join(promoted_scripts[:5]))
     if scars:
         parts.append("Compiled Scars: " + " | ".join(scars[:3]))
     return " ".join(parts)

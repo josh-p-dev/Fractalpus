@@ -94,7 +94,7 @@ def _match_l0_adhoc_ops_nudge(cmd_text: str) -> tuple[str, str] | None:
         if pattern.search(stripped):
             reason = (
                 f"[L0 OPS GUARD] Avoid ad-hoc multi-step ops directly at L0. "
-                f"Run the $0 SmartScript: `fractalpus smartscripts run {script_id}` "
+                f"Run the 3-Gear SmartScript: `fractalpus smartscripts run {script_id}` "
                 f"or delegate via `fractalpus bus launch-one --level L1 --role chief_of_staff`."
             )
             return script_id, reason

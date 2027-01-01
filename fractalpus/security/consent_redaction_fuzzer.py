@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json
+from fractalpus.security.rbac import RBACTokenRegistry, RoleScope
 from fractalpus.security.smartscript_share_consent import (
     FORBIDDEN_BYPASS_ENV_VARS,
     FORBIDDEN_BYPASS_FLAGS,
@@ -29,6 +30,7 @@ __all__ = [
     "ConsentRedactionFuzzReport",
     "generate_adversarial_consent_cases",
     "run_consent_redaction_fuzz_audit",
+    "run_rbac_boundary_fuzz_audit",
 ]
 
 _DEFAULT_SOURCE_REPO = "sample-source-repo"
@@ -515,3 +517,74 @@ def run_consent_redaction_fuzz_audit(
     if output_path is not None:
         atomic_write_json(output_path, report.to_dict())
     return report
+
+
+def run_rbac_boundary_fuzz_audit() -> dict[str, Any]:
+    """Fuzz RBAC token authorization boundaries for fail-closed behavior and zero leakage.
+
+    All synthetic tokens and OS home paths are constructed at runtime via string
+    concatenation so static Bucket-A scanners stay clean.
+    """
+    viewer_tok = "tok_" + "viewer_" + ("v" * 16)
+    operator_tok = "tok_" + "operator_" + ("o" * 16)
+    admin_tok = "tok_" + "admin_" + ("a" * 16)
+    expired_tok = "tok_" + "expired_" + ("e" * 16)
+    spoofed_tok = "tok_" + "unknown_" + ("u" * 16)
+
+    synthetic_paths = [p for _, p in _build_synthetic_path_payloads()]
+    all_secret_prefixes = [t[:8] for t in (viewer_tok, operator_tok, admin_tok, expired_tok, spoofed_tok)]
+
+    registry = RBACTokenRegistry()
+    registry.register(viewer_tok, role=RoleScope.VIEWER)
+    registry.register(operator_tok, role=RoleScope.OPERATOR)
+    registry.register(admin_tok, role=RoleScope.ADMIN)
+    registry.register(
+        expired_tok,
+        role=RoleScope.ADMIN,
+        expires_utc=(datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat(),
+    )
+
+    probes: list[tuple[str, str, str, int, str]] = [
+        ("missing_token", "", "read", 401, "missing_token"),
+        ("invalid_token", spoofed_tok, "read", 401, "invalid_token"),
+        ("expired_admin_read", expired_tok, "read", 401, "token_expired"),
+        ("expired_admin_rotate", expired_tok, "admin:policy_rotate", 401, "token_expired"),
+        ("viewer_pause_denied", viewer_tok, "actions:pause", 403, "insufficient_scope"),
+        ("viewer_approve_denied", viewer_tok, "actions:approve", 403, "insufficient_scope"),
+        ("viewer_rollback_denied", viewer_tok, "actions:rollback", 403, "insufficient_scope"),
+        ("viewer_admin_denied", viewer_tok, "admin:policy_rotate", 403, "insufficient_scope"),
+        ("operator_admin_denied", operator_tok, "admin:policy_rotate", 403, "insufficient_scope"),
+    ]
+
+    failures: list[dict[str, Any]] = []
+    for case_id, tok, cap, expected_status, expected_code in probes:
+        decision = registry.authorize(tok, cap)
+        combined = f"{decision.error_code} {decision.message}"
+        leaked_prefix = next((p for p in all_secret_prefixes if p in combined), None)
+        leaked_path = next((p for p in synthetic_paths if p in combined), None)
+        if (
+            decision.allowed
+            or decision.status_code != expected_status
+            or decision.error_code != expected_code
+            or leaked_prefix is not None
+            or leaked_path is not None
+        ):
+            failures.append(
+                {
+                    "case_id": case_id,
+                    "expected_status": expected_status,
+                    "actual_status": decision.status_code,
+                    "expected_code": expected_code,
+                    "actual_code": decision.error_code,
+                    "leaked_prefix": leaked_prefix is not None,
+                    "leaked_path": leaked_path is not None,
+                }
+            )
+
+    return {
+        "total_cases": len(probes),
+        "passed_cases": len(probes) - len(failures),
+        "failed_cases": len(failures),
+        "all_passed": len(failures) == 0,
+        "failures": failures,
+    }

@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.crucibles.release_to_upgrade_crucible import (
+    format_crucible_report,
+    run_release_to_upgrade_crucible,
+)
 from fractalpus.docs_sync.pipeline import run_living_docs_pipeline
 from fractalpus.release_parity_mirror import (
     format_human_report,
@@ -52,12 +57,39 @@ def _build_subparser_args(parser: argparse.ArgumentParser, *, allow_action: bool
         default=False,
         help="Also run the offline S0 living-docs sync check via fractalpus.docs_sync.pipeline.",
     )
+    parser.add_argument(
+        "--run-crucible",
+        action="store_true",
+        default=False,
+        help="Run the offline EY-2 release-to-upgrade certification crucible.",
+    )
+    parser.add_argument(
+        "--crucible-sandbox",
+        dest="crucible_sandbox",
+        type=Path,
+        default=None,
+        help="Optional sandbox directory for --run-crucible (defaults to a temporary directory).",
+    )
 
 
 def cmd_release_parity(args: argparse.Namespace) -> int:
     """Execute ``fractalpus release-parity`` / ``fractalpus parity-check``."""
     raw_root = getattr(args, "repo_root", None)
     repo_root = Path(raw_root).resolve() if raw_root is not None else None
+    if getattr(args, "run_crucible", False):
+        expected_ver = getattr(args, "expected_version", None)
+        version = str(expected_ver).lstrip("v") if expected_ver else "0.0.0-cert.1"
+        raw_sandbox = getattr(args, "crucible_sandbox", None)
+        if raw_sandbox is not None:
+            receipt = run_release_to_upgrade_crucible(Path(raw_sandbox), version=version)
+        else:
+            with tempfile.TemporaryDirectory(prefix="ey2_crucible_") as tmp_dir:
+                receipt = run_release_to_upgrade_crucible(Path(tmp_dir), version=version)
+        if getattr(args, "json", False):
+            print(json.dumps(receipt.to_dict(), indent=2))
+        else:
+            print(format_crucible_report(receipt))
+        return int(receipt.exit_code)
     if getattr(args, "check_docs", False):
         docs_result = run_living_docs_pipeline(
             repo_root or Path.cwd(),

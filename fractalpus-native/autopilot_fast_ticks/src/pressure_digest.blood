@@ -1,6 +1,6 @@
 namespace autopilot_fast_ticks
 
-@derive(Copy, Show, std.Json)
+@derive(Show, std.Json)
 pub struct PressureDigestInput {
     pub heartbeat_elapsed_ms: f64,
     pub heartbeat_budget_ms: f64,

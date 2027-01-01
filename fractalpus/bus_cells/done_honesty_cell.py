@@ -8,6 +8,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.fs_atomic import atomic_write_json as _fs_atomic_write_json
+from fractalpus.honesty_ladder import classify_receipt as _classify_honesty_receipt
 from fractalpus.supervisor.cards import _read_json_dict_quiet
 
 from ._shared import (
@@ -765,8 +767,10 @@ def assess_done_honesty(path: pathlib.Path, data: dict[str, Any]) -> dict[str, A
             + ", ".join(decision_effect_info.get("gate_failures") or ())
         )
 
+    honesty_classification = _classify_honesty_receipt(data).to_dict()
     honesty_score = {
         "verification_tier": norm_tier or None,
+        "honesty_classification": honesty_classification,
         "activated_live": activated_live,
         "capability_accounting_count": len(cap_acct),
         "signal_first": signal_first,
@@ -867,6 +871,144 @@ def assess_done_astra_pass1(data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_GITHUB_PR_URL_RE = re.compile(
+    r"^https://github\.com/[^/\s]+/[^/\s]+/pull/(?P<number>\d+)(?:/.*)?$"
+)
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _extract_positive_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int) and val > 0:
+        return val
+    if isinstance(val, str):
+        text = val.strip().lstrip("#")
+        if text.isdigit() and int(text) > 0:
+            return int(text)
+    return None
+
+
+def validate_done_board_closeout(
+    data: dict[str, Any],
+    *,
+    card_data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed DONE.json board-closeout and PR URL/SHA drift validator.
+
+    Cures Discussion #9117 ``done_board_drift`` by verifying:
+    - Issue-backed lanes record ``gh_issue_updated: true``.
+    - ``pr_url`` (when present) is a valid GitHub PR URL consistent with ``pr_number``.
+    - PR head SHA fields (``head_sha`` / ``pr_sha`` / ``commit_sha``) are valid hex SHAs
+      and agree with one another when multiple are present.
+    """
+    errors: list[str] = []
+    issue_num = (
+        _extract_positive_int(data.get("ticket_issue"))
+        or _extract_positive_int(data.get("issue_number"))
+        or _extract_positive_int(data.get("gh_issue"))
+    )
+    if issue_num is None and isinstance(card_data, dict):
+        issue_num = _extract_positive_int(card_data.get("ticket_issue"))
+
+    pr_url = str(data.get("pr_url") or "").strip()
+    pr_number = _extract_positive_int(data.get("pr_number"))
+    has_pr_ref = bool(pr_url or pr_number is not None)
+    gh_issue_updated = data.get("gh_issue_updated")
+
+    issue_backed = bool(issue_num is not None or has_pr_ref or gh_issue_updated is False)
+
+    if issue_backed and gh_issue_updated is not True:
+        errors.append(
+            "done_board_drift:missing_gh_issue_updated"
+            f"(issue={issue_num},gh_issue_updated={gh_issue_updated!r})"
+        )
+
+    if pr_url:
+        match = _GITHUB_PR_URL_RE.match(pr_url)
+        if not match:
+            errors.append(f"done_board_drift:invalid_pr_url:{pr_url!r}")
+        else:
+            url_pr_num = int(match.group("number"))
+            if pr_number is not None and pr_number != url_pr_num:
+                errors.append(
+                    f"done_board_drift:pr_url_number_mismatch:"
+                    f"pr_number={pr_number},url_number={url_pr_num}"
+                )
+
+    sha_fields: dict[str, str] = {}
+    for key in ("head_sha", "pr_sha", "commit_sha"):
+        raw_sha = data.get(key)
+        if raw_sha is None:
+            continue
+        sha_str = str(raw_sha).strip()
+        if not sha_str:
+            continue
+        if not _GIT_SHA_RE.match(sha_str):
+            errors.append(f"done_board_drift:invalid_{key}:{sha_str!r}")
+        else:
+            sha_fields[key] = sha_str.lower()
+
+    if has_pr_ref and not sha_fields:
+        errors.append("done_board_drift:missing_pr_sha")
+
+    if len(sha_fields) >= 2:
+        items = list(sha_fields.items())
+        for idx in range(len(items)):
+            k1, s1 = items[idx]
+            for k2, s2 in items[idx + 1 :]:
+                if not (s1.startswith(s2) or s2.startswith(s1)):
+                    errors.append(
+                        f"done_board_drift:pr_sha_mismatch:{k1}={s1},{k2}={s2}"
+                    )
+
+    primary_sha = (
+        sha_fields.get("head_sha")
+        or sha_fields.get("pr_sha")
+        or sha_fields.get("commit_sha")
+    )
+    return {
+        "ok": len(errors) == 0,
+        "drift_detected": len(errors) > 0,
+        "issue_backed": issue_backed,
+        "issue_number": issue_num,
+        "gh_issue_updated": gh_issue_updated,
+        "pr_url": pr_url or None,
+        "pr_number": pr_number,
+        "head_sha": primary_sha,
+        "errors": errors,
+    }
+
+
+def write_done_json_atomic(
+    path: pathlib.Path | str,
+    data: dict[str, Any],
+    *,
+    card_data: dict[str, Any] | None = None,
+    validate_board: bool = True,
+) -> dict[str, Any]:
+    """Validate board-closeout invariants and atomically write ``DONE.json``."""
+    target = pathlib.Path(path)
+    if card_data is None:
+        sibling_card = target.parent / "pcp_card.json"
+        if sibling_card.is_file():
+            card_data = _read_json_dict_quiet(sibling_card)
+    board_info = validate_done_board_closeout(data, card_data=card_data)
+    if validate_board and board_info["drift_detected"]:
+        raise ValueError(
+            "Refusing to write DONE.json with board-closeout drift: "
+            + "; ".join(board_info["errors"])
+        )
+    classification = _classify_honesty_receipt(data)
+    _fs_atomic_write_json(target, data)
+    return {
+        "written": True,
+        "path": str(target),
+        "board_closeout": board_info,
+        "honesty_classification": classification.to_dict(),
+    }
+
+
 def validate_done_sentinel(
     path: pathlib.Path,
     *,
@@ -884,6 +1026,27 @@ def validate_done_sentinel(
         strict=strict,
     )
     data = _read_done_json_bom_safe(path) if path.is_file() else None
+    sibling_card_path = path.parent / "pcp_card.json"
+    sibling_card = (
+        _read_json_dict_quiet(sibling_card_path) if sibling_card_path.is_file() else None
+    )
+    board_info = (
+        validate_done_board_closeout(data, card_data=sibling_card)
+        if data is not None
+        else {
+            "ok": True,
+            "drift_detected": False,
+            "issue_backed": False,
+            "issue_number": None,
+            "gh_issue_updated": None,
+            "pr_url": None,
+            "pr_number": None,
+            "head_sha": None,
+            "errors": [],
+        }
+    )
+    if board_info["drift_detected"]:
+        errs.extend(board_info["errors"])
     honesty = ob.assess_done_honesty(path, data) if data is not None else {
         "warnings": [],
         "signal_first": None,
@@ -913,6 +1076,7 @@ def validate_done_sentinel(
         "warnings": warnings,
         "signal_first": honesty["signal_first"],
         "honesty_score": honesty["honesty_score"],
+        "board_closeout": board_info,
         "astra_pass1": astra_info,
     }
 

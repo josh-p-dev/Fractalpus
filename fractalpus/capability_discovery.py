@@ -26,6 +26,30 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    apply_banned_policy_layer as _apply_banned_policy_layer_impl,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    extract_context_tokens as _extract_context_tokens_impl,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    extract_str_list as _extract_str_list,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    normalize_provenance_and_metadata as _normalize_provenance_and_metadata_impl,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    parse_yaml_frontmatter as _parse_yaml_frontmatter,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    sanitize_provider_entry as _sanitize_provider_entry,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    score_capability as _score_capability_impl,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    tokenize_context as _tokenize_context_impl,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
@@ -397,81 +421,19 @@ def _get_plugin_config_path() -> Path:
         return Path(__file__).resolve().parent.parent / "fractalpus.config.json"
 
 
-def _extract_str_list(raw: Any) -> list[str]:
-    if not isinstance(raw, (list, tuple, set)):
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        if not isinstance(item, str):
-            continue
-        cleaned = item.strip().lower()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            out.append(cleaned)
-    return out
-
-
 def _apply_banned_policy_layer(
     subs: list[str] | None,
     global_allow: set[str],
     provider_allow: dict[str, set[str]],
     layer: Any,
 ) -> list[str] | None:
-    if layer is None:
-        return subs
-    if isinstance(layer, (list, tuple)):
-        extra = _extract_str_list(layer)
-        base = list(DEFAULT_BANNED_MODEL_SUBSTRINGS) if subs is None else list(subs)
-        for item in extra:
-            if item not in base:
-                base.append(item)
-        return base
-    if not isinstance(layer, dict):
-        return subs
-
-    raw_mode = layer.get("mode", "merge")
-    mode = str(raw_mode).strip().lower() if isinstance(raw_mode, str) else "merge"
-    if mode not in ("merge", "replace"):
-        mode = "merge"
-
-    if mode == "replace":
-        raw_univ = layer.get("universal_substrings")
-        cur: list[str] | None = (
-            _extract_str_list(raw_univ) if isinstance(raw_univ, (list, tuple, set)) else []
-        )
-        global_allow.clear()
-        provider_allow.clear()
-    else:
-        cur = list(subs) if subs is not None else None
-        raw_univ = layer.get("universal_substrings")
-        if isinstance(raw_univ, (list, tuple, set)):
-            if cur is None:
-                cur = list(DEFAULT_BANNED_MODEL_SUBSTRINGS)
-            for item in _extract_str_list(raw_univ):
-                if item not in cur:
-                    cur.append(item)
-
-    raw_allow = layer.get("allow_overrides")
-    if isinstance(raw_allow, (list, tuple, set)):
-        global_allow.update(_extract_str_list(raw_allow))
-    elif isinstance(raw_allow, dict):
-        for k, v in raw_allow.items():
-            key = str(k).strip().lower()
-            if not key:
-                continue
-            vals = _extract_str_list(v)
-            if key == "*":
-                global_allow.update(vals)
-            else:
-                provider_allow.setdefault(key, set()).update(vals)
-
-    unban = set(_extract_str_list(layer.get("unban_substrings")))
-    if unban:
-        base_for_unban = list(DEFAULT_BANNED_MODEL_SUBSTRINGS) if cur is None else cur
-        cur = [item for item in base_for_unban if item not in unban]
-
-    return cur
+    return _apply_banned_policy_layer_impl(
+        subs,
+        global_allow,
+        provider_allow,
+        layer,
+        default_banned_substrings=DEFAULT_BANNED_MODEL_SUBSTRINGS,
+    )
 
 
 def _resolve_effective_banned_policy(
@@ -554,30 +516,6 @@ def _resolve_effective_banned_model_substrings(
         banned_models=banned_models,
     )
     return subs
-
-
-def _sanitize_provider_entry(
-    prov_name: str,
-    prov: dict[str, Any],
-    banned_subs: tuple[str, ...],
-    global_allow: frozenset[str],
-    provider_allow: dict[str, frozenset[str]],
-) -> None:
-    if bool(prov.get("enabled")):
-        return
-    raw_model = prov.get("default_model")
-    if not isinstance(raw_model, str):
-        return
-    model_low = raw_model.strip().lower()
-    if not model_low or model_low in global_allow:
-        return
-    norm_key = prov_name.strip().lower()
-    for alias in (norm_key, norm_key.replace("-", "_"), norm_key.replace("_", "-")):
-        if model_low in provider_allow.get(alias, frozenset()):
-            return
-    if any(sub in model_low for sub in banned_subs):
-        prov["default_model"] = None
-        prov["default_model_scrubbed"] = True
 
 
 def sanitize_peer_reviewers_metadata(
@@ -1617,43 +1555,13 @@ _STOPWORDS: frozenset[str] = frozenset(
 
 
 def _tokenize_context(text: str) -> set[str]:
-    tokens: set[str] = set()
-    for raw in _TOKEN_RE.findall(text.lower()):
-        if raw not in _STOPWORDS:
-            tokens.add(raw)
-        if "_" in raw:
-            tokens.update(
-                part
-                for part in raw.split("_")
-                if len(part) >= 2 and part not in _STOPWORDS
-            )
-    return tokens
+    return _tokenize_context_impl(text, token_re=_TOKEN_RE, stopwords=_STOPWORDS)
 
 
 def _extract_context_tokens(task_context: str | dict[str, Any] | None) -> tuple[set[str], str]:
-    if not task_context:
-        return set(), ""
-    if isinstance(task_context, str):
-        return _tokenize_context(task_context), task_context.lower()
-    if isinstance(task_context, dict):
-        parts: list[str] = []
-        for key in ("task", "goal", "description", "error", "query", "summary"):
-            val = task_context.get(key)
-            if isinstance(val, str) and val.strip():
-                parts.append(val)
-        files = task_context.get("files")
-        if isinstance(files, (list, tuple)):
-            for f in files:
-                if isinstance(f, str) and f.strip():
-                    parts.append(f.replace("/", " ").replace("\\", " ").replace(".", " "))
-        elif isinstance(files, str) and files.strip():
-            parts.append(files.replace("/", " ").replace("\\", " ").replace(".", " "))
-        tags = task_context.get("tags")
-        if isinstance(tags, (list, tuple)):
-            parts.extend(str(t) for t in tags if t)
-        blob = " ".join(parts)
-        return _tokenize_context(blob), blob.lower()
-    return set(), ""
+    return _extract_context_tokens_impl(
+        task_context, token_re=_TOKEN_RE, stopwords=_STOPWORDS
+    )
 
 
 def _normalize_provenance_and_metadata(
@@ -1664,44 +1572,19 @@ def _normalize_provenance_and_metadata(
     metadata: Mapping[str, Any] | None = None,
     promote_legacy_dict_to_live: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """Normalize provenance into a canonical string without promoting non-live inputs.
-
-    Preserves non-live provenance values (``"synthetic_test"``, ``"dry_run"``,
-    ``"fixture"``, ``"unknown"``) and non-live flags in mappings so synthetic/test
-    rows never masquerade as ``"live_execution"``. Structured fields from legacy
-    dict ``provenance`` or explicit ``detail`` / ``details`` / ``metadata`` are
-    folded into the returned metadata dict.
-    """
-    merged: dict[str, Any] = {}
-    canonical_prov = PROVENANCE_UNKNOWN
-
-    if isinstance(provenance, Mapping):
-        merged.update(dict(provenance))
-        raw_source = provenance.get("source")
-        if isinstance(raw_source, str) and raw_source.strip():
-            cleaned_src = raw_source.strip()
-            if cleaned_src in VALID_PROVENANCES or cleaned_src.lower() in _NON_LIVE_SOURCES:
-                canonical_prov = cleaned_src
-            elif promote_legacy_dict_to_live:
-                canonical_prov = PROVENANCE_LIVE
-        elif promote_legacy_dict_to_live and provenance:
-            canonical_prov = PROVENANCE_LIVE
-    elif isinstance(provenance, str):
-        cleaned = provenance.strip()
-        if cleaned:
-            canonical_prov = cleaned
-
-    for mapping in (metadata, details, detail):
-        if isinstance(mapping, Mapping):
-            merged.update(dict(mapping))
-
-    for flag in _NON_LIVE_FLAGS:
-        if merged.get(flag):
-            if canonical_prov == PROVENANCE_LIVE or canonical_prov == PROVENANCE_UNKNOWN:
-                canonical_prov = flag
-            break
-
-    return canonical_prov, merged
+    """Normalize provenance into a canonical string without promoting non-live inputs."""
+    return _normalize_provenance_and_metadata_impl(
+        provenance,
+        detail=detail,
+        details=details,
+        metadata=metadata,
+        promote_legacy_dict_to_live=promote_legacy_dict_to_live,
+        provenance_unknown=PROVENANCE_UNKNOWN,
+        provenance_live=PROVENANCE_LIVE,
+        valid_provenances=VALID_PROVENANCES,
+        non_live_sources=_NON_LIVE_SOURCES,
+        non_live_flags=_NON_LIVE_FLAGS,
+    )
 
 
 def normalize_ledger_record(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -1779,41 +1662,16 @@ def _score_capability(
     ctx_tokens: set[str],
     ctx_blob: str,
 ) -> dict[str, Any]:
-    score = 0.0
-    reasons: list[str] = []
-    cap_lower = capability_id.lower()
-    if (
-        len(cap_lower) >= 2
-        and cap_lower not in _STOPWORDS
-        and re.search(rf"(?<![a-z0-9_]){re.escape(cap_lower)}(?![a-z0-9_])", ctx_blob)
-    ):
-        score += 5.0
-        reasons.append("exact_id_match")
-
-    id_tokens = _tokenize_context(cap_lower)
-    id_overlap = sorted(id_tokens & ctx_tokens)
-    if id_overlap:
-        score += 2.0 * len(id_overlap)
-        reasons.append(f"id_tokens:{','.join(id_overlap[:4])}")
-
-    meta_tokens = _tokenize_context(meta_text) - id_tokens
-    meta_overlap = sorted(meta_tokens & ctx_tokens)
-    if meta_overlap:
-        score += 1.0 * len(meta_overlap)
-        reasons.append(f"context_tokens:{','.join(meta_overlap[:4])}")
-
-    if status in ("enabled", "available"):
-        score += 0.5
-    elif status in ("degraded", "disabled"):
-        score -= 1.0
-
-    return {
-        "capability_id": capability_id,
-        "kind": kind,
-        "status": status,
-        "relevance_score": round(score, 2),
-        "match_reasons": reasons,
-    }
+    return _score_capability_impl(
+        capability_id,
+        kind,
+        status,
+        meta_text,
+        ctx_tokens,
+        ctx_blob,
+        token_re=_TOKEN_RE,
+        stopwords=_STOPWORDS,
+    )
 
 
 def record_capability_event(
@@ -2747,57 +2605,6 @@ def _resolve_default_plugin_root() -> Path:
         return Path(get_plugin_root()).resolve()
     except (ImportError, OSError, RuntimeError, ValueError):
         return Path(__file__).resolve().parent.parent
-
-
-def _parse_yaml_frontmatter(text: str) -> dict[str, str]:
-    """Parse minimal YAML frontmatter (``name``, ``description``) using stdlib only."""
-    if not text.startswith("---"):
-        return {}
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
-        return {}
-    end_idx: int | None = None
-    for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
-            end_idx = i
-            break
-    if end_idx is None:
-        return {}
-
-    meta: dict[str, str] = {}
-    i = 1
-    while i < end_idx:
-        raw_line = lines[i]
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            i += 1
-            continue
-        if ":" not in raw_line:
-            i += 1
-            continue
-        key, raw_val = raw_line.split(":", 1)
-        key = key.strip().lower()
-        val = raw_val.strip()
-        if val in {">", "|", ">-", "|-"}:
-            folded: list[str] = []
-            j = i + 1
-            while j < end_idx:
-                next_line = lines[j]
-                if next_line.startswith((" ", "\t")) or not next_line.strip():
-                    if next_line.strip():
-                        folded.append(next_line.strip())
-                    j += 1
-                else:
-                    break
-            val = " ".join(folded).strip()
-            i = j
-        else:
-            if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
-                val = val[1:-1]
-            i += 1
-        if key in {"name", "description"} and val:
-            meta[key] = " ".join(val.split())
-    return meta
 
 
 def _discover_skills(repo_root: Path, plugin_root: Path) -> list[dict[str, str]]:

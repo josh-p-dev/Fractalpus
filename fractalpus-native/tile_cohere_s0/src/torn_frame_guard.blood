@@ -50,7 +50,7 @@ priv fn push_unique_reason(mut reasons: Vec<str>, code: str) needs {} {
         }
         i += 1
     }
-    reasons.push(code)
+    reasons.push(code.clone())
 }
 
 pub fn evaluate_torn_frame(req: TornFrameRequest) -> TornFrameVerdict needs {} {

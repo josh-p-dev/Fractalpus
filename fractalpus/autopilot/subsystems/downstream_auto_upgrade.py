@@ -128,6 +128,7 @@ def run_downstream_auto_upgrade_tick(
         "target_ref": str(result.get("target_ref") or ""),
         "wheel_sha256_verified": result.get("wheel_sha256_verified") is True,
         "wheel_sha256": str(result.get("wheel_sha256") or ""),
+        "verified_wheel_path": str(result.get("verified_wheel_path") or ""),
         "result": result,
     }
 

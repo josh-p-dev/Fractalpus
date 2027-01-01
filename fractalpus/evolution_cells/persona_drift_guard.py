@@ -20,6 +20,12 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.evolution_cells.role_evolution_telemetry_verifier import (
+    EvolutionTelemetryVerdict,
+    ShiftRoleTelemetry,
+    verify_role_evolution_telemetry,
+)
+
 SCHEMA_VERSION = "persona_drift_report.v1"
 _FLOAT_EPSILON = 1e-12
 
@@ -268,9 +274,47 @@ def evaluate_persona_drift(
     )
 
 
+def evaluate_persona_drift_with_telemetry(
+    baseline_scorecards: Sequence[PersonaScorecard | Mapping[str, Any]],
+    candidate_scorecards: Sequence[PersonaScorecard | Mapping[str, Any]],
+    telemetry_shifts: Sequence[ShiftRoleTelemetry | Mapping[str, Any]],
+    *,
+    role_id: str = "",
+    max_repo_regression: float = 0.0,
+    max_cross_repo_variance: float = 0.05,
+    required_invariants: Iterable[str] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Run persona drift guard together with cross-shift telemetry verification."""
+    drift_report = evaluate_persona_drift(
+        baseline_scorecards,
+        candidate_scorecards,
+        role_id=role_id,
+        max_repo_regression=max_repo_regression,
+        max_cross_repo_variance=max_cross_repo_variance,
+        required_invariants=required_invariants,
+        now_utc=now_utc,
+    )
+    telemetry_verdict = verify_role_evolution_telemetry(
+        telemetry_shifts,
+        role_id=role_id or drift_report.role_id,
+        now_utc=now_utc,
+    )
+    return {
+        "approved": drift_report.approved and telemetry_verdict.healthy,
+        "rollback_recommended": telemetry_verdict.rollback_recommended,
+        "drift_report": drift_report,
+        "telemetry_verdict": telemetry_verdict,
+    }
+
+
 __all__ = [
     "SCHEMA_VERSION",
+    "EvolutionTelemetryVerdict",
     "PersonaDriftReport",
     "PersonaScorecard",
+    "ShiftRoleTelemetry",
     "evaluate_persona_drift",
+    "evaluate_persona_drift_with_telemetry",
+    "verify_role_evolution_telemetry",
 ]

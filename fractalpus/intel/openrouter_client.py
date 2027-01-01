@@ -56,15 +56,27 @@ from fractalpus.intel.provider_router import (
     select_provider_route,
 )
 
+from fractalpus.strangler_cells.client_and_recorder_helpers import (
+    _ALLOWED_IMAGE_DETAILS,
+    _AUDIO_FORMAT_ALIASES,
+    _EXT_TO_IMAGE_MIME,
+    _EXT_TO_VIDEO_MIME,
+    ALLOWED_AUDIO_FORMATS,
+    ALLOWED_IMAGE_MIME_TYPES,
+    ALLOWED_VIDEO_MIME_TYPES,
+    OPENROUTER_SECRET_PATTERNS as _SECRET_PATTERNS,
+    _encode_media_to_url,
+    _normalize_mime,
+    _redact_messages,
+    build_image_url_block,
+    build_input_audio_block,
+    build_multimodal_message,
+    build_video_url_block,
+    key_fingerprint,
+    redact_egress_text,
+)
+
 _LOGGER = logging.getLogger(__name__)
-
-
-def key_fingerprint(api_key: str | None) -> str:
-    """Return an opaque SHA-256 fingerprint for telemetry (zero key-prefix logging)."""
-    if not api_key:
-        return "none"
-    digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
-    return f"sha256:{digest[:12]}"
 
 OPENROUTER_REFERER = "https://github.com/josh-p-dev/Fractalpus"
 OPENROUTER_TITLE = "Fractalpus"
@@ -72,282 +84,6 @@ DEFAULT_SECRETS_PATH = Path.home() / ".fractalpus" / "secrets.json"
 DEFAULT_LOCAL_CONFIG_REL_PATH = Path(".ops") / "fractalpus.local.json"
 DEFAULT_CACHE_REL_PATH = Path(".ops") / "cache" / "intel_cache.sqlite"
 DEFAULT_BUDGET_REL_PATH = Path(".ops") / "budget.sqlite"
-
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # Authorization Bearer tokens
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{8,}"), "Bearer [REDACTED]"),
-    # OpenRouter / OpenAI / Anthropic / generic sk- keys
-    (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b"), "[REDACTED_API_KEY]"),
-    # Google API keys
-    (re.compile(r"\bAIza[0-9A-Za-z_\-]{12,}\b"), "[REDACTED_API_KEY]"),
-    # GitHub tokens
-    (re.compile(r"\bghp_[A-Za-z0-9]{12,}\b"), "[REDACTED_TOKEN]"),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{12,}\b"), "[REDACTED_TOKEN]"),
-    # Slack bot tokens
-    (re.compile(r"\bxoxb-[A-Za-z0-9\-]{10,}\b"), "[REDACTED_TOKEN]"),
-    # .env style secret assignments (KEY=, TOKEN=, SECRET=, PASSWORD=)
-    (
-        re.compile(
-            r"(?im)^([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PRIVATE_KEY)[A-Z0-9_]*\s*=\s*)([^\s#\"']+|\"[^\"]*\"|'[^']*')"
-        ),
-        r"\1[REDACTED_ENV]",
-    ),
-    # Windows user home paths: C:\Users\<name> or C:/Users/<name>
-    (re.compile(r"(?i)[A-Z]:[\\/]Users[\\/][^\\/\s\"']+"), "<USER_HOME>"),
-    # macOS / Linux user home paths
-    (re.compile(r"/Users/[^/\s\"']+"), "<USER_HOME>"),
-    (re.compile(r"/home/[^/\s\"']+"), "<USER_HOME>"),
-)
-
-
-def redact_egress_text(text: str) -> str:
-    """Strip API keys, tokens, .env secrets, and local user-home prefixes before HTTP egress."""
-    if not text:
-        return text
-    cleaned = text
-    for pattern, replacement in _SECRET_PATTERNS:
-        cleaned = pattern.sub(replacement, cleaned)
-    return cleaned
-
-
-def _redact_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    redacted: list[dict[str, Any]] = []
-    for msg in messages:
-        copied = dict(msg)
-        content = copied.get("content")
-        if isinstance(content, str):
-            copied["content"] = redact_egress_text(content)
-        elif isinstance(content, Sequence) and not isinstance(content, (bytes, bytearray)):
-            redacted_parts: list[Any] = []
-            for part in content:
-                if isinstance(part, Mapping):
-                    part_copy = dict(part)
-                    if part_copy.get("type") == "text" and isinstance(part_copy.get("text"), str):
-                        part_copy["text"] = redact_egress_text(part_copy["text"])
-                    redacted_parts.append(part_copy)
-                else:
-                    redacted_parts.append(part)
-            copied["content"] = redacted_parts
-        redacted.append(copied)
-    return redacted
-
-
-ALLOWED_IMAGE_MIME_TYPES: frozenset[str] = frozenset({
-    "image/png",
-    "image/jpeg",
-    "image/webp",
-    "image/gif",
-})
-ALLOWED_VIDEO_MIME_TYPES: frozenset[str] = frozenset({
-    "video/mp4",
-    "video/webm",
-    "video/mpeg",
-    "video/quicktime",
-    "video/mov",
-})
-ALLOWED_AUDIO_FORMATS: frozenset[str] = frozenset({
-    "wav",
-    "mp3",
-    "ogg",
-    "flac",
-    "m4a",
-})
-_ALLOWED_IMAGE_DETAILS: frozenset[str] = frozenset({"auto", "low", "high"})
-_EXT_TO_IMAGE_MIME: dict[str, str] = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-}
-_EXT_TO_VIDEO_MIME: dict[str, str] = {
-    ".mp4": "video/mp4",
-    ".webm": "video/webm",
-    ".mpeg": "video/mpeg",
-    ".mpg": "video/mpeg",
-    ".mov": "video/quicktime",
-}
-_AUDIO_FORMAT_ALIASES: dict[str, str] = {
-    "wave": "wav",
-    "x-wav": "wav",
-    "mpeg": "mp3",
-    "x-m4a": "m4a",
-    "mp4": "m4a",
-}
-
-
-def _normalize_mime(mime_type: str | None) -> str | None:
-    if mime_type is None:
-        return None
-    cleaned = mime_type.strip().lower().split(";", 1)[0].strip()
-    return cleaned or None
-
-
-def _encode_media_to_url(
-    source: str | Path | bytes | bytearray | memoryview,
-    *,
-    mime_type: str | None,
-    allowed_mimes: frozenset[str],
-    ext_to_mime: Mapping[str, str],
-    media_label: str,
-) -> str:
-    """Resolve raw bytes, Path, data: URI, or http(s):// URL into a validated URL/data URI."""
-    norm_mime = _normalize_mime(mime_type)
-    if isinstance(source, str):
-        stripped = source.strip()
-        if not stripped:
-            raise ValueError(f"{media_label} source must be non-empty")
-        if stripped.startswith(("http://", "https://")):
-            return stripped
-        if stripped.startswith("data:"):
-            header, sep, _payload = stripped.partition(",")
-            if not sep or ";base64" not in header.lower():
-                raise ValueError(f"{media_label} data URI must be base64-encoded")
-            uri_mime = _normalize_mime(header[5:].split(";", 1)[0])
-            if uri_mime not in allowed_mimes:
-                raise ValueError(
-                    f"Unsupported {media_label} MIME type: {uri_mime!r} (allowed: {sorted(allowed_mimes)})"
-                )
-            return stripped
-        source = Path(stripped)
-
-    if isinstance(source, Path):
-        raw = source.read_bytes()
-        resolved_mime = norm_mime or ext_to_mime.get(source.suffix.lower())
-        if resolved_mime not in allowed_mimes:
-            raise ValueError(
-                f"Unsupported {media_label} MIME type: {resolved_mime!r} (allowed: {sorted(allowed_mimes)})"
-            )
-        encoded = base64.b64encode(raw).decode("ascii")
-        return f"data:{resolved_mime};base64,{encoded}"
-
-    if isinstance(source, (bytes, bytearray, memoryview)):
-        if norm_mime not in allowed_mimes:
-            raise ValueError(
-                f"Unsupported or missing {media_label} MIME type: {norm_mime!r} (allowed: {sorted(allowed_mimes)})"
-            )
-        encoded = base64.b64encode(bytes(source)).decode("ascii")
-        return f"data:{norm_mime};base64,{encoded}"
-
-    raise TypeError(f"Unsupported {media_label} source type: {type(source).__name__}")
-
-
-def build_image_url_block(
-    source: str | Path | bytes | bytearray | memoryview,
-    *,
-    mime_type: str | None = None,
-    detail: str = "auto",
-) -> dict[str, Any]:
-    """Build an OpenRouter/OpenAI-compatible ``image_url`` multimodal content block."""
-    norm_detail = str(detail or "auto").strip().lower()
-    if norm_detail not in _ALLOWED_IMAGE_DETAILS:
-        raise ValueError(
-            f"Unsupported image detail: {detail!r} (allowed: {sorted(_ALLOWED_IMAGE_DETAILS)})"
-        )
-    url = _encode_media_to_url(
-        source,
-        mime_type=mime_type,
-        allowed_mimes=ALLOWED_IMAGE_MIME_TYPES,
-        ext_to_mime=_EXT_TO_IMAGE_MIME,
-        media_label="image",
-    )
-    return {
-        "type": "image_url",
-        "image_url": {"url": url, "detail": norm_detail},
-    }
-
-
-def build_video_url_block(
-    source: str | Path | bytes | bytearray | memoryview,
-    *,
-    mime_type: str | None = None,
-) -> dict[str, Any]:
-    """Build an OpenRouter/OpenAI-compatible ``video_url`` multimodal content block."""
-    url = _encode_media_to_url(
-        source,
-        mime_type=mime_type,
-        allowed_mimes=ALLOWED_VIDEO_MIME_TYPES,
-        ext_to_mime=_EXT_TO_VIDEO_MIME,
-        media_label="video",
-    )
-    return {
-        "type": "video_url",
-        "video_url": {"url": url},
-    }
-
-
-def build_input_audio_block(
-    data: str | Path | bytes | bytearray | memoryview,
-    *,
-    audio_format: str = "wav",
-) -> dict[str, Any]:
-    """Build an OpenRouter/OpenAI-compatible ``input_audio`` multimodal content block."""
-    raw_fmt = str(audio_format or "").strip().lower().lstrip(".")
-    resolved_fmt = _AUDIO_FORMAT_ALIASES.get(raw_fmt, raw_fmt)
-
-    if isinstance(data, Path):
-        if not resolved_fmt and data.suffix:
-            ext = data.suffix.lower().lstrip(".")
-            resolved_fmt = _AUDIO_FORMAT_ALIASES.get(ext, ext)
-        b64_data = base64.b64encode(data.read_bytes()).decode("ascii")
-    elif isinstance(data, (bytes, bytearray, memoryview)):
-        b64_data = base64.b64encode(bytes(data)).decode("ascii")
-    elif isinstance(data, str):
-        stripped = data.strip()
-        if not stripped:
-            raise ValueError("audio data must be non-empty")
-        if stripped.startswith("data:"):
-            header, sep, payload = stripped.partition(",")
-            if not sep or ";base64" not in header.lower():
-                raise ValueError("audio data URI must be base64-encoded")
-            uri_mime = _normalize_mime(header[5:].split(";", 1)[0]) or ""
-            if uri_mime.startswith("audio/"):
-                sub = uri_mime[6:]
-                resolved_fmt = _AUDIO_FORMAT_ALIASES.get(sub, sub)
-            b64_data = payload.strip()
-        else:
-            b64_data = stripped
-    else:
-        raise TypeError(f"Unsupported audio data type: {type(data).__name__}")
-
-    if resolved_fmt not in ALLOWED_AUDIO_FORMATS:
-        raise ValueError(
-            f"Unsupported audio format: {resolved_fmt!r} (allowed: {sorted(ALLOWED_AUDIO_FORMATS)})"
-        )
-    return {
-        "type": "input_audio",
-        "input_audio": {"data": b64_data, "format": resolved_fmt},
-    }
-
-
-def build_multimodal_message(
-    role: str,
-    text: str | None = None,
-    *,
-    images: Sequence[Any] = (),
-    videos: Sequence[Any] = (),
-    audios: Sequence[Any] = (),
-) -> dict[str, Any]:
-    """Build a chat message with text + validated multimodal content blocks."""
-    parts: list[dict[str, Any]] = []
-    if text is not None:
-        parts.append({"type": "text", "text": str(text)})
-    for img in images:
-        if isinstance(img, Mapping) and img.get("type") == "image_url":
-            parts.append(dict(img))
-        else:
-            parts.append(build_image_url_block(img))
-    for vid in videos:
-        if isinstance(vid, Mapping) and vid.get("type") == "video_url":
-            parts.append(dict(vid))
-        else:
-            parts.append(build_video_url_block(vid))
-    for aud in audios:
-        if isinstance(aud, Mapping) and aud.get("type") == "input_audio":
-            parts.append(dict(aud))
-        else:
-            parts.append(build_input_audio_block(aud))
-    return {"role": str(role), "content": parts}
 
 
 def _read_key_file(path_value: str | Path | None) -> str | None:

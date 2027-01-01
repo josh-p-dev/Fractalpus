@@ -9,6 +9,10 @@ import argparse
 import json
 
 from fractalpus.commands import CommandSpec
+from fractalpus.crucibles.mission_control_hud_e2e_proof import (
+    format_mission_control_hud_proof_receipt,
+    run_mission_control_hud_e2e_proof,
+)
 from fractalpus.hud.control_room_stream import (
     emit_control_room_jsonl,
     render_control_room_view,
@@ -49,11 +53,32 @@ def register_parser(subparsers: argparse._SubParsersAction) -> argparse.Argument
         action="store_true",
         help="Enable progressive detail (full conversation IDs, branches, raw diagnostics) for Control Room output.",
     )
+    parser.add_argument(
+        "--prove-control-room",
+        dest="prove_control_room",
+        action="store_true",
+        help="Run the end-to-end Mission Control HUD proof and emit a pass/fail receipt.",
+    )
+    parser.add_argument(
+        "--proof-frames",
+        dest="proof_frames",
+        type=int,
+        default=10,
+        help="Number of frames to stream for --prove-control-room (default: 10).",
+    )
     parser.set_defaults(func=cmd_organism_hud)
     return parser
 
 
 def cmd_organism_hud(args: argparse.Namespace) -> int:
+    if getattr(args, "prove_control_room", False):
+        receipt = run_mission_control_hud_e2e_proof(
+            args.repo_root,
+            frame_count=getattr(args, "proof_frames", 10),
+            verbose=bool(getattr(args, "verbose", False)),
+        )
+        print(format_mission_control_hud_proof_receipt(receipt, as_json=bool(args.as_json)))
+        return 0 if receipt.get("passed") else 1
     if getattr(args, "stream_jsonl", False):
         output = emit_control_room_jsonl(args.repo_root)
         if output:

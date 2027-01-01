@@ -9,6 +9,8 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_DIR = REPO_ROOT / "fractalpus-native"
 CRATE_DIR = NATIVE_DIR / "census_scanner_s0"
@@ -21,9 +23,12 @@ def _locate_blood() -> str:
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
-    return proc.stdout.strip()
+    blood = proc.stdout.strip()
+    if proc.returncode != 0 or not blood or not Path(blood).is_file():
+        pytest.skip("blood toolchain not installed in this environment")
+    return blood
 
 
 def _py_reference_scan(root: Path, max_row_bytes: int = 4096) -> dict:

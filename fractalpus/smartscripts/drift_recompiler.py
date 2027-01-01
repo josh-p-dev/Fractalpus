@@ -42,6 +42,12 @@ from fractalpus.smartscripts.compiler import (
     generate_script_source,
 )
 from fractalpus.smartscripts.recorder import atomic_append_jsonl
+from fractalpus.smartscripts.self_healing_recompiler import (
+    FixtureCheck,
+    RepairSynthesizer,
+    synthesize_repair_candidate,
+    verify_repair_candidate,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
@@ -949,6 +955,8 @@ def synthesize_candidate_pack(
     *,
     staging_dir: Path | str | None = None,
     store_dir: Path | str | None = None,
+    drift_report: PackDriftReport | None = None,
+    repair_synthesizer: RepairSynthesizer | None = None,
     manifest_patch: Callable[[SmartScriptManifest], SmartScriptManifest] | None = None,
     target_version: int | None = None,
     heal_reason: str = "drift_auto_recompile",
@@ -988,19 +996,32 @@ def synthesize_candidate_pack(
         else max(old_version, active_version or old_version) + 1
     )
 
-    candidate = copy.deepcopy(base_manifest)
-    candidate.version = new_version
-    candidate.parent_version = old_version
-    candidate.schema_version = DEFAULT_SCHEMA_VERSION
-    candidate.manifest_schema_version = DEFAULT_SCHEMA_VERSION
-    candidate.compiler_abi = DEFAULT_COMPILER_ABI
-    candidate.heal_reason = heal_reason
-    candidate.provenance = provenance
-    candidate.compiled_at_utc = _utc_now_iso()
-    candidate.degraded = False
-    candidate.consecutive_failures = 0
-    candidate.rollback_disabled = False
-    candidate.enabled = True
+    if drift_report is not None or repair_synthesizer is not None:
+        synthesis = synthesize_repair_candidate(
+            drift_report,
+            base_manifest,
+            repair_synthesizer=repair_synthesizer,
+            target_version=new_version,
+            heal_reason=heal_reason,
+            provenance=provenance,
+        )
+        if not synthesis.synthesized or synthesis.candidate_manifest is None:
+            raise ValueError(synthesis.error or "repair synthesis failed")
+        candidate = synthesis.candidate_manifest
+    else:
+        candidate = copy.deepcopy(base_manifest)
+        candidate.version = new_version
+        candidate.parent_version = old_version
+        candidate.schema_version = DEFAULT_SCHEMA_VERSION
+        candidate.manifest_schema_version = DEFAULT_SCHEMA_VERSION
+        candidate.compiler_abi = DEFAULT_COMPILER_ABI
+        candidate.heal_reason = heal_reason
+        candidate.provenance = provenance
+        candidate.compiled_at_utc = _utc_now_iso()
+        candidate.degraded = False
+        candidate.consecutive_failures = 0
+        candidate.rollback_disabled = False
+        candidate.enabled = True
 
     if manifest_patch is not None:
         patched = manifest_patch(candidate)
@@ -1051,6 +1072,7 @@ def shadow_verify_candidate(
     *,
     shadow_runner: Callable[[Path, SmartScriptManifest], Any] | None = None,
     contract_runner: Callable[[CandidatePack], Any] | None = None,
+    fixture_checks: Sequence[FixtureCheck] | None = None,
     expected_exit_code: int = 0,
     timeout_s: float = 30.0,
 ) -> ShadowParityResult:
@@ -1115,6 +1137,29 @@ def shadow_verify_candidate(
                 mismatches.append(
                     f"unexpected_contract_runner_return_type: {type(raw_contract).__name__}"
                 )
+    elif fixture_checks:
+        passed, fx_mismatches, fx_exit_code, fx_details = verify_repair_candidate(
+            candidate.script_path,
+            candidate.manifest,
+            expected_script_sha256=candidate.script_sha256,
+            expected_exit_code=expected_exit_code,
+            fixture_checks=fixture_checks,
+            shadow_runner=shadow_runner,
+            timeout_s=timeout_s,
+        )
+        mismatches.extend(m for m in fx_mismatches if m not in mismatches)
+        exit_code = fx_exit_code
+        details.update(fx_details)
+        return ShadowParityResult(
+            passed=sha_ok and passed and len(mismatches) == 0,
+            mismatches=mismatches,
+            exit_code=exit_code,
+            expected_exit_code=expected_exit_code,
+            sha256_verified=sha_ok,
+            script_sha256=candidate.script_sha256,
+            manifest_sha256=candidate.manifest_sha256,
+            details=details,
+        )
     elif shadow_runner is not None:
         try:
             raw_res = shadow_runner(candidate.script_path, candidate.manifest)
@@ -1317,9 +1362,11 @@ def recompile_drifted_pack(
     dry_run: bool = False,
     provenance: str = PROVENANCE_LIVE,
     drift_report: PackDriftReport | None = None,
+    repair_synthesizer: RepairSynthesizer | None = None,
     manifest_patch: Callable[[SmartScriptManifest], SmartScriptManifest] | None = None,
     shadow_runner: Callable[[Path, SmartScriptManifest], Any] | None = None,
     contract_runner: Callable[[CandidatePack], Any] | None = None,
+    fixture_checks: Sequence[FixtureCheck] | None = None,
     post_swap_hook: Callable[[Path], None] | None = None,
     check_exit_code: bool = False,
     expected_exit_code: int = 0,
@@ -1475,6 +1522,8 @@ def recompile_drifted_pack(
                 skill_dir,
                 staging_dir=Path(tmp_dir),
                 store_dir=resolved_store,
+                drift_report=report,
+                repair_synthesizer=repair_synthesizer,
                 manifest_patch=manifest_patch,
                 provenance=provenance,
             )
@@ -1516,6 +1565,7 @@ def recompile_drifted_pack(
             candidate,
             shadow_runner=shadow_runner,
             contract_runner=contract_runner,
+            fixture_checks=fixture_checks,
             expected_exit_code=expected_exit_code,
             timeout_s=timeout_s,
         )
@@ -1613,9 +1663,11 @@ def auto_recompile_drifted_packs(
     repo_root: Path | str | None = None,
     dry_run: bool = False,
     provenance: str = PROVENANCE_LIVE,
+    repair_synthesizer: RepairSynthesizer | None = None,
     manifest_patch: Callable[[SmartScriptManifest], SmartScriptManifest] | None = None,
     shadow_runner: Callable[[Path, SmartScriptManifest], Any] | None = None,
     contract_runner: Callable[[CandidatePack], Any] | None = None,
+    fixture_checks: Sequence[FixtureCheck] | None = None,
     post_swap_hook: Callable[[Path], None] | None = None,
     check_exit_code: bool = False,
     expected_exit_code: int = 0,
@@ -1646,9 +1698,11 @@ def auto_recompile_drifted_packs(
             dry_run=dry_run,
             provenance=provenance,
             drift_report=report,
+            repair_synthesizer=repair_synthesizer,
             manifest_patch=manifest_patch,
             shadow_runner=shadow_runner,
             contract_runner=contract_runner,
+            fixture_checks=fixture_checks,
             post_swap_hook=post_swap_hook,
             check_exit_code=check_exit_code,
             expected_exit_code=expected_exit_code,

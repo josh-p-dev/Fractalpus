@@ -365,27 +365,55 @@ def _read_skill_health_state(
     enabled: bool = True,
     rollback_disabled: bool = False,
 ) -> str:
-    """Resolve a skill's health_state from ``health.json`` with manifest flag fallbacks."""
-    file_state = ""
-    health_path = skill_dir / "health.json"
-    if health_path.is_file():
+    """Resolve a skill's health_state from ``health.json`` and ``active.json`` with manifest fallbacks.
+
+    Honors veto states (``retired``, ``quarantined``) across either record and
+    falls back to ``active.json`` when ``health.json`` is missing or ``unknown``.
+    """
+    records: list[dict[str, Any]] = []
+    for filename in ("health.json", "active.json"):
+        path = skill_dir / filename
+        if not path.is_file():
+            continue
         try:
-            loaded = json.loads(health_path.read_text(encoding="utf-8"))
+            loaded = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             loaded = None
         if isinstance(loaded, dict):
-            for key in ("health_state", "status", "health", "state"):
-                val = loaded.get(key)
-                if isinstance(val, str) and val.strip():
-                    file_state = val.strip().lower()
-                    break
-    if file_state and file_state != "unknown":
+            records.append(loaded)
+
+    def _extract_state(rec: dict[str, Any]) -> str:
+        for key in ("health_state", "health", "skill_status", "status", "state"):
+            val = rec.get(key)
+            if isinstance(val, str) and val.strip():
+                norm = val.strip().lower()
+                if norm == "active":
+                    return "healthy"
+                return norm
+        return ""
+
+    observed_states = {_extract_state(rec) for rec in records}
+    for veto in ("retired", "quarantined"):
+        if veto in observed_states or any(rec.get(veto) is True for rec in records):
+            return veto
+    if "degraded" in observed_states or any(rec.get("degraded") is True for rec in records):
+        return "degraded"
+    if "cooling" in observed_states:
+        return "cooling"
+
+    file_state = ""
+    for rec in records:
+        cand = _extract_state(rec)
+        if cand and cand != "unknown":
+            file_state = cand
+            break
+    if file_state:
         return file_state
     if degraded or rollback_disabled:
         return "degraded"
     if not enabled:
         return "disabled"
-    return file_state or "unknown"
+    return "healthy"
 
 
 def _resolve_placeholder(

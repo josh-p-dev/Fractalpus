@@ -259,6 +259,58 @@ def _health_snapshot(
     return "healthy", health, active
 
 
+_HEALTH_VETO_STATES: frozenset[str] = frozenset({"retired", "quarantined"})
+_HEALTH_DEGRADED_STATES: frozenset[str] = frozenset({"degraded", "quarantined", "retired"})
+DEFAULT_FAILURE_TAIL_LIMIT: int = 800
+
+
+def sync_health_record_fields(
+    record: dict[str, Any],
+    state: str,
+    *,
+    skill_id: str | None = None,
+) -> dict[str, Any]:
+    """Synchronize canonical health/status fields in a ``health.json`` or ``active.json`` dict.
+
+    Ensures ``health_state``, ``health``, ``status``, ``skill_status``,
+    ``degraded``, ``quarantined``, and ``retired`` never contradict each other.
+    """
+    norm_state = str(state or "").strip().lower() or "unknown"
+    is_active = norm_state in {"healthy", "cooling"}
+    lifecycle_status = "active" if is_active else norm_state
+    if skill_id:
+        record["skill_id"] = skill_id
+    record["health_state"] = norm_state
+    record["health"] = norm_state
+    record["skill_status"] = lifecycle_status
+    record["status"] = lifecycle_status
+    record["degraded"] = norm_state in _HEALTH_DEGRADED_STATES
+    record["quarantined"] = norm_state == "quarantined"
+    record["retired"] = norm_state == "retired"
+    return record
+
+
+def bounded_redacted_tail(
+    text: str | None,
+    *,
+    limit: int = DEFAULT_FAILURE_TAIL_LIMIT,
+) -> str:
+    """Return a bounded, secret-redacted tail excerpt for failure diagnostics."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        from fractalpus.smartscripts.depot_harness_bridge import scrub_airlock_payload
+
+        cleaned, _ = scrub_airlock_payload(cleaned)
+    except ImportError:  # fail-safe redaction fallback when bridge is unavailable
+        pass
+    if limit <= 0 or len(cleaned) <= limit:
+        return cleaned
+    dropped = len(cleaned) - limit
+    return f"...[truncated {dropped} chars]\n{cleaned[-limit:]}"
+
+
 def _health_path(skill_dir: Path) -> Path:
     return skill_dir / "health.json"
 

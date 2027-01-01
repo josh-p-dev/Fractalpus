@@ -24,7 +24,11 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.smartscripts._primitives import _utc_now_iso
-from fractalpus.smartscripts.healer import _health_lock, _read_state_file
+from fractalpus.smartscripts.healer import (
+    _health_lock,
+    _read_state_file,
+    sync_health_record_fields,
+)
 from fractalpus.smartscripts.recorder import atomic_append_jsonl
 from fractalpus.smartscripts.runtime_cells.store import _atomic_write_json
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
@@ -293,11 +297,9 @@ def _record_heal_failure_cooldown(
             if same_hash and isinstance(prev_attempts, int) and not isinstance(prev_attempts, bool) and prev_attempts >= 0
             else 1
         )
+        sync_health_record_fields(health, "degraded", skill_id=skill_id)
         health.update(
             {
-                "skill_id": skill_id,
-                "health_state": "degraded",
-                "degraded": True,
                 "last_heal_content_hash": content_hash,
                 "last_heal_attempt_ts": now_ts,
                 "heal_cooldown_until_ts": now_ts + cooldown_s,
@@ -782,26 +784,18 @@ def record_shadow_failure_and_maybe_quarantine(
         )
         if should_quarantine:
             reason = f"shadow_verification_failure_threshold_reached({new_count})"
+            sync_health_record_fields(health, "quarantined", skill_id=skill_id)
             health.update(
                 {
-                    "health_state": "quarantined",
-                    "skill_status": "quarantined",
-                    "quarantined": True,
-                    "degraded": True,
                     "quarantine_reason": reason,
                     "quarantined_utc": now,
                 }
             )
             active_path = skill_dir / "active.json"
             active = _read_state_file(active_path)
+            sync_health_record_fields(active, "quarantined", skill_id=skill_id)
             active.update(
                 {
-                    "skill_id": skill_id,
-                    "health_state": "quarantined",
-                    "skill_status": "quarantined",
-                    "status": "quarantined",
-                    "quarantined": True,
-                    "degraded": True,
                     "quarantine_reason": reason,
                     "quarantined_utc": now,
                 }
@@ -849,12 +843,9 @@ def promote_smartscript_active(
         if _is_skill_vetoed(health, active):
             raise ValueError(f"Refusing to promote vetoed skill {skill_id!r} (retired or quarantined)")
 
+        sync_health_record_fields(health, "healthy", skill_id=skill_id)
         health.update(
             {
-                "skill_id": skill_id,
-                "health_state": "healthy",
-                "skill_status": "active",
-                "degraded": False,
                 "consecutive_failures": 0,
                 "deopt_code": "",
                 "last_deopt_code": "",
@@ -869,13 +860,9 @@ def promote_smartscript_active(
         )
         _atomic_write_json(skill_dir / "health.json", health)
 
+        sync_health_record_fields(active, "healthy", skill_id=skill_id)
         active.update(
             {
-                "skill_id": skill_id,
-                "health_state": "healthy",
-                "skill_status": "active",
-                "status": "active",
-                "degraded": False,
                 "deopt_code": "",
                 "last_healed_utc": now,
                 "cost_tokens": 0,

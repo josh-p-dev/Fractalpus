@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.smartscripts.healer import sync_health_record_fields
+
 __all__ = ["is_noise_skill_id", "repair_manifest_integrity", "run_store_gc"]
 
 _VERSION_MANIFEST_RE = re.compile(r"^v(\d+)\.manifest\.json$")
@@ -935,28 +937,48 @@ def _reconcile_active_health(
     *,
     dry_run: bool = False,
 ) -> bool:
-    """Reconcile ``active.json`` degraded/health_state fields with health.json/manifest."""
+    """Reconcile ``active.json`` health/status fields with health.json/manifest."""
     active_path = skill_dir / "active.json"
     if not active_path.is_file() or not isinstance(active_data, Mapping):
         return False
     health_data = _safe_read_json_dict(skill_dir / "health.json") or {}
-    effective_degraded = bool(
+    health_state = str(health_data.get("health_state") or "").strip().lower()
+    health_status = str(health_data.get("skill_status") or health_data.get("status") or "").strip().lower()
+    manifest_status = (
+        str(manifest_data.get("skill_status") or manifest_data.get("status") or "").strip().lower()
+        if isinstance(manifest_data, Mapping)
+        else ""
+    )
+    active_state = str(active_data.get("health_state") or "").strip().lower()
+
+    if (
+        health_data.get("retired") is True
+        or active_data.get("retired") is True
+        or "retired" in {health_state, health_status, manifest_status, active_state}
+    ):
+        effective_state = "retired"
+    elif (
+        health_data.get("quarantined") is True
+        or active_data.get("quarantined") is True
+        or "quarantined" in {health_state, health_status, manifest_status, active_state}
+    ):
+        effective_state = "quarantined"
+    elif (
         health_data.get("degraded") is True
         or (isinstance(manifest_data, Mapping) and manifest_data.get("degraded") is True)
-        or str(health_data.get("health_state") or "").strip().lower() == "degraded"
-    )
-    effective_health = (
-        str(health_data.get("health_state") or "").strip().lower()
-        or ("degraded" if effective_degraded else "healthy")
-    )
-    cur_degraded = active_data.get("degraded")
-    cur_health = str(active_data.get("health_state") or "").strip().lower()
-    if cur_degraded is effective_degraded and cur_health == effective_health:
+        or health_state == "degraded"
+    ):
+        effective_state = "degraded"
+    elif health_state == "cooling":
+        effective_state = "cooling"
+    else:
+        effective_state = "healthy"
+
+    updated = dict(active_data)
+    sync_health_record_fields(updated, effective_state)
+    if updated == dict(active_data):
         return False
     if not dry_run:
-        updated = dict(active_data)
-        updated["degraded"] = effective_degraded
-        updated["health_state"] = effective_health
         _atomic_write_text(
             active_path, json.dumps(updated, indent=2, sort_keys=True) + "\n"
         )

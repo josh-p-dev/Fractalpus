@@ -13,14 +13,12 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-import zipfile
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -41,6 +39,39 @@ from fractalpus.plugin_recovery import (
     plugin_state_dir,
     quarantine_and_restore,
     staging_path,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    exe_basename_lower as _exe_basename_lower,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    extract_version_from_proc as _extract_version_from_proc,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    extract_wheel_verification_digests as _extract_wheel_verification_digests_impl,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    format_stripped_path_canary_failures as _format_stripped_path_canary_failures,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    format_stripped_path_failure_note as _format_stripped_path_failure_note,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    is_exact_mcp_serve_cmdline as _is_exact_mcp_serve_cmdline_impl,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    is_malformed_entry_name as _is_malformed_entry_name,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    is_proven_older_version as _is_proven_older_version,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    parse_iso_timestamp_seconds as _parse_iso_timestamp_seconds,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    parse_semver_tuple as _parse_semver_tuple,
+)
+from fractalpus.strangler_cells.upgrade_and_capability_helpers import (
+    split_cmdline_tokens as _split_cmdline_tokens,
 )
 from fractalpus.subprocess_utils import (
     build_powershell_command,
@@ -126,17 +157,6 @@ PLUGIN_COPY_EXCLUDED_DIRS: frozenset[str] = _PLUGIN_COPY_EXCLUDES | frozenset(
 _PLUGIN_COPY_EXCLUDE_SUFFIXES: frozenset[str] = frozenset({".pyc", ".pyo", ".pyd"})
 
 
-def _is_malformed_entry_name(name: str) -> bool:
-    """Reject empty, traversal, control-char, or Windows-invalid/PUA-colon names."""
-    if not name or name in (".", ".."):
-        return True
-    if name.endswith((" ", ".")):
-        return True
-    for ch in name:
-        code = ord(ch)
-        if code < 0x20 or ch in ':<>"|?*' or 0xE000 <= code <= 0xF8FF:
-            return True
-    return False
 _VERSION_IN_PYPROJECT_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SEMVER_PARSE_RE = re.compile(
@@ -392,76 +412,15 @@ def _native_binary_name() -> str:
     return "fractalpus-native.exe" if os.name == "nt" else "fractalpus-native"
 
 
-def _parse_semver_tuple(raw: str | None) -> tuple[int, int, int, int] | None:
-    """Parse ``[v]X.Y.Z[-pre][+build]`` into ``(major, minor, patch, is_release)``."""
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    match = _SEMVER_PARSE_RE.match(text)
-    if not match:
-        return None
-    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
-    is_release = 0 if match.group(4) else 1
-    return (major, minor, patch, is_release)
-
-
-def _is_proven_older_version(proc_ver: str, target_ver: str) -> bool:
-    """Return True only when ``proc_ver`` is strictly and unambiguously older than ``target_ver``."""
-    p_tuple = _parse_semver_tuple(proc_ver)
-    t_tuple = _parse_semver_tuple(target_ver)
-    if p_tuple is None or t_tuple is None:
-        return False
-    if p_tuple[:3] != t_tuple[:3]:
-        return p_tuple[:3] < t_tuple[:3]
-    # Same major.minor.patch: prerelease < final release; two prereleases are ambiguous.
-    return p_tuple[3] == 0 and t_tuple[3] == 1
-
-
-def _split_cmdline_tokens(cmdline: str) -> list[str]:
-    text = str(cmdline or "").strip()
-    if not text:
-        return []
-    try:
-        raw_tokens = shlex.split(text, posix=(os.name != "nt"))
-    except ValueError:
-        raw_tokens = text.split()
-    return [tok.strip().strip('"').strip("'") for tok in raw_tokens if tok.strip().strip('"').strip("'")]
-
-
-def _exe_basename_lower(token: str) -> str:
-    return token.replace("\\", "/").rsplit("/", 1)[-1].lower()
-
-
 def _is_exact_mcp_serve_cmdline(cmdline: str) -> bool:
     """Match only real ``fractalpus mcp serve`` or ``python -m fractalpus mcp serve`` invocations."""
-    tokens = _split_cmdline_tokens(cmdline)
-    if len(tokens) < 3:
-        return False
-    exe_name = _exe_basename_lower(tokens[0])
-    if _FRACTALPUS_EXE_RE.match(exe_name):
-        return tokens[1].lower() == "mcp" and tokens[2].lower() == "serve"
-    if _PYTHON_EXE_RE.match(exe_name):
-        idx = 1
-        while idx < len(tokens):
-            tok = tokens[idx]
-            if tok == "-m":
-                return (
-                    idx + 3 < len(tokens)
-                    and tokens[idx + 1].lower() == "fractalpus"
-                    and tokens[idx + 2].lower() == "mcp"
-                    and tokens[idx + 3].lower() == "serve"
-                )
-            if tok in _PYTHON_VALUE_FLAGS:
-                idx += 2
-                continue
-            if tok.startswith(("-X", "-W", "-Q")) and len(tok) > 2:
-                idx += 1
-                continue
-            if _PYTHON_BOOL_FLAGS_RE.match(tok):
-                idx += 1
-                continue
-            return False
-    return False
+    return _is_exact_mcp_serve_cmdline_impl(
+        cmdline,
+        fractalpus_exe_re=_FRACTALPUS_EXE_RE,
+        python_exe_re=_PYTHON_EXE_RE,
+        python_value_flags=_PYTHON_VALUE_FLAGS,
+        python_bool_flags_re=_PYTHON_BOOL_FLAGS_RE,
+    )
 
 
 def _read_tail_lines(path: Path, *, max_bytes: int = 512 * 1024) -> list[str]:
@@ -1273,25 +1232,9 @@ _POST_INSTALL_VERIFY_SNIPPET = (
 
 def _extract_wheel_verification_digests(whl: Path) -> dict[str, str]:
     """Return ``{rel_inside_fractalpus_pkg: sha256_hex}`` for key Python files inside ``whl``."""
-    digests: dict[str, str] = {}
-    try:
-        with zipfile.ZipFile(whl, "r") as zf:
-            names = set(zf.namelist())
-            targets = [m for m in _WHEEL_CANONICAL_VERIFY_MEMBERS if m in names]
-            if not targets:
-                targets = sorted(
-                    n
-                    for n in names
-                    if n.startswith("fractalpus/") and n.endswith(".py") and not n.endswith("/")
-                )[:8]
-            for member in targets:
-                rel = member[len("fractalpus/") :]
-                if not rel:
-                    continue
-                digests[rel] = hashlib.sha256(zf.read(member)).hexdigest().lower()
-    except (OSError, zipfile.BadZipFile, KeyError):
-        return {}
-    return digests
+    return _extract_wheel_verification_digests_impl(
+        whl, canonical_members=_WHEEL_CANONICAL_VERIFY_MEMBERS
+    )
 
 
 def _install_single_wheel_and_verify(
@@ -2038,40 +1981,6 @@ def _copy_plugin_tree(
     )
 
 
-def _format_stripped_path_canary_failures(verify_info: dict[str, Any]) -> list[str]:
-    """Return compact failed stripped-path hook entry names/errors for diagnostics."""
-    stripped_res = verify_info.get("stripped_path_canary")
-    if not isinstance(stripped_res, dict):
-        return []
-    failures: list[str] = []
-    top_err = stripped_res.get("error")
-    if top_err:
-        failures.append(str(top_err))
-    for row in stripped_res.get("results", []):
-        if isinstance(row, dict) and not row.get("ok"):
-            entry = str(row.get("entry") or row.get("event") or "hook")
-            err = str(row.get("error") or f"exit_code={row.get('exit_code')}")
-            failures.append(f"{entry}: {err}")
-    return failures[:6]
-
-
-def _format_stripped_path_failure_note(verify_info: dict[str, Any]) -> str:
-    """Return a diagnostic suffix describing stripped-path canary failure classification."""
-    if verify_info.get("stripped_path_canary_ok", True):
-        return ""
-    kind = str(verify_info.get("stripped_path_failure_kind") or "genuine_breakage")
-    if (
-        kind == "transient_cpu_load_timeout"
-        and verify_info.get("canary_5of5_ok")
-        and verify_info.get("native_deny_parity_ok")
-    ):
-        return (
-            ", stripped_path_failure_kind=transient_cpu_load_timeout "
-            "(canary 5/5 and native deny parity passed; retry upgrade when CPU load settles)"
-        )
-    return f", stripped_path_failure_kind={kind}"
-
-
 def _verify_plugin_slot(
     plugin_root: Path,
     interpreters: Sequence[str],
@@ -2218,27 +2127,6 @@ def _default_kill_pid(pid: int) -> bool:
             except (OSError, subprocess.TimeoutExpired):
                 return False
         return False
-
-
-def _extract_version_from_proc(entry: dict[str, Any]) -> str:
-    declared: list[str] = []
-    raw_ver = entry.get("version")
-    if isinstance(raw_ver, str) and raw_ver.strip():
-        declared.append(raw_ver.strip())
-    tokens = _split_cmdline_tokens(str(entry.get("cmdline") or ""))
-    for idx, tok in enumerate(tokens):
-        if tok == "--version":
-            if idx + 1 < len(tokens) and tokens[idx + 1].strip():
-                declared.append(tokens[idx + 1].strip())
-        elif tok.startswith("--version="):
-            val = tok.split("=", 1)[1].strip()
-            if val:
-                declared.append(val)
-    if not declared:
-        return ""
-    if len(set(declared)) != 1:
-        return ""
-    return declared[0]
 
 
 def recycle_stale_mcp_processes(
@@ -2597,21 +2485,6 @@ _LIVE_SHIFT_TIMESTAMP_FIELDS: tuple[str, ...] = (
     "created_utc",
 )
 DEFAULT_SHIFT_LOCK_STALE_SECONDS: float = 6 * 3600.0
-
-
-def _parse_iso_timestamp_seconds(raw: Any) -> float | None:
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
 
 
 def _is_pid_alive_safe(pid: int) -> bool:

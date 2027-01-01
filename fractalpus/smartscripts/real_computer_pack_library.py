@@ -49,6 +49,7 @@ __all__ = [
     "build_real_computer_pack_manifest",
     "compute_pack_seal_sha256",
     "materialize_real_computer_packs",
+    "run_real_computer_pack_four_gear",
     "scrub_pack_payload",
     "validate_canon_law_1_step_purity",
     "verify_creative_studio_artifact_proof",
@@ -977,3 +978,16 @@ def verify_creative_studio_artifact_proof(
             "commit_allowed": False,
         }
     )
+
+
+def run_real_computer_pack_four_gear(
+    pack_id: str,
+    **kwargs: Any,
+) -> Any:
+    """Thin delegation helper to the 4-gear real-computer SmartScript runner."""
+    from fractalpus.smartscripts.four_gear_real_computer_runner import (
+        run_four_gear_real_computer_pack,
+    )
+
+    return run_four_gear_real_computer_pack(pack_id, **kwargs)
+

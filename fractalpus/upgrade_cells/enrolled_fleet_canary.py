@@ -497,10 +497,31 @@ def run_enrolled_fleet_canary(
     }
 
 
+def verify_multi_host_convergence(
+    hosts: Iterable[Any],
+    target_version: str,
+    *,
+    required_os: Iterable[str] = ("win32", "darwin", "linux"),
+    checked_at: str | None = None,
+) -> dict[str, Any]:
+    """Delegate multi-host canary convergence verification without circular import."""
+    from fractalpus.upgrade_cells.multi_host_canary_convergence_verifier import (
+        verify_multi_host_canary_convergence,
+    )
+
+    return verify_multi_host_canary_convergence(
+        list(hosts),
+        target_version,
+        required_os=required_os,
+        checked_at=checked_at,
+    )
+
+
 __all__ = [
     "CANARY_SCHEMA_VERSION",
     "EXPECTED_COMPACT_THRESHOLD",
     "EXPECTED_WARN_THRESHOLD",
     "audit_repo_canary",
     "run_enrolled_fleet_canary",
+    "verify_multi_host_convergence",
 ]

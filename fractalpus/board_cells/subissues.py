@@ -452,3 +452,19 @@ def _enrich_native_parent_links(
                 continue
         enriched.append(issue)
     return enriched
+
+
+def verify_subissues_sync(
+    pages: Any,
+    *,
+    expected_total: int | None = None,
+    require_id: bool = False,
+) -> dict[str, Any]:
+    """Read-only helper delegating paginated subIssues verification to subissues_sync_verifier."""
+    from .subissues_sync_verifier import verify_subissues_pagination
+
+    return verify_subissues_pagination(
+        pages,
+        expected_total=expected_total,
+        require_id=require_id,
+    )

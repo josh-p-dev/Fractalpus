@@ -29,6 +29,11 @@ from fractalpus.memory.scar_eviction_policy import (
     apply_scar_eviction_policy,
     is_safety_rail_entry,
 )
+from fractalpus.memory_cells.cross_repo_issue_graph import (
+    CrossRepoCycleError,
+    CrossRepoGraphReport,
+    build_cross_repo_issue_graph,
+)
 from fractalpus.memory_cells.living_memory_index import (
     LivingMemoryDocument,
     LivingMemoryHit,
@@ -446,15 +451,32 @@ def route_role_task_context(
     return result
 
 
+def resolve_cross_repo_blockers(
+    issues: Sequence[Mapping[str, Any]],
+    *,
+    default_repo: str = "",
+    now_utc: datetime | None = None,
+) -> CrossRepoGraphReport:
+    """Resolve cross-repo living-issue dependencies, waves, and open blockers."""
+    return build_cross_repo_issue_graph(
+        issues,
+        default_repo=default_repo,
+        now_utc=now_utc,
+    )
+
+
 __all__ = [
     "DEFAULT_MAX_CHARS",
     "RECEIPT_SCHEMA_VERSION",
+    "CrossRepoCycleError",
+    "CrossRepoGraphReport",
     "LivingMemoryDocument",
     "LivingMemoryHit",
     "LivingMemoryIndex",
     "RoleTaskContextResult",
     "build_telemetry_receipt",
     "query_living_memory_index",
+    "resolve_cross_repo_blockers",
     "route_role_task_context",
     "run_live_budget_crucible",
 ]

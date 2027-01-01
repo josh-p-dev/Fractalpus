@@ -4,18 +4,24 @@ Pure Python 3.10+ stdlib only, LF line endings, zero import-time side effects.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import re
 import tempfile
 import threading
-from typing import Any, Callable
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from .envelope import EnvelopeKind, EnvelopePriority, redact_payload
+from .push import (
+    DeadEndpointCircuitBreaker,
+    comms_push,
+    get_default_breaker,
+)
 from .router import send_comms_message
 
 try:
@@ -40,6 +46,7 @@ __all__ = [
     "handle_auto_push_event",
     "handle_event",
     "handle_post_tool_or_stop",
+    "push_to_endpoint",
 ]
 
 PR_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+")
@@ -807,6 +814,26 @@ def handle_auto_push_event(
         "actions": actions,
         "silence_marker": silence_marker,
     }
+
+
+def push_to_endpoint(
+    endpoint: str,
+    payload: Any = None,
+    *,
+    dial_fn: Callable[[str, Any], Any] | None = None,
+    breaker: DeadEndpointCircuitBreaker | None = None,
+    timeout_s: float = 2.0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Thin live-consumer wrapper around :func:`fractalpus.comms.push.comms_push`."""
+    return comms_push(
+        endpoint,
+        payload,
+        dial_fn=dial_fn,
+        breaker=breaker if breaker is not None else get_default_breaker(),
+        timeout_s=timeout_s,
+        now=now,
+    )
 
 
 handle_event = handle_auto_push_event

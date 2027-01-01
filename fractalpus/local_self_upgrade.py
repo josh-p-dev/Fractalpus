@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 from collections.abc import Callable, Sequence
@@ -2794,23 +2795,45 @@ def _is_lock_holder_stale(holder: dict[str, Any] | None) -> bool:
     return False
 
 
-@contextmanager
-def _self_upgrade_single_flight_lock(
-    live_plugin: Path,
-    *,
-    stale_after_sec: float = 1800.0,
-):
-    """Cross-platform single-flight coalescing mutex for local self-upgrade.
+_SINGLE_FLIGHT_THREAD_LOCK = threading.Lock()
+_SINGLE_FLIGHT_IN_FLIGHT: dict[str, dict[str, Any]] = {}
 
-    Uses atomic ``os.open(..., O_CREAT | O_EXCL | O_WRONLY)`` with PID,
-    process birth time, creation timestamp, and a random ownership token.
-    Stale locks (dead PID, PID-reuse birth mismatch, or older than
-    ``stale_after_sec``) are unlinked and reclaimed automatically.
-    Yields ``(acquired, holder)``.
+
+def _normalize_lock_key(lock_path: Path) -> str:
+    return os.path.normcase(str(lock_path.resolve()))
+
+
+def _release_single_flight_upgrade_mutex(lock_path: Path, token: str) -> None:
+    """Release the single-flight upgrade mutex if owned by ``token``."""
+    lock_key = _normalize_lock_key(lock_path)
+    with _SINGLE_FLIGHT_THREAD_LOCK:
+        entry = _SINGLE_FLIGHT_IN_FLIGHT.get(lock_key)
+        if isinstance(entry, dict) and entry.get("token") == token:
+            _SINGLE_FLIGHT_IN_FLIGHT.pop(lock_key, None)
+    current = _read_lock_holder(lock_path)
+    if isinstance(current, dict) and current.get("token") == token:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def acquire_single_flight_upgrade_mutex(
+    lock_path: Path,
+    *,
+    metadata: dict[str, Any] | None = None,
+    stale_after_sec: float = 1800.0,
+) -> tuple[bool, dict[str, Any]]:
+    """Acquire a PID-liveness- and thread-safe single-flight upgrade mutex.
+
+    Returns ``(acquired, holder_metadata)``. When another live thread in the same
+    process or another live OS process holds ``lock_path``, returns
+    ``(False, holder_metadata)``. Stale lock files (dead PID, PID-reuse birth
+    mismatch, unreadable/empty, or older than ``stale_after_sec``) are unlinked
+    and reclaimed atomically.
     """
-    state_dir = plugin_state_dir(live_plugin.parent)
-    state_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = state_dir / f"{live_plugin.name}.self_upgrade.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_key = _normalize_lock_key(lock_path)
     token = os.urandom(8).hex()
     my_pid = os.getpid()
     my_birth = _process_birth_time(my_pid)
@@ -2819,62 +2842,118 @@ def _self_upgrade_single_flight_lock(
         "birth_time": my_birth,
         "created_ts": time.time(),
         "acquired_utc": _utc_now_iso(),
+        "started_monotonic_ns": time.monotonic_ns(),
         "token": token,
     }
+    if metadata:
+        for k, v in metadata.items():
+            if k not in payload:
+                payload[k] = v
     encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
 
+    # 1. In-process thread-safe coalescing (handles concurrent threads sharing the same PID).
+    with _SINGLE_FLIGHT_THREAD_LOCK:
+        existing = _SINGLE_FLIGHT_IN_FLIGHT.get(lock_key)
+        if isinstance(existing, dict):
+            return (False, dict(existing))
+        _SINGLE_FLIGHT_IN_FLIGHT[lock_key] = dict(payload)
+
+    # 2. Cross-process atomic lock acquisition via O_CREAT | O_EXCL | O_WRONLY.
     acquired = False
-    holder: dict[str, Any] | None = None
-    for _attempt in range(3):
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            holder = _read_lock_holder(lock_path)
-            is_stale = _is_lock_holder_stale(holder)
-            if not is_stale:
-                now_ts = time.time()
-                created_ts = holder.get("created_ts") if isinstance(holder, dict) else None
-                if isinstance(created_ts, (int, float)) and not isinstance(created_ts, bool):
-                    if now_ts - float(created_ts) > stale_after_sec:
-                        is_stale = True
-                else:
-                    try:
-                        if now_ts - lock_path.stat().st_mtime > stale_after_sec:
+    holder: dict[str, Any] = {}
+    try:
+        for _attempt in range(3):
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                raw_holder = _read_lock_holder(lock_path)
+                is_stale = _is_lock_holder_stale(raw_holder)
+                if not is_stale:
+                    now_ts = time.time()
+                    created_ts = raw_holder.get("created_ts") if isinstance(raw_holder, dict) else None
+                    if isinstance(created_ts, (int, float)) and not isinstance(created_ts, bool):
+                        if now_ts - float(created_ts) > stale_after_sec:
                             is_stale = True
+                    else:
+                        try:
+                            if now_ts - lock_path.stat().st_mtime > stale_after_sec:
+                                is_stale = True
+                        except OSError:
+                            is_stale = True
+                if is_stale:
+                    try:
+                        lock_path.unlink(missing_ok=True)
                     except OSError:
-                        is_stale = True
-            if is_stale:
+                        pass
+                    continue
+                holder = dict(raw_holder) if isinstance(raw_holder, dict) else {}
+                break
+            try:
+                os.write(fd, encoded)
+            except OSError:
+                os.close(fd)
                 try:
                     lock_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-                continue
+                raise
+            else:
+                os.close(fd)
+            acquired = True
+            holder = dict(payload)
             break
-        try:
-            os.write(fd, encoded)
-        except OSError:
-            os.close(fd)
-            try:
-                lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        else:
-            os.close(fd)
-        acquired = True
-        holder = payload
-        break
+    finally:
+        if not acquired:
+            with _SINGLE_FLIGHT_THREAD_LOCK:
+                entry = _SINGLE_FLIGHT_IN_FLIGHT.get(lock_key)
+                if isinstance(entry, dict) and entry.get("token") == token:
+                    _SINGLE_FLIGHT_IN_FLIGHT.pop(lock_key, None)
 
+    return (acquired, holder)
+
+
+@contextmanager
+def single_flight_upgrade_mutex(
+    lock_path: Path,
+    *,
+    metadata: dict[str, Any] | None = None,
+    stale_after_sec: float = 1800.0,
+):
+    """Context manager wrapping :func:`acquire_single_flight_upgrade_mutex`."""
+    acquired, holder = acquire_single_flight_upgrade_mutex(
+        lock_path,
+        metadata=metadata,
+        stale_after_sec=stale_after_sec,
+    )
+    token = str(holder.get("token") or "") if acquired and isinstance(holder, dict) else ""
     try:
         yield (acquired, holder)
     finally:
-        if acquired:
-            current = _read_lock_holder(lock_path)
-            if isinstance(current, dict) and current.get("token") == token:
-                try:
-                    lock_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        if acquired and token:
+            _release_single_flight_upgrade_mutex(lock_path, token)
+
+
+@contextmanager
+def _self_upgrade_single_flight_lock(
+    live_plugin: Path,
+    *,
+    metadata: dict[str, Any] | None = None,
+    stale_after_sec: float = 1800.0,
+):
+    """Cross-platform single-flight coalescing mutex for local self-upgrade.
+
+    Uses atomic ``os.open(..., O_CREAT | O_EXCL | O_WRONLY)`` plus an in-process
+    thread registry keyed by normalized ``lock_path``. Yields ``(acquired, holder)``.
+    """
+    state_dir = plugin_state_dir(live_plugin.parent)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / f"{live_plugin.name}.self_upgrade.lock"
+    with single_flight_upgrade_mutex(
+        lock_path,
+        metadata=metadata,
+        stale_after_sec=stale_after_sec,
+    ) as (acquired, holder):
+        yield (acquired, holder)
 
 
 @contextmanager
@@ -3487,30 +3566,21 @@ def run_local_self_upgrade(
         )
         return receipt
 
-    with _self_upgrade_single_flight_lock(live_plugin) as (sf_acquired, sf_holder):
+    with _self_upgrade_single_flight_lock(
+        live_plugin,
+        metadata={"version": version, "merge_commit_sha": merge_sha},
+    ) as (sf_acquired, sf_holder):
         if not sf_acquired:
             return {
                 "schema_version": _SCHEMA_VERSION,
                 "ok": True,
-                "skipped": True,
-                "status": "skipped_already_running",
-                "reason": "already_running",
-                "skipped_reason": "already_running",
-                "lock_holder_pid": sf_holder.get("pid") if isinstance(sf_holder, dict) else None,
-                "merge_commit_sha": merge_sha,
+                "status": "coalesced_in_flight",
+                "coalesced": True,
+                "holder_pid": sf_holder.get("pid") if isinstance(sf_holder, dict) else None,
+                "holder": dict(sf_holder) if isinstance(sf_holder, dict) else None,
                 "version": version,
-                "dirty_checkout": bool(meta.get("dirty")),
-                "live_swap_utc": _utc_now_iso(),
+                "merge_commit_sha": merge_sha,
                 "elapsed_s": round(time.perf_counter() - t0, 3),
-                "interpreters_verified": [],
-                "interpreters_skipped": [],
-                "native_rebuilt": False,
-                "native_sha256": None,
-                "canary_5of5_ok": False,
-                "native_deny_parity_ok": False,
-                "rolled_back": False,
-                "mcp_recycled_pids": [],
-                "error": None,
             }
 
         wheel_info: dict[str, Any] | None = None

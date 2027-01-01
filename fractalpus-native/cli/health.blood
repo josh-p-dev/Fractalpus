@@ -115,6 +115,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "plan_seal_s0",
         "meld_sync_s0",
         "airlock_hash_s0",
+        "skill_route_s0",
         "freshness_decay_s0",
         "world_delta_index_s0",
         "sys_ffi",

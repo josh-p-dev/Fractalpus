@@ -187,3 +187,44 @@ def test_stale_cache_and_overlap_report_both_reasons(tmp_path: Path) -> None:
     assert len(res["overlapping_lanes"]) == 1
     assert any("stale" in r.lower() for r in res["reasons"])
     assert any("lane-x" in r for r in res["reasons"])
+
+
+def test_batch_preflight_invokes_check_launch_preflight() -> None:
+    """Invoke live batch_preflight entrypoint and assert preflight_freshness is recorded."""
+    from datetime import UTC, datetime
+
+    import fractalpus.bus.launch as bus_launch  # noqa: F401
+    import scripts.org_bus as ob
+    from fractalpus.bus.launch_cells.batch_preflight import (
+        validate_manifest_snapshot_candidates,
+    )
+
+    manifest: dict[str, object] = {}
+    pruned = [
+        {
+            "slot": "eg3-8755-live",
+            "issue": "8755",
+            "level": "L3",
+            "role": "builder",
+            "owned_globs": ["fractalpus/bus/launch_cells/preflight_freshness_guard.py"],
+        }
+    ]
+    active: list[dict[str, object]] = []
+    ok = validate_manifest_snapshot_candidates(
+        ob=ob,
+        snap_manifest=manifest,
+        snap_pruned=pruned,
+        snap_active_existing=active,
+        snap_target_indices=[0],
+        snap_now=datetime.now(UTC),
+        cli_parent_cid="parent-test",
+        allow_overlap=False,
+        strict_topology=False,
+    )
+    assert ok is True
+    freshness = manifest.get("preflight_freshness")
+    assert isinstance(freshness, dict)
+    assert "eg3-8755-live" in freshness
+    entry = freshness["eg3-8755-live"]
+    assert entry["issue_num"] == "8755"
+    assert isinstance(entry["overlapping_lanes"], list)

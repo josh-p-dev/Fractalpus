@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
+from fractalpus.bus.launch_cells.preflight_freshness_guard import check_launch_preflight
 from fractalpus.bus.wave_cone_preflight import run_wave_cone_preflight
 
 
@@ -132,6 +133,23 @@ def validate_manifest_snapshot_candidates(
         allow_overlap=allow_overlap,
     )
     snap_manifest["wave_cone_preflight"] = cone_receipt.to_dict()
+    freshness_by_slot: dict[str, dict[str, Any]] = {}
+    cache_root = pathlib.Path(".ops") / "github_living_cache"
+    for cand_entry in snap_candidates:
+        cand_issue = str(
+            cand_entry.get("ticket_issue") or cand_entry.get("issue") or ""
+        ).strip()
+        cand_globs = list(cand_entry.get("owned_globs") or [])
+        if cand_issue or cand_globs:
+            slot_key = str(cand_entry.get("slot") or cand_issue or "unknown")
+            freshness_by_slot[slot_key] = check_launch_preflight(
+                cand_issue or slot_key,
+                cand_globs,
+                snap_active_existing,
+                cache_root,
+            )
+    if freshness_by_slot:
+        snap_manifest["preflight_freshness"] = freshness_by_slot
     if not cone_receipt.ok and not allow_overlap:
         init_flag = bool(cone_receipt.init_py_contentions)
         raise ob.BusUserError(

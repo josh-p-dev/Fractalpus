@@ -252,3 +252,43 @@ def test_entrypoint_wiring_smoke(tmp_path: Path) -> None:
     events = store.list_events(conversation_id="cid-smoke", event_type="smoke", limit=5)
     assert len(events) == 1
     assert events[0]["event_type"] == "smoke"
+
+
+def test_live_retire_entrypoint_records_wal_event(tmp_path: Path, capsys) -> None:
+    import argparse
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    args = argparse.Namespace(
+        repo_root=str(tmp_path),
+        repo=None,
+        ops_dir=str(ops_dir),
+        conversation_id="cid-live-retire",
+        slot="slot-live-retire",
+        handoff="",
+        message="",
+        dry_run=True,
+        archive=False,
+        json=True,
+        preserve_daemons=True,
+        kill_daemons=False,
+    )
+    rc = retire.cmd_retire(args)
+    assert isinstance(rc, int)
+
+    captured = capsys.readouterr()
+    meta_lines = [line.strip() for line in captured.err.splitlines() if line.strip()]
+    assert meta_lines, "Expected JSON metadata on stderr when --json is set"
+    meta = json.loads(meta_lines[-1])
+    assert isinstance(meta.get("state_store_event_id"), int)
+    assert meta["state_store_event_id"] > 0
+
+    store = BusStateStore(ops_dir=ops_dir)
+    events = store.list_events(
+        conversation_id="cid-live-retire",
+        event_type="retire",
+        limit=5,
+    )
+    assert len(events) == 1
+    assert events[0]["slot"] == "slot-live-retire"
+    assert events[0]["event_type"] == "retire"

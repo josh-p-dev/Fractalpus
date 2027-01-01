@@ -408,12 +408,12 @@ def _record_bus_state_event_safe(
     slot: str = "",
     payload: dict[str, Any] | None = None,
     ops_dir: Path | str | None = None,
-) -> None:
+) -> int | None:
     """Best-effort event-sourced WAL state store recording (never raises)."""
     try:
         from fractalpus.bus.state_store import record_bus_event_safe
 
-        record_bus_event_safe(
+        return record_bus_event_safe(
             event_type,
             conversation_id=conversation_id,
             slot=slot,
@@ -421,7 +421,7 @@ def _record_bus_state_event_safe(
             ops_dir=ops_dir,
         )
     except Exception:  # noqa: BLE001 — fail-safe telemetry wiring
-        return
+        return None
 
 
 def cmd_launch(
@@ -434,13 +434,15 @@ def cmd_launch(
     _admit_launch_headroom(governor=governor, sampler=sampler, sleep_fn=sleep_fn)
     _run_launch_smartscript_and_s2_hooks(args)
     result = _cmd_launch_impl(args)
-    _record_bus_state_event_safe(
+    event_id = _record_bus_state_event_safe(
         "launch",
         conversation_id=str(getattr(args, "conversation_id", "") or "").strip(),
         slot=str(getattr(args, "slot", "") or "").strip(),
         payload={"dry_run": bool(getattr(args, "dry_run", False))},
         ops_dir=getattr(args, "ops_dir", None),
     )
+    if isinstance(result, dict) and event_id is not None:
+        result = {**result, "state_store_event_id": event_id}
     return result
 
 
@@ -454,13 +456,15 @@ def cmd_launch_one(
     _admit_launch_headroom(governor=governor, sampler=sampler, sleep_fn=sleep_fn)
     _run_launch_smartscript_and_s2_hooks(args)
     result = _cmd_launch_one_runner(args)
-    _record_bus_state_event_safe(
+    event_id = _record_bus_state_event_safe(
         "launch_one",
         conversation_id=str(getattr(args, "conversation_id", "") or "").strip(),
         slot=str(getattr(args, "slot", "") or "").strip(),
         payload={"dry_run": bool(getattr(args, "dry_run", False))},
         ops_dir=getattr(args, "ops_dir", None),
     )
+    if isinstance(result, dict) and event_id is not None:
+        result = {**result, "state_store_event_id": event_id}
     return result
 
 

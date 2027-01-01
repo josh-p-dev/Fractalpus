@@ -208,12 +208,12 @@ def _record_bus_state_event_safe(
     slot: str = "",
     payload: dict[str, Any] | None = None,
     ops_dir: pathlib.Path | str | None = None,
-) -> None:
+) -> int | None:
     """Best-effort event-sourced WAL state store recording (never raises)."""
     try:
         from fractalpus.bus.state_store import record_bus_event_safe
 
-        record_bus_event_safe(
+        return record_bus_event_safe(
             event_type,
             conversation_id=conversation_id,
             slot=slot,
@@ -221,7 +221,7 @@ def _record_bus_state_event_safe(
             ops_dir=ops_dir,
         )
     except Exception:  # noqa: BLE001 — fail-safe telemetry wiring
-        return
+        return None
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
@@ -460,7 +460,7 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
         ops_dir=ops_dir,
         detail=effect_detail,
     )
-    _record_bus_state_event_safe(
+    event_id = _record_bus_state_event_safe(
         "send",
         conversation_id=str(getattr(args, "from_cid", "") or "").strip() or to,
         slot=str(getattr(args, "from_slot", "") or "").strip(),
@@ -481,6 +481,8 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
             "receipt_type": type(receipt).__name__,
         })
         return 2
+    if event_id is not None:
+        receipt = {**receipt, "state_store_event_id": event_id}
     _emit_json(receipt)
     return 0 if receipt.get("ok") is True else 1
 

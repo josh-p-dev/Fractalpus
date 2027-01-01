@@ -353,6 +353,8 @@ class ContextualSpecializationBandit:
         is_child: bool = True,
         release_version: str = "",
         cost_weight: float = 0.15,
+        ops_dir: str | Path | None = None,
+        routing_ledger_path: str | Path | None = None,
     ) -> None:
         gamma = _as_float(decay_gamma, -1.0)
         if not (0.0 < gamma <= 1.0):
@@ -396,6 +398,20 @@ class ContextualSpecializationBandit:
         self.routing_ledger_samples: int = 0
         self._arms: dict[str, BanditArmStateV1] = {}
         self._bai_racers: dict[tuple[str, str], NormalMixtureBAIRacer] = {}
+
+        # Auto-hydrate from routing_ledger.jsonl when an explicit path or ops_dir is provided
+        # (or FRACTALPUS_OPS_DIR is set in the environment).
+        ledger_candidate: Path | None = None
+        if routing_ledger_path is not None and str(routing_ledger_path).strip():
+            ledger_candidate = Path(routing_ledger_path)
+        elif ops_dir is not None and str(ops_dir).strip():
+            ledger_candidate = Path(ops_dir) / "routing_ledger.jsonl"
+        else:
+            env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+            if env_ops:
+                ledger_candidate = Path(env_ops) / "routing_ledger.jsonl"
+        if ledger_candidate is not None and ledger_candidate.is_file():
+            self.ingest_routing_ledger_jsonl(ledger_candidate)
 
     def register_dyad_race(
         self,

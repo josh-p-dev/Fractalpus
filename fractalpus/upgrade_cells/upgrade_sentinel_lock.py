@@ -101,6 +101,51 @@ def upgrade_in_progress_lock(
             lock_file.unlink()
 
 
+def refresh_upgrade_lock(
+    ops_dir: pathlib.Path | str | None,
+    *,
+    ttl_seconds: float = DEFAULT_TTL_SECONDS,
+    pid: int | None = None,
+) -> pathlib.Path | None:
+    """Atomically extend ``expires_utc`` on the upgrade sentinel lock.
+
+    Returns ``None`` when ``ops_dir`` is ``None`` or does not exist as a
+    directory. Preserves ``started_utc`` if a valid existing lock file is
+    present; otherwise starts a fresh timestamp.
+    """
+    if ops_dir is None:
+        return None
+    ops_path = pathlib.Path(ops_dir)
+    if not ops_path.is_dir():
+        return None
+
+    lock_file = _lock_path(ops_path)
+    started_iso: str | None = None
+    if lock_file.is_file():
+        try:
+            existing = json.loads(lock_file.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                raw_started = existing.get("started_utc")
+                if isinstance(raw_started, str) and _parse_utc(raw_started) is not None:
+                    started_iso = raw_started
+        except (OSError, ValueError, TypeError):
+            started_iso = None
+
+    now = datetime.now(timezone.utc)
+    ttl = float(ttl_seconds)
+    owner_pid = int(pid) if pid is not None else os.getpid()
+    expires = now + timedelta(seconds=ttl)
+    payload: dict[str, object] = {
+        "pid": owner_pid,
+        "started_utc": started_iso if started_iso is not None else now.isoformat(),
+        "refreshed_utc": now.isoformat(),
+        "expires_utc": expires.isoformat(),
+        "ttl_seconds": ttl,
+    }
+    _atomic_write_json(lock_file, payload)
+    return lock_file
+
+
 def is_upgrade_in_progress(
     ops_dir: pathlib.Path | str | None,
     *,

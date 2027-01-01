@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec
+from fractalpus.crucibles.smartscript_self_healing_crucible import (
+    format_self_healing_crucible_report_text,
+    run_smartscript_self_healing_crucible,
+)
 from fractalpus.smartscripts.depot_v040_crucible import (
     format_crucible_report_text,
     run_depot_v040_e2e_crucible,
@@ -30,11 +34,25 @@ def register_parser(subparsers: Any) -> Any:
         dest="as_json",
         help="Emit structured JSON crucible receipt",
     )
+    parser.add_argument(
+        "--self-healing",
+        action="store_true",
+        default=False,
+        help="Run the closed-loop SmartScript self-healing crucible",
+    )
     parser.set_defaults(func=cmd_depot_crucible)
     return parser
 
 
 def cmd_depot_crucible(args: argparse.Namespace) -> int:
+    if getattr(args, "self_healing", False):
+        receipt = run_smartscript_self_healing_crucible()
+        if args.as_json:
+            print(json.dumps(receipt, indent=2, sort_keys=True))
+        else:
+            print(format_self_healing_crucible_report_text(receipt))
+        return 0 if receipt.get("ok") else 1
+
     receipt = run_depot_v040_e2e_crucible(
         repo_root=Path(args.repo) if args.repo else None,
         sterile_temp=(args.repo is None),

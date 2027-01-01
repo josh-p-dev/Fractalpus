@@ -166,3 +166,85 @@ pub fn test_dirty_hash_cli_version_and_unknown_cmd() -> u8 {
     }
     0u8
 }
+
+test "test_batch_delta_empty" {
+    let resp = compute_batch_delta(BatchDeltaRequest {
+        items: Vec<BatchDeltaItem>.new(),
+    })
+    assert(resp.ok)
+    assert(resp.backend == "blood_s0")
+    assert(resp.engine == "dirty_hash_s0")
+    assert(resp.total_items == 0u64)
+    assert(resp.ok_count == 0u64)
+    assert(resp.error_count == 0u64)
+    assert(resp.total_changed_count == 0u64)
+    assert(resp.total_unchanged_count == 0u64)
+    assert(resp.dirty_ratio == 0.0f64)
+}
+
+test "test_batch_delta_mixed_epochs_and_determinism" {
+    let items1 = Vec<BatchDeltaItem>.new()
+
+    let p_mix = Vec<TileDigest>.new()
+    p_mix.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "same" })
+    p_mix.push(TileDigest { tile_id: "1:0", x: 1i64, y: 0i64, digest: "old" })
+    p_mix.push(TileDigest { tile_id: "2:1", x: 2i64, y: 1i64, digest: "gone" })
+    let c_mix = Vec<TileDigest>.new()
+    c_mix.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "same" })
+    c_mix.push(TileDigest { tile_id: "1:0", x: 1i64, y: 0i64, digest: "new" })
+    c_mix.push(TileDigest { tile_id: "3:0", x: 3i64, y: 0i64, digest: "add" })
+    items1.push(BatchDeltaItem {
+        item_id: "mix",
+        prev_epoch: 1i64,
+        curr_epoch: 2i64,
+        previous: p_mix,
+        current: c_mix,
+    })
+
+    let p_same = Vec<TileDigest>.new()
+    p_same.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "eq" })
+    let c_same = Vec<TileDigest>.new()
+    c_same.push(TileDigest { tile_id: "0:0", x: 0i64, y: 0i64, digest: "eq" })
+    items1.push(BatchDeltaItem {
+        item_id: "same",
+        prev_epoch: 2i64,
+        curr_epoch: 2i64,
+        previous: p_same,
+        current: c_same,
+    })
+
+    items1.push(BatchDeltaItem {
+        item_id: "invalid_epoch",
+        prev_epoch: -1i64,
+        curr_epoch: 1i64,
+        previous: Vec<TileDigest>.new(),
+        current: Vec<TileDigest>.new(),
+    })
+
+    items1.push(BatchDeltaItem {
+        item_id: "stale_epoch",
+        prev_epoch: 5i64,
+        curr_epoch: 4i64,
+        previous: Vec<TileDigest>.new(),
+        current: Vec<TileDigest>.new(),
+    })
+
+    let r1 = compute_batch_delta(BatchDeltaRequest { items: items1 })
+    assert(r1.ok)
+    assert(r1.total_items == 4u64)
+    assert(r1.ok_count == 2u64)
+    assert(r1.error_count == 2u64)
+    assert(r1.total_changed_count == 3u64)
+    assert(r1.total_unchanged_count == 2u64)
+    assert(r1.results[0].ok)
+    assert(r1.results[0].delta.dirty[0].tile_id == "1:0")
+    assert(r1.results[0].delta.dirty[1].tile_id == "3:0")
+    assert(r1.results[0].delta.dirty[2].tile_id == "2:1")
+    assert(r1.results[1].ok)
+    assert(r1.results[1].delta.changed_count == 0u64)
+    assert(!r1.results[2].ok)
+    assert(r1.results[2].error == "INVALID_EPOCH")
+    assert(!r1.results[3].ok)
+    assert(r1.results[3].error == "STALE_EPOCH")
+}
+

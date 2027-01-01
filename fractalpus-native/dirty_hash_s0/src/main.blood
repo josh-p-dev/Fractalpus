@@ -165,7 +165,7 @@ priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoErro
 
 priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if (args.is_empty()) {
-        std.sys.Stdio.write_out("usage: dirty_hash_s0 <--version|self-test|diff>\n")?
+        std.sys.Stdio.write_out("usage: dirty_hash_s0 <--version|self-test|diff|batch-diff>\n")?
         return 0u8
     }
 
@@ -193,6 +193,19 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { st
                 std.json.Bad { .. } => return write_err("INVALID_JSON: failed to decode diff request")?
             }
             let resp = compute_delta(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            write_err("IO_ERROR: failed to read stdin")?
+        }
+    } else if (cmd == "batch-diff") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<BatchDeltaRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON: failed to decode batch-diff request")?
+            }
+            let resp = compute_batch_delta(req)
             let out = std.json.encode(resp)
             std.sys.Stdio.write_out("$out\n")?
             0u8

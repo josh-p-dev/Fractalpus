@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.58] - 2027-01-01
+
+**87-Commit Sovereign Swarm Mega-Release** (ships **all `v5.21.57` work** — held cleanly by the isolated-venv `hooks.stripped_path_canary` safety gate — plus **13 additional merged commits** including the **`#8600` stripped-PATH `hooks.json` fix** and **20+ completed Epics**!).
+
+### Fixed — Stripped-PATH Hook Fallback & Safety Gates (`CM`, `CG`)
+- **`hooks.json` Stripped-PATH Python Fallback (`#8340`, `#8600`):** Added POSIX stripped-PATH Python fallback for `fractalpus-native` in `hooks.json`, resolving the `v5.21.57` isolated-venv release gate failure (`0/5` -> clean fallback when `fractalpus-native` is not on `PATH`).
+- **`CG` Unified Quality Gate & CI Guards (`#8361` `#8556`, `#8362` `#8557`, `#8364` `#8559`):** Unified quality gate CLI + Reason+Expiry `test_pyyaml_import` guard, locked PR diff-scoped `--include-tests` in `ci.yml`, and improved CLI help ergonomics (**Epic `CG #8359` 3/3**).
+
+### Added — True 3-OS Ghost Hands, Pure-Blood IPC Daemon, Metabolic CLI & AgentDojo (`CX`, `CY`, `CN`, `CM`, `DC`, `DD`, `CW`, `DF`)
+- **`CX` True 3-OS Native Ghost Hands Backends (`#8417` `#8535`, `#8426` `#8536`, `#8432` `#8538`):** Native macOS ScreenCaptureKit, Linux, and Windows Ghost Hands backends (**Epic `CX #8414` 3/3**).
+- **`CY-3` Privacy Shield Integration (`#8451`, `#8553`):** Completed **Epic `CY #8435` (3/3)**.
+- **`CN-3` & `CM-1` Pure-Blood Native Cutover (`#8345` `#8543`, `#8338` `#8540`):** Completed **Epic `CN #8339` (3/3)** and added Pure-Blood `ipc_daemon.blood`.
+- **`DC-2` Epistemic Trace v1 (`#8465`, `#8539`):** Added `trace-validate` CLI subcommand, completing **Epic `DC #8449` (3/3)**.
+- **`DD-2` AgentDojo Injection Corpus (`#8549`):** Completed **Epic `DD #8448` (3/3)**.
+- **`CW-1` Federated Crystallizer (`#8544`):** Completed **Epic `CW #8423` (3/3)**.
+- **`DF` Metabolic CLI & Exorcist Cloud Local Demo (`#8486`, `#8487`, `#8491`, `#8566`):** Added `metabolic_cmd.py`, bounty scout, ledger, triple-lock dossier gate, and local demo (**Epic `DF #8452` 3/3**).
+
 ## [5.21.57] - 2027-01-01
 
 **63-Commit Sovereign Swarm Mega-Release** (**16/16 consecutive green micro-releases**) shipping **63 merged commits** since `v5.21.56` across **Pure-Blood AST IPC**, **Rust Ghost Hands Privacy Shield**, **Ed25519 Crypto-Agility**, **4-Way Native Binary Parity**, **Unified Capability Ledger**, and **12+ completed Epics** (`BQ`, `BR`, `BP`, `CF`, `CI`, `CK`, `CL`, `CO`, `CP`, `CR`, `CS`, `DE`).

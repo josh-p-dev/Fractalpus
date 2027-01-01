@@ -20,6 +20,11 @@ from typing import Any
 
 SCHEMA_VERSION = "1.0"
 CACHE_ENV_VAR = "FRACTALPUS_BLOOD_CACHE_DIR"
+BLOOD_BUILD_TIMEOUT_ENV_VAR = "FRACTALPUS_BLOOD_BUILD_TIMEOUT_SECONDS"
+DEFAULT_BLOOD_BUILD_TIMEOUT_SECONDS = 300.0
+BLOOD_LOCK_STALE_ENV_VAR = "FRACTALPUS_BLOOD_LOCK_STALE_SECONDS"
+DEFAULT_BLOOD_LOCK_STALE_SECONDS = 600.0
+_BUILD_LOCK_FILENAME = ".build.lock"
 DEFAULT_CACHE_RELPATH = Path(".ops") / "blood_cache"
 DEFAULT_NATIVE_RELPATH = Path("fractalpus-native")
 _EXCLUDED_DIRS = frozenset(
@@ -553,12 +558,158 @@ def clean_cache(cache_dir: Path | str) -> bool:
     return False
 
 
+def _resolve_timeout_seconds(
+    timeout_seconds: float | None = None,
+    env: Mapping[str, str] | None = None,
+) -> float:
+    """Resolve the per-invocation Blood build timeout in seconds."""
+    if timeout_seconds is not None and timeout_seconds > 0:
+        return float(timeout_seconds)
+    effective_env: Mapping[str, str] = os.environ if env is None else env
+    raw = effective_env.get(BLOOD_BUILD_TIMEOUT_ENV_VAR, "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = 0.0
+        if parsed > 0:
+            return parsed
+    return DEFAULT_BLOOD_BUILD_TIMEOUT_SECONDS
+
+
+def _resolve_lock_stale_seconds(
+    stale_seconds: float | None = None,
+    env: Mapping[str, str] | None = None,
+) -> float:
+    """Resolve stale lock age threshold in seconds."""
+    if stale_seconds is not None and stale_seconds > 0:
+        return float(stale_seconds)
+    effective_env: Mapping[str, str] = os.environ if env is None else env
+    raw = effective_env.get(BLOOD_LOCK_STALE_ENV_VAR, "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = 0.0
+        if parsed > 0:
+            return parsed
+    return DEFAULT_BLOOD_LOCK_STALE_SECONDS
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Return True if ``pid`` appears to reference a live process."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        process_query_limited_information = 0x1000
+        still_active = 259
+        error_access_denied = 5
+        error_invalid_parameter = 87
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            err = kernel32.GetLastError()
+            if err == error_access_denied:
+                return True
+            if err == error_invalid_parameter:
+                return False
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == still_active
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _is_lock_stale(
+    lock_path: Path,
+    stale_seconds: float,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Return True if ``lock_path`` belongs to a dead PID or exceeds ``stale_seconds``."""
+    current = time.time() if now is None else now
+    try:
+        stat = lock_path.stat()
+    except OSError:
+        return False
+    if (current - stat.st_mtime) >= stale_seconds:
+        return True
+    try:
+        payload = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if isinstance(payload, Mapping):
+        pid = payload.get("pid")
+        if isinstance(pid, int) and not isinstance(pid, bool) and not _pid_is_alive(pid):
+            return True
+    return False
+
+
+def _acquire_target_build_lock(
+    target_cache_dir: Path,
+    *,
+    stale_seconds: float | None = None,
+) -> tuple[bool, Path | None, str]:
+    """Acquire an exclusive per-target cache build lock, reclaiming stale locks."""
+    target_cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = target_cache_dir / _BUILD_LOCK_FILENAME
+    resolved_stale = _resolve_lock_stale_seconds(stale_seconds)
+
+    for attempt in range(2):
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if attempt == 0 and _is_lock_stale(lock_path, resolved_stale):
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    return False, None, f"failed reclaiming stale lock: {lock_path}"
+                continue
+            return False, None, f"build lock held by active process: {lock_path}"
+        else:
+            try:
+                payload = json.dumps({"pid": os.getpid(), "created_at": time.time()}).encode("utf-8")
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            return True, lock_path, "acquired"
+
+    return False, None, f"build lock held by active process: {lock_path}"
+
+
+def _release_target_build_lock(lock_path: Path | None) -> None:
+    """Release a previously acquired build lock file."""
+    if lock_path is None:
+        return
+    try:
+        lock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _default_blood_runner(
     target: TargetInfo,
     workspace_root: Path,
     artifact_path: Path,
     profile: str,
     flags: tuple[str, ...],
+    *,
+    timeout_seconds: float | None = None,
 ) -> tuple[int, str, str]:
     del workspace_root, artifact_path
     from fractalpus.native_cutover.blood_path import locate_blood
@@ -571,13 +722,22 @@ def _default_blood_runner(
     if profile == "release" and "--release" not in flags:
         cmd.append("--release")
 
-    proc = subprocess.run(
-        cmd,
-        cwd=str(target.abs_dir),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    effective_timeout = _resolve_timeout_seconds(timeout_seconds)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(target.abs_dir),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=effective_timeout,
+            creationflags=creationflags,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        return 124, out, f"blood build timed out after {effective_timeout}s"
     return proc.returncode, proc.stdout, proc.stderr
 
 
@@ -746,7 +906,33 @@ def incremental_build(
             continue
 
         t_cache_dir.mkdir(parents=True, exist_ok=True)
-        raw_res = build_runner(info, ws_root, artifact_path, profile, flags_tuple)
+        locked, lock_path, lock_reason = _acquire_target_build_lock(t_cache_dir)
+        if not locked:
+            err_msg = f"build skipped for {info.name}: {lock_reason}"
+            errors.append(err_msg)
+            targets_rebuilt.append(info.name)
+            results.append(
+                TargetBuildResult(
+                    target=info.name,
+                    input_hash=expected_hash,
+                    cache_hit=False,
+                    rebuilt=False,
+                    status="locked",
+                    elapsed_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                    artifact_path=None,
+                    manifest_path=None,
+                    reason=lock_reason,
+                    returncode=75,
+                    stdout="",
+                    stderr=lock_reason,
+                )
+            )
+            continue
+
+        try:
+            raw_res = build_runner(info, ws_root, artifact_path, profile, flags_tuple)
+        finally:
+            _release_target_build_lock(lock_path)
         rc, stdout, stderr, artifact_bytes = _normalize_runner_result(raw_res)
 
         if rc != 0:

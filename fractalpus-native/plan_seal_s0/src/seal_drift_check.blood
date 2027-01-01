@@ -1,0 +1,121 @@
+namespace plan_seal_s0
+
+@derive(std.Json)
+priv struct SealDriftInput {
+    pub expected_digest: str
+    pub expected_files: Vec<str>
+    pub expected_epoch: str
+    pub expected_lane_id: str
+    pub is_sealed: bool
+    pub observed_digest: str
+    pub observed_files: Vec<str>
+    pub observed_epoch: str
+    pub observed_lane_id: str
+}
+
+@derive(std.Json)
+priv struct SealDriftVerdict {
+    pub ok: bool
+    pub backend: str
+    pub drifted: bool
+    pub action: str
+    pub reason_codes: Vec<str>
+}
+
+priv fn vec_has_str(items: &Vec<str>, target: str) -> bool {
+    let i: u64 = 0u64
+    let n = items.len()
+    while i < n {
+        if items[i] == target {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn evaluate_seal_drift(inp: SealDriftInput) -> SealDriftVerdict {
+    let reasons: Vec<str> = Vec.new()
+
+    if !inp.is_sealed {
+        reasons.push("PLAN_UNSEALED")
+    }
+
+    let exp_digest_empty = inp.expected_digest.trim().is_empty()
+    let obs_digest_empty = inp.observed_digest.trim().is_empty()
+    let exp_epoch_empty = inp.expected_epoch.trim().is_empty()
+    let obs_epoch_empty = inp.observed_epoch.trim().is_empty()
+    let exp_lane_empty = inp.expected_lane_id.trim().is_empty()
+    let obs_lane_empty = inp.observed_lane_id.trim().is_empty()
+
+    if exp_digest_empty || obs_digest_empty || exp_epoch_empty || obs_epoch_empty || exp_lane_empty || obs_lane_empty {
+        reasons.push("MISSING_SEAL_FIELD")
+    }
+
+    if !exp_digest_empty && !obs_digest_empty && inp.expected_digest != inp.observed_digest {
+        reasons.push("HASH_DRIFT")
+    }
+    if !exp_epoch_empty && !obs_epoch_empty && inp.expected_epoch != inp.observed_epoch {
+        reasons.push("EPOCH_MISMATCH")
+    }
+    if !exp_lane_empty && !obs_lane_empty && inp.expected_lane_id != inp.observed_lane_id {
+        reasons.push("LANE_MISMATCH")
+    }
+
+    let expanded = false
+    let i: u64 = 0u64
+    let obs_len = inp.observed_files.len()
+    while i < obs_len && !expanded {
+        if !vec_has_str(&inp.expected_files, inp.observed_files[i]) {
+            expanded = true
+        }
+        i = i + 1u64
+    }
+    if expanded {
+        reasons.push("SCOPE_EXPANSION")
+    }
+
+    let removed = false
+    let j: u64 = 0u64
+    let exp_len = inp.expected_files.len()
+    while j < exp_len && !removed {
+        if !vec_has_str(&inp.observed_files, inp.expected_files[j]) {
+            removed = true
+        }
+        j = j + 1u64
+    }
+    if removed {
+        reasons.push("SCOPE_REMOVAL")
+    }
+
+    if reasons.is_empty() {
+        reasons.push("DRIFT_NONE")
+        return SealDriftVerdict {
+            ok: true,
+            backend: "native_blood_s0",
+            drifted: false,
+            action: "allow",
+            reason_codes: reasons,
+        }
+    }
+
+    SealDriftVerdict {
+        ok: true,
+        backend: "native_blood_s0",
+        drifted: true,
+        action: "block",
+        reason_codes: reasons,
+    }
+}
+
+pub fn fail_safe_drift_verdict_json(code: str) -> str {
+    let reasons: Vec<str> = Vec.new()
+    reasons.push(code.clone())
+    std.json.encode(SealDriftVerdict {
+        ok: false,
+        backend: "native_blood_s0",
+        drifted: true,
+        action: "block",
+        reason_codes: reasons,
+    })
+}

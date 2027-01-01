@@ -109,7 +109,7 @@ priv fn fail_safe_verdict_json(code: str) -> str {
 
 priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if args.is_empty() {
-        std.sys.Stdio.write_out("usage: plan_seal_s0 <--version|health|--health|eval>\n")?
+        std.sys.Stdio.write_out("usage: plan_seal_s0 <--version|health|--health|eval|seal-drift-check|drift-check>\n")?
         return 0u8
     }
 
@@ -124,7 +124,7 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { st
             ok: true,
             crate: "plan_seal_s0",
             version: "0.1.0",
-            capabilities: ["plan_seal_eval"],
+            capabilities: ["plan_seal_eval", "seal_drift_check"],
         })
         std.sys.Stdio.write_out("$out\n")?
         return 0u8
@@ -150,6 +150,29 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { st
             0u8
         } else {
             let out = fail_safe_verdict_json("STDIN_READ_ERROR")
+            std.sys.Stdio.write_out("$out\n")?
+            1u8
+        }
+    } else if cmd == "seal-drift-check" || cmd == "drift-check" {
+        let raw_opt = read_stdin_text()?
+        if raw_opt is .Some(raw_json) {
+            if raw_json.trim().is_empty() {
+                let out = fail_safe_drift_verdict_json("EMPTY_INPUT")
+                std.sys.Stdio.write_out("$out\n")?
+                return 1u8
+            }
+            let parsed = std.json.decode<SealDriftInput>(raw_json) catch {
+                _ => {
+                    let out = fail_safe_drift_verdict_json("MALFORMED_INPUT")
+                    std.sys.Stdio.write_out("$out\n")?
+                    return 1u8
+                }
+            }
+            let out = std.json.encode(evaluate_seal_drift(parsed))
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            let out = fail_safe_drift_verdict_json("STDIN_READ_ERROR")
             std.sys.Stdio.write_out("$out\n")?
             1u8
         }

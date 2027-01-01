@@ -210,3 +210,192 @@ pub fn test_cli_health_and_unknown_cmd() -> u8 {
     }
     0u8
 }
+
+pub fn test_seal_drift_clean_match() -> u8 {
+    let exp_files: Vec<str> = Vec.new()
+    exp_files.push("src/a.blood")
+    exp_files.push("src/b.blood")
+    let obs_files: Vec<str> = Vec.new()
+    obs_files.push("src/a.blood")
+    obs_files.push("src/b.blood")
+    let v = evaluate_seal_drift(SealDriftInput {
+        expected_digest: "sha256:abc123",
+        expected_files: exp_files,
+        expected_epoch: "e1",
+        expected_lane_id: "lane-1",
+        is_sealed: true,
+        observed_digest: "sha256:abc123",
+        observed_files: obs_files,
+        observed_epoch: "e1",
+        observed_lane_id: "lane-1",
+    })
+    assert(v.ok)
+    assert(!v.drifted)
+    assert(v.action == "allow")
+    assert(v.reason_codes.len() == 1u64)
+    assert(v.reason_codes[0] == "DRIFT_NONE")
+    0u8
+}
+
+pub fn test_seal_drift_hash_mismatch() -> u8 {
+    let exp_files: Vec<str> = Vec.new()
+    exp_files.push("src/a.blood")
+    let obs_files: Vec<str> = Vec.new()
+    obs_files.push("src/a.blood")
+    let v = evaluate_seal_drift(SealDriftInput {
+        expected_digest: "sha256:abc123",
+        expected_files: exp_files,
+        expected_epoch: "e1",
+        expected_lane_id: "lane-1",
+        is_sealed: true,
+        observed_digest: "sha256:def456",
+        observed_files: obs_files,
+        observed_epoch: "e1",
+        observed_lane_id: "lane-1",
+    })
+    assert(v.ok)
+    assert(v.drifted)
+    assert(v.action == "block")
+    assert(v.reason_codes.len() == 1u64)
+    assert(v.reason_codes[0] == "HASH_DRIFT")
+    0u8
+}
+
+pub fn test_seal_drift_scope_expansion() -> u8 {
+    let exp_files: Vec<str> = Vec.new()
+    exp_files.push("src/a.blood")
+    let obs_files: Vec<str> = Vec.new()
+    obs_files.push("src/a.blood")
+    obs_files.push("src/extra.blood")
+    let v = evaluate_seal_drift(SealDriftInput {
+        expected_digest: "sha256:abc123",
+        expected_files: exp_files,
+        expected_epoch: "e1",
+        expected_lane_id: "lane-1",
+        is_sealed: true,
+        observed_digest: "sha256:abc123",
+        observed_files: obs_files,
+        observed_epoch: "e1",
+        observed_lane_id: "lane-1",
+    })
+    assert(v.ok)
+    assert(v.drifted)
+    assert(v.action == "block")
+    assert(v.reason_codes.len() == 1u64)
+    assert(v.reason_codes[0] == "SCOPE_EXPANSION")
+    0u8
+}
+
+pub fn test_seal_drift_scope_removal() -> u8 {
+    let exp_files: Vec<str> = Vec.new()
+    exp_files.push("src/a.blood")
+    exp_files.push("src/b.blood")
+    let obs_files: Vec<str> = Vec.new()
+    obs_files.push("src/a.blood")
+    let v = evaluate_seal_drift(SealDriftInput {
+        expected_digest: "sha256:abc123",
+        expected_files: exp_files,
+        expected_epoch: "e1",
+        expected_lane_id: "lane-1",
+        is_sealed: true,
+        observed_digest: "sha256:abc123",
+        observed_files: obs_files,
+        observed_epoch: "e1",
+        observed_lane_id: "lane-1",
+    })
+    assert(v.ok)
+    assert(v.drifted)
+    assert(v.action == "block")
+    assert(v.reason_codes.len() == 1u64)
+    assert(v.reason_codes[0] == "SCOPE_REMOVAL")
+    0u8
+}
+
+pub fn test_seal_drift_epoch_and_lane_mismatch() -> u8 {
+    let exp_files: Vec<str> = Vec.new()
+    exp_files.push("src/a.blood")
+    let obs_files: Vec<str> = Vec.new()
+    obs_files.push("src/a.blood")
+    let v = evaluate_seal_drift(SealDriftInput {
+        expected_digest: "sha256:abc123",
+        expected_files: exp_files,
+        expected_epoch: "e1",
+        expected_lane_id: "lane-1",
+        is_sealed: true,
+        observed_digest: "sha256:abc123",
+        observed_files: obs_files,
+        observed_epoch: "e2",
+        observed_lane_id: "lane-2",
+    })
+    assert(v.ok)
+    assert(v.drifted)
+    assert(v.action == "block")
+    assert(v.reason_codes.len() == 2u64)
+    assert(v.reason_codes[0] == "EPOCH_MISMATCH")
+    assert(v.reason_codes[1] == "LANE_MISMATCH")
+    0u8
+}
+
+pub fn test_seal_drift_unsealed_plan() -> u8 {
+    let exp_files: Vec<str> = Vec.new()
+    exp_files.push("src/a.blood")
+    let obs_files: Vec<str> = Vec.new()
+    obs_files.push("src/a.blood")
+    let v = evaluate_seal_drift(SealDriftInput {
+        expected_digest: "sha256:abc123",
+        expected_files: exp_files,
+        expected_epoch: "e1",
+        expected_lane_id: "lane-1",
+        is_sealed: false,
+        observed_digest: "sha256:abc123",
+        observed_files: obs_files,
+        observed_epoch: "e1",
+        observed_lane_id: "lane-1",
+    })
+    assert(v.ok)
+    assert(v.drifted)
+    assert(v.action == "block")
+    assert(v.reason_codes.len() == 1u64)
+    assert(v.reason_codes[0] == "PLAN_UNSEALED")
+    0u8
+}
+
+pub fn test_seal_drift_missing_field() -> u8 {
+    let exp_files: Vec<str> = Vec.new()
+    exp_files.push("src/a.blood")
+    let obs_files: Vec<str> = Vec.new()
+    obs_files.push("src/a.blood")
+    let v = evaluate_seal_drift(SealDriftInput {
+        expected_digest: "   ",
+        expected_files: exp_files,
+        expected_epoch: "e1",
+        expected_lane_id: "lane-1",
+        is_sealed: true,
+        observed_digest: "sha256:abc123",
+        observed_files: obs_files,
+        observed_epoch: "e1",
+        observed_lane_id: "lane-1",
+    })
+    assert(v.ok)
+    assert(v.drifted)
+    assert(v.action == "block")
+    assert(v.reason_codes.len() == 1u64)
+    assert(v.reason_codes[0] == "MISSING_SEAL_FIELD")
+    0u8
+}
+
+pub fn test_seal_drift_malformed_fail_safe() -> u8 {
+    let raw = fail_safe_drift_verdict_json("MALFORMED_INPUT")
+    let decoded = std.json.decode<SealDriftVerdict>(raw) catch {
+        _ => {
+            assert(false)
+            return 1u8
+        }
+    }
+    assert(!decoded.ok)
+    assert(decoded.drifted)
+    assert(decoded.action == "block")
+    assert(decoded.reason_codes.len() == 1u64)
+    assert(decoded.reason_codes[0] == "MALFORMED_INPUT")
+    0u8
+}

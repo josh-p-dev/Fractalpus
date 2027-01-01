@@ -19,7 +19,7 @@ from fractalpus.auditor_cells._constants import (
 
 def _display_path(path: Path, repo_root: Path) -> str:
     try:
-        return path.resolve().relative_to(repo_root.resolve()).as_posix()
+        return os.path.relpath(os.fspath(path), os.fspath(repo_root)).replace("\\", "/")
     except ValueError:
         return path.as_posix()
 
@@ -193,12 +193,12 @@ def _iter_pruned_files(
 
 def _collect_cap_target_files(root: Path, target_paths: Sequence[Path | str] | None) -> list[Path]:
     found: list[Path] = []
-    seen: set[Path] = set()
+    seen: set[str] = set()
 
     def _add_file(candidate: Path) -> None:
         if not candidate.is_file():
             return
-        resolved = candidate.resolve()
+        resolved = os.path.normcase(os.path.normpath(os.fspath(candidate)))
         if resolved in seen:
             return
         if _is_probably_text_file(candidate):
@@ -233,14 +233,14 @@ def _collect_python_target_files(
     root: Path,
     target_paths: Sequence[Path | str] | None,
 ) -> list[Path]:
-    self_resolved = Path(__file__).resolve()
+    self_resolved = os.path.normcase(os.path.normpath(__file__))
     files: list[Path] = []
-    seen: set[Path] = set()
+    seen: set[str] = set()
 
     def _add(candidate: Path) -> None:
         if not candidate.is_file() or candidate.suffix.lower() != ".py":
             return
-        resolved = candidate.resolve()
+        resolved = os.path.normcase(os.path.normpath(os.fspath(candidate)))
         if resolved == self_resolved or resolved in seen:
             return
         seen.add(resolved)

@@ -30,6 +30,7 @@ def test_real_core_bootstrap_piped_through_cmd_hands_status(
     exe_name = "ghost-hands-cli.exe" if sys.platform == "win32" else "ghost-hands-cli"
     fake_cli = tmp_path / exe_name
     fake_cli.write_bytes(b"fake-cli")
+    fake_cli.chmod(0o755)
     monkeypatch.setenv("FRACTALPUS_GHOST_HANDS_CLI_BIN", str(fake_cli))
 
     ab = cli_fastpath._load_hands_bootstrap()
@@ -119,6 +120,7 @@ def test_browser_discovery_on_path_and_when_absent(
     browser_name = "chrome.exe" if sys.platform == "win32" else "chrome"
     fake_browser = bin_dir / browser_name
     fake_browser.write_bytes(b"fake-browser")
+    fake_browser.chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir))
 
     expected_browser_path = hands_cmd._default_mask_home_path(str(fake_browser))

@@ -29,6 +29,10 @@ from fractalpus.intent_archaeology.harvesters import (
     detect_unmined_repo_intent,
     harvest_repo_prompts,
 )
+from fractalpus.recover_intent.intent_drift_receipt import (
+    IntentDriftReceiptV1,
+    emit_intent_drift_receipt,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 AUTO_TRIGGER_LOCK_REL_PATH = Path(".ops") / "intent_archaeology" / "auto_trigger_lock.json"
@@ -526,6 +530,7 @@ class DriftReportV1:
     files_scanned: int = 0
     bytes_read: int = 0
     truncated_files: int = 0
+    drift_receipt: dict[str, Any] | None = None
     schema_version: str = "DriftReportV1"
 
     def to_dict(self) -> dict[str, Any]:
@@ -542,6 +547,7 @@ class DriftReportV1:
             "files_scanned": self.files_scanned,
             "bytes_read": self.bytes_read,
             "truncated_files": self.truncated_files,
+            "drift_receipt": self.drift_receipt,
         }
 
 
@@ -652,6 +658,10 @@ def score_intent_drift(
     max_bytes_per_file: int = 65536,
     stale_after_days: float = 30.0,
     now_epoch: float | None = None,
+    emit_receipt: bool = False,
+    expected_repo: str | None = None,
+    git_ref: str = "origin/main",
+    verify_git: bool = True,
 ) -> DriftReportV1:
     """Deterministically score intent-vs-code drift and surface stale goals.
 
@@ -798,6 +808,16 @@ def score_intent_drift(
     overall_score = (
         sum(f.score for f in findings) / len(findings) if findings else 0.0
     )
+    receipt_dict: dict[str, Any] | None = None
+    if emit_receipt:
+        receipt_obj = emit_intent_drift_receipt(
+            resolved_root,
+            expected_repo=expected_repo,
+            git_ref=git_ref,
+            verify_git=verify_git,
+        )
+        receipt_dict = receipt_obj.to_dict()
+
     return DriftReportV1(
         ok=True,
         repo_root_label=resolved_root.name or "repo",
@@ -810,6 +830,7 @@ def score_intent_drift(
         files_scanned=files_scanned,
         bytes_read=bytes_read,
         truncated_files=truncated_files,
+        drift_receipt=receipt_dict,
     )
 
 
@@ -818,8 +839,10 @@ __all__ = [
     "DEFAULT_DEBOUNCE_SECONDS",
     "DriftFindingV1",
     "DriftReportV1",
+    "IntentDriftReceiptV1",
     "RecoverIntentAutoTriggerReceiptV1",
     "StaleGoalV1",
+    "emit_intent_drift_receipt",
     "evaluate_and_trigger_recover_intent",
     "maybe_trigger_recover_intent_on_session_start",
     "score_intent_drift",

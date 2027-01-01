@@ -5,7 +5,7 @@ Pure Python 3.10+ standard-library verifier enforcing:
   (detects modified fields, dropped/reordered entries, and broken chain links).
 - Canon Law 1 fail-closed blocking of banned bypass/hollowing actions
   (``WM_SETTEXT``, ``bpy``, ``fluidsynth``, ``Runtime.evaluate``,
-  ``reaper -renderproject``, ``curl``, ``urllib``, private OSC/RPC bypasses, etc.)
+  headless CLI render bypasses, ``curl``, ``urllib``, private OSC/RPC bypasses, etc.)
   by reusing :func:`fractalpus.ghost_hands.hardware_choreographer.check_hardware_input_purity`.
 - Honest verification labeling (``live_verified`` iff ``is_live_hardware`` is True,
   otherwise ``unit_verified``).

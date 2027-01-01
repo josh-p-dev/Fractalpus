@@ -214,6 +214,15 @@ def _handle_octopus_ledger_report(
         raise MCPToolError(f"fractalpus.octopus_ledger.emitter is not available: {exc}") from exc
 
     try:
+        from fractalpus.economics.capability_savings_ledger import (
+            compute_capability_savings_attribution,
+        )
+    except ImportError as exc:
+        raise MCPToolError(
+            f"fractalpus.economics.capability_savings_ledger is not available: {exc}"
+        ) from exc
+
+    try:
         summary = summarize_ledger(
             ledger_path=ledger_path,
             organ_id=organ_id,
@@ -227,12 +236,37 @@ def _handle_octopus_ledger_report(
             if kind is not None:
                 events = [e for e in events if e.get("kind") == kind]
             recent_events = events[-limit:]
+        savings_attribution = compute_capability_savings_attribution(
+            ledger_path.parent,
+            organ_id=organ_id,
+            kind=kind,
+        )
     except ValueError as exc:
         raise MCPToolError(str(exc)) from exc
 
+    totals = savings_attribution.get("totals") or {}
+    existing_tokens = summary.get("tokens_saved_est", 0)
+    attrib_tokens = totals.get("tokens_saved_est", 0)
+    existing_latency = summary.get("latency_saved_ms", 0.0)
+    attrib_latency = totals.get("latency_saved_ms", 0.0)
+    existing_cost = summary.get("cost_usd_saved", 0.0)
+    attrib_cost = totals.get("cost_usd_saved", 0.0)
+
+    enriched_summary = dict(summary)
+    enriched_summary.update(
+        {
+            "tokens_saved_est": max(existing_tokens, attrib_tokens),
+            "latency_saved_ms": round(max(existing_latency, attrib_latency), 3),
+            "cost_usd_saved": round(max(existing_cost, attrib_cost), 6),
+            "effectiveness_rate": totals["effectiveness_rate"],
+            "shards_scanned": totals["shards_scanned"],
+        }
+    )
+
     return {
-        "summary": summary,
+        "summary": enriched_summary,
         "recent_events": recent_events,
+        "savings_attribution": savings_attribution,
     }
 
 

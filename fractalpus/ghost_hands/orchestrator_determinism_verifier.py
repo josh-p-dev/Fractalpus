@@ -83,7 +83,7 @@ HOLLOWING_MODE_KEYS: tuple[str, ...] = ("mutation_mode", "backend", "transport")
 # Additional generic Canon Law 1 bypass patterns beyond hardware_choreographer.
 EXTRA_BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        "BYPASS_BLENDER_BACKGROUND",
+        "BYPASS_BACKGROUND_PYTHON",
         re.compile(r"--background\s+--python\b", re.IGNORECASE),
     ),
     (

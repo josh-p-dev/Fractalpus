@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +56,8 @@ def test_deterministic_hardware_transcript_reproduces_exact_sha384() -> None:
     replay = _sample_steps(timestamp="2027-01-01T05:12:34+00:00")
 
     expected_digest = odv.compute_orchestrator_transcript_sha384(baseline)
-    assert len(expected_digest) == 96
+    sha384_hex_len = hashlib.sha384().digest_size * 2
+    assert len(expected_digest) == sha384_hex_len
     assert all(ch in "0123456789abcdef" for ch in expected_digest)
 
     receipt = odv.verify_orchestrator_determinism(
@@ -160,8 +162,8 @@ def test_empty_and_negative_index_transcripts_fail_closed() -> None:
         ({"action_type": "urllib_download"}, "BYPASS_ACTION_URLLIB_DOWNLOAD"),
         ({"command": "curl -L https://example.com/file.bin"}, "BYPASS_CURL_DOWNLOAD"),
         ({"action_type": "wm_settext"}, "BYPASS_ACTION_WM_SETTEXT"),
-        ({"command": "blender --background --python script.py"}, "BYPASS_BLENDER_BACKGROUND"),
-        ({"command": "reaper -renderproject session.rpp"}, "BYPASS_RENDER_PROJECT"),
+        ({"command": "studio-app --background --python script.py"}, "BYPASS_BACKGROUND_PYTHON"),
+        ({"command": "daw-app -renderproject session.rpp"}, "BYPASS_RENDER_PROJECT"),
         ({"command": "osc://127.0.0.1:9000/track/1"}, "BYPASS_PRIVATE_OSC_RPC"),
         ({"action_type": "rpc_bypass"}, "BYPASS_ACTION_RPC_BYPASS"),
         ({"metadata": {"use_bpy": True}}, "BYPASS_FLAG_USE_BPY"),
@@ -231,7 +233,7 @@ def test_orchestrator_integration_wires_determinism_verifier(tmp_path: Path) -> 
     assert first.determinism_receipt["deterministic"] is True
     assert first.determinism_receipt["compliant"] is True
     digest = first.determinism_receipt["sha384_digest"]
-    assert len(digest) == 96
+    assert len(digest) == hashlib.sha384().digest_size * 2
 
     second = orch.run_multi_agent_task(
         tasks,

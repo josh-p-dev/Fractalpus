@@ -193,6 +193,37 @@ def evaluate_yield_gate(
     return result
 
 
+def run_human_yield_latency_proof(
+    *,
+    iterations: int = 20,
+    binary_path: str | Path | None = None,
+    force_stdlib: bool = False,
+) -> dict[str, Any]:
+    """Run the human-input-yield latency verification harness against this bridge."""
+    from fractalpus.ghost_hands.human_yield_latency_proof import (
+        measure_human_yield_latency,
+    )
+
+    if force_stdlib:
+        report = measure_human_yield_latency(
+            evaluate_yield_gate_stdlib,
+            iterations=iterations,
+            backend="stdlib_fallback",
+            verification_mode="unit_verified",
+        )
+    else:
+        bin_path = find_yield_gate_binary(binary_path)
+        backend = "native_blood_s0" if bin_path is not None else "stdlib_fallback"
+        verification_mode = "live_verified" if bin_path is not None else "unit_verified"
+        report = measure_human_yield_latency(
+            lambda raw: evaluate_yield_gate(raw, binary_path=binary_path),
+            iterations=iterations,
+            backend=backend,
+            verification_mode=verification_mode,
+        )
+    return report.to_dict()
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint: reads JSON from stdin (or ``--health`` / ``--version``)."""
     args = list(sys.argv[1:] if argv is None else argv)

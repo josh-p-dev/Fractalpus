@@ -1,0 +1,109 @@
+namespace yield_gate_s0
+
+@derive(std.Json)
+priv struct BackpressureInput {
+    pub ram_used_pct: i64
+    pub ram_pressure_pct: i64
+    pub latency_ms: i64
+    pub baseline_latency_ms: i64
+    pub latency_slope_pct: i64
+    pub http_status: i64
+    pub retry_after_ms: i64
+    pub retry_after_sec: i64
+    pub pause_wall: bool
+    pub prev_state: str
+    pub consecutive_pressure_ticks: i64
+}
+
+@derive(std.Json)
+priv struct BackpressureVerdict {
+    pub ok: bool
+    pub backend: str
+    pub verdict: str
+    pub allow: bool
+    pub reason_codes: Vec<str>
+    pub retry_after_ms: i64
+    pub next_state: str
+    pub consecutive_pressure_ticks: i64
+}
+
+priv fn evaluate_backpressure_yield(inp: BackpressureInput) -> BackpressureVerdict {
+    let reasons: Vec<str> = Vec.new()
+    let verdict = "allow"
+    let ra_ms = 0i64
+
+    if inp.pause_wall {
+        verdict = "pause"
+        reasons.push("PAUSE_WALL")
+    }
+
+    if inp.http_status == 429i64 {
+        if inp.retry_after_ms > 0i64 {
+            ra_ms = inp.retry_after_ms
+        } else if inp.retry_after_sec > 0i64 {
+            ra_ms = inp.retry_after_sec * 1000i64
+        } else {
+            ra_ms = 1000i64
+        }
+        if verdict != "pause" {
+            verdict = "backoff"
+        }
+        reasons.push("HTTP_429_RETRY_AFTER")
+    }
+
+    let ram_thr = if inp.ram_pressure_pct > 0i64 { inp.ram_pressure_pct } else { 85i64 }
+    if inp.ram_used_pct >= ram_thr {
+        if verdict == "allow" {
+            verdict = "yield"
+        }
+        reasons.push("RAM_PRESSURE")
+    }
+
+    let slope_thr = if inp.latency_slope_pct > 0i64 { inp.latency_slope_pct } else { 50i64 }
+    if inp.baseline_latency_ms > 0i64 && inp.latency_ms > inp.baseline_latency_ms {
+        let delta = inp.latency_ms - inp.baseline_latency_ms
+        let pct_increase = (delta * 100i64) / inp.baseline_latency_ms
+        if pct_increase >= slope_thr {
+            if verdict == "allow" {
+                verdict = "yield"
+            }
+            reasons.push("LATENCY_SPIKE")
+        }
+    }
+
+    let next_ticks = 0i64
+    if reasons.is_empty() {
+        reasons.push("CLEAR")
+        next_ticks = 0i64
+    } else {
+        let base_ticks = if inp.consecutive_pressure_ticks > 0i64 { inp.consecutive_pressure_ticks } else { 0i64 }
+        next_ticks = base_ticks + 1i64
+    }
+
+    let is_allow = verdict == "allow"
+    BackpressureVerdict {
+        ok: true,
+        backend: "native_blood_s0",
+        verdict: verdict.clone(),
+        allow: is_allow,
+        reason_codes: reasons,
+        retry_after_ms: ra_ms,
+        next_state: verdict,
+        consecutive_pressure_ticks: next_ticks,
+    }
+}
+
+priv fn fail_safe_backpressure_json(code: str) -> str {
+    let reasons: Vec<str> = Vec.new()
+    reasons.push(code.clone())
+    std.json.encode(BackpressureVerdict {
+        ok: false,
+        backend: "native_blood_s0",
+        verdict: "yield",
+        allow: false,
+        reason_codes: reasons,
+        retry_after_ms: -1i64,
+        next_state: "yield",
+        consecutive_pressure_ticks: 0i64,
+    })
+}

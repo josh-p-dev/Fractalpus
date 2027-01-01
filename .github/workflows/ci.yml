@@ -43,14 +43,35 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           if [ -n "$BASE_REF" ]; then
             git fetch --no-tags --depth=20 origin "$BASE_REF" || true
           fi
+          if [ -n "$BASE_SHA" ] && ! git cat-file -e "${BASE_SHA}^{commit}" >/dev/null 2>&1; then
+            git fetch --no-tags --depth=20 origin "$BASE_SHA" || true
+          fi
+          if [ -n "$HEAD_SHA" ] && ! git cat-file -e "${HEAD_SHA}^{commit}" >/dev/null 2>&1; then
+            git fetch --no-tags --depth=20 origin "$HEAD_SHA" || true
+          fi
+          NEED_UNSHALLOW=0
           if [ -n "$BASE_REF" ] && ! git merge-base "origin/${BASE_REF}" HEAD >/dev/null 2>&1; then
+            NEED_UNSHALLOW=1
+          fi
+          if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] && ! git merge-base "$BASE_SHA" "$HEAD_SHA" >/dev/null 2>&1; then
+            NEED_UNSHALLOW=1
+          fi
+          if [ "$NEED_UNSHALLOW" -eq 1 ]; then
             git fetch --no-tags --unshallow || true
-          elif [ -n "$BASE_SHA" ] && ! git merge-base "$BASE_SHA" HEAD >/dev/null 2>&1; then
-            git fetch --no-tags --unshallow || true
+            if [ -n "$BASE_REF" ]; then
+              git fetch --no-tags origin "$BASE_REF" || true
+            fi
+            if [ -n "$BASE_SHA" ] && ! git cat-file -e "${BASE_SHA}^{commit}" >/dev/null 2>&1; then
+              git fetch --no-tags origin "$BASE_SHA" || true
+            fi
+            if [ -n "$HEAD_SHA" ] && ! git cat-file -e "${HEAD_SHA}^{commit}" >/dev/null 2>&1; then
+              git fetch --no-tags origin "$HEAD_SHA" || true
+            fi
           fi
 
       - name: Classify PR scope (direct stem-match, zero transitive explosion)
@@ -274,17 +295,18 @@ jobs:
           fi
 
       - name: Immutable Rails Guard (PR)
-        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only'
+        if: github.event_name == 'pull_request'
         env:
-          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          PYTHONPATH: "."
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_REF: ${{ github.base_ref || 'main' }}
           PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
           set -euo pipefail
+          python -B -m fractalpus.security.pr_origin_gate --check-immutable-rails --repo-root . --base-sha "${BASE_SHA}" --head-sha "${HEAD_SHA}" --pr-labels "${PR_LABELS:-[]}" --json
           python -B -m fractalpus.rsi.immutable_rails --self-check --json
-          if git rev-parse --verify --quiet "origin/${BASE_REF}" >/dev/null; then
-            python -B -m fractalpus.rsi.immutable_rails --repo-root . --git-diff "origin/${BASE_REF}...HEAD" --mode all-pr --pr-labels "${PR_LABELS:-[]}" --json
-          fi
+          python -B -m fractalpus.rsi.immutable_rails --repo-root . --git-diff "${BASE_SHA}...${HEAD_SHA}" --mode all-pr --pr-labels "${PR_LABELS:-[]}" --json
 
       - name: Install Fractalpus and dev dependencies (main/schedule/dispatch)
         if: github.event_name != 'pull_request'

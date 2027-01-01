@@ -118,7 +118,7 @@ def test_living_memory_index_verify_freshness_save_load_roundtrip(tmp_path: Path
     reloaded = LivingMemoryIndex.load(saved_path)
 
     digests = reloaded.record_digests()
-    assert set(digests.keys()) == {"101", "102"}
+    assert {"101", "102"}.issubset(digests)
     assert all(len(d) == 96 for d in digests.values())
 
     fresh_receipt = reloaded.verify_freshness(

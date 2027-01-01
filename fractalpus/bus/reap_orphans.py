@@ -929,12 +929,38 @@ def _revalidate_superseded(cand: dict[str, Any], fresh_card: dict[str, Any], cpa
     return True
 
 
+def reap_closed_epic_worktrees(
+    repo_root: str | pathlib.Path,
+    *,
+    base_ref: str = "origin/main",
+    closed_epics: Any = None,
+    dry_run: bool = True,
+    shifts_dir: str = "",
+    stale_hours: float = 0.0,
+    skip_pid_probe: bool = True,
+) -> dict[str, Any]:
+    """Delegate closed-epic / merged worktree reaping to ``fractalpus.worktree_ops``."""
+    from fractalpus.worktree_ops import reap_merged_or_closed_worktrees
+
+    shifts_dirs = [shifts_dir] if shifts_dir else None
+    return reap_merged_or_closed_worktrees(
+        repo_root,
+        base_ref=base_ref,
+        closed_epics=closed_epics,
+        apply=not bool(dry_run),
+        stale_hours=stale_hours,
+        shifts_dirs=shifts_dirs,
+        skip_pid_probe=skip_pid_probe,
+    )
+
+
 def sweep_orphans(
     *, shifts_dir: str = "", repo_root: str = "", dry_run: bool = False, max_age_hours: float = 24.0,
     stale_zombie_minutes: float = _DEFAULT_STALE_ZOMBIE_MINUTES,
     shift_rotation_grace_seconds: float = _DEFAULT_SHIFT_ROTATION_GRACE_SECONDS,
     dirty_worktree_grace_minutes: float = _DEFAULT_DIRTY_WORKTREE_GRACE_MINUTES,
     prune_retired_cards: bool = False, include_workspace_sweep: bool = True, org_bus_mod: Any = None,
+    reap_worktrees: bool = False, closed_epics: Any = None, base_ref: str = "origin/main",
 ) -> dict[str, Any]:
     """Unpin and archive orphaned, superseded, zombie, and workspace-orphan conversations."""
     t0, org_bus = time.perf_counter(), resolve_org_bus(org_bus_mod)
@@ -1161,7 +1187,16 @@ def sweep_orphans(
     errors.extend(prune_res["errors"])
     eff_ops = (pathlib.Path(repo_root) / ".ops") if repo_root else (pathlib.Path(shifts_dir).parent if shifts_dir else None)
     _emit_bus_decision_effect(action="sweep_orphans", effective=(not dry_run) and bool(reaped or prune_res["pruned_cards"] or cards_stamped), consumer_id="org_bus.reap_orphans_consumer", activation_mechanism="fractalpus.bus.reap_orphans:sweep_orphans", before=f"scanned:{len(cards)}", after=f"dry_run_found:{len(candidates)}" if dry_run else f"reaped:{len(reaped)}:pruned:{len(prune_res['pruned_cards'])}:stamped:{len(cards_stamped)}", receipt_id=f"reap_orphans:dry_run:{len(candidates)}" if dry_run else f"reap_orphans:{len(reaped)}:{len(prune_res['pruned_cards'])}", ops_dir=eff_ops, detail={"dry_run": dry_run, "scanned": len(cards), "orphans_found": len(candidates), "reaped": len(reaped), "pruned_cards": len(prune_res["pruned_cards"]), "cards_stamped": len(cards_stamped), "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3))})
-    return {"ok": True, "dry_run": dry_run, "scanned": len(cards), "orphans_found": len(candidates), "reaped": reaped, "reaped_superseded_shifts": reaped_sup, "reaped_zombies": reaped_zomb, "reaped_workspace_orphans": reaped_ws, "would_reap": candidates if dry_run else [], "skipped_protected": skipped_protected, "skipped_running": skips["running"], "skipped_unknown": skips["unknown"], "skipped_rotation_grace": skips["rotation_grace"], "skipped_idle_grace": skips["idle_grace"], "skipped_recheck": skips["recheck"], "skipped_dirty_worktree": skips["dirty_wt"], "skipped_live_task": skips["live_background_task"] + skips["live_task_pid"] + skips["active_task_log"] + skips["active_hardware_lease"], "released_leases": released_leases_all, "unexpected_reap_notifications": unexpected_reap_notifications, "cards_stamped": cards_stamped, "skipped_manifests": prune_res["skipped_manifests"], "would_prune_cards": prune_res["would_prune_cards"], "pruned_cards": prune_res["pruned_cards"], "errors": errors}
+    result: dict[str, Any] = {"ok": True, "dry_run": dry_run, "scanned": len(cards), "orphans_found": len(candidates), "reaped": reaped, "reaped_superseded_shifts": reaped_sup, "reaped_zombies": reaped_zomb, "reaped_workspace_orphans": reaped_ws, "would_reap": candidates if dry_run else [], "skipped_protected": skipped_protected, "skipped_running": skips["running"], "skipped_unknown": skips["unknown"], "skipped_rotation_grace": skips["rotation_grace"], "skipped_idle_grace": skips["idle_grace"], "skipped_recheck": skips["recheck"], "skipped_dirty_worktree": skips["dirty_wt"], "skipped_live_task": skips["live_background_task"] + skips["live_task_pid"] + skips["active_task_log"] + skips["active_hardware_lease"], "released_leases": released_leases_all, "unexpected_reap_notifications": unexpected_reap_notifications, "cards_stamped": cards_stamped, "skipped_manifests": prune_res["skipped_manifests"], "would_prune_cards": prune_res["would_prune_cards"], "pruned_cards": prune_res["pruned_cards"], "errors": errors}
+    if reap_worktrees and repo_root:
+        result["worktree_reap"] = reap_closed_epic_worktrees(
+            repo_root,
+            base_ref=base_ref,
+            closed_epics=closed_epics,
+            dry_run=dry_run,
+            shifts_dir=shifts_dir,
+        )
+    return result
 
 
 def _cmd_reap_orphans(args: Any) -> int:

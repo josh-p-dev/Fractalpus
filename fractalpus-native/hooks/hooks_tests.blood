@@ -879,7 +879,10 @@ test "integration: session-start and stop dispatchers via run_cli_args" {
         let rc_stop = run_cli_args(["stop"])
         let out_stop = std.sys.Stdio.Capture.stdout_text()?
         assert rc_stop == 0
-        assert bb1_parse_bool_field(bb1_last_nonempty_line(out_stop), "effective") is .Some(false)
+        let stop_line = bb1_last_nonempty_line(out_stop)
+        assert bb1_parse_decision(stop_line) is .Some("allow")
+        assert !stop_line.contains("\"organ\"")
+        assert !stop_line.contains("\"effective\"")
     }
 }
 
@@ -1333,7 +1336,12 @@ priv fn bb1_replay_quarter(first: u64) -> bool needs { std.sys.Random } fails { 
                         std.sys.Stdio.Capture.stdout_text() ?? ""
                     }
                     deny_count += 1
-                    bb1_parse_bool_field(bb1_last_nonempty_line(out_noop), "effective") is .Some(false)
+                    let line_noop = bb1_last_nonempty_line(out_noop)
+                    let ledger_noop = fs_read_text("/stop_noop/.ops/capability_ledger.jsonl") ?? ""
+                    bb1_parse_decision(line_noop) is .Some("allow")
+                        && !line_noop.contains("\"organ\"")
+                        && !line_noop.contains("\"effective\"")
+                        && ledger_noop.contains("\"effective\":false")
                 } else {
                     let _rm = fs_remove("/stop_real/.ops/graveyard.jsonl")
                     let out_real = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
@@ -1342,7 +1350,12 @@ priv fn bb1_replay_quarter(first: u64) -> bool needs { std.sys.Random } fails { 
                         std.sys.Stdio.Capture.stdout_text() ?? ""
                     }
                     allow_count += 1
-                    bb1_parse_bool_field(bb1_last_nonempty_line(out_real), "effective") is .Some(true)
+                    let line_real = bb1_last_nonempty_line(out_real)
+                    let ledger_real = fs_read_text("/stop_real/.ops/capability_ledger.jsonl") ?? ""
+                    bb1_parse_decision(line_real) is .Some("allow")
+                        && !line_real.contains("\"organ\"")
+                        && !line_real.contains("\"effective\"")
+                        && ledger_real.contains("\"effective\":true")
                 }
             }
 
@@ -2311,8 +2324,13 @@ test "p1_shiftleft_dispatcher_regressions" {
         }
         assert rc_ev == 0
         let ev_line = bb1_last_nonempty_line(out_ev)
-        assert bb1_parse_u64_field(ev_line, "promoted_count") is .Some(0)
-        assert bb1_parse_u64_field(ev_line, "scars_written_count") is .Some(2)
+        assert bb1_parse_decision(ev_line) is .Some("allow")
+        assert !ev_line.contains("\"organ\"")
+        assert !ev_line.contains("\"promoted_count\"")
+        assert !ev_line.contains("\"scars_written_count\"")
+        let ev_ledger = fs_read_text("/root_ev/.ops/capability_ledger.jsonl") ?? ""
+        assert ev_ledger.contains("\"promoted_count\":0")
+        assert ev_ledger.contains("\"scars_written_count\":2")
         assert !std.sys.Fs.exists("/root_ev/.ops/smartscripts")?
 
         // 6. Inbox cursor acknowledgement skips already-acked idempotency_key & persists ack (#20)

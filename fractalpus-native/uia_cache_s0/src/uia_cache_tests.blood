@@ -266,7 +266,7 @@ test "uia_cache_high_fanout_invalidation_sweep" {
         let focus = mode == 2i64
         let geom = mode == 3i64
         let res = evaluate_uia_cache(UiaCacheInput {
-            window_id: win,
+            window_id: win.clone(),
             tree_hash: h.clone(),
             cached_tree_hash: cached,
             age_ms: 100i64,

@@ -23,6 +23,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+try:
+    from scripts import _quality_gate_cli
+except ImportError:
+    import _quality_gate_cli  # type: ignore[no-redef]
+
 def windows_silent_subprocess_kwargs() -> dict[str, Any]:
     """Return pure-stdlib subprocess kwargs that prevent console popups on Windows."""
     if sys.platform != "win32":
@@ -2294,18 +2299,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Scan tracked repository files for leaks and validate version/schema parity.",
     )
-    parser.add_argument(
-        "--repo",
-        "--repo-root",
-        dest="repo",
-        type=Path,
-        default=default_repo,
-        help="Path to the repository root (default: parent of scripts/).",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit structured JSON report to stdout.",
+    _quality_gate_cli.add_common_gate_args(
+        parser,
+        default_repo_root=default_repo,
+        repo_root_type=Path,
+        repo_root_dest="repo",
+        json_dest="json",
     )
     parser.add_argument(
         "--only-violations",
@@ -2356,11 +2355,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: repository path does not exist or is not a directory: {repo_root}", file=sys.stderr)
         return 2
 
+    target_files: list[str] | None = None
+    if args.changed_files is not None or args.files is not None:
+        target_files = _quality_gate_cli.resolve_target_files(args, args.files or [])
+
     report = scan_repo(
         repo_root,
         strict=args.strict_docs,
         downstream=True if args.downstream else None,
-        files=args.files,
+        files=target_files,
         git_diff=args.git_diff,
     )
     if args.json:

@@ -45,9 +45,10 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import _gate_cli
+    from scripts import _gate_cli, _quality_gate_cli
 except ImportError:
     import _gate_cli  # type: ignore[no-redef]
+    import _quality_gate_cli  # type: ignore[no-redef]
 
 SCAN_DIRS = ("scripts", "benchmarks", "fractalpus", "hooks")
 
@@ -486,6 +487,47 @@ def _check_cement_exact_registry_eq(tree: ast.AST, rel_path: str) -> list[dict[s
     return findings
 
 
+def _check_test_pyyaml_import(tree: ast.AST, rel_path: str) -> list[dict[str, Any]]:
+    """Flag AST ``import yaml`` / ``from yaml import`` inside ``tests/``.
+
+    GitHub Fast gate runs pure-stdlib Python without PyYAML. Because this is
+    AST-based, docstrings and comments mentioning ``import yaml`` are ignored.
+    """
+    norm = rel_path.replace("\\", "/")
+    if not (norm.startswith("tests/") or "/tests/" in norm):
+        return []
+    findings: list[dict[str, Any]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "yaml" or alias.name.startswith("yaml."):
+                    findings.append(
+                        {
+                            "rule": "test_pyyaml_import",
+                            "file": rel_path,
+                            "line": int(getattr(node, "lineno", 1)),
+                            "message": (
+                                "Test imports PyYAML ('import yaml'), which is unavailable "
+                                "in pure-stdlib Fast gate CI. Use stdlib parsing instead."
+                            ),
+                        }
+                    )
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module == "yaml" or node.module.startswith("yaml."):
+                findings.append(
+                    {
+                        "rule": "test_pyyaml_import",
+                        "file": rel_path,
+                        "line": int(getattr(node, "lineno", 1)),
+                        "message": (
+                            "Test imports from PyYAML ('from yaml import ...'), which is "
+                            "unavailable in pure-stdlib Fast gate CI. Use stdlib parsing instead."
+                        ),
+                    }
+                )
+    return findings
+
+
 def scan_test_source(source: str, rel_path: str = "<memory>") -> list[dict[str, Any]]:
     """Scan a test file source for cement-test anti-patterns."""
     tree = ast.parse(source, filename=rel_path)
@@ -493,6 +535,7 @@ def scan_test_source(source: str, rel_path: str = "<memory>") -> list[dict[str, 
     findings.extend(_check_cement_wave_snapshot_name(rel_path))
     findings.extend(_check_cement_workflow_yaml_grep(tree, rel_path))
     findings.extend(_check_cement_exact_registry_eq(tree, rel_path))
+    findings.extend(_check_test_pyyaml_import(tree, rel_path))
     findings.sort(key=lambda item: (item["file"], item["line"], item["rule"]))
     return findings
 
@@ -1409,6 +1452,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Explicit list of file paths to AST-scan instead of walking the repository.",
     )
     _gate_cli.add_incremental_diff_args(parser)
+    _quality_gate_cli.add_common_gate_args(parser)
     args = parser.parse_args(argv)
     output_format = _gate_cli.resolve_output_format(args)
 

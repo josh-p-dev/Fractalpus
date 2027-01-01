@@ -37,6 +37,11 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    from scripts import _quality_gate_cli
+except ImportError:
+    import _quality_gate_cli  # type: ignore[no-redef]
+
 SCHEMA_VERSION = "1.0"
 CANONICAL_PROVENANCES = frozenset({"live_execution", "dry_run", "synthetic_test"})
 EXEMPT_BASENAMES = frozenset(
@@ -4178,14 +4183,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Fail-closed Must-Be-Wired CI gate & Blood-aware organ wiring auditor."
     )
-    parser.add_argument("--repo-root", default=".", help="Repository root path.")
+    _quality_gate_cli.add_common_gate_args(parser, json_dest="as_json")
     parser.add_argument("--diff-base", "--base", default=None, help="Git ref for diff-scoped PR gate.")
-    parser.add_argument(
-        "--changed-files",
-        nargs="*",
-        default=None,
-        help="Explicit list of changed repo-relative paths (.py/.blood/.rs) for fast per-file wiring gate.",
-    )
     parser.add_argument("--full-audit", action="store_true", help="Run repo-wide organ wiring census.")
     parser.add_argument(
         "--audit-cli-shelfware",
@@ -4201,7 +4200,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--strict", action="store_true", help="Exit 1 on any finding or parse error.")
-    parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output.")
     parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
     parser.add_argument("--today", default=None, help="Override UTC date (YYYY-MM-DD) for expiry tests.")
     parser.add_argument("--no-ledger", action="store_true", help="Skip emitting capability_ledger.jsonl receipt.")

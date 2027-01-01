@@ -142,6 +142,7 @@ __all__ = [
     "collect_backlog_runway",
     "collect_cost_savings_roi",
     "collect_cost_status",
+    "collect_event_delta",
     "collect_ghost_hands_status",
     "collect_handoffs_status",
     "collect_hdesk_seat_health",
@@ -157,6 +158,7 @@ __all__ = [
     "collect_swarm_status",
     "collect_worktrees_status",
     "collect_world_state_summary",
+    "create_event_stream_bridge",
     "format_plain_english_event",
     "scrub_live_feed_payload",
     "scrub_live_feed_text",
@@ -213,3 +215,24 @@ def collect_snapshot(
         "world_state": collect_world_state_summary(root),
         "live_feed": collect_live_feed_delta(root),
     }
+
+
+def create_event_stream_bridge(
+    repo_root: Path | str | None = None,
+    **kwargs: Any,
+) -> EventStreamBridge:
+    """Create an ``EventStreamBridge`` bound to the resolved ``.ops`` directory."""
+    root = _resolve_repo_root(repo_root)
+    ops_dir = _resolve_ops_dir(root)
+    return EventStreamBridge(ops_dir, **kwargs)
+
+
+def collect_event_delta(
+    repo_root: Path | str | None = None,
+    *,
+    last_event_id: int | str | None = None,
+) -> list[dict[str, Any]]:
+    """Return replayable SSE event frames since ``last_event_id``."""
+    bridge = create_event_stream_bridge(repo_root)
+    frames = bridge.replay_since(last_event_id)
+    return [{"seq": frame.seq, "event": frame.event, "data": frame.data} for frame in frames]

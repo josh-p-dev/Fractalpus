@@ -364,3 +364,46 @@ def test_merge_train_v2_delegates_to_reconcile_loop() -> None:
     assert "ReconcileCheckpointStore" in imported_names
     assert "self.reconcile_store" in source
     assert "reconcile_pr(" in source
+
+
+def test_autopilot_live_entrypoint_reconcile_store_behavior(tmp_path: Path) -> None:
+    """Invoke live ``fractalpus.autopilot`` entrypoint and assert reconcile behavior."""
+    import subprocess
+
+    from fractalpus.autopilot import MergeTrainDaemonV2
+
+    state_path = tmp_path / "ops" / "merge_train_reconcile.json"
+
+    def _fake_runner(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="[]", stderr="")
+
+    daemon = MergeTrainDaemonV2(
+        repo_dir=tmp_path,
+        reconcile_state_path=state_path,
+        dry_run=True,
+        force_merge_train=True,
+        runner=_fake_runner,
+    )
+    assert isinstance(daemon.reconcile_store, ReconcileCheckpointStore)
+    assert daemon.reconcile_store.state_path == state_path
+
+    cycle = daemon.run_once()
+    assert cycle.status == "completed"
+    assert cycle.scanned_count == 0
+
+    merge_calls: list[int] = []
+    hooks = ReconcileStepHooks(
+        is_already_merged=lambda _pr, _sha: None,
+        merge_fn=lambda cp: (merge_calls.append(cp.pr_number) or True, "sha-live-1", "ok"),
+    )
+    first = reconcile_pr(daemon.reconcile_store, 501, "feat/live-501", "deadbeef", hooks)
+    assert first.final_state == ReconcileState.MERGED.value
+    assert first.merged is True
+    assert merge_calls == [501]
+
+    second = reconcile_pr(daemon.reconcile_store, 501, "feat/live-501", "deadbeef", hooks)
+    assert second.final_state == ReconcileState.MERGED.value
+    assert second.duplicate_skipped is True
+    assert second.merged is False
+    assert merge_calls == [501]
+    assert state_path.is_file()

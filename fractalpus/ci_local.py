@@ -20,19 +20,36 @@ from typing import Any
 
 from fractalpus.incremental_ci import (
     PACKAGING_HYGIENE_TEST,
-    PRE_PR_FAST_INVARIANT_TESTS,
     discover_changed_files,
     is_full_suite_env_enabled,
     normalize_repo_path,
     select_pre_pr_impacted_tests,
     should_run_packaging_hygiene,
 )
+from fractalpus.strangler_cells.verifier_and_ci_helpers import (
+    _DEFAULT_PYTEST_CMDS,  # noqa: F401
+    _HEX_CHARS,  # noqa: F401
+    _extract_score_from_json,
+    _format_human_summary,
+    _is_default_pytest_cmd,
+    _is_ops_runtime_path,
+    _is_pcp_level_file,
+    _is_valid_sha40,
+    _merge_invariant_and_targets,
+    build_json_summary,
+    format_compact_summary,
+    format_comparison_markdown,
+    format_comparison_summary,
+    format_elegance_delta,
+    format_github_step_summary,
+    format_run_tests_summary,
+    format_table_summary,
+)
 
 RECEIPT_SCHEMA_VERSION = "2.0"
 SUPPORTED_RECEIPT_SCHEMA_VERSIONS = ("1.0", "2.0")
 PRE_PR_RECEIPTS_RELDIR = Path(".ops") / "pre_pr_receipts"
 PRE_PR_RECEIPT_SCHEMA_VERSION = "1.0"
-_HEX_CHARS = frozenset("0123456789abcdef")
 
 PCP_REGRESSION_TESTS = (
     "tests/test_config_validation.py",
@@ -104,10 +121,6 @@ def resolve_base_ref(repo_root: Path, requested_base: str | None = None) -> str:
         if _git_ref_exists(repo_root, ref):
             return ref
     return candidates[0]
-
-
-def _is_valid_sha40(sha: str) -> bool:
-    return len(sha) == 40 and all(c in _HEX_CHARS for c in sha)
 
 
 def resolve_head_sha(repo_root: Path) -> str | None:
@@ -270,12 +283,6 @@ def verify_pre_pr_receipt(repo_root: Path, head_sha: str | None = None) -> dict[
     }
 
 
-def _is_ops_runtime_path(path_str: str) -> bool:
-    """Return True if path_str is under `.ops/` runtime state."""
-    norm = normalize_repo_path(path_str)
-    return norm == ".ops" or norm.startswith(".ops/")
-
-
 def collect_changed_files(repo_root: Path, base_ref: str) -> list[str]:
     """Collect changed files from base...HEAD, staged, working-tree modified, and untracked.
 
@@ -288,21 +295,6 @@ def collect_changed_files(repo_root: Path, base_ref: str) -> list[str]:
         if not _is_ops_runtime_path(path)
     ]
 
-
-_DEFAULT_PYTEST_CMDS = frozenset(
-    {
-        "pytest",
-        "pytest -q",
-        "python -m pytest",
-        "python -m pytest -q",
-        "python -b -m pytest",
-        "python -b -m pytest -q",
-        "python3 -m pytest",
-        "python3 -m pytest -q",
-        "python3 -b -m pytest",
-        "python3 -b -m pytest -q",
-    }
-)
 
 _PYTHON_REPO_MARKERS = (
     "pyproject.toml",
@@ -345,18 +337,6 @@ def _is_python_repo(repo_root: Path) -> bool:
         except OSError:
             continue
     return False
-
-
-def _is_default_pytest_cmd(cmd: Any) -> bool:
-    """Return True if cmd matches Fractalpus's default pytest command string."""
-    if isinstance(cmd, (list, tuple)):
-        text = " ".join(str(part).strip() for part in cmd if str(part).strip())
-    elif isinstance(cmd, str):
-        text = cmd
-    else:
-        return False
-    normalized = " ".join(text.strip().lower().split())
-    return normalized in _DEFAULT_PYTEST_CMDS
 
 
 def _coerce_verify_step(raw: Any, default_name: str) -> dict[str, Any] | None:
@@ -459,11 +439,6 @@ def _load_ci_router(repo_root: Path) -> Any:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def _is_pcp_level_file(path_str: str) -> bool:
-    norm = normalize_repo_path(path_str)
-    return norm.startswith("pcp/levels/") and norm.endswith(".md")
 
 
 def select_tests_with_pcp_rule(
@@ -621,23 +596,6 @@ def build_fast_gate_steps(
         },
         {"name": "pytest", "command": pytest_cmd},
     ]
-
-
-def _merge_invariant_and_targets(repo_root: Path, pytest_targets: list[str]) -> list[str]:
-    cleaned = [t for t in pytest_targets if isinstance(t, str) and t.strip()]
-    if "tests" in cleaned:
-        return ["tests"]
-    merged: list[str] = []
-    seen: set[str] = set()
-    for inv in PRE_PR_FAST_INVARIANT_TESTS:
-        if inv not in seen and (repo_root / inv).is_file():
-            seen.add(inv)
-            merged.append(inv)
-    for target in cleaned:
-        if target not in seen and (repo_root / target).exists():
-            seen.add(target)
-            merged.append(target)
-    return merged or ["tests"]
 
 
 def build_pre_pr_parity_steps(
@@ -805,24 +763,6 @@ def build_pre_pr_parity_steps(
         },
         pytest_step,
     ]
-
-
-def format_elegance_delta(delta: int) -> str:
-    """Format an integer elegance score delta with explicit + sign when positive."""
-    if delta > 0:
-        return f"+{delta}"
-    return str(delta)
-
-
-def _extract_score_from_json(data: Any) -> int | None:
-    if not isinstance(data, dict):
-        return None
-    if isinstance(data.get("elegance_score"), (int, float)) and not isinstance(data.get("elegance_score"), bool):
-        return int(data["elegance_score"])
-    nested = data.get("elegance")
-    if isinstance(nested, dict) and isinstance(nested.get("elegance_score"), (int, float)) and not isinstance(nested.get("elegance_score"), bool):
-        return int(nested["elegance_score"])
-    return None
 
 
 def load_elegance_baseline(
@@ -1016,22 +956,6 @@ def run_changed_unit_tests(
         "ok": failed == 0 and timed_out == 0,
         "results": results,
     }
-
-
-def format_run_tests_summary(run_tests: dict[str, Any]) -> str:
-    """Format a concise one-line summary for --run-tests results."""
-    total = run_tests.get("total", 0)
-    if total == 0:
-        status = "SKIP"
-    elif run_tests.get("ok"):
-        status = "PASS"
-    else:
-        status = "FAIL"
-    return (
-        f"Changed unit tests: {status} | total={total} | "
-        f"passed={run_tests.get('passed', 0)} | failed={run_tests.get('failed', 0)} | "
-        f"timed_out={run_tests.get('timed_out', 0)}"
-    )
 
 
 def load_receipt(path: str | Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -1269,115 +1193,6 @@ def apply_receipt_comparison(
     comp = compare_receipts(baseline, receipt, baseline_source=source)
     receipt["comparison"] = comp
     return receipt, not comp["regressed"]
-
-
-def format_comparison_summary(comparison: dict[str, Any]) -> str:
-    """Format a concise human-readable summary of a receipt comparison."""
-    if comparison.get("error"):
-        return f"Receipt comparison: ERROR | {comparison['error']}"
-    status = "REGRESSED" if comparison.get("regressed") else "OK"
-    parts = [f"Receipt comparison: {status}"]
-    el = comparison.get("elegance")
-    if isinstance(el, dict) and el.get("score_delta") is not None:
-        parts.append(
-            f"elegance_score={format_elegance_delta(el['score_delta'])} "
-            f"p1={format_elegance_delta(el['p1_delta'])} "
-            f"p2={format_elegance_delta(el['p2_delta'])}"
-        )
-    rt = comparison.get("run_tests")
-    if isinstance(rt, dict) and rt.get("passed_delta") is not None:
-        parts.append(
-            f"tests_passed={format_elegance_delta(rt['passed_delta'])} "
-            f"tests_failed={format_elegance_delta(rt['failed_delta'])} "
-            f"tests_timed_out={format_elegance_delta(rt['timed_out_delta'])}"
-        )
-    lines = [" | ".join(parts)]
-    for item in comparison.get("regressions") or []:
-        lines.append(f"  - REGRESSION: {item}")
-    return "\n".join(lines)
-
-
-def format_comparison_markdown(comparison: dict[str, Any]) -> str:
-    """Format a deterministic Markdown summary table for a receipt comparison."""
-    if comparison.get("error"):
-        return f"### CI-Local Receipt Comparison\n\n**Status:** ERROR — {comparison['error']}\n"
-
-    base_status = comparison.get("baseline_status")
-    curr_status = comparison.get("current_status")
-    if comparison.get("regressed"):
-        status_label = "REGRESSED"
-    elif comparison.get("improvements"):
-        status_label = "IMPROVED"
-    else:
-        status_label = "OK"
-
-    lines = [
-        "### CI-Local Receipt Comparison",
-        "",
-        "| Metric | Baseline | Current | Delta | Status |",
-        "| --- | --- | --- | --- | --- |",
-        f"| Overall status | {base_status} | {curr_status} | - | {status_label} |",
-    ]
-
-    dur = comparison.get("duration_seconds")
-    if isinstance(dur, dict):
-        b = float(dur["baseline"])
-        c = float(dur["current"])
-        d = float(dur["delta"])
-        dur_status = "slower" if d > 0 else ("faster" if d < 0 else "unchanged")
-        lines.append(f"| Total duration (s) | {b:.3f} | {c:.3f} | {d:+.3f} | {dur_status} |")
-
-    el = comparison.get("elegance")
-    if isinstance(el, dict) and el.get("score_delta") is not None:
-        sd = int(el["score_delta"])
-        el_status = "regressed" if el.get("regressed") else ("improved" if sd > 0 else "unchanged")
-        lines.append(
-            f"| Elegance score | {el.get('baseline_score')} | {el.get('current_score')} | "
-            f"{format_elegance_delta(sd)} | {el_status} |"
-        )
-
-    rt = comparison.get("run_tests")
-    if isinstance(rt, dict) and rt.get("passed_delta") is not None:
-        pd = int(rt["passed_delta"])
-        fd = int(rt.get("failed_delta", 0))
-        pd_status = "improved" if pd > 0 else ("regressed" if pd < 0 else "unchanged")
-        fd_status = "regressed" if fd > 0 else ("improved" if fd < 0 else "unchanged")
-        lines.append(f"| Tests passed | - | - | {format_elegance_delta(pd)} | {pd_status} |")
-        lines.append(f"| Tests failed | - | - | {format_elegance_delta(fd)} | {fd_status} |")
-
-    step_deltas = comparison.get("step_deltas") or []
-    if step_deltas:
-        lines.extend(
-            [
-                "",
-                "#### Step Deltas",
-                "",
-                "| Step | Baseline Exit | Current Exit | Duration Delta (s) | Change |",
-                "| --- | --- | --- | --- | --- |",
-            ]
-        )
-        for sd_row in step_deltas:
-            b_exit = "-" if sd_row.get("baseline_exit") is None else str(sd_row["baseline_exit"])
-            c_exit = "-" if sd_row.get("current_exit") is None else str(sd_row["current_exit"])
-            dd = sd_row.get("duration_delta")
-            dd_str = "-" if dd is None else f"{float(dd):+.3f}"
-            lines.append(
-                f"| {sd_row.get('name')} | {b_exit} | {c_exit} | {dd_str} | {sd_row.get('change')} |"
-            )
-
-    regressions = comparison.get("regressions") or []
-    if regressions:
-        lines.extend(["", "#### Regressions", ""])
-        for item in regressions:
-            lines.append(f"- {item}")
-
-    improvements = comparison.get("improvements") or []
-    if improvements:
-        lines.extend(["", "#### Improvements", ""])
-        for item in improvements:
-            lines.append(f"- {item}")
-
-    return "\n".join(lines) + "\n"
 
 
 def _test_file_depends_on_changed(
@@ -1931,111 +1746,6 @@ def run_pre_pr_parity(
     )
 
 
-def _format_human_summary(receipt: dict[str, Any]) -> str:
-    lines = [
-        f"Fast Gate Local ({'DRY-RUN' if receipt['dry_run'] else ('PASS' if receipt['passed'] else 'FAIL')})",
-        f"Base ref: {receipt['base_ref']} | Changed files: {len(receipt['changed_files'])}",
-        f"Pytest targets: {' '.join(receipt['pytest_targets'])}",
-        f"Reason: {receipt['selection_reason']}",
-        "Steps:",
-    ]
-    for step in receipt["steps"]:
-        cmd_str = " ".join(step["command"])
-        lines.append(
-            f"  - {step['name']}: exit={step['exit_code']} ({step['duration_seconds']:.3f}s) | {cmd_str}"
-        )
-    if "elegance" in receipt:
-        el = receipt["elegance"]
-        mode = "strict" if el.get("strict") else "warn"
-        status = "OK" if el.get("ok") else "FAIL"
-        delta_suffix = ""
-        if "delta_str" in el:
-            delta_suffix = f" | delta={el['delta_str']} (baseline={el.get('baseline_score')})"
-        lines.append(
-            f"Elegance ({mode}): {status} | score={el.get('elegance_score')} | "
-            f"files={el.get('files_checked')} | p1={el.get('p1_count')} | p2={el.get('p2_count')}"
-            f"{delta_suffix}"
-        )
-    if "run_tests" in receipt and isinstance(receipt["run_tests"], dict):
-        lines.append(format_run_tests_summary(receipt["run_tests"]))
-    if "comparison" in receipt and isinstance(receipt["comparison"], dict):
-        lines.append(format_comparison_summary(receipt["comparison"]))
-    lines.append(f"Total duration: {receipt['total_duration_seconds']:.3f}s")
-    return "\n".join(lines)
-
-
-def format_github_step_summary(data: dict[str, Any]) -> str:
-    """Format a concise Markdown summary table for GitHub Actions step summaries."""
-    base_ref = data.get("base_ref", "unknown")
-    changed_files = data.get("changed_files")
-    if isinstance(changed_files, list):
-        changed_count = len(changed_files)
-    else:
-        changed_count = data.get("changed_count", 0)
-
-    selected_tests = data.get("selected_tests")
-    if selected_tests is None:
-        selected_tests = data.get("pytest_targets") or []
-    tests_str = ", ".join(f"`{t}`" for t in selected_tests) if selected_tests else "(none)"
-
-    fallback = (
-        data["fallback_full_suite"]
-        if "fallback_full_suite" in data
-        else data.get("full_matrix_required", False)
-    )
-
-    lines = [
-        "### Fractalpus CI-Local Summary",
-        "",
-        "| Field | Value |",
-        "| --- | --- |",
-        f"| Base ref | `{base_ref}` |",
-        f"| Changed files | {changed_count} |",
-        f"| Selected tests | {tests_str} |",
-        f"| Fallback full suite | `{bool(fallback)}` |",
-    ]
-    if "elegance" in data and isinstance(data["elegance"], dict):
-        el = data["elegance"]
-        mode = "strict" if el.get("strict") else "warn"
-        status = "OK" if el.get("ok") else "FAIL"
-        lines.append(
-            f"| Elegance ({mode}) | {status} (score={el.get('elegance_score')}, "
-            f"files={el.get('files_checked')}, p1={el.get('p1_count')}, p2={el.get('p2_count')}) |"
-        )
-        if "delta_str" in el:
-            base_score = el.get("baseline_score")
-            base_label = str(base_score) if base_score is not None else "n/a"
-            src = el.get("baseline_source", "")
-            lines.extend(
-                [
-                    "",
-                    "| Metric | Current | Baseline | Delta |",
-                    "| --- | --- | --- | --- |",
-                    f"| Elegance score | {el.get('elegance_score')} | {base_label} | `{el['delta_str']}` |",
-                ]
-            )
-            if src:
-                lines.append(f"\n_Baseline source: `{src}`_")
-    if "run_tests" in data and isinstance(data["run_tests"], dict):
-        rt = data["run_tests"]
-        rt_total = rt.get("total", 0)
-        rt_status = "SKIP" if rt_total == 0 else ("PASS" if rt.get("ok") else "FAIL")
-        lines.append(
-            f"| Changed unit tests | {rt_status} (total={rt_total}, "
-            f"passed={rt.get('passed', 0)}, failed={rt.get('failed', 0)}, "
-            f"timed_out={rt.get('timed_out', 0)}) |"
-        )
-    if "comparison" in data and isinstance(data["comparison"], dict):
-        comp = data["comparison"]
-        if comp.get("error"):
-            lines.append(f"| Receipt comparison | ERROR ({comp['error']}) |")
-        elif comp.get("regressed"):
-            lines.append(f"| Receipt comparison | REGRESSED ({len(comp.get('regressions') or [])}) |")
-        else:
-            lines.append("| Receipt comparison | OK |")
-    return "\n".join(lines) + "\n"
-
-
 def write_github_step_summary(summary_arg: str, markdown: str) -> bool:
     """Append Markdown summary to summary_arg or $GITHUB_STEP_SUMMARY, failing soft."""
     target = summary_arg or os.environ.get("GITHUB_STEP_SUMMARY", "")
@@ -2128,137 +1838,6 @@ def run_self_test() -> int:
 
     print("ci_local self-test: OK")
     return 0
-
-
-def build_json_summary(data: dict[str, Any]) -> dict[str, Any]:
-    """Build a compact, deterministic single-line JSON summary dict."""
-    passed = bool(data.get("passed", data.get("status") in ("pass", "dry_run")))
-    stages: list[dict[str, Any]] = []
-    for s in data.get("steps") or []:
-        if not isinstance(s, dict):
-            continue
-        exit_code = s["exit_code"] if "exit_code" in s else s.get("returncode")
-        step_passed = (
-            (exit_code == 0)
-            if exit_code is not None
-            else bool(s.get("passed", False))
-        )
-        stages.append(
-            {
-                "name": str(s.get("name", "")),
-                "passed": step_passed,
-                "exit_code": exit_code,
-                "duration_seconds": round(float(s.get("duration_seconds", 0.0) or 0.0), 3),
-            }
-        )
-    return {
-        "schema_version": data.get("schema_version", RECEIPT_SCHEMA_VERSION),
-        "passed": passed,
-        "status": "pass" if passed else "fail",
-        "total_duration_seconds": round(float(data.get("total_duration_seconds", 0.0) or 0.0), 3),
-        "stages": stages,
-    }
-
-
-def format_compact_summary(receipt: dict[str, Any]) -> str:
-    """Format a compact summary with aggregate stats, omitting command lines and passing step details."""
-    if receipt.get("dry_run"):
-        status = "DRY-RUN"
-    elif receipt.get("passed", receipt.get("status") == "pass"):
-        status = "PASS"
-    else:
-        status = "FAIL"
-
-    base_ref = receipt.get("base_ref", "unknown")
-    changed_files = receipt.get("changed_files")
-    changed_count = len(changed_files) if isinstance(changed_files, list) else int(receipt.get("changed_count", 0) or 0)
-    targets = receipt.get("pytest_targets")
-    if targets is None:
-        targets = receipt.get("selected_tests") or []
-    targets_count = len(targets) if isinstance(targets, list) else 0
-    total_dur = float(receipt.get("total_duration_seconds", 0.0) or 0.0)
-
-    lines = [
-        f"Fast Gate Local Summary ({status})",
-        f"Base: {base_ref} | Changed: {changed_count} | Targets: {targets_count} | Duration: {total_dur:.3f}s",
-    ]
-
-    steps = [s for s in (receipt.get("steps") or []) if isinstance(s, dict)]
-    dry_run_count = 0
-    passed_count = 0
-    failed_steps: list[dict[str, Any]] = []
-    for step in steps:
-        if step.get("dry_run"):
-            dry_run_count += 1
-        elif step.get("exit_code", 0 if step.get("passed") else 1) == 0:
-            passed_count += 1
-        else:
-            failed_steps.append(step)
-
-    failed_count = len(failed_steps)
-    if dry_run_count:
-        lines.append(
-            f"Steps: {len(steps)} (DRY-RUN={dry_run_count}, PASS={passed_count}, FAIL={failed_count})"
-        )
-    else:
-        lines.append(f"Steps: {len(steps)} (PASS={passed_count}, FAIL={failed_count})")
-
-    if failed_steps:
-        lines.append("Failed steps:")
-        for step in failed_steps:
-            name = step.get("name", "unknown")
-            exit_code = step.get("exit_code", 1)
-            dur = float(step.get("duration_seconds", 0.0) or 0.0)
-            lines.append(f"  - {name}: exit={exit_code} ({dur:.3f}s)")
-
-    return "\n".join(lines)
-
-
-def format_table_summary(data: dict[str, Any]) -> str:
-    """Render a compact aligned-column table summary for per-stage results."""
-    rows: list[tuple[str, str, str, str]] = []
-    for s in data.get("steps") or []:
-        if not isinstance(s, dict):
-            continue
-        stage = str(s.get("name", ""))
-        status = (
-            "DRY-RUN"
-            if s.get("dry_run")
-            else ("PASS" if s.get("exit_code", 0 if s.get("passed") else 1) == 0 else "FAIL")
-        )
-        duration = f"{float(s.get('duration_seconds', 0.0) or 0.0):.3f}s"
-        if "exit_code" in s and s["exit_code"] is not None:
-            detail = f"exit={s['exit_code']}"
-        elif "returncode" in s and s["returncode"] is not None:
-            detail = f"rc={s['returncode']}"
-        else:
-            detail = "-"
-        rows.append((stage, status, duration, detail))
-
-    headers = ("STAGE", "STATUS", "DURATION", "DETAIL")
-    overall = (
-        "DRY-RUN"
-        if data.get("dry_run")
-        else ("PASS" if bool(data.get("passed", data.get("status") == "pass")) else "FAIL")
-    )
-    total_dur = float(data.get("total_duration_seconds", 0.0) or 0.0)
-
-    if not rows:
-        return f"(no stages)\nTotal: {overall} | {total_dur:.3f}s"
-
-    widths = [
-        max(len(headers[i]), *(len(r[i]) for r in rows))
-        for i in range(4)
-    ]
-    fmt = f"{{:<{widths[0]}}}  {{:<{widths[1]}}}  {{:>{widths[2]}}}  {{:<{widths[3]}}}"
-    lines = [
-        fmt.format(*headers),
-        "  ".join("-" * w for w in widths),
-    ]
-    for r in rows:
-        lines.append(fmt.format(*r))
-    lines.append(f"Total: {overall} | {total_dur:.3f}s")
-    return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:

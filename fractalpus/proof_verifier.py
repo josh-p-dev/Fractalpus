@@ -8,22 +8,21 @@ from __future__ import annotations
 
 import argparse
 import ast
-import hashlib
 import hmac
 import json
 import math
 import sys
 import time
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from fractalpus.invention_synthesizer import (
+    MAX_EVAL_STEPS,
     ASTNode,
     InventionCapsule,
-    MAX_EVAL_STEPS,
     ast_from_dict,
     ast_to_dict,
     eval_ast,
@@ -35,17 +34,22 @@ from fractalpus.rsi.policy_mutator import (
     extract_evolve_block,
     validate_policy_ast,
 )
+from fractalpus.strangler_cells.verifier_and_ci_helpers import (
+    _FORBIDDEN_AST_NAMES,  # noqa: F401
+    _canonical_sha256,
+    _compute_pc2_certificate_sha256,
+    _compute_primitive_proof_sha256,
+    _compute_primitive_sha256,
+    _compute_proof_sha256,
+    _count_ast_steps,
+    _golden_values_match,
+    _normalize_pc2_obligation,
+    _sample_point,
+    _utc_now_iso,
+    scan_ast_safety_forbidden,
+)
 
 PROOF_SCHEMA_VERSION = "1.0.0"
-
-
-def _canonical_sha256(payload: Mapping[str, Any]) -> str:
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 # ---------------------------------------------------------------------------
@@ -205,28 +209,6 @@ class AbstractEvalReport:
             "obligations": [o.to_dict() for o in self.obligations],
             "witnesses": [w.to_dict() for w in self.witnesses],
         }
-
-
-def _count_ast_steps(node: ASTNode) -> int:
-    if node.op in ("CONST", "VAR"):
-        return 1
-    if node.op == "IF":
-        return 1 + _count_ast_steps(node.args[0]) + max(
-            _count_ast_steps(node.args[1]), _count_ast_steps(node.args[2])
-        )
-    return 1 + sum(_count_ast_steps(arg) for arg in node.args)
-
-
-def _sample_point(interval: Interval) -> float:
-    if interval.is_bottom():
-        return 0.0
-    if interval.contains(0.0):
-        return 0.0
-    if math.isfinite(interval.lo):
-        return interval.lo
-    if math.isfinite(interval.hi):
-        return interval.hi
-    return 0.0
 
 
 def _abstract_eval_ast(
@@ -613,29 +595,6 @@ class ProofCertificate:
         )
 
 
-def _compute_proof_sha256(
-    *,
-    subject_kind: str,
-    subject_id: str,
-    subject_sha256: str,
-    spec_sha256: str,
-    obligations: Sequence[ProofObligationResult],
-    regime_precondition: Mapping[str, Any] | None,
-    schema_version: str,
-) -> str:
-    return _canonical_sha256(
-        {
-            "subject_kind": subject_kind,
-            "subject_id": subject_id,
-            "subject_sha256": subject_sha256,
-            "spec_sha256": spec_sha256,
-            "obligations": [o.to_dict() for o in obligations],
-            "regime_precondition": dict(regime_precondition) if regime_precondition is not None else None,
-            "schema_version": schema_version,
-        }
-    )
-
-
 def certify_capsule(
     capsule: InventionCapsule,
     input_domains: Mapping[str, Interval],
@@ -792,26 +751,6 @@ def verify_certificate(
 # 2b. Contract A1: CompressedPrimitive Proof-Carrying Certificates
 # ---------------------------------------------------------------------------
 
-_FORBIDDEN_AST_NAMES: frozenset[str] = frozenset(
-    {
-        "subprocess",
-        "socket",
-        "open",
-        "eval",
-        "exec",
-        "__import__",
-        "getattr",
-        "setattr",
-        "delattr",
-        "compile",
-        "globals",
-        "locals",
-        "vars",
-        "dir",
-    }
-)
-
-
 @dataclass(frozen=True)
 class PrimitiveProofCertificate:
     """Hash-pinned Proof-Carrying Certificate for a CompressedPrimitive."""
@@ -866,106 +805,6 @@ class PrimitiveProofCertificate:
             schema_version=str(data.get("schema_version", PROOF_SCHEMA_VERSION)),
             created_utc=str(data.get("created_utc", "")),
         )
-
-
-def scan_ast_safety_forbidden(
-    source_or_ast: str | ASTNode,
-) -> tuple[bool, tuple[str, ...]]:
-    """Fail-closed AST scan forbidding dangerous builtins, attributes, and imports."""
-    found: list[str] = []
-
-    if isinstance(source_or_ast, str):
-        try:
-            tree = ast.parse(source_or_ast)
-        except Exception:
-            return (False, ("syntax_error",))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                found.append("import")
-            elif isinstance(node, ast.ImportFrom):
-                found.append("import_from")
-            elif isinstance(node, ast.Name):
-                if node.id in _FORBIDDEN_AST_NAMES:
-                    found.append(node.id)
-            elif isinstance(node, ast.Attribute):
-                if isinstance(node.value, ast.Name):
-                    dotted = f"{node.value.id}.{node.attr}"
-                    if dotted == "os.system":
-                        found.append(dotted)
-        deduped = tuple(dict.fromkeys(found))
-        return (len(deduped) == 0, deduped)
-
-    if isinstance(source_or_ast, ASTNode):
-        try:
-            ast_to_dict(source_or_ast)
-        except Exception:
-            return (False, ("invalid_ast_node",))
-
-        def _walk_ast_node(n: ASTNode) -> None:
-            if n.op == "VAR" and n.args:
-                name = str(n.args[0])
-                if name in _FORBIDDEN_AST_NAMES:
-                    found.append(name)
-            for arg in n.args:
-                if isinstance(arg, ASTNode):
-                    _walk_ast_node(arg)
-
-        _walk_ast_node(source_or_ast)
-        deduped = tuple(dict.fromkeys(found))
-        return (len(deduped) == 0, deduped)
-
-    return (False, (f"unsupported_type:{type(source_or_ast).__name__}",))
-
-
-def _compute_primitive_sha256(
-    *,
-    primitive_id: str,
-    arity: int,
-    body_dict: Mapping[str, Any],
-) -> str:
-    return _canonical_sha256(
-        {
-            "primitive_id": primitive_id,
-            "arity": arity,
-            "body": body_dict,
-        }
-    )
-
-
-def _compute_primitive_proof_sha256(
-    *,
-    primitive_id: str,
-    primitive_sha256: str,
-    ast_safety_ok: bool,
-    forbidden_constructs: Sequence[str],
-    obligations: Sequence[ProofObligationResult],
-    golden_vectors: Sequence[Mapping[str, Any]],
-    spec_sha256: str,
-    schema_version: str,
-) -> str:
-    return _canonical_sha256(
-        {
-            "primitive_id": primitive_id,
-            "primitive_sha256": primitive_sha256,
-            "ast_safety_ok": ast_safety_ok,
-            "forbidden_constructs": list(forbidden_constructs),
-            "obligations": [o.to_dict() for o in obligations],
-            "golden_vectors": [
-                {"inputs": list(gv["inputs"]), "expected": gv["expected"]}
-                for gv in golden_vectors
-            ],
-            "spec_sha256": spec_sha256,
-            "schema_version": schema_version,
-        }
-    )
-
-
-def _golden_values_match(observed: Any, expected: Any) -> bool:
-    if isinstance(observed, (int, float)) and isinstance(expected, (int, float)):
-        if isinstance(observed, bool) or isinstance(expected, bool):
-            return observed == expected
-        return math.isclose(float(observed), float(expected), rel_tol=1e-9, abs_tol=1e-9)
-    return observed == expected
 
 
 def certify_compressed_primitive(
@@ -1522,28 +1361,6 @@ def _resolve_immutable_rails_sha256(repo_root: str | Path | None = None) -> str:
             except Exception:
                 pass
     return compute_immutable_rails_digest()
-
-
-def _compute_pc2_certificate_sha256(payload: Mapping[str, Any]) -> str:
-    """Compute canonical SHA-256 over all certificate fields except certificate_sha256."""
-    canonical = {k: v for k, v in payload.items() if k != "certificate_sha256"}
-    return _canonical_sha256(canonical)
-
-
-def _normalize_pc2_obligation(item: ProofObligationResult | Mapping[str, Any]) -> dict[str, Any]:
-    if isinstance(item, ProofObligationResult):
-        return {
-            "obligation": str(item.obligation),
-            "proved": bool(item.proved),
-            "detail": str(item.detail),
-            "witness": item.witness.to_dict() if item.witness is not None else None,
-        }
-    return {
-        "obligation": str(item.get("obligation", "")),
-        "proved": bool(item.get("proved", False)),
-        "detail": str(item.get("detail", "")),
-        "witness": item.get("witness"),
-    }
 
 
 @dataclass(frozen=True)

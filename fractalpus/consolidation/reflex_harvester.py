@@ -15,7 +15,6 @@ interfaces) providing:
 from __future__ import annotations
 
 import ast
-import hashlib
 import json
 import os
 import pprint
@@ -25,11 +24,12 @@ import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any
 
 try:
     import msvcrt as _msvcrt
@@ -48,21 +48,89 @@ from fractalpus.smartscripts.compiler import (
     validate_step_safety,
 )
 from fractalpus.smartscripts.runtime import update_capability_index
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    as_str_list as _as_str_list,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    build_command_regex as _build_command_regex,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    collapse_ws as _collapse_ws,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    extract_command_from_text as _extract_command_from_text,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    extract_exit_code_from_text as _extract_exit_code_from_text,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    extract_file_line as _extract_file_line,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    extract_scar_id as _extract_scar_id,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    extract_scar_tokens as _extract_scar_tokens,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    fast_parse_ts_seconds as _fast_parse_ts_seconds,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    format_utc as _format_utc,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    glob_prefix_key as _glob_prefix_key,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    is_exact_int as _is_exact_int,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    is_scar_expired as _is_scar_expired,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    normalize_lf as _normalize_lf,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    normalize_severity as _normalize_severity,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    normalize_sha256 as _normalize_sha256,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    normalize_source as _normalize_source,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    parse_iso_utc as _parse_iso_utc,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    scar_fingerprint as _scar_fingerprint,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    sha256_file_hex as _sha256_file_hex,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    sha256_text as _sha256_text,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import slugify as _slugify
+from fractalpus.strangler_cells.replay_and_harvester_helpers import (
+    truncate as _truncate,
+)
+from fractalpus.strangler_cells.replay_and_harvester_helpers import utc_now as _utc_now
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
-    "SCHEMA_VERSION",
     "DEFAULT_SCAR_TTL_DAYS",
     "DEFAULT_SCAR_TTL_WAVES",
-    "PROVENANCE_LIVE",
     "PROVENANCE_DRY_RUN_PREVIEW",
+    "PROVENANCE_LIVE",
     "PROVENANCE_SHADOW_DRY_RUN",
-    "HarvestedScar",
-    "GraveyardHarvestReport",
+    "SCHEMA_VERSION",
     "CompiledSmartScriptCandidate",
+    "GraveyardHarvestReport",
+    "HarvestedScar",
     "TraceCompilerReport",
-    "harvest_graveyard_antibodies",
     "compile_traces_to_smartscripts",
+    "harvest_graveyard_antibodies",
     "run_reflex_harvest",
 ]
 
@@ -613,65 +681,7 @@ class TraceCompilerReport:
 # ---------------------------------------------------------------------------
 
 
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
-
-def _format_utc(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_iso_utc(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    raw = value.strip()
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
-
-def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _sha256_file_hex(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _collapse_ws(text: Any) -> str:
-    return " ".join(str(text or "").split())
-
-
-def _truncate(text: Any, limit: int) -> str:
-    cleaned = _collapse_ws(text)
-    if limit <= 0:
-        return ""
-    if len(cleaned) <= limit:
-        return cleaned
-    if limit <= 3:
-        return cleaned[:limit]
-    return cleaned[: limit - 3].rstrip() + "..."
-
-
-def _slugify(text: str, max_len: int = 28) -> str:
-    slug = _SLUG_RE.sub("-", text.strip().lower()).strip("-")
-    if not slug:
-        return "workflow"
-    return slug[:max_len].strip("-") or "workflow"
-
-
-def _normalize_lf(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _atomic_write_text_lf(path: Path, text: str) -> None:
@@ -792,68 +802,7 @@ def _cross_process_lock(lock_path: Path, timeout_s: float = 5.0) -> Iterator[Non
                 pass
 
 
-def _is_exact_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
 
-
-def _as_str_list(value: Any) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return [value.strip()] if value.strip() else []
-    if isinstance(value, (list, tuple, set)):
-        out: list[str] = []
-        for item in value:
-            if isinstance(item, dict):
-                name = str(item.get("name") or "").strip()
-                if name:
-                    out.append(name)
-            else:
-                text = str(item or "").strip()
-                if text:
-                    out.append(text)
-        return out
-    return []
-
-
-# ---------------------------------------------------------------------------
-# Part 1: Graveyard Antibody Harvester (NC-RSI-1 Fail-Closed)
-# ---------------------------------------------------------------------------
-
-
-def _normalize_sha256(value: str) -> str | None:
-    raw = value.strip()
-    if not raw or not _SHA256_HEX_RE.match(raw):
-        return None
-    hex_part = raw.split(":", 1)[1] if raw.lower().startswith("sha256:") else raw
-    return f"sha256:{hex_part.lower()}"
-
-
-def _normalize_command_pattern(command: str) -> str:
-    cleaned = _collapse_ws(command).lower()
-    if not cleaned:
-        return ""
-    cleaned = re.sub(r"\b\d{4,}\b", "<NUM>", cleaned)
-    cleaned = re.sub(r"0x[0-9a-f]+", "<HEX>", cleaned)
-    cleaned = re.sub(r"\b[0-9a-f]{12,}\b", "<HASH>", cleaned)
-    return cleaned[:160]
-
-
-def _scar_fingerprint(
-    source: str,
-    symptom: str,
-    tool: str,
-    command_pattern: str,
-    globs: Sequence[str],
-) -> str:
-    payload = {
-        "command_pattern": _normalize_command_pattern(command_pattern),
-        "globs": sorted({g.replace("\\", "/").strip().lower() for g in globs if g and g.strip()}),
-        "source": str(source or "manual").strip().lower(),
-        "symptom": _collapse_ws(symptom).lower()[:240],
-        "tool": str(tool or "").strip().lower(),
-    }
-    return _sha256_text(json.dumps(payload, sort_keys=True, separators=(",", ":")))
 
 
 def _resolve_existing_file(
@@ -881,99 +830,7 @@ def _resolve_existing_file(
     return None
 
 
-def _extract_file_line(text: str) -> str:
-    match = _FILE_LINE_RE.search(text or "")
-    if not match:
-        return ""
-    return match.group(1).replace("\\", "/")
 
-
-def _extract_exit_code_from_text(text: str) -> int | None:
-    match = _EXIT_CODE_TEXT_RE.search(text or "")
-    if not match:
-        return None
-    try:
-        return int(match.group(1))
-    except ValueError:
-        return None
-
-
-def _extract_command_from_text(text: str) -> str:
-    match = _CMD_TEXT_RE.search(text or "")
-    if match:
-        return _collapse_ws(match.group(1))[:200]
-    return ""
-
-
-def _build_command_regex(command: str) -> str:
-    tokens = [tok for tok in _collapse_ws(command).split()[:3] if tok]
-    if not tokens:
-        return ""
-    escaped = [re.escape(tok) for tok in tokens]
-    return r"\b" + r"\s+".join(escaped)
-
-
-def _glob_prefix_key(glob_pat: str) -> str:
-    norm = str(glob_pat or "").replace("\\", "/").strip().lower()
-    if not norm:
-        return ""
-    for ch in ("*", "?", "["):
-        idx = norm.find(ch)
-        if idx >= 0:
-            prefix = norm[:idx].rstrip("/")
-            return prefix + "/" if prefix else "*"
-    return norm
-
-
-def _extract_scar_tokens(scar: Mapping[str, Any]) -> list[str]:
-    tm = scar.get("trigger_matcher") if isinstance(scar.get("trigger_matcher"), Mapping) else {}
-    parts: list[str] = []
-    for sym in tm.get("symbols") or ():
-        if isinstance(sym, str) and sym.strip():
-            parts.append(sym.strip().lower())
-    for tag in scar.get("tags") or ():
-        if isinstance(tag, str) and tag.strip():
-            parts.append(tag.strip().lower())
-    for field_name in ("symptom", "symptom_pattern", "title", "summary"):
-        text = str(scar.get(field_name) or "").lower()
-        for tok in _TOKEN_SPLIT_RE.split(text):
-            if len(tok) >= 3 and tok not in _NON_STOPWORDS and not tok.isdigit():
-                parts.append(tok)
-    dedup: list[str] = []
-    seen: set[str] = set()
-    for p in parts:
-        if p not in seen:
-            seen.add(p)
-            dedup.append(p)
-    return dedup[:24]
-
-
-def _normalize_source(raw: Any, default: str = "tool_failure") -> str:
-    val = str(raw or "").strip().lower()
-    if val in _VALID_SOURCES:
-        return val
-    if "deopt" in val or "bailout" in val:
-        return "deopt_bailout"
-    if "ci" in val:
-        return "ci_failure"
-    if "astra" in val:
-        return "astra_catch"
-    if "manual" in val:
-        return "manual"
-    return default
-
-
-def _normalize_severity(raw: Any, labels: Sequence[str] = ()) -> str:
-    val = str(raw or "").strip().upper()
-    if val in _VALID_SEVERITIES:
-        return val
-    for lbl in labels:
-        low = lbl.lower()
-        if "p0" in low or "critical" in low or "blocker" in low:
-            return "P0"
-        if "p2" in low or "minor" in low or "low" in low:
-            return "P2"
-    return "P1"
 
 
 def _load_jsonl_records(path: Path) -> list[dict[str, Any]]:
@@ -995,32 +852,7 @@ def _load_jsonl_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
-def _extract_scar_id(rec: Mapping[str, Any]) -> str:
-    return str(rec.get("scar_id") or rec.get("id") or "").strip()
 
-
-def _is_scar_expired(scar: Mapping[str, Any], now_dt: datetime) -> tuple[bool, str]:
-    if scar.get("active") is False:
-        return True, "active_false"
-    if scar.get("quarantined") is True:
-        return True, "quarantined"
-    for field_name in ("state", "status", "antibody_state"):
-        val = str(scar.get(field_name) or "").strip().lower()
-        if val in _INACTIVE_SCAR_STATES:
-            return True, f"{field_name}:{val}"
-    if isinstance(scar.get("superseded_by"), str) and scar["superseded_by"].strip():
-        return True, "superseded"
-    if isinstance(scar.get("invalid_at"), str) and scar["invalid_at"].strip():
-        return True, "invalid_at"
-    raw_waves = scar.get("ttl_waves")
-    if raw_waves is not None and _is_exact_int(raw_waves) and raw_waves <= 0:
-        return True, "ttl_waves_exhausted"
-    raw_exp = scar.get("expires_utc") or scar.get("valid_to")
-    if isinstance(raw_exp, str) and raw_exp.strip():
-        exp_dt = _parse_iso_utc(raw_exp)
-        if exp_dt is not None and exp_dt <= now_dt:
-            return True, "ttl_expired"
-    return False, ""
 
 
 def _materialize_existing_graveyard(
@@ -1163,6 +995,7 @@ def _fetch_gh_closed_bugs_with_diagnostics(
         proc = subprocess.run(
             cmd,
             cwd=str(repo_root) if repo_root is not None else None,
+            check=False,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1683,7 +1516,7 @@ def harvest_graveyard_antibodies(
     index_path = ops_path / "graveyard_scars_index.json"
     now_dt = _utc_now()
 
-    existing_active, existing_expired, newly_expired = _materialize_existing_graveyard(
+    existing_active, existing_expired, _newly_expired = _materialize_existing_graveyard(
         graveyard_path, now_dt
     )
     seen_fps: set[str] = {_ensure_scar_fingerprint(s) for s in existing_active}
@@ -1780,7 +1613,6 @@ def harvest_graveyard_antibodies(
             _atomic_write_json(index_path, index_payload)
             final_active = merged_active
             existing_expired = locked_expired
-            newly_expired = locked_newly_expired
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     return GraveyardHarvestReport(
@@ -1809,28 +1641,7 @@ def harvest_graveyard_antibodies(
 # ---------------------------------------------------------------------------
 
 
-def _fast_parse_ts_seconds(ts: str, day_cache: dict[str, int]) -> int:
-    """Fast ISO-8601 UTC timestamp parser avoiding datetime.fromisoformat in hot loops."""
-    if not ts or len(ts) < 19:
-        return -1
-    day_key = ts[:10]
-    day_base = day_cache.get(day_key)
-    if day_base is None:
-        try:
-            year = int(day_key[0:4])
-            month = int(day_key[5:7])
-            day = int(day_key[8:10])
-            day_base = date(year, month, day).toordinal() * 86400
-        except ValueError:
-            return -1
-        day_cache[day_key] = day_base
-    try:
-        hour = int(ts[11:13])
-        minute = int(ts[14:16])
-        second = int(ts[17:19])
-    except ValueError:
-        return -1
-    return day_base + hour * 3600 + minute * 60 + second
+
 
 
 def _check_step_safety_text(token: str) -> str:
@@ -2153,6 +1964,7 @@ def _verify_candidate_shadow_parity(
             try:
                 proc = subprocess.run(
                     cmd,
+                    check=False,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
@@ -2470,7 +2282,7 @@ def compile_traces_to_smartscripts(
         session_safe_motifs: set[tuple[str, ...]] = set()
         upper = min(_MAX_MOTIF_LEN, n)
         for length in range(_MIN_MOTIF_LEN, upper + 1):
-            for start in range(0, n - length + 1):
+            for start in range(n - length + 1):
                 motif = tuple(session[start : start + length])
                 # Skip trivial single-step repeats like [x, x].
                 if len(set(motif)) < 2:

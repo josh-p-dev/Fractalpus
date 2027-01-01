@@ -499,11 +499,13 @@ def emit_deopt_bailout(
     manifest: SmartScriptManifest | None = None,
     repo_root: Path | str | None = None,
     executed_steps: Sequence[Any] = (),
+    post_commit_reconciled: bool = False,
 ) -> dict[str, Any]:
     """Build the frozen Cross-Organ DEOPT_BAILOUT / POST_COMMIT_DEOPT payload."""
     step_idx = int(failed_step_index) if failed_step_index is not None else 0
     deopt_code = evaluate_deopt_disposition(step_idx, commit_point_index)
     non_replay = deopt_code == "POST_COMMIT_DEOPT"
+    reconciled = bool(post_commit_reconciled and non_replay)
 
     abort_tracking_error: str | None = None
     try:
@@ -545,10 +547,14 @@ def emit_deopt_bailout(
         "stderr_excerpt": stderr_excerpt[:512],
         "health_transition": health_transition,
         "consecutive_failures": consecutive_failures,
-        "system2_fallback": True,
-        "fallback_triggered": True,
+        "system2_fallback": not reconciled,
+        "fallback_triggered": not reconciled,
         "non_replay": non_replay,
+        "commit_point_index": commit_point_index,
+        "post_commit_reconciled": reconciled,
     }
+    if reconciled:
+        payload["reconcile_status"] = "reconciled_after_commit"
     if abort_tracking_error is not None:
         payload["abort_tracking_error"] = abort_tracking_error
     if non_replay:

@@ -217,6 +217,16 @@ def evaluate_focus_guard(
     return result
 
 
+def run_zero_focus_steal_proof(**kwargs: Any) -> Any:
+    """Run the zero-focus-steal fault-injection proof harness against ``evaluate_focus_guard``."""
+    from fractalpus.ghost_hands.zero_focus_steal_proof import (
+        run_zero_focus_steal_proof as _run_proof,
+    )
+
+    kwargs.setdefault("evaluator", evaluate_focus_guard)
+    return _run_proof(**kwargs)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint: reads JSON from stdin (or ``--health`` / ``--version``)."""
     args = list(sys.argv[1:] if argv is None else argv)

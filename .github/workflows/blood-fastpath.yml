@@ -25,11 +25,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Classify changed files
         id: classify
         shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
@@ -38,8 +42,36 @@ jobs:
             exit 0
           fi
 
-          BASE_SHA="${{ github.event.pull_request.base.sha }}"
-          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          if [ -z "${BASE_SHA:-}" ] || [ -z "${HEAD_SHA:-}" ]; then
+            echo "Missing BASE_SHA or HEAD_SHA; classifying as non-blood-only." >&2
+            echo "blood_only=false" >> "${GITHUB_OUTPUT}"
+            echo "changed_count=0" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=20 origin "${BASE_SHA}" || {
+              if [ -n "${BASE_REF:-}" ]; then
+                git fetch --no-tags --depth=20 origin "${BASE_REF}"
+              fi
+            }
+          fi
+          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=20 origin "${HEAD_SHA}"
+          fi
+
+          if ! git merge-base "${BASE_SHA}" "${HEAD_SHA}" >/dev/null 2>&1; then
+            for _ in 1 2 3; do
+              git fetch --no-tags --deepen=50 origin "${BASE_SHA}" "${HEAD_SHA}" 2>/dev/null || true
+              if git merge-base "${BASE_SHA}" "${HEAD_SHA}" >/dev/null 2>&1; then
+                break
+              fi
+            done
+          fi
+          if ! git merge-base "${BASE_SHA}" "${HEAD_SHA}" >/dev/null 2>&1; then
+            git fetch --no-tags --unshallow origin 2>/dev/null || git fetch --no-tags origin "${BASE_SHA}" "${HEAD_SHA}"
+          fi
+
           CHANGED_FILES="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")"
           TOTAL=0
           NON_BLOOD=0

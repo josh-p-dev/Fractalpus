@@ -48,11 +48,22 @@ windows = { version = "0.58", features = [
   "Win32_Security",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10", optional = true }
+core-graphics = { version = "0.24", optional = true }
+accessibility-sys = { version = "0.1", optional = true }
+screencapturekit = { version = "0.2", optional = true }
+
 [features]
 default = ["windows_live"]
 win_fixture = []
 windows_live = ["win_fixture"]
-macos_live = []
+macos_live = [
+  "dep:core-foundation",
+  "dep:core-graphics",
+  "dep:accessibility-sys",
+  "dep:screencapturekit",
+]
 linux_live = []
 
 [[bin]]

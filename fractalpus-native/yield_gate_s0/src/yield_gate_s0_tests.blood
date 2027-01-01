@@ -171,13 +171,16 @@ pub fn test_wm3_yield_walls_and_lease_rules() -> u8 {
 pub fn test_wm3_yield_determinism_and_fail_closed() -> u8 {
     let inp = make_clear_yield_input()
     inp.human_input_age_ms = 100i64
-    let v1 = evaluate_yield_gate(inp.clone())
+    let v1 = evaluate_yield_gate(inp)
     let v2 = evaluate_yield_gate(inp)
     if (v1.verdict != v2.verdict || v1.allow != v2.allow || v1.reason_codes[0] != v2.reason_codes[0]) { return 1u8 }
 
     let fail_json = fail_safe_yield_json("MALFORMED_INPUT")
     let decoded = std.json.decode<YieldGateVerdict>(fail_json) catch {
-        _ => return 2u8
+        err => {
+            assert(false)
+            return 2u8
+        }
     }
     if (decoded.ok || decoded.allow || decoded.verdict != "yield") { return 3u8 }
     0u8

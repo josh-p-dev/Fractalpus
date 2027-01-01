@@ -188,7 +188,7 @@ pub fn test_wm3_tile_determinism() -> u8 {
         cache_hash: "abc", frame_hash: "abc", ttl_ms: 1000i64, age_ms: 250i64,
         force_invalidate: false,
     }
-    let v1 = evaluate_tile_coherence(inp.clone())
+    let v1 = evaluate_tile_coherence(inp)
     let v2 = evaluate_tile_coherence(inp)
     if (v1.coherent != v2.coherent || v1.action != v2.action || v1.reason_codes[0] != v2.reason_codes[0]) { return 1u8 }
     0u8

@@ -527,9 +527,8 @@ test "edge cases empty globs nested globstar vs star and mixed reentrant" {
     }
 }
 
-pub fn test_wm3_lease_acquisition_and_conflict() -> u8 {
-    provide { std.sys.Host } {
-        let active: Vec<LeaseInput> = [
+pub fn test_wm3_lease_acquisition_and_conflict() -> u8 needs { std.sys.Random } {
+    let active: Vec<LeaseInput> = [
             LeaseInput {
                 holder_cid: "agent-a"
                 globs: ["src/core/mod.blood", "src/dir/"]
@@ -575,12 +574,10 @@ pub fn test_wm3_lease_acquisition_and_conflict() -> u8 {
         if (resp.conflicts[0].conflict_kind != "exact") { return 4u8 }
         if (resp.conflicts[1].conflict_kind != "prefix") { return 5u8 }
         0u8
-    }
 }
 
 pub fn test_wm3_lease_release_and_double_release() -> u8 {
-    provide { std.sys.Host } {
-        let active: Vec<LeaseInput> = [
+    let active: Vec<LeaseInput> = [
             LeaseInput {
                 holder_cid: "holder-1"
                 globs: ["src/a.blood"]
@@ -617,12 +614,10 @@ pub fn test_wm3_lease_release_and_double_release() -> u8 {
         })
         if (!r2.ok || r2.released_count != 0u64 || r2.active_lease_count != 1u64) { return 2u8 }
         0u8
-    }
 }
 
-pub fn test_wm3_lease_malformed_and_empty_inputs() -> u8 {
-    provide { std.sys.Host } {
-        let r_empty = arbitrate_leases(ArbitrateRequest {
+pub fn test_wm3_lease_malformed_and_empty_inputs() -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let r_empty = arbitrate_leases(ArbitrateRequest {
             op: .Some("arbitrate")
             active_leases: .None
             requested_leases: .Some([])
@@ -633,12 +628,10 @@ pub fn test_wm3_lease_malformed_and_empty_inputs() -> u8 {
         let rc_missing = run_cli_args(["--input", "does_not_exist_wm3_lease_broker_s0.json"])
         if (rc_missing != 1u8) { return 2u8 }
         0u8
-    }
 }
 
-pub fn test_wm3_lease_determinism() -> u8 {
-    provide { std.sys.Host } {
-        let req = ArbitrateRequest {
+pub fn test_wm3_lease_determinism() -> u8 needs { std.sys.Random } {
+    let req = ArbitrateRequest {
             op: .Some("arbitrate")
             active_leases: .Some([
                 LeaseInput {
@@ -663,5 +656,4 @@ pub fn test_wm3_lease_determinism() -> u8 {
         if (r1.ok != r2.ok || r1.conflict_count != r2.conflict_count || r1.granted_count != r2.granted_count) { return 1u8 }
         if (r1.conflicts[0].witness_path != r2.conflicts[0].witness_path) { return 2u8 }
         0u8
-    }
 }

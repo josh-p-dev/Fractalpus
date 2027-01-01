@@ -656,6 +656,9 @@ def verify_pack(
     signer: str | None = None,
     require_signed: bool = False,
     check_shell_patterns: bool = True,
+    krl: Any | None = None,
+    trust_policy: Any | None = None,
+    krl_receipt_path: Path | str | None = None,
 ) -> VerificationResult:
     """Verify a Depot pack payload with fail-closed SHA-256, OSS-Shield, shell, and signature checks."""
     raw = _normalize_payload(payload)
@@ -840,6 +843,43 @@ def verify_pack(
                 ],
                 pack_id=pack_id,
             )
+        if krl is not None or trust_policy is not None or krl_receipt_path is not None or (
+            "krl" in parsed_payload or "key_epoch" in parsed_payload
+        ):
+            from fractalpus.depot.trust_chain_krl import check_trust_chain_and_krl
+
+            tc_result = check_trust_chain_and_krl(
+                parsed_payload,
+                signer=signer,
+                signature_alg=signature_alg,
+                krl=krl,
+                policy=trust_policy,
+                receipt_path=krl_receipt_path,
+            )
+            if not tc_result.ok:
+                return VerificationResult(
+                    ok=False,
+                    verdict="BLOCK",
+                    reason=tc_result.reason,
+                    sha256=actual_sha256,
+                    expected_sha256=norm_expected,
+                    findings=[
+                        *finding_dicts,
+                        *[
+                            {
+                                "category": "trust_chain_krl",
+                                "rule_id": "DEPOT-KRL-BLOCK",
+                                "severity": "BLOCK",
+                                "source": pack_id or "depot_pack",
+                                "line": None,
+                                "excerpt": "",
+                                "message": err,
+                            }
+                            for err in tc_result.errors
+                        ],
+                    ],
+                    pack_id=pack_id,
+                )
         return VerificationResult(
             ok=True,
             verdict=verdict.verdict,
@@ -849,6 +889,45 @@ def verify_pack(
             findings=finding_dicts,
             pack_id=pack_id,
         )
+
+    # 3c. Fail-closed Trust-Chain Policy & KRL gate (when configured or present).
+    if krl is not None or trust_policy is not None or krl_receipt_path is not None or (
+        isinstance(parsed_payload, Mapping) and ("krl" in parsed_payload or "key_epoch" in parsed_payload)
+    ):
+        from fractalpus.depot.trust_chain_krl import check_trust_chain_and_krl
+
+        tc_result = check_trust_chain_and_krl(
+            manifest if manifest is not None else parsed_payload,
+            signer=signer,
+            signature_alg=signature_alg,
+            krl=krl,
+            policy=trust_policy,
+            receipt_path=krl_receipt_path,
+        )
+        if not tc_result.ok:
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason=tc_result.reason,
+                sha256=actual_sha256,
+                expected_sha256=norm_expected,
+                findings=[
+                    *finding_dicts,
+                    *[
+                        {
+                            "category": "trust_chain_krl",
+                            "rule_id": "DEPOT-KRL-BLOCK",
+                            "severity": "BLOCK",
+                            "source": pack_id or "depot_pack",
+                            "line": None,
+                            "excerpt": "",
+                            "message": err,
+                        }
+                        for err in tc_result.errors
+                    ],
+                ],
+                pack_id=pack_id,
+            )
 
     # 4. Fail-closed manifest signature verification (when required or declared).
     sig_target: Mapping[str, Any] | None = manifest if manifest is not None else parsed_payload

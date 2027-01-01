@@ -90,7 +90,7 @@ def run_chaos_gauntlet(
         p_start = time.perf_counter()
         try:
             res = probe.fn()
-        except Exception as exc:  # fail closed on probe crashes
+        except Exception as exc:  # noqa: BLE001 - fail closed on probe crashes
             elapsed = (time.perf_counter() - p_start) * 1000.0
             res = ProbeResult(
                 probe_name=probe.name,

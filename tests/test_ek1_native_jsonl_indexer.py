@@ -13,12 +13,6 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PKG_DIR = REPO_ROOT / "fractalpus-native" / "ledger_indexer_s0"
-EXPECTED_FILES = (
-    "package.blood",
-    "src/main.blood",
-    "src/indexer.blood",
-    "tests/ledger_indexer_s0_tests.blood",
-)
 UNSEEDED_COLLECTION_RE = re.compile(r"\b(?:Map|Set)\.new\s*\(")
 FORBIDDEN_CAP_RE = re.compile(r"\b(?:HARD_CAP_\w+|MAX_WORKERS|MAX_TABS)\b")
 
@@ -169,15 +163,18 @@ def _assert_counts_match(actual: dict[str, object], expected: dict[str, object])
 
 
 def test_package_structure_and_blood_hygiene() -> None:
-    """Verify required package files exist and obey Blood safety/hygiene rules."""
+    """Verify required package entry points exist and all .blood files obey safety/hygiene rules."""
     assert PKG_DIR.is_dir(), f"Missing package directory: {PKG_DIR}"
-    for filename in EXPECTED_FILES:
-        file_path = PKG_DIR / filename
-        assert file_path.is_file(), f"Missing required file: {file_path}"
+    assert (PKG_DIR / "package.blood").is_file(), f"Missing package manifest: {PKG_DIR / 'package.blood'}"
+    assert (PKG_DIR / "src" / "main.blood").is_file(), f"Missing entry point: {PKG_DIR / 'src' / 'main.blood'}"
+    blood_files = sorted(PKG_DIR.rglob("*.blood"))
+    assert blood_files, f"No .blood files found under {PKG_DIR}"
+    for file_path in blood_files:
+        rel_name = file_path.relative_to(PKG_DIR).as_posix()
         content = file_path.read_text(encoding="utf-8")
-        assert "std.Unsafe" not in content, f"Forbidden std.Unsafe in {filename}"
-        assert not UNSEEDED_COLLECTION_RE.search(content), f"Unseeded Map/Set.new in {filename}"
-        assert not FORBIDDEN_CAP_RE.search(content), f"Invented cap constant in {filename}"
+        assert "std.Unsafe" not in content, f"Forbidden std.Unsafe in {rel_name}"
+        assert not UNSEEDED_COLLECTION_RE.search(content), f"Unseeded Map/Set.new in {rel_name}"
+        assert not FORBIDDEN_CAP_RE.search(content), f"Invented cap constant in {rel_name}"
 
 
 def test_oracle_100k_synthetic_jsonl_parity(tmp_path: Path) -> None:

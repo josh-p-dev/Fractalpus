@@ -30,13 +30,15 @@ from fractalpus.desktop_pool.native_lease_reap_bridge import reap_leases as _rea
 from fractalpus.desktop_pool.native_seat_sched_bridge import (
     score_and_admit_seat as _score_and_admit_seat_s0,
 )
+from fractalpus.desktop_pool.virtual_desktop_allocator import (
+    DESKTOP_1_FORBIDDEN_INDEX,
+    FIRST_ISOLATED_DESKTOP_INDEX,
+    VirtualDesktopAllocator,
+)
 from fractalpus.runtime.headroom_broker import (
     CrossProjectHeadroomBroker,
     HeadroomBrokerDecision,
 )
-
-DESKTOP_1_FORBIDDEN_INDEX = 1
-FIRST_ISOLATED_DESKTOP_INDEX = 2
 
 _FORBIDDEN_HDESK_TOKENS = frozenset(
     {
@@ -280,6 +282,7 @@ class SeatPoolScheduler:
         clock: Callable[[], float] = time.time,
         pid_alive_fn: Callable[[int], bool] | None = None,
         default_lease_ttl_seconds: float | None = None,
+        virtual_desktop_allocator: VirtualDesktopAllocator | None = None,
     ) -> None:
         self._headroom_broker = (
             headroom_broker
@@ -299,6 +302,7 @@ class SeatPoolScheduler:
         self._default_lease_ttl_seconds = (
             float(default_lease_ttl_seconds) if default_lease_ttl_seconds is not None else None
         )
+        self._virtual_desktop_allocator = virtual_desktop_allocator
         self._lock = threading.RLock()
         self._seats: dict[str, SeatLease] = {}
         self._active_broker_leases: list[dict[str, Any]] = []
@@ -457,6 +461,8 @@ class SeatPoolScheduler:
                     ]
                 if lease.headroom_lease_id is not None:
                     self._headroom_broker.release_lease(lease.headroom_lease_id)
+                if self._virtual_desktop_allocator is not None:
+                    self._virtual_desktop_allocator.release_by_seat(lease.seat_id)
                 self._seats.pop(lease.seat_id, None)
                 reclaimed_ids.append(lease.seat_id)
                 reasons[lease.seat_id] = reason
@@ -685,6 +691,37 @@ class SeatPoolScheduler:
                     lease_backend=backend,
                 )
 
+            if self._virtual_desktop_allocator is not None:
+                vd_result = self._virtual_desktop_allocator.allocate(
+                    seat_id=seat_id,
+                    agent_id=clean_agent,
+                    requested_desktop_index=desktop_index,
+                    requested_hdesk_uri=hdesk_uri,
+                )
+                if not getattr(vd_result, "ok", False) or not getattr(
+                    vd_result, "admitted", False
+                ):
+                    rel = release_leases(
+                        active_leases=self._active_broker_leases,
+                        holder_cid=seat_id,
+                        use_native=self._use_native_broker,
+                    )
+                    if rel.get("ok") and isinstance(rel.get("active_leases"), list):
+                        self._active_broker_leases = list(rel["active_leases"])
+                    if decision.lease_id is not None:
+                        self._headroom_broker.release_lease(decision.lease_id)
+                    return SeatAcquireResult(
+                        ok=bool(getattr(vd_result, "ok", False)),
+                        admitted=False,
+                        action=str(getattr(vd_result, "action", "reject")),
+                        reason=str(getattr(vd_result, "reason", "virtual_desktop_denied")),
+                        retry_after_seconds=_clamp_retry_after(
+                            getattr(vd_result, "retry_after_seconds", 0.0)
+                        ),
+                        headroom_decision=decision,
+                        lease_backend=backend,
+                    )
+
             acquired_at = float(self._clock())
             if not math.isfinite(acquired_at):
                 if decision.lease_id is not None:
@@ -784,6 +821,8 @@ class SeatPoolScheduler:
                     ]
                 if lease.headroom_lease_id is not None:
                     self._headroom_broker.release_lease(lease.headroom_lease_id)
+                if self._virtual_desktop_allocator is not None:
+                    self._virtual_desktop_allocator.release_by_seat(lease.seat_id)
                 self._seats.pop(lease.seat_id, None)
                 released_ids.append(lease.seat_id)
 

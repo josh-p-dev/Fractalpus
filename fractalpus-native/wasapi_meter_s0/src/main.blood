@@ -152,7 +152,7 @@ priv fn write_err(msg: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoErro
 
 priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if (args.is_empty()) {
-        std.sys.Stdio.write_out("usage: wasapi_meter_s0 <--version|self-test|validate>\n")?
+        std.sys.Stdio.write_out("usage: wasapi_meter_s0 <--version|self-test|validate|detect-drift>\n")?
         return 0u8
     }
 
@@ -180,6 +180,22 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { st
                 std.json.Bad { .. } => return write_err("INVALID_JSON: failed to decode meter request")?
             }
             let resp = validate_meters(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            write_err("IO_ERROR: failed to read stdin")?
+        }
+    } else if (cmd == "detect-drift") {
+        let raw_opt = read_stdin_text()?
+        if (raw_opt is .Some(raw_json)) {
+            let req = std.json.decode<DriftRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON: failed to decode drift request")?
+            }
+            let resp = detect_clip_and_drift(req)
+            if (!resp.ok) {
+                return write_err(resp.error)?
+            }
             let out = std.json.encode(resp)
             std.sys.Stdio.write_out("$out\n")?
             0u8

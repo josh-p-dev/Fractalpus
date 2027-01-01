@@ -109,16 +109,19 @@ def test_store_gc_prunes_25_ci_unblock_versions_preserving_active_parent_pinned_
     }
     (skill_dir / "active.json").write_text(json.dumps(active_payload), encoding="utf-8")
 
+    expected_kept = [3, 5, 9, 10, 25]
+    expected_removed = [ver for ver in range(1, 26) if ver not in expected_kept]
+
     # Dry run must not delete anything.
     dry_report = prune_version_bloat(store, keep_latest=1, dry_run=True)
-    assert dry_report["kept_versions"]["ci-unblock"] == [3, 5, 9, 10, 25]
-    assert len(dry_report["removed_versions"]["ci-unblock"]) == 20
+    assert dry_report["kept_versions"]["ci-unblock"] == expected_kept
+    assert dry_report["removed_versions"]["ci-unblock"] == expected_removed
     assert (skill_dir / "v1_script.py").is_file()
 
-    # Live run reclaims all 20 superseded versions and updates active.json atomically.
+    # Live run reclaims all superseded versions and updates active.json atomically.
     report = prune_version_bloat(store, keep_latest=1, dry_run=False)
-    assert report["kept_versions"]["ci-unblock"] == [3, 5, 9, 10, 25]
-    assert len(report["removed_versions"]["ci-unblock"]) == 20
+    assert report["kept_versions"]["ci-unblock"] == expected_kept
+    assert report["removed_versions"]["ci-unblock"] == expected_removed
     assert report["bytes_reclaimed"] > 0
 
     for kept in (3, 5, 9, 10, 25):

@@ -16,8 +16,10 @@ from fractalpus.upgrade_cells.multi_python_upgrade_lock_healer import (
 )
 from fractalpus.upgrade_cells.upgrade_sentinel_lock import (
     LOCK_FILENAME,
+    auto_resolve_upgrade_degraded_organs,
     is_upgrade_in_progress,
     refresh_upgrade_lock,
+    run_multi_python_upgrade_with_heal,
 )
 
 
@@ -151,7 +153,10 @@ def test_auto_resolve_archives_transient_rows_when_parity_passes(tmp_path: Path)
 
     archived = _read_jsonl(healed)
     assert len(archived) == 2
-    assert {r["organ"] for r in archived} == set(TARGET_TRANSIENT_ORGANS.keys())
+    archived_organs = {r["organ"] for r in archived}
+    assert {"routing_economy", "gh_issue_living_spec_fetch"}.issubset(archived_organs)
+    assert "routing_economy" in TARGET_TRANSIENT_ORGANS
+    assert "gh_issue_living_spec_fetch" in TARGET_TRANSIENT_ORGANS
     assert all(len(str(r["heal_sha384"])) == 96 for r in archived)
     assert _read_jsonl(degraded) == []
 
@@ -235,3 +240,45 @@ def test_real_isolated_import_parity_for_target_organs(tmp_path: Path) -> None:
     assert "fractalpus.routing_economy" in receipt.verified_modules
     assert "fractalpus.bus_cells.budget_circuit_cell" in receipt.verified_modules
     assert len(_read_jsonl(healed)) == 2
+
+
+def test_upgrade_sentinel_lock_wired_entrypoint_heals(tmp_path: Path) -> None:
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    degraded = ops_dir / "degraded_organs.jsonl"
+    healed = ops_dir / "degraded_organs.healed.jsonl"
+
+    _write_jsonl(
+        degraded,
+        [
+            {
+                "organ": "routing_economy",
+                "error_type": "ModuleNotFoundError",
+                "error": "No module named 'fractalpus.routing_economy'",
+            },
+        ],
+    )
+
+    seen_locked: list[bool] = []
+    report = run_multi_python_upgrade_with_heal(
+        ops_dir,
+        [sys.executable],
+        lambda _exe: seen_locked.append(is_upgrade_in_progress(ops_dir)),
+        ttl_seconds=60.0,
+        parity_verifier=lambda **_: SimpleNamespace(ok=True),
+    )
+
+    assert seen_locked == [True]
+    assert report.lock_released_on_exit is True
+    assert report.heal_receipt is not None
+    assert report.heal_receipt.healed_count == 1
+    assert len(_read_jsonl(healed)) == 1
+    assert _read_jsonl(degraded) == []
+
+    noop_receipt = auto_resolve_upgrade_degraded_organs(
+        ops_dir=ops_dir,
+        python_executables=[sys.executable],
+        parity_verifier=lambda **_: SimpleNamespace(ok=True),
+    )
+    assert noop_receipt.healed_count == 0
+    assert noop_receipt.remaining_count == 0

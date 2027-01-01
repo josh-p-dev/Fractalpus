@@ -184,3 +184,66 @@ def is_upgrade_in_progress(
         current = current.astimezone(timezone.utc)
 
     return current <= expires_dt
+
+
+def run_multi_python_upgrade_with_heal(
+    ops_dir: pathlib.Path | str | None,
+    python_executables: object,
+    upgrade_fn: object,
+    *,
+    ttl_seconds: float = DEFAULT_TTL_SECONDS,
+    auto_resolve: bool = True,
+    parity_verifier: object | None = None,
+    degraded_path: pathlib.Path | str | None = None,
+    healed_path: pathlib.Path | str | None = None,
+    pid: int | None = None,
+) -> object:
+    """Run a multi-Python upgrade under the sentinel lock and heal transient rows.
+
+    Delegates to ``multi_python_upgrade_lock_healer.run_multi_python_upgrade_with_lock``
+    so callers importing ``upgrade_sentinel_lock`` stay wired without import cycles.
+    """
+    from fractalpus.upgrade_cells.multi_python_upgrade_lock_healer import (
+        run_multi_python_upgrade_with_lock,
+    )
+
+    return run_multi_python_upgrade_with_lock(
+        ops_dir,
+        python_executables,  # type: ignore[arg-type]
+        upgrade_fn,  # type: ignore[arg-type]
+        ttl_seconds=ttl_seconds,
+        auto_resolve=auto_resolve,
+        parity_verifier=parity_verifier,  # type: ignore[arg-type]
+        degraded_path=degraded_path,
+        healed_path=healed_path,
+        pid=pid,
+    )
+
+
+def auto_resolve_upgrade_degraded_organs(
+    *,
+    ops_dir: pathlib.Path | str | None = None,
+    degraded_path: pathlib.Path | str | None = None,
+    healed_path: pathlib.Path | str | None = None,
+    python_executables: object | None = None,
+    target_organs: object | None = None,
+    parity_verifier: object | None = None,
+    timeout: float = 30.0,
+) -> object:
+    """Resolve transient upgrade-window ``degraded_organs.jsonl`` rows after parity.
+
+    Delegates to ``multi_python_upgrade_lock_healer.auto_resolve_degraded_organs``.
+    """
+    from fractalpus.upgrade_cells.multi_python_upgrade_lock_healer import (
+        auto_resolve_degraded_organs,
+    )
+
+    return auto_resolve_degraded_organs(
+        ops_dir=ops_dir,
+        degraded_path=degraded_path,
+        healed_path=healed_path,
+        python_executables=python_executables,  # type: ignore[arg-type]
+        target_organs=target_organs,  # type: ignore[arg-type]
+        parity_verifier=parity_verifier,  # type: ignore[arg-type]
+        timeout=timeout,
+    )

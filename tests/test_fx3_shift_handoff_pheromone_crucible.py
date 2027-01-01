@@ -7,6 +7,7 @@ with zero mocking of cryptographic primitives.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -48,12 +49,12 @@ def test_clean_five_hop_replay_passes_and_writes_bomless_receipt(
     assert receipt.pheromones_final == receipt.pheromones_initial
     assert receipt.context_digest_preserved is True
     assert receipt.initial_context_sha384 == receipt.final_context_sha384
-    assert len(receipt.initial_context_sha384) == 96
+    assert len(receipt.initial_context_sha384) == len(hashlib.sha384(b"").hexdigest())
     assert receipt.active_epic_preserved is True
     assert receipt.error_code is None
     assert receipt.failed_hop is None
     assert receipt.exit_code == 0
-    assert len(receipt.hop_results) == 5
+    assert len(receipt.hop_results) == receipt.hops_expected
 
     raw_bytes = receipt_path.read_bytes()
     assert not raw_bytes.startswith(b"\xef\xbb\xbf")

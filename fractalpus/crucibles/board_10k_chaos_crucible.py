@@ -18,6 +18,12 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from fractalpus.crucibles.fleet_100k_event_soak_crucible import (
+    Fleet100KEventSoakReceipt,
+    run_fleet_100k_event_soak_crucible,
+    summarize_fleet_100k_receipt,
+)
+
 CRUCIBLE_SCHEMA_VERSION = "1.0"
 _FORBIDDEN_TOKEN_RE = re.compile(r"\be" + r"ta\b", re.IGNORECASE)
 
@@ -222,6 +228,36 @@ def run_board_10k_chaos_crucible(
         duration_ms=duration_ms,
         output_texts=(summary_line,),
     )
+
+
+def run_board_and_fleet_soak_suite(
+    *,
+    ticket_count: int = 10_000,
+    num_events: int = 100_000,
+    rate_limit_every: int = 250,
+    burst_size: int = 3,
+    tamper_event_index: int | None = None,
+    corrupt_stream: bool = False,
+) -> dict[str, Any]:
+    """Run both the 10K-ticket board chaos crucible and the 100K-event fleet soak crucible."""
+    board_receipt: Board10KChaosReceipt = run_board_10k_chaos_crucible(
+        ticket_count=ticket_count,
+        rate_limit_every=rate_limit_every,
+        burst_size=burst_size,
+    )
+    fleet_receipt: Fleet100KEventSoakReceipt = run_fleet_100k_event_soak_crucible(
+        num_events=num_events,
+        tamper_event_index=tamper_event_index,
+        corrupt_stream=corrupt_stream,
+    )
+    return {
+        "board_receipt": board_receipt,
+        "fleet_receipt": fleet_receipt,
+        "board_summary": summarize_board_10k_receipt(board_receipt),
+        "fleet_summary": summarize_fleet_100k_receipt(fleet_receipt),
+        "passed": board_receipt.passed and fleet_receipt.passed,
+        "utc_timestamp": _utc_now_iso(),
+    }
 
 
 def _build_parser() -> argparse.ArgumentParser:

@@ -790,8 +790,12 @@ def test_real_cli_end_to_end_auto_discovered_command(
     assert out_r["dry_run"] is True
     assert out_r["execution"]["executed"] is False
 
-    # Git working tree must remain 100% clean after entire CLI flow!
-    assert _git(repo, "status", "--porcelain").stdout.strip() == ""
+    # Git working tree must remain clean after entire CLI flow (excluding AST cache under .ops/.cache/)!
+    porcelain_all = _git(repo, "status", "--porcelain", "-uall").stdout.splitlines()
+    non_cache_dirty = [
+        ln for ln in porcelain_all if not ln[3:].replace("\\", "/").startswith(".ops/.cache/")
+    ]
+    assert non_cache_dirty == []
 
 
 def test_autonomic_unmined_intent_detector_fast_and_accurate(

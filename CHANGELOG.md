@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.53] - 2027-01-01
+
+Pure-Blood S0, Routing Arbitrage & Living Memory micro-release (**12/12 consecutive green micro-releases**) shipping **10 merged commits** since `v5.21.52`, completing **Epic `BF #8159` (3/3 Pure-Blood S0)**, **Epic `BG #8164` (4/4)**, **Epic `BO #8190` (4/4)**, **`BN-1/2`**, **`BW-1 #8278`**, and **`BT-1 #8282`**.
+
+### Added — Pure-Blood S0 Modules, Routing Arbitrage, Airlock & Living Memory
+- **Pure-Blood S0 (`BF #8159`, `BN-1`):** Added Pure-Blood S0 dirty-tile hash batch delta (`#8276`), diff-scope fast classifier (`#8224`), and lease-expiry & contention scorer (`#8245`).
+- **Routing, Backpressure & Session Pool (`BG-3`, `BO-1/3`):** Added live Thompson/Pareto reward calibrator (`#8234`), live S2 floor cost/latency arbitrage verifier (`#8263`), and unbounded session-pool health & idle-reclamation broker (`#8249`).
+- **Public Airlock, Living GitHub Memory & Stale-Seat Audit (`BT-1`, `BW-1`, `BN-2`):** Added fail-closed public airlock & 3-gear spec quality guard (`#8282`), Living GitHub Memory doctrine / PCP contracts / skill pointers (`#8278`), and stale-seat eviction audit ledger (`#8247`).
+
+### Fixed — Linked Worktree Root Resolution (`BO-4`)
+- **`BO-4` `plan_contract_gate` Worktree Root (`#8207`, `#8270`):** Resolve linked worktree root cleanly inside `plan_contract_gate`.
+
 ## [5.21.52] - 2027-01-01
 
 Mega-Wave micro-release (**11/11 consecutive green micro-releases**) shipping **23 merged commits** since `v5.21.51`, completing **Epic `BE #8155` (3/3)**, **Epic `BI #8172` (3/3)**, **Epic `BJ #8176` (3/3)**, **Epic `BK #8180` (3/3)**, **Epic `BD` (3/3)**, **`BG-1/2`**, **`BH-1/3`**, **`BF-2`**, **`RSI-AY3`**, and Canon Law 1 / perceptual freshness calibrators.

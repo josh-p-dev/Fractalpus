@@ -662,6 +662,41 @@ class BiTemporalCausalGraph:
     def all_nodes(self) -> list[CausalNode]:
         return [self._nodes[nid] for nid in self._node_order]
 
+    def get_recurring_scars(
+        self,
+        *,
+        min_recurrence: int = 2,
+        as_of_valid: str | datetime | None = None,
+        as_of_recorded: str | datetime | None = None,
+        file_globs: Sequence[str] | None = None,
+    ) -> list[CausalNode]:
+        """Return deduplicated active scar/antibody nodes ranked by recurrence.
+
+        Promotes only real, recurring failures (``recurrence_count >= min_recurrence``)
+        into local pre-push gate compilation.
+        """
+        threshold = _require_nonneg_int(min_recurrence, "min_recurrence", min_value=1)
+        active = self.query(
+            as_of_valid=as_of_valid,
+            as_of_recorded=as_of_recorded,
+            kinds=("scar", "antibody"),
+            file_globs=file_globs,
+            include_superseded=False,
+            include_expired=False,
+        )
+        dedup: dict[tuple[str, str, tuple[str, ...]], CausalNode] = {}
+        for node in active:
+            if node.recurrence_count < threshold:
+                continue
+            key = (node.kind, " ".join(node.claim.lower().split()), node.file_scope)
+            existing = dedup.get(key)
+            if existing is None or node.recurrence_count > existing.recurrence_count:
+                dedup[key] = node
+        return sorted(
+            dedup.values(),
+            key=lambda n: (-n.recurrence_count, -len(n.causal_parent_ids), n.node_id),
+        )
+
     def record_node(self, node: CausalNode, *, persist: bool = True) -> CausalNode:
         if not isinstance(node, CausalNode):
             raise TypeError(

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from fractalpus.immune.antibody_freshness_gate import (
     AntibodyFreshnessReportV1,
     AntibodyFreshnessVerdict,
@@ -14,7 +15,6 @@ from fractalpus.immune.antibody_freshness_gate import (
     filter_armed_antibodies,
     is_safety_wall_antibody,
 )
-
 from fractalpus.immune.antibody_ledger import (
     AntibodyRecord,
     audit_antibody_freshness,

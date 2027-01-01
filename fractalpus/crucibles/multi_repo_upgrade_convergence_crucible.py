@@ -574,3 +574,26 @@ def run_multi_repo_upgrade_crucible(
             inject_bom_repo=inject_bom_repo,
             timestamp=timestamp,
         )
+
+
+from fractalpus.crucibles import (
+    fleet_upgrade_100k_soak_crucible as _fleet_upgrade_100k_soak,
+)
+
+
+def run_100k_fleet_upgrade_soak(
+    *,
+    node_count: int = 100_000,
+    previous_version: str = "1.0.0",
+    target_version: str = "2.0.0",
+    measure_memory: bool = True,
+    generated_utc: str | None = None,
+) -> Any:
+    """Delegate to the GO-3 100K-node streaming fleet upgrade soak crucible."""
+    return _fleet_upgrade_100k_soak.run_fleet_upgrade_100k_soak_crucible(
+        node_count=node_count,
+        previous_version=previous_version,
+        target_version=target_version,
+        measure_memory=measure_memory,
+        generated_utc=generated_utc,
+    )

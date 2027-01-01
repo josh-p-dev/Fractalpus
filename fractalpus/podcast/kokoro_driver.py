@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
@@ -33,6 +33,9 @@ from fractalpus.podcast.accelerator_discovery import (
 from fractalpus.podcast.accelerator_discovery import (
     MACOS_ESPEAK_DYLIBS as _MACOS_ESPEAK_DYLIBS,  # noqa: F401
 )
+from fractalpus.podcast.accelerator_discovery import (
+    PROBE_TIMEOUT_ENV_VAR as _PROBE_TIMEOUT_ENV_VAR,  # noqa: F401
+)
 from fractalpus.podcast.accelerator_discovery import PROBE_TIMEOUT_S as _PROBE_TIMEOUT_S  # noqa: F401
 from fractalpus.podcast.accelerator_discovery import (
     build_subprocess_env as _build_subprocess_env,  # noqa: F401
@@ -41,8 +44,10 @@ from fractalpus.podcast.accelerator_discovery import (
     candidate_interpreters as _candidate_interpreters,  # noqa: F401
 )
 from fractalpus.podcast.accelerator_discovery import (
+    clear_probe_cache,  # noqa: F401
     discover_accelerator_runtime,
     probe_python_interpreter,
+    resolve_probe_timeout_s,  # noqa: F401
 )
 from fractalpus.podcast.accelerator_discovery import (
     macos_extra_bin_dirs as _macos_extra_bin_dirs,  # noqa: F401
@@ -310,25 +315,38 @@ if __name__ == "__main__":
 )
 
 
-def _probe_python(python_path: Path, *, timeout_s: float | None = None, deep_import: bool = False) -> dict[str, Any] | None:
+def _probe_python(
+    python_path: Path,
+    *,
+    timeout_s: float | None = None,
+    deep_import: bool = False,
+    env: Mapping[str, str] | None = None,
+    use_cache: bool = True,
+) -> dict[str, Any] | None:
     return probe_python_interpreter(
         python_path,
         timeout_s=timeout_s,
         deep_import=deep_import,
         runner=_run_subprocess,
+        env=env,
+        use_cache=use_cache,
     )
 
 
 def discover_kokoro_runtime(
-    *, timeout_s: float | None = None, deep_import: bool = True,
+    *,
+    timeout_s: float | None = None,
+    deep_import: bool = True,
     candidates: Sequence[Path | str] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Dynamically discover a Kokoro-capable Python interpreter and ffmpeg/ffprobe."""
     return discover_accelerator_runtime(
         timeout_s=timeout_s,
         deep_import=deep_import,
         candidates=candidates,
-        probe_fn=_probe_python,
+        runner=_run_subprocess,
+        env=env,
     )
 
 
@@ -336,14 +354,20 @@ def run_kokoro_batch(
     cue_sheet_path: Path | str, out_dir: Path | str, *, python_exe: str | None = None,
     candidates: Sequence[Path | str] | None = None, speed: float = 1.0,
     workers: int = 1, timeout_s: float = 3600.0,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run single-process or chapter-sharded multi-process Kokoro synthesis for a ``CueSheetV1`` file."""
     cue_path, out_path = Path(cue_sheet_path), Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     py, backend = python_exe, "auto"
     if not py:
-        runtime = discover_kokoro_runtime(deep_import=True, candidates=candidates)
+        runtime = discover_kokoro_runtime(deep_import=True, candidates=candidates, env=env)
         if not runtime["available"] or not runtime["python"]:
+            if runtime.get("explicit_python"):
+                detail = runtime.get("explicit_python_error") or (
+                    f"FRACTALPUS_KOKORO_PYTHON={runtime['explicit_python']} is not usable"
+                )
+                raise RuntimeError(f"Configured Kokoro interpreter failed verification: {detail}")
             raise RuntimeError(
                 "No Kokoro-capable Python interpreter found. "
                 "Set FRACTALPUS_KOKORO_PYTHON or install mlx-audio, kokoro + soundfile, or kokoro-onnx."

@@ -12,6 +12,7 @@ Guarantees:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -38,8 +39,45 @@ BACKEND_RANKS: dict[str, int] = {
     "cpu": BACKEND_RANK_CPU,
 }
 
-PROBE_TIMEOUT_S = 12.0
-DEEP_PROBE_TIMEOUT_S = 45.0
+PROBE_TIMEOUT_S = 15.0
+DEEP_PROBE_TIMEOUT_S = 90.0
+PROBE_TIMEOUT_ENV_VAR = "FRACTALPUS_KOKORO_PROBE_TIMEOUT_S"
+_PROBE_CACHE: dict[tuple[str, int, int, bool], dict[str, Any]] = {}
+
+
+def resolve_probe_timeout_s(
+    *,
+    deep_import: bool,
+    timeout_s: float | None = None,
+    env: Mapping[str, str] | None = None,
+) -> float:
+    """Resolve the effective probe timeout in seconds with optional env override."""
+    if timeout_s is not None:
+        return float(timeout_s)
+    eff_env = os.environ if env is None else env
+    raw = str(eff_env.get(PROBE_TIMEOUT_ENV_VAR, "")).strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = -1.0
+        if math.isfinite(parsed) and parsed > 0:
+            return parsed
+    return DEEP_PROBE_TIMEOUT_S if deep_import else PROBE_TIMEOUT_S
+
+
+def clear_probe_cache() -> None:
+    """Clear the in-memory probe receipt cache."""
+    _PROBE_CACHE.clear()
+
+
+def _probe_cache_key(python_path: Path, deep_import: bool) -> tuple[str, int, int, bool] | None:
+    try:
+        st = python_path.stat()
+    except OSError:
+        return None
+    norm = os.path.normcase(os.path.abspath(str(python_path)))
+    return (norm, int(st.st_mtime_ns), int(st.st_size), bool(deep_import))
 CLI_ENTRYPOINTS = ("mlx_audio.tts.generate", "kokoro-tts", "kokoro")
 CONDA_HOME_NAMES = ("miniforge3", "mambaforge", "miniconda3", "anaconda3", "micromamba")
 CONDA_SYSTEM_RELPATHS = (
@@ -500,19 +538,26 @@ def run_probe_subprocess(
         raise
 
 
-def probe_python_interpreter(
+def _probe_python_detailed(
     python_path: Path,
     *,
     timeout_s: float | None = None,
     deep_import: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
-) -> dict[str, Any] | None:
-    """Probe a single candidate Python interpreter using fast ``find_spec`` or deep imports."""
-    effective_timeout = (
-        (DEEP_PROBE_TIMEOUT_S if deep_import else PROBE_TIMEOUT_S)
-        if timeout_s is None
-        else timeout_s
+    env: Mapping[str, str] | None = None,
+    use_cache: bool = True,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Probe a single Python interpreter and return ``(receipt, failure_detail)``."""
+    effective_timeout = resolve_probe_timeout_s(
+        deep_import=deep_import,
+        timeout_s=timeout_s,
+        env=env,
     )
+    can_cache = use_cache and runner is None
+    cache_key = _probe_cache_key(python_path, deep_import) if can_cache else None
+    if cache_key is not None and cache_key in _PROBE_CACHE:
+        return dict(_PROBE_CACHE[cache_key]), None
+
     run_fn = run_probe_subprocess if runner is None else runner
     script = DEEP_PROBE_SCRIPT if deep_import else FAST_PROBE_SCRIPT
     try:
@@ -521,15 +566,71 @@ def probe_python_interpreter(
             timeout=effective_timeout,
             use_macos_env=deep_import,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0 or not (raw := (proc.stdout or "").strip()):
-        return None
+    except subprocess.TimeoutExpired:
+        return None, {
+            "reason": "timeout",
+            "timeout_s": effective_timeout,
+            "error": f"probe timed out after {effective_timeout:g}s",
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, {
+            "reason": "probe_error",
+            "timeout_s": effective_timeout,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    if proc.returncode != 0:
+        err_text = (proc.stderr or proc.stdout or "").strip()
+        return None, {
+            "reason": "probe_failed_or_broken",
+            "timeout_s": effective_timeout,
+            "returncode": proc.returncode,
+            "error": err_text or f"exit code {proc.returncode}",
+        }
+    if not (raw := (proc.stdout or "").strip()):
+        return None, {
+            "reason": "invalid_probe_output",
+            "timeout_s": effective_timeout,
+            "error": "empty probe output",
+        }
     try:
         parsed = json.loads(raw)
-        return dict(parsed) if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
-        return None
+        if not isinstance(parsed, dict):
+            return None, {
+                "reason": "invalid_probe_output",
+                "timeout_s": effective_timeout,
+                "error": "probe output was not a JSON object",
+            }
+        receipt = dict(parsed)
+        if cache_key is not None:
+            _PROBE_CACHE[cache_key] = dict(receipt)
+        return receipt, None
+    except json.JSONDecodeError as exc:
+        return None, {
+            "reason": "invalid_probe_output",
+            "timeout_s": effective_timeout,
+            "error": f"JSONDecodeError: {exc}",
+        }
+
+
+def probe_python_interpreter(
+    python_path: Path,
+    *,
+    timeout_s: float | None = None,
+    deep_import: bool = False,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    env: Mapping[str, str] | None = None,
+    use_cache: bool = True,
+) -> dict[str, Any] | None:
+    """Probe a single candidate Python interpreter using fast ``find_spec`` or deep imports."""
+    receipt, _detail = _probe_python_detailed(
+        python_path,
+        timeout_s=timeout_s,
+        deep_import=deep_import,
+        runner=runner,
+        env=env,
+        use_cache=use_cache,
+    )
+    return receipt
 
 
 def _normalize_preferred_accelerator(value: str | None) -> str | None:
@@ -629,6 +730,7 @@ def discover_accelerator_runtime(
     candidates: Sequence[Path | str] | None = None,
     platform: str | None = None,
     probe_fn: Callable[..., dict[str, Any] | None] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     env: Mapping[str, str] | None = None,
     preferred_accelerator: str | None = None,
 ) -> dict[str, Any]:
@@ -645,8 +747,8 @@ def discover_accelerator_runtime(
     ffprobe_path = which_tool("ffprobe", platform=plat)
     espeak_ng_path = discover_espeak_ng_path(base_env=eff_env, platform=plat)
 
-    fast_timeout = PROBE_TIMEOUT_S if timeout_s is None else timeout_s
-    deep_timeout = DEEP_PROBE_TIMEOUT_S if timeout_s is None else timeout_s
+    fast_timeout = resolve_probe_timeout_s(deep_import=False, timeout_s=timeout_s, env=eff_env)
+    deep_timeout = resolve_probe_timeout_s(deep_import=True, timeout_s=timeout_s, env=eff_env)
     early_stop_rank = (
         BACKEND_RANK_MLX
         if (plat == "darwin" and candidates is None)
@@ -663,24 +765,102 @@ def discover_accelerator_runtime(
     best_matches_pref = False
     _cpu_backend_priority = {"kokoro": 3, "mlx_audio": 2, "kokoro_onnx": 1}
 
+    explicit_env_raw = str(eff_env.get("FRACTALPUS_KOKORO_PYTHON", "")).strip()
+    explicit_python: str | None = None
+    explicit_python_key: str | None = None
+    explicit_python_error: str | None = None
+
     candidate_paths = (
         candidate_interpreters(platform=plat)
         if candidates is None
         else [Path(c) for c in candidates]
     )
-    do_probe = probe_python_interpreter if probe_fn is None else probe_fn
+
+    if explicit_env_raw:
+        explicit_path = Path(explicit_env_raw).expanduser().resolve(strict=False)
+        explicit_python = str(explicit_path)
+        explicit_python_key = os.path.normcase(os.path.abspath(explicit_python))
+        if not explicit_path.is_file():
+            explicit_python_error = (
+                f"FRACTALPUS_KOKORO_PYTHON={explicit_python} does not exist or is not a file"
+            )
+            rejected_candidates.append(
+                {
+                    "python": explicit_python,
+                    "stage": "explicit_env",
+                    "reason": "not_found",
+                    "explicit_env": True,
+                    "env_var": "FRACTALPUS_KOKORO_PYTHON",
+                    "error": explicit_python_error,
+                }
+            )
+        else:
+            deduped: list[Path] = [explicit_path]
+            seen_keys = {explicit_python_key}
+            for c in candidate_paths:
+                ck = os.path.normcase(os.path.abspath(str(c)))
+                if ck not in seen_keys:
+                    seen_keys.add(ck)
+                    deduped.append(c)
+            candidate_paths = deduped
+
+    def _run_probe(
+        cand: Path,
+        *,
+        t_out: float,
+        is_deep: bool,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        if probe_fn is None:
+            return _probe_python_detailed(
+                cand,
+                timeout_s=t_out,
+                deep_import=is_deep,
+                runner=runner,
+                env=eff_env,
+            )
+        try:
+            res = probe_fn(cand, timeout_s=t_out, deep_import=is_deep)
+        except subprocess.TimeoutExpired:
+            return None, {
+                "reason": "timeout",
+                "timeout_s": t_out,
+                "error": f"probe timed out after {t_out:g}s",
+            }
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, {
+                "reason": "probe_error",
+                "timeout_s": t_out,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        if res is None:
+            return None, {
+                "reason": "deep_import_probe_failed" if is_deep else "probe_failed_or_broken",
+                "timeout_s": t_out,
+            }
+        return res, None
 
     for candidate in candidate_paths:
         cand_str = str(candidate)
-        fast_info = do_probe(candidate, timeout_s=fast_timeout, deep_import=False)
+        cand_key = os.path.normcase(os.path.abspath(cand_str))
+        is_explicit = explicit_python_key is not None and cand_key == explicit_python_key
+        fast_info, fast_err = _run_probe(candidate, t_out=fast_timeout, is_deep=False)
         if fast_info is None:
-            rejected_candidates.append(
-                {
-                    "python": cand_str,
-                    "stage": "fast_probe",
-                    "reason": "probe_failed_or_broken",
-                }
-            )
+            reason = str((fast_err or {}).get("reason") or "probe_failed_or_broken")
+            entry: dict[str, Any] = {
+                "python": cand_str,
+                "stage": "fast_probe",
+                "reason": reason,
+                "timeout_s": fast_timeout,
+            }
+            if is_explicit:
+                entry["explicit_env"] = True
+                entry["env_var"] = "FRACTALPUS_KOKORO_PYTHON"
+                err_msg = str((fast_err or {}).get("error") or reason)
+                explicit_python_error = (
+                    f"FRACTALPUS_KOKORO_PYTHON={cand_str} failed fast_probe: {err_msg}"
+                )
+                entry["error"] = explicit_python_error
+            rejected_candidates.append(entry)
             continue
 
         fast_choice = rank_backend_candidate(
@@ -690,13 +870,19 @@ def discover_accelerator_runtime(
         )
         if fast_choice is None:
             probed.append(fast_info)
-            rejected_candidates.append(
-                {
-                    "python": str(fast_info.get("python") or cand_str),
-                    "stage": "fast_probe",
-                    "reason": "no_tts_backend",
-                }
-            )
+            entry = {
+                "python": str(fast_info.get("python") or cand_str),
+                "stage": "fast_probe",
+                "reason": "no_tts_backend",
+            }
+            if is_explicit:
+                entry["explicit_env"] = True
+                entry["env_var"] = "FRACTALPUS_KOKORO_PYTHON"
+                explicit_python_error = (
+                    f"FRACTALPUS_KOKORO_PYTHON={cand_str} has no supported Kokoro TTS backend installed"
+                )
+                entry["error"] = explicit_python_error
+            rejected_candidates.append(entry)
             continue
 
         if not deep_import:
@@ -705,15 +891,24 @@ def discover_accelerator_runtime(
             best_rank, best_backend, best_device, best_gpu_name = fast_choice
             break
 
-        deep_info = do_probe(candidate, timeout_s=deep_timeout, deep_import=True)
+        deep_info, deep_err = _run_probe(candidate, t_out=deep_timeout, is_deep=True)
         if deep_info is None:
-            rejected_candidates.append(
-                {
-                    "python": str(fast_info.get("python") or cand_str),
-                    "stage": "deep_import",
-                    "reason": "deep_import_probe_failed",
-                }
-            )
+            reason = str((deep_err or {}).get("reason") or "deep_import_probe_failed")
+            entry = {
+                "python": str(fast_info.get("python") or cand_str),
+                "stage": "deep_import",
+                "reason": reason,
+                "timeout_s": deep_timeout,
+            }
+            if is_explicit:
+                entry["explicit_env"] = True
+                entry["env_var"] = "FRACTALPUS_KOKORO_PYTHON"
+                err_msg = str((deep_err or {}).get("error") or reason)
+                explicit_python_error = (
+                    f"FRACTALPUS_KOKORO_PYTHON={cand_str} failed deep_import: {err_msg}"
+                )
+                entry["error"] = explicit_python_error
+            rejected_candidates.append(entry)
             continue
 
         probed.append(deep_info)
@@ -723,14 +918,21 @@ def discover_accelerator_runtime(
             preferred_accelerator=pref,
         )
         if choice is None:
-            rejected_candidates.append(
-                {
-                    "python": str(deep_info.get("python") or cand_str),
-                    "stage": "deep_import",
-                    "reason": "deep_import_no_working_backend",
-                    "probe_errors": dict(deep_info.get("probe_errors") or {}),
-                }
-            )
+            entry = {
+                "python": str(deep_info.get("python") or cand_str),
+                "stage": "deep_import",
+                "reason": "deep_import_no_working_backend",
+                "probe_errors": dict(deep_info.get("probe_errors") or {}),
+            }
+            if is_explicit:
+                entry["explicit_env"] = True
+                entry["env_var"] = "FRACTALPUS_KOKORO_PYTHON"
+                explicit_python_error = (
+                    f"FRACTALPUS_KOKORO_PYTHON={cand_str} failed deep_import backend verification: "
+                    f"{entry['probe_errors']}"
+                )
+                entry["error"] = explicit_python_error
+            rejected_candidates.append(entry)
             continue
 
         cand_matches_pref = bool(pref is not None and choice[2] == pref)
@@ -855,6 +1057,10 @@ def discover_accelerator_runtime(
         "ffprobe": ffprobe_path,
         "ffprobe_path": ffprobe_path,
         "candidates_probed": len(probed),
+        "explicit_python": explicit_python,
+        "explicit_python_error": explicit_python_error,
+        "fast_probe_timeout_s": fast_timeout,
+        "deep_probe_timeout_s": deep_timeout,
         "mlx_model_env": str(eff_env.get("FRACTALPUS_KOKORO_MLX_MODEL", "")).strip() or None,
         "onnx_model_env": str(eff_env.get("FRACTALPUS_KOKORO_ONNX_MODEL", "")).strip() or None,
         "onnx_voices_env": str(eff_env.get("FRACTALPUS_KOKORO_ONNX_VOICES", "")).strip() or None,
@@ -879,14 +1085,17 @@ __all__ = [
     "FAST_PROBE_SCRIPT",
     "MACOS_CHILD_ENV_PRELUDE",
     "MACOS_ESPEAK_DYLIBS",
+    "PROBE_TIMEOUT_ENV_VAR",
     "PROBE_TIMEOUT_S",
     "build_subprocess_env",
     "candidate_interpreters",
+    "clear_probe_cache",
     "discover_accelerator_runtime",
     "discover_espeak_ng_path",
     "macos_extra_bin_dirs",
     "probe_python_interpreter",
     "rank_backend_candidate",
+    "resolve_probe_timeout_s",
     "run_probe_subprocess",
     "shebang_interpreter",
     "which_tool",

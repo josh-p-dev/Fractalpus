@@ -44,41 +44,75 @@ def reserve_launch_one_registry(
             if not reg.get("project_id") and proj_id:
                 reg["project_id"] = proj_id
             convs = ob._prune_expired_reservations(ob._safe_list(reg.get("conversations")), now=now_dt)
-            candidate_entry: dict[str, Any] = {
-                "slot": args.slot,
-                "level": pcp_level,
-                "owned_globs": list(owned_globs),
-                "ticket_issue": raw_issue,
-                "output_dir": str(out_dir),
-                "done_sentinel": str(out_dir / "DONE.json"),
-                "status": "reserving",
-            }
-            if pcp_parent:
-                candidate_entry["parent_conversation_id"] = pcp_parent
-            if parent_issue_val:
-                candidate_entry["parent_issue"] = parent_issue_val
-            ob._validate_reservation_conflicts(
-                convs,
-                [candidate_entry],
-                allow_overlap=bool(getattr(args, "allow_glob_overlap", False)),
-                reject_same_slot=True,
-                now=now_dt,
-            )
-            res_rec = ob._make_reservation_record(
-                slot=args.slot,
-                owned_globs=owned_globs,
-                ticket_issue=raw_issue,
-                level=pcp_level,
-                parent_conversation_id=pcp_parent,
-                parent_issue=parent_issue_val,
-                output_dir=str(out_dir),
-                done_sentinel=str(out_dir / "DONE.json"),
-                now=now_dt,
-            )
-            reservation_token = res_rec["reservation_token"]
-            convs.append(res_rec)
-            reg["conversations"] = convs
-            ob._atomic_write_json(reg_path, reg)
+            req_slot = str(args.slot or "")
+            req_issue = str(raw_issue or "")
+            req_out_dir = str(out_dir or "")
+            req_parent = str(pcp_parent or "")
+            idempotent_match: dict[str, Any] | None = None
+            for existing in convs:
+                if not isinstance(existing, dict):
+                    continue
+                if str(existing.get("slot") or "") != req_slot:
+                    continue
+                existing_issue = str(existing.get("ticket_issue") or "")
+                if req_issue:
+                    if existing_issue != req_issue:
+                        continue
+                else:
+                    existing_out = str(existing.get("output_dir") or "")
+                    existing_parent = str(existing.get("parent_conversation_id") or "")
+                    if not (
+                        (req_out_dir and existing_out == req_out_dir)
+                        or (req_parent and existing_parent == req_parent)
+                    ):
+                        continue
+                existing_status = str(existing.get("status") or "").strip().lower()
+                existing_cid = str(existing.get("conversation_id") or "").strip()
+                if existing_cid and existing_status in {"launched", "failed_post_create"}:
+                    idempotent_match = existing
+                    break
+                if existing_status == "reserving":
+                    idempotent_match = existing
+                    break
+
+            if idempotent_match is not None:
+                reservation_token = str(idempotent_match.get("reservation_token") or "")
+            else:
+                candidate_entry: dict[str, Any] = {
+                    "slot": args.slot,
+                    "level": pcp_level,
+                    "owned_globs": list(owned_globs),
+                    "ticket_issue": raw_issue,
+                    "output_dir": str(out_dir),
+                    "done_sentinel": str(out_dir / "DONE.json"),
+                    "status": "reserving",
+                }
+                if pcp_parent:
+                    candidate_entry["parent_conversation_id"] = pcp_parent
+                if parent_issue_val:
+                    candidate_entry["parent_issue"] = parent_issue_val
+                ob._validate_reservation_conflicts(
+                    convs,
+                    [candidate_entry],
+                    allow_overlap=bool(getattr(args, "allow_glob_overlap", False)),
+                    reject_same_slot=True,
+                    now=now_dt,
+                )
+                res_rec = ob._make_reservation_record(
+                    slot=args.slot,
+                    owned_globs=owned_globs,
+                    ticket_issue=raw_issue,
+                    level=pcp_level,
+                    parent_conversation_id=pcp_parent,
+                    parent_issue=parent_issue_val,
+                    output_dir=str(out_dir),
+                    done_sentinel=str(out_dir / "DONE.json"),
+                    now=now_dt,
+                )
+                reservation_token = res_rec["reservation_token"]
+                convs.append(res_rec)
+                reg["conversations"] = convs
+                ob._atomic_write_json(reg_path, reg)
 
     effective_repo_root_one = resolved_cwd or pathlib.Path.cwd()
     budget_ops_dir = effective_repo_root_one / ".ops"

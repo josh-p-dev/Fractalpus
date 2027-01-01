@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import pathlib
 import sys
 from collections.abc import Callable
@@ -11,6 +12,96 @@ from typing import Any
 
 from fractalpus.bus.fast_spawn import _resolve_fast_spawn_project_id
 from fractalpus.bus.launch_cells import launch_facade as _lf
+
+
+def _find_existing_created_record(
+    reg_path: pathlib.Path | None,
+    *,
+    slot: str,
+    ticket_issue: str,
+    output_dir: str,
+    parent_conversation_id: str,
+) -> dict[str, Any] | None:
+    """Return an existing launched/failed_post_create record matching slot+issue (if any)."""
+    if reg_path is None:
+        return None
+    try:
+        loaded = json.loads(reg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return None
+    convs = loaded.get("conversations") if isinstance(loaded, dict) else None
+    if not isinstance(convs, list):
+        return None
+    req_slot = str(slot or "")
+    req_issue = str(ticket_issue or "")
+    req_out = str(output_dir or "")
+    req_parent = str(parent_conversation_id or "")
+    for entry in convs:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("slot") or "") != req_slot:
+            continue
+        if req_issue:
+            if str(entry.get("ticket_issue") or "") != req_issue:
+                continue
+        else:
+            existing_out = str(entry.get("output_dir") or "")
+            existing_parent = str(entry.get("parent_conversation_id") or "")
+            if not (
+                (req_out and existing_out == req_out)
+                or (req_parent and existing_parent == req_parent)
+            ):
+                continue
+        status = str(entry.get("status") or "").strip().lower()
+        cid = str(entry.get("conversation_id") or "").strip()
+        if cid and status in {"launched", "failed_post_create"}:
+            return entry
+    return None
+
+
+def _lookup_created_conversation_post_failure(
+    ob: Any,
+    *,
+    proj_id: str,
+    title: str,
+    slot: str,
+    ticket_issue: str,
+) -> str:
+    """Best-effort post-exit-1 RPC lookup to detect a conversation created right before failure."""
+    list_fn = getattr(ob, "list_conversations", None)
+    if not callable(list_fn):
+        return ""
+    try:
+        try:
+            raw = list_fn(project_id=proj_id) if proj_id else list_fn()
+        except TypeError:
+            raw = list_fn()
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return ""
+    items: Any = raw.get("conversations") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        return ""
+    req_title = str(title or "").strip()
+    req_proj = str(proj_id or "").strip()
+    req_slot = str(slot or "").strip()
+    req_issue = str(ticket_issue or "").strip()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        cand_cid = str(item.get("conversation_id") or item.get("id") or "").strip()
+        if not cand_cid:
+            continue
+        item_proj = str(item.get("project_id") or "").strip()
+        if req_proj and item_proj and item_proj != req_proj:
+            continue
+        item_title = str(item.get("title") or "").strip()
+        if req_title and item_title == req_title:
+            return cand_cid
+        item_slot = str(item.get("slot") or "").strip()
+        item_issue = str(item.get("ticket_issue") or "").strip()
+        if req_slot and item_slot == req_slot and (not req_issue or item_issue == req_issue):
+            return cand_cid
+    return ""
 
 
 def dispatch_launch_one_lane(
@@ -72,6 +163,28 @@ def dispatch_launch_one_lane(
     pre_auto_overlay_id = ""
     pre_spec_one: dict[str, Any] = {}
     dispatched_prompt = brief_text
+    existing_rec = _find_existing_created_record(
+        reg_path,
+        slot=str(args.slot),
+        ticket_issue=str(raw_issue or ""),
+        output_dir=str(out_dir),
+        parent_conversation_id=str(pcp_parent or ""),
+    )
+    if existing_rec is not None:
+        existing_cid = str(existing_rec.get("conversation_id") or "").strip()
+        return {
+            "cid": existing_cid,
+            "used_model": str(existing_rec.get("effective_model_arg") or existing_rec.get("model") or resolved_model),
+            "launch_utc": str(existing_rec.get("launch_utc") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+            "rec": dict(existing_rec),
+            "brief_text": brief_text,
+            "dispatched_prompt": dispatched_prompt,
+            "pre_dispatch_binding": pre_dispatch_binding,
+            "pre_effective_overlay": pre_effective_overlay,
+            "pre_auto_overlay_id": pre_auto_overlay_id,
+            "pre_spec_one": pre_spec_one,
+            "deduplicated": True,
+        }
     try:
         try:
             task_family_pre = ob.normalize_task_family(epic_val)
@@ -240,6 +353,14 @@ def dispatch_launch_one_lane(
                 raise RuntimeError(f"CreateConversation returned no id: {conv}")
         except BaseException as exc:
             failed_cid = str(getattr(exc, "conversation_id", "") or "").strip()
+            if not failed_cid:
+                failed_cid = _lookup_created_conversation_post_failure(
+                    ob,
+                    proj_id=str(proj_id or ""),
+                    title=str(getattr(args, "title", "") or ""),
+                    slot=str(args.slot),
+                    ticket_issue=str(raw_issue or ""),
+                )
             b_res_id = str(getattr(budget_handle, "reservation_id", "") or "").strip() if budget_handle is not None else ""
             if failed_cid:
                 if reg_path is not None and reservation_token:

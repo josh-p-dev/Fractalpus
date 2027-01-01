@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from fractalpus.merkle_provenance.ledger import (
+    CNSA2_GENESIS_HASH,
     EMPTY_TREE_ROOT,
     GENESIS_HASH,
     ChainCheckpoint,
@@ -28,7 +29,7 @@ from fractalpus.merkle_provenance.verifier import (
 def _make_entry(
     *,
     seq: int = 0,
-    prev_entry_hash: str = GENESIS_HASH,
+    prev_entry_hash: str = CNSA2_GENESIS_HASH,
     action_type: str = "tool_call",
     actor: str = "test-actor",
     payload: dict[str, Any] | None = None,

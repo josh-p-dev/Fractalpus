@@ -16,7 +16,6 @@ from fractalpus.contracts import (
 )
 from fractalpus.effective_work import evaluate_decision_effect_gates
 from fractalpus.merkle_provenance import (
-    GENESIS_HASH,
     MerkleProvenanceLedger,
     append_hook_provenance_receipt,
     build_release_merkle_tree,
@@ -65,7 +64,7 @@ def test_hook_and_action_receipts_bind_the_persisted_chain(workspace):
     assert audit.valid and audit.merkle_root == action.merkle_root
     first, first_effect, second, second_effect = read_ledger_events(ops)
     for pair, previous, entry in (
-        ((first, first_effect), GENESIS_HASH, hook),
+        ((first, first_effect), hook.prev_entry_hash, hook),
         ((second, second_effect), hook.entry_hash, action),
     ):
         delta = assert_pair(

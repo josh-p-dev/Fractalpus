@@ -240,7 +240,7 @@ def test_offline_verification_performance_500_entries(tmp_path: Path) -> None:
     # Build 500 valid chained entries directly in memory and flush once for fast test setup
     ledger = MerkleProvenanceLedger(ledger_path)
     from fractalpus.merkle_provenance.ledger import (
-        GENESIS_HASH,
+        CNSA2_GENESIS_HASH,
         LedgerEntry,
         MerkleFrontier,
         canonical_json_bytes,
@@ -248,7 +248,7 @@ def test_offline_verification_performance_500_entries(tmp_path: Path) -> None:
         hash_leaf,
     )
 
-    prev_hash = GENESIS_HASH
+    prev_hash = CNSA2_GENESIS_HASH
     frontier = MerkleFrontier()
     lines: list[str] = []
     for seq in range(500):

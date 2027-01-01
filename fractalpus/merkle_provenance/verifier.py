@@ -35,6 +35,15 @@ from fractalpus.merkle_provenance.native_digest_bridge import (
     find_native_binary,
     verify_jsonl_chain,
 )
+from fractalpus.security.cnsa2_digest import (
+    DEFAULT_DIGEST_ALG,
+    empty_tree_root_for_alg,
+    genesis_hash_for_alg,
+    infer_digest_alg_from_hex,
+    is_legacy_digest,
+    is_valid_digest_hex,
+    normalize_digest_alg,
+)
 
 
 @dataclass(frozen=True)
@@ -65,17 +74,39 @@ class LedgerAuditResult:
 
 
 def _is_valid_sha256_hex(value: Any) -> bool:
-    if not isinstance(value, str) or len(value) != 64:
-        return False
+    return is_valid_digest_hex(value, alg="sha256")
+
+
+def _peek_ledger_digest_alg(path: Path) -> str:
+    """Detect digest_alg from the first non-empty JSONL line of *path*."""
     try:
-        bytes.fromhex(value)
-        return True
-    except ValueError:
-        return False
+        with path.open("rb") as fh:
+            for raw_line in fh:
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                obj = json.loads(stripped.decode("utf-8"))
+                if not isinstance(obj, dict):
+                    break
+                raw_alg = obj.get("digest_alg")
+                if raw_alg is not None:
+                    return normalize_digest_alg(str(raw_alg))
+                raw_root = obj.get("merkle_root")
+                if isinstance(raw_root, str) and is_valid_digest_hex(raw_root):
+                    return infer_digest_alg_from_hex(raw_root)
+                return "sha256"
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        pass
+    return DEFAULT_DIGEST_ALG
 
 
 def verify_inclusion_proof(proof: InclusionProof) -> VerificationResult:
     """Verify an RFC 6962 O(log N) Merkle inclusion proof offline."""
+    try:
+        alg = normalize_digest_alg(getattr(proof, "digest_alg", DEFAULT_DIGEST_ALG))
+    except ValueError as exc:
+        return VerificationResult(valid=False, reason=str(exc))
+
     if isinstance(proof.tree_size, bool) or not isinstance(proof.tree_size, int):
         return VerificationResult(
             valid=False,
@@ -105,13 +136,13 @@ def verify_inclusion_proof(proof: InclusionProof) -> VerificationResult:
             reason="seq out of bounds for tree_size",
             details={"seq": proof.seq, "tree_size": proof.tree_size},
         )
-    if not _is_valid_sha256_hex(proof.leaf_hash) or not _is_valid_sha256_hex(
-        proof.merkle_root
+    if not is_valid_digest_hex(proof.leaf_hash, alg) or not is_valid_digest_hex(
+        proof.merkle_root, alg
     ):
         return VerificationResult(
             valid=False,
             reason="invalid hex digest in proof",
-            details={"seq": proof.seq},
+            details={"seq": proof.seq, "digest_alg": alg},
         )
     if proof.tree_size > 1 and not proof.siblings:
         return VerificationResult(
@@ -135,16 +166,16 @@ def verify_inclusion_proof(proof: InclusionProof) -> VerificationResult:
                 details={"step": idx},
             )
         side, sibling_hex = item
-        if not _is_valid_sha256_hex(sibling_hex):
+        if not is_valid_digest_hex(sibling_hex, alg):
             return VerificationResult(
                 valid=False,
                 reason=f"invalid sibling hex digest at step {idx}",
-                details={"step": idx},
+                details={"step": idx, "digest_alg": alg},
             )
         if side == "right":
-            current = hash_node(current, sibling_hex)
+            current = hash_node(current, sibling_hex, digest_alg=alg)
         elif side == "left":
-            current = hash_node(sibling_hex, current)
+            current = hash_node(sibling_hex, current, digest_alg=alg)
         else:
             return VerificationResult(
                 valid=False,
@@ -160,6 +191,8 @@ def verify_inclusion_proof(proof: InclusionProof) -> VerificationResult:
                 "seq": proof.seq,
                 "expected_root": proof.merkle_root,
                 "computed_root": current,
+                "digest_alg": alg,
+                "legacy_digest": is_legacy_digest(alg),
             },
         )
     return VerificationResult(
@@ -170,6 +203,8 @@ def verify_inclusion_proof(proof: InclusionProof) -> VerificationResult:
             "tree_size": proof.tree_size,
             "merkle_root": current,
             "proof_length": len(proof.siblings),
+            "digest_alg": alg,
+            "legacy_digest": is_legacy_digest(alg),
         },
     )
 
@@ -178,6 +213,11 @@ def verify_consistency_proof(
     old_root: str, new_root: str, proof: ConsistencyProof
 ) -> VerificationResult:
     """Verify an RFC 6962 §2.1.2 consistency proof between two checkpoints."""
+    try:
+        alg = normalize_digest_alg(getattr(proof, "digest_alg", DEFAULT_DIGEST_ALG))
+    except ValueError as exc:
+        return VerificationResult(valid=False, reason=str(exc))
+
     first = proof.old_size
     second = proof.new_size
 
@@ -203,10 +243,11 @@ def verify_consistency_proof(
             reason="invalid tree sizes: require 0 <= old_size <= new_size",
             details={"old_size": first, "new_size": second},
         )
-    if not _is_valid_sha256_hex(old_root) or not _is_valid_sha256_hex(new_root):
+    if not is_valid_digest_hex(old_root, alg) or not is_valid_digest_hex(new_root, alg):
         return VerificationResult(
             valid=False,
             reason="invalid hex digest for old_root or new_root",
+            details={"digest_alg": alg},
         )
     if proof.old_root != old_root or proof.new_root != new_root:
         return VerificationResult(
@@ -214,8 +255,9 @@ def verify_consistency_proof(
             reason="proof root metadata does not match supplied checkpoint roots",
         )
 
+    expected_empty = empty_tree_root_for_alg(alg)
     if first == 0:
-        if old_root != EMPTY_TREE_ROOT:
+        if old_root != expected_empty:
             return VerificationResult(
                 valid=False,
                 reason="old_size is 0 but old_root is not EMPTY_TREE_ROOT",
@@ -225,7 +267,11 @@ def verify_consistency_proof(
                 valid=False,
                 reason="non-empty proof_hashes for old_size == 0",
             )
-        return VerificationResult(valid=True, reason="ok")
+        return VerificationResult(
+            valid=True,
+            reason="ok",
+            details={"digest_alg": alg, "legacy_digest": is_legacy_digest(alg)},
+        )
 
     if first == second:
         if old_root != new_root:
@@ -238,7 +284,11 @@ def verify_consistency_proof(
                 valid=False,
                 reason="non-empty proof_hashes for old_size == new_size",
             )
-        return VerificationResult(valid=True, reason="ok")
+        return VerificationResult(
+            valid=True,
+            reason="ok",
+            details={"digest_alg": alg, "legacy_digest": is_legacy_digest(alg)},
+        )
 
     if not proof.proof_hashes:
         return VerificationResult(
@@ -246,10 +296,11 @@ def verify_consistency_proof(
             reason="empty consistency proof for strictly growing tree",
         )
     for idx, h in enumerate(proof.proof_hashes):
-        if not _is_valid_sha256_hex(h):
+        if not is_valid_digest_hex(h, alg):
             return VerificationResult(
                 valid=False,
                 reason=f"invalid hex digest in consistency proof at index {idx}",
+                details={"digest_alg": alg},
             )
 
     # RFC 9162 §2.1.4.2 / RFC 6962 consistency verification algorithm
@@ -274,13 +325,13 @@ def verify_consistency_proof(
                 reason="consistency proof has trailing unused hashes",
             )
         if (fn & 1) or (fn == sn):
-            fr = hash_node(c, fr)
-            sr = hash_node(c, sr)
+            fr = hash_node(c, fr, digest_alg=alg)
+            sr = hash_node(c, sr, digest_alg=alg)
             while fn != 0 and (fn & 1) == 0:
                 fn >>= 1
                 sn >>= 1
         else:
-            sr = hash_node(sr, c)
+            sr = hash_node(sr, c, digest_alg=alg)
         fn >>= 1
         sn >>= 1
 
@@ -310,6 +361,8 @@ def verify_consistency_proof(
             "new_size": second,
             "old_root": fr,
             "new_root": sr,
+            "digest_alg": alg,
+            "legacy_digest": is_legacy_digest(alg),
         },
     )
 
@@ -421,7 +474,8 @@ def _verify_entry_line(
             ),
         )
 
-    recomputed_leaf = hash_leaf(entry.core_dict())
+    alg = frontier.digest_alg
+    recomputed_leaf = hash_leaf(entry.core_dict(), digest_alg=alg)
     if recomputed_leaf != entry.leaf_hash:
         return (
             None,
@@ -439,7 +493,9 @@ def _verify_entry_line(
             ),
         )
 
-    recomputed_entry_hash = compute_entry_hash(prev_entry_hash, recomputed_leaf)
+    recomputed_entry_hash = compute_entry_hash(
+        prev_entry_hash, recomputed_leaf, digest_alg=alg
+    )
     if recomputed_entry_hash != entry.entry_hash:
         return (
             None,
@@ -495,8 +551,11 @@ def _verify_ledger_stream(
     expected_checkpoint: ChainCheckpoint | None = None,
 ) -> tuple[LedgerAuditResult, str]:
     """Stream and verify a JSONL provenance ledger in O(log N) memory."""
-    prev_entry_hash = GENESIS_HASH
-    frontier = MerkleFrontier()
+    alg = _peek_ledger_digest_alg(path)
+    genesis = genesis_hash_for_alg(alg)
+    empty_root = empty_tree_root_for_alg(alg)
+    prev_entry_hash = genesis
+    frontier = MerkleFrontier(digest_alg=alg)
     seen_entry_hashes: set[str] = set()
     entry_count = 0
 
@@ -566,24 +625,28 @@ def _verify_ledger_stream(
                 LedgerAuditResult(
                     valid=False,
                     entry_count=0,
-                    merkle_root=EMPTY_TREE_ROOT,
+                    merkle_root=empty_root,
                     failure_seq=0,
                     reason=(
                         f"ledger truncated: expected at least {expected_checkpoint.tree_size} "
                         "entries from checkpoint, found 0"
                     ),
                 ),
-                GENESIS_HASH,
+                genesis,
             )
         return (
             LedgerAuditResult(
                 valid=True,
                 entry_count=0,
-                merkle_root=EMPTY_TREE_ROOT,
+                merkle_root=empty_root,
                 failure_seq=None,
                 reason="ok (empty ledger)",
+                details={
+                    "digest_alg": alg,
+                    "legacy_digest": is_legacy_digest(alg),
+                },
             ),
-            GENESIS_HASH,
+            genesis,
         )
 
     if expected_checkpoint is not None and entry_count < expected_checkpoint.tree_size:
@@ -608,6 +671,10 @@ def _verify_ledger_stream(
             merkle_root=final_root,
             failure_seq=None,
             reason="ok",
+            details={
+                "digest_alg": alg,
+                "legacy_digest": is_legacy_digest(alg),
+            },
         ),
         prev_entry_hash,
     )
@@ -624,40 +691,44 @@ def verify_ledger_file(
         return LedgerAuditResult(
             valid=False,
             entry_count=0,
-            merkle_root=EMPTY_TREE_ROOT,
+            merkle_root=empty_tree_root_for_alg(DEFAULT_DIGEST_ALG),
             failure_seq=None,
             reason=f"ledger file not found: {path.name}",
         )
+
+    alg = _peek_ledger_digest_alg(path)
+    genesis = genesis_hash_for_alg(alg)
+    empty_root = empty_tree_root_for_alg(alg)
 
     if expected_checkpoint is not None:
         if expected_checkpoint.tree_size < 0:
             return LedgerAuditResult(
                 valid=False,
                 entry_count=0,
-                merkle_root=EMPTY_TREE_ROOT,
+                merkle_root=empty_root,
                 failure_seq=None,
                 reason="expected_checkpoint.tree_size must be non-negative",
                 details={"tree_size": expected_checkpoint.tree_size},
             )
         if expected_checkpoint.tree_size == 0 and (
-            expected_checkpoint.merkle_root != EMPTY_TREE_ROOT
-            or expected_checkpoint.last_entry_hash != GENESIS_HASH
+            expected_checkpoint.merkle_root != empty_root
+            or expected_checkpoint.last_entry_hash != genesis
         ):
             return LedgerAuditResult(
                 valid=False,
                 entry_count=0,
-                merkle_root=EMPTY_TREE_ROOT,
+                merkle_root=empty_root,
                 failure_seq=None,
                 reason="invalid genesis checkpoint for tree_size == 0",
                 details={
-                    "expected_merkle_root": EMPTY_TREE_ROOT,
+                    "expected_merkle_root": empty_root,
                     "checkpoint_merkle_root": expected_checkpoint.merkle_root,
-                    "expected_last_entry_hash": GENESIS_HASH,
+                    "expected_last_entry_hash": genesis,
                     "checkpoint_last_entry_hash": expected_checkpoint.last_entry_hash,
                 },
             )
 
-    if find_native_binary() is not None:
+    if alg == "sha256" and find_native_binary() is not None:
         try:
             raw_text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -669,7 +740,7 @@ def verify_ledger_file(
                 return LedgerAuditResult(
                     valid=False,
                     entry_count=int(native_resp.get("entry_count", 0)),
-                    merkle_root=EMPTY_TREE_ROOT,
+                    merkle_root=empty_root,
                     failure_seq=int(failure_seq) if isinstance(failure_seq, int) and failure_seq >= 0 else None,
                     reason=str(native_resp.get("reason") or "native hash-chain verification failed"),
                     details={
@@ -775,8 +846,9 @@ def _verify_ledger_incremental(
             None,
         )
 
-    frontier = MerkleFrontier()
-    prev_entry_hash = GENESIS_HASH
+    alg = _peek_ledger_digest_alg(path)
+    frontier = MerkleFrontier(digest_alg=alg)
+    prev_entry_hash = genesis_hash_for_alg(alg)
     seen_entry_hashes: set[str] = set()
     entry_count = 0
     bytes_read = 0
@@ -938,7 +1010,18 @@ def verify_slsa_bundle(bundle: Mapping[str, Any]) -> VerificationResult:
     entries = bundle.get("entries")
     proofs = bundle.get("inclusion_proofs")
 
-    if not _is_valid_sha256_hex(bundle_root):
+    raw_alg = bundle.get("digest_alg")
+    try:
+        if raw_alg is not None:
+            alg = normalize_digest_alg(str(raw_alg))
+        elif isinstance(bundle_root, str) and is_valid_digest_hex(bundle_root):
+            alg = infer_digest_alg_from_hex(bundle_root)
+        else:
+            alg = "sha256"
+    except ValueError as exc:
+        return VerificationResult(valid=False, reason=str(exc))
+
+    if not is_valid_digest_hex(bundle_root, alg):
         return VerificationResult(valid=False, reason="invalid bundle merkle_root")
     if not isinstance(entries, list) or not isinstance(proofs, list):
         return VerificationResult(
@@ -977,7 +1060,7 @@ def verify_slsa_bundle(bundle: Mapping[str, Any]) -> VerificationResult:
         seen_seqs.add(entry.seq)
         seen_entry_hashes.add(entry.entry_hash)
 
-        recomputed_leaf = hash_leaf(entry.core_dict())
+        recomputed_leaf = hash_leaf(entry.core_dict(), digest_alg=alg)
         if recomputed_leaf != entry.leaf_hash:
             return VerificationResult(
                 valid=False,
@@ -1012,6 +1095,8 @@ def verify_slsa_bundle(bundle: Mapping[str, Any]) -> VerificationResult:
             "verified_entries": len(entries),
             "tree_size": tree_size,
             "merkle_root": bundle_root,
+            "digest_alg": alg,
+            "legacy_digest": is_legacy_digest(alg),
         },
     )
 
@@ -1109,7 +1194,8 @@ def _verify_release_merkle_bundle(
             reason="key mismatch across leaf_order, leaves, leaf_hashes, and inclusion_proofs",
         )
 
-    if not _is_valid_sha256_hex(parsed.merkle_root):
+    alg = parsed.digest_alg
+    if not is_valid_digest_hex(parsed.merkle_root, alg):
         return VerificationResult(valid=False, reason="invalid bundle merkle_root")
 
     ordered_hashes: list[str] = []
@@ -1131,7 +1217,7 @@ def _verify_release_merkle_bundle(
                 details={"leaf": name, "violations": list(name_violations + payload_violations)},
             )
 
-        recomputed_leaf_hash = hash_leaf({"name": name, "payload": payload})
+        recomputed_leaf_hash = hash_leaf({"name": name, "payload": payload}, digest_alg=alg)
         stored_leaf_hash = parsed.leaf_hashes[name]
         if stored_leaf_hash != recomputed_leaf_hash:
             return VerificationResult(
@@ -1173,7 +1259,7 @@ def _verify_release_merkle_bundle(
 
         ordered_hashes.append(recomputed_leaf_hash)
 
-    recomputed_root = compute_merkle_root(ordered_hashes)
+    recomputed_root = compute_merkle_root(ordered_hashes, digest_alg=alg)
     if recomputed_root != parsed.merkle_root:
         return VerificationResult(
             valid=False,
@@ -1191,6 +1277,8 @@ def _verify_release_merkle_bundle(
             "tree_size": parsed.tree_size,
             "leaf_count": len(parsed.leaf_order),
             "merkle_root": recomputed_root,
+            "digest_alg": alg,
+            "legacy_digest": is_legacy_digest(alg),
         },
     )
 

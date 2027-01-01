@@ -172,7 +172,7 @@ def test_rejects_duplicate_entry_hash_in_verifier_and_slsa_bundle(tmp_path: Path
     new_hash, new_root, err = _verify_entry_line(
         raw_line,
         expected_seq=0,
-        prev_entry_hash=GENESIS_HASH,
+        prev_entry_hash=entry0.prev_entry_hash,
         frontier=frontier,
         seen_entry_hashes=seen,
     )

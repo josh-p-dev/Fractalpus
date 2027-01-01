@@ -9,7 +9,6 @@ Pure Python 3.10+ standard library only; ``python -I`` safe; zero network.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -17,7 +16,6 @@ from typing import Any
 
 from fractalpus.jev_receipts import ReceiptPrivacyError
 from fractalpus.merkle_provenance.ledger import (
-    EMPTY_TREE_ROOT,
     SCHEMA_VERSION,
     InclusionProof,
     canonical_json_bytes,
@@ -26,6 +24,15 @@ from fractalpus.merkle_provenance.ledger import (
     hash_node,
     largest_power_of_two_less_than,
     scan_hard_privacy_rail,
+)
+from fractalpus.security.cnsa2_digest import (
+    DEFAULT_DIGEST_ALG,
+    empty_tree_root_for_alg,
+    hash_bytes,
+    infer_digest_alg_from_hex,
+    is_legacy_digest,
+    is_valid_digest_hex,
+    normalize_digest_alg,
 )
 
 PROOF_BUNDLE_SCHEMA_VERSION: str = SCHEMA_VERSION
@@ -65,17 +72,19 @@ def _require_nonneg_int(value: Any, field_name: str) -> int:
     return value
 
 
-def _require_sha256_hex(value: Any, field_name: str) -> str:
+def _require_digest_hex(value: Any, field_name: str, digest_alg: str) -> str:
     if not isinstance(value, str):
         raise TypeError(f"{field_name} must be a string, got {type(value).__name__}")
-    if not _is_sha256_hex(value):
-        raise ValueError(f"{field_name} must be 64 hexadecimal characters")
+    if not is_valid_digest_hex(value, alg=digest_alg):
+        raise ValueError(f"{field_name} must be valid {digest_alg} hexadecimal")
     return value
 
 
 def _build_inclusion_siblings(
     leaf_hashes: Sequence[str],
     index: int,
+    *,
+    digest_alg: str = DEFAULT_DIGEST_ALG,
 ) -> list[tuple[str, str]]:
     """Build RFC 6962 bottom-up (side, sibling_hash) pairs for *index*."""
     n = len(leaf_hashes)
@@ -83,12 +92,16 @@ def _build_inclusion_siblings(
         return []
     k = largest_power_of_two_less_than(n)
     if index < k:
-        siblings = _build_inclusion_siblings(leaf_hashes[:k], index)
-        right_root = compute_merkle_root(leaf_hashes[k:])
+        siblings = _build_inclusion_siblings(
+            leaf_hashes[:k], index, digest_alg=digest_alg
+        )
+        right_root = compute_merkle_root(leaf_hashes[k:], digest_alg=digest_alg)
         siblings.append(("right", right_root))
         return siblings
-    siblings = _build_inclusion_siblings(leaf_hashes[k:], index - k)
-    left_root = compute_merkle_root(leaf_hashes[:k])
+    siblings = _build_inclusion_siblings(
+        leaf_hashes[k:], index - k, digest_alg=digest_alg
+    )
+    left_root = compute_merkle_root(leaf_hashes[:k], digest_alg=digest_alg)
     siblings.append(("left", left_root))
     return siblings
 
@@ -102,9 +115,11 @@ def _compute_bundle_body(
     inclusion_proofs: dict[str, InclusionProof],
     tree_size: int,
     merkle_root: str,
+    digest_alg: str = DEFAULT_DIGEST_ALG,
+    include_digest_alg: bool = True,
 ) -> dict[str, Any]:
     """Return canonical pre-digest bundle body dict."""
-    return {
+    body: dict[str, Any] = {
         "schema_version": schema_version,
         "receipt_ids": list(receipt_ids),
         "receipts": {rid: receipts[rid] for rid in receipt_ids},
@@ -115,11 +130,16 @@ def _compute_bundle_body(
         "tree_size": tree_size,
         "merkle_root": merkle_root,
     }
+    if include_digest_alg:
+        body["digest_alg"] = digest_alg
+    return body
 
 
-def _compute_bundle_digest(body: Mapping[str, Any]) -> str:
-    """Compute SHA-256 hex digest of canonical JSON bytes for *body*."""
-    return hashlib.sha256(canonical_json_bytes(body)).hexdigest()
+def _compute_bundle_digest(
+    body: Mapping[str, Any], *, digest_alg: str = DEFAULT_DIGEST_ALG
+) -> str:
+    """Compute hex digest of canonical JSON bytes for *body*."""
+    return hash_bytes(canonical_json_bytes(body), alg=digest_alg)
 
 
 @dataclass(frozen=True)
@@ -129,7 +149,9 @@ class ProofBundleVerificationResult:
     valid: bool
     reason: str
     receipt_count: int = 0
-    merkle_root: str = EMPTY_TREE_ROOT
+    merkle_root: str = field(
+        default_factory=lambda: empty_tree_root_for_alg(DEFAULT_DIGEST_ALG)
+    )
     bundle_digest: str = ""
     details: dict[str, Any] = field(default_factory=dict)
 
@@ -157,6 +179,7 @@ class SmartScriptProofBundle:
     tree_size: int
     merkle_root: str
     bundle_digest: str
+    digest_alg: str = DEFAULT_DIGEST_ALG
 
     def to_dict(self) -> dict[str, Any]:
         """Return canonical dict representation including ``bundle_digest``."""
@@ -168,6 +191,7 @@ class SmartScriptProofBundle:
             inclusion_proofs=self.inclusion_proofs,
             tree_size=self.tree_size,
             merkle_root=self.merkle_root,
+            digest_alg=self.digest_alg,
         )
         body["bundle_digest"] = self.bundle_digest
         return body
@@ -184,6 +208,16 @@ class SmartScriptProofBundle:
                 f"Expected mapping for SmartScriptProofBundle, got {type(data).__name__}"
             )
         schema_version = _require_str(data["schema_version"], "schema_version")
+
+        raw_alg = data.get("digest_alg")
+        if raw_alg is not None:
+            digest_alg = normalize_digest_alg(str(raw_alg))
+        else:
+            raw_root = data.get("merkle_root")
+            if isinstance(raw_root, str) and is_valid_digest_hex(raw_root):
+                digest_alg = infer_digest_alg_from_hex(raw_root)
+            else:
+                digest_alg = "sha256"
 
         raw_ids = data["receipt_ids"]
         if not isinstance(raw_ids, (list, tuple)):
@@ -214,7 +248,9 @@ class SmartScriptProofBundle:
         leaf_hashes: dict[str, str] = {}
         for k, v in raw_leaves.items():
             key_str = _require_str(k, "leaf_hashes key")
-            leaf_hashes[key_str] = _require_sha256_hex(v, f"leaf_hashes[{key_str!r}]")
+            leaf_hashes[key_str] = _require_digest_hex(
+                v, f"leaf_hashes[{key_str!r}]", digest_alg
+            )
 
         raw_proofs = data["inclusion_proofs"]
         if not isinstance(raw_proofs, Mapping):
@@ -230,8 +266,10 @@ class SmartScriptProofBundle:
                 inclusion_proofs[key_str] = InclusionProof.from_dict(v)
 
         tree_size = _require_nonneg_int(data["tree_size"], "tree_size")
-        merkle_root = _require_sha256_hex(data["merkle_root"], "merkle_root")
-        bundle_digest = _require_sha256_hex(data["bundle_digest"], "bundle_digest")
+        merkle_root = _require_digest_hex(data["merkle_root"], "merkle_root", digest_alg)
+        bundle_digest = _require_digest_hex(
+            data["bundle_digest"], "bundle_digest", digest_alg
+        )
 
         return cls(
             schema_version=schema_version,
@@ -242,6 +280,7 @@ class SmartScriptProofBundle:
             tree_size=tree_size,
             merkle_root=merkle_root,
             bundle_digest=bundle_digest,
+            digest_alg=digest_alg,
         )
 
     @classmethod
@@ -258,6 +297,8 @@ class SmartScriptProofBundle:
 
 def build_proof_bundle(
     receipts: Mapping[str, Mapping[str, Any]],
+    *,
+    digest_alg: str = DEFAULT_DIGEST_ALG,
 ) -> SmartScriptProofBundle:
     """Build a fail-closed, canonically ordered RFC 6962 proof bundle.
 
@@ -266,6 +307,7 @@ def build_proof_bundle(
         TypeError: If any receipt payload is not a mapping.
         ReceiptPrivacyError: If any receipt ID or payload violates the Hard Privacy Rail.
     """
+    alg = normalize_digest_alg(digest_alg)
     if not isinstance(receipts, Mapping):
         raise TypeError(
             f"receipts must be a non-empty mapping, got {type(receipts).__name__}"
@@ -294,21 +336,24 @@ def build_proof_bundle(
     leaf_hashes: dict[str, str] = {}
     ordered_hashes: list[str] = []
     for rid in receipt_ids:
-        lh = hash_leaf({"receipt_id": rid, "payload": validated_receipts[rid]})
+        lh = hash_leaf(
+            {"receipt_id": rid, "payload": validated_receipts[rid]}, digest_alg=alg
+        )
         leaf_hashes[rid] = lh
         ordered_hashes.append(lh)
 
     tree_size = len(receipt_ids)
-    merkle_root = compute_merkle_root(ordered_hashes)
+    merkle_root = compute_merkle_root(ordered_hashes, digest_alg=alg)
     inclusion_proofs: dict[str, InclusionProof] = {}
     for idx, rid in enumerate(receipt_ids):
-        siblings = tuple(_build_inclusion_siblings(ordered_hashes, idx))
+        siblings = tuple(_build_inclusion_siblings(ordered_hashes, idx, digest_alg=alg))
         inclusion_proofs[rid] = InclusionProof(
             seq=idx,
             tree_size=tree_size,
             leaf_hash=leaf_hashes[rid],
             merkle_root=merkle_root,
             siblings=siblings,
+            digest_alg=alg,
         )
 
     body = _compute_bundle_body(
@@ -319,8 +364,9 @@ def build_proof_bundle(
         inclusion_proofs=inclusion_proofs,
         tree_size=tree_size,
         merkle_root=merkle_root,
+        digest_alg=alg,
     )
-    bundle_digest = _compute_bundle_digest(body)
+    bundle_digest = _compute_bundle_digest(body, digest_alg=alg)
 
     return SmartScriptProofBundle(
         schema_version=PROOF_BUNDLE_SCHEMA_VERSION,
@@ -331,6 +377,7 @@ def build_proof_bundle(
         tree_size=tree_size,
         merkle_root=merkle_root,
         bundle_digest=bundle_digest,
+        digest_alg=alg,
     )
 
 
@@ -340,6 +387,8 @@ def _verify_inclusion_proof_walk(
     expected_tree_size: int,
     expected_leaf_hash: str,
     expected_merkle_root: str,
+    *,
+    digest_alg: str = DEFAULT_DIGEST_ALG,
 ) -> str | None:
     """Return an error reason string if *proof* is invalid, else None."""
     if proof.seq != expected_seq:
@@ -363,12 +412,12 @@ def _verify_inclusion_proof_walk(
     for side, sibling_hash in proof.siblings:
         if side not in ("left", "right"):
             return f"invalid inclusion proof sibling side: {side!r}"
-        if not _is_sha256_hex(sibling_hash):
+        if not is_valid_digest_hex(sibling_hash, alg=digest_alg):
             return "invalid inclusion proof sibling hash"
         if side == "left":
-            current = hash_node(sibling_hash, current)
+            current = hash_node(sibling_hash, current, digest_alg=digest_alg)
         else:
-            current = hash_node(current, sibling_hash)
+            current = hash_node(current, sibling_hash, digest_alg=digest_alg)
 
     if current != expected_merkle_root:
         return "inclusion proof sibling walk does not match merkle_root"
@@ -475,6 +524,7 @@ def verify_proof_bundle(
             bundle_digest=parsed.bundle_digest,
         )
 
+    alg = parsed.digest_alg
     recomputed_leaves: list[str] = []
     for rid in receipt_ids:
         id_violations = scan_hard_privacy_rail(rid)
@@ -498,7 +548,7 @@ def verify_proof_bundle(
                 bundle_digest=parsed.bundle_digest,
                 details={"violations": list(payload_violations)},
             )
-        expected_leaf = hash_leaf({"receipt_id": rid, "payload": payload})
+        expected_leaf = hash_leaf({"receipt_id": rid, "payload": payload}, digest_alg=alg)
         if parsed.leaf_hashes[rid] != expected_leaf:
             return ProofBundleVerificationResult(
                 valid=False,
@@ -509,7 +559,7 @@ def verify_proof_bundle(
             )
         recomputed_leaves.append(expected_leaf)
 
-    recomputed_root = compute_merkle_root(recomputed_leaves)
+    recomputed_root = compute_merkle_root(recomputed_leaves, digest_alg=alg)
     if parsed.merkle_root != recomputed_root:
         return ProofBundleVerificationResult(
             valid=False,
@@ -526,6 +576,7 @@ def verify_proof_bundle(
             expected_tree_size=tree_size,
             expected_leaf_hash=recomputed_leaves[idx],
             expected_merkle_root=recomputed_root,
+            digest_alg=alg,
         )
         if err is not None:
             return ProofBundleVerificationResult(
@@ -544,8 +595,9 @@ def verify_proof_bundle(
         inclusion_proofs=parsed.inclusion_proofs,
         tree_size=parsed.tree_size,
         merkle_root=parsed.merkle_root,
+        digest_alg=alg,
     )
-    recomputed_digest = _compute_bundle_digest(body)
+    recomputed_digest = _compute_bundle_digest(body, digest_alg=alg)
     if parsed.bundle_digest != recomputed_digest:
         return ProofBundleVerificationResult(
             valid=False,
@@ -561,6 +613,10 @@ def verify_proof_bundle(
         receipt_count=tree_size,
         merkle_root=recomputed_root,
         bundle_digest=recomputed_digest,
+        details={
+            "digest_alg": alg,
+            "legacy_digest": is_legacy_digest(alg),
+        },
     )
 
 

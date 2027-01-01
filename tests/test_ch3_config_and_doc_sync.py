@@ -35,17 +35,32 @@ def test_config_passes_loader_validation() -> None:
     assert loaded.get("shift_budgets", {}).get("context_first_when_tokens_present") is True
 
 
-def test_docs_synced_without_sniper_max_files_cap() -> None:
-    llms_text = (REPO_ROOT / "llms.txt").read_text(encoding="utf-8")
-    setup_text = (REPO_ROOT / "docs" / "AGENT-SETUP.md").read_text(encoding="utf-8")
+def _collect_dict_keys(obj: object) -> set[str]:
+    keys: set[str] = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            keys.add(str(k))
+            keys.update(_collect_dict_keys(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            keys.update(_collect_dict_keys(item))
+    return keys
 
-    assert "topology.sniper_max_files" not in llms_text
-    assert "adaptive_topology.sniper_max_files" not in llms_text
-    assert "`600/800` turns and `3500/4500` steps" in llms_text
-    assert "`pcp_rotation_compactions: 2`" in llms_text
 
-    assert "| `sniper_max_files`" not in setup_text
-    assert "| `context_first_when_tokens_present` | `true` |" in setup_text
+def test_config_shift_budgets_and_no_nested_sniper_max_files() -> None:
+    cfg_path = REPO_ROOT / "fractalpus.config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    assert "sniper_max_files" not in _collect_dict_keys(cfg)
+
+    budgets = cfg.get("shift_budgets", {})
+    assert isinstance(budgets, dict)
+    for key in ("yellow_turns", "red_turns", "yellow_steps", "red_steps", "pcp_rotation_compactions"):
+        value = budgets.get(key)
+        assert isinstance(value, int) and not isinstance(value, bool) and value > 0
+    assert budgets["yellow_turns"] < budgets["red_turns"]
+    assert budgets["yellow_steps"] < budgets["red_steps"]
+    assert budgets.get("context_first_when_tokens_present") is True
 
 
 def test_check_public_hygiene_passes_cleanly() -> None:

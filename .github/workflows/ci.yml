@@ -170,7 +170,7 @@ jobs:
             exit 0
           fi
           # shellcheck disable=SC2086
-          PYTHONPATH="" python -B scripts/anti_theater_guard.py --files $CHANGED_PY --diff-base "origin/${BASE_REF}" --strict --format text
+          PYTHONPATH="" python -B scripts/anti_theater_guard.py --files $CHANGED_PY --diff-base "origin/${BASE_REF}" --include-tests --strict --format text
 
       - name: Diff-scoped Per-File Wiring Gate (.py/.blood/.rs)
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only'

@@ -7,6 +7,10 @@ import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
+from fractalpus import board_cells
+from fractalpus.board_cells import __main__ as board_cells_main
 from fractalpus.board_cells.native_work_market_portal import WorkMarketEngine
 from fractalpus.board_cells.work_market.ledger import read_events
 from fractalpus.board_cells.work_market_portal_verifier import (
@@ -238,3 +242,37 @@ def test_work_market_engine_snapshot_and_tampered_events(tmp_path: Path) -> None
     tampered_res = verify_portal_events(tampered, now=t0 + timedelta(seconds=10))
     assert tampered_res.ok is False
     assert "CHAIN_INTEGRITY_ERROR" in tampered_res.violation_codes
+
+
+def test_board_cells_live_entrypoint_discovers_and_invokes_verifier() -> None:
+    """Invoke live fractalpus.board_cells package and CLI entrypoints with behavioral assertions."""
+    assert "work_market_portal_verifier" in board_cells.discover_cell_names()
+
+    cell = board_cells.load_cell("work_market_portal_verifier")
+    resolved_verify = board_cells.resolve_symbol("verify_portal_claims")
+    assert resolved_verify is cell.verify_portal_claims
+
+    now = "2027-01-01T10:00:30Z"
+    ok_res = resolved_verify(
+        [
+            _claim("t-live-1", "w-1", ["src/alpha/*.py"], fencing_token=10),
+            _claim("t-live-2", "w-2", ["src/beta/*.py"], fencing_token=11),
+        ],
+        now=now,
+    )
+    assert ok_res.ok is True
+    assert ok_res.checked_claims == 2
+
+    bad_res = resolved_verify(
+        [
+            _claim("t-live-1", "w-1", ["src/shared/*.py"], fencing_token=10),
+            _claim("t-live-2", "w-2", ["src/shared/app.py"], fencing_token=11),
+        ],
+        now=now,
+    )
+    assert bad_res.ok is False
+    assert "GLOB_COLLISION" in bad_res.violation_codes
+
+    with pytest.raises(SystemExit) as exc_info:
+        board_cells_main.main(["--help"])
+    assert exc_info.value.code == 0

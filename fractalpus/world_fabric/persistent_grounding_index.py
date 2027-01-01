@@ -394,3 +394,30 @@ class PersistentGroundingIndex:
                 reason="ok",
                 integrity_ok=True,
             )
+
+    def warm_seat(
+        self,
+        seat_id: str,
+        target_cache: Any | None = None,
+        *,
+        surface_ids: list[str] | tuple[str, ...] | set[str] | None = None,
+        receipt_path: str | Path | None = None,
+        now_ts: float | None = None,
+        source_model: str = "jev-1.16.0",
+        estimated_call_latency_ms: float = 350.0,
+    ) -> tuple[Any, Any]:
+        """Warm-start a newly spawned seat cache from this persistent index."""
+        from fractalpus.world_fabric.grounding_cache_warmer import (
+            warm_seat_grounding_cache,
+        )
+
+        return warm_seat_grounding_cache(
+            self,
+            seat_id,
+            target_cache=target_cache,
+            surface_ids=surface_ids,
+            receipt_path=receipt_path,
+            now_ts=now_ts,
+            source_model=source_model,
+            estimated_call_latency_ms=estimated_call_latency_ms,
+        )

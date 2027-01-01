@@ -214,3 +214,25 @@ def score_ledger_summary(summary: dict[str, Any], *, prefer_native: bool = True)
         "cold_baseline_bytes": int(summary.get("cold_baseline_bytes", 0)),
     }
     return score_read_share_metrics(payload, prefer_native=prefer_native)
+
+
+def build_roi_receipt_from_summaries(
+    summaries: list[tuple[int, dict[str, Any]]] | list[dict[str, Any]],
+    *,
+    curve_name: str = "desktop_seat_scaling",
+    prefer_native: bool = True,
+) -> Any:
+    """Build a ``SuperlinearRoiReceipt`` from seat-scale ledger summaries.
+
+    Uses a lazy import to avoid circular dependencies with
+    ``superlinear_roi_receipt``.
+    """
+    from fractalpus.world_fabric.superlinear_roi_receipt import (
+        build_superlinear_roi_receipt,
+    )
+
+    return build_superlinear_roi_receipt(
+        summaries,
+        curve_name=curve_name,
+        prefer_native=prefer_native,
+    )

@@ -8,7 +8,6 @@ import hashlib
 import hmac
 import json
 import os
-import platform
 import random
 import re
 import shutil
@@ -34,6 +33,7 @@ WINDOWS_STANDALONE_ASSETS: dict[str, str] = {}
 resolve_release_asset_urls: Any = None
 verify_installed_binaries: Any = None
 verify_release_binary_manifest: Any = None
+from fractalpus.strangler_cells import release_and_composer_helpers as _rc_helpers
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.train_autopilot import CommandResult, CommandRunner, _default_runner
 
@@ -53,23 +53,7 @@ def resolve_native_blood_asset_name(
     machine: str | None = None,
 ) -> str | None:
     """Resolve the platform-specific native Blood binary asset name, or ``None``."""
-    sys_norm = (system if system is not None else platform.system()).strip().lower()
-    mach_norm = (machine if machine is not None else platform.machine()).strip().lower()
-    if sys_norm in {"windows", "win32", "cygwin", "msys"}:
-        if mach_norm in {"amd64", "x86_64", "x64"}:
-            return "fractalpus-native-windows-x86_64.exe"
-        return None
-    if sys_norm in {"darwin", "macos", "osx"}:
-        if mach_norm in {"arm64", "aarch64"}:
-            return "fractalpus-native-macos-arm64"
-        return None
-    if sys_norm == "linux":
-        if mach_norm in {"x86_64", "amd64", "x64"}:
-            return "fractalpus-native-linux-x86_64"
-        if mach_norm in {"arm64", "aarch64"}:
-            return "fractalpus-native-linux-arm64"
-        return None
-    return None
+    return _rc_helpers.resolve_native_blood_asset_name(system=system, machine=machine)
 PYPROJECT_VERSION_RE = re.compile(
     r'(^\[project\][^\n]*\n(?:(?!^\[)[^\n]*\n)*?^version\s*=\s*")([^"]+)(")',
     re.MULTILINE,
@@ -350,18 +334,7 @@ def _sha256_file(path: Path) -> str:
 
 def _check_markdown_fences(path: Path) -> dict[str, Any]:
     """Verify triple-backtick code fences are balanced in a Markdown file."""
-    if not path.exists():
-        return {"path": str(path), "exists": False, "balanced": True, "fence_count": 0}
-    text = path.read_text(encoding="utf-8")
-    fence_count = sum(
-        1 for line in text.splitlines() if line.lstrip().startswith("```")
-    )
-    return {
-        "path": str(path),
-        "exists": True,
-        "balanced": (fence_count % 2) == 0,
-        "fence_count": fence_count,
-    }
+    return _rc_helpers.check_markdown_fences(path)
 
 
 def _verify_wheel_zero_runtime_deps(wheel_path: Path) -> None:
@@ -2046,31 +2019,7 @@ def _run_git(
 
 def parse_commits(log_output: str) -> list[dict[str, Any]]:
     """Parse git log lines formatted as ``%H\\x1f%ct\\x1f%cI\\x1f%s``."""
-    commits: list[dict[str, Any]] = []
-    for raw_line in log_output.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        parts = line.split("\x1f", 3)
-        if len(parts) != 4:
-            continue
-        sha, epoch_str, date_str, subject = parts
-        try:
-            epoch = int(epoch_str)
-        except ValueError:
-            continue
-        type_match = _COMMIT_TYPE_RE.match(subject)
-        commit_type = type_match.group(1).lower() if type_match else "other"
-        commits.append(
-            {
-                "sha": sha,
-                "epoch": epoch,
-                "date": date_str,
-                "subject": subject,
-                "commit_type": commit_type,
-            }
-        )
-    return commits
+    return _rc_helpers.parse_commits(log_output)
 
 
 def compute_oldest_verified_fix_missing(
@@ -2078,22 +2027,7 @@ def compute_oldest_verified_fix_missing(
     now_epoch: float | None = None,
 ) -> dict[str, Any] | None:
     """Return metadata for the oldest unreleased ``fix:`` commit, or ``None``."""
-    fix_commits = [c for c in commits if FIX_COMMIT_RE.match(str(c.get("subject", "")))]
-    if not fix_commits:
-        return None
-    oldest = min(fix_commits, key=lambda c: c["epoch"])
-    ref_epoch = time.time() if now_epoch is None else now_epoch
-    age_seconds = max(0.0, ref_epoch - float(oldest["epoch"]))
-    age_hours = round(age_seconds / 3600.0, 2)
-    age_days = round(age_seconds / 86400.0, 2)
-    return {
-        "sha": oldest["sha"],
-        "date": oldest["date"],
-        "subject": oldest["subject"],
-        "age_hours": age_hours,
-        "age_days": age_days,
-        "provenance": "conventional_commit_heuristic",
-    }
+    return _rc_helpers.compute_oldest_verified_fix_missing(commits, now_epoch=now_epoch)
 
 
 def compute_unreleased_user_facing_age(
@@ -2101,29 +2035,7 @@ def compute_unreleased_user_facing_age(
     now_epoch: float | None = None,
 ) -> dict[str, Any]:
     """Summarize count and age of unreleased ``feat:``, ``fix:``, and ``perf:`` commits."""
-    user_facing = [
-        c for c in commits if USER_FACING_RE.match(str(c.get("subject", "")))
-    ]
-    if not user_facing:
-        return {
-            "count": 0,
-            "oldest_sha": None,
-            "oldest_date": None,
-            "oldest_subject": None,
-            "age_hours": 0.0,
-            "age_days": 0.0,
-        }
-    oldest = min(user_facing, key=lambda c: c["epoch"])
-    ref_epoch = time.time() if now_epoch is None else now_epoch
-    age_seconds = max(0.0, ref_epoch - float(oldest["epoch"]))
-    return {
-        "count": len(user_facing),
-        "oldest_sha": oldest["sha"],
-        "oldest_date": oldest["date"],
-        "oldest_subject": oldest["subject"],
-        "age_hours": round(age_seconds / 3600.0, 2),
-        "age_days": round(age_seconds / 86400.0, 2),
-    }
+    return _rc_helpers.compute_unreleased_user_facing_age(commits, now_epoch=now_epoch)
 
 
 def inspect_release_binary_assets(
@@ -2204,45 +2116,18 @@ def compute_readiness_and_blockers(
     target_version: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate release readiness and return concrete blocker messages."""
-    blockers: list[str] = list(extra_blockers) if extra_blockers else []
-    if is_dirty:
-        blockers.append("Working tree has uncommitted changes.")
-    if version_error:
-        blockers.append(f"Invalid version in pyproject.toml: {version_error}")
-    elif not pyproject_version:
-        blockers.append("Missing version in pyproject.toml.")
-    if tag_error:
-        blockers.append(f"Release tag error: {tag_error}")
-    elif not latest_tag:
-        blockers.append("No release tag found.")
-    if pyproject_version and latest_tag:
-        normalized_tag = _normalize_tag_version(latest_tag)
-        if pyproject_version != normalized_tag:
-            blockers.append(
-                f"Version mismatch: pyproject.toml is {pyproject_version} "
-                f"but latest tag is {latest_tag}."
-            )
-    if ahead_by and ahead_by > 0:
-        blockers.append(
-            f"Current ref is ahead of latest tag by {ahead_by} commit(s)."
-        )
-    if behind_by and behind_by > 0:
-        blockers.append(
-            f"Current ref is behind latest tag by {behind_by} commit(s)."
-        )
-    if oldest_fix_missing is not None:
-        blockers.append(
-            f"Unreleased fix commit present: {oldest_fix_missing['sha']} "
-            f"({oldest_fix_missing['subject']})."
-        )
-    result: dict[str, Any] = {
-        "ready": len(blockers) == 0,
-        "verdict": "ready" if len(blockers) == 0 else "blocked",
-        "blockers": blockers,
-    }
-    if target_version is not None:
-        result["target_version"] = target_version
-    return result
+    return _rc_helpers.compute_readiness_and_blockers(
+        is_dirty=is_dirty,
+        pyproject_version=pyproject_version,
+        latest_tag=latest_tag,
+        ahead_by=ahead_by,
+        oldest_fix_missing=oldest_fix_missing,
+        tag_error=tag_error,
+        behind_by=behind_by,
+        version_error=version_error,
+        extra_blockers=extra_blockers,
+        target_version=target_version,
+    )
 
 
 def compute_artifact_identity(
@@ -2571,24 +2456,7 @@ def build_status_parser() -> argparse.ArgumentParser:
 
 
 def _format_summary(report: dict[str, Any]) -> str:
-    readiness = report["readiness_and_blockers"]
-    identity = report["artifact_identity"]
-    uf = report["unreleased_user_facing_age"]
-    wheel = identity.get("wheel") or {}
-    lines = [
-        f"repo_root: {report['repo_root']}",
-        f"base_ref: {report['base_ref']} | latest_tag: {report['latest_tag']}",
-        f"aligned: {identity['aligned']} | ahead_by: {identity['ahead_by']} | commits_since_tag: {report['commits_since_tag_count']}",
-        f"unreleased_user_facing: {uf['count']} (oldest age_days={uf['age_days']})",
-        f"ready: {readiness['ready']} | verdict: {readiness['verdict']}",
-    ]
-    if "target_version" in report:
-        lines.append(f"target_version: {report['target_version']}")
-    if wheel.get("matches_public") is not None:
-        lines.append(f"wheel_matches_public: {wheel['matches_public']}")
-    for blocker in readiness["blockers"]:
-        lines.append(f"  - blocker: {blocker}")
-    return "\n".join(lines)
+    return _rc_helpers.format_release_status_summary(report)
 
 
 def status_main(argv: list[str] | None = None) -> int:
@@ -2636,41 +2504,11 @@ class DualModeVerificationResult:
 
 
 def _is_safe_artifact_filename(filename: str) -> bool:
-    if not filename or filename in {".", ".."}:
-        return False
-    if "/" in filename or "\\" in filename:
-        return False
-    return not Path(filename).is_absolute()
+    return _rc_helpers.is_safe_artifact_filename(filename)
 
 
 def _parse_sha256sums(sha_file: Path) -> tuple[dict[str, str], str | None]:
-    if not sha_file.is_file():
-        return {}, "sha256sums_missing"
-    try:
-        text = sha_file.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        return {}, f"sha256sums_unreadable:{exc}"
-    entries: dict[str, str] = {}
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        parts = line.split(None, 1)
-        if len(parts) != 2:
-            return {}, f"malformed_line:{line!r}"
-        digest = parts[0].strip().lower()
-        filename = parts[1].strip()
-        filename = filename.removeprefix("*")
-        if not _SHA256_HEX_RE.fullmatch(digest):
-            return {}, f"invalid_sha256:{filename}"
-        if not _is_safe_artifact_filename(filename):
-            return {}, f"unsafe_filename:{filename}"
-        if filename in entries and entries[filename] != digest:
-            return {}, f"conflicting_entry:{filename}"
-        entries[filename] = digest
-    if not entries:
-        return {}, "sha256sums_empty"
-    return entries, None
+    return _rc_helpers.parse_sha256sums(sha_file)
 
 
 def _load_keyring_from_json(keyring_path: Path) -> Any:

@@ -33,7 +33,6 @@ import hashlib
 import hmac
 import importlib
 import json
-import math
 import os
 import re
 import sys
@@ -74,6 +73,7 @@ from fractalpus.smartscripts.s2_providers import (
     enforce_pre_dispatch_guards,
     is_model_banned_safe,
 )
+from fractalpus.strangler_cells import release_and_composer_helpers as _rc_helpers
 
 __all__ = [
     "AUTO_COMPOSER_SCHEMA_VERSION",
@@ -464,19 +464,7 @@ _INPUT_CUE_TO_PORT: dict[str, str] = {
 
 def _tokenize(text: str) -> list[str]:
     """Return lowercase tokens preserving hyphenated compounds and split pieces."""
-    raw = _TOKEN_RE.findall(text.lower())
-    out: list[str] = []
-    seen: set[str] = set()
-    for tok in raw:
-        if tok not in _STOPWORDS and tok not in seen:
-            seen.add(tok)
-            out.append(tok)
-        if "-" in tok:
-            for part in tok.split("-"):
-                if part and part not in _STOPWORDS and part not in seen:
-                    seen.add(part)
-                    out.append(part)
-    return out
+    return _rc_helpers.tokenize_goal_text(text, token_re=_TOKEN_RE, stopwords=_STOPWORDS)
 
 
 def _has_jev_api_key() -> bool:
@@ -500,16 +488,9 @@ def _require_finite_float(
     allow_negative: bool = True,
 ) -> float:
     """Coerce *value* to a finite float, rejecting bool, non-numeric, NaN, and Inf."""
-    if value is None:
-        return default
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{field_name} must be a finite number, got {value!r}")  # noqa: TRY004
-    num = float(value)
-    if not math.isfinite(num):
-        raise ValueError(f"{field_name} must be finite, got {value!r}")
-    if not allow_negative and num < 0.0:
-        raise ValueError(f"{field_name} must be non-negative, got {value!r}")
-    return num
+    return _rc_helpers.require_finite_float(
+        value, field_name, default=default, allow_negative=allow_negative
+    )
 
 
 def _requests_novel_planning(goal: str) -> bool:
@@ -722,20 +703,7 @@ def infer_goal_ports(
 
 def _validate_save_slug(save_as: str) -> str:
     """Validate a composition save slug, rejecting empty, path traversal, and invalid chars."""
-    if not isinstance(save_as, str):
-        raise ValueError("save_as must be a string")  # noqa: TRY004
-    raw = save_as.strip()
-    if not raw:
-        raise ValueError("save_as must not be empty")
-    if ".." in raw or "/" in raw or "\\" in raw or os.sep in raw:
-        raise ValueError(f"save_as must not contain path separators or traversal: {save_as!r}")
-    if os.altsep and os.altsep in raw:
-        raise ValueError(f"save_as must not contain path separators: {save_as!r}")
-    if not _SAVE_SLUG_RE.match(raw):
-        raise ValueError(
-            f"Invalid save_as slug {save_as!r}; must match {_SAVE_SLUG_RE.pattern}"
-        )
-    return raw
+    return _rc_helpers.validate_save_slug(save_as, slug_re=_SAVE_SLUG_RE)
 
 
 _SSDEPOT_SYMBOL_NAMES: tuple[str, ...] = (
@@ -807,98 +775,12 @@ def _is_ssdepot_available() -> bool:
 
 def _lower_step_to_depot_expr(node: Mapping[str, Any]) -> dict[str, Any]:
     """Lower a single step/node mapping into a canonical ``smartscript_depot`` expr."""
-    kind = str(node.get("kind") or "").strip().lower()
-    spec = node.get("spec") if isinstance(node.get("spec"), Mapping) else {}
-    nid = str(node.get("id") or node.get("node_id") or node.get("pack_id") or "step").strip()
-    pack_id = str(node.get("pack_id") or nid).strip()
-
-    if kind == "jev_s1":
-        expr: dict[str, Any] = {
-            "op": "judge",
-            "wire_type": str(spec.get("wire_type") or "choice"),
-            "prompt": str(spec.get("prompt") or f"Verify {nid}"),
-        }
-        if spec.get("sanitizes_taint"):
-            return {
-                "op": "pipe",
-                "steps": [
-                    {"op": "fence", "variant": "airlock", "label": "untrusted_external"},
-                    expr,
-                ],
-            }
-        return expr
-
-    base_expr: dict[str, Any] = {
-        "op": "compose",
-        "variant": "call",
-        "ref": pack_id,
-    }
-    if str(spec.get("taint") or node.get("taint") or "") == "untrusted_external":
-        return {
-            "op": "pipe",
-            "steps": [
-                base_expr,
-                {"op": "fence", "variant": "airlock", "label": "untrusted_external"},
-            ],
-        }
-    return base_expr
+    return _rc_helpers.lower_step_to_depot_expr(node)
 
 
 def _topo_layers_from_nodes(nodes: Sequence[Mapping[str, Any]]) -> list[list[Mapping[str, Any]]]:
     """Compute topological layers from a sequence of node/step mappings."""
-    by_id: dict[str, Mapping[str, Any]] = {}
-    deps_by_id: dict[str, list[str]] = {}
-    for idx, node in enumerate(nodes):
-        if not isinstance(node, Mapping):
-            raise ValueError(f"nodes[{idx}] must be a mapping")  # noqa: TRY004
-        nid = str(node.get("id") or node.get("node_id") or node.get("pack_id") or "").strip()
-        if not nid:
-            raise ValueError(f"nodes[{idx}] is missing a non-empty id")
-        if nid in by_id:
-            raise ValueError(f"Duplicate node id: {nid!r}")
-        by_id[nid] = node
-        deps_raw = node.get("depends_on")
-        if deps_raw is None:
-            deps_by_id[nid] = []
-        elif isinstance(deps_raw, (list, tuple)):
-            deps_by_id[nid] = [str(d).strip() for d in deps_raw if str(d).strip()]
-        else:
-            raise ValueError(f"node {nid!r} 'depends_on' must be a list or tuple")
-
-    if not by_id:
-        return []
-
-    in_degree: dict[str, int] = {nid: 0 for nid in by_id}
-    children: dict[str, list[str]] = {nid: [] for nid in by_id}
-    for nid, deps in deps_by_id.items():
-        for dep in deps:
-            if dep not in by_id:
-                raise ValueError(f"node {nid!r} depends on unknown node id: {dep!r}")
-            in_degree[nid] += 1
-            children[dep].append(nid)
-
-    frontier = sorted(nid for nid, deg in in_degree.items() if deg == 0)
-    layers: list[list[Mapping[str, Any]]] = []
-    visited: set[str] = set()
-    while frontier:
-        layers.append([by_id[nid] for nid in frontier])
-        next_frontier: list[str] = []
-        for nid in frontier:
-            visited.add(nid)
-            for child in children[nid]:
-                in_degree[child] -= 1
-                if in_degree[child] == 0:
-                    next_frontier.append(child)
-        frontier = sorted(next_frontier)
-
-    # Fail closed if any nodes were not reached (dependency cycle).
-    remaining = [nid for nid in by_id if nid not in visited]
-    if remaining:
-        raise graphlib.CycleError(
-            f"Dependency cycle detected among nodes: {sorted(remaining)}",
-            sorted(remaining),
-        )
-    return layers
+    return _rc_helpers.topo_layers_from_nodes(nodes)
 
 
 def build_plan_depot_expr(plan_or_manifest: CompositionPlan | Mapping[str, Any]) -> dict[str, Any]:
@@ -2779,18 +2661,7 @@ def detect_smartscript_redirect(
 
 def format_use_smartscript_redirect(redirect: Mapping[str, Any]) -> str:
     """Render an inline ``[USE-SMARTSCRIPT]`` redirect line from a redirect dict."""
-    msg = redirect.get("message")
-    if isinstance(msg, str) and msg.startswith("[USE-SMARTSCRIPT]"):
-        return msg
-    sid = str(redirect.get("smartscript_id") or "unknown")
-    gear_mix = str(redirect.get("gear_mix") or "S0+S1+S2")
-    invocation = str(redirect.get("suggested_invocation") or f"fractalpus smartscript run {sid}")
-    occurrences = int(redirect.get("occurrences") or 1)
-    depot_ref = str(redirect.get("depot_ref") or f"depot://fractalpus/{sid}@v1")
-    return (
-        f"[USE-SMARTSCRIPT] Repeated raw command ({occurrences}x) matches "
-        f"3-Gear SmartScript '{sid}' [{gear_mix}]. Invoke: {invocation} ({depot_ref})"
-    )
+    return _rc_helpers.format_use_smartscript_redirect(redirect)
 
 
 def detect_recurring_sequences(

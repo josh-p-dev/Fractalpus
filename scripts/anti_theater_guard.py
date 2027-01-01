@@ -128,6 +128,24 @@ def windows_silent_subprocess_kwargs() -> dict[str, Any]:
     return kwargs
 
 
+_SKIP_DIRS = frozenset({
+    ".git",
+    "__pycache__",
+    ".worktrees",
+    "worktrees",
+    ".ops",
+    "build",
+    "dist",
+    "node_modules",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".venv",
+    "venv",
+    "target",
+})
+
+
 def _is_test_path(path: Path) -> bool:
     name = path.name.lower()
     if name.startswith("test_") or name.endswith("_test.py"):
@@ -141,10 +159,19 @@ def _iter_target_files(repo_root: Path) -> list[Path]:
         base = repo_root / subdir
         if not base.is_dir():
             continue
-        for py_file in sorted(base.rglob("*.py")):
-            if _is_test_path(py_file.relative_to(repo_root)):
-                continue
-            files.append(py_file)
+        for dirpath, dirnames, filenames in os.walk(base, topdown=True, followlinks=False):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in _SKIP_DIRS and not d.endswith(".egg-info")
+            )
+            parent = Path(dirpath)
+            for fname in sorted(filenames):
+                if not fname.endswith(".py"):
+                    continue
+                py_file = parent / fname
+                rel = py_file.relative_to(repo_root)
+                if _is_skipped_worktree_path(rel) or _is_test_path(rel):
+                    continue
+                files.append(py_file)
     return files
 
 
@@ -1188,12 +1215,12 @@ def scan_source(source: str, rel_path: str = "<memory>") -> list[dict[str, Any]]
     return findings
 
 
-def _is_skipped_worktree_path(rel_path: str) -> bool:
-    """Return True if path lives inside a nested ``.ops/worktrees/`` checkout."""
-    norm = rel_path.replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    return norm.startswith(".ops/worktrees/") or "/.ops/worktrees/" in norm
+def _is_skipped_worktree_path(rel_path: str | Path) -> bool:
+    """Return True if path lives inside a skipped worktree/build/dist directory."""
+    parts = Path(rel_path).parts if isinstance(rel_path, Path) else Path(rel_path.replace("\\", "/")).parts
+    if any(part in {"worktrees", ".worktrees", "build", "dist"} for part in parts):
+        return True
+    return any(parts[i : i + 2] == (".ops", "worktrees") for i in range(len(parts) - 1))
 
 
 def _resolve_git_changed_files(repo_root: Path, base_ref: str = "origin/main") -> list[str]:

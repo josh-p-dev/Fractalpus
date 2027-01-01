@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import os
 from pathlib import Path
 from typing import Any
 
@@ -81,12 +82,13 @@ def _collect_python_ast_evidence(
 ) -> list[dict[str, Any]]:
     collect_py = _facade_attr("_collect_python_target_files", _collect_python_target_files)
     extract_ast = _facade_attr("extract_hard_cap_ast_evidence", extract_hard_cap_ast_evidence)
+    root_resolved = Path(os.path.normpath(os.fspath(root)))
     collected: list[dict[str, Any]] = []
     for file_path in collect_py(root, target_paths):
         text = _read_text_safe(file_path)
         if text is None:
             continue
-        rel = _display_path(file_path, root)
+        rel = _display_path(file_path, root_resolved)
         collected.extend(extract_ast(text, path=rel))
     return collected
 
@@ -225,11 +227,12 @@ def detect_invented_parallel_caps(
         return []
     collect_cap = _facade_attr("_collect_cap_target_files", _collect_cap_target_files)
     scan_text = _facade_attr("_scan_text_for_invented_caps", _scan_text_for_invented_caps)
+    root_resolved = Path(os.path.normpath(os.fspath(root)))
     findings: list[SandbagFinding] = []
     for file_path in collect_cap(root, target_paths):
         text = _read_text_safe(file_path)
         if text is None:
             continue
-        rel = _display_path(file_path, root)
+        rel = _display_path(file_path, root_resolved)
         findings.extend(scan_text(text, path=rel))
     return findings

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.crucibles.live_contract_canaries import run_live_contract_canaries
+from fractalpus.crucibles.studio_e2e_orchestrator import build_studio_e2e_summary_hook
 from fractalpus.crucibles.win32_popup_canary import run_win32_popup_canary
 from fractalpus.mcp_server.live_state import read_mcp_server_live, read_upgrade_epoch
 from fractalpus.rsi.autonomous_loop_state import (
@@ -293,6 +294,7 @@ def _build_live_activation_evidence(
     prior_upgrade_epoch: Mapping[str, Any] | None = None,
     tier1_result: Mapping[str, Any] | None = None,
     tier2_result: Mapping[str, Any] | None = None,
+    studio_e2e_result: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     live = dict(mcp_live) if isinstance(mcp_live, Mapping) else {}
     epoch = dict(upgrade_epoch) if isinstance(upgrade_epoch, Mapping) else {}
@@ -357,6 +359,11 @@ def _build_live_activation_evidence(
         activation["live_contract_canaries"] = dict(tier1_result)
     if tier2_result is not None:
         activation["win32_popup_canary"] = dict(tier2_result)
+    activation["studio_e2e_orchestrator"] = (
+        dict(studio_e2e_result)
+        if studio_e2e_result is not None
+        else build_studio_e2e_summary_hook(None)
+    )
     return activation
 
 

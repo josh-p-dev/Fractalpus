@@ -18,6 +18,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.native_cutover.cli_parity_suite import (
+    CliExecutionResult,
+    CliParityCase,
+    CliParitySuiteReceipt,
+    run_cli_parity_suite,
+)
+
 
 def _utc_now_iso() -> str:
     """Return an ISO-8601 UTC timestamp compatible with Python 3.10+."""
@@ -131,6 +138,7 @@ class NativeBenchmarkReceipt:
     speedup_p99: float
     speedup_ratio: float
     timestamp_utc: str
+    cli_parity_summary: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -147,6 +155,7 @@ class NativeBenchmarkReceipt:
             "speedup_p99": self.speedup_p99,
             "speedup_ratio": self.speedup_ratio,
             "timestamp_utc": self.timestamp_utc,
+            "cli_parity_summary": self.cli_parity_summary,
         }
 
     def to_json(self, *, indent: int = 2) -> str:
@@ -168,6 +177,15 @@ def run_native_benchmark_crucible(
     *,
     iterations: int = 100,
     output_path: Path | None = None,
+    cli_parity_receipt: CliParitySuiteReceipt | None = None,
+    cli_parity_runners: (
+        tuple[
+            Callable[[CliParityCase], CliExecutionResult],
+            Callable[[CliParityCase], CliExecutionResult],
+        ]
+        | None
+    ) = None,
+    cli_parity_cases: tuple[CliParityCase, ...] | None = None,
 ) -> NativeBenchmarkReceipt:
     """Run paired native vs Python workloads and verify strict 100% output parity.
 
@@ -211,6 +229,15 @@ def run_native_benchmark_crucible(
     speedup_p95 = _safe_speedup_ratio(python_hist.p95_ms, native_hist.p95_ms)
     speedup_p99 = _safe_speedup_ratio(python_hist.p99_ms, native_hist.p99_ms)
 
+    effective_cli_parity = cli_parity_receipt
+    if effective_cli_parity is None and cli_parity_runners is not None:
+        cli_native_runner, cli_python_runner = cli_parity_runners
+        effective_cli_parity = run_cli_parity_suite(
+            cli_native_runner,
+            cli_python_runner,
+            cases=cli_parity_cases,
+        )
+
     receipt = NativeBenchmarkReceipt(
         workload_name=workload_name,
         iterations_requested=iterations,
@@ -224,6 +251,9 @@ def run_native_benchmark_crucible(
         speedup_p99=speedup_p99,
         speedup_ratio=speedup_p99,
         timestamp_utc=_utc_now_iso(),
+        cli_parity_summary=(
+            effective_cli_parity.summary_dict() if effective_cli_parity is not None else None
+        ),
     )
 
     if output_path is not None:

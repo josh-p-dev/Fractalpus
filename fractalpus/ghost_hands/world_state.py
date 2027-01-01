@@ -866,6 +866,22 @@ class WorldStateFabric:
             "reused": True,
         }
 
+    def sync_studio_observations(
+        self,
+        sync: Any,
+        *,
+        surface_id: str | None = None,
+        now_ms: int | None = None,
+        agent_id: str = "studio_sync",
+    ) -> Any:
+        """Opt-in bridge syncing validated read-only studio observations into this store."""
+        return sync.sync_to_world_state(
+            self,
+            surface_id=surface_id,
+            now_ms=now_ms,
+            agent_id=agent_id,
+        )
+
     def close(self) -> None:
         """Close the underlying SQLite connection."""
         with self._lock:

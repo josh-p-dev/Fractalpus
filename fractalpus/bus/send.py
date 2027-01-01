@@ -224,6 +224,71 @@ def _record_bus_state_event_safe(
         return None
 
 
+def _enqueue_failed_handoff_safe(
+    envelope: dict[str, Any],
+    *,
+    error: str = "",
+    source: str = "bus.send",
+    ops_dir: pathlib.Path | str | None = None,
+    dlq_path: pathlib.Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Best-effort DLQ persistence for failed handoffs (never raises)."""
+    try:
+        from fractalpus.scale_ops.bus_dlq_replay import enqueue_dead_letter
+
+        return enqueue_dead_letter(
+            envelope,
+            error=error,
+            source=source,
+            ops_dir=ops_dir,
+            dlq_path=dlq_path,
+        )
+    except Exception:  # noqa: BLE001 — fail-safe DLQ wiring must not mask send rc
+        return None
+
+
+def replay_failed_handoffs(
+    deliver_fn: Any = None,
+    *,
+    ops_dir: pathlib.Path | str | None = None,
+    dlq_path: pathlib.Path | str | None = None,
+    stop_on_error: bool = False,
+) -> dict[str, Any]:
+    """Replay pending dead-lettered bus handoffs via ``bus_dlq_replay.replay_dlq``."""
+    from fractalpus.scale_ops.bus_dlq_replay import replay_dlq
+
+    callback = deliver_fn
+    if callback is None:
+        from fractalpus.comms.router import send_comms_message
+
+        def _default_deliver(entry: dict[str, Any]) -> dict[str, Any]:
+            env = entry.get("envelope") if isinstance(entry.get("envelope"), dict) else {}
+            return send_comms_message(
+                to=str(env.get("to") or ""),
+                kind=str(env.get("kind") or ""),
+                priority=(str(env.get("priority") or "").strip() or None),
+                message=str(env.get("message") or ""),
+                payload=env.get("payload") if isinstance(env.get("payload"), dict) else {},
+                sender_cid=str(env.get("sender_cid") or ""),
+                sender_slot=str(env.get("sender_slot") or ""),
+                sender_role=str(env.get("sender_role") or ""),
+                correlation_id=str(env.get("correlation_id") or ""),
+                idempotency_key=str(env.get("idempotency_key") or ""),
+                ttl_s=env.get("ttl_s"),
+                wave_complete=bool(env.get("wave_complete", False)),
+                ops_dir=ops_dir,
+            )
+
+        callback = _default_deliver
+
+    return replay_dlq(
+        callback,
+        stop_on_error=stop_on_error,
+        ops_dir=ops_dir,
+        dlq_path=dlq_path,
+    )
+
+
 def _emit_json(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, default=str), flush=True)
 
@@ -276,6 +341,22 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
                 _emit_json(liveness)
                 return 2
         rc = int(resolve_org_bus(org_bus_mod).cmd_send(args))
+        if rc != 0:
+            _enqueue_failed_handoff_safe(
+                {
+                    "to": legacy_target,
+                    "kind": "legacy",
+                    "message": str(getattr(args, "msg", "") or getattr(args, "message", "") or ""),
+                    "payload": {"mode": "legacy", "rc": rc},
+                    "sender_cid": str(getattr(args, "from_cid", "") or "").strip(),
+                    "sender_slot": str(getattr(args, "from_slot", "") or "").strip(),
+                    "correlation_id": str(getattr(args, "correlation_id", "") or "").strip(),
+                    "idempotency_key": str(getattr(args, "idempotency_key", "") or "").strip(),
+                },
+                error=f"legacy cmd_send exited with rc={rc}",
+                source="bus.send.legacy",
+                ops_dir=ops_dir,
+            )
         _record_bus_state_event_safe(
             "send",
             conversation_id=legacy_target,
@@ -385,6 +466,20 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
     from fractalpus.comms.router import send_comms_message
 
     message = str(getattr(args, "message", "") or getattr(args, "msg", "") or "")
+    envelope_for_dlq: dict[str, Any] = {
+        "to": to,
+        "kind": kind,
+        "priority": (str(getattr(args, "priority", "") or "").strip() or ""),
+        "message": message,
+        "payload": payload,
+        "sender_cid": str(getattr(args, "from_cid", "") or "").strip(),
+        "sender_slot": str(getattr(args, "from_slot", "") or "").strip(),
+        "sender_role": str(getattr(args, "from_role", "") or "").strip(),
+        "correlation_id": str(getattr(args, "correlation_id", "") or "").strip(),
+        "idempotency_key": str(getattr(args, "idempotency_key", "") or "").strip(),
+        "ttl_s": ttl_s,
+        "wave_complete": bool(getattr(args, "wave_complete", False)),
+    }
     try:
         receipt = send_comms_message(
             to=to,
@@ -392,16 +487,22 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
             priority=(str(getattr(args, "priority", "") or "").strip() or None),
             message=message,
             payload=payload,
-            sender_cid=str(getattr(args, "from_cid", "") or "").strip(),
-            sender_slot=str(getattr(args, "from_slot", "") or "").strip(),
-            sender_role=str(getattr(args, "from_role", "") or "").strip(),
-            correlation_id=str(getattr(args, "correlation_id", "") or "").strip(),
-            idempotency_key=str(getattr(args, "idempotency_key", "") or "").strip(),
+            sender_cid=envelope_for_dlq["sender_cid"],
+            sender_slot=envelope_for_dlq["sender_slot"],
+            sender_role=envelope_for_dlq["sender_role"],
+            correlation_id=envelope_for_dlq["correlation_id"],
+            idempotency_key=envelope_for_dlq["idempotency_key"],
             ttl_s=ttl_s,
-            wave_complete=bool(getattr(args, "wave_complete", False)),
+            wave_complete=envelope_for_dlq["wave_complete"],
             ops_dir=ops_dir,
         )
     except ValueError as exc:
+        dlq_receipt = _enqueue_failed_handoff_safe(
+            envelope_for_dlq,
+            error=str(exc),
+            source="bus.send.comms_v2",
+            ops_dir=ops_dir,
+        )
         _emit_bus_decision_effect(
             action="handle_send",
             consumer_id="fractalpus.comms.router_consumer",
@@ -413,7 +514,11 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
             crash=True,
             ops_dir=ops_dir,
         )
-        _emit_json({"ok": False, "error": str(exc)})
+        err_out: dict[str, Any] = {"ok": False, "error": str(exc)}
+        if isinstance(dlq_receipt, dict) and dlq_receipt.get("digest"):
+            err_out["dlq_digest"] = dlq_receipt["digest"]
+            err_out["dlq_enqueued"] = bool(dlq_receipt.get("enqueued"))
+        _emit_json(err_out)
         return 2
 
     delivery_state = str(receipt.get("delivery_state") or "") if isinstance(receipt, dict) else ""
@@ -475,14 +580,37 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
         ops_dir=ops_dir,
     )
     if not isinstance(receipt, dict):
-        _emit_json({
+        dlq_receipt = _enqueue_failed_handoff_safe(
+            envelope_for_dlq,
+            error="send_comms_message returned non-dict receipt",
+            source="bus.send.comms_v2",
+            ops_dir=ops_dir,
+        )
+        bad_out: dict[str, Any] = {
             "ok": False,
             "error": "send_comms_message returned non-dict receipt",
             "receipt_type": type(receipt).__name__,
-        })
+        }
+        if isinstance(dlq_receipt, dict) and dlq_receipt.get("digest"):
+            bad_out["dlq_digest"] = dlq_receipt["digest"]
+            bad_out["dlq_enqueued"] = bool(dlq_receipt.get("enqueued"))
+        _emit_json(bad_out)
         return 2
     if event_id is not None:
         receipt = {**receipt, "state_store_event_id": event_id}
+    if receipt.get("ok") is not True:
+        dlq_receipt = _enqueue_failed_handoff_safe(
+            envelope_for_dlq,
+            error=str(receipt.get("error") or delivery_state or "send_failed"),
+            source="bus.send.comms_v2",
+            ops_dir=ops_dir,
+        )
+        if isinstance(dlq_receipt, dict) and dlq_receipt.get("digest"):
+            receipt = {
+                **receipt,
+                "dlq_digest": dlq_receipt["digest"],
+                "dlq_enqueued": bool(dlq_receipt.get("enqueued")),
+            }
     _emit_json(receipt)
     return 0 if receipt.get("ok") is True else 1
 

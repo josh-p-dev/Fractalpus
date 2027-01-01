@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from fractalpus.security.egress_redactor import redact_egress_text
+
 SOLE_FOUNDER_LOGIN = "josh-p-dev"
 SOLE_FOUNDER_ASSOCIATION = "OWNER"
 TRUST_TIER_SOLE_FOUNDER = "sole_founder_owner"
@@ -277,6 +279,18 @@ def sanitize_external_text(
 
     for category, rule_id, pattern in _INJECTION_AND_SECRET_RULES:
         cleaned = _apply_rule(cleaned, category, rule_id, pattern, detections)
+
+    egress_result = redact_egress_text(cleaned, fail_closed=True, replacement=" ")
+    if egress_result.hits:
+        for hit in egress_result.hits:
+            detections.append(
+                FirewallDetection(
+                    category=hit.category,
+                    rule_id=hit.rule_id,
+                    count=hit.count,
+                )
+            )
+    cleaned = egress_result.redacted_text
 
     normalized = re.sub(r"\s+", " ", cleaned).strip()
     limit = 0 if type(max_chars) is not int else max(0, max_chars)

@@ -1,0 +1,230 @@
+namespace policy_pack_s0
+
+@derive(std.Json)
+priv struct SelfTestResponse {
+    pub ok: bool
+    pub crate: str
+    pub version: str
+    pub checks_passed: u64
+}
+
+@derive(std.Json)
+priv struct ErrorResponse {
+    pub ok: bool
+    pub allowed: bool
+    pub error_code: str
+    pub reason: str
+    pub model_id: str
+    pub egress_host: str
+}
+
+priv fn base_pack(expires: str) -> PolicyPackInput {
+    PolicyPackInput {
+        schema_version: .Some("org-policy-pack.v1"),
+        allowed_models: .Some(["deepseek-v4.1-flash-1214"]),
+        denied_models: .Some(["blocked-model"]),
+        egress_allowlist: .Some(["*.openrouter.ai"]),
+        egress_denylist: .Some(["evil.example.com"]),
+        expires_utc: .Some(expires.clone()),
+    }
+}
+
+priv fn run_self_test() -> u64 {
+    let passed: u64 = 0u64
+
+    // 1. Allow valid model + subdomain host
+    let ok_res = eval_policy(PolicyEvalInput {
+        model_id: .Some("deepseek-v4.1-flash-1214"),
+        egress_host: .Some("api.openrouter.ai"),
+        now_utc: .Some("2027-01-01T12:00:00Z"),
+        policy_pack: .Some(base_pack("2028-01-01T00:00:00Z")),
+    })
+    if ok_res.ok && ok_res.allowed && ok_res.error_code.is_empty() {
+        passed += 1u64
+    }
+
+    // 2. Deny explicitly blocked model
+    let deny_model = eval_policy(PolicyEvalInput {
+        model_id: .Some("blocked-model"),
+        egress_host: .Some("api.openrouter.ai"),
+        now_utc: .Some("2027-01-01T12:00:00Z"),
+        policy_pack: .Some(base_pack("2028-01-01T00:00:00Z")),
+    })
+    if !deny_model.ok && !deny_model.allowed && deny_model.error_code == "POLICY_DENIED" {
+        passed += 1u64
+    }
+
+    // 3. Deny explicitly blocked egress host
+    let deny_host = eval_policy(PolicyEvalInput {
+        model_id: .Some("deepseek-v4.1-flash-1214"),
+        egress_host: .Some("evil.example.com"),
+        now_utc: .Some("2027-01-01T12:00:00Z"),
+        policy_pack: .Some(base_pack("2028-01-01T00:00:00Z")),
+    })
+    if !deny_host.ok && !deny_host.allowed && deny_host.error_code == "POLICY_DENIED" {
+        passed += 1u64
+    }
+
+    // 4. Reject expired policy pack
+    let exp_res = eval_policy(PolicyEvalInput {
+        model_id: .Some("deepseek-v4.1-flash-1214"),
+        egress_host: .Some("api.openrouter.ai"),
+        now_utc: .Some("2028-01-01T00:00:00Z"),
+        policy_pack: .Some(base_pack("2028-01-01T00:00:00Z")),
+    })
+    if !exp_res.ok && !exp_res.allowed && exp_res.error_code == "POLICY_EXPIRED" {
+        passed += 1u64
+    }
+
+    // 5. Reject malformed policy pack JSON
+    let bad_res = eval_policy_json("{not valid json")
+    if !bad_res.ok && !bad_res.allowed && bad_res.error_code == "MALFORMED_INPUT" {
+        passed += 1u64
+    }
+
+    passed
+}
+
+priv fn read_stdin_bytes() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0u64 {}
+    buf
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: policy_pack_s0 <--version|self-test|eval-json|eval <path>>")
+        return 2u8
+    }
+
+    let cmd = args[0]
+    match cmd {
+        "--version" => {
+            std.sys.Stdio.write_out("policy_pack_s0 0.1.0\n")?
+            0u8
+        },
+        "-V" => {
+            std.sys.Stdio.write_out("policy_pack_s0 0.1.0\n")?
+            0u8
+        },
+        "version" => {
+            std.sys.Stdio.write_out("policy_pack_s0 0.1.0\n")?
+            0u8
+        },
+        "self-test" => {
+            let checks = run_self_test()
+            let ok = checks == 5u64
+            let out = std.json.encode(SelfTestResponse {
+                ok: ok,
+                crate: "policy_pack_s0",
+                version: "0.1.0",
+                checks_passed: checks,
+            })
+            std.sys.Stdio.write_out("$out\n")?
+            if ok { 0u8 } else { 1u8 }
+        },
+        "eval-json" => {
+            let buf = read_stdin_bytes()?
+            let raw_opt: Option<str> = try {
+                let text = buf.to_str()?
+                .Some(text)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            match raw_opt {
+                .Some(raw_json) => {
+                    let resp = eval_policy_json(raw_json)
+                    let out = std.json.encode(resp)
+                    std.sys.Stdio.write_out("$out\n")?
+                    if resp.ok { 0u8 } else { 1u8 }
+                },
+                .None => {
+                    let out = std.json.encode(ErrorResponse {
+                        ok: false,
+                        allowed: false,
+                        error_code: "MALFORMED_INPUT",
+                        reason: "stdin is not valid UTF-8",
+                        model_id: "",
+                        egress_host: "",
+                    })
+                    std.sys.Stdio.write_out("$out\n")?
+                    1u8
+                },
+            }
+        },
+        "eval" => {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("usage: policy_pack_s0 eval <path>")
+                return 2u8
+            }
+            let path = args[1]
+            let read_res: Option<Vec<u8>> = try {
+                let data = std.sys.Fs.read(path)?
+                .Some(data)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match read_res {
+                .Some(raw_bytes) => {
+                    let text_opt: Option<str> = try {
+                        let text = raw_bytes.to_str()?
+                        .Some(text)
+                    } catch {
+                        std.Malformed { .. } => .None
+                    }
+                    match text_opt {
+                        .Some(raw_json) => {
+                            let resp = eval_policy_json(raw_json)
+                            let out = std.json.encode(resp)
+                            std.sys.Stdio.write_out("$out\n")?
+                            if resp.ok { 0u8 } else { 1u8 }
+                        },
+                        .None => {
+                            let out = std.json.encode(ErrorResponse {
+                                ok: false,
+                                allowed: false,
+                                error_code: "MALFORMED_INPUT",
+                                reason: "file is not valid UTF-8",
+                                model_id: "",
+                                egress_host: "",
+                            })
+                            std.sys.Stdio.write_out("$out\n")?
+                            1u8
+                        },
+                    }
+                },
+                .None => {
+                    let out = std.json.encode(ErrorResponse {
+                        ok: false,
+                        allowed: false,
+                        error_code: "MALFORMED_INPUT",
+                        reason: "failed to read input file",
+                        model_id: "",
+                        egress_host: "",
+                    })
+                    std.sys.Stdio.write_out("$out\n")?
+                    1u8
+                },
+            }
+        },
+        _ => {
+            std.sys.Stdio.eprintln("policy_pack_s0: unknown command '$cmd'")
+            2u8
+        },
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

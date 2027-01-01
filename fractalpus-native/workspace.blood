@@ -113,6 +113,7 @@ Workspace {
     "pqc_sha384_s0",
     "merkle_proof_s0",
     "dag_topo_s0",
+    "policy_pack_s0",
   ],
   toolchain: "0.0.23",
 }

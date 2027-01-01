@@ -123,6 +123,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "pqc_sha384_s0",
         "merkle_proof_s0",
         "dag_topo_s0",
+        "policy_pack_s0",
         "sys_ffi",
         "cli",
         "sniper_scope_s0",

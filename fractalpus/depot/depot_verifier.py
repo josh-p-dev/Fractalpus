@@ -99,6 +99,7 @@ __all__ = [
     "SIGNATURE_ALG_ED25519",
     "SIGNATURE_ALG_HMAC_SHA256",
     "DepotVerificationError",
+    "SignedBundleV21Report",
     "VerificationResult",
     "canonical_manifest_bytes",
     "compute_sha256",
@@ -108,6 +109,7 @@ __all__ = [
     "verify_manifest_signature_or_raise",
     "verify_pack",
     "verify_pack_or_raise",
+    "verify_signed_bundle_v21",
 ]
 
 
@@ -799,6 +801,53 @@ def verify_pack(
                 pack_id=pack_id,
             )
 
+    # 3b. Fail-closed smartscript.v2.1 signed-bundle verification.
+    if (
+        isinstance(parsed_payload, Mapping)
+        and parsed_payload.get("schema_version") == "smartscript.v2.1"
+        and "file_digests" in parsed_payload
+    ):
+        v21_report = verify_signed_bundle_v21(
+            parsed_payload,
+            secret=signature_secret,
+            trusted_keys=trusted_keys,
+            public_key=public_key,
+            signer=signer,
+        )
+        if not v21_report.ok:
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason=v21_report.reason,
+                sha256=actual_sha256,
+                expected_sha256=norm_expected,
+                findings=[
+                    *finding_dicts,
+                    *[
+                        {
+                            "category": "signed_bundle_v21",
+                            "rule_id": "DEPOT-V21-BLOCK",
+                            "severity": "BLOCK",
+                            "source": pack_id or "depot_pack",
+                            "line": None,
+                            "excerpt": "",
+                            "message": err,
+                        }
+                        for err in v21_report.errors
+                    ],
+                ],
+                pack_id=pack_id,
+            )
+        return VerificationResult(
+            ok=True,
+            verdict=verdict.verdict,
+            reason="ok",
+            sha256=actual_sha256,
+            expected_sha256=norm_expected,
+            findings=finding_dicts,
+            pack_id=pack_id,
+        )
+
     # 4. Fail-closed manifest signature verification (when required or declared).
     sig_target: Mapping[str, Any] | None = manifest if manifest is not None else parsed_payload
     declared_sig = signature if signature is not None else (
@@ -898,3 +947,9 @@ def verify_pack_or_raise(
             result,
         )
     return result
+
+
+from fractalpus.depot.signed_bundle_v21 import (
+    SignedBundleV21Report,
+    verify_signed_bundle_v21,
+)

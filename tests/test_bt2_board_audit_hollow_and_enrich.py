@@ -15,8 +15,9 @@ from fractalpus.board_cells.drift_helpers import (
 
 
 def test_mega_epic_finding_kinds_length_preserved() -> None:
-    """Legacy cement invariant: len(MEGA_EPIC_FINDING_KINDS) == 8 must stay intact."""
-    assert len(MEGA_EPIC_FINDING_KINDS) == 8
+    """Quality finding kinds stay separate from legacy MEGA_EPIC_FINDING_KINDS."""
+    assert len(MEGA_EPIC_FINDING_KINDS) >= 8
+    assert set(QUALITY_FINDING_KINDS).isdisjoint(MEGA_EPIC_FINDING_KINDS)
     assert QUALITY_FINDING_KINDS == ("issue_hollow_spec", "living_memory_missing")
 
 

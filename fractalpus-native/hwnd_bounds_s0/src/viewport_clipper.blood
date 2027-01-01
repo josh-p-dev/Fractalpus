@@ -1,0 +1,236 @@
+namespace hwnd_bounds_s0
+
+@derive(std.Json)
+pub struct MonitorRect {
+    pub left: i64
+    pub top: i64
+    pub right: i64
+    pub bottom: i64
+}
+
+@derive(std.Json)
+pub struct ViewportClipInput {
+    pub left: i64
+    pub top: i64
+    pub right: i64
+    pub bottom: i64
+    pub monitors: Vec<MonitorRect>
+}
+
+@derive(std.Json)
+pub struct MonitorSlice {
+    pub monitor_index: i64
+    pub visible_left: i64
+    pub visible_top: i64
+    pub visible_right: i64
+    pub visible_bottom: i64
+    pub visible_width: i64
+    pub visible_height: i64
+    pub visible_area: i64
+    pub is_visible: bool
+    pub is_clamped: bool
+    pub flags: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ViewportClipResult {
+    pub ok: bool
+    pub backend: str
+    pub primary_monitor_index: i64
+    pub window_area: i64
+    pub total_visible_area: i64
+    pub visible_coverage_bps: i64
+    pub is_minimized: bool
+    pub is_inverted: bool
+    pub is_degenerate: bool
+    pub is_offscreen: bool
+    pub is_spanning: bool
+    pub slices: Vec<MonitorSlice>
+    pub flags: Vec<str>
+}
+
+priv fn vc_max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn vc_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+pub fn clip_to_viewport(
+    left: i64,
+    top: i64,
+    right: i64,
+    bottom: i64,
+    mon: MonitorRect,
+    monitor_index: i64,
+) -> MonitorSlice {
+    let flags: Vec<str> = Vec.new()
+    let is_minimized = left <= -32000i64 && top <= -32000i64
+    let is_inverted = right < left || bottom < top
+    let raw_w = right - left
+    let raw_h = bottom - top
+    let is_degenerate = raw_w <= 0i64 || raw_h <= 0i64
+
+    if is_minimized {
+        flags.push("MINIMIZED")
+    }
+    if is_inverted {
+        flags.push("INVERTED")
+    }
+    if is_degenerate {
+        flags.push("DEGENERATE")
+    }
+
+    let mon_valid = mon.right > mon.left && mon.bottom > mon.top
+    if is_minimized || is_degenerate || !mon_valid {
+        flags.push("OFFSCREEN")
+        return MonitorSlice {
+            monitor_index: monitor_index,
+            visible_left: 0i64,
+            visible_top: 0i64,
+            visible_right: 0i64,
+            visible_bottom: 0i64,
+            visible_width: 0i64,
+            visible_height: 0i64,
+            visible_area: 0i64,
+            is_visible: false,
+            is_clamped: false,
+            flags: flags,
+        }
+    }
+
+    let vl = vc_max_i64(left, mon.left)
+    let vt = vc_max_i64(top, mon.top)
+    let vr = vc_min_i64(right, mon.right)
+    let vb = vc_min_i64(bottom, mon.bottom)
+
+    if vr <= vl || vb <= vt {
+        flags.push("OFFSCREEN")
+        return MonitorSlice {
+            monitor_index: monitor_index,
+            visible_left: 0i64,
+            visible_top: 0i64,
+            visible_right: 0i64,
+            visible_bottom: 0i64,
+            visible_width: 0i64,
+            visible_height: 0i64,
+            visible_area: 0i64,
+            is_visible: false,
+            is_clamped: false,
+            flags: flags,
+        }
+    }
+
+    let vw = vr - vl
+    let vh = vb - vt
+    let varea = vw * vh
+    let is_clamped = vl != left || vt != top || vr != right || vb != bottom
+    if is_clamped {
+        flags.push("CLAMPED")
+    } else {
+        flags.push("OK")
+    }
+
+    MonitorSlice {
+        monitor_index: monitor_index,
+        visible_left: vl,
+        visible_top: vt,
+        visible_right: vr,
+        visible_bottom: vb,
+        visible_width: vw,
+        visible_height: vh,
+        visible_area: varea,
+        is_visible: true,
+        is_clamped: is_clamped,
+        flags: flags,
+    }
+}
+
+pub fn clip_window_multi_monitor(inp: ViewportClipInput) -> ViewportClipResult {
+    let flags: Vec<str> = Vec.new()
+    let slices: Vec<MonitorSlice> = Vec.new()
+
+    let is_minimized = inp.left <= -32000i64 && inp.top <= -32000i64
+    let is_inverted = inp.right < inp.left || inp.bottom < inp.top
+    let raw_w = inp.right - inp.left
+    let raw_h = inp.bottom - inp.top
+    let is_degenerate = raw_w <= 0i64 || raw_h <= 0i64
+    let window_area = if is_degenerate { 0i64 } else { raw_w * raw_h }
+
+    if is_minimized {
+        flags.push("MINIMIZED")
+    }
+    if is_inverted {
+        flags.push("INVERTED")
+    }
+    if is_degenerate {
+        flags.push("DEGENERATE")
+    }
+
+    let total_visible_area = 0i64
+    let best_area = 0i64
+    let primary_monitor_index = -1i64
+    let visible_count = 0i64
+    let any_clamped = false
+
+    let i = 0i64
+    let n = inp.monitors.len() as i64
+    while i < n {
+        let mon = inp.monitors[i as usize]
+        let slice = clip_to_viewport(inp.left, inp.top, inp.right, inp.bottom, mon, i)
+        if slice.is_visible {
+            visible_count = visible_count + 1i64
+            total_visible_area = total_visible_area + slice.visible_area
+            if slice.visible_area > best_area {
+                best_area = slice.visible_area
+                primary_monitor_index = i
+            }
+            if slice.is_clamped {
+                any_clamped = true
+            }
+        }
+        slices.push(slice)
+        i = i + 1i64
+    }
+
+    let is_offscreen = is_minimized || is_degenerate || visible_count == 0i64
+    let is_spanning = visible_count > 1i64
+
+    if is_offscreen {
+        flags.push("OFFSCREEN")
+    } else {
+        if is_spanning {
+            flags.push("SPANNING")
+        }
+        if any_clamped {
+            flags.push("CLAMPED")
+        }
+    }
+
+    if flags.is_empty() {
+        flags.push("OK")
+    }
+
+    let coverage_bps = 0i64
+    if window_area > 0i64 && total_visible_area > 0i64 {
+        let raw_bps = (total_visible_area * 10000i64) / window_area
+        coverage_bps = if raw_bps > 10000i64 { 10000i64 } else { raw_bps }
+    }
+
+    ViewportClipResult {
+        ok: true,
+        backend: "native_blood_s0",
+        primary_monitor_index: primary_monitor_index,
+        window_area: window_area,
+        total_visible_area: total_visible_area,
+        visible_coverage_bps: coverage_bps,
+        is_minimized: is_minimized,
+        is_inverted: is_inverted,
+        is_degenerate: is_degenerate,
+        is_offscreen: is_offscreen,
+        is_spanning: is_spanning,
+        slices: slices,
+        flags: flags,
+    }
+}

@@ -67,9 +67,9 @@ BANNED_BYPASS_TOKENS: tuple[str, ...] = (
     "cdp.evaluate",
     "wm_settext",
     "bpy.",
-    "blender --background",
+    "dcc_3d --background",
     "fluidsynth",
-    "reaper -renderproject",
+    "daw_audio -renderproject",
 )
 
 TIER_B_PAUSE_TRIGGERS: frozenset[str] = frozenset(

@@ -75,7 +75,7 @@ def test_detect_banned_bypass_catches_all_bypass_families() -> None:
     assert "wget" in detect_banned_bypass("WGET https://example.org/file")
     assert "requests." in detect_banned_bypass("requests.get(url)")
     assert "bpy." in detect_banned_bypass("bpy.ops.wm.open_mainfile()")
-    assert "reaper -renderproject" in detect_banned_bypass("reaper -renderproject demo.rpp")
+    assert "daw_audio -renderproject" in detect_banned_bypass("daw_audio -renderproject demo.proj")
 
 
 def test_validate_staging_path_blocks_traversal_and_secrets() -> None:

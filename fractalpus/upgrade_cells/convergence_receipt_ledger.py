@@ -6,6 +6,7 @@ Pure ``fractalpus.*`` and stdlib module (wheel/site-packages safe; zero
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -17,6 +18,23 @@ from typing import Any
 
 SCHEMA_VERSION = "convergence_receipt_ledger.v1"
 DEFAULT_LEDGER_RELPATH = Path(".ops") / "upgrade_convergence_ledger.json"
+GENESIS_PREV_DIGEST_SHA384 = "0" * 96
+
+
+def compute_receipt_entry_digest_sha384(entry: dict[str, Any]) -> str:
+    """Compute canonical 96-char lowercase hex SHA-384 digest for a receipt entry.
+
+    Excludes ``entry_digest_sha384`` itself so digests can be verified
+    deterministically against stamped ledger rows.
+    """
+    payload = {k: v for k, v in entry.items() if k != "entry_digest_sha384"}
+    serialized = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha384(serialized).hexdigest()
 
 
 def normalize_version(version: str) -> str:
@@ -353,10 +371,31 @@ def append_convergence_receipt(
             raise ValueError(loaded["error"] or f"invalid convergence ledger: {path}")
         history = list(loaded["history"])
 
-    history.append(receipt)
+    entry = dict(receipt)
+    if not history:
+        chain_epoch = 1
+        prev_digest_sha384 = GENESIS_PREV_DIGEST_SHA384
+    else:
+        prev_entry = history[-1]
+        prev_epoch = prev_entry.get("chain_epoch")
+        if isinstance(prev_epoch, int) and not isinstance(prev_epoch, bool) and prev_epoch >= 1:
+            chain_epoch = prev_epoch + 1
+        else:
+            chain_epoch = len(history) + 1
+        prev_digest = prev_entry.get("entry_digest_sha384")
+        if isinstance(prev_digest, str) and len(prev_digest) == 96:
+            prev_digest_sha384 = prev_digest
+        else:
+            prev_digest_sha384 = compute_receipt_entry_digest_sha384(prev_entry)
+
+    entry["chain_epoch"] = chain_epoch
+    entry["prev_digest_sha384"] = prev_digest_sha384
+    entry["entry_digest_sha384"] = compute_receipt_entry_digest_sha384(entry)
+
+    history.append(entry)
     ledger: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "latest": receipt,
+        "latest": entry,
         "history": history,
     }
     atomic_write_json(path, ledger)
@@ -426,11 +465,13 @@ def check_convergence_receipt_health(
 
 __all__ = [
     "DEFAULT_LEDGER_RELPATH",
+    "GENESIS_PREV_DIGEST_SHA384",
     "SCHEMA_VERSION",
     "append_convergence_receipt",
     "atomic_write_json",
     "build_convergence_receipt",
     "check_convergence_receipt_health",
+    "compute_receipt_entry_digest_sha384",
     "detect_split_brain",
     "load_convergence_ledger",
     "normalize_version",

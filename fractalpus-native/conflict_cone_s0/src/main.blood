@@ -82,6 +82,15 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
             std.sys.Stdio.write_out(out)?
             std.sys.Stdio.write_out("\n")?
             if (resp.ok) { 0 } else { 1 }
+        } else if (op_req.op == "escalate_cones" || op_req.op == "cone_escalator") {
+            let req = std.json.decode<ConeEscalatorRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON", "failed to decode escalate_cones request")?
+            }
+            let resp = escalate_cones(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.ok) { 0 } else { 1 }
         } else {
             write_err("UNKNOWN_OP", "unknown op: ${op_req.op}")?
         }

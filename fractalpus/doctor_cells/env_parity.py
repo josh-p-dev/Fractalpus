@@ -5,6 +5,7 @@ Pure Python 3.10+ stdlib only (``python -I`` safe, zero external dependencies).
 
 from __future__ import annotations
 
+import importlib.metadata
 import re
 import shutil
 import subprocess
@@ -497,10 +498,100 @@ def _check_parity_multipython_version(repo_root: Path, ctx: dict[str, Any]) -> d
     )
 
 
+def _read_wheel_version(ctx: dict[str, Any]) -> str | None:
+    """Read installed wheel version from ctx override, dist metadata, or package attr."""
+    override = ctx.get("wheel_version")
+    if isinstance(override, str) and override.strip():
+        return override.strip()
+    try:
+        ver = importlib.metadata.version("fractalpus")
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
+        pass
+    try:
+        import fractalpus
+
+        ver = getattr(fractalpus, "__version__", None)
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    except (ImportError, AttributeError):
+        pass
+    return None
+
+
+def _check_parity_version_skew(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "parity.version_skew"
+    versions: dict[str, str] = {}
+
+    wheel_ver = _read_wheel_version(ctx)
+    if wheel_ver:
+        versions["wheel"] = wheel_ver
+
+    plugins_dir: Path | None = ctx.get("plugins_dir")
+    if not (isinstance(plugins_dir, Path) and plugins_dir.is_dir()):
+        try:
+            from fractalpus import _paths
+
+            candidate = _paths.get_plugin_root()
+            if isinstance(candidate, Path) and candidate.is_dir():
+                plugins_dir = candidate
+        except (ImportError, OSError, AttributeError):
+            plugins_dir = None
+    if isinstance(plugins_dir, Path) and plugins_dir.is_dir():
+        plug_ver, _plug_rel = _read_plugin_version(plugins_dir)
+        if plug_ver:
+            versions["plugin"] = plug_ver
+
+    resolve_ops_dir = _resolve_attr("_resolve_ops_dir", _resolve_ops_dir)
+    ops_dir = resolve_ops_dir(repo_root, filename="fractalpus.lock.json")
+    lock_path = ops_dir / "fractalpus.lock.json"
+    if lock_path.is_file():
+        data, err = _read_json(lock_path)
+        if not err and isinstance(data, dict):
+            for key in LOCKFILE_VERSION_KEYS:
+                raw = data.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    versions["lockfile"] = raw.strip()
+                    break
+
+    unique = sorted(set(versions.values()))
+    if len(versions) <= 1 or len(unique) == 1:
+        symptom = (
+            f"Version parity ok across {len(versions)} source(s) ({unique[0]})."
+            if unique
+            else "Version skew check skipped/ok (<=1 version source found)."
+        )
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="ok",
+            symptom=symptom,
+            evidence={"versions": versions, "unique_versions": unique, "skewed": False},
+        )
+
+    return _make_check(
+        cid,
+        severity="ERROR",
+        status="error",
+        fixable=False,
+        symptom=f"VERSION_SKEW detected across {len(versions)} source(s): {versions}",
+        root_cause="Installed wheel, plugin directory, and/or lockfile versions do not match.",
+        evidence={
+            "code": "VERSION_SKEW",
+            "versions": versions,
+            "unique_versions": unique,
+            "skewed": True,
+        },
+        remediation="fractalpus upgrade",
+    )
+
+
 CELL_CHECKS = {
     "parity.release_semver": _check_parity_release_semver,
     "parity.live_runtime_plugin": _check_parity_live_runtime_plugin,
     "parity.plugin_root_order": _check_parity_plugin_root_order,
     "parity.ops_lock_json": _check_parity_ops_lock_json,
     "parity.multipython_version": _check_parity_multipython_version,
+    "parity.version_skew": _check_parity_version_skew,
 }

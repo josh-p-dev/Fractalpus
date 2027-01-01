@@ -26,6 +26,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from fractalpus.ghost_hands.trajectory_smoothness_verifier import (
+    TrajectorySample,
+    TrajectoryVerificationReceipt,
+    verify_trajectory_smoothness,
+)
+
 __all__ = [
     "BANNED_SHORTCUT_PATTERNS",
     "STAGE_B_ISSUE",
@@ -228,6 +234,7 @@ class ChoreographyStep:
     max_attempts: int = 2
     stage: str = "stage_a"
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    trajectory_samples: tuple[TrajectorySample | Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -241,9 +248,10 @@ class ChoreographyStepReceipt:
     matched_rules: tuple[str, ...] = ()
     error: str = ""
     elapsed_ms: float = 0.0
+    trajectory_receipt: TrajectoryVerificationReceipt | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "step_id": self.step_id,
             "status": self.status.value,
             "attempts": self.attempts,
@@ -252,6 +260,9 @@ class ChoreographyStepReceipt:
             "error": self.error,
             "elapsed_ms": round(self.elapsed_ms, 3),
         }
+        if self.trajectory_receipt is not None:
+            payload["trajectory_receipt"] = self.trajectory_receipt.to_dict()
+        return payload
 
 
 @dataclass(frozen=True)
@@ -335,6 +346,22 @@ class HardwareChoreographer:
                 elapsed_ms=(time.perf_counter() - started) * 1000.0,
             )
 
+        trajectory_receipt: TrajectoryVerificationReceipt | None = None
+        if step.trajectory_samples:
+            trajectory_receipt = verify_trajectory_smoothness(step.trajectory_samples)
+            if not trajectory_receipt.ok:
+                codes = tuple(v.code for v in trajectory_receipt.violations)
+                return ChoreographyStepReceipt(
+                    step_id=step.step_id,
+                    status=ChoreographyStatus.REJECTED_BYPASS,
+                    attempts=0,
+                    delta=None,
+                    matched_rules=codes,
+                    error=f"Trajectory smoothness/provenance rejected: {', '.join(codes)}",
+                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    trajectory_receipt=trajectory_receipt,
+                )
+
         attempts_allowed = max(1, int(step.max_attempts))
         threshold = step.min_delta_ratio if step.min_delta_ratio > 0 else self._default_min_delta_ratio
         last_delta: PerceptualDelta | None = None
@@ -351,6 +378,7 @@ class HardwareChoreographer:
                     delta=last_delta,
                     error=str(exc),
                     elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    trajectory_receipt=trajectory_receipt,
                 )
             after = self._observe()
             last_delta = compute_perceptual_delta(before, after, min_delta_ratio=threshold)
@@ -361,6 +389,7 @@ class HardwareChoreographer:
                     attempts=attempt,
                     delta=last_delta,
                     elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                    trajectory_receipt=trajectory_receipt,
                 )
 
         return ChoreographyStepReceipt(
@@ -373,6 +402,7 @@ class HardwareChoreographer:
                 f"(threshold={threshold})."
             ),
             elapsed_ms=(time.perf_counter() - started) * 1000.0,
+            trajectory_receipt=trajectory_receipt,
         )
 
     def run(self, steps: Sequence[ChoreographyStep], *, stop_on_failure: bool = True) -> ChoreographyReport:

@@ -649,13 +649,14 @@ class BudgetLedger:
         reconcile_legacy_caps: bool | None = None,
         peer_db_paths: Sequence[Path | str] | None = None,
         reconcile_missing_scope: str | None = None,
+        resolve_canonical_db: bool = True,
         _is_peer_proxy: bool = False,
     ) -> None:
         self._db_path = Path(db_path)
         raw_db_str = str(db_path)
         self._is_memory = raw_db_str == ":memory:" or raw_db_str.startswith("file::memory:")
         if not self._is_memory:
-            if not _is_peer_proxy:
+            if resolve_canonical_db and not _is_peer_proxy:
                 self._db_path = resolve_canonical_budget_db_path(self._db_path)
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._explicit_peer_db_paths: tuple[Path, ...] = tuple(

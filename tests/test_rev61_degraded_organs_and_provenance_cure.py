@@ -198,9 +198,9 @@ def test_budget_ledger_cross_worktree_commit_rollback_and_telemetry(
     )
 
     with (
-        BudgetLedger(primary_db, default_cap_usd=10.0) as primary_ledger,
-        BudgetLedger(wt_a_db, default_cap_usd=10.0) as wt_a_ledger,
-        BudgetLedger(wt_b_db, default_cap_usd=10.0) as wt_b_ledger,
+        BudgetLedger(primary_db, default_cap_usd=10.0, resolve_canonical_db=False) as primary_ledger,
+        BudgetLedger(wt_a_db, default_cap_usd=10.0, resolve_canonical_db=False) as wt_a_ledger,
+        BudgetLedger(wt_b_db, default_cap_usd=10.0, resolve_canonical_db=False) as wt_b_ledger,
     ):
         # Reserve in primary, finalize non-zero commit from linked worktree A via budget_finalize_launch
         h_primary = primary_ledger.reserve("lane-a", "org_bus", 0.25, lease_ttl_s=300.0)
@@ -431,9 +431,9 @@ def test_budget_ledger_astra_p1_atomicity_policy_holds_and_expiry(
     wt_b_db = wt_b / ".ops" / "budget_ledger.db"
 
     with (
-        BudgetLedger(primary_db, default_cap_usd=10.0) as primary_ledger,
-        BudgetLedger(wt_a_db, default_cap_usd=10.0) as wt_a_ledger,
-        BudgetLedger(wt_b_db, default_cap_usd=100.0) as wt_b_ledger,
+        BudgetLedger(primary_db, default_cap_usd=10.0, resolve_canonical_db=False) as primary_ledger,
+        BudgetLedger(wt_a_db, default_cap_usd=10.0, resolve_canonical_db=False) as wt_a_ledger,
+        BudgetLedger(wt_b_db, default_cap_usd=100.0, resolve_canonical_db=False) as wt_b_ledger,
     ):
         # P1 #1: Mixed-owner commit_scopes / rollback_scopes reject BEFORE mutating any DB
         h_p = primary_ledger.reserve("agent-p", "scope_mix", 1.0, lease_ttl_s=300.0)

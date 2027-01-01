@@ -18,6 +18,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fractalpus.ghost_hands.focus_human_yield_crucible import (
+    FocusHumanYieldGateResult,
+    HumanInterruptSignal,
+    WindowFocusSnapshot,
+    evaluate_focus_human_yield_gate,
+)
 from fractalpus.ghost_hands.seat_boundary_verifier import verify_seat_boundary
 
 SEAT_STATE_UNINITIALIZED = "uninitialized"
@@ -469,6 +475,34 @@ class DesktopSeatGuard:
             message=f"Hardware input '{normalized_kind}' permitted.",
             details={"kind": normalized_kind},
         )
+
+    def check_focus_human_yield_gate(
+        self,
+        *,
+        expected_window: WindowFocusSnapshot,
+        observed_window: WindowFocusSnapshot | None,
+        action_kind: str,
+        human_signal: HumanInterruptSignal | None = None,
+        driver: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> FocusHumanYieldGateResult:
+        """Evaluate window-focus and human-yield gate, pausing seat on human interrupt."""
+        result = evaluate_focus_human_yield_gate(
+            expected_window=expected_window,
+            observed_window=observed_window,
+            action_kind=action_kind,
+            human_signal=human_signal,
+            driver=driver,
+            metadata=metadata,
+            seat_state=self._state,
+            clock=self._clock,
+        )
+        if (
+            result.target_seat_state == SEAT_STATE_PAUSED_HUMAN_YIELD
+            and self._state == SEAT_STATE_ACTIVE
+        ):
+            self.transition(SEAT_STATE_PAUSED_HUMAN_YIELD, reason=result.reason_code)
+        return result
 
 
 __all__ = [

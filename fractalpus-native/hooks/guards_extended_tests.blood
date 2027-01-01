@@ -2069,3 +2069,38 @@ test "guards_extended: wn6_01 CI and legacy receipts validate repo and non-githu
         assert gxt_eval("{}", gxt_make_cwd_cmd("/wn6_repo", "run_command", "gh pr merge https://ghe.evil.local/org/project/pull/42 --squash"), "L3").rule == "pr_verify_gate_receipt"
     }
 }
+
+test "guards_extended: ap3 L1 own-brain artifact allowlist parity" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let cid = "AbCd-1234-5678-Ef01"
+        let other = "9999-8888-7777-6666"
+        let px = "/ho"
+        let pm = "me/alice"
+        let p_home = "$px$pm"
+        let wx = "C:\\Us"
+        let wm = "ers\\example"
+        let w_home = "$wx$wm"
+
+        // Allowed: exact leaf done.json / deliverable.md inside caller's own brain dir (case-insensitive, POSIX & Windows).
+        assert gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "$p_home/.gemini/antigravity/brain/AbCd-1234-5678-Ef01/done.json"), "L1").allow
+        assert gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "$p_home/.gemini/antigravity/brain/AbCd-1234-5678-Ef01/DONE.json"), "L1").allow
+        assert gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "$p_home/.gemini/antigravity/brain/AbCd-1234-5678-Ef01/deliverable.md"), "L1").allow
+        assert gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "$p_home/.gemini/antigravity/brain/AbCd-1234-5678-Ef01/DELIVERABLE.md"), "L1").allow
+        assert gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "$p_home/.gemini/antigravity/brain/abcd-1234-5678-ef01/done.json"), "L1").allow
+        assert gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "$w_home\\.gemini\\antigravity\\brain\\AbCd-1234-5678-Ef01\\DONE.json"), "L1").allow
+        assert gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "$w_home\\.gemini\\antigravity\\brain\\abcd-1234-5678-ef01\\deliverable.md"), "L1").allow
+
+        // Denied: repo source edits, cross-CID, traversal, source extensions, nested subdirs, other filenames.
+        assert !gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "fractalpus/foo.py"), "L1").allow
+        assert !gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "$p_home/.gemini/antigravity/brain/$other/done.json"), "L1").allow
+        assert !gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "$p_home/.gemini/antigravity/brain/$cid/../$other/done.json"), "L1").allow
+        assert !gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "$p_home/.gemini/antigravity/brain/$cid/../done.json"), "L1").allow
+        assert !gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "$p_home/.gemini/antigravity/brain/$cid/evil.py"), "L1").allow
+        assert !gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "$p_home/.gemini/antigravity/brain/$cid/evil.blood"), "L1").allow
+        assert !ge_is_l1_own_brain_artifact_path("$p_home/.gemini/antigravity/brain/$cid/notes.md", cid)
+        assert !gxt_eval("{}", gxt_make_cwd_path("/repo", cid, "write_file", "$p_home/.gemini/antigravity/brain/$cid/sub/done.json"), "L1").allow
+        assert !gxt_eval("{}", gxt_make_cwd_path("/repo", "", "write_file", "$p_home/.gemini/antigravity/brain/$cid/done.json"), "L1").allow
+        assert !ge_is_l1_own_brain_artifact_path("$p_home/.gemini/antigravity/brain/../done.json", "..")
+    }
+}
+

@@ -335,7 +335,7 @@ def _is_l1_own_brain_artifact_target(raw_target: str, caller_cid: str) -> bool:
         return False
 
     low_parts = [seg.lower() for seg in parts]
-    cid_key = os.path.normcase(caller_cid)
+    cid_key = caller_cid.lower()
 
     for idx in range(len(low_parts) - 4):
         if (
@@ -344,7 +344,7 @@ def _is_l1_own_brain_artifact_target(raw_target: str, caller_cid: str) -> bool:
             and low_parts[idx + 2] == "brain"
         ):
             target_cid = parts[idx + 3]
-            if os.path.normcase(target_cid) != cid_key:
+            if target_cid.lower() != cid_key:
                 return False
             rel_parts = parts[idx + 4 :]
             if not rel_parts:
@@ -353,9 +353,7 @@ def _is_l1_own_brain_artifact_target(raw_target: str, caller_cid: str) -> bool:
             suffix_lower = posixpath.splitext(filename_lower)[1]
             if suffix_lower in _L1_BLOCKED_SOURCE_SUFFIXES:
                 return False
-            if len(rel_parts) == 1 and filename_lower in _L1_OWN_BRAIN_ALLOWED_FILENAMES:
-                return True
-            return filename_lower in _L1_OWN_BRAIN_ALLOWED_FILENAMES
+            return len(rel_parts) == 1 and filename_lower in _L1_OWN_BRAIN_ALLOWED_FILENAMES
     return False
 
 

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec, scan_command_metadata
+from fractalpus.vitals.anti_monkey_paw_auditor import audit_organ_sources
 from fractalpus.vitals.live_hud_receipt_generator import (
     probe_cpu_headroom,
     probe_ram_headroom,
@@ -419,6 +420,7 @@ def run_activation_sweep(
         ledger_path=resolved_ledger,
         repo_root=repo_root,
     )
+    anti_monkey_paw_report = audit_organ_sources([Path(__file__)])
 
     return {
         "ok": failed_count == 0,
@@ -431,6 +433,7 @@ def run_activation_sweep(
         "headroom": headroom,
         "results": results,
         "shelfware": shelfware,
+        "anti_monkey_paw_audit": anti_monkey_paw_report.to_dict(),
     }
 
 

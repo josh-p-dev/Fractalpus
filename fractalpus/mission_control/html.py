@@ -9,6 +9,49 @@ import html
 import json
 from typing import Any
 
+from fractalpus.humanizer.mission_control_narrator import format_goose_mode_cards
+
+
+def _render_goose_mode_strip_html(snapshot: dict[str, Any] | None) -> str:
+    """Render server-side escaped Goose Mode cards with 1-click controls and X-Ray drawers."""
+    cards = format_goose_mode_cards(snapshot or {})
+    parts: list[str] = [
+        '<section class="card" id="goose-mode-strip" style="grid-column: 1 / -1;">',
+        '  <h2>Goose Mode Summary <span class="badge ok">plain-english</span></h2>',
+        '  <div id="action-banner" class="item-sub" role="status" aria-live="polite"></div>',
+        '  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">',
+    ]
+    for card in cards:
+        title = html.escape(card.title)
+        summary = html.escape(card.summary)
+        status = html.escape(card.status)
+        card_id = html.escape(card.card_id)
+        xray_sha = html.escape(str(card.xray.get("sha", "unrecorded")))
+        xray_exit = html.escape(str(card.xray.get("exit_code", "unrecorded")))
+        xray_path = html.escape(str(card.xray.get("receipt_path", "unrecorded")))
+        xray_json = html.escape(json.dumps(card.xray.get("raw", {}), indent=2, default=str))
+        btn_html = "".join(
+            f'<button type="button" class="goose-action-btn" data-action="{html.escape(a["id"])}" '
+            f'data-endpoint="{html.escape(a["endpoint"])}" data-card="{card_id}">'
+            f'{html.escape(a["label"])}</button>'
+            for a in card.actions
+        )
+        parts.append(
+            f'    <article class="item goose-card" data-card-id="{card_id}">'
+            f'      <div class="item-title"><span>{title}</span><span class="badge {status}">{status}</span></div>'
+            f'      <p class="goose-summary" style="margin:6px 0;">{summary}</p>'
+            f'      <div class="goose-actions" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;">{btn_html}</div>'
+            f'      <details class="xray-drawer">'
+            f'        <summary>X-Ray Receipt Drawer</summary>'
+            f'        <div class="item-sub">sha={xray_sha} | exit_code={xray_exit} | receipt_path={xray_path}</div>'
+            f'        <pre style="white-space:pre-wrap;font-size:11px;margin:4px 0 0;">{xray_json}</pre>'
+            f'      </details>'
+            f'    </article>'
+        )
+    parts.append("  </div>")
+    parts.append("</section>")
+    return "\n".join(parts)
+
 
 def _safe_json_for_script(value: Any) -> str:
     """Serialize JSON safely for inline ``<script>`` embedding."""
@@ -25,6 +68,7 @@ def render_dashboard_html(
     token_json = _safe_json_for_script(session_token)
     snapshot_json = _safe_json_for_script(initial_snapshot)
     initial_updated_at = html.escape(str((initial_snapshot or {}).get("generated_utc") or "--"))
+    goose_strip_html = _render_goose_mode_strip_html(initial_snapshot)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -251,6 +295,7 @@ def render_dashboard_html(
   </div>
 </header>
 <main>
+{goose_strip_html}
   <section class="card" id="card-swarm">
     <h2>Live Fleet Hierarchy (L0→L3) <span class="badge" id="swarm-count">0</span></h2>
     <div class="tier-grid" id="swarm-tiers"></div>
@@ -713,6 +758,29 @@ def render_dashboard_html(
     const badge = document.getElementById("conn-badge");
     badge.textContent = paused ? "paused" : "live";
     badge.className = "badge " + (paused ? "warn" : "ok");
+  }});
+
+  document.querySelectorAll(".goose-action-btn").forEach((btn) => {{
+    btn.addEventListener("click", async () => {{
+      const endpoint = btn.getAttribute("data-endpoint");
+      const cardId = btn.getAttribute("data-card") || "";
+      const action = btn.getAttribute("data-action") || "";
+      const banner = document.getElementById("action-banner");
+      try {{
+        const headers = {{ "Content-Type": "application/json" }};
+        if (SESSION_TOKEN) headers["Authorization"] = "Bearer " + SESSION_TOKEN;
+        const resp = await fetch(endpoint, {{
+          method: "POST",
+          headers,
+          body: JSON.stringify({{ card_id: cardId, action }}),
+        }});
+        banner.textContent = resp.ok
+          ? "Confirmed: " + btn.textContent + " (" + cardId + ")"
+          : "Action failed: HTTP " + resp.status;
+      }} catch (err) {{
+        banner.textContent = "Action error: " + String(err);
+      }}
+    }});
   }});
 
   if (INITIAL_SNAPSHOT) renderSnapshot(INITIAL_SNAPSHOT);

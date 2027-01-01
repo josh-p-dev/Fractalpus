@@ -391,6 +391,17 @@ _NON_REPO_PROSE_TOKENS: frozenset[str] = frozenset(
         "short-term",
         "high-level",
         "low-level",
+        "install",
+        "upgrade",
+        "auto-compile",
+        "stage",
+        "hygiene",
+        "atomic",
+        "shadow-safe",
+        "overfit",
+        "no-cul",
+        "replay",
+        "focus-isolation",
     }
 )
 

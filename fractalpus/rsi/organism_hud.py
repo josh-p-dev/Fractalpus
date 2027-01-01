@@ -316,21 +316,58 @@ def _collect_compounding_scorecard(scorecard: Mapping[str, Any]) -> dict[str, An
         else ".ops/capability_ledger.jsonl"
     )
 
-    if total_events == 0:
+    zb_raw = scorecard.get("zero_bounce_roi", {})
+    zb_map = zb_raw if isinstance(zb_raw, Mapping) else {}
+    zb_samples = max(0, _coerce_int(zb_map.get("sample_count")) or 0)
+    zb_catches = max(0, _coerce_int(zb_map.get("local_catches")) or 0)
+    zb_avoided = max(0, _coerce_int(zb_map.get("ci_bounces_avoided")) or 0)
+    tg_raw = zb_map.get("three_gear_smartscripts", {})
+    tg_map = tg_raw if isinstance(tg_raw, Mapping) else {}
+    three_gear = {
+        "s0_blood_runs": max(0, _coerce_int(tg_map.get("s0_blood_runs")) or 0),
+        "s1_jev_runs": max(0, _coerce_int(tg_map.get("s1_jev_runs")) or 0),
+        "s2_deepseek_runs": max(0, _coerce_int(tg_map.get("s2_deepseek_runs")) or 0),
+    }
+
+    verification_rung = "unavailable"
+    if total_events > 0 or zb_samples > 0:
+        verification_rung = "unit_verified"
+
+    if total_events == 0 and zb_samples == 0:
         return {
             "status": "unavailable",
+            "verification_rung": verification_rung,
             "total_events": 0,
             "systems": systems,
+            "zero_bounce_roi": {
+                "sample_count": 0,
+                "local_catches": 0,
+                "ci_bounces_avoided": 0,
+                "three_gear_smartscripts": three_gear,
+            },
             "summary": "unavailable (0 telemetry events)",
             "source_path": source_path,
         }
 
     parts = [f"{k}={systems[k]['share_pct']:.0f}%" for k in _SYSTEM_KEYS]
+    zb_suffix = (
+        f" | zb_catches={zb_catches} avoided={zb_avoided} "
+        f"3G(S0={three_gear['s0_blood_runs']},S1={three_gear['s1_jev_runs']},S2={three_gear['s2_deepseek_runs']})"
+        if zb_samples > 0
+        else ""
+    )
     return {
         "status": "ok",
+        "verification_rung": verification_rung,
         "total_events": total_events,
         "systems": systems,
-        "summary": f"{total_events} events (" + ", ".join(parts) + ")",
+        "zero_bounce_roi": {
+            "sample_count": zb_samples,
+            "local_catches": zb_catches,
+            "ci_bounces_avoided": zb_avoided,
+            "three_gear_smartscripts": three_gear,
+        },
+        "summary": f"{total_events} events (" + ", ".join(parts) + ")" + zb_suffix,
         "source_path": source_path,
     }
 

@@ -36,12 +36,17 @@ __all__ = [
     "MIN_DISTINCT_SCARS",
     "SCHEMA_VERSION",
     "TIER1_MAX_ELAPSED_MS",
+    "VALID_VERIFICATION_RUNGS",
+    "build_zero_bounce_proof_receipt",
     "compute_proof_receipt_sha256",
     "evaluate_proof_bundle",
     "persist_proof_receipt",
     "render_proof_receipt_markdown",
+    "validate_proof_receipt",
     "verify_proof_receipt_digest",
 ]
+
+VALID_VERIFICATION_RUNGS = frozenset({"unavailable", "unit_verified", "live_verified"})
 
 
 def _is_real_number(value: Any) -> bool:
@@ -961,3 +966,99 @@ def persist_proof_receipt(
         "md_path": str(md_path),
         "receipt_sha256": str(receipt_to_write["receipt_sha256"]),
     }
+
+
+def build_zero_bounce_proof_receipt(
+    *,
+    run_id: str,
+    scope: str,
+    exit_code: int,
+    local_catches: int = 0,
+    ci_bounces_avoided: int = 0,
+    verification_rung: str = "unit_verified",
+    three_gear_execution: Mapping[str, Any] | None = None,
+    evaluated_at_utc: str | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic, tamper-evident zero-bounce pre-push proof receipt."""
+    clean_run_id = _non_empty_str(run_id)
+    if clean_run_id is None:
+        raise ValueError("run_id must be a non-empty string")
+    clean_scope = _non_empty_str(scope)
+    if clean_scope is None:
+        raise ValueError("scope must be a non-empty string")
+    if not _is_strict_int(exit_code):
+        raise ValueError("exit_code must be an int")
+    if not _is_strict_int(local_catches) or local_catches < 0:
+        raise ValueError("local_catches must be a non-negative int")
+    if not _is_strict_int(ci_bounces_avoided) or ci_bounces_avoided < 0:
+        raise ValueError("ci_bounces_avoided must be a non-negative int")
+    if verification_rung not in VALID_VERIFICATION_RUNGS:
+        raise ValueError(
+            f"verification_rung must be one of {sorted(VALID_VERIFICATION_RUNGS)}, got {verification_rung!r}"
+        )
+
+    tg_in = three_gear_execution if isinstance(three_gear_execution, Mapping) else {}
+    three_gear = {
+        "engine_model": "3-Gear Cognitive Engine (S0 Blood + S1 Jev 1.16.0 + S2 DeepSeek V4.1-1214)",
+        "s0_blood": bool(tg_in.get("s0_blood", False)),
+        "s1_jev": bool(tg_in.get("s1_jev", False)),
+        "s2_deepseek": bool(tg_in.get("s2_deepseek", False)),
+    }
+
+    ts = _non_empty_str(evaluated_at_utc) or datetime.now(timezone.utc).isoformat()
+    receipt: dict[str, Any] = {
+        "schema_version": "zero_bounce_proof_receipt.v1",
+        "run_id": clean_run_id,
+        "scope": clean_scope,
+        "exit_code": exit_code,
+        "passed": exit_code == 0,
+        "local_catches": local_catches,
+        "ci_bounces_avoided": ci_bounces_avoided,
+        "verification_rung": verification_rung,
+        "three_gear_execution": three_gear,
+        "evaluated_at_utc": ts,
+    }
+    receipt["receipt_sha256"] = compute_proof_receipt_sha256(receipt)
+    return receipt
+
+
+def validate_proof_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate structure, types, Honesty Ladder rung, and SHA-256 digest of a proof receipt."""
+    errors: list[str] = []
+    if not isinstance(receipt, Mapping):
+        return {"valid": False, "errors": ["receipt_not_mapping"]}
+
+    if _non_empty_str(receipt.get("schema_version")) is None:
+        errors.append("missing_schema_version")
+    if _non_empty_str(receipt.get("run_id")) is None:
+        errors.append("missing_run_id")
+    if _non_empty_str(receipt.get("evaluated_at_utc")) is None:
+        errors.append("missing_evaluated_at_utc")
+
+    if receipt.get("schema_version") == "zero_bounce_proof_receipt.v1":
+        if _non_empty_str(receipt.get("scope")) is None:
+            errors.append("missing_scope")
+        exit_code = receipt.get("exit_code")
+        if not _is_strict_int(exit_code):
+            errors.append("invalid_exit_code")
+        elif receipt.get("passed") is not (exit_code == 0):
+            errors.append("passed_exit_code_mismatch")
+        for count_key in ("local_catches", "ci_bounces_avoided"):
+            val = receipt.get(count_key)
+            if not _is_strict_int(val) or val < 0:
+                errors.append(f"invalid_{count_key}")
+        rung = receipt.get("verification_rung")
+        if rung not in VALID_VERIFICATION_RUNGS:
+            errors.append("invalid_verification_rung")
+        tg = receipt.get("three_gear_execution")
+        if not isinstance(tg, Mapping):
+            errors.append("missing_three_gear_execution")
+        else:
+            for gear_key in ("s0_blood", "s1_jev", "s2_deepseek"):
+                if not isinstance(tg.get(gear_key), bool):
+                    errors.append(f"invalid_three_gear_{gear_key}")
+
+    if not verify_proof_receipt_digest(receipt):
+        errors.append("digest_verification_failed")
+
+    return {"valid": len(errors) == 0, "errors": errors}

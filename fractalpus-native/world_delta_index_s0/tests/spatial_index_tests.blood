@@ -331,3 +331,326 @@ test "spatial_query viewport bounds clamping" {
         assert(r_neg_dim.spatial_hash == fnv1a_64_hex(""))
     }
 }
+
+pub fn test_bounds_queries_empty_and_overlaps() -> u8 {
+    provide { std.sys.Host } {
+        let empty_tiles: Vec<SpatialTileInput> = []
+        let r_empty = spatial_query(
+            empty_tiles.view_of(),
+            QueryBbox { x: 0i64, y: 0i64, w: 100i64, h: 100i64 },
+            1000u64,
+            0.5,
+        )
+        if (!r_empty.ok || r_empty.total_indexed != 0u64 || r_empty.matched_count != 0u64) {
+            return 1u8
+        }
+        if (r_empty.fresh_hit_count != 0u64 || r_empty.spatial_hash != fnv1a_64_hex("")) {
+            return 2u8
+        }
+
+        let tiles: Vec<SpatialTileInput> = [
+            SpatialTileInput {
+                tile_id: "b"
+                x: 10i64
+                y: 10i64
+                w: 40i64
+                h: 40i64
+                dirty_hash: "hb"
+                payload_json: "{}"
+                author_agent_id: "ag-b"
+                updated_at_ms: 900u64
+                ttl_ms: 1000u64
+            }
+            SpatialTileInput {
+                tile_id: "a"
+                x: 0i64
+                y: 0i64
+                w: 30i64
+                h: 30i64
+                dirty_hash: "ha"
+                payload_json: "{}"
+                author_agent_id: "ag-a"
+                updated_at_ms: 950u64
+                ttl_ms: 1000u64
+            }
+            SpatialTileInput {
+                tile_id: "edge"
+                x: 45i64
+                y: 15i64
+                w: 20i64
+                h: 20i64
+                dirty_hash: "he"
+                payload_json: "{}"
+                author_agent_id: "ag-e"
+                updated_at_ms: 1000u64
+                ttl_ms: 1000u64
+            }
+        ]
+        // Query [15, 45) x [15, 45) overlaps a and b, touches edge at x=45 (not intersecting)
+        let r_ov = spatial_query(
+            tiles.view_of(),
+            QueryBbox { x: 15i64, y: 15i64, w: 30i64, h: 30i64 },
+            1000u64,
+            0.5,
+        )
+        if (!r_ov.ok || r_ov.matched_count != 2u64 || r_ov.fresh_hit_count != 2u64) {
+            return 3u8
+        }
+        if (r_ov.hits[0u64].tile_id != "a" || r_ov.hits[0u64].overlap_area != 225i64) {
+            return 4u8
+        }
+        if (r_ov.hits[1u64].tile_id != "b" || r_ov.hits[1u64].overlap_area != 900i64) {
+            return 5u8
+        }
+        if (r_ov.spatial_hash != fnv1a_64_hex("a=ha,b=hb")) {
+            return 6u8
+        }
+        0u8
+    }
+}
+
+pub fn test_dedup_tie_breaking_last_wins() -> u8 {
+    provide { std.sys.Host } {
+        let tiles: Vec<SpatialTileInput> = [
+            SpatialTileInput {
+                tile_id: "t1"
+                x: 0i64
+                y: 0i64
+                w: 20i64
+                h: 20i64
+                dirty_hash: "h_first"
+                payload_json: "{\"seq\":1}"
+                author_agent_id: "agent-1"
+                updated_at_ms: 1000u64
+                ttl_ms: 500u64
+            }
+            SpatialTileInput {
+                tile_id: "t1"
+                x: 0i64
+                y: 0i64
+                w: 20i64
+                h: 20i64
+                dirty_hash: "h_second"
+                payload_json: "{\"seq\":2}"
+                author_agent_id: "agent-2"
+                updated_at_ms: 1000u64
+                ttl_ms: 500u64
+            }
+            SpatialTileInput {
+                tile_id: "t1"
+                x: 0i64
+                y: 0i64
+                w: 20i64
+                h: 20i64
+                dirty_hash: "h_last"
+                payload_json: "{\"seq\":3}"
+                author_agent_id: "agent-3"
+                updated_at_ms: 1000u64
+                ttl_ms: 500u64
+            }
+        ]
+        let resp = spatial_query(
+            tiles.view_of(),
+            QueryBbox { x: 0i64, y: 0i64, w: 50i64, h: 50i64 },
+            1000u64,
+            0.0,
+        )
+        if (!resp.ok || resp.total_indexed != 1u64 || resp.fresh_hit_count != 1u64) {
+            return 1u8
+        }
+        if (resp.hits[0u64].dirty_hash != "h_last") {
+            return 2u8
+        }
+        if (resp.hits[0u64].author_agent_id != "agent-3") {
+            return 3u8
+        }
+        if (resp.spatial_hash != fnv1a_64_hex("t1=h_last")) {
+            return 4u8
+        }
+        0u8
+    }
+}
+
+pub fn test_future_updated_at_ms_age_zero() -> u8 {
+    provide { std.sys.Host } {
+        let tiles: Vec<SpatialTileInput> = [
+            SpatialTileInput {
+                tile_id: "future_tile"
+                x: 0i64
+                y: 0i64
+                w: 10i64
+                h: 10i64
+                dirty_hash: "hf"
+                payload_json: "{}"
+                author_agent_id: "agent-f"
+                updated_at_ms: 2500u64
+                ttl_ms: 1000u64
+            }
+        ]
+        let resp = spatial_query(
+            tiles.view_of(),
+            QueryBbox { x: 0i64, y: 0i64, w: 10i64, h: 10i64 },
+            1000u64,
+            1.0,
+        )
+        if (!resp.ok || resp.fresh_hit_count != 1u64 || resp.expired_count != 0u64 || resp.stale_count != 0u64) {
+            return 1u8
+        }
+        if (resp.hits[0u64].age_ms != 0u64) {
+            return 2u8
+        }
+        if (resp.hits[0u64].freshness != 1.0) {
+            return 3u8
+        }
+        0u8
+    }
+}
+
+pub fn test_freshness_boundary_exact_vs_below() -> u8 {
+    provide { std.sys.Host } {
+        // age_ms = 500, ttl_ms = 1000 => freshness == 0.5
+        let tiles: Vec<SpatialTileInput> = [
+            SpatialTileInput {
+                tile_id: "edge_fresh"
+                x: 0i64
+                y: 0i64
+                w: 10i64
+                h: 10i64
+                dirty_hash: "hef"
+                payload_json: "{}"
+                author_agent_id: "agent-e"
+                updated_at_ms: 500u64
+                ttl_ms: 1000u64
+            }
+        ]
+        // Exact boundary: freshness == min_freshness (0.5) => fresh hit
+        let r_exact = spatial_query(
+            tiles.view_of(),
+            QueryBbox { x: 0i64, y: 0i64, w: 10i64, h: 10i64 },
+            1000u64,
+            0.5,
+        )
+        if (!r_exact.ok || r_exact.fresh_hit_count != 1u64 || r_exact.stale_count != 0u64 || r_exact.expired_count != 0u64) {
+            return 1u8
+        }
+        if (r_exact.hits[0u64].freshness != 0.5) {
+            return 2u8
+        }
+
+        // Just below boundary: min_freshness = 0.5001 > 0.5 => stale
+        let r_below = spatial_query(
+            tiles.view_of(),
+            QueryBbox { x: 0i64, y: 0i64, w: 10i64, h: 10i64 },
+            1000u64,
+            0.5001,
+        )
+        if (!r_below.ok || r_below.fresh_hit_count != 0u64 || r_below.stale_count != 1u64 || r_below.expired_count != 0u64) {
+            return 3u8
+        }
+        if (r_below.spatial_hash != fnv1a_64_hex("")) {
+            return 4u8
+        }
+        0u8
+    }
+}
+
+pub fn test_negative_coordinates_and_overlap() -> u8 {
+    provide { std.sys.Host } {
+        let tiles: Vec<SpatialTileInput> = [
+            SpatialTileInput {
+                tile_id: "neg_partial"
+                x: -50i64
+                y: -50i64
+                w: 40i64
+                h: 40i64
+                dirty_hash: "hn1"
+                payload_json: "{}"
+                author_agent_id: "agent-n"
+                updated_at_ms: 1000u64
+                ttl_ms: 1000u64
+            }
+            SpatialTileInput {
+                tile_id: "neg_touch"
+                x: -100i64
+                y: -30i64
+                w: 50i64
+                h: 10i64
+                dirty_hash: "hn2"
+                payload_json: "{}"
+                author_agent_id: "agent-n"
+                updated_at_ms: 1000u64
+                ttl_ms: 1000u64
+            }
+        ]
+        // Query [-30, -5) x [-30, -5): overlaps neg_partial on [-30, -10) x [-30, -10) = 400
+        let resp = spatial_query(
+            tiles.view_of(),
+            QueryBbox { x: -30i64, y: -30i64, w: 25i64, h: 25i64 },
+            1000u64,
+            0.0,
+        )
+        if (!resp.ok || resp.matched_count != 1u64 || resp.fresh_hit_count != 1u64) {
+            return 1u8
+        }
+        if (resp.hits[0u64].tile_id != "neg_partial" || resp.hits[0u64].overlap_area != 400i64) {
+            return 2u8
+        }
+        if (resp.spatial_hash != fnv1a_64_hex("neg_partial=hn1")) {
+            return 3u8
+        }
+        0u8
+    }
+}
+
+pub fn test_determinism_repeated_spatial_hash() -> u8 {
+    provide { std.sys.Host } {
+        let tiles_a: Vec<SpatialTileInput> = [
+            SpatialTileInput {
+                tile_id: "z"
+                x: 0i64
+                y: 0i64
+                w: 50i64
+                h: 50i64
+                dirty_hash: "hz"
+                payload_json: "{}"
+                author_agent_id: "ag-z"
+                updated_at_ms: 900u64
+                ttl_ms: 1000u64
+            }
+            SpatialTileInput {
+                tile_id: "a"
+                x: 10i64
+                y: 10i64
+                w: 50i64
+                h: 50i64
+                dirty_hash: "ha"
+                payload_json: "{}"
+                author_agent_id: "ag-a"
+                updated_at_ms: 950u64
+                ttl_ms: 1000u64
+            }
+        ]
+        let r1 = spatial_query(
+            tiles_a.view_of(),
+            QueryBbox { x: 0i64, y: 0i64, w: 100i64, h: 100i64 },
+            1000u64,
+            0.5,
+        )
+        let r2 = spatial_query(
+            tiles_a.view_of(),
+            QueryBbox { x: 0i64, y: 0i64, w: 100i64, h: 100i64 },
+            1000u64,
+            0.5,
+        )
+        if (!r1.ok || !r2.ok) {
+            return 1u8
+        }
+        if (r1.spatial_hash != r2.spatial_hash) {
+            return 2u8
+        }
+        if (r1.spatial_hash != fnv1a_64_hex("a=ha,z=hz")) {
+            return 3u8
+        }
+        0u8
+    }
+}

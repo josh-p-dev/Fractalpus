@@ -158,3 +158,281 @@ pub fn test_seat_sched_s0_multi_hundred_and_backpressure() {
 test "seat_sched_s0 multi-hundred scale and backpressure" {
     test_seat_sched_s0_multi_hundred_and_backpressure()
 }
+
+pub fn test_seat_sched_s0_default_profile_forbidden() -> u8 {
+    let resp = seat_sched_s0.score_and_admit_seat(seat_sched_s0.SeatSchedRequest {
+        requested_desktop_index: 0u64,
+        hdesk_forbidden: false,
+        default_profile_forbidden: true,
+        active_seats: 0u64,
+        requested_seats: 2u64,
+        wait_age_seconds: 1.0,
+        ram_used_pct: 25.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(!resp.ok)
+    assert(!resp.admitted)
+    assert(resp.decision == "reject")
+    assert(resp.reason == "default_chrome_profile_forbidden")
+    assert(resp.desktop_1_protected)
+    assert(resp.allocated_desktop_index == 0u64)
+    assert(resp.admitted_seats == 0u64)
+    0u8
+}
+
+pub fn test_seat_sched_s0_hdesk_forbidden() -> u8 {
+    let resp = seat_sched_s0.score_and_admit_seat(seat_sched_s0.SeatSchedRequest {
+        requested_desktop_index: 2u64,
+        hdesk_forbidden: true,
+        default_profile_forbidden: false,
+        active_seats: 0u64,
+        requested_seats: 2u64,
+        wait_age_seconds: 1.0,
+        ram_used_pct: 25.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(!resp.ok)
+    assert(!resp.admitted)
+    assert(resp.decision == "reject")
+    assert(resp.reason == "desktop_1_forbidden")
+    assert(resp.desktop_1_protected)
+    assert(resp.allocated_desktop_index == 0u64)
+    assert(resp.admitted_seats == 0u64)
+    0u8
+}
+
+pub fn test_seat_sched_s0_negative_wait_age_clamped() -> u8 {
+    let resp = seat_sched_s0.score_and_admit_seat(seat_sched_s0.SeatSchedRequest {
+        requested_desktop_index: 0u64,
+        hdesk_forbidden: false,
+        default_profile_forbidden: false,
+        active_seats: 0u64,
+        requested_seats: 1u64,
+        wait_age_seconds: -12.5,
+        ram_used_pct: 25.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(resp.ok)
+    assert(resp.admitted)
+    assert(resp.wait_age_seconds == 0.0)
+    assert(resp.priority_score == 0.0)
+    0u8
+}
+
+pub fn test_seat_sched_s0_fairness_anti_starvation() -> u8 {
+    let newer = seat_sched_s0.score_and_admit_seat(seat_sched_s0.SeatSchedRequest {
+        requested_desktop_index: 0u64,
+        hdesk_forbidden: false,
+        default_profile_forbidden: false,
+        active_seats: 0u64,
+        requested_seats: 1u64,
+        wait_age_seconds: 2.0,
+        ram_used_pct: 25.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    let older = seat_sched_s0.score_and_admit_seat(seat_sched_s0.SeatSchedRequest {
+        requested_desktop_index: 0u64,
+        hdesk_forbidden: false,
+        default_profile_forbidden: false,
+        active_seats: 0u64,
+        requested_seats: 1u64,
+        wait_age_seconds: 15.0,
+        ram_used_pct: 25.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(newer.ok && older.ok)
+    assert(older.priority_score > newer.priority_score)
+    0u8
+}
+
+pub fn test_seat_sched_s0_ram_and_cpu_pressure() -> u8 {
+    let resp = seat_sched_s0.score_and_admit_seat(seat_sched_s0.SeatSchedRequest {
+        requested_desktop_index: 0u64,
+        hdesk_forbidden: false,
+        default_profile_forbidden: false,
+        active_seats: 2u64,
+        requested_seats: 10u64,
+        wait_age_seconds: 3.0,
+        ram_used_pct: 90.0,
+        cpu_used_pct: 88.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(resp.ok)
+    assert(resp.decision == "throttle")
+    assert(resp.reason == "ram_and_cpu_pressure")
+    assert(resp.admitted_seats == 5u64)
+    assert(resp.admitted)
+    0u8
+}
+
+pub fn test_seat_sched_s0_critical_ram_backoff() -> u8 {
+    let resp = seat_sched_s0.score_and_admit_seat(seat_sched_s0.SeatSchedRequest {
+        requested_desktop_index: 0u64,
+        hdesk_forbidden: false,
+        default_profile_forbidden: false,
+        active_seats: 1u64,
+        requested_seats: 8u64,
+        wait_age_seconds: 4.0,
+        ram_used_pct: 95.0,
+        cpu_used_pct: 30.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(resp.ok)
+    assert(!resp.admitted)
+    assert(resp.decision == "backoff")
+    assert(resp.reason == "ram_pressure")
+    assert(resp.admitted_seats == 0u64)
+    0u8
+}
+
+pub fn test_seat_sched_s0_zero_requested_seats_not_admitted() -> u8 {
+    let resp = seat_sched_s0.score_and_admit_seat(seat_sched_s0.SeatSchedRequest {
+        requested_desktop_index: 0u64,
+        hdesk_forbidden: false,
+        default_profile_forbidden: false,
+        active_seats: 0u64,
+        requested_seats: 0u64,
+        wait_age_seconds: 1.0,
+        ram_used_pct: 20.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(resp.ok)
+    assert(!resp.admitted)
+    assert(resp.allocated_desktop_index == 0u64)
+    assert(resp.admitted_seats == 0u64)
+    0u8
+}
+
+pub fn test_seat_sched_s0_explicit_desktop_index_preserved() -> u8 {
+    let resp = seat_sched_s0.score_and_admit_seat(seat_sched_s0.SeatSchedRequest {
+        requested_desktop_index: 5u64,
+        hdesk_forbidden: false,
+        default_profile_forbidden: false,
+        active_seats: 1u64,
+        requested_seats: 2u64,
+        wait_age_seconds: 1.0,
+        ram_used_pct: 20.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 0u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(resp.ok)
+    assert(resp.admitted)
+    assert(resp.allocated_desktop_index == 5u64)
+    0u8
+}
+
+pub fn test_seat_sched_s0_retry_after_without_rate_limited() -> u8 {
+    let resp = seat_sched_s0.score_and_admit_seat(seat_sched_s0.SeatSchedRequest {
+        requested_desktop_index: 0u64,
+        hdesk_forbidden: false,
+        default_profile_forbidden: false,
+        active_seats: 0u64,
+        requested_seats: 2u64,
+        wait_age_seconds: 1.0,
+        ram_used_pct: 20.0,
+        cpu_used_pct: 20.0,
+        retry_after_ms: 900u64,
+        rate_limited: false,
+        ram_throttle_pct: 85.0,
+        cpu_throttle_pct: 85.0,
+        throttle_delay_ms: 250u64,
+    })
+    assert(resp.ok)
+    assert(!resp.admitted)
+    assert(resp.decision == "backoff")
+    assert(resp.reason == "rate_limited_429")
+    assert(resp.recommended_delay_ms == 900u64)
+    0u8
+}
+
+pub fn test_seat_sched_s0_cli_unknown_command() -> u8 {
+    let args = Vec<str>.new()
+    args.push("bogus-cmd")
+    provide { std.sys.Stdio.Capture } {
+        let code = seat_sched_s0.run_cli_args(args.view_of())
+        assert(code == 1u8)
+    }
+    0u8
+}
+
+test "seat_sched_s0 default_profile_forbidden rejection" {
+    assert(test_seat_sched_s0_default_profile_forbidden() == 0u8)
+}
+
+test "seat_sched_s0 hdesk_forbidden rejection" {
+    assert(test_seat_sched_s0_hdesk_forbidden() == 0u8)
+}
+
+test "seat_sched_s0 negative wait_age_seconds clamped" {
+    assert(test_seat_sched_s0_negative_wait_age_clamped() == 0u8)
+}
+
+test "seat_sched_s0 fairness anti-starvation" {
+    assert(test_seat_sched_s0_fairness_anti_starvation() == 0u8)
+}
+
+test "seat_sched_s0 ram and cpu pressure" {
+    assert(test_seat_sched_s0_ram_and_cpu_pressure() == 0u8)
+}
+
+test "seat_sched_s0 critical ram backoff" {
+    assert(test_seat_sched_s0_critical_ram_backoff() == 0u8)
+}
+
+test "seat_sched_s0 zero requested seats not admitted" {
+    assert(test_seat_sched_s0_zero_requested_seats_not_admitted() == 0u8)
+}
+
+test "seat_sched_s0 explicit desktop index preserved" {
+    assert(test_seat_sched_s0_explicit_desktop_index_preserved() == 0u8)
+}
+
+test "seat_sched_s0 retry_after_ms without rate_limited triggers backoff" {
+    assert(test_seat_sched_s0_retry_after_without_rate_limited() == 0u8)
+}
+
+test "seat_sched_s0 cli unknown command returns 1" {
+    assert(test_seat_sched_s0_cli_unknown_command() == 0u8)
+}

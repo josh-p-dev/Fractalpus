@@ -111,3 +111,158 @@ test "zero_denominators_and_clamping_safety" {
         assert code == 2u8
     }
 }
+
+pub fn test_negative_input_clamping() -> u8 {
+    let res = score_share_hit(ShareHitInput {
+        total_lookups: -10i64,
+        hits: -5i64,
+        stale_read_faults: -3i64,
+        cross_agent_reuse_hits: -4i64,
+        solo_hits: -2i64,
+        active_agents: -1i64,
+        unique_keys: -7i64,
+        total_latency_ms: 10.0,
+        total_cold_latency_ms: 0.0,
+        total_cost_usd: 1.0,
+        total_cold_cost_usd: 0.0,
+        bytes_served: 0i64,
+        cold_baseline_bytes: 0i64,
+    })
+    if !res.ok { return 1u8 }
+    if res.valid_hits != 0i64 { return 2u8 }
+    if res.hit_rate_n != 0.0 { return 3u8 }
+    if res.hit_rate_1 != 0.0 { return 4u8 }
+    if res.read_share_lift != 0.0 { return 5u8 }
+    if res.cross_agent_reuse_ratio != 0.0 { return 6u8 }
+    if res.fan_out_multiplier != 1.0 { return 7u8 }
+    if res.coherency_fault_rate != 0.0 { return 8u8 }
+    if !res.coherency_verified { return 9u8 }
+    if res.bytes_saved != 0i64 { return 10u8 }
+    0u8
+}
+
+pub fn test_zero_division_safety() -> u8 {
+    let res = score_share_hit(ShareHitInput {
+        total_lookups: 0i64,
+        hits: 0i64,
+        stale_read_faults: 0i64,
+        cross_agent_reuse_hits: 0i64,
+        solo_hits: 0i64,
+        active_agents: 0i64,
+        unique_keys: 0i64,
+        total_latency_ms: 50.0,
+        total_cold_latency_ms: 0.0,
+        total_cost_usd: 2.5,
+        total_cold_cost_usd: 0.0,
+        bytes_served: 0i64,
+        cold_baseline_bytes: 0i64,
+    })
+    if !res.ok { return 1u8 }
+    if res.hit_rate_n != 0.0 { return 2u8 }
+    if res.hit_rate_1 != 0.0 { return 3u8 }
+    if res.cross_agent_reuse_ratio != 0.0 { return 4u8 }
+    if res.fan_out_multiplier != 1.0 { return 5u8 }
+    if res.latency_reduction_pct != 0.0 { return 6u8 }
+    if res.cost_reduction_pct != 0.0 { return 7u8 }
+    if res.coherency_fault_rate != 0.0 { return 8u8 }
+    0u8
+}
+
+pub fn test_stale_exceeds_hits_clamps_valid_hits() -> u8 {
+    let res = score_share_hit(ShareHitInput {
+        total_lookups: 20i64,
+        hits: 4i64,
+        stale_read_faults: 9i64,
+        cross_agent_reuse_hits: 2i64,
+        solo_hits: 1i64,
+        active_agents: 3i64,
+        unique_keys: 2i64,
+        total_latency_ms: 10.0,
+        total_cold_latency_ms: 20.0,
+        total_cost_usd: 0.5,
+        total_cold_cost_usd: 1.0,
+        bytes_served: 100i64,
+        cold_baseline_bytes: 200i64,
+    })
+    if !res.ok { return 1u8 }
+    if res.valid_hits != 0i64 { return 2u8 }
+    if res.hit_rate_n != 0.0 { return 3u8 }
+    if res.coherency_verified { return 4u8 }
+    if res.coherency_fault_rate != 2.25 { return 5u8 }
+    0u8
+}
+
+pub fn test_negative_bytes_saved_clamped() -> u8 {
+    let res = score_share_hit(ShareHitInput {
+        total_lookups: 10i64,
+        hits: 5i64,
+        stale_read_faults: 0i64,
+        cross_agent_reuse_hits: 3i64,
+        solo_hits: 2i64,
+        active_agents: 2i64,
+        unique_keys: 2i64,
+        total_latency_ms: 10.0,
+        total_cold_latency_ms: 10.0,
+        total_cost_usd: 1.0,
+        total_cold_cost_usd: 1.0,
+        bytes_served: 1024i64,
+        cold_baseline_bytes: 256i64,
+    })
+    if !res.ok { return 1u8 }
+    if res.bytes_saved != 0i64 { return 2u8 }
+    0u8
+}
+
+pub fn test_determinism_identical_metrics() -> u8 {
+    let a = score_share_hit(ShareHitInput {
+        total_lookups: 50i64,
+        hits: 40i64,
+        stale_read_faults: 2i64,
+        cross_agent_reuse_hits: 28i64,
+        solo_hits: 10i64,
+        active_agents: 6i64,
+        unique_keys: 8i64,
+        total_latency_ms: 120.0,
+        total_cold_latency_ms: 400.0,
+        total_cost_usd: 0.4,
+        total_cold_cost_usd: 1.6,
+        bytes_served: 4000i64,
+        cold_baseline_bytes: 16000i64,
+    })
+    let b = score_share_hit(ShareHitInput {
+        total_lookups: 50i64,
+        hits: 40i64,
+        stale_read_faults: 2i64,
+        cross_agent_reuse_hits: 28i64,
+        solo_hits: 10i64,
+        active_agents: 6i64,
+        unique_keys: 8i64,
+        total_latency_ms: 120.0,
+        total_cold_latency_ms: 400.0,
+        total_cost_usd: 0.4,
+        total_cold_cost_usd: 1.6,
+        bytes_served: 4000i64,
+        cold_baseline_bytes: 16000i64,
+    })
+    if a.valid_hits != b.valid_hits { return 1u8 }
+    if a.hit_rate_n != b.hit_rate_n { return 2u8 }
+    if a.hit_rate_1 != b.hit_rate_1 { return 3u8 }
+    if a.read_share_lift != b.read_share_lift { return 4u8 }
+    if a.cross_agent_reuse_ratio != b.cross_agent_reuse_ratio { return 5u8 }
+    if a.fan_out_multiplier != b.fan_out_multiplier { return 6u8 }
+    if a.latency_reduction_pct != b.latency_reduction_pct { return 7u8 }
+    if a.cost_reduction_pct != b.cost_reduction_pct { return 8u8 }
+    if a.coherency_fault_rate != b.coherency_fault_rate { return 9u8 }
+    if a.coherency_verified != b.coherency_verified { return 10u8 }
+    if a.bytes_saved != b.bytes_saved { return 11u8 }
+    0u8
+}
+
+pub fn test_cli_health_flag() -> u8 needs { std.sys.Stdio } {
+    share_hit_s0.run_cli_args(["--health"])
+}
+
+pub fn test_cli_empty_args() -> u8 needs { std.sys.Stdio } {
+    let empty: Vec<str> = Vec.new()
+    share_hit_s0.run_cli_args(empty.view_of())
+}

@@ -19,6 +19,7 @@ from typing import Any, Literal
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
+from .candidate_pruner import PruningReceipt, SpeculativeCandidatePruner
 from .uncertainty_gate import SpeculationArmV1, SpeculationPlanV1
 
 _PRESSURE_POLL_INTERVAL_S = 0.25
@@ -338,11 +339,20 @@ class SpeculativeWorktreeRace:
         self._created_worktrees: list[tuple[SpeculationArmV1, str, Path]] = []
         self._created_branches: list[str] = []
         self._outcomes: list[CandidateOutcome] = []
+        self._pruner = SpeculativeCandidatePruner(
+            ram_min_free_mb=self.ram_min_free_mb,
+            cpu_high_water_pct=self.cpu_high_water_pct,
+        )
+        self._last_pruning_receipt: PruningReceipt | None = None
         self._pressure_lock = threading.Lock()
 
     @property
     def outcomes(self) -> list[CandidateOutcome]:
         return list(self._outcomes)
+
+    @property
+    def last_pruning_receipt(self) -> PruningReceipt | None:
+        return self._last_pruning_receipt
 
     @property
     def worktrees(self) -> dict[str, Path]:
@@ -530,6 +540,21 @@ class SpeculativeWorktreeRace:
             metadata=metadata,
         )
 
+    def prune_outcomes(
+        self,
+        *,
+        pressure_snapshot: dict[str, Any] | None = None,
+    ) -> PruningReceipt:
+        """Evaluate current race outcomes using the backpressure-aware candidate pruner."""
+        snapshot = (
+            dict(pressure_snapshot)
+            if pressure_snapshot is not None
+            else read_system_pressure()
+        )
+        receipt = self._pruner.prune(self._outcomes, pressure_snapshot=snapshot)
+        self._last_pruning_receipt = receipt
+        return receipt
+
     def run(
         self,
         executor_fn: Callable[[SpeculationArmV1, Path], Any],
@@ -539,6 +564,9 @@ class SpeculativeWorktreeRace:
         """Execute all arms in parallel across isolated worktrees and capture diffs."""
         if not self._created_worktrees:
             self._outcomes = []
+            self._last_pruning_receipt = self._pruner.prune(
+                self._outcomes, pressure_snapshot={}
+            )
             if pre_cleanup_hook is not None:
                 pre_cleanup_hook(self._outcomes)
             return list(self._outcomes)
@@ -553,6 +581,15 @@ class SpeculativeWorktreeRace:
             outcomes = [future.result() for future in futures]
 
         self._outcomes = outcomes
+        last_pressure: dict[str, Any] = {}
+        for outcome in outcomes:
+            if isinstance(outcome.metadata, dict):
+                maybe_pressure = outcome.metadata.get("system_pressure")
+                if isinstance(maybe_pressure, dict):
+                    last_pressure = maybe_pressure
+        self._last_pruning_receipt = self._pruner.prune(
+            outcomes, pressure_snapshot=last_pressure
+        )
         if pre_cleanup_hook is not None:
             pre_cleanup_hook(outcomes)
         return list(outcomes)

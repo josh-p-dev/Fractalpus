@@ -21,6 +21,11 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol, Self
 
+from fractalpus.desktop_pool.focus_isolation_telemetry import (
+    FocusIsolationReceipt,
+    FocusIsolationTelemetry,
+    FocusObservationResult,
+)
 from fractalpus.desktop_pool.native_seat_pressure_bridge import evaluate_seat_pressure
 from fractalpus.runtime.headroom_broker import CrossProjectHeadroomBroker
 
@@ -264,6 +269,7 @@ class VirtualDesktopAllocator:
         headroom_broker: CrossProjectHeadroomBroker | None = None,
         workspace: str = "desktop_pool",
         clock: Callable[[], float] = time.time,
+        focus_telemetry: FocusIsolationTelemetry | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._backend: VirtualDesktopBackend = (
@@ -272,6 +278,11 @@ class VirtualDesktopAllocator:
         self._headroom_broker = headroom_broker
         self._workspace = workspace
         self._clock = clock
+        self._focus_telemetry = (
+            FocusIsolationTelemetry(clock=self._clock)
+            if focus_telemetry is None
+            else focus_telemetry
+        )
         self._epoch_counter = 0
         self._allocations: dict[str, DesktopAllocation] = {}
         self._active_by_seat: dict[str, str] = {}
@@ -493,6 +504,14 @@ class VirtualDesktopAllocator:
             self._allocations[bound.desktop_id] = bound
             self._active_by_seat[seat_id] = bound.desktop_id
             self._active_by_index[desktop_index] = bound.desktop_id
+            self._focus_telemetry.register_lease(
+                desktop_id=bound.desktop_id,
+                seat_id=bound.seat_id,
+                desktop_index=bound.desktop_index,
+                hdesk_uri=bound.hdesk_uri,
+                epoch=bound.epoch,
+                lease_token=bound.lease_token,
+            )
             return AllocationResult(
                 ok=True,
                 admitted=True,
@@ -509,6 +528,9 @@ class VirtualDesktopAllocator:
         *,
         epoch: int | None = None,
         lease_token: str | None = None,
+        foreground_window: str | None = None,
+        foreground_desktop_index: int | None = None,
+        foreground_desktop_uri: str | None = None,
     ) -> DesktopAllocation:
         """Transition a ``BOUND`` desktop allocation to ``ACTIVE``."""
         with self._lock:
@@ -527,6 +549,14 @@ class VirtualDesktopAllocator:
                 updated_at=float(self._clock()),
             )
             self._allocations[desktop_id] = updated
+            self._focus_telemetry.mark_active(
+                desktop_id,
+                epoch=epoch,
+                lease_token=lease_token,
+                foreground_window=foreground_window,
+                foreground_desktop_index=foreground_desktop_index,
+                foreground_desktop_uri=foreground_desktop_uri,
+            )
             return updated
 
     def release(
@@ -586,12 +616,16 @@ class VirtualDesktopAllocator:
                 self._allocations[desktop_id] = failed
                 self._active_by_seat.pop(allocation.seat_id, None)
                 self._active_by_index.pop(allocation.desktop_index, None)
+                receipt = self._focus_telemetry.finalize_lease(
+                    desktop_id, final_state="failed"
+                )
                 return {
                     "ok": False,
                     "already_released": False,
                     "desktop_id": desktop_id,
                     "state": failed.state.value,
                     "error": str(exc),
+                    "focus_isolation_receipt": receipt.to_dict(),
                 }
 
             done_at = float(self._clock())
@@ -604,11 +638,15 @@ class VirtualDesktopAllocator:
             self._allocations[desktop_id] = released
             self._active_by_seat.pop(allocation.seat_id, None)
             self._active_by_index.pop(allocation.desktop_index, None)
+            receipt = self._focus_telemetry.finalize_lease(
+                desktop_id, final_state="released"
+            )
             return {
                 "ok": True,
                 "already_released": False,
                 "desktop_id": desktop_id,
                 "state": released.state.value,
+                "focus_isolation_receipt": receipt.to_dict(),
             }
 
     def release_by_seat(self, seat_id: str) -> dict[str, Any]:
@@ -692,6 +730,38 @@ class VirtualDesktopAllocator:
                 alloc for alloc in self._allocations.values() if self._is_live(alloc)
             )
 
+    def record_focus_observation(
+        self,
+        *,
+        desktop_id: str,
+        foreground_window: str | None,
+        foreground_desktop_index: int | None = None,
+        foreground_desktop_uri: str | None = None,
+        timestamp: float | None = None,
+        epoch: int | None = None,
+        lease_token: str | None = None,
+    ) -> FocusObservationResult:
+        """Record a foreground focus observation for ``desktop_id``."""
+        return self._focus_telemetry.record_observation(
+            desktop_id=desktop_id,
+            foreground_window=foreground_window,
+            foreground_desktop_index=foreground_desktop_index,
+            foreground_desktop_uri=foreground_desktop_uri,
+            timestamp=timestamp,
+            epoch=epoch,
+            lease_token=lease_token,
+        )
+
+    def get_focus_isolation_receipt(
+        self, desktop_id: str
+    ) -> FocusIsolationReceipt | None:
+        """Return the focus-isolation receipt for ``desktop_id``, if present."""
+        return self._focus_telemetry.get_receipt(desktop_id)
+
+    def focus_isolation_summary(self) -> dict[str, Any]:
+        """Return the aggregate focus-isolation summary across all leases."""
+        return self._focus_telemetry.summary()
+
     def snapshot(self) -> dict[str, Any]:
         """Return a JSON-compatible snapshot of allocator state."""
         with self._lock:
@@ -707,6 +777,7 @@ class VirtualDesktopAllocator:
                 "active_count": len(active),
                 "total_count": len(self._allocations),
                 "active_allocations": active,
+                "focus_isolation": self._focus_telemetry.summary(),
             }
 
     def run_hdesk_scaling_proof(

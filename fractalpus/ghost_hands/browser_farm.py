@@ -20,6 +20,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Self
 
+from fractalpus.ghost_hands.browser_farm_canon_verifier import (
+    BrowserFarmAction,
+    BrowserFarmCanonReceipt,
+    verify_browser_farm_canon_compliance,
+)
 from fractalpus.ghost_hands.readiness_probe import probe_cpu_load
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -546,6 +551,7 @@ class BrowserFarm:
         self.profiles_root: Path = target_root
         self._lock = threading.RLock()
         self.violation_audit_log: list[dict[str, Any]] = []
+        self._canon_action_log: list[BrowserFarmAction] = []
         self._leases: dict[str, BrowserProfileLease] = {}
         self._processes: dict[str, subprocess.Popen[Any]] = {}
         self._tab_groups: dict[str, list[TabGroupSpec]] = {}
@@ -888,6 +894,35 @@ class BrowserFarm:
                 f"Forbidden bypass marker '{forbidden_marker}' detected in payload"
             )
 
+        with self._lock:
+            action_index = len(self._canon_action_log)
+        timestamp_utc = _utc_now_iso()
+        candidate_action = BrowserFarmAction(
+            action_index=action_index,
+            action_kind=normalized_action,
+            transport="os_hardware",
+            target=lease_id,
+            payload=clean_payload,
+            metadata={"lease_id": lease_id},
+            timestamp_utc=timestamp_utc,
+            read_only=False,
+        )
+        canon_receipt = verify_browser_farm_canon_compliance(
+            (candidate_action,),
+            require_contiguous_indices=False,
+        )
+        if not canon_receipt.compliant:
+            first = canon_receipt.violations[0]
+            self._record_violation(
+                lease_id=lease_id,
+                reason=first.code,
+                action_type=normalized_action,
+                detail=first.message,
+            )
+            raise CanonLawViolationError(
+                f"Canon Law 1 verifier rejected action ({first.code}): {first.message}"
+            )
+
         driver_name = "dry_run_hardware_driver"
         ok = True
         focus_steal_prevented = True
@@ -897,13 +932,27 @@ class BrowserFarm:
             ok = bool(driver_result.get("ok", True))
             focus_steal_prevented = bool(driver_result.get("focus_steal_prevented", True))
 
+        with self._lock:
+            self._canon_action_log.append(
+                BrowserFarmAction(
+                    action_index=len(self._canon_action_log),
+                    action_kind=normalized_action,
+                    transport="os_hardware",
+                    target=lease_id,
+                    payload=clean_payload,
+                    metadata={"lease_id": lease_id, "driver": driver_name},
+                    timestamp_utc=timestamp_utc,
+                    read_only=False,
+                )
+            )
+
         return HardwareActionReceipt(
             ok=ok,
             lease_id=lease_id,
             action_type=normalized_action,
             payload=clean_payload,
             driver=driver_name,
-            timestamp_utc=_utc_now_iso(),
+            timestamp_utc=timestamp_utc,
             focus_steal_prevented=focus_steal_prevented,
         )
 
@@ -916,12 +965,40 @@ class BrowserFarm:
         """Strictly read-only perception hook for an active browser lease."""
         lease = self._require_active_lease(lease_id)
         observation = dict(reader(lease)) if reader is not None else lease.to_dict()
+        with self._lock:
+            self._canon_action_log.append(
+                BrowserFarmAction(
+                    action_index=len(self._canon_action_log),
+                    action_kind="read_only_perception",
+                    transport="read_only_perception",
+                    target=lease_id,
+                    payload={},
+                    metadata={"lease_id": lease_id},
+                    timestamp_utc=_utc_now_iso(),
+                    read_only=True,
+                )
+            )
         return {
             "ok": True,
             "lease_id": lease_id,
             "read_only": True,
             "observation": observation,
         }
+
+    def verify_canon_compliance(
+        self,
+        *,
+        require_non_empty: bool = False,
+        expected_sha384: str | None = None,
+    ) -> BrowserFarmCanonReceipt:
+        """Verify this farm's recorded action trace against Canon Law 1 fail-closed."""
+        with self._lock:
+            snapshot = tuple(self._canon_action_log)
+        return verify_browser_farm_canon_compliance(
+            snapshot,
+            require_non_empty=require_non_empty,
+            expected_sha384=expected_sha384,
+        )
 
     def release_profile(
         self,
@@ -1196,6 +1273,13 @@ def dispatch_browser_farm(
             lease_id,
             cleanup_dir=bool(data.get("cleanup_dir", True)),
         )
+
+    if cmd == "verify_canon":
+        receipt = active_farm.verify_canon_compliance(
+            require_non_empty=bool(data.get("require_non_empty", False)),
+            expected_sha384=data.get("expected_sha384"),
+        )
+        return receipt.to_dict()
 
     raise BrowserFarmError(f"Unsupported browser farm dispatch action: {action}")
 

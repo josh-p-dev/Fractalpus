@@ -160,10 +160,20 @@ def audit_repo(
     execution_id: str | None = None,
 ) -> dict[str, Any]:
     """Run deterministic structural audit + default-ON 4-System Frontier Inquisitor."""
+    deduped_targets: list[pathlib.Path | str] | None = None
+    if target_paths is not None:
+        seen_targets: set[str] = set()
+        deduped_targets = []
+        for raw_target in target_paths:
+            key = str(raw_target)
+            if key not in seen_targets:
+                seen_targets.add(key)
+                deduped_targets.append(raw_target)
+
     result = _CELL_AUDIT_REPO(
         repo_root,
         pcp_only=pcp_only,
-        target_paths=target_paths,
+        target_paths=deduped_targets,
         strict=strict,
         scan_python=scan_python,
         diff_base=diff_base,
@@ -195,7 +205,7 @@ def audit_repo(
     )
     inquisition = run_frontier_inquisition(
         repo_root,
-        target_paths=target_paths,
+        target_paths=deduped_targets,
         allow_live_network=eff_live,
         offline=offline or not eff_live,
         enable_astra=enable_astra,

@@ -231,6 +231,7 @@ def evaluate_score_playback_telemetry(
     noise_floor: float = 0.005,
     min_active_peak: float = 0.01,
     max_allowed_clip_count: int = 0,
+    score_title: str = "",
     binary_path: str | Path | None = None,
     force_python: bool = False,
 ) -> dict[str, Any]:
@@ -238,6 +239,13 @@ def evaluate_score_playback_telemetry(
 
     Builds on ``validate_meters`` without modifying the ``wasapi_meter_s0`` output schema.
     """
+    from fractalpus.ghost_hands.reaper_orchestral_score_workflow import (
+        assert_no_banned_bypass,
+    )
+
+    if score_title:
+        assert_no_banned_bypass(score_title, context="score_playback_telemetry")
+
     meter_samples = list(samples or [])
     base = validate_meters(
         now_ms=now_ms,

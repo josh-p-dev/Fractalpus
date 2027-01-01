@@ -22,6 +22,9 @@ from typing import Any
 
 from fractalpus.local_self_upgrade import discover_local_python_interpreters
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.upgrade_cells.canary_ring_controller import (
+    evaluate_activation_receipt_dict,
+)
 from fractalpus.upgrade_cells.provenance_verifier import (
     ProvenanceVerificationError,
     verify_release_bundle,
@@ -448,6 +451,9 @@ def build_activation_receipt(
     sigstore_bundle_path: Path | str | None = None,
     expected_repo: str = "josh-p-dev/Fractalpus",
     require_verification_cli: bool = False,
+    rollout_ring: str | None = None,
+    rollout_fleet_size: int | None = None,
+    rollout_state_path: Path | str | None = None,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a normalized live-release activation receipt dictionary."""
@@ -532,6 +538,13 @@ def build_activation_receipt(
         for key, value in extra.items():
             if key not in receipt:
                 receipt[key] = value
+    if rollout_state_path is not None:
+        receipt["canary_ring_status"] = evaluate_activation_receipt_dict(
+            receipt,
+            ring=rollout_ring or "canary",
+            fleet_size=rollout_fleet_size,
+            state_path=rollout_state_path,
+        )
     receipt["receipt_sha256"] = compute_receipt_digest(receipt)
     return receipt
 

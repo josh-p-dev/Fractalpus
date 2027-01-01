@@ -264,3 +264,245 @@ test "motif crystallization scores sorts and truncates top-k" {
         assert(resp.motifs[1].total_steps_saved == 4)
     }
 }
+
+pub fn test_dag_empty_node_id() -> u8 needs { std.sys.Random } {
+        let req_empty = DagTopoRequest {
+            plan_id: "plan-empty-node"
+            nodes: [
+                make_node("", "noop", [], "{}")
+            ]
+        }
+        let r1 = resolve_dag_topo(req_empty)
+        if (r1.ok || r1.error_code != "EMPTY_NODE_ID") {
+            return 1u8
+        }
+
+        let req_ws = DagTopoRequest {
+            plan_id: "plan-ws-node"
+            nodes: [
+                make_node("   ", "noop", [], "{}")
+            ]
+        }
+        let r2 = resolve_dag_topo(req_ws)
+        if (r2.ok || r2.error_code != "EMPTY_NODE_ID") {
+            return 2u8
+        }
+        0u8
+}
+
+pub fn test_dag_empty_plan_id_succeeds() -> u8 needs { std.sys.Random } {
+        let req1 = DagTopoRequest {
+            plan_id: ""
+            nodes: [
+                make_node("a", "noop", [], "{}")
+            ]
+        }
+        let req2 = DagTopoRequest {
+            plan_id: ""
+            nodes: [
+                make_node("a", "noop", [], "{}")
+            ]
+        }
+        let r1 = resolve_dag_topo(req1)
+        let r2 = resolve_dag_topo(req2)
+        if (!r1.ok || r1.plan_dep_hash.len() != 16 || r1.plan_dep_hash != r2.plan_dep_hash) {
+            return 1u8
+        }
+        0u8
+}
+
+pub fn test_dag_plan_dep_hash_sensitivity() -> u8 needs { std.sys.Random } {
+        let req_a = DagTopoRequest {
+            plan_id: "plan-1"
+            nodes: [
+                make_node("a", "noop", [], "{\"v\":1}")
+            ]
+        }
+        let req_b = DagTopoRequest {
+            plan_id: "plan-2"
+            nodes: [
+                make_node("a", "noop", [], "{\"v\":1}")
+            ]
+        }
+        let req_c = DagTopoRequest {
+            plan_id: "plan-1"
+            nodes: [
+                make_node("a", "noop", [], "{\"v\":2}")
+            ]
+        }
+        let ra = resolve_dag_topo(req_a)
+        let rb = resolve_dag_topo(req_b)
+        let rc = resolve_dag_topo(req_c)
+        if (!ra.ok || !rb.ok || !rc.ok) {
+            return 1u8
+        }
+        if (ra.plan_dep_hash == rb.plan_dep_hash) {
+            return 2u8
+        }
+        if (ra.node_dep_hashes[0].dep_hash == rc.node_dep_hashes[0].dep_hash) {
+            return 3u8
+        }
+        if (ra.plan_dep_hash == rc.plan_dep_hash) {
+            return 4u8
+        }
+        0u8
+}
+
+pub fn test_dag_partial_cycle_with_valid_root() -> u8 needs { std.sys.Random } {
+        let req = DagTopoRequest {
+            plan_id: "plan-partial-cycle"
+            nodes: [
+                make_node("root", "noop", [], "{}")
+                make_node("b", "noop", ["root", "c"], "{}")
+                make_node("c", "noop", ["b"], "{}")
+            ]
+        }
+        let resp = resolve_dag_topo(req)
+        if (resp.ok || resp.error_code != "CYCLE_DETECTED") {
+            return 1u8
+        }
+        0u8
+}
+
+pub fn test_dag_reverse_order_chain() -> u8 needs { std.sys.Random } {
+        let req = DagTopoRequest {
+            plan_id: "plan-rev-chain"
+            nodes: [
+                make_node("d", "noop", ["c"], "{}")
+                make_node("c", "noop", ["b"], "{}")
+                make_node("b", "noop", ["a"], "{}")
+                make_node("a", "noop", [], "{}")
+            ]
+        }
+        let resp = resolve_dag_topo(req)
+        if (!resp.ok || resp.topo_order.len() != 4 || resp.waves.len() != 4) {
+            return 1u8
+        }
+        if (resp.topo_order[0] != "a" || resp.topo_order[1] != "b" || resp.topo_order[2] != "c" || resp.topo_order[3] != "d") {
+            return 2u8
+        }
+        0u8
+}
+
+pub fn test_crystallize_invalid_ngram_range() -> u8 needs { std.sys.Random } {
+        let req_zero = CrystallizeRequest {
+            tokens: ["a", "b"]
+            min_ngram: 0
+            max_ngram: 2
+            min_support: 1
+            top: 0
+        }
+        let r1 = crystallize_motifs(req_zero)
+        if (r1.ok || r1.error_code != "INVALID_NGRAM_RANGE") {
+            return 1u8
+        }
+
+        let req_inverted = CrystallizeRequest {
+            tokens: ["a", "b"]
+            min_ngram: 3
+            max_ngram: 2
+            min_support: 1
+            top: 0
+        }
+        let r2 = crystallize_motifs(req_inverted)
+        if (r2.ok || r2.error_code != "INVALID_NGRAM_RANGE") {
+            return 2u8
+        }
+        0u8
+}
+
+pub fn test_crystallize_empty_tokens() -> u8 needs { std.sys.Random } {
+        let req = CrystallizeRequest {
+            tokens: []
+            min_ngram: 1
+            max_ngram: 3
+            min_support: 1
+            top: 0
+        }
+        let resp = crystallize_motifs(req)
+        if (!resp.ok || resp.motif_count != 0 || resp.motifs.len() != 0) {
+            return 1u8
+        }
+        0u8
+}
+
+pub fn test_crystallize_ngram_exceeds_tokens() -> u8 needs { std.sys.Random } {
+        let req = CrystallizeRequest {
+            tokens: ["a", "b"]
+            min_ngram: 3
+            max_ngram: 4
+            min_support: 1
+            top: 0
+        }
+        let resp = crystallize_motifs(req)
+        if (!resp.ok || resp.motif_count != 0 || resp.motifs.len() != 0) {
+            return 1u8
+        }
+        0u8
+}
+
+pub fn test_crystallize_min_support_zero_defaults_to_one() -> u8 needs { std.sys.Random } {
+        let req = CrystallizeRequest {
+            tokens: ["solo"]
+            min_ngram: 1
+            max_ngram: 1
+            min_support: 0
+            top: 0
+        }
+        let resp = crystallize_motifs(req)
+        if (!resp.ok || resp.motif_count != 1) {
+            return 1u8
+        }
+        if (resp.motifs[0].key != "solo" || resp.motifs[0].count != 1 || resp.motifs[0].steps_saved_per_run != 1 || resp.motifs[0].total_steps_saved != 1) {
+            return 2u8
+        }
+        0u8
+}
+
+pub fn test_crystallize_top_zero_returns_all_and_deterministic() -> u8 needs { std.sys.Random } {
+        let req1 = CrystallizeRequest {
+            tokens: ["x", "y", "z", "x", "y", "z"]
+            min_ngram: 2
+            max_ngram: 2
+            min_support: 2
+            top: 0
+        }
+        let req2 = CrystallizeRequest {
+            tokens: ["x", "y", "z", "x", "y", "z"]
+            min_ngram: 2
+            max_ngram: 2
+            min_support: 2
+            top: 0
+        }
+        let r1 = crystallize_motifs(req1)
+        let r2 = crystallize_motifs(req2)
+        if (!r1.ok || !r2.ok || r1.motif_count != 2 || r1.motif_count != r2.motif_count) {
+            return 1u8
+        }
+        if (r1.motifs[0].key != "x -> y" || r1.motifs[1].key != "y -> z") {
+            return 2u8
+        }
+        if (r1.motifs[0].key != r2.motifs[0].key || r1.motifs[1].key != r2.motifs[1].key) {
+            return 3u8
+        }
+        0u8
+}
+
+pub fn test_crystallize_tiebreak_length_then_key() -> u8 needs { std.sys.Random } {
+        let req = CrystallizeRequest {
+            tokens: ["b", "a", "b", "a"]
+            min_ngram: 1
+            max_ngram: 2
+            min_support: 2
+            top: 0
+        }
+        let resp = crystallize_motifs(req)
+        if (!resp.ok || resp.motif_count != 3) {
+            return 1u8
+        }
+        // "b -> a" count=2 len=2 comes before "a" count=2 len=1 and "b" count=2 len=1
+        if (resp.motifs[0].key != "b -> a" || resp.motifs[1].key != "a" || resp.motifs[2].key != "b") {
+            return 2u8
+        }
+        0u8
+}

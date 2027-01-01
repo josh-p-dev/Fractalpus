@@ -29,6 +29,10 @@ import subprocess
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from fractalpus.board_cells.living_spec_rail_gate import (
+    PreMintGateReceipt,
+    evaluate_living_spec_rail_gate,
+)
 from fractalpus.security.github_airlock_gate import check_github_egress_airlock
 
 _STOPWORDS: frozenset[str] = frozenset(
@@ -335,9 +339,11 @@ def evaluate_living_memory_jev(
 
 __all__ = [
     "AUTO_ENRICHED_MARKER",
+    "PreMintGateReceipt",
     "enrich_issue_spec_s2",
     "evaluate_living_memory_jev",
     "evaluate_living_memory_s0",
+    "evaluate_living_spec_rail_gate",
     "evaluate_spec_quality_jev",
     "evaluate_spec_quality_s0",
 ]

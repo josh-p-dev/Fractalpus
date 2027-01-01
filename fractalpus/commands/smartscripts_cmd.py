@@ -1002,6 +1002,187 @@ def _cmd_inspect_with_bundled_fallback(argv: list[str]) -> int:
     return 0
 
 
+def _format_run_error_suffix(payload: dict[str, Any]) -> str:
+    parts: list[str] = []
+    err_details = payload.get("error_details")
+    msg = ""
+    if isinstance(err_details, dict) and err_details.get("message"):
+        msg = str(err_details["message"]).strip()
+    elif payload.get("error"):
+        msg = str(payload["error"]).strip()
+    if msg:
+        parts.append(f"error={msg}")
+    fallback_reason = str(payload.get("fallback_reason") or "").strip()
+    if fallback_reason:
+        parts.append(f"fallback_reason={fallback_reason}")
+    return (" " + " ".join(parts)) if parts else ""
+
+
+def _cmd_run_with_bundled_fallback(argv: list[str]) -> int:
+    if "-h" in argv or "--help" in argv:
+        return _dispatch_smartscripts(["run", *argv])
+
+    parser = argparse.ArgumentParser(prog="fractalpus smartscripts run", add_help=False)
+    parser.add_argument("skill_id", nargs="?")
+    parser.add_argument("--store-dir", default=None)
+    parser.add_argument("--sandbox", default=None)
+    parser.add_argument("--version", type=int, default=None)
+    parser.add_argument("--input", action="append", default=[], metavar="K=V")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--auto-heal", action="store_true")
+    parser.add_argument("--allow-synthetic", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    try:
+        args, unknown = parser.parse_known_args(argv)
+    except SystemExit:
+        return _dispatch_smartscripts(["run", *argv])
+
+    if unknown or not args.skill_id or args.version is not None:
+        return _dispatch_smartscripts(["run", *argv])
+
+    skill_id = str(args.skill_id)
+    if args.store_dir is not None:
+        resolved_store_dir = str(args.store_dir)
+    elif args.sandbox is not None:
+        resolved_store_dir = str(Path(args.sandbox) / ".ops" / "smartscripts")
+    else:
+        resolved_store_dir = _DEFAULT_STORE_DIR
+
+    from fractalpus.smartscripts.runtime import SmartScriptRuntime, SmartScriptStore
+
+    store = SmartScriptStore(resolved_store_dir)
+    try:
+        store.load_manifest(skill_id, version=args.version)
+        return _dispatch_smartscripts(["run", *argv])
+    except FileNotFoundError:
+        pass
+    except Exception:  # noqa: BLE001
+        return _dispatch_smartscripts(["run", *argv])
+
+    try:
+        run_inputs = _parse_kv_inputs(args.input)
+    except ValueError as exc:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "success": False,
+            "skill_id": skill_id,
+            "version": 0,
+            "error": str(exc),
+            "fallback_reason": "invalid_input",
+            "error_details": {"error_type": "ValueError", "message": str(exc)},
+        }
+        if args.json:
+            print(json.dumps({"schema": "fractalpus.ss.v1", "verb": "run", "ok": False, "data": payload, **payload}, indent=2, sort_keys=True, default=str))
+        else:
+            print(f"run skill_id={skill_id} version=0 success=False{_format_run_error_suffix(payload)}")
+        return 1
+
+    if args.sandbox is not None and "repo_root" not in run_inputs:
+        run_inputs["repo_root"] = str(Path(args.sandbox).resolve())
+    dry_run = bool(args.dry_run) or (run_inputs.get("dry_run") is True)
+    if dry_run:
+        run_inputs["dry_run"] = True
+
+    from fractalpus.smartscripts.ops_pack import OPS_SMARTSCRIPT_IDS, run_ops_pack_skill
+
+    if skill_id in OPS_SMARTSCRIPT_IDS:
+        if dry_run:
+            payload = {
+                "ok": True,
+                "success": True,
+                "skill_id": skill_id,
+                "version": 0,
+                "source": "ops_pack",
+                "dry_run": True,
+                "healed": False,
+                "tokens_used": 0,
+                "latency_ms": 0.0,
+                "fallback_reason": "",
+                "error_details": {},
+            }
+        else:
+            try:
+                ops_result = run_ops_pack_skill(skill_id, **run_inputs)
+                ok = bool(ops_result.get("ok", True)) if isinstance(ops_result, dict) else True
+                payload = {
+                    "ok": ok,
+                    "success": ok,
+                    "skill_id": skill_id,
+                    "version": 0,
+                    "source": "ops_pack",
+                    "dry_run": False,
+                    "healed": False,
+                    "tokens_used": 0,
+                    "latency_ms": 0.0,
+                    "result": ops_result,
+                    "fallback_reason": str(ops_result.get("fallback_reason") or "") if isinstance(ops_result, dict) else "",
+                    "error_details": ops_result.get("error_details", {}) if isinstance(ops_result, dict) and isinstance(ops_result.get("error_details"), dict) else {},
+                }
+            except Exception as exc:  # noqa: BLE001
+                payload = {
+                    "ok": False,
+                    "success": False,
+                    "skill_id": skill_id,
+                    "version": 0,
+                    "source": "ops_pack",
+                    "dry_run": False,
+                    "healed": False,
+                    "tokens_used": 0,
+                    "latency_ms": 0.0,
+                    "error": str(exc),
+                    "fallback_reason": "ops_pack_execution_failed",
+                    "error_details": {"error_type": type(exc).__name__, "message": str(exc)},
+                }
+        ok = bool(payload.get("ok"))
+        if args.json:
+            print(json.dumps({"schema": "fractalpus.ss.v1", "verb": "run", "ok": ok, "data": payload, **payload}, indent=2, sort_keys=True, default=str))
+        else:
+            print(
+                f"run skill_id={skill_id} version=0 source=ops_pack success={ok} "
+                f"dry_run={dry_run}{_format_run_error_suffix(payload)}"
+            )
+        return 0 if ok else 1
+
+    found = find_bundled_smartscript_pack(skill_id, sandbox=args.sandbox)
+    if found is not None:
+        pack_path, pack_data = found
+        from fractalpus.smartscripts.pack_loader import execute_bundled_pack
+
+        payload = execute_bundled_pack(pack_path, pack_data, inputs=run_inputs, dry_run=dry_run)
+        ok = bool(payload.get("ok"))
+        if args.json:
+            print(json.dumps({"schema": "fractalpus.ss.v1", "verb": "run", "ok": ok, "data": payload, **payload}, indent=2, sort_keys=True, default=str))
+        else:
+            print(
+                f"run skill_id={payload.get('skill_id', skill_id)} version=0 source=bundled_pack "
+                f"success={ok} dry_run={dry_run} latency_ms={float(payload.get('latency_ms', 0.0)):.1f}"
+                f"{_format_run_error_suffix(payload)}"
+            )
+        return 0 if ok else 1
+
+    runtime = SmartScriptRuntime(store_dir=resolved_store_dir)
+    receipt = runtime.run(
+        skill_id,
+        run_inputs,
+        version=args.version,
+        auto_heal=bool(args.auto_heal),
+        dry_run=dry_run,
+        require_live_provenance=not bool(args.allow_synthetic),
+    )
+    payload = receipt.to_dict()
+    ok = bool(receipt.success)
+    if args.json:
+        print(json.dumps({"schema": "fractalpus.ss.v1", "verb": "run", "ok": ok, "data": payload, **payload}, indent=2, sort_keys=True, default=str))
+    else:
+        print(
+            f"run skill_id={receipt.skill_id} version={receipt.version} "
+            f"success={receipt.success} healed={receipt.healed} "
+            f"latency_ms={receipt.latency_ms:.1f} tokens_used={receipt.tokens_used}"
+            f"{_format_run_error_suffix(payload)}"
+        )
+    return 0 if ok else 1
+
+
 def _dispatch_smartscripts_cli(forwarded: list[str]) -> int:
     args = list(forwarded or [])
     if not args or args[0] in {"-h", "--help"}:
@@ -1012,6 +1193,8 @@ def _dispatch_smartscripts_cli(forwarded: list[str]) -> int:
     rest = args[1:]
     if subcmd in {"inspect", "info"}:
         return _cmd_inspect_with_bundled_fallback(rest)
+    if subcmd == "run":
+        return _cmd_run_with_bundled_fallback(rest)
     if subcmd == "gc":
         return _cmd_gc(rest)
     if subcmd == "create":

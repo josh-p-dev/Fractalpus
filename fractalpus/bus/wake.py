@@ -10,6 +10,7 @@ import sys
 from typing import Any
 
 from fractalpus.bus import BusCommandSpec, register_bus_command, resolve_org_bus
+from fractalpus.bus.stalled_child_auto_nudge import nudge_stalled_children
 
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -109,9 +110,25 @@ def wake_active_conversations(
     dry_run: bool = False,
     message: str = "",
     exclude_cids: list[str] | set[str] | None = None,
+    stalled_only: bool = False,
+    stall_seconds: float = 900.0,
+    cooldown_seconds: float = 600.0,
+    receipt_path: str = "",
     org_bus_mod: Any = None,
 ) -> dict[str, Any]:
     """Send a post-restart liveness wake ping to active shift cards with per-card error isolation."""
+    if stalled_only:
+        return nudge_stalled_children(
+            repo_root=repo_root,
+            shifts_dir=shifts_dir,
+            stall_seconds=stall_seconds,
+            cooldown_seconds=cooldown_seconds,
+            dry_run=dry_run,
+            message=message,
+            exclude_cids=exclude_cids,
+            receipt_path=receipt_path,
+            org_bus_mod=org_bus_mod,
+        )
     ob = resolve_org_bus(org_bus_mod)
     excluded = {str(c).strip() for c in (exclude_cids or ()) if str(c).strip()}
     wake_text = str(message or "").strip() or _DEFAULT_WAKE_MESSAGE
@@ -165,13 +182,15 @@ def wake_active_conversations(
 
 
 def _cmd_wake(args: argparse.Namespace) -> int:
-    if not bool(getattr(args, "all_active", False)):
+    all_active = bool(getattr(args, "all_active", False))
+    stalled_only = bool(getattr(args, "stalled_only", False))
+    if not all_active and not stalled_only:
         print(
             json.dumps(
                 {
                     "ok": False,
                     "action": "wake",
-                    "error": "Provide --all-active to wake active shift cards.",
+                    "error": "Provide --all-active or --stalled-only to wake shift cards.",
                 }
             ),
             file=sys.stderr,
@@ -184,6 +203,10 @@ def _cmd_wake(args: argparse.Namespace) -> int:
         dry_run=bool(getattr(args, "dry_run", False)),
         message=str(getattr(args, "message", "") or ""),
         exclude_cids=list(getattr(args, "exclude", None) or []),
+        stalled_only=stalled_only,
+        stall_seconds=float(getattr(args, "stall_seconds", 900.0)),
+        cooldown_seconds=float(getattr(args, "cooldown_seconds", 600.0)),
+        receipt_path=str(getattr(args, "receipt_path", "") or ""),
     )
     stream = sys.stdout if result.get("ok") else sys.stderr
     print(json.dumps(result, indent=2), file=stream, flush=True)
@@ -202,6 +225,28 @@ def register_wake_commands(subparsers: Any, org_bus_mod: Any = None) -> None:
         "--all-active",
         action="store_true",
         help="Wake all active (non-retired, non-archived) shift cards",
+    )
+    p_wake.add_argument(
+        "--stalled-only",
+        action="store_true",
+        help="Detect and nudge only stalled/silent active shift cards",
+    )
+    p_wake.add_argument(
+        "--stall-seconds",
+        type=float,
+        default=900.0,
+        help="Heartbeat age threshold in seconds before a card is considered stalled",
+    )
+    p_wake.add_argument(
+        "--cooldown-seconds",
+        type=float,
+        default=600.0,
+        help="Per-card cooldown in seconds between repeated auto-nudges",
+    )
+    p_wake.add_argument(
+        "--receipt-path",
+        default="",
+        help="Optional override path for the atomic stalled-child nudge receipt JSON",
     )
     p_wake.add_argument("--dry-run", action="store_true", help="List wake targets without sending messages")
     p_wake.add_argument("--message", default="", help="Custom wake ping message")

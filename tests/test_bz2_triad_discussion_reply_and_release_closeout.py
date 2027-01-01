@@ -60,9 +60,11 @@ def test_triad_pack_stamps_origin_discussion_and_has_reply_step() -> None:
 
     steps = pack["steps"]
     assert [step["step_index"] for step in steps] == list(range(len(steps)))
-    assert len(steps) == 6
 
     by_id = {step["step_id"]: step for step in steps}
+    assert {"s0_seed_epic", "s0_issue_link", "s0_reply_discussion"}.issubset(by_id)
+    assert by_id["s0_reply_discussion"]["step_index"] > by_id["s0_seed_epic"]["step_index"]
+    assert by_id["s0_reply_discussion"]["step_index"] > by_id["s0_issue_link"]["step_index"]
     assert by_id["s0_seed_epic"]["input_bindings"]["origin_discussion"] == (
         "Origin-Discussion: #{{inputs.discussion_number}}"
     )

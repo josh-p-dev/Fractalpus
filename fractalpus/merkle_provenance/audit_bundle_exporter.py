@@ -32,10 +32,21 @@ from fractalpus.merkle_provenance.ledger import (
     scan_hard_privacy_rail,
     validate_provenance_payload,
 )
-from fractalpus.security.cnsa2_digest import DEFAULT_DIGEST_ALG, normalize_digest_alg
+from fractalpus.merkle_provenance.multi_tenant_audit_stream import (
+    DIGEST_ALG_SHA384,
+    MultiTenantAuditStream,
+    validate_tenant_id,
+)
+from fractalpus.security.cnsa2_digest import (
+    DEFAULT_DIGEST_ALG,
+    hash_bytes,
+    normalize_digest_alg,
+)
 from fractalpus.security.egress_redactor import redact_egress_text
 
 AUDIT_BUNDLE_SCHEMA_VERSION: str = "1.0"
+SIEM_MULTI_TENANT_BUNDLE_SCHEMA_VERSION: str = "1.0"
+SIEM_MANIFEST_FILENAME: str = "SIEM_MANIFEST.json"
 COMPLIANCE_BUNDLE_SCHEMA_VERSION: str = "2.0"
 COMPLIANCE_BUNDLE_TYPE: str = "ComplianceAuditBundle"
 COMPLIANCE_BUNDLE_CONTEXT: dict[str, Any] = {
@@ -605,3 +616,98 @@ def verify_compliance_audit_bundle(
         merkle_root=merkle_root,
         event_count=event_count,
     )
+
+
+def export_multi_tenant_siem_bundle(
+    stream: MultiTenantAuditStream,
+    tenant_ids: Sequence[str],
+    output_dir: Path | str,
+    *,
+    source: str = "fractalpus.multi_tenant_audit_stream",
+) -> dict[str, Any]:
+    """Verify and export isolated SIEM-ready NDJSON bundles for *tenant_ids*.
+
+    Verifies every requested tenant stream fail-closed BEFORE writing any files
+    to *output_dir*. Each tenant is exported into its own isolated NDJSON file
+    under ``<output_dir>/siem/<tenant_id>.siem.ndjson``.
+    """
+    if not isinstance(stream, MultiTenantAuditStream):
+        raise TypeError(
+            f"stream must be a MultiTenantAuditStream, got {type(stream).__name__}"
+        )
+    if not tenant_ids:
+        raise ValueError("tenant_ids must be non-empty")
+
+    ordered_tenants: list[str] = []
+    seen: set[str] = set()
+    for raw_tid in tenant_ids:
+        tid = validate_tenant_id(raw_tid)
+        if tid in seen:
+            raise ValueError(f"Duplicate tenant_id in SIEM export: {tid!r}")
+        seen.add(tid)
+        ordered_tenants.append(tid)
+
+    # Verify and render every requested tenant BEFORE touching output_dir.
+    prepared: list[tuple[str, str, dict[str, Any]]] = []
+    for tid in ordered_tenants:
+        ndjson_text, verdict = stream.export_tenant_siem_ndjson(tid, source=source)
+        if not verdict.valid:
+            raise ValueError(f"Tenant stream {tid!r} failed verification: {verdict.reason}")
+        siem_bytes = ndjson_text.encode("utf-8")
+        rel_path = f"siem/{tid}.siem.ndjson"
+        prepared.append(
+            (
+                tid,
+                ndjson_text,
+                {
+                    "tenant_id": tid,
+                    "digest_alg": DIGEST_ALG_SHA384,
+                    "record_count": verdict.record_count,
+                    "merkle_root": verdict.merkle_root,
+                    "chain_tip_sha384": verdict.chain_tip_sha384,
+                    "siem_file": rel_path,
+                    "siem_sha384": hash_bytes(siem_bytes, alg=DIGEST_ALG_SHA384),
+                },
+            )
+        )
+
+    tenant_leaf_hashes = [
+        hash_leaf(
+            {
+                "tenant_id": meta["tenant_id"],
+                "merkle_root": meta["merkle_root"],
+                "siem_sha384": meta["siem_sha384"],
+            },
+            digest_alg=DIGEST_ALG_SHA384,
+        )
+        for _, _, meta in sorted(prepared, key=lambda item: item[0])
+    ]
+    bundle_merkle_root = compute_merkle_root(tenant_leaf_hashes, digest_alg=DIGEST_ALG_SHA384)
+
+    manifest: dict[str, Any] = {
+        "schema_version": SIEM_MULTI_TENANT_BUNDLE_SCHEMA_VERSION,
+        "digest_alg": DIGEST_ALG_SHA384,
+        "source": source,
+        "tenant_count": len(prepared),
+        "tenants": {meta["tenant_id"]: meta for _, _, meta in sorted(prepared, key=lambda i: i[0])},
+        "bundle_merkle_root": bundle_merkle_root,
+    }
+    violations = scan_hard_privacy_rail(manifest)
+    if violations:
+        raise ReceiptPrivacyError("; ".join(violations))
+
+    out_root = Path(output_dir).resolve()
+    siem_dir = (out_root / "siem").resolve()
+    if not siem_dir.is_relative_to(out_root):
+        raise ValueError("siem output directory escapes output_dir")
+    siem_dir.mkdir(parents=True, exist_ok=True)
+
+    for tid, ndjson_text, _ in prepared:
+        target = (siem_dir / f"{tid}.siem.ndjson").resolve()
+        if not target.is_relative_to(siem_dir):
+            raise ValueError(f"SIEM export path escapes output_dir for {tid!r}")
+        target.write_text(ndjson_text, encoding="utf-8", newline="\n")
+
+    manifest_path = out_root / SIEM_MANIFEST_FILENAME
+    manifest_path.write_bytes(canonical_json_bytes(manifest) + b"\n")
+    return manifest

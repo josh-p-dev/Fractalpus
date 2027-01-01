@@ -202,12 +202,27 @@ def test_permanent_segment_failure_fails_closed_in_helper_and_render_episode(
         _write_valid_wav(out_wav)
         return True
 
+    class _AvailableOSNativeBase:
+        def probe(self) -> dict[str, Any]:
+            return {
+                "provider_id": "os_native",
+                "kind": "local",
+                "cost_tier": "local_free",
+                "supports_multispeaker": False,
+                "available": True,
+                "backend": "windows_sapi",
+                "reason": "ready",
+            }
+
+    from fractalpus.podcast.pipeline import _ReliableOSNativeTTSProvider
+
     receipt = render_episode(
         script_path,
         out_dir,
         min_minutes=1,
         voices=("os_native",),
         tts_provider="os_native",
+        tts_providers={"os_native": _ReliableOSNativeTTSProvider(_AvailableOSNativeBase())},
         source_text=script_text,
         qa_receipt=pre_render_qa,
         tts_kwargs={

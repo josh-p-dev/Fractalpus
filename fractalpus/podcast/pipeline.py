@@ -1781,8 +1781,9 @@ class _ReliableOSNativeTTSProvider:
         **kwargs: Any,
     ) -> dict[str, Any]:
         del voice_map
+        segment_synth = kwargs.get("os_native_segment_synth")
         probe_info = self.probe()
-        if not probe_info.get("available"):
+        if segment_synth is None and not probe_info.get("available"):
             return {
                 "ok": False,
                 "provider_id": self.provider_id,
@@ -1800,7 +1801,7 @@ class _ReliableOSNativeTTSProvider:
             speed=speed,
             max_retries=int(kwargs.get("os_native_max_retries", 2)),
             backoff_seconds=float(kwargs.get("os_native_backoff_seconds", 0.1)),
-            segment_synth=kwargs.get("os_native_segment_synth"),
+            segment_synth=segment_synth,
             sleep_fn=kwargs.get("os_native_sleep_fn", time.sleep),
             backend=str(probe_info.get("backend") or "os_native"),
         )

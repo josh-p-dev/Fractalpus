@@ -15,6 +15,10 @@ pub struct Request {
     pub candidate_version: str = ""
     pub active_version: str = ""
     pub targets: Vec<TargetStamp>
+    pub events: Vec<CausalEvent>
+    pub new_id: str = ""
+    pub new_seat: str = ""
+    pub new_parent_id: str = ""
 }
 
 @derive(std.Json)
@@ -273,6 +277,16 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
             0
         } else if (req.op == "check_downgrade") {
             let out = std.json.encode(check_downgrade(req.candidate_version, req.active_version))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else if (req.op == "check_causal_order") {
+            let out = std.json.encode(check_causal_order(req.events))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
+        } else if (req.op == "stamp_causal_epoch") {
+            let out = std.json.encode(stamp_causal_epoch(req.events, req.new_id, req.new_seat, req.new_parent_id))
             std.sys.Stdio.write_out(out)?
             std.sys.Stdio.write_out("\n")?
             0

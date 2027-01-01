@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.46] - 2027-01-01
+
+Forensic Self-Ops Cure & Multi-Seat Soak micro-release shipping **12 merged commits** since `v5.21.45`, completing **Epic `AH #7967` (3/3 Forensic Self-Ops Cure)**, **P0 Epic `AG #7961` (3/3)**, **Epic `AD #7948` (3/3)**, **`AC-3 #7949`**, **`AE-1 #7954`**, and **`AE-3 #7957`**.
+
+### Fixed — Forensic Self-Ops Cure (`AH #7967`) & P0 Ghost Hands (`AG #7961`)
+- **`AH-1` Fast `--skip-wheel`/`--skip-native` Path & Stage Timings (`#7968`, `#8008`):** Honored `--skip-wheel`/`--skip-native` fast path in `upgrade --local-main` and emitted per-stage timings.
+- **`AH-2` & `AH-3` Zero Double `.lock.lock` Cure (`#7969` `#8007`, `#7970` `#8009`):** Made `.lock` and sidecar lock path derivation idempotent across hooks, bus, ledger, coalescer, and comms.
+- **`AG-1` Bootstrap & Browser-Farm Dispatch (`#7962`, `#8006`):** Repaired `_load_hands_bootstrap` and browser-farm CLI dispatch.
+- **`AG-3` L1 Brain Artifact Guard (`#7964`, `#7989`):** Allowed L1 coordinators to write `DONE.json` & `deliverable.md` inside their own brain artifact dir.
+
+### Added — Hardware Soaks, Speculative Merge Train, Pressure Governor & Staging
+- **Multi-Seat Hardware & Focus Soaks (`AD #7948`):** Added multi-seat hardware-only action replay & latency soak (`#7984`), fail-closed visual/audio assertion receipt verifier (`#7985`), and HDESK zero-focus-steal & popup-immunity soak (`#7987`).
+- **Cross-OS Staging, Governor & Speculative Merge (`AG-2`, `AE-1/3`, `AC-3`):** Added cross-OS `ghost-hands-cli(.exe)` discovery & staging (`#7988`), `AdaptivePressureGovernor` wired into `machine_pressure_broker` (`#7990`), zero-stall multi-train speculative merge coordinator (`#8000`), and code-generates-prose skill manifest renderer (`#7991`).
+
 ## [5.21.45] - 2027-01-01
 
 Multi-seat lease, bounded upgrade & parity micro-release shipping **13 merged commits** since `v5.21.44`, completing **Epic `AB #7937` (3/3)**, **Epic `ZZ #7915` (3/3)**, **Epic `ZY #7912` (3/3)**, **`AA-2 #7935`**, **`AA-3 #7938`**, **`AA-1 #7933`** bounded top-down `os.walk` cure, and **`AC-1 #7946`** dual-blade AST auditor.

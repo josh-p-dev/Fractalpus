@@ -7,8 +7,8 @@ coherence transitions.
 
 No invented concurrency or recording caps are enforced (zero ``HARD_CAP_*`` /
 ``MAX_WORKERS`` / ``MAX_TABS`` / ``MAX_SEATS``). All metadata honestly
-references hosted ``jev-1.16.0`` (``DEFAULT_HOSTED_JEV_MODEL``) — never
-claiming local or zero-cost Jev execution.
+references hosted ``jev-1.16.0`` (``DEFAULT_HOSTED_JEV_MODEL``), and replay
+operates on recorded observations without making hosted API calls.
 """
 
 from __future__ import annotations

@@ -47,6 +47,14 @@ from fractalpus.smartscripts.pack_loader import (
     seal_pack_manifest,
     verify_pack_manifest,
 )
+from fractalpus.smartscripts.receipt_attribution_gate import (
+    ReceiptAttributionError,
+    ReceiptAttributionVerdict,
+    audit_receipt_log,
+    enforce_receipt_attribution,
+    evaluate_receipt_attribution,
+    resolve_canonical_skill_id,
+)
 from fractalpus.smartscripts.runtime_cells import (
     _FULL_PLACEHOLDER_RE,  # noqa: F401
     _PLACEHOLDER_RE,  # noqa: F401
@@ -112,13 +120,19 @@ __all__ = [
     "HALF_OPEN_PROBE_AFTER_SECONDS",
     "STRUCTURAL_DEGRADE_THRESHOLD",
     "TRANSIENT_DEGRADE_THRESHOLD",
+    "ReceiptAttributionError",
+    "ReceiptAttributionVerdict",
     "SmartScriptExecutionReceipt",
     "SmartScriptRuntime",
     "SmartScriptStore",
+    "audit_receipt_log",
     "classify_execution_failure",
     "dispatch_replay_envelope",
+    "enforce_receipt_attribution",
+    "evaluate_receipt_attribution",
     "get_skill_status",
     "is_half_open_probe_due",
+    "resolve_canonical_skill_id",
     "retire_skill",
     "seal_pack_manifest",
     "shadow_verify_skill",
@@ -171,6 +185,7 @@ class SmartScriptRuntime:
         self.abort_tracker = TraceAbortTracker(max_aborts=TRACE_MAX_ABORTS)
         self.prefer_native = bool(prefer_native)
         self.native_bin = native_bin
+        self._last_attribution_verdict: dict[str, Any] | None = None
 
     def execute_v2_dag(
         self,
@@ -283,10 +298,25 @@ class SmartScriptRuntime:
         provenance: str | None = None,
         ledger_path: Path | str | None = None,
     ) -> SmartScriptExecutionReceipt:
-        return _record_receipt_impl(
+        pre_verdict = enforce_receipt_attribution(receipt, strict=True)
+        recorded = _record_receipt_impl(
             self, receipt, execution_id=execution_id, parent_event_id=parent_event_id,
             provenance=provenance, ledger_path=ledger_path,
         )
+        post_verdict = enforce_receipt_attribution(recorded, strict=True)
+        self._last_attribution_verdict = (
+            post_verdict if post_verdict.is_live_effective else pre_verdict
+        ).to_dict()
+        return recorded
+
+    def audit_receipt_attribution(
+        self,
+        receipt_log_path: Path | str | None = None,
+        *,
+        allow_estimate: bool = False,
+    ) -> dict[str, Any]:
+        target = Path(receipt_log_path) if receipt_log_path is not None else self.receipt_log_path
+        return audit_receipt_log(target, allow_estimate=allow_estimate)
 
     def _update_health_on_failure(
         self,

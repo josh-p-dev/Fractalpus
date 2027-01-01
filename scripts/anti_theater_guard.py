@@ -1441,7 +1441,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        tdd_report = scan_tdd_slop_guard(repo_path, strict=args.strict)
+        tdd_report = scan_tdd_slop_guard(
+            repo_path,
+            target_paths=explicit_files,
+            strict=args.strict,
+        )
 
     report = scan_repo(repo_path, files=explicit_files)
     if args.diff_base:

@@ -279,7 +279,7 @@ def ingest_discussions(
     open_issue_titles: Sequence[str] | None = None,
     dry_run: bool = False,
     max_items: int = 25,
-    sync_intake_receipts: bool = False,
+    sync_intake_receipts: bool = True,
     comment_runner: Any = None,
     dispatch_alerts: bool = True,
 ) -> dict[str, Any]:
@@ -388,6 +388,9 @@ def ingest_discussions(
 
     receipt_results: list[dict[str, Any]] = []
     if sync_intake_receipts and not dry_run and ingested:
+        from fractalpus.feedback.discussion_reply_guard import (
+            guarded_reply_discussion,
+        )
         from fractalpus.feedback.discussion_sync import (
             format_intake_comment,
             post_discussion_comment,
@@ -400,19 +403,37 @@ def ingest_discussions(
             body = format_intake_comment(
                 summary=f"Discussion #{disc_num} accepted into intake."
             )
-            receipt_results.append(
-                post_discussion_comment(
+
+            def _post_intake(
+                *,
+                discussion_number: int,
+                body: str,
+                repo: str | None = None,
+                _card: dict[str, Any] = card,
+            ) -> dict[str, Any]:
+                return post_discussion_comment(
                     repo_root=root,
-                    discussion_number=disc_num,
+                    discussion_number=discussion_number,
                     body=body,
                     kind="intake",
-                    dedup_key=f"intake:{disc_num}",
-                    repo_slug=effective_slug,
-                    discussion_id=str(card.get("discussion_id") or ""),
-                    author_login=str(card.get("author_login") or ""),
-                    author_association=str(card.get("author_association") or ""),
+                    dedup_key=f"intake:{discussion_number}",
+                    repo_slug=repo or effective_slug,
+                    discussion_id=str(_card.get("discussion_id") or ""),
+                    author_login=str(_card.get("author_login") or ""),
+                    author_association=str(_card.get("author_association") or ""),
                     runner=comment_runner,
                     dry_run=dry_run,
+                )
+
+            receipt_results.append(
+                guarded_reply_discussion(
+                    discussion_number=disc_num,
+                    kind="intake",
+                    body=body,
+                    repo=effective_slug,
+                    repo_root=root,
+                    dry_run=dry_run,
+                    post_fn=_post_intake,
                 )
             )
 

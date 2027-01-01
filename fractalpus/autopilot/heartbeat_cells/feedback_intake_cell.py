@@ -34,6 +34,7 @@ def run_feedback_intake_tick(
     dry_run: bool = False,
     fetcher: Any = None,
     now_ts: float | None = None,
+    auto_comment_intake: bool = True,
 ) -> dict[str, Any]:
     """Run one cadence-gated GitHub Discussions feedback intake tick."""
     del now_ts
@@ -51,6 +52,7 @@ def run_feedback_intake_tick(
         repo_root=root,
         dry_run=dry_run,
         fetcher=fetcher,
+        sync_intake_receipts=auto_comment_intake,
     )
     if discussion_sync is not None:
         try:
@@ -59,7 +61,7 @@ def run_feedback_intake_tick(
                 repo_slug=None,
                 dry_run=dry_run,
                 fetcher=fetcher,
-                auto_comment_intake=False,
+                auto_comment_intake=auto_comment_intake,
             )
         except (OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError) as exc:
             sync_res = {"ok": False, "error": str(exc)}

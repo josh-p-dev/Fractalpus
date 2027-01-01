@@ -384,6 +384,7 @@ impl MacOsLiveBackend {
 #[cfg(all(target_os = "macos", feature = "macos_live"))]
 mod native {
     use super::*;
+    use crate::platform::OsKind;
     use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
     use core_foundation::string::CFString;
     use core_graphics::event::{
@@ -484,7 +485,7 @@ mod native {
     pub fn capture_with_screencapturekit(
         _window_id: Option<u64>,
     ) -> Result<CapturedFrame, PlatformError> {
-        let content = screencapturekit::sc_shareable_content::SCShareableContent::get()
+        let content = screencapturekit::sc_shareable_content::SCShareableContent::try_current()
             .map_err(|e| PlatformError::OsBackendError(format!("SCShareableContent failed: {e:?}")))?;
         let display = content
             .displays()
@@ -494,7 +495,10 @@ mod native {
         let _filter = screencapturekit::sc_content_filter::SCContentFilter::new(
             screencapturekit::sc_content_filter::InitParams::Display(display),
         );
-        let _config = screencapturekit::sc_stream_configuration::SCStreamConfiguration::new();
+        let _config =
+            screencapturekit::sc_stream_configuration::SCStreamConfiguration::from_size(
+                1920, 1080, false,
+            );
         Err(PlatformError::OsBackendError(
             "SCScreenshotManager live frame capture requires active macOS display session".to_string(),
         ))

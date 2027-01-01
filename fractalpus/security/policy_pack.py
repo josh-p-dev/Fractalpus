@@ -12,12 +12,20 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
 
+from fractalpus.security.hook_sandbox_enforcer import (
+    HookSandboxPolicy,
+    HookSandboxReceipt,
+    HookValidationResult,
+    run_sandboxed_hook,
+    scrub_sandbox_env,
+    validate_hook_command,
+)
 from fractalpus.security.pqc_crypto import (
     DEFAULT_PQC_ALG,
     DEPRECATED_ALGS,
@@ -612,6 +620,105 @@ class PolicyPackEvaluator:
             now_utc=now_utc,
         )
 
+    def build_hook_sandbox_policy(
+        self,
+        *,
+        allowed_roots: Sequence[str] = (),
+        forbidden_path_patterns: Sequence[str] | None = None,
+        secret_env_patterns: Sequence[str] | None = None,
+        env_allowlist: Sequence[str] = (),
+        timeout_seconds: float = 30.0,
+        memory_limit_bytes: int | None = None,
+        now_utc: datetime | None = None,
+    ) -> HookSandboxPolicy:
+        """Verify the signed policy pack fail-closed and build a ``HookSandboxPolicy``."""
+        self._get_pack(now_utc=now_utc)
+        kwargs: dict[str, Any] = {
+            "allowed_roots": tuple(allowed_roots),
+            "env_allowlist": tuple(env_allowlist),
+            "timeout_seconds": timeout_seconds,
+            "memory_limit_bytes": memory_limit_bytes,
+        }
+        if forbidden_path_patterns is not None:
+            kwargs["forbidden_path_patterns"] = tuple(forbidden_path_patterns)
+        if secret_env_patterns is not None:
+            kwargs["secret_env_patterns"] = tuple(secret_env_patterns)
+        return HookSandboxPolicy(**kwargs)
+
+    def evaluate_hook_command(
+        self,
+        command: Sequence[str] | str,
+        *,
+        policy: HookSandboxPolicy | None = None,
+        cwd: Path | str | None = None,
+        now_utc: datetime | None = None,
+    ) -> HookValidationResult:
+        """Verify the signed policy pack fail-closed and validate *command*."""
+        try:
+            self._get_pack(now_utc=now_utc)
+        except PolicyPackError as exc:
+            return HookValidationResult(
+                allowed=False,
+                error_code=exc.error_code,
+                reason=exc.detail,
+                command=(command,) if isinstance(command, str) else tuple(command),
+                cwd=str(cwd) if cwd is not None else None,
+            )
+        return validate_hook_command(command, policy or HookSandboxPolicy(), cwd=cwd)
+
+    def run_sandboxed_hook(
+        self,
+        command: Sequence[str] | str,
+        *,
+        policy: HookSandboxPolicy | None = None,
+        cwd: Path | str | None = None,
+        env: Mapping[str, str] | None = None,
+        input_data: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> HookSandboxReceipt:
+        """Verify the signed policy pack fail-closed and execute *command* in the sandbox."""
+        t0 = time.perf_counter()
+        started_utc = datetime.now(timezone.utc).isoformat()
+        try:
+            self._get_pack(now_utc=now_utc)
+        except PolicyPackError as exc:
+            finished_utc = datetime.now(timezone.utc).isoformat()
+            return HookSandboxReceipt(
+                allowed=False,
+                ok=False,
+                error_code=exc.error_code,
+                reason=exc.detail,
+                command=(command,) if isinstance(command, str) else tuple(command),
+                cwd=str(cwd) if cwd is not None else None,
+                returncode=None,
+                stdout="",
+                stderr="",
+                timed_out=False,
+                memory_exceeded=False,
+                peak_rss_bytes=None,
+                scrubbed_env_keys=(),
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                started_utc=started_utc,
+                finished_utc=finished_utc,
+            )
+        return run_sandboxed_hook(
+            command,
+            policy or HookSandboxPolicy(),
+            cwd=cwd,
+            env=env,
+            input_data=input_data,
+        )
+
+
+def evaluate_hook_sandbox(
+    command: Sequence[str] | str,
+    policy: HookSandboxPolicy | None = None,
+    *,
+    cwd: Path | str | None = None,
+) -> HookValidationResult:
+    """Validate *command* against *policy* via ``validate_hook_command``."""
+    return validate_hook_command(command, policy or HookSandboxPolicy(), cwd=cwd)
+
 
 def evaluate_standing_authority(
     action: str,
@@ -652,15 +759,22 @@ __all__ = [
     "POLICY_SCHEMA_VERSION",
     "AuthorityDecision",
     "AuthorityManifest",
+    "HookSandboxPolicy",
+    "HookSandboxReceipt",
+    "HookValidationResult",
     "OrgPolicyPackV1",
     "PolicyEvaluationReceipt",
     "PolicyPackError",
     "PolicyPackEvaluator",
     "StandingAuthorityVerifier",
     "canonical_policy_payload",
+    "evaluate_hook_sandbox",
     "evaluate_standing_authority",
     "load_policy_pack",
+    "run_sandboxed_hook",
+    "scrub_sandbox_env",
     "sign_policy_pack",
+    "validate_hook_command",
     "verify_authority_manifest",
     "verify_policy_pack",
 ]

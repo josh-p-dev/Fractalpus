@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from fractalpus.commands import CommandSpec
 
@@ -134,6 +137,11 @@ def register_parser(
         default=False,
         help="Emit the scan report as JSON.",
     )
+    p_scan.add_argument(
+        "--json-out",
+        default=None,
+        help="Write the scan report JSON atomically to this path (BOM-less UTF-8, LF).",
+    )
     p_scan.set_defaults(func=cmd_lifecycle_audit)
 
     p_cli_only = action_subparsers.add_parser(
@@ -163,6 +171,11 @@ def register_parser(
         action="store_true",
         default=False,
         help="Emit the CLI-wrapper-only report as JSON.",
+    )
+    p_cli_only.add_argument(
+        "--json-out",
+        default=None,
+        help="Write the CLI-wrapper-only report JSON atomically to this path (BOM-less UTF-8, LF).",
     )
     p_cli_only.set_defaults(func=cmd_lifecycle_audit)
 
@@ -207,6 +220,31 @@ def register_parser(
     return parser
 
 
+def _write_json_out(out_path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write BOM-less UTF-8 JSON with LF newlines."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=out_path.parent,
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            delete=False,
+        ) as tmp:
+            json.dump(payload, tmp, indent=2, sort_keys=True)
+            tmp.write("\n")
+            tmp_path = tmp.name
+        os.replace(tmp_path, out_path)
+    except OSError:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     from fractalpus.auditor_cells.lifecycle_consumption_auditor import (
         format_consumption_summary,
@@ -220,6 +258,13 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     )
     if repo_root is None:
         return 2
+
+    raw_json_out = getattr(args, "json_out", None)
+    json_out: Path | None = None
+    if raw_json_out is not None:
+        json_out = _validate_path_arg(raw_json_out, "--json-out", must_be_dir=False)
+        if json_out is None:
+            return 2
 
     top = getattr(args, "top", None)
     if top is not None and top < 0:
@@ -243,8 +288,15 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         trimmed_backlog = report.highest_leverage_unconsumed[:top]
         report = replace(report, highest_leverage_unconsumed=trimmed_backlog)
 
+    payload = report.to_dict()
+    if json_out is not None:
+        try:
+            _write_json_out(json_out, payload)
+        except OSError as exc:
+            print(f"lifecycle-audit scan error: failed to write --json-out: {exc}", file=sys.stderr)
+            return 1
+
     if bool(getattr(args, "as_json", False)):
-        payload = report.to_dict()
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         print(format_consumption_summary(report))
@@ -264,6 +316,13 @@ def _cmd_cli_only(args: argparse.Namespace) -> int:
     if repo_root is None:
         return 2
 
+    raw_json_out = getattr(args, "json_out", None)
+    json_out: Path | None = None
+    if raw_json_out is not None:
+        json_out = _validate_path_arg(raw_json_out, "--json-out", must_be_dir=False)
+        if json_out is None:
+            return 2
+
     include_transitive = not bool(getattr(args, "no_transitive", False))
     fail_on_cli_only = bool(getattr(args, "fail_on_cli_only", False))
     try:
@@ -275,14 +334,21 @@ def _cmd_cli_only(args: argparse.Namespace) -> int:
         print(f"lifecycle-audit cli-only error: {exc}", file=sys.stderr)
         return 1
 
+    payload = {
+        "repo_root": str(repo_root),
+        "include_transitive": include_transitive,
+        "count": len(records),
+        "organs": [r.to_dict() for r in records],
+        "fail_on_cli_only": fail_on_cli_only,
+    }
+    if json_out is not None:
+        try:
+            _write_json_out(json_out, payload)
+        except OSError as exc:
+            print(f"lifecycle-audit cli-only error: failed to write --json-out: {exc}", file=sys.stderr)
+            return 1
+
     if bool(getattr(args, "as_json", False)):
-        payload = {
-            "repo_root": str(repo_root),
-            "include_transitive": include_transitive,
-            "count": len(records),
-            "organs": [r.to_dict() for r in records],
-            "fail_on_cli_only": fail_on_cli_only,
-        }
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         if not records:

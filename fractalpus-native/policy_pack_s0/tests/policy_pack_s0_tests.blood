@@ -1,0 +1,205 @@
+namespace policy_pack_s0
+
+test "allow valid model and wildcard host including apex and normalization" {
+    let pack = PolicyPackInput {
+        schema_version: .Some("org-policy-pack.v1"),
+        allowed_models: .Some(["DeepSeek-V4.1-Flash-1214"]),
+        denied_models: .Some(["blocked-model"]),
+        egress_allowlist: .Some(["*.openrouter.ai"]),
+        egress_denylist: .Some(["evil.example.com"]),
+        expires_utc: .Some("2028-01-01T00:00:00Z"),
+    }
+
+    let sub = eval_policy(PolicyEvalInput {
+        model_id: .Some("  deepseek-v4.1-flash-1214  "),
+        egress_host: .Some("HTTPS://API.OpenRouter.AI:443/v1/chat?foo=1#bar"),
+        now_utc: .Some("2027-01-01T12:00:00Z"),
+        policy_pack: .Some(pack.clone()),
+    })
+    assert(sub.ok)
+    assert(sub.allowed)
+    assert(sub.error_code.is_empty())
+    assert(sub.model_id == "deepseek-v4.1-flash-1214")
+    assert(sub.egress_host == "api.openrouter.ai")
+
+    let apex = eval_policy(PolicyEvalInput {
+        model_id: .Some("deepseek-v4.1-flash-1214"),
+        egress_host: .Some("openrouter.ai."),
+        now_utc: .Some("2027-01-01T12:00:00Z"),
+        policy_pack: .Some(pack),
+    })
+    assert(apex.ok)
+    assert(apex.allowed)
+    assert(apex.egress_host == "openrouter.ai")
+}
+
+test "model and egress deny rules take precedence over allowlist" {
+    let pack = PolicyPackInput {
+        schema_version: .Some("org-policy-pack.v1"),
+        allowed_models: .Some(["alpha", "blocked-alpha"]),
+        denied_models: .Some(["BLOCKED-ALPHA"]),
+        egress_allowlist: .Some(["*.example.com"]),
+        egress_denylist: .Some(["evil.example.com"]),
+        expires_utc: .Some("2028-01-01T00:00:00Z"),
+    }
+
+    let m_deny = eval_policy(PolicyEvalInput {
+        model_id: .Some("blocked-alpha"),
+        egress_host: .Some("ok.example.com"),
+        now_utc: .Some("2027-01-01T12:00:00Z"),
+        policy_pack: .Some(pack.clone()),
+    })
+    assert(!m_deny.ok)
+    assert(!m_deny.allowed)
+    assert(m_deny.error_code == "POLICY_DENIED")
+
+    let m_unlisted = eval_policy(PolicyEvalInput {
+        model_id: .Some("gamma"),
+        egress_host: .Some("ok.example.com"),
+        now_utc: .Some("2027-01-01T12:00:00Z"),
+        policy_pack: .Some(pack.clone()),
+    })
+    assert(!m_unlisted.ok)
+    assert(m_unlisted.error_code == "POLICY_DENIED")
+
+    let h_deny = eval_policy(PolicyEvalInput {
+        model_id: .Some("alpha"),
+        egress_host: .Some("evil.example.com"),
+        now_utc: .Some("2027-01-01T12:00:00Z"),
+        policy_pack: .Some(pack.clone()),
+    })
+    assert(!h_deny.ok)
+    assert(h_deny.error_code == "POLICY_DENIED")
+
+    let h_unlisted = eval_policy(PolicyEvalInput {
+        model_id: .Some("alpha"),
+        egress_host: .Some("other.org"),
+        now_utc: .Some("2027-01-01T12:00:00Z"),
+        policy_pack: .Some(pack),
+    })
+    assert(!h_unlisted.ok)
+    assert(h_unlisted.error_code == "POLICY_DENIED")
+}
+
+test "expiry check handles exact boundary, timezone offsets, and missing expires_utc" {
+    let pack_exp = PolicyPackInput {
+        schema_version: .Some("org-policy-pack.v1"),
+        allowed_models: .Some([]),
+        denied_models: .Some([]),
+        egress_allowlist: .Some([]),
+        egress_denylist: .Some([]),
+        expires_utc: .Some("2027-06-15T12:00:00+02:00"),
+    }
+
+    // 2027-06-15T12:00:00+02:00 == 2027-06-15T10:00:00Z
+    let just_before = eval_policy(PolicyEvalInput {
+        model_id: .Some("m"),
+        egress_host: .Some("h"),
+        now_utc: .Some("2027-06-15T09:59:59Z"),
+        policy_pack: .Some(pack_exp.clone()),
+    })
+    assert(just_before.ok)
+    assert(just_before.allowed)
+
+    let exact_eq = eval_policy(PolicyEvalInput {
+        model_id: .Some("m"),
+        egress_host: .Some("h"),
+        now_utc: .Some("2027-06-15T10:00:00Z"),
+        policy_pack: .Some(pack_exp),
+    })
+    assert(!exact_eq.ok)
+    assert(exact_eq.error_code == "POLICY_EXPIRED")
+
+    let missing_exp = eval_policy(PolicyEvalInput {
+        model_id: .Some("m"),
+        egress_host: .Some("h"),
+        now_utc: .Some("2027-06-15T10:00:00Z"),
+        policy_pack: .Some(PolicyPackInput {
+            schema_version: .Some("org-policy-pack.v1"),
+            allowed_models: .Some([]),
+            denied_models: .Some([]),
+            egress_allowlist: .Some([]),
+            egress_denylist: .Some([]),
+            expires_utc: .None,
+        }),
+    })
+    assert(!missing_exp.ok)
+    assert(missing_exp.error_code == "POLICY_EXPIRED")
+
+    let bad_date = eval_policy(PolicyEvalInput {
+        model_id: .Some("m"),
+        egress_host: .Some("h"),
+        now_utc: .Some("2027-06-15T10:00:00Z"),
+        policy_pack: .Some(PolicyPackInput {
+            schema_version: .Some("org-policy-pack.v1"),
+            allowed_models: .Some([]),
+            denied_models: .Some([]),
+            egress_allowlist: .Some([]),
+            egress_denylist: .Some([]),
+            expires_utc: .Some("2027-02-29T00:00:00Z"),
+        }),
+    })
+    assert(!bad_date.ok)
+    assert(bad_date.error_code == "POLICY_EXPIRED")
+}
+
+test "malformed input and schema version" {
+    let empty = eval_policy_json("   ")
+    assert(!empty.ok)
+    assert(empty.error_code == "MALFORMED_INPUT")
+
+    let bad_json = eval_policy_json("{bad")
+    assert(!bad_json.ok)
+    assert(bad_json.error_code == "MALFORMED_INPUT")
+
+    let wrong_schema = eval_policy(PolicyEvalInput {
+        model_id: .Some("m"),
+        egress_host: .Some("h"),
+        now_utc: .Some("2027-01-01T00:00:00Z"),
+        policy_pack: .Some(PolicyPackInput {
+            schema_version: .Some("org-policy-pack.v99"),
+            allowed_models: .Some([]),
+            denied_models: .Some([]),
+            egress_allowlist: .Some([]),
+            egress_denylist: .Some([]),
+            expires_utc: .Some("2028-01-01T00:00:00Z"),
+        }),
+    })
+    assert(!wrong_schema.ok)
+    assert(wrong_schema.error_code == "MALFORMED_INPUT")
+
+    let bad_now = eval_policy(PolicyEvalInput {
+        model_id: .Some("m"),
+        egress_host: .Some("h"),
+        now_utc: .Some("not-a-timestamp"),
+        policy_pack: .Some(PolicyPackInput {
+            schema_version: .Some("org-policy-pack.v1"),
+            allowed_models: .Some([]),
+            denied_models: .Some([]),
+            egress_allowlist: .Some([]),
+            egress_denylist: .Some([]),
+            expires_utc: .Some("2028-01-01T00:00:00Z"),
+        }),
+    })
+    assert(!bad_now.ok)
+    assert(bad_now.error_code == "MALFORMED_INPUT")
+}
+
+priv fn test_policy_pack_s0_self_test() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_cli_args(["self-test"])
+}
+
+test "cli version and self-test" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli_args(["--version"])
+            assert(c1 == 0u8)
+            let c2 = test_policy_pack_s0_self_test()
+            assert(c2 == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "policy_pack_s0 0.1.0"))
+            assert(std.text.contains(out, "\"ok\":true"))
+            assert(std.text.contains(out, "\"checks_passed\":5"))
+        }
+    }
+}

@@ -1,0 +1,482 @@
+namespace policy_pack_s0
+
+@derive(Eq, Show, std.Json)
+pub struct PolicyPackInput {
+    pub schema_version: Option<str>
+    pub allowed_models: Option<Vec<str>>
+    pub denied_models: Option<Vec<str>>
+    pub egress_allowlist: Option<Vec<str>>
+    pub egress_denylist: Option<Vec<str>>
+    pub expires_utc: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PolicyEvalInput {
+    pub model_id: Option<str>
+    pub egress_host: Option<str>
+    pub now_utc: Option<str>
+    pub policy_pack: Option<PolicyPackInput>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PolicyEvalResult {
+    pub ok: bool
+    pub allowed: bool
+    pub error_code: str
+    pub reason: str
+    pub model_id: str
+    pub egress_host: str
+}
+
+@derive(Copy)
+priv struct UtcInstant {
+    secs: i64
+    nanos: u32
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let res: Option<str> = try {
+        let t = out.to_str()?
+        .Some(t)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match res {
+        .Some(t) => t,
+        .None => s.clone(),
+    }
+}
+
+priv fn slice_bytes_to_str(bytes: [u8], start: u64, end: u64) -> str {
+    if end <= start {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(bytes[i])
+    }
+    let res: Option<str> = try {
+        let t = out.to_str()?
+        .Some(t)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match res {
+        .Some(t) => t,
+        .None => "",
+    }
+}
+
+priv fn normalize_host(host: str) -> str {
+    let lower = ascii_lower(host.trim())
+    if lower.is_empty() {
+        return ""
+    }
+
+    // Strip scheme ("scheme://...")
+    let start: u64 = 0u64
+    let lb = std.bytes.of_str(lower)
+    let n = lb.len()
+    let scheme_pos: Option<u64> = try {
+        let p = lower.find("://")?
+        .Some(p)
+    } catch {
+        NotFound { .. } => .None
+    }
+    if scheme_pos is .Some(p) {
+        start = p + 3u64
+    }
+
+    // Strip path, query, fragment ('/', '?', '#')
+    let end = n
+    for i in start..n {
+        let b = lb[i]
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end = i
+            break
+        }
+    }
+
+    // Strip port (':' when host does not start with '[')
+    if end > start && lb[start] != 91u8 {
+        for i in start..end {
+            if lb[i] == 58u8 {
+                end = i
+                break
+            }
+        }
+    }
+
+    // Strip trailing '.'
+    while end > start && lb[end - 1u64] == 46u8 {
+        end -= 1u64
+    }
+
+    slice_bytes_to_str(lb, start, end)
+}
+
+priv fn host_matches(host: str, pattern: str) -> bool {
+    let norm_host = normalize_host(host)
+    let norm_pat = normalize_host(pattern)
+    if norm_host.is_empty() || norm_pat.is_empty() {
+        return false
+    }
+    if norm_pat.starts_with("*.") {
+        let pb = std.bytes.of_str(norm_pat)
+        let suffix = slice_bytes_to_str(pb, 2u64, pb.len())
+        if suffix.is_empty() {
+            return false
+        }
+        return norm_host == suffix || norm_host.ends_with(".$suffix")
+    }
+    norm_host == norm_pat
+}
+
+priv fn parse_digits(bytes: [u8], start: u64, count: u64) -> Option<i64> {
+    if start + count > bytes.len() {
+        return .None
+    }
+    let val: i64 = 0i64
+    for i in 0..count {
+        let b = bytes[start + i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        val = val * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(val)
+}
+
+priv fn is_leap_year(year: i64) -> bool {
+    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || (year % 400i64 == 0i64)
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1i64 => 31i64,
+        2i64 => if is_leap_year(year) { 29i64 } else { 28i64 },
+        3i64 => 31i64,
+        4i64 => 30i64,
+        5i64 => 31i64,
+        6i64 => 30i64,
+        7i64 => 31i64,
+        8i64 => 31i64,
+        9i64 => 30i64,
+        10i64 => 31i64,
+        11i64 => 30i64,
+        12i64 => 31i64,
+        _ => 0i64,
+    }
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y } else { y - 399i64 } / 400i64
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn parse_iso_utc(raw: str) -> Option<UtcInstant> {
+    let trimmed = raw.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    if n < 19u64 {
+        return .None
+    }
+
+    // YYYY-MM-DD[T|t| ]HH:MM:SS
+    if bytes[4] != 45u8 || bytes[7] != 45u8 {
+        return .None
+    }
+    let sep = bytes[10]
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 {
+        return .None
+    }
+    if bytes[13] != 58u8 || bytes[16] != 58u8 {
+        return .None
+    }
+
+    let .Some(year) = parse_digits(bytes, 0u64, 4u64) else { return .None }
+    let .Some(month) = parse_digits(bytes, 5u64, 2u64) else { return .None }
+    let .Some(day) = parse_digits(bytes, 8u64, 2u64) else { return .None }
+    let .Some(hour) = parse_digits(bytes, 11u64, 2u64) else { return .None }
+    let .Some(minute) = parse_digits(bytes, 14u64, 2u64) else { return .None }
+    let .Some(second) = parse_digits(bytes, 17u64, 2u64) else { return .None }
+
+    if year < 1i64 || month < 1i64 || month > 12i64 {
+        return .None
+    }
+    let max_day = days_in_month(year, month)
+    if day < 1i64 || day > max_day {
+        return .None
+    }
+    if hour < 0i64 || hour > 23i64 || minute < 0i64 || minute > 59i64 || second < 0i64 || second > 59i64 {
+        return .None
+    }
+
+    let pos: u64 = 19u64
+    let nanos: u32 = 0u32
+
+    // Optional fractional seconds
+    if pos < n && bytes[pos] == 46u8 {
+        pos += 1u64
+        let frac_start = pos
+        let scale: u32 = 100000000u32
+        while pos < n && bytes[pos] >= 48u8 && bytes[pos] <= 57u8 {
+            if scale > 0u32 {
+                nanos += (bytes[pos] - 48u8).to_u32() * scale
+                scale /= 10u32
+            }
+            pos += 1u64
+        }
+        if pos == frac_start {
+            return .None
+        }
+    }
+
+    // Optional timezone suffix: empty (UTC), Z/z, or +/-HH:MM / +/-HHMM
+    let offset_secs: i64 = 0i64
+    if pos < n {
+        let tz = bytes[pos]
+        if tz == 90u8 || tz == 122u8 {
+            if pos + 1u64 != n {
+                return .None
+            }
+        } else if tz == 43u8 || tz == 45u8 {
+            let sign: i64 = if tz == 43u8 { 1i64 } else { -1i64 }
+            let rem = n - (pos + 1u64)
+            let off_h: i64 = 0i64
+            let off_m: i64 = 0i64
+            if rem == 5u64 && bytes[pos + 3u64] == 58u8 {
+                let .Some(h) = parse_digits(bytes, pos + 1u64, 2u64) else { return .None }
+                let .Some(m) = parse_digits(bytes, pos + 4u64, 2u64) else { return .None }
+                off_h = h
+                off_m = m
+            } else if rem == 4u64 {
+                let .Some(h) = parse_digits(bytes, pos + 1u64, 2u64) else { return .None }
+                let .Some(m) = parse_digits(bytes, pos + 3u64, 2u64) else { return .None }
+                off_h = h
+                off_m = m
+            } else {
+                return .None
+            }
+            if off_h > 23i64 || off_m > 59i64 {
+                return .None
+            }
+            offset_secs = sign * (off_h * 3600i64 + off_m * 60i64)
+        } else {
+            return .None
+        }
+    }
+
+    let days = days_from_civil(year, month, day)
+    let local_secs = days * 86400i64 + hour * 3600i64 + minute * 60i64 + second
+    .Some(UtcInstant {
+        secs: local_secs - offset_secs,
+        nanos: nanos,
+    })
+}
+
+priv fn instant_gte(a: UtcInstant, b: UtcInstant) -> bool {
+    if a.secs > b.secs {
+        true
+    } else if a.secs < b.secs {
+        false
+    } else {
+        a.nanos >= b.nanos
+    }
+}
+
+priv fn err_result(code: str, reason: str, model_id: str, egress_host: str) -> PolicyEvalResult {
+    PolicyEvalResult {
+        ok: false,
+        allowed: false,
+        error_code: code.clone(),
+        reason: reason.clone(),
+        model_id: model_id.clone(),
+        egress_host: egress_host.clone(),
+    }
+}
+
+priv fn model_in_list(norm_model: str, items: [str]) -> bool {
+    if norm_model.is_empty() {
+        return false
+    }
+    let n = items.len()
+    for i in 0..n {
+        let entry = ascii_lower(items[i].trim())
+        if !entry.is_empty() && entry == norm_model {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_non_empty(items: [str]) -> bool {
+    let n = items.len()
+    for i in 0..n {
+        if !items[i].trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn eval_policy(input: PolicyEvalInput) -> PolicyEvalResult {
+    let raw_model = match input.model_id {
+        .Some(m) => m.trim(),
+        .None => "",
+    }
+    let norm_model = ascii_lower(raw_model)
+
+    let raw_host = match input.egress_host {
+        .Some(h) => h.clone(),
+        .None => "",
+    }
+    let norm_host = normalize_host(raw_host)
+
+    let .Some(pack) = input.policy_pack else {
+        return err_result("MALFORMED_INPUT", "missing policy_pack object", norm_model, norm_host)
+    }
+
+    // 1. Validate schema_version
+    let schema = match pack.schema_version {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    if schema != "org-policy-pack.v1" {
+        return err_result(
+            "MALFORMED_INPUT",
+            "unsupported or missing schema_version (expected org-policy-pack.v1)",
+            norm_model,
+            norm_host,
+        )
+    }
+
+    // 2. Validate now_utc
+    let now_raw = match input.now_utc {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    let .Some(now_inst) = parse_iso_utc(now_raw) else {
+        return err_result("MALFORMED_INPUT", "missing or malformed now_utc timestamp", norm_model, norm_host)
+    }
+
+    // 3. Expiry check (fail-closed -> POLICY_EXPIRED)
+    let exp_raw = match pack.expires_utc {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    if exp_raw.is_empty() {
+        return err_result("POLICY_EXPIRED", "missing or empty expires_utc", norm_model, norm_host)
+    }
+    let .Some(exp_inst) = parse_iso_utc(exp_raw) else {
+        return err_result("POLICY_EXPIRED", "malformed expires_utc timestamp", norm_model, norm_host)
+    }
+    if instant_gte(now_inst, exp_inst) {
+        return err_result("POLICY_EXPIRED", "policy pack has expired", norm_model, norm_host)
+    }
+
+    // 4. Model evaluation
+    let denied_models: Vec<str> = match pack.denied_models {
+        .Some(v) => v,
+        .None => [],
+    }
+    let allowed_models: Vec<str> = match pack.allowed_models {
+        .Some(v) => v,
+        .None => [],
+    }
+    if !norm_model.is_empty() && model_in_list(norm_model, denied_models.view_of()) {
+        return err_result(
+            "POLICY_DENIED",
+            "model '$norm_model' is explicitly denied by policy pack",
+            norm_model,
+            norm_host,
+        )
+    }
+    if has_non_empty(allowed_models.view_of()) && !model_in_list(norm_model, allowed_models.view_of()) {
+        return err_result(
+            "POLICY_DENIED",
+            "model '$norm_model' is not in policy allowed_models",
+            norm_model,
+            norm_host,
+        )
+    }
+
+    // 5. Egress host evaluation
+    let egress_denylist: Vec<str> = match pack.egress_denylist {
+        .Some(v) => v,
+        .None => [],
+    }
+    let egress_allowlist: Vec<str> = match pack.egress_allowlist {
+        .Some(v) => v,
+        .None => [],
+    }
+    if !norm_host.is_empty() {
+        let dlen = egress_denylist.len()
+        for i in 0..dlen {
+            if host_matches(norm_host, egress_denylist[i]) {
+                return err_result(
+                    "POLICY_DENIED",
+                    "egress host '$norm_host' is explicitly denied by policy pack",
+                    norm_model,
+                    norm_host,
+                )
+            }
+        }
+    }
+    if has_non_empty(egress_allowlist.view_of()) {
+        let matched = false
+        let alen = egress_allowlist.len()
+        for i in 0..alen {
+            if host_matches(norm_host, egress_allowlist[i]) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return err_result(
+                "POLICY_DENIED",
+                "egress host '$norm_host' is not in policy egress_allowlist",
+                norm_model,
+                norm_host,
+            )
+        }
+    }
+
+    PolicyEvalResult {
+        ok: true,
+        allowed: true,
+        error_code: "",
+        reason: "Allowed by policy pack",
+        model_id: norm_model,
+        egress_host: norm_host,
+    }
+}
+
+pub fn eval_policy_json(raw_json: str) -> PolicyEvalResult {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return err_result("MALFORMED_INPUT", "input JSON must not be empty", "", "")
+    }
+    let decoded = std.json.decode<PolicyEvalInput>(trimmed) catch {
+        std.json.Bad { .. } => {
+            return err_result("MALFORMED_INPUT", "failed to decode PolicyEvalInput JSON", "", "")
+        }
+    }
+    eval_policy(decoded)
+}

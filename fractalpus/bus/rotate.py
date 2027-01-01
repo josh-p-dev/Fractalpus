@@ -21,6 +21,82 @@ from fractalpus.bus import resolve_org_bus
 VALID_ATOMIC_TRIGGERS: frozenset[str] = frozenset({"yellow", "red", "phase_boundary", "manual"})
 
 
+def _load_predecessor_issue_binding(
+    from_cid: str,
+    shifts_dir: str = "",
+    repo_root: str = "",
+) -> tuple[int | str | None, int | str | None]:
+    """Read ``(epic_issue, ticket_issue)`` from the predecessor shift card."""
+    import pathlib
+
+    cleaned_from = str(from_cid or "").strip()
+    if not cleaned_from:
+        return None, None
+
+    candidate_dirs: list[pathlib.Path] = []
+    if str(shifts_dir or "").strip():
+        candidate_dirs.append(pathlib.Path(shifts_dir).resolve())
+    if str(repo_root or "").strip():
+        candidate_dirs.append(pathlib.Path(repo_root).resolve() / ".ops" / "shifts")
+    if not candidate_dirs:
+        candidate_dirs.append(pathlib.Path.cwd().resolve() / ".ops" / "shifts")
+
+    seen_files: set[pathlib.Path] = set()
+    for base_dir in candidate_dirs:
+        for subdir in (base_dir / "active", base_dir):
+            if not subdir.is_dir():
+                continue
+            try:
+                json_files = sorted(subdir.glob("*.json"))
+            except OSError:
+                continue
+            for path in json_files:
+                if path in seen_files or not path.is_file():
+                    continue
+                seen_files.add(path)
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                card_cid = str(data.get("conversation_id") or data.get("cid") or "").strip()
+                if card_cid != cleaned_from:
+                    continue
+                epic = data.get("epic_issue")
+                ticket = data.get("ticket_issue")
+                if epic is not None or ticket is not None:
+                    return epic, ticket
+    return None, None
+
+
+def _resolve_effective_issue_binding(
+    *,
+    from_cid: str,
+    shifts_dir: str,
+    repo_root: str,
+    epic_issue: int | str | None,
+    ticket_issue: int | str | None,
+    no_gh_issue: bool,
+) -> tuple[int | str | None, int | str | None]:
+    """Resolve effective ``(epic_issue, ticket_issue)`` with predecessor inheritance."""
+    if no_gh_issue:
+        return None, None
+    eff_epic = epic_issue
+    eff_ticket = ticket_issue
+    if eff_epic is None or eff_ticket is None:
+        pred_epic, pred_ticket = _load_predecessor_issue_binding(
+            from_cid,
+            shifts_dir=shifts_dir,
+            repo_root=repo_root,
+        )
+        if eff_epic is None:
+            eff_epic = pred_epic
+        if eff_ticket is None:
+            eff_ticket = pred_ticket
+    return eff_epic, eff_ticket
+
+
 def _default_launch_successor(
     *,
     ob: Any,
@@ -36,6 +112,8 @@ def _default_launch_successor(
     from_cid: str,
     project_id: str = "",
     tags: str = "",
+    epic_issue: int | str | None = None,
+    ticket_issue: int | str | None = None,
     no_gh_issue: bool = False,
 ) -> dict[str, Any]:
     """Launch a successor conversation via ``org_bus.cmd_launch_one`` using the canonical parser."""
@@ -91,6 +169,11 @@ def _default_launch_successor(
             argv.extend(["--tags", str(tags).strip()])
         if no_gh_issue:
             argv.append("--no-gh-issue")
+        else:
+            if epic_issue is not None and str(epic_issue).strip() != "":
+                argv.extend(["--epic", str(epic_issue).strip()])
+            if ticket_issue is not None and str(ticket_issue).strip() != "":
+                argv.extend(["--issue", str(ticket_issue).strip()])
         if eff_level.upper() == "L0":
             argv.append("--allow-l0-model")
 
@@ -187,6 +270,9 @@ def run_atomic_rotate(
     shifts_dir: str = "",
     repo_root: str = "",
     project_id: str = "",
+    epic_issue: int | str | None = None,
+    ticket_issue: int | str | None = None,
+    no_gh_issue: bool = False,
     prefix: str = "[SHIFT-ENDED]",
     archive: bool = True,
     recursive: bool = False,
@@ -234,6 +320,14 @@ def run_atomic_rotate(
         )
 
     norm_level = str(level or "L0").strip().upper() or "L0"
+    eff_epic, eff_ticket = _resolve_effective_issue_binding(
+        from_cid=cleaned_from,
+        shifts_dir=shifts_dir,
+        repo_root=repo_root,
+        epic_issue=epic_issue,
+        ticket_issue=ticket_issue,
+        no_gh_issue=bool(no_gh_issue),
+    )
     steps: list[dict[str, Any]] = []
 
     # Step 1: launch-one (or reuse supplied --new-cid)
@@ -257,6 +351,9 @@ def run_atomic_rotate(
                 "role": role,
                 "slot": slot or f"{norm_level.lower()}-rotated",
                 "title": title or f"[{norm_level}] Rotated successor of {cleaned_from[:8]}",
+                "epic_issue": eff_epic,
+                "ticket_issue": eff_ticket,
+                "no_gh_issue": bool(no_gh_issue),
                 "conversation_id": cleaned_new,
             }
         )
@@ -276,6 +373,9 @@ def run_atomic_rotate(
             shifts_dir=shifts_dir,
             from_cid=cleaned_from,
             project_id=project_id,
+            epic_issue=eff_epic,
+            ticket_issue=eff_ticket,
+            no_gh_issue=bool(no_gh_issue),
         )
         cleaned_new = str(launch_res.get("conversation_id") or "").strip()
         steps.append(
@@ -505,6 +605,9 @@ def cmd_atomic_rotate(args: argparse.Namespace) -> int:
         shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
         repo_root=str(getattr(args, "repo_root", "") or ""),
         project_id=str(getattr(args, "project_id", "") or ""),
+        epic_issue=getattr(args, "epic", None),
+        ticket_issue=getattr(args, "issue", None),
+        no_gh_issue=bool(getattr(args, "no_gh_issue", False)),
         prefix=str(getattr(args, "prefix", "[SHIFT-ENDED]") or "[SHIFT-ENDED]"),
         archive=effective_archive,
         recursive=effective_recursive,
@@ -538,6 +641,9 @@ def run_shift_rotate(
     brief: str = "",
     model: str = "",
     project_id: str = "",
+    epic_issue: int | str | None = None,
+    ticket_issue: int | str | None = None,
+    no_gh_issue: bool = False,
     prefix: str = "[SHIFT-ENDED]",
     force: bool = False,
     live_cids: set[str] | list[str] | tuple[str, ...] | None = None,
@@ -620,6 +726,14 @@ def run_shift_rotate(
     if not norm_level:
         norm_level = "L0" if norm_role_key.lower() == "@l0" else "L1"
 
+    eff_epic, eff_ticket = _resolve_effective_issue_binding(
+        from_cid=cleaned_from,
+        shifts_dir=shifts_dir,
+        repo_root=str(effective_repo),
+        epic_issue=epic_issue,
+        ticket_issue=ticket_issue,
+        no_gh_issue=bool(no_gh_issue),
+    )
     steps: list[dict[str, Any]] = []
 
     # Step 0: Launch successor if --new-cid omitted
@@ -642,6 +756,9 @@ def run_shift_rotate(
                 "level": norm_level,
                 "role": role or norm_role_key,
                 "slot": slot or f"{norm_level.lower()}-rotated",
+                "epic_issue": eff_epic,
+                "ticket_issue": eff_ticket,
+                "no_gh_issue": bool(no_gh_issue),
                 "conversation_id": cleaned_new,
             }
         )
@@ -661,6 +778,9 @@ def run_shift_rotate(
             shifts_dir=shifts_dir,
             from_cid=cleaned_from,
             project_id=project_id,
+            epic_issue=eff_epic,
+            ticket_issue=eff_ticket,
+            no_gh_issue=bool(no_gh_issue),
         )
         cleaned_new = str(launch_res.get("conversation_id") or "").strip()
         steps.append(

@@ -181,7 +181,13 @@ def _run_amortized_speciation_and_evolve(
             _log_degraded_hook("speciation_amortize_stamp", exc, ops_dir=target_ops)
         return auto_evolve_ran, speciation_ran
 
-    # SpecializationStore / auto_evolver removed in v5.5.0 shelfware prune.
+    try:
+        from fractalpus.roles.evolver import maybe_evolve_roles
+
+        maybe_evolve_roles(repo_root)
+        auto_evolve_ran = True
+    except (OSError, ValueError, TypeError, ImportError) as exc:
+        _log_degraded_hook("roles.evolver.maybe_evolve_roles", exc, ops_dir=target_ops)
 
     try:
         from fractalpus.squads.speciation_engine import run_speciation_cycle

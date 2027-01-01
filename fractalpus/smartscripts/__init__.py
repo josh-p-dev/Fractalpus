@@ -14,6 +14,7 @@ _SUBMODULES: frozenset[str] = frozenset(
         "compiler",
         "dag",
         "dag_executor",
+        "exec_receipt_guard",
         "fleet_ops",
         "graduation",
         "healer",
@@ -255,6 +256,10 @@ _SYMBOL_TO_SUBMODULE: dict[str, str] = {
     # base
     "SmartScript": "base",
     "SmartScriptRunReceipt": "base",
+    # exec_receipt_guard
+    "DEFAULT_STDERR_TAIL_CHARS": "exec_receipt_guard",
+    "validate_skill_id": "exec_receipt_guard",
+    "write_exec_receipt": "exec_receipt_guard",
     # mixins
     "resolve_smartscript_inheritance": "mixins",
     "InheritanceCycleError": "mixins",

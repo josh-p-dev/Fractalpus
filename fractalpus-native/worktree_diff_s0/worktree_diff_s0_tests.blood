@@ -189,3 +189,60 @@ pub fn test_worktree_diff_s0_porcelain_and_deterministic_gates() -> u8 {
     assert(gates.gates[5] == "workflow")
     0u8
 }
+
+test "fingerprint diff order independent stability" {
+    let r1 = fingerprint_diff_json("{\"paths\":[\"b.py\",\"a.py\",\"c.blood\"]}")
+    let r2 = fingerprint_diff_json("{\"paths\":[\"c.blood\",\"b.py\",\"a.py\"]}")
+    assert(r1.ok)
+    assert(r2.ok)
+    assert(r1.file_count == 3u64)
+    assert(r1.fingerprint == r2.fingerprint)
+    assert(!r1.collision)
+    assert(r1.colliding_paths.len() == 0u64)
+}
+
+test "fingerprint diff windows posix normalization and dedup" {
+    let r1 = fingerprint_diff_json("{\"paths\":[\".\\\\a\\\\b.py\",\"././a/b.py\",\"c/d.py\\r\\n\",\"\"]}")
+    let r2 = fingerprint_diff_json("{\"paths\":[\"a/b.py\",\"c/d.py\"]}")
+    assert(r1.ok)
+    assert(r2.ok)
+    assert(r1.file_count == 2u64)
+    assert(r1.fingerprint == r2.fingerprint)
+}
+
+test "fingerprint diff empty input" {
+    let r = fingerprint_diff_json("{\"paths\":[]}")
+    assert(r.ok)
+    assert(r.file_count == 0u64)
+    assert(r.fingerprint == "cbf29ce484222325")
+    assert(r.reason_codes.len() == 1u64)
+    assert(r.reason_codes[0] == "empty_diff")
+}
+
+test "detect collision disjoint and exact overlap" {
+    let disjoint = detect_collision_json("{\"lanes\":[{\"lane\":\"l1\",\"paths\":[\"a.py\"]},{\"lane\":\"l2\",\"paths\":[\"b.py\"]}]}")
+    assert(disjoint.ok)
+    assert(!disjoint.collision)
+    assert(disjoint.colliding_paths.len() == 0u64)
+    assert(disjoint.file_count == 2u64)
+
+    let hit = detect_collision_json("{\"lanes\":[{\"lane\":\"l1\",\"paths\":[\"a.py\",\"./shared/x.py\"]},{\"lane\":\"l2\",\"paths\":[\"shared\\\\x.py\",\"b.py\"]}]}")
+    assert(hit.ok)
+    assert(hit.collision)
+    assert(hit.colliding_paths.len() == 1u64)
+    assert(hit.colliding_paths[0] == "shared/x.py")
+    assert(hit.colliding_pairs.len() == 1u64)
+    assert(hit.colliding_pairs[0] == "l1<->l2")
+}
+
+test "diff fingerprint and collision malformed json fail closed" {
+    let bad_fp = fingerprint_diff_json("{not valid json")
+    assert(!bad_fp.ok)
+    assert(bad_fp.reason_codes.len() == 1u64)
+    assert(bad_fp.reason_codes[0] == "malformed_json")
+
+    let bad_col = detect_collision_json("{not valid json")
+    assert(!bad_col.ok)
+    assert(bad_col.reason_codes.len() == 1u64)
+    assert(bad_col.reason_codes[0] == "malformed_json")
+}

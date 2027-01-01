@@ -168,6 +168,66 @@ def _emit_lifecycle_decision_effect(
         return None
 
 
+def _normalize_cache_issue_number(issue_number: int | str) -> str:
+    """Normalize a positive issue number string, rejecting bools, non-digits, and <= 0."""
+    if isinstance(issue_number, bool):
+        return ""
+    raw = str(issue_number).strip().lstrip("#")
+    if not raw or not raw.isdigit():
+        return ""
+    parsed = int(raw)
+    if parsed <= 0:
+        return ""
+    return str(parsed)
+
+
+def _invalidate_living_cache_dir(cache_dir: pathlib.Path, issue_num: str) -> list[pathlib.Path]:
+    """Remove JSON cache files in ``cache_dir`` matching exact numeric token ``issue_num``."""
+    if not issue_num or not cache_dir.is_dir():
+        return []
+    token_re = re.compile(rf"(?<!\d){re.escape(issue_num)}(?!\d)")
+    removed: list[pathlib.Path] = []
+    for path in cache_dir.glob(f"*{issue_num}*.json"):
+        if not path.is_file() or not token_re.search(path.stem):
+            continue
+        try:
+            path.unlink(missing_ok=True)
+            removed.append(path)
+        except OSError:
+            continue
+    return removed
+
+
+def invalidate_living_cache_for_issue(
+    repo_root: pathlib.Path | str,
+    issue_number: int | str,
+) -> list[pathlib.Path]:
+    """Invalidate ``.ops/github_living_cache/*<issue>*.json`` using exact numeric token boundaries."""
+    issue_num = _normalize_cache_issue_number(issue_number)
+    if not issue_num:
+        return []
+    cache_dir = pathlib.Path(repo_root) / ".ops" / "github_living_cache"
+    return _invalidate_living_cache_dir(cache_dir, issue_num)
+
+
+def _invalidate_living_cache_after_mutation(issue_number: int | str) -> list[pathlib.Path]:
+    """Best-effort cache invalidation after a GitHub issue mutation."""
+    issue_num = _normalize_cache_issue_number(issue_number)
+    if not issue_num:
+        return []
+    removed = invalidate_living_cache_for_issue(pathlib.Path.cwd(), issue_num)
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        env_cache_dir = pathlib.Path(env_ops) / "github_living_cache"
+        seen = {p.resolve() for p in removed if p.exists()}
+        cwd_cache = (pathlib.Path.cwd() / ".ops" / "github_living_cache").resolve()
+        if env_cache_dir.resolve() != cwd_cache:
+            for path in _invalidate_living_cache_dir(env_cache_dir, issue_num):
+                if path not in removed and path.resolve() not in seen:
+                    removed.append(path)
+    return removed
+
+
 def compute_close_label_removals(existing_labels: list[str]) -> list[str]:
     return [lb for lb in existing_labels if lb.startswith("status:")]
 
@@ -518,6 +578,8 @@ def transition_issue(
         else:
             run(["issue", "comment", str(issue_number), "-R", repo, "--body", comment])
 
+    _invalidate_living_cache_after_mutation(issue_number)
+
     _emit_lifecycle_decision_effect(
         action="transition_issue",
         effective=(not is_noop),
@@ -773,6 +835,7 @@ def cmd_close(args: argparse.Namespace) -> int:
     if args.comment:
         _run_gh(["issue", "comment", str(args.issue), "-R", repo, "--body-file", "-"], stdin_text=args.comment)
     _run_gh(["issue", "close", str(args.issue), "-R", repo])
+    _invalidate_living_cache_after_mutation(args.issue)
     result: dict[str, Any] = {
         "repo": repo,
         "issue": args.issue,

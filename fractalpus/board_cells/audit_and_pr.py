@@ -17,6 +17,10 @@ from ._common import (
     resolve_repo,
     run_gh,
 )
+from .lifecycle import (
+    _invalidate_living_cache_after_mutation,
+    invalidate_living_cache_for_issue,  # noqa: F401 - re-exported for callers/tests
+)
 
 try:
     from fractalpus.board_cells.spec_quality_guard import enrich_issue_spec_s2
@@ -476,6 +480,8 @@ def cmd_enrich(args: argparse.Namespace) -> int:
         _run_gh(["issue", "edit", str(issue_num), "-R", repo, "--body-file", str(tmp_path)])
     finally:
         tmp_path.unlink(missing_ok=True)
+
+    _invalidate_living_cache_after_mutation(issue_num)
 
     print(json.dumps({
         "ok": True,

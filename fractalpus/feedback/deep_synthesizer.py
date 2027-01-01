@@ -408,7 +408,7 @@ def _synthesize_degraded_organs(ops_dir: Path, *, now: datetime) -> dict[str, An
             "remediation_hint": _remediation_hint_for_organ(str(entry["organ"]), str(entry["reason"])),
         }
         is_recovered = status in _RECOVERED_STATES
-        is_recent = dt is None or dt >= cutoff
+        is_recent = dt is not None and dt >= cutoff
         if not is_recovered and is_recent:
             live.append(item)
         else:

@@ -39,13 +39,26 @@ fractalpus skill-config set feedback --scope repo --mark-onboarded --set key=val
 
 Execute the modular `downstream-feedback` SmartScript (`smartscripts/packs/downstream-feedback.smartscript.json`) read-only across `.ops/` scars, friction/hook telemetry, SmartScripts ergonomics, upgrade/CLI ergonomics, and project pain points.
 
+### Parallel Read-Only Specialist Fan-Out Contract (`gearing=swarm` or Multi-Area `focus_areas`)
+When the user selects `gearing=swarm` **or** chooses multiple `focus_areas`:
+- Dispatch parallel read-only specialist lanes **before** assembling the draft:
+  - `.ops/` scars & incident patterns
+  - Friction & hook telemetry
+  - SmartScripts ergonomics & reliability
+  - CLI / upgrade ergonomics
+  - Any additional user-selected `focus_areas`
+- **Never** silently collapse `gearing=swarm` to a single bare `fractalpus feedback draft` call.
+- Synthesize the specialist lane findings into `--notes` / structured evidence before generating the local draft.
+
 ## 3. Redact, Save Draft Locally & Preview (Zero External Sends)
 
 Generate and save the redacted draft under the gitignored `.ops/feedback/` directory:
 
 ```bash
-fractalpus feedback draft --depth <depth> --redaction <standard|strict|paranoid> --specs <none|os_only|full_specs> --output .ops/feedback/<timestamp>_feedback.md
+fractalpus feedback draft --depth <depth> --gearing <gearing> --focus-areas <comma-separated> --redaction <standard|strict|paranoid> --specs <none|os_only|full_specs> --notes "<optional user notes>" --output .ops/feedback/<timestamp>_feedback.md
 ```
+
+(You may also pass repeatable `--focus <area>` flags in place of `--focus-areas <comma-separated>`.)
 
 Display BOTH for the user to inspect:
 1. **Full Redaction Audit Receipt** (categories scrubbed, counts, strictness level, and specs level included).
@@ -60,6 +73,8 @@ When the user is ready to publish a reviewed draft from `.ops/feedback/`, re-run
 ```bash
 fractalpus feedback verify --file <path>
 ```
+
+`fractalpus feedback verify --file <path>` honors the draft's embedded `redaction_tier` (`strict`/`paranoid`) by default. Pass `--redaction <standard|strict|paranoid>` only to override it explicitly.
 
 **Fail-closed rule:** If ANY leak is detected, **STOP immediately**. Report only the leak **category** and **line number** — NEVER echo raw secret values or matched sensitive text. Do not proceed until verification passes cleanly.
 

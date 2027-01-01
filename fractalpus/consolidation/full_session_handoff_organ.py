@@ -17,12 +17,13 @@ SSOT modules (``fractalpus.config_loader``, ``fractalpus.budget.ledger``, and
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
 import json
 import os
-from pathlib import Path
 import re
 import time
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 from urllib import error as urllib_error
 from urllib import request as urllib_request
@@ -32,10 +33,12 @@ from fractalpus.budget.ledger import (
     OPENROUTER_DEEPSEEK_V41_1214_MODEL,
     OPENROUTER_ENDPOINT,
 )
+from fractalpus.consolidation.handoff_ground_truth import collect_handoff_ground_truth
 from fractalpus.consolidation.lossless_handoff_compressor import (
     compute_anchor_digest,
     extract_irreducible_anchors,
 )
+from fractalpus.epistemic.handoff_fidelity_verifier import HandoffFidelityVerifier
 from fractalpus.intel.openrouter_client import (
     OPENROUTER_REFERER,
     OPENROUTER_TITLE,
@@ -418,6 +421,9 @@ def harvest_session_s0(
         records, truncated_resolved_count = [], 0
 
     verbatim_user_turns: list[dict[str, Any]] = []
+    bus_messages: list[dict[str, Any]] = []
+    tool_edits: list[dict[str, Any]] = []
+    tool_commands: list[dict[str, Any]] = []
     media_ledger: list[str] = []
     media_seen: set[str] = set()
     tool_errors: list[dict[str, Any]] = []
@@ -455,8 +461,9 @@ def harvest_session_s0(
         if full_text:
             anchor_corpus_parts.append(full_text)
 
-        # 1) Verbatim Founder USER_INPUT turns
-        if rec_type == "USER_INPUT" and (source == "USER_EXPLICIT" or not source.strip()):
+        # 1) Verbatim Founder USER_INPUT turns (USER + USER_EXPLICIT + empty source)
+        src_upper = source.strip().upper()
+        if rec_type == "USER_INPUT" and (src_upper in {"USER", "USER_EXPLICIT", ""}):
             extracted_text = _extract_user_request_text(raw_content_str or full_text)
             attachments = _extract_media_attachments(rec, raw_content_str or full_text)
             for att in attachments:
@@ -474,6 +481,45 @@ def harvest_session_s0(
                     "raw_content_len": len(raw_content_str or full_text),
                 }
             )
+
+        # 1b) Inter-agent [Message] bus stream
+        if full_text and (
+            "[Message]" in full_text
+            or src_upper in {"MESSAGE", "BUS", "AGENT", "INTER_AGENT"}
+            or "MESSAGE" in rec_type.upper()
+        ):
+            bus_messages.append(
+                {
+                    "step_index": step_index,
+                    "created_at": created_at,
+                    "type": rec_type,
+                    "source": source,
+                    "text": full_text,
+                }
+            )
+
+        # 1c) Structured tool edits & commands
+        t_names = _extract_tool_names(rec)
+        for t_name in t_names:
+            t_low = t_name.lower()
+            if any(k in t_low for k in ("edit_file", "write_file", "replace", "patch")):
+                tool_edits.append(
+                    {
+                        "step_index": step_index,
+                        "created_at": created_at,
+                        "tool": t_name,
+                        "status": status,
+                    }
+                )
+            elif any(k in t_low for k in ("run_command", "shell", "exec", "command")):
+                tool_commands.append(
+                    {
+                        "step_index": step_index,
+                        "created_at": created_at,
+                        "tool": t_name,
+                        "status": status,
+                    }
+                )
 
         # 2) Tool errors
         is_status_error = status.upper() == "ERROR"
@@ -557,6 +603,9 @@ def harvest_session_s0(
         "verbatim_user_turns": verbatim_user_turns,
         "user_turns": verbatim_user_turns,
         "verbatim_user_turns_total": len(verbatim_user_turns),
+        "bus_messages": bus_messages,
+        "tool_edits": tool_edits,
+        "tool_commands": tool_commands,
         "media_ledger": media_ledger,
         "tool_errors": tool_errors,
         "hook_denials": hook_denials,
@@ -840,21 +889,17 @@ def _deterministic_s2_fallback(s0: Mapping[str, Any], reason: str) -> dict[str, 
     }
 
 
-def _invoke_s2_synthesis(
-    s0: Mapping[str, Any],
+_S2_MAP_REDUCE_CHAR_THRESHOLD = 450_000
+_S2_MAP_CHUNK_CHARS = 180_000
+
+
+def _call_s2_single_prompt(
+    prompt: str,
     *,
-    live_s2: bool,
+    s2_model: str,
     openrouter_fn: Any = None,
-    repair_feedback: str = "",
-) -> tuple[dict[str, Any], str, str, int]:
-    """Execute Gear S2 synthesis and return ``(s2_payload, s2_status, s2_model, input_chars)``."""
-    s2_model = _ensure_floor_suffix(_resolve_openrouter_model())
-    prompt = _build_s2_prompt(s0, repair_feedback=repair_feedback)
-    s2_input_chars = len(prompt)
-
-    if not live_s2:
-        return _deterministic_s2_fallback(s0, "disabled"), "disabled", s2_model, s2_input_chars
-
+) -> tuple[str | None, str]:
+    """Send a single S2 prompt via injected openrouter_fn or live OpenRouter HTTP."""
     messages = [
         {
             "role": "system",
@@ -878,19 +923,13 @@ def _invoke_s2_synthesis(
                 )
             except TypeError:
                 raw_resp = openrouter_fn(prompt)
-            raw_text = _extract_openrouter_content(raw_resp)
-            return _parse_s2_response(raw_text), "ok", s2_model, s2_input_chars
+            return _extract_openrouter_content(raw_resp), "ok"
         except Exception as exc:
-            return (
-                _deterministic_s2_fallback(s0, f"error:{type(exc).__name__}"),
-                f"error:{type(exc).__name__}",
-                s2_model,
-                s2_input_chars,
-            )
+            return None, f"error:{type(exc).__name__}"
 
     api_key = resolve_openrouter_key()
     if not api_key:
-        return _deterministic_s2_fallback(s0, "skipped_no_key"), "skipped_no_key", s2_model, s2_input_chars
+        return None, "skipped_no_key"
 
     payload = {
         "model": s2_model,
@@ -913,15 +952,71 @@ def _invoke_s2_synthesis(
         with urllib_request.urlopen(req, timeout=120.0) as resp:
             resp_raw = resp.read().decode("utf-8", errors="replace")
         resp_obj = json.loads(resp_raw)
-        raw_text = _extract_openrouter_content(resp_obj)
-        return _parse_s2_response(raw_text), "ok", s2_model, s2_input_chars
+        return _extract_openrouter_content(resp_obj), "ok"
     except (urllib_error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-        return (
-            _deterministic_s2_fallback(s0, f"error:{type(exc).__name__}"),
-            f"error:{type(exc).__name__}",
-            s2_model,
-            s2_input_chars,
+        return None, f"error:{type(exc).__name__}"
+
+
+def _invoke_s2_synthesis(
+    s0: Mapping[str, Any],
+    *,
+    live_s2: bool,
+    openrouter_fn: Any = None,
+    repair_feedback: str = "",
+) -> tuple[dict[str, Any], str, str, int]:
+    """Execute Gear S2 synthesis with hierarchical parallel map-reduce for >450K-char shifts."""
+    s2_model = _ensure_floor_suffix(_resolve_openrouter_model())
+    prompt = _build_s2_prompt(s0, repair_feedback=repair_feedback)
+    s2_input_chars = len(prompt)
+
+    if not live_s2:
+        return _deterministic_s2_fallback(s0, "disabled"), "disabled", s2_model, s2_input_chars
+
+    if s2_input_chars > _S2_MAP_REDUCE_CHAR_THRESHOLD:
+        chunks = [
+            prompt[i : i + _S2_MAP_CHUNK_CHARS]
+            for i in range(0, s2_input_chars, _S2_MAP_CHUNK_CHARS)
+        ]
+
+        def _map_chunk(idx_chunk: tuple[int, str]) -> tuple[int, str | None, str]:
+            idx, chunk_text = idx_chunk
+            map_prompt = (
+                f"MAP STAGE chunk {idx + 1}/{len(chunks)} for outgoing CID {s0.get('outgoing_cid', '')}. "
+                "Extract key directives, tool errors, decisions, dead ends, and Turn-1 upgrades as JSON.\n\n"
+                f"{chunk_text}"
+            )
+            text_out, status = _call_s2_single_prompt(
+                map_prompt, s2_model=s2_model, openrouter_fn=openrouter_fn
+            )
+            return idx, text_out, status
+
+        with ThreadPoolExecutor(max_workers=max(1, len(chunks))) as pool:
+            map_results = sorted(pool.map(_map_chunk, enumerate(chunks)), key=lambda r: r[0])
+
+        ok_partials = [txt for _, txt, st in map_results if st == "ok" and txt]
+        if not ok_partials:
+            first_err = map_results[0][2] if map_results else "error:empty_map"
+            return _deterministic_s2_fallback(s0, first_err), first_err, s2_model, s2_input_chars
+
+        reduce_prompt = (
+            "REDUCE STAGE: Merge the following mapped JSON handoff summaries into one final "
+            "lossless JSON object with keys executive_summary, behavioral_post_mortem, "
+            "architectural_decisions, rejected_dead_ends, live_state_and_checklist.\n\n"
+            + "\n\n---\n\n".join(ok_partials)
         )
+        raw_text, status = _call_s2_single_prompt(
+            reduce_prompt, s2_model=s2_model, openrouter_fn=openrouter_fn
+        )
+        if raw_text is None:
+            return _deterministic_s2_fallback(s0, status), status, s2_model, s2_input_chars
+        return _parse_s2_response(raw_text), "ok_map_reduce", s2_model, s2_input_chars
+
+    raw_text, status = _call_s2_single_prompt(
+        prompt, s2_model=s2_model, openrouter_fn=openrouter_fn
+    )
+    if raw_text is None:
+        return _deterministic_s2_fallback(s0, status), status, s2_model, s2_input_chars
+    return _parse_s2_response(raw_text), "ok", s2_model, s2_input_chars
 
 
 # ---------------------------------------------------------------------------
@@ -1227,8 +1322,17 @@ def _coerce_float(val: Any) -> float | None:
         return None
 
 
-def _build_s1_state_payload(s0: Mapping[str, Any], s2: Mapping[str, Any]) -> dict[str, Any]:
+def _build_s1_state_payload(
+    s0: Mapping[str, Any],
+    s2: Mapping[str, Any],
+    *,
+    handoff_markdown: str = "",
+) -> dict[str, Any]:
     """Build a crisp Jev-sized state payload covering all directives, blockers & upgrades."""
+    empirical = HandoffFidelityVerifier().verify(
+        s0=s0,
+        handoff_markdown=handoff_markdown,
+    )
     user_turns = s0.get("verbatim_user_turns") or []
     directive_digest: list[dict[str, Any]] = []
     for idx, t in enumerate(user_turns, start=1):
@@ -1276,7 +1380,8 @@ def _build_s1_state_payload(s0: Mapping[str, Any], s2: Mapping[str, Any]) -> dic
     return {
         "outgoing_cid": s0.get("outgoing_cid", ""),
         "verbatim_user_turns_total": len(user_turns),
-        "verbatim_directives_embedded_in_section_1": True,
+        "verbatim_directives_embedded_in_section_1": empirical.passed,
+        "empirical_fidelity": empirical.to_dict(),
         "verbatim_directives": directive_digest,
         "tool_errors_count": len(tool_errors_digest),
         "tool_errors": tool_errors_digest,
@@ -1297,6 +1402,7 @@ def _run_s1_fidelity_gate(
     s0: Mapping[str, Any],
     s2: Mapping[str, Any],
     *,
+    handoff_markdown: str = "",
     live_s1: bool,
     jev_ask_pack_fn: Any = None,
 ) -> dict[str, Any]:
@@ -1313,7 +1419,7 @@ def _run_s1_fidelity_gate(
 
     jev_model = _resolve_jev_model()
     questions = _build_s1_questions()
-    state_payload = _build_s1_state_payload(s0, s2)
+    state_payload = _build_s1_state_payload(s0, s2, handoff_markdown=handoff_markdown)
 
     try:
         from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
@@ -1386,6 +1492,7 @@ def synthesize_lossless_shift_handoff(
     *,
     transcript_dir: Path | str | None = None,
     extra_context: dict[str, Any] | None = None,
+    repo_root: Path | str | None = None,
     live_s2: bool = True,
     live_s1: bool = True,
     jev_ask_pack_fn: Any = None,
@@ -1401,11 +1508,18 @@ def synthesize_lossless_shift_handoff(
         out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
+    merged_extra: dict[str, Any] = dict(extra_context) if isinstance(extra_context, Mapping) else {}
+    if repo_root is not None:
+        try:
+            merged_extra.setdefault("ground_truth", collect_handoff_ground_truth(repo_root))
+        except Exception:
+            pass
+
     # Gear S0: Lossless Harvest
     s0 = harvest_session_s0(
         cid,
         transcript_dir=transcript_dir,
-        extra_context=extra_context,
+        extra_context=merged_extra or None,
     )
 
     # Gear S2: Initial Synthesis
@@ -1420,6 +1534,7 @@ def synthesize_lossless_shift_handoff(
     s1_result = _run_s1_fidelity_gate(
         s0,
         s2,
+        handoff_markdown=handoff_markdown,
         live_s1=live_s1,
         jev_ask_pack_fn=jev_ask_pack_fn,
     )
@@ -1444,6 +1559,7 @@ def synthesize_lossless_shift_handoff(
         s1_result = _run_s1_fidelity_gate(
             s0,
             s2,
+            handoff_markdown=handoff_markdown,
             live_s1=live_s1,
             jev_ask_pack_fn=jev_ask_pack_fn,
         )
@@ -1507,15 +1623,31 @@ def synthesize_lossless_shift_handoff(
 
     md_path = out_path / "SHIFT_HANDOFF.md"
     json_path = out_path / "SHIFT_HANDOFF.json"
+    index_path = out_path / "SHIFT_HANDOFF_INDEX.json"
     md_path.write_text(handoff_markdown, encoding="utf-8")
     json_path.write_text(
         json.dumps(handoff_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    index_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "ShiftHandoffIndexV1",
+                "outgoing_cid": cid,
+                "total_steps": len(s0.get("step_index_map") or []),
+                "step_index_map": s0.get("step_index_map") or [],
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
         encoding="utf-8",
     )
 
     return {
         "handoff_md_path": str(md_path),
         "handoff_json_path": str(json_path),
+        "handoff_index_path": str(index_path),
         "handoff_markdown": handoff_markdown,
         "handoff_payload": handoff_payload,
         "receipt": receipt,

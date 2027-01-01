@@ -195,3 +195,15 @@ def reap_leases(
             except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
                 pass
     return reap_leases_python(now_ms, leases)
+
+
+def reap_multi_seat_leases(
+    leases: list[Any],
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Delegate multi-seat desktop/audio/Chrome/lock reaping to ``multi_seat_lease_reaper``."""
+    from fractalpus.desktop_pool.multi_seat_lease_reaper import (
+        reap_multi_seat_leases as _reap_multi_seat_leases,
+    )
+
+    return _reap_multi_seat_leases(leases, **kwargs).to_dict()

@@ -501,6 +501,63 @@ class DesktopPoolTelemetryGuard:
             force_python=force_python,
         )
 
+    def evaluate_pressure_balance(
+        self,
+        *,
+        ram_utilization: float = 0.0,
+        cpu_utilization: float = 0.0,
+        handle_utilization: float = 0.0,
+        handle_count: int = 0,
+        wasapi_buffer_pressure: float = 0.0,
+        wasapi_glitch_count: int = 0,
+        wasapi_stale_meter_count: int = 0,
+        top_k_candidates: int | None = None,
+        timestamp: float | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate live multi-seat pressure balance using tracked seat snapshots.
+
+        Strictly governed by real resource telemetry (zero invented seat caps) and
+        never selects Desktop-1 seats as rebalance candidates.
+        """
+        from fractalpus.desktop_pool.multi_seat_pressure_balancer import (
+            MultiSeatPressureBalancer,
+            ResourcePressureSignals,
+            SeatPressureInput,
+        )
+
+        with self._lock:
+            seats = list(self._seats.values())
+
+        seat_inputs = [
+            SeatPressureInput(
+                seat_id=seat.seat_id,
+                desktop_id=seat.desktop_id,
+                status=seat.status,
+                latency_ms=seat.latency_ms,
+                is_active=seat.status in {"healthy", "active"},
+                is_desktop_one=is_desktop_one(seat.desktop_id),
+            )
+            for seat in seats
+        ]
+        signals = ResourcePressureSignals(
+            ram_utilization=ram_utilization,
+            cpu_utilization=cpu_utilization,
+            handle_utilization=handle_utilization,
+            handle_count=handle_count,
+            wasapi_buffer_pressure=wasapi_buffer_pressure,
+            wasapi_glitch_count=wasapi_glitch_count,
+            wasapi_stale_meter_count=wasapi_stale_meter_count,
+            timestamp=timestamp,
+        )
+        balancer = MultiSeatPressureBalancer()
+        decision = balancer.evaluate(
+            signals,
+            seat_inputs,
+            timestamp=timestamp,
+            top_k_candidates=top_k_candidates,
+        )
+        return decision.to_dict()
+
     def render_plain_english_summary(self) -> str:
         """Render a concise plain-English operator summary for a watchable mosaic dashboard."""
         telemetry = self.aggregate_telemetry()

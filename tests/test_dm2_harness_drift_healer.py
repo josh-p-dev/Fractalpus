@@ -99,8 +99,8 @@ def test_detect_and_heal_all_five_harnesses_preserves_user_state_and_backups(tmp
     assert heal.verified_clean
     assert heal.post_heal_report.ok
     assert set(heal.drifted_harnesses) == set(SUPPORTED_TARGETS)
-    assert len(heal.healed_paths) == 6  # 5 JSON + 1 Codex TOML
-    assert len(heal.backup_paths) == 6
+    assert set(heal.healed_paths) == set(pre_heal_bytes)
+    assert set(heal.backup_paths) == {f"{p}.bak" for p in pre_heal_bytes}
 
     for orig_path_str, orig_bytes in pre_heal_bytes.items():
         bak_path = Path(f"{orig_path_str}.bak")

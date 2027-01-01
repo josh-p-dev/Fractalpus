@@ -224,6 +224,27 @@ def run_human_yield_latency_proof(
     return report.to_dict()
 
 
+def run_yield_gate_failover_verification(
+    *,
+    binary_path: str | Path | None = None,
+    latency_budget_ms: float = 50.0,
+    interrupt_samples: int = 5,
+    timeout_s: float = 2.0,
+) -> dict[str, Any]:
+    """Run deterministic failover and human-interrupt latency verification."""
+    from fractalpus.ghost_hands.yield_bridge_failover_verifier import (
+        verify_yield_gate_failover,
+    )
+
+    report = verify_yield_gate_failover(
+        binary_path=binary_path,
+        latency_budget_ms=latency_budget_ms,
+        interrupt_samples=interrupt_samples,
+        timeout_s=timeout_s,
+    )
+    return report.to_dict()
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint: reads JSON from stdin (or ``--health`` / ``--version``)."""
     args = list(sys.argv[1:] if argv is None else argv)

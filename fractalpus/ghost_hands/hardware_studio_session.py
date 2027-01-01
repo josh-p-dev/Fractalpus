@@ -47,6 +47,11 @@ from fractalpus.ghost_hands.hardware_choreographer import (
     assert_stage_b_not_activated,
     check_hardware_input_purity,
 )
+from fractalpus.ghost_hands.studio_session_determinism_verifier import (
+    StudioDeterminismReceipt,
+    StudioSessionEvent,
+    verify_studio_session_determinism,
+)
 
 __all__ = [
     "STAGE_B_PAUSED",
@@ -59,15 +64,18 @@ __all__ = [
     "HardwareStudioSessionRunner",
     "PerceptualFrame",
     "StageBPausedError",
+    "StudioDeterminismReceipt",
     "StudioSeatAdapter",
     "StudioSeatReceipt",
     "StudioSeatSpec",
+    "StudioSessionEvent",
     "StudioSessionReport",
     "StudioSessionStatus",
     "StudioTrackKind",
     "build_default_studio_session_specs",
     "check_hardware_input_purity",
     "run_studio_session",
+    "verify_studio_session_determinism",
 ]
 
 
@@ -157,6 +165,7 @@ class StudioSessionReport:
     total_steps: int = 0
     verified_steps: int = 0
     elapsed_ms: float = 0.0
+    determinism_receipt: StudioDeterminismReceipt | None = None
 
     @property
     def ok(self) -> bool:
@@ -172,6 +181,11 @@ class StudioSessionReport:
             "total_steps": self.total_steps,
             "verified_steps": self.verified_steps,
             "elapsed_ms": round(self.elapsed_ms, 3),
+            "determinism_receipt": (
+                self.determinism_receipt.to_dict()
+                if self.determinism_receipt is not None
+                else None
+            ),
             "seat_receipts": [receipt.to_dict() for receipt in self.seat_receipts],
         }
 
@@ -299,6 +313,7 @@ def run_studio_session(
     stop_on_failure: bool = False,
     telemetry_ledger: HardwareActionTelemetryLedger | None = None,
     telemetry_ledger_path: Path | str | None = None,
+    baseline_sha384: str | None = None,
 ) -> StudioSessionReport:
     """Execute a multi-seat Canon Law 1 hardware studio session.
 
@@ -315,6 +330,8 @@ def run_studio_session(
 
     session_started = time.perf_counter()
     seat_receipts: list[StudioSeatReceipt] = []
+    session_events: list[StudioSessionEvent] = []
+    next_sequence_index = 0
     total_steps = 0
     verified_steps = 0
     all_live_hardware = bool(seats)
@@ -359,6 +376,30 @@ def run_studio_session(
         step_by_id = {step.step_id: step for step in seat.steps}
         for step_receipt in report.receipts:
             step_spec = step_by_id.get(step_receipt.step_id)
+            input_kind_str = (
+                step_spec.kind.value
+                if (step_spec is not None and isinstance(step_spec.kind, HardwareInputKind))
+                else (str(step_spec.kind) if step_spec is not None else "")
+            )
+            session_events.append(
+                StudioSessionEvent(
+                    sequence_index=next_sequence_index,
+                    action_kind=input_kind_str,
+                    target_surface=seat.window_title,
+                    input_channel=step_spec.backend if step_spec is not None else "sendinput",
+                    payload=step_spec.params if step_spec is not None else {},
+                    command=step_spec.command if step_spec is not None else "",
+                    hardware_verified=(
+                        step_receipt.status is not ChoreographyStatus.REJECTED_BYPASS
+                        and not step_receipt.matched_rules
+                    ),
+                    timestamp=time.time(),
+                    seat_id=seat.seat_id,
+                    step_id=step_receipt.step_id,
+                    metadata=step_spec.metadata if step_spec is not None else {},
+                )
+            )
+            next_sequence_index += 1
             if step_receipt.status is ChoreographyStatus.REJECTED_BYPASS:
                 continue
             try:
@@ -368,11 +409,7 @@ def run_studio_session(
                     track=track_str,
                     desktop_lease_id=seat.desktop_lease_id,
                     step_id=step_receipt.step_id,
-                    input_kind=(
-                        step_spec.kind.value
-                        if (step_spec is not None and isinstance(step_spec.kind, HardwareInputKind))
-                        else (str(step_spec.kind) if step_spec is not None else "")
-                    ),
+                    input_kind=input_kind_str,
                     is_live_hardware=adapter.is_live_hardware,
                     isolated_desktop=seat.isolated_desktop,
                     focus_steal_allowed=seat.focus_steal_allowed,
@@ -429,6 +466,21 @@ def run_studio_session(
         else:
             overall_status = StudioSessionStatus.PARTIAL_FAILURE
 
+    determinism_receipt: StudioDeterminismReceipt | None = None
+    if session_events or baseline_sha384 is not None:
+        determinism_receipt = verify_studio_session_determinism(
+            session_events,
+            baseline_sha384=baseline_sha384,
+        )
+        if not determinism_receipt.ok:
+            if determinism_receipt.hollowing_violations and overall_status not in {
+                StudioSessionStatus.STAGE_B_PAUSED,
+                StudioSessionStatus.REJECTED_BYPASS,
+            }:
+                overall_status = StudioSessionStatus.REJECTED_BYPASS
+            elif overall_status is StudioSessionStatus.VERIFIED:
+                overall_status = StudioSessionStatus.ERROR
+
     return StudioSessionReport(
         session_id=session_id,
         status=overall_status,
@@ -438,6 +490,7 @@ def run_studio_session(
         total_steps=total_steps,
         verified_steps=verified_steps,
         elapsed_ms=(time.perf_counter() - session_started) * 1000.0,
+        determinism_receipt=determinism_receipt,
     )
 
 
@@ -452,6 +505,7 @@ class HardwareStudioSessionRunner:
         stop_on_failure: bool = False,
         telemetry_ledger: HardwareActionTelemetryLedger | None = None,
         telemetry_ledger_path: Path | str | None = None,
+        baseline_sha384: str | None = None,
     ) -> None:
         assert_stage_b_not_activated(stage=stage, auto_launch_stage_b=auto_launch_stage_b)
         self._stage = stage
@@ -459,12 +513,15 @@ class HardwareStudioSessionRunner:
         self._stop_on_failure = stop_on_failure
         self._telemetry_ledger = telemetry_ledger
         self._telemetry_ledger_path = telemetry_ledger_path
+        self._baseline_sha384 = baseline_sha384
 
     def run(
         self,
         session_id: str,
         seats: Sequence[StudioSeatSpec],
         adapters: Mapping[str, StudioSeatAdapter],
+        *,
+        baseline_sha384: str | None = None,
     ) -> StudioSessionReport:
         return run_studio_session(
             session_id,
@@ -475,4 +532,5 @@ class HardwareStudioSessionRunner:
             stop_on_failure=self._stop_on_failure,
             telemetry_ledger=self._telemetry_ledger,
             telemetry_ledger_path=self._telemetry_ledger_path,
+            baseline_sha384=baseline_sha384 if baseline_sha384 is not None else self._baseline_sha384,
         )

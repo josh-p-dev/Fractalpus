@@ -17,7 +17,7 @@ namespace bus_comms.lifecycle
 // 1. Constants & Typed Errors
 // ============================================================================
 
-pub const DEFAULT_SNIPER_MAX_FILES: u64 = 20u64
+pub const DEFAULT_SNIPER_MAX_FILES: u64 = 0u64
 pub const MIN_WORKTREE_FREE_BYTES: u64 = 536_870_912u64
 pub const RESERVATION_TTL_SECS: i64 = 300
 pub const BRACE_VARIANT_LIMIT: u64 = 64u64

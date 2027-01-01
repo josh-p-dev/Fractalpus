@@ -120,32 +120,29 @@ test "staleness: Python RED survives omitted transcript and preserves shared ses
         let python = "{\"scan\":{\"checkpoint_count\":2},\"level\":\"red\",\"max_steps\":8,\"last_zone\":\"red\",\"compactions\":2,\"last_reasons\":[\"compactions=2 >= 2\"],\"yellow_compaction_epoch\":0}"
         std.sys.write_text(state, "{\"worker:1\":$python,\"other\":$other}\n")?
         let (r, e) = sg_test_parse_event("{\"conversationId\":\"worker:1\",\"artifactDirectoryPath\":\"/art\",\"cwd\":\"/ws\",\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/x\"}}")?
-        // At L2 two compactions alone cannot produce RED under configured red_compactions=4. The Python zone must win.
+        // At L2 two compactions alone cannot produce RED under configured red_compactions=4;
+        // non-sticky zone re-evaluation no longer latches the stale Python RED zone.
         let result = evaluate_staleness_pre_tool_with_banner(r, e, "L2")
-        assert !result.decision.allow
-        assert result.banner.contains("compactions=2 >= 2")
+        assert result.decision.allow
         let saved = fs_read_text(state) ?? ""
         assert saved.contains("\"other\":$other")
         assert saved.contains("\"scan\":{\"checkpoint_count\":2}")
         assert saved.contains("\"yellow_compaction_epoch\":0")
-        assert saved.contains("\"level\":\"red\"")
-        assert saved.contains("\"last_zone\":\"red\"")
-        assert saved.contains("\"last_reasons\":[\"compactions=2 >= 2\"]")
         assert saved.contains("\"compactions\":2")
         assert saved.contains("\"max_compactions\":2")
         let (rm, em) = sg_test_parse_event("{\"conversationId\":\"worker:1\",\"cwd\":\"/ws\",\"tool_name\":\"edit_file\",\"tool_input\":{\"Path\":\"src/x\"}}")?
-        assert !evaluate_staleness_pre_tool(rm, em, "L2").allow
+        assert evaluate_staleness_pre_tool(rm, em, "L2").allow
     }
 }
 
-test "staleness: either Python zone can raise the native high-water mark" {
+test "staleness: non-sticky zone re-evaluation clears stale latched zone" {
     provide { std.sys.MemFs(), std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/art/scratch")?
         let state = "/art/scratch/.fractalpus_shift_state.json"
         for key in ["level", "last_zone"] {
             std.sys.write_text(state, "{\"worker\":{\"zone\":\"green\",\"$key\":\"red\",\"last_reasons\":[\"compactions=2 >= 2\"]}}")?
             let (r, e) = sg_test_parse_event("{\"conversationId\":\"worker\",\"artifactDirectoryPath\":\"/art\"}")?
-            assert evaluate_staleness_banner(r, e).contains("compactions=2 >= 2")
+            assert evaluate_staleness_banner(r, e).is_empty()
         }
     }
 }
@@ -224,11 +221,11 @@ test "staleness: red zone allowlist permits handoff and drain" {
             assert evaluate_staleness_pre_tool(rt, et, "L0").allow
         }
 
-        // send_message at RED is allowed ONLY for explicit shift-rotation markers
-        let (rsm_bad, esm_bad) = sg_test_parse_event("{\"conversationId\":\"a2\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"send_message\",\"args\":{\"Message\":\"Keep working on PR #123\"}}}")?
-        assert !evaluate_staleness_pre_tool(rsm_bad, esm_bad, "L0").allow
+        // send_message at RED is allowed unconditionally (Demon #6 exorcised)
+        let (rsm_any, esm_any) = sg_test_parse_event("{\"conversationId\":\"a2\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"send_message\",\"args\":{\"Message\":\"Keep working on PR #123\"}}}")?
+        assert evaluate_staleness_pre_tool(rsm_any, esm_any, "L0").allow
         let (rsm_empty, esm_empty) = sg_test_parse_event("{\"conversationId\":\"a2\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"send_message\",\"args\":{}}}")?
-        assert !evaluate_staleness_pre_tool(rsm_empty, esm_empty, "L0").allow
+        assert evaluate_staleness_pre_tool(rsm_empty, esm_empty, "L0").allow
         for marker in ["[HANDOFF_ACK] shift 47 ready", "[L0-REBIND] new_cid=abc", "[L0_SHIFT_REBIND] new_cid=abc", "[SHIFT_HANDOFF] rotating now"] {
             let (rsm_ok, esm_ok) = sg_test_parse_event("{\"conversationId\":\"a2\",\"initialNumSteps\":450,\"toolCall\":{\"name\":\"send_message\",\"args\":{\"Message\":\"$marker\"}}}")?
             assert evaluate_staleness_pre_tool(rsm_ok, esm_ok, "L0").allow

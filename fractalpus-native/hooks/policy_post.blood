@@ -375,7 +375,7 @@ priv fn dedup_and_filter_urgent_budgeted(
     }
 }
 
-priv const INBOX_MAX_BYTES: u64 = 2400
+priv const INBOX_MAX_BYTES: u64 = 16384
 priv const INBOX_HEADER: str = "[COMMS-V2-INBOX]\n"
 
 priv fn post_render_inbox_entry(obj: std.json.Value, session_start: bool, available: u64) -> str {

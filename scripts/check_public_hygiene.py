@@ -2296,6 +2296,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--repo",
+        "--repo-root",
+        dest="repo",
         type=Path,
         default=default_repo,
         help="Path to the repository root (default: parent of scripts/).",

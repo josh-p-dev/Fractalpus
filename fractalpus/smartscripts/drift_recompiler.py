@@ -133,6 +133,9 @@ def _save_drift_cooldown(
     now_ts: float,
     stdout_tail: str = "",
     stderr_tail: str = "",
+    drift_kinds: Sequence[str] = (),
+    max_cooldown_s: float = 86400.0,
+    circuit_breaker_threshold: int = 3,
 ) -> None:
     if cooldown_s <= 0.0 or not skill_dir.is_dir():
         return
@@ -144,11 +147,29 @@ def _save_drift_cooldown(
         if same_hash and isinstance(prev_attempts, int) and not isinstance(prev_attempts, bool) and prev_attempts >= 0
         else 1
     )
+    normalized_kinds = sorted(set(drift_kinds))
+    effective_cooldown_s = min(
+        float(max_cooldown_s),
+        float(cooldown_s) * (2 ** max(0, attempt_count - 1)),
+    )
+    circuit_open = (
+        DRIFT_MISSING_TARGET_SYMBOL in normalized_kinds
+        and attempt_count >= circuit_breaker_threshold
+    )
+    circuit_reason = (
+        f"{DRIFT_MISSING_TARGET_SYMBOL} after {attempt_count} attempts"
+        if circuit_open
+        else ""
+    )
     payload = {
         "content_hash": content_hash,
         "last_attempt_ts": now_ts,
-        "cooldown_until_ts": now_ts + cooldown_s,
+        "cooldown_until_ts": now_ts + effective_cooldown_s,
+        "effective_cooldown_s": effective_cooldown_s,
         "attempt_count": attempt_count,
+        "drift_kinds": normalized_kinds,
+        "circuit_open": circuit_open,
+        "circuit_reason": circuit_reason,
         "last_error": _tail_text(error, limit=500),
         "stdout_tail": _tail_text(stdout_tail),
         "stderr_tail": _tail_text(stderr_tail),
@@ -1304,6 +1325,8 @@ def recompile_drifted_pack(
     expected_exit_code: int = 0,
     timeout_s: float = 30.0,
     cooldown_s: float = 300.0,
+    max_cooldown_s: float = 86400.0,
+    circuit_breaker_threshold: int = 3,
     now_ts: float | None = None,
 ) -> RecompileOutcome:
     """Recompile, shadow-verify, and atomically promote a drifted SmartScript pack."""
@@ -1311,9 +1334,14 @@ def recompile_drifted_pack(
     expected_exit_code = _validate_expected_exit_code(expected_exit_code)
     if isinstance(cooldown_s, bool) or not isinstance(cooldown_s, (int, float)) or not math.isfinite(float(cooldown_s)) or float(cooldown_s) < 0.0:
         raise ValueError(f"cooldown_s must be a non-negative finite number, got {cooldown_s!r}")
+    if isinstance(max_cooldown_s, bool) or not isinstance(max_cooldown_s, (int, float)) or not math.isfinite(float(max_cooldown_s)) or float(max_cooldown_s) < 0.0:
+        raise ValueError(f"max_cooldown_s must be a non-negative finite number, got {max_cooldown_s!r}")
+    if isinstance(circuit_breaker_threshold, bool) or not isinstance(circuit_breaker_threshold, int) or circuit_breaker_threshold < 1:
+        raise ValueError(f"circuit_breaker_threshold must be a positive int >= 1, got {circuit_breaker_threshold!r}")
     if now_ts is not None and (isinstance(now_ts, bool) or not isinstance(now_ts, (int, float)) or not math.isfinite(float(now_ts))):
         raise ValueError(f"now_ts must be a finite number, got {now_ts!r}")
     cooldown = float(cooldown_s)
+    max_cooldown = float(max_cooldown_s)
     now = float(time.time() if now_ts is None else now_ts)
     if provenance not in VALID_PROVENANCES:
         raise ValueError(
@@ -1349,16 +1377,73 @@ def recompile_drifted_pack(
     )
     drift_kinds = list(report.drift_kinds)
     content_hash = _compute_pack_content_hash(skill_dir, drift_kinds)
-    if not dry_run and cooldown > 0.0:
+    if not dry_run:
         cd = _load_drift_cooldown(skill_dir)
         last_hash = str(cd.get("content_hash") or "")
+        if last_hash == content_hash and bool(cd.get("circuit_open")):
+            attempt_count = cd.get("attempt_count")
+            persisted_kinds = cd.get("drift_kinds")
+            if not isinstance(persisted_kinds, list):
+                persisted_kinds = list(drift_kinds)
+            circuit_reason = str(cd.get("circuit_reason") or DRIFT_MISSING_TARGET_SYMBOL)
+            last_error = _tail_text(cd.get("last_error"), limit=500)
+            mismatches = ["circuit_breaker_open"]
+            if circuit_reason:
+                mismatches.append(circuit_reason)
+            details = {
+                "circuit_open": True,
+                "attempt_count": attempt_count,
+                "drift_kinds": persisted_kinds,
+                "circuit_reason": circuit_reason,
+                "last_error": last_error,
+                "content_hash": content_hash,
+                "stdout_tail": _tail_text(cd.get("stdout_tail")),
+                "stderr_tail": _tail_text(cd.get("stderr_tail")),
+            }
+            outcome = RecompileOutcome(
+                skill_id=skill_id,
+                drift_kinds=drift_kinds,
+                candidate_sha256="",
+                candidate_version=None,
+                shadow_parity=ShadowParityResult(
+                    passed=False,
+                    mismatches=mismatches,
+                    expected_exit_code=expected_exit_code,
+                    details=details,
+                ),
+                promoted=False,
+                rolled_back=False,
+                dry_run=False,
+                provenance=provenance,
+                error=(
+                    f"circuit_breaker_open: skipping recompile for "
+                    f"content_hash={content_hash[:12]} after attempt_count={attempt_count} "
+                    f"drift_kinds={persisted_kinds} ({circuit_reason}); last_error={last_error}"
+                ),
+            )
+            receipt_file = _write_drift_recompile_receipt(resolved_store, outcome)
+            return RecompileOutcome(
+                **{**outcome.__dict__, "receipt_path": str(receipt_file)}
+            )
         until_raw = cd.get("cooldown_until_ts")
         if (
-            last_hash == content_hash
+            cooldown > 0.0
+            and last_hash == content_hash
             and isinstance(until_raw, (int, float))
             and not isinstance(until_raw, bool)
             and now < float(until_raw)
         ):
+            cooldown_details: dict[str, Any] = {
+                "cooldown_active": True,
+                "content_hash": content_hash,
+                "cooldown_until_ts": float(until_raw),
+                "stdout_tail": _tail_text(cd.get("stdout_tail")),
+                "stderr_tail": _tail_text(cd.get("stderr_tail")),
+            }
+            if "attempt_count" in cd:
+                cooldown_details["attempt_count"] = cd.get("attempt_count")
+            if "effective_cooldown_s" in cd:
+                cooldown_details["effective_cooldown_s"] = cd.get("effective_cooldown_s")
             outcome = RecompileOutcome(
                 skill_id=skill_id,
                 drift_kinds=drift_kinds,
@@ -1368,13 +1453,7 @@ def recompile_drifted_pack(
                     passed=False,
                     mismatches=["cooldown_active"],
                     expected_exit_code=expected_exit_code,
-                    details={
-                        "cooldown_active": True,
-                        "content_hash": content_hash,
-                        "cooldown_until_ts": float(until_raw),
-                        "stdout_tail": _tail_text(cd.get("stdout_tail")),
-                        "stderr_tail": _tail_text(cd.get("stderr_tail")),
-                    },
+                    details=cooldown_details,
                 ),
                 promoted=False,
                 rolled_back=False,
@@ -1408,6 +1487,9 @@ def recompile_drifted_pack(
                     cooldown_s=cooldown,
                     now_ts=now,
                     stderr_tail=_tail_text(exc),
+                    drift_kinds=drift_kinds,
+                    max_cooldown_s=max_cooldown,
+                    circuit_breaker_threshold=circuit_breaker_threshold,
                 )
             outcome = RecompileOutcome(
                 skill_id=skill_id,
@@ -1449,6 +1531,9 @@ def recompile_drifted_pack(
                     now_ts=now,
                     stdout_tail=_tail_text(parity.details.get("stdout_tail") or parity.details.get("stdout")),
                     stderr_tail=_tail_text(parity.details.get("stderr_tail") or parity.details.get("stderr")),
+                    drift_kinds=drift_kinds,
+                    max_cooldown_s=max_cooldown,
+                    circuit_breaker_threshold=circuit_breaker_threshold,
                 )
             outcome = RecompileOutcome(
                 skill_id=skill_id,
@@ -1499,6 +1584,9 @@ def recompile_drifted_pack(
                 cooldown_s=cooldown,
                 now_ts=now,
                 stderr_tail=_tail_text(swap_err),
+                drift_kinds=drift_kinds,
+                max_cooldown_s=max_cooldown,
+                circuit_breaker_threshold=circuit_breaker_threshold,
             )
         outcome = RecompileOutcome(
             skill_id=skill_id,

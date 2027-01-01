@@ -27,6 +27,7 @@ from ._common import (
     _utc_now,
     windows_silent_subprocess_kwargs,
 )
+from .transactional_upgrade_verifier import check_transactional_upgrade_integrity
 
 _PYPROJECT_VER_RE = re.compile(r'(?m)^\s*version\s*=\s*["\']([^"\']+)["\']')
 _PYPROJECT_NAME_RE = re.compile(r'(?m)^\s*name\s*=\s*["\']([^"\']+)["\']')
@@ -594,4 +595,5 @@ CELL_CHECKS = {
     "parity.ops_lock_json": _check_parity_ops_lock_json,
     "parity.multipython_version": _check_parity_multipython_version,
     "parity.version_skew": _check_parity_version_skew,
+    "parity.transactional_upgrade_integrity": check_transactional_upgrade_integrity,
 }

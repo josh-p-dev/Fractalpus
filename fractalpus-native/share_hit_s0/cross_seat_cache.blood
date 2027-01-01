@@ -1,4 +1,4 @@
-namespace share_hit_s0.cross_seat_cache
+namespace share_hit_s0
 
 // Zero-lock cross-seat grounding hit-rate accounting and eviction logic.
 // Pure deterministic value types using integer basis points (bps, 0..10000).

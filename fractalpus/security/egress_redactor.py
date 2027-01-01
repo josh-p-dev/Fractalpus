@@ -230,9 +230,34 @@ def redact_egress_mapping(
     return replacement
 
 
+def enforce_airgap_telemetry_egress(
+    payload: dict[str, Any] | None,
+    *,
+    mode: str | None = "local_only",
+    dp_seed: str = "fractalpus-airgap-dp-v1",
+    epsilon: float = 1.0,
+    sensitivity: float = 1.0,
+    bucket_size: int = 5,
+    transport: Any | None = None,
+) -> Any:
+    """Delegate telemetry egress enforcement to the air-gap telemetry wall."""
+    from fractalpus.security.airgap_telemetry_wall import enforce_airgap_telemetry_wall
+
+    return enforce_airgap_telemetry_wall(
+        payload,
+        mode=mode,
+        dp_seed=dp_seed,
+        epsilon=epsilon,
+        sensitivity=sensitivity,
+        bucket_size=bucket_size,
+        transport=transport,
+    )
+
+
 __all__ = [
     "EgressRedactionHit",
     "EgressRedactionResult",
+    "enforce_airgap_telemetry_egress",
     "redact_egress_mapping",
     "redact_egress_text",
     "verify_egress_clean",

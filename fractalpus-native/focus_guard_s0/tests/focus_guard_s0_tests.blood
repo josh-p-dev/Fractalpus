@@ -207,7 +207,7 @@ pub fn test_requires_focus_false_allows_foreground_and_human_desktop() -> u8 {
     let inp = make_clear_focus_input()
     inp.requires_focus = false
     inp.target_hwnd = inp.foreground_hwnd
-    inp.desktop_id = inp.human_desktop_id
+    inp.desktop_id = inp.human_desktop_id.clone()
     inp.lease_desktop_id = inp.human_desktop_id
     let v = evaluate_focus_guard(inp)
     assert(v.ok)

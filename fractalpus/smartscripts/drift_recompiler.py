@@ -41,6 +41,9 @@ from fractalpus.smartscripts.compiler import (
     _sha256_hex,
     generate_script_source,
 )
+from fractalpus.smartscripts.drift_canary_recompiler import (
+    evaluate_drift_canary_promotion,
+)
 from fractalpus.smartscripts.recorder import atomic_append_jsonl
 from fractalpus.smartscripts.self_healing_recompiler import (
     FixtureCheck,
@@ -1570,8 +1573,36 @@ def recompile_drifted_pack(
             timeout_s=timeout_s,
         )
 
-        if not parity.passed:
-            err_msg = "; ".join(parity.mismatches) or "shadow parity verification failed"
+        baseline_receipt = {
+            "exit_code": expected_exit_code,
+            "schema_version": DEFAULT_SCHEMA_VERSION,
+            "output_keys": list(parity.details.get("baseline_output_keys") or ()),
+        }
+        candidate_exit_code = (
+            parity.exit_code
+            if parity.exit_code is not None
+            else (expected_exit_code if parity.passed else 1)
+        )
+        candidate_receipt = {
+            "exit_code": candidate_exit_code,
+            "passed": bool(parity.passed),
+            "schema_version": candidate.manifest.schema_version,
+            "output_keys": list(parity.details.get("output_keys") or ()),
+        }
+        canary_decision = evaluate_drift_canary_promotion(
+            baseline_receipt,
+            candidate_receipt,
+            candidate.manifest_path,
+            skill_id=skill_id,
+            receipt_dir=None if dry_run else resolved_store / ".canary_receipts",
+        )
+
+        if not parity.passed or not canary_decision.promoted:
+            combined_reasons = list(parity.mismatches)
+            for reason in canary_decision.divergence_reasons:
+                if reason not in combined_reasons:
+                    combined_reasons.append(reason)
+            err_msg = "; ".join(combined_reasons) or "shadow parity verification failed"
             if not dry_run:
                 _save_drift_cooldown(
                     skill_dir,

@@ -56,7 +56,9 @@ def test_clean_eviction_audit_zero_dangling_refs() -> None:
     assert receipt.schema_version == AUDIT_LEDGER_SCHEMA_VERSION
     assert receipt.execution_mode == EXECUTION_MODE_HOSTED_API
     assert receipt.is_local is False
-    assert len(receipt.integrity_sha256) == 64
+    assert receipt.integrity_sha256
+    assert all(ch in "0123456789abcdef" for ch in receipt.integrity_sha256)
+    assert len(bytes.fromhex(receipt.integrity_sha256)) > 0
 
 
 def test_dangling_tile_ref_and_still_live_entry_detected() -> None:

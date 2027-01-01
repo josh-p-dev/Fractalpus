@@ -150,7 +150,7 @@ pub fn test_wt3_router_transport_contracts() -> u8 {
 
         // SpoolOnlyTransport must always refuse live send
         provide { bus_comms.router.SpoolOnlyTransport } {
-            let r = bus_comms.router.CommsTransport.send("cid-target", "hello", env.clone())
+            let r = bus_comms.router.CommsTransport.send("cid-target", "hello", env)
             if r.ok || r.transport != "unavailable" || r.error != "spool_only_transport" {
                 return 32u8
             }
@@ -158,11 +158,11 @@ pub fn test_wt3_router_transport_contracts() -> u8 {
 
         // LiveMockTransport rejects empty/whitespace CID and accepts non-empty CID
         provide { bus_comms.router.LiveMockTransport } {
-            let r_empty = bus_comms.router.CommsTransport.send("   ", "hello", env.clone())
+            let r_empty = bus_comms.router.CommsTransport.send("   ", "hello", env)
             if r_empty.ok || r_empty.error != "empty_conversation_id" {
                 return 33u8
             }
-            let r_ok = bus_comms.router.CommsTransport.send("  cid-ok  ", "hello", env.clone())
+            let r_ok = bus_comms.router.CommsTransport.send("  cid-ok  ", "hello", env)
             if !r_ok.ok || r_ok.transport != "live_mock" || r_ok.cid != "cid-ok" {
                 return 34u8
             }
@@ -171,7 +171,7 @@ pub fn test_wt3_router_transport_contracts() -> u8 {
         // FailingCidsTransport fails only targeted CIDs
         let bad: Vec<str> = ["cid-bad"]
         provide { bus_comms.router.FailingCidsTransport(bad) } {
-            let r_bad = bus_comms.router.CommsTransport.send("cid-bad", "hello", env.clone())
+            let r_bad = bus_comms.router.CommsTransport.send("cid-bad", "hello", env)
             if r_bad.ok || r_bad.error != "mock_transport_failed" {
                 return 35u8
             }

@@ -26,6 +26,10 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.bus.lease_broker_bridge import arbitrate_leases, release_leases
+from fractalpus.desktop_pool.multi_seat_lease_broker import (
+    BrokerFairnessSnapshot,
+    MultiSeatActionLeaseBroker,
+)
 from fractalpus.desktop_pool.native_lease_reap_bridge import reap_leases as _reap_leases
 from fractalpus.desktop_pool.native_seat_sched_bridge import (
     score_and_admit_seat as _score_and_admit_seat_s0,
@@ -288,6 +292,7 @@ class SeatPoolScheduler:
         default_lease_ttl_seconds: float | None = None,
         virtual_desktop_allocator: VirtualDesktopAllocator | None = None,
         backpressure_controller: SeatBackpressureController | None = None,
+        action_lease_broker: MultiSeatActionLeaseBroker | None = None,
     ) -> None:
         self._headroom_broker = (
             headroom_broker
@@ -312,6 +317,11 @@ class SeatPoolScheduler:
             backpressure_controller
             if backpressure_controller is not None
             else SeatBackpressureController(clock=clock)
+        )
+        self._action_lease_broker = (
+            action_lease_broker
+            if action_lease_broker is not None
+            else MultiSeatActionLeaseBroker(clock=clock)
         )
         self._lock = threading.RLock()
         self._seats: dict[str, SeatLease] = {}
@@ -399,6 +409,7 @@ class SeatPoolScheduler:
         if not math.isfinite(current_now):
             raise ValueError("now must be a finite number")
         with self._lock:
+            self._action_lease_broker.reap_expired(now=current_now)
             now_ms = int(current_now * 1000.0)
             reap_entries: list[dict[str, Any]] = []
             seats_by_id: dict[str, SeatLease] = {}
@@ -473,6 +484,7 @@ class SeatPoolScheduler:
                     self._headroom_broker.release_lease(lease.headroom_lease_id)
                 if self._virtual_desktop_allocator is not None:
                     self._virtual_desktop_allocator.release_by_seat(lease.seat_id)
+                self._action_lease_broker.release_by_seat(lease.seat_id)
                 self._seats.pop(lease.seat_id, None)
                 reclaimed_ids.append(lease.seat_id)
                 reasons[lease.seat_id] = reason
@@ -765,6 +777,35 @@ class SeatPoolScheduler:
                 if lease_ttl_seconds is not None and lease_ttl_seconds > 0.0
                 else self._default_lease_ttl_seconds
             )
+            action_decision = self._action_lease_broker.acquire(
+                seat_id,
+                lease_globs,
+                wait_age_seconds=effective_wait_age,
+                ttl_seconds=effective_ttl,
+            )
+            if not action_decision.ok or not action_decision.admitted:
+                rel = release_leases(
+                    active_leases=self._active_broker_leases,
+                    holder_cid=seat_id,
+                    use_native=self._use_native_broker,
+                )
+                if rel.get("ok") and isinstance(rel.get("active_leases"), list):
+                    self._active_broker_leases = list(rel["active_leases"])
+                if self._virtual_desktop_allocator is not None:
+                    self._virtual_desktop_allocator.release_by_seat(seat_id)
+                if decision.lease_id is not None:
+                    self._headroom_broker.release_lease(decision.lease_id)
+                return SeatAcquireResult(
+                    ok=False,
+                    admitted=False,
+                    action=action_decision.action,
+                    reason=action_decision.reason,
+                    retry_after_seconds=_clamp_retry_after(
+                        action_decision.retry_after_seconds
+                    ),
+                    headroom_decision=decision,
+                    lease_backend=backend,
+                )
             expires_at = acquired_at + effective_ttl if effective_ttl is not None else None
             lease = SeatLease(
                 seat_id=seat_id,
@@ -849,6 +890,7 @@ class SeatPoolScheduler:
                     self._headroom_broker.release_lease(lease.headroom_lease_id)
                 if self._virtual_desktop_allocator is not None:
                     self._virtual_desktop_allocator.release_by_seat(lease.seat_id)
+                self._action_lease_broker.release_by_seat(lease.seat_id)
                 self._seats.pop(lease.seat_id, None)
                 released_ids.append(lease.seat_id)
 
@@ -906,6 +948,10 @@ class SeatPoolScheduler:
             retry_after_ms=retry_after_ms,
             rate_limited=rate_limited,
         )
+
+    def action_lease_snapshot(self) -> BrokerFairnessSnapshot:
+        """Return the current multi-seat action lease broker fairness snapshot."""
+        return self._action_lease_broker.fairness_snapshot()
 
     def backpressure_decision(self) -> BackpressureDecision | None:
         """Return the current backpressure controller decision, if configured."""

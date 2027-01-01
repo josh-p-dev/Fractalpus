@@ -1,6 +1,6 @@
 namespace hwnd_bounds_s0
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 pub struct MonitorRect {
     pub left: i64
     pub top: i64

@@ -1111,26 +1111,16 @@ jobs:
           import re as _re
           from pathlib import Path as _Path
 
-          _ws_text = _Path("fractalpus-native/workspace.blood").read_text(encoding="utf-8")
-          _m_block = _re.search(r"members\s*:\s*\[([^\]]+)\]", _ws_text, _re.S)
-          if not _m_block:
-              raise SystemExit("Unable to parse members from fractalpus-native/workspace.blood")
-          _EXCLUDED_SUBCRATES = {
-              ".",
-              "smartscripts/packs",
-              "smartscripts/miner",
-              "smartscripts/verify_proofs",
-              "memory/verify",
-              "mcp/federation",
-          }
+          _cli_pkg_text = _Path("fractalpus-native/cli/package.blood").read_text(encoding="utf-8")
+          _dep_paths = _re.findall(r'\.Path\s*\{\s*path:\s*"\.\./([^"]+)"\s*\}', _cli_pkg_text)
+          if not _dep_paths:
+              raise SystemExit("Unable to parse .Path dependencies from fractalpus-native/cli/package.blood")
           EXPECTED_CRATES = frozenset(
-              m.replace("/", "_").lower()
-              for m in _re.findall(r'"([^"]+)"', _m_block.group(1))
-              if m not in _EXCLUDED_SUBCRATES
+              {p.replace("/", "_").lower() for p in _dep_paths} | {"cli"}
           )
           EXPECTED_COUNT = len(EXPECTED_CRATES)
           if EXPECTED_COUNT < 19:
-              raise SystemExit(f"Expected >= 19 canonical crates in workspace.blood, got {EXPECTED_COUNT}")
+              raise SystemExit(f"Expected >= 19 linked crates in cli/package.blood, got {EXPECTED_COUNT}")
 
           version_json = run_checked([str(out_path), "version", "--json"])
           version_crates = version_json.get("crates")

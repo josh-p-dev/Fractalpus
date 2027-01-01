@@ -254,10 +254,56 @@ def enforce_airgap_telemetry_egress(
     )
 
 
+def enforce_egress_host_policy(
+    host: str,
+    *,
+    policy_path: Any | None = None,
+    trusted_root: Any | None = None,
+    trusted_public_keys: dict[str, bytes] | None = None,
+    evaluator: Any | None = None,
+    pqc_strict: bool = True,
+    allow_legacy_ed25519: bool = False,
+    now_utc: Any | None = None,
+) -> Any:
+    """Enforce an active signed enterprise policy pack before permitting outbound hosts.
+
+    Preserves backward compatibility when no policy pack is configured
+    (``evaluator is None`` and ``policy_path is None``). Fails closed when an
+    active policy pack denies the host, is tampered, expired, or escapes its root.
+    """
+    from fractalpus.security.policy_pack import (
+        PolicyEvaluationReceipt,
+        PolicyPackEvaluator,
+    )
+
+    if evaluator is not None:
+        return evaluator.evaluate_egress_host(host, now_utc=now_utc)
+    if policy_path is None:
+        return PolicyEvaluationReceipt(
+            allowed=True,
+            error_code=None,
+            reason="No enterprise policy pack configured",
+            target=host.strip().lower(),
+            kind="egress_host",
+            policy_key_id=None,
+            cached=False,
+            eval_ms=0.0,
+        )
+    active = PolicyPackEvaluator(
+        policy_path,
+        trusted_root=trusted_root if trusted_root is not None else policy_path.parent,
+        trusted_public_keys=trusted_public_keys or {},
+        pqc_strict=pqc_strict,
+        allow_legacy_ed25519=allow_legacy_ed25519,
+    )
+    return active.evaluate_egress_host(host, now_utc=now_utc)
+
+
 __all__ = [
     "EgressRedactionHit",
     "EgressRedactionResult",
     "enforce_airgap_telemetry_egress",
+    "enforce_egress_host_policy",
     "redact_egress_mapping",
     "redact_egress_text",
     "verify_egress_clean",

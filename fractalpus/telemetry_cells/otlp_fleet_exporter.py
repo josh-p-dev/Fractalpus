@@ -25,12 +25,17 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_text
+from fractalpus.telemetry_cells.bus_starvation_monitor import (
+    StarvationAlertReport,
+    starvation_report_to_otlp_metrics,
+)
 
 __all__ = [
     "OtlpHttpPusher",
     "OtlpMetricPoint",
     "OtlpPushResult",
     "build_otlp_resource_metrics",
+    "bus_starvation_to_otlp_metrics",
     "digest_to_otlp_metrics",
     "export_otlp_ndjson",
     "parse_retry_after",
@@ -382,6 +387,16 @@ def digest_to_otlp_metrics(digest: Any) -> list[OtlpMetricPoint]:
             )
 
     return points
+
+
+def bus_starvation_to_otlp_metrics(
+    report: StarvationAlertReport,
+) -> list[OtlpMetricPoint]:
+    """Convert a ``StarvationAlertReport`` into ``OtlpMetricPoint`` entries."""
+    return [
+        _coerce_metric_point(item)
+        for item in starvation_report_to_otlp_metrics(report)
+    ]
 
 
 class OtlpHttpPusher:

@@ -309,7 +309,15 @@ def test_shadow_verify_rejection_leaves_active_pack_untouched(tmp_path: Path) ->
     assert DRIFT_SCHEMA_OR_SHA_DRIFT in outcome.drift_kinds
 
     after = _snapshot_dir_bytes(pack_dir)
-    assert after == before
+    assert ".drift_cooldown.json" in after
+    assert {k: v for k, v in after.items() if k != ".drift_cooldown.json"} == before
+    cooldown = json.loads(after[".drift_cooldown.json"].decode("utf-8"))
+    assert cooldown["attempt_count"] == 1
+    assert cooldown["circuit_open"] is False
+    assert isinstance(cooldown["content_hash"], str) and cooldown["content_hash"]
+    assert cooldown["cooldown_until_ts"] > cooldown["last_attempt_ts"]
+    assert DRIFT_SCHEMA_OR_SHA_DRIFT in cooldown["drift_kinds"]
+    assert cooldown["last_error"]
 
     receipts = _read_jsonl(store_dir / DRIFT_RECOMPILE_RECEIPTS_FILENAME)
     assert len(receipts) == 1
@@ -411,7 +419,15 @@ def test_post_swap_hook_failure_rolls_back_byte_for_byte(tmp_path: Path) -> None
     assert "simulated post-swap integrity fault" in outcome.error
 
     after = _snapshot_dir_bytes(pack_dir)
-    assert after == before
+    assert ".drift_cooldown.json" in after
+    assert {k: v for k, v in after.items() if k != ".drift_cooldown.json"} == before
+    cooldown = json.loads(after[".drift_cooldown.json"].decode("utf-8"))
+    assert cooldown["attempt_count"] == 1
+    assert cooldown["circuit_open"] is False
+    assert isinstance(cooldown["content_hash"], str) and cooldown["content_hash"]
+    assert cooldown["cooldown_until_ts"] > cooldown["last_attempt_ts"]
+    assert DRIFT_SCHEMA_OR_SHA_DRIFT in cooldown["drift_kinds"]
+    assert cooldown["last_error"]
 
     receipts = _read_jsonl(store_dir / DRIFT_RECOMPILE_RECEIPTS_FILENAME)
     assert len(receipts) == 1

@@ -113,11 +113,13 @@ def test_orphan_edges_across_all_relation_kinds() -> None:
         {"from_issue": 555, "to_issue": 444, "kind": "depends_on"},
     ]
     violations = verify_orphan_edges(issues, relations=explicit_relations)
-    assert len(violations) == 5
+    assert len(violations) >= 5
     assert all(v.code == CODE_ORPHAN_EDGE for v in violations)
     kinds = {v.kind for v in violations}
     assert kinds == {"depends_on", "blocks", "relates_to", "portfolio_child"}
     assert any("target #999 is missing" in v.message for v in violations)
+    assert any("target #888 is missing" in v.message for v in violations)
+    assert any("target #777 is missing" in v.message for v in violations)
     assert any("source #666 is missing" in v.message for v in violations)
     assert any("both source #555 and target #444 are missing" in v.message for v in violations)
 

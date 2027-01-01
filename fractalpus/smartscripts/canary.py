@@ -41,6 +41,11 @@ from fractalpus.smartscripts.healer import (
     propose_deterministic_repair,
     sync_health_record_fields,
 )
+from fractalpus.smartscripts.pack_rollout_controller import (
+    PackRolloutController,
+    PackRolloutRecord,
+    evaluate_pack_canary_rollout,
+)
 from fractalpus.smartscripts.runtime import (
     SmartScriptRuntime,
     SmartScriptStore,
@@ -55,10 +60,12 @@ from fractalpus.smartscripts.runtime_cells.store import (
 __all__ = [
     "CanaryDriftReceipt",
     "CanarySkillReport",
+    "PackRolloutController",
     "ShadowDiffReceipt",
     "SmartScriptCanary",
     "compare_shadow_vs_baseline",
     "emit_drift_receipt",
+    "evaluate_pack_canary_rollout",
     "probe_runtime_drift",
     "quarantine_on_repeated_divergence",
     "run_smartscript_canary",
@@ -1495,6 +1502,22 @@ class SmartScriptCanary:
             repair_reason=repair_reason,
             patch_diff=patch_diff,
             error="; ".join(err_parts),
+        )
+
+    def evaluate_pack_rollout(
+        self,
+        lockfile_path: Path | str,
+        pack_id: str,
+        outcomes: Sequence[bool],
+        *,
+        state_dir: Path | str | None = None,
+    ) -> PackRolloutRecord:
+        """Evaluate a staged Depot pack canary rollout and roll back lockfile on failure spike."""
+        return evaluate_pack_canary_rollout(
+            lockfile_path=lockfile_path,
+            pack_id=pack_id,
+            outcomes=outcomes,
+            state_dir=state_dir,
         )
 
     def run(

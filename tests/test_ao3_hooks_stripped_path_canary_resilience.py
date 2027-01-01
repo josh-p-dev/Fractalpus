@@ -1,0 +1,266 @@
+"""Behavioral regression tests for hooks.stripped_path_canary load resilience (AO-3 #8035)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from fractalpus.doctor_cells import hooks_canary
+
+
+def _make_installed_plugin(tmp_path: Path, hooks_manifest: dict[str, Any]) -> tuple[Path, Path]:
+    plugins_dir = tmp_path / "plugins"
+    installed = plugins_dir / "fractalpus"
+    installed.mkdir(parents=True)
+    hooks_json = installed / "hooks.json"
+    hooks_json.write_text(json.dumps(hooks_manifest, indent=2), encoding="utf-8")
+    return plugins_dir, hooks_json
+
+
+def _valid_manifest() -> dict[str, Any]:
+    return {
+        "fractalpus": {
+            "enabled": True,
+            "PreToolUse": [
+                {
+                    "command": '"/usr/bin/python3" hooks/pre_tool_use_dispatcher.py',
+                    "timeout": 10.0,
+                }
+            ],
+        }
+    }
+
+
+def _ok_result(hooks_json: Path, *, elapsed_s: float = 1.2) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "hooks_json": str(hooks_json),
+        "stripped_path": "/usr/bin:/bin",
+        "checked_count": 1,
+        "failed_count": 0,
+        "transient_timeout_retries": 0,
+        "all_failures_transient_timeout": False,
+        "failure_classification": "ok",
+        "results": [
+            {
+                "entry": "fractalpus",
+                "event": "PreToolUse",
+                "command": '"/usr/bin/python3" hooks/pre_tool_use_dispatcher.py',
+                "ok": True,
+                "attempts": 1,
+                "failure_kind": None,
+                "elapsed_s": elapsed_s,
+            }
+        ],
+    }
+
+
+def _timeout_result(hooks_json: Path) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "hooks_json": str(hooks_json),
+        "stripped_path": "/usr/bin:/bin",
+        "checked_count": 1,
+        "failed_count": 1,
+        "transient_timeout_retries": 2,
+        "all_failures_transient_timeout": True,
+        "failure_classification": "transient_cpu_load_timeout",
+        "results": [
+            {
+                "entry": "fractalpus",
+                "event": "PreToolUse",
+                "command": '"/usr/bin/python3" hooks/pre_tool_use_dispatcher.py',
+                "ok": False,
+                "attempts": 3,
+                "error": "TimeoutExpired",
+                "failure_kind": "transient_cpu_load_timeout",
+            }
+        ],
+    }
+
+
+def _broken_hook_result(hooks_json: Path, *, failure_kind: str, error: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "hooks_json": str(hooks_json),
+        "stripped_path": "/usr/bin:/bin",
+        "checked_count": 1,
+        "failed_count": 1,
+        "transient_timeout_retries": 0,
+        "all_failures_transient_timeout": False,
+        "failure_classification": "genuine_breakage",
+        "results": [
+            {
+                "entry": "fractalpus",
+                "event": "PreToolUse",
+                "command": "python3 hooks/pre_tool_use_dispatcher.py",
+                "ok": False,
+                "attempts": 1,
+                "error": error,
+                "failure_kind": failure_kind,
+            }
+        ],
+    }
+
+
+def test_load_factor_scales_timeout_budget(tmp_path: Path) -> None:
+    plugins_dir, _hooks_json = _make_installed_plugin(tmp_path, _valid_manifest())
+    seen_timeouts: list[float] = []
+
+    def _fake_canary(_root: Path, *, hooks_json_path: Path, timeout: float) -> dict[str, Any]:
+        seen_timeouts.append(timeout)
+        return _ok_result(hooks_json_path, elapsed_s=0.4)
+
+    with (
+        patch.object(hooks_canary, "_measure_host_load_factor", return_value=2.0),
+        patch.object(hooks_canary, "_hook_digest", return_value="sig-1"),
+        patch.object(hooks_canary, "_load_disk_cache", return_value={}),
+        patch.object(hooks_canary, "_save_disk_cache"),
+        patch("fractalpus.hook_isolation_canary.run_stripped_path_hook_canary", side_effect=_fake_canary),
+    ):
+        check = hooks_canary._check_hooks_stripped_path_canary(
+            tmp_path, {"plugins_dir": str(plugins_dir)}
+        )
+
+    assert check["status"] == "ok"
+    assert seen_timeouts == [40.0]
+    ev = check["evidence"]
+    assert ev["load_factor"] == 2.0
+    assert ev["timeout_floor_s"] == 40.0
+    assert ev["failure_kind"] == "ok"
+    assert ev["slowest_hook"] == "PreToolUse:fractalpus"
+    assert len(ev["hook_timings"]) == 1
+    assert ev["hook_timings"][0]["elapsed_s"] == 0.4
+
+
+def test_transient_timeout_retries_once_and_recovers(tmp_path: Path) -> None:
+    plugins_dir, _hooks_json = _make_installed_plugin(tmp_path, _valid_manifest())
+    calls: list[float] = []
+
+    def _fake_canary(_root: Path, *, hooks_json_path: Path, timeout: float) -> dict[str, Any]:
+        calls.append(timeout)
+        if len(calls) == 1:
+            return _timeout_result(hooks_json_path)
+        return _ok_result(hooks_json_path, elapsed_s=3.1)
+
+    with (
+        patch.object(hooks_canary, "_measure_host_load_factor", return_value=1.0),
+        patch.object(hooks_canary, "_hook_digest", return_value="sig-retry"),
+        patch.object(hooks_canary, "_load_disk_cache", return_value={}),
+        patch.object(hooks_canary, "_save_disk_cache"),
+        patch("fractalpus.hook_isolation_canary.run_stripped_path_hook_canary", side_effect=_fake_canary),
+    ):
+        check = hooks_canary._check_hooks_stripped_path_canary(
+            tmp_path, {"plugins_dir": str(plugins_dir)}
+        )
+
+    assert check["status"] == "ok"
+    assert len(calls) == 2
+    assert calls[0] == 20.0
+    assert calls[1] == 30.0
+    ev = check["evidence"]
+    assert ev["retried_on_load_timeout"] is True
+    assert ev["failure_kind"] == "ok"
+    assert ev["slowest_hook"] == "PreToolUse:fractalpus"
+
+
+def test_persistent_timeout_fails_closed_and_invalidates_cache(tmp_path: Path) -> None:
+    plugins_dir, hooks_json = _make_installed_plugin(tmp_path, _valid_manifest())
+    cache_key = os.path.normcase(os.path.abspath(str(hooks_json)))
+    cache_store: dict[str, Any] = {cache_key: {"sig": "sig-stale", "passed_count": 1, "checked_count": 1}}
+    saved: list[dict[str, Any]] = []
+
+    def _fake_canary(_root: Path, *, hooks_json_path: Path, timeout: float) -> dict[str, Any]:
+        return _timeout_result(hooks_json_path)
+
+    def _fake_save(_name: str, data: dict[str, Any]) -> None:
+        saved.append(dict(data))
+
+    with (
+        patch.object(hooks_canary, "_measure_host_load_factor", return_value=1.0),
+        patch.object(hooks_canary, "_hook_digest", return_value="sig-stale"),
+        patch.object(hooks_canary, "_load_disk_cache", return_value=cache_store),
+        patch.object(hooks_canary, "_save_disk_cache", side_effect=_fake_save),
+        patch("fractalpus.hook_isolation_canary.run_stripped_path_hook_canary", side_effect=_fake_canary),
+    ):
+        check = hooks_canary._check_hooks_stripped_path_canary(
+            tmp_path, {"plugins_dir": str(plugins_dir)}
+        )
+
+    assert check["status"] == "error"
+    assert check["evidence"]["failure_kind"] == "transient_cpu_load_timeout"
+    assert check["evidence"]["retried_on_load_timeout"] is True
+    assert saved and cache_key not in saved[-1]
+
+
+@pytest.mark.parametrize(
+    ("failure_kind", "error"),
+    [
+        ("nonzero_exit", "exit_status_2"),
+        ("bare_python_executable", "bare_python_executable: hook command must use absolute path"),
+        ("os_error", "FileNotFoundError"),
+    ],
+)
+def test_genuine_breakage_fails_closed_without_retry(
+    tmp_path: Path, failure_kind: str, error: str
+) -> None:
+    plugins_dir, _hooks_json = _make_installed_plugin(tmp_path, _valid_manifest())
+    calls: list[float] = []
+
+    def _fake_canary(_root: Path, *, hooks_json_path: Path, timeout: float) -> dict[str, Any]:
+        calls.append(timeout)
+        return _broken_hook_result(hooks_json_path, failure_kind=failure_kind, error=error)
+
+    with (
+        patch.object(hooks_canary, "_measure_host_load_factor", return_value=1.0),
+        patch.object(hooks_canary, "_hook_digest", return_value="sig-broken"),
+        patch.object(hooks_canary, "_load_disk_cache", return_value={}),
+        patch.object(hooks_canary, "_save_disk_cache"),
+        patch("fractalpus.hook_isolation_canary.run_stripped_path_hook_canary", side_effect=_fake_canary),
+    ):
+        check = hooks_canary._check_hooks_stripped_path_canary(
+            tmp_path, {"plugins_dir": str(plugins_dir)}
+        )
+
+    assert check["status"] == "error"
+    assert len(calls) == 1
+    assert check["evidence"]["failure_kind"] == "genuine_breakage"
+    assert check["evidence"]["retried_on_load_timeout"] is False
+
+
+def test_cache_hit_skips_canary_on_unchanged_hooks(tmp_path: Path) -> None:
+    plugins_dir, hooks_json = _make_installed_plugin(tmp_path, _valid_manifest())
+    cache_key = os.path.normcase(os.path.abspath(str(hooks_json)))
+    cache_store = {
+        cache_key: {
+            "sig": "sig-warm",
+            "timeout": 20.0,
+            "time": 9_999_999_999.0,
+            "passed_count": 1,
+            "checked_count": 1,
+            "stripped_path": "/usr/bin:/bin",
+        }
+    }
+
+    with (
+        patch.object(hooks_canary, "_measure_host_load_factor", return_value=1.0),
+        patch.object(hooks_canary, "_hook_digest", return_value="sig-warm"),
+        patch.object(hooks_canary, "_load_disk_cache", return_value=cache_store),
+        patch("fractalpus.doctor_cells.hooks_canary.time.time", return_value=9_999_999_999.0),
+        patch(
+            "fractalpus.hook_isolation_canary.run_stripped_path_hook_canary",
+            side_effect=AssertionError("should not run on warm cache hit"),
+        ),
+    ):
+        check = hooks_canary._check_hooks_stripped_path_canary(
+            tmp_path, {"plugins_dir": str(plugins_dir), "fast_default_run": True}
+        )
+
+    assert check["status"] == "ok"
+    assert check["evidence"]["cached"] is True
+    assert check["evidence"]["failure_kind"] == "ok"

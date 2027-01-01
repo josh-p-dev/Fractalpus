@@ -23,6 +23,109 @@ _HOOK_HELPER_MARKER_RE = re.compile(
 _STRIPPED_PATH_CANARY_TIMEOUT_FLOOR = 20.0
 
 
+def _measure_host_load_factor() -> float:
+    """Return a load-aware timeout multiplier ``>= 1.0`` derived from real host signals.
+
+    Uses ``os.getloadavg() / os.cpu_count()`` where available and falls back to
+    ``1.0`` when the OS does not expose load averages. Never imposes an invented
+    static concurrency cap.
+    """
+    try:
+        load1, _load5, _load15 = os.getloadavg()
+        cpus = os.cpu_count() or 1
+        ratio = float(load1) / float(max(1, cpus))
+        if ratio > 1.0:
+            return round(ratio, 2)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 1.0
+
+
+def _is_transient_timeout_result(result: dict[str, Any]) -> bool:
+    """Return True only when every failure in ``result`` is a transient timeout."""
+    if result.get("ok"):
+        return False
+    if result.get("all_failures_transient_timeout") is True:
+        return True
+    if result.get("failure_classification") == "transient_cpu_load_timeout":
+        return True
+    raw_results = result.get("results") or []
+    failed = [r for r in raw_results if isinstance(r, dict) and not r.get("ok")]
+    if not failed:
+        return False
+    return all(
+        r.get("failure_kind") == "transient_cpu_load_timeout"
+        or "timeout" in str(r.get("error") or "").lower()
+        for r in failed
+    )
+
+
+def _summarize_hook_canary_diagnostics(
+    result: dict[str, Any],
+    *,
+    elapsed_s: float,
+    timeout_floor_s: float,
+    load_factor: float,
+    retried_on_load_timeout: bool = False,
+) -> dict[str, Any]:
+    """Extract per-hook timing and failure-kind diagnostics for ``evidence``."""
+    raw_results = result.get("results") or []
+    hook_timings: list[dict[str, Any]] = []
+    slowest_hook: str | None = None
+    slowest_elapsed = -1.0
+    for row in raw_results:
+        if not isinstance(row, dict):
+            continue
+        entry = str(row.get("entry") or "")
+        event = str(row.get("event") or "")
+        label = f"{event}:{entry}" if event and entry else (event or entry or "unknown")
+        row_elapsed = row.get("elapsed_s", row.get("duration_s"))
+        row_elapsed_val = (
+            round(float(row_elapsed), 3)
+            if isinstance(row_elapsed, (int, float)) and not isinstance(row_elapsed, bool)
+            else None
+        )
+        hook_timings.append(
+            {
+                "entry": entry,
+                "event": event,
+                "ok": bool(row.get("ok")),
+                "attempts": int(row.get("attempts") or 1),
+                "failure_kind": row.get("failure_kind"),
+                "elapsed_s": row_elapsed_val,
+            }
+        )
+        if row_elapsed_val is not None and row_elapsed_val > slowest_elapsed:
+            slowest_elapsed = row_elapsed_val
+            slowest_hook = label
+    if slowest_hook is None and hook_timings:
+        # Fall back to the hook with the most attempts (or first failed hook).
+        candidate = max(
+            hook_timings,
+            key=lambda h: (not h["ok"], h["attempts"]),
+        )
+        slowest_hook = (
+            f"{candidate['event']}:{candidate['entry']}"
+            if candidate["event"] and candidate["entry"]
+            else (candidate["event"] or candidate["entry"] or "unknown")
+        )
+    if result.get("ok"):
+        failure_kind = "ok"
+    elif _is_transient_timeout_result(result):
+        failure_kind = "transient_cpu_load_timeout"
+    else:
+        failure_kind = "genuine_breakage"
+    return {
+        "elapsed_s": round(float(elapsed_s), 3),
+        "timeout_floor_s": round(float(timeout_floor_s), 3),
+        "load_factor": round(float(load_factor), 2),
+        "retried_on_load_timeout": retried_on_load_timeout,
+        "hook_timings": hook_timings,
+        "slowest_hook": slowest_hook,
+        "failure_kind": failure_kind,
+    }
+
+
 def _is_non_hook_helper_script(path: Path) -> bool:
     """Return True for background IPC daemons or helper modules in ``hooks/``.
 
@@ -462,10 +565,12 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
     from fractalpus.hook_isolation_canary import run_stripped_path_hook_canary
 
     raw_floor = ctx.get("hook_canary_timeout")
-    timeout_floor = max(
+    base_timeout_floor = max(
         _STRIPPED_PATH_CANARY_TIMEOUT_FLOOR,
         float(raw_floor) if isinstance(raw_floor, (int, float)) and not isinstance(raw_floor, bool) else 0.0,
     )
+    load_factor = _measure_host_load_factor()
+    timeout_floor = round(base_timeout_floor * load_factor, 3)
     manifest_data, manifest_err = _read_json(hooks_file)
     canary_cache_key = os.path.normcase(os.path.abspath(str(hooks_file)))
     canary_sig = None
@@ -475,7 +580,8 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
     receipt = cache.get(canary_cache_key)
     if (
         ctx.get("fast_default_run") and canary_sig and isinstance(receipt, dict)
-        and receipt.get("sig") == canary_sig and receipt.get("timeout") == timeout_floor
+        and receipt.get("sig") == canary_sig
+        and receipt.get("timeout") in (base_timeout_floor, timeout_floor)
         and isinstance(receipt.get("time"), (int, float))
         and 0 <= time.time() - receipt["time"] < 900
         and isinstance(receipt.get("checked_count"), int)
@@ -498,34 +604,50 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
                 "stripped_path": receipt.get("stripped_path"),
                 "cached": True,
                 "checked_at": receipt["time"],
+                "timeout_floor_s": base_timeout_floor,
+                "load_factor": load_factor,
+                "failure_kind": "ok",
             },
         )
-    if manifest_err is None and isinstance(manifest_data, dict):
-        bumped, changed = _apply_timeout_floor(manifest_data, timeout_floor)
-        if changed:
-            with tempfile.TemporaryDirectory(
-                prefix="fractalpus-canary-manifest-", ignore_cleanup_errors=True
-            ) as tmp_dir:
-                tmp_manifest = Path(tmp_dir) / "hooks.json"
-                tmp_manifest.write_text(json.dumps(bumped, indent=2) + "\n", encoding="utf-8")
-                result = run_stripped_path_hook_canary(
-                    installed_plugin,
-                    hooks_json_path=tmp_manifest,
-                    timeout=timeout_floor,
-                )
-            result["hooks_json"] = str(hooks_file)
-        else:
-            result = run_stripped_path_hook_canary(
-                installed_plugin,
-                hooks_json_path=hooks_file,
-                timeout=timeout_floor,
-            )
-    else:
-        result = run_stripped_path_hook_canary(
+
+    def _invoke_canary(target_timeout: float) -> dict[str, Any]:
+        if manifest_err is None and isinstance(manifest_data, dict):
+            bumped, changed = _apply_timeout_floor(manifest_data, target_timeout)
+            if changed:
+                with tempfile.TemporaryDirectory(
+                    prefix="fractalpus-canary-manifest-", ignore_cleanup_errors=True
+                ) as tmp_dir:
+                    tmp_manifest = Path(tmp_dir) / "hooks.json"
+                    tmp_manifest.write_text(json.dumps(bumped, indent=2) + "\n", encoding="utf-8")
+                    res = run_stripped_path_hook_canary(
+                        installed_plugin,
+                        hooks_json_path=tmp_manifest,
+                        timeout=target_timeout,
+                    )
+                res["hooks_json"] = str(hooks_file)
+                return res
+        return run_stripped_path_hook_canary(
             installed_plugin,
             hooks_json_path=hooks_file,
-            timeout=timeout_floor,
+            timeout=target_timeout,
         )
+
+    t0 = time.monotonic()
+    retried_on_load_timeout = False
+    result = _invoke_canary(timeout_floor)
+    if not result.get("ok") and _is_transient_timeout_result(result):
+        retried_on_load_timeout = True
+        retry_timeout = round(timeout_floor * max(1.5, load_factor), 3)
+        result = _invoke_canary(retry_timeout)
+        timeout_floor = retry_timeout
+    elapsed_s = time.monotonic() - t0
+    diagnostics = _summarize_hook_canary_diagnostics(
+        result,
+        elapsed_s=elapsed_s,
+        timeout_floor_s=timeout_floor,
+        load_factor=load_factor,
+        retried_on_load_timeout=retried_on_load_timeout,
+    )
     raw_results = result.get("results") or []
     checked_count = int(result.get("checked_count") or 0)
     failed_count = int(result.get("failed_count") or 0)
@@ -551,11 +673,16 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
             status="error",
             symptom=(
                 f"Installed hooks.json failed under stripped OS/GUI PATH "
-                f"({passed_count}/{checked_count} passed, {failed_count} failed): {first_err}"
+                f"({passed_count}/{checked_count} passed, {failed_count} failed, "
+                f"kind={diagnostics['failure_kind']}, elapsed={diagnostics['elapsed_s']}s): {first_err}"
             ),
             root_cause=(
-                "Installed hooks.json command relies on bare python/python3 not present in stripped "
-                "GUI PATH or exits non-zero under cmd /c or sh -c."
+                "Installed hooks.json timed out under transient host CPU load after retry."
+                if diagnostics["failure_kind"] == "transient_cpu_load_timeout"
+                else (
+                    "Installed hooks.json command relies on bare python/python3 not present in stripped "
+                    "GUI PATH or exits non-zero under cmd /c or sh -c."
+                )
             ),
             evidence={
                 "hooks_json": result.get("hooks_json"),
@@ -564,16 +691,21 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
                 "checked_count": checked_count,
                 "failed_count": failed_count,
                 "failed_events": [r.get("event") for r in failed],
+                **diagnostics,
             },
             remediation=(
-                "Re-run fractalpus upgrade --local-main so installed hooks.json is stamped with "
-                "the quoted absolute sys.executable path."
+                "Re-run fractalpus doctor when host load settles or pass a higher hook_canary_timeout."
+                if diagnostics["failure_kind"] == "transient_cpu_load_timeout"
+                else (
+                    "Re-run fractalpus upgrade --local-main so installed hooks.json is stamped with "
+                    "the quoted absolute sys.executable path."
+                )
             ),
         )
     if canary_sig:
         cache[canary_cache_key] = {
             "sig": canary_sig,
-            "timeout": timeout_floor,
+            "timeout": base_timeout_floor,
             "time": time.time(),
             "passed_count": passed_count,
             "checked_count": checked_count,
@@ -593,6 +725,7 @@ def _check_hooks_stripped_path_canary(repo_root: Path, ctx: dict[str, Any]) -> d
             "checked_count": checked_count,
             "failed_count": failed_count,
             "stripped_path": result.get("stripped_path"),
+            **diagnostics,
         },
     )
 

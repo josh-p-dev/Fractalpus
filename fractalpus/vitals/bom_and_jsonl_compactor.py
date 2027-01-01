@@ -157,6 +157,26 @@ def _truncate_str_to_bytes(value: str, target_len: int) -> str:
     return f"{cut}..."
 
 
+def _truncate_str_to_serialized_bytes(value: str, max_bytes: int) -> str:
+    """Truncate ``value`` so its JSON-serialized UTF-8 representation fits in ``max_bytes``."""
+    if max_bytes <= 2:
+        return ""
+    if _serialized_len(value) <= max_bytes:
+        return value
+    suffix = "..."
+    lo, hi = 0, len(value)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = f"{value[:mid]}{suffix}" if max_bytes >= 5 else value[:mid]
+        if _serialized_len(candidate) <= max_bytes:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
 def _compact_json_object(obj: dict[str, Any], max_row_bytes: int) -> dict[str, Any]:
     if _serialized_len(obj) <= max_row_bytes:
         return obj
@@ -166,16 +186,17 @@ def _compact_json_object(obj: dict[str, Any], max_row_bytes: int) -> dict[str, A
 
     def _shrink_values(node: Any, str_cap: int, list_cap: int) -> Any:
         if isinstance(node, str):
-            return _truncate_str_to_bytes(node, str_cap)
+            return _truncate_str_to_serialized_bytes(node, str_cap)
         if isinstance(node, list):
             return [_shrink_values(item, str_cap, list_cap) for item in node[:list_cap]]
         if isinstance(node, dict):
             return {k: _shrink_values(v, str_cap, list_cap) for k, v in node.items()}
         return node
 
-    # Pass 1: iteratively trim longest non-core string fields first.
+    # Pass 1: iteratively trim longest non-core string fields by serialized byte length.
     for _ in range(32):
-        if _serialized_len(work) <= max_row_bytes:
+        total_len = _serialized_len(work)
+        if total_len <= max_row_bytes:
             return work
         longest_key: str | None = None
         longest_len = 0
@@ -183,15 +204,15 @@ def _compact_json_object(obj: dict[str, Any], max_row_bytes: int) -> dict[str, A
             if k in CORE_ID_KEYS or k == "_compacted":
                 continue
             if isinstance(v, str):
-                vlen = len(v.encode("utf-8"))
-                if vlen > longest_len and vlen > 16:
+                vlen = _serialized_len(v)
+                if vlen > longest_len and vlen > 18:
                     longest_key = k
                     longest_len = vlen
         if longest_key is None:
             break
-        cur_excess = _serialized_len(work) - max_row_bytes
-        new_cap = max(16, longest_len - max(cur_excess, longest_len // 2))
-        work[longest_key] = _truncate_str_to_bytes(work[longest_key], new_cap)
+        cur_excess = total_len - max_row_bytes
+        new_cap = max(18, longest_len - max(cur_excess, longest_len // 2))
+        work[longest_key] = _truncate_str_to_serialized_bytes(work[longest_key], new_cap)
 
     # Pass 2: recursively shrink non-core lists/dicts/strings.
     for str_cap, list_cap in ((256, 16), (128, 8), (64, 4), (32, 2), (16, 1)):
@@ -212,11 +233,12 @@ def _compact_json_object(obj: dict[str, Any], max_row_bytes: int) -> dict[str, A
 
     # Pass 4: if core keys alone still exceed budget, trim longest core string.
     while _serialized_len(work) > max_row_bytes:
-        str_keys = [k for k, v in work.items() if isinstance(v, str) and len(v) > 4]
+        str_keys = [k for k, v in work.items() if isinstance(v, str) and _serialized_len(v) > 6]
         if not str_keys:
             break
-        victim = max(str_keys, key=lambda k: len(work[k].encode("utf-8")))
-        work[victim] = _truncate_str_to_bytes(work[victim], max(4, len(work[victim].encode("utf-8")) // 2))
+        victim = max(str_keys, key=lambda k: _serialized_len(work[k]))
+        cur_len = _serialized_len(work[victim])
+        work[victim] = _truncate_str_to_serialized_bytes(work[victim], max(6, cur_len // 2))
 
     return work
 
@@ -269,10 +291,11 @@ def compact_jsonl_rows(
             continue
 
         compact_line = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False)
-        b_before = len(compact_line.encode("utf-8"))
-        max_before = max(max_before, b_before)
+        raw_bytes = len(stripped.encode("utf-8"))
+        b_compact = len(compact_line.encode("utf-8"))
+        max_before = max(max_before, raw_bytes)
 
-        if isinstance(parsed, dict) and b_before > max_row_bytes:
+        if isinstance(parsed, dict) and b_compact > max_row_bytes:
             compacted = _compact_json_object(parsed, max_row_bytes)
             new_line = json.dumps(compacted, separators=(",", ":"), ensure_ascii=False)
             b_after = len(new_line.encode("utf-8"))
@@ -280,9 +303,14 @@ def compact_jsonl_rows(
             max_after = max(max_after, b_after)
             rows_compacted += 1
             changed = True
+        elif raw_bytes > max_row_bytes:
+            out_lines.append(compact_line)
+            max_after = max(max_after, b_compact)
+            rows_compacted += 1
+            changed = True
         else:
             out_lines.append(stripped)
-            max_after = max(max_after, b_before)
+            max_after = max(max_after, raw_bytes)
 
     if changed and not dry_run:
         payload = ("\n".join(out_lines) + ("\n" if out_lines else "")).encode("utf-8")

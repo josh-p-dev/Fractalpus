@@ -1300,6 +1300,67 @@ def _enforce_max_total_files(
     }
 
 
+def _count_store_files(store_path: Path) -> int:
+    count = 0
+    for root, dirs, files in os.walk(store_path):
+        root_path = Path(root)
+        dirs[:] = [d for d in dirs if not (root_path / d).is_symlink()]
+        for fname in files:
+            if not (root_path / fname).is_symlink():
+                count += 1
+    return count
+
+
+def _prune_dot_dir_stale_files(
+    store_path: Path,
+    *,
+    max_canary_receipts: int = 3,
+    max_migration_backups: int = 0,
+    dry_run: bool = False,
+) -> dict[str, int]:
+    """Prune stale backup and excess canary receipt files inside store dot-dirs."""
+    migration_backups_pruned = 0
+    canary_receipts_pruned = 0
+
+    for dirname, keep_n, counter_key in (
+        (".migration_backups", max(0, int(max_migration_backups)), "migration"),
+        (".canary_receipts", max(0, int(max_canary_receipts)), "canary"),
+    ):
+        dot_dir = store_path / dirname
+        if not dot_dir.is_dir() or dot_dir.is_symlink():
+            continue
+        files: list[tuple[int, str, Path]] = []
+        for root, dirs, filenames in os.walk(dot_dir):
+            root_path = Path(root)
+            dirs[:] = [d for d in dirs if not (root_path / d).is_symlink()]
+            for fname in filenames:
+                fpath = root_path / fname
+                if fpath.is_symlink():
+                    continue
+                try:
+                    mtime_ns = fpath.stat().st_mtime_ns
+                except OSError:
+                    mtime_ns = 0
+                files.append((mtime_ns, fpath.as_posix(), fpath))
+        # Newest first; prune everything past keep_n.
+        files.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _mtime_ns, _posix, fpath in files[keep_n:]:
+            if not dry_run:
+                try:
+                    fpath.unlink()
+                except OSError:
+                    continue
+            if counter_key == "migration":
+                migration_backups_pruned += 1
+            else:
+                canary_receipts_pruned += 1
+
+    return {
+        "migration_backups_pruned": migration_backups_pruned,
+        "canary_receipts_pruned": canary_receipts_pruned,
+    }
+
+
 def run_store_gc(
     store_dir: str | Path = ".ops/smartscripts",
     *,
@@ -1312,6 +1373,8 @@ def run_store_gc(
     retain_notices: int = 200,
     retain_acked_ids: int = 500,
     max_total_files: int | None = 199,
+    max_canary_receipts: int = 3,
+    max_migration_backups: int = 0,
 ) -> dict[str, Any]:
     """Garbage-collect noise/stale SmartScript dirs and repair missing manifest seals."""
     t0 = time.perf_counter()
@@ -1376,6 +1439,7 @@ def run_store_gc(
     index_data, index_err = _read_json_dict_checked(index_path)
     referenced_skill_ids = _extract_referenced_skill_ids(index_data)
     allow_eviction = index_err is None
+    total_files_before = _count_store_files(store_path)
     if index_err is not None:
         errors.append(
             {
@@ -1511,12 +1575,60 @@ def run_store_gc(
         if _reconcile_active_health(entry, active_data, manifest_data, dry_run=dry_run):
             health_reconciled.append(entry.name)
 
+    dot_dir_prune: dict[str, int] = {
+        "migration_backups_pruned": 0,
+        "canary_receipts_pruned": 0,
+    }
+    if allow_eviction:
+        dot_dir_prune = _prune_dot_dir_stale_files(
+            store_path,
+            max_canary_receipts=max_canary_receipts,
+            max_migration_backups=max_migration_backups,
+            dry_run=dry_run,
+        )
+
     notices_compacted = _compact_pending_notices(
         store_path,
         retain_notices=retain_notices,
         retain_acked_ids=retain_acked_ids,
         dry_run=dry_run,
     )
+
+    if allow_eviction and max_total_files is not None and max_total_files >= 0:
+        est_remaining = (
+            total_files_before
+            - len(pruned_files)
+            - dot_dir_prune["migration_backups_pruned"]
+            - dot_dir_prune["canary_receipts_pruned"]
+        )
+        for tighter in (2, 1):
+            if est_remaining <= max_total_files:
+                break
+            if tighter >= retain_versions:
+                continue
+            for entry in entries:
+                if est_remaining <= max_total_files:
+                    break
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                if entry.name in _SKIP_DIR_NAMES or entry.name.startswith("."):
+                    continue
+                active_data, active_err = _read_json_dict_checked(entry / "active.json")
+                if active_err is not None:
+                    continue
+                gc_report = prune_old_script_versions(
+                    entry, keep_latest=tighter, dry_run=dry_run
+                )
+                newly_pruned = [p for p in gc_report["pruned_files"] if p not in pruned_files]
+                if newly_pruned:
+                    pruned_files.extend(newly_pruned)
+                    bytes_reclaimed += gc_report["bytes_reclaimed"]
+                    est_remaining -= len(newly_pruned)
+                    if gc_report["kept_versions"]:
+                        kept_versions[entry.name] = list(gc_report["kept_versions"])
+                    pruned = list(gc_report["removed_versions"])
+                    if pruned:
+                        versions_pruned.append({"skill_id": entry.name, "removed_versions": pruned})
 
     cap_report: dict[str, Any] = {
         "files_before_cap": 0,
@@ -1533,6 +1645,19 @@ def run_store_gc(
             dry_run=dry_run,
         )
 
+    total_files_after = (
+        max(
+            0,
+            total_files_before
+            - len(pruned_files)
+            - dot_dir_prune["migration_backups_pruned"]
+            - dot_dir_prune["canary_receipts_pruned"]
+            - cap_report["cap_removed_count"],
+        )
+        if dry_run
+        else _count_store_files(store_path)
+    )
+
     index_stale = isinstance(index_data, Mapping) and index_data.get("stale") is True
     changed = bool(
         noise_removed
@@ -1540,6 +1665,8 @@ def run_store_gc(
         or hashes_repaired
         or versions_pruned
         or health_reconciled
+        or dot_dir_prune["migration_backups_pruned"]
+        or dot_dir_prune["canary_receipts_pruned"]
         or cap_report["cap_removed_count"]
         or index_stale
     )
@@ -1575,6 +1702,10 @@ def run_store_gc(
         "files_after_cap": cap_report["files_after_cap"],
         "cap_removed_count": cap_report["cap_removed_count"],
         "max_total_files": cap_report["max_total_files"],
+        "migration_backups_pruned": dot_dir_prune["migration_backups_pruned"],
+        "canary_receipts_pruned": dot_dir_prune["canary_receipts_pruned"],
+        "total_files_before": total_files_before,
+        "total_files_after": total_files_after,
         "tampered": tampered,
         "skipped_non_skill": skipped_non_skill,
         "index_rebuilt": index_rebuilt,

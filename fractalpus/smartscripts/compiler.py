@@ -1116,12 +1116,34 @@ def refresh_capability_index(
         "schema_version": "1.0",
         "fractalpus_version": str(fractalpus_version),
         "updated_utc": _utc_now_iso(),
+        "stale": False,
         "skills": entries,
         "scripts": entries,
     }
     index_path = root / "capability_index.json"
     _atomic_write_text(index_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
     return index_path
+
+
+def _spec_fingerprint(manifest: SmartScriptManifest) -> str:
+    """Return a stable SHA-256 fingerprint of a manifest's executable spec."""
+    payload = {
+        "skill_id": str(manifest.skill_id),
+        "workflow_name": str(manifest.workflow_name),
+        "input_schema": [s.to_dict() for s in manifest.input_schema],
+        "input_patterns": dict(sorted(manifest.input_patterns.items())),
+        "preconditions": [c.to_dict() for c in manifest.preconditions],
+        "steps": [s.to_dict() for s in manifest.steps],
+        "postconditions": [c.to_dict() for c in manifest.postconditions],
+    }
+    return _sha256_hex(_canonical_json(payload))
+
+
+def _is_noop_drift_heal(heal_reason: str, old_steps: list[SmartScriptStep], new_steps: list[SmartScriptStep]) -> bool:
+    """Return True if a heal/recompile would produce identical steps."""
+    old_canon = _canonical_json([s.to_dict() for s in old_steps])
+    new_canon = _canonical_json([s.to_dict() for s in new_steps])
+    return old_canon == new_canon
 
 
 def _write_version_artifacts(
@@ -1140,6 +1162,7 @@ def _write_version_artifacts(
         if stem.isdigit():
             used_versions.add(int(stem))
     active_file = skill_dir / "active.json"
+    active_data: dict[str, Any] | None = None
     if active_file.exists():
         try:
             active_data = json.loads(active_file.read_text(encoding="utf-8"))
@@ -1148,6 +1171,28 @@ def _write_version_artifacts(
                     used_versions.add(v)
         except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
             logger.warning("Failed to read active.json at %s: %s", active_file, exc)
+    # Idempotent dedup: if the active manifest already has an identical executable spec,
+    # reuse the existing version instead of minting redundant v(N+1) copies.
+    if isinstance(active_data, dict):
+        active_ver = active_data.get("active_version")
+        if type(active_ver) is int:
+            existing_manifest_path = skill_dir / f"v{active_ver}.manifest.json"
+            existing_script_path = skill_dir / f"v{active_ver}_script.py"
+            if existing_manifest_path.is_file() and existing_script_path.is_file():
+                try:
+                    existing_manifest = SmartScriptManifest.load(existing_manifest_path)
+                    if _spec_fingerprint(existing_manifest) == _spec_fingerprint(manifest):
+                        manifest.version = existing_manifest.version
+                        manifest.script_filename = existing_manifest.script_filename
+                        manifest.script_sha256 = existing_manifest.script_sha256
+                        manifest.manifest_sha256 = existing_manifest.manifest_sha256
+                        return existing_script_path, existing_manifest_path
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    logger.warning(
+                        "Failed to compare active manifest %s for dedup: %s",
+                        existing_manifest_path,
+                        exc,
+                    )
     if manifest.version in used_versions:
         manifest.version = max(used_versions) + 1
     script_filename = f"v{manifest.version}_script.py"
@@ -1188,6 +1233,15 @@ def mint_patched_version(
         ok, reason = validate_step_safety(step)
         if not ok:
             raise CompilationGateError(f"Patched step failed safety check: {reason}")
+
+    # Idempotent guard: avoid minting a new version when patched steps are unchanged
+    # (e.g., spurious missing_target_symbol drift recompiles with no actual step edit).
+    if _is_noop_drift_heal(heal_reason, manifest.steps, patched_steps):
+        skill_dir = Path(out_dir) / manifest.skill_id
+        existing_script = skill_dir / (manifest.script_filename or f"v{int(manifest.version)}_script.py")
+        existing_manifest = skill_dir / f"v{int(manifest.version)}.manifest.json"
+        if existing_manifest.is_file() and existing_script.is_file():
+            return manifest, existing_script, existing_manifest
 
     next_version = int(manifest.version) + 1
     new_manifest = SmartScriptManifest(

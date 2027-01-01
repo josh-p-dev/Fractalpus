@@ -858,6 +858,152 @@ def _is_ephemeral_unverified(
     return bool(verified_runs == 0 and provenance in _EPHEMERAL_PROVENANCES)
 
 
+def _prune_superseded_versions(
+    skill_dir: Path,
+    active_data: Mapping[str, Any] | None,
+    *,
+    retain_versions: int = 3,
+    dry_run: bool = False,
+) -> list[int]:
+    """Prune obsolete superseded ``v<N>`` manifest/script pairs in ``skill_dir``.
+
+    Always preserves the active version, its ``parent_version`` (if known), and
+    the most recent ``retain_versions`` versions.
+    """
+    version_files: dict[int, list[Path]] = {}
+    try:
+        children = list(skill_dir.iterdir())
+    except OSError:
+        return []
+    for child in children:
+        if child.is_symlink() or not child.is_file():
+            continue
+        match = _VERSION_MANIFEST_RE.match(child.name)
+        if match:
+            ver = int(match.group(1))
+            version_files.setdefault(ver, []).append(child)
+            script_candidate = skill_dir / f"v{ver}_script.py"
+            if script_candidate.is_file() and not script_candidate.is_symlink():
+                version_files[ver].append(script_candidate)
+
+    if len(version_files) <= max(1, retain_versions):
+        return []
+
+    all_versions = sorted(version_files)
+    keep: set[int] = set(all_versions[-max(1, retain_versions) :])
+    raw_active_ver = (active_data or {}).get("active_version")
+    if type(raw_active_ver) is int and raw_active_ver in version_files:
+        keep.add(raw_active_ver)
+        active_manifest = _safe_read_json_dict(skill_dir / f"v{raw_active_ver}.manifest.json")
+        if isinstance(active_manifest, Mapping):
+            parent_ver = active_manifest.get("parent_version")
+            if type(parent_ver) is int and parent_ver in version_files:
+                keep.add(parent_ver)
+
+    removed_versions: list[int] = []
+    for ver in all_versions:
+        if ver in keep:
+            continue
+        if not dry_run:
+            for path in version_files[ver]:
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+        removed_versions.append(ver)
+
+    if removed_versions and not dry_run and isinstance(active_data, Mapping):
+        active_path = skill_dir / "active.json"
+        if active_path.is_file():
+            updated = dict(active_data)
+            existing_versions = updated.get("versions")
+            if isinstance(existing_versions, list):
+                removed_set = set(removed_versions)
+                updated["versions"] = sorted(
+                    {int(v) for v in existing_versions if type(v) is int and int(v) not in removed_set}
+                )
+            _atomic_write_text(
+                active_path, json.dumps(updated, indent=2, sort_keys=True) + "\n"
+            )
+    return removed_versions
+
+
+def _reconcile_active_health(
+    skill_dir: Path,
+    active_data: Mapping[str, Any] | None,
+    manifest_data: Mapping[str, Any] | None,
+    *,
+    dry_run: bool = False,
+) -> bool:
+    """Reconcile ``active.json`` degraded/health_state fields with health.json/manifest."""
+    active_path = skill_dir / "active.json"
+    if not active_path.is_file() or not isinstance(active_data, Mapping):
+        return False
+    health_data = _safe_read_json_dict(skill_dir / "health.json") or {}
+    effective_degraded = bool(
+        health_data.get("degraded") is True
+        or (isinstance(manifest_data, Mapping) and manifest_data.get("degraded") is True)
+        or str(health_data.get("health_state") or "").strip().lower() == "degraded"
+    )
+    effective_health = (
+        str(health_data.get("health_state") or "").strip().lower()
+        or ("degraded" if effective_degraded else "healthy")
+    )
+    cur_degraded = active_data.get("degraded")
+    cur_health = str(active_data.get("health_state") or "").strip().lower()
+    if cur_degraded is effective_degraded and cur_health == effective_health:
+        return False
+    if not dry_run:
+        updated = dict(active_data)
+        updated["degraded"] = effective_degraded
+        updated["health_state"] = effective_health
+        _atomic_write_text(
+            active_path, json.dumps(updated, indent=2, sort_keys=True) + "\n"
+        )
+    return True
+
+
+def _compact_pending_notices(
+    store_path: Path,
+    *,
+    retain_notices: int = 200,
+    retain_acked_ids: int = 500,
+    dry_run: bool = False,
+) -> dict[str, int]:
+    """Compact oversized ``pending_pre_invocation_notices.json`` by dropping acked/old entries."""
+    notices_path = store_path / "pending_pre_invocation_notices.json"
+    data, err = _read_json_dict_checked(notices_path)
+    if err is not None or not isinstance(data, dict):
+        return {"before_notices": 0, "after_notices": 0, "compacted": 0}
+    raw_notices = data.get("notices")
+    raw_acked = data.get("acked_ids")
+    notices = list(raw_notices) if isinstance(raw_notices, list) else []
+    acked = list(raw_acked) if isinstance(raw_acked, list) else []
+    acked_set = {str(a) for a in acked}
+
+    filtered = [
+        n
+        for n in notices
+        if not (isinstance(n, Mapping) and str(n.get("id") or "") in acked_set)
+    ]
+    kept_notices = filtered[-max(1, retain_notices) :] if len(filtered) > retain_notices else filtered
+    kept_acked = acked[-max(1, retain_acked_ids) :] if len(acked) > retain_acked_ids else acked
+
+    changed = len(kept_notices) != len(notices) or len(kept_acked) != len(acked)
+    if changed and not dry_run:
+        updated = dict(data)
+        updated["notices"] = kept_notices
+        updated["acked_ids"] = kept_acked
+        _atomic_write_text(
+            notices_path, json.dumps(updated, indent=2, sort_keys=True) + "\n"
+        )
+    return {
+        "before_notices": len(notices),
+        "after_notices": len(kept_notices),
+        "compacted": 1 if changed else 0,
+    }
+
+
 def run_store_gc(
     store_dir: str | Path = ".ops/smartscripts",
     *,
@@ -866,6 +1012,9 @@ def run_store_gc(
     repair_hashes: bool = True,
     remove_noise: bool = True,
     rebuild_index: bool = True,
+    retain_versions: int = 3,
+    retain_notices: int = 200,
+    retain_acked_ids: int = 500,
 ) -> dict[str, Any]:
     """Garbage-collect noise/stale SmartScript dirs and repair missing manifest seals."""
     t0 = time.perf_counter()
@@ -879,11 +1028,14 @@ def run_store_gc(
     noise_removed: list[dict[str, Any]] = []
     ttl_removed: list[dict[str, Any]] = []
     hashes_repaired: list[dict[str, Any]] = []
+    versions_pruned: list[dict[str, Any]] = []
+    health_reconciled: list[str] = []
     tampered: list[dict[str, Any]] = []
     skipped_non_skill: list[str] = []
     errors: list[dict[str, Any]] = []
     scanned_count = 0
     index_rebuilt = False
+    notices_compacted: dict[str, int] = {"before_notices": 0, "after_notices": 0, "compacted": 0}
 
     if not store_path.exists():
         return {
@@ -1043,7 +1195,33 @@ def run_store_gc(
             tampered.extend(repair_report["tampered"])
             errors.extend(repair_report["errors"])
 
-    changed = bool(noise_removed or ttl_removed or hashes_repaired)
+        pruned = _prune_superseded_versions(
+            entry, active_data, retain_versions=retain_versions, dry_run=dry_run
+        )
+        if pruned:
+            versions_pruned.append({"skill_id": entry.name, "removed_versions": pruned})
+            if not dry_run:
+                active_data, _ = _read_json_dict_checked(entry / "active.json")
+
+        if _reconcile_active_health(entry, active_data, manifest_data, dry_run=dry_run):
+            health_reconciled.append(entry.name)
+
+    notices_compacted = _compact_pending_notices(
+        store_path,
+        retain_notices=retain_notices,
+        retain_acked_ids=retain_acked_ids,
+        dry_run=dry_run,
+    )
+
+    index_stale = isinstance(index_data, Mapping) and index_data.get("stale") is True
+    changed = bool(
+        noise_removed
+        or ttl_removed
+        or hashes_repaired
+        or versions_pruned
+        or health_reconciled
+        or index_stale
+    )
     if rebuild_index and not dry_run and (changed or not index_path.is_file() or index_err is not None):
         try:
             from fractalpus.smartscripts.compiler import refresh_capability_index
@@ -1066,6 +1244,9 @@ def run_store_gc(
         "noise_removed": noise_removed,
         "ttl_removed": ttl_removed,
         "hashes_repaired": hashes_repaired,
+        "versions_pruned": versions_pruned,
+        "health_reconciled": health_reconciled,
+        "notices_compacted": notices_compacted,
         "tampered": tampered,
         "skipped_non_skill": skipped_non_skill,
         "index_rebuilt": index_rebuilt,

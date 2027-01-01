@@ -193,6 +193,7 @@ def record_routing_ledger_outcome(
     outcome_verified: bool | None = None,
     verified_non_pr_outcome: bool = False,
     verifier_verdict: str = "",
+    overlay_id: str = "",
 ) -> dict[str, Any]:
     """Append a routing outcome record to ``routing_ledger.jsonl`` and return its dict."""
     ok = bool(passed)
@@ -242,6 +243,7 @@ def record_routing_ledger_outcome(
         "token_cost_usd": cost,
         "conversation_id": _resolve_conversation_id(conversation_id, metadata),
         "wave_id": _clean_str(wave_id),
+        "overlay_id": _clean_str(overlay_id),
         "branches": [str(b) for b in branches],
         "timestamp_utc": now_iso,
         "metadata": _copy_metadata(metadata),

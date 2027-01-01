@@ -18,7 +18,7 @@ import hmac
 import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any, Final
 
 from fractalpus.security.pqc_slh_dsa import (
@@ -89,7 +89,7 @@ def _compute_key_id(public_key: bytes) -> str:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _normalize_alg(alg: str) -> str:

@@ -393,6 +393,12 @@ def _record_closed_loop_retire_outcomes(
     try:
         from fractalpus.routing.decision_ledger import record_routing_ledger_outcome
 
+        overlay_id = str(
+            card.get("overlay_id")
+            or (card.get("pre_dispatch_binding") or {}).get("overlay_id")
+            or ((card.get("dispatch_policy") or {}).get("selection_receipt") or {}).get("overlay_id")
+            or ""
+        ).strip()
         summary["routing_ledger"] = record_routing_ledger_outcome(
             source="retire",
             passed=passed,
@@ -403,6 +409,7 @@ def _record_closed_loop_retire_outcomes(
             token_cost_usd=cost_usd,
             conversation_id=cid,
             wave_id=eff_wave_id,
+            overlay_id=overlay_id,
             ops_dir=target_ops,
             pr_number=pr_number,
             candidate_sha=candidate_sha,
@@ -574,6 +581,9 @@ def _run_retire_smartscript_and_s2_hooks(
                     "retired_cids": retired_list,
                     "dry_run": dry_run,
                 }
+                if is_live_success:
+                    receipt["verified"] = True
+                    receipt["effective"] = True
                 if failed:
                     receipt["outcome"] = "failed"
                 elif (not dry_run) and (not retired_list):

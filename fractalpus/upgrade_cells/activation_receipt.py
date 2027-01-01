@@ -22,6 +22,10 @@ from typing import Any
 
 from fractalpus.local_self_upgrade import discover_local_python_interpreters
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.upgrade_cells.provenance_verifier import (
+    ProvenanceVerificationError,
+    verify_release_bundle,
+)
 
 SCHEMA_VERSION: str = "1.0"
 REPO_RECEIPT_REL_PATH: Path = Path(".ops") / "live_release_activation_receipt.json"
@@ -436,9 +440,40 @@ def build_activation_receipt(
     target_generation: str | int | None = None,
     prior_generation_digest: str | None = None,
     tier1_canary_ok: bool | None = None,
+    provenance_result: dict[str, Any] | None = None,
+    release_artifact_path: Path | str | None = None,
+    expected_artifact_sha256: str | None = None,
+    sbom_path: Path | str | None = None,
+    expected_sbom_sha256: str | None = None,
+    sigstore_bundle_path: Path | str | None = None,
+    expected_repo: str = "josh-p-dev/Fractalpus",
+    require_verification_cli: bool = False,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a normalized live-release activation receipt dictionary."""
+    resolved_provenance: dict[str, Any] | None = None
+    if provenance_result is not None:
+        if not isinstance(provenance_result, dict) or not provenance_result.get("ok"):
+            raise ProvenanceVerificationError(
+                provenance_result
+                if isinstance(provenance_result, dict)
+                else {"reason": "rejected", "errors": ["provenance_result must be a dict"]}
+            )
+        resolved_provenance = dict(provenance_result)
+    elif release_artifact_path is not None:
+        checked = verify_release_bundle(
+            release_artifact_path,
+            expected_sha256=expected_artifact_sha256,
+            sbom_path=sbom_path,
+            expected_sbom_sha256=expected_sbom_sha256,
+            sigstore_bundle_path=sigstore_bundle_path,
+            expected_repo=expected_repo,
+            require_cli=require_verification_cli,
+        )
+        if not checked.get("ok"):
+            raise ProvenanceVerificationError(checked)
+        resolved_provenance = checked
+
     clean_utc = (
         str(activated_utc).strip()
         if activated_utc is not None and str(activated_utc).strip()
@@ -482,6 +517,17 @@ def build_activation_receipt(
         receipt["prior_generation_digest"] = str(prior_generation_digest).strip()
     if tier1_canary_ok is not None:
         receipt["tier1_canary_ok"] = bool(tier1_canary_ok)
+    if resolved_provenance is not None:
+        receipt["verification_tier"] = str(resolved_provenance.get("verification_tier") or "").strip()
+        receipt["sbom_sha256"] = str(resolved_provenance.get("sbom_sha256") or "").strip().lower()
+        receipt["artifact_sha256"] = (
+            str(resolved_provenance.get("artifact_sha256") or "").strip().lower()
+        )
+        receipt["provenance_ok"] = bool(resolved_provenance.get("ok"))
+        receipt["provenance_cli_used"] = str(resolved_provenance.get("cli_used") or "none").strip()
+        receipt["provenance_subject_identity"] = str(
+            resolved_provenance.get("subject_identity") or ""
+        ).strip()
     if extra:
         for key, value in extra.items():
             if key not in receipt:
@@ -520,6 +566,16 @@ def verify_activation_receipt(receipt: dict[str, Any] | None) -> dict[str, Any]:
     ):
         errors.append("receipt_sha256 mismatch (tampered or stale receipt)")
 
+    verification_tier = str(receipt.get("verification_tier") or "").strip()
+    cli_used = receipt.get("provenance_cli_used")
+    if verification_tier in ("sigstore_verified", "gh_attestation_verified") and (
+        cli_used is None or str(cli_used).strip().lower() in ("", "none")
+    ):
+        errors.append(
+            f"honesty violation: verification_tier={verification_tier!r} "
+            f"cannot be claimed when provenance_cli_used={cli_used!r}"
+        )
+
     return {"ok": len(errors) == 0, "errors": errors, "digest": expected_digest}
 
 
@@ -550,6 +606,7 @@ def write_activation_receipts(
     *,
     repo_root: Path | None = None,
     plugins_dir: Path | None = None,
+    release_bundle: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Atomically write activation receipt JSON to repo and/or plugin locations.
 
@@ -557,7 +614,16 @@ def write_activation_receipts(
     argument is provided, writes strictly that location. Catches
     ``PermissionError``/``OSError`` independently per target so a locked file
     never prevents writing the other receipt.
+
+    When ``release_bundle`` is provided, runs ``verify_release_bundle`` BEFORE
+    writing any file to disk and raises ``ProvenanceVerificationError``
+    fail-closed if verification fails.
     """
+    if release_bundle is not None:
+        checked = verify_release_bundle(**release_bundle)
+        if not checked.get("ok"):
+            raise ProvenanceVerificationError(checked)
+
     if repo_root is None and plugins_dir is None:
         repo_root = Path.cwd()
         plugins_dir = _default_plugins_dir()

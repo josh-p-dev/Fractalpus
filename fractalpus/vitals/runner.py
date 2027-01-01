@@ -202,15 +202,25 @@ def run_vitals(
             raise errors[name]
 
     def _timeout_check(name: str) -> dict[str, Any]:
+        elapsed_ms = check_timings_ms.get(name)
+        elapsed_str = (
+            f" (elapsed {elapsed_ms / 1000.0:.2f}s / {elapsed_ms:.0f}ms)"
+            if isinstance(elapsed_ms, (int, float))
+            else ""
+        )
         return {
             "status": "TIMED_OUT",
             "ok": False,
-            "error": f"{name} timed out after {check_timeout_s:.1f}s",
+            "elapsed_ms": elapsed_ms,
+            "error": f"{name} timed out after {check_timeout_s:.1f}s{elapsed_str}",
             "alarms": [
                 {
                     "code": "VITALS_CHECK_TIMED_OUT",
                     "severity": "warning",
-                    "detail": f"Vitals check '{name}' timed out after {check_timeout_s:.1f}s.",
+                    "detail": (
+                        f"Vitals check '{name}' timed out after {check_timeout_s:.1f}s"
+                        f"{elapsed_str}."
+                    ),
                 }
             ],
         }
@@ -272,13 +282,20 @@ def run_vitals(
     if "observer" in results:
         observer = results["observer"]
     else:
+        obs_elapsed_ms = check_timings_ms.get("observer")
+        obs_elapsed_str = (
+            f" (elapsed {obs_elapsed_ms / 1000.0:.2f}s / {obs_elapsed_ms:.0f}ms)"
+            if isinstance(obs_elapsed_ms, (int, float))
+            else ""
+        )
         observer = {
             "health_state": "telemetry_unknown",
             "missed_count": 0,
             "causal_chain": [],
             "traffic_counts": {},
             "status": "TIMED_OUT",
-            "error": f"observer timed out after {check_timeout_s:.1f}s",
+            "elapsed_ms": obs_elapsed_ms,
+            "error": f"observer timed out after {check_timeout_s:.1f}s{obs_elapsed_str}",
         }
     if observer["health_state"] == "degraded" and observer["missed_count"] > 0:
         alarms.append(

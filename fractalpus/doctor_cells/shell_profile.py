@@ -17,8 +17,10 @@ from ._common import _make_check, windows_silent_subprocess_kwargs
 
 _CHECK_ID = "env.powershell_profile"
 _DELTA_WARN_MS = 500.0
-_DEFAULT_WARN_MS = 1500.0
-_FAST_TIMEOUT_S = 1.8
+_NOPROFILE_TIMEOUT_FLOOR_S = 5.0
+_DEFAULT_TIMEOUT_MULTIPLIER = 2.5
+_DEFAULT_TIMEOUT_FLOOR_S = 4.0
+_FAST_TIMEOUT_S = 5.0
 _SINGLE_TIMEOUT_S = 5.0
 
 _REMEDIATION_SNIPPET = (
@@ -111,27 +113,43 @@ def _check_env_powershell_profile(
     is_single = bool(ctx.get("single_check"))
     is_fast = bool(ctx.get("fast_default_run")) and not is_single
     probe_timeout = _FAST_TIMEOUT_S if is_fast else _SINGLE_TIMEOUT_S
+    noprofile_timeout = max(probe_timeout, _NOPROFILE_TIMEOUT_FLOOR_S)
 
     noprofile_ms, noprofile_timed_out, noprofile_err = _measure_powershell_ms(
         [powershell_exe, "-NoProfile", "-NonInteractive", "-Command", "1"],
-        probe_timeout,
+        noprofile_timeout,
     )
+    if noprofile_ms is not None and not noprofile_timed_out:
+        default_timeout = round(
+            max(
+                (noprofile_ms / 1000.0) * _DEFAULT_TIMEOUT_MULTIPLIER,
+                _DEFAULT_TIMEOUT_FLOOR_S,
+                probe_timeout,
+            ),
+            3,
+        )
+    else:
+        default_timeout = round(max(probe_timeout, _DEFAULT_TIMEOUT_FLOOR_S), 3)
+
     default_ms, default_timed_out, default_err = _measure_powershell_ms(
         [powershell_exe, "-Command", "1"],
-        probe_timeout,
+        default_timeout,
     )
 
     delta_ms: float | None = None
     if noprofile_ms is not None and default_ms is not None:
         delta_ms = round(default_ms - noprofile_ms, 3)
 
-    profile_meta = _probe_profile_metadata(powershell_exe, probe_timeout)
+    profile_meta = _probe_profile_metadata(powershell_exe, noprofile_timeout)
 
     evidence: dict[str, Any] = {
         "platform": sys.platform,
         "applicable": True,
         "available": True,
-        "probe_timeout_s": probe_timeout,
+        "probe_timeout_s": default_timeout,
+        "noprofile_timeout_s": noprofile_timeout,
+        "default_timeout_s": default_timeout,
+        "delta_warn_ms": _DELTA_WARN_MS,
         "noprofile_ms": noprofile_ms,
         "default_ms": default_ms,
         "delta_ms": delta_ms,
@@ -146,15 +164,14 @@ def _check_env_powershell_profile(
         evidence["default_error"] = default_err
 
     slow_delta = delta_ms is not None and delta_ms >= _DELTA_WARN_MS
-    slow_default = default_ms is not None and default_ms >= _DEFAULT_WARN_MS
 
-    if default_timed_out or slow_delta or slow_default:
+    if default_timed_out or slow_delta:
         if default_timed_out:
             symptom = (
-                f"Default PowerShell startup timed out after {probe_timeout:.1f}s "
-                f"(vs {noprofile_ms:.0f}ms with -NoProfile)."
+                f"Default PowerShell startup timed out after {default_timeout:.1f}s "
+                f"(baseline-relative budget vs {noprofile_ms:.0f}ms with -NoProfile)."
                 if noprofile_ms is not None
-                else f"Default PowerShell startup timed out after {probe_timeout:.1f}s."
+                else f"Default PowerShell startup timed out after {default_timeout:.1f}s."
             )
         else:
             symptom = (

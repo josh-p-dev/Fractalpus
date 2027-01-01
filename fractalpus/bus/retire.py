@@ -674,8 +674,54 @@ def _resolve_retire_target_level(args: argparse.Namespace) -> str:
     return str(card.get("level") or "").strip().lower()
 
 
+def resolve_daemon_preservation_policy(args: argparse.Namespace | Any) -> dict[str, Any]:
+    """Resolve daemon-preservation policy for ``bus retire``.
+
+    Defaults to ``preserve_daemons=True`` and ``kill_owned_pids=False``, which
+    suppresses orphan/daemon reaping so retiring a shift never kills detached
+    background daemons unless callers explicitly opt in with ``--kill-owned-pids``
+    or ``--no-preserve-daemons``.
+    """
+    raw_preserve = getattr(args, "preserve_daemons", True)
+    preserve_daemons = True if raw_preserve is None else bool(raw_preserve)
+    kill_owned_pids = bool(getattr(args, "kill_owned_pids", False))
+    no_reap = bool(getattr(args, "no_reap_orphans", False))
+    raw_reap = getattr(args, "reap_orphans", None)
+
+    if preserve_daemons and not kill_owned_pids:
+        reap_effective = False
+        reason = "preserved_default"
+    elif no_reap or raw_reap is False:
+        reap_effective = False
+        reason = "explicitly_disabled"
+    elif kill_owned_pids:
+        reap_effective = True
+        reason = "kill_owned_pids_opt_in"
+    else:
+        reap_effective = True if raw_reap is None else bool(raw_reap)
+        reason = "no_preserve_daemons_opt_in" if reap_effective else "explicitly_disabled"
+
+    return {
+        "preserve_daemons": preserve_daemons,
+        "kill_owned_pids": kill_owned_pids,
+        "reap_orphans_effective": reap_effective,
+        "reason": reason,
+    }
+
+
+def apply_daemon_preservation_policy(args: argparse.Namespace | Any) -> dict[str, Any]:
+    """Apply ``resolve_daemon_preservation_policy`` onto ``args`` in-place."""
+    policy = resolve_daemon_preservation_policy(args)
+    args.preserve_daemons = policy["preserve_daemons"]
+    args.kill_owned_pids = policy["kill_owned_pids"]
+    args.reap_orphans = policy["reap_orphans_effective"]
+    args.daemon_preservation = policy
+    return policy
+
+
 def cmd_retire(args: argparse.Namespace) -> int:
     """Forward to CLI retire modes with dynamic ``resolve_org_bus`` lookup."""
+    policy = apply_daemon_preservation_policy(args)
     raw_root = getattr(args, "repo_root", None) or getattr(args, "repo", None)
     raw_ops = getattr(args, "ops_dir", None)
     handoff_text = str(getattr(args, "handoff", None) or getattr(args, "message", None) or "")
@@ -694,11 +740,18 @@ def cmd_retire(args: argparse.Namespace) -> int:
         # Retiring a completed L2 (or L1 Epic) sweeps IDLE/completed descendants cleanly.
         args.recursive = True
     try:
-        return run_cmd_retire(
+        rc = run_cmd_retire(
             args,
             resolve_org_bus_fn=resolve_org_bus,
             run_post_retire_hooks_fn=_run_post_retire_hooks,
         )
+        if getattr(args, "json", False):
+            print(
+                json.dumps({"daemon_preservation": policy}, sort_keys=True),
+                file=sys.stderr,
+                flush=True,
+            )
+        return rc
     except Exception as exc:
         if getattr(args, "json", False):
             print(
@@ -706,6 +759,7 @@ def cmd_retire(args: argparse.Namespace) -> int:
                     {
                         "ok": False,
                         "action": "retire",
+                        "daemon_preservation": policy,
                         "error": f"{type(exc).__name__}: {exc}",
                     }
                 ),
@@ -858,6 +912,20 @@ def register_retire_commands(subparsers: Any, org_bus_mod: Any = None) -> None:
                 action="store_true",
                 help="Emit structured JSON output on both success and error paths",
             )
+        if "--preserve-daemons" not in existing_opts:
+            p_retire.add_argument(
+                "--preserve-daemons",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="Preserve detached background daemons during retire (default: True)",
+            )
+        if "--kill-owned-pids" not in existing_opts:
+            p_retire.add_argument(
+                "--kill-owned-pids",
+                action="store_true",
+                default=False,
+                help="Explicit opt-in to reap owned daemon PIDs during retire",
+            )
 
 __all__ = [
     "_DECISION_EFFECT_KEYS",
@@ -913,6 +981,7 @@ __all__ = [
     "_update_pareto_bandit_on_retire",
     "_update_thompson_bandit_on_retire",
     "_utc_now_iso",
+    "apply_daemon_preservation_policy",
     "auto_ingest_closeout_memory",
     "cmd_close_wave",
     "cmd_retire",
@@ -928,6 +997,7 @@ __all__ = [
     "parse_batch_cids_fast",
     "register_bus_command",
     "register_retire_commands",
+    "resolve_daemon_preservation_policy",
     "resolve_org_bus",
     "resolve_retire_targets",
     "resolve_retire_targets_fast",

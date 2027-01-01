@@ -1485,20 +1485,6 @@ def _build_session_injection_with_pending(
         except Exception as exc:  # noqa: BLE001
             _record_degraded_organ("capability_discovery", exc, context="session_start", ops_dir=ops_dir)
 
-        # Skills Reflex Mesh autonomic dispatch (fail-open, <5ms fast-path skip when unindexed)
-        try:
-            _sm_ctx = _dispatch_skills_mesh_session_start(
-                ws_root,
-                cid=cid,
-                harness=harness,
-                event_type=event_type,
-                body=body,
-            )
-            if _sm_ctx:
-                header_bits.append(_sm_ctx)
-        except Exception as exc:  # noqa: BLE001
-            _record_degraded_organ("skills_mesh_dispatcher", exc, context="session_start", ops_dir=ops_dir)
-
         # Autonomic recover-intent SessionStart trigger (pure-stdlib safe, <10ms budget, fail-open)
         try:
             _ri_hint, _ri_detail = _dispatch_recover_intent_session_trigger(
@@ -1524,12 +1510,7 @@ def _build_session_injection_with_pending(
 
         # Codex registers hooks/session_start_consent_and_memory.py directly in .codex/hooks.json;
         # avoid double-dispatching recall, context, and ledger receipts on Codex.
-        # On cold SessionStart, keep latency <200ms (pure-stdlib read_autonomic_hydration_digest
-        # already surfaces consent_state.json); run heavy recall only if opted in or preloaded.
-        if harness != "codex" and (
-            os.environ.get("FRACTALPUS_ENABLE_LIVE_CONSENT_MEMORY") == "1"
-            or "hooks.session_start_consent_and_memory" in sys.modules
-        ):
+        if harness != "codex" and os.environ.get("FRACTALPUS_DISABLE_LIVE_CONSENT_MEMORY") != "1":
             try:
                 _cm_ctx = _dispatch_optional_consent_and_memory(
                     ws_root,
@@ -1623,40 +1604,6 @@ def _run_self_test() -> int:
     return 0
 
 
-def _format_skills_mesh_receipt(boundary: str, receipt: Any) -> str:
-    """Format a concise advisory line from a ``DispatchReceipt`` with matched rules."""
-    if receipt is None:
-        return ""
-    matched = tuple(getattr(receipt, "matched_skills", ()) or ())
-    if not matched:
-        return ""
-    status = str(getattr(receipt, "status", "") or "ok").strip()
-    jev_verdict = getattr(receipt, "jev_verdict", None)
-    outcome = str(getattr(jev_verdict, "outcome", "") or "").strip() if jev_verdict is not None else ""
-    parts = [f"[SKILLS-MESH:{boundary}] matched={','.join(str(s) for s in matched)}"]
-    if status:
-        parts.append(f"status={status}")
-    if outcome:
-        parts.append(f"jev={outcome}")
-    advisory = " | ".join(parts)
-    if len(advisory) > 1000:
-        advisory = advisory[:997] + "..."
-    return advisory
-
-
-def _dispatch_skills_mesh_session_start(
-    ws_root: Path,
-    *,
-    cid: str = "",
-    harness: str = "antigravity",
-    event_type: str = "SessionStart",
-    body: str = "",
-) -> str:
-    """Removed skills_mesh SessionStart dispatch (returns empty string)."""
-    del ws_root, cid, harness, event_type, body
-    return ""
-
-
 def _dispatch_recover_intent_session_trigger(
     ws_root: Path,
     *,
@@ -1667,13 +1614,9 @@ def _dispatch_recover_intent_session_trigger(
 
     Keeps ``hooks/session_start.py`` 100% pure-stdlib at top-level so the
     ``python -I -S -B hooks/session_start.py`` isolation canary stays green.
-    Fast-path skips cold package import unless already loaded or explicitly opted in.
     """
     _ = ops_dir
-    if (
-        "fractalpus.recover_intent.session_trigger" not in sys.modules
-        and os.environ.get("FRACTALPUS_ENABLE_RECOVER_INTENT") != "1"
-    ):
+    if os.environ.get("FRACTALPUS_DISABLE_RECOVER_INTENT") == "1":
         return "", None
     try:
         from fractalpus.recover_intent.session_trigger import (  # noqa: PLC0415
@@ -1730,13 +1673,9 @@ def _dispatch_smartscripts_project_bootstrap(
 
     Keeps ``hooks/session_start.py`` 100% pure-stdlib at top-level so the
     ``python -I -S -B hooks/session_start.py`` isolation canary stays green.
-    Fast-path skips cold package import unless already loaded or explicitly opted in.
     """
     _ = ops_dir
-    if (
-        "fractalpus.smartscripts.project_bootstrap" not in sys.modules
-        and os.environ.get("FRACTALPUS_ENABLE_SMARTSCRIPTS_BOOTSTRAP") != "1"
-    ):
+    if os.environ.get("FRACTALPUS_DISABLE_SMARTSCRIPTS_BOOTSTRAP") == "1":
         return "", None
     try:
         from fractalpus.smartscripts.project_bootstrap import (
@@ -1771,13 +1710,8 @@ def _dispatch_capability_compass(ws_root: Path, *, max_tokens: int = 240) -> str
 
     Keeps ``hooks/session_start.py`` 100% pure-stdlib at top-level so the
     ``python -I -S -B hooks/session_start.py`` isolation canary stays green.
-    Fast-path skips cold package import unless already loaded or explicitly opted in.
     """
-    if (
-        "fractalpus.capability_discovery" not in sys.modules
-        and "_fractalpus_capability_discovery_stdlib" not in sys.modules
-        and os.environ.get("FRACTALPUS_ENABLE_CAPABILITY_COMPASS") != "1"
-    ):
+    if os.environ.get("FRACTALPUS_DISABLE_CAPABILITY_COMPASS") == "1":
         return ""
     render_fn: Any = None
     try:

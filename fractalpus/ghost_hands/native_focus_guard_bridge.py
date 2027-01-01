@@ -227,6 +227,15 @@ def run_zero_focus_steal_proof(**kwargs: Any) -> Any:
     return _run_proof(**kwargs)
 
 
+def verify_focus_guard_parity(raw_input: Any, **kwargs: Any) -> Any:
+    """Run the read-only focus-guard bridge parity and focus-theft fail-closed verifier."""
+    from fractalpus.ghost_hands.focus_bridge_parity_verifier import (
+        verify_focus_bridge_parity as _verify_parity,
+    )
+
+    return _verify_parity(raw_input, **kwargs)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint: reads JSON from stdin (or ``--health`` / ``--version``)."""
     args = list(sys.argv[1:] if argv is None else argv)

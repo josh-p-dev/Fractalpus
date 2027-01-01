@@ -21,6 +21,11 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json, atomic_write_text
+from fractalpus.hud.fleet_sla_aggregator import (
+    FleetSlaReportV1,
+    RepoSlaSnapshotV1,
+    aggregate_fleet_sla,
+)
 from fractalpus.hud.swarm_timeline_exporter import export_swarm_timeline
 from fractalpus.humanizer.mission_control_narrator import redact_mission_text
 
@@ -107,12 +112,13 @@ class ExecutiveSwarmDigestV1:
     release_cadence: list[dict[str, Any]] = field(default_factory=list)
     executive_summary: str = ""
     redaction_counts: dict[str, int] = field(default_factory=dict)
+    fleet_sla: FleetSlaReportV1 | None = None
     schema_version: str = "ExecutiveSwarmDigestV1"
     timestamp_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the digest into a plain JSON-compatible dictionary."""
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "headline": self.headline,
             "trains": [dict(item) for item in self.trains],
@@ -124,6 +130,9 @@ class ExecutiveSwarmDigestV1:
             "redaction_counts": dict(self.redaction_counts),
             "timestamp_utc": self.timestamp_utc,
         }
+        if self.fleet_sla is not None:
+            payload["fleet_sla"] = self.fleet_sla.to_dict()
+        return payload
 
     def render_markdown(self) -> str:
         """Render the digest as plain-English Markdown."""
@@ -188,6 +197,26 @@ class ExecutiveSwarmDigestV1:
         else:
             lines.append("No releases recorded yet.")
 
+        if self.fleet_sla is not None:
+            lines.extend(["", "## Fleet SLA & Error Budget"])
+            lines.append(f"- **Fleet Status**: {self.fleet_sla.fleet_status}")
+            if self.fleet_sla.fleet_p99_ms is not None:
+                lines.append(
+                    f"- **Worst-Case P99 Latency**: {self.fleet_sla.fleet_p99_ms:.1f} ms "
+                    f"(budget: {self.fleet_sla.p99_budget_ms:.1f} ms)"
+                )
+            if self.fleet_sla.ci_first_pass_rate is not None:
+                lines.append(
+                    f"- **CI First-Pass Rate**: {self.fleet_sla.ci_first_pass_rate * 100.0:.1f}%"
+                )
+            if self.fleet_sla.error_budget_remaining is not None:
+                lines.append(
+                    f"- **Error Budget Remaining**: "
+                    f"{self.fleet_sla.error_budget_remaining * 100.0:.1f}%"
+                )
+            if self.fleet_sla.summary:
+                lines.append(self.fleet_sla.summary)
+
         return "\n".join(lines)
 
 
@@ -196,6 +225,8 @@ def build_executive_swarm_digest(
     trains: Sequence[Mapping[str, Any]] = (),
     closed_epics: Sequence[Mapping[str, Any]] = (),
     releases: Sequence[Mapping[str, Any]] = (),
+    repo_sla_snapshots: Sequence[Mapping[str, Any] | RepoSlaSnapshotV1] = (),
+    fleet_sla_report: FleetSlaReportV1 | None = None,
     known_usernames: Sequence[str] = (),
     title: str = "Executive Swarm Digest",
 ) -> ExecutiveSwarmDigestV1:
@@ -348,6 +379,16 @@ def build_executive_swarm_digest(
             summary_parts.append("No releases recorded yet.")
         executive_summary = " ".join(summary_parts)
 
+    resolved_fleet_sla: FleetSlaReportV1 | None = fleet_sla_report
+    if resolved_fleet_sla is None and repo_sla_snapshots:
+        resolved_fleet_sla = aggregate_fleet_sla(
+            repo_sla_snapshots,
+            known_usernames=known_usernames,
+        )
+        _merge_redactions(redaction_counts, resolved_fleet_sla.redaction_counts)
+    elif resolved_fleet_sla is not None:
+        _merge_redactions(redaction_counts, resolved_fleet_sla.redaction_counts)
+
     return ExecutiveSwarmDigestV1(
         headline=headline,
         trains=clean_trains,
@@ -357,6 +398,7 @@ def build_executive_swarm_digest(
         release_cadence=clean_releases,
         executive_summary=executive_summary,
         redaction_counts=redaction_counts,
+        fleet_sla=resolved_fleet_sla,
     )
 
 
@@ -368,6 +410,7 @@ def export_executive_swarm_digest(
     timeline_json_path: Path | str | None = None,
     timeline_html_path: Path | str | None = None,
     timeline_events: Sequence[Any] = (),
+    fleet_sla_json_path: Path | str | None = None,
 ) -> dict[str, str]:
     """Atomically export an ``ExecutiveSwarmDigestV1`` to JSON and/or Markdown."""
     written: dict[str, str] = {}
@@ -390,4 +433,8 @@ def export_executive_swarm_digest(
             written["timeline_json"] = timeline_result.written["json"]
         if "html" in timeline_result.written:
             written["timeline_html"] = timeline_result.written["html"]
+    if fleet_sla_json_path is not None and digest.fleet_sla is not None:
+        target = Path(fleet_sla_json_path)
+        atomic_write_json(target, digest.fleet_sla.to_dict())
+        written["fleet_sla_json"] = str(target)
     return written

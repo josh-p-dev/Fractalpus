@@ -1,4 +1,4 @@
-"""4-Gear Real-Computer Studio Pack for Blender Scene Staging & REAPER Scoring.
+"""4-Gear Real-Computer Studio Pack for DCC 3D Staging & DAW Audio Scoring.
 
 Enforces Canon Law 1 (genuine OS hardware input only; hard-rejects software/DOM/CLI/IPC
 bypasses) and the 5 Immutable Standing Human Authority Hard Walls across a 4-gear loop:
@@ -69,8 +69,8 @@ ALLOWED_HARDWARE_ACTIONS: frozenset[str] = frozenset(
 
 FORBIDDEN_STUDIO_BYPASSES: tuple[str, ...] = (
     "bpy",
-    "blender --background",
-    "reaper -renderproject",
+    "--background",
+    "-renderproject",
     "fluidsynth",
     "cdp_js",
     "runtime_evaluate",
@@ -80,7 +80,7 @@ FORBIDDEN_STUDIO_BYPASSES: tuple[str, ...] = (
     "cli_bypass",
 )
 
-SUPPORTED_STUDIO_APPS: frozenset[str] = frozenset({"blender", "reaper"})
+SUPPORTED_STUDIO_APPS: frozenset[str] = frozenset({"dcc_3d", "daw_audio"})
 
 DEFAULT_DEEPSEEK_PLANNER_MODEL = "deepseek/deepseek-v4.1-flash-1214:floor"
 _DEFAULT_JEV_VISION_COST_USD = 0.0004
@@ -102,10 +102,10 @@ HardwareExecutor = Callable[["StudioStep", ObservationFrame], Mapping[str, Any]]
 
 @dataclass(frozen=True)
 class StudioStep:
-    """Single hardware-only studio workflow step for Blender or REAPER."""
+    """Single hardware-only studio workflow step for a DCC 3D or DAW audio app."""
 
     step_id: str
-    app: str  # "blender" | "reaper"
+    app: str  # "dcc_3d" | "daw_audio"
     action_type: str
     intent: str
     text: str | None = None
@@ -688,46 +688,47 @@ def build_blender_staging_pack(
     scene_name: str,
     *,
     output_path: str | None = None,
+    window_substring: str = "dcc_3d",
 ) -> StudioWorkflowPack:
-    """Build a canonical hardware-only Blender scene staging workflow pack."""
+    """Build a canonical hardware-only DCC 3D scene staging workflow pack."""
     steps = (
         StudioStep(
-            step_id="blender_focus_window",
-            app="blender",
+            step_id="dcc_3d_focus_window",
+            app="dcc_3d",
             action_type="focus_isolated_window",
-            intent=f"Focus Blender isolated window for scene {scene_name}",
-            expected_window_substring="blender",
+            intent=f"Focus isolated DCC 3D window for scene {scene_name}",
+            expected_window_substring=window_substring,
             require_pixel_delta=False,
         ),
         StudioStep(
-            step_id="blender_add_stage_key",
-            app="blender",
+            step_id="dcc_3d_add_stage_key",
+            app="dcc_3d",
             action_type="key_combo",
-            intent="Open Add menu in Blender viewport",
+            intent="Open Add menu in DCC 3D viewport",
             text="Shift+A",
-            expected_window_substring="blender",
+            expected_window_substring=window_substring,
         ),
         StudioStep(
-            step_id="blender_place_object",
-            app="blender",
+            step_id="dcc_3d_place_object",
+            app="dcc_3d",
             action_type="mouse_click",
             intent="Select mesh primitive via viewport menu click",
-            expected_window_substring="blender",
+            expected_window_substring=window_substring,
         ),
         StudioStep(
-            step_id="blender_save_scene",
-            app="blender",
+            step_id="dcc_3d_save_scene",
+            app="dcc_3d",
             action_type="key_combo",
-            intent=f"Save Blender scene {scene_name}",
+            intent=f"Save DCC 3D scene {scene_name}",
             text="Ctrl+S",
-            expected_window_substring="blender",
+            expected_window_substring=window_substring,
             expected_artifact_path=output_path,
         ),
     )
     return StudioWorkflowPack(
-        pack_id=f"blender-staging-{scene_name}",
-        app="blender",
-        title=f"Blender Staging: {scene_name}",
+        pack_id=f"dcc-3d-staging-{scene_name}",
+        app="dcc_3d",
+        title=f"DCC 3D Staging: {scene_name}",
         steps=steps,
         deliverable_path=output_path,
     )
@@ -737,47 +738,48 @@ def build_reaper_scoring_pack(
     score_title: str,
     *,
     output_path: str | None = None,
+    window_substring: str = "daw_audio",
 ) -> StudioWorkflowPack:
-    """Build a canonical hardware-only REAPER scoring workflow pack."""
+    """Build a canonical hardware-only DAW audio scoring workflow pack."""
     steps = (
         StudioStep(
-            step_id="reaper_focus_window",
-            app="reaper",
+            step_id="daw_audio_focus_window",
+            app="daw_audio",
             action_type="focus_isolated_window",
-            intent=f"Focus REAPER isolated window for score {score_title}",
-            expected_window_substring="reaper",
+            intent=f"Focus isolated DAW audio window for score {score_title}",
+            expected_window_substring=window_substring,
             require_pixel_delta=False,
         ),
         StudioStep(
-            step_id="reaper_insert_track",
-            app="reaper",
+            step_id="daw_audio_insert_track",
+            app="daw_audio",
             action_type="key_combo",
-            intent="Insert new instrument track in REAPER",
+            intent="Insert new instrument track in DAW",
             text="Ctrl+T",
-            expected_window_substring="reaper",
+            expected_window_substring=window_substring,
         ),
         StudioStep(
-            step_id="reaper_name_track",
-            app="reaper",
+            step_id="daw_audio_name_track",
+            app="daw_audio",
             action_type="type_text",
             intent="Type track name for score stem",
             text=score_title,
-            expected_window_substring="reaper",
+            expected_window_substring=window_substring,
         ),
         StudioStep(
-            step_id="reaper_save_project",
-            app="reaper",
+            step_id="daw_audio_save_project",
+            app="daw_audio",
             action_type="key_combo",
-            intent=f"Save REAPER project {score_title}",
+            intent=f"Save DAW audio project {score_title}",
             text="Ctrl+S",
-            expected_window_substring="reaper",
+            expected_window_substring=window_substring,
             expected_artifact_path=output_path,
         ),
     )
     return StudioWorkflowPack(
-        pack_id=f"reaper-scoring-{score_title}",
-        app="reaper",
-        title=f"REAPER Scoring: {score_title}",
+        pack_id=f"daw-audio-scoring-{score_title}",
+        app="daw_audio",
+        title=f"DAW Audio Scoring: {score_title}",
         steps=steps,
         deliverable_path=output_path,
     )

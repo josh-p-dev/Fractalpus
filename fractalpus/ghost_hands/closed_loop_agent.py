@@ -1808,7 +1808,7 @@ class ClosedLoopAgent:
         vision_hook: Callable[[Any, bytes], Mapping[str, Any]] | None = None,
         planner_hook: Callable[[Any, Mapping[str, Any]], Mapping[str, Any]] | None = None,
     ) -> Any:
-        """Execute a 4-gear Blender/REAPER hardware-only studio pack."""
+        """Execute a 4-gear hardware-only studio workflow pack (dcc_3d / daw_audio)."""
         from fractalpus.ghost_hands.blender_reaper_hardware_pack import (
             run_studio_hardware_pack as _run_pack,
         )

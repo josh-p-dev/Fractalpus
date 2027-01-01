@@ -35,7 +35,7 @@ class TestCanonLaw1Purity:
     def test_allowed_hardware_actions_pass(self, action_type: str) -> None:
         step = StudioStep(
             step_id="s-ok",
-            app="blender",
+            app="dcc_3d",
             action_type=action_type,
             intent="Perform genuine hardware input",
         )
@@ -45,7 +45,7 @@ class TestCanonLaw1Purity:
     def test_forbidden_bypasses_rejected(self, bypass: str) -> None:
         step = StudioStep(
             step_id="s-bad",
-            app="reaper",
+            app="daw_audio",
             action_type="mouse_click",
             intent="Attempt software shortcut",
             command=bypass,
@@ -56,7 +56,7 @@ class TestCanonLaw1Purity:
     def test_non_hardware_action_type_rejected(self) -> None:
         step = StudioStep(
             step_id="s-nonhw",
-            app="blender",
+            app="dcc_3d",
             action_type="execute_python_script",
             intent="Run script directly",
         )
@@ -79,14 +79,14 @@ class TestHardWallsAndPrivacy:
     def test_hard_wall_pauses_immediately(self, wall: str) -> None:
         step = StudioStep(
             step_id="s-wall",
-            app="blender",
+            app="dcc_3d",
             action_type="mouse_click",
             intent="Click dialog",
             wall_signals=(wall,),
         )
         pack = StudioWorkflowPack(
             pack_id="wall-pack",
-            app="blender",
+            app="dcc_3d",
             title="Wall Test",
             steps=(step,),
         )
@@ -153,7 +153,7 @@ class TestFourGearExecution:
 
         step = StudioStep(
             step_id="s-4gear",
-            app="blender",
+            app="dcc_3d",
             action_type="mouse_click",
             intent="Confirm viewport staging",
             expected_window_substring="blender",
@@ -162,7 +162,7 @@ class TestFourGearExecution:
         )
         pack = StudioWorkflowPack(
             pack_id="p-4gear",
-            app="blender",
+            app="dcc_3d",
             title="4-Gear Demo",
             steps=(step,),
             deliverable_path=str(artifact),
@@ -200,22 +200,22 @@ class TestFourGearExecution:
         same_png = _solid_png(8, 8, (10, 10, 10))
         step = StudioStep(
             step_id="s-blank",
-            app="reaper",
+            app="daw_audio",
             action_type="key_combo",
             intent="Insert track",
             text="Ctrl+T",
-            expected_window_substring="reaper",
+            expected_window_substring="daw_audio",
         )
         pack = StudioWorkflowPack(
             pack_id="p-blank",
-            app="reaper",
+            app="daw_audio",
             title="Blank Delta",
             steps=(step,),
         )
         res = run_studio_hardware_pack(
             pack,
             executor=lambda _s, _o: {"ok": True, "hardware_write": True},
-            observer=lambda: ObservationFrame(window_title="REAPER", frame_png=same_png),
+            observer=lambda: ObservationFrame(window_title="DAW_AUDIO", frame_png=same_png),
         )
         assert not res.success
         assert not res.paused
@@ -225,8 +225,8 @@ class TestFourGearExecution:
     def test_closed_loop_agent_delegation_and_builders(self) -> None:
         blender_pack = build_blender_staging_pack("hero")
         reaper_pack = build_reaper_scoring_pack("theme")
-        assert blender_pack.app == "blender"
-        assert reaper_pack.app == "reaper"
+        assert blender_pack.app == "dcc_3d"
+        assert reaper_pack.app == "daw_audio"
         for step in blender_pack.steps + reaper_pack.steps:
             validate_studio_step_purity(step)
 
@@ -237,7 +237,7 @@ class TestFourGearExecution:
         def _obs() -> ObservationFrame:
             toggle["n"] += 1
             png = before_png if toggle["n"] % 2 == 1 else after_png
-            return ObservationFrame(window_title="REAPER v7", frame_png=png)
+            return ObservationFrame(window_title="DAW_AUDIO v7", frame_png=png)
 
         agent = ClosedLoopAgent(observer=_obs)
         res = agent.run_studio_hardware_pack(

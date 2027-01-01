@@ -491,3 +491,111 @@ def verify_handoff_fidelity(
         outgoing_source=out_src,
         incoming_source=in_src,
     )
+
+
+@dataclass(frozen=True)
+class EmpiricalFidelityReport:
+    """Empirical verbatim, child-CID, and PR fidelity verification report."""
+
+    passed: bool
+    verbatim_total: int
+    verbatim_preserved: int
+    missing_verbatim_steps: list[Any]
+    expected_child_cids: list[str]
+    missing_child_cids: list[str]
+    expected_prs: list[str]
+    missing_prs: list[str]
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "verbatim_total": self.verbatim_total,
+            "verbatim_preserved": self.verbatim_preserved,
+            "missing_verbatim_steps": list(self.missing_verbatim_steps),
+            "expected_child_cids": list(self.expected_child_cids),
+            "missing_child_cids": list(self.missing_child_cids),
+            "expected_prs": list(self.expected_prs),
+            "missing_prs": list(self.missing_prs),
+            "summary": self.summary,
+        }
+
+
+class HandoffFidelityVerifier:
+    """Empirical verifier for rendered handoff markdown against harvested session truth.
+
+    Checks three concrete invariants without hardcoded ``True`` assumptions:
+    1. Every verbatim user directive appears in ``handoff_markdown``.
+    2. Every expected active child CID appears in ``handoff_markdown`` or ``handoff_payload``.
+    3. Every expected open PR reference appears in ``handoff_markdown`` or ``handoff_payload``.
+    """
+
+    def verify(
+        self,
+        *,
+        s0: Mapping[str, Any],
+        handoff_markdown: str,
+        expected_child_cids: list[str] | set[str] | None = None,
+        expected_prs: list[str] | set[str] | None = None,
+    ) -> EmpiricalFidelityReport:
+        turns = s0.get("verbatim_user_turns") or []
+        verbatim_total = len(turns)
+        verbatim_preserved = 0
+        missing_steps: list[Any] = []
+        for turn in turns:
+            text = str(turn.get("text") or "")
+            if not text or text in handoff_markdown:
+                verbatim_preserved += 1
+            else:
+                missing_steps.append(turn.get("step_index"))
+
+        cids_to_check = sorted(
+            {
+                str(c).strip()
+                for c in (
+                    expected_child_cids
+                    if expected_child_cids is not None
+                    else (s0.get("active_child_cids") or [])
+                )
+                if str(c).strip()
+            }
+        )
+        missing_cids = [cid for cid in cids_to_check if cid not in handoff_markdown]
+
+        prs_to_check = sorted(
+            {
+                str(p).strip()
+                for p in (expected_prs or [])
+                if str(p).strip()
+            }
+        )
+        missing_prs = [pr for pr in prs_to_check if pr not in handoff_markdown]
+
+        passed = not missing_steps and not missing_cids and not missing_prs
+        if passed:
+            summary = (
+                f"Empirical fidelity PASS: {verbatim_preserved}/{verbatim_total} verbatim turns, "
+                f"{len(cids_to_check)} child CID(s), {len(prs_to_check)} PR(s) verified."
+            )
+        else:
+            parts: list[str] = []
+            if missing_steps:
+                parts.append(f"{len(missing_steps)} missing verbatim turn(s)")
+            if missing_cids:
+                parts.append(f"{len(missing_cids)} missing child CID(s)")
+            if missing_prs:
+                parts.append(f"{len(missing_prs)} missing PR(s)")
+            summary = f"Empirical fidelity FAIL: {', '.join(parts)}."
+
+        return EmpiricalFidelityReport(
+            passed=passed,
+            verbatim_total=verbatim_total,
+            verbatim_preserved=verbatim_preserved,
+            missing_verbatim_steps=missing_steps,
+            expected_child_cids=cids_to_check,
+            missing_child_cids=missing_cids,
+            expected_prs=prs_to_check,
+            missing_prs=missing_prs,
+            summary=summary,
+        )
+

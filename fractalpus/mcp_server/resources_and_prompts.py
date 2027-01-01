@@ -7,9 +7,13 @@ secrets, credentials, private local user paths, or capture artifacts.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import subprocess
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -275,6 +279,474 @@ def _read_mission_payload(repo_root: Path) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Read-only, lockless memory resources (issues & tablets) + ETag 304 tracker
+# ---------------------------------------------------------------------------
+
+_MEMORY_STALE_AFTER_S = 900.0
+_ETAG_LOCK = threading.Lock()
+_ETAG_STATE: dict[tuple[str, str], dict[str, Any]] = {}
+_ISSUE_NUM_RE = re.compile(r"^\d+$")
+_TABLET_COLLECTION_KEYS = ("tablets", "arrival_tablets", "items", "records")
+
+
+def _resolve_primary_repo_root(repo_root: Path) -> Path:
+    """Resolve the primary repo root, following linked-worktree ``.git`` files."""
+    root = repo_root.resolve()
+    dot_git = root / ".git"
+    if dot_git.is_file():
+        try:
+            content = dot_git.read_text(encoding="utf-8").strip()
+        except OSError:
+            return root
+        if content.startswith("gitdir:"):
+            gitdir_raw = content[len("gitdir:") :].strip()
+            gitdir = Path(gitdir_raw)
+            gitdir = (root / gitdir).resolve() if not gitdir.is_absolute() else gitdir.resolve()
+            commondir_file = gitdir / "commondir"
+            common_dir = gitdir
+            if commondir_file.is_file():
+                try:
+                    c_raw = commondir_file.read_text(encoding="utf-8").strip()
+                    c_path = Path(c_raw)
+                    common_dir = (
+                        (gitdir / c_path).resolve()
+                        if not c_path.is_absolute()
+                        else c_path.resolve()
+                    )
+                except OSError:
+                    common_dir = gitdir
+            if common_dir.name == ".git":
+                return common_dir.parent
+            if common_dir.parent.name == ".git":
+                return common_dir.parent.parent
+            if (
+                common_dir.parent.name == "worktrees"
+                and common_dir.parent.parent.name == ".git"
+            ):
+                return common_dir.parent.parent.parent
+    return root
+
+
+def _memory_scope_root(repo_root: Path) -> Path:
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        return Path(env_ops).resolve()
+    return _resolve_primary_repo_root(repo_root)
+
+
+def _resolve_living_cache_dir(repo_root: Path) -> Path:
+    """Resolve the shared living issue cache directory without side effects."""
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        return Path(env_ops).resolve() / "github_living_cache"
+    return _resolve_primary_repo_root(repo_root) / ".ops" / "github_living_cache"
+
+
+def _canonical_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _parse_timestamp(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _compute_age_and_stale(
+    timestamp: float | None,
+    *,
+    explicit_stale: bool = False,
+) -> tuple[float | None, bool]:
+    if timestamp is None:
+        return None, bool(explicit_stale)
+    age = max(0.0, datetime.now(timezone.utc).timestamp() - timestamp)
+    return round(age, 2), bool(explicit_stale or age > _MEMORY_STALE_AFTER_S)
+
+
+def _safe_source_path(path: Path, roots: tuple[Path, ...]) -> str:
+    resolved = path.resolve()
+    for base in roots:
+        try:
+            return resolved.relative_to(base.resolve()).as_posix()
+        except ValueError:
+            continue
+    return resolved.name
+
+
+def _record_memory_read(
+    scope_root: Path,
+    uri: str,
+    *,
+    etag: str,
+    missing: bool,
+    stale: bool,
+) -> dict[str, Any]:
+    key = (str(scope_root), uri)
+    with _ETAG_LOCK:
+        state = _ETAG_STATE.setdefault(
+            key,
+            {"etag": "", "total_reads": 0, "etag_304_hits": 0},
+        )
+        state["total_reads"] += 1
+        if missing:
+            cache_status = "miss"
+        elif stale:
+            cache_status = "stale"
+        elif etag and state.get("etag") == etag:
+            cache_status = "hit_304"
+            state["etag_304_hits"] += 1
+        else:
+            cache_status = "fresh"
+            state["etag"] = etag
+
+        total_reads = int(state["total_reads"])
+        etag_304_hits = int(state["etag_304_hits"])
+    hit_rate = round(etag_304_hits / total_reads, 4) if total_reads > 0 else 0.0
+    return {
+        "cache_status": cache_status,
+        "etag_304_hits": etag_304_hits,
+        "total_reads": total_reads,
+        "etag_304_hit_rate": hit_rate,
+    }
+
+
+def reset_memory_sync_metrics() -> None:
+    """Clear in-memory ETag 304 cache tracking state."""
+    with _ETAG_LOCK:
+        _ETAG_STATE.clear()
+
+
+def get_memory_sync_metrics(repo_root: Path | None = None) -> dict[str, Any]:
+    """Return aggregated ETag 304 metrics across tracked memory resources."""
+    scope_filter = (
+        str(_memory_scope_root(_resolve_repo_root(repo_root)))
+        if repo_root is not None
+        else None
+    )
+    with _ETAG_LOCK:
+        entries = 0
+        total_reads = 0
+        etag_304_hits = 0
+        for (scope_key, _uri), state in _ETAG_STATE.items():
+            if scope_filter is not None and scope_key != scope_filter:
+                continue
+            entries += 1
+            total_reads += int(state.get("total_reads", 0))
+            etag_304_hits += int(state.get("etag_304_hits", 0))
+    hit_rate = round(etag_304_hits / total_reads, 4) if total_reads > 0 else 0.0
+    return {
+        "entries": entries,
+        "total_reads": total_reads,
+        "etag_304_hits": etag_304_hits,
+        "etag_304_hit_rate": hit_rate,
+    }
+
+
+def _read_json_lockless(path: Path) -> tuple[str, Any]:
+    if not path.is_file():
+        return "miss", None
+    try:
+        return "ok", json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return "corrupt", None
+
+
+def _read_memory_issue(root: Path, raw_issue_num: str, uri: str) -> dict[str, Any]:
+    if not _ISSUE_NUM_RE.match(raw_issue_num):
+        raise MCPResourceError(f"Invalid issue resource URI: {uri}")
+    num = int(raw_issue_num)
+    primary_root = _resolve_primary_repo_root(root)
+    scope_root = _memory_scope_root(root)
+    cache_dir = _resolve_living_cache_dir(root)
+    source_roots = (root, primary_root, cache_dir.parent)
+
+    manifest_status, manifest_data = _read_json_lockless(cache_dir / "manifest.json")
+    manifest_meta: dict[str, Any] = {}
+    if manifest_status == "ok" and isinstance(manifest_data, dict):
+        if "etag" in manifest_data:
+            manifest_meta["manifest_etag"] = str(manifest_data.get("etag") or "")
+        if "rate_limit_remaining" in manifest_data:
+            manifest_meta["rate_limit_remaining"] = manifest_data.get(
+                "rate_limit_remaining"
+            )
+
+    candidates: list[Path] = [cache_dir / "issues" / f"{num}.json"]
+    if cache_dir.is_dir():
+        candidates.extend(sorted(cache_dir.glob(f"*_issue_{num}.json")))
+    candidates.append(cache_dir / f"issue_{num}.json")
+
+    chosen: Path | None = next((p for p in candidates if p.is_file()), None)
+    if chosen is None:
+        metrics = _record_memory_read(
+            scope_root, uri, etag="", missing=True, stale=False
+        )
+        return {
+            "uri": uri,
+            "resource_type": "issue",
+            "issue_number": num,
+            "found": False,
+            "status": "not_found",
+            "etag": "",
+            **metrics,
+            **manifest_meta,
+            "message": f"Issue #{num} not found in living issue cache.",
+        }
+
+    read_status, data = _read_json_lockless(chosen)
+    source = _safe_source_path(chosen, source_roots)
+    if read_status != "ok" or not isinstance(data, dict):
+        metrics = _record_memory_read(
+            scope_root, uri, etag="", missing=True, stale=False
+        )
+        return {
+            "uri": uri,
+            "resource_type": "issue",
+            "issue_number": num,
+            "found": False,
+            "status": "corrupt",
+            "etag": "",
+            "source": source,
+            **metrics,
+            **manifest_meta,
+            "message": f"Cached issue #{num} is unreadable or corrupt JSON.",
+        }
+
+    entry = data["issue"] if isinstance(data.get("issue"), dict) else data
+    fetched_at_utc = str(
+        entry.get("fetched_at_utc") or data.get("fetched_at_utc") or ""
+    )
+    ts = _parse_timestamp(fetched_at_utc)
+    if ts is None:
+        ts = _parse_timestamp(data.get("cached_at"))
+    explicit_stale = bool(data.get("stale", False) or entry.get("stale", False))
+    cache_age_s, stale = _compute_age_and_stale(ts, explicit_stale=explicit_stale)
+
+    etag = str(
+        data.get("etag")
+        or entry.get("etag")
+        or entry.get("body_sha256")
+        or _canonical_sha256(entry)
+    )
+    metrics = _record_memory_read(
+        scope_root, uri, etag=etag, missing=False, stale=stale
+    )
+
+    labels = entry.get("labels")
+    comments = entry.get("comments")
+    return {
+        "uri": uri,
+        "resource_type": "issue",
+        "issue_number": num,
+        "found": True,
+        "status": "ok",
+        "etag": etag,
+        **metrics,
+        "stale": stale,
+        "cache_age_s": cache_age_s,
+        "source": source,
+        "title": str(entry.get("title") or ""),
+        "body": str(entry.get("body") or ""),
+        "state": str(entry.get("state") or ""),
+        "labels": labels if isinstance(labels, list) else [],
+        "comments": comments if isinstance(comments, list) else [],
+        "fetched_at_utc": fetched_at_utc,
+        **manifest_meta,
+    }
+
+
+def _match_tablet_record(data: Any, tablet_id: str) -> dict[str, Any] | None:
+    if isinstance(data, list):
+        for item in data:
+            if (
+                isinstance(item, dict)
+                and str(item.get("tablet_id") or item.get("id") or "") == tablet_id
+            ):
+                return item
+        return None
+    if isinstance(data, dict):
+        if str(data.get("tablet_id") or data.get("id") or "") == tablet_id:
+            return data
+        for key in _TABLET_COLLECTION_KEYS:
+            coll = data.get(key)
+            if isinstance(coll, list):
+                found = _match_tablet_record(coll, tablet_id)
+                if found is not None:
+                    return found
+            elif isinstance(coll, dict):
+                direct = coll.get(tablet_id)
+                if isinstance(direct, dict):
+                    return direct
+                for item in coll.values():
+                    if (
+                        isinstance(item, dict)
+                        and str(item.get("tablet_id") or item.get("id") or "")
+                        == tablet_id
+                    ):
+                        return item
+    return None
+
+
+def _file_mtime(path: Path) -> float | None:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _read_memory_tablet(root: Path, raw_tablet_id: str, uri: str) -> dict[str, Any]:
+    tablet_id = raw_tablet_id.strip()
+    if (
+        not tablet_id
+        or ".." in tablet_id
+        or "/" in tablet_id
+        or "\\" in tablet_id
+    ):
+        raise MCPResourceError(f"Invalid tablet resource URI: {uri}")
+
+    primary_root = _resolve_primary_repo_root(root)
+    scope_root = _memory_scope_root(root)
+    ops_dirs: list[Path] = []
+    source_roots: list[Path] = [root, primary_root]
+    for candidate in (root, primary_root):
+        ops_p = candidate / ".ops"
+        if ops_p not in ops_dirs:
+            ops_dirs.append(ops_p)
+    env_ops = os.environ.get("FRACTALPUS_OPS_DIR", "").strip()
+    if env_ops:
+        env_ops_path = Path(env_ops).resolve()
+        if env_ops_path not in ops_dirs:
+            ops_dirs.append(env_ops_path)
+        source_roots.append(env_ops_path.parent)
+    source_roots_t = tuple(source_roots)
+
+    matched_path: Path | None = None
+    matched_record: dict[str, Any] | None = None
+    matched_markdown: str | None = None
+
+    for ops_dir in ops_dirs:
+        compiled = ops_dir / "rsi" / "compiled_arrival_tablets.json"
+        c_status, c_data = _read_json_lockless(compiled)
+        if c_status == "ok":
+            found = _match_tablet_record(c_data, tablet_id)
+            if found is not None:
+                matched_path = compiled
+                matched_record = found
+                break
+
+        for subdir in ("arrival_tablets", "epistemic"):
+            dpath = ops_dir / subdir
+            if not dpath.is_dir():
+                continue
+            for jpath in sorted(dpath.glob("*.json")):
+                j_status, j_data = _read_json_lockless(jpath)
+                if j_status != "ok":
+                    continue
+                if jpath.stem == tablet_id and isinstance(j_data, dict):
+                    matched_path = jpath
+                    matched_record = j_data
+                    break
+                found = _match_tablet_record(j_data, tablet_id)
+                if found is not None:
+                    matched_path = jpath
+                    matched_record = found
+                    break
+            if matched_record is not None:
+                break
+        if matched_record is not None:
+            break
+
+        if tablet_id in ("arrival_tablet", "default"):
+            md_path = ops_dir / "arrival_tablet.md"
+            if md_path.is_file():
+                try:
+                    matched_markdown = md_path.read_text(encoding="utf-8")
+                    matched_path = md_path
+                    break
+                except (OSError, UnicodeDecodeError):
+                    pass
+
+    if matched_path is None:
+        metrics = _record_memory_read(
+            scope_root, uri, etag="", missing=True, stale=False
+        )
+        return {
+            "uri": uri,
+            "resource_type": "tablet",
+            "tablet_id": raw_tablet_id,
+            "found": False,
+            "status": "not_found",
+            "etag": "",
+            **metrics,
+            "message": f"Tablet '{raw_tablet_id}' not found.",
+        }
+
+    source = _safe_source_path(matched_path, source_roots_t)
+    if matched_markdown is not None:
+        etag = hashlib.sha256(
+            matched_markdown.encode("utf-8", errors="replace")
+        ).hexdigest()
+        cache_age_s, stale = _compute_age_and_stale(_file_mtime(matched_path))
+        metrics = _record_memory_read(
+            scope_root, uri, etag=etag, missing=False, stale=stale
+        )
+        return {
+            "uri": uri,
+            "resource_type": "tablet",
+            "tablet_id": raw_tablet_id,
+            "found": True,
+            "status": "ok",
+            "etag": etag,
+            **metrics,
+            "stale": stale,
+            "cache_age_s": cache_age_s,
+            "source": source,
+            "content": matched_markdown,
+        }
+
+    assert matched_record is not None
+    ts = None
+    for ts_key in ("fetched_at_utc", "updated_at", "compiled_at", "created_at"):
+        ts = _parse_timestamp(matched_record.get(ts_key))
+        if ts is not None:
+            break
+    if ts is None:
+        ts = _file_mtime(matched_path)
+    explicit_stale = bool(matched_record.get("stale", False))
+    cache_age_s, stale = _compute_age_and_stale(ts, explicit_stale=explicit_stale)
+    etag = str(matched_record.get("etag") or _canonical_sha256(matched_record))
+    metrics = _record_memory_read(
+        scope_root, uri, etag=etag, missing=False, stale=stale
+    )
+    return {
+        "uri": uri,
+        "resource_type": "tablet",
+        "tablet_id": raw_tablet_id,
+        "found": True,
+        "status": "ok",
+        "etag": etag,
+        **metrics,
+        "stale": stale,
+        "cache_age_s": cache_age_s,
+        "source": source,
+        "tablet": matched_record,
+    }
+
+
+# ---------------------------------------------------------------------------
 # MCP Resources
 # ---------------------------------------------------------------------------
 
@@ -301,6 +773,18 @@ RESOURCE_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "uri": "fractalpus://mission",
         "name": "mission",
         "description": "Sanitized contents of `.ops/MISSION.json` if present.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "fractalpus://memory/issue/{number}",
+        "name": "memory_issue",
+        "description": "Read-only, lockless Living Issue mirror cache entry by issue number.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "fractalpus://memory/tablet/{id}",
+        "name": "memory_tablet",
+        "description": "Read-only, lockless arrival or epistemic tablet memory entry by id.",
         "mimeType": "application/json",
     },
 )
@@ -400,6 +884,12 @@ def read_resource(uri: str, *, repo_root: Path | None = None) -> dict[str, Any]:
         }
     elif uri == "fractalpus://mission":
         payload = _read_mission_payload(root)
+    elif uri.startswith("fractalpus://memory/issue/"):
+        raw_issue_num = uri[len("fractalpus://memory/issue/") :]
+        payload = _read_memory_issue(root, raw_issue_num, uri)
+    elif uri.startswith("fractalpus://memory/tablet/"):
+        raw_tablet_id = uri[len("fractalpus://memory/tablet/") :]
+        payload = _read_memory_tablet(root, raw_tablet_id, uri)
     else:
         raise MCPResourceError(f"Unknown MCP resource URI: {uri}")
 
@@ -479,10 +969,12 @@ __all__ = [
     "RESOURCE_DEFINITIONS",
     "MCPPromptError",
     "MCPResourceError",
+    "get_memory_sync_metrics",
     "get_prompt",
     "list_prompts",
     "list_resources",
     "read_resource",
+    "reset_memory_sync_metrics",
     "sanitize_payload",
     "sanitize_text",
 ]

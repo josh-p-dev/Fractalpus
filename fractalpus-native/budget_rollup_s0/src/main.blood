@@ -1,0 +1,181 @@
+namespace budget_rollup_s0
+
+@derive(std.Json)
+priv struct SelfTestResponse {
+    pub ok: bool
+    pub crate: str
+    pub version: str
+    pub checks_passed: u64
+}
+
+priv fn run_self_test() -> u64 {
+    let passed: u64 = 0u64
+
+    // 1. Valid rollup with exact decimal arithmetic & verified provenance gate
+    let ok_json = "{\"rows\":[{\"row_id\":\"r1\",\"cost_usd\":1.10,\"savings_usd\":5.25,\"verified_savings\":true,\"provenance\":\"receipt:abc\"},{\"row_id\":\"r2\",\"cost\":0.20,\"savings\":10.0,\"verified_savings\":true,\"provenance\":\"   \"},{\"row_id\":\"r3\",\"cost\":0.10,\"savings\":2.50,\"verified_savings\":false,\"provenance\":\"receipt:def\"}]}"
+    let ok_res = eval_rollup_json(ok_json)
+    if ok_res.ok
+        && ok_res.row_count == 3u64
+        && ok_res.verified_savings_count == 1u64
+        && ok_res.total_cost_micros == 1400000i64
+        && ok_res.total_savings_micros == 17750000i64
+        && ok_res.total_verified_savings_micros == 5250000i64
+        && ok_res.net_roi_micros == 3850000i64
+    {
+        passed += 1u64
+    }
+
+    // 2. Reject negative cost (fail-closed, never clamp to 0)
+    let neg_cost = eval_rollup_json("{\"rows\":[{\"row_id\":\"neg\",\"cost_usd\":-0.01,\"savings_usd\":1.0}]}")
+    if !neg_cost.ok && neg_cost.error_code == "BUDGET_ROW_INVALID" {
+        passed += 1u64
+    }
+
+    // 3. Reject negative savings (including scientific notation)
+    let neg_sav = eval_rollup_json("{\"rows\":[{\"row_id\":\"neg_s\",\"cost_usd\":1.0,\"savings_usd\":-1e-6}]}")
+    if !neg_sav.ok && neg_sav.error_code == "BUDGET_ROW_INVALID" {
+        passed += 1u64
+    }
+
+    // 4. Reject non-finite literals (bare and string)
+    let nan_res = eval_rollup_json("{\"rows\":[{\"row_id\":\"nan\",\"cost_usd\":\"NaN\"}]}")
+    let inf_res = eval_rollup_json("{\"rows\":[{\"row_id\":\"inf\",\"savings_usd\":Infinity}]}")
+    let ninf_res = eval_rollup_json("{\"rows\":[{\"row_id\":\"ninf\",\"cost_usd\":\"-Infinity\"}]}")
+    if !nan_res.ok && nan_res.error_code == "BUDGET_ROW_INVALID"
+        && !inf_res.ok && inf_res.error_code == "BUDGET_ROW_INVALID"
+        && !ninf_res.ok && ninf_res.error_code == "BUDGET_ROW_INVALID"
+    {
+        passed += 1u64
+    }
+
+    // 5. Reject malformed JSON
+    let bad_res = eval_rollup_json("{not valid json")
+    if !bad_res.ok && bad_res.error_code == "MALFORMED_INPUT" {
+        passed += 1u64
+    }
+
+    passed
+}
+
+priv fn read_stdin_bytes() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0u64 {}
+    buf
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: budget_rollup_s0 <--version|self-test|eval-json|eval <path>>")
+        return 2u8
+    }
+
+    let cmd = args[0]
+    match cmd {
+        "--version" => {
+            std.sys.Stdio.write_out("budget_rollup_s0 0.1.0\n")?
+            0u8
+        },
+        "-V" => {
+            std.sys.Stdio.write_out("budget_rollup_s0 0.1.0\n")?
+            0u8
+        },
+        "version" => {
+            std.sys.Stdio.write_out("budget_rollup_s0 0.1.0\n")?
+            0u8
+        },
+        "self-test" => {
+            let checks = run_self_test()
+            let ok = checks == 5u64
+            let out = std.json.encode(SelfTestResponse {
+                ok: ok,
+                crate: "budget_rollup_s0",
+                version: "0.1.0",
+                checks_passed: checks,
+            })
+            std.sys.Stdio.write_out("$out\n")?
+            if ok { 0u8 } else { 1u8 }
+        },
+        "eval-json" => {
+            let buf = read_stdin_bytes()?
+            let raw_opt: Option<str> = try {
+                let text = buf.to_str()?
+                .Some(text)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            match raw_opt {
+                .Some(raw_json) => {
+                    let resp = eval_rollup_json(raw_json)
+                    let out = encode_result_json(resp)
+                    std.sys.Stdio.write_out("$out\n")?
+                    if resp.ok { 0u8 } else { 1u8 }
+                },
+                .None => {
+                    let out = encode_result_json(make_err("MALFORMED_INPUT", "stdin is not valid UTF-8"))
+                    std.sys.Stdio.write_out("$out\n")?
+                    1u8
+                },
+            }
+        },
+        "eval" => {
+            if args.len() < 2u64 {
+                std.sys.Stdio.eprintln("usage: budget_rollup_s0 eval <path>")
+                return 2u8
+            }
+            let path = args[1]
+            let read_res: Option<Vec<u8>> = try {
+                let data = std.sys.Fs.read(path)?
+                .Some(data)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match read_res {
+                .Some(raw_bytes) => {
+                    let text_opt: Option<str> = try {
+                        let text = raw_bytes.to_str()?
+                        .Some(text)
+                    } catch {
+                        std.Malformed { .. } => .None
+                    }
+                    match text_opt {
+                        .Some(raw_json) => {
+                            let resp = eval_rollup_json(raw_json)
+                            let out = encode_result_json(resp)
+                            std.sys.Stdio.write_out("$out\n")?
+                            if resp.ok { 0u8 } else { 1u8 }
+                        },
+                        .None => {
+                            let out = encode_result_json(make_err("MALFORMED_INPUT", "file is not valid UTF-8"))
+                            std.sys.Stdio.write_out("$out\n")?
+                            1u8
+                        },
+                    }
+                },
+                .None => {
+                    let out = encode_result_json(make_err("MALFORMED_INPUT", "failed to read input file"))
+                    std.sys.Stdio.write_out("$out\n")?
+                    1u8
+                },
+            }
+        },
+        _ => {
+            std.sys.Stdio.eprintln("budget_rollup_s0: unknown command '$cmd'")
+            2u8
+        },
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

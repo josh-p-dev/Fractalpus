@@ -1,0 +1,871 @@
+namespace budget_rollup_s0
+
+@derive(Eq, Show)
+pub struct BudgetRollupResult {
+    pub ok: bool
+    pub error_code: str
+    pub reason: str
+    pub row_count: u64
+    pub verified_savings_count: u64
+    pub total_cost_micros: i64
+    pub total_savings_micros: i64
+    pub total_verified_savings_micros: i64
+    pub net_roi_micros: i64
+}
+
+priv struct ParseState {
+    pub data: Vec<u8>
+    pub pos: u64
+}
+
+priv fn make_err(code: str, reason: str) -> BudgetRollupResult {
+    BudgetRollupResult {
+        ok: false,
+        error_code: code.clone(),
+        reason: reason.clone(),
+        row_count: 0u64,
+        verified_savings_count: 0u64,
+        total_cost_micros: 0i64,
+        total_savings_micros: 0i64,
+        total_verified_savings_micros: 0i64,
+        net_roi_micros: 0i64,
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let res: Option<str> = try {
+        let t = out.to_str()?
+        .Some(t)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match res {
+        .Some(t) => t,
+        .None => s.clone(),
+    }
+}
+
+priv fn slice_to_str(data: [u8], start: u64, end: u64) -> str {
+    if end <= start {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(data[i])
+    }
+    let res: Option<str> = try {
+        let t = out.to_str()?
+        .Some(t)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match res {
+        .Some(t) => t,
+        .None => "",
+    }
+}
+
+pub fn format_micros_usd(micros: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    let abs_val: u64 = if micros < 0i64 {
+        out.push_byte(45u8) // '-'
+        // Safe negation without i64::MIN overflow
+        (0i64 - (micros + 1i64)).to_u64() + 1u64
+    } else {
+        micros.to_u64()
+    }
+    let whole = abs_val / 1000000u64
+    let frac = abs_val % 1000000u64
+    out.push_u64(whole)
+    if frac > 0u64 {
+        out.push_byte(46u8) // '.'
+        let digits: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let rem = frac
+        let idx: u64 = 6u64
+        while idx > 0u64 {
+            idx -= 1u64
+            digits[idx] = (48u64 + (rem % 10u64)).to_u8()
+            rem /= 10u64
+        }
+        let end: u64 = 6u64
+        while end > 0u64 && digits[end - 1u64] == 48u8 {
+            end -= 1u64
+        }
+        for i in 0..end {
+            out.push_byte(digits[i])
+        }
+    }
+    let res: Option<str> = try {
+        let t = out.to_str()?
+        .Some(t)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match res {
+        .Some(t) => t,
+        .None => "0",
+    }
+}
+
+pub fn encode_result_json(r: BudgetRollupResult) -> str {
+    let code_json = std.json.encode(r.error_code)
+    let reason_json = std.json.encode(r.reason)
+    let tc = format_micros_usd(r.total_cost_micros)
+    let ts = format_micros_usd(r.total_savings_micros)
+    let tvs = format_micros_usd(r.total_verified_savings_micros)
+    let roi = format_micros_usd(r.net_roi_micros)
+    let ok_str = if r.ok { "true" } else { "false" }
+    "{\"ok\":$ok_str,\"error_code\":$code_json,\"reason\":$reason_json,\"row_count\":${r.row_count},\"verified_savings_count\":${r.verified_savings_count},\"total_cost_usd\":$tc,\"total_savings_usd\":$ts,\"total_verified_savings_usd\":$tvs,\"net_roi_usd\":$roi}"
+}
+
+priv fn skip_ws(mut st: ParseState) {
+    let n = st.data.len()
+    while st.pos < n {
+        let b = st.data[st.pos]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            st.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_delim(b: u8) -> bool {
+    is_ws(b) || b == 44u8 || b == 125u8 || b == 93u8 || b == 58u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_json_string(mut st: ParseState) -> Option<str> {
+    skip_ws(mut st)
+    let n = st.data.len()
+    if st.pos >= n || st.data[st.pos] != 34u8 {
+        return .None
+    }
+    st.pos += 1u64
+    let out = std.bytes.Bytes.new()
+    while st.pos < n {
+        let b = st.data[st.pos]
+        if b == 34u8 {
+            st.pos += 1u64
+            let res: Option<str> = try {
+                let t = out.to_str()?
+                .Some(t)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            return res
+        } else if b == 92u8 {
+            st.pos += 1u64
+            if st.pos >= n {
+                return .None
+            }
+            let esc = st.data[st.pos]
+            st.pos += 1u64
+            match esc {
+                34u8 => out.push_byte(34u8),  // "
+                92u8 => out.push_byte(92u8),  // \
+                47u8 => out.push_byte(47u8),  // /
+                98u8 => out.push_byte(8u8),   // \b
+                102u8 => out.push_byte(12u8), // \f
+                110u8 => out.push_byte(10u8), // \n
+                114u8 => out.push_byte(13u8), // \r
+                116u8 => out.push_byte(9u8),  // \t
+                117u8 => {
+                    // \uXXXX (ASCII / basic UTF-8 BMP)
+                    if st.pos + 4u64 > n {
+                        return .None
+                    }
+                    let .Some(h0) = hex_val(st.data[st.pos]) else { return .None }
+                    let .Some(h1) = hex_val(st.data[st.pos + 1u64]) else { return .None }
+                    let .Some(h2) = hex_val(st.data[st.pos + 2u64]) else { return .None }
+                    let .Some(h3) = hex_val(st.data[st.pos + 3u64]) else { return .None }
+                    st.pos += 4u64
+                    let cp = (h0 << 12u32) | (h1 << 8u32) | (h2 << 4u32) | h3
+                    if cp < 128u32 {
+                        out.push_byte(cp.to_u8())
+                    } else if cp < 2048u32 {
+                        out.push_byte((192u32 | (cp >> 6u32)).to_u8())
+                        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+                    } else {
+                        out.push_byte((224u32 | (cp >> 12u32)).to_u8())
+                        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+                        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+                    }
+                },
+                _ => return .None,
+            }
+        } else if b < 32u8 {
+            return .None
+        } else {
+            out.push_byte(b)
+            st.pos += 1u64
+        }
+    }
+    .None
+}
+
+priv fn parse_json_bool(mut st: ParseState) -> Option<bool> {
+    skip_ws(mut st)
+    let n = st.data.len()
+    if st.pos + 4u64 <= n
+        && st.data[st.pos] == 116u8
+        && st.data[st.pos + 1u64] == 114u8
+        && st.data[st.pos + 2u64] == 117u8
+        && st.data[st.pos + 3u64] == 101u8
+    {
+        st.pos += 4u64
+        return .Some(true)
+    }
+    if st.pos + 5u64 <= n
+        && st.data[st.pos] == 102u8
+        && st.data[st.pos + 1u64] == 97u8
+        && st.data[st.pos + 2u64] == 108u8
+        && st.data[st.pos + 3u64] == 115u8
+        && st.data[st.pos + 4u64] == 101u8
+    {
+        st.pos += 5u64
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn try_consume_null(mut st: ParseState) -> bool {
+    skip_ws(mut st)
+    let n = st.data.len()
+    if st.pos + 4u64 <= n
+        && st.data[st.pos] == 110u8
+        && st.data[st.pos + 1u64] == 117u8
+        && st.data[st.pos + 2u64] == 108u8
+        && st.data[st.pos + 3u64] == 108u8
+    {
+        if st.pos + 4u64 == n || is_delim(st.data[st.pos + 4u64]) {
+            st.pos += 4u64
+            return true
+        }
+    }
+    false
+}
+
+priv fn skip_json_value(mut st: ParseState) -> bool {
+    skip_ws(mut st)
+    let n = st.data.len()
+    if st.pos >= n {
+        return false
+    }
+    let b = st.data[st.pos]
+    if b == 34u8 {
+        return parse_json_string(mut st).is_some()
+    }
+    if b == 123u8 {
+        // Object
+        st.pos += 1u64
+        skip_ws(mut st)
+        if st.pos < n && st.data[st.pos] == 125u8 {
+            st.pos += 1u64
+            return true
+        }
+        loop {
+            if parse_json_string(mut st).is_none() {
+                return false
+            }
+            skip_ws(mut st)
+            if st.pos >= n || st.data[st.pos] != 58u8 {
+                return false
+            }
+            st.pos += 1u64
+            if !skip_json_value(mut st) {
+                return false
+            }
+            skip_ws(mut st)
+            if st.pos >= n {
+                return false
+            }
+            let sep = st.data[st.pos]
+            if sep == 44u8 {
+                st.pos += 1u64
+            } else if sep == 125u8 {
+                st.pos += 1u64
+                return true
+            } else {
+                return false
+            }
+        }
+    }
+    if b == 91u8 {
+        // Array
+        st.pos += 1u64
+        skip_ws(mut st)
+        if st.pos < n && st.data[st.pos] == 93u8 {
+            st.pos += 1u64
+            return true
+        }
+        loop {
+            if !skip_json_value(mut st) {
+                return false
+            }
+            skip_ws(mut st)
+            if st.pos >= n {
+                return false
+            }
+            let sep = st.data[st.pos]
+            if sep == 44u8 {
+                st.pos += 1u64
+            } else if sep == 93u8 {
+                st.pos += 1u64
+                return true
+            } else {
+                return false
+            }
+        }
+    }
+    if try_consume_null(mut st) {
+        return true
+    }
+    if parse_json_bool(mut st).is_some() {
+        return true
+    }
+    // Number token
+    let start = st.pos
+    while st.pos < n && !is_delim(st.data[st.pos]) {
+        st.pos += 1u64
+    }
+    st.pos > start
+}
+
+// Parse a decimal string (e.g. "12.34", "1e-6", "-0.01", "NaN", "Infinity")
+// into non-negative i64 micro-dollars (1e6 scale).
+// Returns .None on any invalid, negative, non-finite, or overflowing value.
+priv fn parse_nonneg_micros(raw: str) -> Option<i64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let lower = ascii_lower(trimmed)
+    if lower == "nan" || lower == "+nan" || lower == "-nan"
+        || lower == "inf" || lower == "+inf" || lower == "-inf"
+        || lower == "infinity" || lower == "+infinity" || lower == "-infinity"
+    {
+        return .None
+    }
+
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    let pos: u64 = 0u64
+    let is_neg = false
+    if bytes[pos] == 45u8 {
+        is_neg = true
+        pos += 1u64
+    } else if bytes[pos] == 43u8 {
+        pos += 1u64
+    }
+    if pos >= n {
+        return .None
+    }
+
+    // Collect significant digits and track decimal point position.
+    let digits: Vec<u8> = []
+    let has_digit = false
+    let has_nonzero = false
+    let frac_digits: i64 = 0i64
+    let seen_dot = false
+
+    while pos < n {
+        let b = bytes[pos]
+        if is_digit(b) {
+            has_digit = true
+            let d = b - 48u8
+            if d != 0u8 {
+                has_nonzero = true
+            }
+            if has_nonzero {
+                digits.push(d)
+            }
+            if seen_dot {
+                frac_digits += 1i64
+            }
+            pos += 1u64
+        } else if b == 46u8 && !seen_dot {
+            seen_dot = true
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    if !has_digit {
+        return .None
+    }
+
+    // Optional exponent: e/E [+/-] digits
+    let exp_val: i64 = 0i64
+    if pos < n && (bytes[pos] == 101u8 || bytes[pos] == 69u8) {
+        pos += 1u64
+        let exp_neg = false
+        if pos < n && bytes[pos] == 45u8 {
+            exp_neg = true
+            pos += 1u64
+        } else if pos < n && bytes[pos] == 43u8 {
+            pos += 1u64
+        }
+        let exp_has_digit = false
+        while pos < n && is_digit(bytes[pos]) {
+            exp_has_digit = true
+            if exp_val < 1000000i64 {
+                exp_val = exp_val * 10i64 + (bytes[pos] - 48u8).to_i64()
+            }
+            pos += 1u64
+        }
+        if !exp_has_digit {
+            return .None
+        }
+        if exp_neg {
+            exp_val = 0i64 - exp_val
+        }
+    }
+
+    if pos != n {
+        return .None
+    }
+
+    // Reject ANY strictly negative value (< 0). Never silently clamp to 0.
+    if is_neg && has_nonzero {
+        return .None
+    }
+    if !has_nonzero {
+        return .Some(0i64)
+    }
+
+    // Value in micro-dollars = digits * 10^(exp_val - frac_digits + 6)
+    let shift: i64 = exp_val - frac_digits + 6i64
+    // Trim trailing zeros in digits, absorbing into shift
+    let dlen = digits.len()
+    while dlen > 0u64 && digits[dlen - 1u64] == 0u8 {
+        dlen -= 1u64
+        shift += 1i64
+    }
+
+    let max_micros: i64 = 9000000000000000000i64
+    let result: i64 = 0i64
+    if shift >= 0i64 {
+        for i in 0..dlen {
+            let d = digits[i].to_i64()
+            if result > (max_micros - d) / 10i64 {
+                return .None
+            }
+            result = result * 10i64 + d
+        }
+        let s = shift
+        while s > 0i64 {
+            if result > max_micros / 10i64 {
+                return .None
+            }
+            result = result * 10i64
+            s -= 1i64
+        }
+        .Some(result)
+    } else {
+        // Need to divide by 10^(-shift) with half-up rounding
+        let drop: i64 = 0i64 - shift
+        let dlen_i = dlen.to_i64()
+        if drop > dlen_i {
+            return .Some(0i64)
+        }
+        let keep: i64 = dlen_i - drop
+        let keep_u = keep.to_u64()
+        for i in 0..keep_u {
+            let d = digits[i].to_i64()
+            if result > (max_micros - d) / 10i64 {
+                return .None
+            }
+            result = result * 10i64 + d
+        }
+        if keep_u < dlen && digits[keep_u] >= 5u8 {
+            if result >= max_micros {
+                return .None
+            }
+            result += 1i64
+        }
+        .Some(result)
+    }
+}
+
+priv fn parse_amount_field(mut st: ParseState) -> Result<i64, str> {
+    skip_ws(mut st)
+    let n = st.data.len()
+    if st.pos >= n {
+        return .Err("MALFORMED_INPUT")
+    }
+    let b = st.data[st.pos]
+    if b == 34u8 {
+        // String amount (e.g. "12.50", "-1", "NaN", "Infinity")
+        let .Some(s) = parse_json_string(mut st) else {
+            return .Err("MALFORMED_INPUT")
+        }
+        match parse_nonneg_micros(s) {
+            .Some(v) => .Ok(v),
+            .None => .Err("BUDGET_ROW_INVALID"),
+        }
+    } else if try_consume_null(mut st) {
+        .Ok(0i64)
+    } else if b == 123u8 || b == 91u8 || b == 116u8 || b == 102u8 {
+        // Reject object, array, bool as invalid row amount
+        if b == 116u8 || b == 102u8 {
+            if parse_json_bool(mut st).is_some() {
+                return .Err("BUDGET_ROW_INVALID")
+            }
+            return .Err("MALFORMED_INPUT")
+        }
+        if !skip_json_value(mut st) {
+            return .Err("MALFORMED_INPUT")
+        }
+        .Err("BUDGET_ROW_INVALID")
+    } else {
+        // Raw JSON numeric or non-finite token (e.g. 12.34, -0.01, -1e-6, NaN, Infinity, -Infinity)
+        let start = st.pos
+        while st.pos < n && !is_delim(st.data[st.pos]) {
+            st.pos += 1u64
+        }
+        if st.pos == start {
+            return .Err("MALFORMED_INPUT")
+        }
+        let tok = slice_to_str(st.data.view_of(), start, st.pos)
+        match parse_nonneg_micros(tok) {
+            .Some(v) => .Ok(v),
+            .None => .Err("BUDGET_ROW_INVALID"),
+        }
+    }
+}
+
+priv fn checked_add_micros(a: i64, b: i64) -> Option<i64> {
+    let max_micros: i64 = 9000000000000000000i64
+    if b > 0i64 && a > max_micros - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn parse_row_object(
+    mut st: ParseState,
+    mut total_cost: i64,
+    mut total_savings: i64,
+    mut total_verified: i64,
+    mut verified_count: u64,
+) -> Result<(), BudgetRollupResult> {
+    skip_ws(mut st)
+    let n = st.data.len()
+    if st.pos >= n || st.data[st.pos] != 123u8 {
+        return .Err(make_err("MALFORMED_INPUT", "each budget row must be a JSON object"))
+    }
+    st.pos += 1u64
+    skip_ws(mut st)
+    if st.pos >= n {
+        return .Err(make_err("MALFORMED_INPUT", "unterminated budget row object"))
+    }
+
+    let row_savings: i64 = 0i64
+    let is_verified = false
+    let provenance = ""
+
+    if st.data[st.pos] == 125u8 {
+        st.pos += 1u64
+        return .Ok(())
+    }
+
+    loop {
+        let .Some(key) = parse_json_string(mut st) else {
+            return .Err(make_err("MALFORMED_INPUT", "expected string key in budget row object"))
+        }
+        skip_ws(mut st)
+        if st.pos >= n || st.data[st.pos] != 58u8 {
+            return .Err(make_err("MALFORMED_INPUT", "expected ':' after key in budget row object"))
+        }
+        st.pos += 1u64
+        skip_ws(mut st)
+
+        if key == "cost_usd" || key == "cost" {
+            match parse_amount_field(mut st) {
+                .Ok(val) => {
+                    let .Some(next_cost) = checked_add_micros(total_cost, val) else {
+                        return .Err(make_err("BUDGET_ROW_INVALID", "cost total overflow"))
+                    }
+                    total_cost = next_cost
+                },
+                .Err(code) => {
+                    let msg = if code == "BUDGET_ROW_INVALID" {
+                        "cost must be a finite non-negative number"
+                    } else {
+                        "malformed JSON in cost field"
+                    }
+                    return .Err(make_err(code, msg))
+                },
+            }
+        } else if key == "savings_usd" || key == "savings" {
+            match parse_amount_field(mut st) {
+                .Ok(val) => {
+                    let .Some(next_row_sav) = checked_add_micros(row_savings, val) else {
+                        return .Err(make_err("BUDGET_ROW_INVALID", "savings total overflow"))
+                    }
+                    row_savings = next_row_sav
+                    let .Some(next_sav) = checked_add_micros(total_savings, val) else {
+                        return .Err(make_err("BUDGET_ROW_INVALID", "savings total overflow"))
+                    }
+                    total_savings = next_sav
+                },
+                .Err(code) => {
+                    let msg = if code == "BUDGET_ROW_INVALID" {
+                        "savings must be a finite non-negative number"
+                    } else {
+                        "malformed JSON in savings field"
+                    }
+                    return .Err(make_err(code, msg))
+                },
+            }
+        } else if key == "verified_savings" {
+            if try_consume_null(mut st) {
+                is_verified = false
+            } else {
+                let .Some(flag) = parse_json_bool(mut st) else {
+                    return .Err(make_err("BUDGET_ROW_INVALID", "verified_savings must be a boolean"))
+                }
+                is_verified = flag
+            }
+        } else if key == "provenance" {
+            if try_consume_null(mut st) {
+                provenance = ""
+            } else {
+                let .Some(p) = parse_json_string(mut st) else {
+                    return .Err(make_err("BUDGET_ROW_INVALID", "provenance must be a string"))
+                }
+                provenance = p
+            }
+        } else if key == "row_id" {
+            if !try_consume_null(mut st) {
+                if parse_json_string(mut st).is_none() {
+                    return .Err(make_err("MALFORMED_INPUT", "row_id must be a string or null"))
+                }
+            }
+        } else {
+            if !skip_json_value(mut st) {
+                return .Err(make_err("MALFORMED_INPUT", "malformed value in budget row object"))
+            }
+        }
+
+        skip_ws(mut st)
+        if st.pos >= n {
+            return .Err(make_err("MALFORMED_INPUT", "unterminated budget row object"))
+        }
+        let sep = st.data[st.pos]
+        if sep == 44u8 {
+            st.pos += 1u64
+        } else if sep == 125u8 {
+            st.pos += 1u64
+            break
+        } else {
+            return .Err(make_err("MALFORMED_INPUT", "expected ',' or '}' in budget row object"))
+        }
+    }
+
+    if is_verified && !provenance.trim().is_empty() {
+        let .Some(next_ver) = checked_add_micros(total_verified, row_savings) else {
+            return .Err(make_err("BUDGET_ROW_INVALID", "verified savings total overflow"))
+        }
+        total_verified = next_ver
+        if row_savings > 0i64 {
+            verified_count += 1u64
+        }
+    }
+
+    .Ok(())
+}
+
+priv fn parse_rows_array(mut st: ParseState) -> BudgetRollupResult {
+    skip_ws(mut st)
+    let n = st.data.len()
+    if st.pos >= n || st.data[st.pos] != 91u8 {
+        return make_err("MALFORMED_INPUT", "expected '[' for rows array")
+    }
+    st.pos += 1u64
+    skip_ws(mut st)
+
+    let total_cost: i64 = 0i64
+    let total_savings: i64 = 0i64
+    let total_verified: i64 = 0i64
+    let verified_count: u64 = 0u64
+    let row_count: u64 = 0u64
+
+    if st.pos < n && st.data[st.pos] == 93u8 {
+        st.pos += 1u64
+        return BudgetRollupResult {
+            ok: true,
+            error_code: "",
+            reason: "ok",
+            row_count: 0u64,
+            verified_savings_count: 0u64,
+            total_cost_micros: 0i64,
+            total_savings_micros: 0i64,
+            total_verified_savings_micros: 0i64,
+            net_roi_micros: 0i64,
+        }
+    }
+
+    loop {
+        match parse_row_object(
+            mut st,
+            mut total_cost,
+            mut total_savings,
+            mut total_verified,
+            mut verified_count,
+        ) {
+            .Ok(()) => {
+                row_count += 1u64
+            },
+            .Err(err) => {
+                return err
+            },
+        }
+        skip_ws(mut st)
+        if st.pos >= n {
+            return make_err("MALFORMED_INPUT", "unterminated rows array")
+        }
+        let sep = st.data[st.pos]
+        if sep == 44u8 {
+            st.pos += 1u64
+        } else if sep == 93u8 {
+            st.pos += 1u64
+            break
+        } else {
+            return make_err("MALFORMED_INPUT", "expected ',' or ']' in rows array")
+        }
+    }
+
+    let net_roi = total_verified - total_cost
+    BudgetRollupResult {
+        ok: true,
+        error_code: "",
+        reason: "ok",
+        row_count: row_count,
+        verified_savings_count: verified_count,
+        total_cost_micros: total_cost,
+        total_savings_micros: total_savings,
+        total_verified_savings_micros: total_verified,
+        net_roi_micros: net_roi,
+    }
+}
+
+pub fn eval_rollup_json(raw_json: str) -> BudgetRollupResult {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return make_err("MALFORMED_INPUT", "input JSON must not be empty")
+    }
+    let st = ParseState {
+        data: std.bytes.of_str(trimmed),
+        pos: 0u64,
+    }
+    skip_ws(mut st)
+    let n = st.data.len()
+    if st.pos >= n {
+        return make_err("MALFORMED_INPUT", "input JSON must not be empty")
+    }
+    let first = st.data[st.pos]
+    if first == 91u8 {
+        let res = parse_rows_array(mut st)
+        if !res.ok {
+            return res
+        }
+        skip_ws(mut st)
+        if st.pos != n {
+            return make_err("MALFORMED_INPUT", "trailing characters after JSON array")
+        }
+        return res
+    }
+    if first != 123u8 {
+        return make_err("MALFORMED_INPUT", "expected JSON object with 'rows' array or top-level array")
+    }
+
+    st.pos += 1u64
+    skip_ws(mut st)
+    if st.pos >= n {
+        return make_err("MALFORMED_INPUT", "unterminated JSON object")
+    }
+    if st.data[st.pos] == 125u8 {
+        return make_err("MALFORMED_INPUT", "missing 'rows' array in input object")
+    }
+
+    let found_rows = false
+    let final_res = make_err("MALFORMED_INPUT", "missing 'rows' array in input object")
+
+    loop {
+        let .Some(key) = parse_json_string(mut st) else {
+            return make_err("MALFORMED_INPUT", "expected string key in top-level JSON object")
+        }
+        skip_ws(mut st)
+        if st.pos >= n || st.data[st.pos] != 58u8 {
+            return make_err("MALFORMED_INPUT", "expected ':' after key in top-level JSON object")
+        }
+        st.pos += 1u64
+        skip_ws(mut st)
+        if key == "rows" {
+            let res = parse_rows_array(mut st)
+            if !res.ok {
+                return res
+            }
+            found_rows = true
+            final_res = res
+        } else {
+            if !skip_json_value(mut st) {
+                return make_err("MALFORMED_INPUT", "malformed value in top-level JSON object")
+            }
+        }
+        skip_ws(mut st)
+        if st.pos >= n {
+            return make_err("MALFORMED_INPUT", "unterminated JSON object")
+        }
+        let sep = st.data[st.pos]
+        if sep == 44u8 {
+            st.pos += 1u64
+        } else if sep == 125u8 {
+            st.pos += 1u64
+            break
+        } else {
+            return make_err("MALFORMED_INPUT", "expected ',' or '}' in top-level JSON object")
+        }
+    }
+
+    skip_ws(mut st)
+    if st.pos != n {
+        return make_err("MALFORMED_INPUT", "trailing characters after JSON object")
+    }
+    if !found_rows {
+        return make_err("MALFORMED_INPUT", "missing 'rows' array in input object")
+    }
+    final_res
+}

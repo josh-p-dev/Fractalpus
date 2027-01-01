@@ -1,0 +1,6 @@
+Package {
+    name: "budget_rollup_s0"
+    version: "0.1.0"
+    entry: "budget_rollup_s0.main"
+    caps: [.Env, .Fs, .Stdio]
+}

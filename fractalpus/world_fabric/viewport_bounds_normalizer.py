@@ -14,6 +14,13 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from fractalpus.world_fabric.multi_monitor_viewport_router import (
+    resolve_viewport_dpi_bounds,
+    route_and_convert_box,
+    route_and_convert_point,
+    scale_box_by_dpi,
+    scale_point_by_dpi,
+)
 from fractalpus.world_fabric.native_hwnd_bounds_bridge import (
     DEFAULT_DPI,
     canonicalize_hwnd_bounds,
@@ -38,15 +45,6 @@ def _validate_number(value: Any, invalid_code: str) -> tuple[float | None, str |
     if not math.isfinite(num):
         return None, "NON_FINITE_COORDINATE"
     return num, None
-
-
-def _validate_dpi(dpi: Any) -> tuple[float | None, str | None]:
-    if isinstance(dpi, bool) or not isinstance(dpi, (int, float)):
-        return None, "INVALID_DPI"
-    val = float(dpi)
-    if not math.isfinite(val) or val <= 0.0:
-        return None, "INVALID_DPI"
-    return val, None
 
 
 def _validate_point(point: Any) -> tuple[tuple[float, float] | None, str | None]:
@@ -98,10 +96,6 @@ def _validate_viewport(raw_bounds: Any, frame: Any) -> tuple[dict[str, Any] | No
         if canon.get(flag):
             return None, err_code
 
-    dpi, dpi_err = _validate_dpi(canon.get("dpi", DEFAULT_DPI))
-    if dpi_err is not None or dpi is None:
-        return None, dpi_err or "INVALID_DPI"
-
     if frame == "window":
         keys = ("physical_left", "physical_top", "physical_right", "physical_bottom")
     else:
@@ -118,116 +112,129 @@ def _validate_viewport(raw_bounds: Any, frame: Any) -> tuple[dict[str, Any] | No
     if pr <= pl or pb <= pt:
         return None, "VIEWPORT_DEGENERATE"
 
-    ll = pl * DEFAULT_DPI / dpi
-    lt = pt * DEFAULT_DPI / dpi
-    lr = pr * DEFAULT_DPI / dpi
-    lb = pb * DEFAULT_DPI / dpi
-    if not all(math.isfinite(v) for v in (ll, lt, lr, lb)):
-        return None, "NON_FINITE_COORDINATE"
-    if lr <= ll or lb <= lt:
-        return None, "VIEWPORT_DEGENERATE"
+    mon_raw = (
+        canon.get("monitor_left"),
+        canon.get("monitor_top"),
+        canon.get("monitor_right"),
+        canon.get("monitor_bottom"),
+    )
+    monitor_bounds: tuple[float, float, float, float] | None = None
+    if all(
+        not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+        for v in mon_raw
+    ):
+        ml, mt, mr, mb = (float(v) for v in mon_raw)
+        if mr > ml and mb > mt:
+            monitor_bounds = (ml, mt, mr, mb)
+
+    resolved = resolve_viewport_dpi_bounds(
+        (pl, pt, pr, pb),
+        canon.get("dpi", DEFAULT_DPI),
+        monitor_bounds=monitor_bounds,
+    )
+    if not isinstance(resolved, dict) or not resolved.get("ok"):
+        code = resolved.get("error") if isinstance(resolved, dict) else None
+        return None, str(code) if code else "VIEWPORT_DEGENERATE"
 
     return {
-        "dpi": dpi,
-        "physical": (pl, pt, pr, pb),
-        "logical": (ll, lt, lr, lb),
+        "dpi": resolved["dpi"],
+        "scale_factor": resolved["scale_factor"],
+        "physical": resolved["physical"],
+        "logical": resolved["logical"],
+        "monitor_id": resolved["monitor_id"],
     }, None
 
 
 def physical_to_logical_point(point: Any, dpi: Any = DEFAULT_DPI) -> dict[str, Any]:
     """Convert a physical-pixel ``(x, y)`` point to DPI-scaled logical coordinates."""
-    dpi_f, err = _validate_dpi(dpi)
-    if err is not None or dpi_f is None:
-        return _err(err or "INVALID_DPI")
-    pt, err = _validate_point(point)
-    if err is not None or pt is None:
-        return _err(err or "INVALID_POINT")
-    lx = pt[0] * DEFAULT_DPI / dpi_f
-    ly = pt[1] * DEFAULT_DPI / dpi_f
-    if not (math.isfinite(lx) and math.isfinite(ly)):
-        return _err("NON_FINITE_COORDINATE")
+    res = scale_point_by_dpi(point, dpi=dpi, target_space="logical")
+    if not isinstance(res, dict) or not res.get("ok"):
+        code = res.get("error") if isinstance(res, dict) else None
+        return _err(str(code) if code else "INVALID_POINT")
     return {
         "ok": True,
         "read_only": True,
-        "dpi": dpi_f,
-        "space": "logical",
-        "point": (lx, ly),
+        "dpi": res["dpi"],
+        "space": res["space"],
+        "point": res["point"],
     }
 
 
 def logical_to_physical_point(point: Any, dpi: Any = DEFAULT_DPI) -> dict[str, Any]:
     """Convert a DPI-scaled logical ``(x, y)`` point to physical pixels."""
-    dpi_f, err = _validate_dpi(dpi)
-    if err is not None or dpi_f is None:
-        return _err(err or "INVALID_DPI")
-    pt, err = _validate_point(point)
-    if err is not None or pt is None:
-        return _err(err or "INVALID_POINT")
-    px = pt[0] * dpi_f / DEFAULT_DPI
-    py = pt[1] * dpi_f / DEFAULT_DPI
-    if not (math.isfinite(px) and math.isfinite(py)):
-        return _err("NON_FINITE_COORDINATE")
+    res = scale_point_by_dpi(point, dpi=dpi, target_space="physical")
+    if not isinstance(res, dict) or not res.get("ok"):
+        code = res.get("error") if isinstance(res, dict) else None
+        return _err(str(code) if code else "INVALID_POINT")
     return {
         "ok": True,
         "read_only": True,
-        "dpi": dpi_f,
-        "space": "physical",
-        "point": (px, py),
+        "dpi": res["dpi"],
+        "space": res["space"],
+        "point": res["point"],
     }
 
 
 def physical_to_logical_box(box: Any, dpi: Any = DEFAULT_DPI) -> dict[str, Any]:
     """Convert a physical-pixel ``(left, top, right, bottom)`` box to logical coordinates."""
-    dpi_f, err = _validate_dpi(dpi)
-    if err is not None or dpi_f is None:
-        return _err(err or "INVALID_DPI")
-    bx, err = _validate_box(box)
-    if err is not None or bx is None:
-        return _err(err or "INVALID_BOX")
-    ll = bx[0] * DEFAULT_DPI / dpi_f
-    lt = bx[1] * DEFAULT_DPI / dpi_f
-    lr = bx[2] * DEFAULT_DPI / dpi_f
-    lb = bx[3] * DEFAULT_DPI / dpi_f
-    if not all(math.isfinite(v) for v in (ll, lt, lr, lb)):
-        return _err("NON_FINITE_COORDINATE")
-    if lr < ll or lb < lt:
-        return _err("INVERTED_BOX")
-    if lr == ll or lb == lt:
-        return _err("DEGENERATE_BOX")
+    res = scale_box_by_dpi(box, dpi=dpi, target_space="logical")
+    if not isinstance(res, dict) or not res.get("ok"):
+        code = res.get("error") if isinstance(res, dict) else None
+        return _err(str(code) if code else "INVALID_BOX")
     return {
         "ok": True,
         "read_only": True,
-        "dpi": dpi_f,
-        "space": "logical",
-        "box": (ll, lt, lr, lb),
+        "dpi": res["dpi"],
+        "space": res["space"],
+        "box": res["box"],
     }
 
 
 def logical_to_physical_box(box: Any, dpi: Any = DEFAULT_DPI) -> dict[str, Any]:
     """Convert a logical ``(left, top, right, bottom)`` box to physical pixels."""
-    dpi_f, err = _validate_dpi(dpi)
-    if err is not None or dpi_f is None:
-        return _err(err or "INVALID_DPI")
-    bx, err = _validate_box(box)
-    if err is not None or bx is None:
-        return _err(err or "INVALID_BOX")
-    pl = bx[0] * dpi_f / DEFAULT_DPI
-    pt = bx[1] * dpi_f / DEFAULT_DPI
-    pr = bx[2] * dpi_f / DEFAULT_DPI
-    pb = bx[3] * dpi_f / DEFAULT_DPI
-    if not all(math.isfinite(v) for v in (pl, pt, pr, pb)):
-        return _err("NON_FINITE_COORDINATE")
-    if pr < pl or pb < pt:
-        return _err("INVERTED_BOX")
-    if pr == pl or pb == pt:
-        return _err("DEGENERATE_BOX")
+    res = scale_box_by_dpi(box, dpi=dpi, target_space="physical")
+    if not isinstance(res, dict) or not res.get("ok"):
+        code = res.get("error") if isinstance(res, dict) else None
+        return _err(str(code) if code else "INVALID_BOX")
     return {
         "ok": True,
         "read_only": True,
-        "dpi": dpi_f,
-        "space": "physical",
-        "box": (pl, pt, pr, pb),
+        "dpi": res["dpi"],
+        "space": res["space"],
+        "box": res["box"],
     }
+
+
+def route_viewport_point(
+    monitors: Any,
+    point: Any,
+    *,
+    source_space: str = "physical",
+    target_space: str = "logical",
+) -> dict[str, Any]:
+    """Route a point across monitors and convert between coordinate spaces."""
+    return route_and_convert_point(
+        monitors,
+        point,
+        source_space=source_space,
+        target_space=target_space,
+    )
+
+
+def route_viewport_box(
+    monitors: Any,
+    box: Any,
+    *,
+    source_space: str = "physical",
+    target_space: str = "logical",
+) -> dict[str, Any]:
+    """Route a box across monitors and convert between coordinate spaces."""
+    return route_and_convert_box(
+        monitors,
+        box,
+        source_space=source_space,
+        target_space=target_space,
+    )
 
 
 def normalize_viewport_point(
@@ -397,4 +404,6 @@ __all__ = [
     "normalize_viewport_point",
     "physical_to_logical_box",
     "physical_to_logical_point",
+    "route_viewport_box",
+    "route_viewport_point",
 ]

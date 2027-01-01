@@ -27,6 +27,12 @@ from fractalpus.security.pqc_crypto import (
     sign_envelope,
     verify_envelope,
 )
+from fractalpus.security.standing_authority_verifier import (
+    AuthorityDecision,
+    AuthorityManifest,
+    StandingAuthorityVerifier,
+    verify_authority_manifest,
+)
 
 POLICY_SCHEMA_VERSION: Final[str] = "org-policy-pack.v1"
 
@@ -582,6 +588,56 @@ class PolicyPackEvaluator:
             eval_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
+    def evaluate_standing_authority(
+        self,
+        action: str,
+        manifest: AuthorityManifest | Mapping[str, Any] | str | None,
+        *,
+        command: str = "",
+        target_path: str = "",
+        metadata: Mapping[str, Any] | None = None,
+        now_utc: datetime | None = None,
+    ) -> AuthorityDecision:
+        """Evaluate *action* against immutable hard walls and a PQC-signed manifest."""
+        verifier = StandingAuthorityVerifier(
+            self._trusted_public_keys,
+            pqc_strict=self._pqc_strict,
+        )
+        return verifier.evaluate(
+            action,
+            manifest,
+            command=command,
+            target_path=target_path,
+            metadata=metadata,
+            now_utc=now_utc,
+        )
+
+
+def evaluate_standing_authority(
+    action: str,
+    manifest: AuthorityManifest | Mapping[str, Any] | str | None,
+    *,
+    trusted_public_keys: Mapping[str, bytes],
+    command: str = "",
+    target_path: str = "",
+    metadata: Mapping[str, Any] | None = None,
+    pqc_strict: bool = True,
+    now_utc: datetime | None = None,
+) -> AuthorityDecision:
+    """Evaluate *action* against immutable hard walls and a PQC-signed manifest."""
+    verifier = StandingAuthorityVerifier(
+        trusted_public_keys,
+        pqc_strict=pqc_strict,
+    )
+    return verifier.evaluate(
+        action,
+        manifest,
+        command=command,
+        target_path=target_path,
+        metadata=metadata,
+        now_utc=now_utc,
+    )
+
 
 __all__ = [
     "ERR_DEPRECATED_ALG_BLOCKED",
@@ -594,12 +650,17 @@ __all__ = [
     "ERR_POLICY_SYMLINK_ESCAPE",
     "ERR_POLICY_UNTRUSTED_KEY",
     "POLICY_SCHEMA_VERSION",
+    "AuthorityDecision",
+    "AuthorityManifest",
     "OrgPolicyPackV1",
     "PolicyEvaluationReceipt",
     "PolicyPackError",
     "PolicyPackEvaluator",
+    "StandingAuthorityVerifier",
     "canonical_policy_payload",
+    "evaluate_standing_authority",
     "load_policy_pack",
     "sign_policy_pack",
+    "verify_authority_manifest",
     "verify_policy_pack",
 ]

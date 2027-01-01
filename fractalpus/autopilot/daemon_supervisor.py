@@ -2287,6 +2287,39 @@ class AutopilotDaemonSupervisor:
                         }
                     )
 
+        friction_proposal_status = "none"
+        friction_episodes_path = self.repo_dir / ".ops" / "eval" / "faculty_friction_episodes.jsonl"
+        friction_registry_path = self.repo_dir / ".ops" / "eval" / "faculty_friction_registry.json"
+        if friction_episodes_path.is_file():
+            try:
+                from fractalpus.faculty_formation import (
+                    FrictionEpisode,
+                    evaluate_and_persist_faculty,
+                )
+
+                friction_episodes: list[FrictionEpisode] = []
+                for raw in friction_episodes_path.read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines():
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(item, dict) and item.get("episode_id") and item.get("signature"):
+                        friction_episodes.append(FrictionEpisode.from_dict(item))
+                if friction_episodes:
+                    gate_decision = evaluate_and_persist_faculty(
+                        friction_episodes,
+                        None,
+                        friction_registry_path,
+                    )
+                    friction_proposal_status = gate_decision.status
+            except Exception as exc:  # noqa: BLE001 - isolate friction faculty errors
+                friction_proposal_status = f"error:{type(exc).__name__}"
+
         return {
             "dry_run": False,
             "status": "ok" if chain.get("ok") else "degraded",
@@ -2298,6 +2331,7 @@ class AutopilotDaemonSupervisor:
             "active_families": active_families,
             "formed_count": len(formed),
             "formed": formed,
+            "friction_proposal_status": friction_proposal_status,
         }
 
     def _run_immortality(self, *, dry_run: bool) -> dict[str, Any]:

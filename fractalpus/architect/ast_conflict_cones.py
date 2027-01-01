@@ -635,13 +635,39 @@ def _validate_lanes_schema(lanes: list[dict[str, Any]]) -> str | None:
     return None
 
 
+def _auto_discover_lanes(repo_root: Path, *, exclude_tests: bool = True) -> list[dict[str, Any]]:
+    """Auto-discover conflict-cone lanes from top-level source directories."""
+    walked = _walk_source_files(repo_root, exclude_tests=exclude_tests)
+    top_dirs: list[str] = []
+    seen: set[str] = set()
+    has_root_files = False
+    for rel, _abs_p, _lang in walked:
+        if "/" in rel:
+            top = rel.split("/", 1)[0]
+            if top and top not in seen and top not in _EFFECTIVE_SKIP_DIRS:
+                seen.add(top)
+                top_dirs.append(top)
+        else:
+            has_root_files = True
+
+    top_dirs.sort()
+    lanes: list[dict[str, Any]] = [
+        {"lane": dirname, "owned_globs": [f"{dirname}/**"]}
+        for dirname in top_dirs
+    ]
+    if not lanes and has_root_files:
+        lanes.append({"lane": "root", "owned_globs": ["*"]})
+    return lanes
+
+
 def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog=prog or "python -m fractalpus.architect.ast_conflict_cones",
         description="Polyglot symbol-level AST conflict cone predictor.",
     )
-    parser.add_argument("--repo", default=".", help="Repository root path (default: .)")
-    parser.add_argument("--lanes", required=True, help="Inline JSON or path to JSON file defining lanes/conversations.")
+    parser.add_argument("target", nargs="?", default=None, help="Repository root path (default: .)")
+    parser.add_argument("--repo", default=None, help="Repository root path (default: .)")
+    parser.add_argument("--lanes", required=False, default=None, help="Inline JSON or path to JSON file defining lanes/conversations. If omitted, lanes are auto-discovered.")
     parser.add_argument("--max-depth", type=int, default=3, help="Maximum transitive reverse-dependency depth (default: 3).")
     parser.add_argument("--include-tests", action="store_true", help="Include test directories and test files in the symbol graph.")
     parser.add_argument("--allow-empty-lanes", action="store_true", help="Allow non-read-only lanes whose owned_globs match 0 files.")
@@ -649,25 +675,34 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     parser.add_argument("--fail-on-risk", type=float, default=None, help="Exit with code 2 if max_risk_score >= threshold or direct overlaps exist.")
     args = parser.parse_args(argv)
 
-    try:
-        lanes = _load_lanes_arg(args.lanes)
-    except Exception as exc:  # noqa: BLE001
-        print(f"error: invalid --lanes input: {exc}", file=sys.stderr)
-        return 1
+    repo_arg = args.target if args.target is not None else (args.repo if args.repo is not None else ".")
+    repo_root = Path(repo_arg).expanduser().resolve()
 
-    schema_err = _validate_lanes_schema(lanes)
-    if schema_err is not None:
-        print(f"error: {schema_err}", file=sys.stderr)
-        return 2
+    if args.lanes is not None:
+        lane_source = "explicit"
+        try:
+            lanes = _load_lanes_arg(args.lanes)
+        except Exception as exc:  # noqa: BLE001
+            print(f"error: invalid --lanes input: {exc}", file=sys.stderr)
+            return 1
+
+        schema_err = _validate_lanes_schema(lanes)
+        if schema_err is not None:
+            print(f"error: {schema_err}", file=sys.stderr)
+            return 2
+    else:
+        lane_source = "auto_discovered"
+        lanes = _auto_discover_lanes(repo_root, exclude_tests=not args.include_tests)
 
     report = analyze_conflict_cones(
-        args.repo,
+        repo_root,
         lanes,
         exclude_tests=not args.include_tests,
         max_depth=max(1, args.max_depth),
     )
+    report["lane_source"] = lane_source
 
-    if not args.allow_empty_lanes:
+    if lane_source == "explicit" and not args.allow_empty_lanes:
         read_only_by_slot: dict[str, bool] = {}
         for idx, item in enumerate(lanes):
             if not isinstance(item, dict):
@@ -705,6 +740,7 @@ __all__ = [
     "_GRAPH_CACHE_LOCK",
     "_GRAPH_MEM_CACHE",
     "IncrementalEdgeCache",
+    "_auto_discover_lanes",
     "_build_blood_symbol_index",
     "_build_gd_class_index",
     "_build_go_dir_index",

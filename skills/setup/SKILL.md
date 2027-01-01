@@ -138,6 +138,18 @@ fractalpus doctor --fix
 fractalpus capabilities --verify-live
 ```
 
+## Optional `(Recommended)` Cross-Family PR Reviewer (`claude -p`)
+
+When a local Claude Code CLI (`claude`) is detected, `fractalpus init` and `SessionStart` consent discovery suggest enabling it as a `(Recommended)` opt-in — it is **never** enabled silently and makes **zero API calls** when disabled.
+
+```bash
+fractalpus peer-review explain               # WHAT / HOW / WHY
+fractalpus peer-review status                # Detected binary, consent & enable state
+fractalpus peer-review enable claude-code    # Explicit opt-in (or: fractalpus init --enable-claude-sniper)
+```
+
+For parallel disjoint worktree builders, see [claude-sniper](slashCommand;claude-sniper) (`fractalpus claude-pool`).
+
 ## 1-Tap Handoffs
 
 - [fractalpus](slashCommand;fractalpus) — Launch a dedicated pinned `[L0]` project lead on the configured repo.

@@ -919,6 +919,45 @@ def cmd_init(args: argparse.Namespace) -> int:
     if stack_report is not None:
         _print_stack_auto_profiler_summary(stack_report)
 
+    # 3b. Consent-gated local `claude` CLI auto-detection (zero silent enablement)
+    enable_claude_sniper = bool(getattr(args, "enable_claude_sniper", False))
+    try:
+        from fractalpus.onboarding.consent_discovery import (
+            _is_claude_sniper_enabled,
+            discover_local_claude_cli,
+            format_claude_sniper_what_how_why,
+        )
+
+        if enable_claude_sniper:
+            current_cfg = _read_json(cfg_target) if cfg_target.is_file() else cfg
+            if not isinstance(current_cfg, dict):
+                current_cfg = dict(cfg)
+            pr_sec = current_cfg.get("peer_reviewers")
+            if not isinstance(pr_sec, dict):
+                pr_sec = {}
+            cc_sec = pr_sec.get("claude_code")
+            if not isinstance(cc_sec, dict):
+                cc_sec = {}
+            cc_sec["enabled"] = True
+            cc_sec["cli"] = "claude"
+            cc_sec["consent_granted"] = True
+            pr_sec["claude_code"] = cc_sec
+            current_cfg["peer_reviewers"] = pr_sec
+            _atomic_write_json(cfg_target, current_cfg)
+            cfg = current_cfg
+            print(f"[Claude Sniper] Enabled claude-code peer reviewer with explicit consent in {cfg_target}")
+        elif not _is_claude_sniper_enabled(cfg):
+            detected_claude = discover_local_claude_cli()
+            if detected_claude:
+                print(
+                    f"\n[Claude Sniper] (Recommended) Local Claude Code CLI detected at {detected_claude}.\n"
+                    f"{format_claude_sniper_what_how_why()}\n"
+                    "  Enable: fractalpus peer-review enable claude-code "
+                    "(or re-run fractalpus init --enable-claude-sniper)"
+                )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] claude sniper detection skipped: {exc}", file=sys.stderr)
+
     contention_summary = _cli_attr("_run_init_contention_scan", _run_init_contention_scan)(repo_dir, timeout_s=4.5)
     if contention_summary:
         print(f"\n[Amdahl Contention Scan]\n{contention_summary}")
@@ -1044,6 +1083,13 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
     p_init.add_argument("--preset", help="Optional preset name from examples/ to apply to .ops/fractalpus.json.")
     p_init.add_argument("--airgap", action="store_true", help="Configure airgap privacy mode, default-off tablet export, Helium eco gear, and repo-isolated .ops/ paths.")
     p_init.add_argument("--codex-hooks", action="store_true", help="Also stamp .codex/hooks.json and .codex/run_hook.py.")
+    p_init.add_argument(
+        "--enable-claude-sniper",
+        dest="enable_claude_sniper",
+        action="store_true",
+        default=False,
+        help="Explicitly opt in to headless `claude -p` cross-family PR reviewer (never enabled silently).",
+    )
     p_init.add_argument("--bootstrap-main", dest="bootstrap_main", action="store_true", help="If inside a git repo with unborn HEAD (0 commits), create an initial empty baseline commit.")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing stamped files.")
     p_init.set_defaults(func=cmd_init)

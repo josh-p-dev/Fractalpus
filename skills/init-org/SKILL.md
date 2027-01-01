@@ -58,6 +58,7 @@ fractalpus init --autonomy high --yes --auto --autopilot --no-auto-upgrade --gho
 - `--airgap` — Configures airgap privacy mode and repo-isolated `.ops/` paths.
 - `--auto` — Profiles your project stack and tailors project defaults.
 - `--codex-hooks` — Also installs `.codex/hooks.json` and `.codex/run_hook.py`.
+- `--enable-claude-sniper` — Explicitly opt in to the `(Recommended)` headless `claude -p` cross-family PR reviewer when local `claude` CLI is detected (never enabled silently; zero API calls when disabled). Check details anytime with `fractalpus peer-review explain` or enable later with `fractalpus peer-review enable claude-code`. Optional parallel disjoint builders: `fractalpus claude-pool`.
 
 ## 3. What Setup Creates
 

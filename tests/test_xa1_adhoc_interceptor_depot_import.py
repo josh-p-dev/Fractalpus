@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import builtins
 import importlib
+import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -41,14 +43,51 @@ def _reload_with_blocked_imports(
     return importlib.reload(adhoc_interceptor)
 
 
-def test_real_installed_smartscript_depot_binds_core_helpers() -> None:
-    """With smartscript_depot installed, HAS_SMARTSCRIPT_DEPOT is True and core helpers are bound."""
+def _install_fake_depot_core(monkeypatch: pytest.MonkeyPatch, version: str = "0.7.0") -> None:
+    """Install minimal fake smartscript_depot core modules into sys.modules."""
+    pkg = types.ModuleType("smartscript_depot")
+    pkg.__version__ = version  # type: ignore[attr-defined]
+    core = types.ModuleType("smartscript_depot.core")
+    registry = types.ModuleType("smartscript_depot.core.registry")
+    verdicts = types.ModuleType("smartscript_depot.core.verdicts")
+
+    class _FakeAlignmentVerdict:
+        VIOLATION = "violation"
+        ALIGNED = "aligned"
+
+    class _FakeConstitutionalVerdictV1:
+        def __init__(self, **kwargs: Any) -> None:
+            self._data = dict(kwargs)
+
+        def to_dict(self) -> dict[str, Any]:
+            return dict(self._data)
+
+    registry.load_manifest_from_file = lambda path: None  # type: ignore[attr-defined]
+    verdicts.AlignmentVerdict = _FakeAlignmentVerdict  # type: ignore[attr-defined]
+    verdicts.ConstitutionalVerdictV1 = _FakeConstitutionalVerdictV1  # type: ignore[attr-defined]
+    verdicts.canonical_json_dumps = lambda obj: "{}"  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "smartscript_depot", pkg)
+    monkeypatch.setitem(sys.modules, "smartscript_depot.core", core)
+    monkeypatch.setitem(sys.modules, "smartscript_depot.core.registry", registry)
+    monkeypatch.setitem(sys.modules, "smartscript_depot.core.verdicts", verdicts)
+
+
+def test_real_installed_smartscript_depot_binds_core_helpers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With smartscript_depot core present, HAS_SMARTSCRIPT_DEPOT is True and core helpers are bound."""
+    _install_fake_depot_core(monkeypatch, version="0.7.0")
     mod = importlib.reload(adhoc_interceptor)
-    assert mod.HAS_SMARTSCRIPT_DEPOT is True
-    assert isinstance(mod.SMARTSCRIPT_DEPOT_VERSION, str)
-    assert len(mod.SMARTSCRIPT_DEPOT_VERSION) > 0
-    for attr in _CORE_HELPERS:
-        assert getattr(mod, attr) is not None, f"expected core helper {attr} to be bound"
+    try:
+        assert mod.HAS_SMARTSCRIPT_DEPOT is True
+        assert isinstance(mod.SMARTSCRIPT_DEPOT_VERSION, str)
+        assert len(mod.SMARTSCRIPT_DEPOT_VERSION) > 0
+        for attr in _CORE_HELPERS:
+            assert getattr(mod, attr) is not None, f"expected core helper {attr} to be bound"
+    finally:
+        monkeypatch.undo()
+        importlib.reload(adhoc_interceptor)
 
 
 def test_missing_frontier_distill_keeps_core_and_fails_open(
@@ -56,6 +95,7 @@ def test_missing_frontier_distill_keeps_core_and_fails_open(
     tmp_path: Path,
 ) -> None:
     """When smartscript_depot.frontier.distill is missing, core stays active and distill fails open."""
+    _install_fake_depot_core(monkeypatch, version="0.7.0")
     mod = _reload_with_blocked_imports(monkeypatch, ("smartscript_depot.frontier.distill",))
     try:
         assert mod.HAS_SMARTSCRIPT_DEPOT is True

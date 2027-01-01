@@ -80,7 +80,11 @@ pub struct IpcEndpoint {
 pub fn windows_pipe_endpoint(user_or_hash: str) -> IpcEndpoint {
     let clean = user_or_hash.trim()
     let suffix = if ipc_is_safe_token(clean) { clean } else { "default" }
-    let pipe_path = "\\\\.\\pipe\\fractalpus-hooks-" + suffix
+    let prefix = "\\\\.\\pipe\\fractalpus-hooks-"
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + suffix.len())
+    out.push_str(prefix)
+    out.push_str(suffix)
+    let pipe_path = out.to_str() ?? "\\\\.\\pipe\\fractalpus-hooks-default"
     IpcEndpoint {
         kind: "named_pipe",
         path: pipe_path,
@@ -95,9 +99,13 @@ pub fn posix_unix_endpoint(runtime_dir: str) -> IpcEndpoint {
         let sub: view str = base[0u64..base.len() - 1u64]
         sub.to_owned()
     } else {
-        base.to_owned()
+        base.clone()
     }
-    let sock_path = trimmed + "/fractalpus-hooks.sock"
+    let suffix = "/fractalpus-hooks.sock"
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + suffix.len())
+    out.push_str(trimmed)
+    out.push_str(suffix)
+    let sock_path = out.to_str() ?? "/fractalpus-hooks.sock"
     IpcEndpoint {
         kind: "af_unix",
         path: sock_path,
@@ -189,7 +197,7 @@ pub fn new_single_flight_lock(pid: u64, started_ms: u64, endpoint_path: str) -> 
     SingleFlightLock {
         pid: pid,
         started_ms: started_ms,
-        endpoint_path: endpoint_path,
+        endpoint_path: endpoint_path.clone(),
     }
 }
 

@@ -134,8 +134,18 @@ def test_blood_fastpath_workflow_wires_three_os_crucible_gate() -> None:
     if next_job_match is not None:
         crucible_section = crucible_section[: len(crucible_match.group(0)) + next_job_match.start()]
 
-    for os_name in ("ubuntu-latest", "macos-latest", "windows-latest"):
+    for os_name, max_p50, max_p99 in (
+        ("ubuntu-latest", "4.0", "10.0"),
+        ("macos-latest", "20.0", "40.0"),
+        ("windows-latest", "50.0", "80.0"),
+    ):
         assert os_name in crucible_section
+        os_match = re.search(
+            rf"- os: {re.escape(os_name)}\b.*?max_p50_ms: \"{re.escape(max_p50)}\".*?max_p99_ms: \"{re.escape(max_p99)}\"",
+            crucible_section,
+            re.DOTALL,
+        )
+        assert os_match is not None, f"Missing tight budget {max_p50}/{max_p99} for {os_name}"
     assert "fractalpus.hooks_bench.native_hook_crucible" in crucible_section
-    assert "--max-p99-ms 10.0" in crucible_section
-    assert "--max-p50-ms 4.0" in crucible_section
+    assert "--max-p99-ms ${{ matrix.max_p99_ms }}" in crucible_section
+    assert "--max-p50-ms ${{ matrix.max_p50_ms }}" in crucible_section

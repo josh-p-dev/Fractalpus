@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.65] - 2027-01-01
+
+**Wave-8 Fleet Telemetry, SmartScripts Canary/Strangler-Fig & Multi-Seat Desktop-Pool Release** (**22/22 consecutive published green micro-releases!**) shipping **15 merged commits** since `v5.21.64`, completing **Wave-8 Epic `EN #8795` (3/3)**, **Epic `EO #8796` (3/3)**, **Epic `EP` (3/3)**, **wheel-parity fix `#8822`**, **`EL-1`/`EL-3`**, **`EQ-3`**, **`ER-2`**, and **CNSA 2.0 native self-test harness `#8805`**!
+
+### Fixed — Wheel Packaging Parity (`#8822`)
+- **Subpackage `__init__.py` Parity (`#8795`, `#8822`):** Added missing `__init__.py` markers for `fractalpus/memory_cells` and `fractalpus/telemetry_cells` so 100% of subpackages ship cleanly inside built wheels.
+
+### Added & Refactored — Fleet Telemetry (`EN`), SmartScripts Rollout/Strangler-Fig (`EO`), Desktop Pool (`EP`), Autopilot & Security (`EL`, `EQ-3`, `ER-2`)
+- **`EN` Fleet Metrics Exporter, SLO Burn-Rate Engine & Bucket-A Support Bundle (`#8797` `#8817`, `#8799` `#8818`, `#8801` `#8819`):** Pure-stdlib OTLP-JSON/NDJSON fleet metrics exporter, multi-window fleet SLO burn-rate engine, and zero-PII Bucket-A redacted diagnostic support bundle generator with SHA-384 manifest (**Epic `EN #8795` 3/3**).
+- **`EO` Canary Promotion Gate, Offline PQC Pack Lockfile Resolver & Monolith Strangler-Fig (`#8798` `#8815`, `#8800` `#8816`, `#8802` `#8823`):** Receipt-driven canary promotion and auto-rollback gate, offline SHA-384/PQC pack lockfile pinning resolver, and pure-helper extraction from `dag_executor.py` & `fleet_ops.py` (**Epic `EO #8796` 3/3**).
+- **`EP` Multi-Seat Health, Input Pacing & Replay Verifier (`#8808` `#8824`, `#8809` `#8820`, `#8810` `#8821`):** Cross-OS seat health and leak detector, hardware input latency & focus-contention profiler, and multi-seat SHA-384 session replay verifier (**Epic `EP` 3/3**).
+- **`EL`, `EQ-3`, `ER-2` & Native Self-Test (`#8793`, `#8788`, `#8834`, `#8837`, `#8805`):** Vectorless BM25+metadata hybrid living-memory index (`<25ms` top-K), Thompson-bandit specialist promotion crucible, atomic config migration guard with SHA-384 rollback, cross-OS daemon lock healer watchdog, and cross-OS binary self-test / CNSA 2.0 SHA-384 harness.
+
 ## [5.21.64] - 2027-01-01
 
 **Auto-Upgrade Poisoned-ETag Cure, Air-Gap Mirror Failover & 1K-Session Chaos Release** (**21/21 consecutive published green micro-releases!**) shipping **16 merged commits** since `v5.21.63`, completing **P0 Epic `EJ #8770` (3/3)**, **Epic `EM #8774` (3/3)**, **Epic `EH #8756` (3/3)**, **Epic `EG` (3/3)**, **Epic `EI` (3/3)**, and **`EL-2`**!

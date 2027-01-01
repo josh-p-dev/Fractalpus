@@ -471,3 +471,21 @@ def _can_share_l3_parent_ticket(
     if ex_pissue and ca_pissue:
         return ex_pissue == ca_pissue
     return True
+
+
+def verify_glob_conflict_fencing(
+    *,
+    overlapping_contenders: int = 8,
+    disjoint_contenders: int = 8,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Delegate distributed glob-reservation conflict fencing verification (HD-2)."""
+    from .glob_conflict_fencing_verifier import (
+        verify_glob_conflict_fencing as _verify_glob_conflict_fencing,
+    )
+
+    return _verify_glob_conflict_fencing(
+        overlapping_contenders=overlapping_contenders,
+        disjoint_contenders=disjoint_contenders,
+        now=now,
+    )

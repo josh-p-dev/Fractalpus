@@ -71,7 +71,8 @@ def propose_scar_snipers(repo_root: Path, *, limit: int = 5) -> list[dict[str, A
         ts_raw: Any = None
         if isinstance(rec, dict):
             ts_raw = (
-                rec.get("timestamp")
+                rec.get("utc")
+                or rec.get("timestamp")
                 or rec.get("last_seen")
                 or rec.get("updated_at")
                 or rec.get("recorded_at")

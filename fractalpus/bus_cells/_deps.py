@@ -87,12 +87,13 @@ def record_degraded_organ(
             del _DEGRADED_ORGANS[: len(_DEGRADED_ORGANS) - _MAX_IN_MEMORY_DEGRADED_ORGANS]
 
     # Best-effort JSONL append ONLY when target ops_dir already exists (never create stray .ops/).
+    # Under pytest, skip implicit cwd/.ops writes so unit tests do not pollute production telemetry.
     target_ops: pathlib.Path | None = None
     if ops_dir is not None:
         cand = pathlib.Path(ops_dir)
         if cand.is_dir():
             target_ops = cand
-    else:
+    elif not os.environ.get("PYTEST_CURRENT_TEST"):
         try:
             cwd_ops = pathlib.Path.cwd() / ".ops"
             if cwd_ops.is_dir():

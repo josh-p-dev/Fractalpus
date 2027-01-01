@@ -357,7 +357,8 @@ def _synthesize_degraded_organs(ops_dir: Path, *, now: datetime) -> dict[str, An
         ).strip()
         status = str(row.get("status") or row.get("state") or "degraded").strip().lower()
         ts_raw = (
-            row.get("timestamp")
+            row.get("utc")
+            or row.get("timestamp")
             or row.get("last_seen")
             or row.get("updated_at")
             or row.get("recorded_at")

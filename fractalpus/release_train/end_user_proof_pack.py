@@ -372,10 +372,137 @@ def _run_command(
     return receipt, stdout, stderr
 
 
+def generate_cyclonedx_sbom(
+    version: str,
+    *,
+    artifacts: Sequence[Path | str] = (),
+    toolchain_versions: dict[str, str] | None = None,
+    repo: str = "",
+) -> dict[str, Any]:
+    """Generate a deterministic CycloneDX 1.5 JSON SBOM using pure stdlib."""
+    properties: list[dict[str, str]] = [
+        {"name": "fractalpus:runtime_dependencies", "value": "[]"},
+    ]
+    if toolchain_versions:
+        for key in sorted(toolchain_versions):
+            properties.append(
+                {
+                    "name": f"fractalpus:toolchain:{key}",
+                    "value": str(toolchain_versions[key]),
+                }
+            )
+
+    components: list[dict[str, Any]] = []
+    for item in sorted((Path(a) for a in artifacts), key=lambda p: p.name):
+        comp: dict[str, Any] = {
+            "name": item.name,
+            "type": "file",
+            "version": version,
+        }
+        if item.is_file():
+            data = item.read_bytes()
+            comp["hashes"] = [
+                {"alg": "SHA-256", "content": hashlib.sha256(data).hexdigest().lower()},
+                {"alg": "SHA-384", "content": hashlib.sha384(data).hexdigest().lower()},
+            ]
+        components.append(comp)
+
+    return {
+        "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
+        "bomFormat": "CycloneDX",
+        "components": components,
+        "dependencies": [{"dependsOn": [], "ref": f"fractalpus@{version}"}],
+        "metadata": {
+            "component": {
+                "bom-ref": f"fractalpus@{version}",
+                "description": "Fractalpus zero-dependency Python package and native binaries",
+                "name": "fractalpus",
+                "properties": properties,
+                "purl": f"pkg:pypi/fractalpus@{version}",
+                "type": "application",
+                "version": version,
+            },
+            "tools": [
+                {
+                    "name": "fractalpus-stdlib-sbom-generator",
+                    "vendor": repo or "josh-p-dev/Fractalpus",
+                    "version": version,
+                }
+            ],
+        },
+        "specVersion": "1.5",
+        "version": 1,
+    }
+
+
+def validate_supply_chain_companions(
+    dist_dir: Path | str,
+    *,
+    version: str | None = None,
+    artifacts: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed validation for CycloneDX SBOM (.cdx.json) and Sigstore (.sigstore.json) companions."""
+    root = Path(dist_dir)
+    if not root.is_dir():
+        missing_name = f"fractalpus-{version}.cdx.json" if version else "fractalpus-*.cdx.json"
+        return {
+            "passed": False,
+            "sbom_files": [],
+            "sigstore_bundles": [],
+            "sha256sums_present": False,
+            "sha384sums_present": False,
+            "missing": [missing_name],
+            "detail": f"missing supply-chain directory: {root} ({missing_name})",
+        }
+
+    sbom_files = sorted(p.name for p in root.glob("*.cdx.json") if p.is_file())
+    sigstore_bundles = sorted(p.name for p in root.glob("*.sigstore.json") if p.is_file())
+    missing: list[str] = []
+
+    if version is not None:
+        expected_sbom = f"fractalpus-{version}.cdx.json"
+        if not (root / expected_sbom).is_file():
+            missing.append(expected_sbom)
+    elif not sbom_files:
+        missing.append("fractalpus-<version>.cdx.json")
+
+    if artifacts is not None:
+        target_names = sorted(artifacts)
+    else:
+        target_names = sorted(
+            p.name
+            for p in root.iterdir()
+            if p.is_file()
+            and not p.name.endswith((".sigstore.json", "-provenance.json"))
+            and p.name not in {"SHA256SUMS.txt", "SHA384SUMS"}
+        )
+
+    for name in target_names:
+        bundle_name = f"{name}.sigstore.json"
+        if not (root / bundle_name).is_file():
+            missing.append(bundle_name)
+
+    passed = len(missing) == 0
+    return {
+        "passed": passed,
+        "sbom_files": sbom_files,
+        "sigstore_bundles": sigstore_bundles,
+        "sha256sums_present": (root / "SHA256SUMS.txt").is_file(),
+        "sha384sums_present": (root / "SHA384SUMS").is_file(),
+        "missing": missing,
+        "detail": (
+            "ok"
+            if passed
+            else f"missing supply-chain artifact(s): {', '.join(missing)}"
+        ),
+    }
+
+
 def run_end_user_proof_pack(
     *,
     output_dir: Path | str | None = None,
     wheel_path: Path | str | None = None,
+    supply_chain_dir: Path | str | None = None,
     probe_only: bool = False,
     runner: Callable[..., Any] | None = None,
     timeout_seconds: int = 120,
@@ -482,9 +609,21 @@ def run_end_user_proof_pack(
             ),
         }
 
+        if supply_chain_dir is not None:
+            checks["supply_chain_companions"] = validate_supply_chain_companions(
+                supply_chain_dir
+            )
+
+    sc_ok = (
+        bool(checks["supply_chain_companions"]["passed"])
+        if "supply_chain_companions" in checks
+        else True
+    )
     if probe_only:
         overall_passed = bool(
-            checks["wheel_and_cli"]["passed"] and checks["source_tree_leakage"]["passed"]
+            checks["wheel_and_cli"]["passed"]
+            and checks["source_tree_leakage"]["passed"]
+            and sc_ok
         )
     else:
         overall_passed = bool(
@@ -492,6 +631,7 @@ def run_end_user_proof_pack(
             and checks["smartscript_depot"]["passed"]
             and checks["fractalpus_native"]["passed"]
             and checks["source_tree_leakage"]["passed"]
+            and sc_ok
         )
 
     report = EndUserProofReport(

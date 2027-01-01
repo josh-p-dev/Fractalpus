@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 import time
@@ -11,6 +12,12 @@ from typing import Any
 from fractalpus.humanizer.mission_control_narrator import (
     format_goose_mode_cards,
     strip_ansi_escapes,
+)
+from fractalpus.mission_control.action_dispatcher import (
+    ActionResult,
+    CockpitActionDispatcher,
+    format_action_shortcuts_bar,
+    resolve_action_shortcut,
 )
 from fractalpus.mission_control.data import (
     collect_plain_english_summary,
@@ -76,9 +83,7 @@ def render_tui(snapshot: dict[str, Any], *, use_color: bool = True) -> str:
         )
     lines.append(
         _paint(
-            "  Actions: [a] Approve (/api/actions/approve)  "
-            "[p] Pause Wave (/api/actions/pause)  "
-            "[r] Rollback Slot (/api/actions/rollback)",
+            format_action_shortcuts_bar(),
             _DIM,
             use_color=use_color,
         )
@@ -472,6 +477,37 @@ def render_plain_snapshot(summary: dict[str, Any], *, use_color: bool = False) -
     lines.append("  Run fractalpus status --tree for lane details or fractalpus doctor to verify setup.")
 
     return "\n".join(lines) + "\n"
+
+
+def dispatch_tui_key(
+    key: str,
+    *,
+    repo_root: Path | str,
+    session_token: str | None,
+    actor: str = "tui-operator",
+    target: str = "default",
+    reason: str = "",
+    dispatcher: CockpitActionDispatcher | None = None,
+) -> ActionResult | None:
+    """Route a TUI action shortcut key through ``CockpitActionDispatcher``."""
+    action = resolve_action_shortcut(key)
+    if action is None:
+        return None
+    active_dispatcher = (
+        dispatcher
+        if dispatcher is not None
+        else CockpitActionDispatcher(
+            repo_root,
+            expected_token=os.environ.get("FRACTALPUS_COCKPIT_TOKEN", ""),
+        )
+    )
+    return active_dispatcher.dispatch(
+        action,
+        session_token=session_token,
+        actor=actor,
+        target=target,
+        reason=reason,
+    )
 
 
 def run_snapshot(

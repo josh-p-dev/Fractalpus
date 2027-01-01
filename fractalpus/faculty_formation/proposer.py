@@ -21,6 +21,7 @@ from fractalpus.faculty_formation.clusterer import (
     normalize_signature,
 )
 from fractalpus.fs_atomic import atomic_file_lock, atomic_write_json
+from fractalpus.roles.downstream_role_sync import build_faculty_sync_descriptor
 
 FacultyStatus = Literal["proposed", "active", "rejected"]
 ProposalStatus = Literal["faculty_proposed", "no_faculty_formed", "firewall_rejected"]
@@ -53,6 +54,7 @@ __all__ = [
     "FacultyStatus",
     "ProposalResult",
     "ProposalStatus",
+    "build_sync_descriptor",
     "load_faculty_registry",
     "propose_faculty",
     "save_faculty_registry",
@@ -172,6 +174,15 @@ class ProposalResult:
             "episode_count": self.episode_count,
             "reason": self.reason,
         }
+
+
+def build_sync_descriptor(spec: FacultySpec) -> dict[str, Any]:
+    """Emit a portable read-only sync descriptor for a validated ``FacultySpec``."""
+    return build_faculty_sync_descriptor(
+        spec.to_dict(),
+        reason=spec.reason,
+        expiry_utc=spec.expiry_utc,
+    )
 
 
 def validate_faculty_firewall(
@@ -323,6 +334,11 @@ def propose_faculty(
             episode_count=len(unique_verified_ids),
             reason=f"Firewall rejected proposed faculty {faculty_id}: {', '.join(violations)}",
         )
+
+    sync_descriptor = build_sync_descriptor(validated_spec)
+    metadata_with_sync = dict(validated_spec.metadata)
+    metadata_with_sync["sync_descriptor"] = sync_descriptor
+    validated_spec = replace(validated_spec, metadata=metadata_with_sync)
 
     return ProposalResult(
         status="faculty_proposed",

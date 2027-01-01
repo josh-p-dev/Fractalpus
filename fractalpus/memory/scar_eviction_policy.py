@@ -320,6 +320,17 @@ def evaluate_scar_eviction(
     )
 
     reasons: list[str] = []
+    if entry.get("ttl_expired") is True and not safety_rail:
+        return ScarEvictionDecision(
+            entry_id=eid,
+            action="evict",
+            safety_rail=False,
+            age_hours=None if ts is None else round(max(0.0, (now_ts - ts) / 3600.0), 4),
+            staleness_score=1.0,
+            roi_score=round(roi_score, 6),
+            retention_score=0.0,
+            reason_codes=("ttl_expired",),
+        )
     if ts is None:
         age_hours: float | None = None
         staleness_score = 0.0
@@ -425,6 +436,30 @@ def apply_scar_eviction_policy(
     )
 
 
+def route_role_task_scars(
+    living_issue_sections: Sequence[Mapping[str, Any] | str] = (),
+    scars: Sequence[Mapping[str, Any]] = (),
+    *,
+    role_id: str = "",
+    task_family: str = "",
+    owned_globs: Sequence[str] = (),
+    max_chars: int = 600,
+    now_utc: datetime | float | str | None = None,
+) -> Any:
+    """Delegate selective role/task context routing to ``role_task_context_router``."""
+    from fractalpus.memory.role_task_context_router import route_role_task_context
+
+    return route_role_task_context(
+        living_issue_sections,
+        scars,
+        role_id=role_id,
+        task_family=task_family,
+        owned_globs=owned_globs,
+        max_chars=max_chars,
+        now_utc=now_utc,
+    )
+
+
 __all__ = [
     "DEFAULT_HALF_LIFE_HOURS",
     "DEFAULT_MIN_RETENTION_SCORE",
@@ -435,4 +470,5 @@ __all__ = [
     "apply_scar_eviction_policy",
     "evaluate_scar_eviction",
     "is_safety_rail_entry",
+    "route_role_task_scars",
 ]

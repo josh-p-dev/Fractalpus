@@ -53,6 +53,7 @@ _SKIP_DIRS: frozenset[str] = frozenset({
     "venv",
     ".ops",
     ".worktrees",
+    "worktrees",
     "target",
     "dist",
     "build",

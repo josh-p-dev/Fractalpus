@@ -10,6 +10,114 @@ import json
 from typing import Any
 
 from fractalpus.humanizer.mission_control_narrator import format_goose_mode_cards
+from fractalpus.mission_control.multi_repo_cockpit import build_multi_repo_goose_cards
+
+
+def _render_multi_repo_fleet_strip_html(snapshot: dict[str, Any] | None) -> str:
+    """Render escaped plain-English multi-repo fleet health cards with X-Ray drawers."""
+    if not isinstance(snapshot, dict):
+        return ""
+    mr_snap: dict[str, Any] | None = None
+    if isinstance(snapshot.get("multi_repo_cockpit"), dict):
+        mr_snap = snapshot["multi_repo_cockpit"]
+    elif isinstance(snapshot.get("repos"), list):
+        mr_snap = snapshot
+    if mr_snap is None:
+        return ""
+
+    raw_cards = mr_snap.get("goose_cards")
+    cards = raw_cards if isinstance(raw_cards, list) and raw_cards else build_multi_repo_goose_cards(mr_snap)
+    if not cards:
+        return ""
+
+    parts: list[str] = [
+        '<section class="card" id="multi-repo-fleet-strip" style="grid-column: 1 / -1;">',
+        '  <h2>Multi-Repo Fleet Health <span class="badge ok">plain-english</span></h2>',
+        '  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">',
+    ]
+    for card in cards:
+        if not isinstance(card, dict):
+            continue
+        title = html.escape(str(card.get("title") or "Workspace"), quote=True)
+        summary = html.escape(str(card.get("summary") or ""), quote=True)
+        status = html.escape(str(card.get("status") or "info"), quote=True)
+        card_id = html.escape(str(card.get("card_id") or "repo"), quote=True)
+        xray = card.get("xray") if isinstance(card.get("xray"), dict) else {}
+        xray_sha = html.escape(str(xray.get("sha", "unrecorded")), quote=True)
+        xray_exit = html.escape(str(xray.get("exit_code", "unrecorded")), quote=True)
+        xray_path = html.escape(str(xray.get("receipt_path", "unrecorded")), quote=True)
+        xray_json = html.escape(json.dumps(xray.get("raw", {}), indent=2, default=str), quote=True)
+        parts.append(
+            f'    <article class="item goose-card" data-card-id="{card_id}">'
+            f'      <div class="item-title"><span>{title}</span><span class="badge {status}">{status}</span></div>'
+            f'      <p class="goose-summary" style="margin:6px 0;">{summary}</p>'
+            f'      <details class="xray-drawer">'
+            f'        <summary>X-Ray Receipt Drawer</summary>'
+            f'        <div class="item-sub">sha={xray_sha} | exit_code={xray_exit} | receipt_path={xray_path}</div>'
+            f'        <pre style="white-space:pre-wrap;font-size:11px;margin:4px 0 0;">{xray_json}</pre>'
+            f'      </details>'
+            f'    </article>'
+        )
+    parts.append("  </div>")
+    parts.append("</section>")
+    return "\n".join(parts)
+
+
+def render_multi_repo_cockpit_html(
+    snapshot: dict[str, Any] | None,
+    *,
+    title: str = "Multi-Repo Fleet Health",
+) -> str:
+    """Render a standalone, self-contained dark-mode HTML5 multi-repo fleet cockpit."""
+    safe_title = html.escape(str(title or "Multi-Repo Fleet Health"), quote=True)
+    updated_at = html.escape(str((snapshot or {}).get("generated_utc") or "--"), quote=True)
+    fleet_strip = _render_multi_repo_fleet_strip_html(snapshot)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{safe_title}</title>
+<style>
+  :root {{
+    --bg: #0b0f14;
+    --panel: #131922;
+    --panel-alt: #18202c;
+    --border: #243041;
+    --text: #e6edf3;
+    --muted: #8b9bb0;
+    --green: #34d399;
+    --yellow: #fbbf24;
+    --red: #f87171;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 14px; line-height: 1.45; }}
+  header {{ display: flex; align-items: center; justify-content: space-between; padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--border); }}
+  header h1 {{ margin: 0; font-size: 18px; font-weight: 600; }}
+  main {{ padding: 16px 20px; max-width: 1200px; margin: 0 auto; display: grid; gap: 12px; }}
+  .card {{ background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }}
+  .item {{ background: var(--panel-alt); border: 1px solid var(--border); border-radius: 6px; padding: 10px; }}
+  .item-title {{ display: flex; justify-content: space-between; align-items: center; font-weight: 600; }}
+  .item-sub {{ font-size: 11px; color: var(--muted); font-family: var(--mono); }}
+  .badge {{ font-size: 11px; padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border); }}
+  .badge.ok {{ color: var(--green); }}
+  .badge.warn {{ color: var(--yellow); }}
+  .badge.err {{ color: var(--red); }}
+</style>
+</head>
+<body>
+<header>
+  <h1>{safe_title} <span class="badge ok">local-only</span></h1>
+  <span class="item-sub">updated {updated_at}</span>
+</header>
+<main>
+{fleet_strip}
+</main>
+</body>
+</html>
+"""
 
 
 def _render_goose_mode_strip_html(snapshot: dict[str, Any] | None) -> str:
@@ -69,6 +177,7 @@ def render_dashboard_html(
     snapshot_json = _safe_json_for_script(initial_snapshot)
     initial_updated_at = html.escape(str((initial_snapshot or {}).get("generated_utc") or "--"))
     goose_strip_html = _render_goose_mode_strip_html(initial_snapshot)
+    multi_repo_fleet_strip_html = _render_multi_repo_fleet_strip_html(initial_snapshot)
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -296,6 +405,7 @@ def render_dashboard_html(
 </header>
 <main>
 {goose_strip_html}
+{multi_repo_fleet_strip_html}
   <section class="card" id="card-swarm">
     <h2>Live Fleet Hierarchy (L0→L3) <span class="badge" id="swarm-count">0</span></h2>
     <div class="tier-grid" id="swarm-tiers"></div>

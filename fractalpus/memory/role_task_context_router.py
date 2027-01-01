@@ -1,0 +1,287 @@
+"""Selective role/task living-memory context router (DO-1 #8576).
+
+Filters living-issue sections and scars jointly by caller ``role_id``,
+``task_family``, ``owned_globs``, and TTL freshness via
+:func:`fractalpus.memory.scar_eviction_policy.apply_scar_eviction_policy`.
+
+Key invariants:
+1. Expired scars (``ttl_expired=True``) are pruned before routing and recorded
+   in ``evicted_count`` (with ``"ttl_expired"`` in ``evicted_reason_codes``).
+2. Unrelated-role scars and sections are excluded so they cannot crowd out
+   caller-relevant invariants or acceptance criteria.
+3. Output is compacted strictly at markdown section boundaries within
+   ``<= max_chars`` (default 600 chars) with zero mid-word slicing.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from fractalpus.memory.scar_eviction_policy import (
+    apply_scar_eviction_policy,
+    is_safety_rail_entry,
+)
+
+DEFAULT_MAX_CHARS: int = 600
+_WILDCARD_ROLES: frozenset[str] = frozenset({"*", "all", "any"})
+
+
+@dataclass(frozen=True)
+class RoleTaskContextResult:
+    """Routed and compacted living-memory context for a caller role/task."""
+
+    text: str
+    char_count: int
+    kept_sections: tuple[str, ...]
+    kept_scars: tuple[str, ...]
+    excluded_role_count: int
+    evicted_count: int
+    evicted_reason_codes: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "text": self.text,
+            "char_count": self.char_count,
+            "kept_sections": list(self.kept_sections),
+            "kept_scars": list(self.kept_scars),
+            "excluded_role_count": self.excluded_role_count,
+            "evicted_count": self.evicted_count,
+            "evicted_reason_codes": list(self.evicted_reason_codes),
+        }
+
+
+def _normalize_tokens(value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        parts = [p.strip().lower() for p in value.split(",")]
+        return tuple(p for p in parts if p)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        out: list[str] = []
+        for item in value:
+            if isinstance(item, str) and item.strip():
+                out.append(item.strip().lower())
+        return tuple(out)
+    return ()
+
+
+def _extract_roles(entry: Mapping[str, Any]) -> tuple[str, ...]:
+    roles: list[str] = []
+    for key in ("role_id", "role", "roles"):
+        for token in _normalize_tokens(entry.get(key)):
+            if token not in roles:
+                roles.append(token)
+    return tuple(roles)
+
+
+def _extract_globs(entry: Mapping[str, Any]) -> tuple[str, ...]:
+    globs: list[str] = []
+    for key in ("owned_globs", "globs", "paths", "file_globs"):
+        for token in _normalize_tokens(entry.get(key)):
+            if token not in globs:
+                globs.append(token)
+    return tuple(globs)
+
+
+def _extract_task_families(entry: Mapping[str, Any]) -> tuple[str, ...]:
+    families: list[str] = []
+    for key in ("task_family", "task_families"):
+        for token in _normalize_tokens(entry.get(key)):
+            if token not in families:
+                families.append(token)
+    return tuple(families)
+
+
+def _globs_overlap(caller_globs: tuple[str, ...], entry_globs: tuple[str, ...]) -> int:
+    if not caller_globs or not entry_globs:
+        return 0
+    matches = 0
+    for eg in entry_globs:
+        if any(
+            eg == cg
+            or fnmatch.fnmatch(eg, cg)
+            or fnmatch.fnmatch(cg, eg)
+            or eg.startswith(cg.rstrip("*"))
+            or cg.startswith(eg.rstrip("*"))
+            for cg in caller_globs
+        ):
+            matches += 1
+    return matches
+
+
+def _role_matches(caller_role: str, entry_roles: tuple[str, ...]) -> tuple[bool, bool]:
+    """Return ``(is_allowed, is_exact_match)``."""
+    if not entry_roles or any(r in _WILDCARD_ROLES for r in entry_roles):
+        return True, False
+    if not caller_role:
+        return True, False
+    if caller_role in entry_roles:
+        return True, True
+    return False, False
+
+
+def _score_entry(
+    entry: Mapping[str, Any],
+    *,
+    caller_role: str,
+    caller_family: str,
+    caller_globs: tuple[str, ...],
+    safety_rail: bool = False,
+) -> tuple[bool, float]:
+    """Return ``(allowed, score)`` for a scar or living-issue section."""
+    entry_roles = _extract_roles(entry)
+    allowed, role_exact = _role_matches(caller_role, entry_roles)
+    if not allowed:
+        return False, -1.0
+
+    score = 0.0
+    if role_exact:
+        score += 3.0
+    if caller_family:
+        entry_families = _extract_task_families(entry)
+        if caller_family in entry_families:
+            score += 2.0
+    entry_globs = _extract_globs(entry)
+    score += 1.5 * _globs_overlap(caller_globs, entry_globs)
+    if safety_rail:
+        score += 2.5
+    return True, score
+
+
+def _render_scar(entry: Mapping[str, Any]) -> tuple[str, str]:
+    rec_id = str(entry.get("record_id") or entry.get("id") or "scar").strip()
+    summary = str(
+        entry.get("summary")
+        or entry.get("text")
+        or entry.get("note")
+        or entry.get("reason")
+        or ""
+    ).strip()
+    if summary:
+        return rec_id, f"- [{rec_id}] {summary}"
+    return rec_id, f"- [{rec_id}]"
+
+
+def _render_section(section: Mapping[str, Any] | str, idx: int) -> tuple[str, str]:
+    if isinstance(section, str):
+        stripped = section.strip()
+        first_line = stripped.splitlines()[0].lstrip("# ").strip() if stripped else f"section-{idx}"
+        return first_line, stripped
+    title = str(section.get("heading") or section.get("title") or f"section-{idx}").strip()
+    body = str(section.get("body") or section.get("content") or section.get("text") or "").strip()
+    if body:
+        header = title if title.startswith("#") else f"### {title}"
+        return title, f"{header}\n{body}"
+    return title, f"### {title}"
+
+
+def route_role_task_context(
+    living_issue_sections: Sequence[Mapping[str, Any] | str] = (),
+    scars: Sequence[Mapping[str, Any]] = (),
+    *,
+    role_id: str = "",
+    task_family: str = "",
+    owned_globs: Sequence[str] = (),
+    max_chars: int = DEFAULT_MAX_CHARS,
+    now_utc: datetime | float | str | None = None,
+) -> RoleTaskContextResult:
+    """Filter, score, and compact living-issue sections and scars for a caller.
+
+    Compacts strictly at markdown section boundaries (``\\n\\n``) so the result
+    never exceeds ``max_chars`` and never slices mid-word.
+    """
+    budget = max(0, int(max_chars))
+    caller_role = role_id.strip().lower()
+    caller_family = task_family.strip().lower()
+    caller_globs = tuple(g.strip().lower() for g in owned_globs if isinstance(g, str) and g.strip())
+
+    # Step 1: Prune TTL-expired and stale low-ROI scars via scar_eviction_policy.
+    eviction_report = apply_scar_eviction_policy(scars, now_utc=now_utc)
+    evicted_reasons: list[str] = []
+    for decision in eviction_report.decisions:
+        if decision.action == "evict":
+            for code in decision.reason_codes:
+                if code not in evicted_reasons:
+                    evicted_reasons.append(code)
+
+    excluded_role_count = 0
+    candidates: list[tuple[float, int, str, str, str]] = []
+    # Tuple layout: (score, order_idx, kind["section"|"scar"], id, block_text)
+
+    order = 0
+    for idx, section in enumerate(living_issue_sections):
+        if isinstance(section, Mapping):
+            allowed, score = _score_entry(
+                section,
+                caller_role=caller_role,
+                caller_family=caller_family,
+                caller_globs=caller_globs,
+                safety_rail=is_safety_rail_entry(section),
+            )
+            if not allowed:
+                excluded_role_count += 1
+                continue
+        else:
+            score = 0.5
+        sec_id, block = _render_section(section, idx)
+        if block:
+            candidates.append((score, order, "section", sec_id, block))
+            order += 1
+
+    for entry in eviction_report.kept_entries:
+        safety_rail = is_safety_rail_entry(entry)
+        allowed, score = _score_entry(
+            entry,
+            caller_role=caller_role,
+            caller_family=caller_family,
+            caller_globs=caller_globs,
+            safety_rail=safety_rail,
+        )
+        if not allowed:
+            excluded_role_count += 1
+            continue
+        scar_id, block = _render_scar(entry)
+        candidates.append((score, order, "scar", scar_id, block))
+        order += 1
+
+    # Highest score first, deterministic insertion-order tie-breaker.
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+
+    # Step 2: Compact strictly at markdown section boundaries (zero mid-word slicing).
+    selected_blocks: list[str] = []
+    kept_sections: list[str] = []
+    kept_scars: list[str] = []
+    used = 0
+    sep = "\n\n"
+
+    for _score, _idx, kind, item_id, block in candidates:
+        extra = len(block) if not selected_blocks else len(sep) + len(block)
+        if used + extra <= budget:
+            selected_blocks.append(block)
+            used += extra
+            if kind == "section":
+                kept_sections.append(item_id)
+            else:
+                kept_scars.append(item_id)
+
+    rendered = sep.join(selected_blocks)
+    return RoleTaskContextResult(
+        text=rendered,
+        char_count=len(rendered),
+        kept_sections=tuple(kept_sections),
+        kept_scars=tuple(kept_scars),
+        excluded_role_count=excluded_role_count,
+        evicted_count=eviction_report.evicted_count,
+        evicted_reason_codes=tuple(evicted_reasons),
+    )
+
+
+__all__ = [
+    "DEFAULT_MAX_CHARS",
+    "RoleTaskContextResult",
+    "route_role_task_context",
+]

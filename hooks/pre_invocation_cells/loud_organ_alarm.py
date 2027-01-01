@@ -7,6 +7,7 @@ errors within ``window_seconds``.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -41,29 +42,27 @@ def _truncate_single_line(raw: Any, max_chars: int = _MAX_ERROR_CHARS) -> str:
     return f"{text[: max_chars - 3]}..."
 
 
-def check_degraded_organs_alarm(
-    ops_dir: Path,
+def _evaluate_offenders(
+    log_path: Path,
     *,
-    threshold: int = _DEFAULT_THRESHOLD,
-    window_seconds: int = _DEFAULT_WINDOW_SECONDS,
-    max_tail_bytes: int = _DEFAULT_MAX_TAIL_BYTES,
-) -> str | None:
-    """Return a ``[LOUD_ORGAN_ALARM]`` string if any organ meets the error threshold."""
-    log_path = Path(ops_dir) / "degraded_organs.jsonl"
+    threshold: int,
+    window_seconds: int,
+    max_tail_bytes: int,
+) -> list[tuple[str, int, str]]:
     if not log_path.is_file():
-        return None
+        return []
 
     try:
         file_size = log_path.stat().st_size
         if file_size <= 0:
-            return None
+            return []
         with log_path.open("rb") as fh:
             offset = max(0, file_size - max_tail_bytes)
             if offset > 0:
                 fh.seek(offset)
             raw_bytes = fh.read(max_tail_bytes)
     except OSError:
-        return None
+        return []
 
     text = raw_bytes.decode("utf-8", errors="replace")
     lines = text.splitlines()
@@ -99,13 +98,50 @@ def check_degraded_organs_alarm(
         err_msg = entry.get("error") or entry.get("message") or entry.get("reason") or "unknown error"
         last_errors[organ] = _truncate_single_line(err_msg)
 
-    offenders = [
+    return [
         (organ, count, last_errors.get(organ, "unknown error"))
         for organ, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
         if count >= threshold
     ]
+
+
+def check_degraded_organs_alarm(
+    ops_dir: Path,
+    *,
+    threshold: int = _DEFAULT_THRESHOLD,
+    window_seconds: int = _DEFAULT_WINDOW_SECONDS,
+    max_tail_bytes: int = _DEFAULT_MAX_TAIL_BYTES,
+) -> str | None:
+    """Return a ``[LOUD_ORGAN_ALARM]`` string if any organ meets the error threshold."""
+    ops_path = Path(ops_dir)
+    log_path = ops_path / "degraded_organs.jsonl"
+    offenders = _evaluate_offenders(
+        log_path,
+        threshold=threshold,
+        window_seconds=window_seconds,
+        max_tail_bytes=max_tail_bytes,
+    )
     if not offenders:
         return None
+
+    # Only reconcile on the alarm path so the clean <2ms hot path has zero overhead.
+    try:
+        from fractalpus.vitals.degraded_organ_reconciler import (
+            reconcile_degraded_organs,
+        )
+
+        result = reconcile_degraded_organs(ops_path)
+        if result.resolved_count > 0:
+            offenders = _evaluate_offenders(
+                log_path,
+                threshold=threshold,
+                window_seconds=window_seconds,
+                max_tail_bytes=max_tail_bytes,
+            )
+            if not offenders:
+                return None
+    except Exception as exc:  # noqa: BLE001 — fail-open; still emit the alarm if reconcile errors
+        logging.getLogger(__name__).debug("degraded_organ_reconciler failed: %s", exc)
 
     parts = [f"{organ}={count} (last: {err})" for organ, count, err in offenders]
     return f"[LOUD_ORGAN_ALARM] Degraded organs detected: {'; '.join(parts)}"

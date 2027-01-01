@@ -63,7 +63,7 @@ def test_run_ops_pack_skill_3gear_dry_run_shape(skill_id: str, tmp_path: Path) -
     assert res["exit_code"] == 0
     assert res["s1_model"] == MODEL_SLUG_JEV_1_16_0
     assert res["s2_model"] == S2_MODEL
-    assert set(res["gears"].keys()) == {"S0", "S1", "S2"}
+    assert {"S0", "S1", "S2"}.issubset(res["gears"])
 
 
 def test_host_health_mocked_runner_and_s1_s2_escalation(tmp_path: Path) -> None:

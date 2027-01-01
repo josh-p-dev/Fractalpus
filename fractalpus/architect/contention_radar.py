@@ -47,6 +47,8 @@ EXT_TO_LANG: dict[str, str] = {
 SKIP_DIRS: frozenset[str] = frozenset(
     {
         ".git",
+        ".worktrees",
+        "worktrees",
         "node_modules",
         ".venv",
         "venv",

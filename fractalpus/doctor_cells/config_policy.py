@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 from typing import Any
 
 from ._common import (
@@ -145,7 +145,7 @@ def audit_topology_parallelism(repo_root: Path | str) -> dict[str, Any]:
     return {
         "mode": "unlimited (recommended)" if all_unlimited else "custom_limits",
         "all_unlimited": all_unlimited,
-        "recommended": True if all_unlimited else False,
+        "recommended": bool(all_unlimited),
         "limits": limits,
         "custom_limits": custom_limits,
         "summary": summary,
@@ -374,7 +374,111 @@ def _check_config_local_gitignored(repo_root: Path, ctx: dict[str, Any]) -> dict
     )
 
 
+def audit_overdrive_config_policy(repo_root: Path | str) -> dict[str, Any]:
+    """Audit layered Overdrive config policy without mutating host state (read-only)."""
+    root = Path(repo_root)
+    load_layers = _resolve_attr("_load_config_layers", _load_config_layers)
+    configured = False
+    enabled = False
+    consent_required = False
+    consent_granted = False
+    has_consent_granted = False
+    mode_value: str | None = None
+    sources: list[str] = []
+    violations: list[str] = []
+
+    for rel, _path, data in load_layers(root):
+        if "overdrive" not in data:
+            continue
+        configured = True
+        sources.append(rel)
+        section = data.get("overdrive")
+        if not isinstance(section, dict):
+            violations.append(f"{rel}: overdrive must be a JSON object")
+            continue
+        if "enabled" in section:
+            if not isinstance(section["enabled"], bool):
+                violations.append(f"{rel}: overdrive.enabled must be a boolean")
+            else:
+                enabled = section["enabled"]
+        if "consent_required" in section:
+            if not isinstance(section["consent_required"], bool):
+                violations.append(f"{rel}: overdrive.consent_required must be a boolean")
+            else:
+                consent_required = section["consent_required"]
+        if "consent_granted" in section:
+            if not isinstance(section["consent_granted"], bool):
+                violations.append(f"{rel}: overdrive.consent_granted must be a boolean")
+            else:
+                consent_granted = section["consent_granted"]
+                has_consent_granted = True
+        if "mode" in section:
+            mode = section["mode"]
+            if not isinstance(mode, str) or not mode.strip():
+                violations.append(f"{rel}: overdrive.mode must be a non-empty string")
+            else:
+                mode_value = mode.strip()
+
+    if enabled and consent_required and not consent_granted:
+        violations.append("overdrive.enabled=true requires consent_granted=true when consent_required=true")
+
+    if not configured:
+        consent_state = "unconfigured"
+    elif consent_granted:
+        consent_state = "granted"
+    elif consent_required:
+        consent_state = "required_pending"
+    elif has_consent_granted:
+        consent_state = "not_granted"
+    else:
+        consent_state = "not_required"
+
+    return {
+        "configured": configured,
+        "enabled": enabled,
+        "mode": mode_value,
+        "consent_required": consent_required,
+        "consent_granted": consent_granted,
+        "consent_state": consent_state,
+        "sources": sources,
+        "violations": violations,
+        "ok": not violations,
+        "verification_tier": "static_config",
+    }
+
+
+def _check_overdrive_policy(repo_root: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    cid = "config.overdrive_policy"
+    audit = _resolve_attr("audit_overdrive_config_policy", audit_overdrive_config_policy)(repo_root)
+    if not audit["ok"]:
+        return _make_check(
+            cid,
+            severity="ERROR",
+            status="error",
+            fixable=False,
+            symptom=f"Overdrive policy violations: {'; '.join(audit['violations'])}",
+            root_cause="Invalid or inconsistent overdrive configuration in layered config.",
+            evidence=audit,
+            remediation="Fix the reported overdrive config fields or grant onboarding consent before enabling.",
+        )
+    if audit["configured"]:
+        symptom = (
+            f"Overdrive config policy valid (enabled={audit['enabled']}, "
+            f"consent_state={audit['consent_state']})."
+        )
+    else:
+        symptom = "No overdrive policy configured; defaults apply."
+    return _make_check(
+        cid,
+        severity="ERROR",
+        status="ok",
+        symptom=symptom,
+        evidence=audit,
+    )
+
+
 CELL_CHECKS = {
     "config.schema_valid": _check_config_schema_valid,
     "config.local_gitignored": _check_config_local_gitignored,
+    "config.overdrive_policy": _check_overdrive_policy,
 }

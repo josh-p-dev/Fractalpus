@@ -111,6 +111,7 @@ Workspace {
     "census_scanner_s0",
     "ledger_indexer_s0",
     "pqc_sha384_s0",
+    "merkle_proof_s0",
   ],
   toolchain: "0.0.23",
 }

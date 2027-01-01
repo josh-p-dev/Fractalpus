@@ -1,0 +1,742 @@
+namespace merkle_proof_s0
+
+// O(log N) RFC 6962 / RFC 9162 SHA-384 Merkle inclusion-proof verifier.
+// Parity target: fractalpus/merkle_provenance/merkle_audit_ledger.py
+
+@derive(std.Json)
+pub struct VerifyProofResponse {
+    pub ok: bool
+    pub digest_alg: str
+    pub computed_root: str
+    pub expected_root: str
+    pub tree_size: u64
+    pub index: u64
+    pub depth: u64
+    pub error: str
+}
+
+priv fn is_lower_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn hex_nibble_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+/// Return true iff `value` is an exact 96-character lowercase SHA-384 hex digest.
+pub fn is_valid_sha384_hex(value: str) -> bool {
+    let raw = std.bytes.of_str(value)
+    let rv = raw.view_of()
+    if rv.len() != 96u64 {
+        return false
+    }
+    loop (i: u64 = 0u64) {
+        if i >= 96u64 {
+            break
+        }
+        if !is_lower_hex_byte(rv[i]) {
+            return false
+        }
+        continue(i + 1u64)
+    }
+    true
+}
+
+/// Decode a lowercase hex string of even length into bytes. Returns .None on any invalid byte or odd length.
+pub fn hex_to_bytes(hex: str) -> Option<std.bytes.Bytes> {
+    let raw = std.bytes.of_str(hex)
+    let rv = raw.view_of()
+    let n = rv.len()
+    if (n % 2u64) != 0u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(n / 2u64)
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let hi_opt = hex_nibble_val(rv[i])
+        let lo_opt = hex_nibble_val(rv[i + 1u64])
+        match hi_opt {
+            .Some(hi) => {
+                match lo_opt {
+                    .Some(lo) => {
+                        out.push_byte((hi << 4u8) | lo)
+                    },
+                    .None => {
+                        return .None
+                    },
+                }
+            },
+            .None => {
+                return .None
+            },
+        }
+        continue(i + 2u64)
+    }
+    .Some(out)
+}
+
+/// Decode a strictly valid 96-character lowercase SHA-384 hex digest into 48 bytes.
+pub fn hex_to_bytes_sha384(hex: str) -> Option<std.bytes.Bytes> {
+    if !is_valid_sha384_hex(hex) {
+        return .None
+    }
+    hex_to_bytes(hex)
+}
+
+/// Core O(log N) fail-closed Merkle inclusion-proof verifier.
+/// `sides` and `hashes` must have the same length; each side must be "left" or "right".
+pub fn verify_inclusion_proof(
+    leaf_sha384: str,
+    sides: [str],
+    hashes: [str],
+    expected_root_sha384: str,
+    tree_size: u64,
+    index: u64,
+) -> VerifyProofResponse {
+    let depth = sides.len()
+    if !is_valid_sha384_hex(expected_root_sha384) {
+        return VerifyProofResponse {
+            ok: false,
+            digest_alg: "sha384",
+            computed_root: "",
+            expected_root: expected_root_sha384.clone(),
+            tree_size: tree_size,
+            index: index,
+            depth: depth,
+            error: "invalid_expected_root_hex",
+        }
+    }
+    if !is_valid_sha384_hex(leaf_sha384) {
+        return VerifyProofResponse {
+            ok: false,
+            digest_alg: "sha384",
+            computed_root: "",
+            expected_root: expected_root_sha384.clone(),
+            tree_size: tree_size,
+            index: index,
+            depth: depth,
+            error: "invalid_leaf_hex",
+        }
+    }
+    if sides.len() != hashes.len() {
+        return VerifyProofResponse {
+            ok: false,
+            digest_alg: "sha384",
+            computed_root: "",
+            expected_root: expected_root_sha384.clone(),
+            tree_size: tree_size,
+            index: index,
+            depth: depth,
+            error: "sibling_array_mismatch",
+        }
+    }
+    if tree_size == 0u64 || index >= tree_size {
+        return VerifyProofResponse {
+            ok: false,
+            digest_alg: "sha384",
+            computed_root: "",
+            expected_root: expected_root_sha384.clone(),
+            tree_size: tree_size,
+            index: index,
+            depth: depth,
+            error: "invalid_tree_bounds",
+        }
+    }
+    if tree_size == 1u64 && depth != 0u64 {
+        return VerifyProofResponse {
+            ok: false,
+            digest_alg: "sha384",
+            computed_root: "",
+            expected_root: expected_root_sha384.clone(),
+            tree_size: tree_size,
+            index: index,
+            depth: depth,
+            error: "singleton_tree_has_siblings",
+        }
+    }
+    if tree_size > 1u64 && depth == 0u64 {
+        return VerifyProofResponse {
+            ok: false,
+            digest_alg: "sha384",
+            computed_root: "",
+            expected_root: expected_root_sha384.clone(),
+            tree_size: tree_size,
+            index: index,
+            depth: depth,
+            error: "missing_siblings",
+        }
+    }
+
+    let current: str = leaf_sha384.clone()
+    loop (i: u64 = 0u64) {
+        if i >= depth {
+            break
+        }
+        let side = sides[i]
+        let sibling_hex = hashes[i]
+        if !is_valid_sha384_hex(sibling_hex) {
+            return VerifyProofResponse {
+                ok: false,
+                digest_alg: "sha384",
+                computed_root: "",
+                expected_root: expected_root_sha384.clone(),
+                tree_size: tree_size,
+                index: index,
+                depth: depth,
+                error: "invalid_sibling_hex",
+            }
+        }
+        let next: str = match side {
+            "right" => hash_audit_node(current, sibling_hex),
+            "left" => hash_audit_node(sibling_hex, current),
+            _ => {
+                return VerifyProofResponse {
+                    ok: false,
+                    digest_alg: "sha384",
+                    computed_root: "",
+                    expected_root: expected_root_sha384.clone(),
+                    tree_size: tree_size,
+                    index: index,
+                    depth: depth,
+                    error: "invalid_sibling_side",
+                }
+            },
+        }
+        if next.is_empty() {
+            return VerifyProofResponse {
+                ok: false,
+                digest_alg: "sha384",
+                computed_root: "",
+                expected_root: expected_root_sha384.clone(),
+                tree_size: tree_size,
+                index: index,
+                depth: depth,
+                error: "node_hash_failed",
+            }
+        }
+        current = next
+        continue(i + 1u64)
+    }
+
+    let ok = current == expected_root_sha384
+    VerifyProofResponse {
+        ok: ok,
+        digest_alg: "sha384",
+        computed_root: current,
+        expected_root: expected_root_sha384.clone(),
+        tree_size: tree_size,
+        index: index,
+        depth: depth,
+        error: if ok { "" } else { "root_mismatch" },
+    }
+}
+
+// --- Strict minimal JSON parser for Merkle inclusion-proof payloads ---
+
+priv fn fail_response(err: str) -> VerifyProofResponse {
+    VerifyProofResponse {
+        ok: false,
+        digest_alg: "sha384",
+        computed_root: "",
+        expected_root: "",
+        tree_size: 0u64,
+        index: 0u64,
+        depth: 0u64,
+        error: err.clone(),
+    }
+}
+
+priv fn skip_ws(data: [u8], pos: u64) -> u64 {
+    let n = data.len()
+    loop (i: u64 = pos) {
+        if i >= n {
+            return i
+        }
+        let b = data[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            continue(i + 1u64)
+        }
+        return i
+    }
+}
+
+priv fn parse_json_string(data: [u8], pos: u64) -> Option<(str, u64)> {
+    let n = data.len()
+    let start = skip_ws(data, pos)
+    if start >= n || data[start] != 34u8 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = start + 1u64) {
+        if i >= n {
+            return .None
+        }
+        let b = data[i]
+        if b == 34u8 {
+            let s_opt: Option<str> = try {
+                let s = out.to_str()?
+                .Some(s)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            return match s_opt {
+                .Some(s) => .Some((s, i + 1u64)),
+                .None => .None,
+            }
+        }
+        if b == 92u8 {
+            if i + 1u64 >= n {
+                return .None
+            }
+            let esc = data[i + 1u64]
+            match esc {
+                34u8 => out.push_byte(34u8),
+                92u8 => out.push_byte(92u8),
+                47u8 => out.push_byte(47u8),
+                98u8 => out.push_byte(8u8),
+                102u8 => out.push_byte(12u8),
+                110u8 => out.push_byte(10u8),
+                114u8 => out.push_byte(13u8),
+                116u8 => out.push_byte(9u8),
+                _ => {
+                    return .None
+                },
+            }
+            continue(i + 2u64)
+        }
+        if b < 32u8 {
+            return .None
+        }
+        out.push_byte(b)
+        continue(i + 1u64)
+    }
+}
+
+priv fn parse_json_u64(data: [u8], pos: u64) -> Option<(u64, u64)> {
+    let n = data.len()
+    let start = skip_ws(data, pos)
+    if start >= n {
+        return .None
+    }
+    // Reject negative numbers, strings, booleans, floats
+    let first = data[start]
+    if first < 48u8 || first > 57u8 {
+        return .None
+    }
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    let end: u64 = start
+    loop (i: u64 = start) {
+        if i >= n {
+            end = i
+            break
+        }
+        let b = data[i]
+        if b >= 48u8 && b <= 57u8 {
+            // Leading zero check: "0" is ok, "01" is invalid JSON
+            if digits == 1u64 && val == 0u64 {
+                return .None
+            }
+            // Overflow guard before multiply-add
+            if val > 1844674407370955160u64 {
+                return .None
+            }
+            val = val * 10u64 + (b - 48u8).to_u64()
+            digits = digits + 1u64
+            continue(i + 1u64)
+        }
+        // Reject floats / exponents
+        if b == 46u8 || b == 101u8 || b == 69u8 {
+            return .None
+        }
+        end = i
+        break
+    }
+    if digits == 0u64 {
+        return .None
+    }
+    .Some((val, end))
+}
+
+priv fn skip_json_value(data: [u8], pos: u64) -> Option<u64> {
+    let n = data.len()
+    let p = skip_ws(data, pos)
+    if p >= n {
+        return .None
+    }
+    let b = data[p]
+    if b == 34u8 {
+        return match parse_json_string(data, p) {
+            .Some((_, next_pos)) => .Some(next_pos),
+            .None => .None,
+        }
+    }
+    if b == 91u8 {
+        // array
+        let cur = skip_ws(data, p + 1u64)
+        if cur < n && data[cur] == 93u8 {
+            return .Some(cur + 1u64)
+        }
+        loop () {
+            let next_opt = skip_json_value(data, cur)
+            match next_opt {
+                .Some(np) => {
+                    let after = skip_ws(data, np)
+                    if after >= n {
+                        return .None
+                    }
+                    if data[after] == 93u8 {
+                        return .Some(after + 1u64)
+                    }
+                    if data[after] == 44u8 {
+                        cur = after + 1u64
+                    } else {
+                        return .None
+                    }
+                },
+                .None => {
+                    return .None
+                },
+            }
+        }
+    }
+    if b == 123u8 {
+        // object
+        let cur = skip_ws(data, p + 1u64)
+        if cur < n && data[cur] == 125u8 {
+            return .Some(cur + 1u64)
+        }
+        loop () {
+            match parse_json_string(data, cur) {
+                .Some((_, key_end)) => {
+                    let colon = skip_ws(data, key_end)
+                    if colon >= n || data[colon] != 58u8 {
+                        return .None
+                    }
+                    match skip_json_value(data, colon + 1u64) {
+                        .Some(val_end) => {
+                            let after = skip_ws(data, val_end)
+                            if after >= n {
+                                return .None
+                            }
+                            if data[after] == 125u8 {
+                                return .Some(after + 1u64)
+                            }
+                            if data[after] == 44u8 {
+                                cur = after + 1u64
+                            } else {
+                                return .None
+                            }
+                        },
+                        .None => {
+                            return .None
+                        },
+                    }
+                },
+                .None => {
+                    return .None
+                },
+            }
+        }
+    }
+    // literal or number
+    loop (i: u64 = p) {
+        if i >= n {
+            return .Some(i)
+        }
+        let ch = data[i]
+        if ch == 44u8 || ch == 93u8 || ch == 125u8 || ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            if i == p {
+                return .None
+            }
+            return .Some(i)
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn parse_siblings_array(data: [u8], pos: u64, mut sides: Vec<str>, mut hashes: Vec<str>) -> Option<u64> {
+    let n = data.len()
+    let p = skip_ws(data, pos)
+    if p >= n || data[p] != 91u8 {
+        return .None
+    }
+    let cur = skip_ws(data, p + 1u64)
+    if cur < n && data[cur] == 93u8 {
+        return .Some(cur + 1u64)
+    }
+    loop () {
+        let item_start = skip_ws(data, cur)
+        if item_start >= n || data[item_start] != 91u8 {
+            return .None
+        }
+        let side_res = parse_json_string(data, item_start + 1u64)
+        match side_res {
+            .Some((side, after_side)) => {
+                let comma = skip_ws(data, after_side)
+                if comma >= n || data[comma] != 44u8 {
+                    return .None
+                }
+                let hash_res = parse_json_string(data, comma + 1u64)
+                match hash_res {
+                    .Some((digest, after_hash)) => {
+                        let item_end = skip_ws(data, after_hash)
+                        if item_end >= n || data[item_end] != 93u8 {
+                            return .None
+                        }
+                        sides.push(side)
+                        hashes.push(digest)
+                        let after_item = skip_ws(data, item_end + 1u64)
+                        if after_item >= n {
+                            return .None
+                        }
+                        if data[after_item] == 93u8 {
+                            return .Some(after_item + 1u64)
+                        }
+                        if data[after_item] == 44u8 {
+                            cur = after_item + 1u64
+                        } else {
+                            return .None
+                        }
+                    },
+                    .None => {
+                        return .None
+                    },
+                }
+            },
+            .None => {
+                return .None
+            },
+        }
+    }
+}
+
+/// Parse a JSON Merkle inclusion-proof payload and perform fail-closed O(log N) verification.
+/// Supports `AuditInclusionProof.to_dict()` plus optional `expected_root_sha384` (or `root_hash`).
+pub fn verify_proof_json(raw_json: str) -> VerifyProofResponse {
+    let raw = std.bytes.of_str(raw_json)
+    let rv = raw.view_of()
+    let n = rv.len()
+    let p = skip_ws(rv, 0u64)
+    if p >= n || rv[p] != 123u8 {
+        return fail_response("invalid_json_object")
+    }
+
+    let has_alg: bool = false
+    let digest_alg: str = "sha384"
+    let has_index: bool = false
+    let index: u64 = 0u64
+    let has_tree_size: bool = false
+    let tree_size: u64 = 0u64
+    let has_leaf: bool = false
+    let leaf_hash: str = ""
+    let has_merkle_root: bool = false
+    let merkle_root: str = ""
+    let has_expected_root: bool = false
+    let expected_root: str = ""
+    let has_siblings: bool = false
+    let sides: Vec<str> = []
+    let hashes: Vec<str> = []
+
+    let cur = skip_ws(rv, p + 1u64)
+    if cur >= n {
+        return fail_response("unterminated_json_object")
+    }
+    if rv[cur] == 125u8 {
+        return fail_response("empty_proof_object")
+    }
+
+    loop () {
+        let key_res = parse_json_string(rv, cur)
+        let (key, after_key) = match key_res {
+            .Some(pair) => pair,
+            .None => {
+                return fail_response("invalid_json_key")
+            },
+        }
+        let colon = skip_ws(rv, after_key)
+        if colon >= n || rv[colon] != 58u8 {
+            return fail_response("missing_colon")
+        }
+        let val_pos = colon + 1u64
+        let next_pos: u64 = match key {
+            "digest_alg" => {
+                match parse_json_string(rv, val_pos) {
+                    .Some((v, np)) => {
+                        has_alg = true
+                        digest_alg = v
+                        np
+                    },
+                    .None => {
+                        return fail_response("invalid_digest_alg")
+                    },
+                }
+            },
+            "index" => {
+                match parse_json_u64(rv, val_pos) {
+                    .Some((v, np)) => {
+                        has_index = true
+                        index = v
+                        np
+                    },
+                    .None => {
+                        return fail_response("invalid_index")
+                    },
+                }
+            },
+            "tree_size" => {
+                match parse_json_u64(rv, val_pos) {
+                    .Some((v, np)) => {
+                        has_tree_size = true
+                        tree_size = v
+                        np
+                    },
+                    .None => {
+                        return fail_response("invalid_tree_size")
+                    },
+                }
+            },
+            "leaf_hash" => {
+                match parse_json_string(rv, val_pos) {
+                    .Some((v, np)) => {
+                        has_leaf = true
+                        leaf_hash = v
+                        np
+                    },
+                    .None => {
+                        return fail_response("invalid_leaf_hash")
+                    },
+                }
+            },
+            "leaf_sha384" => {
+                match parse_json_string(rv, val_pos) {
+                    .Some((v, np)) => {
+                        has_leaf = true
+                        leaf_hash = v
+                        np
+                    },
+                    .None => {
+                        return fail_response("invalid_leaf_hash")
+                    },
+                }
+            },
+            "merkle_root" => {
+                match parse_json_string(rv, val_pos) {
+                    .Some((v, np)) => {
+                        has_merkle_root = true
+                        merkle_root = v
+                        np
+                    },
+                    .None => {
+                        return fail_response("invalid_merkle_root")
+                    },
+                }
+            },
+            "expected_root_sha384" => {
+                match parse_json_string(rv, val_pos) {
+                    .Some((v, np)) => {
+                        has_expected_root = true
+                        expected_root = v
+                        np
+                    },
+                    .None => {
+                        return fail_response("invalid_expected_root")
+                    },
+                }
+            },
+            "root_hash" => {
+                match parse_json_string(rv, val_pos) {
+                    .Some((v, np)) => {
+                        has_expected_root = true
+                        expected_root = v
+                        np
+                    },
+                    .None => {
+                        return fail_response("invalid_expected_root")
+                    },
+                }
+            },
+            "siblings" => {
+                match parse_siblings_array(rv, val_pos, mut sides, mut hashes) {
+                    .Some(np) => {
+                        has_siblings = true
+                        np
+                    },
+                    .None => {
+                        return fail_response("invalid_siblings")
+                    },
+                }
+            },
+            _ => {
+                match skip_json_value(rv, val_pos) {
+                    .Some(np) => np,
+                    .None => {
+                        return fail_response("invalid_json_value")
+                    },
+                }
+            },
+        }
+        let after = skip_ws(rv, next_pos)
+        if after >= n {
+            return fail_response("unterminated_json_object")
+        }
+        if rv[after] == 125u8 {
+            let trailing = skip_ws(rv, after + 1u64)
+            if trailing != n {
+                return fail_response("trailing_garbage")
+            }
+            break
+        }
+        if rv[after] == 44u8 {
+            cur = after + 1u64
+        } else {
+            return fail_response("missing_comma")
+        }
+    }
+
+    if has_alg && digest_alg != "sha384" {
+        return fail_response("unsupported_digest_alg")
+    }
+    if !has_index || !has_tree_size || !has_leaf || !has_siblings {
+        return fail_response("missing_required_field")
+    }
+    if !has_merkle_root && !has_expected_root {
+        return fail_response("missing_root_field")
+    }
+    if has_merkle_root && !is_valid_sha384_hex(merkle_root) {
+        return fail_response("invalid_merkle_root_hex")
+    }
+    let target_root = if has_expected_root { expected_root.clone() } else { merkle_root.clone() }
+    if !is_valid_sha384_hex(target_root) {
+        return fail_response("invalid_expected_root_hex")
+    }
+    if has_merkle_root && has_expected_root && merkle_root != expected_root {
+        return VerifyProofResponse {
+            ok: false,
+            digest_alg: "sha384",
+            computed_root: "",
+            expected_root: target_root,
+            tree_size: tree_size,
+            index: index,
+            depth: sides.len(),
+            error: "merkle_root_mismatch",
+        }
+    }
+
+    verify_inclusion_proof(
+        leaf_hash,
+        sides.view_of(),
+        hashes.view_of(),
+        target_root,
+        tree_size,
+        index,
+    )
+}

@@ -84,6 +84,7 @@ Package {
         Dep { name: "census_scanner_s0", source: .Path { path: "../census_scanner_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "ledger_indexer_s0", source: .Path { path: "../ledger_indexer_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "pqc_sha384_s0", source: .Path { path: "../pqc_sha384_s0" }, caps: [.Env, .Fs, .Stdio] }
+        Dep { name: "merkle_proof_s0", source: .Path { path: "../merkle_proof_s0" }, caps: [.Env, .Fs, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

@@ -1,0 +1,6 @@
+Package {
+    name: "merkle_proof_s0"
+    version: "0.1.0"
+    entry: "merkle_proof_s0.main"
+    caps: [.Env, .Fs, .Stdio]
+}

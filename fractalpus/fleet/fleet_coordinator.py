@@ -32,6 +32,13 @@ from fractalpus.fleet.fleet_manifest import (
     validate_dag,
     validate_manifest_hygiene,
 )
+from fractalpus.fleet.production_endurance_crucible import (
+    AdaptiveBackpressureController,
+    EnduranceConfig,
+    EnduranceReceipt,
+    ProductionEnduranceCrucible,
+    RoundSample,
+)
 from fractalpus.fleet.self_healer import FleetSelfHealer
 from fractalpus.resource_lease import (
     LeaseContentionError,
@@ -1487,10 +1494,30 @@ def propagate_micro_release(
     return result
 
 
+def run_endurance_crucible(
+    config: EnduranceConfig | None = None,
+    *,
+    probe_fn: Callable[[int, int], RoundSample] | None = None,
+    controller: AdaptiveBackpressureController | None = None,
+    receipt_path: str | Path | None = None,
+) -> EnduranceReceipt:
+    """Run a multi-seat production endurance crucible and optionally persist its JSON receipt."""
+    crucible = ProductionEnduranceCrucible(
+        config=config,
+        probe_fn=probe_fn,
+        controller=controller,
+    )
+    receipt = crucible.run()
+    if receipt_path is not None:
+        receipt.write_receipt(Path(receipt_path))
+    return receipt
+
+
 __all__ = [
     "plan",
     "propagate_micro_release",
     "rollback_wave",
+    "run_endurance_crucible",
     "run_wave",
     "status",
     "verify",

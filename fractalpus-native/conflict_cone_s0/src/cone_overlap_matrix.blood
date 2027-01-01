@@ -1,0 +1,292 @@
+namespace conflict_cone_s0
+
+@derive(std.Json)
+pub struct OverlapMatrixRequest {
+    pub op: str
+    pub lanes: Vec<LaneFilesInput>
+    pub reverse_edges: Vec<ReverseEdgeInput>
+    pub max_depth: u64
+}
+
+@derive(std.Json)
+pub struct OverlapMatrixCell {
+    pub lane_a: str
+    pub lane_b: str
+    pub shared_files: Vec<str>
+    pub shared_count: u64
+    pub cross_edge_count: u64
+    pub max_depth_seen: u64
+    pub overlaps: bool
+    pub relation: str
+}
+
+@derive(std.Json)
+pub struct OverlapMatrixResponse {
+    pub ok: bool
+    pub backend: str
+    pub lane_names: Vec<str>
+    pub matrix: Vec<OverlapMatrixCell>
+    pub symmetric: bool
+    pub disjoint_all: bool
+    pub direct_overlap_pairs: u64
+    pub symbol_edge_pairs: u64
+    pub error_code: str
+    pub error: str
+}
+
+priv fn overlap_clone_strs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+priv fn overlap_sort_strs(mut items: Vec<str>) {
+    let n = items.len()
+    for i in 0..n {
+        let min_idx = i
+        for j in (i + 1)..n {
+            if (items[j] < items[min_idx]) {
+                min_idx = j
+            }
+        }
+        if (min_idx != i) {
+            let tmp = items[i].clone()
+            items[i] = items[min_idx].clone()
+            items[min_idx] = tmp
+        }
+    }
+}
+
+priv fn overlap_dedup_and_sort_strs(src: [str]) -> Vec<str> {
+    let tmp = overlap_clone_strs(src)
+    overlap_sort_strs(mut tmp)
+    let out: Vec<str> = []
+    for i in 0..tmp.len() {
+        if (out.len() == 0 || out[out.len() - 1] != tmp[i]) {
+            out.push(tmp[i].clone())
+        }
+    }
+    out
+}
+
+priv fn overlap_find_str_idx(items: [str], target: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if (items[i] == target) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn overlap_find_pair_idx(pairs: [ConflictPair], a: str, b: str) -> Option<u64> {
+    for i in 0..pairs.len() {
+        if (pairs[i].lane_a == a && pairs[i].lane_b == b) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn overlap_str_vecs_equal(a: [str], b: [str]) -> bool {
+    if (a.len() != b.len()) {
+        return false
+    }
+    for i in 0..a.len() {
+        if (a[i] != b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn overlap_cells_mirror_equal(c1: OverlapMatrixCell, c2: OverlapMatrixCell) -> bool {
+    if (c1.lane_a != c2.lane_b || c1.lane_b != c2.lane_a) {
+        return false
+    }
+    if (c1.shared_count != c2.shared_count) {
+        return false
+    }
+    if (c1.cross_edge_count != c2.cross_edge_count) {
+        return false
+    }
+    if (c1.max_depth_seen != c2.max_depth_seen) {
+        return false
+    }
+    if (c1.overlaps != c2.overlaps) {
+        return false
+    }
+    if (c1.relation != c2.relation) {
+        return false
+    }
+    overlap_str_vecs_equal(c1.shared_files.view_of(), c2.shared_files.view_of())
+}
+
+pub fn build_cone_overlap_matrix(req: OverlapMatrixRequest) -> OverlapMatrixResponse {
+    // Merge duplicate lane names and collect each lane's matched files.
+    let raw_names: Vec<str> = []
+    let raw_files: Vec<Vec<str>> = []
+
+    for li in 0..req.lanes.len() {
+        let lname = req.lanes[li].lane.clone()
+        let mf = req.lanes[li].matched_files.view_of()
+        match (overlap_find_str_idx(raw_names.view_of(), lname)) {
+            .Some(idx) => {
+                for fi in 0..mf.len() {
+                    raw_files[idx].push(mf[fi].clone())
+                }
+            }
+            .None => {
+                raw_names.push(lname)
+                raw_files.push(overlap_clone_strs(mf))
+            }
+        }
+    }
+
+    let sorted_lane_names = overlap_dedup_and_sort_strs(raw_names.view_of())
+    let n = sorted_lane_names.len()
+
+    if (n == 0u64) {
+        return OverlapMatrixResponse {
+            ok: true
+            backend: "blood_s0"
+            lane_names: []
+            matrix: []
+            symmetric: true
+            disjoint_all: true
+            direct_overlap_pairs: 0u64
+            symbol_edge_pairs: 0u64
+            error_code: ""
+            error: ""
+        }
+    }
+
+    let merged_lanes: Vec<LaneFilesInput> = Vec.with_capacity(n)
+    for i in 0..n {
+        let lname = sorted_lane_names[i].clone()
+        let deduped_files: Vec<str> = []
+        match (overlap_find_str_idx(raw_names.view_of(), lname)) {
+            .Some(idx) => {
+                deduped_files = overlap_dedup_and_sort_strs(raw_files[idx].view_of())
+            }
+            .None => {}
+        }
+        merged_lanes.push(LaneFilesInput {
+            lane: lname
+            matched_files: deduped_files
+        })
+    }
+
+    let reverse_edges: Vec<ReverseEdgeInput> = Vec.with_capacity(req.reverse_edges.len())
+    for ei in 0..req.reverse_edges.len() {
+        reverse_edges.push(ReverseEdgeInput {
+            target_file: req.reverse_edges[ei].target_file.clone()
+            source_file: req.reverse_edges[ei].source_file.clone()
+            symbols: overlap_clone_strs(req.reverse_edges[ei].symbols.view_of())
+            edge_type: req.reverse_edges[ei].edge_type.clone()
+        })
+    }
+
+    let analysis = analyze_conflict_cones(ConflictConesRequest {
+        op: "conflict_cones"
+        lanes: merged_lanes
+        reverse_edges: reverse_edges
+        max_depth: req.max_depth
+    })
+
+    let matrix: Vec<OverlapMatrixCell> = Vec.with_capacity(n * n)
+    for i in 0..n {
+        let la = sorted_lane_names[i]
+        for j in 0..n {
+            let lb = sorted_lane_names[j]
+            if (i == j) {
+                matrix.push(OverlapMatrixCell {
+                    lane_a: la.clone()
+                    lane_b: lb.clone()
+                    shared_files: []
+                    shared_count: 0u64
+                    cross_edge_count: 0u64
+                    max_depth_seen: 0u64
+                    overlaps: false
+                    relation: "disjoint"
+                })
+            } else {
+                let key_a = if (la < lb) { la } else { lb }
+                let key_b = if (la < lb) { lb } else { la }
+                match (overlap_find_pair_idx(analysis.conflict_pairs.view_of(), key_a, key_b)) {
+                    .Some(pidx) => {
+                        let shared = overlap_dedup_and_sort_strs(analysis.conflict_pairs[pidx].direct_overlaps.view_of())
+                        let sc = shared.len()
+                        let ec = analysis.conflict_pairs[pidx].symbol_edges.len()
+                        let md = analysis.conflict_pairs[pidx].max_depth_seen
+                        let ov = sc > 0u64 || ec > 0u64
+                        let rel = if (sc > 0u64) {
+                            "direct_overlap"
+                        } else if (ec > 0u64) {
+                            "symbol_edge"
+                        } else {
+                            "disjoint"
+                        }
+                        matrix.push(OverlapMatrixCell {
+                            lane_a: la.clone()
+                            lane_b: lb.clone()
+                            shared_files: shared
+                            shared_count: sc
+                            cross_edge_count: ec
+                            max_depth_seen: md
+                            overlaps: ov
+                            relation: rel
+                        })
+                    }
+                    .None => {
+                        matrix.push(OverlapMatrixCell {
+                            lane_a: la.clone()
+                            lane_b: lb.clone()
+                            shared_files: []
+                            shared_count: 0u64
+                            cross_edge_count: 0u64
+                            max_depth_seen: 0u64
+                            overlaps: false
+                            relation: "disjoint"
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let symmetric = true
+    let direct_overlap_pairs: u64 = 0u64
+    let symbol_edge_pairs: u64 = 0u64
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let c_ij = matrix[i * n + j]
+            let c_ji = matrix[j * n + i]
+            if (!overlap_cells_mirror_equal(c_ij, c_ji)) {
+                symmetric = false
+            }
+            if (c_ij.relation == "direct_overlap") {
+                direct_overlap_pairs += 1u64
+            } else if (c_ij.relation == "symbol_edge") {
+                symbol_edge_pairs += 1u64
+            }
+        }
+    }
+
+    let disjoint_all = direct_overlap_pairs == 0u64 && symbol_edge_pairs == 0u64
+
+    OverlapMatrixResponse {
+        ok: analysis.ok
+        backend: "blood_s0"
+        lane_names: sorted_lane_names
+        matrix: matrix
+        symmetric: symmetric
+        disjoint_all: disjoint_all
+        direct_overlap_pairs: direct_overlap_pairs
+        symbol_edge_pairs: symbol_edge_pairs
+        error_code: ""
+        error: ""
+    }
+}

@@ -19,7 +19,12 @@ from fractalpus.smartscripts._primitives import (
     evaluate_deopt_disposition,
 )
 from fractalpus.smartscripts.compiler import SmartScriptManifest
-from fractalpus.smartscripts.healer import _health_lock, _health_snapshot
+from fractalpus.smartscripts.healer import (
+    _health_lock,
+    _health_snapshot,
+    bounded_redacted_tail,
+    sync_health_record_fields,
+)
 from fractalpus.smartscripts.recorder import atomic_append_jsonl, emit_capability_ledger_event
 from fractalpus.smartscripts.runtime_cells.failure_classifier import (
     COOLING_DURATION_SECONDS,
@@ -335,15 +340,18 @@ def update_health_on_failure(
             **health,
             "skill_id": skill_id,
             "version": version,
-            "health_state": new_state,
-            "degraded": new_state in ("degraded", "quarantined"),
             "consecutive_failures": consecutive,
             "transient_failures": transient_failures,
             "structural_failures": structural_failures,
             "last_failure_class": resolved_class,
-            "last_failure_reason": reason,
+            "last_failure_reason": bounded_redacted_tail(reason, limit=500),
             "last_failure_utc": now_iso,
+            "last_stdout_tail": bounded_redacted_tail(stdout),
+            "last_stderr_tail": bounded_redacted_tail(stderr),
         }
+        if exit_code is not None:
+            health_payload["last_exit_code"] = int(exit_code)
+        sync_health_record_fields(health_payload, new_state, skill_id=skill_id)
         if cooling_until_utc:
             health_payload["cooling_until_utc"] = cooling_until_utc
         if recommended_timeout_s is not None:
@@ -354,7 +362,7 @@ def update_health_on_failure(
 
         if manifest is not None and manifest_path is not None and manifest_path.is_file():
             try:
-                manifest.degraded = new_state in ("degraded", "quarantined")
+                manifest.degraded = new_state in ("degraded", "quarantined", "retired")
                 if hasattr(manifest, "consecutive_failures"):
                     setattr(manifest, "consecutive_failures", consecutive)
                 manifest_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -365,7 +373,7 @@ def update_health_on_failure(
                 pass
 
         if active_path.is_file():
-            active_data["health_state"] = new_state
+            sync_health_record_fields(active_data, new_state, skill_id=skill_id)
             active_data["consecutive_failures"] = consecutive
             _atomic_write_json(active_path, active_data)
 
@@ -443,8 +451,6 @@ def update_health_on_success(
             **health,
             "skill_id": skill_id,
             "version": version,
-            "health_state": "healthy",
-            "degraded": False,
             "consecutive_failures": 0,
             "transient_failures": 0,
             "structural_failures": 0,
@@ -452,10 +458,11 @@ def update_health_on_success(
             "half_open_probe": False,
             "last_recovery_utc": _utc_now_iso(),
         }
+        sync_health_record_fields(health_payload, "healthy", skill_id=skill_id)
         _atomic_write_json(health_path, health_payload)
 
         if active_path.is_file():
-            active_data["health_state"] = "healthy"
+            sync_health_record_fields(active_data, "healthy", skill_id=skill_id)
             active_data["consecutive_failures"] = 0
             _atomic_write_json(active_path, active_data)
 

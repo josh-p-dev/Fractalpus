@@ -271,6 +271,24 @@ def canonicalize_json(raw_json: str) -> dict[str, Any]:
     return _canonicalize_fallback(parsed)
 
 
+def track_surface_observation(
+    observation: dict[str, Any],
+    tracker: Any | None = None,
+) -> dict[str, Any]:
+    """Track a read-only surface observation via ``SurfaceIdentityTracker``.
+
+    When ``tracker`` is omitted, a fresh ephemeral tracker is created so calls
+    remain stateless. Uses a lazy import to avoid circular module dependencies.
+    """
+    if tracker is None:
+        from fractalpus.world_fabric.surface_identity_tracker import (
+            SurfaceIdentityTracker,
+        )
+
+        tracker = SurfaceIdentityTracker()
+    return tracker.observe(observation)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for ``surface_id_s0`` bridge."""
     args = list(sys.argv[1:] if argv is None else argv)

@@ -20,6 +20,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.immune.antibody_freshness_gate import (
+    AntibodyFreshnessReportV1,
+    evaluate_antibody_freshness,
+    evaluate_antibody_freshness_gate,
+)
 from fractalpus.immune.friction_harvester import VerifiedFriction
 from fractalpus.immune.negative_ledger_antibodies import (
     normalize_root_cause_fingerprint,
@@ -56,6 +61,7 @@ __all__ = [
     "AntibodyEvaluationResult",
     "AntibodyGuardHit",
     "AntibodyRecord",
+    "audit_antibody_freshness",
     "compute_antibody_fingerprint",
     "evaluate_against_antibodies",
     "load_antibodies",
@@ -263,6 +269,7 @@ def load_antibodies(
     *,
     active_only: bool = False,
     now_utc: str | None = None,
+    enforce_freshness_gate: bool = False,
 ) -> list[AntibodyRecord]:
     """Load persisted antibodies from ``<ops_dir>/immune/antibody_ledger.jsonl``."""
     path = ledger_path_for_ops(ops_dir)
@@ -271,10 +278,23 @@ def load_antibodies(
         rec = AntibodyRecord.from_dict(raw)
         if rec is None:
             continue
-        if active_only and not rec.is_active(now_utc=now_utc):
+        if enforce_freshness_gate:
+            if not evaluate_antibody_freshness(rec, now_utc=now_utc).armed:
+                continue
+        elif active_only and not rec.is_active(now_utc=now_utc):
             continue
         records.append(rec)
     return records
+
+
+def audit_antibody_freshness(
+    ops_dir: Path | str,
+    *,
+    now_utc: str | None = None,
+) -> AntibodyFreshnessReportV1:
+    """Evaluate all persisted antibodies through the Reason+Expiry freshness gate."""
+    records = load_antibodies(ops_dir, active_only=False)
+    return evaluate_antibody_freshness_gate(records, now_utc=now_utc)
 
 
 def mint_or_reinforce_antibodies(
@@ -422,6 +442,7 @@ def evaluate_against_antibodies(
     symptom: str = "",
     file_scope: Sequence[str] = (),
     now_utc: str | None = None,
+    enforce_freshness_gate: bool = False,
     jev_hook: Callable[[AntibodyRecord, str, tuple[str, ...]], float | None] | None = None,
 ) -> AntibodyEvaluationResult:
     """Match a candidate friction/event against active antibodies.
@@ -429,7 +450,12 @@ def evaluate_against_antibodies(
     Uses deterministic S0 matching (fingerprint equality and normalized pattern
     token overlap) plus an optional ``jev_hook`` S1 scorer when supplied.
     """
-    active = load_antibodies(ops_dir, active_only=True, now_utc=now_utc)
+    active = load_antibodies(
+        ops_dir,
+        active_only=True,
+        now_utc=now_utc,
+        enforce_freshness_gate=enforce_freshness_gate,
+    )
     safe_title = redact_sensitive_text(title)
     safe_symptom = redact_sensitive_text(symptom)
     cand_scope = tuple(sorted({str(p).replace("\\", "/").strip() for p in file_scope if str(p).strip()}))

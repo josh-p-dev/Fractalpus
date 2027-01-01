@@ -16,19 +16,33 @@ from fractalpus.bus.worktree_pool import (
     resolve_shared_cargo_target_dir,
     unlink_reparse_points,
 )
+from fractalpus.worktree_ops import (
+    CANONICAL_WORKTREE_ROOT,
+    LEGACY_WORKTREE_ROOTS,
+    classify_worktree_root_kind,
+    is_managed_worktree_path,
+    resolve_canonical_worktree_root,
+    resolve_worktree_path,
+)
 
 __all__ = [
     "BUS_COMMAND_SPEC",
+    "CANONICAL_WORKTREE_ROOT",
+    "LEGACY_WORKTREE_ROOTS",
     "audit_worktrees",
     "bind_shift_card_worktree",
     "build_shared_cargo_env",
     "check_root_checkout_branch_isolation",
+    "classify_worktree_root_kind",
     "classify_worktrees",
     "cmd_audit_worktrees",
     "find_reparse_points",
+    "is_managed_worktree_path",
     "is_reparse_point",
     "register_worktree_commands",
+    "resolve_canonical_worktree_root",
     "resolve_shared_cargo_target_dir",
+    "resolve_worktree_path",
     "unlink_reparse_points",
 ]
 
@@ -272,6 +286,8 @@ def classify_worktrees(
         exists = wt_path.exists()
         item["resolved_path"] = str(wt_path.resolve())
         item["exists"] = exists
+        item["root_kind"] = classify_worktree_root_kind(wt_path, main_repo_root)
+        item["is_managed_root"] = item["root_kind"] in {"canonical", "legacy"}
         branch = ob._norm_branch_ref(wt.get("branch"))
 
         if wt_norm == main_norm:
@@ -304,6 +320,8 @@ def classify_worktrees(
 
     return {
         "main_repo_root": str(pathlib.Path(main_repo_root).resolve()),
+        "canonical_worktree_root": str(resolve_canonical_worktree_root(main_repo_root)),
+        "legacy_worktree_roots": list(LEGACY_WORKTREE_ROOTS),
         "protected": protected,
         "active": active,
         "stale": stale,

@@ -429,6 +429,43 @@ def _is_definite_pre_delivery_error(exc: BaseException) -> bool:
     return False
 
 
+def _is_conn_refused(exc: BaseException) -> bool:
+    try:
+        from fractalpus.comms.router import is_connection_refused_error
+
+        return bool(is_connection_refused_error(exc))
+    except Exception:  # noqa: BLE001 - optional circuit breaker must remain fail-open
+        return False
+
+
+def _is_circuit_open(endpoint_key: str, *, ops_dir: pathlib.Path | str | None = None) -> bool:
+    try:
+        from fractalpus.comms.router import is_endpoint_circuit_open
+
+        return bool(is_endpoint_circuit_open(endpoint_key, ops_dir=ops_dir))
+    except Exception:  # noqa: BLE001 - optional circuit breaker must remain fail-open
+        return False
+
+
+def _record_refusal(
+    endpoint_key: str,
+    *,
+    ops_dir: pathlib.Path | str | None = None,
+    reason: str = "connection_refused",
+) -> None:
+    with suppress(Exception):
+        from fractalpus.comms.router import record_endpoint_refusal
+
+        record_endpoint_refusal(endpoint_key, ops_dir=ops_dir, reason=reason)
+
+
+def _clear_circuit(endpoint_key: str, *, ops_dir: pathlib.Path | str | None = None) -> None:
+    with suppress(Exception):
+        from fractalpus.comms.router import clear_endpoint_circuit
+
+        clear_endpoint_circuit(endpoint_key, ops_dir=ops_dir)
+
+
 def _verify_retry_target_cid(method: str, payload: dict[str, Any]) -> bool:
     """Verify target conversationId is present and valid UUID before retrying a CID-scoped RPC."""
     if method != "SendMessage" and "conversationId" not in payload:
@@ -548,6 +585,7 @@ def call_cs(
                 registry.record_success(cs_circuit_name, key=method, permit=permit)
                 outcome_recorded = True
             publish_cs_endpoint(addr, csrf, ops_dir=ops_dir)
+            _clear_circuit(addr, ops_dir=ops_dir)
             is_plumbing = method in _PLUMBING_CS_METHODS
             _emit_cell_decision_effect(
                 action="call_cs",
@@ -659,6 +697,16 @@ def call_cs(
                     permit=permit,
                 )
                 outcome_recorded = True
+            conn_refused = _is_conn_refused(exc)
+            if conn_refused:
+                _record_refusal(addr, ops_dir=ops_dir, reason="connection_refused")
+            detail: dict[str, Any] = {
+                "error_type": type(exc).__name__,
+                "uncertain_delivery": not definite_pre_delivery,
+            }
+            if conn_refused:
+                detail["circuit_open"] = True
+                detail["reason"] = "connection_refused"
             _emit_cell_decision_effect(
                 action="call_cs",
                 consumer_id="org_bus.cs_rpc_consumer",
@@ -667,10 +715,8 @@ def call_cs(
                 after=f"rpc_error:{type(exc).__name__}:{method}",
                 receipt_id=f"cs:{method}:err",
                 effective=False,
-                detail={
-                    "error_type": type(exc).__name__,
-                    "uncertain_delivery": not definite_pre_delivery,
-                },
+                crashed=False if conn_refused else None,
+                detail=detail,
             )
             raise
         finally:
@@ -722,6 +768,69 @@ def send_conversation_message(
     if not ob._is_nonempty_str(text):
         raise ValueError("message text must be a non-empty string.")
     _warn_non_uuid_cid(clean_cid, context="send_conversation_message")
+    if _is_circuit_open(clean_cid, ops_dir=ops_dir):
+        if allow_file_inbox:
+            sentinel_path = ob.write_durable_inbox_sentinel(
+                clean_cid,
+                text,
+                error="circuit_open_dead_endpoint",
+                http_status=None,
+                inbox_dir=inbox_dir,
+            )
+            _emit_cell_decision_effect(
+                action="send_conversation_message",
+                consumer_id="org_bus.message_delivery_consumer",
+                activation_mechanism="scripts/org_bus.py:send_conversation_message",
+                before="unsent",
+                after="delivered:durable_inbox",
+                receipt_id=f"msg:{clean_cid}:circuit_open_durable_inbox",
+                effective=True,
+                crashed=False,
+                ops_dir=ops_dir,
+                detail={"circuit_open": True, "fallback": "durable_inbox"},
+            )
+            return {
+                "conversation_id": clean_cid,
+                "sent": False,
+                "transport": "durable_inbox",
+                "fallback_used": True,
+                "queued": True,
+                "circuit_open": True,
+                "reason": "circuit_open_dead_endpoint",
+                "error": None,
+                "diagnostic": (
+                    "Dead-endpoint circuit breaker is open; skipped ConversationService.SendMessage "
+                    "and spooled directly to durable file inbox."
+                ),
+                "inbox_path": str(sentinel_path),
+                "response": {},
+            }
+        _emit_cell_decision_effect(
+            action="send_conversation_message",
+            consumer_id="org_bus.message_delivery_consumer",
+            activation_mechanism="scripts/org_bus.py:send_conversation_message",
+            before="unsent",
+            after="skipped:circuit_open",
+            receipt_id=f"msg:{clean_cid}:circuit_open_skipped",
+            effective=False,
+            crashed=False,
+            ops_dir=ops_dir,
+            detail={"circuit_open": True, "fallback": "skipped"},
+        )
+        return {
+            "conversation_id": clean_cid,
+            "sent": False,
+            "transport": "circuit_open",
+            "fallback_used": False,
+            "queued": False,
+            "circuit_open": True,
+            "reason": "circuit_open_dead_endpoint",
+            "error": None,
+            "diagnostic": (
+                "Dead-endpoint circuit breaker is open; skipped ConversationService.SendMessage."
+            ),
+            "response": {},
+        }
     try:
         call_kwargs: dict[str, Any] = {"timeout": timeout}
         if ops_dir is not None:
@@ -736,6 +845,71 @@ def send_conversation_message(
         )
     except Exception as exc:
         err_text = str(exc)
+        if _is_conn_refused(exc):
+            _record_refusal(clean_cid, ops_dir=ops_dir, reason="connection_refused")
+            if allow_file_inbox:
+                sentinel_path = ob.write_durable_inbox_sentinel(
+                    clean_cid,
+                    text,
+                    error=err_text,
+                    http_status=None,
+                    inbox_dir=inbox_dir,
+                )
+                _emit_cell_decision_effect(
+                    action="send_conversation_message",
+                    consumer_id="org_bus.message_delivery_consumer",
+                    activation_mechanism="scripts/org_bus.py:send_conversation_message",
+                    before="unsent",
+                    after="delivered:durable_inbox",
+                    receipt_id=f"msg:{clean_cid}:connection_refused_durable_inbox",
+                    effective=True,
+                    crashed=False,
+                    ops_dir=ops_dir,
+                    detail={"circuit_open": True, "reason": "connection_refused"},
+                )
+                return {
+                    "conversation_id": clean_cid,
+                    "sent": False,
+                    "transport": "durable_inbox",
+                    "fallback_used": True,
+                    "queued": True,
+                    "circuit_open": True,
+                    "reason": "connection_refused",
+                    "error": err_text,
+                    "diagnostic": (
+                        "ConversationService.SendMessage hit connection refused; "
+                        "opened dead-endpoint circuit breaker and spooled to durable file inbox."
+                    ),
+                    "inbox_path": str(sentinel_path),
+                    "response": {},
+                }
+            _emit_cell_decision_effect(
+                action="send_conversation_message",
+                consumer_id="org_bus.message_delivery_consumer",
+                activation_mechanism="scripts/org_bus.py:send_conversation_message",
+                before="unsent",
+                after="skipped:connection_refused",
+                receipt_id=f"msg:{clean_cid}:connection_refused_skipped",
+                effective=False,
+                crashed=False,
+                ops_dir=ops_dir,
+                detail={"circuit_open": True, "reason": "connection_refused"},
+            )
+            return {
+                "conversation_id": clean_cid,
+                "sent": False,
+                "transport": "circuit_open",
+                "fallback_used": False,
+                "queued": False,
+                "circuit_open": True,
+                "reason": "connection_refused",
+                "error": err_text,
+                "diagnostic": (
+                    "ConversationService.SendMessage hit connection refused; "
+                    "opened dead-endpoint circuit breaker."
+                ),
+                "response": {},
+            }
         if (
             ob._parse_http_status(err_text) == 404
             or getattr(exc, "code", None) == 404
@@ -804,6 +978,7 @@ def send_conversation_message(
                 "response": {},
             }
         raise
+    _clear_circuit(clean_cid, ops_dir=ops_dir)
     _emit_cell_decision_effect(
         action="send_conversation_message",
         consumer_id="org_bus.message_delivery_consumer",

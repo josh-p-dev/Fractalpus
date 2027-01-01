@@ -539,7 +539,15 @@ def capture_failure_signature(
     degraded_packs: frozenset[str] = DEFAULT_DEGRADED_PACKS,
 ) -> FailureSignature:
     """S0: extract a redacted, deterministic failure signature from a receipt."""
-    resolved_pack = str(pack_id or receipt.get("pack_id") or receipt.get("name") or "unknown")
+    resolved_pack = str(
+        pack_id
+        or receipt.get("skill_id")
+        or receipt.get("pack_id")
+        or receipt.get("script_id")
+        or receipt.get("plan_id")
+        or receipt.get("name")
+        or "unknown"
+    ).strip() or "unknown"
     exit_code = _safe_int(receipt.get("exit_code", 0), default=1)
     provenance = str(receipt.get("provenance") or "")
     raw_error = str(receipt.get("error") or receipt.get("stderr") or "")
@@ -557,8 +565,15 @@ def capture_failure_signature(
     status = str(receipt.get("status") or "").lower()
     is_fallback = provenance.endswith(_FALLBACK_PROVENANCE_SUFFIX)
     ok_flag = receipt.get("ok")
+    has_passing_live_probe = (
+        ok_flag is True
+        and exit_code == 0
+        and status not in {"error", "failed", "degraded", "violation"}
+        and not is_fallback
+        and fallback_count <= 0
+    )
     is_degraded = (
-        resolved_pack in degraded_packs
+        (resolved_pack in degraded_packs and not has_passing_live_probe)
         or ok_flag is False
         or exit_code != 0
         or status in {"error", "failed", "degraded", "violation"}

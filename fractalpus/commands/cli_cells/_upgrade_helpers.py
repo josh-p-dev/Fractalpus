@@ -496,7 +496,11 @@ def _sync_repo_lockfile(
             if key != "updated_utc":
                 payload[key] = value
     payload["schema_version"] = _read_repo_schema_version(repo_dir)
-    payload["installed_version"] = _cli_attr("get_plugin_version", get_plugin_version)(plugin_root)
+    installed_version = _cli_attr("get_plugin_version", get_plugin_version)(plugin_root)
+    payload["installed_version"] = installed_version
+    for legacy_key in ("version", "plugin_version", "fractalpus_version"):
+        if legacy_key in payload:
+            payload[legacy_key] = installed_version
     if extra_fields:
         if "ref" in extra_fields and str(extra_fields.get("ref") or "").strip():
             payload["ref"] = str(extra_fields["ref"]).strip()

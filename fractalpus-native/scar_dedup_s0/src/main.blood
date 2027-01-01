@@ -107,6 +107,24 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random
                     write_err("INTERNAL_ERROR", err_msg)?
                 }
             }
+        } else if (req.op == "scar_signature" || req.op == "dedup_signatures") {
+            let res = if (req.scars.is_empty() && req.scar is .Some(single)) {
+                let single_vec: Vec<ScarInput> = [single]
+                dedup_scar_signatures(single_vec.view_of())
+            } else {
+                dedup_scar_signatures(req.scars.view_of())
+            }
+            match (res) {
+                .Ok(resp) => {
+                    let out = std.json.encode(resp)
+                    std.sys.Stdio.write_out(out)?
+                    std.sys.Stdio.write_out("\n")?
+                    0
+                }
+                .Err(err_msg) => {
+                    write_err("INTERNAL_ERROR", err_msg)?
+                }
+            }
         } else {
             write_err("UNKNOWN_OP", "unknown op: ${req.op}")?
         }

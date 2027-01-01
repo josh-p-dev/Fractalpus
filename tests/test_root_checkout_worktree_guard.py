@@ -202,7 +202,7 @@ def test_dispatcher_integration_blocks_root_checkout_branch_switch(tmp_path: Pat
     assert "git worktree add" in resp["reason"]
 
 
-def test_allows_isolated_probe_benign_edit_without_explicit_level(tmp_path: Path) -> None:
+def test_blocks_edit_without_explicit_level_fail_closed(tmp_path: Path) -> None:
     repo, _ = _init_repo_with_worktree(tmp_path)
     payload = {
         "cwd": str(repo),
@@ -211,4 +211,6 @@ def test_allows_isolated_probe_benign_edit_without_explicit_level(tmp_path: Path
             "args": {"file_path": "README.md", "content": "hello world"},
         },
     }
-    assert root_checkout_guard.evaluate_pre_tool_use(payload) == {}
+    resp = root_checkout_guard.evaluate_pre_tool_use(payload)
+    assert _is_denied(resp)
+    assert "git worktree add" in resp["reason"]

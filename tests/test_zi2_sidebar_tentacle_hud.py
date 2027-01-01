@@ -380,3 +380,60 @@ def test_render_sidebar_tentacle_hud_readable_and_redacted() -> None:
     assert "command-deck" in rendered
     assert "L0" in rendered
     _assert_bucket_a_clean(rendered)
+
+
+def test_control_room_stream_live_consumes_sidebar_tentacle_hud(tmp_path: Path) -> None:
+    from fractalpus.hud.control_room_stream import (
+        ControlRoomFrameStreamer,
+        render_mission_control_frame,
+    )
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    l1_cid = _make_uuid("liveparent")
+    l2_cid = _make_uuid("livechild")
+    (ops_dir / "bus_directory.json").write_text(
+        json.dumps(
+            {
+                "entries": {
+                    "@l1-hud": {
+                        "conversation_id": l1_cid,
+                        "slug": "hud-domain",
+                        "level": "L1",
+                        "role": "domain_lead",
+                        "status": "working",
+                        "owned_epics": ["ZI-2"],
+                        "updated_at": now_iso,
+                    },
+                    "@l2-sidebar": {
+                        "conversation_id": l2_cid,
+                        "parent_cid": l1_cid,
+                        "slug": "sidebar-wave",
+                        "level": "L2",
+                        "role": "feature_lead",
+                        "status": "in-review",
+                        "pr_state": "open",
+                        "updated_at": now_iso,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    streamer = ControlRoomFrameStreamer(tmp_path)
+    frame = streamer.next_frame()
+    sidebar_hud = frame["sidebar_hud"]
+    assert sidebar_hud["schema_version"] == SCHEMA_VERSION
+    assert sidebar_hud["summary"]["pinned_count"] == 1
+    assert sidebar_hud["summary"]["child_count"] == 1
+    assert sidebar_hud["pinned_tentacles"][0]["slug"] == "hud-domain"
+    assert sidebar_hud["pinned_tentacles"][0]["children"][0]["slug"] == "sidebar-wave"
+
+    rendered = render_mission_control_frame(frame)
+    assert "Sidebar Tentacle HUD" in rendered
+    assert "[PIN L1] hud-domain" in rendered
+    assert "[L2] sidebar-wave" in rendered
+    _assert_bucket_a_clean(json.dumps(frame))
+    _assert_bucket_a_clean(rendered)

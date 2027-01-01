@@ -11,6 +11,7 @@ from typing import Any
 
 from fractalpus.commands import CommandSpec
 from fractalpus.infra.subprocess_util import headless_subprocess_kwargs
+from fractalpus.smartscripts.s2_providers.claude_code import ClaudeCodeProvider
 
 COMMAND_NAME = "claude-pool"
 HELP = "Run disjoint headless Claude missions"
@@ -59,10 +60,22 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     if args.action == "status":
-        return claude_pool_status()
+        provider = ClaudeCodeProvider()
+        report = claude_pool_status()
+        report["s2_provider"] = {
+            "provider_id": provider.provider_id,
+            "available": provider.is_available(cwd=Path.cwd()),
+        }
+        return report
 
     if args.action == "explain":
-        return claude_pool_explain()
+        provider = ClaudeCodeProvider()
+        report = claude_pool_explain()
+        report["s2_provider"] = {
+            "provider_id": provider.provider_id,
+            "available": provider.is_available(cwd=Path.cwd()),
+        }
+        return report
 
     if args.action == "audit-pr":
         if not re.fullmatch(r"\w[\w./-]*", args.base) or ".." in args.base:

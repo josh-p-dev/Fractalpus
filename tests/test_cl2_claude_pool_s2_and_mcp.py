@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -160,18 +159,28 @@ def test_mcp_astra_sniper_provider_routing(tmp_path: Path) -> None:
     assert "provider" in spec.input_schema["properties"]
     assert spec.input_schema["properties"]["provider"]["enum"] == ["auto", "claude-code", "codex"]
 
-    with patch.object(octopus_unified_tools, "_load_peer_sniper_flags", return_value={"peer_sniper_enabled": True, "codex_enabled": True}):
-        out_codex = octopus_unified_tools._handle_astra_sniper(
-            {"action": "status", "provider": "codex"}, tmp_path
-        )
-        assert out_codex["ok"] is True
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(exist_ok=True)
+    (ops_dir / "fractalpus.json").write_text(
+        json.dumps(
+            {
+                "models": {"peer_sniper_enabled": True},
+                "peer_reviewers": {"codex": {"enabled": True}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_codex = octopus_unified_tools._handle_astra_sniper(
+        {"action": "status", "provider": "codex"}, tmp_path
+    )
+    assert out_codex["ok"] is True
 
-        out_claude = octopus_unified_tools._handle_astra_sniper(
-            {"action": "status", "provider": "claude-code"}, tmp_path
-        )
-        assert out_claude["ok"] is True
+    out_claude = octopus_unified_tools._handle_astra_sniper(
+        {"action": "status", "provider": "claude-code"}, tmp_path
+    )
+    assert out_claude["ok"] is True
 
-        out_auto = octopus_unified_tools._handle_astra_sniper(
-            {"action": "status", "provider": "auto"}, tmp_path
-        )
-        assert out_auto["ok"] is True
+    out_auto = octopus_unified_tools._handle_astra_sniper(
+        {"action": "status", "provider": "auto"}, tmp_path
+    )
+    assert out_auto["ok"] is True

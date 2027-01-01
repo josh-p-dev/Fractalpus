@@ -1,0 +1,165 @@
+namespace conflict_cone_s0
+
+@derive(std.Json)
+pub struct ConeEscalatorRequest {
+    pub op: str
+    pub lanes: Vec<LaneFilesInput>
+    pub reverse_edges: Vec<ReverseEdgeInput>
+    pub max_depth: u64
+}
+
+@derive(std.Json)
+pub struct ConeIntersection {
+    pub lane_a: str
+    pub lane_b: str
+    pub direct_overlap_count: u64
+    pub symbol_edge_count: u64
+    pub shared_files: Vec<str>
+    pub intersection_score: f64
+    pub verdict: str
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct ConeEscalatorResponse {
+    pub ok: bool
+    pub backend: str
+    pub verdict: str
+    pub safe_for_parallel_dispatch: bool
+    pub max_intersection_score: f64
+    pub direct_overlap_count: u64
+    pub cross_lane_edge_count: u64
+    pub serialize_pairs: Vec<str>
+    pub intersections: Vec<ConeIntersection>
+    pub recommended_action: str
+}
+
+priv fn cone_esc_clone_strs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+priv fn cone_esc_round2(x: f64) -> f64 {
+    let scaled = x * 100.0
+    let rounded: u64 = if (scaled <= 0.0) { 0u64 } else { (scaled + 0.5).to_u64() }
+    rounded.to_f64() / 100.0
+}
+
+priv fn cone_esc_pair_verdict(direct_count: u64, edge_count: u64, score: f64) -> str {
+    if (direct_count > 0u64) {
+        "escalate"
+    } else if (score >= 55.0) {
+        "escalate"
+    } else if (edge_count > 0u64) {
+        "warn"
+    } else {
+        "clear"
+    }
+}
+
+priv fn cone_esc_pair_reason(direct_count: u64, edge_count: u64, score: f64) -> str {
+    if (direct_count > 0u64) {
+        "direct_write_overlap"
+    } else if (score >= 55.0) {
+        "high_coupling_risk"
+    } else if (edge_count > 0u64) {
+        "cross_lane_symbol_edge"
+    } else {
+        "disjoint"
+    }
+}
+
+pub fn escalate_cones(req: ConeEscalatorRequest) -> ConeEscalatorResponse {
+    let lanes: Vec<LaneFilesInput> = []
+    for li in 0..req.lanes.len() {
+        lanes.push(LaneFilesInput {
+            lane: req.lanes[li].lane.clone()
+            matched_files: cone_esc_clone_strs(req.lanes[li].matched_files.view_of())
+        })
+    }
+    let reverse_edges: Vec<ReverseEdgeInput> = []
+    for ei in 0..req.reverse_edges.len() {
+        reverse_edges.push(ReverseEdgeInput {
+            target_file: req.reverse_edges[ei].target_file.clone()
+            source_file: req.reverse_edges[ei].source_file.clone()
+            symbols: cone_esc_clone_strs(req.reverse_edges[ei].symbols.view_of())
+            edge_type: req.reverse_edges[ei].edge_type.clone()
+        })
+    }
+    let analysis = analyze_conflict_cones(ConflictConesRequest {
+        op: "conflict_cones"
+        lanes: lanes
+        reverse_edges: reverse_edges
+        max_depth: req.max_depth
+    })
+
+    let intersections: Vec<ConeIntersection> = []
+    let serialize_pairs: Vec<str> = []
+    let has_escalate = false
+    let has_warn = false
+    let max_score: f64 = 0.0
+
+    for i in 0..analysis.conflict_pairs.len() {
+        let p = analysis.conflict_pairs[i]
+        let direct_n = p.direct_overlaps.len()
+        let edge_n = p.symbol_edges.len()
+        let score = cone_esc_round2(p.risk_score)
+        let pv = cone_esc_pair_verdict(direct_n, edge_n, score)
+        let pr = cone_esc_pair_reason(direct_n, edge_n, score)
+
+        if (score > max_score) {
+            max_score = score
+        }
+        if (pv == "escalate") {
+            has_escalate = true
+            serialize_pairs.push("${p.lane_a}<->${p.lane_b}")
+        } else if (pv == "warn") {
+            has_warn = true
+        }
+
+        intersections.push(ConeIntersection {
+            lane_a: p.lane_a.clone()
+            lane_b: p.lane_b.clone()
+            direct_overlap_count: direct_n
+            symbol_edge_count: edge_n
+            shared_files: cone_esc_clone_strs(p.direct_overlaps.view_of())
+            intersection_score: score
+            verdict: pv
+            reason: pr
+        })
+    }
+
+    let overall_verdict = if (has_escalate) {
+        "escalate"
+    } else if (has_warn) {
+        "warn"
+    } else {
+        "clear"
+    }
+
+    let recommended_action = if (has_escalate) {
+        "serialize_lanes"
+    } else if (has_warn) {
+        "review_edges"
+    } else {
+        "parallel_ok"
+    }
+
+    let safe = overall_verdict == "clear"
+
+    ConeEscalatorResponse {
+        ok: analysis.ok
+        backend: "blood_s0"
+        verdict: overall_verdict
+        safe_for_parallel_dispatch: safe
+        max_intersection_score: max_score
+        direct_overlap_count: analysis.direct_glob_overlaps.len()
+        cross_lane_edge_count: analysis.cross_lane_symbol_edges.len()
+        serialize_pairs: serialize_pairs
+        intersections: intersections
+        recommended_action: recommended_action
+    }
+}

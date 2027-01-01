@@ -393,3 +393,89 @@ pub fn test_score_contention_empty_and_zero_top_n() -> u8 {
     }
     0u8
 }
+
+test "cone escalator clear when lanes are disjoint" {
+    provide { std.sys.Host } {
+        let resp = escalate_cones(ConeEscalatorRequest {
+            op: "escalate_cones"
+            lanes: [
+                LaneFilesInput { lane: "lane-a", matched_files: ["src/a.py"] }
+                LaneFilesInput { lane: "lane-b", matched_files: ["src/b.py"] }
+            ]
+            reverse_edges: []
+            max_depth: 2u64
+        })
+        assert(resp.ok)
+        assert(resp.verdict == "clear")
+        assert(resp.safe_for_parallel_dispatch)
+        assert(resp.recommended_action == "parallel_ok")
+        assert(resp.serialize_pairs.len() == 0)
+        assert(resp.intersections.len() == 0)
+    }
+}
+
+test "cone escalator escalates direct write overlap" {
+    provide { std.sys.Host } {
+        let resp = escalate_cones(ConeEscalatorRequest {
+            op: "escalate_cones"
+            lanes: [
+                LaneFilesInput { lane: "lane-a", matched_files: ["src/shared.py"] }
+                LaneFilesInput { lane: "lane-b", matched_files: ["src/shared.py"] }
+            ]
+            reverse_edges: []
+            max_depth: 1u64
+        })
+        assert(resp.ok)
+        assert(resp.verdict == "escalate")
+        assert(!resp.safe_for_parallel_dispatch)
+        assert(resp.recommended_action == "serialize_lanes")
+        assert(resp.direct_overlap_count == 1u64)
+        assert(resp.serialize_pairs.len() == 1)
+        assert(resp.intersections.len() == 1)
+        assert(resp.intersections[0].reason == "direct_write_overlap")
+    }
+}
+
+test "cone escalator warns on light cross-lane symbol edge" {
+    provide { std.sys.Host } {
+        let resp = escalate_cones(ConeEscalatorRequest {
+            op: "escalate_cones"
+            lanes: [
+                LaneFilesInput { lane: "lane-a", matched_files: ["src/core.py"] }
+                LaneFilesInput { lane: "lane-b", matched_files: ["src/caller.py"] }
+            ]
+            reverse_edges: [
+                ReverseEdgeInput {
+                    target_file: "src/core.py"
+                    source_file: "src/caller.py"
+                    symbols: ["Helper"]
+                    edge_type: "import"
+                }
+            ]
+            max_depth: 1u64
+        })
+        assert(resp.ok)
+        assert(resp.verdict == "warn")
+        assert(!resp.safe_for_parallel_dispatch)
+        assert(resp.recommended_action == "review_edges")
+        assert(resp.cross_lane_edge_count == 1u64)
+        assert(resp.serialize_pairs.len() == 0)
+        assert(resp.intersections[0].reason == "cross_lane_symbol_edge")
+    }
+}
+
+pub fn test_cone_escalator_empty_lanes_clear() -> u8 {
+    let resp = escalate_cones(ConeEscalatorRequest {
+        op: "escalate_cones"
+        lanes: []
+        reverse_edges: []
+        max_depth: 2u64
+    })
+    if (!resp.ok || resp.verdict != "clear" || !resp.safe_for_parallel_dispatch) {
+        return 1u8
+    }
+    if (resp.recommended_action != "parallel_ok" || resp.serialize_pairs.len() != 0) {
+        return 2u8
+    }
+    0u8
+}

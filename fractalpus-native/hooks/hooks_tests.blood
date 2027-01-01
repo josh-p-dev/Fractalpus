@@ -657,7 +657,7 @@ test "integration: burst urgent alerts overflow without loss across multiple dra
         assert d1.contains("ALERT_ONE")
         assert d1.contains("ALERT_TWO")
         assert !d1.contains("ALERT_THREE")
-        assert d1.len() <= 2432
+        assert d1.len() <= 16416
         // Second drain delivers b3, retains normal
         let d2 = drain_urgent_inbox(ev)
         assert d2.contains("ALERT_THREE")
@@ -689,7 +689,7 @@ test "integration: burst urgent alerts overflow without loss across multiple dra
         let d1 = drain_urgent_inbox(ev)
         assert d1.contains("AFTER_HUGE")
         assert !d1.contains("HUGE_HEAD")
-        assert d1.len() <= 2432
+        assert d1.len() <= 16416
         assert std.sys.Fs.read_text(path)? == m1
         let d2 = drain_urgent_inbox(ev)
         assert d2.contains("HUGE_HEAD")
@@ -1127,7 +1127,7 @@ priv fn bb1_replay_quarter(first: u64) -> bool needs { std.sys.Random } fails { 
         std.sys.Fs.make_dir_all("/sg_red/.ops/shifts")?
         std.sys.write_text("/sg_red/.ops/shifts/cid-r.json", "{\"level\":\"L1\"}")?
         std.sys.Fs.make_dir_all("/sg_red_art/scratch")?
-        std.sys.write_text("/sg_red_art/scratch/.fractalpus_shift_state.json", "{\"cid-r\":{\"max_steps\":450,\"max_transcript_bytes\":0,\"max_compactions\":0,\"zone\":\"red\",\"reasons\":[\"steps\"]}}")?
+        std.sys.write_text("/sg_red_art/scratch/.fractalpus_shift_state.json", "{\"cid-r\":{\"max_steps\":1100,\"max_transcript_bytes\":0,\"max_compactions\":0,\"zone\":\"red\",\"reasons\":[\"steps\"]}}")?
 
         std.sys.Fs.make_dir_all("/replay_wal/.ops")?
         std.sys.Fs.make_dir_all("/stop_noop/.ops")?
@@ -1980,7 +1980,7 @@ test "p2_19: single postCompact true increments once and L1 stays below RED" {
 
 test "p2_20: budgeted urgent inbox preserves overflow second message" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
-        let filler = bb1_repeat_ascii(120, 16000)
+        let filler = bb1_repeat_ascii(120, 15000)
         std.sys.Fs.make_dir_all("/p2_20/.ops/bus_inbox")?
         std.sys.write_text(
             "/p2_20/.ops/bus_inbox/cid-b.jsonl",

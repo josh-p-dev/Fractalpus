@@ -1558,7 +1558,7 @@ test "inbox: whole redacted records fit the budget and only successful stdout ac
         std.sys.Fs.make_dir_all("/in/.ops/bus_inbox")?
         std.sys.write_text("/in/.ops/fractalpus.json", "{}")?
         let payload = "{\"cwd\":\"/in\",\"session_id\":\"alpha\",\"tool_name\":\"read\",\"input\":{\"path\":\"README.md\"}}"
-        let large = std.text.repeat("x", 16000)
+        let large = std.text.repeat("x", 15000)
         let first = "{\"id\":\"m1\",\"priority\":\"URGENT\",\"message\":\"one $large\"}\r\n"
         let other = "  {\"priority\":\"NORMAL\"}  \r\nbroken\n"
         let next = "{\"priority\":\"HIGH\",\"message\":\"two $large\"}"

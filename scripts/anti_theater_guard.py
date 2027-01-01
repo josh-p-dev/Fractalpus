@@ -1,22 +1,33 @@
 #!/usr/bin/env python3
-"""Pure-stdlib AST static scanner for anti-theater and dynamic-import bugs.
+"""Pure-stdlib AST static scanner for anti-theater, cement-test, and SSOT-shadow bugs.
 
-Scans ``scripts/``, ``benchmarks/``, ``fractalpus/``, and ``hooks/``
-(skipping test files) under ``--repo-root`` for three classes of defects:
+Scans ``scripts/``, ``benchmarks/``, ``fractalpus/``, and ``hooks/`` (plus
+``tests/`` for cement-test rules) under ``--repo-root`` for:
 
 1. ``sys_modules_clobber``: calling ``spec_from_file_location(...)`` and
-   assigning ``sys.modules[...] = ...`` in the same function/scope without
-   first checking ``sys.modules.get(...)`` or ``... in sys.modules``.
-2. ``hardcoded_ablation_stub``: a function whose name contains ``ablat``
-   (case-insensitive) returning a literal dict containing ``"passed": False``
-   and ``"score": 0`` / ``0.0`` without calling a subprocess or other
-   callable in the function body.
+   assigning ``sys.modules[...] = ...`` in the same scope without guarding
+   with ``sys.modules.get(...)`` or ``... in sys.modules``.
+2. ``hardcoded_ablation_stub``: an ``*ablat*`` function returning a literal
+   dict with ``"passed": False`` and ``"score": 0`` / ``0.0`` without calling
+   a subprocess or callable.
 3. ``hardcoded_zero_safety_metric``: dict literals hardcoding
    ``"focus_theft_events": 0`` or ``"token_savings_pct": 100`` / ``100.0``
    in non-test production scripts.
+4. Cement-test rules: ``cement_wave_snapshot_name``,
+   ``cement_workflow_yaml_grep``, ``cement_exact_registry_eq``, and
+   diff-scoped ``cement_exact_count_snapshot``,
+   ``cement_hardcoded_inventory_tuple``, and ``cement_doc_prose_snapshot``.
+5. Diff-scoped hygiene rules: ``ssot_shadow_literal`` (duplicated Jev URLs,
+   pricing constants, model slugs, or SemVer strings outside SSOT) and
+   ``hand_rolled_file_list`` (>6 repo-relative Python path literals).
+6. Optional embedded checks: ``--include-tests`` (TDD slop guard) and the
+   Must-Be-Wired gate (skipped via ``--skip-organ-wiring`` or incremental mode).
 
 Usage:
-    python scripts/anti_theater_guard.py [--repo-root .] [--format json|text] [--strict]
+    python scripts/anti_theater_guard.py
+        [--repo-root . | --repo .] [--format json|text | --json] [--strict]
+        [--diff-base REF] [--include-tests] [--skip-organ-wiring]
+        [--files PATH ...] [--changed-files PATH ...] [--git-diff] [--base REF]
 """
 
 from __future__ import annotations
@@ -29,8 +40,14 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
+
+try:
+    from scripts import _gate_cli
+except ImportError:
+    import _gate_cli  # type: ignore[no-redef]
 
 SCAN_DIRS = ("scripts", "benchmarks", "fractalpus", "hooks")
 
@@ -227,9 +244,8 @@ def _check_sys_modules_clobber(scope: ast.AST, rel_path: str) -> list[dict[str, 
         elif isinstance(node, ast.Assign):
             if any(_is_sys_modules_subscript(t) for t in node.targets):
                 clobber_lines.append(getattr(node, "lineno", 1))
-        elif isinstance(node, ast.AnnAssign):
-            if _is_sys_modules_subscript(node.target):
-                clobber_lines.append(getattr(node, "lineno", 1))
+        elif isinstance(node, ast.AnnAssign) and _is_sys_modules_subscript(node.target):
+            clobber_lines.append(getattr(node, "lineno", 1))
 
     if has_spec_call and clobber_lines and not has_guard:
         scope_name = getattr(scope, "name", "<module>")
@@ -454,19 +470,19 @@ def _check_cement_exact_registry_eq(tree: ast.AST, rel_path: str) -> list[dict[s
             and isinstance(node.func, ast.Attribute)
             and node.func.attr == "assertEqual"
             and len(node.args) >= 2
+            and (_expr_references_registry(node.args[0]) or _expr_references_registry(node.args[1]))
         ):
-            if _expr_references_registry(node.args[0]) or _expr_references_registry(node.args[1]):
-                findings.append(
-                    {
-                        "rule": "cement_exact_registry_eq",
-                        "file": rel_path,
-                        "line": getattr(node, "lineno", 1),
-                        "message": (
-                            "Test calls assertEqual against '.__all__' or '.keys()'. "
-                            "Assert required subset/membership instead of exact registry freeze."
-                        ),
-                    }
-                )
+            findings.append(
+                {
+                    "rule": "cement_exact_registry_eq",
+                    "file": rel_path,
+                    "line": getattr(node, "lineno", 1),
+                    "message": (
+                        "Test calls assertEqual against '.__all__' or '.keys()'. "
+                        "Assert required subset/membership instead of exact registry freeze."
+                    ),
+                }
+            )
     return findings
 
 
@@ -786,9 +802,7 @@ def _is_repo_doc_expr(node: ast.AST) -> bool:
     joined = "/".join(p.strip("/\\").replace("\\", "/") for p in raw_parts if p).lower()
     if joined in _REPO_DOC_FILES:
         return True
-    if joined.startswith("docs/") and joined.endswith(".md"):
-        return True
-    return False
+    return bool(joined.startswith("docs/") and joined.endswith(".md"))
 
 
 def _check_diff_cement_exact_count_snapshot(
@@ -1053,6 +1067,7 @@ def scan_diff(repo_root: Path, diff_base: str) -> dict[str, Any]:
             encoding="utf-8",
             errors="replace",
             timeout=10,
+            check=False,
             **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1363,15 +1378,10 @@ def _resolve_wiring_diff_base(repo_root: Path, requested_diff_base: str | None) 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="AST static guard for anti-theater stubs and dynamic-import clobbers."
+        description="AST static guard for anti-theater stubs, cement tests, and dynamic-import clobbers."
     )
-    parser.add_argument("--repo-root", default=".", help="Repository root to scan.")
-    parser.add_argument(
-        "--format",
-        choices=("json", "text"),
-        default="text",
-        help="Output format.",
-    )
+    _gate_cli.add_repo_root_args(parser)
+    _gate_cli.add_output_format_args(parser)
     parser.add_argument(
         "--strict",
         action="store_true",
@@ -1398,24 +1408,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Explicit list of file paths to AST-scan instead of walking the repository.",
     )
-    parser.add_argument(
-        "--changed-files",
-        nargs="*",
-        action="extend",
-        default=None,
-        help="Incremental list of changed file paths to AST-scan (skips embedded organ wiring).",
-    )
-    parser.add_argument(
-        "--git-diff",
-        action="store_true",
-        help="Scan .py files changed vs --base (plus staged and untracked), skipping .ops/worktrees/.",
-    )
-    parser.add_argument(
-        "--base",
-        default=None,
-        help="Git ref for --git-diff (defaults to origin/main).",
-    )
+    _gate_cli.add_incremental_diff_args(parser)
     args = parser.parse_args(argv)
+    output_format = _gate_cli.resolve_output_format(args)
 
     repo_path = Path(args.repo_root)
     explicit_files: list[str] | None = None
@@ -1506,7 +1501,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if wiring_report.get("parse_errors"):
                     report["parse_errors"].extend(wiring_report["parse_errors"])
 
-    if args.format == "json":
+    if output_format == "json":
         print(json.dumps(report, indent=2))
     else:
         print(_format_text(report))

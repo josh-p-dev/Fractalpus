@@ -481,3 +481,50 @@ def export_swarm_timeline(
         total_duration_s=float(payload["total_duration_s"]),
         written=written,
     )
+
+
+def export_multi_repo_incidents(
+    repo_streams: Mapping[str, Sequence[Any]] | Sequence[Any],
+    *,
+    json_path: Path | str | None = None,
+    html_path: Path | str | None = None,
+    title: str = "Multi-Repo Incident Timeline",
+    known_usernames: Sequence[str] = (),
+) -> Any:
+    """Delegate multi-repo incident export to :mod:`multi_repo_incident_timeline`."""
+    from fractalpus.hud.multi_repo_incident_timeline import (
+        export_multi_repo_incident_timeline,
+    )
+
+    return export_multi_repo_incident_timeline(
+        repo_streams,
+        json_path=json_path,
+        html_path=html_path,
+        title=title,
+        known_usernames=known_usernames,
+    )
+
+
+from fractalpus.hud.multi_repo_incident_timeline import (
+    IncidentEvent,
+    MultiRepoIncidentExportResult,
+    build_multi_repo_incident_payload,
+    export_multi_repo_incident_timeline,
+    render_multi_repo_incident_html,
+    to_timeline_events,
+)
+
+__all__ = [
+    "IncidentEvent",
+    "MultiRepoIncidentExportResult",
+    "SwarmTimelineExportResult",
+    "TimelineEvent",
+    "build_multi_repo_incident_payload",
+    "build_swarm_timeline_payload",
+    "export_multi_repo_incident_timeline",
+    "export_multi_repo_incidents",
+    "export_swarm_timeline",
+    "render_multi_repo_incident_html",
+    "render_swarm_timeline_html",
+    "to_timeline_events",
+]

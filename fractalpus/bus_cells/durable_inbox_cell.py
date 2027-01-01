@@ -1,17 +1,20 @@
 """Durable file-inbox cell extracted verbatim from scripts/org_bus.py."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import os
 import pathlib
 import re
+import threading
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from ._shared import get_org_bus
 
 _HTTP_STATUS_RE = re.compile(r"\bHTTP(?:\s+Error)?\s+(\d{3})\b")
+_MONOTONIC_TS_LOCK = threading.Lock()
+_LAST_INBOX_TS_NS: dict[str, int] = {}
 
 
 def _emit_cell_decision_effect(
@@ -195,6 +198,13 @@ def write_durable_inbox_sentinel(
                             updated["superseded_utc"] = sup_utc
                             ob._atomic_write_json(existing, updated)
 
+            with _MONOTONIC_TS_LOCK:
+                now_ns = time.time_ns()
+                prev_ns = _LAST_INBOX_TS_NS.get(clean_cid, 0)
+                ts_ns = now_ns if now_ns > prev_ns else prev_ns + 1
+                _LAST_INBOX_TS_NS[clean_cid] = ts_ns
+            if not message_id:
+                msg_id = f"msg_{ts_ns}_{rand_hex}"
             sentinel_path = target_dir / f"{safe_cid}_{ts_ns}_{rand_hex}.json"
             payload: dict[str, Any] = {
                 "message_id": msg_id,
@@ -462,6 +472,51 @@ def verify_durable_inbox_wal_contention(
             "p95_ms": receipt.p95_ms,
             "p99_ms": receipt.p99_ms,
             "lock_timeouts": receipt.lock_timeouts,
+        },
+    )
+    return receipt
+
+
+def verify_durable_inbox_crash_recovery(
+    *,
+    inbox_dir: pathlib.Path | str | None = None,
+    conversation_id: str = "gr2-recovery-verifier",
+    sender_threads: int = 4,
+    messages_per_sender: int = 8,
+    inject_crash_faults: bool = True,
+    replay_duplicates: int = 2,
+    ops_dir: pathlib.Path | str | None = None,
+) -> Any:
+    """Run the durable-inbox burst ordering & crash-recovery verifier and emit a decision-effect receipt."""
+    from .durable_inbox_recovery_verifier import run_durable_inbox_recovery_verifier
+
+    receipt = run_durable_inbox_recovery_verifier(
+        inbox_dir=inbox_dir,
+        conversation_id=conversation_id,
+        sender_threads=sender_threads,
+        messages_per_sender=messages_per_sender,
+        inject_crash_faults=inject_crash_faults,
+        replay_duplicates=replay_duplicates,
+    )
+    _emit_cell_decision_effect(
+        action="verify_durable_inbox_crash_recovery",
+        consumer_id="org_bus.durable_inbox_recovery_consumer",
+        activation_mechanism="fractalpus/bus_cells/durable_inbox_cell.py:verify_durable_inbox_crash_recovery",
+        before=f"expected:{receipt.expected_messages}",
+        after=(
+            f"delivered:{receipt.delivered_messages}:missing={receipt.missing_count}"
+            f":dups={receipt.duplicate_count}:passed={receipt.passed}"
+        ),
+        receipt_id=f"inbox_recovery:{receipt.delivery_digest[:16]}",
+        effective=receipt.passed,
+        crashed=not receipt.passed,
+        ops_dir=ops_dir,
+        detail={
+            "sender_threads": receipt.sender_threads,
+            "messages_per_sender": receipt.messages_per_sender,
+            "crash_artifacts_injected": receipt.crash_artifacts_injected,
+            "replays_suppressed": receipt.replays_suppressed,
+            "delivery_digest": receipt.delivery_digest,
         },
     )
     return receipt

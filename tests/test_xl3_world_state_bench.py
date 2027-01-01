@@ -141,3 +141,23 @@ def test_cli_main_writes_valid_json_matching_stdout(
     assert data["provenance"] == "dry_run"
     assert len(data["tiers"]) == 2
     assert data["summary"]["all_versions_monotonic"] is True
+
+
+def test_live_runner_wired_world_state_bench_call_path() -> None:
+    from fractalpus.crucible_gen4.live_llm_368_v2_runner import (
+        run_world_state_read_share_bench,
+    )
+
+    data = run_world_state_read_share_bench(
+        reader_counts=(10, 20),
+        source_latency_ms=1.0,
+        cache_ttl_ms=200.0,
+        provenance="synthetic_test",
+    )
+    assert data["benchmark"] == "xl3_world_state_bench"
+    assert data["provenance"] == "synthetic_test"
+    assert data["summary"]["all_versions_monotonic"] is True
+    assert (
+        data["summary"]["total_shared_fetches"]
+        < data["summary"]["total_baseline_fetches"]
+    )

@@ -287,3 +287,25 @@ def run_tenant_isolation_fuzz_crucible(
         all_passed=all_passed,
         generated_at=datetime.now(timezone.utc).isoformat(),
     )
+
+
+def run_tenant_100k_scale_crucible(
+    num_tenants: int = 100000,
+    *,
+    seed: int = 9085,
+    injected_collisions: int = 0,
+    bypass_escape_check: bool = False,
+    bypass_privacy_check: bool = False,
+) -> object:
+    """Delegate to the GC-3 100K-tenant SHA-384 scale benchmark crucible."""
+    from fractalpus.crucibles.tenant_100k_scale_crucible import (
+        run_tenant_100k_scale_crucible as _run_scale,
+    )
+
+    return _run_scale(
+        num_tenants=num_tenants,
+        seed=seed,
+        injected_collisions=injected_collisions,
+        bypass_escape_check=bypass_escape_check,
+        bypass_privacy_check=bypass_privacy_check,
+    )

@@ -1098,3 +1098,19 @@ class SemanticTileDedupPipeline:
                 "freshness_cache_stats": self.freshness_cache.snapshot_stats(),
                 "dirty_tile_stats": self.tile_index.snapshot_stats(),
             }
+
+
+def create_shared_grounding_cache(
+    *,
+    tile_size: int = 64,
+    cold_baseline_latency_ms: float = 250.0,
+    cold_baseline_cost_usd: float = 0.002,
+) -> Any:
+    """Create a cross-agent ``SharedGroundingCache`` backed by ``DirtyTileIndex``."""
+    from fractalpus.world_fabric.shared_grounding_cache import SharedGroundingCache
+
+    return SharedGroundingCache(
+        tile_size=tile_size,
+        cold_baseline_latency_ms=cold_baseline_latency_ms,
+        cold_baseline_cost_usd=cold_baseline_cost_usd,
+    )

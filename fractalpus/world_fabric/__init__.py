@@ -30,6 +30,11 @@ from fractalpus.world_fabric.native_uia_cache_bridge import (
     evaluate_uia_cache_stdlib,
     find_uia_cache_binary,
 )
+from fractalpus.world_fabric.shared_grounding_cache import (
+    GroundingLookupResult,
+    SharedGroundingCache,
+    SharedGroundingSnapshot,
+)
 
 __all__ = [
     "DEFAULT_TTL_MS",
@@ -38,7 +43,10 @@ __all__ = [
     "DirtyTileIndex",
     "FrameDiffResult",
     "GroundingBox",
+    "GroundingLookupResult",
     "InvalidationResult",
+    "SharedGroundingCache",
+    "SharedGroundingSnapshot",
     "canonicalize_hwnd_bounds",
     "canonicalize_hwnd_bounds_stdlib",
     "canonicalize_surface_id",

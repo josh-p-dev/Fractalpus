@@ -17,6 +17,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+from fractalpus.upgrade_cells.multi_python_parity_verifier import (
+    MultiPythonParityReport,
+    PythonInterpreterProbe,
+    verify_multi_python_parity,
+)
 
 SCHEMA_VERSION = "fractalpus.post_upgrade_parity_gate.v1"
 
@@ -387,6 +392,10 @@ def run_post_upgrade_parity_gate(
     manifest: Path | str | Mapping[str, str] | None = None,
     artifact_root: Path | str | None = None,
     enforce_manifest: bool = False,
+    verify_parity: bool = False,
+    expected_version: str | None = None,
+    expected_origin_root: Path | str | None = None,
+    require_same_origin: bool = False,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Run the full post-upgrade parity gate and return a structured receipt."""
@@ -436,8 +445,29 @@ def run_post_upgrade_parity_gate(
                 if reason:
                     violations.add(reason)
 
+    multi_python_parity_report: MultiPythonParityReport | None = None
+    if (
+        verify_parity
+        or expected_version is not None
+        or expected_origin_root is not None
+        or require_same_origin
+    ):
+        multi_python_parity_report = verify_multi_python_parity(
+            package_name,
+            required_modules=subpackages,
+            expected_version=expected_version,
+            python_executables=python_executables,
+            sys_path_entries=sys_path_entries,
+            expected_origin_root=expected_origin_root,
+            require_same_origin=require_same_origin,
+            timeout=timeout,
+        )
+        if not multi_python_parity_report.ok:
+            for code in multi_python_parity_report.violation_codes:
+                violations.add(code)
+
     violation_codes = sorted(violations)
-    return {
+    receipt: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "passed": len(violation_codes) == 0,
         "violation_codes": violation_codes,
@@ -447,6 +477,9 @@ def run_post_upgrade_parity_gate(
         "checked_package_root": str(pkg_root),
         "timestamp_utc": timestamp,
     }
+    if multi_python_parity_report is not None:
+        receipt["multi_python_parity"] = multi_python_parity_report.to_dict()
+    return receipt
 
 
 __all__ = [
@@ -460,6 +493,8 @@ __all__ = [
     "VIOLATION_MANIFEST_PATH_TRAVERSAL",
     "VIOLATION_MISSING_INIT",
     "VIOLATION_PACKAGE_ROOT_MISSING",
+    "MultiPythonParityReport",
+    "PythonInterpreterProbe",
     "check_isolated_multi_python_imports",
     "check_sha384_manifest",
     "check_subpackage_init_parity",
@@ -467,4 +502,5 @@ __all__ = [
     "discover_host_pythons",
     "load_sha384_manifest",
     "run_post_upgrade_parity_gate",
+    "verify_multi_python_parity",
 ]

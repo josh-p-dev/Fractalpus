@@ -26,6 +26,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.desktop_pool.browser_orphan_reclaimer import (
+    reclaim_orphaned_sessions,
+)
 from fractalpus.desktop_pool.chrome_profile_pool import (
     CHROME_LOCK_FILES,
     TIER_B_PAUSE_FILENAME,
@@ -370,12 +373,17 @@ def sweep_pool_health(
     pid_alive_fn: Callable[[int], bool] | None = None,
     clock: Callable[[], float] = time.time,
     stale_lock_age_seconds: float = DEFAULT_STALE_LOCK_AGE_SECONDS,
+    reclaim_orphans: bool = False,
+    memory_pressure_fn: Callable[[], Any] | None = None,
+    reclaim_fn: Callable[[int, str], Any] | None = None,
+    receipt_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Batch health probe across multiple profile directories or leases."""
     now = _safe_clock(clock)
+    target_list = list(targets)
     reports: list[ChromeProfileHealthReport] = []
     counts: dict[str, int] = {}
-    for target in targets:
+    for target in target_list:
         profile_dir, owner_pid = _extract_target(target)
         report = probe_profile_health(
             profile_dir,
@@ -387,7 +395,7 @@ def sweep_pool_health(
         reports.append(report)
         counts[report.status] = counts.get(report.status, 0) + 1
     healthy_count = sum(1 for item in reports if item.healthy)
-    return {
+    result: dict[str, Any] = {
         "total_profiles": len(reports),
         "healthy_count": healthy_count,
         "unhealthy_count": len(reports) - healthy_count,
@@ -395,6 +403,18 @@ def sweep_pool_health(
         "reports": [item.to_dict() for item in reports],
         "checked_at": now,
     }
+    if reclaim_orphans:
+        reclaim_report = reclaim_orphaned_sessions(
+            target_list,
+            pid_alive_fn=pid_alive_fn,
+            memory_pressure_fn=memory_pressure_fn,
+            reclaim_fn=reclaim_fn,
+            clock=lambda: now,
+            stale_lock_age_seconds=stale_lock_age_seconds,
+            receipt_path=receipt_path,
+        )
+        result["orphan_reclamation"] = reclaim_report.to_dict()
+    return result
 
 
 def remediate_stale_locks(

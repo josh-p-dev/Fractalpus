@@ -2846,3 +2846,41 @@ def evaluate_compiled_preflight_checks(
     """Evaluate active compiled preflight checks against target text or a file."""
     return evaluate_preflight_checks(specs, target_text_or_path, now=now)
 
+
+def compile_preflight_s0_rule_table(
+    scars: Sequence[Any],
+    *,
+    clean_corpus: Sequence[str] = (),
+    min_cluster_hits: int = 3,
+    expiry_days: int = 30,
+    now_utc: datetime | str | None = None,
+    output_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Synthesize a hot-loadable S0 preflight rule table from >=3 identical scars."""
+    from fractalpus.epistemic.scar_to_gate_synthesizer import (
+        synthesize_preflight_s0_rule_table,
+    )
+
+    return synthesize_preflight_s0_rule_table(
+        scars,
+        clean_corpus=clean_corpus,
+        min_cluster_hits=min_cluster_hits,
+        expiry_days=expiry_days,
+        now_utc=now_utc,
+        output_path=output_path,
+    )
+
+
+def evaluate_preflight_s0_command(
+    table_or_path: Mapping[str, Any] | Path | str,
+    command: str,
+    *,
+    now_utc: datetime | str | None = None,
+) -> dict[str, Any]:
+    """Evaluate a command against a hot-loadable S0 preflight rule table in <5ms."""
+    from fractalpus.epistemic.scar_to_gate_synthesizer import (
+        evaluate_preflight_s0_rule_table,
+    )
+
+    return evaluate_preflight_s0_rule_table(table_or_path, command, now_utc=now_utc)
+

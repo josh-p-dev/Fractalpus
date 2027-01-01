@@ -125,3 +125,95 @@ test "bus_envelope_lint_s0_deterministic_valid_matrix" {
         assert(r.errors.len() == 0)
     }
 }
+
+pub fn test_envelope_priority_matrix_and_whitespace_cr() -> u8 {
+    let priorities: Vec<str> = ["", "low", "normal", "high", "urgent", "critical"]
+    for p in priorities {
+        let r = lint_envelope(EnvelopePayload {
+            id: "env-p"
+            sender: "l1-owner"
+            recipient: "l2-lead"
+            kind: "status"
+            priority: p.clone()
+            timestamp: "2026-12-31T08:30:00Z"
+            body: "priority matrix"
+            raw_line_bytes: 128
+        })
+        if (!r.ok || !r.valid || r.errors.len() != 0 || r.backend != "native_blood_s0") {
+            return 1u8
+        }
+    }
+
+    let cr_bad = lint_envelope(EnvelopePayload {
+        id: "env-cr"
+        sender: "bad\rsender"
+        recipient: "bad recipient"
+        kind: "unknown_kind"
+        priority: "urgent"
+        timestamp: "2026-12-31T08:30:00Z"
+        body: ""
+        raw_line_bytes: 0
+    })
+    if (!cr_bad.ok || cr_bad.valid || cr_bad.errors.len() != 3) {
+        return 2u8
+    }
+    if (cr_bad.errors[0] != "malformed_id:sender") {
+        return 3u8
+    }
+    if (cr_bad.errors[1] != "malformed_id:recipient") {
+        return 4u8
+    }
+    if (cr_bad.errors[2] != "invalid_kind:unknown_kind") {
+        return 5u8
+    }
+    0u8
+}
+
+pub fn test_envelope_timestamp_boundaries() -> u8 {
+    let too_short = lint_envelope(EnvelopePayload {
+        id: "ts-short"
+        sender: "s"
+        recipient: "r"
+        kind: "heartbeat"
+        priority: "low"
+        timestamp: "2026-1:00"
+        body: ""
+        raw_line_bytes: 0
+    })
+    if (too_short.valid || too_short.errors.len() != 1) {
+        return 1u8
+    }
+    if (too_short.errors[0] != "invalid_timestamp:2026-1:00") {
+        return 2u8
+    }
+
+    let space_sep = lint_card(CardPayload {
+        slot: "slot-1"
+        cid: "cid-1"
+        level: "L2"
+        role: "builder"
+        updated_utc: "2026-12-31 23:59:59"
+        status: "idle"
+    })
+    if (!space_sep.ok || !space_sep.valid || space_sep.errors.len() != 0) {
+        return 3u8
+    }
+
+    let missing_colon = lint_card(CardPayload {
+        slot: "slot-1"
+        cid: "cid-1"
+        level: "L0"
+        role: "executive"
+        updated_utc: "2026-12-31T235959"
+        status: "active"
+    })
+    if (missing_colon.valid || missing_colon.errors.len() != 1) {
+        return 4u8
+    }
+    0u8
+}
+
+test "bus_envelope_lint_s0_wk1_hardening_invariants" {
+    assert(test_envelope_priority_matrix_and_whitespace_cr() == 0u8)
+    assert(test_envelope_timestamp_boundaries() == 0u8)
+}

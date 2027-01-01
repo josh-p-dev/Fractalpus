@@ -124,3 +124,85 @@ test "pheromone_decay_s0_empty_and_invalid_inputs" {
     assert(!bad_json.ok)
     assert(bad_json.error == "malformed_json")
 }
+
+pub fn test_decay_floor_threshold_exact_boundary() -> u8 {
+    let batch = DecayBatchInput {
+        entries: [
+            DecayEntryInput {
+                id: "at-floor",
+                weight: 1.0,
+                age_s: 60.0,
+                half_life_s: 60.0,
+                floor_threshold: 0.5,
+                kind: "attract",
+            },
+            DecayEntryInput {
+                id: "below-floor",
+                weight: 1.0,
+                age_s: 60.0,
+                half_life_s: 60.0,
+                floor_threshold: 0.5001,
+                kind: "repel",
+            },
+        ],
+    }
+    let receipt = evaluate_batch(batch)
+    if (!receipt.ok || receipt.engine != "blood_s0") {
+        return 1u8
+    }
+    if (receipt.evaluated != 2u64 || receipt.pruned != 1u64 || receipt.active.len() != 1u64) {
+        return 2u8
+    }
+    if (receipt.active[0u64].id != "at-floor") {
+        return 3u8
+    }
+    0u8
+}
+
+pub fn test_decay_json_contract_and_error_receipts() -> u8 {
+    let ok_json = "{\"entries\":[{\"id\":\"p1\",\"weight\":2.0,\"age_s\":60.0,\"half_life_s\":60.0,\"floor_threshold\":0.5,\"kind\":\"attract\"}]}"
+    let ok_receipt = evaluate_batch_json(ok_json)
+    if (!ok_receipt.ok || ok_receipt.evaluated != 1u64 || ok_receipt.pruned != 0u64) {
+        return 1u8
+    }
+    if (std.f64.abs(ok_receipt.active[0u64].decayed_weight - 1.0) > 1e-9) {
+        return 2u8
+    }
+
+    let empty_json = "{\"entries\":[]}"
+    let empty_receipt = evaluate_batch_json(empty_json)
+    if (!empty_receipt.ok || empty_receipt.evaluated != 0u64 || empty_receipt.active.len() != 0u64) {
+        return 3u8
+    }
+
+    let bad_receipt = evaluate_batch_json("not-json-at-all")
+    if (bad_receipt.ok || bad_receipt.error != "malformed_json" || bad_receipt.engine != "blood_s0") {
+        return 4u8
+    }
+    0u8
+}
+
+pub fn test_cli_version_and_decay_batch_alias() -> u8 {
+    let ver_args: Vec<str> = ["--version"]
+    let ver_code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(ver_args.view_of())
+    }
+    if (ver_code != 0u8) {
+        return 1u8
+    }
+    let payload = "{\"entries\":[{\"id\":\"a1\",\"weight\":1.0,\"age_s\":0.0,\"half_life_s\":10.0,\"floor_threshold\":0.1,\"kind\":\"attract\"}]}"
+    let alias_args: Vec<str> = ["decay-batch", payload]
+    let alias_code = provide { std.sys.Stdio.Capture } {
+        run_cli_args(alias_args.view_of())
+    }
+    if (alias_code != 0u8) {
+        return 2u8
+    }
+    0u8
+}
+
+test "pheromone_decay_s0_wk1_hardening_invariants" {
+    assert(test_decay_floor_threshold_exact_boundary() == 0u8)
+    assert(test_decay_json_contract_and_error_receipts() == 0u8)
+    assert(test_cli_version_and_decay_batch_alias() == 0u8)
+}

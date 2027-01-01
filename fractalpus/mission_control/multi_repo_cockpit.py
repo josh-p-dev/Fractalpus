@@ -19,6 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.autopilot.multi_repo_hub import list_enrolled_repos
+from fractalpus.humanizer.mission_control_narrator import (
+    redact_mission_text,
+    strip_ansi_escapes,
+    strip_internal_jargon,
+)
 from fractalpus.mission_control.data import (
     _prefer_local_ops_dir,
     _read_json_safe,
@@ -50,6 +55,73 @@ _WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|,;)]+")
 _POSIX_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home)/[^\s\"'<>|,;)]+")
 _TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])~/[^\s\"'<>|,;)]+")
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+
+_JARGON_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bpcp_card\.json\b", re.IGNORECASE), "agent status card"),
+    (re.compile(r"\bpcp_card\b", re.IGNORECASE), "agent status card"),
+    (re.compile(r"\bshift_budgets\b", re.IGNORECASE), "session limits"),
+    (re.compile(r"\bshift_budget\b", re.IGNORECASE), "session limits"),
+    (re.compile(r"\bL1-EXEC\s+GUARD\b", re.IGNORECASE), "coordinator safety check"),
+    (re.compile(r"\bL1-EXEC\b", re.IGNORECASE), "coordinator safety check"),
+    (re.compile(r"\bmemory_cone_digest\b", re.IGNORECASE), "context memory summary"),
+    (re.compile(r"\bpcp_rotation_compactions\b", re.IGNORECASE), "session rotation limit"),
+    (re.compile(r"\bl2_enforce_mode\b", re.IGNORECASE), "delegation policy"),
+    (re.compile(r"\bl2_direct_edit_soft_limit\b", re.IGNORECASE), "lead edit policy"),
+    (re.compile(r"\bdelegation_mode\b", re.IGNORECASE), "team setup"),
+    (re.compile(r"\bconflict[-_]cone\b", re.IGNORECASE), "file overlap check"),
+)
+
+
+def translate_jargon_to_plain_english(text: Any) -> str:
+    """Translate internal agent jargon to plain English and redact sensitive tokens."""
+    cleaned = strip_ansi_escapes(str(text or ""))
+    for pattern, replacement in _JARGON_REPLACEMENTS:
+        cleaned = pattern.sub(replacement, cleaned)
+    cleaned = strip_internal_jargon(cleaned)
+    redacted, _counts = redact_mission_text(cleaned)
+    cleaned = _sanitize_text(redacted)
+    cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip(" ,;:-")
+    return cleaned
+
+
+def _extract_receipt_metadata(
+    daemon_map: Mapping[str, Any] | None,
+    hub_meta: Mapping[str, Any],
+    *,
+    ops_initialized: bool,
+) -> tuple[str, str]:
+    """Extract honest ``(head_sha, receipt_path)`` without fabricating values."""
+    head_sha = ""
+    receipt_path = ""
+    receipt_map = (
+        daemon_map.get("receipt")
+        if isinstance(daemon_map, Mapping) and isinstance(daemon_map.get("receipt"), Mapping)
+        else None
+    )
+    for candidate in (
+        daemon_map.get("head_sha") if isinstance(daemon_map, Mapping) else None,
+        daemon_map.get("sha") if isinstance(daemon_map, Mapping) else None,
+        receipt_map.get("sha") if receipt_map is not None else None,
+        hub_meta.get("head_sha"),
+        hub_meta.get("sha"),
+    ):
+        text = str(candidate or "").strip()
+        if text:
+            head_sha = text
+            break
+    for candidate in (
+        receipt_map.get("receipt_path") if receipt_map is not None else None,
+        daemon_map.get("receipt_path") if isinstance(daemon_map, Mapping) else None,
+    ):
+        text = str(candidate or "").strip()
+        if text:
+            receipt_path = text
+            break
+    if not head_sha:
+        head_sha = "unrecorded"
+    if not receipt_path:
+        receipt_path = ".ops/autopilot_daemon.json" if ops_initialized else "unrecorded"
+    return head_sha, receipt_path
 
 
 def _utc_now_iso() -> str:
@@ -467,6 +539,8 @@ def _collect_workspace_status(
             "last_tick_utc": "",
             "last_tick_age_s": None,
             "degraded_organ_alerts": [alert],
+            "head_sha": str(hub_meta.get("head_sha") or hub_meta.get("sha") or "").strip() or "unrecorded",
+            "receipt_path": "unrecorded",
             "world_state": _empty_world_state_summary(),
         }
     if not repo_exists:
@@ -495,6 +569,8 @@ def _collect_workspace_status(
             "last_tick_utc": "",
             "last_tick_age_s": None,
             "degraded_organ_alerts": [alert],
+            "head_sha": str(hub_meta.get("head_sha") or hub_meta.get("sha") or "").strip() or "unrecorded",
+            "receipt_path": "unrecorded",
             "world_state": _empty_world_state_summary(),
         }
 
@@ -572,6 +648,11 @@ def _collect_workspace_status(
     last_tick_age_s = _compute_age_seconds(last_tick_utc)
 
     world_state = collect_world_state_summary(repo_root) if ops_initialized else _empty_world_state_summary()
+    head_sha, receipt_path = _extract_receipt_metadata(
+        daemon_map,
+        hub_meta,
+        ops_initialized=ops_initialized,
+    )
 
     return {
         "repo_name": repo_name,
@@ -592,8 +673,157 @@ def _collect_workspace_status(
         "last_tick_utc": last_tick_utc,
         "last_tick_age_s": last_tick_age_s,
         "degraded_organ_alerts": alerts,
+        "head_sha": head_sha,
+        "receipt_path": receipt_path,
         "world_state": world_state,
     }
+
+
+def _isolated_workspace_status(
+    repo_root: Path,
+    hub_meta: Mapping[str, Any],
+    *,
+    include_prs: bool,
+) -> dict[str, Any]:
+    """Collect a single workspace's status, isolating unexpected exceptions."""
+    try:
+        return _collect_workspace_status(repo_root, hub_meta, include_prs=include_prs)
+    except Exception as exc:  # noqa: BLE001 - isolate failing repo from healthy siblings
+        err_msg = f"{exc.__class__.__name__}: {exc}"
+        return {
+            "repo_name": repo_root.name or str(repo_root),
+            "repo_root": str(repo_root),
+            "exists": False,
+            "ops_initialized": False,
+            "status": "degraded",
+            "hub_status": str(hub_meta.get("status") or "offline"),
+            "active_waves": 0,
+            "active_shifts": 0,
+            "active_shift_ids": [],
+            "total_shifts": 0,
+            "open_prs": 0,
+            "queued_prs": 0,
+            "pr_source": "none",
+            "tick_count": int(hub_meta.get("tick_count") or 0),
+            "tick_latency_ms": None,
+            "last_tick_utc": "",
+            "last_tick_age_s": None,
+            "degraded_organ_alerts": [
+                _make_alert("workspace", f"Repository check failed: {err_msg}", severity="critical", detail=err_msg)
+            ],
+            "head_sha": str(hub_meta.get("head_sha") or hub_meta.get("sha") or "").strip() or "unrecorded",
+            "receipt_path": "unrecorded",
+            "world_state": _empty_world_state_summary(),
+        }
+
+
+def build_multi_repo_goose_cards(snapshot: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Build plain-English Goose Mode fleet health cards with X-Ray receipts."""
+    totals = snapshot.get("totals") or {}
+    repos = snapshot.get("repos") or []
+    enrolled = int(totals.get("enrolled_repos") or 0)
+    healthy = int(totals.get("healthy_repos") or 0)
+    degraded = int(totals.get("degraded_repos") or 0)
+    waves = int(totals.get("active_waves") or 0)
+    shifts = int(totals.get("active_shifts") or 0)
+    open_prs = int(totals.get("open_prs") or 0)
+    queued_prs = int(totals.get("queued_prs") or 0)
+    alert_count = int(totals.get("degraded_organ_alerts") or 0)
+
+    if enrolled == 0:
+        fleet_status = "info"
+        fleet_summary = "No repositories are enrolled yet. Add a project to see fleet health here."
+    elif degraded > 0:
+        fleet_status = "warn"
+        fleet_summary = (
+            f"{healthy} of {enrolled} repositories are healthy and {degraded} need attention. "
+            f"Running {waves} active wave(s) and {shifts} team(s) with {open_prs} open PR(s), "
+            f"{queued_prs} queued PR(s), and {alert_count} alert(s)."
+        )
+    else:
+        fleet_status = "ok"
+        fleet_summary = (
+            f"All {enrolled} repositories are healthy. "
+            f"Running {waves} active wave(s) and {shifts} team(s) with {open_prs} open PR(s), "
+            f"{queued_prs} queued PR(s), and {alert_count} alert(s)."
+        )
+
+    cards: list[dict[str, Any]] = [
+        {
+            "card_id": "fleet-overview",
+            "title": "Fleet Health Summary",
+            "summary": fleet_summary,
+            "status": fleet_status,
+            "xray": {
+                "sha": "fleet",
+                "receipt_path": "multi_repo_cockpit",
+                "exit_code": "unrecorded",
+                "raw": {
+                    "schema_version": snapshot.get("schema_version") or MULTI_REPO_COCKPIT_SCHEMA_VERSION,
+                    "generated_utc": snapshot.get("generated_utc") or "",
+                    "discovery_source": snapshot.get("discovery_source") or "",
+                    "totals": dict(totals) if isinstance(totals, Mapping) else {},
+                    "world_state_summary": snapshot.get("world_state_summary") or {},
+                },
+            },
+        }
+    ]
+
+    for repo in repos:
+        if not isinstance(repo, Mapping):
+            continue
+        raw_name = str(repo.get("repo_name") or "workspace")
+        plain_name = translate_jargon_to_plain_english(raw_name) or "workspace"
+        slug = _repo_slug(Path(raw_name), repo)
+        repo_status_raw = str(repo.get("status") or "unknown").strip().lower()
+        alerts = [a for a in (repo.get("degraded_organ_alerts") or []) if isinstance(a, Mapping)]
+        has_critical = any(str(a.get("severity") or "").strip().lower() == "critical" for a in alerts)
+        exists = bool(repo.get("exists", True))
+
+        if repo_status_raw == "healthy":
+            card_status = "ok"
+        elif has_critical or not exists:
+            card_status = "err"
+        else:
+            card_status = "warn"
+
+        r_waves = int(repo.get("active_waves") or 0)
+        r_shifts = int(repo.get("active_shifts") or 0)
+        r_open = int(repo.get("open_prs") or 0)
+        r_queued = int(repo.get("queued_prs") or 0)
+        health_phrase = "Healthy" if card_status == "ok" else "Needs attention"
+        summary_parts = [
+            (
+                f"{health_phrase}: {r_waves} active wave(s), {r_shifts} team(s), "
+                f"{r_open} open PR(s), {r_queued} queued PR(s)."
+            )
+        ]
+        if alerts:
+            translated_alerts: list[str] = []
+            for alert in alerts:
+                a_text = translate_jargon_to_plain_english(alert.get("summary") or alert.get("detail") or "")
+                if a_text:
+                    translated_alerts.append(a_text)
+            if translated_alerts:
+                summary_parts.append("Issues: " + "; ".join(translated_alerts) + ".")
+
+        cards.append(
+            {
+                "card_id": f"repo-{slug}",
+                "title": plain_name,
+                "summary": " ".join(summary_parts),
+                "status": card_status,
+                "repo_slug": slug,
+                "xray": {
+                    "sha": str(repo.get("head_sha") or "unrecorded"),
+                    "receipt_path": str(repo.get("receipt_path") or "unrecorded"),
+                    "exit_code": "unrecorded",
+                    "raw": dict(repo),
+                },
+            }
+        )
+
+    return cards
 
 
 def collect_multi_repo_cockpit(
@@ -610,7 +840,7 @@ def collect_multi_repo_cockpit(
         hub_dir=hub_dir,
     )
     repos = [
-        _collect_workspace_status(repo_root, hub_meta, include_prs=include_prs)
+        _isolated_workspace_status(repo_root, hub_meta, include_prs=include_prs)
         for repo_root, hub_meta in discovered
     ]
 
@@ -708,7 +938,7 @@ def collect_multi_repo_cockpit(
         },
     }
 
-    return {
+    snapshot = {
         "schema_version": MULTI_REPO_COCKPIT_SCHEMA_VERSION,
         "generated_utc": _utc_now_iso(),
         "discovery_source": source,
@@ -716,6 +946,8 @@ def collect_multi_repo_cockpit(
         "world_state_summary": world_state_summary,
         "repos": repos,
     }
+    snapshot["goose_cards"] = build_multi_repo_goose_cards(snapshot)
+    return snapshot
 
 
 def render_multi_repo_cockpit_json(snapshot: Mapping[str, Any]) -> str:

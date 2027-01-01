@@ -526,6 +526,40 @@ def _check_peer_reviewers(repo_dir: Path, plugin_root: Path, add_check: AddCheck
         add_check("peer_reviewers", "WARN", f"optional peer_reviewer check failed ({type(exc).__name__}: {exc})")
 
 
+def _check_claude_p_sniper(repo_dir: Path, eff_cfg: dict[str, Any] | None, add_check: AddCheckFn) -> None:
+    """Advisory check for local headless `claude -p` cross-family PR sniper."""
+    try:
+        from fractalpus.onboarding.consent_discovery import (
+            _is_claude_sniper_enabled,
+            discover_local_claude_cli,
+            format_claude_sniper_what_how_why,
+        )
+
+        del repo_dir
+        claude_path = discover_local_claude_cli()
+        enabled = _is_claude_sniper_enabled(eff_cfg)
+        if enabled and claude_path:
+            add_check("claude_p_sniper", "PASS", f"enabled and ready (binary={claude_path})")
+        elif enabled and not claude_path:
+            add_check(
+                "claude_p_sniper",
+                "WARN",
+                "enabled in config but local `claude` CLI not found (install Claude Code CLI or disable)",
+            )
+        elif claude_path:
+            add_check(
+                "claude_p_sniper",
+                "PASS",
+                f"(Recommended) local `claude` CLI detected at {claude_path}; disabled pending consent. "
+                f"Enable: fractalpus peer-review enable claude-code. "
+                f"{format_claude_sniper_what_how_why().replace(chr(10), ' | ')}",
+            )
+        else:
+            add_check("claude_p_sniper", "PASS", "optional; local `claude` CLI not detected (zero API calls)")
+    except Exception as exc:  # noqa: BLE001
+        add_check("claude_p_sniper", "WARN", f"claude_p_sniper check error ({type(exc).__name__}: {exc})")
+
+
 class _ExtraCheck:
     """A single invocation, with results published only after the worker finishes."""
 
@@ -592,6 +626,7 @@ def _run_doctor_extra_checks(
         ("wheel_plugin_parity", _check_wheel_plugin_parity, (plugin_root, plugins_dir)),
         ("vitals", _check_vitals_and_hygiene, (repo_dir,)),
         ("peer_reviewers", _check_peer_reviewers, (repo_dir, plugin_root)),
+        ("claude_p_sniper", _check_claude_p_sniper, (repo_dir, eff_cfg_for_checks)),
     )
     pending = _pending.get()
     timings = _durations.get()

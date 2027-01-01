@@ -326,9 +326,38 @@ def cmd_peer_review_enable(args: argparse.Namespace) -> int:
         return 2
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     mod = _cli_attr("_load_peer_reviewer_module", _load_peer_reviewer_module)()
-    if mod is None or not callable(getattr(mod, "set_peer_reviewer_enabled", None)):
+    if mod is not None and callable(getattr(mod, "set_peer_reviewer_enabled", None)):
+        result = mod.set_peer_reviewer_enabled(repo_dir, provider, True, model=args.model, effort=args.effort)
+    elif provider == "claude-code":
+        cfg_path = repo_dir / ".ops" / "fractalpus.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_data: dict[str, Any] = {}
+        if cfg_path.is_file():
+            try:
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg_data = loaded
+            except (OSError, ValueError):
+                cfg_data = {}
+        pr_sec = cfg_data.setdefault("peer_reviewers", {})
+        if not isinstance(pr_sec, dict):
+            pr_sec = {}
+            cfg_data["peer_reviewers"] = pr_sec
+        cc_sec = pr_sec.setdefault("claude_code", {})
+        if not isinstance(cc_sec, dict):
+            cc_sec = {}
+            pr_sec["claude_code"] = cc_sec
+        cc_sec["enabled"] = True
+        cc_sec["cli"] = "claude"
+        cc_sec["consent_granted"] = True
+        if getattr(args, "model", None):
+            cc_sec["default_model"] = args.model
+        if getattr(args, "effort", None):
+            cc_sec["effort"] = args.effort
+        cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+        result = {"ok": True, "provider": provider, "enabled": True, "config_path": str(cfg_path)}
+    else:
         return _peer_reviewer_unavailable(args)
-    result = mod.set_peer_reviewer_enabled(repo_dir, provider, True, model=args.model, effort=args.effort)
     print(json.dumps(result, indent=2) if getattr(args, "json", False) else f"Enabled peer reviewer '{provider}' in {repo_dir}")
     return 0 if result.get("ok", True) else 1
 
@@ -348,18 +377,97 @@ def cmd_peer_review_disable(args: argparse.Namespace) -> int:
     return 0 if result.get("ok", True) else 1
 
 
+def cmd_peer_review_explain(args: argparse.Namespace) -> int:
+    from fractalpus.onboarding.consent_discovery import (
+        CLAUDE_SNIPER_HOW,
+        CLAUDE_SNIPER_WHAT,
+        CLAUDE_SNIPER_WHY,
+        discover_local_claude_cli,
+        format_claude_sniper_what_how_why,
+    )
+
+    claude_path = discover_local_claude_cli()
+    payload = {
+        "ok": True,
+        "provider": "claude-code",
+        "what": CLAUDE_SNIPER_WHAT,
+        "how": CLAUDE_SNIPER_HOW,
+        "why": CLAUDE_SNIPER_WHY,
+        "claude_cli_detected": bool(claude_path),
+        "claude_cli_path": claude_path,
+        "enable_command": "fractalpus peer-review enable claude-code",
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2))
+    else:
+        print(format_claude_sniper_what_how_why())
+        if claude_path:
+            print(f"\nDetected local claude CLI: {claude_path}")
+        print(f"Enable: {payload['enable_command']}")
+    return 0
+
+
 def cmd_peer_review_status(args: argparse.Namespace) -> int:
+    from fractalpus.onboarding.consent_discovery import (
+        _is_claude_sniper_enabled,
+        discover_local_claude_cli,
+    )
+
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
+    claude_path = discover_local_claude_cli()
+    repo_cfg: dict[str, Any] = {}
+    cfg_path = repo_dir / ".ops" / "fractalpus.json"
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                repo_cfg = loaded
+        except (OSError, ValueError):
+            repo_cfg = {}
+
+    cc_enabled = _is_claude_sniper_enabled(repo_cfg)
     mod = _cli_attr("_load_peer_reviewer_module", _load_peer_reviewer_module)()
-    if mod is None or not callable(getattr(mod, "detect_peer_reviewers", None)):
-        return _peer_reviewer_unavailable(args)
-    result = mod.detect_peer_reviewers(cwd=repo_dir)
+    if mod is not None and callable(getattr(mod, "detect_peer_reviewers", None)):
+        result = mod.detect_peer_reviewers(cwd=repo_dir)
+        if not isinstance(result, dict):
+            result = {"ok": True, "providers": {}}
+    else:
+        result = {"ok": True, "providers": {}}
+
+    providers = result.setdefault("providers", {})
+    if not isinstance(providers, dict):
+        providers = {}
+        result["providers"] = providers
+    cc_info = providers.get("claude-code")
+    if not isinstance(cc_info, dict):
+        cc_info = {}
+    cc_info.setdefault("enabled", cc_enabled)
+    cc_info.setdefault("available", bool(claude_path))
+    cc_info["binary_path"] = claude_path
+    cc_info["consent_status"] = "granted" if cc_enabled else "unasked"
+    cc_info["next_step"] = (
+        "already enabled"
+        if cc_enabled
+        else "fractalpus peer-review enable claude-code"
+    )
+    providers["claude-code"] = cc_info
+
     if getattr(args, "json", False):
         print(json.dumps(result, indent=2))
     else:
-        for name, info in (result.get("providers") or {}).items():
+        for name, info in providers.items():
             if isinstance(info, dict):
-                print(f"{name:12s} enabled={bool(info.get('enabled'))} available={bool(info.get('available'))}")
+                extra = ""
+                if name == "claude-code":
+                    extra = (
+                        f" binary={info.get('binary_path') or 'not-found'}"
+                        f" consent={info.get('consent_status')}"
+                        f" next='{info.get('next_step')}'"
+                    )
+                print(
+                    f"{name:12s} enabled={bool(info.get('enabled'))} "
+                    f"available={bool(info.get('available'))}{extra}"
+                )
     return 0
 
 
@@ -425,6 +533,9 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         p_pr_st.add_argument("--repo", default=None, help="Target repository directory (default: cwd).")
         p_pr_st.add_argument("--json", action="store_true", help="Emit JSON output.")
         p_pr_st.set_defaults(func=cmd_peer_review_status)
+        p_pr_ex = pr_sub.add_parser("explain", help="Explain WHAT, HOW, and WHY for claude -p cross-family peer review.")
+        p_pr_ex.add_argument("--json", action="store_true", help="Emit JSON output.")
+        p_pr_ex.set_defaults(func=cmd_peer_review_explain)
         p_pr_run = pr_sub.add_parser("run", help="Run an external cross-family peer review.")
         p_pr_run.add_argument("--provider", choices=["auto", "claude-code", "codex"], default="auto", help="Provider.")
         p_pr_run.add_argument("--model", default=None, help="Model override.")
@@ -569,5 +680,6 @@ BACKWARD_COMPAT_EXPORTS: tuple[str, ...] = (
     "cmd_capsule", "cmd_ci_affected", "cmd_ci_local_sub", "cmd_ci_graph",
     "cmd_specialization_propose", "cmd_specialization_eval",
     "_load_peer_reviewer_module", "cmd_peer_review_enable",
-    "cmd_peer_review_disable", "cmd_peer_review_status", "cmd_peer_review_run",
+    "cmd_peer_review_disable", "cmd_peer_review_explain",
+    "cmd_peer_review_status", "cmd_peer_review_run",
 )

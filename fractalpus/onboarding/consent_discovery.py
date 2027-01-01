@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -59,6 +60,102 @@ _CHAT_LOG_REL_DIRS: tuple[tuple[str, ...], ...] = (
 
 _OPENROUTER_KEYFILES: tuple[str, ...] = (".openrouter.key", "openrouter.key")
 _JEV_KEYFILES: tuple[str, ...] = (".jev.key", "jev.key")
+
+CLAUDE_SNIPER_WHAT: str = (
+    "Headless `claude -p` cross-family PR reviewer & optional parallel worktree "
+    "challenger powered by your local Claude Code CLI."
+)
+CLAUDE_SNIPER_HOW: str = (
+    "Uses your existing local Claude Code login, defaults to fail-closed read-only "
+    "mode (`--permission-mode plan --disallowedTools Edit,Write,NotebookEdit "
+    "--permission-prompts none`), uses `--no-session-persistence`, 1-pass-per-PR cap, "
+    "`banned_models` isolation, and skips gracefully offline (zero API calls when disabled)."
+)
+CLAUDE_SNIPER_WHY: str = (
+    "Independent cross-family second opinion catches single-model blind spots & "
+    "`TDD_THEATER`, feeds `[P0]`/`[P1]`/`[P2]` Auto-Scars into repo immunity, and "
+    "unlocks optional parallel disjoint worktree builders (`fractalpus claude-pool`)."
+)
+
+
+def format_claude_sniper_what_how_why() -> str:
+    """Return the canonical WHAT / HOW / WHY onboarding text for claude -p sniper."""
+    return (
+        f"WHAT: {CLAUDE_SNIPER_WHAT}\n"
+        f"HOW:  {CLAUDE_SNIPER_HOW}\n"
+        f"WHY:  {CLAUDE_SNIPER_WHY}"
+    )
+
+
+def discover_local_claude_cli(
+    *,
+    env: Mapping[str, str] | None = None,
+    home_dir: Path | None = None,
+) -> str | None:
+    """Cross-OS local ``claude`` CLI discovery (zero subprocesses, zero API calls).
+
+    Prefers ``scripts.invoke_claude_portable.discover_claude_cli()`` when available
+    and ``env``/``home_dir`` are not overridden; falls back to pure-stdlib path probing.
+    """
+    if env is None and home_dir is None:
+        try:
+            from scripts import invoke_claude_portable as _icp  # type: ignore[import-not-found]
+
+            discover_fn = getattr(_icp, "discover_claude_cli", None)
+            if callable(discover_fn):
+                found = discover_fn()
+                if found:
+                    return str(found)
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    eff_env: Mapping[str, str] = os.environ if env is None else env
+    home = home_dir if home_dir is not None else Path.home()
+
+    override = str(eff_env.get("CLAUDE_CLI_PATH", "") or "").strip()
+    if override:
+        override_path = Path(override).expanduser()
+        if override_path.is_file():
+            return str(override_path)
+
+    which_hit = shutil.which("claude", path=eff_env.get("PATH"))
+    if which_hit:
+        return which_hit
+
+    candidates: list[Path] = [
+        home / ".local" / "bin" / "claude.exe",
+        home / ".local" / "bin" / "claude",
+    ]
+    appdata = str(eff_env.get("APPDATA", "") or "").strip()
+    if appdata:
+        candidates.append(Path(appdata) / "npm" / "claude.cmd")
+    candidates.extend(
+        [
+            home / ".claude" / "local" / "claude",
+            home / ".claude" / "local" / "claude.exe",
+            Path("/opt/homebrew/bin/claude"),
+            Path("/usr/local/bin/claude"),
+        ]
+    )
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    return None
+
+
+def _is_claude_sniper_enabled(cfg: Mapping[str, Any] | None) -> bool:
+    if not isinstance(cfg, Mapping):
+        return False
+    pr = cfg.get("peer_reviewers")
+    if isinstance(pr, Mapping):
+        for key in ("claude_code", "claude-code"):
+            entry = pr.get(key)
+            if isinstance(entry, Mapping) and entry.get("enabled") is True:
+                return True
+    return False
 _PROCESS_LOCKS_GUARD = threading.Lock()
 _PROCESS_LOCKS: dict[str, threading.Lock] = {}
 
@@ -396,6 +493,17 @@ def _build_organ_catalog() -> tuple[OrganDescriptor, ...]:
             setup_hint="Set models.peer_sniper_enabled=true in ~/.fractalpus/config.json",
         ),
         OrganDescriptor(
+            organ_id="claude_p_sniper",
+            display_name="Claude Code PR Sniper (`claude -p`) (Recommended)",
+            benefit=(
+                f"WHAT: {CLAUDE_SNIPER_WHAT} "
+                f"HOW: {CLAUDE_SNIPER_HOW} "
+                f"WHY: {CLAUDE_SNIPER_WHY}"
+            ),
+            cost_summary="Uses your existing local Claude Code login (zero API calls when disabled)",
+            setup_hint="fractalpus peer-review enable claude-code (or fractalpus init --enable-claude-sniper)",
+        ),
+        OrganDescriptor(
             organ_id="native_blood_hooks",
             display_name="Native Blood Hooks",
             benefit="Sub-millisecond native safety guards, PR-head verification, and low-overhead hook execution.",
@@ -560,6 +668,13 @@ def _check_organ_configured(
             if isinstance(peer_rev, Mapping) and peer_rev.get("enabled") is True:
                 return True, True, "peer_review_enabled"
         return False, True, "disabled_or_unconfigured"
+
+    if organ_id == "claude_p_sniper":
+        if _is_claude_sniper_enabled(repo_cfg) or _is_claude_sniper_enabled(user_cfg):
+            return True, True, "enabled_in_config"
+        if discover_local_claude_cli(env=env):
+            return False, True, "local_claude_cli_detected"
+        return False, False, "claude_cli_not_found"
 
     if organ_id == "native_blood_hooks":
         env_flag = str(env.get("FRACTALPUS_NATIVE_BLOOD_HOOKS", "")).strip().lower()

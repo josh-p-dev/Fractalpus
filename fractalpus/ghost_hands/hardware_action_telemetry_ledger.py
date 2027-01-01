@@ -34,6 +34,13 @@ from fractalpus.ghost_hands.hardware_choreographer import (
     VALID_HARDWARE_INPUT_KINDS,
     check_hardware_input_purity,
 )
+from fractalpus.ghost_hands.hardware_telemetry_integrity_verifier import (
+    SHA384_GENESIS_DIGEST,
+    HardwareTelemetryEntry,
+    TelemetryIntegrityReceipt,
+    build_chained_telemetry_entry,
+    verify_hardware_telemetry_integrity,
+)
 
 __all__ = [
     "GENESIS_DIGEST",
@@ -333,6 +340,76 @@ class HardwareActionTelemetryLedger:
                 return False
             expected_prev = receipt.receipt_digest
         return True
+
+    def to_sha384_entries(self) -> tuple[HardwareTelemetryEntry, ...]:
+        """Project ledger receipts into a SHA-384 hash-chained sequence for integrity verification."""
+        entries: list[HardwareTelemetryEntry] = []
+        prev_hash = SHA384_GENESIS_DIGEST
+        for idx, receipt in enumerate(self._receipts):
+            entry = build_chained_telemetry_entry(
+                sequence=idx,
+                prev_hash=prev_hash,
+                timestamp_utc=receipt.timestamp_utc,
+                action_kind=receipt.input_kind,
+                session_id=receipt.session_id,
+                seat_id=receipt.seat_id,
+                step_id=receipt.step_id,
+                is_live_hardware=receipt.is_live_hardware,
+                verification_mode=receipt.verification_mode,
+                params_digest=receipt.params_digest,
+                metadata={
+                    "track": receipt.track,
+                    "desktop_lease_id": receipt.desktop_lease_id,
+                    "status": receipt.status,
+                    "sha256_receipt_digest": receipt.receipt_digest,
+                },
+            )
+            entries.append(entry)
+            prev_hash = entry.entry_hash
+        return tuple(entries)
+
+    def verify_sha384_integrity(self, *, allow_empty: bool = False) -> TelemetryIntegrityReceipt:
+        """Verify the ledger's projected SHA-384 chain and Canon Law 1 purity fail-closed."""
+        raw_entries: list[HardwareTelemetryEntry | dict[str, Any]] = []
+        prev_hash = SHA384_GENESIS_DIGEST
+        expected_prev_sha256 = GENESIS_DIGEST
+        for idx, receipt in enumerate(self._receipts):
+            entry = build_chained_telemetry_entry(
+                sequence=idx,
+                prev_hash=prev_hash,
+                timestamp_utc=receipt.timestamp_utc,
+                action_kind=receipt.input_kind,
+                session_id=receipt.session_id,
+                seat_id=receipt.seat_id,
+                step_id=receipt.step_id,
+                is_live_hardware=receipt.is_live_hardware,
+                verification_mode=receipt.verification_mode,
+                params_digest=receipt.params_digest,
+                metadata={
+                    "track": receipt.track,
+                    "desktop_lease_id": receipt.desktop_lease_id,
+                    "status": receipt.status,
+                    "sha256_receipt_digest": receipt.receipt_digest,
+                },
+            )
+            chain_ok = (
+                receipt.sequence == idx
+                and receipt.prev_digest == expected_prev_sha256
+                and receipt.receipt_digest == receipt.compute_digest()
+            )
+            if not chain_ok:
+                tampered = entry.to_dict()
+                tampered["entry_hash"] = "f" * 96
+                raw_entries.append(tampered)
+            else:
+                raw_entries.append(entry)
+            prev_hash = entry.entry_hash
+            expected_prev_sha256 = receipt.receipt_digest
+        return verify_hardware_telemetry_integrity(
+            raw_entries,
+            genesis_hash=SHA384_GENESIS_DIGEST,
+            allow_empty=allow_empty,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {

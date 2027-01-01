@@ -1,0 +1,389 @@
+namespace budget_ledger_s0
+
+@derive(std.Json)
+pub struct DriftLedgerEntry {
+    pub seat_id: str
+    pub shift_id: str
+    pub expected_cost_usd: f64
+    pub realized_cost_usd: f64
+    pub expected_input_tokens: u64
+    pub realized_input_tokens: u64
+    pub expected_output_tokens: u64
+    pub realized_output_tokens: u64
+    pub metered: bool
+    pub provenance_present: bool
+    pub provenance_source: str
+}
+
+@derive(std.Json)
+pub struct DriftThresholds {
+    pub cost_overrun_usd: f64
+    pub cost_underrun_usd: f64
+    pub cost_drift_pct: f64
+    pub input_token_drift: u64
+    pub output_token_drift: u64
+    pub total_token_drift: u64
+}
+
+@derive(std.Json)
+pub struct CostDriftRequest {
+    pub entries: Vec<DriftLedgerEntry>
+    pub thresholds: DriftThresholds
+}
+
+@derive(std.Json)
+pub struct DriftVerdict {
+    pub scope_kind: str
+    pub scope_id: str
+    pub entry_count: u64
+    pub metered_count: u64
+    pub unmetered_count: u64
+    pub provenance_missing_count: u64
+    pub expected_cost_usd: f64
+    pub realized_cost_usd: f64
+    pub cost_drift_usd: f64
+    pub cost_drift_pct: f64
+    pub expected_input_tokens: u64
+    pub realized_input_tokens: u64
+    pub expected_output_tokens: u64
+    pub realized_output_tokens: u64
+    pub expected_total_tokens: u64
+    pub realized_total_tokens: u64
+    pub input_token_drift: i64
+    pub output_token_drift: i64
+    pub total_token_drift: i64
+    pub cost_overrun: bool
+    pub cost_underrun: bool
+    pub input_token_anomaly: bool
+    pub output_token_anomaly: bool
+    pub total_token_anomaly: bool
+    pub provenance_missing: bool
+    pub anomaly: bool
+    pub verdict: str
+}
+
+@derive(std.Json)
+pub struct CostDriftReceipt {
+    pub ok: bool
+    pub engine: str
+    pub schema_version: str
+    pub total_entries: u64
+    pub metered_count: u64
+    pub unmetered_count: u64
+    pub provenance_missing: bool
+    pub provenance_missing_count: u64
+    pub provenance_status: str
+    pub expected_cost_usd: f64
+    pub realized_cost_usd: f64
+    pub cost_drift_usd: f64
+    pub expected_total_tokens: u64
+    pub realized_total_tokens: u64
+    pub total_token_drift: i64
+    pub seat_verdicts: Vec<DriftVerdict>
+    pub shift_verdicts: Vec<DriftVerdict>
+    pub overrun_count: u64
+    pub underrun_count: u64
+    pub token_drift_count: u64
+    pub anomaly_count: u64
+    pub has_drift_anomaly: bool
+}
+
+priv fn drift_round(value: f64, scale: f64) -> f64 {
+    let scaled = value * scale
+    let rounded = if (scaled >= 0.0) {
+        (scaled + 0.5).floor()
+    } else {
+        (scaled - 0.5).ceil()
+    }
+    rounded / scale
+}
+
+priv fn drift_abs_f64(value: f64) -> f64 {
+    if (value < 0.0) { 0.0 - value } else { value }
+}
+
+priv fn drift_abs_i64(value: i64) -> u64 {
+    if (value < 0i64) {
+        (0i64 - value).to_u64()
+    } else {
+        value.to_u64()
+    }
+}
+
+priv fn drift_diff_i64(realized: u64, expected: u64) -> i64 {
+    realized.to_i64() - expected.to_i64()
+}
+
+priv fn drift_non_neg_f64(value: f64) -> f64 {
+    if (value < 0.0) { 0.0 } else { value }
+}
+
+priv fn find_key_index(keys: [str], target: str) -> i64 {
+    let idx: u64 = 0
+    while (idx < keys.len()) {
+        if (keys[idx] == target) {
+            return idx.to_i64()
+        }
+        idx += 1
+    }
+    -1i64
+}
+
+priv fn make_scope_verdict(
+    scope_kind: str,
+    scope_id: str,
+    entries: [DriftLedgerEntry],
+    by_seat: bool,
+    thresholds: DriftThresholds
+) -> DriftVerdict {
+    let entry_count: u64 = 0
+    let metered_count: u64 = 0
+    let unmetered_count: u64 = 0
+    let provenance_missing_count: u64 = 0
+    let expected_cost_usd: f64 = 0.0
+    let realized_cost_usd: f64 = 0.0
+    let expected_input_tokens: u64 = 0
+    let realized_input_tokens: u64 = 0
+    let expected_output_tokens: u64 = 0
+    let realized_output_tokens: u64 = 0
+
+    let i: u64 = 0
+    while (i < entries.len()) {
+        let e = entries[i]
+        let matches = if (by_seat) { e.seat_id == scope_id } else { e.shift_id == scope_id }
+        if (matches) {
+            entry_count += 1
+            let has_prov = e.provenance_present && e.provenance_source != ""
+            if (!has_prov) {
+                provenance_missing_count += 1
+            }
+            if (e.metered) {
+                metered_count += 1
+                expected_cost_usd += drift_non_neg_f64(e.expected_cost_usd)
+                realized_cost_usd += drift_non_neg_f64(e.realized_cost_usd)
+                expected_input_tokens += e.expected_input_tokens
+                realized_input_tokens += e.realized_input_tokens
+                expected_output_tokens += e.expected_output_tokens
+                realized_output_tokens += e.realized_output_tokens
+            } else {
+                unmetered_count += 1
+                expected_cost_usd += drift_non_neg_f64(e.expected_cost_usd)
+                expected_input_tokens += e.expected_input_tokens
+                expected_output_tokens += e.expected_output_tokens
+            }
+        }
+        i += 1
+    }
+
+    let expected_cost_r = drift_round(expected_cost_usd, 1000000.0)
+    let realized_cost_r = drift_round(realized_cost_usd, 1000000.0)
+    let cost_drift_usd = drift_round(realized_cost_r - expected_cost_r, 1000000.0)
+    let cost_drift_pct = if (expected_cost_r > 0.0) {
+        drift_round((cost_drift_usd / expected_cost_r) * 100.0, 100.0)
+    } else {
+        0.0
+    }
+
+    let expected_total_tokens = expected_input_tokens + expected_output_tokens
+    let realized_total_tokens = realized_input_tokens + realized_output_tokens
+    let input_token_drift = drift_diff_i64(realized_input_tokens, expected_input_tokens)
+    let output_token_drift = drift_diff_i64(realized_output_tokens, expected_output_tokens)
+    let total_token_drift = drift_diff_i64(realized_total_tokens, expected_total_tokens)
+
+    let pct_triggered = thresholds.cost_drift_pct > 0.0
+        && expected_cost_r > 0.0
+        && drift_abs_f64(cost_drift_pct) >= thresholds.cost_drift_pct
+
+    let cost_overrun = (metered_count > 0) && (
+        (thresholds.cost_overrun_usd > 0.0 && cost_drift_usd >= thresholds.cost_overrun_usd)
+        || (pct_triggered && cost_drift_usd > 0.0)
+    )
+    let cost_underrun = (metered_count > 0) && (
+        (thresholds.cost_underrun_usd > 0.0 && cost_drift_usd <= (0.0 - thresholds.cost_underrun_usd))
+        || (pct_triggered && cost_drift_usd < 0.0)
+    )
+
+    let input_token_anomaly = (metered_count > 0)
+        && thresholds.input_token_drift > 0u64
+        && drift_abs_i64(input_token_drift) >= thresholds.input_token_drift
+    let output_token_anomaly = (metered_count > 0)
+        && thresholds.output_token_drift > 0u64
+        && drift_abs_i64(output_token_drift) >= thresholds.output_token_drift
+    let total_token_anomaly = (metered_count > 0)
+        && thresholds.total_token_drift > 0u64
+        && drift_abs_i64(total_token_drift) >= thresholds.total_token_drift
+
+    let provenance_missing = provenance_missing_count > 0u64 || unmetered_count > 0u64
+    let token_anomaly = input_token_anomaly || output_token_anomaly || total_token_anomaly
+    let anomaly = cost_overrun || cost_underrun || token_anomaly || provenance_missing
+
+    let verdict = if (unmetered_count > 0u64 && metered_count == 0u64) {
+        "unmetered"
+    } else if (cost_overrun) {
+        "cost_overrun"
+    } else if (cost_underrun) {
+        "cost_underrun"
+    } else if (token_anomaly) {
+        "token_drift"
+    } else if (provenance_missing) {
+        "provenance_missing"
+    } else {
+        "ok"
+    }
+
+    DriftVerdict {
+        scope_kind: scope_kind
+        scope_id: scope_id
+        entry_count: entry_count
+        metered_count: metered_count
+        unmetered_count: unmetered_count
+        provenance_missing_count: provenance_missing_count
+        expected_cost_usd: expected_cost_r
+        realized_cost_usd: realized_cost_r
+        cost_drift_usd: cost_drift_usd
+        cost_drift_pct: cost_drift_pct
+        expected_input_tokens: expected_input_tokens
+        realized_input_tokens: realized_input_tokens
+        expected_output_tokens: expected_output_tokens
+        realized_output_tokens: realized_output_tokens
+        expected_total_tokens: expected_total_tokens
+        realized_total_tokens: realized_total_tokens
+        input_token_drift: input_token_drift
+        output_token_drift: output_token_drift
+        total_token_drift: total_token_drift
+        cost_overrun: cost_overrun
+        cost_underrun: cost_underrun
+        input_token_anomaly: input_token_anomaly
+        output_token_anomaly: output_token_anomaly
+        total_token_anomaly: total_token_anomaly
+        provenance_missing: provenance_missing
+        anomaly: anomaly
+        verdict: verdict
+    }
+}
+
+pub fn evaluate_cost_drift(req: CostDriftRequest) -> CostDriftReceipt {
+    let total_entries: u64 = req.entries.len()
+    let metered_count: u64 = 0
+    let unmetered_count: u64 = 0
+    let provenance_missing_count: u64 = 0
+    let expected_cost_usd: f64 = 0.0
+    let realized_cost_usd: f64 = 0.0
+    let expected_total_tokens: u64 = 0
+    let realized_total_tokens: u64 = 0
+
+    let seat_keys: Vec<str> = []
+    let shift_keys: Vec<str> = []
+
+    let i: u64 = 0
+    while (i < total_entries) {
+        let e = req.entries[i]
+        let has_prov = e.provenance_present && e.provenance_source != ""
+        if (!has_prov) {
+            provenance_missing_count += 1
+        }
+        expected_cost_usd += drift_non_neg_f64(e.expected_cost_usd)
+        expected_total_tokens += e.expected_input_tokens + e.expected_output_tokens
+        if (e.metered) {
+            metered_count += 1
+            realized_cost_usd += drift_non_neg_f64(e.realized_cost_usd)
+            realized_total_tokens += e.realized_input_tokens + e.realized_output_tokens
+        } else {
+            unmetered_count += 1
+        }
+
+        if (find_key_index(seat_keys.view_of(), e.seat_id) < 0i64) {
+            seat_keys.push(e.seat_id.clone())
+        }
+        if (find_key_index(shift_keys.view_of(), e.shift_id) < 0i64) {
+            shift_keys.push(e.shift_id.clone())
+        }
+        i += 1
+    }
+
+    let seat_verdicts: Vec<DriftVerdict> = []
+    let s: u64 = 0
+    while (s < seat_keys.len()) {
+        let v = make_scope_verdict("seat", seat_keys[s].clone(), req.entries.view_of(), true, req.thresholds)
+        seat_verdicts.push(v)
+        s += 1
+    }
+
+    let shift_verdicts: Vec<DriftVerdict> = []
+    let sh: u64 = 0
+    while (sh < shift_keys.len()) {
+        let v = make_scope_verdict("shift", shift_keys[sh].clone(), req.entries.view_of(), false, req.thresholds)
+        shift_verdicts.push(v)
+        sh += 1
+    }
+
+    let overrun_count: u64 = 0
+    let underrun_count: u64 = 0
+    let token_drift_count: u64 = 0
+    let anomaly_count: u64 = 0
+
+    let sv_i: u64 = 0
+    while (sv_i < seat_verdicts.len()) {
+        let v = seat_verdicts[sv_i]
+        if (v.cost_overrun) { overrun_count += 1 }
+        if (v.cost_underrun) { underrun_count += 1 }
+        if (v.input_token_anomaly || v.output_token_anomaly || v.total_token_anomaly) {
+            token_drift_count += 1
+        }
+        if (v.anomaly) { anomaly_count += 1 }
+        sv_i += 1
+    }
+
+    let shv_i: u64 = 0
+    while (shv_i < shift_verdicts.len()) {
+        let v = shift_verdicts[shv_i]
+        if (v.cost_overrun) { overrun_count += 1 }
+        if (v.cost_underrun) { underrun_count += 1 }
+        if (v.input_token_anomaly || v.output_token_anomaly || v.total_token_anomaly) {
+            token_drift_count += 1
+        }
+        if (v.anomaly) { anomaly_count += 1 }
+        shv_i += 1
+    }
+
+    let provenance_missing = provenance_missing_count > 0u64 || unmetered_count > 0u64
+    let provenance_status = if (total_entries == 0u64) {
+        "empty"
+    } else if (unmetered_count == total_entries) {
+        "unmetered"
+    } else if (provenance_missing) {
+        "partial"
+    } else {
+        "complete"
+    }
+
+    let expected_cost_r = drift_round(expected_cost_usd, 1000000.0)
+    let realized_cost_r = drift_round(realized_cost_usd, 1000000.0)
+    let cost_drift_usd = drift_round(realized_cost_r - expected_cost_r, 1000000.0)
+    let total_token_drift = drift_diff_i64(realized_total_tokens, expected_total_tokens)
+
+    CostDriftReceipt {
+        ok: true
+        engine: "blood_s0"
+        schema_version: "cost_drift_alarm.v1"
+        total_entries: total_entries
+        metered_count: metered_count
+        unmetered_count: unmetered_count
+        provenance_missing: provenance_missing
+        provenance_missing_count: provenance_missing_count
+        provenance_status: provenance_status
+        expected_cost_usd: expected_cost_r
+        realized_cost_usd: realized_cost_r
+        cost_drift_usd: cost_drift_usd
+        expected_total_tokens: expected_total_tokens
+        realized_total_tokens: realized_total_tokens
+        total_token_drift: total_token_drift
+        seat_verdicts: seat_verdicts
+        shift_verdicts: shift_verdicts
+        overrun_count: overrun_count
+        underrun_count: underrun_count
+        token_drift_count: token_drift_count
+        anomaly_count: anomaly_count
+        has_drift_anomaly: anomaly_count > 0u64 || provenance_missing
+    }
+}

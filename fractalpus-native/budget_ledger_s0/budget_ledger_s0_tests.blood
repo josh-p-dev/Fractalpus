@@ -478,3 +478,144 @@ pub fn test_budget_ledger_cli_health_and_unknown_cmd() -> u8 {
         0u8
     }
 }
+
+pub fn test_cost_drift_alarm_overrun_underrun_and_tokens() -> u8 {
+    let req = CostDriftRequest {
+        entries: [
+            DriftLedgerEntry {
+                seat_id: "seat-a"
+                shift_id: "shift-1"
+                expected_cost_usd: 1.0
+                realized_cost_usd: 2.5
+                expected_input_tokens: 1000
+                realized_input_tokens: 1800
+                expected_output_tokens: 500
+                realized_output_tokens: 700
+                metered: true
+                provenance_present: true
+                provenance_source: "openrouter_usage"
+            }
+            DriftLedgerEntry {
+                seat_id: "seat-b"
+                shift_id: "shift-1"
+                expected_cost_usd: 2.0
+                realized_cost_usd: 0.5
+                expected_input_tokens: 2000
+                realized_input_tokens: 1200
+                expected_output_tokens: 500
+                realized_output_tokens: 500
+                metered: true
+                provenance_present: true
+                provenance_source: "hosted_jev_usage"
+            }
+        ]
+        thresholds: DriftThresholds {
+            cost_overrun_usd: 0.5
+            cost_underrun_usd: 0.5
+            cost_drift_pct: 25.0
+            input_token_drift: 400
+            output_token_drift: 150
+            total_token_drift: 500
+        }
+    }
+    let r = evaluate_cost_drift(req)
+    assert(r.ok)
+    assert(r.engine == "blood_s0")
+    assert(r.schema_version == "cost_drift_alarm.v1")
+    assert(r.total_entries == 2)
+    assert(r.metered_count == 2)
+    assert(r.unmetered_count == 0)
+    assert(!r.provenance_missing)
+    assert(r.provenance_status == "complete")
+    assert(r.seat_verdicts.len() == 2)
+    assert(r.shift_verdicts.len() == 1)
+    assert(r.seat_verdicts[0].cost_overrun)
+    assert(r.seat_verdicts[0].input_token_anomaly)
+    assert(r.seat_verdicts[0].output_token_anomaly)
+    assert(r.seat_verdicts[0].total_token_anomaly)
+    assert(r.seat_verdicts[0].verdict == "cost_overrun")
+    assert(r.seat_verdicts[1].cost_underrun)
+    assert(r.seat_verdicts[1].verdict == "cost_underrun")
+    assert(r.has_drift_anomaly)
+    assert(r.overrun_count >= 1)
+    assert(r.underrun_count >= 1)
+    0u8
+}
+
+pub fn test_cost_drift_alarm_flags_unmetered_and_missing_provenance() -> u8 {
+    let req = CostDriftRequest {
+        entries: [
+            DriftLedgerEntry {
+                seat_id: "seat-unmetered"
+                shift_id: "shift-2"
+                expected_cost_usd: 0.75
+                realized_cost_usd: 0.0
+                expected_input_tokens: 500
+                realized_input_tokens: 0
+                expected_output_tokens: 200
+                realized_output_tokens: 0
+                metered: false
+                provenance_present: false
+                provenance_source: ""
+            }
+        ]
+        thresholds: DriftThresholds {
+            cost_overrun_usd: 0.5
+            cost_underrun_usd: 0.5
+            cost_drift_pct: 20.0
+            input_token_drift: 100
+            output_token_drift: 100
+            total_token_drift: 200
+        }
+    }
+    let r = evaluate_cost_drift(req)
+    assert(r.ok)
+    assert(r.engine == "blood_s0")
+    assert(r.metered_count == 0)
+    assert(r.unmetered_count == 1)
+    assert(r.provenance_missing)
+    assert(r.provenance_missing_count == 1)
+    assert(r.provenance_status == "unmetered")
+    assert(r.seat_verdicts.len() == 1)
+    assert(r.seat_verdicts[0].verdict == "unmetered")
+    assert(r.seat_verdicts[0].provenance_missing)
+    assert(r.has_drift_anomaly)
+    0u8
+}
+
+pub fn test_cost_drift_alarm_clean_within_thresholds() -> u8 {
+    let req = CostDriftRequest {
+        entries: [
+            DriftLedgerEntry {
+                seat_id: "seat-clean"
+                shift_id: "shift-3"
+                expected_cost_usd: 1.0
+                realized_cost_usd: 1.05
+                expected_input_tokens: 1000
+                realized_input_tokens: 1020
+                expected_output_tokens: 500
+                realized_output_tokens: 510
+                metered: true
+                provenance_present: true
+                provenance_source: "openrouter_usage"
+            }
+        ]
+        thresholds: DriftThresholds {
+            cost_overrun_usd: 0.25
+            cost_underrun_usd: 0.25
+            cost_drift_pct: 15.0
+            input_token_drift: 100
+            output_token_drift: 100
+            total_token_drift: 150
+        }
+    }
+    let r = evaluate_cost_drift(req)
+    assert(r.ok)
+    assert(!r.provenance_missing)
+    assert(r.provenance_status == "complete")
+    assert(!r.has_drift_anomaly)
+    assert(r.anomaly_count == 0)
+    assert(r.seat_verdicts[0].verdict == "ok")
+    assert(r.shift_verdicts[0].verdict == "ok")
+    0u8
+}

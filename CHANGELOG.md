@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.44] - 2027-01-01
+
+Self-Ops Cure & Live E2E Proof micro-release shipping **15 merged commits** since `v5.21.43`, completing **Epic `ZV #7891` (3/3 P0 Self-Ops Cure)**, **Epic `ZT #7876` (3/3)**, **Epic `ZS #7872` (3/3)**, **Epic `ZQ #7850` (3/3)**, **Epic `YI #7588` (3/3)**, **Epic `ZU #7880`**, and **`ZX-1 #7906`**.
+
+### Fixed — P0 Self-Ops Cure (`ZV #7891`) & Federation Consent
+- **`ZV-1` Bounded `local-main` Plugin Tree Walk (`#7892`, `#7922`):** Fixed `fractalpus upgrade --local-main` hang/748MB RAM walk by bounding the local-main plugin tree walk and pruning NTFS junctions.
+- **`ZV-2` Double `.lock.lock` Elimination (`#7893`, `#7920`):** Eliminated double `.lock.lock` file creation and added safe stale lock auto-eviction.
+- **`ZV-3` Squash-Merge Aware Worktree Pruner (`#7894`, `#7924`):** Added safe post-merge & squash-merge linked worktree pruning to keep linked worktrees clean and `<20`.
+- **Federation Consent Bridge (`#7883`, `#7897`):** Pass verbatim consent receipts through bridge and airlock tests.
+
+### Added — E2E Proofs, Pure-Blood Parity Bridges & Read-Only Fusion
+- **End-to-End Crucibles & Proofs (`ZS`, `ZT`, `ZU-3`):** Added live concurrent bus-scale directory stress crucible (`#7910`), 4-stage shift-rotation E2E crucible (`#7921`), closed-loop SmartScript self-healing E2E crucible (`#7901`), multi-seat world-fabric E2E benchmark (`#7898`), focus-isolation & human-yield endurance E2E proof (`#7899`), `<50ms` zero-jargon Mission Control HUD E2E proof (`#7908`), and clean-room consumer upgrade & shadow-free doctor parity crucible (`#7911`).
+- **Pure-Blood S0 & Parity Bridges (`YI-1`, `ZX-1`):** Added constant-time HMAC receipt tamper verifier in Pure-Blood S0 (`#7838`) and wired `YK-1 conflict_cone_s0` + `YK-2 scar_dedup_s0` parity bridges (`#7925`).
+- **Desktop Pool & World-Fabric Fusion (`ZQ-1`, `ZQ-3`):** Added read-only UIA/AX + pixel-hash fusion matcher (`#7896`) and cross-seat clipboard/focus isolation guard (`#7887`).
+
 ## [5.21.43] - 2027-01-01
 
 Major Gen-2 micro-release shipping **35 merged commits** since `v5.21.42`, including **7 full epics** (`ZE`, `ZD`, `YK`, `ZI`, `ZJ`, `ZO`, `ZN`), SmartScript self-healing (`ZM`), Test Hygiene (`ZL`), Pure-Blood `YI` modules, P0 shadow binary eviction (`ZR-4`), and Wave-5/6 foundation modules (`ZP-1/2`, `ZQ-2`, `ZR-1/2`).

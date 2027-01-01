@@ -13,9 +13,14 @@ from typing import Any
 
 from fractalpus.mcp_server.tools import (
     _TOOL_REGISTRY,
+    _WIN_DRIVE_PREFIX_RE,
+    _WIN_DRIVE_RELATIVE_RE,
     MCPToolError,
     MCPToolSpec,
+    _is_forbidden_secret_path,
+    _is_plugin_install_dir,
     _json_safe,
+    parse_root_uri_or_path,
     validate_safe_repo_path,
 )
 
@@ -56,12 +61,131 @@ INBOX_ACTIONS: tuple[str, ...] = (
 )
 
 
+def _resolve_workspace_arg(args: dict[str, Any]) -> Path | None:
+    """Validate and resolve an explicit ``workspace`` argument pointing to a repo directory."""
+    raw_workspace = args.get("workspace")
+    if raw_workspace is None:
+        return None
+    if not isinstance(raw_workspace, str):
+        raise MCPToolError("Field 'workspace' must be a string path when provided.")
+    text = raw_workspace.strip()
+    if not text:
+        raise MCPToolError("Field 'workspace' cannot be empty when provided.")
+    if "\x00" in text:
+        raise MCPToolError("Invalid 'workspace': null byte rejected.")
+    if _WIN_DRIVE_RELATIVE_RE.match(text):
+        raise MCPToolError(f"Invalid 'workspace': drive-relative path rejected '{text}'.")
+
+    if text.lower().startswith("file://"):
+        parsed = parse_root_uri_or_path(text)
+        if parsed is None:
+            raise MCPToolError(f"Invalid 'workspace': URI is invalid or inaccessible '{text}'.")
+        resolved = parsed
+    else:
+        tail = _WIN_DRIVE_PREFIX_RE.sub("", text)
+        if ":" in tail:
+            raise MCPToolError(f"Invalid 'workspace': alternate data stream rejected '{text}'.")
+        candidate = Path(text).expanduser()
+        if _is_forbidden_secret_path(candidate):
+            raise MCPToolError(
+                f"Access denied by Hard Privacy Rail: forbidden 'workspace' path '{text}'."
+            )
+        try:
+            resolved = candidate.resolve()
+        except (OSError, ValueError) as exc:
+            raise MCPToolError(f"Invalid 'workspace' path '{text}': {exc}") from exc
+
+    if _is_forbidden_secret_path(resolved):
+        raise MCPToolError(
+            f"Access denied by Hard Privacy Rail: forbidden 'workspace' path '{text}'."
+        )
+    if _is_plugin_install_dir(resolved):
+        raise MCPToolError("Field 'workspace' must be outside the plugin installation.")
+    if not resolved.exists() or not resolved.is_dir():
+        raise MCPToolError(f"Invalid 'workspace': directory does not exist '{text}'.")
+    return resolved
+
+
 def _resolve_ops_dir(args: dict[str, Any], repo_root: Path) -> Path:
     """Resolve and validate ``ops_dir`` with fail-closed path-traversal & Hard Privacy Rail guards."""
+    workspace_root = _resolve_workspace_arg(args)
+    effective_root = workspace_root if workspace_root is not None else repo_root
     raw_ops_dir = args.get("ops_dir")
     if raw_ops_dir is not None:
-        return validate_safe_repo_path(raw_ops_dir, repo_root, allow_none=False)
-    return (repo_root / ".ops").resolve()
+        return validate_safe_repo_path(raw_ops_dir, effective_root, allow_none=False)
+    return (effective_root / ".ops").resolve()
+
+
+def _is_ignorable_spool_sidecar(filename: str) -> bool:
+    """Return True for non-JSONL sidecar files tolerated alongside Windows inbox spools."""
+    low = filename.lower()
+    return low.endswith((".cursor.json", ".lock", ".tmp"))
+
+
+def _format_spool_snippet(line: str, max_len: int = 80) -> str:
+    """Return a single-line bounded snippet for actionable spool corruption diagnostics."""
+    compact = line.replace("\r", " ").replace("\n", " ").strip()
+    if len(compact) > max_len:
+        return compact[: max_len - 3] + "..."
+    return compact
+
+
+def _validate_spool_file(spool_path: Path) -> None:
+    """Validate an inbox JSONL spool file, tolerating blank lines/BOM/sidecars and diagnosing corruption."""
+    if _is_ignorable_spool_sidecar(spool_path.name):
+        return
+    if not spool_path.is_file():
+        return
+    try:
+        text = spool_path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise MCPToolError(f"spool_corrupt: {spool_path.name}: unreadable ({exc})") from exc
+    except UnicodeDecodeError as exc:
+        raise MCPToolError(
+            f"spool_corrupt: {spool_path.name}: invalid UTF-8 encoding ({exc.reason})"
+        ) from exc
+
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except (json.JSONDecodeError, ValueError) as exc:
+            detail = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
+            snippet = _format_spool_snippet(raw_line)
+            raise MCPToolError(
+                f"spool_corrupt: {spool_path.name} line {line_no}: {detail} (snippet: {snippet!r})"
+            ) from exc
+        if not isinstance(obj, dict):
+            snippet = _format_spool_snippet(raw_line)
+            raise MCPToolError(
+                f"spool_corrupt: {spool_path.name} line {line_no}: expected JSON object "
+                f"(snippet: {snippet!r})"
+            )
+
+
+def _validate_inbox_spools(ops_dir: Path, recipient_keys: str | list[str]) -> None:
+    """Validate inbox spool JSONL files for ``recipient_keys`` before listing or draining."""
+    inbox_dir = ops_dir / "bus_inbox"
+    if not inbox_dir.is_dir():
+        return
+    try:
+        from fractalpus.comms.directory import _inbox_file
+    except ImportError:
+        return
+
+    keys = [recipient_keys] if isinstance(recipient_keys, str) else list(recipient_keys)
+    seen_paths: set[Path] = set()
+    for key in keys:
+        cleaned = str(key or "").strip()
+        if not cleaned:
+            continue
+        spool_path = _inbox_file(cleaned, ops_dir)
+        if spool_path in seen_paths:
+            continue
+        seen_paths.add(spool_path)
+        _validate_spool_file(spool_path)
 
 
 def _require_non_empty_str(args: dict[str, Any], field_name: str) -> str:
@@ -325,6 +449,7 @@ def _handle_bus_inbox(
 
     if action == "list":
         recipient_keys = _resolve_recipient_keys(recipient, args.get("cid"))
+        _validate_inbox_spools(ops_dir, recipient_keys)
         try:
             messages = list_inbox(recipient_keys, ops_dir=ops_dir)
         except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
@@ -332,6 +457,7 @@ def _handle_bus_inbox(
         return {"action": "list", "messages": messages}
     if action == "drain":
         recipient_keys = _resolve_recipient_keys(recipient, args.get("cid"))
+        _validate_inbox_spools(ops_dir, recipient_keys)
         try:
             messages = drain_inbox(recipient_keys, ops_dir=ops_dir, ack=ack)
         except (ValueError, OSError, json.JSONDecodeError, RuntimeError) as exc:
@@ -342,6 +468,16 @@ def _handle_bus_inbox(
         role = _optional_str(args, "role")
         slot = _optional_str(args, "slot")
         level = _optional_str(args, "level")
+        candidate_keys: list[str] = [cid]
+        if level.strip().upper() == "L0":
+            candidate_keys.append("@l0")
+        if role.strip().lower() in ("chief_of_staff", "cos"):
+            candidate_keys.append("@cos")
+        if role.strip():
+            candidate_keys.append(f"@role:{role.strip()}")
+        if slot.strip():
+            candidate_keys.append(f"@lane:{slot.strip()}")
+        _validate_inbox_spools(ops_dir, candidate_keys)
         try:
             result = drain_inbox_for_session_start(
                 cid,
@@ -493,9 +629,13 @@ _BUS_INBOX_SPEC = MCPToolSpec(
                 "default": True,
                 "description": "Whether to acknowledge drained messages (default True for drain).",
             },
+            "workspace": {
+                "type": "string",
+                "description": "Optional explicit path (or file:// URI) to a workspace directory outside the plugin installation.",
+            },
             "ops_dir": {
                 "type": "string",
-                "description": "Optional relative path to .ops directory (validated against repo_root).",
+                "description": "Optional relative path to .ops directory (validated against workspace or repo_root).",
             },
         },
         "required": ["action"],
@@ -552,10 +692,12 @@ def call_comms_tool(
 
     args: dict[str, Any] = dict(arguments or {})
     root = Path(repo_root).resolve() if repo_root is not None else Path.cwd().resolve()
+    workspace_root = _resolve_workspace_arg(args) if name == "bus_inbox" else None
+    effective_root = workspace_root if workspace_root is not None else root
 
     # Validate ops_dir up front before dispatching.
     if "ops_dir" in args and args["ops_dir"] is not None:
-        validate_safe_repo_path(args["ops_dir"], root, allow_none=False)
+        validate_safe_repo_path(args["ops_dir"], effective_root, allow_none=False)
 
     if name == "bus_send":
         result = _handle_bus_send(args, root, transport=transport)

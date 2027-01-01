@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
-from unittest.mock import patch
 
 from fractalpus.bus import retire as retire_mod
 from fractalpus.feedback import collector
@@ -15,6 +16,17 @@ from fractalpus.worktree_ops import (
     is_smartscripts_junction,
     remove_worktree_safe,
 )
+
+
+def _create_dir_junction(link: Path, target: Path) -> None:
+    if sys.platform == "win32":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        os.symlink(target, link, target_is_directory=True)
 
 
 def test_retire_preserves_daemons_by_default() -> None:
@@ -109,25 +121,27 @@ def test_smartscripts_count_aligned_between_runtime_and_ops(tmp_path: Path) -> N
 
 
 def test_worktree_smartscripts_junction_guard_refuses_without_unlink(tmp_path: Path) -> None:
+    target_store = tmp_path / "primary_smartscripts"
+    target_store.mkdir()
+    sentinel = target_store / "keep.txt"
+    sentinel.write_text("do not delete", encoding="utf-8")
+
     wt = tmp_path / "wt"
     (wt / ".ops").mkdir(parents=True)
     junction = wt / ".ops" / "smartscripts"
-    junction.mkdir()
+    _create_dir_junction(junction, target_store)
 
-    def fake_reparse(path: str | Path) -> bool:
-        return Path(path) == junction
+    assert is_smartscripts_junction(wt) is True
+    res = guard_worktree_smartscripts_junction(wt, unlink=False)
+    assert res["safe"] is False
+    assert res["is_junction"] is True
+    assert res["unlinked"] is False
+    assert "junction" in res["reason"].lower()
 
-    with patch("fractalpus.worktree_ops._is_reparse_or_symlink", side_effect=fake_reparse):
-        assert is_smartscripts_junction(wt) is True
-        res = guard_worktree_smartscripts_junction(wt, unlink=False)
-        assert res["safe"] is False
-        assert res["is_junction"] is True
-        assert res["unlinked"] is False
-        assert "junction" in res["reason"].lower()
-
-        rm = remove_worktree_safe(wt, repo=tmp_path, dry_run=True)
-        assert rm["ok"] is False
-        assert rm["reason_code"] == "smartscripts_junction"
+    rm = remove_worktree_safe(wt, repo=tmp_path, dry_run=True)
+    assert rm["ok"] is False
+    assert rm["reason_code"] == "smartscripts_junction"
+    assert sentinel.is_file()
 
 
 def test_worktree_smartscripts_junction_guard_unlinks_safely_with_rmdir(tmp_path: Path) -> None:
@@ -139,26 +153,14 @@ def test_worktree_smartscripts_junction_guard_unlinks_safely_with_rmdir(tmp_path
     wt = tmp_path / "wt"
     (wt / ".ops").mkdir(parents=True)
     junction = wt / ".ops" / "smartscripts"
-    junction.mkdir()
+    _create_dir_junction(junction, target_store)
 
-    rmdir_calls: list[str] = []
-    real_rmdir = os.rmdir
-
-    def track_rmdir(path: str | os.PathLike[str]) -> None:
-        rmdir_calls.append(os.fspath(path))
-        real_rmdir(path)
-
-    def fake_reparse(path: str | Path) -> bool:
-        return Path(path) == junction and junction.exists()
-
-    with (
-        patch("fractalpus.worktree_ops._is_reparse_or_symlink", side_effect=fake_reparse),
-        patch("fractalpus.worktree_ops.os.rmdir", side_effect=track_rmdir),
-    ):
-        res = guard_worktree_smartscripts_junction(wt, unlink=True)
-        assert res["safe"] is True
-        assert res["is_junction"] is True
-        assert res["unlinked"] is True
-        assert res["reason"] == "junction_unlinked_safely"
-        assert rmdir_calls == [os.fspath(junction)]
-        assert sentinel.is_file()
+    assert is_smartscripts_junction(wt) is True
+    res = guard_worktree_smartscripts_junction(wt, unlink=True)
+    assert res["safe"] is True
+    assert res["is_junction"] is True
+    assert res["unlinked"] is True
+    assert res["reason"] == "junction_unlinked_safely"
+    assert not junction.exists()
+    assert sentinel.is_file()
+    assert sentinel.read_text(encoding="utf-8") == "do not delete"

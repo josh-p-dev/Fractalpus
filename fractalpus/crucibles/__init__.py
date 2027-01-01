@@ -7,6 +7,7 @@ from typing import Any
 __all__ = [
     "run_cockpit_action_airgap_crucible",
     "run_federated_depot_pqc_crucible",
+    "run_ghost_hands_3os_resilience_crucible",
     "run_multi_project_stress_crucible",
     "run_smoke_crucible",
 ]
@@ -25,6 +26,12 @@ def __getattr__(name: str) -> Any:
         )
 
         return run_federated_depot_pqc_crucible
+    if name == "run_ghost_hands_3os_resilience_crucible":
+        from fractalpus.crucibles.ghost_hands_3os_resilience_crucible import (
+            run_ghost_hands_3os_resilience_crucible,
+        )
+
+        return run_ghost_hands_3os_resilience_crucible
     if name == "run_multi_project_stress_crucible":
         from fractalpus.crucibles.multi_project_stress import (
             run_multi_project_stress_crucible,

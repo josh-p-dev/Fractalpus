@@ -461,32 +461,38 @@ def _read_capability_ledger_summary(ops_dir: Path) -> dict[str, Any]:
                     if isinstance(val, (int, float)) and not isinstance(val, bool):
                         summary["time_saved_ms"] = int(val)
                         break
-                for key in ("tokens_saved", "total_tokens_saved", "est_tokens_saved"):
+                for key in ("tokens_saved", "tokens_saved_est", "total_tokens_saved", "est_tokens_saved"):
                     val = data.get(key)
                     if isinstance(val, (int, float)) and not isinstance(val, bool):
                         summary["tokens_saved"] = int(val)
                         break
-                for key in ("estimated_usd_saved", "usd_saved", "total_usd_saved"):
+                for key in ("estimated_usd_saved", "cost_usd_saved", "usd_saved", "total_usd_saved"):
                     val = data.get(key)
                     if isinstance(val, (int, float)) and not isinstance(val, bool):
                         summary["estimated_usd_saved"] = round(float(val), 6)
                         break
                 return summary
 
-    jsonl_candidates = (
-        ops_dir / "capability_ledger.jsonl",
-        ops_dir / "telemetry" / "capability_ledger.jsonl",
-    )
-    for jsonl_path in jsonl_candidates:
-        if jsonl_path.is_file() and not _is_forbidden_path(jsonl_path):
-            count = 0
-            tokens = 0
-            usd = 0.0
-            invoked = 0
-            effective = 0
-            time_saved_ms = 0
+    for ledger_dir in (ops_dir, ops_dir / "telemetry"):
+        candidate_files = [
+            p
+            for name in ("capability_ledger.prev.jsonl", "capability_ledger.jsonl")
+            if (p := ledger_dir / name).is_file() and not _is_forbidden_path(p)
+        ]
+        if not candidate_files:
+            continue
+        count = 0
+        tokens = 0
+        usd = 0.0
+        invoked = 0
+        effective = 0
+        time_saved_ms = 0
+        seen_event_ids: set[str] = set()
+        read_any = False
+        for jsonl_path in candidate_files:
             try:
                 with jsonl_path.open(encoding="utf-8", errors="ignore") as fh:
+                    read_any = True
                     for line in fh:
                         stripped = line.strip()
                         if not stripped:
@@ -497,35 +503,50 @@ def _read_capability_ledger_summary(ops_dir: Path) -> dict[str, Any]:
                             continue
                         if not isinstance(obj, dict):
                             continue
+                        ev_id = obj.get("event_id")
+                        if isinstance(ev_id, str) and ev_id:
+                            if ev_id in seen_event_ids:
+                                continue
+                            seen_event_ids.add(ev_id)
                         count += 1
+                        ev_type = (
+                            obj.get("event_type").strip().lower()
+                            if isinstance(obj.get("event_type"), str)
+                            else ""
+                        )
                         if isinstance(obj.get("invoked"), int) and not isinstance(obj.get("invoked"), bool):
                             invoked += obj["invoked"]
+                        elif ev_type == "invoked":
+                            invoked += 1
                         if isinstance(obj.get("effective"), int) and not isinstance(obj.get("effective"), bool):
                             effective += obj["effective"]
+                        elif ev_type == "effective":
+                            effective += 1
                         if isinstance(obj.get("time_saved_ms"), (int, float)) and not isinstance(
                             obj.get("time_saved_ms"), bool
                         ):
                             time_saved_ms += int(obj["time_saved_ms"])
-                        for key in ("tokens_saved", "est_tokens_saved"):
+                        for key in ("tokens_saved", "tokens_saved_est", "est_tokens_saved"):
                             val = obj.get(key)
                             if isinstance(val, (int, float)) and not isinstance(val, bool):
                                 tokens += int(val)
                                 break
-                        for key in ("estimated_usd_saved", "usd_saved"):
+                        for key in ("estimated_usd_saved", "cost_usd_saved", "usd_saved"):
                             val = obj.get(key)
                             if isinstance(val, (int, float)) and not isinstance(val, bool):
                                 usd += float(val)
                                 break
-                summary["present"] = True
-                summary["entries_count"] = count
-                summary["tokens_saved"] = tokens
-                summary["estimated_usd_saved"] = round(usd, 6)
-                summary["invoked"] = invoked
-                summary["effective"] = effective
-                summary["time_saved_ms"] = time_saved_ms
-                return summary
             except OSError:
-                pass
+                continue
+        if read_any:
+            summary["present"] = True
+            summary["entries_count"] = count
+            summary["tokens_saved"] = tokens
+            summary["estimated_usd_saved"] = round(usd, 6)
+            summary["invoked"] = invoked
+            summary["effective"] = effective
+            summary["time_saved_ms"] = time_saved_ms
+            return summary
     return summary
 
 

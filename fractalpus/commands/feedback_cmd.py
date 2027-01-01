@@ -117,6 +117,19 @@ def _cmd_draft(args: argparse.Namespace) -> int:
             if cleaned and cleaned not in focus_items:
                 focus_items.append(cleaned)
 
+    raw_gearing = args.gearing.strip() if isinstance(args.gearing, str) and args.gearing.strip() else None
+    if args.swarm:
+        if raw_gearing is not None and raw_gearing.lower() != "swarm":
+            msg = (
+                f"--swarm conflicts with --gearing {args.gearing!r}. "
+                "Pass --swarm alone or with --gearing swarm."
+            )
+            _emit({"status": "error", "error": msg}, as_json=args.json, text=f"Error: {msg}")
+            return 2
+        effective_gearing: str | None = "swarm"
+    else:
+        effective_gearing = raw_gearing
+
     answers: dict[str, Any] = {"depth": args.depth}
     if focus_items:
         answers["focus_areas"] = ", ".join(focus_items)
@@ -134,7 +147,7 @@ def _cmd_draft(args: argparse.Namespace) -> int:
             custom_terms=args.custom_term or None,
             depth=args.depth,
             title=args.title,
-            gearing=args.gearing,
+            gearing=effective_gearing,
             focus_areas=focus_items or None,
             notes=args.notes,
         )
@@ -163,7 +176,7 @@ def _cmd_draft(args: argparse.Namespace) -> int:
         "receipt_path": str(json_path),
         "output_path": str(out_path) if out_path else None,
         "depth": args.depth,
-        "gearing": args.gearing,
+        "gearing": effective_gearing,
         "focus_areas": focus_items,
         "notes": args.notes,
         "redaction_tier": args.tier,
@@ -303,6 +316,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_draft.add_argument("--focus", action="append", help="Focus topic (repeatable).")
     p_draft.add_argument("--focus-areas", default=None, help="Comma-separated focus areas.")
     p_draft.add_argument("--gearing", default=None, help="Model gearing profile label.")
+    p_draft.add_argument("--swarm", action="store_true", help="Shorthand for --gearing swarm.")
     p_draft.add_argument("--notes", default=None, help="Qualitative user notes to include.")
     p_draft.add_argument("--title", default=None, help="Explicit feedback title.")
     p_draft.add_argument("--json", action="store_true", help="Emit JSON output.")

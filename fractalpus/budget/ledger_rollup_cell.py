@@ -15,6 +15,21 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from fractalpus.budget.multi_workspace_cost_rollup import (
+    MultiWorkspaceCostReport,
+    RollupSources,
+    WorkspaceCostRecord,
+    rollup_multi_workspace_costs,
+)
+
+__all__ = [
+    "MultiWorkspaceCostReport",
+    "WorkspaceCostRecord",
+    "aggregate_token_cost_and_burn_rate",
+    "rollup_multi_workspace_costs",
+    "rollup_workspace_costs",
+]
+
 
 def _find_budget_ledger_s0_binary() -> Path | None:
     """Locate the native S0 budget_ledger_s0 binary if available and not disabled."""
@@ -297,4 +312,18 @@ def aggregate_token_cost_and_burn_rate(
         burn_rate_alert_usd_per_hour=burn_rate_alert_usd_per_hour,
         burn_rate_spike_multiplier=burn_rate_spike_multiplier,
         baseline_usd_per_hour=baseline_usd_per_hour,
+    )
+
+
+def rollup_workspace_costs(
+    sources: RollupSources,
+    *,
+    fail_closed: bool = False,
+    receipt_path: Path | str | None = None,
+) -> MultiWorkspaceCostReport:
+    """Delegate cross-workspace exact-Decimal cost rollup."""
+    return rollup_multi_workspace_costs(
+        sources,
+        fail_closed=fail_closed,
+        receipt_path=receipt_path,
     )

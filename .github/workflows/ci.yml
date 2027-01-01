@@ -43,14 +43,35 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           if [ -n "$BASE_REF" ]; then
             git fetch --no-tags --depth=20 origin "$BASE_REF" || true
           fi
+          if [ -n "$BASE_SHA" ] && ! git cat-file -e "${BASE_SHA}^{commit}" >/dev/null 2>&1; then
+            git fetch --no-tags --depth=20 origin "$BASE_SHA" || true
+          fi
+          if [ -n "$HEAD_SHA" ] && ! git cat-file -e "${HEAD_SHA}^{commit}" >/dev/null 2>&1; then
+            git fetch --no-tags --depth=20 origin "$HEAD_SHA" || true
+          fi
+          NEED_UNSHALLOW=0
           if [ -n "$BASE_REF" ] && ! git merge-base "origin/${BASE_REF}" HEAD >/dev/null 2>&1; then
+            NEED_UNSHALLOW=1
+          fi
+          if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] && ! git merge-base "$BASE_SHA" "$HEAD_SHA" >/dev/null 2>&1; then
+            NEED_UNSHALLOW=1
+          fi
+          if [ "$NEED_UNSHALLOW" -eq 1 ]; then
             git fetch --no-tags --unshallow || true
-          elif [ -n "$BASE_SHA" ] && ! git merge-base "$BASE_SHA" HEAD >/dev/null 2>&1; then
-            git fetch --no-tags --unshallow || true
+            if [ -n "$BASE_REF" ]; then
+              git fetch --no-tags origin "$BASE_REF" || true
+            fi
+            if [ -n "$BASE_SHA" ] && ! git cat-file -e "${BASE_SHA}^{commit}" >/dev/null 2>&1; then
+              git fetch --no-tags origin "$BASE_SHA" || true
+            fi
+            if [ -n "$HEAD_SHA" ] && ! git cat-file -e "${HEAD_SHA}^{commit}" >/dev/null 2>&1; then
+              git fetch --no-tags origin "$HEAD_SHA" || true
+            fi
           fi
 
       - name: Classify PR scope (direct stem-match, zero transitive explosion)

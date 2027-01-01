@@ -127,6 +127,39 @@ def test_ci_workflow_runs_immutable_rails_on_all_prs_without_fail_open_wrapper()
     assert required_flags.issubset(tokens)
 
 
+def test_ci_workflow_fetch_step_checks_base_head_merge_base_independently() -> None:
+    yaml = pytest.importorskip("yaml")
+    ci_path = ROOT / ".github" / "workflows" / "ci.yml"
+    parsed = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+    steps = (parsed.get("jobs") or {}).get("fast-gate", {}).get("steps") or []
+
+    matches = [
+        step
+        for step in steps
+        if isinstance(step, dict) and step.get("name") == "Fetch PR base ref for diff"
+    ]
+    assert len(matches) == 1
+    step = matches[0]
+    env = step.get("env") or {}
+    assert {"BASE_REF", "BASE_SHA", "HEAD_SHA"}.issubset(env.keys())
+    assert str(env["HEAD_SHA"]).strip() == "${{ github.event.pull_request.head.sha || github.sha }}"
+
+    run_cmd = str(step.get("run") or "")
+    lines = [line.strip() for line in run_cmd.splitlines() if line.strip()]
+    token_lines = [shlex.split(line) for line in lines]
+
+    assert not any(toks[0] == "elif" for toks in token_lines if toks)
+    merge_base_cmds = [
+        toks[toks.index("merge-base") + 1 : toks.index("merge-base") + 3]
+        for toks in token_lines
+        if "merge-base" in toks
+    ]
+    assert ["origin/${BASE_REF}", "HEAD"] in merge_base_cmds
+    assert ["$BASE_SHA", "$HEAD_SHA"] in merge_base_cmds
+    unshallow_flags = {"git", "fetch", "--no-tags", "--unshallow"}
+    assert any(unshallow_flags.issubset(toks) for toks in token_lines)
+
+
 def test_self_modification_trap_uses_trusted_base_manifest(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     base_sha = _init_git_repo(repo)

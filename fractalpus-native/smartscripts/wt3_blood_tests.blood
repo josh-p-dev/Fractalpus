@@ -30,14 +30,14 @@ pub fn test_wt3_typed_value_to_str() -> u8 {
 // ============================================================================
 
 pub fn test_wt3_parse_list_items_valid() -> u8 {
-    let .Ok(empty_items) = parse_list_items("   ", "targets") else {
+    let .Ok(empty_items) = try parse_list_items("   ", "targets") else {
         return 10u8
     }
     if !empty_items.is_empty() {
         return 11u8
     }
 
-    let .Ok(json_items) = parse_list_items("[\"alpha\", 7, true]", "targets") else {
+    let .Ok(json_items) = try parse_list_items("[\"alpha\", 7, true]", "targets") else {
         return 12u8
     }
     if json_items.len() != 3 {
@@ -47,7 +47,7 @@ pub fn test_wt3_parse_list_items_valid() -> u8 {
         return 14u8
     }
 
-    let .Ok(csv_items) = parse_list_items("bus_comms, smartscripts", "crates") else {
+    let .Ok(csv_items) = try parse_list_items("bus_comms, smartscripts", "crates") else {
         return 15u8
     }
     if csv_items.len() != 2 {
@@ -61,12 +61,12 @@ pub fn test_wt3_parse_list_items_valid() -> u8 {
 
 pub fn test_wt3_parse_list_items_rejects_invalid() -> u8 {
     // Must reject JSON object
-    let obj_res = parse_list_items("{\"k\":\"v\"}", "targets")
+    let obj_res = try parse_list_items("{\"k\":\"v\"}", "targets")
     if obj_res is .Ok(_) {
         return 20u8
     }
     // Must reject malformed JSON array
-    let bad_arr_res = parse_list_items("[unclosed", "targets")
+    let bad_arr_res = try parse_list_items("[unclosed", "targets")
     if bad_arr_res is .Ok(_) {
         return 21u8
     }

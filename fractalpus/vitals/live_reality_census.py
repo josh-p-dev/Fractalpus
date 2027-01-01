@@ -24,6 +24,72 @@ _DEAD_SWITCH_RE = re.compile(
 _VERSION_FILE_RE = re.compile(r"^(?P<name>.+)_v(?P<ver>\d+)\.[^.]+$")
 _VERSION_DIR_RE = re.compile(r"^v(?P<ver>\d+)$")
 _VERIFIED_STATUSES = frozenset({"verified", "effective", "passed"})
+_FAILED_STATUSES = frozenset({"failed", "fail", "error"})
+_OVERLAY_NESTED_CONTAINERS = (
+    "selection_receipt",
+    "pre_dispatch_binding",
+    "routing_arm",
+    "input_features",
+    "selected",
+)
+
+
+def _extract_overlay_id_from_record(obj: dict[str, Any]) -> str:
+    """Return a non-empty overlay_id from top-level or canonical nested containers."""
+    raw = obj.get("overlay_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    for key in _OVERLAY_NESTED_CONTAINERS:
+        nested = obj.get(key)
+        if isinstance(nested, dict):
+            nested_val = nested.get("overlay_id")
+            if isinstance(nested_val, str) and nested_val.strip():
+                return nested_val.strip()
+    return ""
+
+
+def _is_failed_capability_record(obj: dict[str, Any]) -> bool:
+    """Return True when a capability or exec receipt record explicitly failed."""
+    if obj.get("ok") is False:
+        return True
+    for key in ("status", "stage", "state", "event_type"):
+        raw = obj.get(key)
+        if isinstance(raw, str) and raw.strip().lower() in _FAILED_STATUSES:
+            return True
+    raw_exit = obj.get("exit_code")
+    if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) and raw_exit != 0:
+        return True
+    meta = obj.get("metadata")
+    if isinstance(meta, dict):
+        meta_exit = meta.get("exit_code")
+        if isinstance(meta_exit, int) and not isinstance(meta_exit, bool) and meta_exit != 0:
+            return True
+    return False
+
+
+def _is_verified_capability_record(obj: dict[str, Any]) -> bool:
+    """Return True only when a non-failed record carries genuine verification evidence."""
+    if _is_failed_capability_record(obj):
+        return False
+    if obj.get("verified") is True:
+        return True
+    for key in ("status", "stage", "state", "event_type"):
+        raw = obj.get(key)
+        if isinstance(raw, str) and raw.strip().lower() in _VERIFIED_STATUSES:
+            return True
+    eff_state = obj.get("effectiveness_state")
+    return isinstance(eff_state, str) and eff_state.strip().lower() == "outcome_verified"
+
+
+def _is_effective_capability_record(obj: dict[str, Any]) -> bool:
+    """Return True only when a non-failed record is genuinely effective."""
+    if _is_failed_capability_record(obj):
+        return False
+    if obj.get("effective") is False:
+        return False
+    if obj.get("effective") is True:
+        return True
+    return _is_verified_capability_record(obj)
 
 
 def _make_check(
@@ -216,8 +282,7 @@ def _check_overlay_coverage(repo_root: Path) -> dict[str, Any]:
         objs, _ = _iter_jsonl_objects(fpath)
         for obj in objs:
             total += 1
-            oid = obj.get("overlay_id")
-            if isinstance(oid, str) and oid.strip():
+            if _extract_overlay_id_from_record(obj):
                 with_overlay += 1
 
     if total == 0:
@@ -435,22 +500,44 @@ def _check_capability_ledger_verification(repo_root: Path) -> dict[str, Any]:
 
     objs, invalid = _iter_jsonl_objects(target)
     verified = 0
+    effective = 0
+    failed_excluded = 0
     for obj in objs:
-        if bool(obj.get("verified")) or obj.get("status") in _VERIFIED_STATUSES:
+        if _is_failed_capability_record(obj):
+            failed_excluded += 1
+            continue
+        if _is_verified_capability_record(obj):
             verified += 1
+        if _is_effective_capability_record(obj):
+            effective += 1
+
+    evidence: dict[str, Any] = {
+        "path": str(target.relative_to(repo_root)),
+        "verified": verified,
+        "effective": effective,
+        "total": len(objs),
+        "failed_excluded": failed_excluded,
+        "invalid_lines": invalid,
+    }
+    for er_rel in (".ops/exec_receipts.jsonl", ".ops/smartscripts/exec_receipts.jsonl"):
+        er_path = repo_root / er_rel
+        if er_path.is_file():
+            er_objs, _ = _iter_jsonl_objects(er_path)
+            er_verified = sum(1 for o in er_objs if _is_verified_capability_record(o))
+            er_effective = sum(1 for o in er_objs if _is_effective_capability_record(o))
+            evidence["exec_receipts_path"] = er_rel
+            evidence["exec_receipts_total"] = len(er_objs)
+            evidence["exec_receipts_verified"] = er_verified
+            evidence["exec_receipts_effective"] = er_effective
+            break
 
     status = "pass" if verified > 0 else "fail"
     return _make_check(
         "capability_ledger_verification",
         "Capability ledger verification",
         status,
-        f"verified={verified} / total={len(objs)}",
-        {
-            "path": str(target.relative_to(repo_root)),
-            "verified": verified,
-            "total": len(objs),
-            "invalid_lines": invalid,
-        },
+        f"verified={verified} effective={effective} / total={len(objs)}",
+        evidence,
     )
 
 

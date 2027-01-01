@@ -15,13 +15,19 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json
+from fractalpus.upgrade_cells.ring_convergence_reporter import (
+    RingConvergenceReport,
+    RingNodeStatus,
+    build_ring_convergence_report,
+    nodes_from_rollout_receipts,
+)
 
 SCHEMA_VERSION: str = "1.0"
 RING_ORDER: tuple[str, ...] = ("canary", "early", "general")
@@ -401,6 +407,8 @@ class CanaryRingController:
         host_id: str = "",
         timestamp_utc: str | None = None,
         error: str = "",
+        repo: str = "",
+        rolled_back: bool = False,
     ) -> dict[str, Any]:
         """Record an activation receipt observation for *ring*."""
         valid_ring = _validate_ring(ring)
@@ -412,6 +420,8 @@ class CanaryRingController:
             "receipt_id": str(receipt_id or ""),
             "version": str(version or ""),
             "host_id": str(host_id or ""),
+            "repo": str(repo or ""),
+            "rolled_back": bool(rolled_back),
             "timestamp_utc": (
                 str(timestamp_utc).strip() if timestamp_utc and str(timestamp_utc).strip() else _utc_now_iso()
             ),
@@ -421,6 +431,42 @@ class CanaryRingController:
         self.state.updated_utc = _utc_now_iso()
         self._persist_if_configured()
         return entry
+
+    def convergence_report(
+        self,
+        *,
+        target_version: str = "",
+        default_repo: str = "fractalpus",
+        nodes: Sequence[RingNodeStatus | Mapping[str, Any]] | None = None,
+    ) -> RingConvergenceReport:
+        """Build a ``RingConvergenceReport`` for the current rollout state."""
+        resolved_target = str(target_version or "").strip()
+        if not resolved_target:
+            for ring in RING_ORDER:
+                for entry in self.state.receipts.get(ring, []):
+                    ver = str(entry.get("version") or "").strip()
+                    if ver:
+                        resolved_target = ver
+                        break
+                if resolved_target:
+                    break
+        if not resolved_target:
+            resolved_target = "unknown"
+
+        report_nodes = (
+            nodes
+            if nodes is not None
+            else nodes_from_rollout_receipts(
+                self.state.receipts,
+                target_version=resolved_target,
+                default_repo=default_repo,
+            )
+        )
+        return build_ring_convergence_report(
+            report_nodes,
+            target_version=resolved_target,
+            active_ring=self.state.active_ring,
+        )
 
     def is_cohort_eligible(self, ring: str) -> bool:
         """Return whether *ring* is currently eligible to receive rollouts."""

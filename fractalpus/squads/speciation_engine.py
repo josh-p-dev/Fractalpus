@@ -217,67 +217,27 @@ _GENERIC_DIRS: frozenset[str] = frozenset(
 )
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+from fractalpus.strangler_cells.smartscript_cli_and_speciation_helpers import (
+    as_float as _as_float,
+    as_str_tuple as _as_str_tuple,
+    canon_token as _canon_token,
+    canonicalize_disjoint_globs as _canonicalize_disjoint_globs_impl,
+    derive_disjoint_builder_globs as _derive_disjoint_builder_globs_impl,
+    directory_glob_for_files as _directory_glob_for_files,
+    file_has_signal_token as _file_has_signal_token,
+    is_glob_broader as _is_glob_broader,
+    normalize_outcome_row as _normalize_outcome_row_impl,
+    normalize_rel_path as _normalize_rel_path,
+    slugify as _slugify,
+    squad_id_for_domain as _squad_id_for_domain,
+    tokenize as _tokenize,
+    utc_now_iso as _utc_now_iso,
+)
 
 
-def _slugify(value: str) -> str:
-    cleaned = _SLUG_RE.sub("-", str(value or "").strip().lower()).strip("-")
-    return cleaned or "domain"
-
-
-def _squad_id_for_domain(domain: str) -> str:
-    slug = _slugify(domain)
-    if slug.endswith("-squad"):
-        return slug
-    return f"{slug}-squad"
-
-
-def _tokenize(text: str) -> set[str]:
-    return {tok for tok in _TOKEN_RE.findall(str(text or "").lower()) if len(tok) >= 2}
-
-
-def _as_float(value: Any, default: float = 0.0) -> float:
-    if isinstance(value, bool):
-        return default
-    try:
-        val = float(value)
-    except (TypeError, ValueError):
-        return default
-    return val if val == val and abs(val) != float("inf") else default
-
-
-def _as_str_tuple(value: Any) -> tuple[str, ...]:
-    if value is None:
-        return ()
-    if isinstance(value, str):
-        return (value,) if value else ()
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return tuple(str(x) for x in value if str(x))
-    return (str(value),)
-
-
-def _normalize_rel_path(path_str: str) -> str:
-    return str(path_str or "").replace("\\", "/").lstrip("./")
-
-
-def _directory_glob_for_files(files: Sequence[str], fallback: str) -> str:
-    """Return a clean non-overlapping glob covering a group of relative paths."""
-    if not files:
-        return fallback
-    norm_files = sorted({_normalize_rel_path(f) for f in files if _normalize_rel_path(f)})
-    if not norm_files:
-        return fallback
-    if len(norm_files) == 1:
-        return norm_files[0]
-    prefixes: list[str] = []
-    for rel in norm_files:
-        parts = rel.split("/")
-        prefixes.append(parts[0] if len(parts) > 1 else rel)
-    common = Counter(prefixes).most_common(1)[0][0]
-    if "/" not in common and "." in common:
-        return norm_files[0]
-    return f"{common}/**"
+def _normalize_outcome_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize either a RoleOutcomeEventV1 dict or a lightweight outcome dict."""
+    return _normalize_outcome_row_impl(row, normalize_family=normalize_task_family)
 
 
 def _emit_squad_decision_effect(
@@ -525,13 +485,6 @@ class SpeciationReport:
         }
 
 
-def _file_has_signal_token(rel_lower: str, tokens: Sequence[str]) -> bool:
-    for tok in tokens:
-        if tok in rel_lower:
-            return True
-    return False
-
-
 def scan_repo_stack_telemetry(repo_root: str | Path) -> StackTelemetry:
     """Walk ``repo_root`` and collect stack, manifest, language, and domain signals."""
     root = Path(repo_root).resolve()
@@ -689,53 +642,6 @@ def scan_repo_stack_telemetry(repo_root: str | Path) -> StackTelemetry:
         signals=tuple(sorted(signals_set)),
         scanned_utc=_utc_now_iso(),
     )
-
-
-def _normalize_outcome_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize either a RoleOutcomeEventV1 dict or a lightweight outcome dict."""
-    if "verified_pass" in row:
-        verified = bool(row.get("verified_pass"))
-    elif "passed" in row:
-        verified = bool(row.get("passed"))
-    elif "success" in row:
-        verified = bool(row.get("success"))
-    else:
-        verified = False
-
-    role_id = str(row.get("role_id") or row.get("squad_id") or "").strip()
-    squad_id = str(row.get("squad_id") or "").strip()
-    task_family = normalize_task_family(row.get("task_family"), default="general")
-    raw_sem = row.get("semantic_task_family")
-    sem_family = (
-        normalize_task_family(raw_sem, default="general")
-        if raw_sem is not None and str(raw_sem).strip()
-        else ""
-    )
-    overlay_list = list(_as_str_tuple(row.get("overlay_ids")))
-    single_overlay = str(row.get("overlay_id") or "").strip()
-    if single_overlay and single_overlay not in overlay_list:
-        overlay_list.append(single_overlay)
-    overlay_ids = tuple(overlay_list)
-    event_id = str(row.get("event_id") or "").strip()
-    cost_usd = _as_float(
-        row.get("token_cost_usd", row.get("cost_usd", 0.0)),
-        0.0,
-    )
-    latency_sec = _as_float(row.get("latency_sec", 0.0), 0.0)
-
-    normalized = dict(row)
-    normalized["event_id"] = event_id
-    normalized["role_id"] = role_id
-    if squad_id:
-        normalized["squad_id"] = squad_id
-    normalized["task_family"] = task_family
-    if sem_family:
-        normalized["semantic_task_family"] = sem_family
-    normalized["overlay_ids"] = list(overlay_ids)
-    normalized["verified_pass"] = verified
-    normalized["token_cost_usd"] = cost_usd
-    normalized["latency_sec"] = latency_sec
-    return normalized
 
 
 def _read_jsonl_rows_safe(path: Path) -> list[dict[str, Any]]:
@@ -996,30 +902,9 @@ def cluster_domains_with_jev(
     )
 
 
-def _is_glob_broader(glob_a: str, glob_b: str) -> bool:
-    """Prove containment only for normalized recursive directory prefixes."""
-    return glob_a != glob_b and (
-        glob_a == "**" or (glob_a.endswith("/**") and glob_b.startswith(glob_a[:-2]))
-    )
-
-
 def _canonicalize_disjoint_globs(globs: Sequence[str]) -> tuple[str, ...]:
     """Remove proven redundancies and leave all other conflicts for the verifier."""
-    cleaned: dict[str, None] = {}
-    for raw_g in globs:
-        norm = _normalize_owned_glob(raw_g)
-        if not norm:
-            continue
-        if norm.endswith("/"):
-            norm += "**"
-        cleaned[norm] = None
-
-    # A covering ancestor may come after two partially overlapping patterns.
-    # Keep case aliases distinct so the case-insensitive verifier rejects them.
-    return tuple(
-        candidate for candidate in cleaned
-        if not any(_is_glob_broader(other, candidate) for other in cleaned)
-    )
+    return _canonicalize_disjoint_globs_impl(globs, normalize_glob=_normalize_owned_glob)
 
 
 def _derive_disjoint_builder_globs(
@@ -1028,23 +913,13 @@ def _derive_disjoint_builder_globs(
     explicit_globs: Sequence[str] = (),
 ) -> list[tuple[str, tuple[str, ...]]]:
     """Partition domain files into strictly disjoint horizontal builder slices."""
-    if explicit_globs:
-        clean = list(_canonicalize_disjoint_globs(explicit_globs))
-        if clean:
-            if len(clean) == 1:
-                return [("builder-core", (clean[0],))]
-            slices: list[tuple[str, tuple[str, ...]]] = []
-            for idx, glob_pat in enumerate(clean):
-                slug = _slugify(Path(glob_pat.rstrip("/*")).name or f"slice-{idx + 1}")
-                slices.append((f"builder-{slug}-{idx + 1}", (glob_pat,)))
-            return slices
-
-    base_slug = _slugify(squad_id.removesuffix("-squad"))
-    return partition_files_into_disjoint_globs(
+    return _derive_disjoint_builder_globs_impl(
+        squad_id,
         domain_files,
+        explicit_globs,
+        normalize_glob=_normalize_owned_glob,
+        partition_fn=partition_files_into_disjoint_globs,
         generic_dirs=_GENERIC_DIRS,
-        prefix_label="builder",
-        default_fallback=("builder-core", (f"src/{base_slug}/**",)),
     )
 
 
@@ -1059,10 +934,6 @@ _GENERIC_SLOT_SUFFIXES: frozenset[str] = frozenset({
     "skeptic",
     "verifier",
 })
-
-
-def _canon_token(value: str) -> str:
-    return str(value or "").strip().lower().replace("_", "-")
 
 
 def _outcome_matches_squad(outcome: Mapping[str, Any], squad: SquadBlueprintV1) -> bool:

@@ -8,12 +8,22 @@ import contextlib
 import inspect
 import io
 import json
-import shlex
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from fractalpus.cli_json_arg import parse_ps51_json
+from fractalpus.strangler_cells.smartscript_cli_and_speciation_helpers import (
+    compute_gear_breakdown as _compute_gear_breakdown_impl,
+    extract_input_schema_summary as _extract_input_schema_summary_impl,
+    parse_conditions as _parse_conditions_impl,
+    parse_inputs as _parse_inputs_impl,
+    parse_typed_value as _parse_typed_value_impl,
+    parse_value_for_schema_type as _parse_value_for_schema_type_impl,
+    split_cmd_string as _split_cmd_string_impl,
+    split_cmd_string_windows as _split_cmd_string_windows_impl,
+    strip_leading_dashdash as _strip_leading_dashdash_impl,
+)
 
 from .compiler import SmartScriptCompiler
 from .healer import SelfHealingEngine, _parse_flag_hints, main as healer_main
@@ -32,20 +42,7 @@ DEFAULT_CEREBELLUM_STORE_DIR = ".ops/smartscripts/cerebellum"
 
 
 def _parse_typed_value(raw: str) -> Any:
-    lowered = raw.lower()
-    if lowered == "true":
-        return True
-    if lowered == "false":
-        return False
-    try:
-        return int(raw)
-    except ValueError:
-        pass
-    try:
-        return float(raw)
-    except ValueError:
-        pass
-    return raw
+    return _parse_typed_value_impl(raw)
 
 
 def _parse_conditions(raw_items: Sequence[str] | None) -> list[Any]:
@@ -53,76 +50,13 @@ def _parse_conditions(raw_items: Sequence[str] | None) -> list[Any]:
         return []
     from ._primitives import SkillCondition
 
-    result: list[SkillCondition] = []
-    for raw in raw_items:
-        text = str(raw).strip()
-        if not text:
-            continue
-        if text.startswith("{"):
-            data = json.loads(text)
-            if not isinstance(data, dict):
-                raise ValueError(f"Invalid condition JSON: expected object, got {type(data).__name__}")
-            field_path = str(data["field_path"])
-            raw_op = str(data.get("operator", data.get("op", "equals")))
-            op = "equals" if raw_op == "eq" else raw_op
-            result.append(
-                SkillCondition(
-                    name=str(data.get("name", field_path)),
-                    field_path=field_path,
-                    operator=op,
-                    expected=data.get("expected", data.get("value")),
-                )
-            )
-        elif "=" in text:
-            field_path, val = text.split("=", 1)
-            fp = field_path.strip()
-            result.append(
-                SkillCondition(
-                    name=fp,
-                    field_path=fp,
-                    operator="equals",
-                    expected=_parse_typed_value(val.strip()),
-                )
-            )
-        else:
-            raise ValueError(f"Invalid condition {raw!r}: expected JSON object or field_path=value")
-    return result
+    return _parse_conditions_impl(raw_items, condition_cls=SkillCondition)
 
 
 def _parse_value_for_schema_type(raw: str, schema_type: str | None) -> Any:
-    if schema_type is None or not schema_type.strip():
-        return _parse_typed_value(raw)
-    norm = schema_type.strip().lower()
-    if norm in ("str", "string"):
-        return raw
-    if norm == "int":
-        try:
-            return int(raw)
-        except ValueError:
-            return raw
-    if norm == "float":
-        try:
-            return float(raw)
-        except ValueError:
-            return raw
-    if norm == "bool":
-        lowered = raw.lower()
-        if lowered == "true":
-            return True
-        if lowered == "false":
-            return False
-        return raw
-    if norm in ("list", "dict"):
-        try:
-            parsed = parse_ps51_json(raw)
-        except ValueError:
-            return raw
-        if norm == "list" and isinstance(parsed, list):
-            return parsed
-        if norm == "dict" and isinstance(parsed, dict):
-            return parsed
-        return raw
-    return _parse_typed_value(raw)
+    return _parse_value_for_schema_type_impl(
+        raw, schema_type, json_loader=parse_ps51_json
+    )
 
 
 def _parse_inputs(
@@ -130,34 +64,13 @@ def _parse_inputs(
     *,
     schema_types: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    inputs: dict[str, Any] = {}
-    if not pairs:
-        return inputs
-    for item in pairs:
-        stripped = item.strip()
-        if stripped.startswith("{") and "=" not in stripped.split(":", 1)[0]:
-            parsed_obj = parse_ps51_json(stripped)
-            if not isinstance(parsed_obj, dict):
-                raise ValueError(f"Invalid --input {item!r}: expected JSON object")
-            inputs.update(parsed_obj)
-            continue
-        if "=" not in item:
-            raise ValueError(f"Invalid --input {item!r}: expected key=value")
-        key, value = item.split("=", 1)
-        if not key:
-            raise ValueError(f"Invalid --input {item!r}: key cannot be empty")
-        if schema_types is not None:
-            inputs[key] = _parse_value_for_schema_type(value, schema_types.get(key))
-        else:
-            inputs[key] = _parse_typed_value(value)
-    return inputs
+    return _parse_inputs_impl(
+        pairs, schema_types=schema_types, json_loader=parse_ps51_json
+    )
 
 
 def _strip_leading_dashdash(argv: Sequence[str] | None) -> list[str]:
-    items = list(argv or [])
-    if items and items[0] == "--":
-        items = items[1:]
-    return items
+    return _strip_leading_dashdash_impl(argv)
 
 
 def _emit_output(
@@ -212,88 +125,12 @@ def _emit_error(
 
 def _split_cmd_string_windows(cmd_opt: str) -> list[str]:
     """Pure-Python Windows CommandLineToArgvW splitter preserving backslashes."""
-    args: list[str] = []
-    i = 0
-    n = len(cmd_opt)
-    while i < n:
-        while i < n and cmd_opt[i] in (" ", "\t"):
-            i += 1
-        if i >= n:
-            break
-        buf: list[str] = []
-        in_quotes = False
-        while i < n:
-            ch = cmd_opt[i]
-            if ch == "\\":
-                num_bs = 0
-                while i < n and cmd_opt[i] == "\\":
-                    num_bs += 1
-                    i += 1
-                if i < n and cmd_opt[i] == '"':
-                    buf.append("\\" * (num_bs // 2))
-                    if num_bs % 2 == 1:
-                        buf.append('"')
-                        i += 1
-                    else:
-                        if in_quotes and i + 1 < n and cmd_opt[i + 1] == '"':
-                            buf.append('"')
-                            i += 2
-                        else:
-                            in_quotes = not in_quotes
-                            i += 1
-                else:
-                    buf.append("\\" * num_bs)
-            elif ch == '"':
-                if in_quotes and i + 1 < n and cmd_opt[i + 1] == '"':
-                    buf.append('"')
-                    i += 2
-                else:
-                    in_quotes = not in_quotes
-                    i += 1
-            elif ch in (" ", "\t") and not in_quotes:
-                break
-            else:
-                buf.append(ch)
-                i += 1
-        args.append("".join(buf))
-    return args
+    return _split_cmd_string_windows_impl(cmd_opt)
 
 
 def _split_cmd_string(cmd_opt: str, *, is_windows: bool | None = None) -> list[str]:
     """Split a command string into argv using platform-appropriate rules."""
-    if not cmd_opt or not cmd_opt.strip():
-        return []
-    use_windows = (sys.platform == "win32") if is_windows is None else bool(is_windows)
-    if use_windows:
-        if sys.platform == "win32":
-            try:
-                import ctypes
-                from ctypes import wintypes
-
-                shell32 = ctypes.windll.shell32
-                kernel32 = ctypes.windll.kernel32
-                shell32.CommandLineToArgvW.argtypes = [
-                    wintypes.LPCWSTR,
-                    ctypes.POINTER(ctypes.c_int),
-                ]
-                shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
-                kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
-                kernel32.LocalFree.restype = wintypes.HLOCAL
-
-                argc = ctypes.c_int(0)
-                argv_ptr = shell32.CommandLineToArgvW(cmd_opt, ctypes.byref(argc))
-                if argv_ptr:
-                    try:
-                        return [argv_ptr[idx] for idx in range(argc.value)]
-                    finally:
-                        kernel32.LocalFree(argv_ptr)
-            except (OSError, AttributeError, ValueError):
-                pass
-        return _split_cmd_string_windows(cmd_opt)
-    try:
-        return shlex.split(cmd_opt, posix=True)
-    except ValueError:
-        return cmd_opt.split()
+    return _split_cmd_string_impl(cmd_opt, is_windows=is_windows)
 
 
 def _resolve_record_cmd(args: argparse.Namespace) -> list[str]:
@@ -824,64 +661,11 @@ def _cmd_retire(args: argparse.Namespace) -> int:
 
 
 def _extract_input_schema_summary(manifest: Any) -> list[dict[str, Any]]:
-    schema_items: list[dict[str, Any]] = []
-    for spec in getattr(manifest, "input_schema", None) or ():
-        if isinstance(spec, Mapping):
-            name = str(spec.get("name", ""))
-            param_type = str(spec.get("param_type", spec.get("type", "any")))
-            required = bool(spec.get("required", False))
-            default = spec.get("default")
-            description = str(spec.get("description", ""))
-        else:
-            name = str(getattr(spec, "name", ""))
-            param_type = str(getattr(spec, "param_type", "any"))
-            required = bool(getattr(spec, "required", False))
-            default = getattr(spec, "default", None)
-            description = str(getattr(spec, "description", ""))
-        entry: dict[str, Any] = {
-            "name": name,
-            "param_type": param_type,
-            "required": required,
-            "default": default,
-        }
-        if description:
-            entry["description"] = description
-        schema_items.append(entry)
-    return schema_items
+    return _extract_input_schema_summary_impl(manifest)
 
 
 def _compute_gear_breakdown(manifest: Any) -> dict[str, int]:
-    counts = {"S0": 0, "S1": 0, "S2": 0}
-    s1_markers = ("jev", "triage", "classify", "classifier", "browser", "vision", "ocr", "http", "api", "probe")
-    s2_markers = ("llm", "agent", "model", "prompt", "reason", "synthesize", "system2", "heal")
-    for step in getattr(manifest, "steps", None) or ():
-        if isinstance(step, Mapping):
-            raw_gear = step.get("gear") or step.get("tier")
-            step_kind = str(step.get("step_kind", "")).strip().lower()
-            modality = str(step.get("modality", "")).strip().lower()
-        else:
-            raw_gear = getattr(step, "gear", None) or getattr(step, "tier", None)
-            step_kind = str(getattr(step, "step_kind", "")).strip().lower()
-            modality = str(getattr(step, "modality", "")).strip().lower()
-        if raw_gear is not None:
-            g = str(raw_gear).strip().upper()
-            if g in ("S0", "0"):
-                counts["S0"] += 1
-                continue
-            if g in ("S1", "1"):
-                counts["S1"] += 1
-                continue
-            if g in ("S2", "2"):
-                counts["S2"] += 1
-                continue
-        combined = f"{step_kind} {modality}"
-        if any(m in combined for m in s2_markers):
-            counts["S2"] += 1
-        elif any(m in combined for m in s1_markers):
-            counts["S1"] += 1
-        else:
-            counts["S0"] += 1
-    return counts
+    return _compute_gear_breakdown_impl(manifest)
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:

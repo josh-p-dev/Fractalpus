@@ -226,3 +226,30 @@ class TestExecReceiptGuard:
         parsed = json.loads(receipt_file.read_text(encoding="utf-8").splitlines()[0])
         assert parsed["ok"] is False
         assert parsed["stderr_tail"].endswith("FINAL_ERROR_MARKER")
+
+    def test_smartscripts_entrypoint_reexports_and_enforces_guard(
+        self, tmp_path: Path
+    ) -> None:
+        from fractalpus import smartscripts
+
+        receipt_file = tmp_path / "entrypoint_receipts.jsonl"
+        assert smartscripts.validate_skill_id("merge-closeout") == "merge-closeout"
+        with pytest.raises(ValueError, match="skill_id"):
+            smartscripts.write_exec_receipt(receipt_file, skill_id="unknown", ok=True)
+        assert not receipt_file.exists()
+
+        rec = smartscripts.write_exec_receipt(
+            receipt_file,
+            skill_id="merge-closeout",
+            ok=False,
+            tokens_saved_est=120,
+            stderr="E" * (smartscripts.DEFAULT_STDERR_TAIL_CHARS + 50) + "END",
+        )
+        assert rec["schema_version"] == "exec_receipt.v2"
+        assert rec["tokens_saved_est"] == 120
+        assert len(rec["stderr_tail"]) == smartscripts.DEFAULT_STDERR_TAIL_CHARS
+        assert rec["stderr_tail"].endswith("END")
+        persisted = json.loads(receipt_file.read_text(encoding="utf-8").splitlines()[0])
+        assert persisted["skill_id"] == "merge-closeout"
+        assert persisted["ok"] is False
+        assert persisted["stderr_tail"].endswith("END")

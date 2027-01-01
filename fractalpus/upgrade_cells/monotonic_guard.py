@@ -24,7 +24,77 @@ from fractalpus.upgrade_cells.activation_receipt import read_activation_receipt
 
 _NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 _HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)(?:\.(\d+))?")
 _INSTALL_MARKER_FILE = ".fractalpus-managed"
+
+
+def parse_semver_tuple(version: str) -> tuple[int, int, int] | None:
+    """Parse a semantic version string (e.g. ``v1.2.3`` or ``1.2.3-rc1``) into ``(major, minor, patch)``."""
+    raw = str(version or "").strip()
+    if not raw:
+        return None
+    match = _SEMVER_RE.match(raw)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+
+
+def evaluate_version_progression(
+    current_version: str,
+    target_version: str,
+    *,
+    exact_tag: bool = False,
+) -> dict[str, Any]:
+    """Enforce monotonic version progression and reject silent downgrades."""
+    cur_tuple = parse_semver_tuple(current_version)
+    tgt_tuple = parse_semver_tuple(target_version)
+
+    if cur_tuple is None or tgt_tuple is None:
+        return {
+            "allow": bool(exact_tag),
+            "decision": "exact_tag_override" if exact_tag else "block_unparseable_version",
+            "is_downgrade": False,
+            "current_version": str(current_version or "").strip(),
+            "target_version": str(target_version or "").strip(),
+            "reason": (
+                "Unparseable semantic version; allowed via --exact-tag override."
+                if exact_tag
+                else "Unparseable semantic version; refusing unverified progression."
+            ),
+        }
+
+    if tgt_tuple < cur_tuple:
+        return {
+            "allow": bool(exact_tag),
+            "decision": "exact_tag_override" if exact_tag else "reject_downgrade",
+            "is_downgrade": True,
+            "current_version": str(current_version).strip(),
+            "target_version": str(target_version).strip(),
+            "reason": (
+                f"Downgrade {current_version} -> {target_version} allowed via --exact-tag override."
+                if exact_tag
+                else f"Silent downgrade rejected: target {target_version} < current {current_version}."
+            ),
+        }
+
+    if tgt_tuple == cur_tuple:
+        return {
+            "allow": True,
+            "decision": "no_op_same_version",
+            "is_downgrade": False,
+            "current_version": str(current_version).strip(),
+            "target_version": str(target_version).strip(),
+            "reason": f"Target version {target_version} matches current version {current_version}.",
+        }
+
+    return {
+        "allow": True,
+        "decision": "allow_upgrade",
+        "is_downgrade": False,
+        "current_version": str(current_version).strip(),
+        "target_version": str(target_version).strip(),
+        "reason": f"Monotonic upgrade allowed: {current_version} -> {target_version}.",
+    }
 
 
 def _is_valid_commit_sha(value: str) -> bool:

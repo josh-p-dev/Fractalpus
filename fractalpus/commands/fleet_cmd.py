@@ -256,6 +256,10 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         return 0 if result["ok"] else 1
 
     if action == "organs":
+        from fractalpus.commands.fleet_pack_heal_cmd import (
+            DEPOT_CI_FAILURE_TRIAGE_URI,
+            DEPOT_HYGIENE_SCRUBBER_URI,
+        )
         from fractalpus.federation.bridge import list_imported_smartscripts
         from fractalpus.federation.compounding_crucible import run_compounding_crucible
         from fractalpus.federation.consent import check_repo_consent
@@ -268,6 +272,10 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             "federation_consent": check_repo_consent.__name__,
             "fleet_cross_project_handoff": TaskHandoffEnvelope.__name__,
             "fleet_self_healer": classify_ci_failure.__name__,
+            "depot_hooks": [
+                DEPOT_HYGIENE_SCRUBBER_URI,
+                DEPOT_CI_FAILURE_TRIAGE_URI,
+            ],
         })
         return 0
 

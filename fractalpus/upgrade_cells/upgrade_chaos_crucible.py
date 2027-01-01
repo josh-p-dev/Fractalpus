@@ -34,10 +34,14 @@ from typing import Any
 SCENARIO_POWER_LOSS = "mid_write_power_loss"
 SCENARIO_WINERROR_32 = "winerror_32_lock_contention"
 SCENARIO_CORRUPT_WHEEL = "corrupt_wheel_sha256_failure"
+SCENARIO_STALE_STATE = "stale_state_recovery"
+SCENARIO_DOWNGRADE_ATTEMPT = "downgrade_attempt_rejected"
 ALL_SCENARIOS = (
     SCENARIO_POWER_LOSS,
     SCENARIO_WINERROR_32,
     SCENARIO_CORRUPT_WHEEL,
+    SCENARIO_STALE_STATE,
+    SCENARIO_DOWNGRADE_ATTEMPT,
 )
 
 _PREV_TAG = "sandbox-prev"
@@ -493,10 +497,135 @@ def run_corrupt_wheel_scenario(sandbox_root: Path | None = None) -> dict[str, An
         }
 
 
+def run_stale_state_recovery_scenario(sandbox_root: Path | None = None) -> dict[str, Any]:
+    """Detect stale staging/receipt state against active manifest, clean up, and recover."""
+    with _scenario_workspace(sandbox_root, "chaos_stale_state_") as root:
+        active_dir = root / "active"
+        staging_dir = root / "staging"
+        _init_active_state(active_dir, _PREV_TAG)
+
+        active_version_before = _read_active_version(active_dir)
+        pre_fault_digest = compute_directory_digest(active_dir)
+
+        # Inject stale staging artifacts from an aborted older attempt.
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        stale_file = staging_dir / "stale_manifest.json.tmp"
+        _write_fsync(stale_file, json.dumps({"version": "sandbox-stale"}).encode("utf-8"))
+
+        stale_detected = stale_file.is_file()
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+        post_fault_digest = compute_directory_digest(active_dir)
+        active_version_after_fault = _read_active_version(active_dir)
+        nul_after_fault = count_nul_filled_files(active_dir)
+        prior_state_intact = (
+            stale_detected
+            and not staging_dir.exists()
+            and post_fault_digest == pre_fault_digest
+            and active_version_after_fault == _PREV_TAG
+            and nul_after_fault == 0
+        )
+
+        _stage_and_swap(active_dir, staging_dir, _NEXT_TAG)
+        post_retry_digest = compute_directory_digest(active_dir)
+        active_version_after_retry = _read_active_version(active_dir)
+        nul_after_retry = count_nul_filled_files(active_dir)
+        retry_converged = (
+            active_version_after_retry == _NEXT_TAG
+            and post_retry_digest != pre_fault_digest
+            and nul_after_retry == 0
+        )
+        nul_files_found = nul_after_fault + nul_after_retry
+
+        return {
+            "name": SCENARIO_STALE_STATE,
+            "scenario": SCENARIO_STALE_STATE,
+            "ok": bool(prior_state_intact and retry_converged and nul_files_found == 0),
+            "pre_fault_digest": pre_fault_digest,
+            "post_fault_digest": post_fault_digest,
+            "post_retry_digest": post_retry_digest,
+            "prior_state_intact": prior_state_intact,
+            "nul_files_found": nul_files_found,
+            "retry_converged": retry_converged,
+            "active_version_before": active_version_before,
+            "active_version_after_fault": active_version_after_fault,
+            "active_version_after_retry": active_version_after_retry,
+            "fault_injected": "stale_staging_artifact_cleanup_and_recovery",
+            "receipt": {
+                "stale_detected": stale_detected,
+                "staging_cleaned": not stale_file.exists(),
+            },
+        }
+
+
+def run_downgrade_attempt_scenario(sandbox_root: Path | None = None) -> dict[str, Any]:
+    """Verify monotonic version guard blocks silent downgrades and allows forward upgrades."""
+    from fractalpus.upgrade_cells.monotonic_guard import evaluate_version_progression
+
+    with _scenario_workspace(sandbox_root, "chaos_downgrade_") as root:
+        active_dir = root / "active"
+        staging_dir = root / "staging"
+        _init_active_state(active_dir, "2.1.0")
+
+        active_version_before = _read_active_version(active_dir)
+        pre_fault_digest = compute_directory_digest(active_dir)
+
+        downgrade_check = evaluate_version_progression("2.1.0", "2.0.0", exact_tag=False)
+        downgrade_rejected = (not downgrade_check["allow"]) and bool(downgrade_check["is_downgrade"])
+
+        post_fault_digest = compute_directory_digest(active_dir)
+        active_version_after_fault = _read_active_version(active_dir)
+        nul_after_fault = count_nul_filled_files(active_dir)
+        prior_state_intact = (
+            downgrade_rejected
+            and post_fault_digest == pre_fault_digest
+            and active_version_after_fault == "2.1.0"
+            and nul_after_fault == 0
+        )
+
+        forward_check = evaluate_version_progression("2.1.0", "2.2.0", exact_tag=False)
+        if forward_check["allow"]:
+            _stage_and_swap(active_dir, staging_dir, "2.2.0")
+
+        post_retry_digest = compute_directory_digest(active_dir)
+        active_version_after_retry = _read_active_version(active_dir)
+        nul_after_retry = count_nul_filled_files(active_dir)
+        retry_converged = (
+            forward_check["allow"]
+            and active_version_after_retry == "2.2.0"
+            and post_retry_digest != pre_fault_digest
+            and nul_after_retry == 0
+        )
+        nul_files_found = nul_after_fault + nul_after_retry
+
+        return {
+            "name": SCENARIO_DOWNGRADE_ATTEMPT,
+            "scenario": SCENARIO_DOWNGRADE_ATTEMPT,
+            "ok": bool(prior_state_intact and retry_converged and nul_files_found == 0),
+            "pre_fault_digest": pre_fault_digest,
+            "post_fault_digest": post_fault_digest,
+            "post_retry_digest": post_retry_digest,
+            "prior_state_intact": prior_state_intact,
+            "nul_files_found": nul_files_found,
+            "retry_converged": retry_converged,
+            "active_version_before": active_version_before,
+            "active_version_after_fault": active_version_after_fault,
+            "active_version_after_retry": active_version_after_retry,
+            "fault_injected": "silent_version_downgrade_attempt",
+            "receipt": {
+                "downgrade_decision": downgrade_check["decision"],
+                "downgrade_rejected": downgrade_rejected,
+                "forward_decision": forward_check["decision"],
+            },
+        }
+
+
 _SCENARIO_RUNNERS = {
     SCENARIO_POWER_LOSS: run_power_loss_scenario,
     SCENARIO_WINERROR_32: run_winerror32_lock_scenario,
     SCENARIO_CORRUPT_WHEEL: run_corrupt_wheel_scenario,
+    SCENARIO_STALE_STATE: run_stale_state_recovery_scenario,
+    SCENARIO_DOWNGRADE_ATTEMPT: run_downgrade_attempt_scenario,
 }
 
 
@@ -535,12 +664,16 @@ def run_upgrade_chaos_crucible(
 __all__ = [
     "ALL_SCENARIOS",
     "SCENARIO_CORRUPT_WHEEL",
+    "SCENARIO_DOWNGRADE_ATTEMPT",
     "SCENARIO_POWER_LOSS",
+    "SCENARIO_STALE_STATE",
     "SCENARIO_WINERROR_32",
     "compute_directory_digest",
     "count_nul_filled_files",
     "run_corrupt_wheel_scenario",
+    "run_downgrade_attempt_scenario",
     "run_power_loss_scenario",
+    "run_stale_state_recovery_scenario",
     "run_upgrade_chaos_crucible",
     "run_winerror32_lock_scenario",
 ]

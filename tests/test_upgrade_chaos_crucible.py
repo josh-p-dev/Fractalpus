@@ -81,26 +81,23 @@ def test_corrupt_wheel_sha256_failure_rejects_before_activation_and_recovers(
 
 
 def test_run_upgrade_chaos_crucible_executes_all_three_scenarios() -> None:
-    assert tuple(ALL_SCENARIOS) == (
-        SCENARIO_POWER_LOSS,
-        SCENARIO_WINERROR_32,
-        SCENARIO_CORRUPT_WHEEL,
-    )
-
-    report = run_upgrade_chaos_crucible()
-    assert report["ok"] is True
-    assert report["scenarios_passed"] == 3
-    assert report["scenarios_failed"] == 0
-    assert report["total_nul_files"] == 0
-
-    results = report.get("results") or report.get("scenarios")
-    assert isinstance(results, list) and len(results) == 3
-    seen = {entry["scenario"] for entry in results}
-    assert seen == {
+    expected_core = {
         SCENARIO_POWER_LOSS,
         SCENARIO_WINERROR_32,
         SCENARIO_CORRUPT_WHEEL,
     }
+    assert expected_core.issubset(set(ALL_SCENARIOS))
+
+    report = run_upgrade_chaos_crucible()
+    assert report["ok"] is True
+    assert report["scenarios_passed"] == len(ALL_SCENARIOS)
+    assert report["scenarios_failed"] == 0
+    assert report["total_nul_files"] == 0
+
+    results = report.get("results") or report.get("scenarios")
+    assert isinstance(results, list) and len(results) == len(ALL_SCENARIOS)
+    seen = {entry["scenario"] for entry in results}
+    assert seen == set(ALL_SCENARIOS)
 
 
 def test_upgrade_chaos_cli_entrypoint_writes_valid_json_report(tmp_path: Path) -> None:
@@ -124,6 +121,6 @@ def test_upgrade_chaos_cli_entrypoint_writes_valid_json_report(tmp_path: Path) -
     assert report_path.is_file()
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     assert payload["ok"] is True
-    assert payload["scenarios_passed"] == 3
+    assert payload["scenarios_passed"] == len(ALL_SCENARIOS)
     assert payload["scenarios_failed"] == 0
     assert payload["total_nul_files"] == 0

@@ -175,14 +175,14 @@ jobs:
           T_WS_TEST=$(( $(date +%s) - T1 ))
 
           T2="$(date +%s)"
-          echo "=== Explicit crate blood check + blood test ==="
+          echo "=== Explicit crate blood check (tests covered by workspace run above) ==="
           for crate in "${CRATES[@]}"; do
             if [ -d "fractalpus-native/${crate}" ]; then
-              echo "--- Checking & testing fractalpus-native/${crate} ---"
-              (cd "fractalpus-native/${crate}" && "${BLOOD_EXE}" check --db "${SHARED_DB}" && "${BLOOD_EXE}" test --db "${SHARED_DB}")
+              echo "--- Checking fractalpus-native/${crate} ---"
+              (cd "fractalpus-native/${crate}" && "${BLOOD_EXE}" check --db "${SHARED_DB}")
             fi
           done
-          T_CRATE_TEST=$(( $(date +%s) - T2 ))
+          T_CRATE_CHECK=$(( $(date +%s) - T2 ))
           T_TOTAL=$(( $(date +%s) - FP_JOB_START_EPOCH ))
 
           {
@@ -194,7 +194,7 @@ jobs:
             echo "| Toolchain | Blood v${FP_BLOOD_VERSION} |"
             echo "| Workspace \`blood check\` | ${T_CHECK}s |"
             echo "| Workspace \`blood test\` | ${T_WS_TEST}s |"
-            echo "| Explicit 5-Crate Verification | ${T_CRATE_TEST}s |"
+            echo "| Explicit 5-Crate \`blood check\` | ${T_CRATE_CHECK}s |"
             echo "| Total Elapsed | ${T_TOTAL}s |"
           } >> "${GITHUB_STEP_SUMMARY}"
 

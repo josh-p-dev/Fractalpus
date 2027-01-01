@@ -120,7 +120,7 @@ def test_canon_law_rejects_cli_style_bypass_strings_and_metadata():
     guard = DesktopSeatGuard("seat-cli", desktop_index=2, clock=_fake_clock())
     guard.transition(SEAT_STATE_ACTIVE)
 
-    for bad in ("blender --background", "reaper -renderproject", "curl https://example.com"):
+    for bad in ("app --headless_background", "daw --headless_renderproject", "curl https://example.com"):
         dec = guard.check_hardware_action(bad)
         assert not dec.allowed
         assert dec.reason_code == "FORBIDDEN_BYPASS_ACTION"
@@ -163,7 +163,7 @@ def test_seat_runtime_integration_wires_guard():
         seat.send_hardware_input({"kind": "bpy"})
 
     with pytest.raises(CanonLawViolationError):
-        seat.send_hardware_input({"kind": "blender --background"})
+        seat.send_hardware_input({"kind": "app --headless_background"})
 
     seat.close()
     assert seat.guard.state == SEAT_STATE_RELEASED

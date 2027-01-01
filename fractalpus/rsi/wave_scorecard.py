@@ -221,7 +221,7 @@ def _observed_savings(row: Mapping[str, Any]) -> dict[str, float]:
 
 
 def _as_int(value: Any, default: int | None = None) -> int | None:
-    if isinstance(value, bool) or value is None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
     if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
         return default
@@ -232,13 +232,19 @@ def _as_int(value: Any, default: int | None = None) -> int | None:
 
 
 def _as_float(value: Any, default: float | None = None) -> float | None:
-    if isinstance(value, bool) or value is None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
     try:
         num = float(value)
     except (TypeError, ValueError, OverflowError):
         return default
     return num if math.isfinite(num) else default
+
+
+def _safe_records(seq: Any) -> list[Mapping[str, Any]]:
+    if not isinstance(seq, Sequence) or isinstance(seq, (str, bytes, Mapping)):
+        return []
+    return [item for item in seq if isinstance(item, Mapping)]
 
 
 def _load_astra_receipts(ops_dir: Path) -> list[dict[str, Any]]:
@@ -296,9 +302,7 @@ def _compute_pass1_astra_kpi(
     # Group by PR identity so Pass-2+ retries can NEVER overwrite a Pass-1 FAIL.
     pr_pass1_verdicts: dict[str, bool] = {}
 
-    for idx, rec in enumerate(receipts):
-        if not isinstance(rec, Mapping):
-            continue
+    for idx, rec in enumerate(_safe_records(receipts)):
         if not _is_non_synthetic_record(rec, wave_id=wave_id):
             continue
         if rec.get("skipped") is True:
@@ -471,9 +475,7 @@ def _compute_pr_merge_kpi(
     commit_to_merge: list[float] = []
     counted = 0
 
-    for pr in merged_prs:
-        if not isinstance(pr, Mapping):
-            continue
+    for pr in _safe_records(merged_prs):
         if not _is_non_synthetic_record(pr, wave_id=wave_id):
             continue
         if pr.get("isDraft") is True or pr.get("is_draft") is True or pr.get("draft") is True:
@@ -522,9 +524,7 @@ def _compute_organ_effectiveness_kpi(
     known_organs: set[str] = set()
     eligible_rows: list[Mapping[str, Any]] = []
 
-    for row in ledger_events:
-        if not isinstance(row, Mapping):
-            continue
+    for row in _safe_records(ledger_events):
         if wave_id:
             row_wave = _row_wave_id(row)
             if not row_wave or row_wave != wave_id:
@@ -654,9 +654,7 @@ def _compute_host_upgrade_lag_kpi(
     """Compute median host self-upgrade lag (minutes), strictly requiring live canary_5of5_ok=True."""
     lags: list[float] = []
     commit_dt_cache: dict[str, datetime | None] = {}
-    for rec in receipts:
-        if not isinstance(rec, Mapping):
-            continue
+    for rec in _safe_records(receipts):
         if not _is_non_synthetic_record(rec, wave_id=wave_id):
             continue
         if rec.get("canary_5of5_ok") is not True:
@@ -694,9 +692,7 @@ def _compute_reap_false_positive_kpi(
     """Count autonomous reap false positives from live reap_audit.jsonl."""
     total = 0
     false_positives = 0
-    for rec in reap_events:
-        if not isinstance(rec, Mapping):
-            continue
+    for rec in _safe_records(reap_events):
         if not _is_non_synthetic_record(rec, wave_id=wave_id):
             continue
         total += 1
@@ -733,9 +729,7 @@ def _compute_zero_dollar_smartscript_kpi(
     zero_dollar_ops = 0
     total_mechanical_ops = 0
 
-    for rec in smartscript_receipts:
-        if not isinstance(rec, Mapping):
-            continue
+    for rec in _safe_records(smartscript_receipts):
         if not _is_non_synthetic_record(rec, wave_id=wave_id):
             continue
         total_mechanical_ops += 1
@@ -745,9 +739,7 @@ def _compute_zero_dollar_smartscript_kpi(
         if mode in _ZERO_DOLLAR_MODES and success and non_noop:
             zero_dollar_ops += 1
 
-    for rec in mechanical_ops_receipts:
-        if not isinstance(rec, Mapping):
-            continue
+    for rec in _safe_records(mechanical_ops_receipts):
         if not _is_non_synthetic_record(rec, wave_id=wave_id):
             continue
         total_mechanical_ops += 1
@@ -933,7 +925,8 @@ def _compute_foom_dimensions(
     ]
     if eval_rows:
         for r in reversed(eval_rows):
-            ev = _as_float(r.get("e_value") or r.get("generational_e_value"), default=None)
+            raw_ev = r.get("e_value") if "e_value" in r else r.get("generational_e_value")
+            ev = _as_float(raw_ev, default=None)
             if ev is not None and ev >= 0.0:
                 generational_e_value = round(ev, 4)
                 break
@@ -1122,7 +1115,12 @@ def format_scorecard_banner(
     max_chars: int = DEFAULT_BANNER_MAX_CHARS,
 ) -> str:
     """Format a compact single-line ``[RSI-SCORECARD ...]`` banner guaranteed <= max_chars."""
-    if not isinstance(scorecard, Mapping) or isinstance(max_chars, bool) or max_chars <= 0:
+    if (
+        not isinstance(scorecard, Mapping)
+        or isinstance(max_chars, bool)
+        or not isinstance(max_chars, int)
+        or max_chars <= 0
+    ):
         return ""
     _ = prev_scorecard
     wave_id = str(scorecard.get("wave_id") or "wave").strip() or "wave"

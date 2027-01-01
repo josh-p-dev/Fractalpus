@@ -1234,6 +1234,23 @@ def _format_activation_line(info: dict[str, Any]) -> str:
     return f"  activation: [{detail}]"
 
 
+@contextlib.contextmanager
+def _upgrade_stage_progress(stage: str, *, as_json: bool = False) -> Iterator[None]:
+    """Emit unbuffered per-stage start/done timing lines (stderr when --json is set)."""
+    stream = sys.stderr if as_json else sys.stdout
+    t0 = time.monotonic()
+    print(f"[upgrade] stage={stage} start", file=stream, flush=True)
+    try:
+        yield
+    except BaseException:
+        elapsed = time.monotonic() - t0
+        print(f"[upgrade] stage={stage} failed ({elapsed:.2f}s)", file=stream, flush=True)
+        raise
+    else:
+        elapsed = time.monotonic() - t0
+        print(f"[upgrade] stage={stage} done ({elapsed:.2f}s)", file=stream, flush=True)
+
+
 def _emit_local_main_result(
     args: argparse.Namespace,
     result: dict[str, Any],
@@ -1260,13 +1277,14 @@ def _emit_local_main_result(
         rc = 1
     if getattr(args, "verify_live_release", False) and result.get("ok"):
         dry_run = bool(getattr(args, "dry_run", False))
-        gate = _run_live_release_gate(
-            repo_root=resolved_repo,
-            plugins_dir=resolved_plugins,
-            home_dir=resolved_home,
-            auto_recycle_stale_mcp=not dry_run,
-            evict_shadows=not dry_run,
-        )
+        with _upgrade_stage_progress("live_release_gate", as_json=bool(getattr(args, "json", False))):
+            gate = _run_live_release_gate(
+                repo_root=resolved_repo,
+                plugins_dir=resolved_plugins,
+                home_dir=resolved_home,
+                auto_recycle_stale_mcp=not dry_run,
+                evict_shadows=not dry_run,
+            )
         result["live_release_gate"] = gate
         if not gate.get("ok"):
             result["ok"] = False
@@ -1284,6 +1302,7 @@ def _emit_local_main_result(
 
 
 def cmd_upgrade(args: argparse.Namespace) -> int:
+    as_json = bool(getattr(args, "json", False))
     if getattr(args, "heal", False):
         incompatible_flags = [
             flag
@@ -1312,12 +1331,13 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         resolved_home = _resolve_home_dir(args)
         dry_run = bool(getattr(args, "dry_run", False))
         try:
-            report = heal_dirty_install(
-                repo_root=resolved_repo,
-                plugins_dir=resolved_plugins,
-                home_dir=resolved_home,
-                dry_run=dry_run,
-            )
+            with _upgrade_stage_progress("heal_dirty_install", as_json=as_json):
+                report = heal_dirty_install(
+                    repo_root=resolved_repo,
+                    plugins_dir=resolved_plugins,
+                    home_dir=resolved_home,
+                    dry_run=dry_run,
+                )
         except OSError as exc:
             err_msg = f"heal_io_error:{exc}"
             report = {
@@ -1330,20 +1350,22 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             }
 
         if report.get("ok") and not dry_run and "hooks_python_stamp" not in report:
-            report["hooks_python_stamp"] = _stamp_installed_plugin_hooks_json(
-                plugins_dir=resolved_plugins,
-                repo_root=resolved_repo,
-                dry_run=False,
-            )
+            with _upgrade_stage_progress("hooks_python_stamp", as_json=as_json):
+                report["hooks_python_stamp"] = _stamp_installed_plugin_hooks_json(
+                    plugins_dir=resolved_plugins,
+                    repo_root=resolved_repo,
+                    dry_run=False,
+                )
 
         if getattr(args, "verify_live_release", False) and report.get("ok"):
-            gate = _run_live_release_gate(
-                repo_root=resolved_repo,
-                plugins_dir=resolved_plugins,
-                home_dir=resolved_home,
-                auto_recycle_stale_mcp=False,
-                evict_shadows=not dry_run,
-            )
+            with _upgrade_stage_progress("live_release_gate", as_json=as_json):
+                gate = _run_live_release_gate(
+                    repo_root=resolved_repo,
+                    plugins_dir=resolved_plugins,
+                    home_dir=resolved_home,
+                    auto_recycle_stale_mcp=False,
+                    evict_shadows=not dry_run,
+                )
             report["live_release_gate"] = gate
             if not gate.get("ok"):
                 report["ok"] = False
@@ -1428,8 +1450,8 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             # Prevent local_self_upgrade from auto-rebuilding native binaries into
             # the real user's binary dir when --home-dir overrides the sandbox.
             local_args.skip_native = True
-        if getattr(args, "json", False):
-            with contextlib.redirect_stdout(io.StringIO()):
+        if as_json:
+            with contextlib.redirect_stdout(io.StringIO()), _upgrade_stage_progress("local_main_sync", as_json=as_json):
                 result = _run_local_main_sync_upgrade(
                     local_args,
                     upgrade_runner=upgrade_cell.cmd_upgrade,
@@ -1438,13 +1460,14 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                     home_dir=resolved_home,
                 )
         else:
-            result = _run_local_main_sync_upgrade(
-                local_args,
-                upgrade_runner=upgrade_cell.cmd_upgrade,
-                repo_root=resolved_repo,
-                plugins_dir=resolved_plugins,
-                home_dir=resolved_home,
-            )
+            with _upgrade_stage_progress("local_main_sync", as_json=as_json):
+                result = _run_local_main_sync_upgrade(
+                    local_args,
+                    upgrade_runner=upgrade_cell.cmd_upgrade,
+                    repo_root=resolved_repo,
+                    plugins_dir=resolved_plugins,
+                    home_dir=resolved_home,
+                )
         t_local_total_ms = (time.perf_counter() - t_local_start) * 1000.0
         raw_timings = result.get("stage_timings") if isinstance(result.get("stage_timings"), dict) else {}
         merged_timings = dict(raw_timings)
@@ -1502,13 +1525,14 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 _fetch_latest_github_release as fetch_rel_fn,
             )
         try:
-            release = fetch_rel_fn()
+            with _upgrade_stage_progress("resolve_latest_release", as_json=as_json):
+                release = fetch_rel_fn()
             latest_tag = str(release.get("tag_name") or "").strip() if isinstance(release, dict) else ""
             if not latest_tag:
                 raise RuntimeError("GitHub latest release response missing tag_name")
         except Exception as exc:
             msg = f"failed to resolve latest release: {exc}"
-            if getattr(args, "json", False):
+            if as_json:
                 print(json.dumps({"ok": False, "error": msg}, indent=2))
             else:
                 print(f"error: {msg}", file=sys.stderr)
@@ -1547,15 +1571,17 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             except Exception:
                 pass
 
+    eff_json = bool(getattr(effective_args, "json", False))
     guard: dict[str, Any] | None = None
     if should_refresh and _should_check_monotonic_guard(effective_args, repo_dir, plugins_dir):
-        guard = _run_monotonic_guard(
-            repo_root=repo_dir,
-            plugins_dir=plugins_dir,
-            target_ref=target_ref,
-            exact_tag=bool(getattr(effective_args, "exact_tag", False)),
-            target_sha=resolved_latest_sha,
-        )
+        with _upgrade_stage_progress("monotonic_guard", as_json=eff_json):
+            guard = _run_monotonic_guard(
+                repo_root=repo_dir,
+                plugins_dir=plugins_dir,
+                target_ref=target_ref,
+                exact_tag=bool(getattr(effective_args, "exact_tag", False)),
+                target_sha=resolved_latest_sha,
+            )
         is_downgrade_blocked = False
         if not guard.get("allow_github_overwrite", True) and guard.get("recommended_action") == "chain_local_main":
             activated_sha = str(guard.get("activated_commit_sha") or "").strip()
@@ -1568,8 +1594,9 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 local_main_args.auto_upgrade = False
                 local_main_args.latest = False
                 local_main_args.check = False
-                if getattr(local_main_args, "json", False):
-                    with contextlib.redirect_stdout(io.StringIO()):
+                lm_json = bool(getattr(local_main_args, "json", False))
+                if lm_json:
+                    with contextlib.redirect_stdout(io.StringIO()), _upgrade_stage_progress("local_main_sync", as_json=lm_json):
                         result = _run_local_main_sync_upgrade(
                             local_main_args,
                             upgrade_runner=upgrade_cell.cmd_upgrade,
@@ -1578,13 +1605,14 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                             home_dir=resolved_home,
                         )
                 else:
-                    result = _run_local_main_sync_upgrade(
-                        local_main_args,
-                        upgrade_runner=upgrade_cell.cmd_upgrade,
-                        repo_root=repo_dir,
-                        plugins_dir=plugins_dir,
-                        home_dir=resolved_home,
-                    )
+                    with _upgrade_stage_progress("local_main_sync", as_json=lm_json):
+                        result = _run_local_main_sync_upgrade(
+                            local_main_args,
+                            upgrade_runner=upgrade_cell.cmd_upgrade,
+                            repo_root=repo_dir,
+                            plugins_dir=plugins_dir,
+                            home_dir=resolved_home,
+                        )
                 return _emit_local_main_result(
                     local_main_args,
                     result,
@@ -1620,13 +1648,14 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             }
             rc = 0
             if should_verify_gate:
-                gate = _run_live_release_gate(
-                    repo_root=repo_dir,
-                    plugins_dir=plugins_dir,
-                    home_dir=resolved_home,
-                    auto_recycle_stale_mcp=not dry_run,
-                    evict_shadows=not dry_run,
-                )
+                with _upgrade_stage_progress("live_release_gate", as_json=eff_json):
+                    gate = _run_live_release_gate(
+                        repo_root=repo_dir,
+                        plugins_dir=plugins_dir,
+                        home_dir=resolved_home,
+                        auto_recycle_stale_mcp=not dry_run,
+                        evict_shadows=not dry_run,
+                    )
                 sync_result["live_release_gate"] = gate
                 if not gate.get("ok"):
                     sync_result["ok"] = False
@@ -1657,12 +1686,12 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                 print(f"error: monotonic_guard [{action}] {reason}", file=sys.stderr)
             return 1
 
-    if getattr(effective_args, "json", False):
+    if eff_json:
         from fractalpus.upgrade_cells.activation_receipt import normalize_stage_timings
 
         buf = io.StringIO()
         t_wheel_start = time.perf_counter()
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(buf), _upgrade_stage_progress("cli_upgrade", as_json=eff_json):
             if should_refresh:
                 with _legacy_installer_eviction_context(plugins_dir):
                     rc = int(cli.cmd_upgrade(effective_args))
@@ -1678,35 +1707,39 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         except (ValueError, json.JSONDecodeError):
             sys.stdout.write(raw_out)
             if should_verify_gate:
-                gate = _run_live_release_gate(
-                    repo_root=repo_dir,
-                    plugins_dir=plugins_dir,
-                    home_dir=resolved_home,
-                    auto_recycle_stale_mcp=not dry_run,
-                    evict_shadows=not dry_run,
-                )
+                with _upgrade_stage_progress("live_release_gate", as_json=eff_json):
+                    gate = _run_live_release_gate(
+                        repo_root=repo_dir,
+                        plugins_dir=plugins_dir,
+                        home_dir=resolved_home,
+                        auto_recycle_stale_mcp=not dry_run,
+                        evict_shadows=not dry_run,
+                    )
                 if not gate.get("ok"):
                     return 1
             return rc
         if not isinstance(payload, dict):
             sys.stdout.write(raw_out)
             if should_verify_gate:
-                gate = _run_live_release_gate(
-                    repo_root=repo_dir,
-                    plugins_dir=plugins_dir,
-                    home_dir=resolved_home,
-                    auto_recycle_stale_mcp=not dry_run,
-                    evict_shadows=not dry_run,
-                )
+                with _upgrade_stage_progress("live_release_gate", as_json=eff_json):
+                    gate = _run_live_release_gate(
+                        repo_root=repo_dir,
+                        plugins_dir=plugins_dir,
+                        home_dir=resolved_home,
+                        auto_recycle_stale_mcp=not dry_run,
+                        evict_shadows=not dry_run,
+                    )
                 if not gate.get("ok"):
                     return 1
             return rc
         if should_refresh:
             payload["no_deps_fast_path"] = no_deps_fast_path
             t_sync_start = time.perf_counter()
-            gh_info = _refresh_gh_binaries(args=effective_args, payload=payload, cli=cli)
+            with _upgrade_stage_progress("gh_binaries_refresh", as_json=eff_json):
+                gh_info = _refresh_gh_binaries(args=effective_args, payload=payload, cli=cli)
             payload.update(gh_info)
-            native_info = _refresh_native_blood_binaries(args=effective_args, payload=payload, cli=cli)
+            with _upgrade_stage_progress("native_binaries_refresh", as_json=eff_json):
+                native_info = _refresh_native_blood_binaries(args=effective_args, payload=payload, cli=cli)
             payload.update(native_info)
             should_finalize_activation = (
                 bool(getattr(effective_args, "plugins_dir", None))
@@ -1717,20 +1750,21 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             if should_finalize_activation:
                 t_finalize_start = time.perf_counter()
                 resolved_remote_sha = str(resolved_latest_sha or "").strip()
-                activation_info = _finalize_github_activation(
-                    repo_root=repo_dir,
-                    plugins_dir=plugins_dir,
-                    home_dir=resolved_home,
-                    target_ref=target_ref,
-                    payload=payload,
-                    cli=cli,
-                    resolved_remote_sha=resolved_remote_sha,
-                    native_info=native_info,
-                    stage_timings={
-                        **stage_timings_raw,
-                        "total_ms": (time.perf_counter() - t_upgrade_start) * 1000.0,
-                    },
-                )
+                with _upgrade_stage_progress("finalize_activation", as_json=eff_json):
+                    activation_info = _finalize_github_activation(
+                        repo_root=repo_dir,
+                        plugins_dir=plugins_dir,
+                        home_dir=resolved_home,
+                        target_ref=target_ref,
+                        payload=payload,
+                        cli=cli,
+                        resolved_remote_sha=resolved_remote_sha,
+                        native_info=native_info,
+                        stage_timings={
+                            **stage_timings_raw,
+                            "total_ms": (time.perf_counter() - t_upgrade_start) * 1000.0,
+                        },
+                    )
                 stage_timings_raw["plugin_sync_ms"] += (time.perf_counter() - t_finalize_start) * 1000.0
                 for key, value in activation_info.items():
                     if key not in payload:
@@ -1740,16 +1774,18 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
                     payload["shadow_eviction_failed"] = True
                     rc = 1
         if should_awaken:
-            payload["day0_awakening"] = _run_day0_awakening(args=effective_args, payload=payload)
+            with _upgrade_stage_progress("day0_awakening", as_json=eff_json):
+                payload["day0_awakening"] = _run_day0_awakening(args=effective_args, payload=payload)
         if should_verify_gate:
             t_canary_start = time.perf_counter()
-            gate = _run_live_release_gate(
-                repo_root=repo_dir,
-                plugins_dir=plugins_dir,
-                home_dir=resolved_home,
-                auto_recycle_stale_mcp=not dry_run,
-                evict_shadows=not dry_run,
-            )
+            with _upgrade_stage_progress("live_release_gate", as_json=eff_json):
+                gate = _run_live_release_gate(
+                    repo_root=repo_dir,
+                    plugins_dir=plugins_dir,
+                    home_dir=resolved_home,
+                    auto_recycle_stale_mcp=not dry_run,
+                    evict_shadows=not dry_run,
+                )
             stage_timings_raw["canary_ms"] += (time.perf_counter() - t_canary_start) * 1000.0
             payload["live_release_gate"] = gate
             if not gate.get("ok"):
@@ -1763,16 +1799,19 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
         return rc
 
-    if should_refresh:
-        with _legacy_installer_eviction_context(plugins_dir):
+    with _upgrade_stage_progress("cli_upgrade", as_json=eff_json):
+        if should_refresh:
+            with _legacy_installer_eviction_context(plugins_dir):
+                rc = int(cli.cmd_upgrade(effective_args))
+        else:
             rc = int(cli.cmd_upgrade(effective_args))
-    else:
-        rc = int(cli.cmd_upgrade(effective_args))
     if rc == 0:
         if should_refresh:
-            gh_info = _refresh_gh_binaries(args=effective_args, payload=None, cli=cli)
+            with _upgrade_stage_progress("gh_binaries_refresh", as_json=eff_json):
+                gh_info = _refresh_gh_binaries(args=effective_args, payload=None, cli=cli)
             print(_format_gh_refresh_line(gh_info))
-            native_info = _refresh_native_blood_binaries(args=effective_args, payload=None, cli=cli)
+            with _upgrade_stage_progress("native_binaries_refresh", as_json=eff_json):
+                native_info = _refresh_native_blood_binaries(args=effective_args, payload=None, cli=cli)
             print(_format_native_refresh_line(native_info))
             should_finalize_activation = (
                 bool(getattr(effective_args, "plugins_dir", None))
@@ -1781,31 +1820,34 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             )
             if should_finalize_activation:
                 resolved_remote_sha = str(resolved_latest_sha or "").strip()
-                activation_info = _finalize_github_activation(
-                    repo_root=repo_dir,
-                    plugins_dir=plugins_dir,
-                    home_dir=resolved_home,
-                    target_ref=target_ref,
-                    payload=None,
-                    cli=cli,
-                    resolved_remote_sha=resolved_remote_sha,
-                    native_info=native_info,
-                )
+                with _upgrade_stage_progress("finalize_activation", as_json=eff_json):
+                    activation_info = _finalize_github_activation(
+                        repo_root=repo_dir,
+                        plugins_dir=plugins_dir,
+                        home_dir=resolved_home,
+                        target_ref=target_ref,
+                        payload=None,
+                        cli=cli,
+                        resolved_remote_sha=resolved_remote_sha,
+                        native_info=native_info,
+                    )
                 if activation_info:
                     print(_format_activation_line(activation_info))
                     if activation_info.get("shadow_eviction_failed") or activation_info.get("ok") is False:
                         rc = 1
         if should_awaken:
-            day0_info = _run_day0_awakening(args=effective_args, payload=None)
+            with _upgrade_stage_progress("day0_awakening", as_json=eff_json):
+                day0_info = _run_day0_awakening(args=effective_args, payload=None)
             print(_format_day0_line(day0_info))
         if should_verify_gate:
-            gate = _run_live_release_gate(
-                repo_root=repo_dir,
-                plugins_dir=plugins_dir,
-                home_dir=resolved_home,
-                auto_recycle_stale_mcp=not dry_run,
-                evict_shadows=not dry_run,
-            )
+            with _upgrade_stage_progress("live_release_gate", as_json=eff_json):
+                gate = _run_live_release_gate(
+                    repo_root=repo_dir,
+                    plugins_dir=plugins_dir,
+                    home_dir=resolved_home,
+                    auto_recycle_stale_mcp=not dry_run,
+                    evict_shadows=not dry_run,
+                )
             print(_format_live_release_gate_line(gate))
             if not gate.get("ok"):
                 rc = 1

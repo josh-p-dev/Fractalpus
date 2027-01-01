@@ -129,6 +129,7 @@ def _read_json_dict_strict(path: Path) -> dict[str, Any]:
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    """Atomically write *data* as strictly BOM-less UTF-8 JSON."""
     _fs_atomic_write_json(path, data, indent=2, sort_keys=False)
 
 
@@ -1031,11 +1032,15 @@ def sync_ops_lockfile_version(
     installed_version: str,
     *,
     create_if_missing: bool = False,
+    previous_version: str | None = None,
+    ref: str | None = None,
 ) -> dict[str, Any]:
     """Atomically sync ``.ops/fractalpus.lock.json`` ``installed_version`` when present."""
     root = Path(repo_root)
     lock_path = root / ".ops" / "fractalpus.lock.json"
     ver = str(installed_version or "").strip().lstrip("vV")
+    norm_prev_arg = str(previous_version or "").strip().lstrip("vV") if previous_version else ""
+    resolved_ref = str(ref).strip() if ref else (f"v{ver}" if ver and ver != "0.0.0" else "")
     if not ver or ver == "0.0.0":
         resolved = get_installed_version()
         if resolved and resolved != "0.0.0":
@@ -1060,13 +1065,17 @@ def sync_ops_lockfile_version(
                 "error": "empty_or_unknown_installed_version",
             }
         stamp = _format_utc(_utc_now())
-        payload = {
+        payload: dict[str, Any] = {
             "installed_version": ver,
             "version": ver,
             "plugin_version": ver,
             "updated_utc": stamp,
             "updated_at": stamp,
         }
+        if norm_prev_arg:
+            payload["previous_version"] = norm_prev_arg
+        if resolved_ref:
+            payload["ref"] = resolved_ref
         try:
             _atomic_write_json(lock_path, payload)
         except OSError as exc:
@@ -1083,7 +1092,9 @@ def sync_ops_lockfile_version(
             "created": True,
             "updated": True,
             "path": str(lock_path),
-            "old_version": None,
+            "old_version": norm_prev_arg or None,
+            "previous_version": norm_prev_arg or None,
+            "ref": resolved_ref or None,
             "installed_version": ver,
             "version": ver,
             "plugin_version": ver,
@@ -1129,9 +1140,14 @@ def sync_ops_lockfile_version(
             "plugin_version": ver,
         }
     stamp = _format_utc(_utc_now())
+    eff_prev = norm_prev_arg or (norm_old if norm_old and norm_old != ver else "")
     data["installed_version"] = ver
     data["version"] = ver
     data["plugin_version"] = ver
+    if eff_prev:
+        data["previous_version"] = eff_prev
+    if resolved_ref:
+        data["ref"] = resolved_ref
     if "fractalpus_version" in data:
         data["fractalpus_version"] = ver
     data["updated_utc"] = stamp
@@ -1152,10 +1168,56 @@ def sync_ops_lockfile_version(
         "updated": True,
         "path": str(lock_path),
         "old_version": old_ver,
+        "previous_version": eff_prev or None,
+        "ref": resolved_ref or None,
         "installed_version": ver,
         "version": ver,
         "plugin_version": ver,
         "updated_utc": stamp,
+    }
+
+
+def sync_upgrade_state_and_lockfile(
+    repo_root: Path | str,
+    installed_version: str,
+    *,
+    previous_version: str | None = None,
+    ref: str | None = None,
+    state_path: Path | None = None,
+) -> dict[str, Any]:
+    """Atomically update both legacy ``~/.fractalpus/auto_upgrade_state.json`` and ``.ops/fractalpus.lock.json``."""
+    ver = str(installed_version or "").strip().lstrip("vV")
+    norm_prev = str(previous_version or "").strip().lstrip("vV") if previous_version else ""
+    resolved_ref = str(ref).strip() if ref else (f"v{ver}" if ver else "")
+    lock_res = sync_ops_lockfile_version(
+        repo_root,
+        ver,
+        create_if_missing=True,
+        previous_version=norm_prev or None,
+        ref=resolved_ref or None,
+    )
+    target_state = (
+        Path(state_path)
+        if state_path is not None
+        else default_user_state_dir() / STATE_FILENAME
+    )
+    existing_state = _read_json_dict(target_state)
+    updated_state = dict(existing_state)
+    updated_state.update(
+        {
+            "installed_version": ver,
+            "version": ver,
+            "previous_version": norm_prev or lock_res.get("previous_version") or "",
+            "ref": resolved_ref,
+            "updated_utc": _format_utc(_utc_now()),
+        }
+    )
+    write_state(target_state, updated_state)
+    return {
+        "ok": bool(lock_res.get("ok")),
+        "state_path": str(target_state),
+        "lockfile_sync": lock_res,
+        "state": updated_state,
     }
 
 
@@ -1580,6 +1642,8 @@ def run_downstream_auto_upgrade(
                         root,
                         inst_ver,
                         create_if_missing=True,
+                        previous_version=lock_ver_str or None,
+                        ref=f"v{inst_ver}",
                     )
                     try:
                         from fractalpus.onboarding_cells.auto_consent_flow import (

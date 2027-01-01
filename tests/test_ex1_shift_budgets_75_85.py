@@ -237,5 +237,5 @@ def test_holdout_arena_probe_uses_behavioral_invariants() -> None:
 
 
 def test_resolve_context_window_tokens_dynamic() -> None:
-    assert config_loader.resolve_context_window_tokens("gemini-4-neon-xhigh") >= 1_000_000
+    assert config_loader.resolve_context_window_tokens(config_loader.MODEL_SLUG_GEMINI_4_NEON_XHIGH) >= 1_000_000
     assert config_loader.resolve_context_window_tokens("deepseek/deepseek-v4.1-flash-1214") >= 1_048_576

@@ -29,6 +29,11 @@ from fractalpus.merkle_provenance.ledger import (
     validate_provenance_payload,
     verify_checkpoint_signature,
 )
+from fractalpus.merkle_provenance.merkle_audit_ledger import (
+    AuditInclusionProof,
+    AuditLedgerEntry,
+    MerkleAuditLedger,
+)
 from fractalpus.merkle_provenance.verifier import (
     VERIFY_RELEASE_EVENT,
     LedgerAuditResult,
@@ -37,6 +42,8 @@ from fractalpus.merkle_provenance.verifier import (
     verify_inclusion_proof,
     verify_ledger_file,
     verify_release_merkle_bundle,
+    verify_sha384_audit_inclusion,
+    verify_sha384_audit_ledger_file,
     verify_slsa_bundle,
 )
 
@@ -50,11 +57,14 @@ __all__ = [
     "SLSA_PREDICATE_TYPE",
     "VALID_ACTION_TYPES",
     "VERIFY_RELEASE_EVENT",
+    "AuditInclusionProof",
+    "AuditLedgerEntry",
     "CheckpointSignature",
     "ConsistencyProof",
     "InclusionProof",
     "LedgerAuditResult",
     "LedgerEntry",
+    "MerkleAuditLedger",
     "MerkleProvenanceLedger",
     "ReleaseMerkleBundle",
     "VerificationResult",
@@ -75,5 +85,7 @@ __all__ = [
     "verify_inclusion_proof",
     "verify_ledger_file",
     "verify_release_merkle_bundle",
+    "verify_sha384_audit_inclusion",
+    "verify_sha384_audit_ledger_file",
     "verify_slsa_bundle",
 ]

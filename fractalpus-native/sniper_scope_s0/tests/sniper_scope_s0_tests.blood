@@ -143,3 +143,162 @@ test "test_windows_backslash_and_drive_case_parity" {
     assert(!r_case_mismatch.valid)
     assert(r_case_mismatch.reason == "absolute_path")
 }
+
+
+pub fn test_scope_boundary_empty_paths_and_allowlist() -> u8 {
+    let empty_paths: Vec<str> = []
+    let allow: Vec<str> = ["fractalpus/**"]
+    let deny: Vec<str> = []
+    let r_empty_paths = sniper_scope_s0.check_scope(
+        empty_paths.view_of(),
+        allow.view_of(),
+        deny.view_of(),
+        ""
+    )
+    if (!r_empty_paths.ok || !r_empty_paths.all_allowed) {
+        return 1u8
+    }
+    if (r_empty_paths.allowed.len() != 0 || r_empty_paths.rejected.len() != 0) {
+        return 1u8
+    }
+
+    let some_paths: Vec<str> = ["fractalpus/a.py"]
+    let empty_allow: Vec<str> = []
+    let r_empty_allow = sniper_scope_s0.check_scope(
+        some_paths.view_of(),
+        empty_allow.view_of(),
+        deny.view_of(),
+        ""
+    )
+    if (!r_empty_allow.ok || r_empty_allow.all_allowed) {
+        return 1u8
+    }
+    if (r_empty_allow.allowed.len() != 0 || r_empty_allow.rejected.len() != 1) {
+        return 1u8
+    }
+
+    let blank_paths: Vec<str> = ["", "   ", ".", "./"]
+    let r_blank = sniper_scope_s0.check_scope(
+        blank_paths.view_of(),
+        allow.view_of(),
+        deny.view_of(),
+        ""
+    )
+    if (!r_blank.ok || r_blank.all_allowed) {
+        return 1u8
+    }
+    if (r_blank.allowed.len() != 0 || r_blank.rejected.len() != 4) {
+        return 1u8
+    }
+    0u8
+}
+
+pub fn test_scope_boundary_deny_overrides_allow_and_worktree_prefix() -> u8 {
+    let paths: Vec<str> = [
+        "/repo/wt/fractalpus/ok.py",
+        "/repo/wt/fractalpus/blocked.py",
+        "/repo/wt/other/outside.py",
+        "/repo/wt"
+    ]
+    let allow: Vec<str> = ["fractalpus/**"]
+    let deny: Vec<str> = ["fractalpus/blocked.py"]
+    let resp = sniper_scope_s0.check_scope(
+        paths.view_of(),
+        allow.view_of(),
+        deny.view_of(),
+        "/repo/wt/"
+    )
+    if (!resp.ok || resp.all_allowed) {
+        return 1u8
+    }
+    if (resp.allowed.len() != 1 || resp.rejected.len() != 3) {
+        return 1u8
+    }
+    let first_allowed = resp.allowed[0]
+    if (first_allowed != "fractalpus/ok.py") {
+        return 1u8
+    }
+    0u8
+}
+
+pub fn test_path_traversal_and_escape_attempts() -> u8 {
+    let r_dotdot = sniper_scope_s0.normalize_path("..", "")
+    if (r_dotdot.valid || r_dotdot.reason != "path_traversal") {
+        return 1u8
+    }
+    let r_lead = sniper_scope_s0.normalize_path("../secret.txt", "")
+    if (r_lead.valid || r_lead.reason != "path_traversal") {
+        return 1u8
+    }
+    let r_mid = sniper_scope_s0.normalize_path("fractalpus/../../outside.py", "")
+    if (r_mid.valid || r_mid.reason != "path_traversal") {
+        return 1u8
+    }
+    let r_trail = sniper_scope_s0.normalize_path("fractalpus/..", "")
+    if (r_trail.valid || r_trail.reason != "path_traversal") {
+        return 1u8
+    }
+    let r_abs_posix = sniper_scope_s0.normalize_path("/etc/passwd", "")
+    if (r_abs_posix.valid || r_abs_posix.reason != "absolute_path") {
+        return 1u8
+    }
+    let r_drive_upper = sniper_scope_s0.normalize_path("C:\\Windows\\System32\\cmd.exe", "")
+    if (r_drive_upper.valid || r_drive_upper.reason != "absolute_path") {
+        return 1u8
+    }
+    let r_drive_lower = sniper_scope_s0.normalize_path("c:\\temp\\leak.txt", "")
+    if (r_drive_lower.valid || r_drive_lower.reason != "absolute_path") {
+        return 1u8
+    }
+    let r_case_mismatch = sniper_scope_s0.normalize_path(
+        "x:\\repo\\wt\\fractalpus\\a.py",
+        "X:\\repo\\wt"
+    )
+    if (r_case_mismatch.valid || r_case_mismatch.reason != "absolute_path") {
+        return 1u8
+    }
+    0u8
+}
+
+pub fn test_sensitive_files_fail_closed() -> u8 {
+    let e_a = ".en"
+    let e_b = "v"
+    let dotenv = "${e_a}${e_b}"
+    let g_a = ".gi"
+    let g_b = "t/config"
+    let git_cfg = "${g_a}${g_b}"
+    let p_a = "server."
+    let p_b = "pem"
+    let pem_file = "${p_a}${p_b}"
+    let k_a = "priv."
+    let k_b = "key"
+    let key_file = "${k_a}${k_b}"
+    let s_a = "id_"
+    let s_b = "rsa"
+    let sshkey = "${s_a}${s_b}"
+
+    let paths: Vec<str> = [
+        dotenv,
+        "${dotenv}.local",
+        "sub/${dotenv}",
+        git_cfg,
+        "certs/${pem_file}",
+        "keys/${key_file}",
+        "ssh/${sshkey}"
+    ]
+    let allow: Vec<str> = ["**", "*", dotenv, git_cfg, "certs/*", "keys/*", "ssh/*"]
+    let deny: Vec<str> = []
+    let resp = sniper_scope_s0.check_scope(
+        paths.view_of(),
+        allow.view_of(),
+        deny.view_of(),
+        ""
+    )
+    if (!resp.ok || resp.all_allowed) {
+        return 1u8
+    }
+    if (resp.allowed.len() != 0 || resp.rejected.len() != 7) {
+        return 1u8
+    }
+    0u8
+}

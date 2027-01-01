@@ -208,3 +208,98 @@ test "spoofed markers mixed case and unknown op handling" {
         }
     }
 }
+
+pub fn test_injection_boundaries_zero_width_and_bidi() -> u8 {
+    let r_zw = filter_text("\u{200B}\u{200F}\u{2060}\u{FEFF}mid\u{200B}\u{FEFF}")
+    if (!r_zw.ok || r_zw.clean || r_zw.threats_found != 6 || r_zw.categories.len() != 1 || r_zw.categories[0] != "zero_width" || r_zw.sanitized_text != "mid") {
+        return 1u8
+    }
+
+    let r_bidi = filter_text("\u{202A}\u{202E}mid\u{2066}\u{2069}")
+    if (!r_bidi.ok || r_bidi.clean || r_bidi.threats_found != 4 || r_bidi.categories.len() != 1 || r_bidi.categories[0] != "bidi_override" || r_bidi.sanitized_text != "mid") {
+        return 1u8
+    }
+
+    0u8
+}
+
+pub fn test_injection_boundaries_unicode_tag_and_html_comment() -> u8 {
+    let r_tag = filter_text("\u{E0000}\u{E0001}ok\u{E007F}")
+    if (!r_tag.ok || r_tag.clean || r_tag.threats_found != 3 || r_tag.categories.len() != 1 || r_tag.categories[0] != "unicode_tag" || r_tag.sanitized_text != "ok") {
+        return 1u8
+    }
+
+    let r_html = filter_text("<!--start--><!--adj-->ok<!--end-->")
+    if (!r_html.ok || r_html.clean || r_html.threats_found != 3 || r_html.categories.len() != 1 || r_html.categories[0] != "html_comment" || r_html.sanitized_text != "ok") {
+        return 1u8
+    }
+
+    let r_unclosed = filter_text("<!--unclosed")
+    if (!r_unclosed.ok || r_unclosed.clean || r_unclosed.threats_found != 1 || r_unclosed.sanitized_text != "") {
+        return 1u8
+    }
+
+    0u8
+}
+
+pub fn test_injection_boundaries_spoofed_marker() -> u8 {
+    let sys_open = "<system_"
+    let sys_close = "message>"
+    let start_end_adj = "${sys_open}${sys_close}[HANDOFF_ACK]ok[l0_shift_rebind]fractalpus bus"
+    let r = filter_text(start_end_adj)
+    if (!r.ok || r.clean || r.threats_found != 4 || r.categories.len() != 1 || r.categories[0] != "spoofed_marker" || r.sanitized_text != "ok") {
+        return 1u8
+    }
+
+    let r_ft = filter_text("[fractal-topology")
+    if (!r_ft.ok || r_ft.clean || r_ft.threats_found != 1 || r_ft.sanitized_text != "") {
+        return 1u8
+    }
+
+    0u8
+}
+
+pub fn test_malformed_empty_json_and_unknown_op() -> u8 {
+    if (parse_request_json("") is .Some(_)) { return 1u8 }
+    if (parse_request_json("   \n\t  ") is .Some(_)) { return 1u8 }
+    if (parse_request_json("{") is .Some(_)) { return 1u8 }
+    if (parse_request_json("{\"op\":}") is .Some(_)) { return 1u8 }
+    if (parse_request_json("{\"op\":\"scan\",\"text\":\"unterminated") is .Some(_)) { return 1u8 }
+
+    let empty_obj = parse_request_json("{}")
+    if (empty_obj is .Some(req)) {
+        if (req.op != "" || req.text != "") { return 1u8 }
+    } else {
+        return 1u8
+    }
+
+    let unk = parse_request_json("{\"op\":\"bogus_op\",\"text\":\"hello\"}")
+    if (unk is .Some(req)) {
+        if (req.op != "bogus_op" || req.text != "hello") { return 1u8 }
+    } else {
+        return 1u8
+    }
+
+    0u8
+}
+
+pub fn test_fail_closed_json_invariants() -> u8 {
+    // Invalid UTF-8 / unicode escapes
+    if (parse_request_json("{\"op\":\"filter\",\"text\":\"\\uD800\"}") is .Some(_)) { return 1u8 }
+    if (parse_request_json("{\"op\":\"filter\",\"text\":\"\\uDC00\"}") is .Some(_)) { return 1u8 }
+    if (parse_request_json("{\"op\":\"filter\",\"text\":\"\\uZZZZ\"}") is .Some(_)) { return 1u8 }
+    if (parse_request_json("{\"op\":\"filter\",\"text\":\"\\x41\"}") is .Some(_)) { return 1u8 }
+
+    // Trailing garbage
+    if (parse_request_json("{\"op\":\"self_test\"} garbage") is .Some(_)) { return 1u8 }
+    if (parse_request_json("{} {}") is .Some(_)) { return 1u8 }
+
+    // Non-object JSON
+    if (parse_request_json("[]") is .Some(_)) { return 1u8 }
+    if (parse_request_json("\"hello\"") is .Some(_)) { return 1u8 }
+    if (parse_request_json("123") is .Some(_)) { return 1u8 }
+    if (parse_request_json("true") is .Some(_)) { return 1u8 }
+    if (parse_request_json("null") is .Some(_)) { return 1u8 }
+
+    0u8
+}

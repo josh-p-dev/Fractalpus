@@ -172,3 +172,77 @@ test "fail-closed on malformed JSON, missing fields, empty payload, empty slot, 
         assert(std.text.contains(e10, "\"error\":\"unknown_level\""))
     }
 }
+
+pub fn test_glob_overlap_boundaries() -> u8 {
+    if (globs_overlap("", "")) { return 1u8 }
+    if (globs_overlap("", "src/a/**")) { return 1u8 }
+    if (globs_overlap("src/a/**", "")) { return 1u8 }
+    if (globs_overlap("   ", "src/a")) { return 1u8 }
+    if (normalize_glob("src/dir///") != "src/dir") { return 1u8 }
+    if (normalize_glob("./src/dir/") != "src/dir") { return 1u8 }
+    if (!globs_overlap("src/dir/", "src/dir")) { return 1u8 }
+    if (!globs_overlap("src/dir///", "src/dir/file.blood")) { return 1u8 }
+    if (!globs_overlap("*", "deep/nested/path.blood")) { return 1u8 }
+    if (!globs_overlap("**", "deep/nested/path.blood")) { return 1u8 }
+    if (!globs_overlap("src/*", "src/**")) { return 1u8 }
+    if (globs_overlap("src/a", "src/ab")) { return 1u8 }
+    if (globs_overlap("src/ab", "src/a")) { return 1u8 }
+    if (globs_overlap("src/a/**", "src/ab/file.blood")) { return 1u8 }
+    0u8
+}
+
+pub fn test_malformed_and_missing_json_inputs() -> u8 {
+    provide { std.sys.Clock.Fixed } {
+        let r1 = route_launch_json("")
+        if (!std.text.contains(r1, "\"ok\":false") || !std.text.contains(r1, "\"error\":\"empty_payload\"")) { return 1u8 }
+        let r2 = route_launch_json("   ")
+        if (!std.text.contains(r2, "\"ok\":false") || !std.text.contains(r2, "\"error\":\"empty_payload\"")) { return 1u8 }
+        let r3 = route_launch_json("{invalid")
+        if (!std.text.contains(r3, "\"ok\":false") || !std.text.contains(r3, "\"error\":\"invalid_json\"")) { return 1u8 }
+        let r4 = route_launch_json("{\"slot\":\"L3-01\",\"level\":\"L3\"}")
+        if (!std.text.contains(r4, "\"ok\":false") || !std.text.contains(r4, "\"error\":\"invalid_json\"")) { return 1u8 }
+        let r5 = reserve_slot_json("{bad")
+        if (!std.text.contains(r5, "\"ok\":false") || !std.text.contains(r5, "\"error\":\"invalid_json\"")) { return 1u8 }
+        let r6 = reserve_slot_json("{\"slot\":\"w1\"}")
+        if (!std.text.contains(r6, "\"ok\":false") || !std.text.contains(r6, "\"error\":\"invalid_json\"")) { return 1u8 }
+        let r7 = check_disjoint_wave_json("")
+        if (!std.text.contains(r7, "\"ok\":false") || !std.text.contains(r7, "\"error\":\"empty_payload\"")) { return 1u8 }
+        let r8 = check_disjoint_wave_json("{\"tasks\":123}")
+        if (!std.text.contains(r8, "\"ok\":false") || !std.text.contains(r8, "\"error\":\"invalid_json\"")) { return 1u8 }
+        let r9 = arbitrate_fast_spawn_json("")
+        if (!std.text.contains(r9, "\"ok\":false") || !std.text.contains(r9, "\"error\":\"empty_payload\"")) { return 1u8 }
+        let r10 = arbitrate_fast_spawn_json("{\"slot\":\"L2\"}")
+        if (!std.text.contains(r10, "\"ok\":false") || !std.text.contains(r10, "\"error\":\"invalid_json\"")) { return 1u8 }
+        0u8
+    }
+}
+
+pub fn test_fail_closed_invariants() -> u8 {
+    provide { std.sys.Clock.Fixed } {
+        let e_slot_route = route_launch_json("{\"slot\":\"  \",\"level\":\"L3\",\"coupled\":false,\"disjoint\":true,\"fast_spawn_eligible\":true,\"owned_globs\":[]}")
+        if (!std.text.contains(e_slot_route, "\"error\":\"empty_slot\"")) { return 1u8 }
+
+        let e_lvl_route = route_launch_json("{\"slot\":\"L4-01\",\"level\":\"L4\",\"coupled\":false,\"disjoint\":true,\"fast_spawn_eligible\":true,\"owned_globs\":[]}")
+        if (!std.text.contains(e_lvl_route, "\"error\":\"unknown_level\"")) { return 1u8 }
+
+        let e_slot_arb = arbitrate_fast_spawn_json("{\"slot\":\"\",\"level\":\"L2\",\"daemon_alive\":true,\"pool_available\":true,\"worktree_ready\":true,\"allow_synthetic\":false,\"fast_spawn_enabled\":true}")
+        if (!std.text.contains(e_slot_arb, "\"error\":\"empty_slot\"")) { return 1u8 }
+
+        let e_lvl_arb = arbitrate_fast_spawn_json("{\"slot\":\"L9\",\"level\":\"L9\",\"daemon_alive\":true,\"pool_available\":true,\"worktree_ready\":true,\"allow_synthetic\":false,\"fast_spawn_enabled\":true}")
+        if (!std.text.contains(e_lvl_arb, "\"error\":\"unknown_level\"")) { return 1u8 }
+
+        let e_dup = reserve_slot_json("{\"slot\":\"w1\",\"owned_globs\":[\"src/b/**\"],\"active_reservations\":[{\"slot\":\"w1\",\"owned_globs\":[\"src/a/**\"]}]}")
+        if (!std.text.contains(e_dup, "\"reserved\":false") || !std.text.contains(e_dup, "\"conflict_kind\":\"duplicate_slot\"")) { return 1u8 }
+
+        let e_overlap = reserve_slot_json("{\"slot\":\"w2\",\"owned_globs\":[\"src/a/sub/**\"],\"active_reservations\":[{\"slot\":\"w1\",\"owned_globs\":[\"src/a/**\"]}]}")
+        if (!std.text.contains(e_overlap, "\"reserved\":false") || !std.text.contains(e_overlap, "\"conflict_kind\":\"glob_overlap\"")) { return 1u8 }
+
+        let e_wave_dup = check_disjoint_wave_json("{\"tasks\":[{\"slot\":\"w1\",\"owned_globs\":[\"src/a/**\"]},{\"slot\":\"w1\",\"owned_globs\":[\"src/b/**\"]}]}")
+        if (!std.text.contains(e_wave_dup, "\"disjoint\":false") || !std.text.contains(e_wave_dup, "\"conflict_kind\":\"duplicate_slot\"")) { return 1u8 }
+
+        let e_wave_overlap = check_disjoint_wave_json("{\"tasks\":[{\"slot\":\"w1\",\"owned_globs\":[\"src/a/**\"]},{\"slot\":\"w2\",\"owned_globs\":[\"src/a/x.blood\"]}]}")
+        if (!std.text.contains(e_wave_overlap, "\"disjoint\":false") || !std.text.contains(e_wave_overlap, "\"conflict_kind\":\"glob_overlap\"")) { return 1u8 }
+
+        0u8
+    }
+}

@@ -222,20 +222,42 @@ def run_semantic_correction_pass(
                 events.extend(it for it in items if isinstance(it, Mapping))
 
     targets: list[Mapping[str, Any]] = []
-    for rel in ("epistemic_tablets.json", "consolidation/tablets.json"):
-        p = ops_path / rel
-        if p.is_file():
-            try:
-                parsed = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(parsed, list):
-                    targets.extend(it for it in parsed if isinstance(it, Mapping))
-                elif isinstance(parsed, dict) and isinstance(parsed.get("tablets"), list):
-                    targets.extend(it for it in parsed["tablets"] if isinstance(it, Mapping))
-            except (OSError, json.JSONDecodeError, ValueError):
-                continue
+    targets_source = "none"
+    jsonl_path = ops_path / "epistemic_tablets.jsonl"
+    if jsonl_path.is_file():
+        targets_source = "epistemic_tablets.jsonl"
+        try:
+            with jsonl_path.open(encoding="utf-8-sig", errors="replace") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        row = json.loads(stripped)
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                    if isinstance(row, Mapping):
+                        targets.append(row)
+        except OSError:
+            pass
+    else:
+        for rel in ("epistemic_tablets.json", "consolidation/tablets.json"):
+            p = ops_path / rel
+            if p.is_file():
+                targets_source = rel
+                try:
+                    parsed = json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
+                    if isinstance(parsed, list):
+                        targets.extend(it for it in parsed if isinstance(it, Mapping))
+                    elif isinstance(parsed, dict) and isinstance(parsed.get("tablets"), list):
+                        targets.extend(it for it in parsed["tablets"] if isinstance(it, Mapping))
+                except (OSError, json.JSONDecodeError, ValueError):
+                    pass
+                break
 
     result = propagate_semantic_corrections(events, targets)
     result["dry_run"] = bool(dry_run)
+    result["targets_source"] = targets_source
     return result
 
 

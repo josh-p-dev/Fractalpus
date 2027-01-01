@@ -571,7 +571,7 @@ def _has_explicit_override_module(
 
 def _handle_epistemic_tablets(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     overrides = ("fractalpus.epistemic_tablets", "fractalpus.epistemic.tablets")
-    if _has_explicit_override_module(overrides):
+    if _has_explicit_override_module(overrides, ignore_real_packages=overrides):
         return _try_optional_organ(overrides, "epistemic_tablets", args, repo_root)
     try:
         from fractalpus.epistemic.arrival_tablets import (
@@ -602,6 +602,7 @@ def _handle_epistemic_tablets(args: dict[str, Any], repo_root: Path) -> dict[str
                 "ok": True,
                 "available": True,
                 "organ": "epistemic_tablets",
+                "module": "fractalpus.epistemic.arrival_tablets",
                 "action": action,
                 "effective": 0,
                 "tablet_count": len(tablets),
@@ -642,13 +643,17 @@ def _handle_epistemic_tablets(args: dict[str, Any], repo_root: Path) -> dict[str
         out = _safe_dict(report.to_dict())
         out.update(
             {
-                "ok": report.verdict == "CONFIRMED",
+                "ok": report.verdict in ("CONFIRMED", "NO_TABLETS_YET"),
                 "available": True,
                 "organ": "epistemic_tablets",
+                "module": "fractalpus.epistemic.arrival_tablets",
                 "action": action,
                 "repo_root": str(repo_root),
             }
         )
+        if report.verdict == "NO_TABLETS_YET":
+            out["status"] = "no_tablets_yet"
+            out["effective"] = 0
         return out
 
     raise MCPToolError(f"Invalid epistemic_tablets action: {action!r}. Use status, list, run, check, or verify.")

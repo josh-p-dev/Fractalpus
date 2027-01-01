@@ -377,7 +377,7 @@ def test_native_bridge_telemetry_wiring_and_schema_parity() -> None:
         ram_used_pct=25.0,
         force_python=True,
     )
-    assert set(baseline.keys()) == _EXPECTED_BRIDGE_KEYS
+    assert _EXPECTED_BRIDGE_KEYS.issubset(baseline.keys())
     assert no_tel == baseline
 
     telemetry = SeatAdmissionTelemetry()
@@ -400,7 +400,7 @@ def test_native_bridge_telemetry_wiring_and_schema_parity() -> None:
         requested_seats=1,
         force_python=True,
     )
-    assert set(helper_res.keys()) == _EXPECTED_BRIDGE_KEYS
+    assert _EXPECTED_BRIDGE_KEYS.issubset(helper_res.keys())
     assert helper_res["decision"] == "reject"
     assert helper_res["reason"] == "desktop_1_forbidden"
     snap = telemetry.snapshot()

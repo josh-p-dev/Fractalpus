@@ -1050,6 +1050,11 @@ def _cmd_rollback(args: argparse.Namespace) -> int:
 def _cmd_stats(args: argparse.Namespace) -> int:
     store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
     runtime = SmartScriptRuntime(store_dir=store_dir)
+    skills_count = 0
+    try:
+        skills_count = len(SmartScriptStore(store_dir).list_skills())
+    except (OSError, ValueError, TypeError, RuntimeError):
+        skills_count = 0
     try:
         stats = runtime.get_stats()
     except (json.JSONDecodeError, ValueError, OSError) as exc:
@@ -1062,9 +1067,12 @@ def _cmd_stats(args: argparse.Namespace) -> int:
             "healed_count": 0,
             "fallback_count": 0,
             "tokens_saved_est": 0,
-            "skills_count": 0,
+            "skills_count": skills_count,
             "warning": f"stats unavailable due to unreadable or corrupt data: {exc}",
         }
+    else:
+        stats.setdefault("store_dir", store_dir)
+        stats.setdefault("skills_count", skills_count)
     _emit_output(stats, as_json=args.json, verb="stats", ok=True)
     return 0
 
@@ -1294,8 +1302,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             idx_data = json.loads(index_path.read_text(encoding="utf-8"))
             if isinstance(idx_data, dict):
                 index_info["valid_json"] = True
-                index_info["schema"] = idx_data.get("schema")
+                index_info["schema"] = idx_data.get("schema") or idx_data.get("schema_version")
                 idx_skills = idx_data.get("skills")
+                if not isinstance(idx_skills, (list, dict)):
+                    idx_skills = idx_data.get("entries")
+                if not isinstance(idx_skills, (list, dict)):
+                    idx_skills = idx_data.get("scripts")
                 if isinstance(idx_skills, (list, dict)):
                     index_info["skill_count"] = len(idx_skills)
                     index_info["stale"] = len(idx_skills) != len(skills)

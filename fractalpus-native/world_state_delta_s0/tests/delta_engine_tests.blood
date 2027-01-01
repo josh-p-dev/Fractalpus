@@ -384,9 +384,9 @@ pub fn test_malformed_and_empty_inputs() -> u8 needs { std.sys.Random } {
         // Empty proof verifies only when seat_hash == expected_root
         let leaf = fnv1a_64_hex("solo")
         let empty_proof: Vec<ProofStep> = []
-        let ok_empty = verify_proof(leaf.clone(), empty_proof.view_of(), leaf.clone())
+        let ok_empty = verify_proof(leaf, empty_proof.view_of(), leaf)
         if (!ok_empty.ok || !ok_empty.valid || ok_empty.computed_root != leaf) { return 4u8 }
-        let bad_empty = verify_proof(leaf.clone(), empty_proof.view_of(), fnv1a_64_hex("other"))
+        let bad_empty = verify_proof(leaf, empty_proof.view_of(), fnv1a_64_hex("other"))
         if (!bad_empty.ok || bad_empty.valid) { return 5u8 }
 
         // Invalid side is treated deterministically as right branch
@@ -394,7 +394,7 @@ pub fn test_malformed_and_empty_inputs() -> u8 needs { std.sys.Random } {
         let invalid_side: Vec<ProofStep> = [ProofStep { side: "bogus", hash: sib.clone() }]
         let right_side: Vec<ProofStep> = [ProofStep { side: "right", hash: sib }]
         let expected_right = fnv1a_64_hex("node:${leaf}:${fnv1a_64_hex("sib")}")
-        let v_inv = verify_proof(leaf.clone(), invalid_side.view_of(), expected_right.clone())
+        let v_inv = verify_proof(leaf, invalid_side.view_of(), expected_right)
         let v_r = verify_proof(leaf, right_side.view_of(), expected_right)
         if (!v_inv.ok || !v_r.ok) { return 6u8 }
         if (v_inv.computed_root != v_r.computed_root) { return 7u8 }

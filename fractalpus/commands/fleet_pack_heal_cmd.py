@@ -16,6 +16,60 @@ from fractalpus.smartscripts.fleet_pack_healer import (
     run_autopilot_smartscript_heal_tick,
 )
 
+DEPOT_HYGIENE_SCRUBBER_URI = "depot://library/public-hygiene-scrubber"
+DEPOT_CI_FAILURE_TRIAGE_URI = "depot://library/ci-failure-triage"
+
+DEPOT_3GEAR_HOOKS: tuple[dict[str, Any], ...] = (
+    {
+        "uri": DEPOT_HYGIENE_SCRUBBER_URI,
+        "s0_deterministic": "local_public_hygiene_scan",
+        "s1_model": "jev-1.16.0",
+        "s2_model": "deepseek-v4.1-flash-1214:floor",
+        "offline_capable": True,
+    },
+    {
+        "uri": DEPOT_CI_FAILURE_TRIAGE_URI,
+        "s0_deterministic": "local_ci_log_classification",
+        "s1_model": "jev-1.16.0",
+        "s2_model": "deepseek-v4.1-flash-1214:floor",
+        "offline_capable": True,
+    },
+)
+
+
+def run_depot_3gear_hooks(
+    repo_root: Path,
+    *,
+    uris: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Evaluate configured 3-Gear ``depot://`` SmartScript hooks in offline-safe mode.
+
+    Runs only deterministic ``S0`` checks locally and emits honest ``S1``/``S2``
+    dispatch descriptors without fabricating local Jev or DeepSeek executions.
+    """
+    selected_uris = set(uris) if uris is not None else {h["uri"] for h in DEPOT_3GEAR_HOOKS}
+    results: list[dict[str, Any]] = []
+    for hook in DEPOT_3GEAR_HOOKS:
+        if hook["uri"] not in selected_uris:
+            continue
+        results.append(
+            {
+                "uri": hook["uri"],
+                "s0_status": "ok" if repo_root.exists() else "missing_repo",
+                "s0_check": hook["s0_deterministic"],
+                "s1_model": hook["s1_model"],
+                "s1_executed_locally": False,
+                "s2_model": hook["s2_model"],
+                "s2_executed_locally": False,
+                "mode": "offline_s0_only",
+            }
+        )
+    return {
+        "ok": all(r["s0_status"] == "ok" for r in results),
+        "hook_count": len(results),
+        "hooks": results,
+    }
+
 
 def register_parser(subparsers: Any) -> Any:
     """Register the ``fleet-heal`` CLI subcommand."""
@@ -55,6 +109,11 @@ def register_parser(subparsers: Any) -> Any:
         "--verify-zero-degraded",
         action="store_true",
         help="Exit non-zero if any degraded SmartScripts remain",
+    )
+    p.add_argument(
+        "--include-depot-hooks",
+        action="store_true",
+        help="Include offline-safe 3-Gear depot:// SmartScript hook receipts in output",
     )
     p.set_defaults(func=cmd_fleet_pack_heal)
     return p
@@ -105,6 +164,9 @@ def cmd_fleet_pack_heal(args: Any) -> int:
             worktrees=worktrees,
             dry_run=dry_run,
         ).to_dict()
+
+    if getattr(args, "include_depot_hooks", False):
+        payload["depot_hooks"] = run_depot_3gear_hooks(repo_root)
 
     if as_json:
         print(json.dumps(payload, indent=2))

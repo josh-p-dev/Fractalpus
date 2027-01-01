@@ -486,7 +486,41 @@ def build_activation_receipt(
         for key, value in extra.items():
             if key not in receipt:
                 receipt[key] = value
+    receipt["receipt_sha256"] = compute_receipt_digest(receipt)
     return receipt
+
+
+def compute_receipt_digest(receipt: dict[str, Any]) -> str:
+    """Return canonical SHA-256 hex digest of *receipt*, excluding ``receipt_sha256``."""
+    canonical_obj = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
+    canonical = json.dumps(
+        canonical_obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest().lower()
+
+
+def verify_activation_receipt(receipt: dict[str, Any] | None) -> dict[str, Any]:
+    """Verify structural completeness and optional SHA-256 integrity of a receipt."""
+    errors: list[str] = []
+    if not isinstance(receipt, dict):
+        return {"ok": False, "errors": ["receipt must be a dict"], "digest": ""}
+
+    for field in ("schema_version", "activated_version", "activated_commit_sha", "activated_utc"):
+        val = receipt.get(field)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(f"missing or empty required field: {field}")
+
+    expected_digest = compute_receipt_digest(receipt)
+    recorded_digest = receipt.get("receipt_sha256")
+    if recorded_digest is not None and (
+        not isinstance(recorded_digest, str) or recorded_digest.strip().lower() != expected_digest
+    ):
+        errors.append("receipt_sha256 mismatch (tampered or stale receipt)")
+
+    return {"ok": len(errors) == 0, "errors": errors, "digest": expected_digest}
 
 
 def _reject_json_constant(token: str) -> Any:

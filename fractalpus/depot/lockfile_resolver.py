@@ -16,6 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json
+from fractalpus.smartscripts_cells.pack_lockfile_resolver import (
+    resolve_offline_pqc_pack as _resolve_offline_pqc_pack_cell,
+)
 
 LOCKFILE_FILENAME = "depot.lock.json"
 LOCKFILE_SCHEMA_VERSION = "depot.lock.v1"
@@ -40,6 +43,7 @@ __all__ = [
     "parse_depot_uri",
     "reject_unpinned_version",
     "resolve_depot_uri",
+    "resolve_offline_pqc_pack",
     "verify_lockfile_digest",
     "write_lockfile",
 ]
@@ -426,4 +430,30 @@ def resolve_depot_uri(
         verified_utc=verified_utc,
         payload_bytes=payload_bytes,
         from_lockfile=False,
+    )
+
+
+def resolve_offline_pqc_pack(
+    pack_uri: str,
+    *,
+    cache_dirs: Sequence[Path | str],
+    lockfile_entry: Any = None,
+    lockfile_path: Path | str | None = None,
+    public_key: bytes | None = None,
+    trusted_keys: Mapping[str, bytes] | None = None,
+    expected_sha384: str | None = None,
+    envelope: Any = None,
+    require_pqc: bool = True,
+) -> Any:
+    """Delegate offline SHA-384 + PQC pack pinning resolution to the modular cell."""
+    return _resolve_offline_pqc_pack_cell(
+        pack_uri,
+        cache_dirs=cache_dirs,
+        lockfile_entry=lockfile_entry,
+        lockfile_path=lockfile_path,
+        public_key=public_key,
+        trusted_keys=trusted_keys,
+        expected_sha384=expected_sha384,
+        envelope=envelope,
+        require_pqc=require_pqc,
     )

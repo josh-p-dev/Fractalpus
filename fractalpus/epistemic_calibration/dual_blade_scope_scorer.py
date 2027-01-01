@@ -42,6 +42,32 @@ from fractalpus.effective_work import (
     DECISION_EFFECT_SCHEMA,
 )
 from fractalpus.octopus_ledger.emitter import record_organ_activation
+from fractalpus.strangler_cells.scorer_and_compiler_helpers import (
+    clamp01 as _clamp01,
+    dedupe_keep_order as _dedupe_keep_order,
+    extract_brief_threshold_ops as _extract_brief_threshold_ops,
+    extract_cli_commands_from_text as _extract_cli_commands_from_text,
+    extract_from_ast_tree as _extract_from_ast_tree,
+    extract_numeric_assignments as _extract_numeric_assignments,
+    find_deferral_phrase_s0 as _find_deferral_phrase_s0,
+    has_negation_before_s0 as _has_negation_before_s0,
+    is_abstract_decorated as _is_abstract_decorated,
+    is_assert_call as _is_assert_call,
+    is_init_path as _is_init_path,
+    is_not_implemented_raise as _is_not_implemented_raise,
+    is_protocol_class as _is_protocol_class,
+    is_stub_deferral_s0 as _is_stub_deferral_s0,
+    is_stub_function_node as _is_stub_function_node,
+    is_test_path as _is_test_path,
+    is_trivial_return_expr as _is_trivial_return_expr,
+    is_truthy_env as _is_truthy_env,
+    is_valid_unified_diff,
+    normalize_scorer_path as _normalize_path,
+    parse_python_hunks as _parse_python_hunks,
+    scan_text_for_deferrals as _scan_text_for_deferrals_cell,
+    split_clauses_s0 as _split_clauses_s0,
+    strip_py_comment as _strip_py_comment,
+)
 
 FAILURE_FAMILIES: tuple[str, ...] = (
     "deferred_to_v2",
@@ -234,43 +260,6 @@ _LOWER_BOUND_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 _TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
-
-
-def _clamp01(value: float) -> float:
-    if value < 0.0:
-        return 0.0
-    if value > 1.0:
-        return 1.0
-    return float(value)
-
-
-def _dedupe_keep_order(items: Sequence[str]) -> list[str]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in items:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
-
-
-def _normalize_path(raw: str) -> str:
-    return raw.strip().replace("\\", "/").lstrip("./")
-
-
-def _is_test_path(path: str) -> bool:
-    norm = path.replace("\\", "/").lower()
-    base = norm.rsplit("/", 1)[-1]
-    return (
-        "/tests/" in f"/{norm}"
-        or base.startswith("test_")
-        or base.endswith("_test.py")
-    )
-
-
-def _is_init_path(path: str) -> bool:
-    norm = path.replace("\\", "/")
-    return norm.rsplit("/", 1)[-1] == "__init__.py"
 
 
 @dataclass(frozen=True)
@@ -476,256 +465,6 @@ def parse_brief_scope(brief_text: str) -> ScopeSpec:
     )
 
 
-def _is_trivial_return_expr(expr: ast.expr | None) -> bool:
-    if expr is None:
-        return True
-    if isinstance(expr, ast.Constant):
-        return expr.value in (None, True, False, 0, 0.0, "")
-    if isinstance(expr, (ast.Dict, ast.List, ast.Tuple, ast.Set)):
-        return len(getattr(expr, "elts", getattr(expr, "keys", []))) == 0
-    return False
-
-
-def _is_not_implemented_raise(node: ast.stmt) -> bool:
-    if not isinstance(node, ast.Raise) or node.exc is None:
-        return False
-    exc = node.exc
-    if isinstance(exc, ast.Name) and exc.id == "NotImplementedError":
-        return True
-    if (
-        isinstance(exc, ast.Call)
-        and isinstance(exc.func, ast.Name)
-        and exc.func.id == "NotImplementedError"
-    ):
-        return True
-    return False
-
-
-def _is_abstract_decorated(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    for dec in node.decorator_list:
-        if isinstance(dec, ast.Name) and dec.id == "abstractmethod":
-            return True
-        if isinstance(dec, ast.Attribute) and dec.attr == "abstractmethod":
-            return True
-    return False
-
-
-def _is_protocol_class(node: ast.ClassDef) -> bool:
-    for base in node.bases:
-        if isinstance(base, ast.Name) and base.id == "Protocol":
-            return True
-        if isinstance(base, ast.Attribute) and base.attr == "Protocol":
-            return True
-    return False
-
-
-def _is_stub_function_node(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    body = list(node.body)
-    if (
-        body
-        and isinstance(body[0], ast.Expr)
-        and isinstance(body[0].value, ast.Constant)
-        and isinstance(body[0].value.value, str)
-    ):
-        body = body[1:]
-    if not body:
-        return True
-    if len(body) != 1:
-        return False
-    stmt = body[0]
-    if isinstance(stmt, ast.Pass):
-        return True
-    if (
-        isinstance(stmt, ast.Expr)
-        and isinstance(stmt.value, ast.Constant)
-        and stmt.value.value is Ellipsis
-    ):
-        return True
-    if _is_not_implemented_raise(stmt):
-        return True
-    if isinstance(stmt, ast.Return) and _is_trivial_return_expr(stmt.value):
-        return True
-    return False
-
-
-def _is_assert_call(node: ast.Call) -> bool:
-    func = node.func
-    if isinstance(func, ast.Attribute):
-        if func.attr.startswith("assert"):
-            return True
-        if (
-            func.attr == "raises"
-            and isinstance(func.value, ast.Name)
-            and func.value.id == "pytest"
-        ):
-            return True
-    if isinstance(func, ast.Name) and func.id == "raises":
-        return True
-    return False
-
-
-def _extract_from_ast_tree(
-    tree: ast.AST,
-    *,
-    is_test_file: bool,
-    is_init_file: bool,
-    functions: list[str],
-    classes: list[str],
-    test_functions: list[str],
-    stubs: list[str],
-) -> tuple[int, int]:
-    """Walk parsed AST and collect symbols, assertions, negative tests, stubs."""
-    assertions = 0
-    negative_tests = 0
-    protocol_methods: set[int] = set()
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef):
-            classes.append(node.name)
-            if _is_protocol_class(node):
-                for item in node.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        protocol_methods.add(id(item))
-
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            functions.append(node.name)
-            is_test_fn = node.name.startswith("test_")
-            if is_test_fn:
-                test_functions.append(node.name)
-                try:
-                    seg = ast.unparse(node)
-                except Exception:
-                    seg = node.name
-                if _NEGATIVE_TEST_RE.search(seg):
-                    negative_tests += 1
-            if (
-                not is_test_file
-                and not is_init_file
-                and not _is_abstract_decorated(node)
-                and id(node) not in protocol_methods
-                and _is_stub_function_node(node)
-            ):
-                stubs.append(node.name)
-        elif isinstance(node, ast.Assert):
-            assertions += 1
-        elif isinstance(node, ast.Call) and _is_assert_call(node):
-            assertions += 1
-
-    return assertions, negative_tests
-
-
-def _extract_cli_commands_from_text(text: str) -> list[str]:
-    found: list[str] = []
-    for m in _CLI_ADD_PARSER_RE.finditer(text):
-        found.append(m.group(1))
-    for m in _CLI_COMMAND_SPEC_RE.finditer(text):
-        found.append(m.group(1))
-    for dm in _CLI_HANDLER_DICT_RE.finditer(text):
-        for km in _DICT_KEY_STR_RE.finditer(dm.group(1)):
-            found.append(km.group(1))
-    return found
-
-
-def _parse_python_hunks(
-    file_path: str,
-    hunk_chunks: list[list[tuple[int, str]]],
-) -> tuple[list[str], list[str], list[str], int, int, list[str], list[str]]:
-    """Parse added Python lines using full-module AST, hunk AST, and regex fallback."""
-    is_test = _is_test_path(file_path)
-    is_init = _is_init_path(file_path)
-    functions: list[str] = []
-    classes: list[str] = []
-    test_functions: list[str] = []
-    stubs: list[str] = []
-    warnings: list[str] = []
-    assertions = 0
-    negative_tests = 0
-
-    all_added_text = "\n".join(
-        text for chunk in hunk_chunks for _, text in chunk
-    )
-    if not all_added_text.strip():
-        return functions, classes, test_functions, 0, 0, stubs, warnings
-
-    # First try full added code as a module.
-    try:
-        tree = ast.parse(all_added_text, filename=file_path)
-        a, n = _extract_from_ast_tree(
-            tree,
-            is_test_file=is_test,
-            is_init_file=is_init,
-            functions=functions,
-            classes=classes,
-            test_functions=test_functions,
-            stubs=stubs,
-        )
-        return functions, classes, test_functions, a, n, stubs, warnings
-    except SyntaxError as module_err:
-        # Try each hunk independently with dedent.
-        parsed_any = False
-        unparsed_chunks: list[str] = []
-        for chunk in hunk_chunks:
-            chunk_text = textwrap.dedent("\n".join(text for _, text in chunk))
-            if not chunk_text.strip():
-                continue
-            try:
-                tree = ast.parse(chunk_text, filename=file_path)
-                parsed_any = True
-                a, n = _extract_from_ast_tree(
-                    tree,
-                    is_test_file=is_test,
-                    is_init_file=is_init,
-                    functions=functions,
-                    classes=classes,
-                    test_functions=test_functions,
-                    stubs=stubs,
-                )
-                assertions += a
-                negative_tests += n
-            except SyntaxError:
-                unparsed_chunks.append(chunk_text)
-
-        if unparsed_chunks:
-            # Regex fallback on unparsed hunk fragments.
-            for fragment in unparsed_chunks:
-                lines = fragment.splitlines()
-                for idx, line in enumerate(lines):
-                    cm = _CLASS_LINE_RE.match(line)
-                    if cm:
-                        classes.append(cm.group(1))
-                    dm = _DEF_LINE_RE.match(line)
-                    if dm:
-                        fn_name = dm.group(1)
-                        functions.append(fn_name)
-                        if fn_name.startswith("test_"):
-                            test_functions.append(fn_name)
-                            if _NEGATIVE_TEST_RE.search(line):
-                                negative_tests += 1
-                        # Simple stub check on next non-empty line
-                        if not is_test and not is_init:
-                            next_lines = [
-                                ln.strip() for ln in lines[idx + 1 : idx + 3] if ln.strip()
-                            ]
-                            if next_lines and next_lines[0] in {"pass", "..."}:
-                                stubs.append(fn_name)
-                            elif next_lines and next_lines[0].startswith(
-                                "raise NotImplementedError"
-                            ):
-                                stubs.append(fn_name)
-                    if _ASSERT_LINE_RE.search(line):
-                        assertions += 1
-                    if is_test and _NEGATIVE_TEST_RE.search(line):
-                        # Avoid inflating past reasonable count per chunk
-                        pass
-            if not parsed_any:
-                warnings.append(
-                    f"{file_path}: syntax fallback ({module_err.msg} at line {module_err.lineno})"
-                )
-
-    return functions, classes, test_functions, assertions, negative_tests, stubs, warnings
-
-
 def inspect_unified_diff(diff_text: str) -> DiffInspection:
     """Parse a unified diff into exact added/removed line maps and AST metrics."""
     text = str(diff_text or "")
@@ -875,47 +614,9 @@ def inspect_unified_diff(diff_text: str) -> DiffInspection:
     )
 
 
-def is_valid_unified_diff(diff_text: str) -> bool:
-    """Return True if diff_text is empty/whitespace or looks like a unified diff."""
-    text = str(diff_text or "")
-    if not text.strip():
-        return True
-    if "diff --git " in text or "\n@@ " in text or text.startswith("@@ "):
-        return True
-    has_old = text.startswith("--- ") or "\n--- " in text
-    has_new = text.startswith("+++ ") or "\n+++ " in text
-    return has_old and has_new
-
-
-def _strip_py_comment(line: str) -> str:
-    """Strip trailing Python # comments outside quoted strings."""
-    in_quote: str | None = None
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_quote is not None:
-            escaped = True
-            continue
-        if in_quote is not None:
-            if ch == in_quote:
-                in_quote = None
-            continue
-        if ch in {"'", '"'}:
-            in_quote = ch
-        elif ch == "#":
-            return line[:idx]
-    return line
-
-
 _TRIVIAL_STUB_LINE_RE = re.compile(
     r"^(?:pass|\.\.\.|raise\s+NotImplementedError(?:\(.*\))?|return(?:\s+(?:None|True|False|0|0\.0|\{\}|\[\]|\"\"|''))?)$"
 )
-
-
-def _is_truthy_env(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _resolve_jev_model() -> str:
@@ -960,94 +661,18 @@ def _resolve_openrouter_model() -> str:
     return "openrouter-resolved-unavailable"
 
 
-def _split_clauses_s0(text: str) -> list[str]:
-    """Deterministic S0 clause splitter without brittle semantic regexes."""
-    normalized = text
-    for sep in _CLAUSE_SPLIT_SEPARATORS:
-        normalized = normalized.replace(sep, "\n")
-    for punct in (". ", "! ", "? "):
-        normalized = normalized.replace(punct, ".\n")
-    clauses: list[str] = []
-    for chunk in normalized.splitlines():
-        words = chunk.split()
-        current: list[str] = []
-        for word in words:
-            cleaned = word.strip(",.:;()[]\"'").lower()
-            if cleaned in _CLAUSE_CONJUNCTIONS and current:
-                clauses.append(" ".join(current))
-                current = []
-                continue
-            current.append(word)
-        if current:
-            clauses.append(" ".join(current))
-    return clauses
-
-
-def _find_deferral_phrase_s0(clause: str) -> tuple[int, str] | None:
-    """Plain token/substring scan for deferral cues (offline S0 fallback)."""
-    lowered = " ".join(clause.lower().split())
-    best_idx = -1
-    best_phrase = ""
-    for phrase in _DEFERRAL_PHRASES:
-        idx = lowered.find(phrase)
-        if idx != -1 and (best_idx == -1 or idx < best_idx):
-            best_idx = idx
-            best_phrase = phrase
-    if best_idx == -1:
-        return None
-    return best_idx, best_phrase
-
-
-def _has_negation_before_s0(clause: str, match_idx: int) -> bool:
-    prefix = " ".join(clause.lower().split())[:match_idx]
-    for raw_tok in prefix.split():
-        tok = raw_tok.strip(",.:;()[]\"'!?-").lower()
-        if tok in _DEFERRAL_NEGATION_WORDS:
-            return True
-    return False
-
-
-def _is_stub_deferral_s0(clause: str, phrase: str) -> bool:
-    lowered = " ".join(clause.lower().split())
-    if "phase 2 stub" in phrase or "phase2 stub" in phrase:
-        return True
-    if "deferred to v2" in lowered and "stub" in lowered.split():
-        return True
-    return False
-
-
 def _scan_text_for_deferrals(
     text: str,
     *,
     file_path: str,
     line_number: int,
 ) -> list[ScopeFinding]:
-    findings: list[ScopeFinding] = []
-    for clause in _split_clauses_s0(text):
-        stripped = clause.strip()
-        if not stripped:
-            continue
-        found = _find_deferral_phrase_s0(stripped)
-        if found is None:
-            continue
-        match_idx, phrase = found
-        if _has_negation_before_s0(stripped, match_idx):
-            continue
-        severity = "P0" if _is_stub_deferral_s0(stripped, phrase) else "P1"
-        findings.append(
-            ScopeFinding(
-                family="deferred_to_v2",
-                severity=severity,
-                evidence=phrase,
-                message=(
-                    f"Ungrounded deferral '{phrase}' detected in "
-                    f"{file_path or 'pr_summary'}."
-                ),
-                file_path=file_path,
-                line_number=line_number,
-            )
-        )
-    return findings
+    return _scan_text_for_deferrals_cell(
+        text,
+        file_path=file_path,
+        line_number=line_number,
+        finding_factory=ScopeFinding,
+    )
 
 
 def detect_deferred_to_v2(
@@ -1345,35 +970,6 @@ def detect_toy_happy_path_slice(inspection: DiffInspection) -> list[ScopeFinding
             )
 
     return findings
-
-
-def _extract_numeric_assignments(
-    lines: list[tuple[int, str]],
-) -> dict[str, list[tuple[int, str, float]]]:
-    extracted: dict[str, list[tuple[int, str, float]]] = {}
-    for line_no, text in lines:
-        stripped = text.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        for match in _COMPARISON_ASSIGN_RE.finditer(text):
-            name = match.group(1)
-            op = match.group(2)
-            try:
-                val = float(match.group(3))
-            except ValueError:
-                continue
-            extracted.setdefault(name, []).append((line_no, op, val))
-    return extracted
-
-
-def _extract_brief_threshold_ops(brief_text: str) -> dict[str, str]:
-    ops: dict[str, str] = {}
-    for pat in (_THRESHOLD_BRIEF_RE, _THRESHOLD_BRIEF_GENERIC_RE):
-        for match in pat.finditer(str(brief_text or "")):
-            name = match.group(1).strip().lower()
-            if name != "min_tests":
-                ops[name] = match.group(2)
-    return ops
 
 
 def _extract_ast_cap_hits_with_dedent(

@@ -43,6 +43,23 @@ from fractalpus.architect.wave_partitioner import (
     _recommend_specialist,
     _verify_all_lanes_disjoint,
 )
+from fractalpus.strangler_cells.scorer_and_compiler_helpers import (
+    atomic_write_json as _atomic_write_json,
+    atomic_write_text as _atomic_write_text,
+    build_board_apply_plan as _build_board_apply_plan_cell,
+    build_bus_launch_manifest as _build_bus_launch_manifest_cell,
+    count_file_lines as _count_file_lines,
+    detect_hot_lock_reasons as _detect_hot_lock_reasons,
+    discover_polyglot_files as _discover_polyglot_files_cell,
+    estimate_file_tokens as _estimate_file_tokens,
+    extract_regex_import_edges as _extract_regex_import_edges_cell,
+    format_wave_compile_summary,
+    norm_native_path as _norm_native_path,
+    normalize_epic_issue_int as _normalize_epic_issue_int,
+    render_apply_command as _render_apply_command,
+    render_lane_brief as _render_lane_brief,
+    write_wave_artifacts as _write_wave_artifacts,
+)
 
 SCHEMA_VERSION = "1.0"
 WAVE_COMPILER_VERSION = "1.0"
@@ -594,45 +611,6 @@ _RS_USE_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:use|mod)\s+([A-Za-z0-9
 _GO_IMPORT_RE = re.compile(r'^\s*(?:import\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\s+)?"([^"]+)"')
 
 
-def _atomic_write_text(path: Path, text: str) -> str:
-    """Atomically write UTF-8 text to ``path`` using temp-file + os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".wave_compile_", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-        os.replace(tmp_name, str(path))
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    return path.as_posix()
-
-
-def _atomic_write_json(path: Path, payload: Any) -> str:
-    return _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=False) + "\n")
-
-
-def _count_file_lines(abs_path: Path) -> int:
-    try:
-        text = abs_path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return 0
-    if not text:
-        return 0
-    return len(text.splitlines())
-
-
-def _estimate_file_tokens(abs_path: Path) -> int:
-    try:
-        size_bytes = abs_path.stat().st_size
-    except OSError:
-        return 0
-    return max(1, size_bytes // 4) if size_bytes > 0 else 0
-
-
 def _discover_polyglot_files(
     root: Path,
     target_files: Sequence[str] | None,
@@ -640,54 +618,17 @@ def _discover_polyglot_files(
     include_tests: bool,
 ) -> tuple[list[str], dict[str, int]]:
     """Discover polyglot source files and language counts."""
-    files: list[str] = []
-    lang_counts: Counter[str] = Counter()
-
-    if target_files is not None:
-        seen: set[str] = set()
-        for raw in target_files:
-            norm = _normalize_rel_path(raw, root=root)
-            if not norm or norm in seen or not (root / norm).is_file():
-                continue
-            seen.add(norm)
-            files.append(norm)
-        files.sort()
-        for rel in files:
-            ext = posixpath.splitext(rel)[1].lower()
-            lang = POLYGLOT_EXT_TO_LANG.get(ext, "other")
-            lang_counts[lang] += 1
-        return files, dict(sorted(lang_counts.items()))
-
-    if not root.exists():
-        return [], {}
-
-    root_str = str(root)
-    for dirpath, dirnames, filenames in os.walk(root_str, topdown=True):
-        dirnames[:] = sorted(
-            d
-            for d in dirnames
-            if d not in SKIP_DIRS
-            and (include_tests or d not in TEST_DIRS)
-            and _path_within_root(root, Path(dirpath) / d)
-        )
-        for fname in sorted(filenames):
-            if not include_tests and _is_test_file(fname):
-                continue
-            ext = os.path.splitext(fname)[1].lower()
-            lang = POLYGLOT_EXT_TO_LANG.get(ext)
-            if not lang:
-                continue
-            abs_p = Path(dirpath) / fname
-            if not abs_p.is_file():
-                continue
-            rel = os.path.relpath(str(abs_p), root_str).replace("\\", "/")
-            norm = _normalize_rel_path(rel, root=root)
-            if norm:
-                files.append(norm)
-                lang_counts[lang] += 1
-
-    files.sort()
-    return files, dict(sorted(lang_counts.items()))
+    return _discover_polyglot_files_cell(
+        root,
+        target_files,
+        include_tests=include_tests,
+        ext_to_lang=POLYGLOT_EXT_TO_LANG,
+        skip_dirs=SKIP_DIRS,
+        test_dirs=TEST_DIRS,
+        is_test_file_fn=_is_test_file,
+        normalize_rel_path_fn=_normalize_rel_path,
+        path_within_root_fn=_path_within_root,
+    )
 
 
 def _run_stage1_voi(
@@ -892,117 +833,18 @@ def _extract_regex_import_edges(
     files: Sequence[str],
 ) -> set[tuple[str, str]]:
     """Lightweight regex fallback to catch directed (importer -> imported) edges across polyglot files."""
-    file_set = set(files)
-    by_stem: dict[str, list[str]] = defaultdict(list)
-    by_module: dict[str, str] = {}
-    for rel in files:
-        stem = posixpath.splitext(posixpath.basename(rel))[0]
-        by_stem[stem].append(rel)
-        no_ext = posixpath.splitext(rel)[0]
-        by_module[no_ext.replace("/", ".")] = rel
-        if rel.endswith("/__init__.py"):
-            pkg = posixpath.dirname(rel).replace("/", ".")
-            by_module[pkg] = rel
-
-    directed: set[tuple[str, str]] = set()
-    for src in files:
-        abs_p = root / src
-        try:
-            text = abs_p.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        ext = posixpath.splitext(src)[1].lower()
-        src_dir = posixpath.dirname(src)
-        candidates: list[str] = []
-
-        if ext == ".py":
-            for line in text.splitlines():
-                m = _PY_IMPORT_RE.match(line)
-                if not m:
-                    continue
-                if m.group(1):
-                    candidates.append(m.group(1).lstrip("."))
-                elif m.group(2):
-                    for part in m.group(2).split(","):
-                        tok = part.strip().split(" as ")[0].strip()
-                        if tok:
-                            candidates.append(tok)
-        elif ext in (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"):
-            for m in _TS_IMPORT_RE.finditer(text):
-                spec = m.group(1) or m.group(2) or m.group(3) or ""
-                if spec:
-                    candidates.append(spec)
-        elif ext in (".gd", ".tscn"):
-            for m in _GD_LOAD_RE.finditer(text):
-                candidates.append(m.group(1))
-        elif ext == ".blood":
-            for line in text.splitlines():
-                m = _BLOOD_IMPORT_RE.match(line)
-                if m:
-                    candidates.append(m.group(1))
-        elif ext == ".rs":
-            for line in text.splitlines():
-                m = _RS_USE_RE.match(line)
-                if m:
-                    candidates.append(m.group(1).replace("::", "/"))
-        elif ext == ".go":
-            for line in text.splitlines():
-                m = _GO_IMPORT_RE.match(line)
-                if m:
-                    candidates.append(m.group(1))
-
-        for raw_spec in candidates:
-            spec = raw_spec.strip()
-            if not spec:
-                continue
-            # Direct repo-relative match
-            norm_direct = _normalize_rel_path(spec)
-            if norm_direct in file_set and norm_direct != src:
-                directed.add((src, norm_direct))
-                continue
-            # Relative path resolution (e.g. ./foo, ../bar)
-            if spec.startswith("."):
-                joined = _normalize_rel_path(posixpath.join(src_dir, spec))
-                if joined in file_set and joined != src:
-                    directed.add((src, joined))
-                    continue
-                for try_ext in POLYGLOT_EXT_TO_LANG:
-                    if (joined + try_ext) in file_set and (joined + try_ext) != src:
-                        directed.add((src, joined + try_ext))
-                        break
-                continue
-            # Dotted module match
-            if spec in by_module and by_module[spec] != src:
-                directed.add((src, by_module[spec]))
-                continue
-            # Unique stem fallback for local imports (e.g. `use crate::foo` or `import foo`)
-            tail = spec.replace("::", "/").replace(".", "/").rstrip("/").split("/")[-1]
-            matches = [p for p in by_stem.get(tail, ()) if p != src]
-            if len(matches) == 1:
-                directed.add((src, matches[0]))
-
-    return directed
-
-
-def _detect_hot_lock_reasons(
-    *,
-    lines: int,
-    import_fan_in: int,
-    commit_touches: int,
-    is_dispatch_hub: bool,
-    hot_lock_loc_threshold: int,
-    hot_lock_fan_in_churn_threshold: int,
-) -> list[str]:
-    reasons: list[str] = []
-    if lines > hot_lock_loc_threshold:
-        reasons.append(f"loc_exceeds_{hot_lock_loc_threshold} ({lines} lines)")
-    if import_fan_in >= 2 and (import_fan_in * max(1, commit_touches)) >= hot_lock_fan_in_churn_threshold:
-        reasons.append(
-            f"fan_in_churn_{import_fan_in}x{max(1, commit_touches)}_ge_{hot_lock_fan_in_churn_threshold}"
-        )
-    if is_dispatch_hub and lines >= 600:
-        reasons.append(f"dispatch_hub_with_{lines}_lines")
-    return reasons
+    return _extract_regex_import_edges_cell(
+        root,
+        files,
+        ext_to_lang=POLYGLOT_EXT_TO_LANG,
+        normalize_rel_path_fn=_normalize_rel_path,
+        py_import_re=_PY_IMPORT_RE,
+        ts_import_re=_TS_IMPORT_RE,
+        gd_load_re=_GD_LOAD_RE,
+        blood_import_re=_BLOOD_IMPORT_RE,
+        rs_use_re=_RS_USE_RE,
+        go_import_re=_GO_IMPORT_RE,
+    )
 
 
 def _bind_lane_to_squad(
@@ -1133,86 +975,6 @@ def _bind_lane_to_squad(
     }
 
 
-def _render_apply_command(argv: list[str]) -> str:
-    """Display only. Automation should pass architect_apply_argv without a shell."""
-    if os.name != "nt":
-        return shlex.join(argv)
-    # Double quotes also protect operators in cmd.exe for ordinary Windows paths.
-    if not re.search(r'[$`"%!“”„]', argv[-1]):
-        return " ".join([*argv[:-1], f'"{argv[-1]}"'])
-    # PowerShell literal strings escape embedded quote characters by doubling.
-    path = re.sub("[‘’‚‛']", lambda m: m[0] * 2, argv[-1])
-    return " ".join([*argv[:-1], f"'{path}'"])
-
-
-def _render_lane_brief(
-    lane: Mapping[str, Any],
-    *,
-    epic_description: str,
-    epic_issue: int | str | None,
-) -> str:
-    slot = str(lane.get("slot") or "")
-    title = str(lane.get("title") or slot)
-    stage = int(lane.get("stage", 3))
-    globs = list(lane.get("owned_globs") or [])
-    files = list(lane.get("files") or [])
-    depends_on = list(lane.get("depends_on") or [])
-    squad = lane.get("squad_binding") if isinstance(lane.get("squad_binding"), Mapping) else {}
-
-    lines: list[str] = [
-        f"# Lane Brief: {slot}",
-        "",
-        f"- **Title**: {title}",
-        f"- **Stage**: Stage-{stage} ({'Strangler-Fig Pre-Split' if stage == 0 else 'AST-Disjoint Micro-Lane'})",
-    ]
-    if epic_issue is not None:
-        lines.append(f"- **Epic Issue**: #{epic_issue}")
-    if epic_description:
-        lines.append(f"- **Epic**: {epic_description}")
-    if depends_on:
-        lines.append(f"- **Depends On**: {', '.join(depends_on)}")
-    if squad:
-        lines.append(
-            f"- **Squad**: `{squad.get('squad_id', '')}` (role=`{squad.get('role', 'implementer')}`, "
-            f"domain=`{squad.get('domain', 'core')}`)"
-        )
-    lines.append("")
-    lines.append("## Owned Globs (Strictly Disjoint)")
-    for g in globs:
-        lines.append(f"- `{g}`")
-    lines.append("")
-    lines.append("## Target Files")
-    for f in files:
-        lines.append(f"- `{f}`")
-
-    if lane.get("is_stage0_strangler_lane"):
-        lines.append("")
-        lines.append("## Stage-0 Strangler-Fig Pre-Split")
-        shell = "PowerShell" if os.name == "nt" else "POSIX sh"
-        lines.append(f"- **Command** ({shell}): `{lane['architect_apply_command']}`")
-        reasons = list(lane.get("hot_lock_reasons") or [])
-        if reasons:
-            lines.append(f"- **Hot-Lock Reasons**: {', '.join(reasons)}")
-        cells = list(lane.get("proposed_cells") or [])
-        if cells:
-            lines.append(f"- **Proposed Cells**: {len(cells)}")
-
-    lines.append("")
-    return "\n".join(lines)
-
-
-def _normalize_epic_issue_int(epic_issue: int | str | None) -> int | None:
-    if epic_issue is None or isinstance(epic_issue, bool):
-        return None
-    if isinstance(epic_issue, int):
-        return epic_issue if epic_issue >= 1 else None
-    text = str(epic_issue).strip().lstrip("#")
-    if text.isdigit():
-        val = int(text)
-        return val if val >= 1 else None
-    return None
-
-
 def _build_board_apply_plan(
     *,
     epic_description: str,
@@ -1221,54 +983,14 @@ def _build_board_apply_plan(
     micro_lanes: Sequence[Mapping[str, Any]],
     repo_slug: str = "",
 ) -> dict[str, Any]:
-    all_lanes = [*stage0_lanes, *micro_lanes]
-    if not all_lanes:
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "repo": repo_slug,
-            "epics": [],
-            "standalone_issues": [],
-        }
-
-    level = "L2" if len(all_lanes) >= 15 else "L3"
-    sub_issues: list[dict[str, Any]] = []
-    for lane in all_lanes:
-        slot = str(lane["slot"])
-        labels = ["type:feature", f"level:{level}", "status:ready"]
-        command = {}
-        if lane.get("is_stage0_strangler_lane"):
-            command = {
-                "architect_apply_argv": list(lane["architect_apply_argv"]),
-                "architect_apply_command": lane["architect_apply_command"],
-            }
-        sub_issues.append(
-            {
-                **command,
-                "key": slot,
-                "title": str(lane["title"]),
-                "body": str(lane.get("brief_markdown") or lane["title"]),
-                "status": "ready",
-                "labels": labels,
-                "owned_globs": list(lane["owned_globs"]),
-            }
-        )
-
-    epic_entry: dict[str, Any] = {
-        "key": "epic_wave",
-        "title": epic_description.strip() or "Compiled Parallel Wave",
-        "status": "ready",
-        "labels": ["type:epic", "level:L0", "status:ready"],
-        "sub_issues": sub_issues,
-    }
-    if epic_issue_int is not None:
-        epic_entry["existing_issue"] = epic_issue_int
-
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "repo": repo_slug,
-        "epics": [epic_entry],
-        "standalone_issues": [],
-    }
+    return _build_board_apply_plan_cell(
+        epic_description=epic_description,
+        epic_issue_int=epic_issue_int,
+        stage0_lanes=stage0_lanes,
+        micro_lanes=micro_lanes,
+        schema_version=SCHEMA_VERSION,
+        repo_slug=repo_slug,
+    )
 
 
 def _build_bus_launch_manifest(
@@ -1283,64 +1005,19 @@ def _build_bus_launch_manifest(
     repo_slug: str,
     voi_priority_map: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
-    priority_map = voi_priority_map or {}
-    conversations: list[dict[str, Any]] = []
-    for lane in [*stage0_lanes, *micro_lanes]:
-        squad = lane.get("squad_binding") if isinstance(lane.get("squad_binding"), Mapping) else {}
-        lane_files = list(lane.get("files") or [])
-        voi_priority = max(
-            (float(priority_map.get(f, 0.0)) for f in lane_files),
-            default=0.0,
-        )
-        is_s0 = bool(lane.get("is_stage0_strangler_lane"))
-        conv: dict[str, Any] = {
-            "slot": str(lane["slot"]),
-            "title": str(lane["title"]),
-            "level": "L2",
-            "role": str(squad.get("role") or "implementer"),
-            "stage": int(lane.get("stage", 3)),
-            "is_stage0_strangler_lane": is_s0,
-            "depends_on": list(lane.get("depends_on") or []),
-            "owned_globs": list(lane["owned_globs"]),
-            "files": lane_files,
-            "brief_file": lane["brief_path"],
-            "output_dir": lane["output_dir"],
-            "brief_markdown": str(lane.get("brief_markdown") or ""),
-            "speciated_squad": dict(squad),
-            "voi_priority": round(voi_priority, 6),
-        }
-        if is_s0 and lane.get("architect_apply_command"):
-            conv["architect_apply_argv"] = list(lane["architect_apply_argv"])
-            conv["architect_apply_command"] = str(lane["architect_apply_command"])
-        if parent_cid:
-            conv["parent_conversation_id"] = parent_cid
-        if epic_issue_int is not None:
-            conv["epic_issue"] = epic_issue_int
-        conversations.append(conv)
-
-    metadata: dict[str, Any] = {
-        "parallelism_mode": "unlimited",
-        "granularity": granularity,
-        "stage0_strangler_slots": [str(ln["slot"]) for ln in stage0_lanes],
-        "micro_lane_slots": [str(ln["slot"]) for ln in micro_lanes],
-        "wave_compiler_version": WAVE_COMPILER_VERSION,
-    }
-    if repo_slug:
-        metadata["repo_slug"] = repo_slug
-
-    manifest: dict[str, Any] = {
-        "schema_version": BUS_MANIFEST_SCHEMA_VERSION,
-        "run_id": run_id,
-        "auto_role_layer": "L2",
-        "parent_conversation_id": parent_cid,
-        "repo_root": root.as_posix(),
-        "metadata": metadata,
-        "tags": ["architect", "wave-compiler", f"granularity:{granularity}"],
-        "conversations": conversations,
-    }
-    if epic_issue_int is not None:
-        manifest["epic_issue"] = epic_issue_int
-    return manifest
+    return _build_bus_launch_manifest_cell(
+        run_id=run_id,
+        root=root,
+        epic_issue_int=epic_issue_int,
+        parent_cid=parent_cid,
+        granularity=granularity,
+        stage0_lanes=stage0_lanes,
+        micro_lanes=micro_lanes,
+        repo_slug=repo_slug,
+        bus_manifest_schema_version=BUS_MANIFEST_SCHEMA_VERSION,
+        wave_compiler_version=WAVE_COMPILER_VERSION,
+        voi_priority_map=voi_priority_map,
+    )
 
 
 def _emit_architect_decision_effect(
@@ -1427,32 +1104,6 @@ def _emit_ledger_event(
         receipt["recorded"] = True
     except Exception as exc:  # noqa: BLE001
         receipt.update(recorded=False, error=str(exc))
-
-
-def _write_wave_artifacts(
-    report: dict[str, Any],
-    output_dir: str | Path | None,
-    board_plan_out: str | Path | None,
-    bus_manifest_out: str | Path | None,
-    *,
-    suppress_manifest: bool = False,
-) -> None:
-    """Finish all requested JSON writes before the compiler can claim credit."""
-    written = report["written_artifacts"]
-    out = Path(output_dir).resolve() if output_dir is not None else None
-    for key, extra in (
-        ("board_apply_plan", board_plan_out),
-        ("bus_launch_manifest", bus_manifest_out),
-    ):
-        if key == "bus_launch_manifest" and suppress_manifest:
-            continue
-        if out is not None:
-            written[key] = _atomic_write_json(out / f"{key}.json", report[key])
-        if extra is not None:
-            written[f"{key}_out"] = _atomic_write_json(Path(extra).absolute(), report[key])
-    if out is not None:
-        # This snapshot can attest only to invocation. The caller gets the final receipt.
-        written["wave_compile_report"] = _atomic_write_json(out / "wave_compile_report.json", report)
 
 
 def compile_parallel_wave(
@@ -2314,39 +1965,6 @@ def predict_wave_merge_conflicts_s0(
         repo_root=repo_root,
         prefer_native=prefer_native,
     )
-
-
-def format_wave_compile_summary(report: Mapping[str, Any]) -> str:
-    """Format a concise human-readable summary of a ``compile_parallel_wave`` report."""
-    repo_root = str(report.get("repo_root") or "")
-    granularity = str(report.get("granularity") or "micro")
-    file_count = int(report.get("file_count") or 0)
-    lane_count = int(report.get("lane_count") or 0)
-    s0_count = int(report.get("stage0_strangler_count") or 0)
-    micro_count = int(report.get("micro_lane_count") or 0)
-    disjoint = bool(report.get("disjoint_verified", False))
-    overlaps = int(report.get("overlap_count") or 0)
-    voi = report.get("stage1_voi") if isinstance(report.get("stage1_voi"), Mapping) else {}
-    cone = report.get("stage2_cone_audit") if isinstance(report.get("stage2_cone_audit"), Mapping) else {}
-    squads = report.get("squad_binding_summary") if isinstance(report.get("squad_binding_summary"), Mapping) else {}
-
-    lines = [
-        f"Wave Compile Summary ({granularity}): {file_count} files -> {lane_count} lanes "
-        f"({s0_count} Stage-0 strangler, {micro_count} micro-lanes)",
-        f"Repo: {repo_root}",
-        f"Disjoint: {'OK' if disjoint else 'FAILED'} (overlaps={overlaps})",
-        f"Engine: {(report.get('native_architect') or {}).get('engine', 'python_fallback')} "
-        f"(native={bool((report.get('native_architect') or {}).get('used_native', False))})",
-        f"Stage-1 VoI: selected={voi.get('selected_count', 0)}, "
-        f"skipped={voi.get('skipped_count', 0)}, "
-        f"token_reduction={voi.get('token_reduction_pct', 0.0)}%",
-        f"Stage-2 Cones: risk={cone.get('overall_risk_band', 'low')} "
-        f"(max={cone.get('max_risk_score', 0.0)}, high_risk_pairs={len(cone.get('high_risk_pairs') or [])})",
-        f"Squads: bound={squads.get('total_bound', 0)}, "
-        f"unique={len(squads.get('unique_squads_used') or [])}, "
-        f"warnings={squads.get('warning_count', 0)}",
-    ]
-    return "\n".join(lines)
 
 
 __all__ = [

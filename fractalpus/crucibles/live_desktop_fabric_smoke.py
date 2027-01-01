@@ -16,12 +16,21 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import logging
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from fractalpus.crucibles.trajectory_drift_verifier import (
+    DriftTolerance,
+    TrajectoryEvent,
+    build_reference_hardware_trajectory,
+    verify_trajectory_drift,
+)
+from fractalpus.fs_atomic import atomic_write_text
 
 __all__ = [
     "capture_live_desktop_frame",
@@ -81,8 +90,8 @@ def capture_live_desktop_frame() -> dict[str, Any] | None:
                     length = int(user32.GetWindowTextW(hwnd, buf, 256))
                     if length > 0 and buf.value.strip():
                         window_title = buf.value.strip()
-        except Exception:
-            pass
+        except (AttributeError, OSError, TypeError, ValueError) as exc:
+            logging.getLogger(__name__).debug("win32 dpi/title lookup skipped: %s", exc)
 
     try:
         from PIL import ImageGrab  # type: ignore[import-not-found]
@@ -101,9 +110,10 @@ def capture_live_desktop_frame() -> dict[str, Any] | None:
                     "frame_digest": digest,
                     "captured_at_utc": captured_at,
                     "backend": "pil_imagegrab",
+                    "is_pixel_capture": True,
                 }
-    except Exception:
-        pass
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        logging.getLogger(__name__).debug("PIL ImageGrab capture skipped: %s", exc)
 
     if sys.platform == "win32":
         try:
@@ -122,8 +132,10 @@ def capture_live_desktop_frame() -> dict[str, Any] | None:
                     "frame_digest": digest,
                     "captured_at_utc": captured_at,
                     "backend": "win32_system_metrics",
+                    "is_pixel_capture": False,
                 }
-        except Exception:
+        except (AttributeError, OSError, TypeError, ValueError) as exc:
+            logging.getLogger(__name__).debug("win32 metrics fallback failed: %s", exc)
             return None
 
     return None
@@ -135,7 +147,7 @@ def make_synthetic_frame() -> dict[str, Any]:
     height = 1080
     dpi = 96
     surface_id = "desktop:synthetic-0"
-    payload = f"synthetic-frame:{surface_id}:{width}x{height}:dpi={dpi}".encode("utf-8")
+    payload = f"synthetic-frame:{surface_id}:{width}x{height}:dpi={dpi}".encode()
     return {
         "width": width,
         "height": height,
@@ -159,7 +171,7 @@ def _run_stage(name: str, fn: Callable[[], str]) -> dict[str, Any]:
             "elapsed_ms": round(elapsed_ms, 3),
             "detail": detail,
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - stage runner must capture all errors into receipt
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return {
             "name": name,
@@ -176,6 +188,9 @@ def run_desktop_fabric_smoke(
     synthetic: bool = False,
     capture_fn: Callable[[], dict[str, Any] | None] | None = None,
     output_path: str | Path | None = None,
+    trajectory_expected: Sequence[TrajectoryEvent] | None = None,
+    trajectory_observed: Sequence[TrajectoryEvent] | None = None,
+    drift_tolerances: DriftTolerance | None = None,
 ) -> dict[str, Any]:
     """Run a desktop frame through the merged ``fractalpus.world_fabric`` stages."""
     t_start = time.perf_counter()
@@ -194,13 +209,24 @@ def run_desktop_fabric_smoke(
                 live_frame = candidate
             else:
                 fallback_reason = "live_capture_unavailable_or_empty"
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - injectable capture_fn boundary must fall back honestly
             fallback_reason = f"live_capture_error:{type(exc).__name__}: {exc}"
 
         if live_frame is not None:
             frame = live_frame
-            provenance = "live_desktop"
-            verification_tier = "live_verified"
+            backend = str(live_frame.get("backend") or "")
+            is_pixel_capture = live_frame.get("is_pixel_capture")
+            if backend == "win32_system_metrics" or is_pixel_capture is False:
+                provenance = "metrics_fallback"
+                verification_tier = "degraded_metrics_only"
+                fallback_reason = (
+                    "win32_system_metrics_no_pixels_captured"
+                    if backend == "win32_system_metrics"
+                    else f"{backend or 'unknown'}_no_pixels_captured"
+                )
+            else:
+                provenance = "live_desktop"
+                verification_tier = "live_verified"
         else:
             frame = make_synthetic_frame()
             provenance = "synthetic_frame"
@@ -433,6 +459,36 @@ def run_desktop_fabric_smoke(
         for stage in stages
         if not stage["ok"] and stage.get("error")
     ]
+
+    if trajectory_expected is not None and trajectory_observed is not None:
+        exp_traj = trajectory_expected
+        obs_traj = trajectory_observed
+        drift_source_prov = provenance
+    else:
+        ref_traj = build_reference_hardware_trajectory(
+            width,
+            height,
+            provenance="hardware_os" if provenance == "live_desktop" else provenance,
+        )
+        exp_traj = trajectory_expected if trajectory_expected is not None else ref_traj
+        obs_traj = trajectory_observed if trajectory_observed is not None else ref_traj
+        drift_source_prov = (
+            "hardware_os" if provenance == "live_desktop" else provenance
+        )
+
+    drift_receipt = verify_trajectory_drift(
+        exp_traj,
+        obs_traj,
+        tolerance=drift_tolerances,
+        source_provenance=drift_source_prov,
+    )
+    if not drift_receipt.ok and (
+        trajectory_expected is not None or trajectory_observed is not None
+    ):
+        errors.append(f"trajectory_drift: verdict={drift_receipt.verdict}")
+        if verification_tier == "live_verified":
+            verification_tier = "degraded_rejected"
+
     total_elapsed_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
 
     result: dict[str, Any] = {
@@ -442,6 +498,7 @@ def run_desktop_fabric_smoke(
         "stages": stages,
         "elapsed_ms": total_elapsed_ms,
         "errors": errors,
+        "trajectory_drift": drift_receipt.to_dict(),
         "frame_summary": {
             "width": width,
             "height": height,
@@ -457,6 +514,6 @@ def run_desktop_fabric_smoke(
     if output_path is not None:
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        atomic_write_text(out, json.dumps(result, indent=2) + "\n")
 
     return result

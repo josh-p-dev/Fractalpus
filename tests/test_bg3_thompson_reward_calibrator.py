@@ -76,8 +76,8 @@ def test_atomic_persistence_round_trip(tmp_path: Path) -> None:
     cal = ThompsonRewardCalibrator(latency_weight=0.08, cost_weight=0.2)
     cal.record_many(
         [
-            MergeOutcomeTelemetry(arm="gemini-helium-low", passed=True, latency_s=12.0, cost_usd=0.02),
-            MergeOutcomeTelemetry(arm="gemini-helium-medium", passed=True, latency_s=35.0, cost_usd=0.25),
+            MergeOutcomeTelemetry(arm="tier_eco_arm", passed=True, latency_s=12.0, cost_usd=0.02),
+            MergeOutcomeTelemetry(arm="tier_cruise_arm", passed=True, latency_s=35.0, cost_usd=0.25),
         ]
     )
 

@@ -296,6 +296,12 @@ def test_collector_ops_signals_v521_triaged_scars_degraded_organs_autopilot_subd
     (ops / "shifts" / "shift_001.json").write_text("{}", encoding="utf-8")
     (shifts_nested / "shift_002.json").write_text("{}", encoding="utf-8")
 
+    # Seed explicit shift handoffs (#6722 separates shift_handoffs_count from shifts_count)
+    handoffs_dir = ops / "handoffs"
+    handoffs_dir.mkdir(parents=True, exist_ok=True)
+    (handoffs_dir / "handoff_001.md").write_text("# Handoff 1\n", encoding="utf-8")
+    (ops / "SHIFT_HANDOFF.json").write_text("{}", encoding="utf-8")
+
     signals = collect_ops_signals(tmp_path, depth="deep")
     assert signals["scar_count"] >= 501
     assert signals["degraded_organs_count"] == 3

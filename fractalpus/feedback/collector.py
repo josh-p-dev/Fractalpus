@@ -135,18 +135,46 @@ def _count_files(directory: Path, pattern: str = "*") -> int:
         return 0
 
 
+_SMARTSCRIPT_SUFFIXES = frozenset({".py", ".sh", ".json", ".yaml", ".yml"})
+_SMARTSCRIPT_IGNORED_DIRS = frozenset({"runs", "packs", "logs", "cache", "tmp", "__pycache__"})
+
+
 def _count_smartscript_files(repo_root: Path) -> int:
     root = Path(repo_root)
     seen: set[Path] = set()
-    ops_packs_dir = root / ".ops" / "smartscripts" / "packs"
+    ops_ss_dir = root / ".ops" / "smartscripts"
+    if ops_ss_dir.is_dir():
+        try:
+            for p in ops_ss_dir.iterdir():
+                if _is_forbidden_path(p):
+                    continue
+                if p.is_file() and p.suffix.lower() in _SMARTSCRIPT_SUFFIXES:
+                    seen.add(p.resolve())
+                elif (
+                    p.is_dir()
+                    and not p.name.startswith(".")
+                    and p.name.lower() not in _SMARTSCRIPT_IGNORED_DIRS
+                ):
+                    try:
+                        if any(
+                            child.is_file()
+                            and child.suffix.lower() in _SMARTSCRIPT_SUFFIXES
+                            and not _is_forbidden_path(child)
+                            for child in p.iterdir()
+                        ):
+                            seen.add(p.resolve())
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    ops_packs_dir = ops_ss_dir / "packs"
     if ops_packs_dir.is_dir():
         try:
             for p in ops_packs_dir.iterdir():
                 if _is_forbidden_path(p):
                     continue
                 if (
-                    p.is_file()
-                    and p.suffix.lower() in {".py", ".sh", ".json", ".yaml", ".yml"}
+                    p.is_file() and p.suffix.lower() in _SMARTSCRIPT_SUFFIXES
                 ) or (p.is_dir() and not p.name.startswith(".")):
                     seen.add(p.resolve())
         except OSError:
@@ -165,7 +193,7 @@ def _count_smartscript_files(repo_root: Path) -> int:
             for p in ss_dir.iterdir():
                 if (
                     p.is_file()
-                    and p.suffix.lower() in {".py", ".sh", ".json", ".yaml", ".yml"}
+                    and p.suffix.lower() in _SMARTSCRIPT_SUFFIXES
                     and not _is_forbidden_path(p)
                 ):
                     seen.add(p.resolve())

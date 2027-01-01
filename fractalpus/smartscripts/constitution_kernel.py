@@ -138,7 +138,43 @@ def scan_artifact_findings(content: str, *, file_label: str = "<inline>") -> lis
             findings.append({"mode": "mock_tautology_test", "ref": ref, "snippet": lines[ln - 1].strip()[:160]})
     return sorted(findings, key=lambda f: (f.get("mode", ""), f.get("ref", ""), f.get("snippet", "")))
 
-PORTAL_URIS: dict[str, str] = {k: f"depot://constitution/{k}" for k in ("review", "drift", "amend", "evolve")}
+PORTAL_URIS: dict[str, str] = {
+    k: f"depot://constitution/constitution-{k}"
+    for k in ("review", "drift", "amend", "evolve")
+}
+PORTAL_URI_ALIASES: dict[str, str] = {
+    f"depot://constitution/{k}": v for k, v in PORTAL_URIS.items()
+}
+
+
+def resolve_portal_uri(uri_or_key: str) -> str:
+    """Resolve a canonical key, canonical URI, or short alias to the canonical portal URI."""
+    if not isinstance(uri_or_key, str) or not uri_or_key.strip():
+        raise ValueError("uri_or_key must be a non-empty str")
+    key = uri_or_key.strip()
+    if key in PORTAL_URIS:
+        return PORTAL_URIS[key]
+    if key in PORTAL_URI_ALIASES:
+        return PORTAL_URI_ALIASES[key]
+    if key in PORTAL_URIS.values():
+        return key
+    raise ValueError(f"Unknown constitution portal URI or key: {uri_or_key!r}")
+
+
+def persist_baseline_manifest(
+    repo_root: Path | str,
+    manifest_payload: Mapping[str, Any] | None = None,
+) -> Path:
+    """Atomically persist baseline ``.ops/substrate_manifest.json`` via ``fractalpus.fs_atomic``."""
+    from fractalpus.fs_atomic import atomic_write_json
+
+    root = _validate_path_arg(repo_root, "repo_root")
+    mp = root / DEFAULT_MANIFEST_REL
+    if mp.is_symlink():
+        raise ConstitutionError(f"substrate manifest at {mp} must not be a symlink")
+    payload = dict(manifest_payload) if manifest_payload is not None else build_substrate_manifest(root)
+    atomic_write_json(mp, payload, indent=2, sort_keys=True)
+    return mp
 DEFAULT_DOCTRINE_REL, DEFAULT_PIN_REL = "docs/DOCTRINE.json", f".ops/{DEFAULT_PIN_FILENAME}"
 DEFAULT_HMAC_ENV_VAR, _FALLBACK_HMAC_KEY = "FRACTALPUS_CONSTITUTION_HMAC_KEY", "fractalpus-constitution-local-hmac-key"
 evaluate_waiver = _depot_evaluate_waiver
@@ -239,7 +275,10 @@ def run_constitution_evolve(repo_root: Path | str = ".", *, prev_manifest: Subst
             raise ConstitutionError(f"substrate manifest at {mp} must be a JSON object, got {type(loaded_manifest).__name__}")
         prev = prev_manifest or to_depot_substrate_manifest(loaded_manifest)
     else:
-        prev = prev_manifest or to_depot_substrate_manifest(build_substrate_manifest(root))
+        baseline_dict = build_substrate_manifest(root)
+        if prev_manifest is None:
+            persist_baseline_manifest(root, baseline_dict)
+        prev = prev_manifest or to_depot_substrate_manifest(baseline_dict)
     curr = curr_manifest or to_depot_substrate_manifest(build_substrate_manifest(root))
     if prev.manifest_sha256 == curr.manifest_sha256:
         return sign_receipt({"portal": PORTAL_URIS["evolve"], "status": "ok", "short_circuited": True, "llm_calls": 0, "changed": False, "should_evolve": False, "reasons": [], "proposals": [], "manifest_sha256": curr.manifest_sha256, "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3)}, _resolve_hmac_key(secret_key))
@@ -293,4 +332,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 if __name__ == "__main__":
     raise SystemExit(main())
 
-__all__ = ["ALIGNMENT_VERDICTS", "DEFAULT_DOCTRINE_REL", "DEFAULT_HMAC_ENV_VAR", "DEFAULT_PIN_FILENAME", "DEFAULT_PIN_REL", "DEPOT_AVAILABLE", "MAX_AUDIT_DEPTH", "MAX_BINDING_TTL_DAYS", "MAX_WAIVER_TTL_HOURS", "PORTAL_URIS", "STACK_ENV_VAR", "AirlockViolationError", "AlignmentVerdict", "ConstitutionError", "ConstitutionKernel", "ConstitutionReviewSmartScript", "ConstitutionalAxiomV2", "ConstitutionalMixin", "ConstitutionalVerdictV1", "CycleDetectedError", "DepotSmartScript", "FractalpusConstitutionKernel", "MechanismBindingV2", "NMinus1ViolationError", "ReceiptVerificationError", "SubstrateDiffResult", "SubstrateManifestV1", "TemporalConstitutionError", "TemporalConstitutionV2", "WaiverUnauthorizedError", "assert_valid_receipt", "canonical_json_dumps", "capture_substrate_manifest", "check_airlock", "check_intelligence_availability", "compute_cache_key", "compute_hmac_signature", "dedup_fingerprint", "detect_prompt_injection", "diff_substrate_manifests", "evaluate_waiver", "fence_untrusted_content", "load_doctrine_text", "main", "run_constitution_amend", "run_constitution_drift", "run_constitution_evolve", "run_constitution_review", "scan_artifact_findings", "sign_receipt", "verify_hmac_signature", "verify_receipt"]
+__all__ = ["ALIGNMENT_VERDICTS", "DEFAULT_DOCTRINE_REL", "DEFAULT_HMAC_ENV_VAR", "DEFAULT_PIN_FILENAME", "DEFAULT_PIN_REL", "DEPOT_AVAILABLE", "MAX_AUDIT_DEPTH", "MAX_BINDING_TTL_DAYS", "MAX_WAIVER_TTL_HOURS", "PORTAL_URIS", "PORTAL_URI_ALIASES", "STACK_ENV_VAR", "AirlockViolationError", "AlignmentVerdict", "ConstitutionError", "ConstitutionKernel", "ConstitutionReviewSmartScript", "ConstitutionalAxiomV2", "ConstitutionalMixin", "ConstitutionalVerdictV1", "CycleDetectedError", "DepotSmartScript", "FractalpusConstitutionKernel", "MechanismBindingV2", "NMinus1ViolationError", "ReceiptVerificationError", "SubstrateDiffResult", "SubstrateManifestV1", "TemporalConstitutionError", "TemporalConstitutionV2", "WaiverUnauthorizedError", "assert_valid_receipt", "canonical_json_dumps", "capture_substrate_manifest", "check_airlock", "check_intelligence_availability", "compute_cache_key", "compute_hmac_signature", "dedup_fingerprint", "detect_prompt_injection", "diff_substrate_manifests", "evaluate_waiver", "fence_untrusted_content", "load_doctrine_text", "main", "persist_baseline_manifest", "resolve_portal_uri", "run_constitution_amend", "run_constitution_drift", "run_constitution_evolve", "run_constitution_review", "scan_artifact_findings", "sign_receipt", "verify_hmac_signature", "verify_receipt"]

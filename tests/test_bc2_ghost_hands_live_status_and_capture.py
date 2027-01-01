@@ -53,12 +53,13 @@ sys.exit(2)
 def test_probe_readiness_missing_cli_falls_back_gracefully(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
     monkeypatch.delenv("FRACTALPUS_GHOST_HANDS_CLI_BIN", raising=False)
     monkeypatch.delenv("FRACTALPUS_GHOST_HANDS_BIN", raising=False)
-    monkeypatch.setattr(
-        "fractalpus.mcp_server.ghost_hands_tools._resolve_ghost_hands_cli_binary",
-        lambda _root: None,
-    )
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.setenv("USERPROFILE", str(empty_home))
     result = _CoreGhostHandsBootstrap.probe_ghost_hands_readiness(
         tmp_path, probe_cdp_socket=False
     )

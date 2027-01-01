@@ -940,10 +940,7 @@ def _build_session_injection_with_pending(
                 header_bits.append(auto_sync_banner)
         else:
             skipped_optional.append("auto_sync_plugin")
-        if _budget_has_room(deadline) and (
-            "hooks.guards.session_auto_upgrade" in sys.modules
-            or os.environ.get("FRACTALPUS_ENABLE_SESSION_AUTO_UPGRADE") == "1"
-        ):
+        if _budget_has_room(deadline) and os.environ.get("FRACTALPUS_DISABLE_SESSION_AUTO_UPGRADE") != "1":
             try:
                 _au_spec = importlib.util.spec_from_file_location("hooks.guards.session_auto_upgrade", str(_HOOKS_DIR / "guards" / "session_auto_upgrade.py"))
                 _au_mod = importlib.util.module_from_spec(_au_spec) if _au_spec and _au_spec.loader else None

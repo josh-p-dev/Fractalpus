@@ -331,3 +331,34 @@ def test_progressive_disclosure_pointer_and_budget(tmp_path: Path) -> None:
     )
     assert dedup["deduplicated"] is True
     assert dedup["text"] == ""
+
+
+def test_session_auto_upgrade_opt_out_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """session_auto_upgrade runs without FRACTALPUS_ENABLE_SESSION_AUTO_UPGRADE=1 and skips on DISABLE=1."""
+    monkeypatch.delenv("FRACTALPUS_ENABLE_SESSION_AUTO_UPGRADE", raising=False)
+    monkeypatch.delenv("FRACTALPUS_DISABLE_SESSION_AUTO_UPGRADE", raising=False)
+    sys.modules.pop("hooks.guards.session_auto_upgrade", None)
+
+    ss = _load_module("hooks.session_start_au_gate", "hooks/session_start.py")
+    (tmp_path / ".ops").mkdir(parents=True, exist_ok=True)
+    payload = {"workspacePaths": [str(tmp_path)], "conversationId": "conv-au-gate-test"}
+
+    called: list[str] = []
+    real_exec = importlib.machinery.SourceFileLoader.exec_module
+
+    def _spy_exec(self: Any, module: Any) -> Any:
+        if getattr(module, "__name__", "") == "hooks.guards.session_auto_upgrade":
+            called.append("invoked")
+        return real_exec(self, module)
+
+    monkeypatch.setattr(importlib.machinery.SourceFileLoader, "exec_module", _spy_exec)
+
+    # Case 1: Default (no ENABLE env var) -> session_auto_upgrade IS invoked
+    ss._build_session_injection_with_pending(payload, budget_ms=5000.0)
+    assert called == ["invoked"]
+
+    # Case 2: FRACTALPUS_DISABLE_SESSION_AUTO_UPGRADE=1 -> skipped
+    called.clear()
+    monkeypatch.setenv("FRACTALPUS_DISABLE_SESSION_AUTO_UPGRADE", "1")
+    ss._build_session_injection_with_pending(payload, budget_ms=5000.0)
+    assert called == []

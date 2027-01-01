@@ -283,6 +283,15 @@ def _render_stack_pcp_md(
     if exo.get("suggested") and exo.get("hint"):
         lines.append(f"- **Brownfield `/exorcise`:** {exo['hint']}")
 
+    lines.extend(
+        [
+            "",
+            "## Living GitHub Memory",
+            "- Track Epics, Sub-Issues, and architecture decisions via `.github/ISSUE_TEMPLATE/` (`epic.yml`, `sub_issue.yml`, `decision.yml`, `config.yml`).",
+            "- Use the `living-issue-*` SmartScripts (`living-issue-author`, `living-issue-auditor`, `living-issue-memory-sync`, `living-issue-context-packer`) when authoring, auditing, or syncing issue memory.",
+        ]
+    )
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -786,6 +795,20 @@ def cmd_init(args: argparse.Namespace) -> int:
         print(f"wrote {pcp_project_path}")
     else:
         print(f"kept  {pcp_project_path} (use --force to overwrite)")
+
+    # 2c. Non-clobbering Living GitHub Memory issue templates (.github/ISSUE_TEMPLATE/)
+    try:
+        from fractalpus.smartscripts.living_issue_pack_seeder import stamp_living_issue_templates
+
+        tmpl_receipt = stamp_living_issue_templates(repo_dir, force=bool(args.force))
+        stamped_files = tmpl_receipt.get("stamped") or []
+        skipped_files = tmpl_receipt.get("skipped") or []
+        if stamped_files:
+            print(f"wrote .github/ISSUE_TEMPLATE/: {', '.join(stamped_files)}")
+        if skipped_files:
+            print(f"kept  .github/ISSUE_TEMPLATE/: {', '.join(skipped_files)} (use --force to overwrite)")
+    except Exception as exc:
+        print(f"[WARN] Living GitHub Memory template stamping skipped: {exc}", file=sys.stderr)
 
     # 3. Optional .codex/ hooks
     if args.codex_hooks:

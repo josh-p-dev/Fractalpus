@@ -416,3 +416,22 @@ def validate_contract(
         actual_sha256=local,
     )
     return local
+
+
+def verify_four_gear_contract(
+    steps: list[dict[str, Any]],
+    *,
+    workflow_id: str = "",
+    require_multi_gear: bool = False,
+    declared_gears: list[str] | None = None,
+) -> dict[str, Any]:
+    """Delegate 4-gear SmartScript step provenance verification to ``four_gear_contract``."""
+    from fractalpus.contracts.four_gear_contract import verify_four_gear_provenance
+
+    report = verify_four_gear_provenance(
+        steps,
+        workflow_id=workflow_id,
+        require_multi_gear=require_multi_gear,
+        declared_gears=declared_gears,
+    )
+    return report.to_dict()

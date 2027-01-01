@@ -102,6 +102,11 @@ def _is_gemini_model_slug(slug: str) -> bool:
     return str(slug or '').strip().lower().startswith('gemini')
 
 
+def _log_astra_exc(context: str, exc: BaseException) -> None:
+    """Emit a structured diagnostic line to stderr for non-fatal fallbacks."""
+    sys.stderr.write(f"[invoke_astra_portable] {context}: {type(exc).__name__}: {exc}\n")
+
+
 def _ensure_codex_peer_sniper_model(
     candidate: str,
     *,
@@ -122,8 +127,8 @@ def _ensure_codex_peer_sniper_model(
             slug = str(allowed or '').strip()
             if slug and not _is_gemini_model_slug(slug):
                 return slug
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        _log_astra_exc("resolve_allowed_peer_sniper_models", exc)
     return MODEL_SLUG_GPT_6_3_ASTRA
 
 
@@ -642,8 +647,8 @@ def _detect_shift_card_issue(cwd: Path) -> int | None:
                 parsed = _coerce_positive_issue_id(card.get("ticket_issue"))
                 if parsed is not None:
                     return parsed
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            _log_astra_exc("detect_shift_card_issue", exc)
     return None
 
 
@@ -857,8 +862,8 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except ProcessLookupError:
             pass
-        except Exception:
-            pass
+        except OSError as exc:
+            _log_astra_exc("kill_process_tree_killpg", exc)
         if proc.poll() is None:
             try:
                 proc.kill()
@@ -1465,8 +1470,8 @@ def main(argv_in: Sequence[str] | None = None) -> int:
                     pass
                 try:
                     proc.wait(timeout=5)
-                except Exception:
-                    pass
+                except (OSError, subprocess.TimeoutExpired) as wait_exc:
+                    _log_astra_exc("timeout_proc_wait", wait_exc)
             out_parts = [p for p in (exc.stdout, tail_out) if p]
             err_parts = [p for p in (exc.stderr, tail_err) if p]
             combined = (b"".join(out_parts)).decode("utf-8", errors="replace") + "\n" + (b"".join(err_parts)).decode("utf-8", errors="replace")

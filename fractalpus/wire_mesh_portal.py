@@ -28,6 +28,7 @@ ORGAN_ID = "fractalpus.wire_mesh_portal"
 SCHEMA_VERSION = "WireMeshRouteV1"
 MARKET_SCHEMA_VERSION = "WireMeshMarketRouteV1"
 U64_MAX = (1 << 64) - 1
+DEFAULT_NATIVE_TIMEOUT_SECONDS = 15.0
 
 VALID_TIERS: tuple[str, ...] = ("L0", "L1", "L2", "L3", "L4")
 VALID_GEARS: tuple[str, ...] = ("eco", "cruise", "high", "overdrive")
@@ -535,7 +536,7 @@ def _dispatch_native_route(
     allow_system2_fallback: bool = False,
     shared_contracts: bool = False,
     risk_high: bool = False,
-    timeout: float = 5.0,
+    timeout: float = DEFAULT_NATIVE_TIMEOUT_SECONDS,
 ) -> tuple[dict[str, Any] | None, str]:
     cmd = [
         str(exe),
@@ -700,7 +701,11 @@ def _resolve_candidate_binary(root_path: Path | None) -> Path | None:
     return None
 
 
-def _probe_native_self_test(exe: Path, *, timeout: float = 5.0) -> tuple[bool, str]:
+def _probe_native_self_test(
+    exe: Path,
+    *,
+    timeout: float = DEFAULT_NATIVE_TIMEOUT_SECONDS,
+) -> tuple[bool, str]:
     try:
         proc = subprocess.run(
             [str(exe), "self-test", "--json"],
@@ -744,7 +749,7 @@ def _open_wire_mesh_targets(cb: Any) -> list[str]:
 def probe_and_recover_wire_mesh_breaker(
     repo_root: str | Path | None = None,
     *,
-    timeout_seconds: float = 5.0,
+    timeout_seconds: float = DEFAULT_NATIVE_TIMEOUT_SECONDS,
     trusted_receipt_paths: list[str | Path] | None = None,
     resolve_reason: str = "",
 ) -> dict[str, Any]:
@@ -880,6 +885,14 @@ def probe_and_recover_wire_mesh_breaker(
         fail_reason = f"self_test_failed:{probe_reason}"
         if cb is not None:
             for t in open_targets or list(_WIRE_MESH_BREAKER_TARGETS):
+                st = cb.get_state(t)
+                if (
+                    probe_reason == "timeout"
+                    and st.state == CircuitState.OPEN
+                    and st.last_failure_reason == fail_reason
+                    and st.tripped_fingerprint == (sha or "").strip().lower()
+                ):
+                    continue
                 cb.record_failure(t, reason=fail_reason, artifact_fingerprint=sha)
         emit_wire_mesh_telemetry(
             action="breaker_recovery",
@@ -955,7 +968,7 @@ def route_task(
     shared_contracts: bool = False,
     risk_high: bool = False,
     repo_root: str | Path | None = None,
-    timeout_seconds: float = 5.0,
+    timeout_seconds: float = DEFAULT_NATIVE_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Dispatch ``wire-mesh route`` to verified native Blood binary with fail-closed fallback."""
     norm_tier = normalize_tier(tier)
@@ -980,6 +993,7 @@ def route_task(
     fallback_reason = ""
     if resolve_reason != "native_disabled":
         open_targets: list[str] = []
+        skip_probe_in_flight = False
         breaker_path = _breaker_path_for(root_path)
         if breaker_path.is_file():
             try:
@@ -989,9 +1003,16 @@ def route_task(
 
                 cb = NativeCircuitBreaker(state_path=breaker_path)
                 open_targets = _open_wire_mesh_targets(cb)
+                if open_targets and resolve_reason not in _STALE_SUMS_REASONS:
+                    skip_probe_in_flight = all(
+                        bool(cb.get_state(t).probe_in_flight) for t in open_targets
+                    )
             except (ImportError, OSError, ValueError):
                 open_targets = []
-        if open_targets or resolve_reason in _STALE_SUMS_REASONS:
+        if skip_probe_in_flight:
+            exe = None
+            fallback_reason = "circuit_breaker_open"
+        elif open_targets or resolve_reason in _STALE_SUMS_REASONS:
             rec = probe_and_recover_wire_mesh_breaker(
                 root_path,
                 timeout_seconds=timeout,

@@ -30,6 +30,11 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
+from fractalpus.ghost_hands.closed_loop_canon_verifier import (
+    ClosedLoopCanonReceipt,
+    ClosedLoopStepRecord,
+    verify_closed_loop_canon_invariants,
+)
 from fractalpus.ghost_hands.hardware_choreographer import check_hardware_input_purity
 from fractalpus.ghost_hands.world_state import WorldStateFabric
 
@@ -1679,15 +1684,43 @@ class ClosedLoopAgent:
             before_sha = hashlib.sha256(obs.frame_png).hexdigest() if obs.frame_png else None
             after_sha = hashlib.sha256(after_obs.frame_png).hexdigest() if after_obs.frame_png else None
             target_xy = target.get("screen_phys_px") or target.get("click_xy")
+            driver_name = str(act_res.get("driver") or "unknown")
+            trace_steps = (
+                ClosedLoopStepRecord(
+                    step_index=0,
+                    phase="perception",
+                    action_name="observe",
+                    detail=f"window_title={obs.window_title}",
+                ),
+                ClosedLoopStepRecord(
+                    step_index=1,
+                    phase="hardware_write",
+                    action_name=action.action_type,
+                    detail=f"driver={driver_name} intent={action.intent}",
+                    metadata={"source": source},
+                ),
+                ClosedLoopStepRecord(
+                    step_index=2,
+                    phase="perception",
+                    action_name="observe_post",
+                    detail=f"delta_method={delta.method}",
+                ),
+            )
+            canon_receipt = verify_closed_loop_canon_invariants(trace_steps)
+            if self.strict_canon_law and not canon_receipt.compliant:
+                raise CanonLawViolationError(
+                    canon_receipt.violations[0] if canon_receipt.violations else "canon_law_1_trace_violation"
+                )
             action_trace: dict[str, Any] = {
                 "action_type": action.action_type,
-                "driver": str(act_res.get("driver") or "unknown"),
+                "driver": driver_name,
                 "hardware_write": not bool(act_res.get("blocked", False)),
                 "target_xy": list(target_xy) if isinstance(target_xy, (list, tuple)) and len(target_xy) == 2 else None,
                 "before_frame_sha256": before_sha,
                 "after_frame_sha256": after_sha,
                 "pixel_delta_ratio": float(delta.pixel_delta_ratio),
                 "verified": bool(delta.verified),
+                "canon_receipt": canon_receipt.to_dict(),
             }
 
             if delta.verified:
@@ -1763,6 +1796,13 @@ class ClosedLoopAgent:
             if res.paused or not res.success:
                 break
         return results
+
+    @staticmethod
+    def verify_canon_trace(
+        steps: Sequence[ClosedLoopStepRecord | Mapping[str, Any]],
+    ) -> ClosedLoopCanonReceipt:
+        """Verify a closed-loop step trace against Canon Law 1 invariants."""
+        return verify_closed_loop_canon_invariants(steps)
 
     def run_crucible_self_check(
         self,

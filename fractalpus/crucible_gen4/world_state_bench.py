@@ -421,18 +421,59 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Pretty-print JSON output.",
     )
+    parser.add_argument(
+        "--superlinear",
+        action="store_true",
+        help="Delegate to YO-1 multi-seat superlinear scaling benchmark.",
+    )
     return parser
+
+
+def run_superlinear_seat_bench(
+    seat_tiers: Sequence[int] = DEFAULT_READER_COUNTS,
+    *,
+    frame_count: int = 3,
+    tile_count: int = 64,
+    dirty_tile_ratio: float = 0.25,
+    source_latency_ms: float = 2.0,
+    cache_ttl_ms: float = 250.0,
+    provenance: str = "synthetic_test",
+    is_live_measurement: bool = False,
+) -> Any:
+    """Delegate to the YO-1 multi-seat superlinear scaling benchmark harness."""
+    from fractalpus.crucible_gen4.multi_seat_superlinear_bench import (
+        run_multi_seat_superlinear_bench,
+    )
+
+    return run_multi_seat_superlinear_bench(
+        seat_tiers=seat_tiers,
+        frame_count=frame_count,
+        tile_count=tile_count,
+        dirty_tile_ratio=dirty_tile_ratio,
+        source_latency_ms=source_latency_ms,
+        cache_ttl_ms=cache_ttl_ms,
+        provenance=provenance,
+        is_live_measurement=is_live_measurement,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint returning exit code 0 on success."""
     args = build_parser().parse_args(argv)
-    report = run_benchmark(
-        reader_counts=args.readers,
-        source_latency_ms=args.source_latency_ms,
-        cache_ttl_ms=args.cache_ttl_ms,
-        provenance=args.provenance,
-    )
+    if args.superlinear:
+        report: Any = run_superlinear_seat_bench(
+            seat_tiers=args.readers,
+            source_latency_ms=args.source_latency_ms,
+            cache_ttl_ms=args.cache_ttl_ms,
+            provenance=args.provenance,
+        )
+    else:
+        report = run_benchmark(
+            reader_counts=args.readers,
+            source_latency_ms=args.source_latency_ms,
+            cache_ttl_ms=args.cache_ttl_ms,
+            provenance=args.provenance,
+        )
     indent = 2 if args.pretty else None
     payload = json.dumps(report.to_dict(), indent=indent, sort_keys=True)
     if args.output is not None:

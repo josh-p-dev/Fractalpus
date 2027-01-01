@@ -706,7 +706,7 @@ priv fn run_board_delegate_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.P
             if !res.stderr.is_empty() {
                 std.sys.Stdio.eprintln(res.stderr.trim())
             }
-            if res.status < 0 { 1u8 } else if res.status > 255 { 1u8 } else { res.status as u8 }
+            if res.status < 0 { 1u8 } else if res.status > 255 { 1u8 } else { res.status.to_u8() }
         }
         .Err(_) => {
             std.sys.Stdio.eprintln("fractalpus-native board: failed to delegate to python -m fractalpus board")

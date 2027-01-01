@@ -61,6 +61,7 @@ __all__ = [
     "ExperimentScientist",
     "_load_benchmark_input",
     "_default_score",
+    "evaluate_policy_gate_experiment",
     # Unified CLI
     "main",
 ]
@@ -1414,6 +1415,87 @@ class ExperimentScientist:
             holdout_receipt=holdout_receipt,
             holdout_pack_path=holdout_pack_path,
         )
+
+
+def evaluate_policy_gate_experiment(
+    *,
+    before_metrics: Mapping[str, float],
+    after_metrics: Mapping[str, float],
+    min_improvement: float = 0.0,
+    max_regression: float = 0.0,
+    timed_out: bool = False,
+    checks_failed: bool = False,
+    higher_is_better: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate objective before/after metrics for a candidate policy/gate mutation.
+
+    Enforces zero silent fallback: timeouts, failed checks, missing metrics, or
+    non-finite values can never produce a ``PROMOTE`` verdict.
+    """
+    if not isinstance(before_metrics, Mapping) or not isinstance(after_metrics, Mapping):
+        raise ValueError("before_metrics and after_metrics must be mappings")
+    if timed_out:
+        return {
+            "verdict": "REJECT",
+            "passed": False,
+            "reason": "experiment_timed_out",
+            "deltas": {},
+        }
+    if checks_failed:
+        return {
+            "verdict": "REJECT",
+            "passed": False,
+            "reason": "experiment_checks_failed",
+            "deltas": {},
+        }
+    shared_keys = sorted(set(before_metrics.keys()) & set(after_metrics.keys()))
+    if not shared_keys:
+        return {
+            "verdict": "INCONCLUSIVE",
+            "passed": False,
+            "reason": "no_shared_metrics",
+            "deltas": {},
+        }
+    min_imp = _require_finite_float(min_improvement, field_name="min_improvement")
+    max_reg = _require_finite_float(max_regression, field_name="max_regression")
+    if max_reg < 0.0:
+        raise ValueError(f"max_regression must be >= 0, got {max_regression!r}")
+
+    higher_set = set(higher_is_better) if higher_is_better is not None else set(shared_keys)
+    deltas: dict[str, float] = {}
+    regressed: list[str] = []
+    improved: list[str] = []
+    for key in shared_keys:
+        b = _require_finite_float(before_metrics[key], field_name=f"before_metrics[{key}]")
+        a = _require_finite_float(after_metrics[key], field_name=f"after_metrics[{key}]")
+        raw_delta = a - b
+        signed_delta = raw_delta if key in higher_set else -raw_delta
+        deltas[key] = round(signed_delta, 6)
+        if signed_delta < -max_reg:
+            regressed.append(key)
+        elif signed_delta > min_imp:
+            improved.append(key)
+
+    if regressed:
+        return {
+            "verdict": "REJECT",
+            "passed": False,
+            "reason": f"metric_regression:{','.join(regressed)}",
+            "deltas": deltas,
+        }
+    if improved:
+        return {
+            "verdict": "PROMOTE",
+            "passed": True,
+            "reason": f"metrics_improved:{','.join(improved)}",
+            "deltas": deltas,
+        }
+    return {
+        "verdict": "INCONCLUSIVE",
+        "passed": False,
+        "reason": "no_significant_improvement",
+        "deltas": deltas,
+    }
 
 
 def _load_benchmark_input(path: Path) -> TraceBundle | list[Any]:

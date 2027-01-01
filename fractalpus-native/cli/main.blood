@@ -675,6 +675,7 @@ priv fn run_self_test(json: bool) -> u8 needs { AuditedCrypto, RawSys, std.sys.C
     if smoke_policy_pack_s0() { passed_crates.push("policy_pack_s0") }
     if smoke_budget_rollup_s0() { passed_crates.push("budget_rollup_s0") }
     if smoke_backpressure_s0() { passed_crates.push("backpressure_s0") }
+    if smoke_quorum_fence_s0() { passed_crates.push("quorum_fence_s0") }
     if smoke_train_queue_s0() { passed_crates.push("train_queue_s0") }
     if smoke_world_state_delta_s0() { passed_crates.push("world_state_delta_s0") }
     if smoke_cutover_oracle_s0() { passed_crates.push("cutover_oracle_s0") }

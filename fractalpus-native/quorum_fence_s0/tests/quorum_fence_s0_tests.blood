@@ -1,0 +1,93 @@
+namespace quorum_fence_s0
+
+test "strict quorum majority accepts acks*2 > voters and rejects split or invalid" {
+    let q_ok = eval_quorum(2i64, 3i64)
+    assert(q_ok.ok)
+    assert(q_ok.quorum_ok)
+    assert(q_ok.reason == "quorum_reached")
+
+    let q_split = eval_quorum(2i64, 4i64)
+    assert(q_split.ok)
+    assert(!q_split.quorum_ok)
+    assert(q_split.reason == "split_quorum")
+
+    let q_low = eval_quorum(1i64, 4i64)
+    assert(!q_low.quorum_ok)
+    assert(q_low.reason == "insufficient_acks")
+
+    let q_zero_v = eval_quorum(0i64, 0i64)
+    assert(!q_zero_v.quorum_ok)
+    assert(q_zero_v.reason == "invalid_voters")
+
+    let q_neg_v = eval_quorum(1i64, -3i64)
+    assert(!q_neg_v.quorum_ok)
+    assert(q_neg_v.reason == "invalid_voters")
+
+    let q_neg_a = eval_quorum(-1i64, 3i64)
+    assert(!q_neg_a.quorum_ok)
+    assert(q_neg_a.reason == "invalid_acks")
+
+    let q_over_a = eval_quorum(4i64, 3i64)
+    assert(!q_over_a.quorum_ok)
+    assert(q_over_a.reason == "invalid_acks")
+}
+
+test "monotonic lease fence handles advance stale_seq conflict and idempotence" {
+    let adv = eval_lease_fence(1u64, 1000u64, "cid-a", 2u64, 1500u64, "cid-b")
+    assert(adv.ok)
+    assert(adv.accepted)
+    assert(adv.reason == "monotonic_advance")
+
+    let idem = eval_lease_fence(2u64, 1500u64, "cid-b", 2u64, 1500u64, "cid-b")
+    assert(idem.accepted)
+    assert(idem.reason == "idempotent_owner")
+
+    let conflict = eval_lease_fence(2u64, 1500u64, "cid-b", 2u64, 1600u64, "cid-c")
+    assert(!conflict.accepted)
+    assert(conflict.reason == "owner_conflict")
+
+    let stale_seq = eval_lease_fence(5u64, 2000u64, "cid-a", 4u64, 2500u64, "cid-b")
+    assert(!stale_seq.accepted)
+    assert(stale_seq.reason == "stale_seq")
+
+    let stale_epoch = eval_lease_fence(5u64, 2000u64, "cid-a", 6u64, 1999u64, "cid-b")
+    assert(!stale_epoch.accepted)
+    assert(stale_epoch.reason == "stale_epoch")
+}
+
+test "eval_quorum_json parses valid payload and rejects empty" {
+    let ok_res = eval_quorum_json("{\"acks\":3,\"voters\":5}")
+    match ok_res {
+        .Ok(d) => {
+            assert(d.quorum_ok)
+            assert(d.reason == "quorum_reached")
+        },
+        .Err(_) => assert(false),
+    }
+
+    let bad_res = eval_quorum_json("   ")
+    match bad_res {
+        .Ok(_) => assert(false),
+        .Err(_) => assert(true),
+    }
+}
+
+priv fn test_quorum_fence_s0_cli() -> u8 needs { std.sys.Stdio } {
+    run_cli_args(["self-test"])
+}
+
+test "cli version health and self-test" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            assert(run_cli_args(["--version"]) == 0u8)
+            assert(run_cli_args(["health"]) == 0u8)
+            assert(test_quorum_fence_s0_cli() == 0u8)
+            assert(run_cli_args(["eval-quorum", "--acks", "2", "--voters", "3"]) == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "quorum_fence_s0 0.1.0"))
+            assert(std.text.contains(out, "\"package\":\"quorum_fence_s0\""))
+            assert(std.text.contains(out, "\"checks_passed\":5"))
+            assert(std.text.contains(out, "\"quorum_ok\":true"))
+        }
+    }
+}

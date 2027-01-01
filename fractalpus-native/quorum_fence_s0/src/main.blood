@@ -1,0 +1,185 @@
+namespace quorum_fence_s0
+
+@derive(std.Json)
+priv struct SelfTestResponse {
+    pub ok: bool,
+    pub crate: str,
+    pub version: str,
+    pub checks_passed: u64,
+}
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub ok: bool,
+    pub package: str,
+    pub version: str,
+}
+
+priv fn run_self_test() -> u64 {
+    let passed: u64 = 0u64
+
+    // 1. Strict quorum majority accepted
+    let q_ok = eval_quorum(2i64, 3i64)
+    if q_ok.ok && q_ok.quorum_ok && q_ok.reason == "quorum_reached" {
+        passed += 1u64
+    }
+
+    // 2. Split quorum (tie) rejected
+    let q_split = eval_quorum(2i64, 4i64)
+    if q_split.ok && !q_split.quorum_ok && q_split.reason == "split_quorum" {
+        passed += 1u64
+    }
+
+    // 3. Monotonic lease advance accepted
+    let l_adv = eval_lease_fence(1u64, 1000u64, "cid-a", 2u64, 1500u64, "cid-b")
+    if l_adv.ok && l_adv.accepted && l_adv.reason == "monotonic_advance" {
+        passed += 1u64
+    }
+
+    // 4. Stale sequence rejected
+    let l_stale = eval_lease_fence(5u64, 2000u64, "cid-a", 4u64, 2500u64, "cid-b")
+    if l_stale.ok && !l_stale.accepted && l_stale.reason == "stale_seq" {
+        passed += 1u64
+    }
+
+    // 5. Same-seq different-owner conflict rejected
+    let l_conflict = eval_lease_fence(5u64, 2000u64, "cid-a", 5u64, 2000u64, "cid-b")
+    if l_conflict.ok && !l_conflict.accepted && l_conflict.reason == "owner_conflict" {
+        passed += 1u64
+    }
+
+    passed
+}
+
+priv fn read_stdin_bytes() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0u64 {}
+    buf
+}
+
+priv fn parse_i64_flag(args: [str], flag: str, fallback: i64) -> Option<i64> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag {
+            if i + 1u64 >= args.len() {
+                return .None
+            }
+            let parsed = std.num.parse_i64(args[i + 1u64]) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            return .Some(parsed)
+        }
+        i += 1u64
+    }
+    .Some(fallback)
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: quorum_fence_s0 <--version|health|self-test|eval-quorum-json|eval-quorum>")
+        return 2u8
+    }
+
+    let cmd = args[0]
+    match cmd {
+        "--version" => {
+            std.sys.Stdio.write_out("quorum_fence_s0 0.1.0\n")?
+            0u8
+        },
+        "-V" => {
+            std.sys.Stdio.write_out("quorum_fence_s0 0.1.0\n")?
+            0u8
+        },
+        "version" => {
+            std.sys.Stdio.write_out("quorum_fence_s0 0.1.0\n")?
+            0u8
+        },
+        "health" => {
+            let out = std.json.encode(HealthResponse {
+                ok: true,
+                package: "quorum_fence_s0",
+                version: "0.1.0",
+            })
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        },
+        "self-test" => {
+            let checks = run_self_test()
+            let ok = checks == 5u64
+            let out = std.json.encode(SelfTestResponse {
+                ok,
+                crate: "quorum_fence_s0",
+                version: "0.1.0",
+                checks_passed: checks,
+            })
+            std.sys.Stdio.write_out("$out\n")?
+            if ok { 0u8 } else { 1u8 }
+        },
+        "eval-quorum-json" => {
+            let buf = read_stdin_bytes()?
+            let raw_opt: Option<str> = try {
+                let text = buf.to_str()?
+                .Some(text)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            match raw_opt {
+                .Some(raw_json) => {
+                    match eval_quorum_json(raw_json) {
+                        .Ok(decision) => {
+                            let out = encode_quorum_json(decision)
+                            std.sys.Stdio.write_out("$out\n")?
+                            0u8
+                        },
+                        .Err(msg) => {
+                            let out = encode_error_json("MALFORMED_INPUT", msg)
+                            std.sys.Stdio.write_out("$out\n")?
+                            1u8
+                        },
+                    }
+                },
+                .None => {
+                    let out = encode_error_json("MALFORMED_INPUT", "stdin is not valid UTF-8")
+                    std.sys.Stdio.write_out("$out\n")?
+                    1u8
+                },
+            }
+        },
+        "eval-quorum" => {
+            let .Some(acks) = parse_i64_flag(args, "--acks", 0i64) else {
+                let out = encode_error_json("INVALID_ARG", "invalid --acks")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let .Some(voters) = parse_i64_flag(args, "--voters", 0i64) else {
+                let out = encode_error_json("INVALID_ARG", "invalid --voters")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let decision = eval_quorum(acks, voters)
+            let out = encode_quorum_json(decision)
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        },
+        _ => {
+            std.sys.Stdio.eprintln("quorum_fence_s0: unknown command '$cmd'")
+            2u8
+        },
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

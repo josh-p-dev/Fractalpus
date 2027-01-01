@@ -126,6 +126,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "policy_pack_s0",
         "budget_rollup_s0",
         "backpressure_s0",
+        "quorum_fence_s0",
         "sys_ffi",
         "cli",
         "sniper_scope_s0",
@@ -150,9 +151,17 @@ pub fn smoke_backpressure_s0() -> bool needs {} {
     d_ra.ok && d_ra.wait_ms == 5000u64 && d_ra.in_cooldown && d_idle.ok && d_idle.wait_ms == 0u64
 }
 
+pub fn smoke_quorum_fence_s0() -> bool needs {} {
+    let q_ok = quorum_fence_s0.eval_quorum(2i64, 3i64)
+    let q_split = quorum_fence_s0.eval_quorum(2i64, 4i64)
+    let l_adv = quorum_fence_s0.eval_lease_fence(1u64, 1000u64, "cid-a", 2u64, 1500u64, "cid-b")
+    let l_stale = quorum_fence_s0.eval_lease_fence(5u64, 2000u64, "cid-a", 4u64, 2500u64, "cid-b")
+    q_ok.ok && q_ok.quorum_ok && !q_split.quorum_ok && l_adv.accepted && !l_stale.accepted
+}
+
 priv fn health_json() -> str needs {} {
     let receipt = HealthReceipt {
-        ok: smoke_backpressure_s0(),
+        ok: smoke_backpressure_s0() && smoke_quorum_fence_s0(),
         binary: "fractalpus-native",
         version: "0.1.0",
         blood_toolchain: "0.0.23",
@@ -233,8 +242,9 @@ priv fn capabilities_json() -> str needs {} {
 
 priv fn self_test_json(ok: bool, passed: u64, total: u64, crates: Vec<str>) -> str needs {} {
     let bp_ok = smoke_backpressure_s0()
+    let qf_ok = smoke_quorum_fence_s0()
     let receipt = SelfTestReceipt {
-        ok: ok && bp_ok,
+        ok: ok && bp_ok && qf_ok,
         passed,
         total,
         crates: crates.clone(),

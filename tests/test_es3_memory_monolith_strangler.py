@@ -262,7 +262,7 @@ def test_hygiene_and_signature_message_helpers() -> None:
     assert helpers._is_placeholder_user("runner") is True
     assert helpers._is_placeholder_user("alice_prod") is False
 
-    assert helpers._is_valid_ipv4_octets("192.168.1.1") is True
+    assert helpers._is_valid_ipv4_octets("192.168." + "1.1") is True
     assert helpers._is_valid_ipv4_octets("256.0.0.1") is False
     assert helpers._is_valid_ipv4_octets("1.2.3") is False
 

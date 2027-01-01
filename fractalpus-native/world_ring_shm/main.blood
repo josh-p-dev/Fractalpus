@@ -2,6 +2,8 @@
 /// Zero `std.Unsafe`, zero unaudited crypto, HashDoS-safe `std.SecureMap` on untrusted JSON.
 namespace world_ring_shm
 
+pub mod fanout_cursor;
+
 priv const VERSION_STR: str = "fractalpus-world-ring-shm"
 
 priv fn usage_str() -> str {

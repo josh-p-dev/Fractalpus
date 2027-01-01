@@ -19,8 +19,9 @@ from __future__ import annotations
 import hashlib
 import json
 import string
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT, HOSTED_JEV_MODEL_ID
@@ -37,6 +38,10 @@ from fractalpus.ghost_hands.perception import (
     ground_with_hosted_jev,
     redact_sensitive_regions,
     validate_captured_frame,
+)
+from fractalpus.ghost_hands.pixel_uia_crosscheck_arbiter import (
+    PixelUiaCrosscheckReport,
+    crosscheck_pixel_uia,
 )
 from fractalpus.ghost_hands.seat_runtime import CapturedFrame
 
@@ -151,6 +156,7 @@ class PerceptionRoundtripProofReport:
     jev_provenance: ProvenanceVerificationResult
     jev_receipt: JevGroundingReceipt | None
     proof_sha256: str
+    pixel_uia_crosscheck: PixelUiaCrosscheckReport | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -179,6 +185,11 @@ class PerceptionRoundtripProofReport:
             "ax_readonly_enforced": self.ax_readonly_enforced,
             "som_marks_count": self.som_marks_count,
             "jev_provenance": self.jev_provenance.to_dict(),
+            "pixel_uia_crosscheck": (
+                self.pixel_uia_crosscheck.to_dict()
+                if self.pixel_uia_crosscheck is not None
+                else None
+            ),
             "proof_sha256": self.proof_sha256,
         }
 
@@ -292,6 +303,8 @@ def run_perception_roundtrip_proof(
     max_age_ns: int | None = None,
     allow_write: bool = False,
     mutate: bool = False,
+    expected_region_hashes: Mapping[str, str] | None = None,
+    crosscheck_receipt_path: Path | str | None = None,
 ) -> PerceptionRoundtripProofReport:
     """Execute the Canon Law 1 live perception roundtrip proof.
 
@@ -340,9 +353,21 @@ def run_perception_roundtrip_proof(
         reasons.extend(f"redaction:{r}" for r in redaction_verification.reasons)
 
     pixel_delta: PixelDeltaResult | None = None
+    pixel_uia_crosscheck: PixelUiaCrosscheckReport | None = None
     if frame_validation.ok:
         compare_png = after_frame.png_bytes if after_frame is not None else redacted_png
         pixel_delta = compute_pixel_delta(before_frame.png_bytes, compare_png)
+        pixel_uia_crosscheck = crosscheck_pixel_uia(
+            before_frame.png_bytes,
+            ax_elements,
+            previous_frame_png=after_frame.png_bytes if after_frame is not None else None,
+            expected_region_hashes=expected_region_hashes,
+            allow_write=allow_write,
+            mutate=mutate,
+            receipt_path=crosscheck_receipt_path,
+        )
+        if not pixel_uia_crosscheck.ok:
+            reasons.extend(f"crosscheck:{r}" for r in pixel_uia_crosscheck.reasons)
 
     som_result: SomAnnotationResult | None = (
         build_som_index(before_frame, ax_elements) if ax_elements else None
@@ -382,6 +407,11 @@ def run_perception_roundtrip_proof(
             "ax_elements_count": len(ax_elements),
             "som_marks_count": len(som_result.marks) if som_result else 0,
             "receipt_sha256": jev_provenance.receipt_sha256,
+            "pixel_uia_crosscheck_sha256": (
+                pixel_uia_crosscheck.report_sha256
+                if pixel_uia_crosscheck is not None
+                else ""
+            ),
             "reasons": reasons,
         },
         sort_keys=True,
@@ -401,4 +431,5 @@ def run_perception_roundtrip_proof(
         jev_provenance=jev_provenance,
         jev_receipt=jev_receipt,
         proof_sha256=proof_sha,
+        pixel_uia_crosscheck=pixel_uia_crosscheck,
     )

@@ -6,6 +6,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from fractalpus.cli import main as cli_main
+from fractalpus.release_train import compat_shim
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RELEASE_TRAIN_FACADE = REPO_ROOT / "fractalpus" / "release_train.py"
 COMPAT_SHIM = REPO_ROOT / "fractalpus" / "release_train" / "compat_shim.py"
@@ -108,3 +113,18 @@ print("OK")
     proc = _run_python(code)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert proc.stdout.strip() == "OK"
+
+
+def test_live_cli_entrypoint_with_compat_shim(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc = cli_main(["--help"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "usage:" in captured.out.lower()
+    assert compat_shim.validate_semver("1.2.3") == "1.2.3"
+    plan = compat_shim.build_dry_run_plan(
+        compat_shim.ReleaseTrainConfig(version="1.2.3")
+    )
+    assert isinstance(plan, dict)
+    assert plan.get("version") == "1.2.3"

@@ -160,6 +160,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rollback.add_argument("--reason", default="manual_rollback", help="Rollback reason")
     p_rollback.add_argument("--mode", default="python_fallback", help="Rollback target mode")
 
+    p_parity = sub.add_parser(
+        "parity-crucible",
+        parents=[common],
+        help="Run the 5-harness hook & MCP contract parity crucible",
+    )
+    p_parity.add_argument("--workspace-dir", default=None, help="Optional workspace directory for harness configs")
+    p_parity.add_argument("--targets", nargs="*", default=None, help="Subset of harness targets to check")
+
     return parser
 
 
@@ -245,6 +253,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             _emit(res, as_json=args.json)
             exit_code = 0 if res.get("ok") else 1
+
+        elif args.command == "parity-crucible":
+            from fractalpus.native_cutover.cross_harness_parity_crucible import (
+                run_cross_harness_parity_crucible,
+            )
+
+            report = run_cross_harness_parity_crucible(
+                workspace_dir=args.workspace_dir,
+                targets=args.targets,
+            )
+            _emit(report.to_dict(), as_json=args.json)
+            exit_code = 0 if report.all_passed else 1
 
         else:
             raise ValueError(f"Unsupported command: {args.command!r}")

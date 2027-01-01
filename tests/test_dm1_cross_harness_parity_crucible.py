@@ -120,3 +120,17 @@ def test_to_dict_is_json_serializable() -> None:
     assert roundtripped["mcp_tools_digest"] == report.mcp_tools_digest
     assert all(target in roundtripped["targets"] for target in EXPECTED_TARGETS)
     assert len(roundtripped["targets"]) == len(EXPECTED_TARGETS)
+
+
+def test_cli_parity_crucible_entrypoint(capsys: pytest.CaptureFixture[str]) -> None:
+    from fractalpus.native_cutover.__main__ import main as cli_main
+
+    exit_code = cli_main(["parity-crucible", "--json"])
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+
+    assert exit_code == 0
+    assert payload["all_passed"] is True
+    assert payload["divergent_harnesses"] == []
+    assert payload["mcp_tool_count"] > 0
+    assert all(target in payload["targets"] for target in EXPECTED_TARGETS)

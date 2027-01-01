@@ -10,10 +10,13 @@ import fnmatch
 import json
 import os
 import pathlib
+import random
 import re
 import tempfile
 import time
 from typing import Any, Iterator
+
+from fractalpus.fs_atomic import atomic_replace_with_retry, is_transient_fs_error
 
 from fractalpus.graveyard_cells._constants import (
     BLACKBOARD_TYPED_SCHEMAS,
@@ -133,14 +136,7 @@ def _atomic_write_bytes(path: pathlib.Path, content: bytes) -> None:
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        for attempt in range(5):
-            try:
-                os.replace(tmp, str(path))
-                break
-            except PermissionError:
-                if attempt >= 4:
-                    raise
-                time.sleep(0.02 * (attempt + 1))
+        atomic_replace_with_retry(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -158,41 +154,109 @@ def _atomic_write_json(path: pathlib.Path, obj: Any, *, indent: int = 2) -> None
     _atomic_write_text(path, payload)
 
 
+def _pid_is_alive(pid: int) -> bool | None:
+    """Best-effort PID liveness check; returns None when unavailable/ambiguous."""
+    if pid <= 0:
+        return None
+    if pid == os.getpid():
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
+def _read_lock_holder_pid(lock_path: pathlib.Path) -> int | None:
+    """Parse a leading numeric PID from a lockfile, if present."""
+    try:
+        raw = lock_path.read_text(encoding="utf-8-sig", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    token = raw.split()[0]
+    if token.isdigit():
+        return int(token)
+    return None
+
+
 @contextmanager
-def _graveyard_file_lock(lock_path: pathlib.Path, timeout_s: float = 5.0) -> Iterator[None]:
+def _graveyard_file_lock(
+    lock_path: pathlib.Path,
+    timeout_s: float = 5.0,
+    *,
+    base_delay_s: float = 0.005,
+    max_delay_s: float = 0.25,
+) -> Iterator[None]:
     """Cross-process exclusive lock using msvcrt/fcntl with O_CREAT|O_EXCL stale-lock fallback."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + max(0.05, float(timeout_s))
+    start = time.monotonic()
+    deadline = start + max(0.05, float(timeout_s))
     stale_after_s = max(10.0, float(timeout_s) * 4.0)
+    last_err: BaseException | None = None
+
+    def _timeout_error(exc: BaseException | None) -> TimeoutError:
+        waited_s = time.monotonic() - start
+        holder_pid = _read_lock_holder_pid(lock_path)
+        pid_label = holder_pid if holder_pid is not None else "unknown"
+        return TimeoutError(
+            f"Timed out acquiring graveyard lock {lock_path} "
+            f"(holder_pid={pid_label}, waited_s={waited_s:.3f}, "
+            f"last_error={exc!r})"
+        )
+
+    def _sleep_backoff(attempt: int, remaining: float) -> None:
+        exp_delay = min(float(max_delay_s), float(base_delay_s) * (2 ** min(attempt, 8)))
+        jitter = random.uniform(0.0, exp_delay * 0.5)
+        time.sleep(min(exp_delay + jitter, max(0.0, remaining)))
 
     if _msvcrt is not None or _fcntl is not None:
         fd = -1
         acquired = False
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+            attempt = 0
             if _msvcrt is not None:
                 if os.fstat(fd).st_size == 0:
-                    os.write(fd, b"0")
+                    try:
+                        os.write(fd, b"0")
+                    except OSError:
+                        pass
                 while True:
                     try:
                         os.lseek(fd, 0, os.SEEK_SET)
                         _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
                         acquired = True
                         break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError(f"Timed out acquiring graveyard lock: {lock_path}")
-                        time.sleep(0.01)
+                    except OSError as exc:
+                        last_err = exc
+                        if not is_transient_fs_error(exc):
+                            raise
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            raise _timeout_error(last_err) from exc
+                        _sleep_backoff(attempt, remaining)
+                        attempt += 1
             else:
                 while True:
                     try:
                         _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
                         acquired = True
                         break
-                    except (OSError, BlockingIOError):
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError(f"Timed out acquiring graveyard lock: {lock_path}")
-                        time.sleep(0.01)
+                    except (OSError, BlockingIOError) as exc:
+                        last_err = exc
+                        if not is_transient_fs_error(exc):
+                            raise
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            raise _timeout_error(last_err) from exc
+                        _sleep_backoff(attempt, remaining)
+                        attempt += 1
             yield
             return
         finally:
@@ -211,9 +275,10 @@ def _graveyard_file_lock(lock_path: pathlib.Path, timeout_s: float = 5.0) -> Ite
                 except OSError:
                     pass
 
-    # Fallback: O_CREAT | O_EXCL with stale-lock recovery.
+    # Fallback: O_CREAT | O_EXCL with stale-lock (mtime + dead-PID) recovery.
     fd = -1
     created = False
+    attempt = 0
     try:
         while True:
             try:
@@ -223,17 +288,28 @@ def _graveyard_file_lock(lock_path: pathlib.Path, timeout_s: float = 5.0) -> Ite
                 fd = -1
                 created = True
                 break
-            except FileExistsError:
+            except FileExistsError as exc:
+                last_err = exc
+                recovered = False
                 try:
-                    age = time.time() - lock_path.stat().st_mtime
-                    if age > stale_after_s:
+                    holder_pid = _read_lock_holder_pid(lock_path)
+                    if holder_pid is not None and _pid_is_alive(holder_pid) is False:
                         lock_path.unlink(missing_ok=True)
-                        continue
+                        recovered = True
+                    else:
+                        age = time.time() - lock_path.stat().st_mtime
+                        if age > stale_after_s:
+                            lock_path.unlink(missing_ok=True)
+                            recovered = True
                 except OSError:
                     pass
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out acquiring graveyard lock: {lock_path}")
-                time.sleep(0.01)
+                if recovered:
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise _timeout_error(last_err) from exc
+                _sleep_backoff(attempt, remaining)
+                attempt += 1
         yield
     finally:
         if fd >= 0:

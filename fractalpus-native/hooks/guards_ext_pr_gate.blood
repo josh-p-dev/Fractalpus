@@ -395,6 +395,27 @@ priv fn ge_is_path_overlapping_workspace(
     false
 }
 
+priv fn ge_resolve_sibling_worktree_root(event: HookEvent) -> Option<str> needs { std.sys.Fs } {
+    if event.workspace_paths.is_empty() {
+        return .None
+    }
+    let .Some(cwd_canon) = ss_canonicalize_path(event.cwd) else { return .None }
+    let .Some(wt_root) = ge_find_git_root_unbounded(cwd_canon) else { return .None }
+    let .Some(wt_common) = ge_canonical_git_common_dir(wt_root) else { return .None }
+    for raw_ws in event.workspace_paths {
+        if ss_canonicalize_path(raw_ws) is .Some(ws_canon) {
+            if ge_find_git_root_unbounded(ws_canon) is .Some(ws_root) {
+                if ge_canonical_git_common_dir(ws_root) is .Some(ws_common) {
+                    if ws_common == wt_common {
+                        return .Some(wt_root)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
 priv fn ge_resolve_direct_external_repo(event: HookEvent) -> Option<(str, str, str)> needs { std.sys.Fs, std.sys.Random } {
     if event.workspace_paths.is_empty() {
         return .None
@@ -1076,6 +1097,9 @@ pub fn ge_check_pr_verify_gate(
     if ge_resolve_guard_root(event) is .Some(br) {
         base_root = br
         workspace_repo = ge_workspace_repo_identity(base_root)
+    } else if ge_resolve_sibling_worktree_root(event) is .Some(wt_root) {
+        base_root = wt_root
+        workspace_repo = ge_workspace_repo_identity(base_root)
     } else if ge_resolve_direct_external_repo(event) is .Some((ext_root, ext_origin, ws_repo)) {
         direct_ext = true
         base_root = ext_root
@@ -1104,4 +1128,28 @@ pub fn ge_check_pr_verify_gate(
         }
     }
     allow_decision()
+}
+
+pub fn test_wo1_sibling_worktree_root_empty_ws() -> u8 needs { std.sys.Fs } {
+    let ev = HookEvent {
+        harness: .Generic,
+        tool_name: "run_command",
+        command_line: "gh pr create --title test --body test",
+        file_paths: [],
+        write_contents: [],
+        cwd: ".",
+        workspace_paths: [],
+        conversation_id: "",
+        session_id: "",
+        artifact_dir: "",
+        level_hint: "",
+        invocation_num: 0,
+        post_compact: false,
+        swarm_action: "",
+        subagent_type: "",
+        args_is_null: false,
+        has_tool: true,
+        has_conflicting_command_aliases: false,
+    }
+    if ge_resolve_sibling_worktree_root(ev) is .None { 0 } else { 1 }
 }

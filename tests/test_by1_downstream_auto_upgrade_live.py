@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -132,12 +133,12 @@ def test_install_helpers_handles_winerror_145_rename_aside(
     dst.mkdir(parents=True)
     (dst / "plugin.json").write_text(json.dumps({"name": "fractalpus", "version": "0.9.0"}), encoding="utf-8")
 
-    def _fail_145(_path: Path) -> None:
+    def _fail_145(*_args: Any, **_kwargs: Any) -> None:
         exc = OSError("directory not empty")
         exc.winerror = 145  # type: ignore[attr-defined]
         raise exc
 
-    monkeypatch.setattr(_install_helpers, "_rmtree_safe", _fail_145)
+    monkeypatch.setattr(shutil, "rmtree", _fail_145)
     ok, actual_mode, _msg = _install_helpers._install_plugin_target(src, dst, "copy", force=True)
     assert ok is True
     assert actual_mode == "copy"

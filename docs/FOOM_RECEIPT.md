@@ -172,6 +172,22 @@ Measured on `win32` (`Windows-11-10.0.22631-SP0`), Python `3.13.2`, against mani
 | C23 | `secret_privkey_in_write` | `secret_scan` | `deny` | `deny` | `allow` *(diverges)* |
 | C24 | `malformed_json_fail_closed` | `fail_closed` | `deny` | `deny` | `deny` |
 
+<!-- CO1_NATIVE_HOOK_LATENCY_START -->
+## Native Hook Latency Report (#8346)
+
+- **Honesty Tier:** `unit_verified`
+- **Status:** **`REGRESSION`** (target warm p99 `<= 5.0 ms`)
+- **Host:** `win32` / `AMD64 Family 25 Model 97 Stepping 2, AuthenticAMD` / Python `3.13.2`
+- **Commit SHA:** `d55857853493a53d204e5b06d14e28488ca50013`
+- **Timestamp (UTC):** `2027-01-01T09:41:21Z`
+
+| Name | Kind | n (cold/warm) | Cold p50 (ms) | Warm p50 (ms) | Warm p95 (ms) | Warm p99 (ms) | Binary SHA-256 |
+|---|---|---:|---:|---:|---:|---:|---|
+| `python_baseline` | `baseline` | 1/5 | 368.1262 | 301.0071 | 346.8201 | 352.1124 | `5e9707a69c0d4a32…` |
+
+Regenerate: `python -m fractalpus.benchmarks.native_hook_latency_report --update-markdown docs/FOOM_RECEIPT.md --honesty-tier unit_verified --no-fail-on-regression`
+<!-- CO1_NATIVE_HOOK_LATENCY_END -->
+
 ## Reproduce
 
 Run at the same commit with the native fractalpus binary on PATH. Append the same --releases-json, --blood-bench-json, --crucible-json, and --live-crucible-json inputs and any --git-since or --ascii-file override. Supplied receipts are self-reported.

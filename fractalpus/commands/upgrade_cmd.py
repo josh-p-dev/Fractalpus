@@ -1860,7 +1860,7 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         help="Refresh plugin install and run idempotent .ops/ and AGENTS.md migrations.",
     )
 
-    g_source = p_upgrade.add_argument_group("Source")
+    g_source = p_upgrade.add_argument_group("Source & Channel")
     g_source.add_argument("--repo", help="Repository directory to upgrade (defaults to cwd).")
     g_source.add_argument("--all-repos", action="store_true", help="Upgrade all repositories registered in the fleet registry.")
     g_source.add_argument(
@@ -1903,11 +1903,6 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         action="store_true",
         help="Allow `upgrade --latest` to install a release older than the currently installed version.",
     )
-    g_source.add_argument(
-        "--check",
-        action="store_true",
-        help="Read-only check comparing installed version against the latest GitHub Release.",
-    )
     g_source.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
     g_source.add_argument(
         "--home-dir",
@@ -1927,13 +1922,20 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         action="store_true",
         help="Run the fail-closed live release activation gate after upgrade.",
     )
-    g_safety.add_argument(
+    g_safety.add_argument("--migrate-legacy", action="store_true", help="Merge missing keys from .ops/ORG_CONFIG.json and archive it.")
+
+    g_diag = p_upgrade.add_argument_group("Diagnostics & Rollback")
+    g_diag.add_argument(
+        "--check",
+        action="store_true",
+        help="Read-only check comparing installed version against the latest GitHub Release.",
+    )
+    g_diag.add_argument(
         "--heal",
         action=_HealFlagAction,
         default=False,
         help="Self-heal dirty installs (split-brain site-packages, stale MCP PIDs, lockfile, hooks.json, shadow plugins).",
     )
-    g_safety.add_argument("--migrate-legacy", action="store_true", help="Merge missing keys from .ops/ORG_CONFIG.json and archive it.")
 
     g_components = p_upgrade.add_argument_group("Components")
     g_components.add_argument(

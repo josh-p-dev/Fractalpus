@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.37] - 2027-01-01
+
+Landmark release shipping **61 merged commits** since `v5.21.36`, including all 3 P0 `XB #7351` live-host Blood fixes (`#7399`, `#7404`, `#7400`), all 6 SmartScripts 4-Tier & Exorcism Epics (`WP`, `WW`, `WX`, `WY`, `WZ`, `XA`), plus `WH`, `WM`, `WN`, `WO`, `WQ`, `WR`, `WS`, `WV`, `XC`, `XD`, `XE`, and `XF`.
+
+### Fixed — P0 Live-Host Blood (`XB #7351`) & CI Fast-Path
+- **Direct-Blood `Stop` Hook Protojson (`#7360`, `#7399`):** Emit protojson-compatible allow response from Blood `run_stop`, eliminating `Stop` hook unmarshal errors in `language_server.log`.
+- **Native Blood `autopilot hub-run` PID-File Schema (`#7361`, `#7404`):** Align the Blood hub-run daemon PID-file schema with `fractalpus autopilot status` so live `native_blood` hubs report real PID and running status.
+- **Blood Fast-Path CI (`#7362`, `#7400`):** Remove redundant 5x workspace Blood test re-run and add Phase 3 parity coverage.
+
+### Added — SmartScripts 4-Tier, Exorcism & Depot Convergence (`WP`, `WW`, `WX`, `WY`, `WZ`, `XA`)
+- **3-Gear & 4-Tier SmartScripts (`#7318`/`#7355`, `#7282`/`#7331`, `#7279`/`#7329`, `#7334`/`#7387`, `#7338`/`#7376`, `#7343`/`#7389`, `#7346`/`#7403`, `#7357`/`#7402`):** Upgraded built-in packs to 3-gear envelopes with honest depot tier receipts, added `depot_harness_bridge.py` (`s2_5_harness` adapter), `depot://` mtime-cached discovery, real subscription S2 routing & non-hollow `AntigravityHeadlessProvider`, 3-gear redirect gate & sequence crystallizer, and drop-in CLI alias consolidation.
+- **Exorcism, Split-Brain & Circuit Breakers (`#7283`/`#7369`, `#7321`/`#7356`, `#7342`/`#7386`, `#7344`/`#7375`, `#7345`/`#7397`, `#7354`/`#7401`, `#7359`/`#7409`):** Decoupled core `smartscript_depot` imports from pruned v0.3.x namespaces and `frontier.distill`, reconciled health/index split-brain and stopped drift churn, added persistent circuit breaker & exponential backoff in `drift_recompiler`, shipped SmartScript adoption cockpit & myth-rip, anti-flattening CI gate, and `bus launch`/`fast-spawn` `--auto-role-layer` parity.
+
+### Added — Upgrade Convergence, Mission Control, RSI & Pure-Blood Parity
+- **Upgrade Cells & Hooks Self-Heal (`#7305`/`#7418`, `#7306`/`#7421`, `#7307`/`#7422`):** Zero-touch convergence cycle & 3-gear asset verifier hook, automatic `hooks.json` drift detection & self-heal to `native_direct`, monotonic version guard, chaos crucible & depot 3-gear hooks.
+- **Mission Control, Canon Law 1 & QA (`#7372`/`#7417`, `#7373`/`#7420`, `#7374`/`#7419`, `#7383`/`#7425`, `#7384`/`#7429`, `#7385`/`#7424`, `#7260`–`#7262`, `#7284`, `#7286`, `#7287`):** Live world-state/multi-HDESK/hub runtime snapshots, zero-stale-cache headers & 3-gear provenance, Canon Law 1 proof bundle schema & CLI validator, blind-witness grading hardening, planner-council seal parity, and reopen-radar feedback hardening.
+- **Pure-Blood S0 Suites & Parity (`WH`, `WK`, `WM`, `WN`, `WO`, `WR`, `WS`, `WT`, `XC`, `XE`):** Broadened pure-Blood behavioral tests and Python/Blood parity gates across core S0 crates, `wire_mesh`, `bus_s0`, `memory`, `smartscript_runner`, `octopus_brain`, `oracle_rsi`, and `world_ring_shm`.
+
 ## [5.21.36] - 2027-01-01
 
 Major release shipping **24 merged PRs** since `v5.21.35`, including all **3 P0 live blockers** (`#7227`, `#7228`, `#7229`) unlocking the `<15 MB` Pure-Blood Autopilot Hub, auto direct-Blood `hooks.json` cutover, and L0 RED self-rotation, plus 4 full Frontier epics (`WE`, `WG`, `WI`, `WJ`) and `WD`/`WF`/`WK`/`WL` verification suites.

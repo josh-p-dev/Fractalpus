@@ -169,3 +169,54 @@ def test_pcp_engine_default_max_pcp_chars_fallback(monkeypatch: Any) -> None:
     monkeypatch.setattr(engine.config_loader, "resolve_shift_budgets", lambda **_kwargs: {})
     budgets = engine._resolve_shift_budgets()
     assert budgets["max_pcp_chars"] == 32768
+
+
+def test_prewarm_sync_binds_real_handoff_organ_signature(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Regression test for #7761: ensure run_prewarm_sync matches real organ kwargs."""
+    from fractalpus.consolidation import full_session_handoff_organ as organ
+
+    real_fn = organ.synthesize_lossless_shift_handoff
+    captured_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def _offline_passthrough(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured_calls.append((args, dict(kwargs)))
+        kwargs["live_s1"] = False
+        kwargs["live_s2"] = False
+        return real_fn(*args, **kwargs)
+
+    monkeypatch.setattr(organ, "synthesize_lossless_shift_handoff", _offline_passthrough)
+
+    cid = "test-cid-7761-real-organ"
+    res = handoff_prewarm.run_prewarm_sync(
+        tmp_path,
+        cid,
+        context_pct=75.0,
+        step_index=9,
+    )
+    assert res["ok"] is True
+    assert res["status"] == "prewarmed"
+    assert res["source"] == "full_session_handoff_organ"
+    assert len(captured_calls) == 1
+    _args, call_kwargs = captured_calls[0]
+    assert call_kwargs["outgoing_cid"] == cid
+    assert call_kwargs["repo_root"] == tmp_path.resolve()
+    assert call_kwargs["output_dir"] == handoff_prewarm.handoff_cache_dir(tmp_path, cid)
+
+    index_path = handoff_prewarm.handoff_cache_dir(tmp_path, cid) / "SHIFT_HANDOFF_INDEX.json"
+    index_data = json.loads(index_path.read_text(encoding="utf-8"))
+    assert index_data["source"] == "full_session_handoff_organ"
+    assert index_data["conversation_id"] == cid
+
+    inspected = handoff_prewarm.inspect_prewarmed_handoff(tmp_path, cid)
+    assert inspected["ok"] is True
+    assert inspected["status"] == "verified"
+    assert inspected["checks"] == {"markdown": True, "json": True}
+
+    handoff_json_path = handoff_prewarm.handoff_cache_dir(tmp_path, cid) / "SHIFT_HANDOFF.json"
+    handoff_data = json.loads(handoff_json_path.read_text(encoding="utf-8"))
+    assert handoff_data["outgoing_cid"] == cid
+    assert "s0" in handoff_data
+    assert "receipt" in handoff_data

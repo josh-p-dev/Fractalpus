@@ -1257,6 +1257,29 @@ def dispatch_perception(action: str, **kwargs: Any) -> dict[str, Any]:
             "before_sha256": delta.before_sha256,
             "after_sha256": delta.after_sha256,
         }
+    if action == "roundtrip-proof":
+        from fractalpus.ghost_hands.live_perception_roundtrip_proof import (
+            run_perception_roundtrip_proof,
+        )
+
+        frame = kwargs.get("before_frame")
+        if not isinstance(frame, CapturedFrame):
+            raise ValueError("roundtrip-proof requires 'before_frame' CapturedFrame")
+        report = run_perception_roundtrip_proof(
+            frame,
+            after_frame=kwargs.get("after_frame"),
+            ax_tree=kwargs.get("ax_tree"),
+            prompt=str(kwargs.get("prompt", "Verify target element")),
+            sensitive_regions=kwargs.get("sensitive_regions", ()),
+            transport=kwargs.get("transport"),
+            api_key=kwargs.get("api_key"),
+            endpoint=str(kwargs.get("endpoint", _DEFAULT_JEV_ENDPOINT)),
+            now_ns=kwargs.get("now_ns"),
+            max_age_ns=kwargs.get("max_age_ns"),
+            allow_write=bool(kwargs.get("allow_write", False)),
+            mutate=bool(kwargs.get("mutate", False)),
+        )
+        return report.to_dict()
     raise ValueError(f"Unknown perception action: {action!r}")
 
 

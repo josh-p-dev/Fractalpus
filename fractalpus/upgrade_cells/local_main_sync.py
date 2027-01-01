@@ -652,6 +652,9 @@ def sync_ops_lockfile(
         data["previous_version"] = prev_ver
     data.setdefault("schema_version", "1.0")
     data["installed_version"] = norm_ver
+    for legacy_key in ("version", "plugin_version", "fractalpus_version"):
+        if legacy_key in data:
+            data[legacy_key] = norm_ver
     data["ref"] = f"v{norm_ver}"
     if commit_sha:
         data["commit_sha"] = str(commit_sha).strip()

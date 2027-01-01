@@ -2789,6 +2789,89 @@ def _is_lock_holder_stale(holder: dict[str, Any] | None) -> bool:
 
 
 @contextmanager
+def _self_upgrade_single_flight_lock(
+    live_plugin: Path,
+    *,
+    stale_after_sec: float = 1800.0,
+):
+    """Cross-platform single-flight coalescing mutex for local self-upgrade.
+
+    Uses atomic ``os.open(..., O_CREAT | O_EXCL | O_WRONLY)`` with PID,
+    process birth time, creation timestamp, and a random ownership token.
+    Stale locks (dead PID, PID-reuse birth mismatch, or older than
+    ``stale_after_sec``) are unlinked and reclaimed automatically.
+    Yields ``(acquired, holder)``.
+    """
+    state_dir = plugin_state_dir(live_plugin.parent)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / f"{live_plugin.name}.self_upgrade.lock"
+    token = os.urandom(8).hex()
+    my_pid = os.getpid()
+    my_birth = _process_birth_time(my_pid)
+    payload: dict[str, Any] = {
+        "pid": my_pid,
+        "birth_time": my_birth,
+        "created_ts": time.time(),
+        "acquired_utc": _utc_now_iso(),
+        "token": token,
+    }
+    encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+
+    acquired = False
+    holder: dict[str, Any] | None = None
+    for _attempt in range(3):
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            holder = _read_lock_holder(lock_path)
+            is_stale = _is_lock_holder_stale(holder)
+            if not is_stale:
+                now_ts = time.time()
+                created_ts = holder.get("created_ts") if isinstance(holder, dict) else None
+                if isinstance(created_ts, (int, float)) and not isinstance(created_ts, bool):
+                    if now_ts - float(created_ts) > stale_after_sec:
+                        is_stale = True
+                else:
+                    try:
+                        if now_ts - lock_path.stat().st_mtime > stale_after_sec:
+                            is_stale = True
+                    except OSError:
+                        is_stale = True
+            if is_stale:
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            break
+        try:
+            os.write(fd, encoded)
+        except OSError:
+            os.close(fd)
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        else:
+            os.close(fd)
+        acquired = True
+        holder = payload
+        break
+
+    try:
+        yield (acquired, holder)
+    finally:
+        if acquired:
+            current = _read_lock_holder(lock_path)
+            if isinstance(current, dict) and current.get("token") == token:
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+@contextmanager
 def _reentrant_plugin_lock(live_plugin: Path, *, timeout_s: float = 30.0):
     """PID + birth-time-aware reentrant plugin lock wrapping ``plugin_lock``.
 
@@ -3361,470 +3444,498 @@ def run_local_self_upgrade(
         )
         return receipt
 
-    wheel_info: dict[str, Any] | None = None
-    native_info: dict[str, Any] | None = None
-    active_native_bin = native_bin
-    active_native_sha = native_sha256
-    staged = staging_path(live_plugin, f"{short_sha}.{os.urandom(4).hex()}")
-    staged_created = False
-    swapped_copy_slot = False
-    had_live_before = False
-    mcp_recycled = False
-    backup_slot = backup_path(live_plugin)
+    with _self_upgrade_single_flight_lock(live_plugin) as (sf_acquired, sf_holder):
+        if not sf_acquired:
+            return {
+                "schema_version": _SCHEMA_VERSION,
+                "ok": True,
+                "skipped": True,
+                "status": "skipped_already_running",
+                "reason": "already_running",
+                "skipped_reason": "already_running",
+                "lock_holder_pid": sf_holder.get("pid") if isinstance(sf_holder, dict) else None,
+                "merge_commit_sha": merge_sha,
+                "version": version,
+                "dirty_checkout": bool(meta.get("dirty")),
+                "live_swap_utc": _utc_now_iso(),
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+                "interpreters_verified": [],
+                "interpreters_skipped": [],
+                "native_rebuilt": False,
+                "native_sha256": None,
+                "canary_5of5_ok": False,
+                "native_deny_parity_ok": False,
+                "rolled_back": False,
+                "mcp_recycled_pids": [],
+                "error": None,
+            }
 
-    def _run_mcp_recycle_once() -> None:
-        nonlocal mcp_recycled
-        if mcp_recycled:
-            return
-        recycle_info = recycle_stale_mcp_processes(
-            version,
-            process_lister=process_lister,
-            process_killer=process_killer,
-        )
-        mcp_recycled = True
-        receipt["mcp_recycled_pids"] = list(recycle_info["recycled_pids"])
-        if recycle_info["errors"]:
-            receipt["mcp_recycle_errors"] = list(recycle_info["errors"])
-        if os.name == "nt" and recycle_info["recycled_pids"] and process_killer is None:
-            time.sleep(0.25)
+        wheel_info: dict[str, Any] | None = None
+        native_info: dict[str, Any] | None = None
+        active_native_bin = native_bin
+        active_native_sha = native_sha256
+        staged = staging_path(live_plugin, f"{short_sha}.{os.urandom(4).hex()}")
+        staged_created = False
+        swapped_copy_slot = False
+        had_live_before = False
+        mcp_recycled = False
+        backup_slot = backup_path(live_plugin)
 
-    def _rollback_swapped_plugin() -> None:
-        if not swapped_copy_slot or is_link(live_plugin):
-            return
+        def _run_mcp_recycle_once() -> None:
+            nonlocal mcp_recycled
+            if mcp_recycled:
+                return
+            recycle_info = recycle_stale_mcp_processes(
+                version,
+                process_lister=process_lister,
+                process_killer=process_killer,
+            )
+            mcp_recycled = True
+            receipt["mcp_recycled_pids"] = list(recycle_info["recycled_pids"])
+            if recycle_info["errors"]:
+                receipt["mcp_recycle_errors"] = list(recycle_info["errors"])
+            if os.name == "nt" and recycle_info["recycled_pids"] and process_killer is None:
+                time.sleep(0.25)
+
+        def _rollback_swapped_plugin() -> None:
+            if not swapped_copy_slot or is_link(live_plugin):
+                return
+            try:
+                if not had_live_before:
+                    if live_plugin.exists():
+                        shutil.rmtree(live_plugin)
+                    if not live_plugin.exists():
+                        receipt["rolled_back"] = True
+                    else:
+                        receipt["rollback_error"] = f"fresh install removal incomplete: {live_plugin}"
+                elif backup_slot.exists() and not is_link(backup_slot):
+                    try:
+                        quarantine_and_restore(live_plugin, backup_slot)
+                    except OSError as q_exc:
+                        if not (_is_dir_lock_error(q_exc) and live_plugin.is_dir() and not is_link(live_plugin)):
+                            raise
+                        _sync_tree_in_place(backup_slot, live_plugin)
+                    receipt["rolled_back"] = True
+            except OSError as rb_exc:
+                receipt["rollback_error"] = f"{type(rb_exc).__name__}: {rb_exc}"
+
         try:
-            if not had_live_before:
-                if live_plugin.exists():
-                    shutil.rmtree(live_plugin)
-                if not live_plugin.exists():
-                    receipt["rolled_back"] = True
-                else:
-                    receipt["rollback_error"] = f"fresh install removal incomplete: {live_plugin}"
-            elif backup_slot.exists() and not is_link(backup_slot):
-                try:
-                    quarantine_and_restore(live_plugin, backup_slot)
-                except OSError as q_exc:
-                    if not (_is_dir_lock_error(q_exc) and live_plugin.is_dir() and not is_link(live_plugin)):
-                        raise
-                    _sync_tree_in_place(backup_slot, live_plugin)
-                receipt["rolled_back"] = True
-        except OSError as rb_exc:
-            receipt["rollback_error"] = f"{type(rb_exc).__name__}: {rb_exc}"
-
-    try:
-        # 1. Acquire plugin_lock FIRST, evict any shadow plugin dirs out of plugins_dir,
-        # stage & run preflight canaries, recycle stale MCP PIDs before swap,
-        # and activate plugin atomically (with Windows WinError 32 in-place fallback) before mutating wheels or native binaries.
-        target_plugins_dir.mkdir(parents=True, exist_ok=True)
-        evicted_shadows = evict_shadow_plugin_dirs(target_plugins_dir)
-        if evicted_shadows:
-            receipt["evicted_shadow_plugins"] = evicted_shadows
-        with _reentrant_plugin_lock(live_plugin):
-            recovered_staging = recover_interrupted_staging_generations(live_plugin)
-            if recovered_staging:
-                receipt["recovered_interrupted_staging"] = recovered_staging
-            if is_link(live_plugin):
-                # Do not destructively rename a linked dev slot; verify live target directly.
-                verify_info = _verify_plugin_slot(
-                    live_plugin,
-                    interpreters,
-                    native_bin=active_native_bin,
-                    native_sha256=active_native_sha,
-                )
-                receipt["canary_5of5_ok"] = bool(verify_info["canary_5of5_ok"])
-                receipt["native_deny_parity_ok"] = bool(verify_info["native_deny_parity_ok"])
-                receipt["stripped_path_canary_ok"] = bool(verify_info.get("stripped_path_canary_ok", True))
-                receipt["stripped_path_failure_kind"] = str(
-                    verify_info.get("stripped_path_failure_kind")
-                    or ("ok" if receipt["stripped_path_canary_ok"] else "genuine_breakage")
-                )
-                receipt["slot_mode"] = "linked"
-                if not verify_info["ok"]:
-                    stripped_failures = _format_stripped_path_canary_failures(verify_info)
-                    stripped_suffix = (
-                        f", stripped_path_failures={stripped_failures}" if stripped_failures else ""
-                    )
-                    stripped_note = _format_stripped_path_failure_note(verify_info)
-                    raise RuntimeError(
-                        f"Linked plugin canary failed: violations={verify_info['violations']}, "
-                        f"canary_5of5_ok={verify_info['canary_5of5_ok']}, "
-                        f"native_deny_parity_ok={verify_info['native_deny_parity_ok']}, "
-                        f"stripped_path_canary_ok={verify_info.get('stripped_path_canary_ok', True)}"
-                        f"{stripped_note}"
-                        f"{stripped_suffix}"
-                    )
-            else:
-                had_live_before = live_plugin.exists()
-                staged.mkdir(parents=True, exist_ok=False)
-                staged_created = True
-                _copy_plugin_tree(
-                    root,
-                    staged,
-                    commit_sha=merge_sha,
-                    version=version,
-                    python_exe=interpreters[0],
-                    create_dir=False,
-                )
-                if stage_mutator is not None:
-                    stage_mutator(staged)
-
-                preflight = _verify_plugin_slot(
-                    staged,
-                    interpreters,
-                    native_bin=active_native_bin,
-                    native_sha256=active_native_sha,
-                )
-                receipt["canary_5of5_ok"] = bool(preflight["canary_5of5_ok"])
-                receipt["native_deny_parity_ok"] = bool(preflight["native_deny_parity_ok"])
-                receipt["stripped_path_canary_ok"] = bool(preflight.get("stripped_path_canary_ok", True))
-                receipt["stripped_path_failure_kind"] = str(
-                    preflight.get("stripped_path_failure_kind")
-                    or ("ok" if receipt["stripped_path_canary_ok"] else "genuine_breakage")
-                )
-                receipt["slot_mode"] = "copy"
-
-                if not preflight["ok"]:
-                    receipt["rolled_back"] = True
-                    stripped_failures = _format_stripped_path_canary_failures(preflight)
-                    stripped_suffix = (
-                        f", stripped_path_failures={stripped_failures}" if stripped_failures else ""
-                    )
-                    stripped_note = _format_stripped_path_failure_note(preflight)
-                    raise RuntimeError(
-                        f"Staged plugin canary failed: violations={preflight['violations']}, "
-                        f"canary_5of5_ok={preflight['canary_5of5_ok']}, "
-                        f"native_deny_parity_ok={preflight['native_deny_parity_ok']}, "
-                        f"stripped_path_canary_ok={preflight.get('stripped_path_canary_ok', True)}"
-                        f"{stripped_note}"
-                        f"{stripped_suffix}"
-                    )
-
-                # Remove any canary-generated runtime state (e.g. staged/.ops/intel_cache/intel_cache.sqlite)
-                # so it is never carried into the live plugin swap or collides with locked live SQLite files.
-                _rmtree_safe(staged / ".ops")
-
-                # Recycle stale fractalpus mcp serve PIDs BEFORE renaming live_plugin so open cwd handles release.
-                _run_mcp_recycle_once()
-
-                def _verify_for_swap(candidate_path: Path) -> bool:
-                    res = _verify_plugin_slot(
-                        candidate_path,
+            # 1. Acquire plugin_lock FIRST, evict any shadow plugin dirs out of plugins_dir,
+            # stage & run preflight canaries, recycle stale MCP PIDs before swap,
+            # and activate plugin atomically (with Windows WinError 32 in-place fallback) before mutating wheels or native binaries.
+            target_plugins_dir.mkdir(parents=True, exist_ok=True)
+            evicted_shadows = evict_shadow_plugin_dirs(target_plugins_dir)
+            if evicted_shadows:
+                receipt["evicted_shadow_plugins"] = evicted_shadows
+            with _reentrant_plugin_lock(live_plugin):
+                recovered_staging = recover_interrupted_staging_generations(live_plugin)
+                if recovered_staging:
+                    receipt["recovered_interrupted_staging"] = recovered_staging
+                if is_link(live_plugin):
+                    # Do not destructively rename a linked dev slot; verify live target directly.
+                    verify_info = _verify_plugin_slot(
+                        live_plugin,
                         interpreters,
                         native_bin=active_native_bin,
                         native_sha256=active_native_sha,
                     )
-                    if not res["ok"]:
-                        return False
-                    # Only invoke post_swap_verifier after `staged` has been activated onto `live`.
-                    if (
-                        post_swap_verifier is not None
-                        and not staged.exists()
-                        and candidate_path.resolve() == live_plugin.resolve()
-                    ):
-                        return bool(post_swap_verifier(candidate_path))
-                    return True
+                    receipt["canary_5of5_ok"] = bool(verify_info["canary_5of5_ok"])
+                    receipt["native_deny_parity_ok"] = bool(verify_info["native_deny_parity_ok"])
+                    receipt["stripped_path_canary_ok"] = bool(verify_info.get("stripped_path_canary_ok", True))
+                    receipt["stripped_path_failure_kind"] = str(
+                        verify_info.get("stripped_path_failure_kind")
+                        or ("ok" if receipt["stripped_path_canary_ok"] else "genuine_breakage")
+                    )
+                    receipt["slot_mode"] = "linked"
+                    if not verify_info["ok"]:
+                        stripped_failures = _format_stripped_path_canary_failures(verify_info)
+                        stripped_suffix = (
+                            f", stripped_path_failures={stripped_failures}" if stripped_failures else ""
+                        )
+                        stripped_note = _format_stripped_path_failure_note(verify_info)
+                        raise RuntimeError(
+                            f"Linked plugin canary failed: violations={verify_info['violations']}, "
+                            f"canary_5of5_ok={verify_info['canary_5of5_ok']}, "
+                            f"native_deny_parity_ok={verify_info['native_deny_parity_ok']}, "
+                            f"stripped_path_canary_ok={verify_info.get('stripped_path_canary_ok', True)}"
+                            f"{stripped_note}"
+                            f"{stripped_suffix}"
+                        )
+                else:
+                    had_live_before = live_plugin.exists()
+                    staged.mkdir(parents=True, exist_ok=False)
+                    staged_created = True
+                    _copy_plugin_tree(
+                        root,
+                        staged,
+                        commit_sha=merge_sha,
+                        version=version,
+                        python_exe=interpreters[0],
+                        create_dir=False,
+                    )
+                    if stage_mutator is not None:
+                        stage_mutator(staged)
 
-                try:
-                    activate_staged_plugin(staged, live_plugin, _verify_for_swap)
-                    receipt["swap_strategy"] = "atomic_rename"
-                except OSError as swap_exc:
-                    if (
-                        _is_dir_lock_error(swap_exc)
-                        and live_plugin.is_dir()
-                        and staged.is_dir()
-                        and not is_link(live_plugin)
-                    ):
-                        try:
-                            gen_info = _stage_immutable_generation(
-                                staged,
-                                live_plugin,
-                                version=version,
-                                short_sha=short_sha,
-                            )
-                            receipt["swap_strategy"] = "deferred_immutable_generation"
-                            receipt["deferred_due_to_lock"] = True
-                            receipt["staged_generation_id"] = gen_info["generation_id"]
-                            receipt["staged_generation_path"] = gen_info["generation_path"]
-                            receipt["generation_pointer_path"] = gen_info["pointer_path"]
-                            receipt["reload_required"] = True
-                            staged_created = False
-                        except BaseException:
+                    preflight = _verify_plugin_slot(
+                        staged,
+                        interpreters,
+                        native_bin=active_native_bin,
+                        native_sha256=active_native_sha,
+                    )
+                    receipt["canary_5of5_ok"] = bool(preflight["canary_5of5_ok"])
+                    receipt["native_deny_parity_ok"] = bool(preflight["native_deny_parity_ok"])
+                    receipt["stripped_path_canary_ok"] = bool(preflight.get("stripped_path_canary_ok", True))
+                    receipt["stripped_path_failure_kind"] = str(
+                        preflight.get("stripped_path_failure_kind")
+                        or ("ok" if receipt["stripped_path_canary_ok"] else "genuine_breakage")
+                    )
+                    receipt["slot_mode"] = "copy"
+
+                    if not preflight["ok"]:
+                        receipt["rolled_back"] = True
+                        stripped_failures = _format_stripped_path_canary_failures(preflight)
+                        stripped_suffix = (
+                            f", stripped_path_failures={stripped_failures}" if stripped_failures else ""
+                        )
+                        stripped_note = _format_stripped_path_failure_note(preflight)
+                        raise RuntimeError(
+                            f"Staged plugin canary failed: violations={preflight['violations']}, "
+                            f"canary_5of5_ok={preflight['canary_5of5_ok']}, "
+                            f"native_deny_parity_ok={preflight['native_deny_parity_ok']}, "
+                            f"stripped_path_canary_ok={preflight.get('stripped_path_canary_ok', True)}"
+                            f"{stripped_note}"
+                            f"{stripped_suffix}"
+                        )
+
+                    # Remove any canary-generated runtime state (e.g. staged/.ops/intel_cache/intel_cache.sqlite)
+                    # so it is never carried into the live plugin swap or collides with locked live SQLite files.
+                    _rmtree_safe(staged / ".ops")
+
+                    # Recycle stale fractalpus mcp serve PIDs BEFORE renaming live_plugin so open cwd handles release.
+                    _run_mcp_recycle_once()
+
+                    def _verify_for_swap(candidate_path: Path) -> bool:
+                        res = _verify_plugin_slot(
+                            candidate_path,
+                            interpreters,
+                            native_bin=active_native_bin,
+                            native_sha256=active_native_sha,
+                        )
+                        if not res["ok"]:
+                            return False
+                        # Only invoke post_swap_verifier after `staged` has been activated onto `live`.
+                        if (
+                            post_swap_verifier is not None
+                            and not staged.exists()
+                            and candidate_path.resolve() == live_plugin.resolve()
+                        ):
+                            return bool(post_swap_verifier(candidate_path))
+                        return True
+
+                    try:
+                        activate_staged_plugin(staged, live_plugin, _verify_for_swap)
+                        receipt["swap_strategy"] = "atomic_rename"
+                    except OSError as swap_exc:
+                        if (
+                            _is_dir_lock_error(swap_exc)
+                            and live_plugin.is_dir()
+                            and staged.is_dir()
+                            and not is_link(live_plugin)
+                        ):
+                            try:
+                                gen_info = _stage_immutable_generation(
+                                    staged,
+                                    live_plugin,
+                                    version=version,
+                                    short_sha=short_sha,
+                                )
+                                receipt["swap_strategy"] = "deferred_immutable_generation"
+                                receipt["deferred_due_to_lock"] = True
+                                receipt["staged_generation_id"] = gen_info["generation_id"]
+                                receipt["staged_generation_path"] = gen_info["generation_path"]
+                                receipt["generation_pointer_path"] = gen_info["pointer_path"]
+                                receipt["reload_required"] = True
+                                staged_created = False
+                            except BaseException:
+                                receipt["rolled_back"] = True
+                                raise
+                        else:
                             receipt["rolled_back"] = True
                             raise
-                    else:
+                    except BaseException:
                         receipt["rolled_back"] = True
                         raise
-                except BaseException:
-                    receipt["rolled_back"] = True
-                    raise
 
-                swapped_copy_slot = True
-                receipt["prev_known_good"] = str(backup_slot) if backup_slot.exists() else None
+                    swapped_copy_slot = True
+                    receipt["prev_known_good"] = str(backup_slot) if backup_slot.exists() else None
 
-            # 2. Reuse SHA-matched wheel or build once & install across all discovered interpreters in parallel.
-            if not skip_wheel:
-                try:
-                    cached_wheel = _read_cached_wheel_info(
-                        root,
-                        merge_commit_sha=merge_sha,
-                        version=version,
-                        dirty=bool(meta.get("dirty")),
-                    )
-                    if cached_wheel is not None:
-                        wheel_info = cached_wheel
-                        receipt["wheel_reused"] = True
-                        install_results = install_wheel_across_interpreters(
-                            wheel_info["wheel_path"],
-                            interpreters,
-                            expected_version=version,
-                            expected_commit_sha=merge_sha,
+                # 2. Reuse SHA-matched wheel or build once & install across all discovered interpreters in parallel.
+                if not skip_wheel:
+                    try:
+                        cached_wheel = _read_cached_wheel_info(
+                            root,
+                            merge_commit_sha=merge_sha,
+                            version=version,
+                            dirty=bool(meta.get("dirty")),
                         )
-                    else:
-                        receipt["wheel_reused"] = False
-                        with tempfile.TemporaryDirectory(prefix="fractalpus-local-whl-") as wheel_dir:
-                            wheel_info = build_wheel_once(root, wheel_dir, python_exe=interpreters[0])
-                            if not meta.get("dirty"):
-                                _cache_built_wheel(root, wheel_info)
+                        if cached_wheel is not None:
+                            wheel_info = cached_wheel
+                            receipt["wheel_reused"] = True
                             install_results = install_wheel_across_interpreters(
                                 wheel_info["wheel_path"],
                                 interpreters,
                                 expected_version=version,
                                 expected_commit_sha=merge_sha,
                             )
-                    required_canonical: set[str] = {
-                        os.path.normcase(os.path.realpath(sys.executable))
-                    }
-                    for req_item in (*(extra_interpreters or ()), *_read_configured_interpreters(root)):
-                        req_text = str(req_item).strip()
-                        if req_text:
-                            required_canonical.add(os.path.normcase(os.path.realpath(req_text)))
-
-                    verified_rows: list[dict[str, Any]] = []
-                    skipped_rows: list[dict[str, Any]] = []
-                    failed_installs: list[dict[str, Any]] = []
-                    succeeded_canons: set[str] = set()
-                    interp_canons: set[str] = {
-                        os.path.normcase(os.path.realpath(p)) for p in interpreters
-                    }
-                    sys_canon = os.path.normcase(os.path.realpath(sys.executable))
-
-                    for row in install_results:
-                        interp_raw = str(row.get("interpreter") or "")
-                        interp_canon = os.path.normcase(os.path.realpath(interp_raw)) if interp_raw else ""
-                        if row.get("ok"):
-                            verified_rows.append(row)
-                            if interp_canon:
-                                succeeded_canons.add(interp_canon)
-                        elif (
-                            (
-                                bool(row.get("pep668_externally_managed"))
-                                or _is_pep668_pip_error(row.get("error"))
-                            )
-                            and interp_canon not in required_canonical
-                        ):
-                            skipped_rows.append(
-                                {
-                                    "interpreter": interp_raw,
-                                    "reason": "externally_managed_pep668",
-                                    "error": row.get("error"),
-                                }
-                            )
                         else:
-                            verified_rows.append(row)
-                            failed_installs.append(row)
-
-                    receipt["interpreters_verified"] = verified_rows
-                    receipt["interpreters_skipped"] = skipped_rows
-
-                    if failed_installs:
-                        raise RuntimeError(
-                            f"Wheel install/verify failed on {len(failed_installs)} interpreter(s): "
-                            f"{failed_installs[0].get('interpreter')}: {failed_installs[0].get('error')}"
-                        )
-                    if not succeeded_canons:
-                        raise RuntimeError(
-                            "Wheel install/verify succeeded on 0 interpreters (all skipped or failed)."
-                        )
-                    if sys_canon in interp_canons and sys_canon not in succeeded_canons:
-                        raise RuntimeError(
-                            f"Wheel install/verify did not succeed on active interpreter: {sys.executable}"
-                        )
-                except Exception:
-                    _rollback_swapped_plugin()
-                    raise
-            else:
-                receipt["interpreters_verified"] = [
-                    {"interpreter": p, "ok": True, "skipped_wheel": True} for p in interpreters
-                ]
-
-            # 3. Optional native Blood rebuild + atomic staging (after plugin & wheel verified).
-            if not skip_native:
-                try:
-                    native_info = build_and_stage_native_blood(
-                        root,
-                        stage_dirs=stage_dirs,
-                        blood_bin=blood_bin,
-                        force_rebuild=rebuild_native,
-                    )
-                    if not native_info.get("ok"):
-                        raise RuntimeError(str(native_info.get("error") or "native Blood build failed"))
-                    receipt["native_rebuilt"] = bool(native_info.get("rebuilt"))
-                    receipt["native_sha256"] = native_info.get("sha256")
-                    if active_native_bin is None and native_info.get("binary_path"):
-                        active_native_bin = native_info["binary_path"]
-                        active_native_sha = native_info.get("sha256")
-                        post_native = run_native_deny_parity_canary(
-                            live_plugin,
-                            python_exe=interpreters[0],
-                            native_bin=active_native_bin,
-                            native_sha256=active_native_sha,
-                        )
-                        receipt["native_deny_parity_ok"] = bool(post_native.get("ok"))
-                        if not post_native.get("ok"):
-                            raise RuntimeError(
-                                f"Post-native deny-parity canary failed: {post_native}"
-                            )
-                except Exception:
-                    _rollback_swapped_plugin()
-                    raise
-
-            if active_native_bin is not None:
-                receipt["native_path_sync"] = ensure_native_binary_on_path(active_native_bin)
-
-            # 4. Recycle stale/lagging fractalpus mcp serve processes if not already recycled pre-swap (e.g. linked slot).
-            _run_mcp_recycle_once()
-            receipt["live_swap_utc"] = _utc_now_iso()
-            if wheel_info is not None:
-                receipt["wheel_name"] = wheel_info["wheel_name"]
-                receipt["wheel_sha256"] = wheel_info["wheel_sha256"]
-            elapsed_now = round(time.perf_counter() - t0, 3)
-            receipt["elapsed_s"] = elapsed_now
-            receipt["budget_seconds"] = DEFAULT_UPGRADE_BUDGET_SECONDS
-            receipt["within_budget_180s"] = elapsed_now < DEFAULT_UPGRADE_BUDGET_SECONDS
-
-            # 5. Fenced UNDER _reentrant_plugin_lock: update activation receipt, lockfile sync,
-            #    monotonic CAS upgrade epoch (upgrader role only), and emit replan event.
-            prev_sha = _read_last_receipt_sha(root)
-            try:
-                from fractalpus.upgrade_cells.activation_receipt import (
-                    build_activation_receipt,
-                    write_activation_receipts,
-                )
-
-                py_map: dict[str, dict[str, Any]] = {}
-                for row in receipt.get("interpreters_verified") or []:
-                    if isinstance(row, dict) and row.get("interpreter"):
-                        py_map[str(row["interpreter"])] = {
-                            "interpreter": str(row["interpreter"]),
-                            "ok": bool(row.get("ok")),
-                            "version": str(row.get("version") or version),
-                            "is_site_packages": bool(row.get("is_site_packages", not row.get("skipped_wheel"))),
-                            "error": str(row.get("error") or ""),
+                            receipt["wheel_reused"] = False
+                            with tempfile.TemporaryDirectory(prefix="fractalpus-local-whl-") as wheel_dir:
+                                wheel_info = build_wheel_once(root, wheel_dir, python_exe=interpreters[0])
+                                if not meta.get("dirty"):
+                                    _cache_built_wheel(root, wheel_info)
+                                install_results = install_wheel_across_interpreters(
+                                    wheel_info["wheel_path"],
+                                    interpreters,
+                                    expected_version=version,
+                                    expected_commit_sha=merge_sha,
+                                )
+                        required_canonical: set[str] = {
+                            os.path.normcase(os.path.realpath(sys.executable))
                         }
-                act_receipt = build_activation_receipt(
-                    activated_version=version,
-                    activated_commit_sha=merge_sha,
-                    python_site_packages=py_map,
-                    plugin_json_version=version,
-                    native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
-                    recycled_mcp_pids=list(receipt.get("mcp_recycled_pids") or []),
-                    activated_utc=str(receipt["live_swap_utc"]),
-                    source="local_main",
-                )
-                receipt["activation_receipt_written"] = write_activation_receipts(
-                    act_receipt,
-                    repo_root=root,
-                    plugins_dir=target_plugins_dir if receipt.get("slot_mode") == "copy" else None,
-                )
-                from fractalpus.upgrade_cells.local_main_sync import sync_ops_lockfile
+                        for req_item in (*(extra_interpreters or ()), *_read_configured_interpreters(root)):
+                            req_text = str(req_item).strip()
+                            if req_text:
+                                required_canonical.add(os.path.normcase(os.path.realpath(req_text)))
 
-                receipt["lockfile_sync"] = sync_ops_lockfile(
-                    root,
-                    installed_version=version,
-                    commit_sha=merge_sha,
-                )
-            except Exception as act_exc:  # noqa: BLE001
-                receipt["activation_receipt_error"] = f"{type(act_exc).__name__}: {act_exc}"
+                        verified_rows: list[dict[str, Any]] = []
+                        skipped_rows: list[dict[str, Any]] = []
+                        failed_installs: list[dict[str, Any]] = []
+                        succeeded_canons: set[str] = set()
+                        interp_canons: set[str] = {
+                            os.path.normcase(os.path.realpath(p)) for p in interpreters
+                        }
+                        sys_canon = os.path.normcase(os.path.realpath(sys.executable))
 
-            observed_epoch: int | None = None
-            skipped_unchanged = False
-            try:
-                from fractalpus.mcp_server.live_state import (
-                    read_upgrade_epoch,
-                    stamp_mcp_server_live_epoch,
-                    stamp_upgrade_epoch,
-                )
+                        for row in install_results:
+                            interp_raw = str(row.get("interpreter") or "")
+                            interp_canon = os.path.normcase(os.path.realpath(interp_raw)) if interp_raw else ""
+                            if row.get("ok"):
+                                verified_rows.append(row)
+                                if interp_canon:
+                                    succeeded_canons.add(interp_canon)
+                            elif (
+                                (
+                                    bool(row.get("pep668_externally_managed"))
+                                    or _is_pep668_pip_error(row.get("error"))
+                                )
+                                and interp_canon not in required_canonical
+                            ):
+                                skipped_rows.append(
+                                    {
+                                        "interpreter": interp_raw,
+                                        "reason": "externally_managed_pep668",
+                                        "error": row.get("error"),
+                                    }
+                                )
+                            else:
+                                verified_rows.append(row)
+                                failed_installs.append(row)
 
-                current_epoch_data = read_upgrade_epoch(root)
-                expected_epoch = 0
-                if isinstance(current_epoch_data, dict):
-                    raw_ep = current_epoch_data.get("upgrade_epoch")
-                    if isinstance(raw_ep, int) and not isinstance(raw_ep, bool) and raw_ep >= 0:
-                        expected_epoch = raw_ep
+                        receipt["interpreters_verified"] = verified_rows
+                        receipt["interpreters_skipped"] = skipped_rows
 
-                epoch_info = stamp_upgrade_epoch(
-                    root,
-                    version=version,
-                    commit_sha=merge_sha,
-                    native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
-                    wheel_sha256=str(receipt.get("wheel_sha256") or ""),
-                    expected_epoch=expected_epoch,
-                    skip_if_unchanged=True,
-                    pending_generation=True,
-                    source="local_self_upgrade",
-                )
-                observed_epoch = int(epoch_info["upgrade_epoch"])
-                skipped_unchanged = bool(epoch_info.get("skipped_unchanged"))
-                receipt["observed_upgrade_epoch"] = observed_epoch
-                receipt["observed_upgrade_epoch_sha256"] = epoch_info["upgrade_epoch_sha256"]
-                receipt["epoch_bump_skipped_unchanged"] = skipped_unchanged
-                stamp_mcp_server_live_epoch(
-                    root,
-                    observed_upgrade_epoch=observed_epoch,
-                    observed_upgrade_epoch_sha256=epoch_info["upgrade_epoch_sha256"],
-                    commit_sha=merge_sha,
-                    native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
-                    wheel_sha256=str(receipt.get("wheel_sha256") or ""),
-                    version=version,
-                    mark_reload_required=True,
-                    caller_role="upgrader",
-                )
-                receipt["reload_required"] = True
-            except Exception as ep_exc:
-                receipt["upgrade_epoch_error"] = f"{type(ep_exc).__name__}: {ep_exc}"
-                receipt["ok"] = False
-                raise RuntimeError(
-                    f"Upgrade epoch publication failed: {type(ep_exc).__name__}: {ep_exc}"
-                ) from ep_exc
+                        if failed_installs:
+                            raise RuntimeError(
+                                f"Wheel install/verify failed on {len(failed_installs)} interpreter(s): "
+                                f"{failed_installs[0].get('interpreter')}: {failed_installs[0].get('error')}"
+                            )
+                        if not succeeded_canons:
+                            raise RuntimeError(
+                                "Wheel install/verify succeeded on 0 interpreters (all skipped or failed)."
+                            )
+                        if sys_canon in interp_canons and sys_canon not in succeeded_canons:
+                            raise RuntimeError(
+                                f"Wheel install/verify did not succeed on active interpreter: {sys.executable}"
+                            )
+                    except Exception:
+                        _rollback_swapped_plugin()
+                        raise
+                else:
+                    receipt["interpreters_verified"] = [
+                        {"interpreter": p, "ok": True, "skipped_wheel": True} for p in interpreters
+                    ]
 
-            # Only mark ok=True AFTER fenced monotonic CAS epoch publication succeeds.
-            receipt["ok"] = True
+                # 3. Optional native Blood rebuild + atomic staging (after plugin & wheel verified).
+                if not skip_native:
+                    try:
+                        native_info = build_and_stage_native_blood(
+                            root,
+                            stage_dirs=stage_dirs,
+                            blood_bin=blood_bin,
+                            force_rebuild=rebuild_native,
+                        )
+                        if not native_info.get("ok"):
+                            raise RuntimeError(str(native_info.get("error") or "native Blood build failed"))
+                        receipt["native_rebuilt"] = bool(native_info.get("rebuilt"))
+                        receipt["native_sha256"] = native_info.get("sha256")
+                        if active_native_bin is None and native_info.get("binary_path"):
+                            active_native_bin = native_info["binary_path"]
+                            active_native_sha = native_info.get("sha256")
+                            post_native = run_native_deny_parity_canary(
+                                live_plugin,
+                                python_exe=interpreters[0],
+                                native_bin=active_native_bin,
+                                native_sha256=active_native_sha,
+                            )
+                            receipt["native_deny_parity_ok"] = bool(post_native.get("ok"))
+                            if not post_native.get("ok"):
+                                raise RuntimeError(
+                                    f"Post-native deny-parity canary failed: {post_native}"
+                                )
+                    except Exception:
+                        _rollback_swapped_plugin()
+                        raise
 
-            if not skipped_unchanged:
+                if active_native_bin is not None:
+                    receipt["native_path_sync"] = ensure_native_binary_on_path(active_native_bin)
+
+                # 4. Recycle stale/lagging fractalpus mcp serve processes if not already recycled pre-swap (e.g. linked slot).
+                _run_mcp_recycle_once()
+                receipt["live_swap_utc"] = _utc_now_iso()
+                if wheel_info is not None:
+                    receipt["wheel_name"] = wheel_info["wheel_name"]
+                    receipt["wheel_sha256"] = wheel_info["wheel_sha256"]
+                elapsed_now = round(time.perf_counter() - t0, 3)
+                receipt["elapsed_s"] = elapsed_now
+                receipt["budget_seconds"] = DEFAULT_UPGRADE_BUDGET_SECONDS
+                receipt["within_budget_180s"] = elapsed_now < DEFAULT_UPGRADE_BUDGET_SECONDS
+
+                # 5. Fenced UNDER _reentrant_plugin_lock: update activation receipt, lockfile sync,
+                #    monotonic CAS upgrade epoch (upgrader role only), and emit replan event.
+                prev_sha = _read_last_receipt_sha(root)
                 try:
-                    evt = emit_self_upgrade_activated_event(
+                    from fractalpus.upgrade_cells.activation_receipt import (
+                        build_activation_receipt,
+                        write_activation_receipts,
+                    )
+
+                    py_map: dict[str, dict[str, Any]] = {}
+                    for row in receipt.get("interpreters_verified") or []:
+                        if isinstance(row, dict) and row.get("interpreter"):
+                            py_map[str(row["interpreter"])] = {
+                                "interpreter": str(row["interpreter"]),
+                                "ok": bool(row.get("ok")),
+                                "version": str(row.get("version") or version),
+                                "is_site_packages": bool(row.get("is_site_packages", not row.get("skipped_wheel"))),
+                                "error": str(row.get("error") or ""),
+                            }
+                    act_receipt = build_activation_receipt(
+                        activated_version=version,
+                        activated_commit_sha=merge_sha,
+                        python_site_packages=py_map,
+                        plugin_json_version=version,
+                        native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
+                        recycled_mcp_pids=list(receipt.get("mcp_recycled_pids") or []),
+                        activated_utc=str(receipt["live_swap_utc"]),
+                        source="local_main",
+                    )
+                    receipt["activation_receipt_written"] = write_activation_receipts(
+                        act_receipt,
+                        repo_root=root,
+                        plugins_dir=target_plugins_dir if receipt.get("slot_mode") == "copy" else None,
+                    )
+                    from fractalpus.upgrade_cells.local_main_sync import (
+                        sync_ops_lockfile,
+                    )
+
+                    receipt["lockfile_sync"] = sync_ops_lockfile(
+                        root,
+                        installed_version=version,
+                        commit_sha=merge_sha,
+                    )
+                except Exception as act_exc:  # noqa: BLE001
+                    receipt["activation_receipt_error"] = f"{type(act_exc).__name__}: {act_exc}"
+
+                observed_epoch: int | None = None
+                skipped_unchanged = False
+                try:
+                    from fractalpus.mcp_server.live_state import (
+                        read_upgrade_epoch,
+                        stamp_mcp_server_live_epoch,
+                        stamp_upgrade_epoch,
+                    )
+
+                    current_epoch_data = read_upgrade_epoch(root)
+                    expected_epoch = 0
+                    if isinstance(current_epoch_data, dict):
+                        raw_ep = current_epoch_data.get("upgrade_epoch")
+                        if isinstance(raw_ep, int) and not isinstance(raw_ep, bool) and raw_ep >= 0:
+                            expected_epoch = raw_ep
+
+                    epoch_info = stamp_upgrade_epoch(
                         root,
                         version=version,
-                        merge_commit_sha=merge_sha,
-                        previous_commit_sha=prev_sha,
+                        commit_sha=merge_sha,
                         native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
-                        observed_upgrade_epoch=observed_epoch,
-                        elapsed_s=elapsed_now,
-                        within_budget=bool(receipt["within_budget_180s"]),
+                        wheel_sha256=str(receipt.get("wheel_sha256") or ""),
+                        expected_epoch=expected_epoch,
+                        skip_if_unchanged=True,
+                        pending_generation=True,
+                        source="local_self_upgrade",
                     )
-                    receipt["replan_event_id"] = evt["event_id"]
-                    receipt["replan_event_path"] = evt["event_path"]
-                except Exception as evt_exc:  # noqa: BLE001
-                    receipt["replan_event_error"] = f"{type(evt_exc).__name__}: {evt_exc}"
-    except Exception as exc:  # noqa: BLE001
-        receipt["ok"] = False
-        receipt["error"] = f"{type(exc).__name__}: {exc}"
-    finally:
-        if staged_created and (staged.exists() or is_link(staged)):
-            _rmtree_safe(staged)
-        receipt["elapsed_s"] = round(time.perf_counter() - t0, 3)
-        _append_receipt(final_receipt_path, receipt)
+                    observed_epoch = int(epoch_info["upgrade_epoch"])
+                    skipped_unchanged = bool(epoch_info.get("skipped_unchanged"))
+                    receipt["observed_upgrade_epoch"] = observed_epoch
+                    receipt["observed_upgrade_epoch_sha256"] = epoch_info["upgrade_epoch_sha256"]
+                    receipt["epoch_bump_skipped_unchanged"] = skipped_unchanged
+                    stamp_mcp_server_live_epoch(
+                        root,
+                        observed_upgrade_epoch=observed_epoch,
+                        observed_upgrade_epoch_sha256=epoch_info["upgrade_epoch_sha256"],
+                        commit_sha=merge_sha,
+                        native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
+                        wheel_sha256=str(receipt.get("wheel_sha256") or ""),
+                        version=version,
+                        mark_reload_required=True,
+                        caller_role="upgrader",
+                    )
+                    receipt["reload_required"] = True
+                except Exception as ep_exc:
+                    receipt["upgrade_epoch_error"] = f"{type(ep_exc).__name__}: {ep_exc}"
+                    receipt["ok"] = False
+                    raise RuntimeError(
+                        f"Upgrade epoch publication failed: {type(ep_exc).__name__}: {ep_exc}"
+                    ) from ep_exc
 
-    return receipt
+                # Only mark ok=True AFTER fenced monotonic CAS epoch publication succeeds.
+                receipt["ok"] = True
+
+                if not skipped_unchanged:
+                    try:
+                        evt = emit_self_upgrade_activated_event(
+                            root,
+                            version=version,
+                            merge_commit_sha=merge_sha,
+                            previous_commit_sha=prev_sha,
+                            native_binary_sha256=str(receipt.get("native_sha256") or active_native_sha or ""),
+                            observed_upgrade_epoch=observed_epoch,
+                            elapsed_s=elapsed_now,
+                            within_budget=bool(receipt["within_budget_180s"]),
+                        )
+                        receipt["replan_event_id"] = evt["event_id"]
+                        receipt["replan_event_path"] = evt["event_path"]
+                    except Exception as evt_exc:  # noqa: BLE001
+                        receipt["replan_event_error"] = f"{type(evt_exc).__name__}: {evt_exc}"
+        except Exception as exc:  # noqa: BLE001
+            receipt["ok"] = False
+            receipt["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            if staged_created and (staged.exists() or is_link(staged)):
+                _rmtree_safe(staged)
+            receipt["elapsed_s"] = round(time.perf_counter() - t0, 3)
+            _append_receipt(final_receipt_path, receipt)
+
+        return receipt
 
 
 def run_local_self_upgrade_cli(args: argparse.Namespace) -> int:

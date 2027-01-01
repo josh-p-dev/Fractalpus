@@ -24,6 +24,10 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.humanizer.communication_profile import verify_locked_receipts
+from fractalpus.humanizer.studio_session_narrator import (
+    SessionNarrationDigestV1,
+    narrate_studio_session,
+)
 
 __all__ = [
     "DEFAULT_A1_POLE_CODE",
@@ -38,6 +42,7 @@ __all__ = [
     "compile_host_personas",
     "compile_persona_prompt",
     "enforce_dyadic_act_closure",
+    "narrate_studio_session_act",
     "run_dyadic_showrunner_act",
 ]
 
@@ -616,3 +621,40 @@ def run_dyadic_showrunner_act(
         bai_reward_result=reward_res,
     )
     return closed_turns, receipt
+
+
+def narrate_studio_session_act(
+    receipts: Sequence[Mapping[str, Any]],
+    *,
+    tier_b_events: Sequence[Mapping[str, Any]] = (),
+    session_id: str = "studio-session",
+    host_a: str = DEFAULT_HOST_A,
+    host_b: str = DEFAULT_HOST_B,
+    act_id: str = "studio_session_act",
+) -> tuple[SessionNarrationDigestV1, list[dict[str, Any]], DyadicShowrunnerReceiptV1]:
+    """Narrate a multi-seat studio session through the dyadic ``a_1 -> a_2`` showrunner."""
+    digest = narrate_studio_session(
+        receipts,
+        tier_b_events=tier_b_events,
+        session_id=session_id,
+    )
+    opening = digest.headline
+    closing = (
+        f"Bottom line ({digest.canon_law_1_status}): "
+        f"{len(digest.receipt_refs)} receipt ref(s) recorded, "
+        f"{len(digest.tier_b_pauses)} Tier B event(s), "
+        f"{len(digest.blockers)} blocker(s)."
+    )
+    turns = [
+        {"speaker": host_a, "text": opening},
+        {"speaker": host_b, "text": "\n".join(digest.narrative_lines[1:]) or closing},
+    ]
+    closed_turns, receipt = run_dyadic_showrunner_act(
+        turns,
+        source_text=digest.render_markdown(),
+        host_a=host_a,
+        host_b=host_b,
+        act_id=act_id,
+        closing_line=closing,
+    )
+    return digest, closed_turns, receipt

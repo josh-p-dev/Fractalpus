@@ -35,7 +35,7 @@ from fractalpus.intel.openrouter_client import (
 
 DEFAULT_OPENROUTER_MODEL = OPENROUTER_DEEPSEEK_V41_1214_MODEL
 DEFAULT_OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_SPOOL_THRESHOLD_BYTES = 8192
+DEFAULT_SPOOL_THRESHOLD_BYTES = 65_536
 DEFAULT_TIMEOUT_SECONDS = 6.0
 
 ENGINE_EMBEDDED_S2 = "embedded_s2_deepseek_v4_1_1214"

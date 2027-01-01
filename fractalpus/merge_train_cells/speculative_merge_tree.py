@@ -42,7 +42,7 @@ def clear_merge_tree_cache() -> None:
     """Clear the module-level speculative merge-tree memoization cache."""
     _MERGE_TREE_CACHE.clear()
 
-_TAIL_MAX_CHARS = 2000
+_TAIL_MAX_CHARS = 16_000
 _CONFLICT_LINE_RE = re.compile(r"^CONFLICT\s*\([^)]*\):.*?\bin\s+(.+?)\s*$")
 _GIT_IDENTITY_ARGS: tuple[str, ...] = (
     "-c", "user.name=merge-train",

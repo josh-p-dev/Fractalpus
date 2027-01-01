@@ -2,7 +2,7 @@
 
 Packages four verified components into a content-addressed, hygiene-attested,
 Merkle-rooted, HMAC-SHA256-signed capsule:
-1. Slim C5 Arrival Tablet (strict ``<= 4096`` canonical UTF-8 JSON bytes).
+1. Slim C5 Arrival Tablet (strict ``<= 32768`` canonical UTF-8 JSON bytes).
 2. Executable ``smartscript.v2`` Portal validated via ``fractalpus.smartscripts.dag``.
 3. ``SquadCartridge`` specialist role parameters.
 4. Deterministic verifier command/hash contract.
@@ -48,7 +48,7 @@ from fractalpus.tablets_federated.scrubber import (
 )
 
 GENIUS_CAPSULE_SCHEMA_VERSION = "genius_capsule.v1"
-MAX_ARRIVAL_TABLET_BYTES = 4096
+MAX_ARRIVAL_TABLET_BYTES = 32_768
 VALID_SCOPES: frozenset[str] = frozenset({"intra_repo", "cross_project"})
 SIGNATURE_ALGORITHM = "hmac-sha256"
 SECTION_NAMES: tuple[str, ...] = (
@@ -94,7 +94,7 @@ class GeniusCapsuleError(ValueError):
 
 
 class ArrivalTabletBudgetError(GeniusCapsuleError):
-    """Raised when an Arrival Tablet exceeds the strict 4096-byte budget."""
+    """Raised when an Arrival Tablet exceeds the strict 32768-byte budget."""
 
 
 class CapsuleHygieneError(GeniusCapsuleError):

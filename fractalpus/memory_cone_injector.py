@@ -262,7 +262,7 @@ _REVOCATION_REL_PATHS: tuple[Path, ...] = (
     Path("revoked_capsules.json"),
 )
 _NATIVE_OPT_OUT_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
-_NATIVE_MAX_BUDGET_CHARS: int = 799
+_NATIVE_MAX_BUDGET_CHARS: int = 8192
 _WIN32_NO_WINDOW: int = (
     getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 )

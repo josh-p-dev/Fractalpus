@@ -35,7 +35,7 @@ _DEFAULT_EXPIRY_UTC = (
 
 _MAX_EVIDENCE_PER_TABLET = 12
 COMPILED_TABLETS_RELPATH = Path(".ops/rsi/compiled_arrival_tablets.json")
-MAX_TABLET_BYTES = 4096
+MAX_TABLET_BYTES = 32_768
 _COMPILED_LANG_SUFFIXES: dict[str, frozenset[str]] = {
     "python": frozenset({".py", ".pyw", ".pyi"}),
     "rust": frozenset({".rs"}),

@@ -30,11 +30,11 @@ from typing import Any
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 DEFAULT_STALE_SECONDS = 300.0
-DEFAULT_WORKTREE_TIMEOUT = 1.5
-DEFAULT_DIRTY_TIMEOUT = 0.5
-DEFAULT_PR_TIMEOUT = 1.5
+DEFAULT_WORKTREE_TIMEOUT = 8.0
+DEFAULT_DIRTY_TIMEOUT = 5.0
+DEFAULT_PR_TIMEOUT = 10.0
 DEFAULT_CMD_TIMEOUT = 10.0
-_TRANSCRIPT_TAIL_BYTES = 65_536
+_TRANSCRIPT_TAIL_BYTES = 524_288
 
 _COMPLETED_STATUSES = frozenset(
     {"completed", "complete", "done", "retired", "archived", "closed"}

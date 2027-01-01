@@ -67,7 +67,7 @@ _GOAL_DIRECTIVE_BLOCK_RE = re.compile(
 _LEGACY_GOAL_DIRECTIVE_BLOCK_RE = re.compile(
     r"(?:^|\n)## Active Mission Goal Directive\r?\n(?:- \*\*[^\n]*\r?\n)*\r?\n*",
 )
-_GOAL_LINE_1_MAX_CHARS = 280
+_GOAL_LINE_1_MAX_CHARS = 2048
 
 
 def _is_explicit_l0_level(level: str) -> bool:

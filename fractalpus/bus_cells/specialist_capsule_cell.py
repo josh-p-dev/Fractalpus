@@ -40,7 +40,7 @@ except Exception as _exc:
 
 _evolve_and_select_squad = None  # type: ignore[assignment]
 
-_DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS = 1200
+_DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS = 9600
 
 
 def _norm_role(role: str) -> str:
@@ -414,7 +414,7 @@ def _resolve_auto_specialist_overlay(
         if base_overlay is not None:
             merged_overlay = dict(base_overlay)
             if cs_inst:
-                max_c = int(merged_overlay.get("max_chars") or 2400)
+                max_c = int(merged_overlay.get("max_chars") or _DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS)
                 combined_inst = f"{merged_overlay['instructions']}\n\n{cs_inst}"
                 if len(combined_inst) > max_c:
                     combined_inst = combined_inst[: max_c - 3].rstrip() + "..."

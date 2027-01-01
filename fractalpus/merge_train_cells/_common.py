@@ -349,7 +349,7 @@ _EXCLUDED_WALK_DIRS: frozenset[str] = frozenset({
     ".mypy_cache",
 })
 
-_TAIL_MAX_CHARS = 2000
+_TAIL_MAX_CHARS = 16_000
 _MAX_REF_LIST = 10
 _GIT_IDENTITY_ARGS: tuple[str, ...] = (
     "-c", "user.name=merge-train",

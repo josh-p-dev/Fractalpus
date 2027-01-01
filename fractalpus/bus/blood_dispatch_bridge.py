@@ -24,6 +24,7 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _ENV_BIN_VAR = "FRACTALPUS_BUS_DISPATCH_BIN"
 _ROUTER_ENV_BIN_VAR = "FRACTALPUS_BUS_ROUTER_S0_BIN"
+_DIFF_SCOPE_ENV_BIN_VAR = "FRACTALPUS_DIFF_SCOPE_S0_BIN"
 _ESTIMATED_BYTES_PER_MESSAGE = 4096
 _DEFAULT_SUBPROCESS_TIMEOUT_S = 15.0
 
@@ -791,11 +792,164 @@ def route_sniper_or_four_tier(
     }
 
 
+def find_diff_scope_native_binary() -> Path | None:
+    """Locate the compiled ``diff_scope_s0`` native binary if available."""
+    env_override = os.environ.get(_DIFF_SCOPE_ENV_BIN_VAR, "").strip()
+    if env_override:
+        candidate = Path(env_override)
+        if candidate.is_file():
+            return candidate
+        return None
+
+    rel_candidates = (
+        Path("fractalpus-native") / "diff_scope_s0" / "target" / "diff_scope_s0.exe",
+        Path("fractalpus-native") / "diff_scope_s0" / "target" / "diff_scope_s0",
+    )
+
+    search_roots: list[Path] = []
+    here = Path(__file__).resolve()
+    if len(here.parents) >= 3:
+        search_roots.append(here.parents[2])
+    cwd = Path.cwd()
+    if cwd not in search_roots:
+        search_roots.append(cwd)
+
+    for root in search_roots:
+        for rel in rel_candidates:
+            cand = root / rel
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _normalize_scope_path(raw: str) -> str:
+    """Normalize a path: ``\\`` -> ``/``, collapse slashes, strip leading ``./`` or ``/`` and trailing ``/``."""
+    s = str(raw).strip().replace("\\", "/")
+    while "//" in s:
+        s = s.replace("//", "/")
+    while s.startswith(("./", "/")):
+        if s.startswith("./"):
+            s = s[2:]
+        else:
+            s = s[1:]
+    return s.rstrip("/")
+
+
+def _classify_scope_path(norm: str) -> str:
+    """Classify a normalized path into a single deterministic scope bucket."""
+    base = norm.rsplit("/", 1)[-1]
+    if (
+        norm.startswith(("tests/", "test/"))
+        or "/tests/" in norm
+        or "/test/" in norm
+        or base.startswith("test_")
+        or base.endswith(("_test.py", "_tests.blood", "_test.rs"))
+    ):
+        return "tests"
+    if norm.endswith(".blood"):
+        return "blood"
+    if norm.endswith(".rs") or base in ("Cargo.toml", "Cargo.lock"):
+        return "rust"
+    if norm.endswith((".py", ".pyi")) or base == "pyproject.toml":
+        return "python"
+    if norm.startswith("docs/") or "/docs/" in norm or norm.endswith((".md", ".rst", ".txt")):
+        return "docs"
+    return "other"
+
+
+def classify_diff_scope(
+    changed_paths: list[str],
+    *,
+    require_native: bool = False,
+    verify_parity: bool = True,
+) -> dict[str, Any]:
+    """Classify changed paths into canonical scope buckets with optional Blood S0 native parity."""
+    buckets: dict[str, list[str]] = {
+        "blood": [],
+        "docs": [],
+        "other": [],
+        "python": [],
+        "rust": [],
+        "tests": [],
+    }
+    for raw in changed_paths:
+        norm = _normalize_scope_path(raw)
+        if not norm:
+            continue
+        buckets[_classify_scope_path(norm)].append(norm)
+
+    scopes = [name for name in ("blood", "docs", "other", "python", "rust", "tests") if buckets[name]]
+    is_multi_scope = len(scopes) > 1
+    primary_scope = "none" if not scopes else (scopes[0] if len(scopes) == 1 else "multi")
+
+    py_result: dict[str, Any] = {
+        "ok": True,
+        "backend": "python_fallback",
+        "scopes": scopes,
+        "blood_paths": buckets["blood"],
+        "rust_paths": buckets["rust"],
+        "python_paths": buckets["python"],
+        "docs_paths": buckets["docs"],
+        "tests_paths": buckets["tests"],
+        "other_paths": buckets["other"],
+        "is_multi_scope": is_multi_scope,
+        "primary_scope": primary_scope,
+    }
+
+    binary = find_diff_scope_native_binary()
+    fallback_reason = "native_binary_not_found"
+    if binary is not None:
+        native_res, err = _invoke_native(
+            binary,
+            [],
+            stdin_payload=json.dumps({"op": "classify_scope", "changed_paths": list(changed_paths)}),
+        )
+        if native_res is not None:
+            if verify_parity:
+                parity_keys = (
+                    "scopes",
+                    "primary_scope",
+                    "is_multi_scope",
+                    "blood_paths",
+                    "rust_paths",
+                    "python_paths",
+                    "docs_paths",
+                    "tests_paths",
+                    "other_paths",
+                )
+                mismatches = [k for k in parity_keys if native_res.get(k) != py_result.get(k)]
+                if mismatches:
+                    return {
+                        **native_res,
+                        "ok": False,
+                        "error_code": "PARITY_MISMATCH",
+                        "parity_ok": False,
+                        "mismatched_fields": mismatches,
+                        "backend": "blood_native",
+                    }
+            native_res["parity_ok"] = True
+            return native_res
+        fallback_reason = err or "native_invocation_failed"
+
+    if require_native:
+        return {
+            "ok": False,
+            "error_code": "NATIVE_UNAVAILABLE",
+            "backend": "python_fallback",
+            "fallback_reason": fallback_reason,
+        }
+
+    py_result["fallback_reason"] = fallback_reason
+    return py_result
+
+
 __all__ = [
     "arbitrate_fast_spawn",
     "check_disjoint_wave",
     "check_health",
+    "classify_diff_scope",
     "compute_dynamic_batch_size",
+    "find_diff_scope_native_binary",
     "find_native_binary",
     "find_router_native_binary",
     "index_cards",

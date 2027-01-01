@@ -1,0 +1,260 @@
+namespace diff_scope_s0
+
+@derive(std.Json)
+pub struct ClassifyDiffScopeRequest {
+    pub op: str
+    pub changed_paths: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ClassifyDiffScopeResponse {
+    pub ok: bool
+    pub backend: str
+    pub scopes: Vec<str>
+    pub blood_paths: Vec<str>
+    pub rust_paths: Vec<str>
+    pub python_paths: Vec<str>
+    pub docs_paths: Vec<str>
+    pub tests_paths: Vec<str>
+    pub other_paths: Vec<str>
+    pub is_multi_scope: bool
+    pub primary_scope: str
+}
+
+priv fn sc_normalize_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_slash = false
+
+    for i in 0..n {
+        let b = bytes[i]
+        let c: u8 = if (b == 92u8) { 47u8 } else { b }
+        if (c == 47u8) {
+            if (!prev_slash) {
+                out.push_byte(47u8)
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_slash = false
+        }
+    }
+
+    let cleaned = match (try out.to_str()) {
+        .Ok(s) => s
+        .Err(_) => trimmed
+    }
+    let cbytes = std.bytes.of_str(cleaned)
+    let clen = cbytes.len()
+
+    let start: u64 = 0
+    loop {
+        if (start + 1 < clen && cbytes[start] == 46u8 && cbytes[start + 1] == 47u8) {
+            start += 2
+        } else if (start < clen && cbytes[start] == 47u8) {
+            start += 1
+        } else {
+            break
+        }
+    }
+
+    let end = clen
+    while (end > start && cbytes[end - 1] == 47u8) {
+        end -= 1
+    }
+
+    let final_buf = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        final_buf.push_byte(cbytes[i])
+    }
+    match (try final_buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => cleaned.clone()
+    }
+}
+
+priv fn sc_starts_with(s: str, prefix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    if (pb.len() > sb.len()) {
+        return false
+    }
+    for i in 0..pb.len() {
+        if (sb[i] != pb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sc_ends_with(s: str, suffix: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let xb = std.bytes.of_str(suffix)
+    if (xb.len() > sb.len()) {
+        return false
+    }
+    let offset = sb.len() - xb.len()
+    for i in 0..xb.len() {
+        if (sb[offset + i] != xb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sc_contains(s: str, needle: str) -> bool {
+    let sb = std.bytes.of_str(s)
+    let nb = std.bytes.of_str(needle)
+    if (nb.len() == 0) {
+        return true
+    }
+    if (nb.len() > sb.len()) {
+        return false
+    }
+    let limit = sb.len() - nb.len() + 1
+    for i in 0..limit {
+        let matched = true
+        for j in 0..nb.len() {
+            if (sb[i + j] != nb[j]) {
+                matched = false
+                break
+            }
+        }
+        if (matched) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sc_basename(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let n = bytes.len()
+    let last_slash: u64 = 0
+    let found = false
+    for i in 0..n {
+        if (bytes[i] == 47u8) {
+            last_slash = i
+            found = true
+        }
+    }
+    if (!found) {
+        return path.clone()
+    }
+    let start = last_slash + 1
+    let buf = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        buf.push_byte(bytes[i])
+    }
+    match (try buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => path.clone()
+    }
+}
+
+priv fn sc_classify_one(norm: str) -> str {
+    let base = sc_basename(norm)
+    if (sc_starts_with(norm, "tests/")
+        || sc_starts_with(norm, "test/")
+        || sc_contains(norm, "/tests/")
+        || sc_contains(norm, "/test/")
+        || sc_starts_with(base, "test_")
+        || sc_ends_with(base, "_test.py")
+        || sc_ends_with(base, "_tests.blood")
+        || sc_ends_with(base, "_test.rs")) {
+        "tests"
+    } else if (sc_ends_with(norm, ".blood")) {
+        "blood"
+    } else if (sc_ends_with(norm, ".rs")
+        || base == "Cargo.toml"
+        || base == "Cargo.lock") {
+        "rust"
+    } else if (sc_ends_with(norm, ".py")
+        || sc_ends_with(norm, ".pyi")
+        || base == "pyproject.toml") {
+        "python"
+    } else if (sc_starts_with(norm, "docs/")
+        || sc_contains(norm, "/docs/")
+        || sc_ends_with(norm, ".md")
+        || sc_ends_with(norm, ".rst")
+        || sc_ends_with(norm, ".txt")) {
+        "docs"
+    } else {
+        "other"
+    }
+}
+
+pub fn classify_diff_scope(req: ClassifyDiffScopeRequest) -> ClassifyDiffScopeResponse {
+    let blood_paths: Vec<str> = []
+    let rust_paths: Vec<str> = []
+    let python_paths: Vec<str> = []
+    let docs_paths: Vec<str> = []
+    let tests_paths: Vec<str> = []
+    let other_paths: Vec<str> = []
+
+    for raw_p in req.changed_paths {
+        let norm = sc_normalize_path(raw_p)
+        if (norm.is_empty()) {
+            continue
+        }
+        let bucket = sc_classify_one(norm)
+        if (bucket == "blood") {
+            blood_paths.push(norm)
+        } else if (bucket == "docs") {
+            docs_paths.push(norm)
+        } else if (bucket == "other") {
+            other_paths.push(norm)
+        } else if (bucket == "python") {
+            python_paths.push(norm)
+        } else if (bucket == "rust") {
+            rust_paths.push(norm)
+        } else {
+            tests_paths.push(norm)
+        }
+    }
+
+    let scopes: Vec<str> = []
+    if (blood_paths.len() > 0) {
+        scopes.push("blood")
+    }
+    if (docs_paths.len() > 0) {
+        scopes.push("docs")
+    }
+    if (other_paths.len() > 0) {
+        scopes.push("other")
+    }
+    if (python_paths.len() > 0) {
+        scopes.push("python")
+    }
+    if (rust_paths.len() > 0) {
+        scopes.push("rust")
+    }
+    if (tests_paths.len() > 0) {
+        scopes.push("tests")
+    }
+
+    let is_multi_scope = scopes.len() > 1
+    let primary_scope = if (scopes.len() == 0) {
+        "none"
+    } else if (scopes.len() == 1) {
+        scopes[0].clone()
+    } else {
+        "multi"
+    }
+
+    ClassifyDiffScopeResponse {
+        ok: true
+        backend: "blood_s0"
+        scopes: scopes
+        blood_paths: blood_paths
+        rust_paths: rust_paths
+        python_paths: python_paths
+        docs_paths: docs_paths
+        tests_paths: tests_paths
+        other_paths: other_paths
+        is_multi_scope: is_multi_scope
+        primary_scope: primary_scope
+    }
+}

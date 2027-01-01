@@ -50,6 +50,7 @@ __all__ = [
     "SLSAProvenanceRecord",
     "compute_sha384_hex",
     "parse_retry_after_seconds",
+    "replay_verified_airgap_bundle",
     "resolve_airgap_release_mirror",
     "verify_offline_bundle",
     "verify_slsa_provenance",
@@ -450,4 +451,24 @@ def resolve_airgap_release_mirror(
     raise AirgapIntegrityError(
         f"Exhausted all {len(mirrors)} air-gapped mirror(s) without a verified "
         f"SHA-384/SLSA bundle for {artifact_name!r}."
+    )
+
+
+def replay_verified_airgap_bundle(
+    bundle_dir: Path | str,
+    dest_dir: Path | str,
+    *,
+    receipt_path: Path | str | None = None,
+    manifest_name: str = "manifest.json",
+) -> Any:
+    """Delegate to :func:`fractalpus.enterprise_cells.airgap_bundle_replayer.replay_airgap_release_bundle`."""
+    from fractalpus.enterprise_cells.airgap_bundle_replayer import (
+        replay_airgap_release_bundle,
+    )
+
+    return replay_airgap_release_bundle(
+        bundle_dir,
+        dest_dir,
+        receipt_path=receipt_path,
+        manifest_name=manifest_name,
     )

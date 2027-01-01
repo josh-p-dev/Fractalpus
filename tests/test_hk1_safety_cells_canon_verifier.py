@@ -17,7 +17,17 @@ from fractalpus.ghost_hands.safety_cells_canon_verifier import (
 from fractalpus.ghost_hands.safety_cells_policy import (
     FIVE_IMMUTABLE_HARD_WALLS,
     PAUSE_TIER_B_DECISION,
+    TierBPausePolicy,
 )
+
+
+def test_tier_b_pause_policy_verify_canon_law_1_entrypoint() -> None:
+    receipt_dict = TierBPausePolicy().verify_canon_law_1(
+        created_utc="2027-01-01T00:00:00+00:00"
+    )
+    assert receipt_dict["passed"] is True
+    assert receipt_dict["wall_failures"] == []
+    assert len(receipt_dict["payload_digest_sha384"]) == 96
 
 
 def test_all_five_immutable_hard_walls_fail_closed() -> None:
@@ -53,12 +63,12 @@ def test_sha384_receipt_is_deterministic_and_detects_tampering() -> None:
 @pytest.mark.parametrize(
     ("action", "target", "context", "expected_family"),
     [
-        ("run_script", "blender --background --python build.py", {}, "blender_headless_bpy"),
-        ("exec", "import bpy", {}, "blender_headless_bpy"),
+        ("run_script", "app --background --python build.py", {}, "headless_scripting_bpy"),
+        ("exec", "import bpy", {}, "headless_scripting_bpy"),
         ("inject", "CDP Runtime.evaluate('document.cookie')", {}, "cdp_runtime_eval"),
         ("set_text", "SendMessage WM_SETTEXT", {}, "wm_settext"),
         ("render", "fluidsynth -ni song.mid", {}, "fluidsynth_cli"),
-        ("render", "reaper -renderproject mix.rpp", {}, "reaper_renderproject"),
+        ("render", "daw -renderproject mix.rpp", {}, "offline_renderproject"),
         ("fetch", "curl https://example.com/file.zip", {}, "http_api_download_bypass"),
         ("fetch", "urllib.request.urlopen('https://example.com')", {}, "http_api_download_bypass"),
         ("call", "python-osc client", {}, "private_osc_rpc_bypass"),
@@ -81,8 +91,8 @@ def test_detect_synthetic_bypass_families(
 
 
 def test_detect_synthetic_bypass_handles_obfuscated_and_url_encoded_input() -> None:
-    findings = detect_synthetic_bypass("run", "bl\u200bender%20--background%20--python%20x.py", {})
-    assert any(f.family == "blender_headless_bpy" for f in findings)
+    findings = detect_synthetic_bypass("run", "app%20--back\u200bground%20--python%20x.py", {})
+    assert any(f.family == "headless_scripting_bpy" for f in findings)
 
 
 def test_detect_synthetic_bypass_clean_hardware_action_has_no_findings() -> None:

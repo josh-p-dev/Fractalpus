@@ -6,8 +6,8 @@ Provides deterministic verification over :mod:`fractalpus.ghost_hands.safety_cel
   and ``bypass_allowed=False`` under canonical, zero-width/bidi obfuscated,
   URL-encoded, and malformed/ambiguous adversarial inputs.
 - Deterministically detects and flags Canon Law 1 synthetic-bypass attempts
-  (headless Blender/bpy, CDP Runtime.evaluate, WM_SETTEXT, fluidsynth CLI,
-  reaper -renderproject, urllib/curl/wget download bypasses, private OSC/RPC
+  (headless scripting/bpy, CDP Runtime.evaluate, WM_SETTEXT, fluidsynth CLI,
+  offline -renderproject, urllib/curl/wget download bypasses, private OSC/RPC
   bypasses, and policy downgrade flags like ``bypass_allowed=True``).
 - Emits and verifies deterministic ``SHA-384`` policy verification receipts
   over canonical sorted JSON payloads with strict tamper detection.
@@ -41,9 +41,9 @@ VERIFIER_ID = "hk1_safety_cells_canon_verifier"
 
 _SYNTHETIC_BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        "blender_headless_bpy",
+        "headless_scripting_bpy",
         re.compile(
-            r"(?i)(?:\bblender\b[^\n]*?(?:--background|-b)\b[^\n]*?(?:--python|-P)\b|\bimport\s+bpy\b|\bbpy\.)"
+            r"(?i)(?:(?:--background|-b)\b[^\n]*?(?:--python|-P)\b|\bimport\s+bpy\b|\bbpy\.)"
         ),
     ),
     (
@@ -61,8 +61,8 @@ _SYNTHETIC_BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(?i)\bfluidsynth\b"),
     ),
     (
-        "reaper_renderproject",
-        re.compile(r"(?i)(?:\breaper\b[^\n]*?-renderproject\b|-renderproject\b)"),
+        "offline_renderproject",
+        re.compile(r"(?i)-renderproject\b"),
     ),
     (
         "http_api_download_bypass",

@@ -775,6 +775,14 @@ class TierBPausePolicy:
                 return hit
         return None
 
+    def verify_canon_law_1(self, *, created_utc: str | None = None) -> dict[str, Any]:
+        """Run the Canon Law 1 verifier against this policy and return its receipt dict."""
+        from fractalpus.ghost_hands.safety_cells_canon_verifier import (
+            run_canon_law_1_verification,
+        )
+
+        return run_canon_law_1_verification(self, created_utc=created_utc).to_dict()
+
 
 __all__ = [
     "AMBIGUOUS_ACTION_TARGET_REASON",

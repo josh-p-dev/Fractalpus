@@ -8,6 +8,7 @@ from fractalpus.upgrade_cells.canary_ring_controller import (
     RING_ORDER,
     CanaryRingController,
     compute_cohort_target_count,
+    run_rollback_verification,
 )
 from fractalpus.upgrade_cells.canary_ring_rollback_verifier import (
     CanaryRingRollbackVerifier,
@@ -192,3 +193,17 @@ def test_state_path_persistence_round_trip(tmp_path: Path) -> None:
     reloaded = CanaryRingController.from_path(state_file)
     assert reloaded.state.state == "COMPLETE"
     assert reloaded.state.fleet_size == 20
+
+
+def test_controller_run_rollback_verification_delegation() -> None:
+    payload = run_rollback_verification(
+        fleet_size=20,
+        baseline_epoch=4,
+        baseline_version="5.21.0",
+        target_epoch=5,
+        target_version="5.22.0",
+    )
+    assert payload["ok"] is True
+    assert payload["converged"] is True
+    assert payload["controller_state"] == "COMPLETE"
+    assert verify_receipt_integrity(payload) is True

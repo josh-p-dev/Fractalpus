@@ -1424,37 +1424,197 @@ def _add_hands_subparser(parser: argparse.ArgumentParser) -> None:
     p_policy.add_argument("--repo", default=".")
     p_policy.add_argument("--json", action="store_true")
 
+    p_browser_farm = hands_sub.add_parser("browser-farm", help="Inspect Ghost Hands BrowserFarm status.")
+    p_browser_farm.add_argument("--repo", default=".")
+    p_browser_farm.add_argument("--json", action="store_true")
+
+
+class _HandsBootstrapAdapter:
+    """Adapter bridging cli_fastpath hands commands to the core ghost_hands_tools bootstrap."""
+
+    def __init__(self, core: Any) -> None:
+        self._core = core
+
+    def probe_ghost_hands_readiness(
+        self,
+        repo_root: str | Any,
+        *,
+        use_cache: bool = True,
+        cdp_host: str = "127.0.0.1",
+        cdp_port: int = 9222,
+        probe_cdp_socket: bool = True,
+        write_cache: bool = True,
+    ) -> dict[str, Any]:
+        return self._core.probe_ghost_hands_readiness(
+            repo_root,
+            use_cache=use_cache,
+            cdp_host=cdp_host,
+            cdp_port=cdp_port,
+            probe_cdp_socket=probe_cdp_socket,
+            write_cache=write_cache,
+        )
+
+    def evaluate_hands_policy(
+        self,
+        action: str,
+        target: str = "",
+        *,
+        surface: str = "universal",
+        desktop_tier: str = "isolated_hdesk",
+        arm_foreground_copilot: bool = False,
+        repo_root: Any = None,
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        copilot = bool(arm_foreground_copilot or (isinstance(context, dict) and context.get("copilot_armed")))
+        return self._core.evaluate_hands_policy(
+            action,
+            target,
+            surface=surface,
+            desktop_tier=desktop_tier,
+            arm_foreground_copilot=copilot,
+            repo_root=repo_root,
+        )
+
+    def dispatch_hands_act(
+        self,
+        *,
+        goal: str,
+        surface: str = "auto",
+        app: str = "",
+        urls: list[str] | None = None,
+        desktop_tier: str = "isolated_hdesk",
+        mode: str = "auto_dual",
+        max_tabs: int | None = None,
+        repo_root: Any = None,
+        dry_run: bool = False,
+        copilot_armed: bool = False,
+    ) -> dict[str, Any]:
+        _ = max_tabs
+        return self._core.dispatch_hands_act(
+            goal=goal,
+            surface=surface,
+            app=app,
+            urls=urls,
+            desktop_tier=desktop_tier,
+            mode=mode,
+            repo_root=repo_root,
+            dry_run=dry_run,
+            copilot_armed=copilot_armed,
+        )
+
+    def discover_desktop_windows(
+        self,
+        repo_root: str | Any,
+        *,
+        desktop_tier: str = "isolated_hdesk",
+        query: str = "",
+    ) -> dict[str, Any]:
+        return self._core.discover_desktop_windows(
+            repo_root,
+            desktop_tier=desktop_tier,
+            query=query,
+        )
+
+    def capture_desktop_surface(
+        self,
+        repo_root: str | Any,
+        *,
+        app: str = "",
+        hwnd: str = "",
+        desktop_tier: str = "isolated_hdesk",
+        out_path: str = "",
+    ) -> dict[str, Any]:
+        return self._core.capture_desktop_surface(
+            repo_root,
+            app=app,
+            hwnd=hwnd,
+            desktop_tier=desktop_tier,
+            out_path=out_path,
+        )
+
+    def dispatch_hands_desktop(
+        self,
+        *,
+        app: str,
+        actions: list[str] | None = None,
+        desktop_tier: str = "isolated_hdesk",
+        repo_root: Any = None,
+        dry_run: bool = False,
+        copilot_armed: bool = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._core.dispatch_hands_desktop(
+            app=app,
+            actions=list(actions or []),
+            desktop_tier=desktop_tier,
+            repo_root=repo_root,
+            dry_run=dry_run,
+            copilot_armed=copilot_armed,
+            **kwargs,
+        )
+
+    def dispatch_hands_browse(
+        self,
+        *,
+        urls: list[str] | None = None,
+        query: str = "",
+        max_tabs: int = 16,
+        mode: str = "auto",
+        repo_root: Any = ".",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        return self.dispatch_hands_act(
+            goal=query or "browse",
+            surface="browser",
+            urls=urls,
+            mode=mode,
+            max_tabs=max_tabs,
+            repo_root=repo_root,
+            dry_run=dry_run,
+        )
+
+    def dispatch_hands_attach(
+        self,
+        *,
+        port: int = 9222,
+        host: str = "127.0.0.1",
+        repo_root: Any = ".",
+    ) -> dict[str, Any]:
+        readiness = self.probe_ghost_hands_readiness(
+            repo_root=repo_root,
+            use_cache=False,
+            cdp_host=host,
+            cdp_port=port,
+            probe_cdp_socket=True,
+        )
+        browser = readiness.get("browser", {}) if isinstance(readiness, dict) else {}
+        cdp_live = bool(browser.get("cdp_live", False))
+        return {
+            "ok": True,
+            "cdp_live": cdp_live,
+            "cdp_host": host,
+            "cdp_port": port,
+            "cdp_endpoint": browser.get("cdp_endpoint", f"http://{host}:{port}"),
+            "mode": "attached" if cdp_live else "probe_only",
+        }
+
 
 def _load_hands_bootstrap(get_cli_mod: Any = None) -> Any:
     try:
+        from fractalpus.mcp_server.ghost_hands_tools import _lazy_bootstrap
+
+        core = _lazy_bootstrap()
+        if core is not None and callable(getattr(core, "probe_ghost_hands_readiness", None)):
+            return _HandsBootstrapAdapter(core)
+    except (ImportError, OSError, RuntimeError, AttributeError):
+        core = None
+    try:
         from fractalpus.ghost_hands import orchestrator
 
-        return orchestrator
-    except Exception:
-        pass
-    try:
-        import importlib.util
-        from pathlib import Path
-
-        spec_name = "_gh4_autonomic_bootstrap"
-        cached = sys.modules.get(spec_name)
-        if cached is not None:
-            return cached
-        mod_path = Path(__file__).resolve().parent / "ghost_hands" / "autonomic_bootstrap.py"
-        if mod_path.is_file():
-            spec = importlib.util.spec_from_file_location(spec_name, str(mod_path))
-            if spec is not None and spec.loader is not None:
-                mod = importlib.util.module_from_spec(spec)
-                if spec.name not in sys.modules:
-                    sys.modules[spec.name] = mod
-                try:
-                    spec.loader.exec_module(mod)
-                except Exception:
-                    sys.modules.pop(spec.name, None)
-                    raise
-                return mod
-    except (ImportError, OSError, RuntimeError, SyntaxError, ValueError):
-        pass
+        if callable(getattr(orchestrator, "probe_ghost_hands_readiness", None)):
+            return orchestrator
+    except (ImportError, OSError, RuntimeError, AttributeError):
+        orchestrator = None
     if callable(get_cli_mod):
         try:
             cli_mod = get_cli_mod()
@@ -1685,6 +1845,14 @@ def _handle_hands(args: argparse.Namespace, *, get_cli_mod: Any = None) -> int:
             repo_root=args.repo,
             context={"copilot_armed": bool(args.copilot_armed)},
         )
+    elif subcmd == "browser-farm":
+        from fractalpus.ghost_hands import browser_farm
+
+        payload = {
+            "ok": True,
+            "module": "fractalpus.ghost_hands.browser_farm",
+            "manager": browser_farm.BrowserFarm.__name__,
+        }
     else:
         err_payload = {
             "ok": False,
@@ -2143,6 +2311,13 @@ def dispatch_lazy_cli(effective_argv: list[str], *, get_cli_mod: Any) -> int:
         )
         if fast_cell_rc is not None:
             return int(fast_cell_rc)
+    if head == "gh-browser-farm":
+        import argparse
+
+        hands_root = argparse.ArgumentParser(prog="fractalpus")
+        _add_hands_subparser(hands_root)
+        args = hands_root.parse_args(["hands", "browser-farm", *effective_argv[1:]])
+        return _handle_hands(args, get_cli_mod=get_cli_mod)
     if head in ("hands", "ghost-hands"):
         _fast_hands_subcmds = {
             "status",
@@ -2153,6 +2328,7 @@ def dispatch_lazy_cli(effective_argv: list[str], *, get_cli_mod: Any) -> int:
             "browse",
             "attach",
             "policy",
+            "browser-farm",
             "-h",
             "--help",
         }

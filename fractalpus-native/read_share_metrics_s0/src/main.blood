@@ -145,7 +145,7 @@ priv fn fail_json(code: str) -> str {
 
 priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if args.is_empty() {
-        std.sys.Stdio.write_out("usage: read_share_metrics_s0 <--version|health|--health|score>\n")?
+        std.sys.Stdio.write_out("usage: read_share_metrics_s0 <--version|health|--health|score|fanout-roi>\n")?
         return 0u8
     }
 
@@ -160,7 +160,7 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { st
             ok: true,
             crate: "read_share_metrics_s0",
             version: "0.1.0",
-            capabilities: ["read_share_metrics_score"],
+            capabilities: ["read_share_metrics_score", "fanout_roi_accumulate"],
         })
         std.sys.Stdio.write_out("$out\n")?
         return 0u8
@@ -182,6 +182,29 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { st
                 }
             }
             let out = std.json.encode(score_read_share_metrics(parsed))
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        } else {
+            let out = fail_json("STDIN_READ_ERROR")
+            std.sys.Stdio.write_out("$out\n")?
+            1u8
+        }
+    } else if cmd == "fanout-roi" {
+        let raw_opt = read_stdin_text()?
+        if raw_opt is .Some(raw_json) {
+            if raw_json.trim().is_empty() {
+                let out = fail_json("EMPTY_INPUT")
+                std.sys.Stdio.write_out("$out\n")?
+                return 1u8
+            }
+            let parsed = std.json.decode<FanoutRoiInput>(raw_json) catch {
+                _ => {
+                    let out = fail_json("MALFORMED_INPUT")
+                    std.sys.Stdio.write_out("$out\n")?
+                    return 1u8
+                }
+            }
+            let out = std.json.encode(accumulate_fanout_roi(parsed))
             std.sys.Stdio.write_out("$out\n")?
             0u8
         } else {

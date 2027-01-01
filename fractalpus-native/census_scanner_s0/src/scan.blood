@@ -1,0 +1,190 @@
+namespace census_scanner_s0
+
+@derive(std.Json)
+pub struct HealthReceipt {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct OversizedRow {
+    pub path: str
+    pub line: u64
+    pub bytes: u64
+}
+
+@derive(std.Json)
+pub struct ScanReceipt {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub root: str
+    pub max_row_bytes: u64
+    pub files_scanned: u64
+    pub bom_files: Vec<str>
+    pub oversized_rows: Vec<OversizedRow>
+    pub errors: Vec<str>
+}
+
+pub fn has_utf8_bom(bytes: [u8]) -> bool {
+    bytes.len() >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 65u8 && b <= 90u8) {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        out.push_byte(ascii_lower_byte(bytes[i]))
+    }
+    match (try out.to_str()) {
+        .Ok(res) => res
+        .Err(_) => s.clone()
+    }
+}
+
+pub fn is_jsonl_name(name: str) -> bool {
+    to_ascii_lower(name).ends_with(".jsonl")
+}
+
+pub fn find_oversized_rows_for_file(rel_path: str, bytes: [u8], max_row_bytes: u64) -> Vec<OversizedRow> {
+    let out: Vec<OversizedRow> = []
+    let n = bytes.len()
+    if (n == 0u64) {
+        return out
+    }
+    let line_num: u64 = 1u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while (i < n) {
+        if (bytes[i] == 10u8) {
+            let end = i
+            if (end > start && bytes[end - 1u64] == 13u8) {
+                end -= 1u64
+            }
+            let row_len = end - start
+            if (row_len > max_row_bytes) {
+                out.push(OversizedRow {
+                    path: rel_path.clone()
+                    line: line_num
+                    bytes: row_len
+                })
+            }
+            line_num += 1u64
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if (start < n) {
+        let end = n
+        if (end > start && bytes[end - 1u64] == 13u8) {
+            end -= 1u64
+        }
+        let row_len = end - start
+        if (row_len > max_row_bytes) {
+            out.push(OversizedRow {
+                path: rel_path.clone()
+                line: line_num
+                bytes: row_len
+            })
+        }
+    }
+    out
+}
+
+pub fn health_json() -> str {
+    std.json.encode(HealthReceipt {
+        ok: true
+        backend: "blood_s0"
+        engine: "census_scanner_s0"
+        version: "0.1.0"
+    })
+}
+
+pub fn scan_tree(root: str, max_row_bytes: u64) -> ScanReceipt needs { std.sys.Fs } {
+    let bom_files: Vec<str> = []
+    let oversized_rows: Vec<OversizedRow> = []
+    let errors: Vec<str> = []
+    let files_scanned: u64 = 0u64
+
+    let stack_abs: Vec<str> = [root.clone()]
+    let stack_rel: Vec<str> = [""]
+
+    while (stack_abs.len() > 0u64) {
+        let idx = stack_abs.len() - 1u64
+        let cur_abs = stack_abs[idx].clone()
+        let cur_rel = stack_rel[idx].clone()
+        let _ = try stack_abs.pop()
+        let _ = try stack_rel.pop()
+
+        let entries = std.sys.Fs.list(cur_abs) catch {
+            std.sys.IoError { .. } => {
+                errors.push("failed to list directory: ${cur_abs}")
+                continue
+            }
+        }
+
+        for entry in entries {
+            let name = entry.name.clone()
+            let child_abs = std.path.join(cur_abs, name)
+            let child_rel = if (cur_rel.is_empty()) {
+                name.clone()
+            } else {
+                "${cur_rel}/${name}"
+            }
+            match (entry.kind) {
+                .Dir => {
+                    stack_abs.push(child_abs)
+                    stack_rel.push(child_rel)
+                }
+                .File => {
+                    let raw_res = try std.sys.Fs.read(child_abs)
+                    let raw = match (raw_res) {
+                        .Ok(b) => b
+                        .Err(_) => {
+                            errors.push("failed to read file: ${child_rel}")
+                            continue
+                        }
+                    }
+                    files_scanned += 1u64
+                    let view = raw.view_of()
+                    if (has_utf8_bom(view)) {
+                        bom_files.push(child_rel.clone())
+                    }
+                    if (is_jsonl_name(name)) {
+                        let rows = find_oversized_rows_for_file(child_rel, view, max_row_bytes)
+                        for r in rows {
+                            oversized_rows.push(r.clone())
+                        }
+                    }
+                }
+                _ => {
+                    continue
+                }
+            }
+        }
+    }
+
+    let ok = errors.len() == 0u64
+    ScanReceipt {
+        ok: ok
+        backend: "blood_s0"
+        engine: "census_scanner_s0"
+        root: root.clone()
+        max_row_bytes: max_row_bytes
+        files_scanned: files_scanned
+        bom_files: bom_files
+        oversized_rows: oversized_rows
+        errors: errors
+    }
+}

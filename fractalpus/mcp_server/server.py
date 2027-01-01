@@ -736,3 +736,28 @@ def serve_stdio(
     """Convenience entrypoint to run ``MCPServer`` on stdio."""
     server = MCPServer(repo_root=repo_root, profile=profile)
     return server.serve_stdio(in_stream=in_stream, out_stream=out_stream)
+
+
+def serve_http(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    auth_token: str | None = None,
+    session_id: str | None = None,
+    allowed_origins: list[str] | tuple[str, ...] | None = None,
+    repo_root: str | Path | None = None,
+    profile: str | None = None,
+) -> Any:
+    """Start and return a loopback-only ``MCPStreamableHTTPTransport`` for ``MCPServer``."""
+    from .http_transport import MCPStreamableHTTPTransport
+
+    server = MCPServer(repo_root=repo_root, profile=profile)
+    transport = MCPStreamableHTTPTransport(
+        server,
+        host=host,
+        port=port,
+        auth_token=auth_token,
+        session_id=session_id,
+        allowed_origins=allowed_origins,
+    )
+    return transport.start()

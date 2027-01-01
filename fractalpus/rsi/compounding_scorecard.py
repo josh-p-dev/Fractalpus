@@ -151,7 +151,7 @@ def digest_scorecard_receipt(
                 else (None if used_native else "native_unavailable_or_fallback")
             ),
         }
-    except Exception as exc:
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
         import hashlib
 
         return {
@@ -689,6 +689,85 @@ def _compute_routing_ledger_samples(
     }
 
 
+def _compute_zero_bounce_roi(
+    repo_root: Path,
+    tail_bytes: int,
+) -> dict[str, Any]:
+    """Compute zero-bounce pre-push ROI metrics truthfully from local receipts."""
+    path = repo_root / ".ops" / "zero_bounce_receipts.jsonl"
+    present = path.is_file()
+    records = _read_jsonl_tail(path, tail_bytes)
+
+    total_runs = len(records)
+    local_catches = 0
+    ci_bounces_avoided = 0
+    clean_passes = 0
+    ci_bounces = 0
+    baseline_rates: list[float] = []
+    s0_runs = 0
+    s1_runs = 0
+    s2_runs = 0
+
+    for rec in records:
+        catches = _extract_float(rec, ("local_catches", "caught_before_ci", "pre_push_catches"))
+        if catches is not None and catches > 0:
+            local_catches += int(catches)
+
+        avoided_flag = _extract_bool(rec, ("ci_bounce_avoided", "bounce_avoided"))
+        avoided_count = _extract_float(rec, ("ci_bounces_avoided", "bounces_avoided"))
+        if avoided_count is not None and avoided_count > 0:
+            ci_bounces_avoided += int(avoided_count)
+        elif avoided_flag is True:
+            ci_bounces_avoided += 1
+
+        if _extract_bool(rec, ("ci_bounced", "bounced")) is True:
+            ci_bounces += 1
+        elif _extract_bool(rec, ("passed", "ok", "clean_pass")) is True:
+            clean_passes += 1
+
+        base_rate = _extract_float(rec, ("baseline_bounce_rate",))
+        if base_rate is not None and 0.0 <= base_rate <= 1.0:
+            baseline_rates.append(base_rate)
+
+        tg = rec.get("three_gear_execution")
+        if isinstance(tg, Mapping):
+            if _extract_bool(tg, ("s0_blood", "s0")) is True or (_extract_float(tg, ("s0_blood", "s0")) or 0) > 0:
+                s0_runs += 1
+            if _extract_bool(tg, ("s1_jev", "s1")) is True or (_extract_float(tg, ("s1_jev", "s1")) or 0) > 0:
+                s1_runs += 1
+            if _extract_bool(tg, ("s2_deepseek", "s2")) is True or (_extract_float(tg, ("s2_deepseek", "s2")) or 0) > 0:
+                s2_runs += 1
+
+    current_bounce_rate: float | None = None
+    baseline_bounce_rate: float | None = None
+    compounding_delta: float | None = None
+    if total_runs > 0:
+        current_bounce_rate = round(ci_bounces / total_runs, 4)
+        if baseline_rates:
+            baseline_bounce_rate = round(sum(baseline_rates) / len(baseline_rates), 4)
+            compounding_delta = round(baseline_bounce_rate - current_bounce_rate, 4)
+
+    return {
+        "present": present,
+        "sample_count": total_runs,
+        "total_runs": total_runs,
+        "local_catches": local_catches,
+        "ci_bounces_avoided": ci_bounces_avoided,
+        "clean_passes": clean_passes,
+        "ci_bounces": ci_bounces,
+        "current_bounce_rate": current_bounce_rate,
+        "baseline_bounce_rate": baseline_bounce_rate,
+        "compounding_delta": compounding_delta,
+        "three_gear_smartscripts": {
+            "engine_model": "3-Gear Cognitive Engine (S0 Blood + S1 Jev 1.16.0 + S2 DeepSeek V4.1-1214)",
+            "s0_blood_runs": s0_runs,
+            "s1_jev_runs": s1_runs,
+            "s2_deepseek_runs": s2_runs,
+        },
+        "source_path": _rel_path(path, repo_root),
+    }
+
+
 def compute_compounding_scorecard(
     repo_root: Path | str | None = None,
     *,
@@ -707,6 +786,7 @@ def compute_compounding_scorecard(
     organ_activation = _compute_organ_activation(root, tail_bytes)
     smartscripts = _compute_smartscripts(root, now, tail_bytes)
     routing_ledger_samples = _compute_routing_ledger_samples(root, routing_records)
+    zero_bounce_roi = _compute_zero_bounce_roi(root, tail_bytes)
 
     longitudinal = compute_longitudinal_scorecard(
         root,
@@ -743,6 +823,7 @@ def compute_compounding_scorecard(
         "organ_activation_audit": organ_activation,
         "smartscript_graduation": smartscripts,
         "routing_ledger_samples": routing_ledger_samples,
+        "zero_bounce_roi": zero_bounce_roi,
         "longitudinal_rsi": longitudinal_summary,
     }
 
@@ -793,6 +874,20 @@ def format_compounding_scorecard(scorecard: Mapping[str, Any]) -> str:
         f"acc_delta={rl.get('accuracy_delta')} "
         f"lat_delta_ms={rl.get('latency_delta_ms')}"
     )
+
+    zb = scorecard.get("zero_bounce_roi", {})
+    if isinstance(zb, Mapping):
+        tg = zb.get("three_gear_smartscripts", {})
+        tg_map = tg if isinstance(tg, Mapping) else {}
+        lines.append(
+            f"  Zero-Bounce ROI: n={zb.get('sample_count', 0)} "
+            f"local_catches={zb.get('local_catches', 0)} "
+            f"avoided={zb.get('ci_bounces_avoided', 0)} "
+            f"delta={zb.get('compounding_delta')} | "
+            f"3-Gear(S0={tg_map.get('s0_blood_runs', 0)}, "
+            f"S1_Jev={tg_map.get('s1_jev_runs', 0)}, "
+            f"S2_DeepSeek={tg_map.get('s2_deepseek_runs', 0)})"
+        )
 
     lrsi = scorecard.get("longitudinal_rsi", {})
     if isinstance(lrsi, Mapping):

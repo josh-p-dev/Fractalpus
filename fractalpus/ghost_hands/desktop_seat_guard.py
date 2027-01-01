@@ -15,7 +15,10 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+from fractalpus.ghost_hands.seat_boundary_verifier import verify_seat_boundary
 
 SEAT_STATE_UNINITIALIZED = "uninitialized"
 SEAT_STATE_ACTIVE = "active"
@@ -372,6 +375,11 @@ class DesktopSeatGuard:
         screen_width: Any = None,
         screen_height: Any = None,
         metadata: dict[str, Any] | None = None,
+        target_window_id: Any = None,
+        target_seat_id: str | None = None,
+        target_desktop_index: Any = None,
+        require_window_ownership: bool = False,
+        boundary_receipt_path: Path | str | None = None,
     ) -> SeatGuardDecision:
         """Validate a hardware input action against lifecycle and Canon Law 1."""
         if self._state == SEAT_STATE_RELEASED:
@@ -427,6 +435,33 @@ class DesktopSeatGuard:
                     reason_code="INVALID_SCREEN_DIMENSION",
                     message=f"'{name}' must be a positive finite non-bool number (got {dim!r}).",
                     details={"field": name},
+                )
+        if (
+            require_window_ownership
+            or target_window_id is not None
+            or target_seat_id is not None
+            or target_desktop_index is not None
+            or boundary_receipt_path is not None
+        ):
+            boundary_verdict = verify_seat_boundary(
+                leased_seat_id=self.seat_id,
+                leased_desktop_index=self.desktop_index,
+                target_window_id=target_window_id,
+                target_seat_id=target_seat_id,
+                target_desktop_index=target_desktop_index,
+                require_isolated_desktop=self.require_isolated_desktop,
+                require_window_id=require_window_ownership,
+                action_kind=normalized_kind,
+                receipt_path=boundary_receipt_path,
+                clock=self._clock,
+            )
+            if not boundary_verdict.allowed:
+                return self._decide(
+                    allowed=False,
+                    reason_code=boundary_verdict.reason_code,
+                    message=boundary_verdict.message,
+                    desktop_index=boundary_verdict.target_desktop_index,
+                    details=boundary_verdict.to_dict(),
                 )
         return self._decide(
             allowed=True,

@@ -149,7 +149,8 @@ def test_pcp_safety_net_guidance_aligned_with_push_first_v2() -> None:
     cos_text = (repo_root / "pcp" / "roles" / "chief_of_staff.md").read_text(encoding="utf-8")
 
     for doc in (l0_text, cos_text):
-        assert "240s" in doc
-        assert "90s" in doc
+        assert "send_message(Recipient=parent_cid)" in doc
+        assert "zero polling" in doc
         assert "heartbeat_supervisor" in doc
-        assert "Push-First" in doc
+        assert "autopilot" in doc
+        assert "liveness takeover" in doc

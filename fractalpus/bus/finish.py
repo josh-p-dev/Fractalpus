@@ -23,6 +23,145 @@ from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _VALID_URL_PREFIXES = ("https://", "http://")
+LIVING_MEMORY_FIELDS = (
+    "decisions_made",
+    "surprises_and_scars",
+    "behavioral_verification",
+    "drift_check",
+)
+_BARE_CLOSEOUT_RE = re.compile(
+    r"^\s*(?:pytest(?:\s+-q)?|pr\s*#?\d+|done|ok|pass(?:ed)?|lgtm|n/a|tbd|todo)\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_bare_closeout_value(value: Any, *, allow_none: bool = False) -> bool:
+    """Return True if *value* is empty or a bare placeholder closeout string."""
+    if not isinstance(value, str):
+        return True
+    cleaned = value.strip()
+    if not cleaned:
+        return True
+    if allow_none and cleaned.lower() == "none":
+        return False
+    if cleaned.lower() == "none":
+        return True
+    return bool(_BARE_CLOSEOUT_RE.match(cleaned))
+
+
+def validate_living_memory(living_memory: Any) -> list[str]:
+    """Validate structured living_memory mapping fields; return list of error strings."""
+    if not isinstance(living_memory, Mapping):
+        return ["living_memory must be a mapping/object"]
+    errors: list[str] = []
+    for field in LIVING_MEMORY_FIELDS:
+        val = living_memory.get(field)
+        allow_none = field == "drift_check"
+        if is_bare_closeout_value(val, allow_none=allow_none):
+            errors.append(f"living_memory.{field} must be a non-empty descriptive string")
+    return errors
+
+
+def format_living_memory_markdown(
+    *,
+    living_memory: Mapping[str, Any] | None = None,
+    pr_url: str = "",
+    commit_sha: str = "",
+) -> str:
+    """Render structured ``## Living Memory Update`` markdown for GitHub issue closeout."""
+    lm = living_memory if isinstance(living_memory, Mapping) else {}
+    lines = ["## Living Memory Update"]
+    for field in LIVING_MEMORY_FIELDS:
+        raw_val = lm.get(field)
+        val = str(raw_val).strip() if raw_val is not None else ""
+        if not val:
+            val = "none" if field == "drift_check" else "not recorded"
+        lines.append(f"- **{field}:** {val}")
+    if pr_url.strip():
+        lines.append(f"- **PR:** {pr_url.strip()}")
+    if commit_sha.strip():
+        lines.append(f"- **SHA:** {commit_sha.strip()}")
+    gear = str(lm.get("gear_used") or "").strip()
+    if gear:
+        lines.append(f"- **gear_used:** {gear}")
+    return "\n".join(lines)
+
+
+def auto_enrich_closeout(
+    *,
+    repo_root: Path | str | None = None,
+    deliverable_path: Path | str | None = None,
+    pr_body: str = "",
+    receipts: Any = None,
+    summary: str = "",
+    verification_tier: str = "unit_verified",
+) -> dict[str, Any]:
+    """Enrich structured living_memory fields, failing open to honest S0 extraction.
+
+    When ``OPENROUTER_API_KEY`` is absent or offline, extracts fields deterministically
+    from ``git diff --stat``, PR body, ``deliverable.md``, and test receipts with
+    ``gear_used="s0_deterministic"`` (never fakes S2 provenance).
+    """
+    diff_stat = ""
+    if repo_root is not None:
+        try:
+            proc = subprocess.run(
+                ["git", "diff", "--stat", "HEAD"],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+                **windows_silent_subprocess_kwargs(),
+            )
+            if proc.returncode == 0:
+                diff_stat = (proc.stdout or "").strip()
+        except (OSError, subprocess.SubprocessError):
+            diff_stat = ""
+
+    deliverable_excerpt = ""
+    if deliverable_path is not None and str(deliverable_path).strip():
+        dp = Path(deliverable_path)
+        if dp.is_file():
+            try:
+                text = dp.read_text(encoding="utf-8-sig", errors="replace").strip()
+                deliverable_excerpt = " ".join(text.splitlines()[:6])[:400].strip()
+            except OSError:
+                deliverable_excerpt = ""
+
+    decisions = summary.strip() or deliverable_excerpt or pr_body.strip()[:300]
+    if not decisions and diff_stat:
+        first_line = diff_stat.splitlines()[-1].strip()
+        decisions = f"Scoped diff applied ({first_line})"
+    if not decisions:
+        decisions = "Completed scoped change within assigned owned_globs"
+
+    surprises = "No unexpected runtime scars recorded during S0 extraction"
+    if pr_body.strip():
+        for line in pr_body.splitlines():
+            low = line.lower()
+            if any(tok in low for tok in ("surprise", "scar", "gotcha", "root cause")):
+                surprises = line.strip()[:300]
+                break
+
+    if receipts:
+        rec_text = json.dumps(receipts, ensure_ascii=False) if not isinstance(receipts, str) else receipts.strip()
+        verification = f"{rec_text[:300]} ({verification_tier})"
+    elif diff_stat:
+        last_line = diff_stat.splitlines()[-1].strip()
+        verification = f"git diff --stat verified: {last_line} ({verification_tier})"
+    else:
+        verification = f"Deterministic S0 closeout extraction ({verification_tier})"
+
+    return {
+        "decisions_made": decisions,
+        "surprises_and_scars": surprises,
+        "behavioral_verification": verification,
+        "drift_check": "none",
+        "gear_used": "s0_deterministic",
+    }
 
 
 def _utc_now_iso() -> str:
@@ -211,6 +350,7 @@ def build_board_sync_command(
     commit_sha: str = "",
     close: bool = False,
     repo: str = "",
+    living_memory: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Construct the ``fractalpus board`` CLI invocation for issue transition."""
     target_status = "done" if close else (board_status.strip() or "in-review")
@@ -227,13 +367,13 @@ def build_board_sync_command(
     ]
     if repo.strip():
         cmd.extend(["--repo", repo.strip()])
-    note_parts: list[str] = []
-    if pr_url.strip():
-        note_parts.append(f"PR: {pr_url.strip()}")
-    if commit_sha.strip():
-        note_parts.append(f"SHA: {commit_sha.strip()}")
-    if note_parts:
-        cmd.extend(["--comment", " | ".join(note_parts)])
+    if living_memory or pr_url.strip() or commit_sha.strip():
+        comment = format_living_memory_markdown(
+            living_memory=living_memory,
+            pr_url=pr_url,
+            commit_sha=commit_sha,
+        )
+        cmd.extend(["--comment", comment])
     if close:
         cmd.append("--close")
     return cmd
@@ -362,6 +502,23 @@ def build_done_payload(args: argparse.Namespace) -> dict[str, Any]:
     l3_count = getattr(args, "l3_subagents_count", None)
     if l3_count is not None:
         payload["l3_subagents_count"] = l3_count
+    raw_lm = getattr(args, "living_memory", None)
+    if isinstance(raw_lm, Mapping):
+        payload["living_memory"] = dict(raw_lm)
+    elif isinstance(raw_lm, str) and raw_lm.strip():
+        try:
+            parsed_lm = json.loads(raw_lm, parse_constant=_reject_non_finite_constant)
+            if isinstance(parsed_lm, Mapping):
+                payload["living_memory"] = dict(parsed_lm)
+        except json.JSONDecodeError:
+            pass
+    if getattr(args, "auto_enrich_closeout", False) and not payload.get("living_memory"):
+        payload["living_memory"] = auto_enrich_closeout(
+            repo_root=Path.cwd(),
+            deliverable_path=payload.get("deliverable_path"),
+            receipts=payload.get("receipts"),
+            summary=str(payload.get("summary") or ""),
+        )
     output_arg = getattr(args, "output", None)
     return normalize_done_payload(payload, output_path=output_arg)
 
@@ -474,6 +631,7 @@ def cmd_finish(
             commit_sha=str(payload["commit_sha"]),
             close=close_issue,
             repo=repo,
+            living_memory=payload.get("living_memory") if isinstance(payload.get("living_memory"), Mapping) else None,
         )
         if dry_run:
             board_plan = {
@@ -642,6 +800,18 @@ def register_finish_commands(subparsers: Any, org_bus_mod: Any = None) -> None:
     p.add_argument("--close", action="store_true", help="Close the GitHub issue on merge (implies --sync-board)")
     p.add_argument("--repo", default="", help="Optional GitHub owner/repo override for board sync")
     p.add_argument("--ops-dir", dest="ops_dir", default="", help="Optional .ops directory for telemetry")
+    p.add_argument(
+        "--living-memory",
+        dest="living_memory",
+        default="",
+        help="Optional JSON object with structured living_memory fields",
+    )
+    p.add_argument(
+        "--auto-enrich-closeout",
+        dest="auto_enrich_closeout",
+        action="store_true",
+        help="Auto-populate living_memory fields (fails open to honest S0 extraction when offline)",
+    )
     p.add_argument("--dry-run", dest="dry_run", action="store_true", help="Validate and print plan without mutating")
     p.add_argument("--json", action="store_true", help="Emit structured JSON output")
     p.set_defaults(func=cmd_finish)

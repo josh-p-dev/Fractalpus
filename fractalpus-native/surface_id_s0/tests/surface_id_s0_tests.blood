@@ -288,3 +288,103 @@ test "surface_id_s0 malformed and empty inputs" {
 test "surface_id_s0 fail closed invariants and outside clip" {
     assert(test_fail_closed_invariants_and_outside_clip() == 0u8)
 }
+
+pub fn test_fingerprint_guard_allow_and_canon() -> u8 {
+    let r = surface_id_s0.validate_fingerprint(surface_id_s0.FingerprintGuardInput {
+        seat_id: "  Seat   Alpha  ",
+        surface_id: "  Main   Window  ",
+        expected_fingerprint: "DEADBEEF01234567",
+        observed_fingerprint: "deadbeef01234567",
+        expected_generation: 7u64,
+        observed_generation: 7u64,
+    })
+    if !r.ok { return 1u8 }
+    if r.verdict != "allow" { return 2u8 }
+    if r.error != "" { return 3u8 }
+    if r.canonical_seat_surface_key != "seat alpha::main window" { return 4u8 }
+    if r.composite_fingerprint.len() != 16u64 { return 5u8 }
+    0u8
+}
+
+pub fn test_fingerprint_guard_stale_and_skew() -> u8 {
+    let stale = surface_id_s0.validate_fingerprint(surface_id_s0.FingerprintGuardInput {
+        seat_id: "seat-1",
+        surface_id: "win-1",
+        expected_fingerprint: "0123456789abcdef",
+        observed_fingerprint: "0123456789abcdef",
+        expected_generation: 5u64,
+        observed_generation: 4u64,
+    })
+    if stale.ok || stale.verdict != "deny_stale" || stale.error != "stale_generation" {
+        return 1u8
+    }
+
+    let skew = surface_id_s0.validate_fingerprint(surface_id_s0.FingerprintGuardInput {
+        seat_id: "seat-1",
+        surface_id: "win-1",
+        expected_fingerprint: "0123456789abcdef",
+        observed_fingerprint: "0123456789abcdef",
+        expected_generation: 5u64,
+        observed_generation: 6u64,
+    })
+    if skew.ok || skew.verdict != "deny_mismatch" || skew.error != "generation_mismatch" {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_fingerprint_guard_mismatch_and_invalid() -> u8 {
+    let mismatch = surface_id_s0.validate_fingerprint(surface_id_s0.FingerprintGuardInput {
+        seat_id: "seat-1",
+        surface_id: "win-1",
+        expected_fingerprint: "0123456789abcdef",
+        observed_fingerprint: "fedcba9876543210",
+        expected_generation: 3u64,
+        observed_generation: 3u64,
+    })
+    if mismatch.ok || mismatch.verdict != "deny_mismatch" || mismatch.error != "fingerprint_mismatch" {
+        return 1u8
+    }
+
+    let bad_hex = surface_id_s0.validate_fingerprint(surface_id_s0.FingerprintGuardInput {
+        seat_id: "seat-1",
+        surface_id: "win-1",
+        expected_fingerprint: "zzzz",
+        observed_fingerprint: "zzzz",
+        expected_generation: 3u64,
+        observed_generation: 3u64,
+    })
+    if bad_hex.ok || bad_hex.verdict != "deny_invalid" || bad_hex.error != "invalid_hex_fingerprint" {
+        return 2u8
+    }
+
+    let empty_seat = surface_id_s0.validate_fingerprint(surface_id_s0.FingerprintGuardInput {
+        seat_id: "   ",
+        surface_id: "win-1",
+        expected_fingerprint: "abcd",
+        observed_fingerprint: "abcd",
+        expected_generation: 1u64,
+        observed_generation: 1u64,
+    })
+    if empty_seat.ok || empty_seat.verdict != "deny_invalid" || empty_seat.error != "empty_seat_id" {
+        return 3u8
+    }
+
+    let bad_json = surface_id_s0.validate_fingerprint_json("{not valid json")
+    if bad_json.ok || bad_json.verdict != "deny_invalid" || bad_json.error != "malformed_json" {
+        return 4u8
+    }
+    0u8
+}
+
+test "fingerprint_guard allow and canonical key" {
+    assert(test_fingerprint_guard_allow_and_canon() == 0u8)
+}
+
+test "fingerprint_guard stale and skew rejection" {
+    assert(test_fingerprint_guard_stale_and_skew() == 0u8)
+}
+
+test "fingerprint_guard mismatch and invalid rejection" {
+    assert(test_fingerprint_guard_mismatch_and_invalid() == 0u8)
+}

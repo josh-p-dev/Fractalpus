@@ -1,0 +1,202 @@
+namespace surface_id_s0
+
+@derive(std.Json)
+pub struct FingerprintGuardInput {
+    pub seat_id: str,
+    pub surface_id: str,
+    pub expected_fingerprint: str,
+    pub observed_fingerprint: str,
+    pub expected_generation: u64,
+    pub observed_generation: u64,
+}
+
+@derive(std.Json)
+pub struct FingerprintGuardReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub verdict: str,
+    pub canonical_seat_surface_key: str,
+    pub composite_fingerprint: str,
+    pub expected_generation: u64,
+    pub observed_generation: u64,
+    pub error: str,
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 70u8)
+        || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn normalize_hex_fingerprint(raw: str) -> str {
+    let trimmed = raw.trim()
+    let bytes = std.bytes.of_str(trimmed).view_of()
+    let n = bytes.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        let lower = if b >= 65u8 && b <= 70u8 { b + 32u8 } else { b }
+        out.push_byte(lower)
+        i += 1u64
+    }
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => trimmed.clone(),
+    }
+}
+
+priv fn is_valid_hex_fingerprint(fp: str) -> bool {
+    let bytes = std.bytes.of_str(fp).view_of()
+    let n = bytes.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !is_ascii_hex_byte(bytes[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn make_guard_error(
+    verdict: str,
+    canonical_key: str,
+    composite_fp: str,
+    expected_gen: u64,
+    observed_gen: u64,
+    msg: str,
+) -> FingerprintGuardReceipt {
+    FingerprintGuardReceipt {
+        ok: false,
+        engine: "blood_s0",
+        verdict: verdict.clone(),
+        canonical_seat_surface_key: canonical_key.clone(),
+        composite_fingerprint: composite_fp.clone(),
+        expected_generation: expected_gen,
+        observed_generation: observed_gen,
+        error: msg.clone(),
+    }
+}
+
+pub fn canonical_seat_surface_key(seat_id: str, surface_id: str) -> str {
+    let norm_seat = normalize_surface_id(seat_id)
+    let norm_surface = normalize_surface_id(surface_id)
+    "$norm_seat::$norm_surface"
+}
+
+pub fn validate_fingerprint(input: FingerprintGuardInput) -> FingerprintGuardReceipt {
+    let norm_seat = normalize_surface_id(input.seat_id)
+    if norm_seat.is_empty() {
+        return make_guard_error(
+            "deny_invalid",
+            "",
+            "",
+            input.expected_generation,
+            input.observed_generation,
+            "empty_seat_id",
+        )
+    }
+
+    let norm_surface = normalize_surface_id(input.surface_id)
+    if norm_surface.is_empty() {
+        return make_guard_error(
+            "deny_invalid",
+            "",
+            "",
+            input.expected_generation,
+            input.observed_generation,
+            "empty_surface_id",
+        )
+    }
+
+    let canon_key = "$norm_seat::$norm_surface"
+    let exp_fp = normalize_hex_fingerprint(input.expected_fingerprint)
+    let obs_fp = normalize_hex_fingerprint(input.observed_fingerprint)
+
+    if exp_fp.is_empty() || obs_fp.is_empty() {
+        return make_guard_error(
+            "deny_invalid",
+            canon_key,
+            "",
+            input.expected_generation,
+            input.observed_generation,
+            "empty_fingerprint",
+        )
+    }
+
+    if !is_valid_hex_fingerprint(exp_fp) || !is_valid_hex_fingerprint(obs_fp) {
+        return make_guard_error(
+            "deny_invalid",
+            canon_key,
+            "",
+            input.expected_generation,
+            input.observed_generation,
+            "invalid_hex_fingerprint",
+        )
+    }
+
+    let exp_gen = input.expected_generation
+    let obs_gen = input.observed_generation
+    let composite_payload = "$canon_key|$obs_gen|$obs_fp"
+    let composite_fp = fnv1a_64_hex(composite_payload)
+
+    if obs_gen < exp_gen {
+        return make_guard_error(
+            "deny_stale",
+            canon_key,
+            composite_fp,
+            exp_gen,
+            obs_gen,
+            "stale_generation",
+        )
+    }
+
+    if obs_gen > exp_gen {
+        return make_guard_error(
+            "deny_mismatch",
+            canon_key,
+            composite_fp,
+            exp_gen,
+            obs_gen,
+            "generation_mismatch",
+        )
+    }
+
+    if exp_fp != obs_fp {
+        return make_guard_error(
+            "deny_mismatch",
+            canon_key,
+            composite_fp,
+            exp_gen,
+            obs_gen,
+            "fingerprint_mismatch",
+        )
+    }
+
+    FingerprintGuardReceipt {
+        ok: true,
+        engine: "blood_s0",
+        verdict: "allow",
+        canonical_seat_surface_key: canon_key,
+        composite_fingerprint: composite_fp,
+        expected_generation: exp_gen,
+        observed_generation: obs_gen,
+        error: "",
+    }
+}
+
+pub fn validate_fingerprint_json(raw_json: str) -> FingerprintGuardReceipt {
+    let decoded = try {
+        std.json.decode<FingerprintGuardInput>(raw_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            return make_guard_error("deny_invalid", "", "", 0u64, 0u64, "malformed_json")
+        },
+    }
+    validate_fingerprint(decoded)
+}

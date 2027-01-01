@@ -717,7 +717,7 @@ priv fn ge_update_l2(event: HookEvent, targets: Vec<str>, update: GeL2Update, cf
     let path = ge_l2_state_path(event)
     if path.is_empty() { return ge_l2_state_error(update, cfg) }
     if !fs_make_dir_all(parent_dir(path)) { return ge_l2_state_error(update, cfg) }
-    let .Some(held) = try_inbox_lock("$path.lock") else { return ge_l2_state_error(update, cfg) }
+    let .Some(held) = try_inbox_lock(path) else { return ge_l2_state_error(update, cfg) }
     let result = ge_update_l2_locked(path, targets, update, cfg)
     release_inbox_lock(move held)
     result
@@ -729,7 +729,7 @@ priv fn ge_prepare_l2_nudge(event: HookEvent, level: str) -> HookDelivery needs 
     if !cfg.enforce_topology_hook || cfg.l2_off { return immediate_response("") }
     let path = ge_l2_state_path(event)
     if path.is_empty() || fs_presence(path) != .Present { return immediate_response("") }
-    let .Some(held) = try_inbox_lock("$path.lock") else { return immediate_response("") }
+    let .Some(held) = try_inbox_lock(path) else { return immediate_response("") }
     // Hold the same lock as edit/delegation writers until stdout succeeds or fails.
     let raw = fs_read_text(path) ?? ""
     if parse_json_opt(raw) is .Some(state) {

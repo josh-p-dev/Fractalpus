@@ -2104,3 +2104,32 @@ test "guards_extended: ap3 L1 own-brain artifact allowlist parity" {
     }
 }
 
+test "guards_extended: bc1 idempotent lock sentinel and try_inbox_lock avoid .lock.lock" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let bare = "/tmp/bc1_state.json"
+        let once = "/tmp/bc1_state.json.lock"
+        let twice = "/tmp/bc1_state.json.lock.lock"
+
+        assert strip_trailing_lock_suffix(bare) == bare
+        assert strip_trailing_lock_suffix(once) == bare
+        assert strip_trailing_lock_suffix(twice) == bare
+
+        assert path_lock_sentinel(bare) == "/tmp/.bc1_state.json.lock"
+        assert path_lock_sentinel(once) == "/tmp/.bc1_state.json.lock"
+        assert path_lock_sentinel(twice) == "/tmp/.bc1_state.json.lock"
+
+        assert fs_make_dir_all("/tmp")
+        let .Some(held_bare) = try_inbox_lock(bare) else {
+            assert false
+            return
+        }
+        release_inbox_lock(move held_bare)
+
+        let .Some(held_once) = try_inbox_lock(once) else {
+            assert false
+            return
+        }
+        release_inbox_lock(move held_once)
+    }
+}
+

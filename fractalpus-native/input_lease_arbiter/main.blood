@@ -1,5 +1,7 @@
 namespace input_lease_arbiter
 
+pub mod hdesk_fence;
+
 // Lock-free Pure-Blood S0 OS input/desktop/clipboard lease arbitrator.
 // Supports arbitrary concurrent seats with ZERO invented seat caps.
 // Uses std.SecureMap for all untrusted keys (HashDoS protection) and zero std.Unsafe.

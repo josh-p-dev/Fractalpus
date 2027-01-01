@@ -4,7 +4,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks session-start --fallback ./hooks/session_start.py || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/session_start.py || exec python ./hooks/session_start.py; }",
+        "command": "fractalpus-native hooks session-start --fallback ./hooks/session_start.py || python3 -B ./hooks/session_start.py || python -B ./hooks/session_start.py",
         "timeout": 5
       }
     ]
@@ -14,7 +14,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-invocation || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_invocation_dispatcher.py || exec python ./hooks/pre_invocation_dispatcher.py; }",
+        "command": "fractalpus-native hooks pre-invocation || python3 -B ./hooks/pre_invocation_dispatcher.py || python -B ./hooks/pre_invocation_dispatcher.py",
         "timeout": 5
       }
     ]
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_tool_use_dispatcher.py || exec python ./hooks/pre_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks pre-tool-use || python3 -B ./hooks/pre_tool_use_dispatcher.py || python -B ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -37,7 +37,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_tool_use_dispatcher.py || exec python ./hooks/pre_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks pre-tool-use || python3 -B ./hooks/pre_tool_use_dispatcher.py || python -B ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -47,7 +47,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_tool_use_dispatcher.py || exec python ./hooks/pre_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks pre-tool-use || python3 -B ./hooks/pre_tool_use_dispatcher.py || python -B ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -57,7 +57,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_tool_use_dispatcher.py || exec python ./hooks/pre_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks pre-tool-use || python3 -B ./hooks/pre_tool_use_dispatcher.py || python -B ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -67,7 +67,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_tool_use_dispatcher.py || exec python ./hooks/pre_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks pre-tool-use || python3 -B ./hooks/pre_tool_use_dispatcher.py || python -B ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -77,7 +77,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_tool_use_dispatcher.py || exec python ./hooks/pre_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks pre-tool-use || python3 -B ./hooks/pre_tool_use_dispatcher.py || python -B ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -87,7 +87,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_tool_use_dispatcher.py || exec python ./hooks/pre_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks pre-tool-use || python3 -B ./hooks/pre_tool_use_dispatcher.py || python -B ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -97,7 +97,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_tool_use_dispatcher.py || exec python ./hooks/pre_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks pre-tool-use || python3 -B ./hooks/pre_tool_use_dispatcher.py || python -B ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -107,7 +107,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_tool_use_dispatcher.py || exec python ./hooks/pre_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks pre-tool-use || python3 -B ./hooks/pre_tool_use_dispatcher.py || python -B ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -117,7 +117,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_tool_use_dispatcher.py || exec python ./hooks/pre_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks pre-tool-use || python3 -B ./hooks/pre_tool_use_dispatcher.py || python -B ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -127,7 +127,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_tool_use_dispatcher.py || exec python ./hooks/pre_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks pre-tool-use || python3 -B ./hooks/pre_tool_use_dispatcher.py || python -B ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -137,7 +137,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_tool_use_dispatcher.py || exec python ./hooks/pre_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks pre-tool-use || python3 -B ./hooks/pre_tool_use_dispatcher.py || python -B ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -147,7 +147,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks pre-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/pre_tool_use_dispatcher.py || exec python ./hooks/pre_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks pre-tool-use || python3 -B ./hooks/pre_tool_use_dispatcher.py || python -B ./hooks/pre_tool_use_dispatcher.py",
             "timeout": 5
           }
         ]
@@ -162,7 +162,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks post-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/post_tool_use_dispatcher.py || exec python ./hooks/post_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks post-tool-use || python3 -B ./hooks/post_tool_use_dispatcher.py || python -B ./hooks/post_tool_use_dispatcher.py",
             "timeout": 10
           }
         ]
@@ -172,7 +172,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks post-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/post_tool_use_dispatcher.py || exec python ./hooks/post_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks post-tool-use || python3 -B ./hooks/post_tool_use_dispatcher.py || python -B ./hooks/post_tool_use_dispatcher.py",
             "timeout": 10
           }
         ]
@@ -182,7 +182,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks post-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/post_tool_use_dispatcher.py || exec python ./hooks/post_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks post-tool-use || python3 -B ./hooks/post_tool_use_dispatcher.py || python -B ./hooks/post_tool_use_dispatcher.py",
             "timeout": 10
           }
         ]
@@ -192,7 +192,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks post-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/post_tool_use_dispatcher.py || exec python ./hooks/post_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks post-tool-use || python3 -B ./hooks/post_tool_use_dispatcher.py || python -B ./hooks/post_tool_use_dispatcher.py",
             "timeout": 10
           }
         ]
@@ -202,7 +202,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks post-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/post_tool_use_dispatcher.py || exec python ./hooks/post_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks post-tool-use || python3 -B ./hooks/post_tool_use_dispatcher.py || python -B ./hooks/post_tool_use_dispatcher.py",
             "timeout": 10
           }
         ]
@@ -212,7 +212,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks post-tool-use || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/post_tool_use_dispatcher.py || exec python ./hooks/post_tool_use_dispatcher.py; }",
+            "command": "fractalpus-native hooks post-tool-use || python3 -B ./hooks/post_tool_use_dispatcher.py || python -B ./hooks/post_tool_use_dispatcher.py",
             "timeout": 10
           }
         ]
@@ -224,7 +224,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "command -v fractalpus-native >/dev/null 2>&1 && exec fractalpus-native hooks stop || { command -v python3 >/dev/null 2>&1 && exec python3 ./hooks/session_end_octopus_hook.py || exec python ./hooks/session_end_octopus_hook.py; }",
+        "command": "fractalpus-native hooks stop || python3 -B ./hooks/session_end_octopus_hook.py || python -B ./hooks/session_end_octopus_hook.py",
         "timeout": 5
       }
     ]

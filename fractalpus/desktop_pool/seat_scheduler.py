@@ -30,6 +30,10 @@ from fractalpus.desktop_pool.native_lease_reap_bridge import reap_leases as _rea
 from fractalpus.desktop_pool.native_seat_sched_bridge import (
     score_and_admit_seat as _score_and_admit_seat_s0,
 )
+from fractalpus.desktop_pool.seat_backpressure_controller import (
+    BackpressureDecision,
+    SeatBackpressureController,
+)
 from fractalpus.desktop_pool.virtual_desktop_allocator import (
     DESKTOP_1_FORBIDDEN_INDEX,
     FIRST_ISOLATED_DESKTOP_INDEX,
@@ -283,6 +287,7 @@ class SeatPoolScheduler:
         pid_alive_fn: Callable[[int], bool] | None = None,
         default_lease_ttl_seconds: float | None = None,
         virtual_desktop_allocator: VirtualDesktopAllocator | None = None,
+        backpressure_controller: SeatBackpressureController | None = None,
     ) -> None:
         self._headroom_broker = (
             headroom_broker
@@ -303,6 +308,7 @@ class SeatPoolScheduler:
             float(default_lease_ttl_seconds) if default_lease_ttl_seconds is not None else None
         )
         self._virtual_desktop_allocator = virtual_desktop_allocator
+        self._backpressure_controller = backpressure_controller
         self._lock = threading.RLock()
         self._seats: dict[str, SeatLease] = {}
         self._active_broker_leases: list[dict[str, Any]] = []
@@ -613,6 +619,22 @@ class SeatPoolScheduler:
         self.reclaim_stale_leases()
         effective_wait_age = self.register_waiter(clean_agent, wait_age_seconds=wait_age_seconds)
 
+        # 2.5. Elastic RAM/CPU/handle/latency backpressure admission check
+        if self._backpressure_controller is not None:
+            with self._lock:
+                active_count = len(self._seats)
+            bp_decision = self._backpressure_controller.evaluate(active_count)
+            if not bp_decision.admitted:
+                return SeatAcquireResult(
+                    ok=True,
+                    admitted=False,
+                    action=bp_decision.action,
+                    reason=f"backpressure:{bp_decision.reason}",
+                    retry_after_seconds=_clamp_retry_after(
+                        bp_decision.recommended_delay_seconds
+                    ),
+                )
+
         # 3. Live OS headroom + shared 429 Retry-After admission check
         decision = self._headroom_broker.request_admission(
             workspace=self.workspace,
@@ -880,6 +902,14 @@ class SeatPoolScheduler:
             retry_after_ms=retry_after_ms,
             rate_limited=rate_limited,
         )
+
+    def backpressure_decision(self) -> BackpressureDecision | None:
+        """Return the current backpressure controller decision, if configured."""
+        if self._backpressure_controller is None:
+            return None
+        with self._lock:
+            active_count = len(self._seats)
+        return self._backpressure_controller.evaluate(active_count)
 
     def pool_snapshot(self) -> PoolSnapshot:
         """Return an immutable snapshot of active seats and headroom broker state."""

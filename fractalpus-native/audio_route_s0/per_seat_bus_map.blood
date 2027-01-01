@@ -1,0 +1,366 @@
+namespace audio_route_s0
+
+@derive(std.Json)
+pub struct SeatBusBinding {
+    pub seat_id: str
+    pub bus_id: str
+    pub owner_pid: u64
+    pub active: bool
+    pub gain_pct: u64
+    pub muted: bool
+}
+
+@derive(std.Json)
+pub struct BusRouteResult {
+    pub ok: bool
+    pub reason: str
+    pub seat_id: str
+    pub bus_id: str
+}
+
+@derive(std.Json)
+pub struct PerSeatBusMap {
+    pub bindings: Vec<SeatBusBinding>
+    pub next_bus_seq: u64
+}
+
+pub fn new_bus_map() -> PerSeatBusMap needs {} {
+    PerSeatBusMap {
+        bindings: Vec<SeatBusBinding>.new(),
+        next_bus_seq: 1u64,
+    }
+}
+
+pub fn format_virtual_bus_id(seq: u64) -> str needs {} {
+    "virt-bus-$seq"
+}
+
+pub fn map_seat_bus(
+    mut map: PerSeatBusMap,
+    seat_id: str,
+    owner_pid: u64,
+    gain_pct: u64,
+    muted: bool,
+) -> BusRouteResult needs {} {
+    if (seat_id == "") {
+        return BusRouteResult {
+            ok: false,
+            reason: "empty_seat_id",
+            seat_id: seat_id.clone(),
+            bus_id: "",
+        }
+    }
+    if (gain_pct > 100u64) {
+        return BusRouteResult {
+            ok: false,
+            reason: "invalid_gain",
+            seat_id: seat_id.clone(),
+            bus_id: "",
+        }
+    }
+
+    let i: u64 = 0u64
+    let reuse_idx: u64 = map.bindings.len()
+    let has_reuse: bool = false
+    while (i < map.bindings.len()) {
+        let b = map.bindings[i]
+        if (b.active && b.seat_id == seat_id) {
+            return BusRouteResult {
+                ok: false,
+                reason: "seat_already_mapped",
+                seat_id: seat_id.clone(),
+                bus_id: b.bus_id.clone(),
+            }
+        }
+        if (!b.active && !has_reuse) {
+            reuse_idx = i
+            has_reuse = true
+        }
+        i += 1u64
+    }
+
+    if (has_reuse) {
+        let reused_bus_id = map.bindings[reuse_idx].bus_id.clone()
+        map.bindings[reuse_idx] = SeatBusBinding {
+            seat_id: seat_id.clone(),
+            bus_id: reused_bus_id.clone(),
+            owner_pid: owner_pid,
+            active: true,
+            gain_pct: gain_pct,
+            muted: muted,
+        }
+        return BusRouteResult {
+            ok: true,
+            reason: "mapped",
+            seat_id: seat_id.clone(),
+            bus_id: reused_bus_id,
+        }
+    }
+
+    let bus_id = format_virtual_bus_id(map.next_bus_seq)
+    map.next_bus_seq += 1u64
+    map.bindings.push(SeatBusBinding {
+        seat_id: seat_id.clone(),
+        bus_id: bus_id.clone(),
+        owner_pid: owner_pid,
+        active: true,
+        gain_pct: gain_pct,
+        muted: muted,
+    })
+    BusRouteResult {
+        ok: true,
+        reason: "mapped",
+        seat_id: seat_id.clone(),
+        bus_id: bus_id,
+    }
+}
+
+pub fn validate_route_access(
+    map: PerSeatBusMap,
+    seat_id: str,
+    target_bus_id: str,
+    caller_pid: u64,
+    gain_pct: u64,
+    muted: bool,
+) -> BusRouteResult needs {} {
+    if (seat_id == "") {
+        return BusRouteResult {
+            ok: false,
+            reason: "empty_seat_id",
+            seat_id: seat_id.clone(),
+            bus_id: target_bus_id.clone(),
+        }
+    }
+    if (target_bus_id == "") {
+        return BusRouteResult {
+            ok: false,
+            reason: "empty_bus_id",
+            seat_id: seat_id.clone(),
+            bus_id: target_bus_id.clone(),
+        }
+    }
+    if (gain_pct > 100u64) {
+        return BusRouteResult {
+            ok: false,
+            reason: "invalid_gain",
+            seat_id: seat_id.clone(),
+            bus_id: target_bus_id.clone(),
+        }
+    }
+
+    let i: u64 = 0u64
+    while (i < map.bindings.len()) {
+        let b = map.bindings[i]
+        if (b.active && b.bus_id == target_bus_id) {
+            if (b.seat_id != seat_id) {
+                return BusRouteResult {
+                    ok: false,
+                    reason: "cross_seat_bleed",
+                    seat_id: seat_id.clone(),
+                    bus_id: target_bus_id.clone(),
+                }
+            }
+            if (b.owner_pid != caller_pid) {
+                return BusRouteResult {
+                    ok: false,
+                    reason: "owner_pid_mismatch",
+                    seat_id: seat_id.clone(),
+                    bus_id: target_bus_id.clone(),
+                }
+            }
+            let reason = if (muted) { "muted" } else { "ok" }
+            return BusRouteResult {
+                ok: true,
+                reason: reason,
+                seat_id: seat_id.clone(),
+                bus_id: target_bus_id.clone(),
+            }
+        }
+        i += 1u64
+    }
+
+    BusRouteResult {
+        ok: false,
+        reason: "unmapped_bus",
+        seat_id: seat_id.clone(),
+        bus_id: target_bus_id.clone(),
+    }
+}
+
+pub fn unmap_seat_bus(
+    mut map: PerSeatBusMap,
+    seat_id: str,
+    caller_pid: u64,
+) -> BusRouteResult needs {} {
+    if (seat_id == "") {
+        return BusRouteResult {
+            ok: false,
+            reason: "empty_seat_id",
+            seat_id: seat_id.clone(),
+            bus_id: "",
+        }
+    }
+
+    let i: u64 = 0u64
+    while (i < map.bindings.len()) {
+        let b = map.bindings[i]
+        if (b.active && b.seat_id == seat_id) {
+            if (b.owner_pid != caller_pid) {
+                return BusRouteResult {
+                    ok: false,
+                    reason: "owner_pid_mismatch",
+                    seat_id: seat_id.clone(),
+                    bus_id: b.bus_id.clone(),
+                }
+            }
+            let released_bus_id = b.bus_id.clone()
+            map.bindings[i] = SeatBusBinding {
+                seat_id: b.seat_id.clone(),
+                bus_id: released_bus_id.clone(),
+                owner_pid: b.owner_pid,
+                active: false,
+                gain_pct: 0u64,
+                muted: true,
+            }
+            return BusRouteResult {
+                ok: true,
+                reason: "unmapped",
+                seat_id: seat_id.clone(),
+                bus_id: released_bus_id,
+            }
+        }
+        i += 1u64
+    }
+
+    BusRouteResult {
+        ok: false,
+        reason: "seat_not_mapped",
+        seat_id: seat_id.clone(),
+        bus_id: "",
+    }
+}
+
+pub fn active_binding_count(map: PerSeatBusMap) -> u64 needs {} {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while (i < map.bindings.len()) {
+        if (map.bindings[i].active) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+pub fn test_map_and_isolate_seats() -> u8 {
+    let map = new_bus_map()
+    let r1 = map_seat_bus(mut map, "seat-a", 1001u64, 80u64, false)
+    if (!r1.ok || r1.reason != "mapped" || r1.bus_id != "virt-bus-1") {
+        return 1u8
+    }
+    let r2 = map_seat_bus(mut map, "seat-b", 1002u64, 70u64, false)
+    if (!r2.ok || r2.reason != "mapped" || r2.bus_id != "virt-bus-2") {
+        return 2u8
+    }
+    if (active_binding_count(map) != 2u64) {
+        return 3u8
+    }
+    let v1 = validate_route_access(map, "seat-a", r1.bus_id, 1001u64, 80u64, false)
+    if (!v1.ok || v1.reason != "ok") {
+        return 4u8
+    }
+    let v2 = validate_route_access(map, "seat-b", r2.bus_id, 1002u64, 70u64, false)
+    if (!v2.ok || v2.reason != "ok") {
+        return 5u8
+    }
+    0u8
+}
+
+pub fn test_collision_and_cross_seat_bleed_rejected() -> u8 {
+    let map = new_bus_map()
+    let r1 = map_seat_bus(mut map, "seat-a", 2001u64, 60u64, false)
+    if (!r1.ok) {
+        return 1u8
+    }
+    let dup = map_seat_bus(mut map, "seat-a", 2099u64, 60u64, false)
+    if (dup.ok || dup.reason != "seat_already_mapped") {
+        return 2u8
+    }
+    let bleed = validate_route_access(map, "seat-b", r1.bus_id, 2001u64, 60u64, false)
+    if (bleed.ok || bleed.reason != "cross_seat_bleed") {
+        return 3u8
+    }
+    let bad_pid = validate_route_access(map, "seat-a", r1.bus_id, 9999u64, 60u64, false)
+    if (bad_pid.ok || bad_pid.reason != "owner_pid_mismatch") {
+        return 4u8
+    }
+    let missing = validate_route_access(map, "seat-a", "virt-bus-999", 2001u64, 60u64, false)
+    if (missing.ok || missing.reason != "unmapped_bus") {
+        return 5u8
+    }
+    0u8
+}
+
+pub fn test_unmap_and_reuse_after_release() -> u8 {
+    let map = new_bus_map()
+    let r1 = map_seat_bus(mut map, "seat-a", 3001u64, 50u64, false)
+    if (!r1.ok) {
+        return 1u8
+    }
+    let bad_unmap = unmap_seat_bus(mut map, "seat-a", 9999u64)
+    if (bad_unmap.ok || bad_unmap.reason != "owner_pid_mismatch") {
+        return 2u8
+    }
+    let u1 = unmap_seat_bus(mut map, "seat-a", 3001u64)
+    if (!u1.ok || u1.reason != "unmapped" || u1.bus_id != r1.bus_id) {
+        return 3u8
+    }
+    if (active_binding_count(map) != 0u64) {
+        return 4u8
+    }
+    let u2 = unmap_seat_bus(mut map, "seat-a", 3001u64)
+    if (u2.ok || u2.reason != "seat_not_mapped") {
+        return 5u8
+    }
+    let r2 = map_seat_bus(mut map, "seat-c", 3002u64, 90u64, false)
+    if (!r2.ok || r2.bus_id != r1.bus_id) {
+        return 6u8
+    }
+    if (active_binding_count(map) != 1u64) {
+        return 7u8
+    }
+    0u8
+}
+
+pub fn test_gain_guardrails_and_mute() -> u8 {
+    let map = new_bus_map()
+    let empty_res = map_seat_bus(mut map, "", 4001u64, 50u64, false)
+    if (empty_res.ok || empty_res.reason != "empty_seat_id") {
+        return 1u8
+    }
+    let bad_gain = map_seat_bus(mut map, "seat-a", 4001u64, 101u64, false)
+    if (bad_gain.ok || bad_gain.reason != "invalid_gain") {
+        return 2u8
+    }
+    let r1 = map_seat_bus(mut map, "seat-a", 4001u64, 50u64, true)
+    if (!r1.ok) {
+        return 3u8
+    }
+    let empty_seat = validate_route_access(map, "", r1.bus_id, 4001u64, 50u64, false)
+    if (empty_seat.ok || empty_seat.reason != "empty_seat_id") {
+        return 4u8
+    }
+    let empty_bus = validate_route_access(map, "seat-a", "", 4001u64, 50u64, false)
+    if (empty_bus.ok || empty_bus.reason != "empty_bus_id") {
+        return 5u8
+    }
+    let v_bad_gain = validate_route_access(map, "seat-a", r1.bus_id, 4001u64, 150u64, false)
+    if (v_bad_gain.ok || v_bad_gain.reason != "invalid_gain") {
+        return 6u8
+    }
+    let v_muted = validate_route_access(map, "seat-a", r1.bus_id, 4001u64, 0u64, true)
+    if (!v_muted.ok || v_muted.reason != "muted") {
+        return 7u8
+    }
+    0u8
+}

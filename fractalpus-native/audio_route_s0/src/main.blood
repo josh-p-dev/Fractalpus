@@ -118,6 +118,28 @@ pub fn validate_audio_routes(req: ValidateRequest) -> ValidateResponse needs {} 
     }
 }
 
+pub fn new_per_seat_bus_map() -> audio_route_s0.PerSeatBusMap needs {} {
+    audio_route_s0.new_bus_map()
+}
+
+pub fn validate_per_seat_bus_access(
+    map: audio_route_s0.PerSeatBusMap,
+    seat_id: str,
+    target_bus_id: str,
+    caller_pid: u64,
+    gain_pct: u64,
+    muted: bool,
+) -> audio_route_s0.BusRouteResult needs {} {
+    audio_route_s0.validate_route_access(
+        map,
+        seat_id,
+        target_bus_id,
+        caller_pid,
+        gain_pct,
+        muted,
+    )
+}
+
 priv fn read_stdin_text() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
     while (std.sys.Stdio.read_in(mut buf)? > 0) {}

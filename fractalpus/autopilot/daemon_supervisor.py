@@ -722,6 +722,8 @@ def _terminate_pid(
             return True
         except (OSError, ValueError, getattr(psutil, "Error", OSError)) as exc:
             logging.getLogger(__name__).debug("psutil terminate failed for PID %s: %s", pid, exc)
+    if os.name == "nt":
+        return False
     try:
         sig = getattr(signal, "SIGTERM", signal.SIGINT)
         os.kill(pid, sig)

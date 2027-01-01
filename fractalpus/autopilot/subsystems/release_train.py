@@ -462,6 +462,15 @@ def _pid_is_alive(pid: int) -> bool:
 
         return bool(is_pid_alive(pid))
     except Exception:
+        if os.name == "nt":
+            try:
+                from fractalpus.autopilot.cross_os_proc import (
+                    is_pid_alive as _cross_os_pid_alive,
+                )
+
+                return bool(_cross_os_pid_alive(pid))
+            except (ImportError, OSError, ValueError, RuntimeError):
+                return False
         try:
             os.kill(pid, 0)
             return True

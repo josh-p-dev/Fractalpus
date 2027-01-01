@@ -306,21 +306,69 @@ class _CoreGhostHandsBootstrap:
     ) -> dict[str, Any]:
         from fractalpus.ghost_hands import orchestrator, safety_walls
 
+        t0 = time.perf_counter()
         root = Path(repo_root)
         status = orchestrator.status(repo_root=root) if "repo_root" in inspect.signature(orchestrator.status).parameters else orchestrator.status()
         ks_engaged = (root / KILL_SWITCH_REL_PATH).exists()
         cdp_live = _probe_tcp_loopback(cdp_host, cdp_port) if probe_cdp_socket else False
+
+        native_cli_available = False
+        daemon_available = False
+        windows_live = False
+        cli_path_masked = ""
+        cli_status: dict[str, Any] | None = None
+        cli_bin = _resolve_ghost_hands_cli_binary(root)
+        if cli_bin is not None:
+            cli_path_masked = _mask_home(str(cli_bin))
+            cmd_args = ["status", "--json"]
+            cmd = (
+                [sys.executable, str(cli_bin), *cmd_args]
+                if cli_bin.suffix.lower() == ".py"
+                else [str(cli_bin), *cmd_args]
+            )
+            run_kwargs: dict[str, Any] = {
+                "shell": False,
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 5.0,
+            }
+            if sys.platform == "win32":
+                run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            try:
+                proc = subprocess.run(cmd, check=False, **run_kwargs)
+                if proc.returncode == 0:
+                    native_cli_available = True
+                    parsed = _parse_cli_json_stdout(proc.stdout or "")
+                    if parsed is not None:
+                        cli_status = parsed
+                        windows_live = bool(parsed.get("windows_live", False))
+                        daemon_available = bool(parsed.get("daemon_available", False))
+            except (subprocess.TimeoutExpired, OSError):
+                native_cli_available = False
+                daemon_available = False
+                windows_live = False
+
+        probe_ms = round(max((time.perf_counter() - t0) * 1000.0, 0.001), 3)
+        desktop_info: dict[str, Any] = {
+            "surface": "HDESK+UIA",
+            "native_cli_available": native_cli_available,
+            "daemon_available": daemon_available,
+            "windows_live": windows_live,
+            "native_backend_available": native_cli_available,
+            "tiers": list(VALID_DESKTOP_TIERS),
+        }
+        if cli_path_masked:
+            desktop_info["native_cli_path"] = cli_path_masked
+        if cli_status is not None:
+            desktop_info["cli_status"] = cli_status
+
         return {
             "schema_version": "ghost_hands_core.v2",
             "from_cache": False,
-            "probe_ms": 0.0,
-            "desktop": {
-                "surface": "HDESK+UIA",
-                "native_cli_available": False,
-                "daemon_available": False,
-                "native_backend_available": True,
-                "tiers": list(VALID_DESKTOP_TIERS),
-            },
+            "probe_ms": probe_ms,
+            "desktop": desktop_info,
             "browser": {
                 "browser_available": cdp_live,
                 "default_mode": "auto_dual",
@@ -450,8 +498,6 @@ class _CoreGhostHandsBootstrap:
             "capture",
             "--hwnd",
             target_hwnd,
-            "--out",
-            str(resolved_out),
             "--kill-switch-path",
             str(ks_path),
             "--json",
@@ -489,26 +535,40 @@ class _CoreGhostHandsBootstrap:
                 "desktop_tier": desktop_tier,
             }
         parsed = _parse_cli_json_stdout(proc.stdout or "")
-        file_size = resolved_out.stat().st_size if resolved_out.is_file() else 0
-        if proc.returncode == 0 and (parsed or {}).get("ok") is not False and file_size > 0:
-            return {
+        if proc.returncode == 0 and parsed is not None and parsed.get("ok") is not False:
+            result: dict[str, Any] = {
                 "captured": True,
-                "backend": str((parsed or {}).get("backend") or "rust_dxgi_hwnd"),
-                "path": _mask_home(str(resolved_out)),
-                "bytes": file_size,
+                "backend": str(parsed.get("backend") or "rust_dxgi_hwnd"),
                 "cli_path": masked_cli,
                 "desktop_tier": desktop_tier,
                 "hwnd": target_hwnd,
                 "app": app,
             }
+            for key in (
+                "mode",
+                "width",
+                "height",
+                "pixel_hash_before",
+                "pixel_hash_after",
+                "dirty_tiles_count",
+                "total_tiles",
+                "dirty_rect_hit",
+                "action_latency_ms",
+                "task_success",
+            ):
+                if key in parsed:
+                    result[key] = parsed[key]
+            if out_path and resolved_out.suffix.lower() == ".json":
+                resolved_out.write_text(json.dumps(parsed, indent=2), encoding="utf-8")
+            file_size = resolved_out.stat().st_size if resolved_out.is_file() else 0
+            if file_size > 0:
+                result["path"] = _mask_home(str(resolved_out))
+                result["bytes"] = file_size
+            return result
         err_detail = (
             (parsed or {}).get("error")
             or (proc.stderr or "").strip()
-            or (
-                "Output capture file missing or empty"
-                if proc.returncode == 0 and file_size == 0
-                else f"ghost-hands-cli exited with code {proc.returncode}"
-            )
+            or f"ghost-hands-cli exited with code {proc.returncode}"
         )
         return {
             "captured": False,

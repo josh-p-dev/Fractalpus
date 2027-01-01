@@ -1,0 +1,121 @@
+namespace pqc_sha384_s0
+
+@derive(std.Json)
+priv struct SelfTestResponse {
+    pub ok: bool
+    pub crate: str
+    pub version: str
+    pub primary_algo: str
+    pub legacy_algo: str
+}
+
+@derive(std.Json)
+priv struct ErrorResponse {
+    pub ok: bool
+    pub error: str
+}
+
+priv fn read_stdin_bytes() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let count = std.sys.Stdio.read_in(mut buf)?
+    if count == 0u64 {
+        return buf
+    }
+    buf
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.write_out("usage: pqc_sha384_s0 <--version|self-test|sha384|sha256|verify|verify-json>\n")?
+        return 2u8
+    }
+
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        std.sys.Stdio.write_out("pqc_sha384_s0 0.1.0\n")?
+        return 0u8
+    }
+
+    if cmd == "self-test" {
+        let out = std.json.encode(SelfTestResponse {
+            ok: true,
+            crate: "pqc_sha384_s0",
+            version: "0.1.0",
+            primary_algo: "sha384",
+            legacy_algo: "sha256",
+        })
+        std.sys.Stdio.write_out("$out\n")?
+        return 0u8
+    }
+
+    if cmd == "sha384" {
+        let buf = read_stdin_bytes()?
+        let digest = sha384_bytes(buf.view_of())
+        std.sys.Stdio.write_out("$digest\n")?
+        return 0u8
+    }
+
+    if cmd == "sha256" {
+        let buf = read_stdin_bytes()?
+        let digest = sha256_bytes(buf.view_of())
+        std.sys.Stdio.write_out("$digest\n")?
+        return 0u8
+    }
+
+    if cmd == "verify" {
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("usage: pqc_sha384_s0 verify <manifest_path> <base_dir> [sha384|sha256]")
+            return 2u8
+        }
+        let manifest_path = args[1]
+        let base_dir = args[2]
+        let algo = if args.len() >= 4u64 { args[3] } else { "sha384" }
+        let resp = verify_manifest_file(manifest_path, base_dir, algo)
+        let out = std.json.encode(resp)
+        std.sys.Stdio.write_out("$out\n")?
+        return if resp.ok { 0u8 } else { 1u8 }
+    }
+
+    if cmd == "verify-json" {
+        let buf = read_stdin_bytes()?
+        let raw_opt: Option<str> = try {
+            let text = buf.to_str()?
+            .Some(text)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        match raw_opt {
+            .Some(raw_json) => {
+                let out = verify_manifest_json(raw_json)
+                std.sys.Stdio.write_out("$out\n")?
+                if std.text.contains(out, "\"ok\":true") { 0u8 } else { 1u8 }
+            },
+            .None => {
+                let out = std.json.encode(ErrorResponse {
+                    ok: false,
+                    error: "stdin_read_error",
+                })
+                std.sys.Stdio.write_out("$out\n")?
+                1u8
+            },
+        }
+    } else {
+        std.sys.Stdio.eprintln("pqc_sha384_s0: unknown command '$cmd'")
+        2u8
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

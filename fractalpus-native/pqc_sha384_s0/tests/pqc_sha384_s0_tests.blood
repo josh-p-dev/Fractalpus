@@ -1,0 +1,98 @@
+namespace pqc_sha384_s0
+
+test "sha384 NIST vectors" {
+    assert(sha384_str("") == "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")
+    assert(sha384_str("abc") == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+    assert(sha384_str("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu") == "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039")
+}
+
+test "sha256 NIST vectors" {
+    assert(sha256_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert(sha256_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+}
+
+test "is_valid_hex_digest enforces exact length and algo" {
+    let h384 = "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+    let h256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert(is_valid_hex_digest(h384, "sha384"))
+    assert(is_valid_hex_digest(h256, "sha256"))
+    assert(!is_valid_hex_digest(h256, "sha384"))
+    assert(!is_valid_hex_digest(h384, "sha256"))
+    assert(!is_valid_hex_digest(h256, "md5"))
+}
+
+test "manifest verify pass and 1-byte tamper sha384" {
+    let good_hex = sha384_str("abc")
+    let manifest_good = "$good_hex  .blood_test_pqc_sha384_sample.bin\n"
+    provide { std.sys.Host } {
+        std.sys.Fs.write(".blood_test_pqc_sha384_sample.bin", std.bytes.of_str("abc"))?
+        let resp_pass = verify_manifest_text(manifest_good, ".", "sha384")
+        assert(resp_pass.ok)
+        assert(resp_pass.passed == 1u64)
+        assert(resp_pass.failed == 0u64)
+
+        std.sys.Fs.write(".blood_test_pqc_sha384_sample.bin", std.bytes.of_str("abd"))?
+        let resp_tamper = verify_manifest_text(manifest_good, ".", "sha384")
+        assert(!resp_tamper.ok)
+        assert(resp_tamper.failed == 1u64)
+
+        std.sys.Fs.remove(".blood_test_pqc_sha384_sample.bin")?
+    }
+}
+
+test "manifest verify pass and 1-byte tamper sha256" {
+    let good_hex = sha256_str("abc")
+    let manifest_good = "$good_hex *.blood_test_pqc_sha256_sample.bin\r\n"
+    provide { std.sys.Host } {
+        std.sys.Fs.write(".blood_test_pqc_sha256_sample.bin", std.bytes.of_str("abc"))?
+        let resp_pass = verify_manifest_text(manifest_good, ".", "sha256")
+        assert(resp_pass.ok)
+
+        std.sys.Fs.write(".blood_test_pqc_sha256_sample.bin", std.bytes.of_str("abd"))?
+        let resp_tamper = verify_manifest_text(manifest_good, ".", "sha256")
+        assert(!resp_tamper.ok)
+
+        std.sys.Fs.remove(".blood_test_pqc_sha256_sample.bin")?
+    }
+}
+
+test "manifest verify fail-closed cases" {
+    let good_hex = sha384_str("abc")
+    provide { std.sys.Host } {
+        let resp_missing = verify_manifest_text("$good_hex  definitely_missing_xyz.bin\n", ".", "sha384")
+        assert(!resp_missing.ok)
+
+        let resp_empty = verify_manifest_text("   \n\r\n", ".", "sha384")
+        assert(!resp_empty.ok)
+        assert(resp_empty.error == "empty_manifest")
+
+        let resp_malformed = verify_manifest_text("not-a-valid-line\n", ".", "sha384")
+        assert(!resp_malformed.ok)
+
+        let resp_wrong_len = verify_manifest_text("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.bin\n", ".", "sha384")
+        assert(!resp_wrong_len.ok)
+
+        let resp_trav = verify_manifest_text("$good_hex  ../secret.bin\n", ".", "sha384")
+        assert(!resp_trav.ok)
+    }
+}
+
+priv fn test_pqc_sha384_s0_cli_entrypoint() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_cli_args(["self-test"])
+}
+
+test "cli version and self-test" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli_args(["--version"])
+            assert(c1 == 0u8)
+            let c2 = test_pqc_sha384_s0_cli_entrypoint()
+            assert(c2 == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "pqc_sha384_s0 0.1.0"))
+            assert(std.text.contains(out, "\"ok\":true"))
+            assert(std.text.contains(out, "\"primary_algo\":\"sha384\""))
+        }
+    }
+}

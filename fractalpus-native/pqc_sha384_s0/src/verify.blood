@@ -1,0 +1,432 @@
+namespace pqc_sha384_s0
+
+// Release manifest parser & verifier for SHA384SUMS.txt and SHA256SUMS.txt.
+
+@derive(std.Json)
+pub struct ManifestEntryResult {
+    pub path: str
+    pub expected_hex: str
+    pub actual_hex: str
+    pub ok: bool
+    pub error: str
+}
+
+@derive(std.Json)
+pub struct VerifyManifestRequest {
+    pub manifest_path: str
+    pub base_dir: str
+    pub algo: str
+}
+
+@derive(std.Json)
+pub struct VerifyManifestResponse {
+    pub ok: bool
+    pub algo: str
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub error: str
+    pub entries: Vec<ManifestEntryResult>
+}
+
+priv fn expected_digest_len(algo: str) -> u64 {
+    if algo == "sha384" {
+        96u64
+    } else if algo == "sha256" {
+        64u64
+    } else {
+        0u64
+    }
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn to_lower_ascii_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 70u8 { b + 32u8 } else { b }
+}
+
+priv fn normalize_hex_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let rv = raw.view_of()
+    let n = rv.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        out.push_byte(to_lower_ascii_byte(rv[i]))
+        continue(i + 1u64)
+    }
+    out.to_str() ?? ""
+}
+
+/// Validate that `hex` has the exact required length for `algo` (96 for sha384, 64 for sha256)
+/// and contains only ASCII hex digits `[0-9a-fA-F]`.
+pub fn is_valid_hex_digest(hex: str, algo: str) -> bool {
+    let want_len = expected_digest_len(algo)
+    if want_len == 0u64 {
+        return false
+    }
+    let raw = std.bytes.of_str(hex)
+    let rv = raw.view_of()
+    if rv.len() != want_len {
+        return false
+    }
+    loop (i: u64 = 0u64) {
+        if i >= want_len {
+            break
+        }
+        if !is_hex_byte(rv[i]) {
+            return false
+        }
+        continue(i + 1u64)
+    }
+    true
+}
+
+priv fn compute_digest(data: [u8], algo: str) -> str {
+    if algo == "sha384" {
+        sha384_bytes(data)
+    } else if algo == "sha256" {
+        sha256_bytes(data)
+    } else {
+        ""
+    }
+}
+
+priv fn is_safe_relative_path(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    let raw = std.bytes.of_str(path)
+    let rv = raw.view_of()
+    let first = rv[0]
+    if first == 47u8 || first == 92u8 {
+        return false
+    }
+    // Check for Windows drive prefix like "C:"
+    if rv.len() >= 2u64 && rv[1] == 58u8 {
+        return false
+    }
+    // Split on '/' and '\\' and reject any ".." segment
+    let n = rv.len()
+    let start: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i > n {
+            break
+        }
+        let at_sep = if i == n {
+            true
+        } else {
+            let b = rv[i]
+            b == 47u8 || b == 92u8
+        }
+        if at_sep {
+            let seg_len = i - start
+            if seg_len == 2u64 && rv[start] == 46u8 && rv[start + 1u64] == 46u8 {
+                return false
+            }
+            start = i + 1u64
+        }
+        continue(i + 1u64)
+    }
+    true
+}
+
+priv fn join_path(base_dir: str, rel_path: str) -> str {
+    if base_dir.is_empty() {
+        return rel_path.clone()
+    }
+    let raw = std.bytes.of_str(base_dir)
+    let rv = raw.view_of()
+    let last = rv[rv.len() - 1u64]
+    if last == 47u8 || last == 92u8 {
+        "$base_dir$rel_path"
+    } else {
+        "$base_dir/$rel_path"
+    }
+}
+
+priv fn trim_trailing_cr(line: str) -> str {
+    let raw = std.bytes.of_str(line)
+    let rv = raw.view_of()
+    let n = rv.len()
+    if n > 0u64 && rv[n - 1u64] == 13u8 {
+        let out = std.bytes.Bytes.with_capacity(n - 1u64)
+        out.push_bytes(rv[0u64..(n - 1u64)])
+        out.to_str() ?? ""
+    } else {
+        line
+    }
+}
+
+priv fn is_blank_line(line: str) -> bool {
+    let raw = std.bytes.of_str(line)
+    let rv = raw.view_of()
+    let n = rv.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = rv[i]
+        if b != 32u8 && b != 9u8 && b != 13u8 {
+            return false
+        }
+        continue(i + 1u64)
+    }
+    true
+}
+
+priv fn parse_manifest_line(line: str, algo: str) -> Option<(str, str)> {
+    let raw = std.bytes.of_str(line)
+    let rv = raw.view_of()
+    let n = rv.len()
+    let want_len = expected_digest_len(algo)
+    if want_len == 0u64 || n <= want_len {
+        return .None
+    }
+    // Find first space after digest
+    let space_idx: u64 = want_len
+    if rv[space_idx] != 32u8 {
+        return .None
+    }
+    let hex_buf = std.bytes.Bytes.with_capacity(want_len)
+    hex_buf.push_bytes(rv[0u64..want_len])
+    let hex_str = hex_buf.to_str() ?? ""
+    if !is_valid_hex_digest(hex_str, algo) {
+        return .None
+    }
+
+    // Advance past separator: "  ", " *", or " "
+    let path_start: u64 = space_idx + 1u64
+    if path_start < n && (rv[path_start] == 32u8 || rv[path_start] == 42u8) {
+        path_start = path_start + 1u64
+    }
+    if path_start >= n {
+        return .None
+    }
+
+    let path_buf = std.bytes.Bytes.with_capacity(n - path_start)
+    path_buf.push_bytes(rv[path_start..n])
+    let path_str = path_buf.to_str() ?? ""
+    if path_str.is_empty() {
+        return .None
+    }
+    .Some((normalize_hex_lower(hex_str), path_str))
+}
+
+/// Verify manifest text (SHA384SUMS.txt or SHA256SUMS.txt format) against files under `base_dir`.
+pub fn verify_manifest_text(manifest_text: str, base_dir: str, algo: str) -> VerifyManifestResponse needs { std.sys.Fs } {
+    let entries: Vec<ManifestEntryResult> = []
+    if expected_digest_len(algo) == 0u64 {
+        return VerifyManifestResponse {
+            ok: false,
+            algo: algo.clone(),
+            total: 0u64,
+            passed: 0u64,
+            failed: 0u64,
+            error: "unknown_algo",
+            entries: entries,
+        }
+    }
+
+    let raw = std.bytes.of_str(manifest_text)
+    let rv = raw.view_of()
+    let n = rv.len()
+    let total: u64 = 0u64
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let line_start: u64 = 0u64
+
+    loop (i: u64 = 0u64) {
+        if i > n {
+            break
+        }
+        let at_eol = if i == n { true } else { rv[i] == 10u8 }
+        if at_eol {
+            let line_buf = std.bytes.Bytes.with_capacity(i - line_start)
+            if i > line_start {
+                line_buf.push_bytes(rv[line_start..i])
+            }
+            let line = trim_trailing_cr(line_buf.to_str() ?? "")
+            line_start = i + 1u64
+
+            if !is_blank_line(line) {
+                total = total + 1u64
+                match parse_manifest_line(line, algo) {
+                    .Some((expected_hex, rel_path)) => {
+                        if !is_safe_relative_path(rel_path) {
+                            failed = failed + 1u64
+                            entries.push(ManifestEntryResult {
+                                path: rel_path,
+                                expected_hex: expected_hex,
+                                actual_hex: "",
+                                ok: false,
+                                error: "path_traversal_rejected",
+                            })
+                        } else {
+                            let full_path = join_path(base_dir, rel_path)
+                            let read_res: Option<Vec<u8>> = try {
+                                let data = std.sys.Fs.read(full_path)?
+                                .Some(data)
+                            } catch {
+                                std.sys.IoError { .. } => .None
+                            }
+                            match read_res {
+                                .Some(file_bytes) => {
+                                    let actual_hex = compute_digest(file_bytes.view_of(), algo)
+                                    if actual_hex == expected_hex {
+                                        passed = passed + 1u64
+                                        entries.push(ManifestEntryResult {
+                                            path: rel_path,
+                                            expected_hex: expected_hex,
+                                            actual_hex: actual_hex,
+                                            ok: true,
+                                            error: "",
+                                        })
+                                    } else {
+                                        failed = failed + 1u64
+                                        entries.push(ManifestEntryResult {
+                                            path: rel_path,
+                                            expected_hex: expected_hex,
+                                            actual_hex: actual_hex,
+                                            ok: false,
+                                            error: "digest_mismatch",
+                                        })
+                                    }
+                                },
+                                .None => {
+                                    failed = failed + 1u64
+                                    entries.push(ManifestEntryResult {
+                                        path: rel_path,
+                                        expected_hex: expected_hex,
+                                        actual_hex: "",
+                                        ok: false,
+                                        error: "missing_file",
+                                    })
+                                },
+                            }
+                        }
+                    },
+                    .None => {
+                        failed = failed + 1u64
+                        entries.push(ManifestEntryResult {
+                            path: line,
+                            expected_hex: "",
+                            actual_hex: "",
+                            ok: false,
+                            error: "malformed_line",
+                        })
+                    },
+                }
+            }
+        }
+        continue(i + 1u64)
+    }
+
+    if total == 0u64 {
+        return VerifyManifestResponse {
+            ok: false,
+            algo: algo.clone(),
+            total: 0u64,
+            passed: 0u64,
+            failed: 0u64,
+            error: "empty_manifest",
+            entries: entries,
+        }
+    }
+
+    let ok = failed == 0u64 && passed == total
+    VerifyManifestResponse {
+        ok: ok,
+        algo: algo.clone(),
+        total: total,
+        passed: passed,
+        failed: failed,
+        error: if ok { "" } else { "verification_failed" },
+        entries: entries,
+    }
+}
+
+/// Read `manifest_path` and verify all entries against files under `base_dir`.
+pub fn verify_manifest_file(manifest_path: str, base_dir: str, algo: str) -> VerifyManifestResponse needs { std.sys.Fs } {
+    if expected_digest_len(algo) == 0u64 {
+        let empty: Vec<ManifestEntryResult> = []
+        return VerifyManifestResponse {
+            ok: false,
+            algo: algo.clone(),
+            total: 0u64,
+            passed: 0u64,
+            failed: 0u64,
+            error: "unknown_algo",
+            entries: empty,
+        }
+    }
+    let read_res: Option<Vec<u8>> = try {
+        let data = std.sys.Fs.read(manifest_path)?
+        .Some(data)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match read_res {
+        .Some(raw) => {
+            let text = raw.to_str() catch {
+                std.Malformed { .. } => {
+                    let empty: Vec<ManifestEntryResult> = []
+                    return VerifyManifestResponse {
+                        ok: false,
+                        algo: algo.clone(),
+                        total: 0u64,
+                        passed: 0u64,
+                        failed: 0u64,
+                        error: "invalid_manifest_utf8",
+                        entries: empty,
+                    }
+                }
+            }
+            verify_manifest_text(text, base_dir, algo)
+        },
+        .None => {
+            let empty: Vec<ManifestEntryResult> = []
+            VerifyManifestResponse {
+                ok: false,
+                algo: algo.clone(),
+                total: 0u64,
+                passed: 0u64,
+                failed: 0u64,
+                error: "manifest_read_error",
+                entries: empty,
+            }
+        },
+    }
+}
+
+/// Decode a JSON `VerifyManifestRequest`, verify the manifest, and return a JSON `VerifyManifestResponse`.
+pub fn verify_manifest_json(raw_json: str) -> str needs { std.sys.Fs } {
+    let req_opt: Option<VerifyManifestRequest> = try {
+        let r = std.json.decode<VerifyManifestRequest>(raw_json)?
+        .Some(r)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    match req_opt {
+        .Some(req) => {
+            let resp = verify_manifest_file(req.manifest_path, req.base_dir, req.algo)
+            std.json.encode(resp)
+        },
+        .None => {
+            let empty: Vec<ManifestEntryResult> = []
+            std.json.encode(VerifyManifestResponse {
+                ok: false,
+                algo: "",
+                total: 0u64,
+                passed: 0u64,
+                failed: 0u64,
+                error: "invalid_request_json",
+                entries: empty,
+            })
+        },
+    }
+}

@@ -120,6 +120,7 @@ priv fn canonical_crates() -> Vec<str> needs {} {
         "world_delta_index_s0",
         "census_scanner_s0",
         "ledger_indexer_s0",
+        "pqc_sha384_s0",
         "sys_ffi",
         "cli",
         "sniper_scope_s0",

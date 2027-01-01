@@ -1,0 +1,237 @@
+namespace pqc_sha384_s0
+
+// Pure-Blood FIPS 180-4 SHA-256 implementation (legacy compatibility, no std.crypto).
+
+priv fn sha256_k(i: u64) -> u32 {
+    match i {
+        0 => 0x428a2f98u32,
+        1 => 0x71374491u32,
+        2 => 0xb5c0fbcfu32,
+        3 => 0xe9b5dba5u32,
+        4 => 0x3956c25bu32,
+        5 => 0x59f111f1u32,
+        6 => 0x923f82a4u32,
+        7 => 0xab1c5ed5u32,
+        8 => 0xd807aa98u32,
+        9 => 0x12835b01u32,
+        10 => 0x243185beu32,
+        11 => 0x550c7dc3u32,
+        12 => 0x72be5d74u32,
+        13 => 0x80deb1feu32,
+        14 => 0x9bdc06a7u32,
+        15 => 0xc19bf174u32,
+        16 => 0xe49b69c1u32,
+        17 => 0xefbe4786u32,
+        18 => 0x0fc19dc6u32,
+        19 => 0x240ca1ccu32,
+        20 => 0x2de92c6fu32,
+        21 => 0x4a7484aau32,
+        22 => 0x5cb0a9dcu32,
+        23 => 0x76f988dau32,
+        24 => 0x983e5152u32,
+        25 => 0xa831c66du32,
+        26 => 0xb00327c8u32,
+        27 => 0xbf597fc7u32,
+        28 => 0xc6e00bf3u32,
+        29 => 0xd5a79147u32,
+        30 => 0x06ca6351u32,
+        31 => 0x14292967u32,
+        32 => 0x27b70a85u32,
+        33 => 0x2e1b2138u32,
+        34 => 0x4d2c6dfcu32,
+        35 => 0x53380d13u32,
+        36 => 0x650a7354u32,
+        37 => 0x766a0abbu32,
+        38 => 0x81c2c92eu32,
+        39 => 0x92722c85u32,
+        40 => 0xa2bfe8a1u32,
+        41 => 0xa81a664bu32,
+        42 => 0xc24b8b70u32,
+        43 => 0xc76c51a3u32,
+        44 => 0xd192e819u32,
+        45 => 0xd6990624u32,
+        46 => 0xf40e3585u32,
+        47 => 0x106aa070u32,
+        48 => 0x19a4c116u32,
+        49 => 0x1e376c08u32,
+        50 => 0x2748774cu32,
+        51 => 0x34b0bcb5u32,
+        52 => 0x391c0cb3u32,
+        53 => 0x4ed8aa4au32,
+        54 => 0x5b9cca4fu32,
+        55 => 0x682e6ff3u32,
+        56 => 0x748f82eeu32,
+        57 => 0x78a5636fu32,
+        58 => 0x84c87814u32,
+        59 => 0x8cc70208u32,
+        60 => 0x90befffau32,
+        61 => 0xa4506cebu32,
+        62 => 0xbef9a3f7u32,
+        _ => 0xc67178f2u32,
+    }
+}
+
+@overflow(wrap)
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+priv fn sha256_big_s0(x: u32) -> u32 {
+    rotr32(x, 2u32) ^ rotr32(x, 13u32) ^ rotr32(x, 22u32)
+}
+
+priv fn sha256_big_s1(x: u32) -> u32 {
+    rotr32(x, 6u32) ^ rotr32(x, 11u32) ^ rotr32(x, 25u32)
+}
+
+@overflow(wrap)
+priv fn sha256_small_s0(x: u32) -> u32 {
+    rotr32(x, 7u32) ^ rotr32(x, 18u32) ^ (x >> 3u32)
+}
+
+@overflow(wrap)
+priv fn sha256_small_s1(x: u32) -> u32 {
+    rotr32(x, 17u32) ^ rotr32(x, 19u32) ^ (x >> 10u32)
+}
+
+@overflow(wrap)
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1u64].to_u32()
+    let b2 = data[off + 2u64].to_u32()
+    let b3 = data[off + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+@overflow(wrap)
+priv fn sha256_compress_block(block: [u8], off: u64, mut h: Vec<u32>) {
+    let w: Vec<u32> = Vec.filled<u32>(64u64, 0u32)
+    loop (i: u64 = 0u64) {
+        if i >= 16u64 {
+            break
+        }
+        w[i] = read_u32_be(block, off + i * 4u64)
+        continue(i + 1u64)
+    }
+    loop (i: u64 = 16u64) {
+        if i >= 64u64 {
+            break
+        }
+        let s0 = sha256_small_s0(w[i - 15u64])
+        let s1 = sha256_small_s1(w[i - 2u64])
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+        continue(i + 1u64)
+    }
+
+    let a: u32 = h[0]
+    let b: u32 = h[1]
+    let c: u32 = h[2]
+    let d: u32 = h[3]
+    let e: u32 = h[4]
+    let f: u32 = h[5]
+    let g: u32 = h[6]
+    let hh: u32 = h[7]
+
+    loop (i: u64 = 0u64) {
+        if i >= 64u64 {
+            break
+        }
+        let s1 = sha256_big_s1(e)
+        let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g)
+        let temp1 = hh + s1 + ch + sha256_k(i) + w[i]
+        let s0 = sha256_big_s0(a)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = s0 + maj
+
+        hh = g
+        g = f
+        f = e
+        e = d + temp1
+        d = c
+        c = b
+        b = a
+        a = temp1 + temp2
+        continue(i + 1u64)
+    }
+
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+    h[5] = h[5] + f
+    h[6] = h[6] + g
+    h[7] = h[7] + hh
+}
+
+priv fn hex_nibble_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn hex_encode_lower(data: [u8]) -> str {
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n * 2u64)
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = data[i]
+        out.push_byte(hex_nibble_lower((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_nibble_lower(b & 0x0fu8))
+        continue(i + 1u64)
+    }
+    out.to_str() ?? ""
+}
+
+/// Compute the 64-character lowercase hexadecimal FIPS 180-4 SHA-256 digest of `data`.
+pub fn sha256_bytes(data: [u8]) -> str {
+    let h: Vec<u32> = [
+        0x6a09e667u32,
+        0xbb67ae85u32,
+        0x3c6ef372u32,
+        0xa54ff53au32,
+        0x510e527fu32,
+        0x9b05688cu32,
+        0x1f83d9abu32,
+        0x5be0cd19u32,
+    ]
+    let msg_len = data.len()
+    let bit_len = msg_len * 8u64
+
+    let padded = std.bytes.Bytes.with_capacity(msg_len + 72u64)
+    padded.push_bytes(data)
+    padded.push_byte(0x80u8)
+    loop () {
+        if (padded.len() % 64u64) == 56u64 {
+            break
+        }
+        padded.push_byte(0u8)
+    }
+    padded.push_u64_be(bit_len)
+
+    let pv = padded.view_of()
+    let total = pv.len()
+    loop (off: u64 = 0u64) {
+        if off >= total {
+            break
+        }
+        sha256_compress_block(pv, off, mut h)
+        continue(off + 64u64)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    loop (i: u64 = 0u64) {
+        if i >= 8u64 {
+            break
+        }
+        out.push_u32_be(h[i])
+        continue(i + 1u64)
+    }
+    hex_encode_lower(out.view_of())
+}
+
+/// Compute the 64-character lowercase hexadecimal FIPS 180-4 SHA-256 digest of UTF-8 string `s`.
+pub fn sha256_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    sha256_bytes(raw.view_of())
+}

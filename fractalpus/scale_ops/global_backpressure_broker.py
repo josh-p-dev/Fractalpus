@@ -18,7 +18,7 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -31,6 +31,14 @@ from fractalpus.scale_ops.adaptive_concurrency_governor import (
 )
 from fractalpus.scale_ops.adaptive_concurrency_governor import (
     recommended_parallelism as governor_recommended_parallelism,
+)
+from fractalpus.scale_ops.github_quota_allocator import (
+    GitHubQuotaSnapshot,
+    QuotaAllocationDecision,
+    QuotaLane,
+)
+from fractalpus.scale_ops.github_quota_allocator import (
+    allocate_github_quota as _allocate_github_quota,
 )
 
 DEFAULT_STATE_FILENAME = "global_backpressure_state.json"
@@ -461,6 +469,32 @@ class GlobalBackpressureBroker:
             telemetry=telemetry,
             active_429_cooldown_s=delay_s,
             retry_after_s=retry_after_s,
+        )
+
+    def allocate_github_quota(
+        self,
+        snapshot_or_snapshots: (
+            GitHubQuotaSnapshot
+            | Sequence[GitHubQuotaSnapshot]
+            | Mapping[str, GitHubQuotaSnapshot]
+        ),
+        lanes: Sequence[QuotaLane | Mapping[str, Any]],
+        *,
+        provider: str = "github",
+        now_epoch: float | None = None,
+    ) -> list[QuotaAllocationDecision]:
+        """Allocate live GitHub REST/GraphQL quota using broker cooldown telemetry."""
+        delay_s = self.recommended_delay_seconds(provider)
+        state = self.get_state(provider)
+        retry_after_s = max(delay_s, state.retry_after_s if delay_s > 0.0 else 0.0)
+        secondary_throttled = retry_after_s > 0.0 and state.consecutive_429s > 0
+        now = self._wall_clock() if now_epoch is None else float(now_epoch)
+        return _allocate_github_quota(
+            snapshot_or_snapshots,
+            lanes,
+            now_epoch=now,
+            retry_after_override_seconds=retry_after_s,
+            secondary_throttled=secondary_throttled,
         )
 
 

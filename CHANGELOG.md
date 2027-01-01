@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.51] - 2027-01-01
+
+Mega-Release (**10/10 consecutive micro-releases**) shipping **7 merged commits** since `v5.21.50`, completing **P0 Epic `BC #8134` (3/3)**, **Epic `BA #8119` (3/3)**, **Epic `BB #8123` (3/3)**, and **`AY-3 #8103`** Rust `ghost-hands-cli`.
+
+### Fixed — Zero `.lock.lock`, Multi-Location Native Sync & Ghost Hands Live Probe (`BC #8134`)
+- **`BC-1` Pure-Blood Zero `.lock.lock` Cure (`#8135`, `#8148`):** Eliminated final 3 `.lock.lock` calls in Blood and hardened `try_inbox_lock`.
+- **`BC-2` Live Status CLI Probe & Capture (`#8136`, `#8146`):** Added live status CLI probe and compatible capture invocation in Ghost Hands.
+- **`BC-3` Multi-Location Native Binary Sync (`#8137`, `#8150`):** Added multi-location native binary sync and short-podcast grounding calibration.
+
+### Added — Rust `ghost-hands-cli`, Shared Gate CLI & Pre-Redacted Studio Receipts (`AY-3`, `BA`, `BB-3`)
+- **`AY-3` Rust `ghost-hands-cli` (`#8103`, `#8139`):** Added subcommand `--help`, `--action text`, and RAII `--modifiers`.
+- **`BA-1` & `BA-3` Incremental CI & Shared Gate CLI (`#8120` `#8147`, `#8122` `#8149`):** Added shared `_gate_cli` argparse helper wired into `anti_theater_guard`, enabled `--include-tests` on changed tests in `ci.yml`, and optimized `blood-fastpath.yml` shallow fetch.
+- **`BB-3` Pre-Redacted Studio Summary & Doc-Parity Verifier (`#8126`, `#8151`):** Added pre-redacted studio summary receipt and SmartScript doc-parity verifier.
+
 ## [5.21.50] - 2027-01-01
 
 Landmark **v5.21.50** micro-release shipping **13 merged commits** since `v5.21.49`, completing **Epic `AZ #8094` (3/3 — Discussion `#8078`)**, **Epic `AX #8089` (3/3)**, **Epic `AW` (3/3)**, **Epic `AV #8083` (`AV-2 #8113`)**, **`BA-2 #8142`**, **`#8131`**, and **`#8132`**.

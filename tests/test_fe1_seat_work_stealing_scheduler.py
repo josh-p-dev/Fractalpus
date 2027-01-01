@@ -61,8 +61,8 @@ def test_twenty_tasks_on_seat_a_auto_steal_across_b_c_d() -> None:
     assert max(depths) - min(depths) <= 1
 
     queued_ids = _all_queued_ids(scheduler, seats)
-    assert len(queued_ids) == 20
-    assert len(set(queued_ids)) == 20
+    assert len(queued_ids) == len(expected_ids)
+    assert len(set(queued_ids)) == len(expected_ids)
     assert set(queued_ids) == set(expected_ids)
 
     history = scheduler.steal_history
@@ -387,8 +387,8 @@ def test_scaling_sixteen_seats_across_os_families_no_cap() -> None:
     assert max(depths) - min(depths) <= 1
 
     queued_ids = _all_queued_ids(scheduler, seat_ids)
-    assert len(queued_ids) == 64
-    assert len(set(queued_ids)) == 64
+    assert len(queued_ids) == len(expected_ids)
+    assert len(set(queued_ids)) == len(expected_ids)
     assert set(queued_ids) == set(expected_ids)
 
 

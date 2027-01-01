@@ -172,6 +172,7 @@ def prepare_launch_one_context(
         )
         handoff_synthesis_summary = {
             "ok": bool(syn.get("ok")),
+            "degraded": bool(syn.get("degraded")),
             "source": str(syn.get("source") or ""),
             "handoff_md_path": str(syn.get("handoff_md_path") or ""),
             "handoff_json_path": str(syn.get("handoff_json_path") or ""),

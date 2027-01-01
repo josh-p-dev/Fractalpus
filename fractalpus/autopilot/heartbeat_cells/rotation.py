@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -173,8 +174,6 @@ def _read_transcript_tail_summary(tr_path: Path | None, *, max_items: int = 8, m
         text = " ".join(str(content).split()).strip()
         if not text:
             continue
-        if len(text) > 220:
-            text = text[:217] + "..."
         label = f"{src}:{rtype}" if rtype else (src or "EVENT")
         entries.append(f"- [{label}] {text}")
     if not entries:
@@ -647,8 +646,7 @@ class _RotationMixin:
         current_md_path = ops_dir / "CURRENT.md"
         if current_md_path.is_file():
             try:
-                raw_cur = current_md_path.read_text(encoding="utf-8", errors="replace").strip()
-                current_md_excerpt = raw_cur[:2400]
+                current_md_excerpt = current_md_path.read_text(encoding="utf-8", errors="replace").strip()
             except OSError:
                 pass
 
@@ -667,7 +665,7 @@ class _RotationMixin:
                 or mission_data.get("title")
                 or ""
             ).strip()
-        goal_directive = " ".join(goal_directive.split())[:220] or (
+        goal_directive = " ".join(goal_directive.split()) or (
             "Continue active Fractalpus mission seamlessly from autonomic RED pre-compaction shift handoff."
         )
 
@@ -711,9 +709,41 @@ class _RotationMixin:
                         "subsystems": ap_raw.get("subsystems", {}),
                     }
 
+        # Route through full_session_handoff_organ first (via importlib so monkeypatches work).
+        organ_md = ""
+        organ_payload: dict[str, Any] = {}
+        organ_used = False
+        organ_degraded = False
+        try:
+            _organ = importlib.import_module("fractalpus.consolidation.full_session_handoff_organ")
+            _fn = _organ.synthesize_lossless_shift_handoff
+            _res = _fn(outgoing_cid=cid, output_dir=handoff_dir, repo_root=self.repo_root)
+            if isinstance(_res, dict):
+                organ_md = str(
+                    _res.get("handoff_markdown")
+                    or _res.get("markdown")
+                    or _res.get("handoff_md")
+                    or _res.get("SHIFT_HANDOFF_MD")
+                    or ""
+                )
+                raw_p = _res.get("handoff_payload") or _res.get("handoff_json") or _res.get("capsule")
+                if isinstance(raw_p, dict):
+                    organ_payload = dict(raw_p)
+                organ_degraded = bool(_res.get("degraded", False))
+                if organ_md:
+                    organ_used = True
+            elif isinstance(_res, str) and _res.strip():
+                organ_md = _res
+                organ_used = True
+        except Exception:
+            organ_used = False
+            organ_degraded = True
+
         handoff_payload: dict[str, Any] = {
+            **organ_payload,
             "schema_version": "1.0",
-            "source": "autonomic_heartbeat_rotation",
+            "source": "full_session_handoff_organ" if organ_used else "autonomic_heartbeat_rotation",
+            "degraded": organ_degraded if organ_used else True,
             "from_cid": cid,
             "level": lvl,
             "role": role,
@@ -792,6 +822,8 @@ class _RotationMixin:
             md_lines.append(
                 f"4. Send `[HANDOFF_ACK]` to parent `{parent_cid}` once orientation is complete."
             )
+        if organ_used and organ_md:
+            md_lines.extend(["", "## Lossless Shift Handoff Capsule", organ_md.strip()])
         if transcript_tail:
             md_lines.extend(["", "## Recent Transcript Tail", transcript_tail])
         if current_md_excerpt:

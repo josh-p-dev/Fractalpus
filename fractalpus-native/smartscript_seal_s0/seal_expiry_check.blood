@@ -1,0 +1,241 @@
+namespace smartscript_seal_s0
+
+// ============================================================================
+// 1. Seal Expiry Check Request / Response Contracts
+// ============================================================================
+
+@derive(std.Json)
+pub struct SealExpiryRequest {
+    pub schema_version: str
+    pub pack_id: str
+    pub canonical_payload: str
+    pub expected_sha256: str
+    pub issued_at_epoch: u64
+    pub expires_at_epoch: u64
+    pub now_epoch: u64
+    pub max_skew_secs: u64
+    pub max_ttl_secs: u64
+}
+
+@derive(std.Json)
+pub struct SealExpiryResponse {
+    pub schema_version: str
+    pub ok: bool
+    pub backend: str
+    pub action: str
+    pub pack_id: str
+    pub sha256: str
+    pub valid: bool
+    pub expired: bool
+    pub tampered: bool
+    pub remaining_secs: u64
+    pub reason_code: str
+    pub error: str
+}
+
+priv fn default_expiry_schema(v: str) -> str {
+    if v.is_empty() {
+        "smartscript.seal.expiry.v1"
+    } else {
+        v.clone()
+    }
+}
+
+pub fn make_expiry_error_response(
+    pack_id: str,
+    action: str,
+    reason_code: str,
+    error: str
+) -> SealExpiryResponse {
+    SealExpiryResponse {
+        schema_version: "smartscript.seal.expiry.v1"
+        ok: false
+        backend: "blood_native"
+        action: action.clone()
+        pack_id: pack_id.clone()
+        sha256: ""
+        valid: false
+        expired: false
+        tampered: false
+        remaining_secs: 0u64
+        reason_code: reason_code.clone()
+        error: error.clone()
+    }
+}
+
+// ============================================================================
+// 2. Deterministic Fail-Closed Expiry Verification
+// ============================================================================
+
+pub fn check_seal_expiry(req: SealExpiryRequest) -> SealExpiryResponse {
+    let schema = default_expiry_schema(req.schema_version)
+
+    if req.canonical_payload.is_empty() {
+        return SealExpiryResponse {
+            schema_version: schema
+            ok: false
+            backend: "blood_native"
+            action: "check-expiry"
+            pack_id: req.pack_id.clone()
+            sha256: ""
+            valid: false
+            expired: false
+            tampered: false
+            remaining_secs: 0u64
+            reason_code: "EMPTY_PAYLOAD"
+            error: "canonical_payload must not be empty"
+        }
+    }
+
+    if req.expected_sha256.is_empty() {
+        return SealExpiryResponse {
+            schema_version: schema
+            ok: false
+            backend: "blood_native"
+            action: "check-expiry"
+            pack_id: req.pack_id.clone()
+            sha256: ""
+            valid: false
+            expired: false
+            tampered: true
+            remaining_secs: 0u64
+            reason_code: "MISSING_DIGEST"
+            error: "expected_sha256 is required"
+        }
+    }
+
+    if !is_valid_sha256_hex(req.expected_sha256) {
+        return SealExpiryResponse {
+            schema_version: schema
+            ok: false
+            backend: "blood_native"
+            action: "check-expiry"
+            pack_id: req.pack_id.clone()
+            sha256: ""
+            valid: false
+            expired: false
+            tampered: true
+            remaining_secs: 0u64
+            reason_code: "MALFORMED_DIGEST"
+            error: "expected_sha256 must be 64 lowercase hex characters"
+        }
+    }
+
+    let actual = sha256_hex(req.canonical_payload)
+    if !digests_equal(actual, req.expected_sha256) {
+        return SealExpiryResponse {
+            schema_version: schema
+            ok: false
+            backend: "blood_native"
+            action: "check-expiry"
+            pack_id: req.pack_id.clone()
+            sha256: actual
+            valid: false
+            expired: false
+            tampered: true
+            remaining_secs: 0u64
+            reason_code: "DIGEST_MISMATCH"
+            error: "computed sha256 does not match expected_sha256"
+        }
+    }
+
+    if req.expires_at_epoch == 0u64 || req.issued_at_epoch == 0u64 {
+        return SealExpiryResponse {
+            schema_version: schema
+            ok: false
+            backend: "blood_native"
+            action: "check-expiry"
+            pack_id: req.pack_id.clone()
+            sha256: actual
+            valid: false
+            expired: false
+            tampered: false
+            remaining_secs: 0u64
+            reason_code: "MISSING_TIMESTAMP"
+            error: "issued_at_epoch and expires_at_epoch must be non-zero"
+        }
+    }
+
+    if req.expires_at_epoch <= req.issued_at_epoch {
+        return SealExpiryResponse {
+            schema_version: schema
+            ok: false
+            backend: "blood_native"
+            action: "check-expiry"
+            pack_id: req.pack_id.clone()
+            sha256: actual
+            valid: false
+            expired: false
+            tampered: false
+            remaining_secs: 0u64
+            reason_code: "INVALID_WINDOW"
+            error: "expires_at_epoch must be greater than issued_at_epoch"
+        }
+    }
+
+    if req.max_ttl_secs > 0u64 && (req.expires_at_epoch - req.issued_at_epoch) > req.max_ttl_secs {
+        return SealExpiryResponse {
+            schema_version: schema
+            ok: false
+            backend: "blood_native"
+            action: "check-expiry"
+            pack_id: req.pack_id.clone()
+            sha256: actual
+            valid: false
+            expired: false
+            tampered: false
+            remaining_secs: 0u64
+            reason_code: "TTL_EXCEEDED"
+            error: "seal validity window exceeds max_ttl_secs"
+        }
+    }
+
+    if req.issued_at_epoch > req.now_epoch && (req.issued_at_epoch - req.now_epoch) > req.max_skew_secs {
+        return SealExpiryResponse {
+            schema_version: schema
+            ok: false
+            backend: "blood_native"
+            action: "check-expiry"
+            pack_id: req.pack_id.clone()
+            sha256: actual
+            valid: false
+            expired: false
+            tampered: false
+            remaining_secs: 0u64
+            reason_code: "NOT_YET_VALID"
+            error: "seal is not yet valid within max_skew_secs"
+        }
+    }
+
+    if req.now_epoch >= req.expires_at_epoch {
+        return SealExpiryResponse {
+            schema_version: schema
+            ok: false
+            backend: "blood_native"
+            action: "check-expiry"
+            pack_id: req.pack_id.clone()
+            sha256: actual
+            valid: false
+            expired: true
+            tampered: false
+            remaining_secs: 0u64
+            reason_code: "SEAL_EXPIRED"
+            error: "seal has expired"
+        }
+    }
+
+    SealExpiryResponse {
+        schema_version: schema
+        ok: true
+        backend: "blood_native"
+        action: "check-expiry"
+        pack_id: req.pack_id.clone()
+        sha256: actual
+        valid: true
+        expired: false
+        tampered: false
+        remaining_secs: req.expires_at_epoch - req.now_epoch
+        reason_code: "SEAL_VALID"
+        error: ""
+    }
+}

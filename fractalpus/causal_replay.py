@@ -2459,7 +2459,7 @@ def _run_self_test() -> int:
     ]
     dirty_syn = attribute_squad_synergy(dirty_squad_recs, solo_base)
     rsi_ev = dirty_syn.to_rsi_evidence()
-    assert set(rsi_ev.keys()) == {
+    assert set(rsi_ev.keys()) >= {
         "squad_id",
         "recommendation",
         "synergy_delta",

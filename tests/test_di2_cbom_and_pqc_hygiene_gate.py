@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from fractalpus.commands import cbom_cmd, get_command_spec
 from fractalpus.security.cbom_scanner import (
     SCHEMA_VERSION,
     STATUS_CNSA2_APPROVED,
@@ -412,3 +414,61 @@ def test_changed_files_scoping_and_invalid_repo_root(tmp_path: Path) -> None:
     missing_root = tmp_path / "does_not_exist"
     proc_missing = _run_gate("--repo-root", str(missing_root))
     assert proc_missing.returncode == 2
+
+
+def test_cbom_cmd_live_entrypoint(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = tmp_path / "repo"
+    _write_fixture(repo, "clean.py", 'ALGO = "ML-KEM-1024"\n')
+    _write_fixture(repo, "bad.py", 'ALGO = "MD5"\n')
+
+    spec = get_command_spec("cbom")
+    assert spec is not None
+    assert spec.name == "cbom"
+    assert spec.group == "security"
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    cbom_cmd.register_parser(subparsers)
+
+    out_cbom = tmp_path / "out" / "CBOM.json"
+    args_clean = parser.parse_args(
+        [
+            "cbom",
+            "scan",
+            "--repo-root",
+            str(repo),
+            "--changed-files",
+            "clean.py",
+            "--emit-cbom",
+            str(out_cbom),
+            "--json",
+        ]
+    )
+    assert cbom_cmd.cmd_cbom(args_clean) == 0
+    clean_out = capsys.readouterr().out
+    clean_report = json.loads(clean_out)
+    _assert_report_schema(clean_report)
+    assert clean_report["summary"]["files_scanned"] == 1
+    assert clean_report["summary"]["deprecated_blocked"] == 0
+    assert out_cbom.exists()
+    assert json.loads(out_cbom.read_text(encoding="utf-8")) == clean_report
+
+    args_bad = parser.parse_args(["cbom", "scan", "--repo-root", str(repo)])
+    assert cbom_cmd.cmd_cbom(args_bad) == 1
+    bad_out = capsys.readouterr().out
+    assert "bad.py:1" in bad_out
+    assert "PQC crypto hygiene FAILED" in bad_out
+
+    args_missing = parser.parse_args(
+        ["cbom", "scan", "--repo-root", str(tmp_path / "missing")]
+    )
+    assert cbom_cmd.cmd_cbom(args_missing) == 2
+    assert "does not exist" in capsys.readouterr().err
+
+    args_usage = parser.parse_args(["cbom"])
+    assert cbom_cmd.cmd_cbom(args_usage) == 2
+    assert "usage: fractalpus cbom scan" in capsys.readouterr().err
+

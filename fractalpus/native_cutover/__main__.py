@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
 import json
 import os
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -160,6 +160,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rollback.add_argument("--reason", default="manual_rollback", help="Rollback reason")
     p_rollback.add_argument("--mode", default="python_fallback", help="Rollback target mode")
 
+    p_heal = sub.add_parser(
+        "heal-drift",
+        parents=[common],
+        help="Detect or non-destructively heal 5-harness Fractalpus config drift",
+    )
+    p_heal.add_argument("--check", action="store_true", help="Detect drift without modifying files")
+    p_heal.add_argument("--targets", nargs="*", default=None, help="Subset of harnesses to inspect/heal")
+    p_heal.add_argument("--mcp-server-name", default="fractalpus", help="Managed MCP server key")
+    p_heal.add_argument("--no-create-missing", action="store_true", help="Do not create missing config files")
+
     return parser
 
 
@@ -245,6 +255,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             _emit(res, as_json=args.json)
             exit_code = 0 if res.get("ok") else 1
+
+        elif args.command == "heal-drift":
+            from fractalpus.native_cutover.harness_drift_healer import (
+                detect_harness_drift,
+                heal_harness_drift,
+            )
+
+            if args.check:
+                report = detect_harness_drift(
+                    args.repo_root,
+                    targets=args.targets,
+                    mcp_server_name=args.mcp_server_name,
+                )
+            else:
+                report = heal_harness_drift(
+                    args.repo_root,
+                    targets=args.targets,
+                    mcp_server_name=args.mcp_server_name,
+                    create_missing=not args.no_create_missing,
+                )
+            _emit(report.to_dict(), as_json=args.json)
+            exit_code = report.exit_code
 
         else:
             raise ValueError(f"Unsupported command: {args.command!r}")

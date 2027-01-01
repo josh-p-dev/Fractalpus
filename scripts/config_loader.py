@@ -3012,5 +3012,25 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def migrate_repo_config_safe(
+    config_path: Path,
+    *,
+    steps: Any,
+    validator: Any = None,
+    version_key: str = "schema_version",
+    snapshot_path: Path | None = None,
+) -> Any:
+    """Safely migrate `.ops/fractalpus.json` with atomic write and SHA-384 rollback guard."""
+    from fractalpus.security.config_migration_guard import migrate_config_atomic
+
+    return migrate_config_atomic(
+        config_path,
+        steps=steps,
+        validator=validator,
+        version_key=version_key,
+        snapshot_path=snapshot_path,
+    )
+
+
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -11,7 +11,8 @@ import math
 import os
 import subprocess
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -21,13 +22,22 @@ from fractalpus.budget.multi_workspace_cost_rollup import (
     WorkspaceCostRecord,
     rollup_multi_workspace_costs,
 )
+from fractalpus.budget.roi_attribution_verifier import (
+    RoiAttributionResult,
+    RoiAttributionViolation,
+    verify_roi_attribution_ledger,
+)
 
 __all__ = [
     "MultiWorkspaceCostReport",
+    "RoiAttributionResult",
+    "RoiAttributionViolation",
     "WorkspaceCostRecord",
     "aggregate_token_cost_and_burn_rate",
     "rollup_multi_workspace_costs",
     "rollup_workspace_costs",
+    "verify_roi_attribution_ledger",
+    "verify_workspace_roi_attribution",
 ]
 
 
@@ -326,4 +336,18 @@ def rollup_workspace_costs(
         sources,
         fail_closed=fail_closed,
         receipt_path=receipt_path,
+    )
+
+
+def verify_workspace_roi_attribution(
+    rows: Sequence[Any],
+    *,
+    verified_provenance_ids: Collection[str] | None = None,
+    now: datetime | None = None,
+) -> RoiAttributionResult:
+    """Delegate fail-closed ROI attribution ledger verification."""
+    return verify_roi_attribution_ledger(
+        rows,
+        verified_provenance_ids=verified_provenance_ids,
+        now=now,
     )

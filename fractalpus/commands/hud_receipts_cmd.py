@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 
 from fractalpus.commands import CommandSpec
 from fractalpus.vitals.live_hud_receipt_generator import (
     autopilot_tick_refresh_hud,
+    generate_plain_english_hud_snapshot,
     refresh_live_hud_receipts,
+    render_hud_snapshot_markdown,
 )
 
 
@@ -41,11 +44,32 @@ def register_parser(subparsers: argparse._SubParsersAction) -> argparse.Argument
         action="store_true",
         help="Emit machine-readable JSON receipt summary.",
     )
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Emit plain-English, Bucket-A redacted Markdown HUD snapshot.",
+    )
+    parser.add_argument(
+        "--output",
+        default=None,
+        help="Optional output file path to write the rendered JSON or Markdown snapshot.",
+    )
     parser.set_defaults(func=cmd_hud_receipts)
     return parser
 
 
 def cmd_hud_receipts(args: argparse.Namespace) -> int:
+    output_path = getattr(args, "output", None)
+    if getattr(args, "markdown", False):
+        snapshot = generate_plain_english_hud_snapshot(args.repo_root)
+        rendered = render_hud_snapshot_markdown(snapshot)
+        if output_path:
+            target = Path(output_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(rendered, encoding="utf-8", newline="\n")
+        print(rendered, end="")
+        return 0
+
     if getattr(args, "autopilot_tick", False):
         result = autopilot_tick_refresh_hud(
             args.repo_root,
@@ -58,13 +82,23 @@ def cmd_hud_receipts(args: argparse.Namespace) -> int:
         )
 
     if getattr(args, "as_json", False):
-        print(json.dumps(result, indent=2))
+        rendered_json = json.dumps(result, indent=2) + "\n"
+        if output_path:
+            target = Path(output_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(rendered_json, encoding="utf-8", newline="\n")
+        print(rendered_json, end="")
     else:
         status = "OK" if result["ok"] else "DEGRADED"
-        print(
+        line = (
             f"HUD receipts refreshed [{status}] | unavailable_cells={result['unavailable_count']} "
             f"| snapshot={result['receipt_paths']['live_hud_snapshot']}"
         )
+        if output_path:
+            target = Path(output_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(line + "\n", encoding="utf-8", newline="\n")
+        print(line)
     return 0 if result["ok"] else 1
 
 

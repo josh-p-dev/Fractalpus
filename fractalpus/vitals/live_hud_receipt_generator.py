@@ -796,3 +796,265 @@ def autopilot_tick_refresh_hud(
         ensure_ledgers=True,
         now_utc=now_utc,
     )
+
+
+FRAME_LATENCY_BUDGET_MS = 50.0
+_WIN_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"'`<>|]+")
+_UNIX_HOME_RE = re.compile(r"/(?:Users|home)/[^\s\"'`<>|]+")
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_SECRET_RE = re.compile(
+    r"(?i)\b(?:bearer\s+[A-Za-z0-9._\-]+|sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{12,}|"
+    r"(?:api[_-]?key|token|secret)\s*[:=]\s*[^\s,;]+)"
+)
+
+
+def redact_plain_english(text: str) -> str:
+    """Apply strict Bucket-A redaction (no host paths, UUIDs/CIDs, or secrets)."""
+    cleaned = _SECRET_RE.sub("<redacted>", text)
+    cleaned = _WIN_PATH_RE.sub("<path>", cleaned)
+    cleaned = _UNIX_HOME_RE.sub("<path>", cleaned)
+    cleaned = _UUID_RE.sub("<id>", cleaned)
+    return cleaned
+
+
+def _percentile(sorted_values: list[float], pct: float) -> float:
+    if not sorted_values:
+        return 0.0
+    if len(sorted_values) == 1:
+        return round(sorted_values[0], 3)
+    rank = (pct / 100.0) * (len(sorted_values) - 1)
+    low = int(rank)
+    high = min(low + 1, len(sorted_values) - 1)
+    weight = rank - low
+    return round(sorted_values[low] + (sorted_values[high] - sorted_values[low]) * weight, 3)
+
+
+def _load_frame_latency_samples(ops_dir: Path) -> list[float]:
+    samples: list[float] = []
+    jsonl_path = ops_dir / "control_room_frame_latency.jsonl"
+    if jsonl_path.is_file():
+        try:
+            for raw_line in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(row, Mapping):
+                    val = row.get("frame_ms")
+                    if val is None:
+                        val = row.get("latency_ms")
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                        samples.append(float(val))
+        except OSError:
+            pass
+    json_path = ops_dir / "frame_latency_samples.json"
+    if not samples and json_path.is_file():
+        try:
+            raw = json.loads(json_path.read_text(encoding="utf-8", errors="replace"))
+            items = raw.get("samples_ms") if isinstance(raw, Mapping) else raw
+            if isinstance(items, list):
+                for val in items:
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                        samples.append(float(val))
+        except (OSError, json.JSONDecodeError):
+            pass
+    return samples
+
+
+def generate_frame_latency_receipt(
+    repo_root: Path | str,
+    *,
+    samples_ms: list[float] | None = None,
+    budget_ms: float = FRAME_LATENCY_BUDGET_MS,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate a live ``<50ms`` control-room frame latency receipt with ``p95``."""
+    root = Path(repo_root).resolve()
+    now = _utc_now(now_utc)
+    if samples_ms is None:
+        raw_samples = _load_frame_latency_samples(root / ".ops")
+    else:
+        raw_samples = [
+            float(v) for v in samples_ms if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+        ]
+    sorted_samples = sorted(raw_samples)
+    if not sorted_samples:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "generated_utc": now.isoformat(),
+            "status": "UNMEASURED",
+            "sample_count": 0,
+            "budget_ms": float(budget_ms),
+            "p50_ms": None,
+            "p95_ms": None,
+            "max_ms": None,
+            "within_budget": None,
+        }
+    p50 = _percentile(sorted_samples, 50.0)
+    p95 = _percentile(sorted_samples, 95.0)
+    max_ms = round(sorted_samples[-1], 3)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_utc": now.isoformat(),
+        "status": "MEASURED",
+        "sample_count": len(sorted_samples),
+        "budget_ms": float(budget_ms),
+        "p50_ms": p50,
+        "p95_ms": p95,
+        "max_ms": max_ms,
+        "within_budget": p95 < float(budget_ms),
+    }
+
+
+def _load_tentacles(ops_dir: Path) -> list[Mapping[str, Any]] | None:
+    for filename in ("sidebar_tentacles.json", "tentacle_visibility.json"):
+        candidate = ops_dir / filename
+        if candidate.is_file():
+            try:
+                raw = json.loads(candidate.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw, Mapping) and isinstance(raw.get("tentacles"), list):
+                    return [t for t in raw["tentacles"] if isinstance(t, Mapping)]
+                if isinstance(raw, list):
+                    return [t for t in raw if isinstance(t, Mapping)]
+            except (OSError, json.JSONDecodeError):
+                return None
+    return None
+
+
+def generate_tentacle_visibility_receipt(
+    repo_root: Path | str,
+    *,
+    tentacles: list[Mapping[str, Any]] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate a Bucket-A redacted sidebar tentacle visibility summary receipt."""
+    root = Path(repo_root).resolve()
+    now = _utc_now(now_utc)
+    rows = tentacles if tentacles is not None else _load_tentacles(root / ".ops")
+    if rows is None:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "generated_utc": now.isoformat(),
+            "status": "UNMEASURED",
+            "visible_count": 0,
+            "hidden_count": 0,
+            "total_count": 0,
+            "tentacles": [],
+        }
+
+    sanitized: list[dict[str, Any]] = []
+    visible_count = 0
+    for idx, entry in enumerate(rows):
+        is_visible = bool(entry.get("visible", True))
+        if is_visible:
+            visible_count += 1
+        label = redact_plain_english(str(entry.get("label") or entry.get("name") or f"tentacle-{idx + 1}"))
+        status = redact_plain_english(str(entry.get("status") or ("visible" if is_visible else "hidden")))
+        sanitized.append({"label": label, "visible": is_visible, "status": status})
+
+    total_count = len(sanitized)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_utc": now.isoformat(),
+        "status": "MEASURED",
+        "visible_count": visible_count,
+        "hidden_count": total_count - visible_count,
+        "total_count": total_count,
+        "tentacles": sanitized,
+    }
+
+
+def generate_plain_english_hud_snapshot(
+    repo_root: Path | str,
+    *,
+    samples_ms: list[float] | None = None,
+    tentacles: list[Mapping[str, Any]] | None = None,
+    budget_ms: float = FRAME_LATENCY_BUDGET_MS,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Build a Bucket-A redacted Honesty Ladder JSON HUD snapshot."""
+    root = Path(repo_root).resolve()
+    now = _utc_now(now_utc)
+    latency = generate_frame_latency_receipt(
+        root, samples_ms=samples_ms, budget_ms=budget_ms, now_utc=now
+    )
+    visibility = generate_tentacle_visibility_receipt(
+        root, tentacles=tentacles, now_utc=now
+    )
+
+    if latency["status"] == "MEASURED":
+        budget_note = "within budget" if latency["within_budget"] else "over budget"
+        latency_phrase = f"frame p95 {latency['p95_ms']}ms ({budget_note}, <{latency['budget_ms']}ms target)"
+    else:
+        latency_phrase = "frame latency unmeasured"
+
+    if visibility["status"] == "MEASURED":
+        vis_phrase = f"{visibility['visible_count']}/{visibility['total_count']} tentacles visible"
+    else:
+        vis_phrase = "tentacle visibility unmeasured"
+
+    summary = redact_plain_english(f"Control room: {latency_phrase}; {vis_phrase}.")
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_utc": now.isoformat(),
+        "bucket_a_redacted": True,
+        "honesty_ladder": {
+            "frame_latency": "live_measured" if latency["status"] == "MEASURED" else "unmeasured",
+            "tentacle_visibility": "live_measured" if visibility["status"] == "MEASURED" else "unmeasured",
+        },
+        "frame_latency": latency,
+        "tentacle_visibility": visibility,
+        "summary": summary,
+    }
+
+
+def render_hud_snapshot_markdown(snapshot: Mapping[str, Any]) -> str:
+    """Render a plain-English, Bucket-A redacted Markdown HUD receipt snapshot."""
+    generated = redact_plain_english(str(snapshot.get("generated_utc") or "n/a"))
+    summary = redact_plain_english(str(snapshot.get("summary") or ""))
+    latency = snapshot.get("frame_latency") or {}
+    visibility = snapshot.get("tentacle_visibility") or {}
+    ladder = snapshot.get("honesty_ladder") or {}
+
+    lines = [
+        "# Organism HUD Receipt Snapshot",
+        "",
+        f"- **Generated (UTC):** {generated}",
+        f"- **Summary:** {summary}",
+        (
+            f"- **Honesty Ladder:** frame_latency=`{ladder.get('frame_latency', 'unmeasured')}`, "
+            f"tentacle_visibility=`{ladder.get('tentacle_visibility', 'unmeasured')}`"
+        ),
+        "",
+        "## Control-Room Frame Latency",
+    ]
+    if latency.get("status") == "MEASURED":
+        status_label = "PASS" if latency.get("within_budget") else "OVER BUDGET"
+        lines.extend(
+            [
+                f"- **Status:** {status_label} (budget `<{latency.get('budget_ms')}ms`)",
+                f"- **p95:** {latency.get('p95_ms')}ms | **p50:** {latency.get('p50_ms')}ms | **max:** {latency.get('max_ms')}ms",
+                f"- **Samples:** {latency.get('sample_count')}",
+            ]
+        )
+    else:
+        lines.append("- **Status:** Unmeasured (no frame latency samples recorded)")
+
+    lines.extend(["", "## Sidebar Tentacle Visibility"])
+    if visibility.get("status") == "MEASURED":
+        lines.append(
+            f"- **Visible:** {visibility.get('visible_count')} / {visibility.get('total_count')} "
+            f"(hidden: {visibility.get('hidden_count')})"
+        )
+        for item in visibility.get("tentacles") or []:
+            mark = "visible" if item.get("visible") else "hidden"
+            lines.append(f"  - {item.get('label')}: {mark} ({item.get('status')})")
+    else:
+        lines.append("- **Status:** Unmeasured (no sidebar tentacle state recorded)")
+
+    return redact_plain_english("\n".join(lines) + "\n")

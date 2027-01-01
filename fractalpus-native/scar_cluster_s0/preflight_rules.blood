@@ -49,11 +49,11 @@ pub fn match_rule_pattern(rule: PreflightRule, command: str) -> bool {
 
 pub fn evaluate_command(table: PreflightRuleTable, command: str, now_utc: str) -> PreflightEvalResult {
     for rule in table.rules {
-        if (is_rule_active(rule.clone(), now_utc.clone()) && match_rule_pattern(rule.clone(), command.clone())) {
+        if (is_rule_active(rule, now_utc) && match_rule_pattern(rule, command)) {
             return PreflightEvalResult {
                 blocked: true
-                matched_rule_id: rule.rule_id.clone()
-                reason: rule.reason.clone()
+                matched_rule_id: rule.rule_id
+                reason: rule.reason
             }
         }
     }

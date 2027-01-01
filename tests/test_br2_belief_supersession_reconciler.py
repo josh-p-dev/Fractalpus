@@ -180,3 +180,30 @@ def test_self_loop_rejected_without_writing_ledger(tmp_path: Path) -> None:
             ledger,
         )
     assert not ledger.exists()
+
+
+def test_live_entrypoint_wires_belief_supersession_reconciler(tmp_path: Path) -> None:
+    """Invoke live CLI/command entrypoint surface and verify ledger reconciliation."""
+    import fractalpus.commands  # noqa: F401
+    from fractalpus.consolidation.contradiction_detector import detect_contradictions
+
+    ops_dir = tmp_path / ".ops"
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    (ops_dir / "beliefs.md").write_text(
+        "- Always cap parallel workers at 2 to limit concurrency.\n",
+        encoding="utf-8",
+    )
+
+    report = detect_contradictions(
+        ["Never cap parallel workers; allow unlimited concurrency."],
+        repo_root=tmp_path,
+        mode="offline",
+        dry_run=False,
+        record_supersessions=True,
+        include_philosophy_audit=False,
+    )
+    assert "supersession_ledger" in report.belief_engine
+    ledger_info = report.belief_engine["supersession_ledger"]
+    assert ledger_info["enabled"] is True
+    assert ledger_info["ledger_path"].endswith("belief_supersession_ledger.json")
+

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from pathlib import Path
 
@@ -170,7 +171,7 @@ def test_concurrent_rebind_and_fencing_chaos_receipt(tmp_path: Path) -> None:
     assert result.inbox_delivered == 12
     assert result.inbox_dropped == 0
     assert result.inbox_clobbers_rejected == 1
-    assert len(result.digest_sha384) == 96
+    assert len(result.digest_sha384) == hashlib.sha384().digest_size * 2
 
     # Verify concurrent rebind attempts yield exactly 1 winner per rotation_seq
     ledger = FencedBusLedger(tmp_path / "race.sqlite")
@@ -229,4 +230,4 @@ def test_org_bus_and_bus_cells_live_entrypoint_dispatch(tmp_path: Path) -> None:
     assert result.inbox_expected == 4
     assert result.inbox_delivered == 4
     assert result.inbox_dropped == 0
-    assert len(result.digest_sha384) == 96
+    assert len(result.digest_sha384) == hashlib.sha384().digest_size * 2

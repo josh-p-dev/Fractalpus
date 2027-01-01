@@ -14,6 +14,10 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
+from fractalpus.world_fabric.frame_delta_telemetry import (
+    FrameDeltaTelemetryCollector,
+    FrameDeltaTelemetrySummary,
+)
 from fractalpus.world_fabric.native_dirty_hash_bridge import compute_dirty_hash_delta
 from fractalpus.world_fabric.native_hwnd_bounds_bridge import canonicalize_hwnd_bounds
 from fractalpus.world_fabric.native_tile_cohere_bridge import check_tile_coherence
@@ -281,8 +285,20 @@ def _write_tile_bytes(
 class DirtyTileIndex:
     """Thread-safe spatial tile inverted index for grounding box caching."""
 
-    def __init__(self, tile_size: int = 64) -> None:
+    def __init__(
+        self,
+        tile_size: int = 64,
+        *,
+        telemetry: FrameDeltaTelemetryCollector | None = None,
+        seat_id: str = "default",
+        stream_id: str = "default",
+    ) -> None:
         self._tile_size = _validate_positive_int("tile_size", tile_size)
+        self._telemetry = (
+            telemetry if telemetry is not None else FrameDeltaTelemetryCollector()
+        )
+        self._seat_id = seat_id
+        self._stream_id = stream_id
         self._lock = threading.RLock()
 
         self._tile_to_boxes: dict[tuple[int, int], set[str]] = {}
@@ -311,6 +327,28 @@ class DirtyTileIndex:
         """Return the current monotonic frame version under lock."""
         with self._lock:
             return self._frame_version
+
+    @property
+    def telemetry_collector(self) -> FrameDeltaTelemetryCollector:
+        """Return the attached ``FrameDeltaTelemetryCollector`` instance."""
+        return self._telemetry
+
+    def telemetry_summary(self) -> FrameDeltaTelemetrySummary:
+        """Return the current telemetry summary for this index's ``(seat_id, stream_id)``."""
+        return self._telemetry.summary(seat_id=self._seat_id, stream_id=self._stream_id)
+
+    def telemetry_receipt(self) -> dict[str, Any]:
+        """Return a JSON-serializable telemetry receipt including summary and bursts."""
+        summary = self.telemetry_summary()
+        bursts = self._telemetry.burst_receipts(
+            seat_id=self._seat_id, stream_id=self._stream_id
+        )
+        return {
+            "seat_id": self._seat_id,
+            "stream_id": self._stream_id,
+            "summary": summary.to_dict(),
+            "burst_receipts": [receipt.to_dict() for receipt in bursts],
+        }
 
     def _remove_box_locked(self, box_id: str) -> None:
         self._boxes.pop(box_id, None)
@@ -360,6 +398,7 @@ class DirtyTileIndex:
         raw = bytes(frame_bytes)
         frame_digest = hashlib.blake2b(raw, digest_size=16).hexdigest()
         new_dims = (width, height, channels)
+        started_at = self._telemetry.clock()
 
         with self._lock:
             if frame_version is not None:
@@ -379,7 +418,8 @@ class DirtyTileIndex:
                 self._duplicate_frames_skipped += 1
                 total_tiles = len(self._tile_digests)
                 self._clean_tiles_preserved += total_tiles
-                return FrameDiffResult(
+                preserved_count = len(self._boxes)
+                result = FrameDiffResult(
                     frame_id=resolved_frame_id,
                     frame_version=version,
                     width=width,
@@ -389,8 +429,22 @@ class DirtyTileIndex:
                     dirty_tiles=(),
                     clean_tiles_count=total_tiles,
                     invalidated_box_ids=(),
-                    preserved_box_count=len(self._boxes),
+                    preserved_box_count=preserved_count,
                 )
+                latency_ms = max(0.0, (self._telemetry.clock() - started_at) * 1000.0)
+                self._telemetry.record_frame_diff(
+                    seat_id=self._seat_id,
+                    stream_id=self._stream_id,
+                    frame_version=version,
+                    raw_frame_bytes=len(raw),
+                    dirty_tiles=0,
+                    total_tiles=total_tiles,
+                    invalidated_box_count=0,
+                    preserved_box_count=preserved_count,
+                    invalidation_latency_ms=latency_ms,
+                    reason="duplicate_frame",
+                )
+                return result
 
             new_digests = _hash_frame_tiles(raw, width, height, channels, self._tile_size)
 
@@ -422,8 +476,9 @@ class DirtyTileIndex:
             self._dirty_tiles_total += dirty_count
             self._clean_tiles_preserved += clean_count
             self._boxes_invalidated += len(invalidated)
+            preserved_count = len(self._boxes)
 
-            return FrameDiffResult(
+            result = FrameDiffResult(
                 frame_id=resolved_frame_id,
                 frame_version=version,
                 width=width,
@@ -433,8 +488,22 @@ class DirtyTileIndex:
                 dirty_tiles=tuple(dirty_list),
                 clean_tiles_count=clean_count,
                 invalidated_box_ids=tuple(sorted(invalidated)),
-                preserved_box_count=len(self._boxes),
+                preserved_box_count=preserved_count,
             )
+            latency_ms = max(0.0, (self._telemetry.clock() - started_at) * 1000.0)
+            self._telemetry.record_frame_diff(
+                seat_id=self._seat_id,
+                stream_id=self._stream_id,
+                frame_version=version,
+                raw_frame_bytes=len(raw),
+                dirty_tiles=dirty_count,
+                total_tiles=total_tiles,
+                invalidated_box_count=len(invalidated),
+                preserved_box_count=preserved_count,
+                invalidation_latency_ms=latency_ms,
+                reason="frame_diff",
+            )
+            return result
 
     def register_box(
         self,
@@ -578,6 +647,7 @@ class DirtyTileIndex:
         """Invalidate only boxes that strictly intersect the given rectangle."""
         region = _validate_bbox((x, y, width, height))
         tiles = _tiles_for_rect(x, y, width, height, self._tile_size)
+        started_at = self._telemetry.clock()
 
         with self._lock:
             candidate_ids: set[str] = set()
@@ -596,13 +666,27 @@ class DirtyTileIndex:
             for cid in invalidated:
                 self._remove_box_locked(cid)
             self._boxes_invalidated += len(invalidated)
+            remaining = len(self._boxes)
+            total_tiles = len(self._tile_digests)
+            latency_ms = max(0.0, (self._telemetry.clock() - started_at) * 1000.0)
+            self._telemetry.record_invalidation(
+                seat_id=self._seat_id,
+                stream_id=self._stream_id,
+                frame_version=self._frame_version,
+                dirty_tiles=len(tiles),
+                total_tiles=total_tiles,
+                invalidated_box_count=len(invalidated),
+                preserved_box_count=remaining,
+                invalidation_latency_ms=latency_ms,
+                reason=reason,
+            )
 
             return InvalidationResult(
                 region=region,
                 reason=reason,
                 touched_tiles=tuple(sorted(tiles)),
                 invalidated_box_ids=tuple(invalidated),
-                remaining_box_count=len(self._boxes),
+                remaining_box_count=remaining,
             )
 
     def export_delta(
@@ -634,6 +718,7 @@ class DirtyTileIndex:
         rows = (height + self._tile_size - 1) // self._tile_size
         total_tiles = cols * rows
         view = memoryview(frame_bytes)
+        started_at = self._telemetry.clock()
 
         with self._lock:
             version = self._frame_version
@@ -665,7 +750,7 @@ class DirtyTileIndex:
                 if self._frame_dims == new_dims and self._last_frame_digest is not None:
                     frame_digest = hashlib.blake2b(view, digest_size=16).hexdigest()
                     if frame_digest == self._last_frame_digest:
-                        return FrameDelta(
+                        delta = FrameDelta(
                             frame_version=self._frame_version,
                             width=width,
                             height=height,
@@ -674,6 +759,22 @@ class DirtyTileIndex:
                             total_tiles=total_tiles,
                             changed_tiles=(),
                         )
+                        latency_ms = max(
+                            0.0, (self._telemetry.clock() - started_at) * 1000.0
+                        )
+                        self._telemetry.record_delta_encode(
+                            seat_id=self._seat_id,
+                            stream_id=self._stream_id,
+                            frame_version=self._frame_version,
+                            raw_frame_bytes=expected_len,
+                            raw_changed_tile_bytes=0,
+                            compressed_delta_bytes=0,
+                            dirty_tiles=0,
+                            total_tiles=total_tiles,
+                            invalidation_latency_ms=latency_ms,
+                            reason="delta_encode_empty",
+                        )
+                        return delta
                 digests = _hash_frame_tiles(
                     bytes(frame_bytes), width, height, channels, self._tile_size
                 )
@@ -701,7 +802,7 @@ class DirtyTileIndex:
                 )
             )
 
-        return FrameDelta(
+        delta = FrameDelta(
             frame_version=version,
             width=width,
             height=height,
@@ -710,6 +811,20 @@ class DirtyTileIndex:
             total_tiles=total_tiles,
             changed_tiles=tuple(payloads),
         )
+        latency_ms = max(0.0, (self._telemetry.clock() - started_at) * 1000.0)
+        self._telemetry.record_delta_encode(
+            seat_id=self._seat_id,
+            stream_id=self._stream_id,
+            frame_version=version,
+            raw_frame_bytes=expected_len,
+            raw_changed_tile_bytes=delta.raw_changed_size,
+            compressed_delta_bytes=delta.compressed_size,
+            dirty_tiles=len(delta.changed_tiles),
+            total_tiles=total_tiles,
+            invalidation_latency_ms=latency_ms,
+            reason="delta_encode",
+        )
+        return delta
 
     compute_delta = export_delta
 

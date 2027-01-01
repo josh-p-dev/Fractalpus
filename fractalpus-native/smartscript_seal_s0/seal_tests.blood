@@ -215,3 +215,249 @@ pub fn test_seal_verify_and_replay_nonce_sensitivity() -> u8 {
     if r1.replay_digest == r2.replay_digest { return 2u8 }
     0u8
 }
+
+pub fn test_seal_expiry_valid_and_default_schema() -> u8 {
+    let valid_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let ok_resp = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-valid"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        issued_at_epoch: 1000u64
+        expires_at_epoch: 2000u64
+        now_epoch: 1250u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if !ok_resp.ok || !ok_resp.valid || ok_resp.expired || ok_resp.tampered { return 1u8 }
+    if ok_resp.backend != "blood_native" || ok_resp.action != "check-expiry" { return 2u8 }
+    if ok_resp.reason_code != "SEAL_VALID" || ok_resp.remaining_secs != 750u64 { return 3u8 }
+    if ok_resp.sha256 != valid_digest || !ok_resp.error.is_empty() { return 4u8 }
+
+    let def_resp = check_seal_expiry(SealExpiryRequest {
+        schema_version: ""
+        pack_id: "pack-default"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        issued_at_epoch: 1000u64
+        expires_at_epoch: 2000u64
+        now_epoch: 1500u64
+        max_skew_secs: 0u64
+        max_ttl_secs: 0u64
+    })
+    if !def_resp.ok || def_resp.schema_version != "smartscript.seal.expiry.v1" { return 5u8 }
+    if def_resp.remaining_secs != 500u64 || def_resp.reason_code != "SEAL_VALID" { return 6u8 }
+    0u8
+}
+
+pub fn test_seal_expiry_expired_and_boundary() -> u8 {
+    let valid_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let boundary = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-boundary"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        issued_at_epoch: 1000u64
+        expires_at_epoch: 2000u64
+        now_epoch: 2000u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if boundary.ok || boundary.valid || !boundary.expired || boundary.tampered { return 1u8 }
+    if boundary.reason_code != "SEAL_EXPIRED" || boundary.remaining_secs != 0u64 { return 2u8 }
+    if boundary.sha256 != valid_digest { return 3u8 }
+
+    let past = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-past"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        issued_at_epoch: 1000u64
+        expires_at_epoch: 2000u64
+        now_epoch: 2001u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if past.ok || past.valid || !past.expired || past.tampered { return 4u8 }
+    if past.reason_code != "SEAL_EXPIRED" || past.remaining_secs != 0u64 { return 5u8 }
+    0u8
+}
+
+pub fn test_seal_expiry_tampered_and_digest_errors() -> u8 {
+    let valid_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let tampered = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-tampered"
+        canonical_payload: "abc"
+        expected_sha256: "ca7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        issued_at_epoch: 1000u64
+        expires_at_epoch: 2000u64
+        now_epoch: 1200u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if tampered.ok || tampered.valid || !tampered.tampered || tampered.expired { return 1u8 }
+    if tampered.reason_code != "DIGEST_MISMATCH" || tampered.sha256 != valid_digest { return 2u8 }
+
+    let missing = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-missing-digest"
+        canonical_payload: "abc"
+        expected_sha256: ""
+        issued_at_epoch: 1000u64
+        expires_at_epoch: 2000u64
+        now_epoch: 1200u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if missing.ok || missing.valid || !missing.tampered || missing.expired { return 3u8 }
+    if missing.reason_code != "MISSING_DIGEST" || !missing.sha256.is_empty() { return 4u8 }
+
+    let malformed = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-malformed-digest"
+        canonical_payload: "abc"
+        expected_sha256: "not-a-valid-digest"
+        issued_at_epoch: 1000u64
+        expires_at_epoch: 2000u64
+        now_epoch: 1200u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if malformed.ok || malformed.valid || !malformed.tampered || malformed.expired { return 5u8 }
+    if malformed.reason_code != "MALFORMED_DIGEST" || !malformed.sha256.is_empty() { return 6u8 }
+
+    let empty = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-empty"
+        canonical_payload: ""
+        expected_sha256: valid_digest.clone()
+        issued_at_epoch: 1000u64
+        expires_at_epoch: 2000u64
+        now_epoch: 1200u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if empty.ok || empty.valid || empty.tampered || empty.expired { return 7u8 }
+    if empty.reason_code != "EMPTY_PAYLOAD" || !empty.sha256.is_empty() { return 8u8 }
+    0u8
+}
+
+pub fn test_seal_expiry_window_ttl_and_skew_bounds() -> u8 {
+    let valid_digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let miss_issued = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-no-issued"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        issued_at_epoch: 0u64
+        expires_at_epoch: 2000u64
+        now_epoch: 1200u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if miss_issued.ok || miss_issued.reason_code != "MISSING_TIMESTAMP" { return 1u8 }
+
+    let miss_expires = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-no-expires"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        issued_at_epoch: 1000u64
+        expires_at_epoch: 0u64
+        now_epoch: 1200u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if miss_expires.ok || miss_expires.reason_code != "MISSING_TIMESTAMP" { return 2u8 }
+
+    let inverted_lt = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-inv-lt"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        issued_at_epoch: 2000u64
+        expires_at_epoch: 1000u64
+        now_epoch: 1500u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if inverted_lt.ok || inverted_lt.reason_code != "INVALID_WINDOW" { return 3u8 }
+
+    let inverted_eq = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-inv-eq"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        issued_at_epoch: 1000u64
+        expires_at_epoch: 1000u64
+        now_epoch: 1000u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if inverted_eq.ok || inverted_eq.reason_code != "INVALID_WINDOW" { return 4u8 }
+
+    let ttl_bad = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-ttl"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        issued_at_epoch: 1000u64
+        expires_at_epoch: 5000u64
+        now_epoch: 1500u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if ttl_bad.ok || ttl_bad.reason_code != "TTL_EXCEEDED" { return 5u8 }
+
+    let too_early = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-early"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        issued_at_epoch: 1100u64
+        expires_at_epoch: 2100u64
+        now_epoch: 1000u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if too_early.ok || too_early.reason_code != "NOT_YET_VALID" { return 6u8 }
+
+    let skew_ok = check_seal_expiry(SealExpiryRequest {
+        schema_version: "smartscript.seal.expiry.v1"
+        pack_id: "pack-skew-ok"
+        canonical_payload: "abc"
+        expected_sha256: valid_digest.clone()
+        issued_at_epoch: 1060u64
+        expires_at_epoch: 2060u64
+        now_epoch: 1000u64
+        max_skew_secs: 60u64
+        max_ttl_secs: 3600u64
+    })
+    if !skew_ok.ok || !skew_ok.valid || skew_ok.reason_code != "SEAL_VALID" { return 7u8 }
+    if skew_ok.remaining_secs != 1060u64 { return 8u8 }
+    0u8
+}
+
+pub fn test_seal_expiry_make_error_response() -> u8 {
+    let err = make_expiry_error_response("pack-err", "check-expiry", "INVALID_JSON", "bad json")
+    if err.ok || err.valid || err.expired || err.tampered { return 1u8 }
+    if err.schema_version != "smartscript.seal.expiry.v1" { return 2u8 }
+    if err.backend != "blood_native" || err.action != "check-expiry" { return 3u8 }
+    if err.pack_id != "pack-err" || !err.sha256.is_empty() { return 4u8 }
+    if err.remaining_secs != 0u64 { return 5u8 }
+    if err.reason_code != "INVALID_JSON" || err.error != "bad json" { return 6u8 }
+    0u8
+}
+
+test "seal_expiry_check covers valid, expired, tampered, and policy bounds" {
+    assert(test_seal_expiry_valid_and_default_schema() == 0u8)
+    assert(test_seal_expiry_expired_and_boundary() == 0u8)
+    assert(test_seal_expiry_tampered_and_digest_errors() == 0u8)
+    assert(test_seal_expiry_window_ttl_and_skew_bounds() == 0u8)
+    assert(test_seal_expiry_make_error_response() == 0u8)
+}

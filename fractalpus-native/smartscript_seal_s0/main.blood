@@ -24,11 +24,53 @@ priv fn write_response(resp: SealResponse) -> u8 needs { std.sys.Stdio } fails {
     if resp.ok { 0u8 } else { 1u8 }
 }
 
+priv fn write_expiry_response(resp: SealExpiryResponse) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.json.encode(resp)
+    std.sys.Stdio.write_out(out)?
+    std.sys.Stdio.write_out("\n")?
+    if resp.ok { 0u8 } else { 1u8 }
+}
+
 priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let cmd = if args.len() > 0u64 { args[0u64].clone() } else { "--version" }
     if cmd == "--version" || cmd == "-V" || cmd == "version" {
         std.sys.Stdio.write_out("smartscript_seal_s0 0.1.0\n")?
         return 0u8
+    }
+
+    if cmd == "check-expiry" || cmd == "expiry-check" {
+        let input_path = ""
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--input" && i + 1u64 < args.len() {
+                input_path = args[i + 1u64].clone()
+                i += 1u64
+            }
+            i += 1u64
+        }
+
+        let raw_opt = read_input_json(input_path)?
+        if raw_opt is .Some(raw_json) {
+            let req = std.json.decode<SealExpiryRequest>(raw_json) catch {
+                std.json.Bad { .. } => {
+                    return write_expiry_response(make_expiry_error_response(
+                        "",
+                        cmd,
+                        "INVALID_JSON",
+                        "failed to decode SealExpiryRequest JSON"
+                    ))?
+                }
+            }
+            return write_expiry_response(check_seal_expiry(req))?
+        } else {
+            return write_expiry_response(make_expiry_error_response(
+                "",
+                cmd,
+                "IO_ERROR",
+                "failed to read input"
+            ))?
+        }
     }
 
     if cmd != "seal" && cmd != "verify" && cmd != "replay" {

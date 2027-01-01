@@ -117,3 +117,41 @@ def test_cli_execution_emits_receipts(tmp_path: Path) -> None:
     receipt_data = json.loads((out_dir / "holdout_receipt.json").read_text(encoding="utf-8"))
     assert receipt_data["verdict"] == "CONFIRMED"
     assert verify_receipt_sha256(receipt_data) is True
+
+
+def test_command_cell_bench_holdout_24_invokes_runner(tmp_path: Path) -> None:
+    import argparse
+
+    from fractalpus.commands.bench_holdout_24_cmd import COMMAND_SPEC
+
+    input_path = tmp_path / "clusters_cmd.json"
+    out_dir = tmp_path / "out_cmd"
+    payload = [
+        {"cluster_id": f"cmd-{i:02d}", "baseline_score": 0.2, "treatment_score": 0.8}
+        for i in range(REQUIRED_CLUSTERS)
+    ]
+    input_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    COMMAND_SPEC.register_parser(subparsers)
+    args = parser.parse_args(
+        [
+            "bench-holdout-24",
+            "--input",
+            str(input_path),
+            "--output-dir",
+            str(out_dir),
+            "--seed",
+            "42",
+            "--commit-sha",
+            "fedcba9876543210",
+        ]
+    )
+    assert args.func is COMMAND_SPEC.handler
+    exit_code = args.func(args)
+    assert exit_code == 0
+    receipt_data = json.loads((out_dir / "holdout_receipt.json").read_text(encoding="utf-8"))
+    assert receipt_data["verdict"] == "CONFIRMED"
+    assert receipt_data["commit_sha"] == "fedcba9876543210"
+    assert verify_receipt_sha256(receipt_data) is True

@@ -1059,6 +1059,15 @@ def probe_interpreter(
     )
 
 
+def probe_gpu_cycles_readiness(**kwargs: Any) -> Any:
+    """Delegate lazily to ``gpu_cycles_readiness_probe.probe_gpu_cycles_readiness``."""
+    from fractalpus.hardware.gpu_cycles_readiness_probe import (
+        probe_gpu_cycles_readiness as _probe,
+    )
+
+    return _probe(**kwargs)
+
+
 __all__ = [
     "ERROR_SCHEMA_VERSION",
     "GPU_BACKENDS",
@@ -1080,6 +1089,7 @@ __all__ = [
     "probe_apple_silicon",
     "probe_cpu_info",
     "probe_cuda_driver",
+    "probe_gpu_cycles_readiness",
     "probe_interpreter",
     "probe_rocm_driver",
 ]

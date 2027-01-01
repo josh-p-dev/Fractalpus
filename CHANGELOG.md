@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.73] - 2027-01-01
+
+**30/30 Milestone Release! Pure-Blood `budget_rollup_s0` (`GC #9081`), PQC Dual-Envelope & Split-Brain Fencing (`GN #9168`), Anchor/Tombstone/Wiring Gates (`GP #9158`), Multi-Seat Canon Law 1 & Strangler (`GQ #9159`) & Zero-Drift AST Import-Cycle Gate (`GT-3`)** (**30/30 consecutive published green micro-releases!**) shipping **13 merged commits** since `v5.21.72`, completing **4 full Epics**: **`GC #9081` (3/3)**, **`GN #9168` (3/3)**, **`GP #9158` (3/3)**, **`GQ #9159` (3/3)**, plus **`GT-3 #9209`**!
+
+### Added — Pure-Blood `budget_rollup_s0`, Scale Crucibles (`GC #9081` 3/3) & Security/Bus/Canary (`GN #9168` 3/3)
+- **`GC-1` Pure-Blood `budget_rollup_s0` (`#9082`, `#9181`):** Native Blood S0 `budget_rollup_s0` verifier crate wired into `fractalpus-native`.
+- **`GC-2` Multi-Provider Backpressure Crucible (`#9083`, `#9166`):** Multi-provider `429`/`Retry-After` & OS-headroom backpressure crucible.
+- **`GC-3` 100K-Tenant Scale Benchmark Crucible (`#9085`, `#9167`):** 100K-tenant SHA-384 scale benchmark crucible.
+- **`GN-1` CNSA 2.0 Dual-Envelope Chain Attestation (`#9169`, `#9180`):** PQC dual-envelope chain attestation verifier.
+- **`GN-2` Split-Brain & Stale-Lease Fencing Chaos Verifier (`#9170`, `#9178`):** Bus split-brain and stale-lease fencing chaos verifier.
+- **`GN-3` Multi-Ring Canary Rollback & Monotonic Epoch Verifier (`#9171`, `#9179`):** Canary ring rollback and monotonic epoch verifier.
+
+### Added & Refactored — Memory/Wiring Honesty (`GP #9158` 3/3), Multi-Seat Canon Law 1 (`GQ #9159` 3/3) & Import-Cycle Gate (`GT-3`)
+- **`GP-1`, `GP-2` & `GP-3` (`#9160` `#9185`, `#9162` `#9186`, `#9164` `#9184`):** Cross-shift anchor-priority fidelity verifier, tombstone GC & active-graph integrity verifier, and call-site wiring honesty AST gate (**Epic `GP #9158` 3/3**).
+- **`GQ-1`, `GQ-2` & `GQ-3` (`#9161` `#9183`, `#9163` `#9177`, `#9165` `#9187`):** Multi-seat Canon Law 1 hardware-isolation & collision verifier, live hardware-studio session determinism & zero-hollowing verifier, and `dag_executor` & `live_bus_fault_suite` strangler-fig helpers (**Epic `GQ #9159` 3/3**).
+- **`GT-3` Zero-Drift AST Import-Cycle Regression Gate (`#9201`, `#9209`):** Permanent AST import-cycle regression gate in `fractalpus/vitals`.
+
 ## [5.21.72] - 2027-01-01
 
 **Discussion `#9117` Cure (`GK #9122`), Mid-Upgrade Self-Heal & PQC Agility (`GH #9108`), Pure-Blood `policy_pack_s0` (`FX-1`), `GE`/`GL`/`GM` Completions & P0 Circular-Import Cure (`#9176`)** (**29/29 consecutive published green micro-releases!**) shipping **19 merged commits** since `v5.21.71`, completing **6 full Epics**: **`GK #9122` (3/3)**, **`GH #9108` (3/3)**, **`GA #9066` (3/3)**, **`GE #9084` (3/3)**, **`GL #9137` (3/3)**, **`GM #9135` (3/3)**, plus **`FX-1 #9132`**, **`FX-3 #9097`**, and **P0 fix `#9176`**!

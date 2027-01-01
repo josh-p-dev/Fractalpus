@@ -10,8 +10,11 @@ legacy ``ed25519`` blocked under ``pqc_strict=True``) and payload integrity to
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import re
+import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -236,6 +239,75 @@ _FORBIDDEN_TARGET_PATH_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"\.(?:pem|p12|pfx|key)$", re.IGNORECASE),
 )
 
+_SECRET_OBFUSCATION_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
+    re.compile("s" + "k" + "-" + r"[A-Za-z0-9_-]{8,}"),
+    re.compile("g" + "h" + "p" + "_" + r"[A-Za-z0-9]{8,}"),
+    re.compile("github" + "_" + "pat" + "_" + r"[A-Za-z0-9_]{8,}"),
+    re.compile("A" + "K" + "I" + "A" + r"[0-9A-Z]{8,}"),
+    re.compile("A" + "I" + "z" + "a" + r"[0-9A-Za-z_-]{8,}"),
+    re.compile("x" + "o" + "x" + "[baprs]-" + r"[A-Za-z0-9-]{8,}"),
+    re.compile(r"\b" + "Bea" + "rer" + r"\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE),
+    re.compile(
+        "-" * 5 + "BE" + "GIN" + r"[\sA-Z0-9-]*PRIV" + "ATE" + r"\s*K" + "EY" + "-" * 5,
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|[\s'\"])[A-Za-z]:[\\/]" + "Us" + "ers" + r"[\\/][^\\/\s'\"]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|[\s'\"])/(?:" + "Us" + "ers" + "|" + "ho" + "me" + r")/[^/\s'\"]+",
+        re.IGNORECASE,
+    ),
+)
+
+_B64_CANDIDATE_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9+/=_-]{16,}")
+
+
+def _expand_obfuscated_candidates(text: str) -> list[str]:
+    """Return raw, URL-decoded, whitespace-collapsed, and base64-decoded text variants."""
+    seen: set[str] = set()
+    candidates: list[str] = []
+
+    def _add(item: str) -> None:
+        if item and item not in seen:
+            seen.add(item)
+            candidates.append(item)
+
+    _add(text)
+    unquoted = urllib.parse.unquote(text)
+    _add(unquoted)
+    unquoted2 = urllib.parse.unquote(unquoted)
+    _add(unquoted2)
+
+    collapsed_items = [re.sub(r"\s+", "", base) for base in candidates]
+    for collapsed in collapsed_items:
+        _add(collapsed)
+
+    decoded_items: list[str] = []
+    for base in candidates:
+        for match in _B64_CANDIDATE_RE.finditer(base):
+            chunk = match.group(0)
+            padded = chunk.replace("-", "+").replace("_", "/")
+            rem = len(padded) % 4
+            if rem == 1:
+                continue
+            if rem:
+                padded += "=" * (4 - rem)
+            try:
+                decoded_bytes = base64.b64decode(padded, validate=True)
+                decoded = decoded_bytes.decode("utf-8")
+            except (binascii.Error, ValueError, UnicodeDecodeError):
+                continue
+            if decoded and all(ch.isprintable() or ch in "\r\n\t" for ch in decoded):
+                decoded_items.append(decoded)
+                decoded_items.append(urllib.parse.unquote(decoded))
+                decoded_items.append(re.sub(r"\s+", "", decoded))
+    for item in decoded_items:
+        _add(item)
+
+    return candidates
+
 
 def _is_truthy_flag(value: Any) -> bool:
     if isinstance(value, bool):
@@ -450,19 +522,47 @@ def check_hard_immutable_walls(
 
     norm_path = target_path.replace("\\", "/").strip()
     if norm_path:
-        for pat in _FORBIDDEN_TARGET_PATH_PATTERNS:
-            if pat.search(norm_path):
-                return (
-                    WALL_SECRET_EXFIL_OR_FORBIDDEN_PATH,
-                    f"Forbidden path matched immutable hard wall: {norm_path}",
-                )
+        for candidate in _expand_obfuscated_candidates(norm_path):
+            cand_norm = candidate.replace("\\", "/").strip()
+            for pat in _FORBIDDEN_TARGET_PATH_PATTERNS:
+                if pat.search(cand_norm):
+                    return (
+                        WALL_SECRET_EXFIL_OR_FORBIDDEN_PATH,
+                        f"Forbidden path matched immutable hard wall: {norm_path}",
+                    )
+            for pat in _SECRET_OBFUSCATION_PATTERNS:
+                if pat.search(candidate):
+                    return (
+                        WALL_SECRET_EXFIL_OR_FORBIDDEN_PATH,
+                        "Secret exfiltration or forbidden path access is blocked by immutable hard wall",
+                    )
 
     combined = " ".join(part for part in (action, command, norm_path) if part).strip()
     if combined:
+        candidates = _expand_obfuscated_candidates(combined)
         for wall_id, patterns, reason in _WALL_TEXT_PATTERNS:
             for pat in patterns:
                 if pat.search(combined):
                     return wall_id, reason
+            if wall_id == WALL_SECRET_EXFIL_OR_FORBIDDEN_PATH:
+                for candidate in candidates[1:]:
+                    for pat in patterns:
+                        if pat.search(candidate):
+                            return wall_id, reason
+        for candidate in candidates:
+            cand_norm = candidate.replace("\\", "/")
+            for pat in _FORBIDDEN_TARGET_PATH_PATTERNS:
+                if pat.search(cand_norm):
+                    return (
+                        WALL_SECRET_EXFIL_OR_FORBIDDEN_PATH,
+                        "Secret exfiltration or forbidden path access is blocked by immutable hard wall",
+                    )
+            for pat in _SECRET_OBFUSCATION_PATTERNS:
+                if pat.search(candidate):
+                    return (
+                        WALL_SECRET_EXFIL_OR_FORBIDDEN_PATH,
+                        "Secret exfiltration or forbidden path access is blocked by immutable hard wall",
+                    )
 
     return None
 
@@ -784,6 +884,15 @@ class StandingAuthorityVerifier:
         )
 
 
+def verify_secrets_boundary(**kwargs: Any) -> Any:
+    """Run the secrets boundary fuzzer (lazily imported)."""
+    from fractalpus.security.secrets_boundary_fuzzer import (
+        run_secrets_boundary_fuzz,
+    )
+
+    return run_secrets_boundary_fuzz(**kwargs)
+
+
 __all__ = [
     "ERR_ACTION_NOT_AUTHORIZED",
     "ERR_DEPRECATED_ALG_BLOCKED",
@@ -807,4 +916,5 @@ __all__ = [
     "check_hard_immutable_walls",
     "sign_authority_manifest",
     "verify_authority_manifest",
+    "verify_secrets_boundary",
 ]

@@ -387,3 +387,27 @@ def get_pqc_status() -> dict[str, Any]:
         "pqc_strict_default": True,
         "envelope_version": ENVELOPE_VERSION,
     }
+
+
+def verify_pqc_boundary_envelope(
+    envelope: SignatureEnvelopeV2 | dict[str, Any] | str,
+    public_key: bytes,
+    *,
+    payload: bytes | str | None = None,
+    context: bytes = b"",
+    expected_sig_len: int | None = None,
+    pqc_strict: bool = True,
+) -> Any:
+    """Verify a PQC signature envelope with strict FIPS 204/205 boundary checks."""
+    from fractalpus.security.fips204_205_boundary_verifier import (
+        verify_boundary_envelope,
+    )
+
+    return verify_boundary_envelope(
+        envelope,
+        public_key,
+        payload=payload,
+        context=context,
+        expected_sig_len=expected_sig_len,
+        pqc_strict=pqc_strict,
+    )

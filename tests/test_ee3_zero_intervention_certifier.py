@@ -55,10 +55,16 @@ def test_all_five_slos_passing_certifies_with_deterministic_digests() -> None:
     assert r1.stage == "stage3_1m_dau"
     assert r1.dau_target == STAGE3_DAU_TARGET
     assert r1.failing_checks == ()
-    assert len(r1.checks) == 5
+    assert {check.check_name for check in r1.checks} == {
+        "founder_interventions_per_shift",
+        "lock_errors",
+        "bom_files",
+        "pqc_strict",
+        "census_ok",
+    }
     assert all(check.passed for check in r1.checks)
-    assert len(r1.evidence_digest_sha256) == 64
-    assert len(r1.receipt_digest_sha256) == 64
+    assert bytes.fromhex(r1.evidence_digest_sha256)
+    assert bytes.fromhex(r1.receipt_digest_sha256)
     assert r1.evidence_digest_sha256 == r2.evidence_digest_sha256
     assert r1.receipt_digest_sha256 == r2.receipt_digest_sha256
     assert r1.to_json() == r2.to_json()

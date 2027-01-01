@@ -55,10 +55,10 @@ When the user selects `gearing=swarm` **or** chooses multiple `focus_areas`:
 Generate and save the redacted draft under the gitignored `.ops/feedback/` directory:
 
 ```bash
-fractalpus feedback draft --depth <depth> --gearing <gearing> --focus-areas <comma-separated> --redaction <standard|strict|paranoid> --specs <none|os_only|full_specs> --notes "<optional user notes>" --output .ops/feedback/<timestamp>_feedback.md
+fractalpus feedback draft --depth <depth> --gearing <gearing> --focus <area> --redaction <standard|strict|paranoid> --specs <none|os_only|full_specs> --notes "<optional user notes>" --output .ops/feedback/<timestamp>_feedback.md
 ```
 
-(You may also pass repeatable `--focus <area>` flags in place of `--focus-areas <comma-separated>`.)
+(Pass `--swarm` as shorthand for `--gearing swarm`, and repeatable `--focus <area>` or `--focus-areas <comma-separated>` so user selections are never dropped.)
 
 Display BOTH for the user to inspect:
 1. **Full Redaction Audit Receipt** (categories scrubbed, counts, strictness level, and specs level included).

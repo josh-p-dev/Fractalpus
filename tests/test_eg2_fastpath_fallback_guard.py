@@ -202,24 +202,29 @@ def test_helpers_classify_and_validate_consistently() -> None:
     assert reason is None
 
 
-def test_blood_s0_fastpath_uses_fallback_guard_for_empty_native_output(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_blood_s0_fastpath_uses_fallback_guard_for_empty_native_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: object,
+) -> None:
+    from pathlib import Path
     from types import SimpleNamespace
 
     from fractalpus.native_cutover import __main__ as _native_main  # noqa: F401
     from fractalpus.native_cutover import blood_s0_fastpath
 
+    fake_bin = Path(str(tmp_path)) / "fractalpus-native"
+    fake_bin.write_text("", encoding="utf-8")
+
     blood_s0_fastpath.clear_fastpath_caches()
-    monkeypatch.setattr(
-        blood_s0_fastpath,
-        "_resolve_native_bin",
-        lambda repo_root=None, env=None: blood_s0_fastpath.Path("fake-native"),
-    )
     monkeypatch.setattr(
         blood_s0_fastpath,
         "run_hidden",
         lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="{}"),
     )
-    res = blood_s0_fastpath.scan_diff_batch_fast([{"path": "a.py", "content": "x = 1"}])
+    res = blood_s0_fastpath.scan_diff_batch_fast(
+        [{"path": "a.py", "content": "x = 1"}],
+        env={"FRACTALPUS_NATIVE_BIN": str(fake_bin)},
+    )
     assert res["backend"] == "python"
     assert res["fallback_reason"] == "native_empty_dict"
     assert res["ok"] is True

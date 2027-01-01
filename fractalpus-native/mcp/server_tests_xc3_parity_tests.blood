@@ -1,0 +1,319 @@
+namespace fractalpus.mcp
+
+// XC3 parity & edge-invariant tests for `fractalpus.mcp`:
+// - `strip_spaces` edge cases (empty, whitespace-only, mixed tabs/newlines/CRLF, UTF-8)
+// - malformed/empty JSON-RPC inputs and stdio blank-line handling
+// - zero silent fallbacks on invalid JSON-RPC method names and invalid/empty tool names
+
+priv fn assert_rpc_error_code(resp: str, expected_code: i64, expected_id_present: bool, expected_id: i64) needs { std.sys.Random } {
+    let m = match parse_json_obj_opt(resp) {
+        .Some(obj) => obj,
+        .None => {
+            assert false
+            return
+        },
+    }
+    if expected_id_present {
+        assert secure_get_i64(m, "id", -999999i64) == expected_id
+    } else {
+        match m.get_view_str("id") {
+            .Some(iv) => assert iv.is_null(),
+            .None => assert false,
+        }
+    }
+    match m.get_view_str("result") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    match m.get_view_str("error") {
+        .Some(ev) => assert val_get_i64(ev, "code", 0i64) == expected_code,
+        .None => assert false,
+    }
+}
+
+// =========================================================================
+// XC3-1. strip_spaces edge cases
+// =========================================================================
+
+test "mcp xc3 strip_spaces handles empty, whitespace-only, mixed tabs/newlines/CRLF, and UTF-8" {
+    assert strip_spaces("") == ""
+    assert strip_spaces(" ") == ""
+    assert strip_spaces("\t") == ""
+    assert strip_spaces("\n") == ""
+    assert strip_spaces("\r") == ""
+    assert strip_spaces(" \t\r\n  \n\r\t ") == ""
+
+    let mixed = "\r\n\t {\"jsonrpc\":\t \"2.0\",\r\n \"id\": 1,\n \"msg\": \"a b\tc\r\nd\"}\r\n "
+    assert strip_spaces(mixed) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"msg\":\"abcd\"}"
+
+    let unchanged = "{\"id\":42,\"ok\":true}"
+    assert strip_spaces(unchanged) == unchanged
+
+    // Multi-byte UTF-8 characters must remain intact across ASCII whitespace removal
+    assert strip_spaces("  é\tç \r\n ü  ") == "éçü"
+}
+
+// =========================================================================
+// XC3-2. Malformed and empty JSON-RPC inputs
+// =========================================================================
+
+test "mcp xc3 malformed and empty jsonrpc inputs fail with exact error codes" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-xc3-malformed"
+            seed_mcp_repo(root)?
+
+            // Empty and whitespace-only lines passed directly to handle_jsonrpc_line -> -32700
+            let empty_err = expect_some(handle_jsonrpc_line(root, ""))
+            assert_rpc_error_code(empty_err, JSONRPC_PARSE_ERROR, false, 0i64)
+
+            let ws_err = expect_some(handle_jsonrpc_line(root, "   \t\r\n  "))
+            assert_rpc_error_code(ws_err, JSONRPC_PARSE_ERROR, false, 0i64)
+
+            // Truncated JSON, trailing garbage, and non-object JSON roots -> -32700
+            let trunc_err = expect_some(handle_jsonrpc_line(root, "{\"jsonrpc\":\"2.0\",\"id\":1,"))
+            assert_rpc_error_code(trunc_err, JSONRPC_PARSE_ERROR, false, 0i64)
+
+            let trailing_err = expect_some(handle_jsonrpc_line(root, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"} trailing"))
+            assert_rpc_error_code(trailing_err, JSONRPC_PARSE_ERROR, false, 0i64)
+
+            let arr_err = expect_some(handle_jsonrpc_line(root, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]"))
+            assert_rpc_error_code(arr_err, JSONRPC_PARSE_ERROR, false, 0i64)
+
+            let scalar_err = expect_some(handle_jsonrpc_line(root, "42"))
+            assert_rpc_error_code(scalar_err, JSONRPC_PARSE_ERROR, false, 0i64)
+
+            // Non-string jsonrpc version -> -32600 while preserving id
+            let bad_ver_num = expect_some(handle_jsonrpc_line(root, "{\"jsonrpc\":2.0,\"id\":101,\"method\":\"ping\"}"))
+            assert_rpc_error_code(bad_ver_num, JSONRPC_INVALID_REQUEST, true, 101i64)
+
+            let bad_ver_null = expect_some(handle_jsonrpc_line(root, "{\"jsonrpc\":null,\"id\":102,\"method\":\"ping\"}"))
+            assert_rpc_error_code(bad_ver_null, JSONRPC_INVALID_REQUEST, true, 102i64)
+
+            // Empty, whitespace, or non-string method -> -32600
+            let empty_method = expect_some(handle_jsonrpc_line(root, "{\"jsonrpc\":\"2.0\",\"id\":103,\"method\":\"\"}"))
+            assert_rpc_error_code(empty_method, JSONRPC_INVALID_REQUEST, true, 103i64)
+
+            let num_method = expect_some(handle_jsonrpc_line(root, "{\"jsonrpc\":\"2.0\",\"id\":104,\"method\":123}"))
+            assert_rpc_error_code(num_method, JSONRPC_INVALID_REQUEST, true, 104i64)
+
+            // Missing/empty/non-object params for tools/call, resources/read, prompts/get -> -32602
+            let missing_tc_params = expect_some(handle_jsonrpc_line(root, "{\"jsonrpc\":\"2.0\",\"id\":105,\"method\":\"tools/call\"}"))
+            assert_rpc_error_code(missing_tc_params, JSONRPC_INVALID_PARAMS, true, 105i64)
+
+            let arr_args = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":106,\"method\":\"tools/call\",\"params\":{\"name\":\"fractalpus_status\",\"arguments\":[]}}",
+            ))
+            assert_rpc_error_code(arr_args, JSONRPC_INVALID_PARAMS, true, 106i64)
+
+            let missing_res_uri = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":107,\"method\":\"resources/read\",\"params\":{\"uri\":\"   \"}}",
+            ))
+            assert_rpc_error_code(missing_res_uri, JSONRPC_INVALID_PARAMS, true, 107i64)
+
+            let missing_prompt_name = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":108,\"method\":\"prompts/get\",\"params\":{}}",
+            ))
+            assert_rpc_error_code(missing_prompt_name, JSONRPC_INVALID_PARAMS, true, 108i64)
+
+            // Nothing above should have dispatched a tool or touched the ledger
+            assert ledger_lines_for(root).len() == 0u64
+        }
+    }
+}
+
+// =========================================================================
+// XC3-3. Stdio framing ignores blank/CRLF lines while failing malformed ones
+// =========================================================================
+
+test "mcp xc3 stdio loop skips empty and CRLF blank lines while rejecting malformed lines" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture } {
+            let root = "/mcp-xc3-stdio-empty"
+            seed_mcp_repo(root)?
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let input = "\r\n   \t  \r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\r\n{bad-json\r\n\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+            std.sys.Stdio.Capture.feed_text(input)
+
+            let session = McpSession.new(root)
+            let code = run_stdio_server_session(mut session)
+            assert code == 0u8
+
+            let stdout = std.sys.Stdio.Capture.stdout_text()?
+            let raw_lines = stdout.split("\n")
+            let lines: Vec<str> = Vec.new()
+            for rl in raw_lines {
+                let t = rl.trim()
+                if !t.is_empty() {
+                    lines.push(t)
+                }
+            }
+            assert lines.len() == 3u64
+
+            let r0 = match parse_json_obj_opt(lines[0u64]) { .Some(m) => m, .None => { assert false; return } }
+            assert secure_get_i64(r0, "id", 0i64) == 1i64
+            assert r0.get_view_str("result") is .Some(_)
+
+            assert_rpc_error_code(lines[1u64], JSONRPC_PARSE_ERROR, false, 0i64)
+
+            let r2 = match parse_json_obj_opt(lines[2u64]) { .Some(m) => m, .None => { assert false; return } }
+            assert secure_get_i64(r2, "id", 0i64) == 2i64
+            assert r2.get_view_str("result") is .Some(_)
+        }
+    }
+}
+
+// =========================================================================
+// XC3-4. Zero silent fallbacks on invalid JSON-RPC method names
+// =========================================================================
+
+test "mcp xc3 invalid jsonrpc method names fail with -32601 without silent fallback" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-xc3-bad-methods"
+            seed_mcp_repo(root)?
+
+            let invalid_methods: Vec<str> = [
+                "   ",
+                "PING",
+                "tools/call ",
+                "initialize ",
+                "fractalpus_status",
+                "tools/unknown",
+                "notifications/initialized_extra",
+            ]
+            for i in 0u64..invalid_methods.len() {
+                let mname = invalid_methods[i].clone()
+                let mjson = json_str(mname)
+                let req_id = 200i64 + i.to_i64()
+                let resp = expect_some(handle_jsonrpc_line(
+                    root,
+                    "{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"method\":$mjson}",
+                ))
+                assert_rpc_error_code(resp, JSONRPC_METHOD_NOT_FOUND, true, req_id)
+                assert resp.contains("Method not found:")
+            }
+
+            // Notification without id for an unknown method produces no response (no fallback error/result)
+            expect_none(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/nonexistent\"}",
+            ))
+
+            // Unknown resource URI and prompt name fail with -32602 (never fall back to a default)
+            let bad_res = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":250,\"method\":\"resources/read\",\"params\":{\"uri\":\"fractalpus://ops/nonexistent\"}}",
+            ))
+            assert_rpc_error_code(bad_res, JSONRPC_INVALID_PARAMS, true, 250i64)
+
+            let bad_prompt = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":251,\"method\":\"prompts/get\",\"params\":{\"name\":\"nonexistent-prompt\"}}",
+            ))
+            assert_rpc_error_code(bad_prompt, JSONRPC_INVALID_PARAMS, true, 251i64)
+
+            assert ledger_lines_for(root).len() == 0u64
+        }
+    }
+}
+
+// =========================================================================
+// XC3-5. Zero silent fallbacks on invalid or empty tool names
+// =========================================================================
+
+test "mcp xc3 invalid and empty tool names fail closed with zero silent fallbacks" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "/mcp-xc3-bad-tools"
+            seed_mcp_repo(root)?
+
+            // Empty or whitespace-only tool names are rejected before dispatch with -32602
+            let empty_name_resp = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":300,\"method\":\"tools/call\",\"params\":{\"name\":\"\",\"arguments\":{}}}",
+            ))
+            assert_rpc_error_code(empty_name_resp, JSONRPC_INVALID_PARAMS, true, 300i64)
+
+            let ws_name_resp = expect_some(handle_jsonrpc_line(
+                root,
+                "{\"jsonrpc\":\"2.0\",\"id\":301,\"method\":\"tools/call\",\"params\":{\"name\":\" \\t\\n \",\"arguments\":{}}}",
+            ))
+            assert_rpc_error_code(ws_name_resp, JSONRPC_INVALID_PARAMS, true, 301i64)
+            assert ledger_lines_for(root).len() == 0u64
+
+            // Direct dispatch_tool_call on whitespace tool name fails closed with invalid_params
+            let empty_args = match parse_json_obj_opt("{}") {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let direct_empty = dispatch_tool_call(root, "   ", empty_args)
+            assert !direct_empty.ok
+            assert !direct_empty.effective
+            assert direct_empty.payload_json.contains("\"error\":\"invalid_params\"")
+            assert ledger_lines_for(root).len() == 0u64
+
+            // Unknown, wrong-case, padded, or unprefixed tool names MUST fail with unknown_tool
+            // (never fall back to fractalpus_status or any default tool)
+            let bad_tools: Vec<str> = [
+                "nonexistent_tool",
+                "FRACTALPUS_STATUS",
+                "fractalpus_status ",
+                " fractalpus_status",
+                "status",
+                "../fractalpus_status",
+            ]
+            for i in 0u64..bad_tools.len() {
+                let tname = bad_tools[i].clone()
+                let (is_err, text) = call_tool_json(root, 310i64 + i.to_i64(), tname, "{}")
+                assert is_err
+                let payload = match parse_json_obj_opt(text) {
+                    .Some(m) => m,
+                    .None => {
+                        assert false
+                        return
+                    },
+                }
+                assert !secure_get_bool(payload, "ok", true)
+                assert secure_get_str(payload, "error", "") == "unknown_tool"
+                assert !text.contains("MCP Test Mission")
+            }
+
+            // Every unknown tool attempt is recorded as invoked only, never effective
+            let ledger = ledger_lines_for(root)
+            assert ledger.len() == bad_tools.len()
+            for i in 0u64..ledger.len() {
+                let rec = match parse_json_obj_opt(ledger[i]) {
+                    .Some(m) => m,
+                    .None => {
+                        assert false
+                        return
+                    },
+                }
+                assert secure_get_str(rec, "status", "") == "invoked"
+                assert secure_get_str(rec, "state", "") == "invoked"
+                assert secure_get_str(rec, "event_type", "") == "invoked"
+            }
+
+            // Unknown tool name paired with unsafe repo_root still fails closed (never falls back to server root)
+            let (unsafe_err, unsafe_text) = call_tool_json(root, 350, "nonexistent_tool", "{\"repo_root\":\"../escape\"}")
+            assert unsafe_err
+            let unsafe_obj = match parse_json_obj_opt(unsafe_text) {
+                .Some(m) => m,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            assert secure_get_str(unsafe_obj, "error", "") == "unsafe_path"
+        }
+    }
+}

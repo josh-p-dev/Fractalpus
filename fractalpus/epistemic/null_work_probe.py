@@ -9,20 +9,24 @@ runs must leave the run count at zero.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Sequence
-from datetime import datetime, timedelta, timezone
 import hashlib
 import inspect
 import json
 import math
 import os
-from pathlib import Path
 import sys
 import tempfile
 import time
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.epistemic.arrival_tablets import FalsificationDiff, TabletVerdict
+from fractalpus.epistemic.blind_witness import (
+    BlindWitnessVerdict,
+    evaluate_blind_witness,
+)
 from fractalpus.epistemic.phantom_completion_detector import (
     PhantomCompletionFinding,
     detect_phantom_completions,
@@ -483,6 +487,46 @@ def check_phantom_completions(
 ) -> list[PhantomCompletionFinding]:
     """Audit a completion claim via the BR-1 phantom completion detector."""
     return detect_phantom_completions(done_receipt, diff_stats, test_receipt)
+
+
+def audit_retire_blind_witness(
+    git_diff: str,
+    owned_globs: Sequence[str],
+    raw_receipts: Sequence[Mapping[str, Any]] | Mapping[str, Any],
+    declared_ac_deltas: Mapping[str, Any],
+    *,
+    ops_dir: Path | str | None = None,
+    persist: bool = False,
+) -> BlindWitnessVerdict:
+    """Audit a retirement claim with the DC-3 independent blind witness evaluator."""
+    verdict = evaluate_blind_witness(
+        git_diff,
+        owned_globs,
+        raw_receipts,
+        declared_ac_deltas,
+        ops_dir=ops_dir,
+        persist=persist,
+    )
+    _emit_epistemic_decision_effect(
+        organ_id=_ORGAN_ID,
+        action="audit_retire_blind_witness",
+        consumer_id="retire_blind_witness_gate",
+        activation_mechanism="direct_call",
+        effective=(verdict.status == "verified"),
+        before="unverified_retire_claim",
+        after=f"{verdict.status}:discrepancies={len(verdict.discrepancies)}",
+        receipt_id=verdict.witness_id,
+        ops_dir=ops_dir,
+        detail={
+            "status": verdict.status,
+            "discrepancies": len(verdict.discrepancies),
+            "out_of_scope_files": len(verdict.out_of_scope_files),
+            "missing_receipts": len(verdict.missing_receipts),
+            "stripped_keys": len(verdict.stripped_keys),
+            "schema_version": verdict.schema_version,
+        },
+    )
+    return verdict
 
 
 def run_null_work_probe(work_dir: Path | str | None = None) -> FalsificationDiff:

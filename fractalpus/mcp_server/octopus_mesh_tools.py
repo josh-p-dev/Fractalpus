@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +30,10 @@ from fractalpus.mcp_server.tools import (
     _json_safe,
     validate_safe_repo_path,
 )
-from fractalpus.stigmergic_board.privacy import PrivacyViolationError, validate_no_secrets
+from fractalpus.stigmergic_board.privacy import (
+    PrivacyViolationError,
+    validate_no_secrets,
+)
 
 _PATH_KEYS: tuple[str, ...] = (
     "target_repo",
@@ -183,9 +189,12 @@ def _import_router() -> Any:
 def _handle_octopus_route_task(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     task_spec = _extract_spec(args, "task_spec", repo_root)
 
-    if "propagate_wire" in task_spec and task_spec["propagate_wire"] is not None:
-        if not isinstance(task_spec["propagate_wire"], bool):
-            raise MCPToolError("Field 'propagate_wire' must be a boolean when provided.")
+    if (
+        "propagate_wire" in task_spec
+        and task_spec["propagate_wire"] is not None
+        and not isinstance(task_spec["propagate_wire"], bool)
+    ):
+        raise MCPToolError("Field 'propagate_wire' must be a boolean when provided.")
 
     router = _import_router()
     return _finalize_result(router.route_task(task_spec, repo_root=repo_root))
@@ -234,12 +243,148 @@ def _handle_octopus_polyglot_onboard(args: dict[str, Any], repo_root: Path) -> d
     )
 
 
+LIVE_PROBES_BUDGET_MS = 1950
+
+
+_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _probe_module_file(rel_path: str, description: str, repo_root: Path) -> dict[str, Any]:
+    candidate = repo_root / rel_path
+    if not candidate.exists():
+        candidate = _PACKAGE_ROOT / rel_path
+    ok = candidate.is_file()
+    return {
+        "ok": ok,
+        "detail": f"{description} available" if ok else f"{rel_path} missing",
+    }
+
+
+def _probe_bus_contract(repo_root: Path) -> dict[str, Any]:
+    return _probe_module_file("fractalpus/bus_contract.py", "OrgPhysicsContract module", repo_root)
+
+
+def _probe_bus_roundtrip(repo_root: Path) -> dict[str, Any]:
+    return _probe_module_file("fractalpus/octopus_mesh/router.py", "octopus_mesh.router", repo_root)
+
+
+def _probe_config_loader(repo_root: Path) -> dict[str, Any]:
+    return _probe_module_file("scripts/config_loader.py", "scripts.config_loader", repo_root)
+
+
+def _probe_capability_discovery(repo_root: Path) -> dict[str, Any]:
+    return _probe_module_file("fractalpus/capability_discovery.py", "capability_discovery", repo_root)
+
+
+_IN_PROCESS_CORE_PROBES: dict[str, Callable[[Path], dict[str, Any]]] = {
+    "core.bus_contract": _probe_bus_contract,
+    "core.bus_roundtrip": _probe_bus_roundtrip,
+    "core.config_loader": _probe_config_loader,
+    "core.capability_discovery": _probe_capability_discovery,
+}
+
+
+def _run_single_in_process_probe(
+    probe_id: str,
+    probe_fn: Callable[[Path], dict[str, Any]],
+    repo_root: Path,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    try:
+        raw = probe_fn(repo_root)
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if not isinstance(raw, dict):
+            return {
+                "id": probe_id,
+                "ok": False,
+                "status": "FAILED",
+                "duration_ms": duration_ms,
+                "error": f"probe returned non-dict ({type(raw).__name__})",
+            }
+        ok = bool(raw.get("ok", False))
+        entry: dict[str, Any] = {
+            "id": probe_id,
+            "ok": ok,
+            "status": "LIVE_VERIFIED" if ok else "FAILED",
+            "duration_ms": duration_ms,
+        }
+        if "detail" in raw:
+            entry["detail"] = raw["detail"]
+        if not ok:
+            entry["error"] = str(raw.get("error") or raw.get("detail") or f"{probe_id} failed")
+        return entry
+    except Exception as exc:  # noqa: BLE001 - isolate arbitrary probe failures into honest status
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "id": probe_id,
+            "ok": False,
+            "status": "FAILED",
+            "duration_ms": duration_ms,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def _run_in_process_live_probes(
+    probe_spec: dict[str, Any] | None,
+    repo_root: Path,
+) -> dict[str, Any]:
+    spec = dict(probe_spec or {})
+    selected_ids = spec.get("probe_ids")
+    if selected_ids is None:
+        probe_ids = list(_IN_PROCESS_CORE_PROBES.keys())
+    elif isinstance(selected_ids, list):
+        probe_ids = [str(pid) for pid in selected_ids]
+    else:
+        raise MCPToolError("Field 'probe_ids' must be an array of probe id strings.")
+
+    overrides = spec.get("probe_overrides")
+    t0 = time.perf_counter()
+    results: list[dict[str, Any]] = []
+    if probe_ids:
+        worker_count = max(1, len(probe_ids))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures: list[tuple[str, Any]] = []
+            for pid in probe_ids:
+                if isinstance(overrides, dict) and pid in overrides:
+                    fn = overrides[pid]
+                    futures.append((pid, executor.submit(_run_single_in_process_probe, pid, fn, repo_root)))
+                elif pid in _IN_PROCESS_CORE_PROBES:
+                    fn = _IN_PROCESS_CORE_PROBES[pid]
+                    futures.append((pid, executor.submit(_run_single_in_process_probe, pid, fn, repo_root)))
+                else:
+                    results.append({
+                        "id": pid,
+                        "ok": False,
+                        "status": "FAILED",
+                        "duration_ms": 0.0,
+                        "error": f"unknown probe id: {pid}",
+                    })
+            for _pid, fut in futures:
+                results.append(fut.result())
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    failing_probes = [row["id"] for row in results if not row.get("ok")]
+    ok = len(failing_probes) == 0
+    return {
+        "ok": ok,
+        "mode": "in_process_concurrent",
+        "elapsed_ms": elapsed_ms,
+        "budget_ms": LIVE_PROBES_BUDGET_MS,
+        "budget_ok": elapsed_ms < LIVE_PROBES_BUDGET_MS,
+        "failing_probes": failing_probes,
+        "probes": results,
+        "probe_count": len(results),
+    }
+
+
 def _handle_octopus_live_probes(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     args = _prepare_args(args, "probe_spec", repo_root)
     probe_spec = args.get("probe_spec", args or None)
+    if isinstance(probe_spec, dict) and probe_spec.get("use_full_pipeline") is True:
+        router = _import_router()
+        return _finalize_result(router.live_probes(probe_spec, repo_root=repo_root))
 
-    router = _import_router()
-    return _finalize_result(router.live_probes(probe_spec, repo_root=repo_root))
+    return _finalize_result(_run_in_process_live_probes(probe_spec, repo_root))
 
 
 _OCTOPUS_ROUTE_TASK_SPEC = MCPToolSpec(

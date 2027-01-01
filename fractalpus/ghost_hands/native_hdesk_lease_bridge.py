@@ -114,12 +114,13 @@ def validate_hdesk_leases_python(
             "isolated": bool(raw.get("isolated", False)),
             "expires_at_ms": expires_at_ms,
         }
-        is_dup = entry["desktop_name"].strip() in seen_desktops
+        desktop_key = entry["desktop_name"].strip().lower()
+        is_dup = desktop_key in seen_desktops
         reason = classify_hdesk_lease(entry, now_ms, duplicate=is_dup)
         is_valid = reason == "isolated_valid"
         verdict = {**entry, "valid": is_valid, "reason": reason}
         if is_valid:
-            seen_desktops.add(entry["desktop_name"].strip())
+            seen_desktops.add(desktop_key)
             accepted.append(verdict)
         else:
             if reason == "ttl_expired":

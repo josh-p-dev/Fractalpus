@@ -48,20 +48,27 @@ def find_focus_guard_binary(explicit_path: str | Path | None = None) -> Path | N
     return None
 
 
+def _parse_int_field(payload: dict[str, Any], key: str, default: int) -> int:
+    val = payload.get(key, default)
+    if isinstance(val, bool):
+        raise TypeError(f"Boolean is not a valid integer for {key}")
+    return int(val)
+
+
 def _normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {
-        "foreground_hwnd": int(payload.get("foreground_hwnd", 0)),
+        "foreground_hwnd": _parse_int_field(payload, "foreground_hwnd", 0),
         "human_desktop_id": str(payload.get("human_desktop_id", "")),
         "lease_owner": str(payload.get("lease_owner", "")),
         "lease_desktop_id": str(payload.get("lease_desktop_id", "")),
-        "lease_expires_at_ms": int(payload.get("lease_expires_at_ms", 0)),
-        "last_human_input_ms": int(payload.get("last_human_input_ms", -1)),
+        "lease_expires_at_ms": _parse_int_field(payload, "lease_expires_at_ms", 0),
+        "last_human_input_ms": _parse_int_field(payload, "last_human_input_ms", -1),
         "seat_id": str(payload.get("seat_id", "")),
         "desktop_id": str(payload.get("desktop_id", "")),
-        "target_hwnd": int(payload.get("target_hwnd", 0)),
+        "target_hwnd": _parse_int_field(payload, "target_hwnd", 0),
         "requires_focus": bool(payload.get("requires_focus", False)),
-        "requested_at_ms": int(payload.get("requested_at_ms", 0)),
-        "cooldown_ms": int(payload.get("cooldown_ms", DEFAULT_COOLDOWN_MS)),
+        "requested_at_ms": _parse_int_field(payload, "requested_at_ms", 0),
+        "cooldown_ms": _parse_int_field(payload, "cooldown_ms", DEFAULT_COOLDOWN_MS),
     }
 
 

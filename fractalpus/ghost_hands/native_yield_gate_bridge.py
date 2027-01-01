@@ -49,17 +49,24 @@ def find_yield_gate_binary(explicit_path: str | Path | None = None) -> Path | No
     return None
 
 
+def _parse_int_field(payload: dict[str, Any], key: str, default: int) -> int:
+    val = payload.get(key, default)
+    if isinstance(val, bool):
+        raise TypeError(f"Boolean is not a valid integer for {key}")
+    return int(val)
+
+
 def _normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {
-        "human_input_age_ms": int(payload.get("human_input_age_ms", -1)),
-        "yield_threshold_ms": int(payload.get("yield_threshold_ms", DEFAULT_YIELD_THRESHOLD_MS)),
+        "human_input_age_ms": _parse_int_field(payload, "human_input_age_ms", -1),
+        "yield_threshold_ms": _parse_int_field(payload, "yield_threshold_ms", DEFAULT_YIELD_THRESHOLD_MS),
         "emergency_stop": bool(payload.get("emergency_stop", False)),
         "tier_b_wall": bool(payload.get("tier_b_wall", False)),
         "auth_wall": bool(payload.get("auth_wall", False)),
         "payment_wall": bool(payload.get("payment_wall", False)),
         "mfa_wall": bool(payload.get("mfa_wall", False)),
         "lease_active": bool(payload.get("lease_active", False)),
-        "action_class": str(payload.get("action_class", "")),
+        "action_class": str(payload.get("action_class", "")).strip().lower(),
     }
 
 

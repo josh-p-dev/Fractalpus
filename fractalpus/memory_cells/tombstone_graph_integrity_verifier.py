@@ -25,6 +25,10 @@ from fractalpus.memory_cells.supersession_tombstone_reconciler import (
     MemorySupersessionNode,
     reconcile_memory_supersessions,
 )
+from fractalpus.memory_cells.tombstone_compaction_auditor import (
+    CompactionAuditReceipt,
+    audit_tombstone_compaction,
+)
 
 TOMBSTONE_GRAPH_INTEGRITY_SCHEMA_VERSION: str = "gp2.tombstone_graph_integrity_verifier.v1"
 
@@ -276,8 +280,39 @@ def verify_and_gc_tombstone_graph(
     )
 
 
+def verify_gc_and_audit_compaction(
+    nodes: Sequence[MemorySupersessionNode | Mapping[str, Any]],
+    *,
+    retention_seconds: float | None = None,
+    now: datetime | str | None = None,
+    active_references: Mapping[str, Iterable[str]] | None = None,
+    rail: bool = False,
+) -> tuple[TombstoneGCReceipt, CompactionAuditReceipt]:
+    """Run tombstone GC verification and audit lossless compaction via SHA-384 (GT-2 #9198)."""
+    gc_receipt = verify_and_gc_tombstone_graph(
+        nodes,
+        retention_seconds=retention_seconds,
+        now=now,
+        active_references=active_references,
+    )
+    normalized = [
+        item if isinstance(item, MemorySupersessionNode) else MemorySupersessionNode.from_dict(item)
+        for item in nodes
+    ]
+    if gc_receipt.graph_valid and gc_receipt.pruned_ids:
+        pruned_set = set(gc_receipt.pruned_ids)
+        compacted = [node for node in normalized if node.id not in pruned_set]
+    else:
+        compacted = list(normalized)
+    audit_receipt = audit_tombstone_compaction(normalized, compacted, now=now, rail=rail)
+    return gc_receipt, audit_receipt
+
+
 __all__ = [
     "TOMBSTONE_GRAPH_INTEGRITY_SCHEMA_VERSION",
+    "CompactionAuditReceipt",
     "TombstoneGCReceipt",
+    "audit_tombstone_compaction",
     "verify_and_gc_tombstone_graph",
+    "verify_gc_and_audit_compaction",
 ]

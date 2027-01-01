@@ -17,10 +17,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fractalpus.security.pqc_crypto import (
+    BUILTIN_PQC_ALGS,
+    DEFAULT_PQC_ALG,
+    ERR_DEPRECATED_ALG_BLOCKED,
+    SignatureEnvelopeV2,
+    verify_envelope,
+)
+
 SIGNATURE_ALG_HMAC_SHA256 = "hmac-sha256"
 SIGNATURE_ALG_ED25519 = "ed25519"
+SIGNATURE_ALG_SLH_DSA_SHAKE_256F = DEFAULT_PQC_ALG
 _SIGNATURE_ENVELOPE_KEYS = frozenset({"signature", "signature_alg", "signer"})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX96_RE = re.compile(r"^[0-9a-f]{96}$")
 
 _DISALLOWED_SHELL_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
@@ -96,8 +106,10 @@ _DISALLOWED_SHELL_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
 _STEP_COMMAND_KEYS = ("command", "cmd", "run", "script", "shell")
 
 __all__ = [
+    "ERR_DEPRECATED_ALG_BLOCKED",
     "SIGNATURE_ALG_ED25519",
     "SIGNATURE_ALG_HMAC_SHA256",
+    "SIGNATURE_ALG_SLH_DSA_SHAKE_256F",
     "DepotVerificationError",
     "SignedBundleV21Report",
     "VerificationResult",
@@ -277,6 +289,8 @@ def verify_manifest_signature(
     signer: str | None = None,
     require_signature: bool = False,
     pack_id: str = "",
+    pqc_strict: bool = True,
+    allow_legacy_ed25519: bool = False,
 ) -> VerificationResult:
     """Verify a Depot manifest signature with fail-closed semantics.
 
@@ -351,8 +365,95 @@ def verify_manifest_signature(
             pack_id=pack_id,
         )
 
-    raw_alg = algorithm or manifest.get("signature_alg") or prefix_alg or SIGNATURE_ALG_HMAC_SHA256
+    raw_alg = algorithm or manifest.get("signature_alg") or prefix_alg or SIGNATURE_ALG_SLH_DSA_SHAKE_256F
     effective_alg = str(raw_alg).strip().lower()
+
+    if effective_alg in BUILTIN_PQC_ALGS:
+        resolved_pub = _resolve_signing_key(
+            explicit_key=public_key,
+            trusted_keys=trusted_keys,
+            signer=effective_signer,
+        )
+        if resolved_pub is None:
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason="missing_signing_key",
+                sha256=manifest_sha,
+                expected_sha256=None,
+                findings=[
+                    {
+                        "category": "signature",
+                        "rule_id": "DEPOT-SIG-KEY-MISSING",
+                        "severity": "BLOCK",
+                        "source": pack_id or "depot_manifest",
+                        "line": None,
+                        "excerpt": "",
+                        "message": f"No trusted {effective_alg} public key available to verify manifest signature",
+                    }
+                ],
+                pack_id=pack_id,
+            )
+        if isinstance(resolved_pub, bytes):
+            pub_bytes = resolved_pub
+        else:
+            cleaned = str(resolved_pub).strip()
+            try:
+                pub_bytes = bytes.fromhex(cleaned)
+            except ValueError:
+                pub_bytes = base64.b64decode(cleaned, validate=True)
+        try:
+            env = SignatureEnvelopeV2.from_json(norm_sig)
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason="invalid_signature",
+                sha256=manifest_sha,
+                expected_sha256=None,
+                findings=[
+                    {
+                        "category": "signature",
+                        "rule_id": "DEPOT-SIG-MALFORMED",
+                        "severity": "BLOCK",
+                        "source": pack_id or "depot_manifest",
+                        "line": None,
+                        "excerpt": "",
+                        "message": f"Malformed PQC signature envelope: {exc}",
+                    }
+                ],
+                pack_id=pack_id,
+            )
+        pqc_res = verify_envelope(env, pub_bytes, payload=canonical, pqc_strict=pqc_strict)
+        if not pqc_res.ok:
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason=pqc_res.error_code or "invalid_signature",
+                sha256=manifest_sha,
+                expected_sha256=None,
+                findings=[
+                    {
+                        "category": "signature",
+                        "rule_id": "DEPOT-SIG-INVALID",
+                        "severity": "BLOCK",
+                        "source": pack_id or "depot_manifest",
+                        "line": None,
+                        "excerpt": "",
+                        "message": pqc_res.detail or "PQC signature verification failed",
+                    }
+                ],
+                pack_id=pack_id,
+            )
+        return VerificationResult(
+            ok=True,
+            verdict="ALLOW",
+            reason="ok",
+            sha256=manifest_sha,
+            expected_sha256=None,
+            findings=[],
+            pack_id=pack_id,
+        )
 
     if effective_alg == SIGNATURE_ALG_HMAC_SHA256:
         resolved_key = _resolve_signing_key(
@@ -434,6 +535,30 @@ def verify_manifest_signature(
         )
 
     if effective_alg == SIGNATURE_ALG_ED25519:
+        if pqc_strict or not allow_legacy_ed25519:
+            return VerificationResult(
+                ok=False,
+                verdict="BLOCK",
+                reason=ERR_DEPRECATED_ALG_BLOCKED,
+                sha256=manifest_sha,
+                expected_sha256=None,
+                findings=[
+                    {
+                        "category": "signature",
+                        "rule_id": "DEPOT-SIG-DEPRECATED-ALG",
+                        "severity": "BLOCK",
+                        "source": pack_id or "depot_manifest",
+                        "line": None,
+                        "excerpt": SIGNATURE_ALG_ED25519,
+                        "message": (
+                            "Legacy Ed25519 algorithm is deprecated and blocked under "
+                            "pqc_strict=True (set pqc_strict=False, allow_legacy_ed25519=True "
+                            "for read-only legacy verification)"
+                        ),
+                    }
+                ],
+                pack_id=pack_id,
+            )
         resolved_pub = _resolve_signing_key(
             explicit_key=public_key,
             trusted_keys=trusted_keys,
@@ -551,6 +676,8 @@ def verify_manifest_signature_or_raise(
     signer: str | None = None,
     require_signature: bool = False,
     pack_id: str = "",
+    pqc_strict: bool = True,
+    allow_legacy_ed25519: bool = False,
 ) -> VerificationResult:
     """Verify a manifest signature and raise :class:`DepotVerificationError` on failure."""
     result = verify_manifest_signature(
@@ -563,6 +690,8 @@ def verify_manifest_signature_or_raise(
         signer=signer,
         require_signature=require_signature,
         pack_id=pack_id,
+        pqc_strict=pqc_strict,
+        allow_legacy_ed25519=allow_legacy_ed25519,
     )
     if not result.ok:
         target = pack_id or "<manifest>"
@@ -659,6 +788,8 @@ def verify_pack(
     krl: Any | None = None,
     trust_policy: Any | None = None,
     krl_receipt_path: Path | str | None = None,
+    pqc_strict: bool = True,
+    allow_legacy_ed25519: bool = False,
 ) -> VerificationResult:
     """Verify a Depot pack payload with fail-closed SHA-256, OSS-Shield, shell, and signature checks."""
     raw = _normalize_payload(payload)
@@ -818,6 +949,8 @@ def verify_pack(
             trusted_keys=trusted_keys,
             public_key=public_key,
             signer=signer,
+            pqc_strict=pqc_strict,
+            allow_legacy_ed25519=allow_legacy_ed25519,
         )
         if not v21_report.ok:
             return VerificationResult(
@@ -966,6 +1099,8 @@ def verify_pack(
             signer=signer,
             require_signature=require_signed,
             pack_id=pack_id,
+            pqc_strict=pqc_strict,
+            allow_legacy_ed25519=allow_legacy_ed25519,
         )
         if not sig_res.ok:
             return VerificationResult(
@@ -1004,6 +1139,8 @@ def verify_pack_or_raise(
     signer: str | None = None,
     require_signed: bool = False,
     check_shell_patterns: bool = True,
+    pqc_strict: bool = True,
+    allow_legacy_ed25519: bool = False,
 ) -> VerificationResult:
     """Verify a Depot pack payload and raise :class:`DepotVerificationError` on failure."""
     result = verify_pack(
@@ -1020,6 +1157,8 @@ def verify_pack_or_raise(
         signer=signer,
         require_signed=require_signed,
         check_shell_patterns=check_shell_patterns,
+        pqc_strict=pqc_strict,
+        allow_legacy_ed25519=allow_legacy_ed25519,
     )
     if not result.ok:
         target = pack_id or "<unnamed>"

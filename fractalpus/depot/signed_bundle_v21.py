@@ -25,10 +25,19 @@ from fractalpus.depot.depot_verifier import (
     verify_manifest_signature,
 )
 from fractalpus.fs_atomic import atomic_write_bytes, atomic_write_json
+from fractalpus.security.pqc_crypto import (
+    BUILTIN_PQC_ALGS,
+    DEFAULT_PQC_ALG,
+    ERR_DEPRECATED_ALG_BLOCKED,
+    KeyPair,
+    sign_envelope,
+)
 
 SCHEMA_VERSION_V21 = "smartscript.v2.1"
 MANIFEST_FILENAME = "manifest.json"
+DEFAULT_DIGEST_ALG = "sha384"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX96_RE = re.compile(r"^[0-9a-f]{96}$")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 # ============================================================================
@@ -285,11 +294,15 @@ def _build_core_manifest(
     schema_version: str,
     file_digests: Mapping[str, str],
     metadata: Mapping[str, Any] | None = None,
+    *,
+    digest_alg: str | None = None,
 ) -> dict[str, Any]:
     core: dict[str, Any] = {
         "schema_version": schema_version,
         "file_digests": {k: file_digests[k] for k in sorted(file_digests)},
     }
+    if digest_alg is not None:
+        core["digest_alg"] = digest_alg
     if metadata is not None:
         core["metadata"] = dict(metadata)
     return core
@@ -337,12 +350,22 @@ def build_signed_bundle_v21(
     *,
     secret: bytes | str | None = None,
     private_key: bytes | str | None = None,
-    signature_alg: str = SIGNATURE_ALG_HMAC_SHA256,
+    keypair: KeyPair | None = None,
+    signature_alg: str | None = None,
     signer: str = "default",
     metadata: Mapping[str, Any] | None = None,
     output_dir: Path | str | None = None,
+    pqc_strict: bool = True,
+    allow_legacy_ed25519: bool = False,
+    deterministic: bool = False,
 ) -> dict[str, Any]:
     """Build and sign a ``smartscript.v2.1`` bundle dictionary.
+
+    Defaults to PQC-first ``slh-dsa-shake-256f`` + ``sha384`` via
+    :mod:`fractalpus.security.pqc_crypto`. When ``signature_alg`` is omitted
+    and only a symmetric ``secret`` is provided, infers ``hmac-sha256``.
+    Legacy Ed25519 signing is blocked under ``pqc_strict=True`` and requires
+    explicit opt-in (``pqc_strict=False, allow_legacy_ed25519=True``).
 
     When *output_dir* is provided, every file and ``manifest.json`` are written
     atomically using :mod:`fractalpus.fs_atomic`.
@@ -350,25 +373,52 @@ def build_signed_bundle_v21(
     if not isinstance(files, Mapping):
         raise TypeError(f"files must be a Mapping, got {type(files).__name__}")
 
+    if signature_alg is None:
+        if secret is not None and keypair is None and private_key is None:
+            alg = SIGNATURE_ALG_HMAC_SHA256
+        else:
+            alg = DEFAULT_PQC_ALG
+    else:
+        alg = str(signature_alg).strip().lower()
+    use_sha384 = alg in BUILTIN_PQC_ALGS
+    digest_fn = hashlib.sha384 if use_sha384 else hashlib.sha256
+    digest_alg = DEFAULT_DIGEST_ALG if use_sha384 else "sha256"
+
     raw_files: dict[str, bytes] = {}
     file_digests: dict[str, str] = {}
     for rel_path, content in files.items():
         safe_rel = _validate_rel_path(rel_path)
         raw = _encode_file_content(content)
         raw_files[safe_rel] = raw
-        file_digests[safe_rel] = hashlib.sha256(raw).hexdigest()
+        file_digests[safe_rel] = digest_fn(raw).hexdigest()
 
     sorted_digests = {k: file_digests[k] for k in sorted(file_digests)}
-    core = _build_core_manifest(SCHEMA_VERSION_V21, sorted_digests, metadata)
-    manifest_digest = hashlib.sha256(canonical_manifest_bytes(core)).hexdigest()
+    core = _build_core_manifest(
+        SCHEMA_VERSION_V21,
+        sorted_digests,
+        metadata,
+        digest_alg=digest_alg if use_sha384 else None,
+    )
+    manifest_digest = digest_fn(canonical_manifest_bytes(core)).hexdigest()
     signable = {**core, "manifest_digest": manifest_digest}
 
-    alg = str(signature_alg).strip().lower()
-    if alg == SIGNATURE_ALG_HMAC_SHA256:
+    if alg in BUILTIN_PQC_ALGS:
+        if keypair is None:
+            raise ValueError(f"keypair is required for {alg} signing")
+        canonical = canonical_manifest_bytes(signable)
+        env = sign_envelope(canonical, keypair, alg=alg, deterministic=deterministic)
+        signature = env.to_json()
+    elif alg == SIGNATURE_ALG_HMAC_SHA256:
         if secret is None:
             raise ValueError("secret is required for HMAC-SHA256 signing")
         signature = sign_manifest_hmac(signable, secret)
     elif alg == SIGNATURE_ALG_ED25519:
+        if pqc_strict or not allow_legacy_ed25519:
+            raise ValueError(
+                f"{ERR_DEPRECATED_ALG_BLOCKED}: ed25519 signing is blocked under "
+                "pqc_strict=True (set pqc_strict=False, allow_legacy_ed25519=True "
+                "only for legacy fixtures)"
+            )
         if private_key is None:
             raise ValueError("private_key is required for Ed25519 signing")
         signature = _sign_ed25519(signable, private_key)
@@ -384,6 +434,8 @@ def build_signed_bundle_v21(
         "signature": signature,
         "files": {k: _serialize_file_entry(raw_files[k]) for k in sorted(raw_files)},
     }
+    if use_sha384:
+        bundle["digest_alg"] = digest_alg
     if metadata is not None:
         bundle["metadata"] = dict(metadata)
 
@@ -455,6 +507,8 @@ def verify_signed_bundle_v21(
     bundle_dir: Path | str | None = None,
     signer: str | None = None,
     now_epoch: float | None = None,
+    pqc_strict: bool = True,
+    allow_legacy_ed25519: bool = False,
 ) -> SignedBundleV21Report:
     """Verify a ``smartscript.v2.1`` signed bundle with fail-closed semantics."""
     manifest, effective_dir, load_err = _load_bundle_input(bundle, bundle_dir)
@@ -465,6 +519,12 @@ def verify_signed_bundle_v21(
     manifest_digest = str(manifest.get("manifest_digest") or "")
     raw_file_digests = manifest.get("file_digests")
     sig_alg = str(manifest.get("signature_alg") or "")
+    norm_sig_alg = sig_alg.strip().lower()
+    declared_digest_alg = str(manifest.get("digest_alg") or "").strip().lower()
+    use_sha384 = declared_digest_alg == DEFAULT_DIGEST_ALG or norm_sig_alg in BUILTIN_PQC_ALGS
+    digest_fn = hashlib.sha384 if use_sha384 else hashlib.sha256
+    digest_re = _HEX96_RE if use_sha384 else _HEX64_RE
+    digest_label = "SHA-384" if use_sha384 else "SHA-256"
     effective_signer = str(signer if signer is not None else (manifest.get("signer") or ""))
 
     # 1. Exact schema version check.
@@ -534,10 +594,10 @@ def verify_signed_bundle_v21(
                 signer=effective_signer,
             )
         norm_digest = str(digest).strip().lower()
-        if not _HEX64_RE.fullmatch(norm_digest):
+        if not digest_re.fullmatch(norm_digest):
             return _block_report(
                 "invalid_file_digests",
-                f"Malformed SHA-256 digest for {safe_rel!r}",
+                f"Malformed {digest_label} digest for {safe_rel!r}",
                 schema_version=schema_version,
                 manifest_digest=manifest_digest,
                 signature_alg=sig_alg,
@@ -591,15 +651,16 @@ def verify_signed_bundle_v21(
         schema_version,
         file_digests,
         metadata if isinstance(metadata, Mapping) else None,
+        digest_alg=declared_digest_alg if declared_digest_alg else None,
     )
-    expected_manifest_digest = hashlib.sha256(canonical_manifest_bytes(core)).hexdigest()
+    expected_manifest_digest = digest_fn(canonical_manifest_bytes(core)).hexdigest()
     norm_declared_digest = manifest_digest.strip().lower()
-    if not _HEX64_RE.fullmatch(norm_declared_digest) or not hmac.compare_digest(
+    if not digest_re.fullmatch(norm_declared_digest) or not hmac.compare_digest(
         norm_declared_digest, expected_manifest_digest
     ):
         return _block_report(
             "manifest_digest_mismatch",
-            "manifest_digest does not match canonical manifest SHA-256",
+            f"manifest_digest does not match canonical manifest {digest_label}",
             schema_version=schema_version,
             manifest_digest=manifest_digest,
             file_digests=file_digests,
@@ -646,11 +707,11 @@ def verify_signed_bundle_v21(
                     signature_alg=sig_alg,
                     signer=effective_signer,
                 )
-            actual_digest = hashlib.sha256(raw).hexdigest()
+            actual_digest = digest_fn(raw).hexdigest()
             if not hmac.compare_digest(actual_digest, file_digests[rel_path]):
                 return _block_report(
                     "file_digest_mismatch",
-                    f"SHA-256 mismatch for file {rel_path!r}",
+                    f"{digest_label} mismatch for file {rel_path!r}",
                     schema_version=schema_version,
                     manifest_digest=norm_declared_digest,
                     file_digests=file_digests,
@@ -695,11 +756,11 @@ def verify_signed_bundle_v21(
                     signature_alg=sig_alg,
                     signer=effective_signer,
                 )
-            actual_digest = hashlib.sha256(raw).hexdigest()
+            actual_digest = digest_fn(raw).hexdigest()
             if not hmac.compare_digest(actual_digest, file_digests[rel_path]):
                 return _block_report(
                     "file_digest_mismatch",
-                    f"SHA-256 mismatch for file {rel_path!r}",
+                    f"{digest_label} mismatch for file {rel_path!r}",
                     schema_version=schema_version,
                     manifest_digest=norm_declared_digest,
                     file_digests=file_digests,
@@ -725,6 +786,8 @@ def verify_signed_bundle_v21(
         signer=effective_signer or None,
         require_signature=True,
         pack_id=norm_declared_digest[:12],
+        pqc_strict=pqc_strict,
+        allow_legacy_ed25519=allow_legacy_ed25519,
     )
     if not sig_result.ok:
         return _block_report(

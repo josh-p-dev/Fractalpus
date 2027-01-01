@@ -359,3 +359,25 @@ def normalize_prompt_auto_invoke(
         count=total_count,
         converted_commands=tuple(seen),
     )
+
+
+def normalize_and_verify_prompt_durability(
+    name: str,
+    text: str,
+    *,
+    commands: Iterable[str] | None = None,
+    repo_root: str | Path | None = None,
+    vault_dir: Path | None = None,
+) -> tuple[AutoInvokeResult, object]:
+    """Normalize slash commands in *text* and return ``(AutoInvokeResult, VaultDurabilityReceipt)``."""
+    from fractalpus.prompts.vault_durability_verifier import verify_prompt_durability
+
+    result = normalize_prompt_auto_invoke(text, commands=commands, repo_root=repo_root)
+    receipt = verify_prompt_durability(
+        name,
+        result.text.encode("utf-8"),
+        vault_dir=vault_dir,
+        commands=commands,
+        repo_root=repo_root,
+    )
+    return result, receipt

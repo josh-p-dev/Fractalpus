@@ -28,6 +28,7 @@ from fractalpus.world_fabric.perceptual_dedup_broker import (
     FrameTileDigest,
     PerceptualDedupBroker,
 )
+from fractalpus.world_fabric.world_state_replay_debugger import WorldStateReplayDebugger
 
 
 def _validate_non_empty_str(name: str, value: Any) -> str:
@@ -187,6 +188,7 @@ class MultiSeatCoherenceBroker:
         self,
         dedup_broker: PerceptualDedupBroker | None = None,
         *,
+        replay_debugger: WorldStateReplayDebugger | None = None,
         estimated_call_latency_ms: float = 0.0,
         estimated_call_cost_usd: float = 0.0,
         jev_model: str = DEFAULT_HOSTED_JEV_MODEL,
@@ -196,6 +198,13 @@ class MultiSeatCoherenceBroker:
             raise TypeError(
                 f"dedup_broker must be a PerceptualDedupBroker or None, "
                 f"got {type(dedup_broker).__name__}"
+            )
+        if replay_debugger is not None and not isinstance(
+            replay_debugger, WorldStateReplayDebugger
+        ):
+            raise TypeError(
+                f"replay_debugger must be a WorldStateReplayDebugger or None, "
+                f"got {type(replay_debugger).__name__}"
             )
         self._estimated_call_latency_ms = _validate_non_negative_float(
             "estimated_call_latency_ms", estimated_call_latency_ms
@@ -208,6 +217,10 @@ class MultiSeatCoherenceBroker:
         self._dedup_broker = dedup_broker or PerceptualDedupBroker(
             estimated_call_latency_ms=self._estimated_call_latency_ms,
             estimated_call_cost_usd=self._estimated_call_cost_usd,
+            jev_model=self._jev_model,
+            clock=self._clock,
+        )
+        self._replay_debugger = replay_debugger or WorldStateReplayDebugger(
             jev_model=self._jev_model,
             clock=self._clock,
         )
@@ -235,6 +248,11 @@ class MultiSeatCoherenceBroker:
     def dedup_broker(self) -> PerceptualDedupBroker:
         """Return the underlying :class:`PerceptualDedupBroker`."""
         return self._dedup_broker
+
+    @property
+    def replay_debugger(self) -> WorldStateReplayDebugger:
+        """Return the attached :class:`WorldStateReplayDebugger`."""
+        return self._replay_debugger
 
     @property
     def jev_model(self) -> str:
@@ -358,15 +376,39 @@ class MultiSeatCoherenceBroker:
             current = self._current_epoch_locked(s_id, t_key)
             if ep < current:
                 self._stale_epoch_drops += 1
+                self._replay_debugger.record(
+                    "fanout_write_stale_dropped",
+                    surface_id=s_id,
+                    tile_key=t_key,
+                    epoch=ep,
+                    payload={"content_hash": c_hash, "current_epoch": current},
+                    timestamp=ts,
+                )
                 return False
             existing = self._fanout_cache.get((s_id, t_key))
             if existing is not None and ep < existing.epoch:
                 self._stale_epoch_drops += 1
+                self._replay_debugger.record(
+                    "fanout_write_stale_dropped",
+                    surface_id=s_id,
+                    tile_key=t_key,
+                    epoch=ep,
+                    payload={"content_hash": c_hash, "current_epoch": existing.epoch},
+                    timestamp=ts,
+                )
                 return False
             self._fanout_cache[(s_id, t_key)] = _CachedFanoutSlot(
                 epoch=ep,
                 content_hash=c_hash,
                 value=value,
+                timestamp=ts,
+            )
+            self._replay_debugger.record(
+                "fanout_write_accepted",
+                surface_id=s_id,
+                tile_key=t_key,
+                epoch=ep,
+                payload={"content_hash": c_hash},
                 timestamp=ts,
             )
             return True
@@ -400,6 +442,21 @@ class MultiSeatCoherenceBroker:
                 self._stale_epoch_drops += 1
                 elapsed_ms = (time.perf_counter() - t_start) * 1000.0
                 ts = self._now(digest.timestamp)
+                self._replay_debugger.record(
+                    "fanout_stale_dropped",
+                    surface_id=digest.surface_id,
+                    tile_key=digest.tile_key,
+                    seat_id=digest.seat_id,
+                    epoch=captured_epoch,
+                    payload={
+                        "stage": "pre_check",
+                        "expected_epoch": expected_epoch,
+                        "current_epoch": captured_epoch,
+                        "content_hash": digest.content_hash,
+                        "jev_model": self._jev_model,
+                    },
+                    timestamp=ts,
+                )
                 stale_receipt = DedupReceipt(
                     surface_id=digest.surface_id,
                     tile_key=digest.tile_key,
@@ -456,6 +513,21 @@ class MultiSeatCoherenceBroker:
             if post_epoch != captured_epoch:
                 self._stale_epoch_drops += 1
                 elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+                self._replay_debugger.record(
+                    "fanout_stale_dropped",
+                    surface_id=digest.surface_id,
+                    tile_key=digest.tile_key,
+                    seat_id=digest.seat_id,
+                    epoch=post_epoch,
+                    payload={
+                        "stage": "post_epoch_race",
+                        "captured_epoch": captured_epoch,
+                        "post_epoch": post_epoch,
+                        "content_hash": digest.content_hash,
+                        "jev_model": self._jev_model,
+                    },
+                    timestamp=ts,
+                )
                 fanout_receipt = CoherenceFanoutReceipt(
                     surface_id=digest.surface_id,
                     tile_key=digest.tile_key,
@@ -512,6 +584,23 @@ class MultiSeatCoherenceBroker:
             self._avoided_hosted_jev_calls += avoided_calls
             self._estimated_latency_saved_ms += lat_saved
             self._estimated_cost_saved_usd += cost_saved
+            self._replay_debugger.record(
+                "fanout_resolved",
+                surface_id=digest.surface_id,
+                tile_key=digest.tile_key,
+                seat_id=digest.seat_id,
+                epoch=captured_epoch,
+                payload={
+                    "content_hash": digest.content_hash,
+                    "cached": decision.cached,
+                    "coalesced": decision.coalesced,
+                    "fanout_hits": fanout_hits,
+                    "fanout_misses": fanout_misses,
+                    "avoided_hosted_jev_calls": avoided_calls,
+                    "jev_model": self._jev_model,
+                },
+                timestamp=ts,
+            )
 
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0
             fanout_receipt = CoherenceFanoutReceipt(
@@ -568,6 +657,14 @@ class MultiSeatCoherenceBroker:
             for seat in notified:
                 self._seat_dirty_queues.setdefault(seat, deque()).append(event)
             self._dirty_tile_events_emitted += 1
+            self._replay_debugger.record(
+                "tile_invalidated",
+                surface_id=s_id,
+                tile_key=t_key,
+                epoch=next_epoch,
+                payload={"reason": clean_reason, "notified_seats": list(notified)},
+                timestamp=event.timestamp,
+            )
             return event
 
     def invalidate_surface(
@@ -601,6 +698,14 @@ class MultiSeatCoherenceBroker:
             for seat in notified:
                 self._seat_dirty_queues.setdefault(seat, deque()).append(event)
             self._dirty_tile_events_emitted += 1
+            self._replay_debugger.record(
+                "surface_invalidated",
+                surface_id=s_id,
+                tile_key=None,
+                epoch=next_epoch,
+                payload={"reason": clean_reason, "notified_seats": list(notified)},
+                timestamp=event.timestamp,
+            )
             return event
 
     def peek_dirty_events(self, seat_id: str) -> tuple[DirtyTileEvent, ...]:

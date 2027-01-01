@@ -1,0 +1,359 @@
+namespace hdesk_lease_s0
+
+pub const VERDICT_MATCH: u8 = 0u8
+pub const VERDICT_STALE_GENERATION: u8 = 1u8
+pub const VERDICT_STALE_LEASE_EPOCH: u8 = 2u8
+pub const VERDICT_CROSS_DESKTOP_MISMATCH: u8 = 3u8
+pub const VERDICT_MISSING_DESKTOP: u8 = 4u8
+pub const VERDICT_REVOKED: u8 = 5u8
+pub const VERDICT_OWNER_MISMATCH: u8 = 6u8
+pub const VERDICT_REGRESSION_REJECTED: u8 = 7u8
+
+pub struct DesktopEpochEntry {
+    pub desktop_id: u64
+    pub generation: u64
+    pub lease_epoch: u64
+    pub owner_token: u64
+    pub active: u8
+}
+
+pub struct DesktopEpochMap {
+    pub entries: Vec<DesktopEpochEntry>
+}
+
+pub struct DesktopLookupResult {
+    pub found: u8
+    pub index: u64
+    pub entry: DesktopEpochEntry
+}
+
+pub struct MapUpdateResult {
+    pub map: DesktopEpochMap
+    pub verdict: u8
+}
+
+pub struct DriftReport {
+    pub verdict: u8
+    pub expected_desktop_id: u64
+    pub actual_desktop_id: u64
+    pub expected_generation: u64
+    pub actual_generation: u64
+    pub expected_lease_epoch: u64
+    pub actual_lease_epoch: u64
+}
+
+pub fn empty_entry() -> DesktopEpochEntry needs {} {
+    DesktopEpochEntry {
+        desktop_id: 0u64,
+        generation: 0u64,
+        lease_epoch: 0u64,
+        owner_token: 0u64,
+        active: 0u8,
+    }
+}
+
+pub fn empty_map() -> DesktopEpochMap needs {} {
+    DesktopEpochMap {
+        entries: Vec<DesktopEpochEntry>.new(),
+    }
+}
+
+pub fn verdict_name(verdict: u8) -> str needs {} {
+    if (verdict == VERDICT_MATCH) {
+        "match"
+    } else if (verdict == VERDICT_STALE_GENERATION) {
+        "stale_generation"
+    } else if (verdict == VERDICT_STALE_LEASE_EPOCH) {
+        "stale_lease_epoch"
+    } else if (verdict == VERDICT_CROSS_DESKTOP_MISMATCH) {
+        "cross_desktop_mismatch"
+    } else if (verdict == VERDICT_MISSING_DESKTOP) {
+        "missing_desktop"
+    } else if (verdict == VERDICT_REVOKED) {
+        "revoked"
+    } else if (verdict == VERDICT_OWNER_MISMATCH) {
+        "owner_mismatch"
+    } else if (verdict == VERDICT_REGRESSION_REJECTED) {
+        "regression_rejected"
+    } else {
+        "unknown"
+    }
+}
+
+pub fn lookup(map: DesktopEpochMap, desktop_id: u64) -> DesktopLookupResult needs {} {
+    let i: u64 = 0
+    while (i < map.entries.len()) {
+        let entry = map.entries[i]
+        if (entry.desktop_id == desktop_id) {
+            return DesktopLookupResult {
+                found: 1u8,
+                index: i,
+                entry: entry,
+            }
+        }
+        i += 1
+    }
+    DesktopLookupResult {
+        found: 0u8,
+        index: 0u64,
+        entry: empty_entry(),
+    }
+}
+
+pub fn register(map: DesktopEpochMap, entry: DesktopEpochEntry) -> DesktopEpochMap needs {} {
+    let out = Vec<DesktopEpochEntry>.new()
+    let replaced: u8 = 0u8
+    let i: u64 = 0
+    while (i < map.entries.len()) {
+        let existing = map.entries[i]
+        if (existing.desktop_id == entry.desktop_id) {
+            out.push(entry)
+            replaced = 1u8
+        } else {
+            out.push(existing)
+        }
+        i += 1
+    }
+    if (replaced == 0u8) {
+        out.push(entry)
+    }
+    DesktopEpochMap { entries: out }
+}
+
+pub fn advance_generation(
+    map: DesktopEpochMap,
+    desktop_id: u64,
+    new_generation: u64,
+) -> MapUpdateResult needs {} {
+    let res = lookup(map, desktop_id)
+    if (res.found == 0u8) {
+        return MapUpdateResult { map: map, verdict: VERDICT_MISSING_DESKTOP }
+    }
+    if (res.entry.active == 0u8) {
+        return MapUpdateResult { map: map, verdict: VERDICT_REVOKED }
+    }
+    if (new_generation <= res.entry.generation) {
+        return MapUpdateResult { map: map, verdict: VERDICT_REGRESSION_REJECTED }
+    }
+    let updated = DesktopEpochEntry {
+        desktop_id: res.entry.desktop_id,
+        generation: new_generation,
+        lease_epoch: res.entry.lease_epoch,
+        owner_token: res.entry.owner_token,
+        active: 1u8,
+    }
+    MapUpdateResult { map: register(map, updated), verdict: VERDICT_MATCH }
+}
+
+pub fn bump_lease_epoch(
+    map: DesktopEpochMap,
+    desktop_id: u64,
+    new_lease_epoch: u64,
+) -> MapUpdateResult needs {} {
+    let res = lookup(map, desktop_id)
+    if (res.found == 0u8) {
+        return MapUpdateResult { map: map, verdict: VERDICT_MISSING_DESKTOP }
+    }
+    if (res.entry.active == 0u8) {
+        return MapUpdateResult { map: map, verdict: VERDICT_REVOKED }
+    }
+    if (new_lease_epoch <= res.entry.lease_epoch) {
+        return MapUpdateResult { map: map, verdict: VERDICT_REGRESSION_REJECTED }
+    }
+    let updated = DesktopEpochEntry {
+        desktop_id: res.entry.desktop_id,
+        generation: res.entry.generation,
+        lease_epoch: new_lease_epoch,
+        owner_token: res.entry.owner_token,
+        active: 1u8,
+    }
+    MapUpdateResult { map: register(map, updated), verdict: VERDICT_MATCH }
+}
+
+pub fn validate_lease(
+    map: DesktopEpochMap,
+    desktop_id: u64,
+    generation: u64,
+    lease_epoch: u64,
+    owner_token: u64,
+) -> u8 needs {} {
+    let res = lookup(map, desktop_id)
+    if (res.found == 0u8) {
+        return VERDICT_MISSING_DESKTOP
+    }
+    if (res.entry.active == 0u8) {
+        return VERDICT_REVOKED
+    }
+    if (res.entry.desktop_id != desktop_id) {
+        return VERDICT_CROSS_DESKTOP_MISMATCH
+    }
+    if (res.entry.generation != generation) {
+        return VERDICT_STALE_GENERATION
+    }
+    if (res.entry.lease_epoch != lease_epoch) {
+        return VERDICT_STALE_LEASE_EPOCH
+    }
+    if (res.entry.owner_token != owner_token) {
+        return VERDICT_OWNER_MISMATCH
+    }
+    VERDICT_MATCH
+}
+
+pub fn revoke(map: DesktopEpochMap, desktop_id: u64) -> MapUpdateResult needs {} {
+    let res = lookup(map, desktop_id)
+    if (res.found == 0u8) {
+        return MapUpdateResult { map: map, verdict: VERDICT_MISSING_DESKTOP }
+    }
+    let revoked = DesktopEpochEntry {
+        desktop_id: res.entry.desktop_id,
+        generation: res.entry.generation,
+        lease_epoch: res.entry.lease_epoch,
+        owner_token: res.entry.owner_token,
+        active: 0u8,
+    }
+    MapUpdateResult { map: register(map, revoked), verdict: VERDICT_MATCH }
+}
+
+pub fn detect_drift(
+    expected_desktop_id: u64,
+    expected_generation: u64,
+    expected_lease_epoch: u64,
+    current: DesktopEpochEntry,
+) -> DriftReport needs {} {
+    let verdict: u8 = VERDICT_MATCH
+    if (current.active == 0u8) {
+        verdict = VERDICT_REVOKED
+    } else if (current.desktop_id != expected_desktop_id) {
+        verdict = VERDICT_CROSS_DESKTOP_MISMATCH
+    } else if (current.generation != expected_generation) {
+        verdict = VERDICT_STALE_GENERATION
+    } else if (current.lease_epoch != expected_lease_epoch) {
+        verdict = VERDICT_STALE_LEASE_EPOCH
+    }
+    DriftReport {
+        verdict: verdict,
+        expected_desktop_id: expected_desktop_id,
+        actual_desktop_id: current.desktop_id,
+        expected_generation: expected_generation,
+        actual_generation: current.generation,
+        expected_lease_epoch: expected_lease_epoch,
+        actual_lease_epoch: current.lease_epoch,
+    }
+}
+
+pub fn test_register_and_lookup() -> u8 needs {} {
+    let m = empty_map()
+    let miss = lookup(m, 101u64)
+    if (miss.found != 0u8) {
+        return 1u8
+    }
+    m = register(m, DesktopEpochEntry {
+        desktop_id: 101u64,
+        generation: 1u64,
+        lease_epoch: 10u64,
+        owner_token: 9001u64,
+        active: 1u8,
+    })
+    let hit = lookup(m, 101u64)
+    if (hit.found != 1u8 || hit.entry.generation != 1u64 || hit.entry.lease_epoch != 10u64) {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_monotonic_advance_and_bump() -> u8 needs {} {
+    let m = register(empty_map(), DesktopEpochEntry {
+        desktop_id: 202u64,
+        generation: 2u64,
+        lease_epoch: 5u64,
+        owner_token: 777u64,
+        active: 1u8,
+    })
+    let reg_gen = advance_generation(m, 202u64, 2u64)
+    if (reg_gen.verdict != VERDICT_REGRESSION_REJECTED) {
+        return 1u8
+    }
+    let ok_gen = advance_generation(m, 202u64, 3u64)
+    if (ok_gen.verdict != VERDICT_MATCH) {
+        return 2u8
+    }
+    let reg_ep = bump_lease_epoch(ok_gen.map, 202u64, 4u64)
+    if (reg_ep.verdict != VERDICT_REGRESSION_REJECTED) {
+        return 3u8
+    }
+    let ok_ep = bump_lease_epoch(ok_gen.map, 202u64, 6u64)
+    if (ok_ep.verdict != VERDICT_MATCH) {
+        return 4u8
+    }
+    let hit = lookup(ok_ep.map, 202u64)
+    if (hit.entry.generation != 3u64 || hit.entry.lease_epoch != 6u64) {
+        return 5u8
+    }
+    0u8
+}
+
+pub fn test_validate_lease_and_revoke() -> u8 needs {} {
+    let m = register(empty_map(), DesktopEpochEntry {
+        desktop_id: 303u64,
+        generation: 4u64,
+        lease_epoch: 9u64,
+        owner_token: 4242u64,
+        active: 1u8,
+    })
+    if (validate_lease(m, 999u64, 4u64, 9u64, 4242u64) != VERDICT_MISSING_DESKTOP) {
+        return 1u8
+    }
+    if (validate_lease(m, 303u64, 3u64, 9u64, 4242u64) != VERDICT_STALE_GENERATION) {
+        return 2u8
+    }
+    if (validate_lease(m, 303u64, 4u64, 8u64, 4242u64) != VERDICT_STALE_LEASE_EPOCH) {
+        return 3u8
+    }
+    if (validate_lease(m, 303u64, 4u64, 9u64, 1111u64) != VERDICT_OWNER_MISMATCH) {
+        return 4u8
+    }
+    if (validate_lease(m, 303u64, 4u64, 9u64, 4242u64) != VERDICT_MATCH) {
+        return 5u8
+    }
+    let rev = revoke(m, 303u64)
+    if (rev.verdict != VERDICT_MATCH) {
+        return 6u8
+    }
+    if (validate_lease(rev.map, 303u64, 4u64, 9u64, 4242u64) != VERDICT_REVOKED) {
+        return 7u8
+    }
+    0u8
+}
+
+pub fn test_detect_drift() -> u8 needs {} {
+    let active_entry = DesktopEpochEntry {
+        desktop_id: 10u64,
+        generation: 5u64,
+        lease_epoch: 12u64,
+        owner_token: 88u64,
+        active: 1u8,
+    }
+    if (detect_drift(10u64, 5u64, 12u64, active_entry).verdict != VERDICT_MATCH) {
+        return 1u8
+    }
+    if (detect_drift(11u64, 5u64, 12u64, active_entry).verdict != VERDICT_CROSS_DESKTOP_MISMATCH) {
+        return 2u8
+    }
+    if (detect_drift(10u64, 4u64, 12u64, active_entry).verdict != VERDICT_STALE_GENERATION) {
+        return 3u8
+    }
+    if (detect_drift(10u64, 5u64, 11u64, active_entry).verdict != VERDICT_STALE_LEASE_EPOCH) {
+        return 4u8
+    }
+    let revoked_entry = DesktopEpochEntry {
+        desktop_id: 10u64,
+        generation: 5u64,
+        lease_epoch: 12u64,
+        owner_token: 88u64,
+        active: 0u8,
+    }
+    if (detect_drift(10u64, 5u64, 12u64, revoked_entry).verdict != VERDICT_REVOKED) {
+        return 5u8
+    }
+    0u8
+}

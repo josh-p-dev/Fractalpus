@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
+from fractalpus.bus.wave_cone_preflight import run_wave_cone_preflight
 
 
 def run_batch_initial_checks(
@@ -126,6 +127,19 @@ def validate_manifest_snapshot_candidates(
             if snap_pi:
                 cand_entry["parent_issue"] = snap_pi
         snap_candidates.append(cand_entry)
+    cone_receipt = run_wave_cone_preflight(
+        snap_active_existing + snap_candidates,
+        allow_overlap=allow_overlap,
+    )
+    snap_manifest["wave_cone_preflight"] = cone_receipt.to_dict()
+    if not cone_receipt.ok and not allow_overlap:
+        init_flag = bool(cone_receipt.init_py_contentions)
+        raise ob.BusUserError(
+            f"Wave-plan conflict-cone preflight failed closed: "
+            f"{len(cone_receipt.conflict_pairs)} conflict pair(s), "
+            f"init_py_contention={init_flag} ({cone_receipt.elapsed_ms:.2f}ms).",
+            hint="Use strictly disjoint owned_globs or pass --allow-overlap.",
+        )
     ob._validate_reservation_conflicts(
         snap_active_existing,
         snap_candidates,

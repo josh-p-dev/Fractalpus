@@ -31,6 +31,7 @@ from fractalpus.smartscripts.compiler import (
     mint_patched_version,
     validate_step_safety,
 )
+from fractalpus.smartscripts.drift_detector import detect_drift
 from fractalpus.smartscripts.healer import (
     StepFailureContext,
     _health_lock,
@@ -584,6 +585,18 @@ def probe_runtime_drift(
         severity = "info"
         recommended_action = "none"
 
+    receipt_details = dict(details) if details is not None else {}
+    if "drift_report" not in receipt_details:
+        drift_report = detect_drift(
+            skill_id,
+            schema_errors=None if cli_schema_ok else [err_text or "cli_schema_drift"],
+            dry_run_ok=dry_run_ok,
+            dry_run_error="" if dry_run_ok else (err_text or "dry_run_failure"),
+            breaker_state=breaker_state,
+            error=err_text,
+        )
+        receipt_details["drift_report"] = drift_report.to_dict()
+
     receipt = CanaryDriftReceipt(
         skill_id=skill_id,
         drifted=drifted,
@@ -593,7 +606,7 @@ def probe_runtime_drift(
         breaker_state=breaker_state,
         reason=err_text if err_text else (drift_kind if drifted else ""),
         timestamp_utc=_utc_now_iso(),
-        details=dict(details) if details is not None else {},
+        details=receipt_details,
     )
     if drifted and store_dir is not None:
         emit_drift_receipt(receipt, store_dir=store_dir)
@@ -1129,6 +1142,14 @@ class SmartScriptCanary:
         try:
             manifest, _, script_path = self.store.load_manifest(skill_id)
         except (FileNotFoundError, ValueError, OSError) as exc:
+            load_err = f"load_failed: {exc}"
+            drift_report = detect_drift(
+                skill_id,
+                integrity_ok=False,
+                integrity_error=load_err,
+                breaker_state=breaker_state,
+                error=load_err,
+            )
             receipt = CanaryDriftReceipt(
                 skill_id=skill_id,
                 drifted=True,
@@ -1136,8 +1157,9 @@ class SmartScriptCanary:
                 severity="critical",
                 recommended_action="recompile",
                 breaker_state=breaker_state,
-                reason=f"load_failed: {exc}",
+                reason=load_err,
                 timestamp_utc=_utc_now_iso(),
+                details={"drift_report": drift_report.to_dict()},
             )
             if emit_receipt:
                 emit_drift_receipt(receipt, store_dir=self.store_dir)
@@ -1145,6 +1167,14 @@ class SmartScriptCanary:
 
         integrity_ok, integrity_err = manifest.verify_integrity(script_path)
         if not integrity_ok:
+            int_err_msg = f"integrity_failed: {integrity_err}"
+            drift_report = detect_drift(
+                skill_id,
+                integrity_ok=False,
+                integrity_error=int_err_msg,
+                breaker_state=breaker_state,
+                error=int_err_msg,
+            )
             receipt = CanaryDriftReceipt(
                 skill_id=skill_id,
                 drifted=True,
@@ -1152,9 +1182,12 @@ class SmartScriptCanary:
                 severity="critical",
                 recommended_action="recompile",
                 breaker_state=breaker_state,
-                reason=f"integrity_failed: {integrity_err}",
+                reason=int_err_msg,
                 timestamp_utc=_utc_now_iso(),
-                details={"version": int(manifest.version)},
+                details={
+                    "version": int(manifest.version),
+                    "drift_report": drift_report.to_dict(),
+                },
             )
             if emit_receipt:
                 emit_drift_receipt(receipt, store_dir=self.store_dir)
@@ -1189,10 +1222,22 @@ class SmartScriptCanary:
             err_parts.append("; ".join(schema_errors))
         if not dry_run_ok:
             err_parts.append(f"dry_run_failed: {dry_run_err}")
+        combined_err = "; ".join(err_parts)
+
+        drift_report = detect_drift(
+            skill_id,
+            schema_errors=schema_errors,
+            dry_run_ok=dry_run_ok,
+            dry_run_error=dry_run_err,
+            integrity_ok=True,
+            integrity_error="",
+            breaker_state=breaker_state,
+            error=combined_err,
+        )
 
         receipt = probe_runtime_drift(
             skill_id,
-            error="; ".join(err_parts),
+            error=combined_err,
             cli_schema_ok=cli_schema_ok,
             dry_run_ok=dry_run_ok,
             breaker_state=breaker_state,
@@ -1202,6 +1247,7 @@ class SmartScriptCanary:
                 "cli_schema_ok": cli_schema_ok,
                 "dry_run_ok": dry_run_ok,
                 "schema_errors": schema_errors,
+                "drift_report": drift_report.to_dict(),
             },
         )
         return receipt

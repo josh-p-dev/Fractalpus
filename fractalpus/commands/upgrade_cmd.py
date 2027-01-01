@@ -1859,130 +1859,139 @@ def register_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
         "upgrade",
         help="Refresh plugin install and run idempotent .ops/ and AGENTS.md migrations.",
     )
-    p_upgrade.add_argument("--repo", help="Repository directory to upgrade (defaults to cwd).")
-    p_upgrade.add_argument("--all-repos", action="store_true", help="Upgrade all repositories registered in the fleet registry.")
-    p_upgrade.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files or plugin install.")
-    p_upgrade.add_argument("--migrate-legacy", action="store_true", help="Merge missing keys from .ops/ORG_CONFIG.json and archive it.")
-    p_upgrade.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
-    p_upgrade.add_argument(
+
+    g_source = p_upgrade.add_argument_group("Source")
+    g_source.add_argument("--repo", help="Repository directory to upgrade (defaults to cwd).")
+    g_source.add_argument("--all-repos", action="store_true", help="Upgrade all repositories registered in the fleet registry.")
+    g_source.add_argument(
         "--from-github",
         action="store_true",
         help="Fetch and install the latest wheel/source from GitHub, refresh plugin install, write lockfile, and run doctor.",
     )
-    p_upgrade.add_argument(
+    g_source.add_argument(
         "--auto-upgrade",
         action="store_true",
         help="Non-interactive downstream pull alias for --from-github.",
     )
-    p_upgrade.add_argument(
+    g_source.add_argument(
         "--ref",
         default="main",
         help="Git branch, tag, or commit SHA to install with --from-github (default: main).",
     )
-    p_upgrade.add_argument(
-        "--mode",
-        choices=("link", "junction", "symlink", "copy"),
-        default=None,
-        help="Plugin install mode when installing/refreshing (default: link, or copy for wheel _plugin_root).",
-    )
-    p_upgrade.add_argument(
-        "--force",
-        action="store_true",
-        help="Force pip reinstall (--force-reinstall --no-deps) during --from-github even if commit SHA is unchanged.",
-    )
-    p_upgrade.add_argument(
-        "--check",
-        action="store_true",
-        help="Read-only check comparing installed version against the latest GitHub Release.",
-    )
-    p_upgrade.add_argument(
-        "--latest",
-        action="store_true",
-        help="Resolve the latest GitHub Release tag dynamically and upgrade to it (refuses silent downgrades unless --allow-downgrade is passed).",
-    )
-    p_upgrade.add_argument(
-        "--allow-downgrade",
-        action="store_true",
-        help="Allow `upgrade --latest` to install a release older than the currently installed version.",
-    )
-    p_upgrade.add_argument(
-        "--skip-gh-binaries",
-        action="store_true",
-        help="Skip auto-refreshing Windows Ghost Hands binaries (ghost-hands-cli.exe/ghost-handsd.exe) after a GitHub upgrade.",
-    )
-    p_upgrade.add_argument(
-        "--skip-native-binaries",
-        action="store_true",
-        help="Skip auto-refreshing unified native Blood binary (fractalpus-native) after a GitHub upgrade.",
-    )
-    p_upgrade.add_argument(
+    g_source.add_argument(
         "--local-main",
         action="store_true",
         help="Run canary-shielded local self-upgrade directly from a verified local main checkout.",
     )
-    p_upgrade.add_argument(
+    g_source.add_argument(
         "--repo-root",
         default=None,
         help="Local repository checkout root for --local-main (defaults to --repo or cwd).",
     )
-    p_upgrade.add_argument(
-        "--skip-wheel",
+    g_source.add_argument(
+        "--latest",
         action="store_true",
-        help="Skip building/installing the local Python wheel during --local-main.",
+        help="Resolve the latest GitHub Release tag dynamically and upgrade to it (refuses silent downgrades unless --allow-downgrade is passed).",
     )
-    p_upgrade.add_argument(
-        "--skip-native",
-        action="store_true",
-        help="Skip rebuilding/staging unified native Blood binary during --local-main.",
-    )
-    p_upgrade.add_argument(
-        "--rebuild-native",
-        action="store_true",
-        help="Force rebuilding and staging unified native Blood binary during --local-main.",
-    )
-    p_upgrade.add_argument(
+    g_source.add_argument(
         "--exact-tag",
         action="store_true",
         help="Allow explicit downgrade/pin to an exact older git tag, overriding the monotonic anti-downgrade guard.",
     )
-    p_upgrade.add_argument(
+    g_source.add_argument(
+        "--allow-downgrade",
+        action="store_true",
+        help="Allow `upgrade --latest` to install a release older than the currently installed version.",
+    )
+    g_source.add_argument(
+        "--check",
+        action="store_true",
+        help="Read-only check comparing installed version against the latest GitHub Release.",
+    )
+    g_source.add_argument("--plugins-dir", help="Plugins parent directory (defaults to ~/.gemini/config/plugins).")
+    g_source.add_argument(
+        "--home-dir",
+        default=None,
+        help="Home directory override for --heal (defaults to current user home).",
+    )
+
+    g_safety = p_upgrade.add_argument_group("Safety & Verification")
+    g_safety.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files or plugin install.")
+    g_safety.add_argument(
+        "--force",
+        action="store_true",
+        help="Force pip reinstall (--force-reinstall --no-deps) during --from-github even if commit SHA is unchanged.",
+    )
+    g_safety.add_argument(
         "--verify-live-release",
         action="store_true",
         help="Run the fail-closed live release activation gate after upgrade.",
     )
-    p_upgrade.add_argument(
+    g_safety.add_argument(
         "--heal",
         action=_HealFlagAction,
         default=False,
         help="Self-heal dirty installs (split-brain site-packages, stale MCP PIDs, lockfile, hooks.json, shadow plugins).",
     )
-    p_upgrade.add_argument(
-        "--home-dir",
+    g_safety.add_argument("--migrate-legacy", action="store_true", help="Merge missing keys from .ops/ORG_CONFIG.json and archive it.")
+
+    g_components = p_upgrade.add_argument_group("Components")
+    g_components.add_argument(
+        "--mode",
+        choices=("link", "junction", "symlink", "copy"),
         default=None,
-        help="Home directory override for --heal (defaults to current user home).",
+        help="Plugin install mode when installing/refreshing (default: link, or copy for wheel _plugin_root).",
     )
-    p_upgrade.add_argument(
+    g_components.add_argument(
+        "--skip-gh-binaries",
+        action="store_true",
+        help="Skip auto-refreshing Windows Ghost Hands binaries (ghost-hands-cli.exe/ghost-handsd.exe) after a GitHub upgrade.",
+    )
+    g_components.add_argument(
+        "--skip-native-binaries",
+        action="store_true",
+        help="Skip auto-refreshing unified native Blood binary (fractalpus-native) after a GitHub upgrade.",
+    )
+    g_components.add_argument(
+        "--skip-wheel",
+        action="store_true",
+        help="Skip building/installing the local Python wheel during --local-main.",
+    )
+    g_components.add_argument(
+        "--skip-native",
+        action="store_true",
+        help="Skip rebuilding/staging unified native Blood binary during --local-main.",
+    )
+    g_components.add_argument(
+        "--rebuild-native",
+        action="store_true",
+        help="Force rebuilding and staging unified native Blood binary during --local-main.",
+    )
+
+    g_noninteractive = p_upgrade.add_argument_group("Non-Interactive")
+    g_noninteractive.add_argument(
         "-y",
         "--yes",
         action="store_true",
         default=False,
         help="Non-interactive mode: never block on stdin; defer consent onboarding marker for first live session.",
     )
-    p_upgrade.add_argument(
+    g_noninteractive.add_argument(
         "--non-interactive",
         dest="non_interactive",
         action="store_true",
         default=False,
         help="Run non-interactively without prompting for consent; write pending marker instead.",
     )
-    p_upgrade.add_argument(
+    g_noninteractive.add_argument(
         "--no-consent",
         dest="no_consent",
         action="store_true",
         default=False,
         help="Skip interactive consent switchboard prompt during upgrade.",
     )
-    p_upgrade.add_argument("--json", action="store_true", help="Output JSON.")
+    g_noninteractive.add_argument("--json", action="store_true", help="Output JSON.")
+
     p_upgrade.set_defaults(func=cmd_upgrade)
     return p_upgrade
 

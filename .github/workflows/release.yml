@@ -1947,3 +1947,272 @@ jobs:
           PY
             gh release create "$RELEASE_TAG" dist/* --title "Fractalpus $RELEASE_TAG" --notes-file release_notes.md
           fi
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [release]
+    if: github.event_name == 'push' || inputs.tag != ''
+    permissions:
+      contents: read
+      id-token: write
+    environment: pypi
+
+    steps:
+      - name: Determine release tag and version
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          RELEASE_TAG="${INPUT_TAG:-$REF_NAME}"
+          VERSION="${RELEASE_TAG#v}"
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download Python wheel and sdist from GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" --pattern "*.whl" --pattern "*.tar.gz" --dir dist
+          rm -f dist/fractalpus-ghost-hands-*.tar.gz
+          ls -la dist/
+
+      - name: Publish to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  publish-homebrew:
+    name: Generate & Publish Homebrew Formula
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [release]
+    if: github.event_name == 'push' || inputs.tag != ''
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout tag ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Determine release tag and version
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          RELEASE_TAG="${INPUT_TAG:-$REF_NAME}"
+          VERSION="${RELEASE_TAG#v}"
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download SHA256SUMS.txt from GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" --pattern SHA256SUMS.txt --dir dist
+
+      - name: Generate Homebrew formula (dry-run)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          python -B scripts/publish_package_managers.py \
+            --version "$VERSION" \
+            --checksums dist/SHA256SUMS.txt \
+            --out-dir dist/package-managers \
+            --repo "$REPOSITORY" \
+            --dry-run
+
+      - name: Upload Homebrew formula artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-manager-homebrew
+          path: dist/package-managers/homebrew
+          if-no-files-found: error
+
+      - name: Check Homebrew tap token availability
+        id: tap_secret
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -n "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "HAS_HOMEBREW_TAP_TOKEN=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_HOMEBREW_TAP_TOKEN=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Publish Homebrew formula to tap repository
+        if: env.HAS_HOMEBREW_TAP_TOKEN == 'true'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          echo "HOMEBREW_TAP_TOKEN configured; ready to push Homebrew formula for v${VERSION} from dist/package-managers/homebrew."
+
+  publish-winget:
+    name: Generate & Publish WinGet Manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [release]
+    if: github.event_name == 'push' || inputs.tag != ''
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout tag ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Determine release tag and version
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          RELEASE_TAG="${INPUT_TAG:-$REF_NAME}"
+          VERSION="${RELEASE_TAG#v}"
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download SHA256SUMS.txt from GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" --pattern SHA256SUMS.txt --dir dist
+
+      - name: Generate WinGet manifest (dry-run)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          python -B scripts/publish_package_managers.py \
+            --version "$VERSION" \
+            --checksums dist/SHA256SUMS.txt \
+            --out-dir dist/package-managers \
+            --repo "$REPOSITORY" \
+            --dry-run
+
+      - name: Upload WinGet manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-manager-winget
+          path: dist/package-managers/winget
+          if-no-files-found: error
+
+      - name: Check WinGet token availability
+        id: winget_secret
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if [ -n "$WINGET_TOKEN" ]; then
+            echo "HAS_WINGET_TOKEN=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_WINGET_TOKEN=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Publish WinGet manifest
+        if: env.HAS_WINGET_TOKEN == 'true'
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          echo "WINGET_TOKEN configured; ready to push WinGet manifest for v${VERSION} from dist/package-managers/winget."
+
+  publish-scoop:
+    name: Generate & Publish Scoop Manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [release]
+    if: github.event_name == 'push' || inputs.tag != ''
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout tag ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Determine release tag and version
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          RELEASE_TAG="${INPUT_TAG:-$REF_NAME}"
+          VERSION="${RELEASE_TAG#v}"
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download SHA256SUMS.txt from GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" --pattern SHA256SUMS.txt --dir dist
+
+      - name: Generate Scoop manifest (dry-run)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          python -B scripts/publish_package_managers.py \
+            --version "$VERSION" \
+            --checksums dist/SHA256SUMS.txt \
+            --out-dir dist/package-managers \
+            --repo "$REPOSITORY" \
+            --dry-run
+
+      - name: Upload Scoop manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-manager-scoop
+          path: dist/package-managers/scoop
+          if-no-files-found: error
+
+      - name: Check Scoop bucket token availability
+        id: scoop_secret
+        env:
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+        run: |
+          if [ -n "$SCOOP_BUCKET_TOKEN" ]; then
+            echo "HAS_SCOOP_BUCKET_TOKEN=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_SCOOP_BUCKET_TOKEN=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Publish Scoop manifest to bucket repository
+        if: env.HAS_SCOOP_BUCKET_TOKEN == 'true'
+        env:
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          echo "SCOOP_BUCKET_TOKEN configured; ready to push Scoop manifest for v${VERSION} from dist/package-managers/scoop."

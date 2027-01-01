@@ -120,6 +120,23 @@ _WALL_METADATA_FLAGS: Final[tuple[tuple[str, frozenset[str], str], ...]] = (
     ),
 )
 
+_EGRESS_VERBS: Final[tuple[str, ...]] = ("curl", "wget", "nc", "netcat", "scp", "rsync")
+_SECRET_MARKERS: Final[tuple[str, ...]] = (
+    r"\.env",
+    "id_rsa",
+    "id_ed25519",
+    "credentials",
+    r"\.pem",
+    r"\.key",
+    "secret",
+    "token",
+    "horcrux",
+)
+_EGRESS_SECRET_EXFIL_RE: Final[re.Pattern[str]] = re.compile(
+    rf"\b(?:{'|'.join(_EGRESS_VERBS)})\b.*(?:{'|'.join(_SECRET_MARKERS)})",
+    re.IGNORECASE,
+)
+
 _WALL_TEXT_PATTERNS: Final[tuple[tuple[str, tuple[re.Pattern[str], ...], str], ...]] = (
     (
         WALL_EXTERNAL_BILLABLE_CLOUD_SPEND,
@@ -184,10 +201,7 @@ _WALL_TEXT_PATTERNS: Final[tuple[tuple[str, tuple[re.Pattern[str], ...], str], .
                 re.IGNORECASE,
             ),
             re.compile(r"forbidden[_ -]?path", re.IGNORECASE),
-            re.compile(
-                r"\b(?:curl|wget|nc|netcat|scp|rsync)\b.*(?:\.env|id_rsa|id_ed25519|credentials|\.pem|\.key|secret|token|horcrux)",
-                re.IGNORECASE,
-            ),
+            _EGRESS_SECRET_EXFIL_RE,
         ),
         "Secret exfiltration or forbidden path access is blocked by immutable hard wall",
     ),

@@ -808,3 +808,28 @@ def analyze_epic_code_drift(
         "drifted_count": len(findings),
         "findings": findings,
     }
+
+
+def reconcile_board_roadmap_claims(
+    issues: Sequence[Mapping[str, Any]],
+    *,
+    open_prs: Sequence[Mapping[str, Any]] | None = None,
+    merged_prs: Sequence[Mapping[str, Any]] | None = None,
+    leases: Sequence[Mapping[str, Any]] | None = None,
+    stale_hours: float = 24.0,
+    now: _dt.datetime | str | None = None,
+) -> dict[str, Any]:
+    """Delegate cross-wave roadmap claim reconciliation to ``roadmap_claim_reconciler``."""
+    from fractalpus.board_cells.roadmap_claim_reconciler import (
+        reconcile_roadmap_claims as _reconcile_roadmap_claims,
+    )
+
+    report = _reconcile_roadmap_claims(
+        issues,
+        open_prs=open_prs,
+        merged_prs=merged_prs,
+        leases=leases,
+        stale_hours=stale_hours,
+        now=now,
+    )
+    return report.to_dict()

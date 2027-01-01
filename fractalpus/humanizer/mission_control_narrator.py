@@ -186,6 +186,7 @@ def narrate_mission_control(
     merge_trains: Sequence[Mapping[str, Any]] | None = None,
     active_epics: Sequence[Mapping[str, Any]] | None = None,
     blockers: Sequence[Mapping[str, Any] | str] | None = None,
+    wave_telemetry: Mapping[str, Any] | None = None,
     title: str = "Mission Control",
     known_usernames: Sequence[str] = (),
 ) -> MissionControlNarrationV1:
@@ -194,6 +195,7 @@ def narrate_mission_control(
     trains_in = list(merge_trains if merge_trains is not None else (data.get("merge_trains") or ()))
     epics_in = list(active_epics if active_epics is not None else (data.get("active_epics") or ()))
     blockers_in = list(blockers if blockers is not None else (data.get("blockers") or ()))
+    wave_in = wave_telemetry if wave_telemetry is not None else data.get("wave_telemetry")
 
     redactions: dict[str, int] = {"secrets": 0, "paths": 0, "uuids": 0, "usernames": 0}
 
@@ -301,6 +303,26 @@ def narrate_mission_control(
         sections.extend(blocker_lines)
     else:
         sections.append("- No blockers reported.")
+
+    if isinstance(wave_in, Mapping):
+        from fractalpus.humanizer.plain_english_wave_narrator import (
+            narrate_wave_plain_english,
+        )
+
+        wave_report = narrate_wave_plain_english(
+            wave_in,
+            known_usernames=known_usernames,
+        )
+        _merge_counts(redactions, wave_report.redaction_receipt.get("redactions_applied") or {})
+        sections.append("")
+        sections.append("Wave Updates:")
+        sections.append(wave_report.headline)
+        sections.extend(
+            wave_report.pr_lines
+            + wave_report.ci_lines
+            + wave_report.worktree_lines
+            + wave_report.blocker_lines
+        )
 
     summary = "\n".join(sections)
     zero_raw_leaks = not _has_raw_leak(summary, known_usernames=known_usernames)

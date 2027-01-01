@@ -175,3 +175,91 @@ test "test_fail_closed_invalid_ids_and_commands" {
         assert(code == 1u8)
     }
 }
+
+pub fn test_wm3_audio_priority_and_fallback() -> u8 {
+    let leak_wins = AudioRouteEntry {
+        pid: 501u64,
+        seat_id: "seat-1",
+        process_name: "app-multi-fault",
+        endpoint_id: "wrong-ep",
+        expected_endpoint_id: "virt-1",
+        sample_rate_hz: 0u64,
+        volume_pct: 150u64,
+        muted: true,
+        leak_to_primary: true,
+    }
+    if (audio_route_s0.classify_audio_route_reason(leak_wins) != "leak_to_primary") { return 1u8 }
+
+    let mismatch_next = AudioRouteEntry {
+        pid: 502u64,
+        seat_id: "seat-1",
+        process_name: "app-mismatch",
+        endpoint_id: "wrong-ep",
+        expected_endpoint_id: "virt-1",
+        sample_rate_hz: 0u64,
+        volume_pct: 150u64,
+        muted: true,
+        leak_to_primary: false,
+    }
+    if (audio_route_s0.classify_audio_route_reason(mismatch_next) != "endpoint_mismatch") { return 2u8 }
+
+    let no_expected = AudioRouteEntry {
+        pid: 503u64,
+        seat_id: "seat-1",
+        process_name: "app-fallback",
+        endpoint_id: "any-ep",
+        expected_endpoint_id: "",
+        sample_rate_hz: 48000u64,
+        volume_pct: 50u64,
+        muted: false,
+        leak_to_primary: false,
+    }
+    if (audio_route_s0.classify_audio_route_reason(no_expected) != "ok") { return 3u8 }
+    0u8
+}
+
+pub fn test_wm3_audio_boundaries_and_malformed() -> u8 {
+    let zero_rate = AudioRouteEntry {
+        pid: 601u64, seat_id: "s1", process_name: "r0",
+        endpoint_id: "e1", expected_endpoint_id: "e1",
+        sample_rate_hz: 0u64, volume_pct: 150u64, muted: true, leak_to_primary: false,
+    }
+    if (audio_route_s0.classify_audio_route_reason(zero_rate) != "invalid_sample_rate") { return 1u8 }
+
+    let vol_100 = AudioRouteEntry {
+        pid: 602u64, seat_id: "s1", process_name: "v100",
+        endpoint_id: "e1", expected_endpoint_id: "e1",
+        sample_rate_hz: 48000u64, volume_pct: 100u64, muted: false, leak_to_primary: false,
+    }
+    if (audio_route_s0.classify_audio_route_reason(vol_100) != "ok") { return 2u8 }
+
+    let vol_101 = AudioRouteEntry {
+        pid: 603u64, seat_id: "s1", process_name: "v101",
+        endpoint_id: "e1", expected_endpoint_id: "e1",
+        sample_rate_hz: 48000u64, volume_pct: 101u64, muted: false, leak_to_primary: false,
+    }
+    if (audio_route_s0.classify_audio_route_reason(vol_101) != "invalid_volume") { return 3u8 }
+
+    let bad_args = Vec<str>.new()
+    bad_args.push("unknown-wm3-cmd")
+    provide { std.sys.Stdio.Capture } {
+        let code = audio_route_s0.run_cli_args(bad_args.view_of())
+        if (code != 1u8) { return 4u8 }
+    }
+    0u8
+}
+
+pub fn test_wm3_audio_determinism() -> u8 {
+    let routes1 = Vec<AudioRouteEntry>.new()
+    routes1.push(AudioRouteEntry {
+        pid: 701u64, seat_id: "s1", process_name: "det",
+        endpoint_id: "e1", expected_endpoint_id: "e1",
+        sample_rate_hz: 48000u64, volume_pct: 80u64, muted: false, leak_to_primary: false,
+    })
+    let routes2 = routes1.clone()
+    let r1 = audio_route_s0.validate_audio_routes(ValidateRequest { routes: routes1 })
+    let r2 = audio_route_s0.validate_audio_routes(ValidateRequest { routes: routes2 })
+    if (r1.valid_count != r2.valid_count || r1.invalid_count != r2.invalid_count) { return 1u8 }
+    if (r1.valid[0].reason != r2.valid[0].reason) { return 2u8 }
+    0u8
+}

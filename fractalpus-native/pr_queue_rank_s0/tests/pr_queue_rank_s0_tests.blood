@@ -204,3 +204,93 @@ test "pr_queue_rank_s0_wk1_hardening_invariants" {
     assert(test_rank_pr_queue_tie_break_and_empty_files() == 0u8)
     assert(test_rank_pr_queue_dedups_repeated_overlaps() == 0u8)
 }
+
+pub fn test_starvation_guard_empty_and_normal() -> u8 {
+    let empty = evaluate_starvation_guard(StarvationGuardRequest {
+        prs: []
+        sla_threshold_seconds: 3600
+        age_weight: 1
+        dep_weight: 10
+    })
+    if (!empty.ok || empty.backend != "blood_s0") {
+        return 1u8
+    }
+    if (empty.ranked_order.len() != 0 || empty.promoted.len() != 0 || empty.starved_count != 0) {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn test_starvation_guard_promotes_old_and_blocking_prs() -> u8 {
+    let req = StarvationGuardRequest {
+        prs: [
+            StarvationPrInput { pr_number: 1, base_priority: 50, age_seconds: 10, blocked_dependents: 0, ci_green: true }
+            StarvationPrInput { pr_number: 2, base_priority: 10, age_seconds: 100, blocked_dependents: 0, ci_green: true }
+            StarvationPrInput { pr_number: 3, base_priority: 10, age_seconds: 100, blocked_dependents: 3, ci_green: true }
+            StarvationPrInput { pr_number: 4, base_priority: 100, age_seconds: 500, blocked_dependents: 5, ci_green: false }
+        ]
+        sla_threshold_seconds: 60
+        age_weight: 1
+        dep_weight: 10
+    }
+    let resp = evaluate_starvation_guard(req)
+    if (!resp.ok || resp.backend != "blood_s0") {
+        return 1u8
+    }
+    if (resp.ranked_order.len() != 4) {
+        return 2u8
+    }
+    // PR 3: 10 + 100 + 30 = 140 (ci_green)
+    // PR 2: 10 + 100 + 0  = 110 (ci_green)
+    // PR 1: 50 + 10  + 0  = 60  (ci_green)
+    // PR 4: 100 + 500 + 50 = 650 (ci_green = false -> last)
+    if (resp.ranked_order[0] != 3 || resp.ranked_order[1] != 2 || resp.ranked_order[2] != 1 || resp.ranked_order[3] != 4) {
+        return 3u8
+    }
+    if (resp.starved_count != 3) {
+        return 4u8
+    }
+    if (resp.results[0].reason_code != "STARVED_AGE_AND_DEPENDENTS") {
+        return 5u8
+    }
+    if (resp.results[1].reason_code != "STARVED_AGE_SLA") {
+        return 6u8
+    }
+    if (resp.results[2].reason_code != "AGE_BOOSTED") {
+        return 7u8
+    }
+    if (!resp.results[0].promoted || !resp.results[1].promoted || !resp.results[3].promoted) {
+        return 8u8
+    }
+    0u8
+}
+
+pub fn test_starvation_guard_deterministic_tie_break() -> u8 {
+    let req = StarvationGuardRequest {
+        prs: [
+            StarvationPrInput { pr_number: 30, base_priority: 10, age_seconds: 0, blocked_dependents: 0, ci_green: true }
+            StarvationPrInput { pr_number: 10, base_priority: 10, age_seconds: 0, blocked_dependents: 0, ci_green: true }
+            StarvationPrInput { pr_number: 20, base_priority: 10, age_seconds: 0, blocked_dependents: 0, ci_green: true }
+        ]
+        sla_threshold_seconds: 0
+        age_weight: 0
+        dep_weight: 0
+    }
+    let resp = evaluate_starvation_guard(req)
+    if (!resp.ok || resp.ranked_order.len() != 3) {
+        return 1u8
+    }
+    if (resp.ranked_order[0] != 10 || resp.ranked_order[1] != 20 || resp.ranked_order[2] != 30) {
+        return 2u8
+    }
+    if (resp.starved_count != 0 || resp.promoted.len() != 0) {
+        return 3u8
+    }
+    0u8
+}
+
+test "starvation_guard invariants" {
+    assert(test_starvation_guard_empty_and_normal() == 0u8)
+    assert(test_starvation_guard_promotes_old_and_blocking_prs() == 0u8)
+    assert(test_starvation_guard_deterministic_tie_break() == 0u8)
+}

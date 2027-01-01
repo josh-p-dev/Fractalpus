@@ -1,0 +1,191 @@
+namespace pr_queue_rank_s0
+
+@derive(std.Json, Copy)
+pub struct StarvationPrInput {
+    pub pr_number: i64
+    pub base_priority: i64
+    pub age_seconds: i64
+    pub blocked_dependents: i64
+    pub ci_green: bool
+}
+
+@derive(std.Json)
+pub struct StarvationGuardRequest {
+    pub prs: Vec<StarvationPrInput>
+    pub sla_threshold_seconds: i64
+    pub age_weight: i64
+    pub dep_weight: i64
+}
+
+@derive(std.Json)
+pub struct StarvationPrResult {
+    pub pr_number: i64
+    pub base_priority: i64
+    pub age_boost: i64
+    pub dep_boost: i64
+    pub effective_priority: i64
+    pub starved: bool
+    pub promoted: bool
+    pub reason_code: str
+}
+
+@derive(std.Json)
+pub struct StarvationGuardResponse {
+    pub ok: bool
+    pub backend: str
+    pub ranked_order: Vec<i64>
+    pub promoted: Vec<i64>
+    pub starved_count: i64
+    pub results: Vec<StarvationPrResult>
+    pub error: str
+    pub error_code: str
+}
+
+priv fn base_comes_before(a: StarvationPrInput, b: StarvationPrInput) -> bool {
+    if (a.ci_green != b.ci_green) {
+        return a.ci_green
+    }
+    if (a.base_priority != b.base_priority) {
+        return a.base_priority > b.base_priority
+    }
+    a.pr_number < b.pr_number
+}
+
+priv fn starvation_comes_before(
+    a_pr: StarvationPrInput,
+    a_eff: i64,
+    b_pr: StarvationPrInput,
+    b_eff: i64
+) -> bool {
+    if (a_pr.ci_green != b_pr.ci_green) {
+        return a_pr.ci_green
+    }
+    if (a_eff != b_eff) {
+        return a_eff > b_eff
+    }
+    if (a_pr.age_seconds != b_pr.age_seconds) {
+        return a_pr.age_seconds > b_pr.age_seconds
+    }
+    if (a_pr.blocked_dependents != b_pr.blocked_dependents) {
+        return a_pr.blocked_dependents > b_pr.blocked_dependents
+    }
+    a_pr.pr_number < b_pr.pr_number
+}
+
+/// Evaluates deterministic age/dependency-weighted starvation boosts for a PR queue.
+/// Uses request-supplied weights and SLA threshold with zero global caps or clamps.
+pub fn evaluate_starvation_guard(req: StarvationGuardRequest) -> StarvationGuardResponse {
+    let n = req.prs.len()
+    let eff_age_weight: i64 = if (req.age_weight > 0) { req.age_weight } else { 1 }
+    let eff_dep_weight: i64 = if (req.dep_weight > 0) { req.dep_weight } else { 1 }
+    let sla: i64 = if (req.sla_threshold_seconds > 0) { req.sla_threshold_seconds } else { 0 }
+
+    let age_boosts: Vec<i64> = Vec.with_capacity(n)
+    let dep_boosts: Vec<i64> = Vec.with_capacity(n)
+    let eff_priorities: Vec<i64> = Vec.with_capacity(n)
+    let base_idx: Vec<u64> = Vec.with_capacity(n)
+    let new_idx: Vec<u64> = Vec.with_capacity(n)
+
+    for i in 0..n {
+        let pr = req.prs[i]
+        let age_units: i64 = if (pr.age_seconds > 0) { pr.age_seconds } else { 0 }
+        let dep_units: i64 = if (pr.blocked_dependents > 0) { pr.blocked_dependents } else { 0 }
+        let ab = age_units * eff_age_weight
+        let db = dep_units * eff_dep_weight
+        age_boosts.push(ab)
+        dep_boosts.push(db)
+        eff_priorities.push(pr.base_priority + ab + db)
+        base_idx.push(i)
+        new_idx.push(i)
+    }
+
+    let i: u64 = 1
+    while (i < n) {
+        let key = base_idx[i]
+        let j = i
+        while (j > 0 && base_comes_before(req.prs[key], req.prs[base_idx[j - 1]])) {
+            base_idx[j] = base_idx[j - 1]
+            j -= 1
+        }
+        base_idx[j] = key
+        i += 1
+    }
+
+    let base_pos: Vec<u64> = Vec.filled(n, 0)
+    for pos in 0..n {
+        base_pos[base_idx[pos]] = pos
+    }
+
+    let k: u64 = 1
+    while (k < n) {
+        let key = new_idx[k]
+        let j = k
+        while (j > 0 && starvation_comes_before(
+            req.prs[key],
+            eff_priorities[key],
+            req.prs[new_idx[j - 1]],
+            eff_priorities[new_idx[j - 1]]
+        )) {
+            new_idx[j] = new_idx[j - 1]
+            j -= 1
+        }
+        new_idx[j] = key
+        k += 1
+    }
+
+    let ranked_order: Vec<i64> = Vec.with_capacity(n)
+    let promoted: Vec<i64> = []
+    let results: Vec<StarvationPrResult> = Vec.with_capacity(n)
+    let starved_count: i64 = 0
+
+    for new_pos in 0..n {
+        let idx = new_idx[new_pos]
+        let pr = req.prs[idx]
+        let ab = age_boosts[idx]
+        let db = dep_boosts[idx]
+        let ep = eff_priorities[idx]
+        let dep_units: i64 = if (pr.blocked_dependents > 0) { pr.blocked_dependents } else { 0 }
+        let sla_breached = sla > 0 && pr.age_seconds >= sla
+        let starved = sla_breached
+        let is_promoted = starved || new_pos < base_pos[idx]
+        let reason_code = if (sla_breached && dep_units > 0) {
+            "STARVED_AGE_AND_DEPENDENTS"
+        } else if (sla_breached) {
+            "STARVED_AGE_SLA"
+        } else if (dep_units > 0) {
+            "DEPENDENTS_BOOSTED"
+        } else if (ab > 0) {
+            "AGE_BOOSTED"
+        } else {
+            "NORMAL"
+        }
+        if (starved) {
+            starved_count += 1
+        }
+        if (is_promoted) {
+            promoted.push(pr.pr_number)
+        }
+        ranked_order.push(pr.pr_number)
+        results.push(StarvationPrResult {
+            pr_number: pr.pr_number
+            base_priority: pr.base_priority
+            age_boost: ab
+            dep_boost: db
+            effective_priority: ep
+            starved: starved
+            promoted: is_promoted
+            reason_code: reason_code
+        })
+    }
+
+    StarvationGuardResponse {
+        ok: true
+        backend: "blood_s0"
+        ranked_order: ranked_order
+        promoted: promoted
+        starved_count: starved_count
+        results: results
+        error: ""
+        error_code: ""
+    }
+}

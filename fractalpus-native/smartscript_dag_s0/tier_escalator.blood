@@ -1,0 +1,293 @@
+namespace smartscript_dag_s0
+
+// Pure-Blood Tier Escalation State Machine (S0 -> S1 -> S2 -> S2.5)
+// Honest provenance bitmask & anti-flattening verification.
+// Zero global mutable state; uses pure-Blood pub fn test_*() -> u8 tests.
+
+// Tier constants
+pub const TIER_S0: u8 = 0u8
+pub const TIER_S1: u8 = 1u8
+pub const TIER_S2: u8 = 2u8
+pub const TIER_S2_5: u8 = 3u8
+
+// Provenance bitmask flags
+pub const PROV_DETERMINISTIC_LOCAL: u64 = 1u64
+pub const PROV_HOSTED_JEV: u64 = 2u64
+pub const PROV_HOSTED_DEEPSEEK: u64 = 4u64
+pub const PROV_HARNESS_AGENT: u64 = 8u64
+pub const PROV_FALLBACK_TAKEN: u64 = 16u64
+pub const PROV_SILENT_FLATTEN_DETECTED: u64 = 32u64
+pub const PROV_RECEIPT_VERIFIED: u64 = 64u64
+
+// Escalation reason codes
+pub const REASON_NONE: u8 = 0u8
+pub const REASON_CONFIDENCE_BELOW_THRESHOLD: u8 = 1u8
+pub const REASON_SCHEMA_VALIDATION_MISS: u8 = 2u8
+pub const REASON_AMBIGUITY: u8 = 3u8
+pub const REASON_RETRY_EXHAUSTED: u8 = 4u8
+pub const REASON_POLICY_GATE: u8 = 5u8
+pub const REASON_EXPLICIT_HARNESS_REQUEST: u8 = 6u8
+
+// Risk classes (for confidence-based routing)
+pub const RISK_LOW: u8 = 0u8
+pub const RISK_MEDIUM: u8 = 1u8
+pub const RISK_HIGH: u8 = 2u8
+pub const RISK_CRITICAL: u8 = 3u8
+
+// Basis-point confidence thresholds (0..10000)
+pub const THRESHOLD_LOW_BPS: u32 = 7000u32
+pub const THRESHOLD_MEDIUM_BPS: u32 = 8500u32
+pub const THRESHOLD_HIGH_BPS: u32 = 9500u32
+pub const THRESHOLD_CRITICAL_BPS: u32 = 9900u32
+
+// Terminal verdicts
+pub const VERDICT_CLEAN_COMPLETE: u8 = 0u8
+pub const VERDICT_HONEST_ESCALATION: u8 = 1u8
+pub const VERDICT_BLOCKED_FAILED: u8 = 2u8
+
+@derive(std.Json)
+pub struct EscalationDecision {
+    pub current_tier: u8
+    pub next_tier: u8
+    pub provenance_flags: u64
+    pub reason_code: u8
+    pub attempt: u32
+    pub anti_flatten_ok: bool
+    pub terminal: bool
+}
+
+priv fn required_flag_for_tier(tier: u8) -> u64 {
+    if (tier == TIER_S0) {
+        PROV_DETERMINISTIC_LOCAL
+    } else if (tier == TIER_S1) {
+        PROV_HOSTED_JEV
+    } else if (tier == TIER_S2) {
+        PROV_HOSTED_DEEPSEEK
+    } else if (tier == TIER_S2_5) {
+        PROV_HARNESS_AGENT
+    } else {
+        0u64
+    }
+}
+
+priv fn is_valid_tier(tier: u8) -> bool {
+    tier <= TIER_S2_5
+}
+
+priv fn threshold_for_risk(risk_class: u8) -> u32 {
+    if (risk_class == RISK_LOW) {
+        THRESHOLD_LOW_BPS
+    } else if (risk_class == RISK_MEDIUM) {
+        THRESHOLD_MEDIUM_BPS
+    } else if (risk_class == RISK_HIGH) {
+        THRESHOLD_HIGH_BPS
+    } else {
+        THRESHOLD_CRITICAL_BPS
+    }
+}
+
+priv fn next_tier_strict(current_tier: u8, reason_code: u8) -> u8 {
+    if (reason_code == REASON_EXPLICIT_HARNESS_REQUEST) {
+        TIER_S2_5
+    } else if (current_tier == TIER_S0) {
+        TIER_S1
+    } else if (current_tier == TIER_S1) {
+        TIER_S2
+    } else {
+        TIER_S2_5
+    }
+}
+
+pub fn validate_provenance(claimed_tier: u8, provenance_flags: u64, prior_tier: u8) -> bool {
+    if (!is_valid_tier(claimed_tier) || !is_valid_tier(prior_tier)) {
+        return false
+    }
+    if ((provenance_flags & PROV_SILENT_FLATTEN_DETECTED) != 0u64) {
+        return false
+    }
+    if (claimed_tier < prior_tier) {
+        return false
+    }
+    let req = required_flag_for_tier(claimed_tier)
+    if (req == 0u64) {
+        return false
+    }
+    (provenance_flags & req) != 0u64
+}
+
+pub fn is_anti_flatten_clean(decision: EscalationDecision) -> bool {
+    if (!decision.anti_flatten_ok) {
+        return false
+    }
+    if ((decision.provenance_flags & PROV_SILENT_FLATTEN_DETECTED) != 0u64) {
+        return false
+    }
+    if (decision.next_tier < decision.current_tier) {
+        return false
+    }
+    is_valid_tier(decision.current_tier) && is_valid_tier(decision.next_tier)
+}
+
+pub fn step_escalation(
+    current_tier: u8,
+    provenance_flags: u64,
+    reason_code: u8,
+    attempt: u32,
+) -> EscalationDecision {
+    if (!is_valid_tier(current_tier)) {
+        return EscalationDecision {
+            current_tier: current_tier
+            next_tier: current_tier
+            provenance_flags: provenance_flags | PROV_SILENT_FLATTEN_DETECTED
+            reason_code: reason_code
+            attempt: attempt
+            anti_flatten_ok: false
+            terminal: true
+        }
+    }
+
+    let prov_ok = validate_provenance(current_tier, provenance_flags, current_tier)
+    if (!prov_ok) {
+        return EscalationDecision {
+            current_tier: current_tier
+            next_tier: current_tier
+            provenance_flags: provenance_flags | PROV_SILENT_FLATTEN_DETECTED
+            reason_code: reason_code
+            attempt: attempt
+            anti_flatten_ok: false
+            terminal: true
+        }
+    }
+
+    if (reason_code == REASON_NONE) {
+        return EscalationDecision {
+            current_tier: current_tier
+            next_tier: current_tier
+            provenance_flags: provenance_flags
+            reason_code: REASON_NONE
+            attempt: attempt
+            anti_flatten_ok: true
+            terminal: true
+        }
+    }
+
+    let next_tier = next_tier_strict(current_tier, reason_code)
+    let is_terminal = current_tier == TIER_S2_5
+    let next_flags = if (next_tier > current_tier) {
+        provenance_flags | PROV_FALLBACK_TAKEN
+    } else {
+        provenance_flags
+    }
+
+    EscalationDecision {
+        current_tier: current_tier
+        next_tier: next_tier
+        provenance_flags: next_flags
+        reason_code: reason_code
+        attempt: attempt + 1u32
+        anti_flatten_ok: next_tier >= current_tier
+        terminal: is_terminal
+    }
+}
+
+pub fn resolve_with_confidence(
+    current_tier: u8,
+    confidence_bps: u32,
+    risk_class: u8,
+    provenance_flags: u64,
+    attempt: u32,
+) -> EscalationDecision {
+    let threshold = threshold_for_risk(risk_class)
+    if (confidence_bps >= threshold) {
+        step_escalation(current_tier, provenance_flags, REASON_NONE, attempt)
+    } else if (risk_class == RISK_CRITICAL) {
+        step_escalation(current_tier, provenance_flags, REASON_POLICY_GATE, attempt)
+    } else {
+        step_escalation(current_tier, provenance_flags, REASON_CONFIDENCE_BELOW_THRESHOLD, attempt)
+    }
+}
+
+pub fn terminal_verdict(decision: EscalationDecision) -> u8 {
+    if (!is_anti_flatten_clean(decision)) {
+        return VERDICT_BLOCKED_FAILED
+    }
+    if (decision.terminal && decision.reason_code == REASON_NONE && decision.next_tier == decision.current_tier) {
+        return VERDICT_CLEAN_COMPLETE
+    }
+    if (decision.next_tier > decision.current_tier) {
+        return VERDICT_HONEST_ESCALATION
+    }
+    VERDICT_BLOCKED_FAILED
+}
+
+// =========================================================================
+// Pure-Blood Behavioral Tests (pub fn test_*() -> u8; 0 = pass, non-zero = fail)
+// =========================================================================
+
+pub fn test_step_escalation_strict_chain() -> u8 {
+    let d0 = step_escalation(TIER_S0, PROV_DETERMINISTIC_LOCAL, REASON_CONFIDENCE_BELOW_THRESHOLD, 0u32)
+    if (d0.next_tier != TIER_S1 || !d0.anti_flatten_ok || d0.terminal || d0.attempt != 1u32) {
+        return 1u8
+    }
+    let d1 = step_escalation(TIER_S1, PROV_HOSTED_JEV, REASON_AMBIGUITY, 1u32)
+    if (d1.next_tier != TIER_S2 || !d1.anti_flatten_ok || d1.terminal || d1.attempt != 2u32) {
+        return 2u8
+    }
+    let d2 = step_escalation(TIER_S2, PROV_HOSTED_DEEPSEEK, REASON_SCHEMA_VALIDATION_MISS, 2u32)
+    if (d2.next_tier != TIER_S2_5 || !d2.anti_flatten_ok || d2.terminal || d2.attempt != 3u32) {
+        return 3u8
+    }
+    let d3 = step_escalation(TIER_S2_5, PROV_HARNESS_AGENT, REASON_RETRY_EXHAUSTED, 3u32)
+    if (d3.next_tier != TIER_S2_5 || !d3.anti_flatten_ok || !d3.terminal) {
+        return 4u8
+    }
+    0u8
+}
+
+pub fn test_validate_provenance_rejects_deception() -> u8 {
+    // Claiming S1 hosted Jev with only PROV_DETERMINISTIC_LOCAL must fail.
+    if (validate_provenance(TIER_S1, PROV_DETERMINISTIC_LOCAL, TIER_S0)) {
+        return 1u8
+    }
+    // Honest S1 with PROV_HOSTED_JEV must pass.
+    if (!validate_provenance(TIER_S1, PROV_HOSTED_JEV | PROV_RECEIPT_VERIFIED, TIER_S0)) {
+        return 2u8
+    }
+    // Flattening S2 back to S0 must fail.
+    if (validate_provenance(TIER_S0, PROV_DETERMINISTIC_LOCAL, TIER_S2)) {
+        return 3u8
+    }
+    // Pre-flagged silent flatten must fail.
+    if (validate_provenance(TIER_S0, PROV_DETERMINISTIC_LOCAL | PROV_SILENT_FLATTEN_DETECTED, TIER_S0)) {
+        return 4u8
+    }
+    0u8
+}
+
+pub fn test_resolve_with_confidence_and_verdicts() -> u8 {
+    let ok_dec = resolve_with_confidence(TIER_S0, 9000u32, RISK_MEDIUM, PROV_DETERMINISTIC_LOCAL | PROV_RECEIPT_VERIFIED, 0u32)
+    if (terminal_verdict(ok_dec) != VERDICT_CLEAN_COMPLETE) {
+        return 1u8
+    }
+    let esc_dec = resolve_with_confidence(TIER_S0, 8000u32, RISK_MEDIUM, PROV_DETERMINISTIC_LOCAL, 0u32)
+    if (esc_dec.next_tier != TIER_S1 || terminal_verdict(esc_dec) != VERDICT_HONEST_ESCALATION) {
+        return 2u8
+    }
+    let crit_dec = resolve_with_confidence(TIER_S1, 9500u32, RISK_CRITICAL, PROV_HOSTED_JEV, 1u32)
+    if (crit_dec.reason_code != REASON_POLICY_GATE || crit_dec.next_tier != TIER_S2) {
+        return 3u8
+    }
+    let bad_dec = step_escalation(TIER_S1, PROV_DETERMINISTIC_LOCAL, REASON_NONE, 0u32)
+    if (is_anti_flatten_clean(bad_dec) || terminal_verdict(bad_dec) != VERDICT_BLOCKED_FAILED) {
+        return 4u8
+    }
+    0u8
+}
+
+pub fn test_explicit_harness_request() -> u8 {
+    let dec = step_escalation(TIER_S0, PROV_DETERMINISTIC_LOCAL, REASON_EXPLICIT_HARNESS_REQUEST, 0u32)
+    if (dec.next_tier != TIER_S2_5 || terminal_verdict(dec) != VERDICT_HONEST_ESCALATION) {
+        return 1u8
+    }
+    0u8
+}

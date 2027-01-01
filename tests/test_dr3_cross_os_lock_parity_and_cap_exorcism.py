@@ -6,6 +6,8 @@ import errno
 import json
 import os
 import pathlib
+import subprocess
+import sys
 import threading
 import time
 from typing import Any
@@ -273,27 +275,23 @@ def test_transient_permission_error_retries_and_exhausts(
         atomic_replace_with_retry(src2, dst, max_attempts=3, base_delay_s=0.001, max_delay_s=0.005)
 
 
-def test_fallback_stale_lock_recovery_by_mtime_and_dead_pid(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(gy_file_lock, "_msvcrt", None)
-    monkeypatch.setattr(gy_file_lock, "_fcntl", None)
-
+def test_fallback_stale_lock_recovery_by_mtime_and_dead_pid(tmp_path: pathlib.Path) -> None:
     # 1. Expired mtime recovery
     lock_mtime = tmp_path / "stale_mtime.lock"
     lock_mtime.write_text("not-a-pid\n", encoding="utf-8")
     old_ts = time.time() - 600.0
     os.utime(lock_mtime, (old_ts, old_ts))
-    with gy_file_lock._graveyard_file_lock(lock_mtime, timeout_s=0.5):
+    with gy_file_lock.acquire_fallback_file_lock(lock_mtime, timeout_s=0.5):
         assert lock_mtime.exists()
     assert not lock_mtime.exists()
 
-    # 2. Dead PID recovery (even when mtime is fresh)
+    # 2. Dead PID recovery using a real exited child process (even when mtime is fresh)
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_pid = proc.pid
+    proc.wait(timeout=10.0)
     lock_pid = tmp_path / "stale_pid.lock"
-    lock_pid.write_text("99999999 0.0\n", encoding="utf-8")
-    monkeypatch.setattr(gy_file_lock, "_pid_is_alive", lambda _pid: False)
-    with gy_file_lock._graveyard_file_lock(lock_pid, timeout_s=0.5):
+    lock_pid.write_text(f"{dead_pid} 0.0\n", encoding="utf-8")
+    with gy_file_lock.acquire_fallback_file_lock(lock_pid, timeout_s=0.5):
         assert lock_pid.exists()
     assert not lock_pid.exists()
 

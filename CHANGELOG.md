@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.52] - 2027-01-01
+
+Mega-Wave micro-release (**11/11 consecutive green micro-releases**) shipping **23 merged commits** since `v5.21.51`, completing **Epic `BE #8155` (3/3)**, **Epic `BI #8172` (3/3)**, **Epic `BJ #8176` (3/3)**, **Epic `BK #8180` (3/3)**, **Epic `BD` (3/3)**, **`BG-1/2`**, **`BH-1/3`**, **`BF-2`**, **`RSI-AY3`**, and Canon Law 1 / perceptual freshness calibrators.
+
+### Added — World-Fabric, Ghost Hands, HUD, Self-Healing & Transactional Upgrade
+- **World-Fabric & Desktop Pool (`BD`, `BE`, `#8189`, `#8192`):** Added z-order collision arbiter wired into `seat_fabric_supervisor` (`#8219`), cross-seat tile-diff streaming broker (`#8220`), DPI-aware multi-monitor viewport router (`#8239`), OS hardware trajectory smoothness & provenance verifier (`#8222`), pixel/UIA read-only cross-check arbiter (`#8233`), frame-delta confidence calibrator (`#8243`), adaptive perceptual freshness decay calibrator (`#8241`), and Canon Law 1 seat boundary & window-ownership verifier (`#8244`).
+- **HUD, Timeline & Zero-Jargon Narration (`BI #8172`):** Added live multi-train velocity & OS headroom cockpit renderer (`#8228`), zero-jargon plain-English wave narrator (`#8237`), and interactive HTML/JSON swarm timeline exporter (`#8231`).
+- **Epistemic Auto-Heal & RSI (`BJ #8176`):** Added live degraded-organ auto-heal probe (`#8226`), recurring scar-to-preflight-check synthesizer (`#8227`), and cross-shift memory-cone compression fidelity verifier (`#8238`).
+- **Transactional Upgrade, Fuzzing & Smoke (`BK #8180`):** Added stage-verify-swap transactional upgrade integrity verifier (`#8229`), isolated wheel+plugin smoke probe cell (`#8242`), and adversarial consent & Bucket-A redaction fuzz suite (`#8235`).
+- **Backpressure, Auto-Nudge, WAL Compiler & Signed Bundles (`BG-1/2`, `BH-1/3`, `BF-2`):** Added proactive stalled-child auto-nudge wired into `wake.py` (`#8225`), live OS RAM/CPU/429 backpressure wave governor (`#8223`), WAL motif compiler with shadow-verify receipt (`#8232`), `smartscript.v2.1` signed-bundle verifier wired into `depot_verifier` (`#8240`), and Pure-Blood S0 adaptive backoff jitter window (`#8230`).
+
+### Fixed — Wiring Parity (`RSI-AY3`)
+- **`RSI-AY3` Plural Rust Test Recognition (`#8168`, `#8221`):** Recognized `tests_*.rs` and `*_tests.rs` plural Rust test files in wiring gates.
+
 ## [5.21.51] - 2027-01-01
 
 Mega-Release (**10/10 consecutive micro-releases**) shipping **7 merged commits** since `v5.21.50`, completing **P0 Epic `BC #8134` (3/3)**, **Epic `BA #8119` (3/3)**, **Epic `BB #8123` (3/3)**, and **`AY-3 #8103`** Rust `ghost-hands-cli`.

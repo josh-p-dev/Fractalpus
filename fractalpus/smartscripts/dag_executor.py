@@ -3234,12 +3234,20 @@ def get_stats(receipt_log_path: Path) -> dict[str, Any]:
     if not receipt_log_path.is_file():
         return zeros
     total_runs = successful_runs = system1_hits = heals_performed = fallbacks = tokens_used = baseline_tokens_saved = 0
+    corrupt_lines = 0
     total_latency_ms = 0.0
-    with receipt_log_path.open("r", encoding="utf-8") as fh:
+    with receipt_log_path.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
-            if not (s := line.strip()):
+            if not (s := line.strip().strip("\x00")):
                 continue
-            data = json.loads(s)
+            try:
+                data = json.loads(s)
+            except (json.JSONDecodeError, ValueError):
+                corrupt_lines += 1
+                continue
+            if not isinstance(data, dict):
+                corrupt_lines += 1
+                continue
             if data.get("execution_mode") == "dry_run" or data.get("hit_or_miss") == "dry_run":
                 continue
             total_runs += 1
@@ -3251,8 +3259,13 @@ def get_stats(receipt_log_path: Path) -> dict[str, Any]:
             tokens_used += int(data.get("tokens_used", 0))
             baseline_tokens_saved += int(data.get("baseline_tokens_saved", 0))
     if not total_runs:
-        return zeros
-    return {"total_runs": total_runs, "successful_runs": successful_runs, "system1_hits": system1_hits, "system1_hit_rate": system1_hits / total_runs, "heals_performed": heals_performed, "fallbacks": fallbacks, "avg_latency_ms": total_latency_ms / total_runs, "tokens_used": tokens_used, "baseline_tokens_saved": baseline_tokens_saved}
+        result = dict(zeros)
+    else:
+        result = {"total_runs": total_runs, "successful_runs": successful_runs, "system1_hits": system1_hits, "system1_hit_rate": system1_hits / total_runs, "heals_performed": heals_performed, "fallbacks": fallbacks, "avg_latency_ms": total_latency_ms / total_runs, "tokens_used": tokens_used, "baseline_tokens_saved": baseline_tokens_saved}
+    if corrupt_lines:
+        result["corrupt_lines"] = corrupt_lines
+        result["warning"] = f"skipped {corrupt_lines} corrupt line(s) in {receipt_log_path.name}"
+    return result
 
 
 def run_skill(

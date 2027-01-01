@@ -445,12 +445,13 @@ def is_self_repo(repo_root: Path | str | None) -> bool:
 
 
 def get_installed_version() -> str:
+    candidates: list[str] = []
     try:
         import fractalpus
 
         ver = str(getattr(fractalpus, "__version__", "") or "").strip().lstrip("vV")
         if ver and ver != "0.0.0":
-            return ver
+            candidates.append(ver)
     except Exception:  # noqa: BLE001, S110
         pass
     try:
@@ -460,7 +461,7 @@ def get_installed_version() -> str:
             if isinstance(data, dict):
                 ver = str(data.get("version") or "").strip().lstrip("vV")
                 if ver and ver != "0.0.0":
-                    return ver
+                    candidates.append(ver)
     except Exception:  # noqa: BLE001, S110
         pass
     try:
@@ -468,10 +469,21 @@ def get_installed_version() -> str:
 
         ver = str(importlib.metadata.version("fractalpus") or "").strip().lstrip("vV")
         if ver and ver != "0.0.0":
-            return ver
+            candidates.append(ver)
     except Exception:  # noqa: BLE001, S110
         pass
-    return "0.0.0"
+    if not candidates:
+        return "0.0.0"
+    best_ver = ""
+    best_sv = None
+    for cand in candidates:
+        sv = parse_semver(cand)
+        if sv is None:
+            continue
+        if best_sv is None or compare_semver(sv, best_sv) > 0:
+            best_sv = sv
+            best_ver = cand
+    return best_ver if best_ver else candidates[0]
 
 
 def resolve_state_dir(
@@ -706,6 +718,17 @@ def _release_has_sha256_asset(body: dict[str, Any]) -> bool:
     return has_wheel and has_sums
 
 
+def _fetch_checksum_manifest_text(url: str, *, timeout: float = 10.0) -> str:
+    """Fetch raw text of a release SHA256SUMS/checksums manifest URL."""
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "fractalpus-auto-upgrade"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
 def fetch_latest_github_release(
     *,
     github_repo: str = DEFAULT_GITHUB_REPO,
@@ -750,13 +773,28 @@ def fetch_latest_github_release(
                         wheel_sha256 = a_sha
                 if _is_checksum_manifest_name(a_lower) and not checksums_url:
                     checksums_url = a_url
+            if wheel_name and not wheel_sha256 and checksums_url:
+                try:
+                    manifest_text = _fetch_checksum_manifest_text(checksums_url, timeout=timeout)
+                    parsed_sha, _parse_err = _parse_checksum_manifest(manifest_text, wheel_name)
+                    if parsed_sha:
+                        wheel_sha256 = parsed_sha
+                        wheel_sha256_verified = True
+                    else:
+                        wheel_sha256 = ""
+                        wheel_sha256_verified = False
+                except Exception:  # noqa: BLE001
+                    wheel_sha256 = ""
+                    wheel_sha256_verified = False
+            elif not wheel_sha256:
+                wheel_sha256_verified = False
             return {
                 "ok": bool(tag),
                 "status": status,
                 "not_modified": False,
                 "tag": tag,
                 "version": version,
-                "etag": new_etag,
+                "etag": new_etag if wheel_sha256_verified else "",
                 "wheel_sha256_verified": wheel_sha256_verified,
                 "wheel_name": wheel_name,
                 "wheel_url": wheel_url,
@@ -1766,10 +1804,15 @@ def run_downstream_auto_upgrade(
             receipt["next_check_utc"] = _format_utc(prev_next)
             return receipt
 
+        prev_unverified = (
+            prev_state.get("wheel_sha256_verified") is False
+            or prev_state.get("skipped_reason") == "wheel_sha256_unverified"
+        )
+        request_etag = "" if prev_unverified else str(prev_state.get("etag") or "")
         fetcher = fetch_fn or fetch_latest_github_release
         fetch_res = fetcher(
             github_repo=github_repo,
-            etag=str(prev_state.get("etag") or ""),
+            etag=request_etag,
         )
         if not fetch_res.get("ok"):
             receipt["status"] = "error"
@@ -1793,6 +1836,8 @@ def run_downstream_auto_upgrade(
         receipt["latest_version"] = latest_ver
         receipt["latest_tag"] = latest_tag
         receipt["wheel_sha256_verified"] = wheel_verified
+        if not wheel_verified:
+            receipt["etag"] = ""
 
         eligible, reason = is_eligible_upgrade(
             inst_ver,
@@ -1908,8 +1953,11 @@ def run_downstream_auto_upgrade(
             return receipt
 
         if not wheel_verified:
+            retry_seconds = min(max(interval * 60, 1), 60)
             receipt["status"] = "blocked"
             receipt["skipped_reason"] = "wheel_sha256_unverified"
+            receipt["etag"] = ""
+            receipt["next_check_utc"] = _format_utc(cur_now + timedelta(seconds=retry_seconds))
             receipt["error"] = "Unattended auto-upgrade requires SHA-256 verified wheel receipt"
             if not dry_run:
                 write_state(state_path, receipt)
@@ -2146,6 +2194,7 @@ def run_downstream_auto_upgrade(
             _ensure_canary_if_needed(receipt)
             _write_dual_state(receipt)
         elif receipt.get("wheel_sha256_verified") is False and receipt.get("status") == "failed":
+            receipt["etag"] = ""
             write_state(state_path, receipt)
         else:
             _write_dual_state(receipt)

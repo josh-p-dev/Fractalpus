@@ -17,6 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.desktop_pool.native_lease_reap_bridge import reap_leases
+from fractalpus.desktop_pool.seat_leak_detector import (
+    SeatLeakReport,
+    build_seat_health_report_from_leases,
+)
 from fractalpus.desktop_pool.session_checkpoint_ledger import SessionCheckpointLedger
 
 MULTI_SEAT_LEASE_REAP_SCHEMA = "MultiSeatLeaseReapReportV1"
@@ -464,3 +468,13 @@ def reap_multi_seat_leases(
         active_lease_ids=active_lease_ids,
         zero_leaks_verified=zero_leaks_verified,
     )
+
+
+def audit_seat_lease_health(
+    leases: Sequence[SeatLeaseRecord | Mapping[str, Any]],
+    *,
+    pid_liveness_fn: Callable[[int], bool] | None = None,
+) -> SeatLeakReport:
+    """Audit desktop/audio/Chrome/lock lease records for orphaned seats and resource leaks."""
+    liveness = pid_liveness_fn if pid_liveness_fn is not None else is_pid_alive
+    return build_seat_health_report_from_leases(leases, pid_liveness_fn=liveness)

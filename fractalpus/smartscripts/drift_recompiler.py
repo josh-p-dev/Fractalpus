@@ -1567,3 +1567,39 @@ def auto_recompile_drifted_packs(
         )
         outcomes.append(outcome)
     return outcomes
+
+
+def check_three_gear_integrity(manifest_data: dict[str, Any]) -> list[DriftFinding]:
+    """Verify a SmartScript manifest preserves its 3-Gear (S0+S1+S2) structure.
+
+    Detects S0-only flattening drift as ``DRIFT_SCHEMA_OR_SHA_DRIFT`` findings
+    so drifted packs can be flagged for 3-Gear recompilation.
+    """
+    skill_id = str(manifest_data.get("skill_id") or manifest_data.get("id") or "unknown")
+    findings: list[DriftFinding] = []
+    gears = manifest_data.get("gears")
+    if not isinstance(gears, dict):
+        findings.append(
+            DriftFinding(
+                skill_id=skill_id,
+                drift_kind=DRIFT_SCHEMA_OR_SHA_DRIFT,
+                detail="3-gear anti-flattening drift: manifest missing 'gears' mapping (S0+S1+S2 required)",
+                expected=("s0", "s1", "s2"),
+                actual=None,
+            )
+        )
+        return findings
+
+    missing = [g for g in ("s0", "s1", "s2") if not isinstance(gears.get(g), dict)]
+    if missing:
+        findings.append(
+            DriftFinding(
+                skill_id=skill_id,
+                drift_kind=DRIFT_SCHEMA_OR_SHA_DRIFT,
+                detail=f"3-gear anti-flattening drift: manifest missing gear(s) {missing}",
+                expected=("s0", "s1", "s2"),
+                actual=sorted(gears.keys()),
+            )
+        )
+    return findings
+

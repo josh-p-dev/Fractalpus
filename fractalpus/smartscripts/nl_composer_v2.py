@@ -1004,3 +1004,62 @@ def compose_nl_to_dag(
         errors=[],
         compose_ms=(time.perf_counter() - t0) * 1000.0,
     )
+
+
+def compose_three_gear_sequence_dag(
+    sequence: Sequence[str],
+    *,
+    name: str | None = None,
+    depot_namespace: str = "local",
+    deopt_policy: DeoptPolicy | Mapping[str, Any] | None = None,
+    fail_closed: bool = True,
+) -> dict[str, Any]:
+    """Compose a safety-checked, 3-Gear (S0+S1+S2) ``smartscript.v2`` DAG from a sequence.
+
+    Runs S0 static safety rails over every step in *sequence* before delegating
+    to :func:`fractalpus.smartscripts.auto_composer.crystallize_sequence_to_three_gear`.
+    """
+    from fractalpus.smartscripts.auto_composer import crystallize_sequence_to_three_gear
+
+    steps = [str(s).strip() for s in sequence if str(s).strip()]
+    if len(steps) < 2:
+        err = "compose_three_gear_sequence_dag requires at least 2 non-empty steps"
+        if fail_closed:
+            raise UnsafeIntentError(err, reasons=(err,))
+        return {"ok": False, "errors": [err], "dag": {}}
+
+    policy = normalize_deopt_policy(deopt_policy)
+    safety_failures: list[str] = []
+    for idx, step in enumerate(steps):
+        checks = validate_safety_rails(step)
+        for chk in checks:
+            if chk["status"] == "fail":
+                safety_failures.append(f"step[{idx}]: {chk['detail']}")
+
+    if safety_failures:
+        msg = f"Unsafe sequence step(s) rejected by S0 safety rails: {'; '.join(safety_failures)}"
+        if fail_closed:
+            raise UnsafeStepError(msg, reasons=safety_failures)
+        return {
+            "ok": False,
+            "errors": safety_failures,
+            "deopt_policy": policy.to_dict(),
+            "dag": {},
+        }
+
+    manifest = crystallize_sequence_to_three_gear(
+        steps,
+        smartscript_id=name,
+        depot_namespace=depot_namespace,
+    )
+    manifest["deopt"] = policy.to_dict()
+    manifest["bailout_policy"] = policy.to_dict()
+    return {
+        "ok": True,
+        "errors": [],
+        "depot_ref": manifest["depot_ref"],
+        "gears": manifest["gears"],
+        "deopt_policy": policy.to_dict(),
+        "dag": manifest,
+    }
+

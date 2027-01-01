@@ -1314,8 +1314,8 @@ def _count_store_files(store_path: Path) -> int:
 def _prune_dot_dir_stale_files(
     store_path: Path,
     *,
-    max_canary_receipts: int = 3,
-    max_migration_backups: int = 0,
+    max_canary_receipts: int = 2,
+    max_migration_backups: int = 2,
     dry_run: bool = False,
 ) -> dict[str, int]:
     """Prune stale backup and excess canary receipt files inside store dot-dirs."""
@@ -1369,12 +1369,13 @@ def run_store_gc(
     repair_hashes: bool = True,
     remove_noise: bool = True,
     rebuild_index: bool = True,
-    retain_versions: int = 3,
+    retain_versions: int = 1,
+    keep_versions: int | None = None,
     retain_notices: int = 200,
     retain_acked_ids: int = 500,
     max_total_files: int | None = 199,
-    max_canary_receipts: int = 3,
-    max_migration_backups: int = 0,
+    max_canary_receipts: int = 2,
+    max_migration_backups: int = 2,
 ) -> dict[str, Any]:
     """Garbage-collect noise/stale SmartScript dirs and repair missing manifest seals."""
     t0 = time.perf_counter()
@@ -1383,6 +1384,14 @@ def run_store_gc(
         raise TypeError(f"ttl_days must be an int or float, got {type(ttl_days).__name__}")
     if not math.isfinite(ttl_days) or ttl_days < 0:
         raise ValueError(f"ttl_days must be finite and non-negative, got {ttl_days!r}")
+    if keep_versions is not None:
+        if isinstance(keep_versions, bool) or not isinstance(keep_versions, int):
+            raise TypeError(
+                f"keep_versions must be an int, got {type(keep_versions).__name__}"
+            )
+        if keep_versions < 1:
+            raise ValueError(f"keep_versions must be >= 1, got {keep_versions!r}")
+        retain_versions = keep_versions
     now_utc = datetime.now(timezone.utc)
 
     noise_removed: list[dict[str, Any]] = []

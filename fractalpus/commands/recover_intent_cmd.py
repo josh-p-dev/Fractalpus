@@ -149,7 +149,14 @@ def _run_audit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         audit_json_path=audit_json,
     )
     payload = {"subcommand": "audit", **result}
-    return (0 if result.get("ok") else 1), payload
+    if (
+        mode.strip().lower() == "auto"
+        and audit_json is None
+        and not payload.get("s2_executed")
+    ):
+        payload["ok"] = False
+        payload.setdefault("error", "s2_not_executed_under_auto_mode")
+    return (0 if payload.get("ok") else 1), payload
 
 
 def _run_plan(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:

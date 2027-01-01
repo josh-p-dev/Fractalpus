@@ -724,49 +724,104 @@ def build_dyad_manifest(
     return manifest
 
 
+def _extract_json_object(raw_text: str) -> Any:
+    """Parse JSON from raw text, fenced markdown blocks, or prose-wrapped objects."""
+    text = str(raw_text or "").strip()
+    if not text:
+        raise ValueError("empty JSON response")
+    try:
+        return _parse_json_response(text)
+    except ValueError:
+        pass
+
+    # Try fenced markdown code blocks: ```json ... ``` or ``` ... ```
+    fence_start = text.find("```")
+    while fence_start != -1:
+        line_end = text.find("\n", fence_start + 3)
+        if line_end == -1:
+            break
+        fence_end = text.find("```", line_end + 1)
+        if fence_end == -1:
+            break
+        candidate = text[line_end + 1 : fence_end].strip()
+        if candidate:
+            try:
+                return _parse_json_response(candidate)
+            except ValueError:
+                pass
+        fence_start = text.find("```", fence_end + 3)
+
+    # Scan for the first valid JSON object in leading/trailing prose
+    decoder = json.JSONDecoder()
+    idx = text.find("{")
+    while idx != -1:
+        try:
+            obj, _end = decoder.raw_decode(text, idx)
+            if isinstance(obj, Mapping):
+                return obj
+        except ValueError:
+            pass
+        idx = text.find("{", idx + 1)
+
+    raise ValueError("unable to extract valid JSON object from response")
+
+
 def _call_openrouter_floor_json(
     client: OpenRouterClient,
     *,
     system: str,
     prompt: str,
+    max_json_retries: int = 1,
 ) -> tuple[bool, Any, dict[str, Any]]:
-    """Invoke OpenRouter ``deepseek-v4.1-flash-1214:floor`` with ZERO max_tokens & ZERO effort='none'."""
+    """Invoke OpenRouter ``deepseek-v4.1-flash-1214:floor`` with ZERO max_tokens & ZERO effort='none'.
+
+    Extracts JSON from fenced markdown blocks or prose-wrapped output and retries
+    transient malformed JSON responses before failing closed.
+    """
     scrubbed_system, _ = scrub_secrets_and_paths(system)
     scrubbed_prompt, _ = scrub_secrets_and_paths(prompt)
     messages = [
         {"role": "system", "content": scrubbed_system},
         {"role": "user", "content": scrubbed_prompt},
     ]
-    res, _raw = client._execute_completion(
-        messages,
-        model=OPENROUTER_FLOOR_MODEL,
-        temperature=0.0,
-        max_tokens=None,
-        response_format={"type": "json_object"},
-        provider=OPENROUTER_FLOOR_PROVIDER,
-        reasoning=None,
-    )
-    meta = {
-        "ok": res.ok,
-        "model": res.model,
-        "provider": dict(OPENROUTER_FLOOR_PROVIDER),
-        "max_tokens": None,
-        "reasoning": None,
-        "input_tokens": res.input_tokens,
-        "output_tokens": res.output_tokens,
-        "estimated_cost_usd": res.estimated_cost_usd,
-        "cache_hit": res.cache_hit,
-        "error": res.error,
-    }
-    if not res.ok:
-        return False, None, meta
-    try:
-        parsed = _parse_json_response(res.text)
-    except ValueError as exc:
-        meta["ok"] = False
-        meta["error"] = f"invalid_json_response: {exc}"
-        return False, None, meta
-    return True, parsed, meta
+    attempts = max(1, int(max_json_retries) + 1)
+    last_meta: dict[str, Any] = {}
+    for attempt in range(1, attempts + 1):
+        res, _raw = client._execute_completion(
+            messages,
+            model=OPENROUTER_FLOOR_MODEL,
+            temperature=0.0,
+            max_tokens=None,
+            response_format={"type": "json_object"},
+            provider=OPENROUTER_FLOOR_PROVIDER,
+            reasoning=None,
+        )
+        meta = {
+            "ok": res.ok,
+            "model": res.model,
+            "provider": dict(OPENROUTER_FLOOR_PROVIDER),
+            "max_tokens": None,
+            "reasoning": None,
+            "attempts": attempt,
+            "input_tokens": res.input_tokens,
+            "output_tokens": res.output_tokens,
+            "estimated_cost_usd": res.estimated_cost_usd,
+            "cache_hit": res.cache_hit,
+            "error": res.error,
+        }
+        last_meta = meta
+        if not res.ok:
+            return False, None, meta
+        try:
+            parsed = _extract_json_object(res.text)
+        except ValueError as exc:
+            meta["ok"] = False
+            meta["error"] = f"invalid_json_response: {exc}"
+            if attempt < attempts:
+                continue
+            return False, None, meta
+        return True, parsed, meta
+    return False, None, last_meta
 
 
 def run_s2_floor_audit(
@@ -1127,18 +1182,21 @@ def run_audit_pipeline(
                 "dyad_manifest_path": dyad_manifest_path,
             }
         else:
-            # Honest auto fallback: NEVER fake regex S2; hand off cleanly to the real a_1 -> a_2 bus dyad.
+            # Fail closed under --mode auto when S2 did not succeed; never emit a fake green receipt.
+            err_msg = str(s2_out.get("error") or "s2_unconfigured_or_failed")
             payload = {
-                "ok": True,
-                "mode_executed": "dyad_manifest_ready",
-                "s2_executed": False,
-                "s2_status": str(s2_out.get("error") or "unconfigured_or_unavailable"),
+                "ok": False,
+                "mode_executed": str(s2_out.get("mode_executed") or "s2_floor_failed"),
+                "s2_executed": bool(s2_out.get("s2_executed", False)),
+                "error": err_msg,
+                "s2_status": err_msg,
                 "airgap_lock": lock_receipt.to_dict(),
                 "coverage": coverage.to_dict(),
                 "dyad_manifest_path": dyad_manifest_path,
                 "dyad_slots": [c["slot"] for c in dyad_manifest["conversations"]],
                 "requirements": [],
                 "rejected_paths": [],
+                "s2_receipts": list(s2_out.get("s2_receipts") or ()),
             }
 
     payload["requirements"] = _scrub_nested(payload.get("requirements") or [])

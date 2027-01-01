@@ -33,6 +33,7 @@ from fractalpus.mission_control.multi_repo_cockpit import (
     MultiRepoSSEMultiplexer,
     collect_multi_repo_cockpit,
 )
+from fractalpus.security.rbac import AuthDecision, RBACTokenRegistry
 
 STRICT_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 ALLOWED_ORIGIN_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -42,6 +43,9 @@ MUTATION_ACTION_PATHS = {
     "/api/actions/approve": "approve",
     "/api/actions/pause": "pause",
     "/api/actions/rollback": "rollback",
+}
+ADMIN_ACTION_PATHS = {
+    "/api/admin/policy/rotate": "policy_rotate",
 }
 AUDIT_LOG_RELPATH = Path(".ops") / "cockpit_action_audit.jsonl"
 LEASE_STATE_RELPATH = Path(".ops") / "cockpit_lease_state.json"
@@ -230,6 +234,7 @@ class CockpitHTTPServer(ThreadingHTTPServer):
         session_token: str,
         include_prs: bool = True,
         workspace_roots: Sequence[Path | str] | None = None,
+        token_registry: RBACTokenRegistry | None = None,
     ) -> None:
         host = validate_loopback_host(server_address[0])
         if ":" in host:
@@ -238,6 +243,11 @@ class CockpitHTTPServer(ThreadingHTTPServer):
             self.address_family = socket.AF_INET
         self.repo_root = repo_root
         self.session_token = session_token
+        self.token_registry = (
+            token_registry
+            if token_registry is not None
+            else RBACTokenRegistry.create_default(session_token)
+        )
         self.include_prs = include_prs
         self.workspace_roots = list(workspace_roots) if workspace_roots is not None else None
         self.live_feed = LiveMissionFeed(repo_root=repo_root)
@@ -375,15 +385,29 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 
+    def _authorize_capability(
+        self,
+        query_params: dict[str, list[str]],
+        capability: str,
+        *,
+        allow_query_token: bool = True,
+    ) -> AuthDecision:
+        if allow_query_token:
+            provided = _extract_request_token(self.headers, query_params)
+        else:
+            provided = _extract_mutation_token(self.headers)
+        # Never trust unsigned headers such as X-Role; derive scope strictly from registry.
+        return self.server.token_registry.authorize(provided, capability)
+
     def _is_authorized(self, query_params: dict[str, list[str]]) -> bool:
-        provided = _extract_request_token(self.headers, query_params)
-        return _tokens_match(provided, self.server.session_token)
+        return self._authorize_capability(query_params, "read").allowed
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
         action = MUTATION_ACTION_PATHS.get(path)
-        if action is None:
+        admin_action = ADMIN_ACTION_PATHS.get(path)
+        if action is None and admin_action is None:
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {path}"})
             return
 
@@ -395,11 +419,32 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        provided_token = _extract_mutation_token(self.headers)
-        if not _tokens_match(provided_token, self.server.session_token):
+        required_capability = (
+            f"actions:{action}" if action is not None else f"admin:{admin_action}"
+        )
+        decision = self._authorize_capability({}, required_capability, allow_query_token=False)
+        if not decision.allowed:
             self._send_json(
-                HTTPStatus.UNAUTHORIZED,
-                {"ok": False, "error": "Unauthorized: missing or invalid session token"},
+                decision.status_code,
+                {
+                    "ok": False,
+                    "error": decision.error_code,
+                    "message": decision.message,
+                },
+            )
+            return
+
+        if admin_action is not None:
+            audit_id = uuid.uuid4().hex
+            timestamp_utc = _utc_now_iso()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "action": admin_action,
+                    "audit_id": audit_id,
+                    "timestamp_utc": timestamp_utc,
+                },
             )
             return
 
@@ -476,10 +521,24 @@ class _CockpitRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/"):
-            if not self._is_authorized(query_params):
+            required_cap = "sse" if path in {"/api/stream", "/api/multi-repo/stream"} else "read"
+            decision = self._authorize_capability(query_params, required_cap)
+            if not decision.allowed:
                 self._send_json(
-                    HTTPStatus.UNAUTHORIZED,
-                    {"ok": False, "error": "Unauthorized: missing or invalid session token"},
+                    decision.status_code,
+                    {
+                        "ok": False,
+                        "error": decision.error_code,
+                        "message": decision.message,
+                    },
+                )
+                return
+            if path in {"/api/live-feed", "/api/events"}:
+                since_raw = (query_params.get("since_seq") or [None])[0]
+                since_seq = _parse_non_negative_int(since_raw, default=0)
+                self._send_json(
+                    HTTPStatus.OK,
+                    self.server.live_feed.poll_delta(since_seq=since_seq),
                 )
                 return
             if path == "/api/snapshot":
@@ -560,6 +619,7 @@ def create_cockpit_server(
     token: str | None = None,
     include_prs: bool = True,
     workspace_roots: Sequence[Path | str] | None = None,
+    token_registry: RBACTokenRegistry | None = None,
 ) -> tuple[CockpitHTTPServer, str, str]:
     """Create a loopback-only cockpit HTTP server and return ``(server, url, token)``."""
     safe_host = validate_loopback_host(host)
@@ -572,6 +632,7 @@ def create_cockpit_server(
         session_token=session_token,
         include_prs=include_prs,
         workspace_roots=workspace_roots,
+        token_registry=token_registry,
     )
     bound_host, bound_port = server.server_address[0], server.server_address[1]
     url_host = f"[{bound_host}]" if ":" in str(bound_host) else str(bound_host)

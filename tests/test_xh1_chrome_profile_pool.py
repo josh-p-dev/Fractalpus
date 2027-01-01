@@ -224,3 +224,22 @@ def test_tab_group_leases_and_stale_reap(tmp_path: Path) -> None:
 
 def test_clean_chrome_lockfiles_missing_dir(tmp_path: Path) -> None:
     assert clean_chrome_lockfiles(tmp_path / "does-not-exist") == []
+
+
+def test_desktop_pool_package_entrypoint_exposes_chrome_profile_pool(tmp_path: Path) -> None:
+    """Verify the live fractalpus.desktop_pool package consumer exports and runs the pool."""
+    from fractalpus import desktop_pool
+
+    broker = _FakeHeadroomBroker()
+    pool = desktop_pool.ChromeProfilePool(
+        profile_root=tmp_path / "pkg_profiles",
+        headroom_broker=broker,
+    )
+    res = pool.acquire_profile("pkg-agent", input_driver=desktop_pool.HARDWARE_INPUT_POLICY)
+    assert res.ok is True and res.admitted is True and res.lease is not None
+    allowed, _ = desktop_pool.validate_input_driver_policy("os_hardware")
+    assert allowed is True
+    denied, reason = desktop_pool.validate_input_driver_policy("cdp")
+    assert denied is False and "canon_law_1_forbidden_driver" in reason
+    pool.teardown_all()
+    assert pool.snapshot()["active_lease_count"] == 0

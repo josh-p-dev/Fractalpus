@@ -19,6 +19,7 @@ import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -400,6 +401,47 @@ class DiskHeadroomSnapshot:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+_RELEASE_BRANCH_PREFIXES: tuple[str, ...] = ("release/", "rel/", "release-", "rel-")
+_RELEASE_DIR_PREFIXES: tuple[str, ...] = ("release", "rel-")
+
+
+def _is_release_worktree(path_str: str, branch: str) -> bool:
+    """Return True iff *branch* or *path_str* basename identifies a release worktree."""
+    branch_lower = branch.strip().removeprefix("refs/heads/").lower()
+    if branch_lower and branch_lower.startswith(_RELEASE_BRANCH_PREFIXES):
+        return True
+    basename_lower = Path(path_str).name.lower() if path_str else ""
+    return bool(basename_lower and basename_lower.startswith(_RELEASE_DIR_PREFIXES))
+
+
+@dataclass
+class PruneReceipt:
+    """Structured receipt returned by :meth:`DiskWorktreeWatchdog.prune_merged_branches_and_release_worktrees`."""
+
+    pruned_branches: list[str] = field(default_factory=list)
+    pruned_release_worktrees: list[str] = field(default_factory=list)
+    skipped_branches: dict[str, str] = field(default_factory=dict)
+    skipped_worktrees: dict[str, str] = field(default_factory=dict)
+    dry_run: bool = False
+    base_ref: str = ""
+    timestamp: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pruned_branches": list(self.pruned_branches),
+            "pruned_release_worktrees": list(self.pruned_release_worktrees),
+            "skipped_branches": dict(self.skipped_branches),
+            "skipped_worktrees": dict(self.skipped_worktrees),
+            "dry_run": self.dry_run,
+            "base_ref": self.base_ref,
+            "timestamp": self.timestamp,
+            "errors": list(self.errors),
+        }
 
 
 @dataclass
@@ -894,6 +936,248 @@ class DiskWorktreeWatchdog:
             errors=errors,
         )
 
+    def _resolve_base_ref(self, requested_ref: str) -> str:
+        """Resolve *requested_ref* with fallbacks: origin/main, main, master, HEAD."""
+        candidates = [requested_ref, "origin/main", "main", "master", "HEAD"]
+        seen: set[str] = set()
+        for candidate in candidates:
+            ref = candidate.strip()
+            if not ref or ref in seen:
+                continue
+            seen.add(ref)
+            if self._resolve_ref(ref):
+                return ref
+        return ""
+
+    def prune_merged_branches_and_release_worktrees(
+        self,
+        *,
+        dry_run: bool = False,
+        base_ref: str = "main",
+        protected_branches: Iterable[str] | None = None,
+    ) -> PruneReceipt:
+        """Safely prune stale merged release worktrees and already-merged local branches.
+
+        - Release worktrees are removed only via ``git worktree remove`` (never
+          ``shutil.rmtree`` / ``rm -rf``).
+        - Merged local branches are removed only via ``git branch -d`` (never ``-D``).
+        - Fails closed on ownership discovery errors, dirty/git-status failures,
+          unmerged commits, locked worktrees, active shift cards, and protected branches.
+        """
+        ts = datetime.now(timezone.utc).isoformat()
+        resolved_base = self._resolve_base_ref(base_ref)
+        if not resolved_base:
+            return PruneReceipt(
+                dry_run=dry_run,
+                base_ref=base_ref,
+                timestamp=ts,
+                errors=[f"could not resolve base_ref: {base_ref}"],
+            )
+
+        effective_protected = set(self.protected_branches) | {"main", "master"}
+        if protected_branches is not None:
+            effective_protected |= {
+                str(b).strip().removeprefix("refs/heads/")
+                for b in protected_branches
+                if str(b).strip()
+            }
+
+        pruned_release_worktrees: list[str] = []
+        pruned_branches: list[str] = []
+        skipped_worktrees: dict[str, str] = {}
+        skipped_branches: dict[str, str] = {}
+        errors: list[str] = []
+
+        # Fail-closed ownership discovery.
+        try:
+            active_paths, active_branches = collect_active_shift_worktree_info(
+                self.repo_root,
+                shifts_dir=self.shifts_dir,
+                raise_on_error=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-closed on ownership discovery error
+            return PruneReceipt(
+                dry_run=dry_run,
+                base_ref=resolved_base,
+                timestamp=ts,
+                errors=[f"ownership discovery failed: {exc}"],
+            )
+        all_active_paths = self.active_worktree_paths | active_paths
+
+        # Phase 1: Parse worktrees and prune stale merged linked release worktrees.
+        wt_proc = self._run_git(["worktree", "list", "--porcelain"])
+        if wt_proc.returncode != 0:
+            detail = (wt_proc.stderr or wt_proc.stdout or f"exit {wt_proc.returncode}").strip()
+            errors.append(f"worktree list failed: {detail}")
+            return PruneReceipt(
+                dry_run=dry_run,
+                base_ref=resolved_base,
+                timestamp=ts,
+                errors=errors,
+            )
+
+        raw_entries: list[dict[str, str]] = []
+        current: dict[str, str] = {}
+        for raw_line in wt_proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                if current:
+                    raw_entries.append(current)
+                    current = {}
+                continue
+            if line.startswith("worktree "):
+                if current:
+                    raw_entries.append(current)
+                    current = {}
+                current["path"] = line[len("worktree ") :].strip()
+            elif line.startswith("HEAD "):
+                current["head"] = line[len("HEAD ") :].strip()
+            elif line.startswith("branch "):
+                current["branch"] = line[len("branch ") :].strip().removeprefix("refs/heads/")
+            elif line == "detached":
+                current["branch"] = ""
+            elif line == "locked" or line.startswith("locked "):
+                current["locked"] = "1"
+        if current:
+            raw_entries.append(current)
+
+        checked_out_branches: set[str] = set()
+        for idx, entry in enumerate(raw_entries):
+            wt_path_str = entry.get("path", "")
+            branch = entry.get("branch", "")
+            if branch:
+                checked_out_branches.add(branch)
+            if not wt_path_str:
+                continue
+
+            if idx == 0:
+                skipped_worktrees[wt_path_str] = "main_worktree"
+                continue
+            if not _is_release_worktree(wt_path_str, branch):
+                continue
+
+            wt_path = Path(wt_path_str)
+            norm_wt_path = _normalize_path(wt_path_str)
+            head = entry.get("head", "")
+            is_locked = entry.get("locked") == "1"
+
+            if is_locked:
+                skipped_worktrees[wt_path_str] = "locked_worktree"
+                continue
+            if branch and branch in effective_protected:
+                skipped_worktrees[wt_path_str] = f"protected_branch:{branch}"
+                continue
+            if norm_wt_path in all_active_paths or (branch and branch in active_branches):
+                skipped_worktrees[wt_path_str] = "active_worktree"
+                continue
+            if not wt_path.exists():
+                skipped_worktrees[wt_path_str] = "missing_directory"
+                continue
+
+            dirty_state = self._classify_worktree_dirty(wt_path)
+            if dirty_state == "dirty":
+                skipped_worktrees[wt_path_str] = "dirty_worktree"
+                continue
+            ephemeral_only_dirty = dirty_state == "ephemeral_only"
+
+            if not self._is_commit_merged(head, resolved_base):
+                skipped_worktrees[wt_path_str] = "unmerged_worktree"
+                continue
+
+            if dry_run:
+                pruned_release_worktrees.append(wt_path_str)
+                if branch:
+                    checked_out_branches.discard(branch)
+                continue
+
+            try:
+                with worktree_claim_lock(self.repo_root):
+                    remove_args = (
+                        ["worktree", "remove", "--force", wt_path_str]
+                        if ephemeral_only_dirty
+                        else ["worktree", "remove", wt_path_str]
+                    )
+                    rm_proc = self._run_git(remove_args)
+                    if rm_proc.returncode == 0:
+                        pruned_release_worktrees.append(wt_path_str)
+                        if branch:
+                            checked_out_branches.discard(branch)
+                    else:
+                        detail = (
+                            rm_proc.stderr or rm_proc.stdout or f"exit {rm_proc.returncode}"
+                        ).strip()
+                        errors.append(f"worktree remove failed for {wt_path_str}: {detail}")
+                        skipped_worktrees[wt_path_str] = "remove_failed"
+            except (TimeoutError, OSError) as exc:
+                errors.append(f"claim lock failed for {wt_path_str}: {exc}")
+                skipped_worktrees[wt_path_str] = "claim_lock_unavailable"
+
+        # Phase 2: Prune already-merged local feature/release branches via `git branch -d`.
+        all_branches_proc = self._run_git(
+            ["for-each-ref", "--format=%(refname:short)", "refs/heads"]
+        )
+        merged_proc = self._run_git(
+            ["for-each-ref", "--format=%(refname:short)", f"--merged={resolved_base}", "refs/heads"]
+        )
+        if merged_proc.returncode != 0:
+            detail = (
+                merged_proc.stderr or merged_proc.stdout or f"exit {merged_proc.returncode}"
+            ).strip()
+            errors.append(f"merged branch listing failed: {detail}")
+        else:
+            merged_set = {
+                raw.strip().removeprefix("refs/heads/")
+                for raw in merged_proc.stdout.splitlines()
+                if raw.strip()
+            }
+            all_branches = (
+                [
+                    raw.strip().removeprefix("refs/heads/")
+                    for raw in all_branches_proc.stdout.splitlines()
+                    if raw.strip()
+                ]
+                if all_branches_proc.returncode == 0
+                else sorted(merged_set)
+            )
+            for branch in all_branches:
+                if branch in effective_protected:
+                    skipped_branches[branch] = f"protected_branch:{branch}"
+                    continue
+                if branch in checked_out_branches:
+                    skipped_branches[branch] = "checked_out_in_worktree"
+                    continue
+                if branch in active_branches:
+                    skipped_branches[branch] = "active_shift_branch"
+                    continue
+                if branch not in merged_set:
+                    skipped_branches[branch] = "unmerged_branch"
+                    continue
+
+                if dry_run:
+                    pruned_branches.append(branch)
+                    continue
+
+                del_proc = self._run_git(["branch", "-d", branch])
+                if del_proc.returncode == 0:
+                    pruned_branches.append(branch)
+                else:
+                    detail = (
+                        del_proc.stderr or del_proc.stdout or f"exit {del_proc.returncode}"
+                    ).strip()
+                    errors.append(f"branch delete failed for {branch}: {detail}")
+                    skipped_branches[branch] = "delete_failed"
+
+        return PruneReceipt(
+            pruned_branches=pruned_branches,
+            pruned_release_worktrees=pruned_release_worktrees,
+            skipped_branches=skipped_branches,
+            skipped_worktrees=skipped_worktrees,
+            dry_run=dry_run,
+            base_ref=resolved_base,
+            timestamp=ts,
+            errors=errors,
+        )
+
     def reap_via_safe_reaper(
         self,
         *,
@@ -914,6 +1198,7 @@ __all__ = [
     "DEFAULT_MIN_AGE_SECONDS",
     "DiskHeadroomSnapshot",
     "DiskWorktreeWatchdog",
+    "PruneReceipt",
     "WatchdogSweepReceipt",
     "WorktreeRecord",
     "collect_active_shift_worktree_info",

@@ -45,6 +45,71 @@ __all__ = [
     "status",
 ]
 
+# Canon Law 1: hard-banned hollowing/non-hardware mutation shortcuts.
+_FORBIDDEN_HOLLOWING_ACTIONS: frozenset[str] = frozenset(
+    {
+        "bpy",
+        "blender_python",
+        "blender_background",
+        "fluidsynth",
+        "reaper_renderproject",
+        "renderproject",
+        "wm_settext",
+        "cdp_eval",
+        "runtime_evaluate",
+        "dom_inject",
+        "script_inject",
+        "osc_bypass",
+        "osc_send",
+        "rpc_bypass",
+        "rpc_call",
+        "curl_download",
+        "urllib_download",
+        "ax_write",
+        "uia_write",
+    }
+)
+_FORBIDDEN_HOLLOWING_FLAGS: frozenset[str] = frozenset(
+    {
+        "hollowing",
+        "bypass_hardware",
+        "allow_ax_write",
+        "use_bpy",
+        "use_cdp_eval",
+        "use_wm_settext",
+        "use_osc_bypass",
+        "use_rpc_bypass",
+    }
+)
+_HOLLOWING_MODE_KEYS: tuple[str, ...] = ("mutation_mode", "backend", "transport")
+
+
+def _check_canon_law1_hardware_action(
+    action_type: str,
+    metadata: Mapping[str, Any],
+) -> str | None:
+    """Return a refusal reason if a task requests a forbidden hollowing shortcut."""
+    normalized_action = action_type.strip().lower()
+    if normalized_action in _FORBIDDEN_HOLLOWING_ACTIONS:
+        return (
+            f"Canon Law 1 violation: action_type '{normalized_action}' is a "
+            "forbidden non-hardware hollowing shortcut."
+        )
+    for flag in _FORBIDDEN_HOLLOWING_FLAGS:
+        if metadata.get(flag) is True:
+            return (
+                f"Canon Law 1 violation: metadata flag '{flag}=True' requests a "
+                "forbidden non-hardware hollowing shortcut."
+            )
+    for key in _HOLLOWING_MODE_KEYS:
+        val = metadata.get(key)
+        if isinstance(val, str) and val.strip().lower() in _FORBIDDEN_HOLLOWING_ACTIONS:
+            return (
+                f"Canon Law 1 violation: metadata {key}='{val.strip().lower()}' is a "
+                "forbidden non-hardware hollowing shortcut."
+            )
+    return None
+
 
 def _require_finite_number(value: Any, name: str, *, positive: bool = False) -> float:
     """Validate that ``value`` is a finite int/float (never bool, NaN, or Inf)."""
@@ -267,6 +332,29 @@ class GhostHandsOrchestrator:
                 )
                 continue
 
+            raw_metadata = raw_task.get("metadata")
+            metadata = dict(raw_metadata) if isinstance(raw_metadata, Mapping) else {}
+            hollowing_reason = _check_canon_law1_hardware_action(action_type, metadata)
+            if hollowing_reason is not None:
+                failed += 1
+                seat_results.append(
+                    (
+                        idx,
+                        {
+                            "seat_id": seat_id,
+                            "agent_id": agent_id,
+                            "intent": intent or action_type,
+                            "success": False,
+                            "paused": False,
+                            "hard_wall_id": "CANON_LAW_1",
+                            "tier": "",
+                            "rule_id": "CANON_LAW_1_HOLLOWING_REFUSED",
+                            "reason": hollowing_reason,
+                        },
+                    )
+                )
+                continue
+
             decision = self.safety_gate.evaluate(
                 intent or action_type,
                 target,
@@ -310,25 +398,44 @@ class GhostHandsOrchestrator:
                 ),
                 sensitive_regions=tuple(raw_task.get("sensitive_regions") or ()),
                 wall_signals=tuple(raw_task.get("wall_signals") or ()),
-                metadata=dict(raw_task.get("metadata") or {}),
-            )
-            agent = closed_loop_agent.ClosedLoopAgent(
-                world_state=self.world_state,
-                agent_id=agent_id,
-                seat_runtime=self.seat_manager,
-                perception=perception,
-                observer=observer_factory(agent_id) if observer_factory is not None else None,
-                actuator=actuator_factory(agent_id) if actuator_factory is not None else None,
+                metadata=metadata,
             )
             obs = raw_task.get("observation")
             post_obs = raw_task.get("post_observation")
             obs_frame = obs if isinstance(obs, closed_loop_agent.ObservationFrame) else None
             post_frame = post_obs if isinstance(post_obs, closed_loop_agent.ObservationFrame) else None
-            step_res = agent.step(
-                spec,
-                observation=obs_frame,
-                post_observation=post_frame,
-            )
+            try:
+                agent = closed_loop_agent.ClosedLoopAgent(
+                    world_state=self.world_state,
+                    agent_id=agent_id,
+                    seat_runtime=self.seat_manager,
+                    perception=perception,
+                    observer=observer_factory(agent_id) if observer_factory is not None else None,
+                    actuator=actuator_factory(agent_id) if actuator_factory is not None else None,
+                )
+                step_res = agent.step(
+                    spec,
+                    observation=obs_frame,
+                    post_observation=post_frame,
+                )
+            except Exception as exc:  # noqa: BLE001 — isolate per-task runtime errors honestly
+                failed += 1
+                seat_results.append(
+                    (
+                        idx,
+                        {
+                            "seat_id": seat_id,
+                            "agent_id": agent_id,
+                            "intent": spec.intent,
+                            "success": False,
+                            "paused": False,
+                            "rule_id": "EXECUTION_ERROR",
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        },
+                    )
+                )
+                continue
             frame_png = (
                 post_frame.frame_png
                 if post_frame is not None and post_frame.frame_png

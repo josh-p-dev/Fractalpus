@@ -61,6 +61,14 @@ _FORBIDDEN_AX_ACTIONS: frozenset[str] = frozenset(
         "uia_write",
         "dom_inject",
         "script_inject",
+        "wm_settext",
+        "runtime_evaluate",
+        "cdp_eval",
+        "bpy",
+        "fluidsynth",
+        "renderproject",
+        "osc_send",
+        "rpc_call",
     }
 )
 _FORBIDDEN_AX_FLAGS: frozenset[str] = frozenset(
@@ -505,6 +513,13 @@ def _check_ax_node_readonly(node: dict[str, Any]) -> None:
         raise CanonLawViolationError(
             f"Canon Law 1 violation: AX tree contains forbidden action '{action}'"
         )
+    actions = node.get("actions")
+    if isinstance(actions, (list, tuple, set, frozenset)):
+        for item in actions:
+            if isinstance(item, str) and item.strip().lower() in _FORBIDDEN_AX_ACTIONS:
+                raise CanonLawViolationError(
+                    f"Canon Law 1 violation: AX tree contains forbidden action '{item}'"
+                )
     if node.get("readonly") is False:
         raise CanonLawViolationError(
             "Canon Law 1 violation: AX tree node requested writable mode (readonly=False)"

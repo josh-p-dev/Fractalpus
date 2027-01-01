@@ -11,11 +11,13 @@ import hashlib
 import hmac
 import os
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from fractalpus.native_cutover.binary_provenance_auditor import audit_binary_provenance
 
 ERROR_SHARING_VIOLATION = 32
 _SHA384_CHUNK_SIZE = 65536
@@ -103,6 +105,13 @@ def atomic_hotswap_binary(
     candidate_path: str | os.PathLike[str],
     expected_sha384: str,
     canary_fn: Callable[[Path], bool | None] | None = None,
+    *,
+    provenance_manifest: Mapping[str, Any] | str | os.PathLike[str] | None = None,
+    provenance_public_key: bytes | None = None,
+    expected_target_triple: str | None = None,
+    allowed_builders: Iterable[str] | None = None,
+    pqc_strict: bool = True,
+    require_provenance_signature: bool = True,
 ) -> HotSwapResult:
     """Atomically verify, backup, promote, and canary-check a native binary replacement.
 
@@ -155,6 +164,33 @@ def atomic_hotswap_binary(
             target_path=target_str,
             candidate_path=candidate_str,
         )
+
+    if provenance_manifest is not None:
+        audit_result = audit_binary_provenance(
+            candidate,
+            provenance_manifest,
+            public_key=provenance_public_key,
+            expected_target_triple=expected_target_triple,
+            expected_sha384=normalized_expected,
+            allowed_builders=allowed_builders,
+            pqc_strict=pqc_strict,
+            require_signature=require_provenance_signature,
+        )
+        if not audit_result.ok:
+            return HotSwapResult(
+                ok=False,
+                error_code=(
+                    f"PROVENANCE_{audit_result.error_code}"
+                    if audit_result.error_code
+                    else "PROVENANCE_FAILED"
+                ),
+                backup_path=None,
+                rolled_back=False,
+                sha384=audit_result.sha384 or actual_sha384,
+                detail=f"provenance audit failed: {audit_result.detail}",
+                target_path=target_str,
+                candidate_path=candidate_str,
+            )
 
     backup: Path | None = None
     if target.exists():

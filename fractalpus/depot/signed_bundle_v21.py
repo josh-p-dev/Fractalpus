@@ -351,7 +351,7 @@ def build_signed_bundle_v21(
     secret: bytes | str | None = None,
     private_key: bytes | str | None = None,
     keypair: KeyPair | None = None,
-    signature_alg: str = DEFAULT_PQC_ALG,
+    signature_alg: str | None = None,
     signer: str = "default",
     metadata: Mapping[str, Any] | None = None,
     output_dir: Path | str | None = None,
@@ -362,9 +362,10 @@ def build_signed_bundle_v21(
     """Build and sign a ``smartscript.v2.1`` bundle dictionary.
 
     Defaults to PQC-first ``slh-dsa-shake-256f`` + ``sha384`` via
-    :mod:`fractalpus.security.pqc_crypto`. Legacy Ed25519 signing is blocked
-    under ``pqc_strict=True`` and requires explicit opt-in
-    (``pqc_strict=False, allow_legacy_ed25519=True``).
+    :mod:`fractalpus.security.pqc_crypto`. When ``signature_alg`` is omitted
+    and only a symmetric ``secret`` is provided, infers ``hmac-sha256``.
+    Legacy Ed25519 signing is blocked under ``pqc_strict=True`` and requires
+    explicit opt-in (``pqc_strict=False, allow_legacy_ed25519=True``).
 
     When *output_dir* is provided, every file and ``manifest.json`` are written
     atomically using :mod:`fractalpus.fs_atomic`.
@@ -372,7 +373,13 @@ def build_signed_bundle_v21(
     if not isinstance(files, Mapping):
         raise TypeError(f"files must be a Mapping, got {type(files).__name__}")
 
-    alg = str(signature_alg).strip().lower()
+    if signature_alg is None:
+        if secret is not None and keypair is None and private_key is None:
+            alg = SIGNATURE_ALG_HMAC_SHA256
+        else:
+            alg = DEFAULT_PQC_ALG
+    else:
+        alg = str(signature_alg).strip().lower()
     use_sha384 = alg in BUILTIN_PQC_ALGS
     digest_fn = hashlib.sha384 if use_sha384 else hashlib.sha256
     digest_alg = DEFAULT_DIGEST_ALG if use_sha384 else "sha256"

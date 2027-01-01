@@ -87,6 +87,8 @@ def test_manifest_signature_ed25519_tamper_without_cryptography(
         algorithm=SIGNATURE_ALG_ED25519,
         require_signature=True,
         pack_id="demo-ed25519",
+        pqc_strict=False,
+        allow_legacy_ed25519=True,
     )
     assert res.ok is False
     assert res.verdict == "BLOCK"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from typing import Any
 
@@ -78,14 +79,14 @@ def test_default_pqc_bundle_builds_and_verifies_end_to_end(slh_dsa_keypair: KeyP
     files = _sample_files()
     bundle = build_signed_bundle_v21(files, keypair=slh_dsa_keypair)
 
+    sha384_hex_len = len(hashlib.sha384(b"").hexdigest())
     assert bundle["signature_alg"] == SIGNATURE_ALG_SLH_DSA_SHAKE_256F
     assert bundle["digest_alg"] == "sha384"
-    assert len(bundle["manifest_digest"]) == 96
+    assert len(bundle["manifest_digest"]) == sha384_hex_len
     assert all(ch in "0123456789abcdef" for ch in bundle["manifest_digest"])
     for rel_path, digest in bundle["file_digests"].items():
         assert rel_path in files
-        assert len(digest) == 96
-        assert all(ch in "0123456789abcdef" for ch in digest)
+        assert digest == hashlib.sha384(files[rel_path]).hexdigest()
 
     report = verify_signed_bundle_v21(bundle, public_key=slh_dsa_keypair.public_key)
     assert report.ok is True

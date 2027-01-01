@@ -691,12 +691,11 @@ priv fn run_board_delegate_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.P
     for i in 0u64..args.len() {
         cmd_args.push(args[i].clone())
     }
-    let cmd = std.sys.Command {
-        program: py,
-        args: cmd_args,
-        cwd: ".",
-        env: [],
-    }
+    let cmd = std.sys.command(py) // blood-no-window: allow(delegated board CLI forwards exit code, stdout, stderr, and --json)
+    cmd.args = cmd_args
+    cmd.cwd = "."
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
     let out = try std.sys.Process.run(cmd) // blood-no-window: allow(delegated board CLI forwards exit code, stdout, stderr, and --json)
     match out {
         .Ok(res) => {

@@ -198,3 +198,35 @@ def test_concurrent_rebind_and_fencing_chaos_receipt(tmp_path: Path) -> None:
     assert outcomes.count(True) == 1
     assert outcomes.count(False) == 3
     assert ledger.count_active_holders("race") == 1
+
+
+def test_org_bus_and_bus_cells_live_entrypoint_dispatch(tmp_path: Path) -> None:
+    """Verify split_brain_fence_verifier is reachable and functional via live org_bus/bus_cells."""
+    from fractalpus import bus_cells
+    from scripts import org_bus
+
+    assert "split_brain_fence_verifier" in bus_cells.discover_cell_names()
+    assert org_bus.FencedBusLedger is FencedBusLedger
+    assert bus_cells.resolve_symbol("verify_split_brain_fencing_chaos") is verify_split_brain_fencing_chaos
+
+    result = org_bus.verify_split_brain_fencing_chaos(
+        role_key="l1-gn2-entrypoint",
+        shift_n_cid="cid-ep-n",
+        shift_n1_cid="cid-ep-n1",
+        initial_rotation_seq=20,
+        stale_write_threads=2,
+        authorized_write_threads=2,
+        inbox_message_count=4,
+        db_path=tmp_path / "ep_chaos.sqlite",
+    )
+    assert result.ok
+    assert result.error_code == ""
+    assert result.stale_writes_fenced == 2
+    assert result.authorized_writes_succeeded == 2
+    assert result.split_brain_windows == 0
+    assert result.regressed_rebind_rejected
+    assert result.legacy_alg_rejected
+    assert result.inbox_expected == 4
+    assert result.inbox_delivered == 4
+    assert result.inbox_dropped == 0
+    assert len(result.digest_sha384) == 96

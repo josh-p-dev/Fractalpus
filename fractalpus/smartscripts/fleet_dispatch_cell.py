@@ -13,7 +13,7 @@ import logging
 import os
 import tempfile
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -48,6 +48,10 @@ from fractalpus.smartscripts.runtime import (
     SmartScriptRuntime,
     SmartScriptStore,
 )
+from fractalpus.smartscripts.sandbox_replay_verifier import (
+    ReplayVerdictReceipt,
+    verify_sandbox_replay,
+)
 from fractalpus.smartscripts.unified_dispatcher import (
     UnifiedDispatchReceipt,
     UnifiedSmartScriptDispatcher,
@@ -67,6 +71,7 @@ __all__ = [
     "materialize_fleet_scripts",
     "materialize_fleet_skill",
     "run_fleet_script",
+    "verify_fleet_script_replay",
 ]
 
 FLEET_OPS_SCHEMA_VERSION: str = "2.1"
@@ -976,3 +981,23 @@ def audit_fleet_pack_reachability(
         receipt_log_path=receipt_log_path,
     )
     return dispatcher.audit_pack_reachability(receipt_log_path=receipt_log_path)
+
+
+def verify_fleet_script_replay(
+    skill_id: str,
+    runner: Callable[[Path, Mapping[str, Any]], Any],
+    *,
+    baseline_profile: Mapping[str, Any] | None = None,
+    replay_profile: Mapping[str, Any] | None = None,
+    normalize_line_endings: bool = True,
+    work_root: Path | str | None = None,
+) -> ReplayVerdictReceipt:
+    """Run paired sandbox determinism and SHA-384 replay verification for a fleet SmartScript."""
+    return verify_sandbox_replay(
+        skill_id,
+        runner,
+        baseline_profile=baseline_profile,
+        replay_profile=replay_profile,
+        normalize_line_endings=normalize_line_endings,
+        work_root=work_root,
+    )

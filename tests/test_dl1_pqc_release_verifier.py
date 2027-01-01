@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 from pathlib import Path
 
 import pytest
 
+import fractalpus.commands
 from fractalpus.cli import main as cli_main
-from fractalpus.commands import pqc_release_verify_cmd
 from fractalpus.security.cnsa2_digest import SHA384SUMS_FILENAME
 from fractalpus.security.pqc_crypto import (
     DEFAULT_PQC_ALG,
@@ -125,7 +126,11 @@ def test_missing_artifact_listed_in_manifest_fails_closed(tmp_path: Path, slh_ke
 
 
 def test_cli_live_entrypoint_verify_ok_and_fail(tmp_path: Path, slh_keypair, capsys) -> None:
-    assert pqc_release_verify_cmd.COMMAND_SPEC.name == "pqc-release-verify"
+    specs = fractalpus.commands.discover_commands()
+    assert "pqc-release-verify" in specs
+    spec = specs["pqc-release-verify"]
+    assert spec.handler is not None
+
     bundle, _, binary = _make_bundle(tmp_path, slh_keypair)
     pub_file = tmp_path / "pub.json"
     pub_file.write_text(
@@ -138,6 +143,21 @@ def test_cli_live_entrypoint_verify_ok_and_fail(tmp_path: Path, slh_keypair, cap
         ),
         encoding="utf-8",
     )
+
+    rc_discovered = spec.handler(
+        argparse.Namespace(
+            pqc_release_action="verify",
+            bundle_dir=str(bundle),
+            pubkey_file=str(pub_file),
+            manifest_file=None,
+            envelope_file=None,
+            allow_deprecated=False,
+            json_output=True,
+        )
+    )
+    assert rc_discovered == 0
+    payload_discovered = json.loads(capsys.readouterr().out)
+    assert payload_discovered["ok"] is True
 
     rc_ok = cli_main(
         [

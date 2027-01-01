@@ -218,6 +218,20 @@ def _dispatch_launch_astra(astra_args: list[str]) -> int:
     return 0 if isinstance(report, dict) and report.get("ok") else 1
 
 
+_BUS_SUBCOMMAND_HELP_FALLBACKS: dict[str, str] = {
+    "audit-worktrees": "Audit linked git worktrees for staleness, drift, and orphan branches.",
+    "board-clear": "Clear messages from the shared bus coordination board.",
+    "board-post": "Post a structured status message to the shared bus coordination board.",
+    "board-read": "Read messages from the shared bus coordination board.",
+    "cleanup": "Clean up completed bus state, temporary manifests, and stale locks.",
+    "close-wave": "Close out a completed bus wave and record final receipts.",
+    "plan": "Plan and validate a multi-level bus wave manifest before launch.",
+    "status": "Show live status of active bus conversations, shifts, and leases.",
+    "validate": "Validate bus manifests, shift cards, or DONE.json receipt schemas.",
+    "watch": "Monitor active bus conversations and event streams until completion.",
+}
+
+
 def _discover_bus_subcommands_fast() -> list[tuple[str, str]]:
     """Discover ``bus`` subcommands via zero-import regex scan of ``bus`` & ``bus_cells``."""
     pkg_dir = Path(__file__).resolve().parents[1]
@@ -245,6 +259,9 @@ def _discover_bus_subcommands_fast() -> list[tuple[str, str]]:
     if not seen:
         return []
     seen.setdefault("shatter", "AST-disjoint wave shattering over fractalpus.bus.shatter.")
+    for name, existing in list(seen.items()):
+        if not existing and name in _BUS_SUBCOMMAND_HELP_FALLBACKS:
+            seen[name] = _BUS_SUBCOMMAND_HELP_FALLBACKS[name]
     return sorted(seen.items(), key=lambda kv: kv[0])
 
 

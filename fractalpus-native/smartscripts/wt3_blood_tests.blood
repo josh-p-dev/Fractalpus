@@ -1,0 +1,143 @@
+/// WT-3 (#7304) Pure-Blood unit and property tests for `smartscripts`.
+/// Uses `pub fn test_*() -> u8` (0 = pass, non-zero = fail) invoked by `test "..."` blocks.
+namespace smartscripts
+
+// ============================================================================
+// 1. TypedValue String Formatting
+// ============================================================================
+
+pub fn test_wt3_typed_value_to_str() -> u8 {
+    if typed_value_to_str(TypedValue.Str("wt3-ok")) != "wt3-ok" {
+        return 1u8
+    }
+    if typed_value_to_str(TypedValue.Int(7304i64)) != "7304" {
+        return 2u8
+    }
+    if typed_value_to_str(TypedValue.Int(-42i64)) != "-42" {
+        return 3u8
+    }
+    if typed_value_to_str(TypedValue.Bool(true)) != "true" {
+        return 4u8
+    }
+    if typed_value_to_str(TypedValue.Bool(false)) != "false" {
+        return 5u8
+    }
+    0u8
+}
+
+// ============================================================================
+// 2. parse_list_items: Valid JSON Array, CSV, Empty, and Error Rejection
+// ============================================================================
+
+pub fn test_wt3_parse_list_items_valid() -> u8 {
+    let .Ok(empty_items) = try parse_list_items("   ", "targets") else {
+        return 10u8
+    }
+    if !empty_items.is_empty() {
+        return 11u8
+    }
+
+    let .Ok(json_items) = try parse_list_items("[\"alpha\", 7, true]", "targets") else {
+        return 12u8
+    }
+    if json_items.len() != 3 {
+        return 13u8
+    }
+    if json_items[0] != "alpha" || json_items[1] != "7" || json_items[2] != "true" {
+        return 14u8
+    }
+
+    let .Ok(csv_items) = try parse_list_items("bus_comms, smartscripts", "crates") else {
+        return 15u8
+    }
+    if csv_items.len() != 2 {
+        return 16u8
+    }
+    if csv_items[0] != "bus_comms" || csv_items[1] != "smartscripts" {
+        return 17u8
+    }
+    0u8
+}
+
+pub fn test_wt3_parse_list_items_rejects_invalid() -> u8 {
+    // Must reject JSON object
+    let obj_res = try parse_list_items("{\"k\":\"v\"}", "targets")
+    if obj_res is .Ok(_) {
+        return 20u8
+    }
+    // Must reject malformed JSON array
+    let bad_arr_res = try parse_list_items("[unclosed", "targets")
+    if bad_arr_res is .Ok(_) {
+        return 21u8
+    }
+    0u8
+}
+
+// ============================================================================
+// 3. MemProcessState Default & Response Registration
+// ============================================================================
+
+pub fn test_wt3_mem_process_state_defaults() -> u8 {
+    let st = MemProcessState.new()
+    if st.default_output.exit_code != 0 {
+        return 30u8
+    }
+    if !st.calls.is_empty() || !st.arguments.is_empty() {
+        return 31u8
+    }
+    st.with_response("blood", ExecOutput { exit_code: 0, stdout: "ok", stderr: "" })
+    let .Some(found) = st.responses.get_view_str("blood") else {
+        return 32u8
+    }
+    if found.exit_code != 0 || found.stdout != "ok" {
+        return 33u8
+    }
+    0u8
+}
+
+// ============================================================================
+// 4. Built-In Fleet Pack Registry Invariant
+// ============================================================================
+
+pub fn test_wt3_fleet_pack_registry_integrity() -> u8 {
+    let ids = smartscripts_packs.list_fleet_pack_ids()
+    if ids.len() != 6 {
+        return 40u8
+    }
+    for i in 0..ids.len() {
+        let .Some(pack) = smartscripts_packs.get_fleet_pack(ids[i].clone()) else {
+            return 41u8
+        }
+        if pack.steps.is_empty() {
+            return 42u8
+        }
+    }
+    if smartscripts_packs.get_fleet_pack("wt3-nonexistent-pack") is .Some(_) {
+        return 43u8
+    }
+    0u8
+}
+
+// ============================================================================
+// Blood Test Runner Hooks
+// ============================================================================
+
+test "wt3 typed_value_to_str formatting" {
+    assert test_wt3_typed_value_to_str() == 0u8
+}
+
+test "wt3 parse_list_items valid inputs" {
+    assert test_wt3_parse_list_items_valid() == 0u8
+}
+
+test "wt3 parse_list_items rejects invalid inputs" {
+    assert test_wt3_parse_list_items_rejects_invalid() == 0u8
+}
+
+test "wt3 MemProcessState defaults and registration" {
+    assert test_wt3_mem_process_state_defaults() == 0u8
+}
+
+test "wt3 fleet pack registry integrity" {
+    assert test_wt3_fleet_pack_registry_integrity() == 0u8
+}

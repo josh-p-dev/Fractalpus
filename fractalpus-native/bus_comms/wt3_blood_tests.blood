@@ -1,0 +1,219 @@
+/// WT-3 (#7304) Pure-Blood unit and property tests for `bus_comms`.
+/// Uses `pub fn test_*() -> u8` (0 = pass, non-zero = fail) invoked by `test "..."` blocks.
+namespace bus_comms.wt3_blood_tests
+
+// ============================================================================
+// 1. SHA-256 Properties & Determinism
+// ============================================================================
+
+pub fn test_wt3_sha256_determinism_and_avalanche() -> u8 {
+    let h_empty = bus_comms.envelope.sha256_hex("")
+    if h_empty.len() != 64 {
+        return 1u8
+    }
+    if h_empty != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+        return 2u8
+    }
+    let h1 = bus_comms.envelope.sha256_hex("fractalpus-bus-comms-wt3")
+    let h2 = bus_comms.envelope.sha256_hex("fractalpus-bus-comms-wt3")
+    let h3 = bus_comms.envelope.sha256_hex("fractalpus-bus-comms-wt4")
+    if h1.len() != 64 || h1 != h2 {
+        return 3u8
+    }
+    if h1 == h3 || h1 == h_empty {
+        return 4u8
+    }
+    0u8
+}
+
+// ============================================================================
+// 2. Idempotency Key Sensitivity (Non-Tautological Mutation Check)
+// ============================================================================
+
+pub fn test_wt3_idempotency_key_sensitivity() -> u8 {
+    let ok = true
+    provide { std.sys.Random.Fixed } {
+        let p_res = try std.SecureMap.new<str, bus_comms.envelope.JsonVal>()
+        let .Ok(p1) = p_res else {
+            return 10u8
+        }
+        p1.insert("pr", bus_comms.envelope.json_int(7304i64))
+        let k_base_res = try bus_comms.envelope.compute_idempotency_key(
+            "#pr-ready",
+            bus_comms.envelope.EnvelopeKind.PrReady,
+            "cid-wt3",
+            "corr-7304",
+            "WT-3 ready",
+            p1,
+        )
+        let .Ok(k_base) = k_base_res else {
+            return 11u8
+        }
+        if k_base.len() != 64 {
+            return 12u8
+        }
+
+        // Same inputs -> identical key (determinism)
+        let p2_res = try std.SecureMap.new<str, bus_comms.envelope.JsonVal>()
+        let .Ok(p2) = p2_res else {
+            return 13u8
+        }
+        p2.insert("pr", bus_comms.envelope.json_int(7304i64))
+        let .Ok(k_same) = try bus_comms.envelope.compute_idempotency_key(
+            "#pr-ready",
+            bus_comms.envelope.EnvelopeKind.PrReady,
+            "cid-wt3",
+            "corr-7304",
+            "WT-3 ready",
+            p2,
+        ) else {
+            return 14u8
+        }
+        if k_base != k_same {
+            return 15u8
+        }
+
+        // Different target -> distinct key
+        let p3_res = try std.SecureMap.new<str, bus_comms.envelope.JsonVal>()
+        let .Ok(p3) = p3_res else {
+            return 16u8
+        }
+        p3.insert("pr", bus_comms.envelope.json_int(7304i64))
+        let .Ok(k_target) = try bus_comms.envelope.compute_idempotency_key(
+            "@l2",
+            bus_comms.envelope.EnvelopeKind.PrReady,
+            "cid-wt3",
+            "corr-7304",
+            "WT-3 ready",
+            p3,
+        ) else {
+            return 17u8
+        }
+        if k_base == k_target {
+            return 18u8
+        }
+
+        // Different message -> distinct key
+        let p4_res = try std.SecureMap.new<str, bus_comms.envelope.JsonVal>()
+        let .Ok(p4) = p4_res else {
+            return 19u8
+        }
+        p4.insert("pr", bus_comms.envelope.json_int(7304i64))
+        let .Ok(k_msg) = try bus_comms.envelope.compute_idempotency_key(
+            "#pr-ready",
+            bus_comms.envelope.EnvelopeKind.PrReady,
+            "cid-wt3",
+            "corr-7304",
+            "WT-3 blocked",
+            p4,
+        ) else {
+            return 20u8
+        }
+        if k_base == k_msg {
+            return 21u8
+        }
+    }
+    if ok { 0u8 } else { 99u8 }
+}
+
+// ============================================================================
+// 3. Router Transport Layer Contracts
+// ============================================================================
+
+pub fn test_wt3_router_transport_contracts() -> u8 {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Ok(payload) = try std.SecureMap.new<str, bus_comms.envelope.JsonVal>() else {
+            return 30u8
+        }
+        let meta = bus_comms.envelope.EnvelopeMeta {
+            sender_cid: "cid-sender",
+            sender_role: "l3",
+            sender_slot: "wt3",
+            envelope_id: "eid-wt3",
+            timestamp_utc: "",
+            idempotency_key: "",
+            correlation_id: "corr-7304",
+            ttl_s: .None,
+            schema_version: "1.0",
+        }
+        let env_opt: Option<bus_comms.envelope.CommsEnvelopeV1> = try bus_comms.envelope.make_envelope(
+            "#pr-ready",
+            "pr-ready",
+            .None,
+            "wt3 transport check",
+            payload,
+            meta,
+        )
+        let .Some(env) = env_opt else {
+            return 31u8
+        }
+
+        // SpoolOnlyTransport must always refuse live send
+        provide { bus_comms.router.SpoolOnlyTransport } {
+            let r = bus_comms.router.CommsTransport.send("cid-target", "hello", env)
+            if r.ok || r.transport != "unavailable" || r.error != "spool_only_transport" {
+                return 32u8
+            }
+        }
+
+        // LiveMockTransport rejects empty/whitespace CID and accepts non-empty CID
+        provide { bus_comms.router.LiveMockTransport } {
+            let r_empty = bus_comms.router.CommsTransport.send("   ", "hello", env)
+            if r_empty.ok || r_empty.error != "empty_conversation_id" {
+                return 33u8
+            }
+            let r_ok = bus_comms.router.CommsTransport.send("  cid-ok  ", "hello", env)
+            if !r_ok.ok || r_ok.transport != "live_mock" || r_ok.cid != "cid-ok" {
+                return 34u8
+            }
+        }
+
+        // FailingCidsTransport fails only targeted CIDs
+        let bad: Vec<str> = ["cid-bad"]
+        provide { bus_comms.router.FailingCidsTransport(bad) } {
+            let r_bad = bus_comms.router.CommsTransport.send("cid-bad", "hello", env)
+            if r_bad.ok || r_bad.error != "mock_transport_failed" {
+                return 35u8
+            }
+            let r_good = bus_comms.router.CommsTransport.send("cid-good", "hello", env)
+            if !r_good.ok || r_good.cid != "cid-good" {
+                return 36u8
+            }
+        }
+    }
+    0u8
+}
+
+// ============================================================================
+// 4. Coalescer Constant Invariant
+// ============================================================================
+
+pub fn test_wt3_coalescer_default_batch_positive() -> u8 {
+    if bus_comms.coalescer.DEFAULT_MILESTONE_BATCH_SIZE == 0u64 {
+        return 40u8
+    }
+    if bus_comms.coalescer.DEFAULT_MILESTONE_BATCH_SIZE != 5u64 {
+        return 41u8
+    }
+    0u8
+}
+
+// ============================================================================
+// Blood Test Runner Hooks
+// ============================================================================
+
+test "wt3 sha256 determinism and avalanche" {
+    assert test_wt3_sha256_determinism_and_avalanche() == 0u8
+}
+
+test "wt3 idempotency key sensitivity" {
+    assert test_wt3_idempotency_key_sensitivity() == 0u8
+}
+
+test "wt3 router transport contracts" {
+    assert test_wt3_router_transport_contracts() == 0u8
+}
+
+test "wt3 coalescer default batch positive" {
+    assert test_wt3_coalescer_default_batch_positive() == 0u8
+}

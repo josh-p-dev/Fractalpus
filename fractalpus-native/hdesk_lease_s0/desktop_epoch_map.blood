@@ -107,15 +107,15 @@ pub fn register(map: DesktopEpochMap, entry: DesktopEpochEntry) -> DesktopEpochM
     while (i < map.entries.len()) {
         let existing = map.entries[i]
         if (existing.desktop_id == entry.desktop_id) {
-            out.push(entry)
+            out.push(entry.clone())
             replaced = 1u8
         } else {
-            out.push(existing)
+            out.push(existing.clone())
         }
         i += 1
     }
     if (replaced == 0u8) {
-        out.push(entry)
+        out.push(entry.clone())
     }
     DesktopEpochMap { entries: out }
 }

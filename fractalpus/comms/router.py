@@ -19,10 +19,15 @@ Pure Python 3.10+ stdlib only, LF line endings, zero import-time side effects.
 from __future__ import annotations
 
 from collections.abc import Callable
+import errno
+import json
+import math
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any
+import urllib.error
 
 from fractalpus.comms.coalescer import DEFAULT_MILESTONE_BATCH_SIZE, DigestCoalescer
 from fractalpus.comms.directory import (
@@ -42,10 +47,21 @@ from fractalpus.comms.envelope import (
 from fractalpus.infra.resilience import ErrorClass, classify_error
 
 __all__ = [
+    "clear_endpoint_circuit",
     "default_live_transport",
+    "is_connection_refused_error",
+    "is_endpoint_circuit_open",
+    "record_endpoint_refusal",
     "route_envelope",
     "send_comms_message",
 ]
+
+_DEFAULT_DEAD_ENDPOINT_TTL_S = 120.0
+_DEAD_ENDPOINT_TTL_ENV = "FRACTALPUS_COMMS_DEAD_ENDPOINT_TTL_S"
+_DEAD_ENDPOINTS_FILENAME = "comms_dead_endpoints.json"
+_CONN_REFUSED_TEXT_RE = re.compile(
+    r"(?i)(?:winerror\s*10061|\b10061\b|\beconnrefused\b|connectionrefusederror|connection\s+refused)"
+)
 
 _ANTIGRAVITY_ENV_VARS = (
     "ANTIGRAVITY_CONVERSATION_ID",
@@ -98,6 +114,213 @@ try:
     )
 except Exception:
     redact_secret_text = _fallback_redact_secret_text
+
+
+def _parse_positive_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            parsed = float(raw)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return parsed
+
+
+def _resolve_dead_endpoint_ttl_s(ttl_s: float | int | None = None) -> float:
+    parsed = _parse_positive_finite_float(ttl_s)
+    if parsed is not None:
+        return parsed
+    env_parsed = _parse_positive_finite_float(os.environ.get(_DEAD_ENDPOINT_TTL_ENV))
+    if env_parsed is not None:
+        return env_parsed
+    return _DEFAULT_DEAD_ENDPOINT_TTL_S
+
+
+def _dead_endpoints_path(ops_dir: str | Path | None = None) -> Path:
+    return resolve_comms_ops_dir(ops_dir) / _DEAD_ENDPOINTS_FILENAME
+
+
+def _load_dead_endpoints(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    raw_entries = raw.get("endpoints")
+    if not isinstance(raw_entries, dict):
+        return {}
+    return {
+        str(k): dict(v)
+        for k, v in raw_entries.items()
+        if isinstance(k, str) and k.strip() and isinstance(v, dict)
+    }
+
+
+def _save_dead_endpoints(path: Path, entries: dict[str, dict[str, Any]]) -> None:
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"schema_version": "1.0", "endpoints": entries}
+        tmp_path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, path)
+    except (OSError, ValueError, TypeError):
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+
+
+def _prune_expired_dead_endpoints(
+    entries: dict[str, dict[str, Any]],
+    curr: float,
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    active: dict[str, dict[str, Any]] = {}
+    pruned = False
+    for key, entry in entries.items():
+        expires_at = entry.get("expires_at_epoch")
+        if (
+            not isinstance(expires_at, bool)
+            and isinstance(expires_at, (int, float))
+            and math.isfinite(float(expires_at))
+            and curr < float(expires_at)
+        ):
+            active[key] = entry
+        else:
+            pruned = True
+    return active, pruned
+
+
+def is_connection_refused_error(exc_or_text: Any) -> bool:
+    """Return True if an exception, dict payload, or error string indicates connection refused."""
+    seen: set[int] = set()
+
+    def _check(item: Any) -> bool:
+        if item is None:
+            return False
+        obj_id = id(item)
+        if obj_id in seen:
+            return False
+        seen.add(obj_id)
+
+        if isinstance(item, ConnectionRefusedError):
+            return True
+        if isinstance(item, OSError) and (
+            item.errno == errno.ECONNREFUSED or getattr(item, "winerror", None) == 10061
+        ):
+            return True
+        if isinstance(item, urllib.error.URLError) and _check(item.reason):
+            return True
+        if isinstance(item, BaseException):
+            if _CONN_REFUSED_TEXT_RE.search(str(item)):
+                return True
+            if _check(item.__cause__):
+                return True
+            return bool(_check(item.__context__))
+        if isinstance(item, dict):
+            return _check(item.get("error")) or _check(item.get("reason"))
+        if isinstance(item, str):
+            return bool(_CONN_REFUSED_TEXT_RE.search(item))
+        return False
+
+    return _check(exc_or_text)
+
+
+def is_endpoint_circuit_open(
+    endpoint_key: str,
+    *,
+    ops_dir: str | Path | None = None,
+    now: float | None = None,
+) -> bool:
+    """Return True if the dead-endpoint circuit breaker is currently open for endpoint_key."""
+    key = str(endpoint_key or "").strip()
+    if not key:
+        return False
+    curr = float(now) if now is not None else time.time()
+    path = _dead_endpoints_path(ops_dir)
+    entries = _load_dead_endpoints(path)
+    if not entries:
+        return False
+    active, pruned = _prune_expired_dead_endpoints(entries, curr)
+    if pruned:
+        _save_dead_endpoints(path, active)
+    entry = active.get(key)
+    if entry is None:
+        return False
+    return curr < float(entry["expires_at_epoch"])
+
+
+def record_endpoint_refusal(
+    endpoint_key: str,
+    *,
+    ops_dir: str | Path | None = None,
+    ttl_s: float | None = None,
+    reason: str = "connection_refused",
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Open or extend the dead-endpoint circuit breaker for endpoint_key."""
+    key = str(endpoint_key or "").strip()
+    resolved_ttl = _resolve_dead_endpoint_ttl_s(ttl_s)
+    curr = float(now) if now is not None else time.time()
+    expires_at = curr + resolved_ttl
+    safe_reason = redact_secret_text(str(reason or "connection_refused"), max_len=240)
+    path = _dead_endpoints_path(ops_dir)
+    entries = _load_dead_endpoints(path)
+    active, _ = _prune_expired_dead_endpoints(entries, curr)
+
+    prev = active.get(key)
+    prev_count = 0
+    if isinstance(prev, dict):
+        raw_count = prev.get("refusal_count")
+        if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count > 0:
+            prev_count = raw_count
+
+    entry: dict[str, Any] = {
+        "endpoint_key": key,
+        "reason": safe_reason,
+        "refusal_count": prev_count + 1,
+        "recorded_at_epoch": curr,
+        "expires_at_epoch": expires_at,
+        "ttl_s": resolved_ttl,
+    }
+    if key:
+        active[key] = entry
+        _save_dead_endpoints(path, active)
+    return entry
+
+
+def clear_endpoint_circuit(
+    endpoint_key: str,
+    *,
+    ops_dir: str | Path | None = None,
+) -> bool:
+    """Clear the dead-endpoint circuit breaker entry for endpoint_key if present."""
+    key = str(endpoint_key or "").strip()
+    if not key:
+        return False
+    path = _dead_endpoints_path(ops_dir)
+    entries = _load_dead_endpoints(path)
+    if key not in entries:
+        return False
+    entries.pop(key, None)
+    _save_dead_endpoints(path, entries)
+    return True
 
 
 def _coerce_envelope(envelope: CommsEnvelopeV1 | dict[str, Any]) -> CommsEnvelopeV1:
@@ -544,6 +767,8 @@ def default_live_transport(
         "error": redact_secret_text(err_text, max_len=240),
         "error_class": err_class.value,
     }
+    if isinstance(result, dict) and result.get("circuit_open") is True:
+        err_payload["circuit_open"] = True
     if status_code is not None:
         err_payload["http_status"] = status_code
     return _finish_transport(err_payload)
@@ -713,17 +938,66 @@ def _deliver_to_recipients(
         last_status_code: int | None = None
         last_err_class_value = "unknown"
         delivered = False
+        already_spooled = False
+        conn_refused = False
 
         while curr_rec is not None:
             curr_cid = str(curr_rec.get("conversation_id") or "").strip()
             if not curr_cid or curr_cid in visited_cids:
                 break
             visited_cids.add(curr_cid)
+
+            if is_endpoint_circuit_open(curr_cid, ops_dir=ops_dir):
+                curr_logical_key = str(
+                    curr_rec.get("logical_key") or curr_cid or logical_key
+                )
+                spool_res = spool_to_inbox(
+                    curr_cid,
+                    envelope,
+                    ops_dir=ops_dir,
+                    reason="circuit_open_dead_endpoint",
+                    logical_key=curr_logical_key,
+                )
+                spooled_count += 1
+                receipt = _build_delivery_receipt(
+                    original_recipient=original_recipient,
+                    fallback_ancestor=(
+                        curr_cid
+                        if (used_fallback or curr_cid != original_recipient)
+                        else None
+                    ),
+                    status="spooled",
+                    http_status=None,
+                    reason="circuit_open_dead_endpoint",
+                    attempt_count=0,
+                )
+                deliveries.append(
+                    {
+                        "recipient_key": curr_logical_key,
+                        "conversation_id": curr_cid,
+                        "state": "spooled_inbox",
+                        "reason": "circuit_open_dead_endpoint",
+                        "circuit_open": True,
+                        "attempt_count": 0,
+                        "spool": redact_payload(spool_res),
+                        "delivery_receipt": receipt,
+                    }
+                )
+                already_spooled = True
+                break
+
             attempt_count += 1
 
             try:
                 transport_res = transport(curr_cid, push_text, envelope)
             except Exception as exc:
+                if is_connection_refused_error(exc):
+                    record_endpoint_refusal(
+                        curr_cid,
+                        ops_dir=ops_dir,
+                        reason="connection_refused",
+                    )
+                    conn_refused = True
                 err_class = _classify_transport_error(exc)
                 transport_res = {
                     "ok": False,
@@ -733,6 +1007,7 @@ def _deliver_to_recipients(
                 }
 
             if isinstance(transport_res, dict) and transport_res.get("ok") is True:
+                clear_endpoint_circuit(curr_cid, ops_dir=ops_dir)
                 record_acked_idempotency_key(curr_cid, envelope.idempotency_key, ops_dir=ops_dir)
                 pushed_count += 1
                 if _is_l0_recipient(curr_rec):
@@ -764,6 +1039,20 @@ def _deliver_to_recipients(
                 if isinstance(transport_res, dict)
                 else "transport_failed"
             )
+            if (
+                not conn_refused
+                and isinstance(transport_res, dict)
+                and (
+                    is_connection_refused_error(transport_res)
+                    or is_connection_refused_error(err_msg)
+                )
+            ):
+                record_endpoint_refusal(
+                    curr_cid,
+                    ops_dir=ops_dir,
+                    reason="connection_refused",
+                )
+                conn_refused = True
             status_code = _extract_status_code_from_result(transport_res, err_msg)
             raw_error_class = (
                 transport_res.get("error_class") if isinstance(transport_res, dict) else None
@@ -793,12 +1082,17 @@ def _deliver_to_recipients(
                     continue
             break
 
-        if not delivered:
+        if not delivered and not already_spooled:
+            spool_reason = (
+                "connection_refused_circuit_opened"
+                if conn_refused
+                else "transport_failed"
+            )
             spool_res = spool_to_inbox(
                 cid,
                 envelope,
                 ops_dir=ops_dir,
-                reason="transport_failed",
+                reason=spool_reason,
                 logical_key=logical_key,
             )
             spooled_count += 1
@@ -810,18 +1104,19 @@ def _deliver_to_recipients(
                 reason=last_err_msg,
                 attempt_count=attempt_count,
             )
-            deliveries.append(
-                {
-                    "recipient_key": logical_key,
-                    "conversation_id": cid,
-                    "state": "spooled_inbox",
-                    "reason": "transport_failed",
-                    "error": redact_secret_text(last_err_msg, max_len=240),
-                    "error_class": last_err_class_value,
-                    "spool": redact_payload(spool_res),
-                    "delivery_receipt": receipt,
-                }
-            )
+            delivery_entry: dict[str, Any] = {
+                "recipient_key": logical_key,
+                "conversation_id": cid,
+                "state": "spooled_inbox",
+                "reason": spool_reason,
+                "error": redact_secret_text(last_err_msg, max_len=240),
+                "error_class": last_err_class_value,
+                "spool": redact_payload(spool_res),
+                "delivery_receipt": receipt,
+            }
+            if conn_refused:
+                delivery_entry["circuit_open"] = True
+            deliveries.append(delivery_entry)
 
     return deliveries, pushed_count, spooled_count, woke_l0
 

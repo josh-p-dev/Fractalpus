@@ -256,3 +256,167 @@ test "upsert compaction no-op, replace_tiles removal, and invalid proof" {
         assert(bad_v.ok && !bad_v.valid)
     }
 }
+
+pub fn test_delta_determinism_reordered_inputs() -> u8 needs { std.sys.Random } {
+        let prev_a: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "t0", hash: "h0" }
+            TileHashInput { tile_id: "t1", hash: "h1" }
+            TileHashInput { tile_id: "t2", hash: "h2" }
+        ]
+        let prev_b: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "t2", hash: "h2" }
+            TileHashInput { tile_id: "t0", hash: "h0" }
+            TileHashInput { tile_id: "t1", hash: "h1" }
+        ]
+        let curr_a: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "t0", hash: "h0" }
+            TileHashInput { tile_id: "t1", hash: "h1_new" }
+            TileHashInput { tile_id: "t3", hash: "h3" }
+        ]
+        let curr_b: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "t3", hash: "h3" }
+            TileHashInput { tile_id: "t1", hash: "h1_new" }
+            TileHashInput { tile_id: "t0", hash: "h0" }
+        ]
+        let da = diff_tiles(prev_a.view_of(), curr_a.view_of())
+        let db = diff_tiles(prev_b.view_of(), curr_b.view_of())
+        if (!da.ok || !db.ok) { return 1u8 }
+        if (da.delta_hash != db.delta_hash) { return 2u8 }
+        if (da.dirty_count != db.dirty_count) { return 3u8 }
+        if (da.unchanged_count != db.unchanged_count) { return 4u8 }
+
+        let seats_a: Vec<SeatInput> = [
+            SeatInput {
+                seat_id: "seat-a"
+                uia_hash: "ua"
+                vision_hash: "va"
+                tiles: [
+                    TileHashInput { tile_id: "t0", hash: "ha0" }
+                    TileHashInput { tile_id: "t1", hash: "ha1" }
+                ]
+            }
+            SeatInput {
+                seat_id: "seat-b"
+                uia_hash: "ub"
+                vision_hash: "vb"
+                tiles: [TileHashInput { tile_id: "t2", hash: "hb2" }]
+            }
+        ]
+        let seats_b: Vec<SeatInput> = [
+            SeatInput {
+                seat_id: "seat-b"
+                uia_hash: "ub"
+                vision_hash: "vb"
+                tiles: [TileHashInput { tile_id: "t2", hash: "hb2" }]
+            }
+            SeatInput {
+                seat_id: "seat-a"
+                uia_hash: "ua"
+                vision_hash: "va"
+                tiles: [
+                    TileHashInput { tile_id: "t1", hash: "ha1" }
+                    TileHashInput { tile_id: "t0", hash: "ha0" }
+                ]
+            }
+        ]
+        let ra = compute_root(seats_a.view_of())
+        let rb = compute_root(seats_b.view_of())
+        if (!ra.ok || !rb.ok) { return 5u8 }
+        if (ra.root_hash != rb.root_hash) { return 6u8 }
+        if (ra.seat_count != rb.seat_count) { return 7u8 }
+        let ha_a: Option<str> = try { .Some(ra.seat_hashes.get("seat-a")?) } catch { NotFound { .. } => .None }
+        let ha_b: Option<str> = try { .Some(rb.seat_hashes.get("seat-a")?) } catch { NotFound { .. } => .None }
+        if (ha_a != ha_b) { return 8u8 }
+        0u8
+}
+
+pub fn test_overflow_underflow_safety() -> u8 needs { std.sys.Random } {
+        let max_u64: u64 = 18446744073709551615u64
+        let entries: Vec<FrameDeltaEntry> = [
+            FrameDeltaEntry {
+                content_key: "k_large"
+                dirty_hash: "d_large"
+                payload_json: "{\"v\":1}"
+                updated_at_ms: 1000u64
+                ttl_ms: max_u64
+            }
+            FrameDeltaEntry {
+                content_key: "k_future"
+                dirty_hash: "d_future"
+                payload_json: "{\"v\":2}"
+                updated_at_ms: max_u64
+                ttl_ms: 10u64
+            }
+        ]
+        // Large now_ms with large ttl_ms: no overflow, still hit
+        let r_large = frame_delta_lookup(entries.view_of(), "k_large", "d_large", max_u64)
+        if (!r_large.ok || !r_large.hit || r_large.status != "hit") { return 1u8 }
+        if (r_large.age_ms != max_u64 - 1000u64) { return 2u8 }
+
+        // updated_at_ms > now_ms clamps age_ms to 0 (no underflow)
+        let r_clamped = frame_delta_lookup(entries.view_of(), "k_future", "d_future", 500u64)
+        if (!r_clamped.ok || !r_clamped.hit || r_clamped.age_ms != 0u64) { return 3u8 }
+
+        // fnv1a_64_hex determinism across repeated calls
+        let h1 = fnv1a_64_hex("overflow-safety-check")
+        let h2 = fnv1a_64_hex("overflow-safety-check")
+        if (h1 != h2) { return 4u8 }
+        0u8
+}
+
+pub fn test_malformed_and_empty_inputs() -> u8 needs { std.sys.Random } {
+        // Empty tile_id and empty hash
+        let prev: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "", hash: "" }
+            TileHashInput { tile_id: "t1", hash: "h_old" }
+            TileHashInput { tile_id: "t1", hash: "h_new" }
+        ]
+        let curr: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "", hash: "" }
+            TileHashInput { tile_id: "t1", hash: "h_new" }
+        ]
+        // Duplicate tile_id in prev: last wins ("h_new"), so t1 is unchanged
+        let d = diff_tiles(prev.view_of(), curr.view_of())
+        if (!d.ok) { return 1u8 }
+        if (d.dirty_count != 0u64) { return 2u8 }
+        if (d.unchanged_count != 2u64) { return 3u8 }
+
+        // Empty proof verifies only when seat_hash == expected_root
+        let leaf = fnv1a_64_hex("solo")
+        let empty_proof: Vec<ProofStep> = []
+        let ok_empty = verify_proof(leaf, empty_proof.view_of(), leaf)
+        if (!ok_empty.ok || !ok_empty.valid || ok_empty.computed_root != leaf) { return 4u8 }
+        let bad_empty = verify_proof(leaf, empty_proof.view_of(), fnv1a_64_hex("other"))
+        if (!bad_empty.ok || bad_empty.valid) { return 5u8 }
+
+        // Invalid side is treated deterministically as right branch
+        let sib = fnv1a_64_hex("sib")
+        let invalid_side: Vec<ProofStep> = [ProofStep { side: "bogus", hash: sib.clone() }]
+        let right_side: Vec<ProofStep> = [ProofStep { side: "right", hash: sib }]
+        let expected_right = fnv1a_64_hex("node:${leaf}:${fnv1a_64_hex("sib")}")
+        let v_inv = verify_proof(leaf, invalid_side.view_of(), expected_right)
+        let v_r = verify_proof(leaf, right_side.view_of(), expected_right)
+        if (!v_inv.ok || !v_r.ok) { return 6u8 }
+        if (v_inv.computed_root != v_r.computed_root) { return 7u8 }
+        0u8
+}
+
+pub fn test_fail_closed_invariants() -> u8 needs { std.sys.Random } {
+        // Missing content key fails closed (hit == false, status == "miss")
+        let entries: Vec<FrameDeltaEntry> = []
+        let miss = frame_delta_lookup(entries.view_of(), "unknown_key", "d0", 1000u64)
+        if (!miss.ok || miss.hit || miss.status != "miss") { return 1u8 }
+
+        // Empty seats compute canonical empty root
+        let empty_seats: Vec<SeatInput> = []
+        let root = compute_root(empty_seats.view_of())
+        if (!root.ok || root.seat_count != 0u64) { return 2u8 }
+        if (root.root_hash != fnv1a_64_hex("empty")) { return 3u8 }
+
+        // Proof verification against mismatched root fails closed (valid == false)
+        let leaf = fnv1a_64_hex("leaf-x")
+        let empty_bad_proof: Vec<ProofStep> = []
+        let bad = verify_proof(leaf, empty_bad_proof.view_of(), root.root_hash)
+        if (!bad.ok || bad.valid) { return 4u8 }
+        0u8
+}

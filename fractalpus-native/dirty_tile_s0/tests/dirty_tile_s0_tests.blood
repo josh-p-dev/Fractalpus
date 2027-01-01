@@ -153,3 +153,146 @@ test "boundary coordinates empty single-tile default tile_size and ttl edge" {
         assert(inv_resp.invalidated_tiles[0].col == 0 && inv_resp.invalidated_tiles[0].row == 0)
     }
 }
+
+pub fn test_tile_determinism() -> u8 needs { std.sys.Random } {
+        let tiles_a: Vec<TileInput> = [
+            TileInput { col: 0, row: 0, hash: "h0" }
+            TileInput { col: 1, row: 0, hash: "h1" }
+            TileInput { col: 2, row: 0, hash: "h2" }
+            TileInput { col: 0, row: 2, hash: "h3" }
+            TileInput { col: 1, row: 2, hash: "h4" }
+        ]
+        let tiles_b: Vec<TileInput> = [
+            TileInput { col: 1, row: 2, hash: "h4" }
+            TileInput { col: 2, row: 0, hash: "h2" }
+            TileInput { col: 0, row: 2, hash: "h3" }
+            TileInput { col: 0, row: 0, hash: "h0" }
+            TileInput { col: 1, row: 0, hash: "h1" }
+        ]
+        let cache_a: Vec<CachedTileInput> = [
+            CachedTileInput { col: 0, row: 0, hash: "h0", updated_at_ms: 900, ttl_ms: 500, vision_model: "jev", grounding_json: "{\"k\":0}" }
+            CachedTileInput { col: 1, row: 0, hash: "old1", updated_at_ms: 900, ttl_ms: 500, vision_model: "jev", grounding_json: "{}" }
+        ]
+        let cache_b: Vec<CachedTileInput> = [
+            CachedTileInput { col: 1, row: 0, hash: "old1", updated_at_ms: 900, ttl_ms: 500, vision_model: "jev", grounding_json: "{}" }
+            CachedTileInput { col: 0, row: 0, hash: "h0", updated_at_ms: 900, ttl_ms: 500, vision_model: "jev", grounding_json: "{\"k\":0}" }
+        ]
+
+        let resp_a = diff_frame(1000, .Some(64), tiles_a.view_of(), cache_a.view_of())
+        let resp_b = diff_frame(1000, .Some(64), tiles_b.view_of(), cache_b.view_of())
+
+        if (!resp_a.ok || !resp_b.ok) { return 1u8 }
+        if (resp_a.dirty_tiles.len() != resp_b.dirty_tiles.len()) { return 2u8 }
+        if (resp_a.dirty_tiles.len() != 4) { return 3u8 }
+        if (resp_a.dirty_bboxes.len() != resp_b.dirty_bboxes.len()) { return 4u8 }
+        if (resp_a.dirty_bboxes.len() != 2) { return 5u8 }
+        let i: u64 = 0
+        while (i < resp_a.dirty_bboxes.len()) {
+            let ba = resp_a.dirty_bboxes[i]
+            let bb = resp_b.dirty_bboxes[i]
+            if (ba.x != bb.x || ba.y != bb.y || ba.w != bb.w || ba.h != bb.h) { return 6u8 }
+            i += 1
+        }
+        0u8
+}
+
+pub fn test_overflow_underflow_safety() -> u8 needs { std.sys.Random } {
+        let tiles: Vec<TileInput> = [
+            TileInput { col: 0, row: 0, hash: "future" }
+            TileInput { col: 1, row: 0, hash: "immortal" }
+        ]
+        let cached: Vec<CachedTileInput> = [
+            CachedTileInput { col: 0, row: 0, hash: "future", updated_at_ms: 5000, ttl_ms: 100, vision_model: "jev", grounding_json: "{\"f\":1}" }
+            CachedTileInput { col: 1, row: 0, hash: "immortal", updated_at_ms: 1, ttl_ms: 0, vision_model: "jev", grounding_json: "{\"i\":1}" }
+        ]
+        let resp = diff_frame(1000, .Some(0), tiles.view_of(), cached.view_of())
+        if (!resp.ok) { return 1u8 }
+        if (resp.dirty_tiles.len() != 0) { return 2u8 }
+        if (resp.cached_hits.len() != 2) { return 3u8 }
+        if (resp.cached_hits[0].age_ms != 0) { return 4u8 }
+        if (resp.cached_hits[1].age_ms != 999) { return 5u8 }
+
+        // tile_size == 0 defaults to 64 in diff_frame dirty bbox output
+        let miss_tiles: Vec<TileInput> = [TileInput { col: 1, row: 0, hash: "new1" }]
+        let empty_cache: Vec<CachedTileInput> = []
+        let miss_resp = diff_frame(1000, .Some(0), miss_tiles.view_of(), empty_cache.view_of())
+        if (!miss_resp.ok || miss_resp.dirty_bboxes.len() != 1) { return 6u8 }
+        if (miss_resp.dirty_bboxes[0].x != 64 || miss_resp.dirty_bboxes[0].w != 64 || miss_resp.dirty_bboxes[0].h != 64) { return 7u8 }
+
+        // zero-width / zero-height region bboxes skipped; tile_size == 0 defaults to 64
+        let regions: Vec<RegionBbox> = [
+            RegionBbox { x: 0, y: 0, w: 0, h: 64 }
+            RegionBbox { x: 0, y: 0, w: 64, h: 0 }
+            RegionBbox { x: 0, y: 0, w: 0, h: 0 }
+            RegionBbox { x: 64, y: 64, w: 1, h: 1 }
+        ]
+        let inv = invalidate_regions(0, regions.view_of())
+        if (!inv.ok || inv.invalidated_tiles.len() != 1) { return 8u8 }
+        if (inv.invalidated_tiles[0].col != 1 || inv.invalidated_tiles[0].row != 1) { return 9u8 }
+        0u8
+}
+
+pub fn test_malformed_empty_inputs() -> u8 needs { std.sys.Random } {
+        let empty_tiles: Vec<TileInput> = []
+        let empty_cache: Vec<CachedTileInput> = []
+        let df = diff_frame(1000, .None, empty_tiles.view_of(), empty_cache.view_of())
+        if (!df.ok || df.dirty_tiles.len() != 0 || df.cached_hits.len() != 0 || df.dirty_bboxes.len() != 0) { return 1u8 }
+
+        let empty_regions: Vec<RegionBbox> = []
+        let inv = invalidate_regions(64, empty_regions.view_of())
+        if (!inv.ok || inv.invalidated_tiles.len() != 0) { return 2u8 }
+
+        let empty_wins: Vec<WindowInput> = []
+        let wi = index_windows(empty_wins.view_of(), empty_wins.view_of())
+        if (!wi.ok || wi.dirty_windows.len() != 0 || wi.unchanged_windows.len() != 0) { return 3u8 }
+
+        // duplicate cached_tiles: last entry wins
+        let dup_tiles: Vec<TileInput> = [TileInput { col: 0, row: 0, hash: "h_new" }]
+        let dup_cache: Vec<CachedTileInput> = [
+            CachedTileInput { col: 0, row: 0, hash: "h_old", updated_at_ms: 900, ttl_ms: 500, vision_model: "jev", grounding_json: "{\"v\":1}" }
+            CachedTileInput { col: 0, row: 0, hash: "h_new", updated_at_ms: 950, ttl_ms: 500, vision_model: "jev", grounding_json: "{\"v\":2}" }
+        ]
+        let dup_df = diff_frame(1000, .Some(64), dup_tiles.view_of(), dup_cache.view_of())
+        if (!dup_df.ok || dup_df.dirty_tiles.len() != 0 || dup_df.cached_hits.len() != 1) { return 4u8 }
+        if (dup_df.cached_hits[0].grounding_json != "{\"v\":2}") { return 5u8 }
+
+        // duplicate window_id in prev_windows (last wins) and curr windows
+        let prev_dup: Vec<WindowInput> = [
+            WindowInput { window_id: "w1", x: 0, y: 0, w: 100, h: 100, frame_hash: "old" }
+            WindowInput { window_id: "w1", x: 0, y: 0, w: 100, h: 100, frame_hash: "latest" }
+        ]
+        let curr_dup: Vec<WindowInput> = [
+            WindowInput { window_id: "w1", x: 0, y: 0, w: 100, h: 100, frame_hash: "latest" }
+            WindowInput { window_id: "w1", x: 10, y: 0, w: 100, h: 100, frame_hash: "latest" }
+        ]
+        let wi_dup = index_windows(curr_dup.view_of(), prev_dup.view_of())
+        if (!wi_dup.ok) { return 6u8 }
+        if (wi_dup.unchanged_windows.len() != 1 || wi_dup.unchanged_windows[0] != "w1") { return 7u8 }
+        if (wi_dup.dirty_windows.len() != 1 || wi_dup.dirty_windows[0].reason != "moved") { return 8u8 }
+        0u8
+}
+
+pub fn test_fail_closed_invariants() -> u8 needs { std.sys.Random } {
+        let prev: Vec<WindowInput> = [
+            WindowInput { window_id: "all_three", x: 0, y: 0, w: 100, h: 100, frame_hash: "h1" }
+            WindowInput { window_id: "move_and_mut", x: 0, y: 0, w: 100, h: 100, frame_hash: "h2" }
+            WindowInput { window_id: "mut_only", x: 0, y: 0, w: 100, h: 100, frame_hash: "h3" }
+            WindowInput { window_id: "unchanged", x: 0, y: 0, w: 100, h: 100, frame_hash: "h4" }
+        ]
+        let curr: Vec<WindowInput> = [
+            WindowInput { window_id: "all_three", x: 10, y: 20, w: 200, h: 150, frame_hash: "h1_new" }
+            WindowInput { window_id: "move_and_mut", x: 5, y: 0, w: 100, h: 100, frame_hash: "h2_new" }
+            WindowInput { window_id: "mut_only", x: 0, y: 0, w: 100, h: 100, frame_hash: "h3_new" }
+            WindowInput { window_id: "unchanged", x: 0, y: 0, w: 100, h: 100, frame_hash: "h4" }
+            WindowInput { window_id: "brand_new", x: 1, y: 2, w: 30, h: 40, frame_hash: "h5" }
+        ]
+        let resp = index_windows(curr.view_of(), prev.view_of())
+        if (!resp.ok) { return 1u8 }
+        if (resp.unchanged_windows.len() != 1 || resp.unchanged_windows[0] != "unchanged") { return 2u8 }
+        if (resp.dirty_windows.len() != 4) { return 3u8 }
+        if (resp.dirty_windows[0].reason != "resized") { return 4u8 }
+        if (resp.dirty_windows[1].reason != "moved") { return 5u8 }
+        if (resp.dirty_windows[2].reason != "mutated") { return 6u8 }
+        if (resp.dirty_windows[3].window_id != "brand_new" || resp.dirty_windows[3].reason != "new") { return 7u8 }
+        0u8
+}

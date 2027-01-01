@@ -132,3 +132,159 @@ test "surface_id_s0 boundary empty and zero dimensions" {
 test "surface_id_s0 boundary large coords and special chars" {
     test_boundary_large_coords_and_special_chars()
 }
+
+pub fn test_surface_id_determinism_ws_case_permutation() -> u8 {
+    let bounds = surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 1920.0, y2: 1080.0 }
+    let r_a = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "  Top\t\tNav\r\nBar\n  ",
+        bounds: bounds,
+        dirty_regions: [
+            surface_id_s0.Rect { x1: 300.0, y1: 300.0, x2: 400.0, y2: 400.0 },
+            surface_id_s0.Rect { x1: 10.0, y1: 10.0, x2: 20.0, y2: 20.0 },
+            surface_id_s0.Rect { x1: 100.0, y1: 100.0, x2: 150.0, y2: 150.0 },
+        ],
+    })
+    let r_b = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "top nav bar",
+        bounds: bounds,
+        dirty_regions: [
+            surface_id_s0.Rect { x1: 100.0, y1: 100.0, x2: 150.0, y2: 150.0 },
+            surface_id_s0.Rect { x1: 300.0, y1: 300.0, x2: 400.0, y2: 400.0 },
+            surface_id_s0.Rect { x1: 10.0, y1: 10.0, x2: 20.0, y2: 20.0 },
+        ],
+    })
+    if !r_a.ok || !r_b.ok { return 1u8 }
+    if r_a.surface_id != "top nav bar" || r_b.surface_id != "top nav bar" { return 2u8 }
+    if r_a.fingerprint != r_b.fingerprint { return 3u8 }
+
+    let upper = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "MAIN PANEL",
+        bounds: bounds,
+        dirty_regions: [],
+    })
+    let lower = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "main panel",
+        bounds: bounds,
+        dirty_regions: [],
+    })
+    if !upper.ok || !lower.ok { return 4u8 }
+    if upper.fingerprint != lower.fingerprint { return 5u8 }
+    0u8
+}
+
+pub fn test_overflow_underflow_safety_dirty_regions() -> u8 {
+    let bounds = surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 1000.0, y2: 1000.0 }
+
+    let huge = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "huge-dirty",
+        bounds: bounds,
+        dirty_regions: [
+            surface_id_s0.Rect { x1: 500.0, y1: 500.0, x2: 1000000000.0, y2: 1000000000.0 },
+        ],
+    })
+    if !huge.ok { return 1u8 }
+    if huge.dirty_regions.len() != 1u64 { return 2u8 }
+    if huge.dirty_regions[0u64].x2 != 1000.0 || huge.dirty_regions[0u64].y2 != 1000.0 { return 3u8 }
+
+    let zero_w = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "zero-w-dirty",
+        bounds: bounds,
+        dirty_regions: [
+            surface_id_s0.Rect { x1: 10.0, y1: 10.0, x2: 10.0, y2: 50.0 },
+        ],
+    })
+    if zero_w.ok || zero_w.error != "invalid_bounds" { return 4u8 }
+
+    let zero_h = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "zero-h-dirty",
+        bounds: bounds,
+        dirty_regions: [
+            surface_id_s0.Rect { x1: 10.0, y1: 20.0, x2: 50.0, y2: 20.0 },
+        ],
+    })
+    if zero_h.ok || zero_h.error != "invalid_bounds" { return 5u8 }
+
+    let neg = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "neg-dirty",
+        bounds: bounds,
+        dirty_regions: [
+            surface_id_s0.Rect { x1: -5.0, y1: 0.0, x2: 10.0, y2: 10.0 },
+        ],
+    })
+    if neg.ok || neg.error != "negative_coord" { return 6u8 }
+    0u8
+}
+
+pub fn test_malformed_and_empty_inputs() -> u8 {
+    let bad_json = surface_id_s0.canonicalize_json("{bad json")
+    if bad_json.ok || bad_json.error != "malformed_json" { return 1u8 }
+
+    let empty_json = surface_id_s0.canonicalize_json("")
+    if empty_json.ok || empty_json.error != "malformed_json" { return 2u8 }
+
+    let valid_bounds = surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 100.0, y2: 100.0 }
+    let empty_id = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "",
+        bounds: valid_bounds,
+        dirty_regions: [],
+    })
+    if empty_id.ok || empty_id.error != "empty_surface_id" { return 3u8 }
+
+    let ws_id = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "   \t\r\n   ",
+        bounds: valid_bounds,
+        dirty_regions: [],
+    })
+    if ws_id.ok || ws_id.error != "empty_surface_id" { return 4u8 }
+
+    let inv_x = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "inv-x",
+        bounds: surface_id_s0.Rect { x1: 50.0, y1: 0.0, x2: 10.0, y2: 100.0 },
+        dirty_regions: [],
+    })
+    if inv_x.ok || inv_x.error != "invalid_bounds" { return 5u8 }
+
+    let inv_y = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "inv-y",
+        bounds: surface_id_s0.Rect { x1: 0.0, y1: 80.0, x2: 100.0, y2: 20.0 },
+        dirty_regions: [],
+    })
+    if inv_y.ok || inv_y.error != "invalid_bounds" { return 6u8 }
+    0u8
+}
+
+pub fn test_fail_closed_invariants_and_outside_clip() -> u8 {
+    let err = surface_id_s0.canonicalize_json("not-json")
+    if err.ok { return 1u8 }
+    if err.error == "" { return 2u8 }
+    if err.fingerprint != "" { return 3u8 }
+    if err.dirty_regions.len() != 0u64 { return 4u8 }
+
+    let clipped = surface_id_s0.canonicalize(surface_id_s0.SurfaceInput {
+        surface_id: "clip-all",
+        bounds: surface_id_s0.Rect { x1: 0.0, y1: 0.0, x2: 100.0, y2: 100.0 },
+        dirty_regions: [
+            surface_id_s0.Rect { x1: 200.0, y1: 200.0, x2: 300.0, y2: 300.0 },
+            surface_id_s0.Rect { x1: 100.0, y1: 0.0, x2: 150.0, y2: 50.0 },
+        ],
+    })
+    if !clipped.ok { return 5u8 }
+    if clipped.dirty_regions.len() != 0u64 { return 6u8 }
+    0u8
+}
+
+test "surface_id_s0 determinism ws case permutation" {
+    assert(test_surface_id_determinism_ws_case_permutation() == 0u8)
+}
+
+test "surface_id_s0 overflow underflow safety dirty regions" {
+    assert(test_overflow_underflow_safety_dirty_regions() == 0u8)
+}
+
+test "surface_id_s0 malformed and empty inputs" {
+    assert(test_malformed_and_empty_inputs() == 0u8)
+}
+
+test "surface_id_s0 fail closed invariants and outside clip" {
+    assert(test_fail_closed_invariants_and_outside_clip() == 0u8)
+}

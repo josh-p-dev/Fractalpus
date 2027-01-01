@@ -1131,8 +1131,25 @@ pub fn ge_check_pr_verify_gate(
 }
 
 pub fn test_wo1_sibling_worktree_root_empty_ws() -> u8 needs { std.sys.Fs } {
-    let ev = make_cmd_event("run_command", "gh pr create --title test --body test")
-    ev.cwd = "."
-    ev.workspace_paths = []
+    let ev = HookEvent {
+        harness: .Generic,
+        tool_name: "run_command",
+        command_line: "gh pr create --title test --body test",
+        file_paths: [],
+        write_contents: [],
+        cwd: ".",
+        workspace_paths: [],
+        conversation_id: "",
+        session_id: "",
+        artifact_dir: "",
+        level_hint: "",
+        invocation_num: 0,
+        post_compact: false,
+        swarm_action: "",
+        subagent_type: "",
+        args_is_null: false,
+        has_tool: true,
+        has_conflicting_command_aliases: false,
+    }
     if ge_resolve_sibling_worktree_root(ev) is .None { 0 } else { 1 }
 }

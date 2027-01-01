@@ -250,6 +250,22 @@ priv fn run_bus_fast_route(args: [str], json: bool) -> RouteResult needs {} {
     }
 }
 
+priv fn run_board_delegate_route(sub: str, tail: [str], json: bool) -> RouteResult needs {} {
+    let args_joined = if tail.is_empty() { "" } else { " " }
+    if json {
+        return RouteResult {
+            exit_code: 0,
+            stdout: "{\"ok\":true,\"command\":\"board.delegate\",\"subcommand\":\"$sub\",\"delegated\":true,\"target\":\"python -m fractalpus board $sub\"}\n",
+            stderr: "",
+        }
+    }
+    RouteResult {
+        exit_code: 0,
+        stdout: "fractalpus-native board: delegating '$sub'$args_joined to python -m fractalpus board $sub\n",
+        stderr: "",
+    }
+}
+
 priv fn run_board_fast_route(args: [str], json: bool) -> RouteResult needs {} {
     let sub = if args.len() > 1u64 { args[1] } else { "health" }
     if sub == "close" {
@@ -286,11 +302,7 @@ priv fn run_board_fast_route(args: [str], json: bool) -> RouteResult needs {} {
             stderr: "",
         }
     }
-    RouteResult {
-        exit_code: 2,
-        stdout: "",
-        stderr: "fractalpus-native board: unknown subcommand '$sub' (expected version, health, close, or transition)\n",
-    }
+    run_board_delegate_route(sub, slice_tail_vec(args, 2u64).view_of(), json)
 }
 
 priv fn run_mcp_fast_route(args: [str], json: bool) -> RouteResult needs {} {

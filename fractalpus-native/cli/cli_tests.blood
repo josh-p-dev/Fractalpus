@@ -673,3 +673,39 @@ pub fn test_xn4_board_transition_route() -> u8 {
     assert(std.text.contains(r_root_help.stdout, "transition"))
     0u8
 }
+
+pub fn test_ya1_board_delegate_route() -> u8 {
+    let subs = [
+        "create",
+        "create-issue",
+        "link",
+        "comment",
+        "relate",
+        "board",
+        "audit",
+        "apply-plan",
+        "milestone",
+        "project-sync",
+        "roadmap-export",
+        "pr-closes",
+        "plan-epic",
+        "replenish",
+        "future-subcmd-xyz",
+    ]
+    for sub in subs {
+        let sub_owned = sub.clone()
+        let r_text = route_args(["board", sub_owned.clone()])
+        assert(r_text.exit_code == 0)
+        assert(r_text.stderr.is_empty())
+        assert(std.text.contains(r_text.stdout, "delegating '$sub_owned'"))
+        assert(!std.text.contains(r_text.stderr, "unknown subcommand"))
+
+        let r_json = route_args(["board", sub_owned.clone(), "--json"])
+        assert(r_json.exit_code == 0)
+        assert(r_json.stderr.is_empty())
+        assert(std.text.contains(r_json.stdout, "\"command\":\"board.delegate\""))
+        assert(std.text.contains(r_json.stdout, "\"subcommand\":\"$sub_owned\""))
+        assert(std.text.contains(r_json.stdout, "\"delegated\":true"))
+    }
+    0u8
+}

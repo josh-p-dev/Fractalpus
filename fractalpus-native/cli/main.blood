@@ -682,6 +682,58 @@ priv fn run_status_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.s
     0u8
 }
 
+priv fn exit_status_to_u8(status: std.sys.Exit) -> u8 {
+    match status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => {
+            let s = 128i32 + number.to_i32()
+            if s < 0i32 || s > 255i32 { 1u8 } else { s.to_u8() }
+        }
+        std.sys.Exit.Unknown => 1u8,
+    }
+}
+
+priv fn run_board_delegate_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let py = match std.sys.Env.var("FRACTALPUS_PYTHON") {
+        .Some(v) => if v.is_empty() { "python" } else { v },
+        .None => "python",
+    }
+    let cmd_args: Vec<str> = ["-m", "fractalpus", "board"]
+    for i in 0u64..args.len() {
+        cmd_args.push(args[i].clone())
+    }
+    let cmd = std.sys.command(py) // blood-no-window: allow(delegated board CLI forwards exit code, stdout, stderr, and --json)
+    cmd.args = cmd_args
+    cmd.cwd = "."
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let exit_code = try {
+        let res = std.sys.Process.run(cmd)? // blood-no-window: allow(delegated board CLI forwards exit code, stdout, stderr, and --json)
+        if !res.stdout.is_empty() {
+            std.sys.Stdio.write_out(res.stdout)?
+        }
+        if !res.stderr.is_empty() {
+            std.sys.Stdio.eprintln(res.stderr.trim())
+        }
+        exit_status_to_u8(res.status)
+    } catch {
+        std.sys.Nonzero { output } => {
+            if !output.stdout.is_empty() {
+                std.sys.Stdio.write_out(output.stdout)?
+            }
+            if !output.stderr.is_empty() {
+                std.sys.Stdio.eprintln(output.stderr.trim())
+            }
+            exit_status_to_u8(output.status)
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("fractalpus-native board: failed to delegate to python -m fractalpus board")
+            1u8
+        }
+    }
+    exit_code
+}
+
 priv fn run_board_cmd(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     if args.is_empty() {
         std.sys.Stdio.write_out("usage: fractalpus-native board <lease|disjoint|browser-mcp|transition|version|health> [args...]\n")?
@@ -702,10 +754,7 @@ priv fn run_board_cmd(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Dns, std
         "disjoint" => board_ship_disjoint.run_cli_args(tail.view_of()),
         "browser-mcp" => board_ship_browser_mcp.run_cli_args(tail.view_of()),
         "transition" => write_route_result(run_board_transition_route(tail.view_of()))?,
-        _ => {
-            std.sys.Stdio.eprintln("fractalpus-native board: unknown subcommand '$sub' (expected lease|disjoint|browser-mcp|transition|version|health)")
-            2u8
-        }
+        _ => run_board_delegate_cmd(args)?,
     }
 }
 

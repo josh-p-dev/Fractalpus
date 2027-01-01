@@ -21,6 +21,7 @@ from fractalpus.bus_cells.pqc_handoff_envelope import (
     verify_handoff_envelope,
     write_handoff_envelope,
 )
+from fractalpus.security.cnsa2_digest import is_valid_digest_hex
 from fractalpus.security.pqc_crypto import (
     DEFAULT_PQC_ALG,
     ERR_BACKEND_UNAVAILABLE,
@@ -72,7 +73,7 @@ def test_valid_roundtrip_default_fips205_and_sha384(
 ) -> None:
     assert sealed_envelope.alg == "slh-dsa-shake-256f"
     assert sealed_envelope.digest_alg == "sha384"
-    assert len(sealed_envelope.payload_digest) == 96
+    assert is_valid_digest_hex(sealed_envelope.payload_digest, "sha384")
 
     result = verify_handoff_envelope(sealed_envelope, slh_keypair.public_key)
     assert result.ok is True

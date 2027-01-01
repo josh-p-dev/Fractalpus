@@ -7,8 +7,16 @@ import pathlib
 import subprocess
 import tempfile
 import threading
+import time
 from typing import Any
 
+from fractalpus.bus.directory_snapshot_cache import (
+    get_directory_snapshot,
+    get_forwarding_aliases_snapshot,
+    get_shift_card_snapshot,
+    invalidate_directory,
+    invalidate_path,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 FORWARDING_ALIASES_FILENAME = ".forwarding_aliases.json"
@@ -52,11 +60,14 @@ def list_bus_directory(
     shifts_dir: pathlib.Path | str,
     *,
     binary_path: pathlib.Path | str | None = None,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     """List shift-card ``.json`` files in ``shifts_dir``.
 
     Uses the native ``bus_status_fast`` Blood S0 binary when available and
     gracefully falls back to pure Python ``iterdir()`` otherwise.
+    When ``use_cache=True`` (default), serves results through the low-contention
+    atomic snapshot cache keyed on directory stat signature and generation.
     """
     shifts_path = pathlib.Path(shifts_dir)
     bin_path: pathlib.Path | None = (
@@ -64,68 +75,84 @@ def list_bus_directory(
         if binary_path is not None
         else find_bus_status_fast_binary()
     )
-    if bin_path is not None and bin_path.is_file():
-        try:
-            proc = subprocess.run(
-                [str(bin_path), "directory", str(shifts_path)],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                **windows_silent_subprocess_kwargs(),
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                data = json.loads(proc.stdout.lstrip("\ufeff"))
-                if isinstance(data, dict) and data.get("ok") is True:
-                    result = dict(data)
-                    raw_entries = result.get("entries")
-                    if isinstance(raw_entries, list):
-                        filtered = [
-                            name
-                            for name in raw_entries
-                            if isinstance(name, str)
-                            and not name.lower().endswith((".staleness", ".staleness.json"))
-                        ]
-                        result["entries"] = filtered
-                        result["count"] = len(filtered)
-                        result["used_native"] = True
-                        result["engine"] = "blood_s0"
-                        result["binary_path"] = str(bin_path)
-                        return result
-        except (OSError, subprocess.SubprocessError, ValueError):
-            pass
 
-    exists = shifts_path.exists() and shifts_path.is_dir()
-    entries: list[str] = []
-    if exists:
-        try:
-            entries = sorted(
-                p.name
-                for p in shifts_path.iterdir()
-                if p.is_file()
-                and p.name.endswith(".json")
-                and p.name != "DONE.json"
-                and not p.name.startswith(".")
-                and not p.name.lower().endswith((".staleness", ".staleness.json"))
-            )
-        except OSError as exc:
-            return {
-                "ok": False,
-                "engine": "python_fallback",
-                "used_native": False,
-                "exists": True,
-                "entries": [],
-                "count": 0,
-                "error": str(exc),
-            }
-    return {
-        "ok": True,
-        "engine": "python_fallback",
-        "used_native": False,
-        "exists": shifts_path.exists(),
-        "entries": entries,
-        "count": len(entries),
-    }
+    def _load() -> dict[str, Any]:
+        if bin_path is not None and bin_path.is_file():
+            try:
+                proc = subprocess.run(
+                    [str(bin_path), "directory", str(shifts_path)],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    **windows_silent_subprocess_kwargs(),
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    data = json.loads(proc.stdout.lstrip("\ufeff"))
+                    if isinstance(data, dict) and data.get("ok") is True:
+                        result = dict(data)
+                        raw_entries = result.get("entries")
+                        if isinstance(raw_entries, list):
+                            filtered = [
+                                name
+                                for name in raw_entries
+                                if isinstance(name, str)
+                                and not name.lower().endswith((".staleness", ".staleness.json"))
+                            ]
+                            result["entries"] = filtered
+                            result["count"] = len(filtered)
+                            result["used_native"] = True
+                            result["engine"] = "blood_s0"
+                            result["binary_path"] = str(bin_path)
+                            return result
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+
+        exists = shifts_path.exists() and shifts_path.is_dir()
+        entries: list[str] = []
+        if exists:
+            try:
+                entries = sorted(
+                    p.name
+                    for p in shifts_path.iterdir()
+                    if p.is_file()
+                    and p.name.endswith(".json")
+                    and p.name != "DONE.json"
+                    and not p.name.startswith(".")
+                    and not p.name.lower().endswith((".staleness", ".staleness.json"))
+                )
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "engine": "python_fallback",
+                    "used_native": False,
+                    "exists": True,
+                    "entries": [],
+                    "count": 0,
+                    "error": str(exc),
+                }
+        return {
+            "ok": True,
+            "engine": "python_fallback",
+            "used_native": False,
+            "exists": shifts_path.exists(),
+            "entries": entries,
+            "count": len(entries),
+        }
+
+    if not use_cache:
+        return _load()
+    cache_key = str(bin_path.resolve()) if bin_path is not None else "python_fallback"
+    return get_directory_snapshot(shifts_path, _load, cache_key=cache_key)
+
+
+def read_shift_card_cached(
+    card_path: pathlib.Path | str,
+    *,
+    force_refresh: bool = False,
+) -> dict[str, Any] | None:
+    """Read a shift-card JSON file through the low-contention snapshot cache."""
+    return get_shift_card_snapshot(card_path, force_refresh=force_refresh)
 
 
 def _atomic_write_json(path: pathlib.Path, payload: dict[str, Any]) -> None:
@@ -140,7 +167,14 @@ def _atomic_write_json(path: pathlib.Path, payload: dict[str, Any]) -> None:
             handle.write(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
+        for attempt in range(20):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
     except BaseException:
         if os.path.exists(tmp_name):
             try:
@@ -161,26 +195,30 @@ def load_forwarding_aliases(
     corrupt JSON or not a JSON object (fail-closed for read-modify-write paths).
     """
     alias_path = pathlib.Path(shifts_dir) / FORWARDING_ALIASES_FILENAME
-    if not alias_path.is_file():
-        return {}
-    try:
-        raw = json.loads(
-            alias_path.read_text(encoding="utf-8"),
-            parse_constant=_reject_json_constant,
-        )
-    except (OSError, ValueError) as exc:
-        if strict:
-            raise ValueError(f"Corrupt forwarding aliases file {alias_path}: {exc}") from exc
-        return {}
-    if not isinstance(raw, dict):
-        if strict:
-            raise ValueError(f"Forwarding aliases file {alias_path} must contain a JSON object")
-        return {}
-    return {
-        str(k): str(v)
-        for k, v in raw.items()
-        if isinstance(k, str) and isinstance(v, str) and k and v
-    }
+
+    def _load_aliases() -> dict[str, str]:
+        if not alias_path.is_file():
+            return {}
+        try:
+            raw = json.loads(
+                alias_path.read_text(encoding="utf-8"),
+                parse_constant=_reject_json_constant,
+            )
+        except (OSError, ValueError) as exc:
+            if strict:
+                raise ValueError(f"Corrupt forwarding aliases file {alias_path}: {exc}") from exc
+            return {}
+        if not isinstance(raw, dict):
+            if strict:
+                raise ValueError(f"Forwarding aliases file {alias_path} must contain a JSON object")
+            return {}
+        return {
+            str(k): str(v)
+            for k, v in raw.items()
+            if isinstance(k, str) and isinstance(v, str) and k and v
+        }
+
+    return get_forwarding_aliases_snapshot(alias_path, _load_aliases, strict=strict)
 
 
 def register_forwarding_alias(
@@ -200,6 +238,7 @@ def register_forwarding_alias(
         aliases = load_forwarding_aliases(shifts_path, strict=True)
         aliases[old_cid] = new_cid
         _atomic_write_json(alias_path, aliases)
+        invalidate_path(alias_path)
     return {
         "ok": True,
         "old_cid": old_cid,
@@ -246,6 +285,7 @@ def rotate_shift_and_list(
         handoff_dir=handoff_dir,
         new_card_overrides=new_card_overrides,
     )
+    invalidate_directory(shifts_dir)
     directory = list_bus_directory(shifts_dir)
     return {
         "ok": bool(rotation.get("ok")) and bool(directory.get("ok")),
@@ -259,6 +299,7 @@ __all__ = [
     "find_bus_status_fast_binary",
     "list_bus_directory",
     "load_forwarding_aliases",
+    "read_shift_card_cached",
     "register_forwarding_alias",
     "resolve_forwarding_alias",
     "rotate_shift",

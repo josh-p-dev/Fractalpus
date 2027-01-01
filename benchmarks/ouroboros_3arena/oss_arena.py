@@ -58,13 +58,24 @@ _ARM_COSTS_USD: dict[str, float] = {
     "E_wiped_baseline": 0.012,
 }
 
+from benchmarks.ouroboros_3arena.polyglot_gauntlet_runner import (
+    POLYGLOT_STACKS,
+    PolyglotGauntletRunner,
+    PolyglotTaskSpec,
+    run_polyglot_gauntlet,
+)
+
 __all__ = [
     "ARENA_ID",
     "ARM_IDS",
     "DEFAULT_KEY_ID",
+    "POLYGLOT_STACKS",
     "TASK_IDS",
+    "PolyglotGauntletRunner",
+    "PolyglotTaskSpec",
     "build_oss_arena_capsule",
     "run_arena",
+    "run_polyglot_gauntlet",
 ]
 
 

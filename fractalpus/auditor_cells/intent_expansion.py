@@ -356,9 +356,26 @@ def evaluate_intent_expansion(
     }
 
 
+def _resolve_pcp_plugin_root() -> Path | None:
+    """Resolve the Fractalpus plugin root for downstream PCP contract fallback."""
+    try:
+        from fractalpus.config_loader import resolve_plugin_root
+
+        proot = resolve_plugin_root()
+        if proot is not None:
+            resolved = Path(proot)
+            if resolved.is_dir():
+                return resolved
+    except (ImportError, OSError, RuntimeError, ValueError):
+        pass
+    fallback = Path(__file__).resolve().parents[2]
+    return fallback if fallback.is_dir() else None
+
+
 def audit_pcp_contracts(repo_root: Path | str) -> dict[str, Any]:
     """Audit base, level, and role PCP contracts for anti-sandbagging & dual-blade rigor."""
     root = Path(repo_root)
+    plugin_root = _resolve_pcp_plugin_root()
     checked_files: list[str] = []
     missing_files: list[str] = []
     missing_invariants: list[dict[str, str]] = []
@@ -366,6 +383,10 @@ def audit_pcp_contracts(repo_root: Path | str) -> dict[str, Any]:
 
     for rel_path, checks in _PCP_CONTRACT_REQUIREMENTS:
         full_path = root / rel_path
+        if not full_path.is_file() and plugin_root is not None:
+            candidate = plugin_root / rel_path
+            if candidate.is_file():
+                full_path = candidate
         if not full_path.is_file():
             missing_files.append(rel_path)
             continue

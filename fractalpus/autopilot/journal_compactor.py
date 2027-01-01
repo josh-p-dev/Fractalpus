@@ -15,6 +15,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.autopilot.artifact_retention_compactor import (
+    ArtifactRetentionPolicy,
+    ArtifactRetentionSafetyError,
+    PlannedArtifactAction,
+    RetentionCompactionReceipt,
+    execute_artifact_compaction,
+    plan_artifact_compaction,
+)
 from fractalpus.fs_atomic import atomic_write_text
 
 
@@ -258,9 +266,34 @@ def compact_jsonl_journal(
     )
 
 
+def compact_autopilot_artifacts(
+    root_path: str | Path,
+    policy: ArtifactRetentionPolicy,
+    *,
+    receipt_path: str | Path | None = None,
+    now_utc: datetime | None = None,
+) -> RetentionCompactionReceipt:
+    """Delegate disk-quota and artifact/log retention compaction to ``artifact_retention_compactor``."""
+    if policy.dry_run:
+        return plan_artifact_compaction(root_path, policy, now_utc=now_utc)
+    return execute_artifact_compaction(
+        root_path,
+        policy,
+        receipt_path=receipt_path,
+        now_utc=now_utc,
+    )
+
+
 __all__ = [
+    "ArtifactRetentionPolicy",
+    "ArtifactRetentionSafetyError",
     "CompactionReceipt",
     "LockContentionSample",
+    "PlannedArtifactAction",
+    "RetentionCompactionReceipt",
+    "compact_autopilot_artifacts",
     "compact_jsonl_journal",
+    "execute_artifact_compaction",
+    "plan_artifact_compaction",
     "summarize_lock_contention",
 ]

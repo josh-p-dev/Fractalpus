@@ -325,8 +325,7 @@ test "fail_closed_double_acquire_rejection" {
     }
 }
 
-pub fn test_xc1_multi_hdesk_no_focus_steal() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_xc1_multi_hdesk_no_focus_steal() -> u8 needs { std.sys.Random } {
         let state = try {
             new_arbiter()?
         } catch {
@@ -382,11 +381,9 @@ pub fn test_xc1_multi_hdesk_no_focus_steal() -> u8 {
             return 7u8
         }
         0u8
-    }
 }
 
-pub fn test_xc1_validation_error_paths() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_xc1_validation_error_paths() -> u8 needs { std.sys.Random } {
         let state = try {
             new_arbiter()?
         } catch {
@@ -472,11 +469,9 @@ pub fn test_xc1_validation_error_paths() -> u8 {
             return 9u8
         }
         0u8
-    }
 }
 
-pub fn test_xc1_expiry_reap_and_list_leases() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_xc1_expiry_reap_and_list_leases() -> u8 needs { std.sys.Random } {
         let state = try {
             new_arbiter()?
         } catch {
@@ -551,11 +546,9 @@ pub fn test_xc1_expiry_reap_and_list_leases() -> u8 {
             return 7u8
         }
         0u8
-    }
 }
 
-pub fn test_xc1_release_zero_gen_wildcard() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_xc1_release_zero_gen_wildcard() -> u8 needs { std.sys.Random } {
         let state = try {
             new_arbiter()?
         } catch {
@@ -590,11 +583,9 @@ pub fn test_xc1_release_zero_gen_wildcard() -> u8 {
             return 4u8
         }
         0u8
-    }
 }
 
-pub fn test_xc1_conflict_on_each_resource_kind() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_xc1_conflict_on_each_resource_kind() -> u8 needs { std.sys.Random } {
         let state = try {
             new_arbiter()?
         } catch {
@@ -664,11 +655,9 @@ pub fn test_xc1_conflict_on_each_resource_kind() -> u8 {
             return 7u8
         }
         0u8
-    }
 }
 
-pub fn test_xc1_cli_unknown_subcommand_and_status_list() -> u8 {
-    provide { std.sys.Host } {
+pub fn test_xc1_cli_unknown_subcommand_and_status_list() -> u8 needs { std.sys.Random } {
         if test_cli_helper(["status"]) != 0u8 {
             return 1u8
         }
@@ -679,5 +668,4 @@ pub fn test_xc1_cli_unknown_subcommand_and_status_list() -> u8 {
             return 3u8
         }
         0u8
-    }
 }

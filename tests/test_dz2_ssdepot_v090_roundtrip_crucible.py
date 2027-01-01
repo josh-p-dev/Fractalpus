@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -57,7 +58,12 @@ def test_pqc_envelope_v2_roundtrip_and_tamper_rejection() -> None:
     assert envelope["schema_version"] == ENVELOPE_SCHEMA_VERSION
     assert envelope["alg"] == ENVELOPE_ALG
     assert envelope["digest_alg"] == ENVELOPE_DIGEST_ALG
-    assert len(envelope["payload_digest"]) == 96
+    expected_digest = hashlib.sha384(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    assert envelope["payload_digest"] == expected_digest
     assert verify_pqc_envelope_v2(payload, envelope, signing_secret=secret) is True
 
     tampered = {"pack_id": "core/demo", "version": "0.9.1"}

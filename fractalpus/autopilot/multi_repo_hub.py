@@ -1118,12 +1118,26 @@ class MultiRepoAutopilotHub:
             preset = entry.get("preset")
             if subsystems is None and preset:
                 subsystems = resolve_preset_subsystems(str(preset), None)
+            subsystem_timeouts: dict[str, float] = {
+                "disk_worktree_watchdog": 10.0,
+                "downstream_auto_upgrade": 30.0,
+            }
+            raw_timeouts = entry.get("subsystem_timeouts")
+            if isinstance(raw_timeouts, Mapping):
+                for name, val in raw_timeouts.items():
+                    if (
+                        isinstance(name, str)
+                        and not isinstance(val, bool)
+                        and isinstance(val, (int, float))
+                        and val > 0
+                    ):
+                        subsystem_timeouts[name] = float(val)
             sup = AutopilotDaemonSupervisor(
                 repo_dir=repo_dir,
                 interval_seconds=float(entry.get("interval") or 5.0),
                 shifts_dir=entry.get("shifts_dir"),
                 subsystems=subsystems,
-                subsystem_timeouts={"downstream_auto_upgrade": 240.0},
+                subsystem_timeouts=subsystem_timeouts,
                 force_merge_train=bool(entry.get("force_merge_train", False)),
             )
             self._supervisors[key] = sup

@@ -21,6 +21,11 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json
+from fractalpus.memory_cells.memory_index_freshness_verifier import (
+    IndexFreshnessReceipt,
+    compute_record_sha384,
+    verify_memory_index_freshness,
+)
 from fractalpus.memory_cells.prior_art_graveyard_recall import (
     DEFAULT_SIMILARITY_THRESHOLD,
     DeduplicatedRecallPayload,
@@ -646,6 +651,27 @@ class LivingMemoryIndex:
             for hit in hits
         ]
         return deduplicate_recall_records(records, similarity_threshold=similarity_threshold)
+
+    def record_digests(self) -> dict[str, str]:
+        """Return a mapping of ``issue_id`` to canonical SHA-384 content digest."""
+        return {
+            doc.issue_id: compute_record_sha384(doc)
+            for doc in self._docs
+            if doc is not None
+        }
+
+    def verify_freshness(
+        self,
+        live_records: Mapping[Any, Any] | Iterable[Any],
+        *,
+        checked_at: str | None = None,
+    ) -> IndexFreshnessReceipt:
+        """Verify indexed SHA-384 digests against ``live_records``."""
+        return verify_memory_index_freshness(
+            self.record_digests(),
+            live_records,
+            checked_at=checked_at,
+        )
 
     def to_payload(self) -> dict[str, Any]:
         """Serialize index settings and active documents into a JSON-compatible dict."""

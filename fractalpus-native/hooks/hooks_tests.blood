@@ -594,9 +594,9 @@ test "integration: burst urgent alerts overflow without loss across multiple dra
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
         let path = "/repo/.ops/bus_inbox/cid-burst.jsonl"
-        let filler = std.bytes.Bytes.with_capacity(800)
+        let filler = std.bytes.Bytes.with_capacity(6000)
         loop (i: u64 = 0) {
-            if i >= 800 { break }
+            if i >= 6000 { break }
             filler.push_byte(120)
             continue(i + 1)
         }
@@ -631,9 +631,9 @@ test "integration: burst urgent alerts overflow without loss across multiple dra
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/repo/.ops/bus_inbox")?
         let path = "/repo/.ops/bus_inbox/cid-burst.jsonl"
-        let filler = std.bytes.Bytes.with_capacity(800)
+        let filler = std.bytes.Bytes.with_capacity(6000)
         loop (i: u64 = 0) {
-            if i >= 800 { break }
+            if i >= 6000 { break }
             filler.push_byte(120)
             continue(i + 1)
         }
@@ -1783,7 +1783,7 @@ test "p1_11: corrupt and unwritable staleness state fails closed RED" {
 test "p1_12: RED blocks editing shift state file and git branch create" {
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/p1_12/scratch")?
-        std.sys.write_text("/p1_12/scratch/.fractalpus_shift_state.json", "{\"cid-12\":{\"max_steps\":450,\"max_transcript_bytes\":0,\"max_compactions\":0,\"zone\":\"red\",\"reasons\":[\"steps\"]}}")?
+        std.sys.write_text("/p1_12/scratch/.fractalpus_shift_state.json", "{\"cid-12\":{\"max_steps\":1100,\"max_transcript_bytes\":0,\"max_compactions\":0,\"zone\":\"red\",\"reasons\":[\"steps\"]}}")?
 
         let out_state = evaluate_pre_tool_payload("{\"cwd\":\"/p1_12\",\"artifactDirectoryPath\":\"/p1_12\",\"conversationId\":\"cid-12\",\"level\":\"L1\",\"tool_name\":\"edit_file\",\"tool_input\":{\"file_path\":\"/p1_12/scratch/.fractalpus_shift_state.json\"}}")
         assert bb1_parse_decision(out_state) is .Some("deny")
@@ -1980,7 +1980,7 @@ test "p2_19: single postCompact true increments once and L1 stays below RED" {
 
 test "p2_20: budgeted urgent inbox preserves overflow second message" {
     provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
-        let filler = bb1_repeat_ascii(120, 2250)
+        let filler = bb1_repeat_ascii(120, 16000)
         std.sys.Fs.make_dir_all("/p2_20/.ops/bus_inbox")?
         std.sys.write_text(
             "/p2_20/.ops/bus_inbox/cid-b.jsonl",
@@ -2107,7 +2107,7 @@ test "p2_26: mutating git branch not readonly while git branch list is readonly"
     provide { std.sys.MemFs(), std.sys.Clock.Test, std.sys.Random.Fixed } {
         // 1. Staleness RED-zone readonly allowlist check
         std.sys.Fs.make_dir_all("/p2_26/scratch")?
-        std.sys.write_text("/p2_26/scratch/.fractalpus_shift_state.json", "{\"cid-26\":{\"max_steps\":450,\"max_transcript_bytes\":0,\"max_compactions\":0,\"zone\":\"red\",\"reasons\":[\"steps\"]}}")?
+        std.sys.write_text("/p2_26/scratch/.fractalpus_shift_state.json", "{\"cid-26\":{\"max_steps\":1100,\"max_transcript_bytes\":0,\"max_compactions\":0,\"zone\":\"red\",\"reasons\":[\"steps\"]}}")?
 
         let out_list = evaluate_pre_tool_payload("{\"cwd\":\"/p2_26\",\"artifactDirectoryPath\":\"/p2_26\",\"conversationId\":\"cid-26\",\"level\":\"L1\",\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":\"git branch --list\"}}")
         assert bb1_parse_decision(out_list) is .Some("allow")

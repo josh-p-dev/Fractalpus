@@ -15,7 +15,7 @@ test "inbox: a 2000-byte urgent message survives a 500-byte optional payload and
         assert run_pre_tool_use() == 0
         let response = parse_json_object_secure(std.sys.Stdio.Capture.stdout_text()?)?
         let ctx = map_get_str(response, "additionalContext")
-        assert ctx.len() <= 2400 && ctx.contains(message)
+        assert ctx.len() <= 16384 && ctx.contains(message)
         assert ctx.contains("[message_id=\"m7\"]")
         assert !std.sys.Fs.exists(path)?
         let ack = std.sys.Fs.read_text(cursor)?
@@ -27,13 +27,13 @@ test "inbox: oversized urgent text truncates at a UTF-8 boundary only after reda
     provide { std.sys.MemFs(), std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/in/.ops/bus_inbox")?
         let path = "/in/.ops/bus_inbox/alpha.jsonl"
-        let body = std.text.repeat("界", 1000)
+        let body = std.text.repeat("界", 6000)
         let row = "{\"priority\":\"HIGH\",\"message\":\"token=hidden $body\"}\n"
         let other = "{\"priority\":\"NORMAL\",\"message\":\"later\"}\r\n"
         std.sys.write_text(path, "$row$other")?
         let ev = extract_hook_event(parse_json_object_secure("{\"cwd\":\"/in\",\"session_id\":\"alpha\"}")?)
         let ctx = finish_delivery(prepare_urgent_inbox(ev), true)
-        assert ctx.len() <= 2400 && ctx.len() >= 2398
+        assert ctx.len() <= 16384 && ctx.len() >= 16380
         assert ctx.contains("token=[REDACTED] 界") && ctx.ends_with("...")
         assert std.sys.Fs.read_text(path)? == other
     }

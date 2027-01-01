@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from typing import Sequence
+from collections.abc import Sequence
+from pathlib import Path
 
 from fractalpus.multimodal_qa.runner import (
     run_audio_qa_gate,
@@ -13,7 +14,7 @@ from fractalpus.multimodal_qa.runner import (
     run_smartscript_qa_gate,
     run_visual_qa_gate,
 )
-from fractalpus.multimodal_qa.types import scrub_local_path
+from fractalpus.multimodal_qa.types import scrub_local_path, validate_proof_bundle
 
 
 def _status_exit_code(status: str) -> int:
@@ -135,6 +136,13 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--no-ledger", action="store_true", help="Disable capability ledger emission.")
     run.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    validate_bundle = sub.add_parser(
+        "validate-proof-bundle",
+        help="Validate a Canon Law 1 visual/audio proof bundle JSON file.",
+    )
+    validate_bundle.add_argument("path", help="Path to proof bundle JSON file.")
+    validate_bundle.add_argument("--json", action="store_true", help="Emit deterministic JSON output.")
+
     return parser
 
 
@@ -239,6 +247,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                 status = receipt.status
                 decision = receipt.decision
                 summary = receipt.summary
+        elif args.command == "validate-proof-bundle":
+            bundle_path = Path(args.path)
+            try:
+                raw_text = bundle_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                return _emit_error(f"Cannot read proof bundle file: {exc}", as_json=as_json)
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                return _emit_error(f"Malformed JSON in proof bundle: {exc}", as_json=as_json)
+            if not isinstance(parsed, dict):
+                return _emit_error("Proof bundle JSON root must be an object.", as_json=as_json)
+            validation = validate_proof_bundle(parsed)
+            payload = validation.to_dict()
+            if as_json:
+                print(json.dumps(payload, indent=2, sort_keys=True))
+            elif validation.valid:
+                print(f"[PASS] {scrub_local_path(validation.summary)}")
+            else:
+                issue_codes = ", ".join(issue.code for issue in validation.issues)
+                print(
+                    f"[FAIL] {scrub_local_path(validation.summary)} ({issue_codes})",
+                    file=sys.stderr,
+                )
+            return 0 if validation.valid else 1
         else:
             return _emit_error(f"Unknown command: {args.command}", as_json=as_json)
     except ValueError as exc:

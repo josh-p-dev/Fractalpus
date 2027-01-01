@@ -250,8 +250,7 @@ def _parse_checksum_file(path: Path, alg: str) -> tuple[dict[str, str], list[str
             errors.append(f"{path.name}:{line_no}: malformed checksum line")
             continue
         digest_hex, filename = parts[0].strip(), parts[1].strip()
-        if filename.startswith("*"):
-            filename = filename[1:]
+        filename = filename.removeprefix("*")
         if not filename:
             errors.append(f"{path.name}:{line_no}: empty filename")
             continue

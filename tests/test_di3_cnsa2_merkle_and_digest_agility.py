@@ -34,6 +34,7 @@ from fractalpus.security.cnsa2_digest import (
     DEFAULT_DIGEST_ALG,
     generate_dual_checksums,
     hash_bytes,
+    is_valid_digest_hex,
     verify_digest,
     verify_dual_checksums,
 )
@@ -43,7 +44,7 @@ class TestCnsa2DigestPrimitives:
     def test_default_is_sha384_96_hex(self) -> None:
         assert DEFAULT_DIGEST_ALG == "sha384"
         digest = hash_bytes(b"fractalpus-di3")
-        assert len(digest) == 96
+        assert is_valid_digest_hex(digest, "sha384")
         res = verify_digest(b"fractalpus-di3", digest)
         assert res.ok is True
         assert res.alg == "sha384"
@@ -51,7 +52,7 @@ class TestCnsa2DigestPrimitives:
 
     def test_sha512_128_hex(self) -> None:
         digest = hash_bytes(b"fractalpus-di3", alg="sha512")
-        assert len(digest) == 128
+        assert is_valid_digest_hex(digest, "sha512")
         res = verify_digest(b"fractalpus-di3", digest, alg="sha512")
         assert res.ok is True
         assert res.alg == "sha512"
@@ -59,7 +60,7 @@ class TestCnsa2DigestPrimitives:
 
     def test_legacy_sha256_64_hex(self) -> None:
         digest = hash_bytes(b"fractalpus-di3", alg="sha256")
-        assert len(digest) == 64
+        assert is_valid_digest_hex(digest, "sha256")
         res = verify_digest(b"fractalpus-di3", digest, alg="sha256")
         assert res.ok is True
         assert res.alg == "sha256"
@@ -78,8 +79,8 @@ class TestDualChecksums:
         art = tmp_path / "release.bin"
         art.write_bytes(b"release-artifact-bytes-v1")
         manifest = generate_dual_checksums([art], output_dir=tmp_path, base_dir=tmp_path)
-        assert len(manifest.sha384["release.bin"]) == 96
-        assert len(manifest.sha256["release.bin"]) == 64
+        assert is_valid_digest_hex(manifest.sha384["release.bin"], "sha384")
+        assert is_valid_digest_hex(manifest.sha256["release.bin"], "sha256")
 
         ok_res = verify_dual_checksums(tmp_path)
         assert ok_res.ok is True
@@ -102,10 +103,10 @@ class TestDualChecksums:
 
 class TestMerkleProvenanceCnsa2Defaults:
     def test_constants_preserved_and_cnsa2_added(self) -> None:
-        assert len(GENESIS_HASH) == 64
-        assert len(EMPTY_TREE_ROOT) == 64
-        assert len(CNSA2_GENESIS_HASH) == 96
-        assert len(CNSA2_EMPTY_TREE_ROOT) == 96
+        assert is_valid_digest_hex(GENESIS_HASH, "sha256")
+        assert is_valid_digest_hex(EMPTY_TREE_ROOT, "sha256")
+        assert is_valid_digest_hex(CNSA2_GENESIS_HASH, "sha384")
+        assert is_valid_digest_hex(CNSA2_EMPTY_TREE_ROOT, "sha384")
 
     def test_new_ledger_defaults_to_sha384(self, tmp_path: Path) -> None:
         ledger_path = tmp_path / "ledger.jsonl"
@@ -113,11 +114,11 @@ class TestMerkleProvenanceCnsa2Defaults:
         e0 = ledger.record_action("tool_call", "agent-a", {"tool": "echo"})
         e1 = ledger.record_action("tool_call", "agent-a", {"tool": "ls"})
         assert e0.digest_alg == "sha384"
-        assert len(e0.prev_entry_hash) == 96
+        assert is_valid_digest_hex(e0.prev_entry_hash, "sha384")
         assert e0.prev_entry_hash == CNSA2_GENESIS_HASH
-        assert len(e0.leaf_hash) == 96
-        assert len(e0.entry_hash) == 96
-        assert len(e1.merkle_root) == 96
+        assert is_valid_digest_hex(e0.leaf_hash, "sha384")
+        assert is_valid_digest_hex(e0.entry_hash, "sha384")
+        assert is_valid_digest_hex(e1.merkle_root, "sha384")
 
         audit = verify_ledger_file(ledger_path)
         assert audit.valid is True
@@ -142,7 +143,7 @@ class TestMerkleProvenanceCnsa2Defaults:
             {"alpha": {"status": "ok"}, "beta": {"status": "ok"}}
         )
         assert bundle.digest_alg == "sha384"
-        assert len(bundle.merkle_root) == 96
+        assert is_valid_digest_hex(bundle.merkle_root, "sha384")
         res = verify_release_merkle_bundle(bundle)
         assert res.valid is True
         assert res.details["digest_alg"] == "sha384"
@@ -153,8 +154,8 @@ class TestMerkleProvenanceCnsa2Defaults:
             {"r1": {"status": "ok"}, "r2": {"status": "pass"}}
         )
         assert bundle.digest_alg == "sha384"
-        assert len(bundle.merkle_root) == 96
-        assert len(bundle.bundle_digest) == 96
+        assert is_valid_digest_hex(bundle.merkle_root, "sha384")
+        assert is_valid_digest_hex(bundle.bundle_digest, "sha384")
         res = verify_proof_bundle(bundle)
         assert res.valid is True
         assert res.details["digest_alg"] == "sha384"
@@ -190,7 +191,7 @@ class TestHistoricalSha256BackwardsCompat:
         e0 = ledger.record_action("tool_call", "agent-legacy", {"n": 0})
         e1 = ledger.record_action("tool_call", "agent-legacy", {"n": 1})
         assert e0.digest_alg == "sha256"
-        assert len(e0.merkle_root) == 64
+        assert is_valid_digest_hex(e0.merkle_root, "sha256")
 
         audit = verify_ledger_file(ledger_path)
         assert audit.valid is True
@@ -201,7 +202,7 @@ class TestHistoricalSha256BackwardsCompat:
         ledger_reopen = MerkleProvenanceLedger(ledger_path)
         e2 = ledger_reopen.record_action("tool_call", "agent-legacy", {"n": 2})
         assert e2.digest_alg == "sha256"
-        assert len(e2.merkle_root) == 64
+        assert is_valid_digest_hex(e2.merkle_root, "sha256")
         assert verify_ledger_file(ledger_path).valid is True
 
         cons = ledger_reopen.generate_consistency_proof(1, 2)

@@ -7,7 +7,7 @@ import tracemalloc
 from pathlib import Path
 
 from fractalpus.merkle_provenance.ledger import (
-    EMPTY_TREE_ROOT,
+    CNSA2_EMPTY_TREE_ROOT,
     MerkleFrontier,
     MerkleProvenanceLedger,
     compute_merkle_root,
@@ -35,7 +35,7 @@ def _populate_ledger(path: Path, count: int) -> MerkleProvenanceLedger:
 def test_merkle_frontier_matches_recursive_rfc6962_root() -> None:
     frontier = MerkleFrontier()
     leaves: list[str] = []
-    assert frontier.root() == EMPTY_TREE_ROOT
+    assert frontier.root() == CNSA2_EMPTY_TREE_ROOT
 
     for i in range(1, 35):
         leaf = hash_leaf({"idx": i})

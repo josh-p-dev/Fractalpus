@@ -488,12 +488,10 @@ class LedgerEntry:
             action_type=_require_str(data["action_type"], "action_type"),
             actor=_require_str(data["actor"], "actor"),
             payload=dict(raw_payload),
-            prev_entry_hash=_require_digest_hex(
-                data["prev_entry_hash"], "prev_entry_hash", digest_alg
-            ),
-            leaf_hash=_require_digest_hex(data["leaf_hash"], "leaf_hash", digest_alg),
-            entry_hash=_require_digest_hex(data["entry_hash"], "entry_hash", digest_alg),
-            merkle_root=_require_digest_hex(data["merkle_root"], "merkle_root", digest_alg),
+            prev_entry_hash=_require_digest_hex(data["prev_entry_hash"], "prev_entry_hash"),
+            leaf_hash=_require_digest_hex(data["leaf_hash"], "leaf_hash"),
+            entry_hash=_require_digest_hex(data["entry_hash"], "entry_hash"),
+            merkle_root=_require_digest_hex(data["merkle_root"], "merkle_root"),
             digest_alg=digest_alg,
         )
 

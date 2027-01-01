@@ -7,8 +7,10 @@ and recent alerts/inbox events without ever mutating repository or ``.ops`` stat
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
+import time
 from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1333,16 +1335,506 @@ def format_seat_telemetry_events(
     return events
 
 
+_WINDOWS_DRIVE_PATH_RE: re.Pattern[str] = re.compile(
+    r"[A-Za-z]:\\[^\s\"'<>|]+"
+)
+
+_POSIX_HOME_PATH_RE: re.Pattern[str] = re.compile(
+    r"(?:/Users/|/home/)[^\s\"'<>|]+"
+)
+
+
+def _redact_bucket_a(text: str) -> str:
+    """Redact Bucket-A items: host paths, secrets, internal jargon, and raw UUIDs."""
+    if not text:
+        return ""
+    cleaned = _WINDOWS_DRIVE_PATH_RE.sub("", text)
+    cleaned = _POSIX_HOME_PATH_RE.sub("", cleaned)
+    cleaned = _SECRET_TOKEN_RE.sub("", cleaned)
+    cleaned = _INTERNAL_JARGON_PAIR_RE.sub("", cleaned)
+    cleaned = _INTERNAL_JARGON_WORD_RE.sub("", cleaned)
+    cleaned = _UUID_RE.sub("", cleaned)
+    cleaned = re.sub(r"\(\s*\)", "", cleaned)
+    cleaned = re.sub(r"\[\s*\]", "", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    return cleaned.strip(" -|:,")
+
+
+def _parse_iso_timestamp(value: Any) -> float | None:
+    """Parse an ISO-8601 string or epoch number into UTC epoch seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _format_freshness_label(age_seconds: float | None) -> str:
+    if age_seconds is None:
+        return "unknown"
+    age = max(0.0, age_seconds)
+    if age < 5.0:
+        return "just now"
+    if age < 60.0:
+        return f"{round(age)}s ago"
+    if age < 3600.0:
+        return f"{round(age / 60.0)}m ago"
+    if age < 86400.0:
+        return f"{round(age / 3600.0)}h ago"
+    return f"{round(age / 86400.0)}d ago"
+
+
+def _to_float_rate(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(num):
+        return None
+    if num > 1.0 and num <= 100.0:
+        return num / 100.0
+    if num < 0.0:
+        return 0.0
+    if num > 1.0:
+        return 1.0
+    return num
+
+
+def _to_nonneg_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        num = int(float(value))
+    except (TypeError, ValueError):
+        return 0
+    return max(0, num)
+
+
+def _cached_read_json(
+    path: Path,
+    cache: dict[str, tuple[int, int, Any]] | None,
+) -> tuple[Any | None, float | None]:
+    """Read JSON using an optional ``(mtime_ns, size)`` cache. Returns ``(data, mtime_sec)``."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None, None
+    key = str(path)
+    mtime_ns = st.st_mtime_ns
+    size = st.st_size
+    mtime_sec = st.st_mtime
+    if cache is not None:
+        cached = cache.get(key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2], mtime_sec
+    data, err = _read_json_file(path)
+    if err is not None:
+        return None, mtime_sec
+    if cache is not None:
+        cache[key] = (mtime_ns, size, data)
+    return data, mtime_sec
+
+
+def _find_first_ops_json(
+    ops_dirs: Sequence[Path],
+    filenames: Sequence[str],
+    cache: dict[str, tuple[int, int, Any]] | None,
+) -> tuple[Any | None, float | None]:
+    for ops_dir in ops_dirs:
+        for name in filenames:
+            candidate = ops_dir / name
+            if candidate.is_file():
+                data, mtime_sec = _cached_read_json(candidate, cache)
+                if data is not None:
+                    return data, mtime_sec
+    return None, None
+
+
+def _summarize_world_state(
+    ops_dirs: Sequence[Path],
+    explicit: dict[str, Any] | None,
+    cache: dict[str, tuple[int, int, Any]] | None,
+    now_ts: float,
+) -> dict[str, Any]:
+    raw: Any = explicit
+    mtime_sec: float | None = None
+    if raw is None:
+        raw, mtime_sec = _find_first_ops_json(
+            ops_dirs,
+            ("world_state.json", "world_state_fabric.json", "fabric_state.json"),
+            cache,
+        )
+    if not isinstance(raw, dict):
+        return {
+            "status": "unavailable",
+            "freshness_seconds": None,
+            "freshness_label": "unknown",
+            "cache_hit_rate": None,
+        }
+
+    ts = (
+        _parse_iso_timestamp(raw.get("updated_at"))
+        or _parse_iso_timestamp(raw.get("timestamp_utc"))
+        or _parse_iso_timestamp(raw.get("ts"))
+        or mtime_sec
+    )
+    age_seconds = max(0.0, now_ts - ts) if ts is not None else None
+    freshness_label = _format_freshness_label(age_seconds)
+
+    rate = _to_float_rate(raw.get("cache_hit_rate"))
+    if rate is None:
+        hits = raw.get("cache_hits")
+        misses = raw.get("cache_misses")
+        if hits is not None and misses is not None:
+            h = _to_nonneg_int(hits)
+            m = _to_nonneg_int(misses)
+            total = h + m
+            if total > 0:
+                rate = h / total
+
+    return {
+        "status": _redact_bucket_a(_clean_str(raw.get("status")) or "live"),
+        "freshness_seconds": round(age_seconds, 2) if age_seconds is not None else None,
+        "freshness_label": freshness_label,
+        "cache_hit_rate": round(rate, 4) if rate is not None else None,
+    }
+
+
+def _summarize_smartscript_ledger(
+    ops_dirs: Sequence[Path],
+    explicit: dict[str, Any] | None,
+    cache: dict[str, tuple[int, int, Any]] | None,
+) -> dict[str, Any]:
+    raw: Any = explicit
+    if raw is None:
+        raw, _ = _find_first_ops_json(
+            ops_dirs,
+            ("capability_ledger.json", "smartscript_ledger.json"),
+            cache,
+        )
+    if not isinstance(raw, dict):
+        return {
+            "status": "unavailable",
+            "hit_rate": None,
+            "zero_cost_hits": 0,
+            "total_calls": 0,
+        }
+
+    rate = _to_float_rate(raw.get("zero_dollar_hit_rate"))
+    if rate is None:
+        rate = _to_float_rate(raw.get("hit_rate"))
+
+    hits = _to_nonneg_int(
+        raw.get("zero_cost_hits")
+        if raw.get("zero_cost_hits") is not None
+        else (raw.get("effective") if raw.get("effective") is not None else raw.get("hits"))
+    )
+    total = _to_nonneg_int(
+        raw.get("total_calls")
+        if raw.get("total_calls") is not None
+        else (raw.get("invoked") if raw.get("invoked") is not None else raw.get("total"))
+    )
+    if rate is None and total > 0:
+        rate = min(1.0, hits / total)
+
+    return {
+        "status": _redact_bucket_a(_clean_str(raw.get("status")) or "live"),
+        "hit_rate": round(rate, 4) if rate is not None else None,
+        "zero_cost_hits": hits,
+        "total_calls": total,
+    }
+
+
+def _summarize_leases(
+    ops_dirs: Sequence[Path],
+    explicit: dict[str, Any] | list[Any] | None,
+    cache: dict[str, tuple[int, int, Any]] | None,
+) -> dict[str, Any]:
+    raw: Any = explicit
+    if raw is None:
+        raw, _ = _find_first_ops_json(
+            ops_dirs,
+            ("ghost_hands_leases.json", "hdesk_leases.json", "chrome_leases.json"),
+            cache,
+        )
+    if raw is None:
+        return {
+            "status": "unavailable",
+            "active_total": 0,
+            "desktop_count": 0,
+            "browser_count": 0,
+            "summary": "0 active",
+        }
+
+    items: list[dict[str, Any]] = []
+    if isinstance(raw, list):
+        items = [x for x in raw if isinstance(x, dict)]
+    elif isinstance(raw, dict):
+        for key in ("leases", "active_leases", "items", "entries"):
+            nested = raw.get(key)
+            if isinstance(nested, list):
+                items = [x for x in nested if isinstance(x, dict)]
+                break
+
+    desktop_count = 0
+    browser_count = 0
+    other_count = 0
+    inactive_states = {"released", "expired", "closed", "inactive", "revoked"}
+    for item in items:
+        state = _clean_str(item.get("status") or item.get("state") or "active").lower()
+        if state in inactive_states:
+            continue
+        kind = _clean_str(item.get("kind") or item.get("type") or item.get("surface")).lower()
+        if kind in {"desktop", "hdesk", "virtual_desktop", "window"}:
+            desktop_count += 1
+        elif kind in {"browser", "chrome", "tab", "cdp", "page"}:
+            browser_count += 1
+        elif item.get("hdesk_name") or item.get("desktop_id"):
+            desktop_count += 1
+        elif item.get("tab_id") or item.get("browser_id") or item.get("cdp_port"):
+            browser_count += 1
+        else:
+            other_count += 1
+
+    active_total = desktop_count + browser_count + other_count
+    if active_total == 0:
+        summary = "0 active"
+    else:
+        parts: list[str] = []
+        if desktop_count:
+            parts.append(f"{desktop_count} desktop")
+        if browser_count:
+            parts.append(f"{browser_count} browser")
+        if other_count:
+            parts.append(f"{other_count} other")
+        summary = f"{active_total} active ({', '.join(parts)})" if parts else f"{active_total} active"
+
+    return {
+        "status": "live",
+        "active_total": active_total,
+        "desktop_count": desktop_count,
+        "browser_count": browser_count,
+        "summary": _redact_bucket_a(summary),
+    }
+
+
+def _summarize_tentacles(summary: dict[str, Any]) -> str:
+    waves = _to_nonneg_int(summary.get("total_epics"))
+    lanes = _to_nonneg_int(summary.get("total_agents"))
+    badge_counts = summary.get("badge_counts") if isinstance(summary.get("badge_counts"), dict) else {}
+    running = _to_nonneg_int(badge_counts.get("running"))
+    in_review = _to_nonneg_int(badge_counts.get("in-review"))
+    blocked = _to_nonneg_int(badge_counts.get("blocked"))
+    needs_human = _to_nonneg_int(badge_counts.get("needs-human"))
+
+    parts: list[str] = []
+    if running:
+        parts.append(f"{running} running")
+    if in_review:
+        parts.append(f"{in_review} in review")
+    if blocked:
+        parts.append(f"{blocked} blocked")
+    if needs_human:
+        parts.append(f"{needs_human} needs human")
+
+    wave_word = "wave" if waves == 1 else "waves"
+    lane_word = "lane" if lanes == 1 else "lanes"
+    base = f"{waves} {wave_word}, {lanes} {lane_word}"
+    if parts:
+        return _redact_bucket_a(f"{base} ({', '.join(parts)})")
+    return _redact_bucket_a(base)
+
+
+def _compute_ops_dir_signature(ops_dirs: Sequence[Path]) -> tuple[tuple[str, int, int], ...]:
+    """Compute a lightweight stat signature over snapshot-relevant ``.ops/`` files."""
+    sig: list[tuple[str, int, int]] = []
+    for ops_dir in ops_dirs:
+        if not ops_dir.is_dir():
+            continue
+        for name in ("bus_directory.json", "pr_snapshot.json", "board_snapshot.json", "alerts.jsonl"):
+            p = ops_dir / name
+            try:
+                st = p.stat()
+                sig.append((str(p), st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+        shifts_dir = ops_dir / "shifts"
+        if shifts_dir.is_dir():
+            try:
+                dir_st = shifts_dir.stat()
+                sig.append((str(shifts_dir), dir_st.st_mtime_ns, dir_st.st_size))
+                for entry in sorted(shifts_dir.glob("*.json")):
+                    try:
+                        est = entry.stat()
+                        sig.append((str(entry), est.st_mtime_ns, est.st_size))
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+    return tuple(sig)
+
+
+def build_mission_control_frame(
+    repo_root: str | Path = ".",
+    *,
+    ops_dirs: Sequence[str | Path] | None = None,
+    snapshot: dict[str, Any] | None = None,
+    world_state: dict[str, Any] | None = None,
+    smartscript_ledger: dict[str, Any] | None = None,
+    leases: dict[str, Any] | list[Any] | None = None,
+    frame_index: int = 0,
+    _cache: dict[str, tuple[int, int, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a single Bucket-A-safe plain-English Mission Control frame dict."""
+    root = Path(repo_root)
+    resolved_ops_dirs = _resolve_ops_dirs(root, ops_dirs=ops_dirs)
+    now_ts = time.time()
+
+    if snapshot is None:
+        snapshot = collect_control_room_snapshot(root, ops_dirs=ops_dirs)
+
+    summary = snapshot.get("summary") if isinstance(snapshot.get("summary"), dict) else {}
+    overall_badge = _redact_bucket_a(_clean_str(summary.get("overall_badge")) or "running")
+    tentacles_summary = _summarize_tentacles(summary)
+    fabric = _summarize_world_state(resolved_ops_dirs, world_state, _cache, now_ts)
+    smartscript = _summarize_smartscript_ledger(resolved_ops_dirs, smartscript_ledger, _cache)
+    lease_info = _summarize_leases(resolved_ops_dirs, leases, _cache)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "frame_index": int(frame_index),
+        "timestamp_utc": _utc_now_iso(),
+        "overall_badge": overall_badge,
+        "tentacles_summary": tentacles_summary,
+        "world_state_fabric": fabric,
+        "smartscript_ledger": smartscript,
+        "leases": lease_info,
+    }
+
+
+def render_mission_control_frame(frame: dict[str, Any]) -> str:
+    """Render a Mission Control frame into concise, zero-jargon plain English."""
+    badge = _redact_bucket_a(_clean_str(frame.get("overall_badge")) or "running")
+    frame_idx = frame.get("frame_index", 0)
+    tentacles = _redact_bucket_a(_clean_str(frame.get("tentacles_summary")) or "0 waves, 0 lanes")
+
+    fabric = frame.get("world_state_fabric") if isinstance(frame.get("world_state_fabric"), dict) else {}
+    freshness = _redact_bucket_a(_clean_str(fabric.get("freshness_label")) or "unknown")
+    fabric_rate = fabric.get("cache_hit_rate")
+    fabric_hit_str = f"{fabric_rate * 100:.0f}%" if isinstance(fabric_rate, (int, float)) else "n/a"
+
+    ss = frame.get("smartscript_ledger") if isinstance(frame.get("smartscript_ledger"), dict) else {}
+    ss_rate = ss.get("hit_rate")
+    ss_hit_str = f"{ss_rate * 100:.0f}%" if isinstance(ss_rate, (int, float)) else "n/a"
+
+    leases = frame.get("leases") if isinstance(frame.get("leases"), dict) else {}
+    leases_summary = _redact_bucket_a(_clean_str(leases.get("summary")) or "0 active")
+
+    lines = [
+        f"Mission Control Frame #{frame_idx} [{badge}]",
+        f"Active tentacles: {tentacles}",
+        f"World-State Fabric: {freshness} | cache hit rate: {fabric_hit_str}",
+        f"$0 SmartScript hit rate: {ss_hit_str}",
+        f"Active desktop/browser leases: {leases_summary}",
+    ]
+    return _redact_bucket_a("\n".join(lines))
+
+
+class ControlRoomFrameStreamer:
+    """Stateful Mission Control frame streamer with stat/mtime-aware caching."""
+
+    def __init__(
+        self,
+        repo_root: str | Path = ".",
+        *,
+        ops_dirs: Sequence[str | Path] | None = None,
+        world_state: dict[str, Any] | None = None,
+        smartscript_ledger: dict[str, Any] | None = None,
+        leases: dict[str, Any] | list[Any] | None = None,
+    ) -> None:
+        self._repo_root = Path(repo_root)
+        self._ops_dirs = ops_dirs
+        self._resolved_ops_dirs = _resolve_ops_dirs(self._repo_root, ops_dirs=ops_dirs)
+        self._world_state = world_state
+        self._smartscript_ledger = smartscript_ledger
+        self._leases = leases
+        self._json_cache: dict[str, tuple[int, int, Any]] = {}
+        self._snapshot_sig: tuple[tuple[str, int, int], ...] | None = None
+        self._snapshot_cache: dict[str, Any] | None = None
+        self._frame_index = 0
+
+    def next_frame(self) -> dict[str, Any]:
+        sig = _compute_ops_dir_signature(self._resolved_ops_dirs)
+        if self._snapshot_cache is None or self._snapshot_sig != sig:
+            self._snapshot_cache = collect_control_room_snapshot(
+                self._repo_root, ops_dirs=self._ops_dirs
+            )
+            self._snapshot_sig = sig
+        frame = build_mission_control_frame(
+            self._repo_root,
+            ops_dirs=self._ops_dirs,
+            snapshot=self._snapshot_cache,
+            world_state=self._world_state,
+            smartscript_ledger=self._smartscript_ledger,
+            leases=self._leases,
+            frame_index=self._frame_index,
+            _cache=self._json_cache,
+        )
+        self._frame_index += 1
+        return frame
+
+    def stream_frames(self, count: int = 1) -> Iterator[dict[str, Any]]:
+        for _ in range(max(0, int(count))):
+            yield self.next_frame()
+
+
+def stream_mission_control_frames(
+    repo_root: str | Path = ".",
+    *,
+    count: int = 1,
+    ops_dirs: Sequence[str | Path] | None = None,
+    world_state: dict[str, Any] | None = None,
+    smartscript_ledger: dict[str, Any] | None = None,
+    leases: dict[str, Any] | list[Any] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Stream ``count`` Bucket-A-safe Mission Control frames using mtime caching."""
+    streamer = ControlRoomFrameStreamer(
+        repo_root,
+        ops_dirs=ops_dirs,
+        world_state=world_state,
+        smartscript_ledger=smartscript_ledger,
+        leases=leases,
+    )
+    yield from streamer.stream_frames(count=count)
+
+
 __all__ = [
     "HEALTH_BADGES",
     "SCHEMA_VERSION",
     "UNASSIGNED_EPIC_LABEL",
+    "ControlRoomFrameStreamer",
+    "build_mission_control_frame",
     "collect_control_room_snapshot",
     "emit_control_room_jsonl",
     "format_control_room_jsonl",
     "format_seat_telemetry_events",
     "render_control_room_plain_english",
     "render_control_room_view",
+    "render_mission_control_frame",
     "sanitize_seat_telemetry",
     "stream_control_room_events",
+    "stream_mission_control_frames",
 ]

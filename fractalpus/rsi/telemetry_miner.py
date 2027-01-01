@@ -555,6 +555,9 @@ class SanitizedTraceRecord:
     retry_count: int
     gear: str
     budget_utilization: float
+    error_kind: str = "none"
+    exit_code: int = 0
+    mismatch_summary: str = ""
 
     def __post_init__(self) -> None:
         for fname in ("duration_s", "stall_seconds", "budget_utilization"):
@@ -583,6 +586,9 @@ class SanitizedTraceRecord:
             "retry_count": self.retry_count,
             "gear": self.gear,
             "budget_utilization": self.budget_utilization,
+            "error_kind": self.error_kind,
+            "exit_code": self.exit_code,
+            "mismatch_summary": self.mismatch_summary,
         }
 
     @classmethod
@@ -621,6 +627,9 @@ class SanitizedTraceRecord:
             retry_count=_safe_int(data.get("retry_count", 0)),
             gear=str(data.get("gear", "")),
             budget_utilization=_safe_float(data.get("budget_utilization", 0.0)),
+            error_kind=str(data.get("error_kind") or "none").strip() or "none",
+            exit_code=_safe_int(data.get("exit_code", 0)),
+            mismatch_summary=str(data.get("mismatch_summary") or ""),
         )
 
 
@@ -1128,6 +1137,12 @@ class TelemetryMiner:
             retry_count=retry_count,
             budget_utilization=budget_utilization,
         )
+        error_kind, exit_code, mismatch_summary = _derive_structured_error(
+            done_data,
+            status=status,
+            ci_failed=ci_failed,
+            sanitize_fn=self._sanitize_instance_text,
+        )
 
         return SanitizedTraceRecord(
             trace_id=trace_id,
@@ -1149,6 +1164,9 @@ class TelemetryMiner:
             retry_count=retry_count,
             gear=gear,
             budget_utilization=round(budget_utilization, 4),
+            error_kind=error_kind,
+            exit_code=exit_code,
+            mismatch_summary=mismatch_summary,
         )
 
     def mine_run_dirs(
@@ -1225,6 +1243,9 @@ class TelemetryMiner:
                     retry_count=int(data.get("retry_count", 0)),
                     gear=str(data.get("gear", "")),
                     budget_utilization=float(data.get("budget_utilization", 0.0)),
+                    error_kind=str(data.get("error_kind") or "none").strip() or "none",
+                    exit_code=_safe_int(data.get("exit_code", 0)),
+                    mismatch_summary=str(data.get("mismatch_summary") or ""),
                 )
             except (KeyError, TypeError, ValueError):
                 return None
@@ -1283,6 +1304,9 @@ class TelemetryMiner:
                                 "retry_count": rec.retry_count,
                                 "gear": rec.gear,
                                 "budget_utilization": rec.budget_utilization,
+                                "error_kind": rec.error_kind,
+                                "exit_code": rec.exit_code,
+                                "mismatch_summary": rec.mismatch_summary,
                             },
                         }
                 if rec is not None:
@@ -1396,3 +1420,219 @@ class TelemetryMiner:
             parse_errors=self.parse_errors,
             parse_error_samples=tuple(self.parse_error_samples),
         )
+
+    def mine_error_jsonl(self, paths: Sequence[Path | str]) -> dict[str, dict[str, Any]]:
+        """Read JSONL telemetry/audit rows and bucket structured errors."""
+        rows: list[Mapping[str, Any]] = []
+        for raw_path in paths:
+            p = Path(raw_path)
+            if not p.is_file():
+                continue
+            try:
+                text = p.read_text(encoding="utf-8-sig", errors="replace")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, Mapping):
+                    rows.append(obj)
+        return bucket_structured_errors(rows, repo_name=self.repo_name)
+
+
+_COLLAPSED_ERROR_KINDS = frozenset({"", "ok", "unknown", "none", "success", "pass", "passed"})
+_FAILURE_STATUS_VALUES = frozenset({
+    "error",
+    "failed",
+    "failure",
+    "blocked",
+    "degraded",
+    "mismatch",
+    "invalid",
+    "timeout",
+    "crashed",
+})
+
+
+def _derive_structured_error(
+    data: Mapping[str, Any],
+    *,
+    status: str = "",
+    ci_failed: int = 0,
+    sanitize_fn: Any = None,
+) -> tuple[str, int, str]:
+    """Derive (error_kind, exit_code, sanitized_mismatch_summary) from a record/DONE dict."""
+    _san = sanitize_fn if callable(sanitize_fn) else TelemetryMiner.sanitize_text
+    nested_sources: list[Mapping[str, Any]] = [data]
+    for key in ("verification", "audit", "jev_done_audit"):
+        sub = data.get(key)
+        if isinstance(sub, Mapping):
+            nested_sources.append(sub)
+
+    explicit_kind = ""
+    explicit_exit: int | None = None
+    explicit_summary = ""
+    for src in nested_sources:
+        if not explicit_kind:
+            raw_k = str(src.get("error_kind") or "").strip().lower()
+            if raw_k and raw_k not in _COLLAPSED_ERROR_KINDS:
+                explicit_kind = raw_k
+        if explicit_exit is None and "exit_code" in src and src.get("exit_code") is not None:
+            parsed = _safe_int(src.get("exit_code"), default=0)
+            if parsed != 0:
+                explicit_exit = parsed
+        if not explicit_summary:
+            raw_s = str(src.get("mismatch_summary") or "").strip()
+            if raw_s:
+                explicit_summary = raw_s
+
+    ver = data.get("verification") if isinstance(data.get("verification"), Mapping) else {}
+    ver_exit = _safe_int(ver.get("exit_code"), default=0)
+    tests_failed = _safe_int(ver.get("tests_failed"), default=0)
+    if tests_failed <= 0:
+        tests_failed = _safe_int(data.get("tests_failed"), default=0)
+
+    audit = data.get("jev_done_audit") if isinstance(data.get("jev_done_audit"), Mapping) else {}
+    if not audit and isinstance(data.get("audit"), Mapping):
+        audit = data["audit"]
+
+    status_norm = str(status or data.get("status") or "").strip().lower()
+    claims_match = data.get("claims_match_receipts")
+    if claims_match is None:
+        claims_match = audit.get("claims_match_receipts")
+    unit_claiming_live = (
+        data.get("unit_only_claiming_live") is True
+        or audit.get("unit_only_claiming_live") is True
+    )
+
+    if explicit_kind:
+        exit_code = explicit_exit if explicit_exit is not None else (ver_exit if ver_exit != 0 else 1)
+        summary = explicit_summary or explicit_kind
+        return explicit_kind, exit_code, _san(summary)
+
+    if ver_exit != 0:
+        return (
+            "verification_exit_nonzero",
+            ver_exit,
+            _san(explicit_summary or f"verification exited with code {ver_exit}"),
+        )
+    if explicit_exit is not None and explicit_exit != 0:
+        return (
+            "verification_exit_nonzero",
+            explicit_exit,
+            _san(explicit_summary or f"exited with code {explicit_exit}"),
+        )
+    if tests_failed > 0:
+        return (
+            "test_failure",
+            1,
+            _san(explicit_summary or f"{tests_failed} test(s) failed"),
+        )
+    if ci_failed > 0:
+        return (
+            "ci_failure",
+            1,
+            _san(explicit_summary or f"{ci_failed} CI check(s) failed"),
+        )
+    if unit_claiming_live and claims_match is False:
+        return (
+            "audit_mismatch_unit_claiming_live",
+            1,
+            _san(explicit_summary or "unit_only_claiming_live=True; claims_match_receipts=False"),
+        )
+    if unit_claiming_live:
+        return (
+            "unit_only_claiming_live",
+            1,
+            _san(explicit_summary or "unit_only_claiming_live=True"),
+        )
+    if claims_match is False:
+        reasons_raw = data.get("reasons") or audit.get("reasons")
+        if isinstance(reasons_raw, (list, tuple)):
+            reason_text = "; ".join(str(x) for x in reasons_raw if str(x).strip())
+        else:
+            reason_text = str(reasons_raw or "").strip()
+        return (
+            "audit_mismatch",
+            1,
+            _san(explicit_summary or reason_text or "claims_match_receipts=False"),
+        )
+    audit_status = str(audit.get("status") or "").strip().lower()
+    if audit_status in {"degraded", "error"}:
+        reason_text = str(
+            audit.get("unavailable_reason") or audit.get("on_error") or audit_status
+        ).strip()
+        return (
+            "jev_degraded",
+            1,
+            _san(explicit_summary or reason_text),
+        )
+    if status_norm in _FAILURE_STATUS_VALUES or status_norm.startswith(("error", "fail")):
+        err_text = str(
+            data.get("error")
+            or data.get("unavailable_reason")
+            or data.get("on_error")
+            or ""
+        ).strip()
+        if not err_text:
+            reasons_raw = data.get("reasons")
+            if isinstance(reasons_raw, (list, tuple)):
+                err_text = "; ".join(str(x) for x in reasons_raw if str(x).strip())
+            elif reasons_raw:
+                err_text = str(reasons_raw).strip()
+        return (
+            f"status_{status_norm}",
+            1,
+            _san(explicit_summary or err_text or f"status={status_norm}"),
+        )
+
+    return "none", 0, ""
+
+
+def bucket_structured_errors(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    repo_name: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Bucket JSONL/dict telemetry rows by normalized ``error_kind``.
+
+    Never collapses distinct failures into ``"ok"`` or ``"unknown"``.
+    Handles legacy rows lacking ``error_kind`` / ``exit_code`` / ``mismatch_summary``.
+    """
+    sanitize_fn = lambda text: TelemetryMiner.sanitize_text(text, repo_name=repo_name)
+    buckets: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        error_kind, exit_code, summary = _derive_structured_error(
+            row,
+            status=str(row.get("status") or ""),
+            ci_failed=_safe_int(row.get("ci_failed"), default=0),
+            sanitize_fn=sanitize_fn,
+        )
+        entry = buckets.get(error_kind)
+        if entry is None:
+            entry = {
+                "count": 0,
+                "exit_codes": set(),
+                "sample_summaries": [],
+            }
+            buckets[error_kind] = entry
+        entry["count"] += 1
+        entry["exit_codes"].add(int(exit_code))
+        if summary and summary not in entry["sample_summaries"]:
+            entry["sample_summaries"].append(summary)
+
+    return {
+        kind: {
+            "count": info["count"],
+            "exit_codes": sorted(info["exit_codes"]),
+            "sample_summaries": info["sample_summaries"],
+        }
+        for kind, info in sorted(buckets.items())
+    }

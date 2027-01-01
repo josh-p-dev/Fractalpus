@@ -4,12 +4,46 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 from datetime import datetime, timezone
 from typing import Any
 
 from ._shared import get_org_bus, replace_with_retry
+
+_WIN_HOME_RE = re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\\/\s]+", re.IGNORECASE)
+_POSIX_HOME_RE = re.compile(r"/(?:home|Users)/[^/\s]+")
+_WORKSPACE_RE = re.compile(r"[A-Za-z]:[\\/]Fractalpus[^\s\"']*", re.IGNORECASE)
+_TOKEN_RE = re.compile(
+    r"(?:gh[pous]_[A-Za-z0-9_]{8,}|sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]+)",
+    re.IGNORECASE,
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(token|api_key|apikey|secret|password|passwd)\s*([=:])\s*([^\s,;\"']+)"
+)
+_COLLAPSED_ERROR_KINDS = frozenset({"", "ok", "unknown", "none", "success", "pass", "passed"})
+
+
+def _sanitize_summary(text: str) -> str:
+    """Strip machine-local paths, usernames, tokens, and KV secrets from error summaries."""
+    if not text:
+        return ""
+    cleaned = _WIN_HOME_RE.sub("<HOME>", str(text))
+    cleaned = _POSIX_HOME_RE.sub("<HOME>", cleaned)
+    cleaned = _WORKSPACE_RE.sub("<WORKSPACE>", cleaned)
+    cleaned = _TOKEN_RE.sub("<REDACTED>", cleaned)
+    cleaned = _KV_SECRET_RE.sub(r"\1\2<REDACTED>", cleaned)
+    return " ".join(cleaned.split())
+
+
+def _coerce_exit_code(value: Any, *, default: int = 1) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _emit_cell_decision_effect(
@@ -111,6 +145,36 @@ def _enqueue_done_audit_recheck(
         if unit_claiming_live:
             reasons.append("unit_only_claiming_live=True")
 
+    raw_error_kind = str(audit_result.get("error_kind") or "").strip().lower()
+    if raw_error_kind and raw_error_kind not in _COLLAPSED_ERROR_KINDS:
+        error_kind = raw_error_kind
+    elif unit_claiming_live and claims_match is False:
+        error_kind = "audit_mismatch_unit_claiming_live"
+    elif unit_claiming_live:
+        error_kind = "unit_only_claiming_live"
+    else:
+        error_kind = "audit_mismatch"
+
+    ver_data = data.get("verification") if isinstance(data.get("verification"), dict) else {}
+    audit_exit = audit_result.get("exit_code")
+    ver_exit = ver_data.get("exit_code")
+    if audit_exit is not None and _coerce_exit_code(audit_exit, default=0) != 0:
+        exit_code = _coerce_exit_code(audit_exit, default=1)
+    elif ver_exit is not None and _coerce_exit_code(ver_exit, default=0) != 0:
+        exit_code = _coerce_exit_code(ver_exit, default=1)
+    else:
+        exit_code = 1
+
+    raw_summary = str(audit_result.get("mismatch_summary") or "").strip()
+    if not raw_summary:
+        parts: list[str] = []
+        if reasons:
+            parts.append("; ".join(reasons))
+        if missing:
+            parts.append(f"missing={', '.join(missing)}")
+        raw_summary = " | ".join(parts) if parts else f"{error_kind}"
+    mismatch_summary = _sanitize_summary(raw_summary)
+
     entry = {
         "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "source": source,
@@ -123,6 +187,9 @@ def _enqueue_done_audit_recheck(
         "missing_deliverables": missing,
         "reasons": reasons,
         "action_required": "recheck_receipts",
+        "error_kind": error_kind,
+        "exit_code": exit_code,
+        "mismatch_summary": mismatch_summary,
     }
     try:
         queue_path.parent.mkdir(parents=True, exist_ok=True)
@@ -147,7 +214,13 @@ def _enqueue_done_audit_recheck(
         after="recheck_queued",
         receipt_id=f"recheck:{entry['slot']}",
         ops_dir=ops_dir,
-        detail={"source": source, "queue_path": str(queue_path)},
+        detail={
+            "source": source,
+            "queue_path": str(queue_path),
+            "error_kind": error_kind,
+            "exit_code": exit_code,
+            "mismatch_summary": mismatch_summary,
+        },
     )
     return queue_path
 
@@ -200,6 +273,9 @@ def cmd_done(args: argparse.Namespace) -> int:
                     "kind": "done",
                     "errors": ["coincident_output_and_deliverable_path"],
                     "warnings": [],
+                    "error_kind": "coincident_output_and_deliverable_path",
+                    "exit_code": 1,
+                    "mismatch_summary": "coincident_output_and_deliverable_path",
                 }
                 _emit_cell_decision_effect(
                     action="cmd_done",
@@ -210,7 +286,12 @@ def cmd_done(args: argparse.Namespace) -> int:
                     after="validation_failed:coincident_path",
                     receipt_id=f"done:{cid or slot or out_path.name}",
                     ops_dir=_done_ops_dir,
-                    detail={"reason": "coincident_output_and_deliverable_path"},
+                    detail={
+                        "reason": "coincident_output_and_deliverable_path",
+                        "error_kind": "coincident_output_and_deliverable_path",
+                        "exit_code": 1,
+                        "mismatch_summary": "coincident_output_and_deliverable_path",
+                    },
                 )
                 print(json.dumps(report, indent=2), flush=True)
                 return 1
@@ -289,6 +370,13 @@ def cmd_done(args: argparse.Namespace) -> int:
                     report.setdefault("warnings", []).append(
                         f"status {normalized_from!r} normalized to {canonical_status!r}"
                     )
+                err_summary = _sanitize_summary(
+                    "; ".join(str(e) for e in (report.get("errors") or []))
+                    or "DONE.json validation failed"
+                )
+                report["error_kind"] = "done_validation_failed"
+                report["exit_code"] = 1
+                report["mismatch_summary"] = err_summary
                 _emit_cell_decision_effect(
                     action="cmd_done",
                     effective=False,
@@ -298,7 +386,13 @@ def cmd_done(args: argparse.Namespace) -> int:
                     after="validation_failed",
                     receipt_id=f"done:{cid or slot or out_path.name}",
                     ops_dir=_done_ops_dir,
-                    detail={"status": canonical_status, "valid": False},
+                    detail={
+                        "status": canonical_status,
+                        "valid": False,
+                        "error_kind": "done_validation_failed",
+                        "exit_code": 1,
+                        "mismatch_summary": err_summary,
+                    },
                 )
                 print(json.dumps(report, indent=2), flush=True)
                 return 1
@@ -334,7 +428,24 @@ def cmd_done(args: argparse.Namespace) -> int:
     if gh_warn:
         report.setdefault("warnings", []).append(gh_warn)
     _ver = ob._safe_dict(payload.get("verification"))
-    _ver_ok = int(_ver.get("exit_code", 0) or 0) == 0 and int(_ver.get("tests_failed", 0) or 0) == 0
+    _ver_exit = _coerce_exit_code(_ver.get("exit_code", 0), default=0)
+    _ver_failed = int(_ver.get("tests_failed", 0) or 0)
+    _ver_ok = _ver_exit == 0 and _ver_failed == 0
+    if _ver_exit != 0:
+        _done_error_kind = "verification_exit_nonzero"
+        _done_exit_code = _ver_exit
+        _done_summary = _sanitize_summary(f"verification exited with code {_ver_exit}")
+    elif _ver_failed > 0:
+        _done_error_kind = "test_failure"
+        _done_exit_code = 1
+        _done_summary = _sanitize_summary(f"{_ver_failed} test(s) failed")
+    else:
+        _done_error_kind = "none"
+        _done_exit_code = 0
+        _done_summary = ""
+    report["error_kind"] = _done_error_kind
+    report["exit_code"] = _done_exit_code
+    report["mismatch_summary"] = _done_summary
     ob._record_role_outcome_event(
         ops_dir=_done_ops_dir,
         conversation_id=cid,
@@ -356,7 +467,13 @@ def cmd_done(args: argparse.Namespace) -> int:
         after=f"closed:{canonical_status}" if report.get("valid") else "validation_failed",
         receipt_id=f"done:{cid or slot or out_path.name}",
         ops_dir=_done_ops_dir,
-        detail={"status": canonical_status, "valid": bool(report.get("valid"))},
+        detail={
+            "status": canonical_status,
+            "valid": bool(report.get("valid")),
+            "error_kind": _done_error_kind,
+            "exit_code": _done_exit_code,
+            "mismatch_summary": _done_summary,
+        },
     )
     print(json.dumps(report, indent=2), flush=True)
     return 0 if report.get("valid") else 1
@@ -369,6 +486,13 @@ def cmd_validate(args: argparse.Namespace) -> int:
     if args.kind == "done":
         report = ob.validate_done_sentinel(path, strict=bool(getattr(args, "strict", False)))
         if not report["valid"]:
+            err_summary = _sanitize_summary(
+                "; ".join(str(e) for e in (report.get("errors") or []))
+                or "DONE.json validation failed"
+            )
+            report["error_kind"] = "done_validation_failed"
+            report["exit_code"] = 1
+            report["mismatch_summary"] = err_summary
             _emit_cell_decision_effect(
                 action="cmd_validate",
                 effective=False,
@@ -378,6 +502,11 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 after=f"invalid:{args.kind}",
                 receipt_id=f"validate:{path.name}",
                 ops_dir=_val_ops_dir,
+                detail={
+                    "error_kind": "done_validation_failed",
+                    "exit_code": 1,
+                    "mismatch_summary": err_summary,
+                },
             )
             print(json.dumps(report, indent=2), flush=True)
             return 1
@@ -446,6 +575,28 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 ci_passed=_ver_pass,
                 independent_verifier_passed=bool(report.get("valid")) and _ver_pass,
             )
+        _val_error_kind = "none"
+        _val_exit_code = 0
+        _val_summary = ""
+        if isinstance(_jev_audit, dict) and str(_jev_audit.get("error_kind") or "").strip().lower() not in _COLLAPSED_ERROR_KINDS:
+            _val_error_kind = str(_jev_audit.get("error_kind")).strip().lower()
+            _val_exit_code = _coerce_exit_code(_jev_audit.get("exit_code"), default=1)
+            _val_summary = _sanitize_summary(str(_jev_audit.get("mismatch_summary") or ""))
+        elif data is not None:
+            _ver_d2 = ob._safe_dict(data.get("verification"))
+            _ver_e2 = _coerce_exit_code(_ver_d2.get("exit_code", 0), default=0)
+            _ver_f2 = int(_ver_d2.get("tests_failed", 0) or 0)
+            if _ver_e2 != 0:
+                _val_error_kind = "verification_exit_nonzero"
+                _val_exit_code = _ver_e2
+                _val_summary = _sanitize_summary(f"verification exited with code {_ver_e2}")
+            elif _ver_f2 > 0:
+                _val_error_kind = "test_failure"
+                _val_exit_code = 1
+                _val_summary = _sanitize_summary(f"{_ver_f2} test(s) failed")
+        out["error_kind"] = _val_error_kind
+        out["exit_code"] = _val_exit_code
+        out["mismatch_summary"] = _val_summary
         _emit_cell_decision_effect(
             action="cmd_validate",
             effective=True,
@@ -455,11 +606,18 @@ def cmd_validate(args: argparse.Namespace) -> int:
             after=f"validated:{args.kind}",
             receipt_id=f"validate:{path.name}",
             ops_dir=_val_ops_dir,
+            detail={
+                "error_kind": _val_error_kind,
+                "exit_code": _val_exit_code,
+                "mismatch_summary": _val_summary,
+            },
         )
         print(json.dumps(out), flush=True)
         return 0
     errs = ob.validate_json_packet(path, args.kind)
     if errs:
+        err_kind = f"invalid_{args.kind}"
+        err_summary = _sanitize_summary("; ".join(str(e) for e in errs))
         _emit_cell_decision_effect(
             action="cmd_validate",
             effective=False,
@@ -469,8 +627,25 @@ def cmd_validate(args: argparse.Namespace) -> int:
             after=f"invalid:{args.kind}",
             receipt_id=f"validate:{path.name}",
             ops_dir=_val_ops_dir,
+            detail={
+                "error_kind": err_kind,
+                "exit_code": 1,
+                "mismatch_summary": err_summary,
+            },
         )
-        print(json.dumps({"valid": False, "errors": errs}, indent=2), flush=True)
+        print(
+            json.dumps(
+                {
+                    "valid": False,
+                    "errors": errs,
+                    "error_kind": err_kind,
+                    "exit_code": 1,
+                    "mismatch_summary": err_summary,
+                },
+                indent=2,
+            ),
+            flush=True,
+        )
         return 1
     _emit_cell_decision_effect(
         action="cmd_validate",
@@ -481,8 +656,21 @@ def cmd_validate(args: argparse.Namespace) -> int:
         after=f"validated:{args.kind}",
         receipt_id=f"validate:{path.name}",
         ops_dir=_val_ops_dir,
+        detail={"error_kind": "none", "exit_code": 0, "mismatch_summary": ""},
     )
-    print(json.dumps({"valid": True, "file": args.file, "kind": args.kind}), flush=True)
+    print(
+        json.dumps(
+            {
+                "valid": True,
+                "file": args.file,
+                "kind": args.kind,
+                "error_kind": "none",
+                "exit_code": 0,
+                "mismatch_summary": "",
+            }
+        ),
+        flush=True,
+    )
     return 0
 
 
@@ -516,16 +704,36 @@ def _maybe_run_jev_done_audit(
     try:
         import jev_adapter  # type: ignore[import-not-found]
     except Exception as exc:  # noqa: BLE001
-        return {"status": "degraded", "unavailable_reason": f"jev_adapter_import:{exc}"}
+        reason = _sanitize_summary(f"jev_adapter_import:{exc}")
+        return {
+            "status": "degraded",
+            "unavailable_reason": reason,
+            "error_kind": "jev_adapter_import_error",
+            "exit_code": 1,
+            "mismatch_summary": reason,
+        }
     if not callable(getattr(jev_adapter, "compute_judgment_cache_key", None)):
         return None
     try:
         import jev_gates  # type: ignore[import-not-found]
     except Exception as exc:  # noqa: BLE001
-        return {"status": "degraded", "unavailable_reason": f"jev_gates_import:{exc}"}
+        reason = _sanitize_summary(f"jev_gates_import:{exc}")
+        return {
+            "status": "degraded",
+            "unavailable_reason": reason,
+            "error_kind": "jev_gates_import_error",
+            "exit_code": 1,
+            "mismatch_summary": reason,
+        }
     audit_fn = getattr(jev_gates, "audit_done_receipt", None)
     if not callable(audit_fn):
-        return {"status": "degraded", "unavailable_reason": "audit_done_receipt_missing"}
+        return {
+            "status": "degraded",
+            "unavailable_reason": "audit_done_receipt_missing",
+            "error_kind": "jev_audit_fn_missing",
+            "exit_code": 1,
+            "mismatch_summary": "audit_done_receipt_missing",
+        }
     kwargs: dict[str, Any] = {"live": True}
     if timeout_s is not None:
         try:
@@ -538,9 +746,23 @@ def _maybe_run_jev_done_audit(
         try:
             result = audit_fn(data if isinstance(data, dict) else {"file": str(path)}, live=True)
         except Exception as exc:  # noqa: BLE001
-            return {"status": "degraded", "on_error": str(exc)}
+            err_text = _sanitize_summary(str(exc))
+            return {
+                "status": "degraded",
+                "on_error": err_text,
+                "error_kind": "jev_audit_error",
+                "exit_code": 1,
+                "mismatch_summary": _sanitize_summary(f"jev_audit_error:{err_text}"),
+            }
     except Exception as exc:  # noqa: BLE001
-        return {"status": "degraded", "on_error": str(exc)}
+        err_text = _sanitize_summary(str(exc))
+        return {
+            "status": "degraded",
+            "on_error": err_text,
+            "error_kind": "jev_audit_error",
+            "exit_code": 1,
+            "mismatch_summary": _sanitize_summary(f"jev_audit_error:{err_text}"),
+        }
     try:
         ledger_path = pathlib.Path(".ops") / "routing_ledger.jsonl"
         ledger_path.parent.mkdir(parents=True, exist_ok=True)

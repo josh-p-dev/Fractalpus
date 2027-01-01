@@ -184,3 +184,76 @@ priv fn test_cli_unknown_cmd_helper() {
 test "cli_unknown_cmd_returns_one" {
     test_cli_unknown_cmd_helper()
 }
+
+test "pressure_digest_nominal_elevated_critical" {
+    let nominal = eval_pressure_digest(PressureDigestInput {
+        heartbeat_elapsed_ms: 10.0,
+        heartbeat_budget_ms: 100.0,
+        active_lanes: 4u64,
+        stalled_lanes: 0u64,
+        free_gb: 50.0,
+        min_free_gb: 10.0,
+        total_worktrees: 10u64,
+        prune_candidates: 0u64,
+        dirty_worktrees: 0u64,
+        consecutive_failures: 0u64,
+        failure_threshold: 3u64,
+    })
+    assert(nominal.ok == true)
+    assert(nominal.pressure_band == "nominal")
+    assert(nominal.recommended_action == "steady")
+    assert(nominal.digest == "pd-v1:nominal:1000:0:0:0:350")
+
+    let elevated = eval_pressure_digest(PressureDigestInput {
+        heartbeat_elapsed_ms: 80.0,
+        heartbeat_budget_ms: 100.0,
+        active_lanes: 4u64,
+        stalled_lanes: 0u64,
+        free_gb: 10.0,
+        min_free_gb: 10.0,
+        total_worktrees: 10u64,
+        prune_candidates: 6u64,
+        dirty_worktrees: 0u64,
+        consecutive_failures: 0u64,
+        failure_threshold: 3u64,
+    })
+    assert(elevated.ok == true)
+    assert(elevated.pressure_band == "elevated")
+    assert(elevated.recommended_action == "prune_worktrees")
+
+    let critical = eval_pressure_digest(PressureDigestInput {
+        heartbeat_elapsed_ms: 120.0,
+        heartbeat_budget_ms: 100.0,
+        active_lanes: 4u64,
+        stalled_lanes: 3u64,
+        free_gb: 2.0,
+        min_free_gb: 10.0,
+        total_worktrees: 10u64,
+        prune_candidates: 5u64,
+        dirty_worktrees: 2u64,
+        consecutive_failures: 1u64,
+        failure_threshold: 3u64,
+    })
+    assert(critical.ok == true)
+    assert(critical.pressure_band == "critical")
+    assert(critical.recommended_action == "emergency_pause")
+}
+
+test "pressure_digest_invalid_negative_metric" {
+    let res = eval_pressure_digest(PressureDigestInput {
+        heartbeat_elapsed_ms: -1.0,
+        heartbeat_budget_ms: 100.0,
+        active_lanes: 2u64,
+        stalled_lanes: 0u64,
+        free_gb: 20.0,
+        min_free_gb: 10.0,
+        total_worktrees: 4u64,
+        prune_candidates: 0u64,
+        dirty_worktrees: 0u64,
+        consecutive_failures: 0u64,
+        failure_threshold: 3u64,
+    })
+    assert(res.ok == false)
+    assert(res.error == "invalid_metric")
+    assert(res.digest == "pd-v1:invalid")
+}

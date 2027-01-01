@@ -96,6 +96,7 @@ pub fn make_self_test() -> SelfTestReceipt {
     checks.push("heartbeat")
     checks.push("disk_worktree")
     checks.push("smartscript_crystallizer")
+    checks.push("pressure_digest")
     SelfTestReceipt {
         ok: true,
         backend: "blood_native",
@@ -294,6 +295,29 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio } {
             .Ok(inp) => {
                 write_stdout_line(std.json.encode(eval_smartscript_crystallizer(inp)))
                 return 0u8
+            },
+            .Err(code) => {
+                write_cli_error(code)
+                return 1u8
+            },
+        }
+    }
+
+    if cmd == "pressure-digest" {
+        let .Some(raw) = read_stdin_text() else {
+            write_cli_error("stdin_read_failed")
+            return 1u8
+        }
+        let parsed: Result<PressureDigestInput, str> = try {
+            .Ok(std.json.decode<PressureDigestInput>(raw)?)
+        } catch {
+            std.json.Bad { .. } => .Err("invalid_json"),
+        }
+        match (parsed) {
+            .Ok(inp) => {
+                let receipt = eval_pressure_digest(inp)
+                write_stdout_line(std.json.encode(receipt))
+                return if receipt.ok { 0u8 } else { 1u8 }
             },
             .Err(code) => {
                 write_cli_error(code)

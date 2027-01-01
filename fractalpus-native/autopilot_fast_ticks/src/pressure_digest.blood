@@ -1,0 +1,155 @@
+namespace autopilot_fast_ticks
+
+@derive(Show, std.Json)
+pub struct PressureDigestInput {
+    pub heartbeat_elapsed_ms: f64,
+    pub heartbeat_budget_ms: f64,
+    pub active_lanes: u64,
+    pub stalled_lanes: u64,
+    pub free_gb: f64,
+    pub min_free_gb: f64,
+    pub total_worktrees: u64,
+    pub prune_candidates: u64,
+    pub dirty_worktrees: u64,
+    pub consecutive_failures: u64,
+    pub failure_threshold: u64,
+}
+
+@derive(Show, std.Json)
+pub struct PressureDigestReceipt {
+    pub ok: bool,
+    pub backend: str,
+    pub tick: str,
+    pub pressure_band: str,
+    pub heartbeat_pressure: f64,
+    pub disk_pressure: f64,
+    pub lane_pressure: f64,
+    pub worktree_pressure: f64,
+    pub composite_score: f64,
+    pub recommended_action: str,
+    pub digest: str,
+    pub error: str,
+}
+
+priv fn is_valid_non_negative(v: f64) -> bool {
+    v >= 0.0 && v < 1.0e300
+}
+
+priv fn clamp01(v: f64) -> f64 {
+    if v <= 0.0 {
+        0.0
+    } else if v >= 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+priv fn to_basis_points(v: f64) -> u64 {
+    let clamped = clamp01(v)
+    (clamped * 10000.0 + 0.5).to_u64()
+}
+
+pub fn eval_pressure_digest(inp: PressureDigestInput) -> PressureDigestReceipt {
+    if !is_valid_non_negative(inp.heartbeat_elapsed_ms)
+        || !is_valid_non_negative(inp.heartbeat_budget_ms)
+        || !is_valid_non_negative(inp.free_gb)
+        || !is_valid_non_negative(inp.min_free_gb)
+    {
+        return PressureDigestReceipt {
+            ok: false,
+            backend: "blood_native",
+            tick: "pressure_digest",
+            pressure_band: "invalid",
+            heartbeat_pressure: 0.0,
+            disk_pressure: 0.0,
+            lane_pressure: 0.0,
+            worktree_pressure: 0.0,
+            composite_score: 0.0,
+            recommended_action: "none",
+            digest: "pd-v1:invalid",
+            error: "invalid_metric",
+        }
+    }
+
+    let heartbeat_pressure = if inp.heartbeat_budget_ms <= 0.0 {
+        if inp.heartbeat_elapsed_ms > 0.0 { 1.0 } else { 0.0 }
+    } else {
+        clamp01(inp.heartbeat_elapsed_ms / inp.heartbeat_budget_ms)
+    }
+
+    let disk_pressure = if inp.min_free_gb <= 0.0 || inp.free_gb >= inp.min_free_gb {
+        0.0
+    } else {
+        clamp01((inp.min_free_gb - inp.free_gb) / inp.min_free_gb)
+    }
+
+    let lane_pressure = if inp.active_lanes == 0u64 {
+        if inp.stalled_lanes > 0u64 { 1.0 } else { 0.0 }
+    } else {
+        clamp01(inp.stalled_lanes.to_f64() / inp.active_lanes.to_f64())
+    }
+
+    let wt_issue_count = inp.prune_candidates + inp.dirty_worktrees
+    let worktree_pressure = if inp.total_worktrees == 0u64 {
+        0.0
+    } else {
+        clamp01(wt_issue_count.to_f64() / inp.total_worktrees.to_f64())
+    }
+
+    let composite_score = clamp01(
+        0.35 * heartbeat_pressure
+            + 0.30 * disk_pressure
+            + 0.20 * lane_pressure
+            + 0.15 * worktree_pressure
+    )
+
+    let failure_tripped = inp.failure_threshold > 0u64
+        && inp.consecutive_failures >= inp.failure_threshold
+
+    let pressure_band = if composite_score >= 0.70 || failure_tripped {
+        "critical"
+    } else if composite_score >= 0.35 {
+        "elevated"
+    } else {
+        "nominal"
+    }
+
+    let recommended_action = if pressure_band == "critical" {
+        if disk_pressure >= 0.70 {
+            "emergency_pause"
+        } else {
+            "throttle_and_rescue"
+        }
+    } else if pressure_band == "elevated" {
+        if worktree_pressure >= 0.35 {
+            "prune_worktrees"
+        } else {
+            "throttle_and_rescue"
+        }
+    } else {
+        "steady"
+    }
+
+    let hb_bp = to_basis_points(heartbeat_pressure)
+    let disk_bp = to_basis_points(disk_pressure)
+    let lane_bp = to_basis_points(lane_pressure)
+    let wt_bp = to_basis_points(worktree_pressure)
+    let score_bp = to_basis_points(composite_score)
+    let digest = "pd-v1:$pressure_band:$hb_bp:$disk_bp:$lane_bp:$wt_bp:$score_bp"
+
+    PressureDigestReceipt {
+        ok: true,
+        backend: "blood_native",
+        tick: "pressure_digest",
+        pressure_band: pressure_band,
+        heartbeat_pressure: heartbeat_pressure,
+        disk_pressure: disk_pressure,
+        lane_pressure: lane_pressure,
+        worktree_pressure: worktree_pressure,
+        composite_score: composite_score,
+        recommended_action: recommended_action,
+        digest: digest,
+        error: "",
+    }
+}

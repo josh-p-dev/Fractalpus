@@ -747,9 +747,218 @@ def measure_tick_benchmark(
     }
 
 
+def _clamp01(value: float) -> float:
+    if value <= 0.0:
+        return 0.0
+    if value >= 1.0:
+        return 1.0
+    return value
+
+
+def _to_basis_points(value: float) -> int:
+    return int(_clamp01(value) * 10000.0 + 0.5)
+
+
+def compute_pressure_digest_python(payload: dict[str, Any]) -> dict[str, Any]:
+    """Pure-Python reference parity implementation for autopilot pressure digests."""
+    float_keys = ("heartbeat_elapsed_ms", "heartbeat_budget_ms", "free_gb", "min_free_gb")
+    int_keys = (
+        "active_lanes",
+        "stalled_lanes",
+        "total_worktrees",
+        "prune_candidates",
+        "dirty_worktrees",
+        "consecutive_failures",
+        "failure_threshold",
+    )
+    if not isinstance(payload, dict) or not all(
+        _is_non_negative_finite_number(payload.get(k)) for k in float_keys
+    ) or not all(_is_strict_int(payload.get(k)) and payload[k] >= 0 for k in int_keys):
+        return {
+            "ok": False,
+            "backend": FALLBACK_BACKEND,
+            "tick": "pressure_digest",
+            "pressure_band": "invalid",
+            "heartbeat_pressure": 0.0,
+            "disk_pressure": 0.0,
+            "lane_pressure": 0.0,
+            "worktree_pressure": 0.0,
+            "composite_score": 0.0,
+            "recommended_action": "none",
+            "digest": "pd-v1:invalid",
+            "error": "invalid_metric",
+        }
+
+    hb_elapsed = float(payload["heartbeat_elapsed_ms"])
+    hb_budget = float(payload["heartbeat_budget_ms"])
+    free_gb = float(payload["free_gb"])
+    min_free_gb = float(payload["min_free_gb"])
+    active_lanes = int(payload["active_lanes"])
+    stalled_lanes = int(payload["stalled_lanes"])
+    total_worktrees = int(payload["total_worktrees"])
+    prune_candidates = int(payload["prune_candidates"])
+    dirty_worktrees = int(payload["dirty_worktrees"])
+    consecutive_failures = int(payload["consecutive_failures"])
+    failure_threshold = int(payload["failure_threshold"])
+
+    if hb_budget <= 0.0:
+        hb_pressure = 1.0 if hb_elapsed > 0.0 else 0.0
+    else:
+        hb_pressure = _clamp01(hb_elapsed / hb_budget)
+
+    if min_free_gb <= 0.0 or free_gb >= min_free_gb:
+        disk_pressure = 0.0
+    else:
+        disk_pressure = _clamp01((min_free_gb - free_gb) / min_free_gb)
+
+    if active_lanes == 0:
+        lane_pressure = 1.0 if stalled_lanes > 0 else 0.0
+    else:
+        lane_pressure = _clamp01(stalled_lanes / active_lanes)
+
+    wt_issue_count = prune_candidates + dirty_worktrees
+    worktree_pressure = 0.0 if total_worktrees == 0 else _clamp01(wt_issue_count / total_worktrees)
+
+    composite_score = _clamp01(
+        0.35 * hb_pressure + 0.30 * disk_pressure + 0.20 * lane_pressure + 0.15 * worktree_pressure
+    )
+    failure_tripped = failure_threshold > 0 and consecutive_failures >= failure_threshold
+
+    if composite_score >= 0.70 or failure_tripped:
+        pressure_band = "critical"
+    elif composite_score >= 0.35:
+        pressure_band = "elevated"
+    else:
+        pressure_band = "nominal"
+
+    if pressure_band == "critical":
+        recommended_action = "emergency_pause" if disk_pressure >= 0.70 else "throttle_and_rescue"
+    elif pressure_band == "elevated":
+        recommended_action = "prune_worktrees" if worktree_pressure >= 0.35 else "throttle_and_rescue"
+    else:
+        recommended_action = "steady"
+
+    digest = (
+        f"pd-v1:{pressure_band}:{_to_basis_points(hb_pressure)}:"
+        f"{_to_basis_points(disk_pressure)}:{_to_basis_points(lane_pressure)}:"
+        f"{_to_basis_points(worktree_pressure)}:{_to_basis_points(composite_score)}"
+    )
+    return {
+        "ok": True,
+        "backend": FALLBACK_BACKEND,
+        "tick": "pressure_digest",
+        "pressure_band": pressure_band,
+        "heartbeat_pressure": hb_pressure,
+        "disk_pressure": disk_pressure,
+        "lane_pressure": lane_pressure,
+        "worktree_pressure": worktree_pressure,
+        "composite_score": composite_score,
+        "recommended_action": recommended_action,
+        "digest": digest,
+        "error": "",
+    }
+
+
+def _validate_pressure_digest_payload(data: Any) -> str | None:
+    if not isinstance(data, dict):
+        return "root_not_object"
+    if data.get("ok") is not True:
+        return "ok_not_true"
+    if data.get("backend") not in {NATIVE_BACKEND, "blood_native"}:
+        return "backend_mismatch"
+    if data.get("tick") != "pressure_digest":
+        return "tick_mismatch"
+    if data.get("pressure_band") not in {"nominal", "elevated", "critical"}:
+        return "pressure_band_invalid"
+    if data.get("recommended_action") not in {
+        "steady",
+        "prune_worktrees",
+        "throttle_and_rescue",
+        "emergency_pause",
+    }:
+        return "recommended_action_invalid"
+    for key in (
+        "heartbeat_pressure",
+        "disk_pressure",
+        "lane_pressure",
+        "worktree_pressure",
+        "composite_score",
+    ):
+        val = data.get(key)
+        if not _is_non_negative_finite_number(val) or float(val) > 1.0:
+            return f"{key}_invalid"
+    digest = data.get("digest")
+    if not isinstance(digest, str) or not digest.startswith("pd-v1:"):
+        return "digest_invalid"
+    return None
+
+
+def run_native_pressure_digest(
+    payload: dict[str, Any],
+    *,
+    native_bin: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    timeout_s: float = 5.0,
+    prefer_native: bool = True,
+) -> dict[str, Any]:
+    """Run native Blood ``pressure-digest`` with fail-closed validation and Python fallback."""
+    resolved: Path | None = None
+    fallback_reason: str | None = None
+    native_wall_ms: float | None = None
+
+    if not prefer_native:
+        fallback_reason = "prefer_native_disabled"
+    else:
+        resolved = resolve_autopilot_native_bin(native_bin=native_bin, repo_root=repo_root)
+        if resolved is None:
+            fallback_reason = "binary_not_found"
+        else:
+            t0 = time.perf_counter()
+            try:
+                proc = subprocess.run(
+                    [str(resolved), "pressure-digest"],
+                    input=json.dumps(payload),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                    check=False,
+                    **windows_silent_subprocess_kwargs(),
+                )
+                native_wall_ms = (time.perf_counter() - t0) * 1000.0
+                if proc.returncode != 0:
+                    fallback_reason = f"nonzero_exit:{proc.returncode}"
+                else:
+                    parsed = json.loads(proc.stdout, parse_constant=_reject_json_constant)
+                    schema_err = _validate_pressure_digest_payload(parsed)
+                    if schema_err is not None:
+                        fallback_reason = f"schema_mismatch:{schema_err}"
+                    else:
+                        result = dict(parsed)
+                        result["used_native"] = True
+                        result["fallback_reason"] = None
+                        result["binary_path"] = str(resolved)
+                        result["wall_ms"] = native_wall_ms
+                        return result
+            except subprocess.TimeoutExpired:
+                fallback_reason = "timeout"
+            except (OSError, ValueError, TypeError) as exc:
+                fallback_reason = f"native_error:{type(exc).__name__}"
+
+    fb = compute_pressure_digest_python(payload)
+    fb["used_native"] = False
+    fb["fallback_reason"] = fallback_reason
+    fb["binary_path"] = str(resolved) if resolved is not None else None
+    fb["wall_ms"] = native_wall_ms
+    return fb
+
+
 __all__ = [
+    "compute_pressure_digest_python",
     "measure_tick_benchmark",
     "resolve_autopilot_native_bin",
     "run_native_autopilot_tick",
+    "run_native_pressure_digest",
     "run_native_worktree_scan",
 ]

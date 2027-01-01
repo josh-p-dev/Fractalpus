@@ -1483,3 +1483,21 @@ def verify_smartscript_proof_bundle(
             **res.details,
         },
     )
+
+
+def audit_chain_integrity(
+    source: Path | str | Any,
+    *,
+    genesis_hash: str = GENESIS_HASH,
+    missing_ok: bool = False,
+) -> Any:
+    """Run deterministic Merkle chain integrity auditing via lazy import."""
+    from fractalpus.merkle_provenance.chain_integrity_audit import (
+        audit_chain_integrity as _audit_chain_integrity,
+    )
+
+    return _audit_chain_integrity(
+        source,
+        genesis_hash=genesis_hash,
+        missing_ok=missing_ok,
+    )

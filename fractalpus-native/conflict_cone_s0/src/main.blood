@@ -91,6 +91,15 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
             std.sys.Stdio.write_out(out)?
             std.sys.Stdio.write_out("\n")?
             if (resp.ok) { 0 } else { 1 }
+        } else if (op_req.op == "cone_overlap_matrix" || op_req.op == "overlap_matrix") {
+            let req = std.json.decode<OverlapMatrixRequest>(raw_json) catch {
+                std.json.Bad { .. } => return write_err("INVALID_JSON", "failed to decode cone_overlap_matrix request")?
+            }
+            let resp = build_cone_overlap_matrix(req)
+            let out = std.json.encode(resp)
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            if (resp.ok) { 0 } else { 1 }
         } else {
             write_err("UNKNOWN_OP", "unknown op: ${op_req.op}")?
         }

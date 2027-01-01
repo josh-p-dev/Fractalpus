@@ -479,3 +479,234 @@ pub fn test_cone_escalator_empty_lanes_clear() -> u8 {
     }
     0u8
 }
+
+pub fn test_cone_overlap_matrix_empty_lanes() -> u8 {
+    let resp = build_cone_overlap_matrix(OverlapMatrixRequest {
+        op: "cone_overlap_matrix"
+        lanes: []
+        reverse_edges: []
+        max_depth: 2u64
+    })
+    if (!resp.ok || resp.backend != "blood_s0") {
+        return 1u8
+    }
+    if (resp.lane_names.len() != 0 || resp.matrix.len() != 0) {
+        return 2u8
+    }
+    if (!resp.symmetric || !resp.disjoint_all) {
+        return 3u8
+    }
+    if (resp.direct_overlap_pairs != 0u64 || resp.symbol_edge_pairs != 0u64) {
+        return 4u8
+    }
+    if (resp.error_code != "" || resp.error != "") {
+        return 5u8
+    }
+    0u8
+}
+
+pub fn test_cone_overlap_matrix_single_lane() -> u8 {
+    let resp = build_cone_overlap_matrix(OverlapMatrixRequest {
+        op: "cone_overlap_matrix"
+        lanes: [
+            LaneFilesInput { lane: "solo", matched_files: ["src/only.py"] }
+        ]
+        reverse_edges: []
+        max_depth: 2u64
+    })
+    if (!resp.ok || resp.lane_names.len() != 1 || resp.lane_names[0] != "solo") {
+        return 1u8
+    }
+    if (resp.matrix.len() != 1) {
+        return 2u8
+    }
+    let c = resp.matrix[0]
+    if (c.lane_a != "solo" || c.lane_b != "solo" || c.shared_count != 0u64 || c.cross_edge_count != 0u64) {
+        return 3u8
+    }
+    if (c.max_depth_seen != 0u64 || c.overlaps || c.relation != "disjoint") {
+        return 4u8
+    }
+    if (!resp.symmetric || !resp.disjoint_all || resp.direct_overlap_pairs != 0u64 || resp.symbol_edge_pairs != 0u64) {
+        return 5u8
+    }
+    0u8
+}
+
+pub fn test_cone_overlap_matrix_disjoint_lanes() -> u8 {
+    let resp = build_cone_overlap_matrix(OverlapMatrixRequest {
+        op: "cone_overlap_matrix"
+        lanes: [
+            LaneFilesInput { lane: "lane-c", matched_files: ["src/c.py"] }
+            LaneFilesInput { lane: "lane-a", matched_files: ["src/a.py"] }
+            LaneFilesInput { lane: "lane-b", matched_files: ["src/b.py"] }
+        ]
+        reverse_edges: []
+        max_depth: 2u64
+    })
+    if (!resp.ok || resp.lane_names.len() != 3 || resp.matrix.len() != 9) {
+        return 1u8
+    }
+    if (resp.lane_names[0] != "lane-a" || resp.lane_names[1] != "lane-b" || resp.lane_names[2] != "lane-c") {
+        return 2u8
+    }
+    if (!resp.symmetric || !resp.disjoint_all) {
+        return 3u8
+    }
+    if (resp.direct_overlap_pairs != 0u64 || resp.symbol_edge_pairs != 0u64) {
+        return 4u8
+    }
+    for i in 0..resp.matrix.len() {
+        if (resp.matrix[i].overlaps || resp.matrix[i].relation != "disjoint") {
+            return 5u8
+        }
+    }
+    0u8
+}
+
+pub fn test_cone_overlap_matrix_direct_overlap_symmetry() -> u8 {
+    let resp = build_cone_overlap_matrix(OverlapMatrixRequest {
+        op: "cone_overlap_matrix"
+        lanes: [
+            LaneFilesInput { lane: "lane-b", matched_files: ["src/z.py", "src/a.py"] }
+            LaneFilesInput { lane: "lane-a", matched_files: ["src/z.py", "src/a.py", "src/only_a.py"] }
+            LaneFilesInput { lane: "lane-c", matched_files: ["src/c.py"] }
+        ]
+        reverse_edges: []
+        max_depth: 1u64
+    })
+    if (!resp.ok || resp.lane_names.len() != 3 || resp.matrix.len() != 9) {
+        return 1u8
+    }
+    if (!resp.symmetric || resp.disjoint_all) {
+        return 2u8
+    }
+    if (resp.direct_overlap_pairs != 1u64 || resp.symbol_edge_pairs != 0u64) {
+        return 3u8
+    }
+    // Cell (0, 1) = (lane-a, lane-b), cell (1, 0) = (lane-b, lane-a)
+    let ab = resp.matrix[1]
+    let ba = resp.matrix[3]
+    if (ab.lane_a != "lane-a" || ab.lane_b != "lane-b" || ab.relation != "direct_overlap" || !ab.overlaps) {
+        return 4u8
+    }
+    if (ab.shared_count != 2u64 || ab.shared_files[0] != "src/a.py" || ab.shared_files[1] != "src/z.py") {
+        return 5u8
+    }
+    if (ba.lane_a != "lane-b" || ba.lane_b != "lane-a" || ba.relation != "direct_overlap" || ba.shared_count != 2u64) {
+        return 6u8
+    }
+    if (resp.matrix[0].overlaps || resp.matrix[4].overlaps || resp.matrix[8].overlaps) {
+        return 7u8
+    }
+    0u8
+}
+
+pub fn test_cone_overlap_matrix_transitive_edges_max_depth() -> u8 {
+    let edges: Vec<ReverseEdgeInput> = [
+        ReverseEdgeInput {
+            target_file: "src/n0.py"
+            source_file: "src/n1.py"
+            symbols: ["S1"]
+            edge_type: "import"
+        }
+        ReverseEdgeInput {
+            target_file: "src/n1.py"
+            source_file: "src/n2.py"
+            symbols: ["S2"]
+            edge_type: "import"
+        }
+    ]
+    let lanes: Vec<LaneFilesInput> = [
+        LaneFilesInput { lane: "l0", matched_files: ["src/n0.py"] }
+        LaneFilesInput { lane: "l1", matched_files: ["src/n1.py"] }
+        LaneFilesInput { lane: "l2", matched_files: ["src/n2.py"] }
+    ]
+
+    let r0 = build_cone_overlap_matrix(OverlapMatrixRequest {
+        op: "cone_overlap_matrix"
+        lanes: lanes
+        reverse_edges: edges
+        max_depth: 0u64
+    })
+    if (!r0.ok || !r0.symmetric || !r0.disjoint_all || r0.symbol_edge_pairs != 0u64) {
+        return 1u8
+    }
+
+    let r2 = build_cone_overlap_matrix(OverlapMatrixRequest {
+        op: "overlap_matrix"
+        lanes: [
+            LaneFilesInput { lane: "l0", matched_files: ["src/n0.py"] }
+            LaneFilesInput { lane: "l1", matched_files: ["src/n1.py"] }
+            LaneFilesInput { lane: "l2", matched_files: ["src/n2.py"] }
+        ]
+        reverse_edges: [
+            ReverseEdgeInput {
+                target_file: "src/n0.py"
+                source_file: "src/n1.py"
+                symbols: ["S1"]
+                edge_type: "import"
+            }
+            ReverseEdgeInput {
+                target_file: "src/n1.py"
+                source_file: "src/n2.py"
+                symbols: ["S2"]
+                edge_type: "import"
+            }
+        ]
+        max_depth: 2u64
+    })
+    if (!r2.ok || !r2.symmetric || r2.disjoint_all) {
+        return 2u8
+    }
+    if (r2.direct_overlap_pairs != 0u64 || r2.symbol_edge_pairs != 3u64) {
+        return 3u8
+    }
+    // Cell (0, 2) = (l0, l2) should see depth 2 transitive edge
+    let c02 = r2.matrix[2]
+    if (c02.lane_a != "l0" || c02.lane_b != "l2" || c02.relation != "symbol_edge" || !c02.overlaps) {
+        return 4u8
+    }
+    if (c02.cross_edge_count == 0u64 || c02.max_depth_seen != 2u64) {
+        return 5u8
+    }
+    0u8
+}
+
+pub fn test_cone_overlap_matrix_duplicate_dedup() -> u8 {
+    let resp = build_cone_overlap_matrix(OverlapMatrixRequest {
+        op: "cone_overlap_matrix"
+        lanes: [
+            LaneFilesInput { lane: "lane-b", matched_files: ["src/dup.py", "src/b1.py", "src/dup.py"] }
+            LaneFilesInput { lane: "lane-a", matched_files: ["src/a1.py", "src/a1.py"] }
+            LaneFilesInput { lane: "lane-a", matched_files: ["src/dup.py", "src/a2.py"] }
+        ]
+        reverse_edges: []
+        max_depth: 1u64
+    })
+    if (!resp.ok || resp.lane_names.len() != 2 || resp.matrix.len() != 4) {
+        return 1u8
+    }
+    if (resp.lane_names[0] != "lane-a" || resp.lane_names[1] != "lane-b") {
+        return 2u8
+    }
+    if (!resp.symmetric || resp.disjoint_all || resp.direct_overlap_pairs != 1u64) {
+        return 3u8
+    }
+    let ab = resp.matrix[1]
+    if (ab.shared_count != 1u64 || ab.shared_files[0] != "src/dup.py" || ab.relation != "direct_overlap") {
+        return 4u8
+    }
+    0u8
+}
+
+test "cone overlap matrix suite" {
+    provide { std.sys.Host } {
+        assert(test_cone_overlap_matrix_empty_lanes() == 0u8)
+        assert(test_cone_overlap_matrix_single_lane() == 0u8)
+        assert(test_cone_overlap_matrix_disjoint_lanes() == 0u8)
+        assert(test_cone_overlap_matrix_direct_overlap_symmetry() == 0u8)
+        assert(test_cone_overlap_matrix_transitive_edges_max_depth() == 0u8)
+        assert(test_cone_overlap_matrix_duplicate_dedup() == 0u8)
+    }
+}

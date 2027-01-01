@@ -16,12 +16,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
 from fractalpus.commute_copilot import IMMUTABLE_HARD_WALLS
+from fractalpus.memory_cells.reason_expiry_enforcer import (
+    ExpiryAuditReport,
+    RuleExpiryRecord,
+    audit_reason_and_expiry,
+)
 
 __all__ = [
     "DEFAULT_MAX_PCP_CHARS",
@@ -50,6 +55,7 @@ class PcpFidelityAuditReport:
     sha384: str = ""
     checked_utc: str = ""
     failure_reasons: list[str] = field(default_factory=list)
+    reason_expiry_report: ExpiryAuditReport | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dictionary representation."""
@@ -65,6 +71,11 @@ class PcpFidelityAuditReport:
             "sha384": self.sha384,
             "checked_utc": self.checked_utc,
             "failure_reasons": list(self.failure_reasons),
+            "reason_expiry_report": (
+                self.reason_expiry_report.to_dict()
+                if self.reason_expiry_report is not None
+                else None
+            ),
         }
 
     def to_json(self, *, indent: int | None = None) -> str:
@@ -91,6 +102,9 @@ def audit_pcp_fidelity(
     required_anchors: Sequence[str] = (),
     required_hard_walls: Sequence[str] = IMMUTABLE_HARD_WALLS,
     max_pcp_chars: int = DEFAULT_MAX_PCP_CHARS,
+    reason_expiry_entries: Sequence[RuleExpiryRecord | Mapping[str, Any] | str] | None = None,
+    now: datetime | None = None,
+    check_reason_expiry_text: bool = False,
     strict: bool = False,
 ) -> PcpFidelityAuditReport:
     """Audit ``pcp_text`` for required hard walls, directives, anchors, and budget.
@@ -138,6 +152,18 @@ def audit_pcp_fidelity(
             f"PCP exceeds max_pcp_chars budget ({pcp_chars} > {max_pcp_chars})"
         )
 
+    reason_expiry_report: ExpiryAuditReport | None = None
+    if reason_expiry_entries is not None:
+        reason_expiry_report = audit_reason_and_expiry(reason_expiry_entries, now=now)
+    elif check_reason_expiry_text:
+        reason_expiry_report = audit_reason_and_expiry(pcp_text, now=now)
+
+    if reason_expiry_report is not None and not reason_expiry_report.compliant:
+        failure_reasons.append(
+            "reason+expiry audit failed for rule(s): "
+            f"{', '.join(reason_expiry_report.non_compliant_rule_ids)}"
+        )
+
     passed = not failure_reasons
     report = PcpFidelityAuditReport(
         schema_version=SCHEMA_VERSION,
@@ -151,6 +177,7 @@ def audit_pcp_fidelity(
         sha384=sha384,
         checked_utc=checked_utc,
         failure_reasons=failure_reasons,
+        reason_expiry_report=reason_expiry_report,
     )
 
     if strict and not report.passed:

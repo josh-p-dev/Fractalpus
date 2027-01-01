@@ -14,10 +14,18 @@ import os
 import platform
 import shutil
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .worktree_volume_balancer import (
+    VolumeBalancePlan,
+    VolumeSnapshot,
+    WorktreeEntry,
+    plan_disk_floor_reclaim,
+    select_target_volume,
+)
 
 _MIB = 1024.0 * 1024.0
 _DEFAULT_PER_WORKER_RAM_MB = 512.0
@@ -345,10 +353,32 @@ class AdaptiveConcurrencyGovernor:
             cpu_scale_factor=self._cpu_scale_factor,
         )
 
+    def plan_volume_balance(
+        self,
+        worktrees: Sequence[WorktreeEntry],
+        volumes: Sequence[VolumeSnapshot],
+        *,
+        disk_floor_mb: float | None = None,
+        target_volume: str | None = None,
+    ) -> VolumeBalancePlan:
+        """Delegate multi-volume routing and safe reclaim planning."""
+        floor = self._critical_disk_mb if disk_floor_mb is None else disk_floor_mb
+        return plan_disk_floor_reclaim(
+            worktrees,
+            volumes,
+            disk_floor_mb=floor,
+            target_volume=target_volume,
+        )
+
 
 __all__ = [
     "AdaptiveConcurrencyGovernor",
     "ResourceTelemetry",
+    "VolumeBalancePlan",
+    "VolumeSnapshot",
+    "WorktreeEntry",
+    "plan_disk_floor_reclaim",
     "recommended_parallelism",
     "sample_resource_telemetry",
+    "select_target_volume",
 ]

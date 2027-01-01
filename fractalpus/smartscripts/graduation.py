@@ -763,16 +763,29 @@ def _version_satisfies(current_version: str, spec: str) -> bool:
     return True
 
 
-def _emit_deopt_bailout(store_path: Path, skill_id: str, reason: str, current_version: str) -> None:
+def _emit_deopt_bailout(
+    store_path: Path,
+    skill_id: str,
+    reason: str,
+    current_version: str,
+    *,
+    failed_step_index: int | None = None,
+    diagnostic_reason: str | None = None,
+    missing_input_key: str | None = None,
+) -> None:
     events_path = store_path / "events.jsonl"
-    event = {
+    event: dict[str, Any] = {
         "event": "DEOPT_BAILOUT",
         "deopt_code": "SCHEMA_ABI_MISMATCH",
         "skill_id": skill_id,
         "reason": reason,
+        "diagnostic_reason": diagnostic_reason or reason,
+        "failed_step_index": failed_step_index,
         "current_version": current_version,
         "ts": _utc_now_iso(),
     }
+    if missing_input_key is not None:
+        event["missing_input_key"] = missing_input_key
     events_path.parent.mkdir(parents=True, exist_ok=True)
     with events_path.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(event, sort_keys=True) + "\n")

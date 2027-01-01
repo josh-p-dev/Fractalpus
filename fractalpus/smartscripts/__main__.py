@@ -823,6 +823,67 @@ def _cmd_retire(args: argparse.Namespace) -> int:
     return 0 if retired else 1
 
 
+def _extract_input_schema_summary(manifest: Any) -> list[dict[str, Any]]:
+    schema_items: list[dict[str, Any]] = []
+    for spec in getattr(manifest, "input_schema", None) or ():
+        if isinstance(spec, Mapping):
+            name = str(spec.get("name", ""))
+            param_type = str(spec.get("param_type", spec.get("type", "any")))
+            required = bool(spec.get("required", False))
+            default = spec.get("default")
+            description = str(spec.get("description", ""))
+        else:
+            name = str(getattr(spec, "name", ""))
+            param_type = str(getattr(spec, "param_type", "any"))
+            required = bool(getattr(spec, "required", False))
+            default = getattr(spec, "default", None)
+            description = str(getattr(spec, "description", ""))
+        entry: dict[str, Any] = {
+            "name": name,
+            "param_type": param_type,
+            "required": required,
+            "default": default,
+        }
+        if description:
+            entry["description"] = description
+        schema_items.append(entry)
+    return schema_items
+
+
+def _compute_gear_breakdown(manifest: Any) -> dict[str, int]:
+    counts = {"S0": 0, "S1": 0, "S2": 0}
+    s1_markers = ("jev", "triage", "classify", "classifier", "browser", "vision", "ocr", "http", "api", "probe")
+    s2_markers = ("llm", "agent", "model", "prompt", "reason", "synthesize", "system2", "heal")
+    for step in getattr(manifest, "steps", None) or ():
+        if isinstance(step, Mapping):
+            raw_gear = step.get("gear") or step.get("tier")
+            step_kind = str(step.get("step_kind", "")).strip().lower()
+            modality = str(step.get("modality", "")).strip().lower()
+        else:
+            raw_gear = getattr(step, "gear", None) or getattr(step, "tier", None)
+            step_kind = str(getattr(step, "step_kind", "")).strip().lower()
+            modality = str(getattr(step, "modality", "")).strip().lower()
+        if raw_gear is not None:
+            g = str(raw_gear).strip().upper()
+            if g in ("S0", "0"):
+                counts["S0"] += 1
+                continue
+            if g in ("S1", "1"):
+                counts["S1"] += 1
+                continue
+            if g in ("S2", "2"):
+                counts["S2"] += 1
+                continue
+        combined = f"{step_kind} {modality}"
+        if any(m in combined for m in s2_markers):
+            counts["S2"] += 1
+        elif any(m in combined for m in s1_markers):
+            counts["S1"] += 1
+        else:
+            counts["S0"] += 1
+    return counts
+
+
 def _cmd_inspect(args: argparse.Namespace) -> int:
     store = SmartScriptStore(_resolve_store_dir(args.store_dir, getattr(args, "sandbox", None)))
     manifest, manifest_path, script_path = store.load_manifest(
@@ -830,17 +891,32 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         version=args.version,
     )
     integrity_ok, integrity_msg = manifest.verify_integrity(script_path)
+    input_schema = _extract_input_schema_summary(manifest)
+    gear_breakdown = _compute_gear_breakdown(manifest)
     payload = {
         "manifest": manifest.to_dict(),
         "manifest_path": str(manifest_path),
         "script_path": str(script_path),
         "integrity_ok": integrity_ok,
         "integrity_message": integrity_msg,
+        "input_schema": input_schema,
+        "gear_breakdown": gear_breakdown,
     }
+    if input_schema:
+        input_lines = []
+        for spec in input_schema:
+            req_tag = "required" if spec["required"] else f"default={spec['default']!r}"
+            input_lines.append(f"  --input {spec['name']}=<{spec['param_type']}> ({req_tag})")
+        inputs_block = "inputs:\n" + "\n".join(input_lines)
+    else:
+        inputs_block = "inputs: none"
+    gears_line = f"gears: S0={gear_breakdown['S0']} S1={gear_breakdown['S1']} S2={gear_breakdown['S2']}"
     summary = (
         f"skill_id={manifest.skill_id} version={manifest.version} "
         f"workflow={manifest.workflow_name} steps={len(manifest.steps)} "
-        f"integrity_ok={integrity_ok} ({integrity_msg})"
+        f"integrity_ok={integrity_ok} ({integrity_msg})\n"
+        f"{gears_line}\n"
+        f"{inputs_block}"
     )
     _emit_output(payload, as_json=args.json, summary=summary, verb="inspect", ok=integrity_ok)
     return 0 if integrity_ok else 1
@@ -908,16 +984,41 @@ def _cmd_run(args: argparse.Namespace) -> int:
         elif "DEOPT_BAILOUT" in err_text:
             bailout_kind = "DEOPT_BAILOUT"
     if bailout_kind in ("DEOPT_BAILOUT", "POST_COMMIT_DEOPT"):
+        failed_step_index = payload.get("failed_step_index")
+        if failed_step_index is None:
+            failed_step_index = deopt_obj.get("failed_step_index")
+        diagnostic_reason = (
+            deopt_obj.get("diagnostic_reason")
+            or payload.get("fallback_reason")
+            or deopt_obj.get("failed_assertion")
+            or str(payload.get("error", ""))
+            or "unknown"
+        )
+        missing_input_key = deopt_obj.get("missing_input_key")
+        if missing_input_key is None:
+            err_details = payload.get("error_details")
+            if isinstance(err_details, dict) and err_details.get("missing_input_key"):
+                missing_input_key = err_details.get("missing_input_key")
         deopt_payload = {
             "event": bailout_kind,
             "skill_id": receipt.skill_id,
             "version": receipt.version,
+            "failed_step_index": failed_step_index,
+            "diagnostic_reason": diagnostic_reason,
+            "missing_input_key": missing_input_key,
             "receipt": payload,
         }
+        summary_parts = [
+            f"{bailout_kind} skill_id={receipt.skill_id} version={receipt.version}",
+            f"step={failed_step_index}" if failed_step_index is not None else "step=unknown",
+            f"reason={diagnostic_reason}",
+        ]
+        if missing_input_key:
+            summary_parts.append(f"missing_input={missing_input_key}")
         _emit_output(
             deopt_payload,
             as_json=args.json,
-            summary=f"{bailout_kind} skill_id={receipt.skill_id} version={receipt.version}",
+            summary=" ".join(summary_parts),
             verb="run",
             ok=False,
         )
@@ -947,8 +1048,23 @@ def _cmd_rollback(args: argparse.Namespace) -> int:
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:
-    runtime = SmartScriptRuntime(store_dir=_resolve_store_dir(args.store_dir, getattr(args, "sandbox", None)))
-    stats = runtime.get_stats()
+    store_dir = _resolve_store_dir(args.store_dir, getattr(args, "sandbox", None))
+    runtime = SmartScriptRuntime(store_dir=store_dir)
+    try:
+        stats = runtime.get_stats()
+    except (json.JSONDecodeError, ValueError, OSError) as exc:
+        stats = {
+            "store_dir": store_dir,
+            "total_runs": 0,
+            "hits": 0,
+            "misses": 0,
+            "hit_rate": 0.0,
+            "healed_count": 0,
+            "fallback_count": 0,
+            "tokens_saved_est": 0,
+            "skills_count": 0,
+            "warning": f"stats unavailable due to unreadable or corrupt data: {exc}",
+        }
     _emit_output(stats, as_json=args.json, verb="stats", ok=True)
     return 0
 

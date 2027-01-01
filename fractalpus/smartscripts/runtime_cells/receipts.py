@@ -516,12 +516,31 @@ def emit_deopt_bailout(
             exc,
         )
 
+    missing_input_key: str | None = None
+    for text in (failed_assertion, stderr_excerpt):
+        if not text:
+            continue
+        lower = text.lower()
+        for marker in ("missing required input", "missing input"):
+            idx = lower.find(marker)
+            if idx != -1:
+                tail = text[idx + len(marker) :].lstrip(" :='\"")
+                token = tail.split()[0].strip("'\",.:;()") if tail else ""
+                if token:
+                    missing_input_key = token
+                    break
+        if missing_input_key is not None:
+            break
+
     payload: dict[str, Any] = {
         "event": "smartscript.deopt_bailout",
         "skill_id": skill_id,
         "version": version,
         "deopt_code": deopt_code,
+        "failed_step_index": step_idx,
         "failed_assertion": failed_assertion,
+        "diagnostic_reason": failed_assertion,
+        "missing_input_key": missing_input_key,
         "stdout_excerpt": stdout_excerpt[:512],
         "stderr_excerpt": stderr_excerpt[:512],
         "health_transition": health_transition,

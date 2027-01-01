@@ -93,7 +93,7 @@ def _build_smartscripts_cheat_card(
     *,
     max_skills: int = 12,
 ) -> tuple[str, list[str]]:
-    """Build a compact 1-line cheat-card of healthy compiled $0 SmartScripts (fail-open)."""
+    """Build a compact 1-line cheat-card of healthy compiled 3-Gear SmartScripts (fail-open)."""
     try:
         if max_skills <= 0:
             return "", []
@@ -209,7 +209,15 @@ def _build_smartscripts_cheat_card(
 
         if not items:
             return "", []
-        return f"SmartScripts ($0): {' | '.join(items)}", skill_ids
+        return (
+            f"3-Gear SmartScripts (S0 Blood + S1 Jev + S2 DeepSeek): {' | '.join(items)} | "
+            "depot: depot://library/ci-failure-triage, "
+            "depot://hunter/three_gear_review_seal, "
+            "depot://hunter/three_gear_shift_pulse, "
+            "depot://meta/smartscript-composer, "
+            "depot://org/blind-council, "
+            "depot://meta/do"
+        ), skill_ids
     except (OSError, ValueError, TypeError, KeyError):
         return "", []
 
@@ -488,11 +496,11 @@ def _bind_pre_dispatch_context(
     if gh_meta:
         meta.update(gh_meta)
 
-    # 7b. Compiled $0 SmartScripts cheat-card (1-line, fail-open)
+    # 7b. Compiled 3-Gear SmartScripts cheat-card (1-line, fail-open)
     sm_res = stage_results.get("smartscripts_cheat_card")
     if isinstance(sm_res, tuple) and len(sm_res) == 2:
         sm_card, sm_skill_ids = sm_res
-        if isinstance(sm_card, str) and sm_card.strip() and "SmartScripts ($0):" not in prompt_text:
+        if isinstance(sm_card, str) and sm_card.strip() and "3-Gear SmartScripts" not in prompt_text:
             sections.append(sm_card.strip())
             if isinstance(sm_skill_ids, list):
                 meta["smartscripts_cheat_card_count"] = len(sm_skill_ids)

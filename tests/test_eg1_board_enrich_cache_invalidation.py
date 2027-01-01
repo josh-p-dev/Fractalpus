@@ -24,31 +24,18 @@ def _seed_cache(cache_dir: pathlib.Path, filenames: list[str]) -> dict[str, path
 
 def test_invalidate_exact_numeric_token_boundary(tmp_path: pathlib.Path) -> None:
     cache_dir = tmp_path / ".ops" / "github_living_cache"
-    files = _seed_cache(
-        cache_dir,
-        [
-            "issue_1234.json",
-            "org__repo_issue_1234.json",
-            "1234_summary.json",
-            "issue_123.json",
-            "issue_12345.json",
-            "issue_91234.json",
-            "issue_5678.json",
-        ],
-    )
+    target = 1234
+    matching = [f"issue_{target}.json", f"org__repo_issue_{target}.json", f"{target}_summary.json"]
+    unrelated = [f"issue_{k}.json" for k in (123, 12345, 91234, 5678)]
+    files = _seed_cache(cache_dir, matching + unrelated)
 
-    removed = lifecycle.invalidate_living_cache_for_issue(tmp_path, 1234)
+    removed = lifecycle.invalidate_living_cache_for_issue(tmp_path, target)
     removed_names = {p.name for p in removed}
 
-    assert removed_names == {
-        "issue_1234.json",
-        "org__repo_issue_1234.json",
-        "1234_summary.json",
-    }
-    assert not files["issue_1234.json"].exists()
-    assert not files["org__repo_issue_1234.json"].exists()
-    assert not files["1234_summary.json"].exists()
-    for kept in ("issue_123.json", "issue_12345.json", "issue_91234.json", "issue_5678.json"):
+    assert removed_names == set(matching)
+    for name in matching:
+        assert not files[name].exists(), f"{name} should have been deleted"
+    for kept in unrelated:
         assert files[kept].exists(), f"{kept} should not have been deleted"
 
 

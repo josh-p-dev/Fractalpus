@@ -119,7 +119,6 @@ from fractalpus.research.bitemporal_pyramid import (  # noqa: E402
 
 # R6 dynamic concurrency / timeout / size bounds (zero invented hard caps)
 DEFAULT_MAX_TABS: int | None = None
-HARD_CAP_TABS: int | None = None
 MAX_CONCURRENCY_PER_HOST: int = 2
 MIN_HOST_INTERVAL_MS = 500
 DEFAULT_PER_TAB_TIMEOUT_S = 15.0
@@ -128,7 +127,6 @@ WS_MAX_SIZE_BYTES = 16 * 1024 * 1024
 
 # Hyper-parallel SOTA research engine bounds & constants
 HYPER_PARALLEL_DEFAULT_SOURCES: int | None = None
-HYPER_PARALLEL_HARD_CAP: int | None = None
 DEFAULT_MAX_PER_DOMAIN: int = 3
 DEFAULT_RAM_HEADROOM_FRACTION: float = 0.15
 DEFAULT_RAM_HEADROOM_FLOOR_MB: float = 2048.0

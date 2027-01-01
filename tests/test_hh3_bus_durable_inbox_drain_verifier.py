@@ -36,20 +36,22 @@ def test_clean_zero_drop_full_drain_and_deterministic_sha384() -> None:
         v.acknowledge([eid for _cur, eid, _payload in claimed], reader_id="reader-a")
         return v.build_receipt()
 
-    r1 = _run_once(250)
-    r2 = _run_once(250)
+    burst_count = 250
+    start_cursor = 10
+    r1 = _run_once(burst_count)
+    r2 = _run_once(burst_count)
 
     assert r1.passed is True
     assert r1.error_codes == ()
-    assert r1.enqueued_count == 250
-    assert r1.drained_count == 250
+    assert r1.enqueued_count == burst_count
+    assert r1.drained_count == burst_count
     assert r1.dropped_count == 0
     assert r1.double_consumed_count == 0
-    assert r1.initial_cursor == 10
-    assert r1.final_cursor == 260
-    assert len(r1.cursor_history) == 251
-    assert r1.cursor_history[0] == 10
-    assert r1.cursor_history[-1] == 260
+    assert r1.initial_cursor == start_cursor
+    assert r1.final_cursor == start_cursor + burst_count
+    assert len(r1.cursor_history) == burst_count + 1
+    assert r1.cursor_history[0] == start_cursor
+    assert r1.cursor_history[-1] == start_cursor + burst_count
     assert len(r1.sha384_digest) == 96
     assert r1.sha384_digest == r2.sha384_digest
 
@@ -282,3 +284,46 @@ def test_exported_error_codes_and_pure_utc() -> None:
         DIGEST_MISMATCH,
     ):
         assert code in mod.__all__
+
+
+def test_live_entrypoint_org_bus_and_blackboard_cell_verify_durable_inbox_drain(
+    tmp_path,
+) -> None:
+    from fractalpus.bus_cells import blackboard_cell
+    from scripts import org_bus
+
+    envelope_count = 24
+    initial_cursor = 7
+    payload = blackboard_cell.verify_durable_inbox_drain(
+        envelope_count=envelope_count,
+        reader_threads=4,
+        batch_size=3,
+        initial_cursor=initial_cursor,
+        inject_duplicate_enqueues=True,
+        simulate_partial_ack_retry=True,
+        ops_dir=tmp_path,
+    )
+    assert payload["passed"] is True
+    assert payload["error_codes"] == []
+    assert payload["enqueued_count"] == envelope_count
+    assert payload["drained_count"] == envelope_count
+    assert payload["dropped_count"] == 0
+    assert payload["double_consumed_count"] == 0
+    assert payload["initial_cursor"] == initial_cursor
+    assert payload["final_cursor"] == initial_cursor + envelope_count
+    assert len(payload["cursor_history"]) == envelope_count + 1
+    assert payload["duplicate_deliveries_suppressed"] >= 1
+    assert payload["partial_ack_retries"] >= 1
+
+    # Also invoke via the live scripts.org_bus facade entrypoint.
+    facade_receipt = org_bus.run_durable_inbox_drain_verifier(
+        envelope_count=envelope_count,
+        reader_threads=2,
+        batch_size=4,
+        initial_cursor=initial_cursor,
+    )
+    assert facade_receipt.passed is True
+    assert facade_receipt.enqueued_count == envelope_count
+    assert facade_receipt.drained_count == envelope_count
+    assert facade_receipt.final_cursor == initial_cursor + envelope_count
+    assert facade_receipt.error_codes == ()

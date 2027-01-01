@@ -1869,15 +1869,20 @@ def cmd_hands(args: argparse.Namespace) -> int:
         if isinstance(payload, dict):
             payload = _enrich_hands_status_payload(payload, Path(args.repo), (t1 - t0) * 1000.0)
     elif subcmd == "desktop":
+        arm_fg = bool(getattr(args, "arm_foreground", False) or getattr(args, "copilot_armed", False))
+        arm_fg_ttl = getattr(args, "arm_foreground_ttl", None)
         payload = ab.dispatch_hands_desktop(
             app=args.app,
             actions=args.action or None,
             desktop_tier=args.tier,
             repo_root=args.repo,
             dry_run=args.dry_run,
-            copilot_armed=args.copilot_armed,
+            copilot_armed=arm_fg,
         )
+        payload = _enrich_foreground_copilot_payload(payload, arm_fg=arm_fg, arm_fg_ttl=arm_fg_ttl)
     elif subcmd == "act":
+        arm_fg = bool(getattr(args, "arm_foreground", False) or getattr(args, "copilot_armed", False))
+        arm_fg_ttl = getattr(args, "arm_foreground_ttl", None)
         payload = ab.dispatch_hands_act(
             goal=args.goal,
             surface=args.surface,
@@ -1888,8 +1893,9 @@ def cmd_hands(args: argparse.Namespace) -> int:
             max_tabs=args.max_tabs,
             repo_root=args.repo,
             dry_run=args.dry_run,
-            copilot_armed=args.copilot_armed,
+            copilot_armed=arm_fg,
         )
+        payload = _enrich_foreground_copilot_payload(payload, arm_fg=arm_fg, arm_fg_ttl=arm_fg_ttl)
     elif subcmd == "windows":
         payload = ab.discover_desktop_windows(
             repo_root=args.repo,
@@ -1920,14 +1926,25 @@ def cmd_hands(args: argparse.Namespace) -> int:
             repo_root=args.repo,
         )
     elif subcmd == "policy":
+        arm_fg = bool(getattr(args, "arm_foreground", False) or getattr(args, "copilot_armed", False))
+        arm_fg_ttl = getattr(args, "arm_foreground_ttl", None)
+        policy_ctx: dict[str, Any] = {
+            "copilot_armed": arm_fg,
+            "arm_foreground": arm_fg,
+        }
+        if arm_fg:
+            policy_ctx["arm_foreground_ttl"] = (
+                float(arm_fg_ttl) if arm_fg_ttl is not None else float(_DEFAULT_ARM_FOREGROUND_TTL_SECONDS)
+            )
         payload = ab.evaluate_hands_policy(
             action=args.action,
             target=args.target,
             surface=args.surface,
             desktop_tier=args.tier,
             repo_root=args.repo,
-            context={"copilot_armed": bool(args.copilot_armed)},
+            context=policy_ctx,
         )
+        payload = _enrich_foreground_copilot_payload(payload, arm_fg=arm_fg, arm_fg_ttl=arm_fg_ttl)
     else:
         payload = {"ok": False, "error": f"unknown_hands_command: {subcmd}"}
 
@@ -1941,6 +1958,41 @@ def cmd_hands(args: argparse.Namespace) -> int:
     else:
         print(_format_hands_human(subcmd, payload))
     return _hands_exit_code(subcmd, payload)
+
+
+_DEFAULT_ARM_FOREGROUND_TTL_SECONDS: float = 30.0
+
+
+def _enrich_foreground_copilot_payload(
+    payload: Any,
+    *,
+    arm_fg: bool,
+    arm_fg_ttl: float | None,
+) -> Any:
+    """Attach structured CLI-actionable hints and short-TTL metadata for foreground_copilot."""
+    if not isinstance(payload, dict):
+        return payload
+    out = dict(payload)
+    effective_ttl = (
+        float(arm_fg_ttl) if arm_fg_ttl is not None else _DEFAULT_ARM_FOREGROUND_TTL_SECONDS
+    )
+    if arm_fg:
+        out.setdefault("arm_foreground", True)
+        out.setdefault("arm_foreground_ttl", effective_ttl)
+        out.setdefault("auto_disarm_on", ["ttl_expiry", "focus_loss"])
+    denial = str(out.get("denial_reason") or "").strip()
+    if not denial and isinstance(out.get("decision"), dict):
+        denial = str(out["decision"].get("denial_reason") or "").strip()
+    if denial.startswith("foreground_copilot_"):
+        out.setdefault("error_code", denial)
+        out.setdefault(
+            "hint",
+            "Re-run with --arm-foreground (optional --arm-foreground-ttl 30) "
+            "to arm a short-TTL foreground_copilot session; it auto-disarms on "
+            "TTL expiry or focus loss.",
+        )
+        out.setdefault("valid_flags", ["--arm-foreground", "--arm-foreground-ttl"])
+    return out
 
 
 _HANDS_TIER_CHOICES = [
@@ -1993,6 +2045,17 @@ def _register_hands_subparser(
         choices=_HANDS_TIER_CHOICES,
         default="isolated_hdesk",
     )
+    p_hands_desktop.add_argument(
+        "--arm-foreground",
+        action="store_true",
+        help="Arm a short-TTL foreground_copilot session (auto-disarms on TTL expiry or focus loss).",
+    )
+    p_hands_desktop.add_argument(
+        "--arm-foreground-ttl",
+        type=float,
+        default=None,
+        help="TTL in seconds for --arm-foreground (default: 30).",
+    )
     p_hands_desktop.add_argument("--copilot-armed", action="store_true")
     p_hands_desktop.add_argument("--dry-run", action="store_true")
     p_hands_desktop.add_argument("--repo", default=".")
@@ -2011,6 +2074,17 @@ def _register_hands_subparser(
     )
     p_hands_act.add_argument("--mode", choices=_HANDS_MODE_CHOICES, default="persistent_profile")
     p_hands_act.add_argument("--max-tabs", type=_positive_int, default=None)
+    p_hands_act.add_argument(
+        "--arm-foreground",
+        action="store_true",
+        help="Arm a short-TTL foreground_copilot session (auto-disarms on TTL expiry or focus loss).",
+    )
+    p_hands_act.add_argument(
+        "--arm-foreground-ttl",
+        type=float,
+        default=None,
+        help="TTL in seconds for --arm-foreground (default: 30).",
+    )
     p_hands_act.add_argument("--copilot-armed", action="store_true")
     p_hands_act.add_argument("--dry-run", action="store_true")
     p_hands_act.add_argument("--repo", default=".")
@@ -2066,6 +2140,17 @@ def _register_hands_subparser(
         "--tier",
         choices=_HANDS_TIER_CHOICES,
         default="isolated_hdesk",
+    )
+    p_hands_policy.add_argument(
+        "--arm-foreground",
+        action="store_true",
+        help="Arm a short-TTL foreground_copilot session (auto-disarms on TTL expiry or focus loss).",
+    )
+    p_hands_policy.add_argument(
+        "--arm-foreground-ttl",
+        type=float,
+        default=None,
+        help="TTL in seconds for --arm-foreground (default: 30).",
     )
     p_hands_policy.add_argument("--copilot-armed", action="store_true")
     p_hands_policy.add_argument("--repo", default=".")

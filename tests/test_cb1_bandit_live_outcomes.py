@@ -8,6 +8,8 @@ from pathlib import Path
 from fractalpus.routing.decision_ledger import record_routing_ledger_outcome
 from fractalpus.specialization.bandit import ContextualSpecializationBandit
 
+TEST_MODEL = "test-model-alpha"
+
 
 def test_record_routing_ledger_outcome_verified_dual_writes(tmp_path: Path) -> None:
     ops_dir = tmp_path / ".ops"
@@ -16,7 +18,7 @@ def test_record_routing_ledger_outcome_verified_dual_writes(tmp_path: Path) -> N
         passed=True,
         role="builder",
         model_tier="worker",
-        model="gemini-helium-low",
+        model=TEST_MODEL,
         task_family="bugfix",
         token_cost_usd=0.05,
         conversation_id="cid-cb1-1",
@@ -26,7 +28,7 @@ def test_record_routing_ledger_outcome_verified_dual_writes(tmp_path: Path) -> N
         candidate_sha="abc1234",
     )
 
-    assert row["model"] == "gemini-helium-low"
+    assert row["model"] == TEST_MODEL
     assert row["pr_number"] == 8305
     assert row["candidate_sha"] == "abc1234"
     assert row["outcome_verified"] is True
@@ -44,7 +46,7 @@ def test_record_routing_ledger_outcome_verified_dual_writes(tmp_path: Path) -> N
     assert tier_outcomes_path.is_file()
     tier_row = json.loads(tier_outcomes_path.read_text(encoding="utf-8").strip())
     assert tier_row["outcome_verified"] is True
-    assert tier_row["model"] == "gemini-helium-low"
+    assert tier_row["model"] == TEST_MODEL
 
     thompson_path = ops_dir / "routing" / "thompson_state.json"
     assert thompson_path.is_file()
@@ -63,7 +65,7 @@ def test_record_routing_ledger_outcome_unverified_does_not_claim_verified(
         passed=True,
         role="builder",
         model_tier="worker",
-        model="gemini-helium-low",
+        model=TEST_MODEL,
         ops_dir=ops_dir,
     )
 
@@ -81,7 +83,7 @@ def test_record_routing_ledger_outcome_verified_non_pr(tmp_path: Path) -> None:
         passed=True,
         role="verifier",
         model_tier="worker",
-        model="gemini-helium-low",
+        model=TEST_MODEL,
         ops_dir=ops_dir,
         verified_non_pr_outcome=True,
         verifier_verdict="PASS",
@@ -105,7 +107,7 @@ def test_bandit_hydrates_routing_ledger_on_boot(tmp_path: Path) -> None:
         passed=True,
         role="builder",
         model_tier="worker",
-        model="gemini-helium-low",
+        model=TEST_MODEL,
         task_family="cb1",
         ops_dir=ops_dir,
         pr_number=8305,

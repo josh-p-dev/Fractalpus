@@ -1875,6 +1875,47 @@ class VoIScoutAllocator:
             )
         return receipt
 
+    def schedule_smartscript_dispatch(
+        self,
+        *,
+        task_id: str,
+        uncertainty: float,
+        risk: float = 0.0,
+        irreversible: bool = False,
+        value_weight: float = 1.0,
+        estimated_complexity: float = 1.0,
+        budget: Any = None,
+        backpressure: Any = None,
+        tier_history: Any = None,
+        provenance_mode: str = "dry_run",
+    ) -> dict[str, Any]:
+        """Dispatch a task through the 4-tier cost-aware VOI SmartScript scheduler."""
+        from fractalpus.voi_planner.cost_aware_scheduler import (
+            CostAwareVOIScheduler,
+            DispatchTask,
+            ProvenanceMode,
+        )
+
+        scheduler = CostAwareVOIScheduler(
+            tier_history=tier_history,
+            provenance_mode=ProvenanceMode(provenance_mode),
+        )
+        task = DispatchTask(
+            task_id=task_id,
+            uncertainty=uncertainty,
+            risk=risk,
+            irreversible=irreversible,
+            value_weight=value_weight,
+            estimated_complexity=estimated_complexity,
+        )
+        receipt = scheduler.schedule(
+            task,
+            budget=budget,
+            backpressure=backpressure,
+            provenance_mode=ProvenanceMode(provenance_mode),
+        )
+        return receipt.to_dict()
+
     def format_markdown(self, decision: AllocationDecision) -> str:
         """Render a crisp /research-plan scout allocation schedule in Markdown."""
         lines: list[str] = [

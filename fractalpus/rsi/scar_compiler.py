@@ -810,6 +810,8 @@ def synthesize_candidate_rule(
     repo_root: Path | None = None,
 ) -> CompiledScarRule | None:
     """Translate concrete evidence only. The caller must still run the promotion gate."""
+    if not isinstance(finding, Mapping):
+        return None
     severity = str(finding.get("severity", "")).upper()
     if (
         severity not in ("P0", "P1")
@@ -878,9 +880,25 @@ def synthesize_candidate_rule(
     if _has_self_package_import_inversion(pattern, paths):
         return None
     raw_wave_idx = finding.get("created_wave_index")
-    effective_wave_index = (
-        int(raw_wave_idx) if raw_wave_idx else _derive_wave_index(wave_id, created_wave_index, repo_root)
+    if raw_wave_idx is not None:
+        effective_wave_index = _require_nonneg_int(
+            raw_wave_idx, "created_wave_index", min_value=0
+        )
+    else:
+        effective_wave_index = _derive_wave_index(
+            wave_id,
+            _require_nonneg_int(created_wave_index, "created_wave_index", min_value=0),
+            repo_root,
+        )
+    raw_exp_waves = finding.get("expires_after_waves", expires_after_waves)
+    effective_expires = _require_nonneg_int(
+        raw_exp_waves, "expires_after_waves", min_value=0
     )
+    created_at_utc = str(finding.get("created_at_utc") or "")
+    if created_at_utc and _parse_utc_timestamp(created_at_utc) is None:
+        raise ValueError(
+            f"created_at_utc is not a valid UTC timestamp: {created_at_utc!r}"
+        )
     identity = _digest(language, kind, pattern, severity, paths, source_pr)
     return CompiledScarRule(
         rule_id="scar-rule-" + identity[:16],
@@ -893,12 +911,10 @@ def synthesize_candidate_rule(
         reason=reason or pattern,
         wave_id=wave_id,
         affected_globs=paths,
-        expires_after_waves=int(
-            finding.get("expires_after_waves", expires_after_waves)
-        ),
+        expires_after_waves=effective_expires,
         title=title,
         created_wave_index=effective_wave_index,
-        created_at_utc=str(finding.get("created_at_utc") or ""),
+        created_at_utc=created_at_utc,
     )
 
 
@@ -1021,12 +1037,21 @@ def self_test_scar_rule(
 def _read_rules(path: Path) -> list[dict[str, Any]]:
     try:
         text = path.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError):
         return []
     if not text.strip():
         return []
-    data = json.loads(text)
-    return data if isinstance(data, list) else data.get("rules", [])
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return []
+    if isinstance(data, list):
+        raw = data
+    elif isinstance(data, dict) and isinstance(data.get("rules"), list):
+        raw = data["rules"]
+    else:
+        return []
+    return [row for row in raw if isinstance(row, Mapping)]
 
 
 def _merge_rules(
@@ -1115,15 +1140,18 @@ def _append_scars(path: Path, events: list[dict[str, Any]]) -> None:
 def _read_tablets(path: Path) -> list[dict[str, Any]]:
     try:
         text = path.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError):
         return []
     if not text.strip():
         raise ValueError(f"Compiled tablets store {path.name} is empty")
-    data = json.loads(text)
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"Compiled tablets store {path.name} contains invalid JSON") from exc
     if isinstance(data, list):
-        return data
+        return [row for row in data if isinstance(row, Mapping)]
     if isinstance(data, dict) and isinstance(data.get("tablets"), list):
-        return data["tablets"]
+        return [row for row in data["tablets"] if isinstance(row, Mapping)]
     raise ValueError("Expected a list or {'tablets': [...]} object")
 
 
@@ -1880,7 +1908,11 @@ def compile_scars_from_findings(
     pipeline_receipt: dict[str, Any] | None = None
     active_findings: Sequence[Mapping[str, Any]] = findings
     if use_3gear:
-        raw_dicts = [f.to_dict() if isinstance(f, CompiledScarRule) else dict(f) for f in findings]
+        raw_dicts = [
+            f.to_dict() if isinstance(f, CompiledScarRule) else dict(f)
+            for f in findings
+            if isinstance(f, (CompiledScarRule, Mapping))
+        ]
         active_findings, pipeline_receipt = run_scar_pipeline_3gear(
             raw_dicts,
             repo_root=root,
@@ -1892,6 +1924,8 @@ def compile_scars_from_findings(
     for finding in active_findings:
         if isinstance(finding, CompiledScarRule):
             finding = finding.to_dict()
+        if not isinstance(finding, Mapping):
+            continue
         if str(finding.get("verdict", "FAIL")).upper() != "FAIL" or str(
             finding.get("severity")
         ).upper() not in ("P0", "P1"):
@@ -2093,7 +2127,10 @@ def evaluate_compiled_scar_rules(
     for row in _read_rules(
         Path(rules_path) if rules_path else root / COMPILED_RULES_RELPATH
     ):
-        rule = CompiledScarRule.from_dict(row)
+        try:
+            rule = CompiledScarRule.from_dict(row)
+        except ValueError:
+            continue
         if (
             current_wave_index is not None
             and current_wave_index - rule.created_wave_index >= rule.expires_after_waves
@@ -2183,16 +2220,21 @@ def evaluate_compiled_scar_rules(
 def _read_guards(path: Path) -> list[dict[str, Any]]:
     try:
         text = path.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError):
         return []
     if not text.strip():
         return []
-    data = json.loads(text)
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return []
     if isinstance(data, list):
-        return data
-    if isinstance(data, dict) and isinstance(data.get("guards"), list):
-        return data["guards"]
-    return []
+        raw = data
+    elif isinstance(data, dict) and isinstance(data.get("guards"), list):
+        raw = data["guards"]
+    else:
+        return []
+    return [row for row in raw if isinstance(row, Mapping)]
 
 
 def _merge_compiled_guards(
@@ -2620,7 +2662,24 @@ def distill_cross_shift_scars(
     for scar in raw_scars:
         if not isinstance(scar, Mapping):
             continue
-        if int(scar.get("occurrence_count", 1) or 1) < min_occ:
+        try:
+            occ_raw = scar.get("occurrence_count", 1)
+            occ = 1 if occ_raw is None else _require_nonneg_int(occ_raw, "occurrence_count", min_value=0)
+            exp_raw = scar.get("expires_after_waves", expires_after_waves)
+            exp_waves = (
+                expires_after_waves
+                if exp_raw is None
+                else _require_nonneg_int(exp_raw, "expires_after_waves", min_value=0)
+            )
+            cwi_raw = scar.get("created_wave_index", eff_wave_idx)
+            cwi = (
+                eff_wave_idx
+                if cwi_raw is None
+                else _require_nonneg_int(cwi_raw, "created_wave_index", min_value=0)
+            )
+        except ValueError:
+            continue
+        if occ < min_occ:
             continue
         finding: dict[str, Any] = {
             "verdict": "FAIL",
@@ -2633,13 +2692,8 @@ def distill_cross_shift_scars(
             "affected_paths": list(
                 scar.get("affected_paths") or scar.get("affected_globs") or []
             ),
-            "expires_after_waves": int(
-                scar.get("expires_after_waves", expires_after_waves)
-                or expires_after_waves
-            ),
-            "created_wave_index": int(
-                scar.get("created_wave_index", eff_wave_idx) or eff_wave_idx
-            ),
+            "expires_after_waves": exp_waves,
+            "created_wave_index": cwi,
             "source_pr": source_pr,
         }
         for opt_key in (

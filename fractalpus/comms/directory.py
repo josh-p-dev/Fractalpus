@@ -401,6 +401,14 @@ def _atomic_write_json(path: Path, data: Any, indent: int = 2) -> None:
                 pass
 
 
+def _sidecar_lock_path(path: str | Path) -> Path:
+    """Return a hidden dotfile `.lock` path without ever double-appending `.lock`."""
+    target = Path(path)
+    if target.name.lower().endswith(".lock"):
+        return target
+    return target.parent / f".{target.name}.lock"
+
+
 def _append_jsonl_locked(path: Path, record: dict[str, Any], lock_timeout_s: float = 0.5) -> None:
     validated_timeout = _validate_timeout_s(lock_timeout_s, field_name="lock_timeout_s")
     if _hook_append_jsonl_locked is not None:
@@ -408,7 +416,7 @@ def _append_jsonl_locked(path: Path, record: dict[str, Any], lock_timeout_s: flo
         return
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target.parent / f".{target.name}.lock"
+    lock_path = _sidecar_lock_path(target)
     line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
     with _file_lock(lock_path, timeout_s=validated_timeout):
         with open(target, "ab") as fh:
@@ -457,8 +465,7 @@ def _directory_path(ops_dir: str | Path | None = None) -> Path:
 
 
 def _directory_lock_path(ops_dir: str | Path | None = None) -> Path:
-    p = _directory_path(ops_dir)
-    return p.parent / f".{p.name}.lock"
+    return _sidecar_lock_path(_directory_path(ops_dir))
 
 
 def _inbox_dir(ops_dir: str | Path | None = None) -> Path:
@@ -474,8 +481,7 @@ def _inbox_cursor_file(recipient_key: str, ops_dir: str | Path | None = None) ->
 
 
 def _inbox_lock_file(recipient_key: str, ops_dir: str | Path | None = None) -> Path:
-    inbox_path = _inbox_file(recipient_key, ops_dir)
-    return inbox_path.parent / f".{inbox_path.name}.lock"
+    return _sidecar_lock_path(_inbox_file(recipient_key, ops_dir))
 
 
 def _rotation_journal_file(ops_dir: str | Path | None = None) -> Path:
@@ -483,8 +489,7 @@ def _rotation_journal_file(ops_dir: str | Path | None = None) -> Path:
 
 
 def _rotation_journal_lock_file(ops_dir: str | Path | None = None) -> Path:
-    journal_path = _rotation_journal_file(ops_dir)
-    return journal_path.parent / f".{journal_path.name}.lock"
+    return _sidecar_lock_path(_rotation_journal_file(ops_dir))
 
 
 def _atomic_write_text(path: Path, text: str) -> None:

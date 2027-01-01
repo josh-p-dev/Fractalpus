@@ -487,12 +487,20 @@ def shatter_graph_s0(
     }
 
 
+def _idempotent_lock_path(path: str | Path) -> Path:
+    """Return a sidecar `.lock` path without ever double-appending `.lock`."""
+    target = Path(path)
+    if target.name.lower().endswith(".lock"):
+        return target
+    return Path(f"{target}.lock")
+
+
 class MerkleProvenanceChain:
     """Append-only, hash-chained JSONL provenance log with a Merkle root."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
-        self.lock_path = Path(f"{self.path}.lock")
+        self.lock_path = _idempotent_lock_path(self.path)
 
     def _read_entries_unlocked(self) -> list[dict[str, Any]]:
         if not self.path.is_file():
@@ -634,7 +642,7 @@ class BusStateStore:
     ) -> None:
         self.path = Path(path)
         self.merkle_path = Path(merkle_path) if merkle_path is not None else Path(f"{self.path}.merkle.jsonl")
-        self.lock_path = Path(f"{self.path}.lock")
+        self.lock_path = _idempotent_lock_path(self.path)
         self.chain = MerkleProvenanceChain(self.merkle_path)
 
     def _load_unlocked(self) -> dict[str, Any]:

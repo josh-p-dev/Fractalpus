@@ -176,3 +176,27 @@ def validate_audio_routes(
             except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
                 pass
     return validate_audio_routes_python(routes)
+
+
+def evaluate_isolated_routes(
+    routes: list[dict[str, Any]],
+    *,
+    meter_samples: list[dict[str, Any]] | None = None,
+    now_ms: int | None = None,
+    target_pids: list[int] | None = None,
+    policy: Any | None = None,
+    audio_binary_path: str | Path | None = None,
+    meter_binary_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Evaluate per-seat audio isolation lazily via ``audio_isolation_policy``."""
+    from fractalpus.desktop_pool.audio_isolation_policy import evaluate_audio_isolation
+
+    return evaluate_audio_isolation(
+        routes,
+        meter_samples=meter_samples,
+        now_ms=now_ms,
+        target_pids=target_pids,
+        policy=policy,
+        audio_binary_path=audio_binary_path,
+        meter_binary_path=meter_binary_path,
+    )

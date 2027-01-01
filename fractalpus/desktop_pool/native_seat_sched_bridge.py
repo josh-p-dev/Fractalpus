@@ -15,8 +15,12 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from fractalpus.desktop_pool.seat_admission_telemetry import SeatAdmissionTelemetry
 
 ENGINE_NAME = "seat_sched_s0"
 ENGINE_VERSION = "0.1.0"
@@ -244,6 +248,7 @@ def score_and_admit_seat(
     throttle_delay_ms: int = _DEFAULT_THROTTLE_DELAY_MS,
     binary_path: str | Path | None = None,
     force_python: bool = False,
+    telemetry: SeatAdmissionTelemetry | None = None,
 ) -> dict[str, Any]:
     """Score and admit a desktop seat using native S0 when available or pure-stdlib fallback."""
     payload = {
@@ -261,14 +266,34 @@ def score_and_admit_seat(
         "cpu_throttle_pct": float(cpu_throttle_pct),
         "throttle_delay_ms": int(throttle_delay_ms),
     }
+    started = time.perf_counter() if telemetry is not None else 0.0
+    result: dict[str, Any] | None = None
     if not force_python:
         binary = find_seat_sched_binary(binary_path)
         if binary is not None:
             try:
-                return _invoke_native(binary, ["evaluate"], payload=payload)
+                result = _invoke_native(binary, ["evaluate"], payload=payload)
             except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
                 pass
-    return score_and_admit_seat_python(**payload)
+    if result is None:
+        result = score_and_admit_seat_python(**payload)
+    if telemetry is not None:
+        latency_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+        telemetry.record_decision(
+            result,
+            latency_ms=latency_ms,
+            active_seats=payload["active_seats"],
+            requested_seats=payload["requested_seats"],
+        )
+    return result
+
+
+def score_and_admit_seat_with_telemetry(
+    telemetry: SeatAdmissionTelemetry,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Score and admit a desktop seat while recording the decision in ``telemetry``."""
+    return score_and_admit_seat(**kwargs, telemetry=telemetry)
 
 
 def main(argv: list[str] | None = None) -> int:

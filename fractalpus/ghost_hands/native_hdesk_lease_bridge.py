@@ -207,3 +207,28 @@ def validate_hdesk_leases(
             except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
                 pass
     return validate_hdesk_leases_python(now_ms, leases)
+
+
+def verify_hdesk_leases_with_canon(
+    now_ms: int,
+    leases: list[dict[str, Any]],
+    *,
+    binary_path: str | Path | None = None,
+    force_python: bool = False,
+) -> dict[str, Any]:
+    """Validate leases and attach a deterministic Canon Law 1 SHA-384 receipt."""
+    from fractalpus.ghost_hands.hdesk_lease_canon_verifier import (
+        verify_hdesk_lease_canon_invariants,
+    )
+
+    result = validate_hdesk_leases(
+        now_ms,
+        leases,
+        binary_path=binary_path,
+        force_python=force_python,
+    )
+    receipt = verify_hdesk_lease_canon_invariants(now_ms, leases)
+    return {
+        **result,
+        "canon_receipt": receipt.to_dict(),
+    }

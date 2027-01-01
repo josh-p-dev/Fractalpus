@@ -418,3 +418,50 @@ def register_subparser(sub: Any, org_bus_mod: Any) -> None:
     p_inbox.add_argument("--json", action="store_true", help="Output JSON summary")
     p_inbox.add_argument("--inbox-dir", default="", help="Override durable inbox directory")
     p_inbox.set_defaults(func=org_bus_mod.cmd_inbox)
+
+
+def verify_durable_inbox_wal_contention(
+    *,
+    db_path: pathlib.Path | str | None = None,
+    writer_threads: int = 8,
+    reader_threads: int = 4,
+    writes_per_thread: int = 12,
+    busy_timeout_ms: int = 5000,
+    retry_backoff_ms: float = 5.0,
+    retry_attempts: int = 20,
+    synchronous: str = "NORMAL",
+    hold_exclusive_lock_ms: int = 0,
+    ops_dir: pathlib.Path | str | None = None,
+) -> Any:
+    """Run the SQLite-WAL contention crucible and emit a decision-effect receipt."""
+    from .sqlite_wal_contention_crucible import run_sqlite_wal_contention_crucible
+
+    receipt = run_sqlite_wal_contention_crucible(
+        db_path=db_path,
+        writer_threads=writer_threads,
+        reader_threads=reader_threads,
+        writes_per_thread=writes_per_thread,
+        busy_timeout_ms=busy_timeout_ms,
+        retry_backoff_ms=retry_backoff_ms,
+        retry_attempts=retry_attempts,
+        synchronous=synchronous,
+        hold_exclusive_lock_ms=hold_exclusive_lock_ms,
+    )
+    _emit_cell_decision_effect(
+        action="verify_durable_inbox_wal_contention",
+        consumer_id="org_bus.wal_contention_crucible_consumer",
+        activation_mechanism="fractalpus/bus_cells/durable_inbox_cell.py:verify_durable_inbox_wal_contention",
+        before=f"expected:{receipt.expected_rows}",
+        after=f"committed:{receipt.committed_rows}:lock_timeouts={receipt.lock_timeouts}:passed={receipt.passed}",
+        receipt_id=f"wal_crucible:{receipt.writer_threads}x{receipt.writes_per_thread}:{receipt.committed_rows}",
+        effective=receipt.passed,
+        crashed=not receipt.passed,
+        ops_dir=ops_dir,
+        detail={
+            "journal_mode": receipt.journal_mode,
+            "p95_ms": receipt.p95_ms,
+            "p99_ms": receipt.p99_ms,
+            "lock_timeouts": receipt.lock_timeouts,
+        },
+    )
+    return receipt

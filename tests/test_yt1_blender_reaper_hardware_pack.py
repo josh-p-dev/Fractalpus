@@ -6,16 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from fractalpus.ghost_hands.blender_reaper_hardware_pack import (
-    ALLOWED_HARDWARE_ACTIONS,
-    FORBIDDEN_STUDIO_BYPASSES,
-    StudioStep,
-    StudioWorkflowPack,
-    build_blender_staging_pack,
-    build_reaper_scoring_pack,
-    run_studio_hardware_pack,
-    validate_studio_step_purity,
-)
 from fractalpus.ghost_hands.closed_loop_agent import (
     CLOSED_LOOP_HARD_WALLS,
     CanonLawViolationError,
@@ -23,6 +13,16 @@ from fractalpus.ghost_hands.closed_loop_agent import (
     ObservationFrame,
     decode_png_rgb,
     encode_png_rgb,
+)
+from fractalpus.ghost_hands.dcc_daw_hardware_pack import (
+    ALLOWED_HARDWARE_ACTIONS,
+    FORBIDDEN_STUDIO_BYPASSES,
+    StudioStep,
+    StudioWorkflowPack,
+    build_daw_audio_scoring_pack,
+    build_dcc_3d_staging_pack,
+    run_studio_hardware_pack,
+    validate_studio_step_purity,
 )
 
 
@@ -110,7 +110,7 @@ class TestHardWallsAndPrivacy:
         assert res.total_cost_usd == 0.0
 
     def test_secret_deliverable_path_paused(self) -> None:
-        pack = build_blender_staging_pack(
+        pack = build_dcc_3d_staging_pack(
             "demo",
             output_path="secrets/.ssh/id_rsa",
         )
@@ -223,11 +223,11 @@ class TestFourGearExecution:
         assert res.step_results[0].pixel_delta_ratio == 0.0
 
     def test_closed_loop_agent_delegation_and_builders(self) -> None:
-        blender_pack = build_blender_staging_pack("hero")
-        reaper_pack = build_reaper_scoring_pack("theme")
-        assert blender_pack.app == "dcc_3d"
-        assert reaper_pack.app == "daw_audio"
-        for step in blender_pack.steps + reaper_pack.steps:
+        dcc_pack = build_dcc_3d_staging_pack("hero")
+        daw_pack = build_daw_audio_scoring_pack("theme")
+        assert dcc_pack.app == "dcc_3d"
+        assert daw_pack.app == "daw_audio"
+        for step in dcc_pack.steps + daw_pack.steps:
             validate_studio_step_purity(step)
 
         before_png = _solid_png(8, 8, (0, 0, 0))
@@ -241,10 +241,10 @@ class TestFourGearExecution:
 
         agent = ClosedLoopAgent(observer=_obs)
         res = agent.run_studio_hardware_pack(
-            reaper_pack,
+            daw_pack,
             executor=lambda _s, _o: {"ok": True, "hardware_write": True},
         )
         assert res.success
-        assert len(res.step_results) == len(reaper_pack.steps)
+        assert len(res.step_results) == len(daw_pack.steps)
         assert res.execution_kind == "local_zero_cost"
         assert res.total_cost_usd == 0.0

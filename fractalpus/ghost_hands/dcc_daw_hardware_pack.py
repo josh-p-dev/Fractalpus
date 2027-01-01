@@ -46,8 +46,8 @@ __all__ = [
     "StudioStep",
     "StudioStepResult",
     "StudioWorkflowPack",
-    "build_blender_staging_pack",
-    "build_reaper_scoring_pack",
+    "build_daw_audio_scoring_pack",
+    "build_dcc_3d_staging_pack",
     "run_studio_hardware_pack",
     "validate_studio_deliverable_path",
     "validate_studio_step_purity",
@@ -684,7 +684,7 @@ def run_studio_hardware_pack(
     )
 
 
-def build_blender_staging_pack(
+def build_dcc_3d_staging_pack(
     scene_name: str,
     *,
     output_path: str | None = None,
@@ -734,7 +734,7 @@ def build_blender_staging_pack(
     )
 
 
-def build_reaper_scoring_pack(
+def build_daw_audio_scoring_pack(
     score_title: str,
     *,
     output_path: str | None = None,

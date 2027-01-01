@@ -26,6 +26,7 @@ from fractalpus.mission_control.data import (
     collect_prs_and_ci,
     collect_release_train_status,
     collect_swarm_status,
+    collect_world_state_summary,
 )
 
 MULTI_REPO_COCKPIT_SCHEMA_VERSION = "mission_control.multi_repo_cockpit.v1"
@@ -376,6 +377,58 @@ def _collect_active_waves_count(
     )
 
 
+def _empty_world_state_summary() -> dict[str, Any]:
+    return {
+        "observed": False,
+        "read_share": {
+            "observed": False,
+            "status": "unavailable",
+            "hits": 0,
+            "misses": 0,
+            "total_requests": 0,
+            "hit_rate_ratio": None,
+            "hit_rate_pct": None,
+            "source": "",
+        },
+        "hdesk_seats": {
+            "observed": False,
+            "status": "empty",
+            "counts": {
+                "total": 0,
+                "active": 0,
+                "available": 0,
+                "degraded": 0,
+                "offline": 0,
+                "unknown": 0,
+            },
+            "seats": [],
+            "sources": [],
+        },
+        "hub_runtime": {
+            "observed": False,
+            "native": {
+                "runtime": "native",
+                "observed": False,
+                "pid": None,
+                "state": "not_running",
+                "rss_bytes": None,
+                "rss_mb": None,
+                "source": "",
+            },
+            "python": {
+                "runtime": "python",
+                "observed": False,
+                "pid": None,
+                "state": "not_running",
+                "rss_bytes": None,
+                "rss_mb": None,
+                "source": "",
+            },
+            "preferred_runtime": "none",
+        },
+    }
+
+
 def _collect_workspace_status(
     repo_root: Path,
     hub_meta: Mapping[str, Any],
@@ -412,6 +465,7 @@ def _collect_workspace_status(
             "last_tick_utc": "",
             "last_tick_age_s": None,
             "degraded_organ_alerts": [alert],
+            "world_state": _empty_world_state_summary(),
         }
     if not repo_exists:
         alert = _make_alert(
@@ -439,6 +493,7 @@ def _collect_workspace_status(
             "last_tick_utc": "",
             "last_tick_age_s": None,
             "degraded_organ_alerts": [alert],
+            "world_state": _empty_world_state_summary(),
         }
 
     ops_dir = _prefer_local_ops_dir(repo_root)
@@ -514,6 +569,8 @@ def _collect_workspace_status(
     last_tick_utc = str(autopilot_health.get("last_tick_utc") or hub_meta.get("last_tick_utc") or "").strip()
     last_tick_age_s = _compute_age_seconds(last_tick_utc)
 
+    world_state = collect_world_state_summary(repo_root) if ops_initialized else _empty_world_state_summary()
+
     return {
         "repo_name": repo_name,
         "repo_root": str(repo_root),
@@ -533,6 +590,7 @@ def _collect_workspace_status(
         "last_tick_utc": last_tick_utc,
         "last_tick_age_s": last_tick_age_s,
         "degraded_organ_alerts": alerts,
+        "world_state": world_state,
     }
 
 
@@ -583,11 +641,77 @@ def collect_multi_repo_cockpit(
         "max_tick_age_s": max(ages) if ages else None,
     }
 
+    ws_observed = any(bool((r.get("world_state") or {}).get("observed")) for r in repos)
+    rs_hits = 0
+    rs_misses = 0
+    rs_total = 0
+    rs_observed = False
+    seat_totals = {
+        "total": 0,
+        "active": 0,
+        "available": 0,
+        "degraded": 0,
+        "offline": 0,
+        "unknown": 0,
+    }
+    seats_observed = False
+    native_running = 0
+    python_running = 0
+    hub_observed = False
+
+    for r in repos:
+        ws = r.get("world_state") or {}
+        rs = ws.get("read_share") or {}
+        if rs.get("observed"):
+            rs_observed = True
+        rs_hits += _safe_nonneg_int(rs.get("hits")) or 0
+        rs_misses += _safe_nonneg_int(rs.get("misses")) or 0
+        rs_total += _safe_nonneg_int(rs.get("total_requests")) or 0
+
+        hs = ws.get("hdesk_seats") or {}
+        if hs.get("observed"):
+            seats_observed = True
+        counts = hs.get("counts") or {}
+        for key in seat_totals:
+            seat_totals[key] += _safe_nonneg_int(counts.get(key)) or 0
+
+        hr = ws.get("hub_runtime") or {}
+        if hr.get("observed"):
+            hub_observed = True
+        if str((hr.get("native") or {}).get("state") or "").strip().lower() == "running":
+            native_running += 1
+        if str((hr.get("python") or {}).get("state") or "").strip().lower() == "running":
+            python_running += 1
+
+    rs_ratio = round(rs_hits / rs_total, 4) if rs_total > 0 else None
+    rs_pct = round(rs_ratio * 100.0, 2) if rs_ratio is not None else None
+    world_state_summary = {
+        "observed": ws_observed,
+        "read_share": {
+            "observed": rs_observed,
+            "hits": rs_hits,
+            "misses": rs_misses,
+            "total_requests": rs_total,
+            "hit_rate_ratio": rs_ratio,
+            "hit_rate_pct": rs_pct,
+        },
+        "hdesk_seats": {
+            "observed": seats_observed,
+            **seat_totals,
+        },
+        "hub_runtime": {
+            "observed": hub_observed,
+            "native_running": native_running,
+            "python_running": python_running,
+        },
+    }
+
     return {
         "schema_version": MULTI_REPO_COCKPIT_SCHEMA_VERSION,
         "generated_utc": _utc_now_iso(),
         "discovery_source": source,
         "totals": totals,
+        "world_state_summary": world_state_summary,
         "repos": repos,
     }
 

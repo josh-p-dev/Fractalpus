@@ -2045,6 +2045,348 @@ def collect_live_feed_delta(
     return active_feed.poll_delta(since_seq=since_seq)
 
 
+def _discover_read_share_candidates(ops_dir: Path) -> list[tuple[str, Path]]:
+    """Discover read-share telemetry JSON files dynamically under ``ops_dir``."""
+    found: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for subdir in ("", "metrics", "cache"):
+        base = ops_dir / subdir if subdir else ops_dir
+        if not base.is_dir():
+            continue
+        try:
+            matches = sorted(base.glob("*read_share*.json"))
+        except OSError:
+            continue
+        for path in matches:
+            if not path.is_file() or path in seen:
+                continue
+            seen.add(path)
+            rel = f"{subdir}/{path.name}" if subdir else path.name
+            found.append((rel, path))
+    return found
+
+
+def collect_read_share_metrics(repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Collect read-share cache hit/miss metrics from ``.ops/`` without fabricating hits."""
+    root = _resolve_repo_root(repo_root)
+    ops_dir = _prefer_local_ops_dir(root)
+    for rel, candidate in _discover_read_share_candidates(ops_dir):
+        data = _read_json_safe(candidate)
+        if not isinstance(data, dict):
+            continue
+        raw_hits = data.get("hits") if data.get("hits") is not None else data.get("cache_hits")
+        raw_misses = data.get("misses") if data.get("misses") is not None else data.get("cache_misses")
+        raw_total = data.get("total_requests") if data.get("total_requests") is not None else data.get("total")
+        hits = _safe_nonneg_int(raw_hits, 0)
+        misses = _safe_nonneg_int(raw_misses, 0)
+        total = _safe_nonneg_int(raw_total, hits + misses) if raw_total is not None else (hits + misses)
+        total = max(total, hits + misses)
+        if total > 0:
+            ratio = round(hits / total, 4)
+            pct = round((hits / total) * 100.0, 2)
+        else:
+            ratio = None
+            pct = None
+        return {
+            "observed": True,
+            "status": "active",
+            "hits": hits,
+            "misses": misses,
+            "total_requests": total,
+            "hit_rate_ratio": ratio,
+            "hit_rate_pct": pct,
+            "source": f".ops/{rel}",
+        }
+    return {
+        "observed": False,
+        "status": "unavailable",
+        "hits": 0,
+        "misses": 0,
+        "total_requests": 0,
+        "hit_rate_ratio": None,
+        "hit_rate_pct": None,
+        "source": "",
+    }
+
+
+def _normalize_seat_health_status(raw: Any) -> str:
+    text = str(raw or "").strip().lower()
+    if text in {"active", "running", "busy", "in_use", "leased", "healthy", "online"}:
+        return "active"
+    if text in {"available", "idle", "free", "ready", "standby"}:
+        return "available"
+    if text in {"degraded", "warning", "unhealthy", "stale", "tier_b_paused", "paused"}:
+        return "degraded"
+    if text in {"offline", "stopped", "down", "dead", "disconnected", "error"}:
+        return "offline"
+    return "unknown"
+
+
+def _extract_seat_entries(data: Any) -> list[dict[str, Any]]:
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if isinstance(data, dict):
+        for key in ("seats", "leases", "items", "entries", "nodes"):
+            val = data.get(key)
+            if isinstance(val, list):
+                return [item for item in val if isinstance(item, dict)]
+            if isinstance(val, dict):
+                return [
+                    {"seat_id": k, **v}
+                    for k, v in val.items()
+                    if isinstance(v, dict)
+                ]
+        return [data]
+    return []
+
+
+def collect_hdesk_seat_health(repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Collect multi-HDesk seat health records from ``.ops/``."""
+    root = _resolve_repo_root(repo_root)
+    ops_dir = _prefer_local_ops_dir(root)
+    seats: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    sources: list[str] = []
+
+    def _ingest(path: Path, source_label: str) -> None:
+        data = _read_json_safe(path)
+        if data is None:
+            return
+        entries = _extract_seat_entries(data)
+        if not entries:
+            return
+        added_any = False
+        for entry in entries:
+            seat_id = str(
+                entry.get("seat_id")
+                or entry.get("id")
+                or entry.get("lease_id")
+                or entry.get("hdesk_name")
+                or entry.get("seat_name")
+                or path.stem
+            ).strip()
+            if not seat_id or seat_id in seen_ids:
+                continue
+            seen_ids.add(seat_id)
+            raw_health = (
+                entry.get("health_status")
+                or entry.get("health")
+                or entry.get("status")
+                or entry.get("state")
+            )
+            if entry.get("tier_b_paused") or entry.get("paused_for_tier_b"):
+                health_status = "degraded"
+            else:
+                health_status = _normalize_seat_health_status(raw_health)
+            seats.append(
+                {
+                    "seat_id": seat_id,
+                    "seat_name": str(
+                        entry.get("seat_name")
+                        or entry.get("hdesk_name")
+                        or entry.get("name")
+                        or seat_id
+                    ),
+                    "health_status": health_status,
+                    "owner": str(entry.get("owner") or entry.get("holder") or entry.get("agent") or ""),
+                    "last_heartbeat_utc": str(
+                        entry.get("last_heartbeat_utc")
+                        or entry.get("heartbeat_utc")
+                        or entry.get("updated_utc")
+                        or ""
+                    ),
+                    "source": source_label,
+                }
+            )
+            added_any = True
+        if added_any:
+            sources.append(source_label)
+
+    for rel in ("hdesk/seats.json", "hdesk_seats.json", "multi_hdesk_seats.json"):
+        _ingest(ops_dir / rel, f".ops/{rel}")
+
+    for dir_rel in ("hdesk/seats", "ghost_hands/leases"):
+        target_dir = ops_dir / dir_rel
+        if not target_dir.is_dir():
+            continue
+        try:
+            json_files = sorted(p for p in target_dir.glob("*.json") if p.is_file())[:64]
+        except OSError:
+            continue
+        for json_file in json_files:
+            _ingest(json_file, f".ops/{dir_rel}/{json_file.name}")
+
+    counts = {
+        "total": len(seats),
+        "active": 0,
+        "available": 0,
+        "degraded": 0,
+        "offline": 0,
+        "unknown": 0,
+    }
+    for seat in seats:
+        key = seat["health_status"]
+        if key in counts:
+            counts[key] += 1
+        else:
+            counts["unknown"] += 1
+
+    if not seats:
+        status = "empty"
+    elif counts["degraded"] > 0 or counts["offline"] > 0:
+        status = "degraded"
+    else:
+        status = "active"
+
+    return {
+        "observed": bool(seats) or bool(sources),
+        "status": status,
+        "counts": counts,
+        "seats": seats,
+        "sources": sorted(set(sources)),
+    }
+
+
+def _read_pid_file(path: Path) -> int | None:
+    try:
+        if not path.is_file() or path.stat().st_size > 1024:
+            return None
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    first = raw.splitlines()[0].strip()
+    if first.isdigit():
+        pid = int(first)
+        return pid if pid > 0 else None
+    return None
+
+
+def _probe_hub_flavor(
+    ops_dir: Path,
+    runtime: str,
+    candidates: tuple[str, ...],
+) -> dict[str, Any]:
+    for rel in candidates:
+        path = ops_dir / rel
+        if not path.is_file():
+            continue
+        if rel.endswith(".pid"):
+            pid = _read_pid_file(path)
+            return {
+                "runtime": runtime,
+                "observed": True,
+                "pid": pid,
+                "state": "running" if pid is not None else "unknown",
+                "rss_bytes": None,
+                "rss_mb": None,
+                "source": f".ops/{rel}",
+            }
+        data = _read_json_safe(path)
+        if not isinstance(data, dict):
+            continue
+        raw_pid = data.get("pid")
+        pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0 else None
+        raw_state = str(data.get("state") or data.get("status") or "").strip().lower()
+        if raw_state in {"running", "active", "online", "healthy", "up"}:
+            state = "running"
+        elif raw_state in {"stopped", "offline", "exited", "dead"}:
+            state = "stopped"
+        elif raw_state in {"not_running", "idle", "inactive"}:
+            state = "not_running"
+        elif pid is not None:
+            state = "running"
+        else:
+            state = "unknown"
+        raw_rss = data.get("rss_bytes")
+        rss_bytes: int | None = None
+        if isinstance(raw_rss, int) and not isinstance(raw_rss, bool) and raw_rss >= 0:
+            rss_bytes = raw_rss
+        rss_mb_raw = _safe_finite_float(data.get("rss_mb"))
+        if rss_mb_raw is not None and rss_mb_raw >= 0:
+            rss_mb: float | None = round(rss_mb_raw, 2)
+        elif rss_bytes is not None:
+            rss_mb = round(rss_bytes / (1024 * 1024), 2)
+        else:
+            rss_mb = None
+        return {
+            "runtime": runtime,
+            "observed": True,
+            "pid": pid,
+            "state": state,
+            "rss_bytes": rss_bytes,
+            "rss_mb": rss_mb,
+            "source": f".ops/{rel}",
+        }
+    return {
+        "runtime": runtime,
+        "observed": False,
+        "pid": None,
+        "state": "not_running",
+        "rss_bytes": None,
+        "rss_mb": None,
+        "source": "",
+    }
+
+
+def collect_hub_runtime_status(repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Collect native and Python autopilot hub runtime status from ``.ops/``."""
+    root = _resolve_repo_root(repo_root)
+    ops_dir = _prefer_local_ops_dir(root)
+    native = _probe_hub_flavor(
+        ops_dir,
+        "native",
+        (
+            "native_hub.json",
+            "hub_native.json",
+            "autopilot_hub_native.json",
+            "native_hub.pid",
+        ),
+    )
+    python = _probe_hub_flavor(
+        ops_dir,
+        "python",
+        (
+            "autopilot_hub.json",
+            "python_hub.json",
+            "hub_python.json",
+            "autopilot_daemon.json",
+            "autopilot_hub.pid",
+        ),
+    )
+    if native["state"] == "running":
+        preferred = "native"
+    elif python["state"] == "running":
+        preferred = "python"
+    elif native["observed"]:
+        preferred = "native"
+    elif python["observed"]:
+        preferred = "python"
+    else:
+        preferred = "none"
+    return {
+        "observed": bool(native["observed"] or python["observed"]),
+        "native": native,
+        "python": python,
+        "preferred_runtime": preferred,
+    }
+
+
+def collect_world_state_summary(repo_root: Path | str | None = None) -> dict[str, Any]:
+    """Collect unified read-only world-state telemetry summary."""
+    root = _resolve_repo_root(repo_root)
+    read_share = collect_read_share_metrics(root)
+    hdesk_seats = collect_hdesk_seat_health(root)
+    hub_runtime = collect_hub_runtime_status(root)
+    return {
+        "observed": bool(read_share["observed"] or hdesk_seats["observed"] or hub_runtime["observed"]),
+        "read_share": read_share,
+        "hdesk_seats": hdesk_seats,
+        "hub_runtime": hub_runtime,
+    }
+
+
 def collect_plain_english_summary(repo_root: Path | str | None = None) -> dict[str, Any]:
     """Build a fast (<2s), $0 local plain-English Mission Control summary.
 
@@ -2093,5 +2435,6 @@ def collect_snapshot(
         "release_train": collect_release_train_status(root),
         "autopilot_health": collect_autopilot_health(root),
         "cost_savings_roi": collect_cost_savings_roi(root),
+        "world_state": collect_world_state_summary(root),
         "live_feed": collect_live_feed_delta(root),
     }

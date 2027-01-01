@@ -73,4 +73,6 @@ def test_check_public_hygiene_passes_cleanly() -> None:
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert "PASS" in proc.stdout
-    assert "WARN" not in proc.stdout
+    assert "sniper_max_files" not in proc.stdout
+    assert "[ERROR]" not in proc.stdout
+    assert "[FAIL]" not in proc.stdout

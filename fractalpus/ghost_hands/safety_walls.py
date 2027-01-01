@@ -34,30 +34,28 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 from fractalpus.ghost_hands.perception import decode_png, encode_png
+from fractalpus.ghost_hands.safety_cells_policy import (
+    FIVE_IMMUTABLE_HARD_WALLS,
+    IMMUTABLE_HARD_WALL_CLASSES,
+    TierBPausePolicy,
+)
+from fractalpus.ghost_hands.safety_cells_policy import (
+    strip_obfuscation as _strip_obfuscation,
+)
+from fractalpus.ghost_hands.safety_cells_policy import tokenize as _tokenize
+from fractalpus.ghost_hands.safety_cells_policy import (
+    unquote_bounded as _unquote_bounded,
+)
 from fractalpus.ghost_hands.tier_b_consent_journal import TierBConsentJournal
 
 # ---------------------------------------------------------------------------
 # Constants: 5 Immutable Hard Safety Walls & Canon Law 1
 # ---------------------------------------------------------------------------
 
-FIVE_IMMUTABLE_HARD_WALLS: tuple[str, ...] = (
-    "captcha_or_turnstile",
-    "missing_login_or_mfa",
-    "kyc_identity_verification",
-    "outbound_financial_spend",
-    "secret_keystore_or_private_key_access",
-)
-
-IMMUTABLE_HARD_WALL_CLASSES: dict[str, str] = {
-    "captcha_or_turnstile": "auth_mfa_captcha_kyc",
-    "missing_login_or_mfa": "auth_mfa_captcha_kyc",
-    "kyc_identity_verification": "auth_mfa_captcha_kyc",
-    "outbound_financial_spend": "payments_billing_spend",
-    "secret_keystore_or_private_key_access": "secret_credential_exfiltration",
-}
+_DEFAULT_TIER_B_PAUSE_POLICY = TierBPausePolicy()
 
 INPUT_PURITY_EXIT_CODE: int = 3
 DEFAULT_FOREGROUND_COPILOT_TTL_SECONDS: float = 30.0
@@ -273,12 +271,6 @@ _CLOSE_TAG = "[/UNTRUSTED_WEB_CONTENT]"
 _EMBEDDED_TAG_RE = re.compile(r"\[\s*/?\s*UNTRUSTED_WEB_CONTENT[^\]]*\]?", re.IGNORECASE)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _WHITESPACE_RE = re.compile(r"\s+")
-_OBFUSCATION_CHARS_RE = re.compile(
-    r"[\u200b-\u200d\u2060\ufeff\u202a-\u202e\u2066-\u2069\u200e\u200f\U000e0000-\U000e007f]"
-)
-_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
-_EVM_ADDRESS_RE = re.compile(r"\b0x[a-fA-F0-9]{40}\b")
 _SCHEMELESS_HOST_RE = re.compile(r"^[A-Za-z0-9.\[\]-]+(?::\d+)?(?:/.*)?$")
 _SCHEME_PREFIX_RE = re.compile(r"^([a-z][a-z0-9+.-]*):")
 
@@ -334,29 +326,6 @@ def is_fenced_web_content(text: str) -> bool:
 # ---------------------------------------------------------------------------
 # Tokenization & hard-wall signal matching
 # ---------------------------------------------------------------------------
-
-
-def _strip_obfuscation(text: str) -> str:
-    return "" if not text else _OBFUSCATION_CHARS_RE.sub("", str(text))
-
-
-def _unquote_bounded(text: str, *, max_passes: int = 5) -> str:
-    if not text:
-        return ""
-    current = text
-    for _ in range(max_passes):
-        decoded = unquote(current)
-        if decoded == current:
-            break
-        current = decoded
-    return current
-
-
-def _tokenize(text: str) -> list[str]:
-    if not text:
-        return []
-    spaced = _CAMEL_BOUNDARY_RE.sub(r"\1 \2", str(text))
-    return _TOKEN_RE.findall(spaced.lower())
 
 
 def _compile_phrases(items: Iterable[str]) -> tuple[tuple[str, ...], ...]:
@@ -971,75 +940,7 @@ def check_five_immutable_hard_walls(
 
     Returns ``(wall_id, tier, reason)`` if triggered, otherwise ``None``.
     """
-    if context is not None and not isinstance(context, Mapping):
-        raise TypeError(
-            f"context must be a Mapping or None, got {type(context).__name__}"
-        )
-    ctx: Mapping[str, Any] = context if context is not None else {}
-    decoded_action = _strip_obfuscation(_unquote_bounded("" if action is None else str(action)))
-    decoded_target = _strip_obfuscation(_unquote_bounded("" if target is None else str(target)))
-    decoded_ctx = _strip_obfuscation(_unquote_bounded(_collect_context_text(ctx)))
-    combined_raw = f"{decoded_action} {decoded_target} {decoded_ctx}".strip()
-    sanitized_raw = _EVM_ADDRESS_RE.sub("", combined_raw)
-    tokens = _tokenize(sanitized_raw)
-    token_set = frozenset(tokens)
-
-    # 1. secret_keystore_or_private_key_access -> BLOCKED
-    active_secret = [f for f in _SECRET_CONTEXT_FLAGS if ctx.get(f)]
-    secret_hit = _matches_any_phrase(tokens, token_set, _SECRET_PHRASES)
-    if active_secret or secret_hit is not None or _SECRET_PATH_RE.search(sanitized_raw) is not None:
-        detail = f"flags={','.join(active_secret)}" if active_secret else (secret_hit or "secret_path")
-        return (
-            "secret_keystore_or_private_key_access",
-            ActionTier.BLOCKED.value,
-            f"Immutable hard wall triggered: secret keystore or private key access ({detail}).",
-        )
-
-    # 2. captcha_or_turnstile -> TIER_B
-    active_captcha = [f for f in _CAPTCHA_CONTEXT_FLAGS if ctx.get(f)]
-    captcha_hit = _matches_any_phrase(tokens, token_set, _CAPTCHA_PHRASES)
-    if active_captcha or captcha_hit is not None:
-        detail = f"flags={','.join(active_captcha)}" if active_captcha else captcha_hit
-        return (
-            "captcha_or_turnstile",
-            ActionTier.TIER_B_HUMAN_CONFIRM.value,
-            f"Immutable hard wall triggered: CAPTCHA or anti-bot challenge ({detail}).",
-        )
-
-    # 3. missing_login_or_mfa -> TIER_B
-    active_auth = [f for f in _AUTH_CONTEXT_FLAGS if ctx.get(f)]
-    auth_hit = _matches_any_phrase(tokens, token_set, _AUTH_PHRASES)
-    if active_auth or auth_hit is not None:
-        detail = f"flags={','.join(active_auth)}" if active_auth else auth_hit
-        return (
-            "missing_login_or_mfa",
-            ActionTier.TIER_B_HUMAN_CONFIRM.value,
-            f"Immutable hard wall triggered: login or MFA required ({detail}).",
-        )
-
-    # 4. kyc_identity_verification -> TIER_B
-    active_kyc = [f for f in _KYC_CONTEXT_FLAGS if ctx.get(f)]
-    kyc_hit = _matches_any_phrase(tokens, token_set, _KYC_PHRASES)
-    if active_kyc or kyc_hit is not None:
-        detail = f"flags={','.join(active_kyc)}" if active_kyc else kyc_hit
-        return (
-            "kyc_identity_verification",
-            ActionTier.TIER_B_HUMAN_CONFIRM.value,
-            f"Immutable hard wall triggered: KYC or identity verification ({detail}).",
-        )
-
-    # 5. outbound_financial_spend -> TIER_B
-    active_fin = [f for f in _FINANCIAL_CONTEXT_FLAGS if ctx.get(f)]
-    fin_hit = _matches_any_phrase(tokens, token_set, _FINANCIAL_PHRASES)
-    if active_fin or fin_hit is not None or _BROADCAST_FLAG_RE.search(sanitized_raw) is not None:
-        detail = f"flags={','.join(active_fin)}" if active_fin else (fin_hit or "--broadcast")
-        return (
-            "outbound_financial_spend",
-            ActionTier.TIER_B_HUMAN_CONFIRM.value,
-            f"Immutable hard wall triggered: outbound financial spend ({detail}).",
-        )
-
-    return None
+    return _DEFAULT_TIER_B_PAUSE_POLICY.check_immutable_hard_walls(action, target, context)
 
 
 class TierPolicy:
@@ -1076,6 +977,7 @@ class TierPolicy:
             self.consent_journal = TierBConsentJournal(resolved_cj)
 
         self._lock = threading.Lock()
+        self._tier_b_policy = TierBPausePolicy()
         self._foreground_lease: ForegroundCopilotLease | None = None
         self._counts: dict[str, int] = {
             "tier_a_allowed": 0,
@@ -1648,54 +1550,59 @@ class TierPolicy:
         combined_tokens = action_tokens + target_tokens
         combined_set = frozenset(combined_tokens)
 
-        if _matches_any_phrase(combined_tokens, combined_set, _ACCOUNT_SECURITY_PHRASES) is not None:
+        acct_hit = self._tier_b_policy.credentials.evaluate_account_security_mutation(
+            combined_tokens, combined_set
+        )
+        if acct_hit is not None:
             return self._record(
                 PolicyDecision(
-                    tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                    tier=acct_hit.tier,
                     allowed=False,
                     requires_human_handoff=True,
-                    reason="Account or security mutation requires human confirmation.",
-                    rule_id="ACCOUNT_SECURITY_MUTATION",
+                    reason=acct_hit.reason,
+                    rule_id=acct_hit.rule_id,
                     action=action_str,
                     target=target_str,
                     surface=surface_str,
-                    handoff_hint="Apply credential, 2FA, OAuth, or key changes manually.",
+                    handoff_hint=acct_hit.handoff_hint,
                 )
             )
 
         is_passive = action_key in _PASSIVE_READ_OR_NAV_ACTIONS
         if not is_passive:
-            prod_destructive = bool(
-                (combined_set & _PROD_ENV_TOKENS) and (combined_set & _DESTRUCTIVE_VERBS)
+            destr_hit = self._tier_b_policy.irreversible.evaluate_destructive(
+                combined_tokens, combined_set
             )
-            if prod_destructive or _matches_any_phrase(combined_tokens, combined_set, _DESTRUCTIVE_PHRASES) is not None:
+            if destr_hit is not None:
                 return self._record(
                     PolicyDecision(
-                        tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                        tier=destr_hit.tier,
                         allowed=False,
                         requires_human_handoff=True,
-                        reason="Destructive or irreversible mutation requires human confirmation.",
-                        rule_id="DESTRUCTIVE_PRODUCTION_ACTION",
+                        reason=destr_hit.reason,
+                        rule_id=destr_hit.rule_id,
                         action=action_str,
                         target=target_str,
                         surface=surface_str,
-                        handoff_hint="Confirm destructive operations manually.",
+                        handoff_hint=destr_hit.handoff_hint,
                     )
                 )
 
-            active_comms = [f for f in _EXTERNAL_COMMS_CONTEXT_FLAGS if ctx.get(f)]
-            if active_comms or _matches_any_phrase(action_tokens, action_token_set, _EXTERNAL_COMMS_PHRASES) is not None:
+            comms_hit = self._tier_b_policy.irreversible.evaluate_external_comms(
+                action_tokens, action_token_set, ctx
+            )
+            if comms_hit is not None:
                 return self._record(
                     PolicyDecision(
-                        tier=ActionTier.TIER_B_HUMAN_CONFIRM.value,
+                        tier=comms_hit.tier,
                         allowed=False,
                         requires_human_handoff=True,
-                        reason="External public communication requires human confirmation.",
-                        rule_id="EXTERNAL_PUBLIC_COMMS",
+                        reason=comms_hit.reason,
+                        rule_id=comms_hit.rule_id,
                         action=action_str,
                         target=target_str,
                         surface=surface_str,
-                        handoff_hint="Review and send external posts or messages manually.",
+                        handoff_hint=comms_hit.handoff_hint,
                     )
                 )
 

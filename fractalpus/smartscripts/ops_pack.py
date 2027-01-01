@@ -34,6 +34,10 @@ from fractalpus.rsi.immutable_rails import (
     check_diff_immutable,
     check_path_immutable,
 )
+from fractalpus.smartscripts.fleet_healing_verifier import (
+    FleetHealingReport,
+    verify_fleet_smartscripts_healing,
+)
 from fractalpus.smartscripts.jev_s1_adapter import (
     HOSTED_JEV_PRICING_BASIS,
     JevS1Decision,
@@ -63,6 +67,7 @@ __all__ = [
     "run_ci_triage_sniper",
     "run_exorcise_fast",
     "run_feedback_collect",
+    "run_fleet_healing_verify",
     "run_fleet_wave_dispatch",
     "run_host_health",
     "run_humanize_briefing",
@@ -1765,6 +1770,20 @@ def run_release_live_verify(
     )
 
 
+def run_fleet_healing_verify(
+    *,
+    packs: Sequence[Mapping[str, Any]] = (),
+    dry_run_fn: Callable[[Mapping[str, Any]], Any] | None = None,
+    receipt_path: Path | str | None = None,
+) -> FleetHealingReport:
+    """Verify fleet/ops SmartScript packs for seal, attribution, step, and dry-run health."""
+    return verify_fleet_smartscripts_healing(
+        packs,
+        dry_run_fn=dry_run_fn,
+        receipt_path=receipt_path,
+    )
+
+
 def run_self_heal_and_verify(
     *,
     repo_root: Path | str = ".",
@@ -1774,6 +1793,9 @@ def run_self_heal_and_verify(
     jev_fn: Callable[..., Any] | None = None,
     s2_fn: Callable[..., Any] | None = None,
     checks_override: Mapping[str, Mapping[str, Any]] | None = None,
+    fleet_healing_packs: Sequence[Mapping[str, Any]] | None = None,
+    fleet_healing_receipt_path: Path | str | None = None,
+    dry_run_fn: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> dict[str, Any]:
     """3-Gear (S0+S1+S2) composable $0 self-heal and verify ops SmartScript."""
     root = Path(repo_root)
@@ -1809,18 +1831,25 @@ def run_self_heal_and_verify(
             for item, payload in checks_override.items():
                 checks[item] = dict(payload)
 
+        fleet_report = verify_fleet_smartscripts_healing(
+            fleet_healing_packs if fleet_healing_packs is not None else (),
+            dry_run_fn=dry_run_fn,
+            receipt_path=fleet_healing_receipt_path,
+        )
+
         failing = [
             name
             for name, entry in checks.items()
             if str(entry.get("status", "")).lower() not in ("ok", "dry_run")
             or entry.get("healthy") is False
         ]
-        healthy = len(failing) == 0
+        healthy = len(failing) == 0 and fleet_report.passed
         return {
             "healthy": healthy,
             "failing_checks": failing,
             "checklist": list(SELF_HEAL_AND_VERIFY_CHECKLIST),
             "checks": checks,
+            "fleet_healing": fleet_report.to_dict(),
         }
 
     return _run_3gear_ops_smartscript(

@@ -2211,6 +2211,24 @@ def _register_hands_subparser(
     _backends_add_common_args(b_test, _MULTI_PLATFORMS, "Target platform or 'all' (default: auto).")
     b_test.set_defaults(func=cmd_hands_backends, backends_subcommand="self-test")
 
+    p_hands_seats = hands_sub.add_parser(
+        "seats",
+        help="Inspect live desktop seat-pool allocation, backpressure, fairness, and lease state.",
+    )
+    p_hands_seats.add_argument("--json", action="store_true", default=False, help="Emit machine-readable JSON output.")
+    p_hands_seats.add_argument("--status", action="store_true", default=False, help="Include live pool snapshot status.")
+    p_hands_seats.add_argument("--schedule", action="store_true", default=False, help="Run read-only seat admission scheduling check.")
+    p_hands_seats.set_defaults(func=cmd_hands_seats)
+
+    p_hands_spine = hands_sub.add_parser(
+        "spine",
+        help="Inspect unified multi-seat spine health and latency telemetry.",
+    )
+    p_hands_spine.add_argument("--json", action="store_true", default=False, help="Emit machine-readable JSON output.")
+    p_hands_spine.add_argument("--status", action="store_true", default=False, help="Include multi-seat spine snapshot status.")
+    p_hands_spine.add_argument("--latency", action="store_true", default=False, help="Include spine latency telemetry summary.")
+    p_hands_spine.set_defaults(func=cmd_hands_spine)
+
     # Mount extended Ghost Hands subcommands (visual-gate, review-ux, topology,
     # operator, probe, replay, auth, kill-switch, etc.) from register_extended_hands_parser
     # without colliding with core subcommands already registered above.
@@ -2297,6 +2315,121 @@ def cmd_hands_backends(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
     else:
         print(f"[{resolved}] backend=ghost_hands_core_v2 command={subcommand}")
+    return 0
+
+
+def cmd_hands_seats(args: argparse.Namespace) -> int:
+    """Inspect live desktop seat-pool allocation, backpressure, and lease state."""
+    from fractalpus.desktop_pool.seat_scheduler import SeatPoolScheduler
+
+    as_json = bool(getattr(args, "json", False))
+    include_status = bool(getattr(args, "status", False))
+    include_schedule = bool(getattr(args, "schedule", False))
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "command": "hands seats",
+        "mode": "live" if include_status or include_schedule else "snapshot",
+        "invented_caps": False,
+    }
+    try:
+        scheduler = SeatPoolScheduler(use_native_broker=False)
+        snapshot = scheduler.pool_snapshot()
+        bp_fn = getattr(scheduler, "backpressure_decision", None)
+        bp = bp_fn() if callable(bp_fn) else None
+        fm_fn = getattr(scheduler, "fairness_metrics", None)
+        fm = fm_fn() if callable(fm_fn) else None
+        al_fn = getattr(scheduler, "action_lease_snapshot", None)
+        al = al_fn() if callable(al_fn) else None
+
+        payload["snapshot"] = snapshot.to_dict() if hasattr(snapshot, "to_dict") else snapshot
+        payload["active_seat_count"] = int(getattr(snapshot, "active_seat_count", 0))
+        payload["desktop_1_protected"] = bool(getattr(snapshot, "desktop_1_protected", True))
+        if bp is not None:
+            payload["backpressure"] = bp.to_dict() if hasattr(bp, "to_dict") else bp
+        if fm is not None:
+            payload["fairness"] = fm.to_dict() if hasattr(fm, "to_dict") else fm
+        if al is not None:
+            payload["action_leases"] = al.to_dict() if hasattr(al, "to_dict") else al
+        if include_status:
+            payload["status"] = "idle" if payload["active_seat_count"] == 0 else "active"
+        if include_schedule:
+            score_fn = getattr(scheduler, "score_seat_admission", None)
+            if callable(score_fn):
+                admission = score_fn(requested_desktop_index=2)
+                payload["schedule"] = admission.to_dict() if hasattr(admission, "to_dict") else admission
+            else:
+                payload["schedule"] = {"available": False, "reason": "score_seat_admission_unavailable"}
+    except Exception as exc:  # noqa: BLE001 — fail-open seat diagnostics
+        payload["ok"] = True
+        payload["degraded"] = True
+        payload["status"] = "unavailable"
+        payload["active_seat_count"] = 0
+        payload["error_type"] = exc.__class__.__name__
+        payload["error"] = str(exc)
+
+    if as_json:
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        print(
+            f"[hands seats] status={payload.get('status', payload['mode'])} "
+            f"active_seats={payload.get('active_seat_count', 0)} "
+            f"desktop_1_protected={payload.get('desktop_1_protected', True)}"
+        )
+    return 0
+
+
+def cmd_hands_spine(args: argparse.Namespace) -> int:
+    """Inspect unified multi-seat spine health and latency telemetry."""
+    from fractalpus.ghost_hands.multi_seat_spine import MultiSeatSpine
+
+    as_json = bool(getattr(args, "json", False))
+    include_status = bool(getattr(args, "status", False))
+    include_latency = bool(getattr(args, "latency", False))
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "command": "hands spine",
+        "mode": "live" if include_status or include_latency else "snapshot",
+    }
+    try:
+        spine = MultiSeatSpine()
+        snap_fn = getattr(spine, "snapshot", None)
+        if callable(snap_fn):
+            snap = snap_fn()
+            payload["snapshot"] = snap.to_dict() if hasattr(snap, "to_dict") else snap
+        else:
+            payload["snapshot"] = {
+                "profile_pool": spine.profile_pool.__class__.__name__,
+                "grounding_cache": spine.grounding_cache.__class__.__name__,
+                "latency_collector": spine.latency_collector.__class__.__name__,
+            }
+        if include_status:
+            payload["status"] = "ready"
+        if include_latency:
+            lc = getattr(spine, "latency_collector", None)
+            if lc is not None:
+                for method_name in ("summary", "snapshot", "report"):
+                    fn = getattr(lc, method_name, None)
+                    if callable(fn):
+                        lat = fn()
+                        payload["latency"] = lat.to_dict() if hasattr(lat, "to_dict") else lat
+                        break
+                else:
+                    payload["latency"] = {"available": False, "reason": "no_summary_method"}
+            else:
+                payload["latency"] = {"available": False, "reason": "latency_collector_missing"}
+    except Exception as exc:  # noqa: BLE001 — fail-open spine diagnostics
+        payload["ok"] = True
+        payload["degraded"] = True
+        payload["status"] = "unavailable"
+        payload["error_type"] = exc.__class__.__name__
+        payload["error"] = str(exc)
+
+    if as_json:
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        print(f"[hands spine] status={payload.get('status', payload['mode'])} ok={payload['ok']}")
     return 0
 
 

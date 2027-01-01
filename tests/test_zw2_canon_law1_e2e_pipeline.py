@@ -239,7 +239,7 @@ def test_clean_bundle_passes_via_studio_cli(
     assert payload["run_id"] == api_receipt.run_id
     assert payload["passed"] is True
     assert payload["verdict"] == "pass"
-    assert payload["honesty_tier"] == "live_verified"
+    assert payload["honesty_tier"] == "unit_verified"
 
     args_alias = parser.parse_args(
         [

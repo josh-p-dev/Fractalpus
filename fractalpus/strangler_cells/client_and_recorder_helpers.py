@@ -388,7 +388,7 @@ def _normalize_roi_norm_milli(
     if roi is None:
         return None
     if isinstance(roi, (str, bytes, bytearray, Mapping)) or not isinstance(roi, Sequence):
-        raise ValueError("roi_norm_milli must be a sequence of exactly 4 ints")
+        raise ValueError("roi_norm_milli must be a sequence of exactly 4 ints")  # noqa: TRY004
     if len(roi) != 4:
         raise ValueError(f"roi_norm_milli must have length 4, got {len(roi)}")
     coords: list[int] = []
@@ -476,7 +476,7 @@ def _validate_exact_int(value: Any, name: str, *, min_value: int | None = None) 
 
 def _validate_finite_non_negative_float(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a non-bool finite number >= 0, got {value!r}")
+        raise ValueError(f"{name} must be a non-bool finite number >= 0, got {value!r}")  # noqa: TRY004
     number = float(value)
     if not math.isfinite(number) or number < 0.0:
         raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
@@ -485,7 +485,7 @@ def _validate_finite_non_negative_float(value: Any, name: str) -> float:
 
 def _validate_unit_interval_float(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(
+        raise ValueError(  # noqa: TRY004
             f"{name} must be a non-bool int or float in [0.0, 1.0], got {value!r}"
         )
     number = float(value)

@@ -200,3 +200,12 @@ def test_scalar_validators() -> None:
     assert helpers._validate_unit_interval_float(0.5, "p") == 0.5
     with pytest.raises(ValueError, match=r"\[0.0, 1.0\]"):
         helpers._validate_unit_interval_float(1.5, "p")
+
+
+def test_smartscripts_cli_entrypoint_help(capsys: pytest.CaptureFixture[str]) -> None:
+    from fractalpus.smartscripts import __main__ as smartscripts_main
+
+    rc = smartscripts_main.main(["--help"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "usage" in captured.out.lower()

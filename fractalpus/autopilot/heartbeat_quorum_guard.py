@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from .rss_leak_watchdog import RSSSample, evaluate_rss_leak_watchdog
+
 _PRIMARY_ROLE = "primary"
 _DEFAULT_ROLE = "witness"
 _DEFAULT_TTL_SECONDS = 30.0
@@ -290,6 +292,8 @@ def evaluate_heartbeat_quorum(
     candidate_primary_id: str | None = None,
     expected_epoch: int | None = None,
     default_ttl_seconds: float = _DEFAULT_TTL_SECONDS,
+    rss_samples: Sequence[RSSSample | Mapping[str, Any]] | None = None,
+    total_host_ram_bytes: int | None = None,
 ) -> QuorumGuardDecision:
     """Evaluate supervisor heartbeats and return a fail-closed quorum decision."""
     fallback_evaluated_utc = _format_utc_iso(datetime.now(timezone.utc))
@@ -600,7 +604,7 @@ def evaluate_heartbeat_quorum(
             required_quorum=required_quorum,
         )
 
-    return _build_decision(
+    decision = _build_decision(
         evaluated_utc=evaluated_utc,
         granted=True,
         split_brain_detected=False,
@@ -612,6 +616,67 @@ def evaluate_heartbeat_quorum(
         active_witness_count=active_witness_count,
         stale_witness_count=stale_witness_count,
         required_quorum=required_quorum,
+    )
+    if rss_samples is None:
+        return decision
+
+    try:
+        verdict = evaluate_rss_leak_watchdog(
+            rss_samples,
+            total_host_ram_bytes=total_host_ram_bytes,
+        )
+    except (TypeError, ValueError):
+        receipt = dict(decision.receipt)
+        receipt["granted"] = False
+        receipt["reason"] = "invalid_rss_samples"
+        return QuorumGuardDecision(
+            granted=False,
+            split_brain_detected=decision.split_brain_detected,
+            quorum_reached=decision.quorum_reached,
+            active_epoch=decision.active_epoch,
+            fencing_token=decision.fencing_token,
+            winning_primary_id=decision.winning_primary_id,
+            reason="invalid_rss_samples",
+            active_witness_count=decision.active_witness_count,
+            stale_witness_count=decision.stale_witness_count,
+            required_quorum=decision.required_quorum,
+            competing_primaries=decision.competing_primaries,
+            receipt=receipt,
+        )
+
+    receipt = dict(decision.receipt)
+    receipt["rss_watchdog"] = verdict.to_dict()
+    if verdict.leak_detected and verdict.action == "rotate_daemon":
+        receipt["granted"] = False
+        receipt["reason"] = "rss_leak_rotation_required"
+        return QuorumGuardDecision(
+            granted=False,
+            split_brain_detected=decision.split_brain_detected,
+            quorum_reached=decision.quorum_reached,
+            active_epoch=decision.active_epoch,
+            fencing_token=decision.fencing_token,
+            winning_primary_id=decision.winning_primary_id,
+            reason="rss_leak_rotation_required",
+            active_witness_count=decision.active_witness_count,
+            stale_witness_count=decision.stale_witness_count,
+            required_quorum=decision.required_quorum,
+            competing_primaries=decision.competing_primaries,
+            receipt=receipt,
+        )
+
+    return QuorumGuardDecision(
+        granted=decision.granted,
+        split_brain_detected=decision.split_brain_detected,
+        quorum_reached=decision.quorum_reached,
+        active_epoch=decision.active_epoch,
+        fencing_token=decision.fencing_token,
+        winning_primary_id=decision.winning_primary_id,
+        reason=decision.reason,
+        active_witness_count=decision.active_witness_count,
+        stale_witness_count=decision.stale_witness_count,
+        required_quorum=decision.required_quorum,
+        competing_primaries=decision.competing_primaries,
+        receipt=receipt,
     )
 
 

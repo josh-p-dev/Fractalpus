@@ -488,7 +488,7 @@ mod native {
         let content = screencapturekit::sc_shareable_content::SCShareableContent::try_current()
             .map_err(|e| PlatformError::OsBackendError(format!("SCShareableContent failed: {e:?}")))?;
         let display = content
-            .displays()
+            .displays
             .into_iter()
             .next()
             .ok_or_else(|| PlatformError::DisplayUnavailable("no ScreenCaptureKit display found".to_string()))?;

@@ -512,19 +512,23 @@ def _check_test_pyyaml_import(tree: ast.AST, rel_path: str) -> list[dict[str, An
                             ),
                         }
                     )
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            if node.module == "yaml" or node.module.startswith("yaml."):
-                findings.append(
-                    {
-                        "rule": "test_pyyaml_import",
-                        "file": rel_path,
-                        "line": int(getattr(node, "lineno", 1)),
-                        "message": (
-                            "Test imports from PyYAML ('from yaml import ...'), which is "
-                            "unavailable in pure-stdlib Fast gate CI. Use stdlib parsing instead."
-                        ),
-                    }
-                )
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module
+            and (node.module == "yaml" or node.module.startswith("yaml."))
+        ):
+            findings.append(
+                {
+                    "rule": "test_pyyaml_import",
+                    "file": rel_path,
+                    "line": int(getattr(node, "lineno", 1)),
+                    "message": (
+                        "Test imports from PyYAML ('from yaml import ...'), which is "
+                        "unavailable in pure-stdlib Fast gate CI. Use stdlib parsing instead."
+                    ),
+                }
+            )
     return findings
 
 

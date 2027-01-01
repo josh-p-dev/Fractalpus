@@ -14,7 +14,7 @@ import json
 import math
 import os
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +22,11 @@ from typing import Any
 
 from fractalpus.commands import CommandSpec, scan_command_metadata
 from fractalpus.vitals.anti_monkey_paw_auditor import audit_organ_sources
+from fractalpus.vitals.cli_reachability_auditor import (
+    CLICommandSpec,
+    CLIReachabilityReport,
+    audit_cli_command_reachability,
+)
 from fractalpus.vitals.live_hud_receipt_generator import (
     probe_cpu_headroom,
     probe_ram_headroom,
@@ -57,6 +62,34 @@ def discover_command_organs(
 
 
 discover_organs = discover_command_organs
+
+
+def audit_discovered_cli_reachability(
+    commands: Sequence[CLICommandSpec]
+    | Mapping[str, CLICommandSpec | Callable[..., Any] | None]
+    | None = None,
+    *,
+    commands_dir: Path | str | None = None,
+    help_entries: Sequence[str] | Mapping[str, str] | None = None,
+    require_documentation: bool = False,
+) -> CLIReachabilityReport:
+    """Run GA-2 CLI command reachability audit against supplied or discovered commands."""
+    if commands is None:
+        organs = discover_command_organs(commands_dir)
+        commands = [
+            CLICommandSpec(
+                name=name,
+                handler=getattr(spec, "handler", None),
+                aliases=tuple(getattr(spec, "aliases", ()) or ()),
+                help_text=str(getattr(spec, "help", "") or ""),
+            )
+            for name, spec in sorted(organs.items())
+        ]
+    return audit_cli_command_reachability(
+        commands,
+        help_entries=help_entries,
+        require_documentation=require_documentation,
+    )
 
 
 def load_capability_ledger(ledger_path: Path | str) -> dict[str, Any]:

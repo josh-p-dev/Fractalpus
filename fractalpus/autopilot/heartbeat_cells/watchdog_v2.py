@@ -301,14 +301,22 @@ def inspect_honest_autopilot_status(
     last_tick_age_sec = (
         round(max(0.0, now - last_tick_epoch), 3) if last_tick_epoch is not None else None
     )
+    raw_tick_count = result.get("tick_count")
+    if raw_tick_count is None:
+        raw_tick_count = raw_status.get("tick_count")
+    try:
+        tick_count_int = int(raw_tick_count) if raw_tick_count is not None else 0
+    except (TypeError, ValueError):
+        tick_count_int = 0
+    subsystems_starved = tick_count_int <= 0
+
     raw_duration_ms = raw_status.get("duration_ms")
     if isinstance(raw_duration_ms, (int, float)) and not isinstance(raw_duration_ms, bool):
         tick_latency_ms: float | None = round(float(raw_duration_ms), 2)
-    elif last_tick_age_sec is not None:
-        tick_latency_ms = round(last_tick_age_sec * 1000.0, 2)
     else:
         tick_latency_ms = None
 
+    result["subsystems_starved"] = subsystems_starved
     result["tick_latency_ms"] = tick_latency_ms
     result["last_tick_age_sec"] = last_tick_age_sec
     result["log_path"] = str(repo_dir / ".ops" / "autopilot.log")

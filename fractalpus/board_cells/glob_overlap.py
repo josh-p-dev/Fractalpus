@@ -13,6 +13,8 @@ def normalize_owned_glob(pattern: str) -> str:
     if not isinstance(pattern, str):
         raise ValueError(f"owned_glob must be a string, got {type(pattern).__name__}.")  # noqa: TRY004
     raw = pattern.strip()
+    if raw.lower().startswith("new-module:"):
+        raw = raw[len("new-module:"):].strip()
     if not raw:
         raise ValueError("owned_glob pattern cannot be empty.")
     posix = raw.replace("\\", "/")
@@ -498,3 +500,16 @@ def verify_plan_glob_disjointness(
         "overlaps": overlaps,
         "errors": errors,
     }
+
+
+def verify_glob_overlap_matrix(
+    lanes: Mapping[str, Sequence[str]],
+    *,
+    check_normalization: bool = True,
+) -> dict[str, Any]:
+    """Verify glob normalization and pairwise conflict matrix across lanes."""
+    from fractalpus.board_cells.glob_overlap_matrix_verifier import (
+        verify_owned_glob_matrix,
+    )
+
+    return verify_owned_glob_matrix(lanes, check_normalization=check_normalization)

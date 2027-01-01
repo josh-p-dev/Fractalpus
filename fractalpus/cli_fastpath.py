@@ -1716,6 +1716,106 @@ def _hands_exit_code(subcmd: str, payload: dict[str, Any]) -> int:
     return 0 if (isinstance(payload, dict) and payload.get("ok") is True) else 1
 
 
+_HANDS_STATUS_VALID_FLAGS: tuple[str, ...] = (
+    "--repo",
+    "--port",
+    "--host",
+    "--no-cache",
+    "--no-cdp-probe",
+    "--json",
+    "-h",
+    "--help",
+)
+
+
+def _probe_ghost_hands_cli_version() -> str | None:
+    """Probe ``ghost-hands-cli --version`` lazily without crashing if absent."""
+    import shutil
+    import subprocess
+
+    bin_path = shutil.which("ghost-hands-cli")
+    if not bin_path:
+        return None
+    try:
+        proc = subprocess.run(
+            [bin_path, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = (proc.stdout or proc.stderr or "").strip()
+    if not raw:
+        return None
+    return raw.splitlines()[0].strip() or None
+
+
+def _attach_version_metadata(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy enriched with ``package_version`` and ``ghost_hands_cli_version``."""
+    out = dict(payload)
+    out.setdefault("package_version", resolve_version_fast())
+    if "ghost_hands_cli_version" not in out:
+        out["ghost_hands_cli_version"] = _probe_ghost_hands_cli_version()
+    return out
+
+
+def _collect_parser_flags(parser: Any, subcmd: str = "") -> list[str]:
+    """Collect valid CLI flags from an ``argparse.ArgumentParser`` (optionally for a subcommand)."""
+    import argparse
+
+    target = parser
+    if subcmd:
+        for action in getattr(parser, "_actions", ()):
+            if isinstance(action, argparse._SubParsersAction):
+                choices = getattr(action, "choices", {}) or {}
+                if subcmd in choices:
+                    target = choices[subcmd]
+                    break
+                for sub_parser in choices.values():
+                    for sub_action in getattr(sub_parser, "_actions", ()):
+                        if isinstance(sub_action, argparse._SubParsersAction):
+                            sub_choices = getattr(sub_action, "choices", {}) or {}
+                            if subcmd in sub_choices:
+                                target = sub_choices[subcmd]
+                                break
+    flags: list[str] = []
+    seen: set[str] = set()
+    for action in getattr(target, "_actions", ()):
+        for opt in getattr(action, "option_strings", ()):
+            if opt not in seen:
+                seen.add(opt)
+                flags.append(opt)
+    return flags
+
+
+def _build_json_error_envelope(
+    error_code: str,
+    *,
+    hint: str,
+    valid_flags: list[str] | tuple[str, ...],
+    message: str | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a structured JSON error envelope for ``--json`` CLI failures."""
+    payload: dict[str, Any] = {
+        "ok": False,
+        "error": error_code,
+        "error_code": error_code,
+        "message": message or hint,
+        "hint": hint,
+        "valid_flags": list(valid_flags),
+        "package_version": resolve_version_fast(),
+        "ghost_hands_cli_version": _probe_ghost_hands_cli_version(),
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
 def _handle_hands_status_fast(
     repo_arg: str,
     port: int,
@@ -1733,11 +1833,16 @@ def _handle_hands_status_fast(
         if as_json:
             print(
                 json.dumps(
-                    {
-                        "ok": False,
-                        "error": "autonomic_bootstrap_unavailable",
-                        "message": "Ghost Hands autonomic_bootstrap module is unavailable.",
-                    },
+                    _build_json_error_envelope(
+                        "autonomic_bootstrap_unavailable",
+                        hint=(
+                            "Ensure fractalpus.mcp_server.ghost_hands_tools or "
+                            "fractalpus.ghost_hands.orchestrator is available, "
+                            "then re-run 'fractalpus hands status --json'."
+                        ),
+                        valid_flags=_HANDS_STATUS_VALID_FLAGS,
+                        message="Ghost Hands autonomic_bootstrap module is unavailable.",
+                    ),
                     indent=2,
                 )
             )
@@ -1752,6 +1857,8 @@ def _handle_hands_status_fast(
         probe_cdp_socket=not no_cdp_probe,
     )
     if as_json:
+        if isinstance(payload, dict):
+            payload = _attach_version_metadata(payload)
         print(json.dumps(payload, indent=2, default=str))
     else:
         from fractalpus.commands.hands_cmd import _format_hands_human as _fmt
@@ -1770,11 +1877,16 @@ def _handle_hands(args: argparse.Namespace, *, get_cli_mod: Any = None) -> int:
         if as_json:
             print(
                 json.dumps(
-                    {
-                        "ok": False,
-                        "error": "autonomic_bootstrap_unavailable",
-                        "message": "Ghost Hands autonomic_bootstrap module is unavailable.",
-                    },
+                    _build_json_error_envelope(
+                        "autonomic_bootstrap_unavailable",
+                        hint=(
+                            "Ensure fractalpus.mcp_server.ghost_hands_tools or "
+                            "fractalpus.ghost_hands.orchestrator is available, "
+                            "then re-run 'fractalpus hands status --json'."
+                        ),
+                        valid_flags=_HANDS_STATUS_VALID_FLAGS,
+                        message="Ghost Hands autonomic_bootstrap module is unavailable.",
+                    ),
                     indent=2,
                 )
             )
@@ -1855,11 +1967,12 @@ def _handle_hands(args: argparse.Namespace, *, get_cli_mod: Any = None) -> int:
             "manager": browser_farm.BrowserFarm.__name__,
         }
     else:
-        err_payload = {
-            "ok": False,
-            "error": "unknown_hands_command",
-            "message": f"Unknown hands subcommand: {subcmd}",
-        }
+        err_payload = _build_json_error_envelope(
+            "unknown_hands_command",
+            hint="Run 'fractalpus hands --help' to list valid subcommands.",
+            valid_flags=("-h", "--help", "--json"),
+            message=f"Unknown hands subcommand: {subcmd}",
+        )
         if as_json:
             print(json.dumps(err_payload, indent=2))
         else:
@@ -1867,6 +1980,8 @@ def _handle_hands(args: argparse.Namespace, *, get_cli_mod: Any = None) -> int:
         return 1
 
     if as_json:
+        if subcmd == "status" and isinstance(payload, dict):
+            payload = _attach_version_metadata(payload)
         print(json.dumps(payload, indent=2, default=str))
     else:
         from fractalpus.commands.hands_cmd import _format_hands_human as _fmt
@@ -2345,8 +2460,51 @@ def dispatch_lazy_cli(effective_argv: list[str], *, get_cli_mod: Any) -> int:
             if callable(enrich_domain_subparsers):
                 enrich_domain_subparsers(hands_root)
             parse_argv = ["hands", *effective_argv[1:]] if head == "ghost-hands" else effective_argv
-            args = hands_root.parse_args(parse_argv)
+            want_json = "--json" in parse_argv and not any(t in ("-h", "--help") for t in parse_argv)
+            try:
+                args = hands_root.parse_args(parse_argv)
+            except SystemExit as exc:
+                code = int(exc.code) if isinstance(exc.code, int) else (0 if not exc.code else 2)
+                if want_json and code != 0:
+                    import json
+
+                    sub_name = parse_argv[1] if len(parse_argv) >= 2 and not parse_argv[1].startswith("-") else ""
+                    valid_flags = _collect_parser_flags(hands_root, sub_name)
+                    print(
+                        json.dumps(
+                            _build_json_error_envelope(
+                                "invalid_arguments",
+                                hint=(
+                                    f"Check flags for 'fractalpus hands {sub_name}'. "
+                                    "Run 'fractalpus hands --help' for valid subcommands and flags."
+                                ).strip(),
+                                valid_flags=valid_flags,
+                                message="Invalid or missing arguments for hands command.",
+                            ),
+                            indent=2,
+                        )
+                    )
+                    return code
+                raise
             return _handle_hands(args, get_cli_mod=get_cli_mod)
+        elif "--json" in effective_argv and not any(t in ("-h", "--help") for t in effective_argv):
+            import json
+
+            print(
+                json.dumps(
+                    _build_json_error_envelope(
+                        "unknown_hands_command",
+                        hint=(
+                            "Run 'fractalpus hands --help' to list valid subcommands: "
+                            + ", ".join(sorted(c for c in _fast_hands_subcmds if not c.startswith("-")))
+                        ),
+                        valid_flags=("-h", "--help", "--json"),
+                        message=f"Unknown hands subcommand: {effective_argv[1]}",
+                    ),
+                    indent=2,
+                )
+            )
+            return 2
     if head == "doctor":
         import argparse
 

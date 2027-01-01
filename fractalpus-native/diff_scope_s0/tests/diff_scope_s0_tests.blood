@@ -154,3 +154,66 @@ pub fn test_diff_scope_s0_forbidden_overrides_owned() -> u8 {
     assert(resp.conflicts[0] == "pkg/forbidden.py")
     0u8
 }
+
+test "classify_diff_scope single scope python" {
+    let resp = classify_diff_scope(ClassifyDiffScopeRequest {
+        op: "classify_scope"
+        changed_paths: ["src/app.py", "./pyproject.toml", "src/types.pyi"]
+    })
+    assert(resp.ok)
+    assert(resp.backend == "blood_s0")
+    assert(!resp.is_multi_scope)
+    assert(resp.primary_scope == "python")
+    assert(resp.scopes.len() == 1)
+    assert(resp.scopes[0] == "python")
+    assert(resp.python_paths.len() == 3)
+    assert(resp.blood_paths.len() == 0)
+    assert(resp.rust_paths.len() == 0)
+    assert(resp.docs_paths.len() == 0)
+    assert(resp.tests_paths.len() == 0)
+    assert(resp.other_paths.len() == 0)
+}
+
+test "classify_diff_scope multi scope with windows backslashes and other" {
+    let resp = classify_diff_scope(ClassifyDiffScopeRequest {
+        op: "classify_scope"
+        changed_paths: [
+            "fractalpus-native\\diff_scope_s0\\src\\main.blood",
+            "crates/core/src/lib.rs",
+            "crates/core/Cargo.toml",
+            "README.md",
+            "tests/test_sample.py",
+            "pkg/foo_tests.blood",
+            "assets/logo.png",
+        ]
+    })
+    assert(resp.ok)
+    assert(resp.is_multi_scope)
+    assert(resp.primary_scope == "multi")
+    assert(resp.scopes.len() == 5)
+    assert(resp.scopes[0] == "blood")
+    assert(resp.scopes[1] == "docs")
+    assert(resp.scopes[2] == "other")
+    assert(resp.scopes[3] == "rust")
+    assert(resp.scopes[4] == "tests")
+    assert(resp.blood_paths.len() == 1)
+    assert(resp.blood_paths[0] == "fractalpus-native/diff_scope_s0/src/main.blood")
+    assert(resp.rust_paths.len() == 2)
+    assert(resp.docs_paths.len() == 1)
+    assert(resp.tests_paths.len() == 2)
+    assert(resp.other_paths.len() == 1)
+    assert(resp.other_paths[0] == "assets/logo.png")
+}
+
+test "classify_diff_scope empty and whitespace paths" {
+    let resp = classify_diff_scope(ClassifyDiffScopeRequest {
+        op: "classify_scope"
+        changed_paths: ["", "   ", "./", "//"]
+    })
+    assert(resp.ok)
+    assert(!resp.is_multi_scope)
+    assert(resp.primary_scope == "none")
+    assert(resp.scopes.len() == 0)
+    assert(resp.blood_paths.len() == 0)
+    assert(resp.other_paths.len() == 0)
+}

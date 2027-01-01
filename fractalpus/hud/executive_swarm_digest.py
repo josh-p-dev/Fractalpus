@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.fs_atomic import atomic_write_json, atomic_write_text
+from fractalpus.hud.swarm_timeline_exporter import export_swarm_timeline
 from fractalpus.humanizer.mission_control_narrator import redact_mission_text
 
 __all__ = [
@@ -364,6 +365,9 @@ def export_executive_swarm_digest(
     *,
     json_path: Path | str | None = None,
     markdown_path: Path | str | None = None,
+    timeline_json_path: Path | str | None = None,
+    timeline_html_path: Path | str | None = None,
+    timeline_events: Sequence[Any] = (),
 ) -> dict[str, str]:
     """Atomically export an ``ExecutiveSwarmDigestV1`` to JSON and/or Markdown."""
     written: dict[str, str] = {}
@@ -375,4 +379,15 @@ def export_executive_swarm_digest(
         target = Path(markdown_path)
         atomic_write_text(target, digest.render_markdown() + "\n")
         written["markdown"] = str(target)
+    if timeline_json_path is not None or timeline_html_path is not None:
+        timeline_result = export_swarm_timeline(
+            timeline_events,
+            json_path=timeline_json_path,
+            html_path=timeline_html_path,
+            title=digest.headline or "Swarm Timeline",
+        )
+        if "json" in timeline_result.written:
+            written["timeline_json"] = timeline_result.written["json"]
+        if "html" in timeline_result.written:
+            written["timeline_html"] = timeline_result.written["html"]
     return written

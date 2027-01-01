@@ -7,8 +7,8 @@ from __future__ import annotations
 import ast
 import json
 import subprocess
+import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -97,7 +97,8 @@ def test_hands_status_json_bootstrap_unavailable(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(cli_fastpath, "_load_hands_bootstrap", lambda **_kw: None)
+    monkeypatch.setitem(sys.modules, "fractalpus.mcp_server.ghost_hands_tools", None)
+    monkeypatch.setitem(sys.modules, "fractalpus.ghost_hands.orchestrator", None)
 
     rc = _invoke_hands(["hands", "status", "--json"])
     payload = _parse_json_stdout(capsys)
@@ -141,26 +142,22 @@ def test_hands_status_json_ghost_hands_cli_version_absent(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    fake_bootstrap = SimpleNamespace(probe_ghost_hands_readiness=lambda **_kw: {"ok": True})
-    monkeypatch.setattr(cli_fastpath, "_load_hands_bootstrap", lambda **_kw: fake_bootstrap)
     monkeypatch.setattr("shutil.which", lambda _name: None)
 
-    rc = _invoke_hands(["hands", "status", "--json"])
+    rc = _invoke_hands(["hands", "status", "--json", "--no-cdp-probe"])
     payload = _parse_json_stdout(capsys)
 
     assert rc == 0
-    assert payload.get("ok") is True
     assert payload.get("ghost_hands_cli_version") is None
     assert isinstance(payload.get("package_version"), str)
     assert payload["package_version"].strip() != ""
+    assert payload.get("schema_version")
 
 
 def test_hands_status_json_ghost_hands_cli_version_present(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    fake_bootstrap = SimpleNamespace(probe_ghost_hands_readiness=lambda **_kw: {"ok": True})
-    monkeypatch.setattr(cli_fastpath, "_load_hands_bootstrap", lambda **_kw: fake_bootstrap)
     monkeypatch.setattr("shutil.which", lambda _name: "ghost-hands-cli")
 
     def _fake_run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -173,11 +170,11 @@ def test_hands_status_json_ghost_hands_cli_version_present(
 
     monkeypatch.setattr("subprocess.run", _fake_run)
 
-    rc = _invoke_hands(["hands", "status", "--json"])
+    rc = _invoke_hands(["hands", "status", "--json", "--no-cdp-probe"])
     payload = _parse_json_stdout(capsys)
 
     assert rc == 0
-    assert payload.get("ok") is True
     assert payload.get("ghost_hands_cli_version") == "ghost-hands-cli 1.2.3"
     assert isinstance(payload.get("package_version"), str)
     assert payload["package_version"].strip() != ""
+    assert payload.get("schema_version")

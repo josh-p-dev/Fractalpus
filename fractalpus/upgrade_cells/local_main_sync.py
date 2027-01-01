@@ -33,8 +33,6 @@ from fractalpus.fs_atomic import atomic_replace_with_retry, atomic_write_json
 from fractalpus.local_self_upgrade import (
     _RECEIPT_REL_PATH,
     _WHEEL_INSTALL_META_FILENAME,
-    _atomic_copy_file,
-    _atomic_write_bytes,
     _native_binary_name,
     _read_cached_wheel_info,
     _read_repo_version,
@@ -56,6 +54,12 @@ from fractalpus.upgrade_cells.activation_receipt import (
     probe_python_site_packages_version,
     read_plugin_json_version,
     write_activation_receipts,
+)
+from fractalpus.upgrade_cells.cross_os_shim_cell import (
+    atomic_copy_file as _atomic_copy_file,
+)
+from fractalpus.upgrade_cells.cross_os_shim_cell import (
+    atomic_write_bytes as _atomic_write_bytes,
 )
 from fractalpus.upgrade_cells.shadow_eviction import (
     evict_shadow_plugin_dirs_resilient,

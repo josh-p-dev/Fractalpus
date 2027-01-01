@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -130,6 +131,60 @@ def dogfood_inject_filter_s0(
         }
 
 
+_RECEIPT_KEYS = ("ok", "status", "clean", "threats_found", "backend", "categories")
+
+
+def _file_has_json_evidence(path: Path) -> bool:
+    """Return True if file is non-empty and contains valid JSON/JSONL object evidence."""
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return False
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    if not text:
+        return False
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict) and (any(k in parsed for k in _RECEIPT_KEYS) or bool(parsed)):
+        return True
+    if isinstance(parsed, list) and any(isinstance(item, dict) for item in parsed):
+        return True
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and bool(obj):
+            return True
+    return False
+
+
+def _find_inject_filter_receipts(ops_dir: Path) -> list[str]:
+    """Find live inject_filter*/native_firewall* receipt files with JSON evidence under .ops."""
+    if not ops_dir.is_dir():
+        return []
+    search_dirs = [ops_dir, ops_dir / "security", ops_dir / "telemetry"]
+    seen: set[Path] = set()
+    hits: list[str] = []
+    for base in search_dirs:
+        if not base.is_dir():
+            continue
+        for pattern in ("inject_filter*", "native_firewall*"):
+            for candidate in sorted(base.glob(pattern)):
+                if candidate in seen or not candidate.is_file():
+                    continue
+                seen.add(candidate)
+                if _file_has_json_evidence(candidate):
+                    hits.append(str(candidate))
+    return hits
+
+
 @register_organ_probe(
     id="inject_filter_s0",
     name="Inject Filter S0 (Prompt-Injection Scanner)",
@@ -190,11 +245,29 @@ def audit_inject_filter_s0(ctx: OrganProbeContext) -> dict[str, Any]:
         l2 = _make_level("pass", smoke_msg, smoke_ev)
 
     l3 = _l3_level_from_shared(init_res)
-    l4 = _make_level(
-        "pass" if smoke_ok else "missing",
-        "Runtime smoke receipt captured." if smoke_ok else "No inject_filter_s0 receipt.",
-        {"backend": smoke_ev.get("backend")},
-    )
+    receipt_files = _find_inject_filter_receipts(repo_root / ".ops")
+    if receipt_files:
+        l4 = _make_level(
+            "pass",
+            f"Found {len(receipt_files)} live inject_filter_s0 receipt(s) in .ops/.",
+            {
+                "backend": smoke_ev.get("backend"),
+                "count": len(receipt_files),
+                "files": receipt_files[:10],
+            },
+        )
+    elif smoke_ok:
+        l4 = _make_level(
+            "missing",
+            "Only unit/runtime smoke ran; no live L4 inject_filter_s0 receipt found in .ops/.",
+            {"backend": smoke_ev.get("backend"), "files": []},
+        )
+    else:
+        l4 = _make_level(
+            "missing",
+            "No live L4 inject_filter_s0 receipt found in .ops/.",
+            {"backend": smoke_ev.get("backend"), "files": []},
+        )
 
     return _rollup_organ(
         spec,

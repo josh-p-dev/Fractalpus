@@ -193,10 +193,78 @@ def audit_crate(crate: Path) -> dict[str, Any]:
     }
 
 
-def resolve_blood_binary(repo_root: Path | str) -> Path | None:
-    """Prefer explicit overrides and local installs. Never import code from --repo-root."""
+def _blood_locator_candidates(repo_root: Path) -> tuple[list[Path], list[str]]:
+    """Collect Blood compiler candidates deterministically across worktrees and hosts.
+
+    Precedence:
+    1. ``BLOOD_BIN``
+    2. ``FRACTALPUS_BLOOD_BIN``
+    3. ``LOCALAPPDATA`` standard Windows install locations
+    4. ``~/.blood/bin``
+    5. ``PATH`` (``shutil.which``)
+    6. Remaining candidates from ``blood_path._locate_blood_detailed`` (e.g. linked worktree toolchain)
+    """
     from fractalpus.native_cutover.blood_path import _locate_blood_detailed
 
+    exe = "blood.exe" if os.name == "nt" else "blood"
+    checked: list[str] = []
+    candidates: list[Path] = []
+    seen_checked: set[str] = set()
+
+    def _add(path: Path) -> None:
+        raw = str(path)
+        if raw not in seen_checked:
+            seen_checked.add(raw)
+            checked.append(raw)
+        if path.is_file():
+            candidates.append(path)
+
+    for env_key in ("BLOOD_BIN", "FRACTALPUS_BLOOD_BIN"):
+        override = os.environ.get(env_key, "").strip()
+        if override:
+            _add(Path(override))
+
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata:
+        lad = Path(local_appdata)
+        for rel in (
+            Path("Programs") / "Blood" / "bin" / exe,
+            Path("Programs") / "Blood" / exe,
+            Path("blood") / "bin" / exe,
+        ):
+            _add(lad / rel)
+
+    home_raw = (
+        os.environ.get("USERPROFILE") or os.environ.get("HOME")
+        if os.name == "nt"
+        else os.environ.get("HOME") or os.environ.get("USERPROFILE")
+    )
+    home: Path | None
+    if home_raw:
+        home = Path(home_raw)
+    else:
+        try:
+            home = Path.home()
+        except RuntimeError:
+            home = None
+    if home is not None:
+        _add(home / ".blood" / "bin" / exe)
+
+    which_hit = shutil.which(exe) or shutil.which("blood")
+    if which_hit:
+        _add(Path(which_hit))
+
+    located, _source, fallback_checked = _locate_blood_detailed(repo_root=repo_root)
+    if located is not None:
+        _add(located)
+    for raw in fallback_checked:
+        _add(Path(raw))
+
+    return candidates, checked
+
+
+def resolve_blood_binary(repo_root: Path | str) -> Path | None:
+    """Prefer explicit overrides and local installs. Never import code from --repo-root."""
     root = Path(repo_root).resolve()
     local = root / "fractalpus-native" / "toolchain"
     bootstrap = _TOOLCHAIN / "bootstrap_blood.py"
@@ -214,14 +282,7 @@ def resolve_blood_binary(repo_root: Path | str) -> Path | None:
     else:
         pin = None
 
-    located, _source, checked = _locate_blood_detailed(repo_root=root)
-    candidates: list[Path] = []
-    if located is not None:
-        candidates.append(located)
-    for raw in checked:
-        p = Path(raw)
-        if p.is_file():
-            candidates.append(p)
+    candidates, checked = _blood_locator_candidates(root)
 
     errors = []
     for candidate in dict.fromkeys(candidates):
@@ -236,7 +297,7 @@ def resolve_blood_binary(repo_root: Path | str) -> Path | None:
         raise ValueError(
             f"No usable Blood compiler (pin {pin}): "
             + ", ".join(errors)
-            + f" (checked: {checked_summary}; set FRACTALPUS_BLOOD_BIN or BLOOD_BIN to override)"
+            + f" (checked: {checked_summary}; set BLOOD_BIN or FRACTALPUS_BLOOD_BIN to override)"
         )
     return None
 

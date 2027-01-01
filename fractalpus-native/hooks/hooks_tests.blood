@@ -879,7 +879,10 @@ test "integration: session-start and stop dispatchers via run_cli_args" {
         let rc_stop = run_cli_args(["stop"])
         let out_stop = std.sys.Stdio.Capture.stdout_text()?
         assert rc_stop == 0
-        assert bb1_parse_bool_field(bb1_last_nonempty_line(out_stop), "effective") is .Some(false)
+        let stop_line = bb1_last_nonempty_line(out_stop)
+        assert bb1_parse_decision(stop_line) is .Some("allow")
+        assert !stop_line.contains("\"organ\"")
+        assert !stop_line.contains("\"effective\"")
     }
 }
 

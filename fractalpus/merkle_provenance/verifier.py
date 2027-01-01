@@ -1450,3 +1450,36 @@ def verify_audit_bundle(bundle_dir: Path | str) -> VerificationResult:
             "zero_intervention_proof": expected_zero_proof,
         },
     )
+
+
+VERIFY_SMARTSCRIPT_PROOF_BUNDLE_EVENT = "merkle_provenance.verifier.verify_smartscript_proof_bundle"
+
+
+def verify_smartscript_proof_bundle(
+    bundle: Mapping[str, Any] | Any,
+) -> VerificationResult:
+    """Verify a SmartScript Merkle proof bundle offline and record provenance."""
+    from fractalpus.merkle_provenance.proof_bundle import verify_proof_bundle
+
+    res = verify_proof_bundle(bundle)
+    record_provenance_decision(
+        __name__,
+        surface="pre_tool_use",
+        event=VERIFY_SMARTSCRIPT_PROOF_BUNDLE_EVENT,
+        consumer="verify_smartscript_proof_bundle",
+        before="unchecked",
+        after="verified" if res.valid else "rejected",
+        merkle_root=res.merkle_root if res.valid else None,
+        receipt_count=res.receipt_count,
+        bundle_digest=res.bundle_digest if res.valid else None,
+    )
+    return VerificationResult(
+        valid=res.valid,
+        reason=res.reason,
+        details={
+            "receipt_count": res.receipt_count,
+            "merkle_root": res.merkle_root,
+            "bundle_digest": res.bundle_digest,
+            **res.details,
+        },
+    )

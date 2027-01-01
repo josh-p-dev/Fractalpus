@@ -150,21 +150,6 @@ try:
     from smartscript_depot.core.verdicts import (
         canonical_json_dumps as _depot_canonical_json_dumps,
     )
-    from smartscript_depot.frontier.speculative import ArmOutcome as _DepotArmOutcome
-    from smartscript_depot.frontier.speculative import Race as _DepotRace
-    from smartscript_depot.frontier.speculative import Speculate as _DepotSpeculate
-    from smartscript_depot.frontier.speculative import (
-        TournamentReceiptV1 as _DepotTournamentReceipt,
-    )
-    from smartscript_depot.frontier.speculative import (
-        verdict_rank as _depot_verdict_rank,
-    )
-    from smartscript_depot.frontier.visualize import (
-        render_ascii_tree as _depot_render_ascii_tree,
-    )
-    from smartscript_depot.frontier.visualize import (
-        render_mermaid as _depot_render_mermaid,
-    )
 
     HAS_SMARTSCRIPT_DEPOT: bool = True
     SMARTSCRIPT_DEPOT_VERSION: str | None = str(getattr(_depot_pkg, "__version__", "unknown"))
@@ -189,16 +174,55 @@ except ImportError:
     _DepotConstitutionalVerdictV1 = None  # type: ignore[assignment,misc]
     _DepotRunReceipt = None  # type: ignore[assignment,misc]
     _depot_canonical_json_dumps = None  # type: ignore[assignment]
+
+    HAS_SMARTSCRIPT_DEPOT = False
+    SMARTSCRIPT_DEPOT_VERSION = None
+
+# Optional / pruned v0.3.x namespaces (tracked separately so missing frontier/
+# visualize/ledger modules never disable core smartscript_depot 0.7.0+).
+try:
+    from smartscript_depot.frontier.speculative import ArmOutcome as _DepotArmOutcome
+    from smartscript_depot.frontier.speculative import Race as _DepotRace
+    from smartscript_depot.frontier.speculative import Speculate as _DepotSpeculate
+    from smartscript_depot.frontier.speculative import (
+        TournamentReceiptV1 as _DepotTournamentReceipt,
+    )
+    from smartscript_depot.frontier.speculative import (
+        verdict_rank as _depot_verdict_rank,
+    )
+
+    HAS_SMARTSCRIPT_DEPOT_FRONTIER: bool = True
+except ImportError:
     _DepotArmOutcome = None  # type: ignore[assignment,misc]
     _DepotRace = None  # type: ignore[assignment,misc]
     _DepotSpeculate = None  # type: ignore[assignment,misc]
     _DepotTournamentReceipt = None  # type: ignore[assignment,misc]
     _depot_verdict_rank = None  # type: ignore[assignment]
+
+    HAS_SMARTSCRIPT_DEPOT_FRONTIER = False
+
+try:
+    from smartscript_depot.frontier.visualize import (
+        render_ascii_tree as _depot_render_ascii_tree,
+    )
+    from smartscript_depot.frontier.visualize import (
+        render_mermaid as _depot_render_mermaid,
+    )
+
+    HAS_SMARTSCRIPT_DEPOT_VISUALIZE: bool = True
+except ImportError:
     _depot_render_ascii_tree = None  # type: ignore[assignment]
     _depot_render_mermaid = None  # type: ignore[assignment]
 
-    HAS_SMARTSCRIPT_DEPOT = False
-    SMARTSCRIPT_DEPOT_VERSION = None
+    HAS_SMARTSCRIPT_DEPOT_VISUALIZE = False
+
+try:
+    import smartscript_depot.ledger as _depot_ledger_mod  # type: ignore[import-not-found]
+
+    HAS_SMARTSCRIPT_DEPOT_LEDGER: bool = _depot_ledger_mod is not None
+except ImportError:
+    _depot_ledger_mod = None
+    HAS_SMARTSCRIPT_DEPOT_LEDGER = False
 
 _ACTIVE_BACKEND: str = "smartscript_depot" if HAS_SMARTSCRIPT_DEPOT else "fallback"
 
@@ -208,6 +232,9 @@ __all__ = [
     "EMBEDDED_S2_INPUT_USD_PER_1M",
     "EMBEDDED_S2_OUTPUT_USD_PER_1M",
     "HAS_SMARTSCRIPT_DEPOT",
+    "HAS_SMARTSCRIPT_DEPOT_FRONTIER",
+    "HAS_SMARTSCRIPT_DEPOT_LEDGER",
+    "HAS_SMARTSCRIPT_DEPOT_VISUALIZE",
     "OPENROUTER_CHAT_COMPLETIONS_URL",
     "SMARTSCRIPT_DEPOT_VERSION",
     "BreakerTrippedError",
@@ -697,7 +724,7 @@ def compute_execution_waves(plan: DagPlan) -> list[tuple[DagNode, ...]]:
 
 def render_dag_ascii(plan: DagPlan | Mapping[str, Any]) -> str:
     """Render a DAG plan as a Unicode tree via ``smartscript_depot.frontier.visualize``."""
-    if HAS_SMARTSCRIPT_DEPOT and _depot_render_ascii_tree is not None:
+    if HAS_SMARTSCRIPT_DEPOT_VISUALIZE and _depot_render_ascii_tree is not None:
         return _depot_render_ascii_tree(_plan_to_depot_manifest(plan))
     dag_plan = lift_plan(plan) if isinstance(plan, Mapping) else plan
     lines = [str(dag_plan.plan_id)]
@@ -709,7 +736,7 @@ def render_dag_ascii(plan: DagPlan | Mapping[str, Any]) -> str:
 
 def render_dag_mermaid(plan: DagPlan | Mapping[str, Any]) -> str:
     """Render a DAG plan as Mermaid ``flowchart LR`` via ``smartscript_depot.frontier.visualize``."""
-    if HAS_SMARTSCRIPT_DEPOT and _depot_render_mermaid is not None:
+    if HAS_SMARTSCRIPT_DEPOT_VISUALIZE and _depot_render_mermaid is not None:
         return _depot_render_mermaid(_plan_to_depot_manifest(plan))
     dag_plan = lift_plan(plan) if isinstance(plan, Mapping) else plan
     lines = ["flowchart LR"]
@@ -732,7 +759,7 @@ def run_speculative_race(
     """Run concurrent hedged arms via ``smartscript_depot.frontier.speculative.Race``."""
     _validate_non_negative_int(quorum, "quorum")
     _validate_finite_non_negative_number(timeout_s, "timeout_s", allow_none=True)
-    if HAS_SMARTSCRIPT_DEPOT and _DepotRace is not None:
+    if HAS_SMARTSCRIPT_DEPOT_FRONTIER and _DepotRace is not None:
         receipt = _DepotRace(
             arms,
             judge=judge,
@@ -762,7 +789,7 @@ def run_speculative_pair(
     """Run speculative fast+deep execution via ``smartscript_depot.frontier.speculative.Speculate``."""
     _validate_finite_non_negative_number(confidence_threshold, "confidence_threshold")
     _validate_finite_non_negative_number(timeout_s, "timeout_s", allow_none=True)
-    if HAS_SMARTSCRIPT_DEPOT and _DepotSpeculate is not None:
+    if HAS_SMARTSCRIPT_DEPOT_FRONTIER and _DepotSpeculate is not None:
         receipt = _DepotSpeculate(
             fast_arm,
             deep_arm,

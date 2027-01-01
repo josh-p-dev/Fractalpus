@@ -97,7 +97,8 @@ def test_fips205_slh_dsa_valid_and_adversarial_boundaries() -> None:
     )
     assert res_ok.ok is True
     assert res_ok.passed is True
-    assert len(res_ok.digest_sha384) == 96
+    assert len(res_ok.digest_sha384) == hashlib.sha384().digest_size * 2
+    assert int(res_ok.digest_sha384, 16) >= 0
 
     # Exact 255-byte context boundary
     ctx_255 = bytes(range(255))
@@ -213,7 +214,8 @@ def test_fips204_ml_dsa_87_backend_and_unregistered_rejection() -> None:
         assert report_1.failed_checks == 0
         assert report_1.total_checks >= 10
         assert report_1.digest_sha384 == report_2.digest_sha384
-        assert len(report_1.digest_sha384) == 96
+        assert len(report_1.digest_sha384) == hashlib.sha384().digest_size * 2
+        assert int(report_1.digest_sha384, 16) >= 0
     finally:
         unregister_ml_dsa_87_backend()
 

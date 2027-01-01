@@ -30,57 +30,27 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Self
 
+from fractalpus.ghost_hands.desktop_seat_guard import (
+    FORBIDDEN_AX_WRITE_KEYS as _FORBIDDEN_AX_WRITE_KEYS,
+)
+from fractalpus.ghost_hands.desktop_seat_guard import (
+    FORBIDDEN_BYPASS_ACTIONS,
+    DesktopSeatGuard,
+)
+from fractalpus.ghost_hands.desktop_seat_guard import (
+    SUPPORTED_INPUT_KINDS as _SUPPORTED_INPUT_KINDS,
+)
+from fractalpus.ghost_hands.desktop_seat_guard import (
+    find_forbidden_bypass as _find_forbidden_bypass,
+)
+from fractalpus.ghost_hands.desktop_seat_guard import (
+    normalize_token as _normalize_token,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 
 class CanonLawViolationError(PermissionError):
     """Raised when an operation violates seat isolation, read-only AX, or hardware-input law."""
-
-
-FORBIDDEN_BYPASS_ACTIONS: frozenset[str] = frozenset(
-    {
-        "cdp_js",
-        "runtime_evaluate",
-        "wm_settext",
-        "cli_bypass",
-        "api_bypass",
-        "script_inject",
-        "osc_bypass",
-        "rpc_bypass",
-        "ax_write",
-        "uia_write",
-        "dom_inject",
-        "eval_js",
-    }
-)
-
-_FORBIDDEN_AX_WRITE_KEYS: frozenset[str] = frozenset(
-    {
-        "write",
-        "allow_write",
-        "mutate",
-        "set_value",
-        "set_text",
-        "invoke_write",
-        "ax_write",
-        "uia_write",
-        "dom_inject",
-    }
-)
-
-_SUPPORTED_INPUT_KINDS: frozenset[str] = frozenset(
-    {
-        "mouse_move",
-        "mouse_click",
-        "mouse_down",
-        "mouse_up",
-        "mouse_drag",
-        "mouse_scroll",
-        "key_press",
-        "key_combo",
-        "text_type",
-    }
-)
 
 _NORMALIZE_RE = re.compile(r"[^a-z0-9_]+")
 _ESTIMATED_RAM_PER_SEAT_MB = 256.0
@@ -447,18 +417,12 @@ def read_win32_uia_tree_readonly(
     return {"read_only": True, "nodes": nodes}
 
 
-def _normalize_token(value: str) -> str:
-    return _NORMALIZE_RE.sub("_", value.strip().lower()).strip("_")
-
-
 def _check_forbidden_token(raw_value: str, *, context: str) -> None:
-    normalized = _normalize_token(raw_value)
-    compact = normalized.replace("_", "")
-    for forbidden in FORBIDDEN_BYPASS_ACTIONS:
-        if forbidden in normalized or forbidden.replace("_", "") in compact:
-            raise CanonLawViolationError(
-                f"Forbidden bypass action '{raw_value}' rejected in {context} (matched '{forbidden}')."
-            )
+    forbidden = _find_forbidden_bypass(raw_value)
+    if forbidden is not None:
+        raise CanonLawViolationError(
+            f"Forbidden bypass action '{raw_value}' rejected in {context} (matched '{forbidden}')."
+        )
 
 
 def _validate_no_forbidden_metadata(metadata: dict[str, Any], *, context: str) -> None:
@@ -717,6 +681,12 @@ class NativeWindowsVirtualDesktopSeat(SeatSurface):
         self._driver = driver
         self.live_sendinput_enabled = bool(live_sendinput_enabled)
         self.live_uia_enabled = bool(live_uia_enabled)
+        self.guard = DesktopSeatGuard(
+            seat_id=self.seat_id,
+            desktop_index=self.desktop_index,
+            require_isolated_desktop=True,
+        )
+        self.guard.transition("active", reason="seat_initialized")
 
     def _win32_human_active(self) -> bool:
         if _WIN32_GET_LAST_INPUT_INFO is None or _WIN32_GET_TICK_COUNT is None:
@@ -784,6 +754,11 @@ class NativeWindowsVirtualDesktopSeat(SeatSurface):
             dpi_scale=self.dpi_scale,
             png_bytes=b"",
         )
+
+    def close(self) -> None:
+        """Release any resources owned by this seat surface."""
+        if self.guard.state not in ("released", "faulted"):
+            self.guard.transition("released", reason="seat_closed")
 
     def _read_ax_tree_impl(self) -> dict[str, Any]:
         if self._driver is not None and hasattr(self._driver, "read_ax_tree"):

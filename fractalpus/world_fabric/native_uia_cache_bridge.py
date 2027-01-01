@@ -227,6 +227,28 @@ def evaluate_uia_cache(
     return result
 
 
+def create_uia_readonly_snapshot_cache(
+    *,
+    default_ttl_ms: int = DEFAULT_TTL_MS,
+    estimated_capture_cost_usd: float = 0.002,
+    clock_ms: Any | None = None,
+    binary_path: str | Path | None = None,
+    timeout_s: float = 2.0,
+) -> Any:
+    """Create a strictly read-only UIA perception snapshot cache wired to this bridge."""
+    from fractalpus.world_fabric.uia_readonly_snapshot_cache import (
+        UIAReadOnlySnapshotCache,
+    )
+
+    return UIAReadOnlySnapshotCache(
+        default_ttl_ms=default_ttl_ms,
+        estimated_capture_cost_usd=estimated_capture_cost_usd,
+        clock_ms=clock_ms,
+        binary_path=str(binary_path) if binary_path is not None else None,
+        timeout_s=timeout_s,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint: reads JSON from stdin (or ``--health`` / ``--version``)."""
     args = list(sys.argv[1:] if argv is None else argv)

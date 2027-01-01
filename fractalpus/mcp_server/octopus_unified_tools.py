@@ -30,6 +30,7 @@ from fractalpus.mcp_server.tools import (
     _json_safe,
     validate_safe_repo_path,
 )
+from fractalpus.smartscripts.s2_providers.claude_code import ClaudeCodeProvider
 
 MCP_AUTO_REGISTER = True
 
@@ -438,6 +439,7 @@ def _handle_astra_sniper(args: dict[str, Any], repo_root: Path) -> dict[str, Any
                     "codex_exe": codex_exe,
                     "claude_available": bool(claude_exe),
                     "claude_exe": claude_exe,
+                    "claude_s2_provider": ClaudeCodeProvider.provider_id,
                     "peer_sniper_enabled": flags["peer_sniper_enabled"],
                     "codex_enabled": flags["codex_enabled"],
                     "effective": 0 if not (enabled and claude_exe) else 1,
@@ -451,6 +453,7 @@ def _handle_astra_sniper(args: dict[str, Any], repo_root: Path) -> dict[str, Any
                 "available": portable is not None,
                 "codex_available": bool(codex_exe),
                 "codex_exe": codex_exe,
+                "claude_s2_provider": ClaudeCodeProvider.provider_id,
                 "peer_sniper_enabled": flags["peer_sniper_enabled"],
                 "codex_enabled": flags["codex_enabled"],
                 "effective": 0 if not (enabled and codex_exe) else 1,

@@ -1264,4 +1264,18 @@ def compute_audio_energy_metrics(
     }
 
 
-__all__ = ["compute_audio_energy_metrics", "evaluate_audio_qa"]
+def verify_audio_deliverable_gate(
+    path: str | Path,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Verify a WAV/exported audio deliverable via ``deliverable_pixel_audio_verifier``."""
+    from .deliverable_pixel_audio_verifier import verify_audio_deliverable
+
+    return verify_audio_deliverable(path, **kwargs).to_dict()
+
+
+__all__ = [
+    "compute_audio_energy_metrics",
+    "evaluate_audio_qa",
+    "verify_audio_deliverable_gate",
+]

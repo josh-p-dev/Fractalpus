@@ -2080,10 +2080,27 @@ def grade_visual_frame_pair(
     }
 
 
+def verify_pixel_deliverable_gate(
+    path: str | Path,
+    *,
+    reference_frame: str | Path | bytes | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Verify a rendered PNG deliverable via ``deliverable_pixel_audio_verifier``."""
+    from .deliverable_pixel_audio_verifier import verify_pixel_deliverable
+
+    return verify_pixel_deliverable(
+        path,
+        reference_frame=reference_frame,
+        **kwargs,
+    ).to_dict()
+
+
 __all__ = [
     "compute_frame_diff_metrics",
     "evaluate_visual_qa",
     "grade_visual_frame_pair",
     "inspect_html_text",
     "inspect_png_bytes",
+    "verify_pixel_deliverable_gate",
 ]

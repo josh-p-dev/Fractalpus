@@ -682,6 +682,17 @@ priv fn run_status_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.s
     0u8
 }
 
+priv fn exit_status_to_u8(status: std.sys.Exit) -> u8 {
+    match status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => {
+            let s = 128i32 + number.to_i32()
+            if s < 0i32 || s > 255i32 { 1u8 } else { s.to_u8() }
+        }
+        std.sys.Exit.Unknown => 1u8,
+    }
+}
+
 priv fn run_board_delegate_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let py = match std.sys.Env.var("FRACTALPUS_PYTHON") {
         .Some(v) => if v.is_empty() { "python" } else { v },
@@ -704,7 +715,7 @@ priv fn run_board_delegate_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.P
         if !res.stderr.is_empty() {
             std.sys.Stdio.eprintln(res.stderr.trim())
         }
-        if res.status < 0 { 1u8 } else if res.status > 255 { 1u8 } else { res.status.to_u8() }
+        exit_status_to_u8(res.status)
     } catch {
         std.sys.Nonzero { output } => {
             if !output.stdout.is_empty() {
@@ -713,7 +724,7 @@ priv fn run_board_delegate_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.P
             if !output.stderr.is_empty() {
                 std.sys.Stdio.eprintln(output.stderr.trim())
             }
-            if output.status < 0 { 1u8 } else if output.status > 255 { 1u8 } else { output.status.to_u8() }
+            exit_status_to_u8(output.status)
         }
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("fractalpus-native board: failed to delegate to python -m fractalpus board")

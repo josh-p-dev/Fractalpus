@@ -104,9 +104,22 @@ def _parse_iso(ts: str | None) -> datetime | None:
     return dt
 
 
-def default_state_db_path(ops_dir: Path | str | None = None) -> Path:
+def default_state_db_path(
+    ops_dir: Path | str | None = None,
+    *,
+    tenant_id: str | None = None,
+) -> Path:
     """Return the default SQLite WAL state DB path under ``ops_dir``."""
-    return Path(ops_dir or ".ops") / "swarm_state.db"
+    base = Path(ops_dir or ".ops")
+    if tenant_id is not None:
+        from fractalpus.bus.tenant_isolation import (
+            assert_within_tenant_root,
+            resolve_isolated_ops_dir,
+        )
+
+        isolated_ops = resolve_isolated_ops_dir(base, tenant_id)
+        return assert_within_tenant_root(isolated_ops / "swarm_state.db", isolated_ops)
+    return base / "swarm_state.db"
 
 
 class BusStateStore:

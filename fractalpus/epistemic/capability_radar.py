@@ -20,6 +20,10 @@ import re
 import time
 from typing import Any, Optional
 
+from fractalpus.epistemic.degraded_organ_healer import (
+    DegradedOrganReconcileReport,
+    reconcile_degraded_organs,
+)
 from fractalpus.epistemic.reopen_triggers import (
     ReopenTrigger,
     ReopenTriggerRegistry,
@@ -933,6 +937,20 @@ class CapabilityRadar:
             },
         )
         return chain
+
+    def reconcile_degraded_organs_state(
+        self,
+        state_path: Path | str | None = None,
+        *,
+        dry_run: bool = False,
+    ) -> DegradedOrganReconcileReport:
+        """Reconcile degraded-organ state file alongside this radar store."""
+        target = (
+            Path(state_path)
+            if state_path is not None
+            else self.radar_path.parent / "degraded_organs.json"
+        )
+        return reconcile_degraded_organs(target, dry_run=dry_run)
 
 
 def _any_glob_overlap(patterns: Iterable[str], files: Iterable[str]) -> bool:

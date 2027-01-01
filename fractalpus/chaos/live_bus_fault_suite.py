@@ -18,30 +18,33 @@ without touching live host conversations or production state.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Mapping
+import concurrent.futures
 import contextlib
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+import ctypes
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
-from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from typing import Any
-from unittest import mock
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from unittest import mock
 
 from fractalpus.autopilot.ci_triage_v2 import (
-    CITriageSniperV2,
     FAILURE_FAMILIES,
+    CITriageSniperV2,
     classify_failure,
     extract_run_and_job_ids,
 )
@@ -71,18 +74,28 @@ from fractalpus.merkle_provenance.verifier import (
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 __all__ = [
-    "SCHEMA_VERSION",
     "SCENARIO_IDS",
+    "SCHEMA_VERSION",
+    "THREE_OS_CHAOS_SCENARIO_IDS",
+    "BusChaosSuite",
+    "ChaosHttpTransport",
     "ChaosScenarioReceipt",
     "ChaosSuiteReport",
-    "ChaosHttpTransport",
-    "BusChaosSuite",
-    "verify_report_chain",
-    "render_markdown_report",
+    "_is_pid_alive",
+    "heal_stale_git_index_lock",
     "main",
+    "render_markdown_report",
+    "run_3os_chaos_suite",
+    "verify_report_chain",
 ]
 
 SCHEMA_VERSION = "2.0.0"
+
+THREE_OS_CHAOS_SCENARIO_IDS: tuple[str, ...] = (
+    "real_process_kill_mid_lease",
+    "http_429_retry_after_storm",
+    "stale_git_index_lock_worktree_recovery",
+)
 
 SCENARIO_IDS: tuple[str, ...] = (
     "http_429_rate_limit_backoff",
@@ -1707,6 +1720,404 @@ class BusChaosSuite:
         if not verified:
             raise ValueError("Bus chaos scenario receipts failed verification")
         return report
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True iff the given positive process ID is currently alive on this OS."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        process_query_limited_information = 0x1000
+        still_active = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+    return True
+
+
+def _extract_lock_pid(lock_path: Path) -> int | None:
+    try:
+        raw = lock_path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            pid_val = parsed.get("pid")
+            if isinstance(pid_val, int) and not isinstance(pid_val, bool):
+                return pid_val
+    except (ValueError, TypeError):
+        pass
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def heal_stale_git_index_lock(
+    lock_path: Path,
+    *,
+    stale_after_s: float = 30.0,
+    backoff_s: float = 0.05,
+    max_wait_s: float = 0.25,
+) -> dict[str, Any]:
+    """Safely reclaim a stale git index.lock only when old and not held by a live PID."""
+    lock_path = Path(lock_path)
+    if not lock_path.exists():
+        return {
+            "healed": False,
+            "action": "no_lock",
+            "lock_exists": False,
+            "reason": "lock_not_found",
+            "backoff_attempts": 0,
+        }
+
+    pid = _extract_lock_pid(lock_path)
+    age_s = max(0.0, time.time() - lock_path.stat().st_mtime)
+    is_stale = age_s >= stale_after_s
+    pid_alive = _is_pid_alive(pid) if pid is not None else False
+
+    if (not is_stale) or pid_alive:
+        backoff_attempts = 0
+        deadline = time.monotonic() + max(0.0, max_wait_s)
+        while time.monotonic() < deadline:
+            backoff_attempts += 1
+            time.sleep(max(0.0, backoff_s))
+            if not lock_path.exists():
+                return {
+                    "healed": False,
+                    "action": "lock_released_during_backoff",
+                    "reason": "released_externally",
+                    "lock_exists": False,
+                    "pid": pid,
+                    "age_s": round(age_s, 3),
+                    "backoff_attempts": backoff_attempts,
+                }
+        return {
+            "healed": False,
+            "action": "refused_active_lock",
+            "reason": "live_pid" if pid_alive else "lock_not_stale",
+            "lock_exists": True,
+            "pid": pid,
+            "age_s": round(age_s, 3),
+            "backoff_attempts": backoff_attempts,
+        }
+
+    lock_path.unlink(missing_ok=True)
+    return {
+        "healed": True,
+        "action": "reclaimed_stale_lock",
+        "reason": "stale_dead_pid" if pid is not None else "stale_unowned_lock",
+        "lock_exists": lock_path.exists(),
+        "pid": pid,
+        "age_s": round(age_s, 3),
+        "backoff_attempts": 0,
+    }
+
+
+def _run_3os_real_process_kill_mid_lease(sandbox_dir: Path) -> tuple[ChaosScenarioReceipt, int]:
+    t0 = time.perf_counter()
+    lease_path = sandbox_dir / "active_lease.json"
+    child_code = (
+        "import json, os, pathlib, sys, time; "
+        "p = pathlib.Path(sys.argv[1]); "
+        "p.write_text(json.dumps({'pid': os.getpid(), 'status': 'holding'}), encoding='utf-8'); "
+        "time.sleep(30)"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(lease_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        **windows_silent_subprocess_kwargs(),
+    )
+    child_pid = proc.pid
+    lease_recorded = False
+    try:
+        wait_deadline = time.monotonic() + 5.0
+        while time.monotonic() < wait_deadline:
+            if lease_path.is_file():
+                try:
+                    data = json.loads(lease_path.read_text(encoding="utf-8"))
+                    if data.get("pid") == child_pid:
+                        lease_recorded = True
+                        break
+                except (OSError, ValueError):
+                    pass
+            time.sleep(0.02)
+
+        if sys.platform == "win32":
+            proc.kill()
+        else:
+            os.kill(child_pid, signal.SIGKILL)
+        proc.wait(timeout=5.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+    alive_after = _is_pid_alive(child_pid)
+    orphaned = 0 if not alive_after else 1
+    if not alive_after and lease_path.exists():
+        lease_path.unlink(missing_ok=True)
+    lease_reclaimed = not lease_path.exists()
+    recovered = bool(lease_recorded and not alive_after and lease_reclaimed)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    receipt = ChaosScenarioReceipt(
+        scenario_id="real_process_kill_mid_lease",
+        fault_type="real_subprocess_sigkill_mid_lease",
+        injected_fault=f"Spawned real child PID {child_pid} holding lease and killed mid-lease",
+        recovery_action=(
+            f"Reaped PID {child_pid}, confirmed dead, reclaimed lease file"
+            if recovered
+            else f"Failed to verify PID {child_pid} death or reclaim lease"
+        ),
+        recovered=recovered,
+        recovery_ms=elapsed_ms,
+        invariants_preserved=[
+            "zero_orphaned_processes",
+            "lease_reclaimed_after_kill",
+        ]
+        if recovered
+        else [],
+        evidence_class="real_subprocess_kill_and_reap",
+        details={
+            "child_pid": child_pid,
+            "lease_recorded": lease_recorded,
+            "alive_after_kill": alive_after,
+            "lease_reclaimed": lease_reclaimed,
+            "orphaned_processes": orphaned,
+            "platform": sys.platform,
+        },
+    ).with_hash()
+    return receipt, orphaned
+
+
+def _run_3os_http_429_retry_after_storm(sandbox_dir: Path) -> ChaosScenarioReceipt:
+    t0 = time.perf_counter()
+    worker_count = 4
+    seen_lock = threading.Lock()
+    seen_keys: set[str] = set()
+    received_payloads: list[dict[str, Any]] = []
+
+    class _StormHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+            parsed = json.loads(raw)
+            key = str(parsed.get("worker_key", ""))
+            with seen_lock:
+                first_hit = key not in seen_keys
+                seen_keys.add(key)
+            if first_hit:
+                self.send_response(429)
+                self.send_header("Retry-After", "0.02")
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":"rate_limited"}')
+                return
+            with seen_lock:
+                received_payloads.append(parsed)
+            resp = json.dumps({"ok": True, "echo": parsed}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server, thread, base_url = _start_loopback_server(_StormHandler)
+    try:
+        transport = ChaosHttpTransport(
+            enable_retry_backoff=True,
+            base_backoff_s=0.02,
+            retry_budget_s=5.0,
+        )
+        payloads = [{"worker_key": f"worker-{i}", "seq": i} for i in range(worker_count)]
+
+        def _send(item: dict[str, Any]) -> dict[str, Any]:
+            return transport.post_json(f"{base_url}/bus/storm", item)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+            results = list(pool.map(_send, payloads))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+    all_ok = all(
+        res.get("status") == 200 and res.get("body", {}).get("echo") == expected
+        for res, expected in zip(results, payloads, strict=True)
+    )
+    all_backed_off = all(bool(res.get("backoff_delays_s")) for res in results)
+    recovered = bool(all_ok and all_backed_off and len(received_payloads) == worker_count)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    return ChaosScenarioReceipt(
+        scenario_id="http_429_retry_after_storm",
+        fault_type="parallel_http_429_retry_after",
+        injected_fault=f"Loopback HTTP 429 with Retry-After=0.02s on first hit per {worker_count} parallel workers",
+        recovery_action=(
+            f"All {worker_count} parallel workers honored Retry-After and delivered payloads intact"
+            if recovered
+            else "One or more parallel workers failed 429 Retry-After recovery"
+        ),
+        recovered=recovered,
+        recovery_ms=elapsed_ms,
+        invariants_preserved=[
+            "zero_silent_data_loss",
+            "retry_after_backoff_honored",
+            "no_invented_concurrency_caps",
+        ]
+        if recovered
+        else [],
+        evidence_class="live_loopback_http_parallel_storm",
+        details={
+            "worker_count": worker_count,
+            "delivered_count": len(received_payloads),
+            "backoff_delays": [res.get("backoff_delays_s", []) for res in results],
+            "sandbox_dir": str(sandbox_dir),
+        },
+    ).with_hash()
+
+
+def _run_3os_stale_git_index_lock_worktree_recovery(
+    sandbox_dir: Path,
+) -> tuple[ChaosScenarioReceipt, int]:
+    t0 = time.perf_counter()
+    repo_dir = sandbox_dir / "repo"
+    wt_dir = sandbox_dir / "wt-chaos"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+
+    _git(repo_dir, "init", "-b", "main")
+    _git(repo_dir, "config", "user.email", "chaos@example.invalid")
+    _git(repo_dir, "config", "user.name", "Chaos Gauntlet")
+    (repo_dir / "README.md").write_text("# 3-OS Chaos Repo\n", encoding="utf-8")
+    _git(repo_dir, "add", "README.md")
+    _git(repo_dir, "commit", "-m", "chore: initial commit")
+
+    _git(repo_dir, "worktree", "add", "-b", "chaos-wt", str(wt_dir), "HEAD")
+    leftover_worktrees = 1
+    heal_result: dict[str, Any] = {}
+    git_status_ok = False
+    try:
+        gitdir_proc = _git(wt_dir, "rev-parse", "--git-dir")
+        raw_gitdir = Path(gitdir_proc.stdout.strip())
+        wt_gitdir = raw_gitdir if raw_gitdir.is_absolute() else (wt_dir / raw_gitdir).resolve()
+        lock_path = wt_gitdir / "index.lock"
+        lock_path.write_text(json.dumps({"pid": 99999999, "ts": time.time() - 3600}), encoding="utf-8")
+        old_mtime = time.time() - 3600
+        os.utime(lock_path, (old_mtime, old_mtime))
+
+        heal_result = heal_stale_git_index_lock(lock_path, stale_after_s=30.0)
+        status_proc = _git(wt_dir, "status", "--short")
+        git_status_ok = status_proc.returncode == 0
+    finally:
+        if wt_dir.exists():
+            _git(repo_dir, "worktree", "remove", "--force", str(wt_dir))
+        wt_list = _git(repo_dir, "worktree", "list", "--porcelain")
+        worktree_lines = [line for line in wt_list.stdout.splitlines() if line.startswith("worktree ")]
+        leftover_worktrees = max(0, len(worktree_lines) - 1)
+
+    recovered = bool(heal_result.get("healed") is True and git_status_ok and leftover_worktrees == 0)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    receipt = ChaosScenarioReceipt(
+        scenario_id="stale_git_index_lock_worktree_recovery",
+        fault_type="stale_git_index_lock_dead_pid",
+        injected_fault="Injected stale index.lock with dead PID 99999999 in temp git worktree",
+        recovery_action=(
+            "Reclaimed stale index.lock, verified git status, removed temp worktree cleanly"
+            if recovered
+            else "Failed to heal stale index.lock or clean up temp worktree"
+        ),
+        recovered=recovered,
+        recovery_ms=elapsed_ms,
+        invariants_preserved=[
+            "stale_dead_pid_lock_reclaimed",
+            "git_worktree_healthy",
+            "zero_leftover_worktrees",
+        ]
+        if recovered
+        else [],
+        evidence_class="real_git_worktree_and_index_lock",
+        details={
+            "heal_result": heal_result,
+            "git_status_ok": git_status_ok,
+            "leftover_worktrees": leftover_worktrees,
+        },
+    ).with_hash()
+    return receipt, leftover_worktrees
+
+
+def run_3os_chaos_suite(sandbox_dir: str | Path | None = None) -> dict[str, Any]:
+    """Execute the 3-OS cross-platform chaos gauntlet suite in an isolated sandbox."""
+    if sandbox_dir is not None:
+        base_sandbox = Path(sandbox_dir)
+        base_sandbox.mkdir(parents=True, exist_ok=True)
+        return _execute_3os_chaos_in_sandbox(base_sandbox)
+
+    with tempfile.TemporaryDirectory(prefix="fractalpus_3os_chaos_") as tmp_dir:
+        return _execute_3os_chaos_in_sandbox(Path(tmp_dir))
+
+
+def _execute_3os_chaos_in_sandbox(base_sandbox: Path) -> dict[str, Any]:
+    receipts: list[ChaosScenarioReceipt] = []
+
+    proc_dir = base_sandbox / "real_process_kill_mid_lease"
+    proc_dir.mkdir(parents=True, exist_ok=True)
+    proc_receipt, orphaned_processes = _run_3os_real_process_kill_mid_lease(proc_dir)
+    receipts.append(proc_receipt)
+
+    http_dir = base_sandbox / "http_429_retry_after_storm"
+    http_dir.mkdir(parents=True, exist_ok=True)
+    http_receipt = _run_3os_http_429_retry_after_storm(http_dir)
+    receipts.append(http_receipt)
+
+    git_dir = base_sandbox / "stale_git_index_lock_worktree_recovery"
+    git_dir.mkdir(parents=True, exist_ok=True)
+    git_receipt, leftover_worktrees = _run_3os_stale_git_index_lock_worktree_recovery(git_dir)
+    receipts.append(git_receipt)
+
+    recovered_count = sum(1 for r in receipts if r.recovered)
+    recovery_rate = round(recovered_count / len(receipts), 4) if receipts else 0.0
+    chain_hash = _compute_chain_hash([r.to_dict() for r in receipts])
+    passed = bool(recovery_rate == 1.0 and orphaned_processes == 0 and leftover_worktrees == 0)
+
+    return {
+        "suite": "3os-chaos",
+        "schema_version": SCHEMA_VERSION,
+        "timestamp_utc": _utc_now_iso(),
+        "platform": sys.platform,
+        "total_scenarios": len(receipts),
+        "recovered_count": recovered_count,
+        "recovery_rate": recovery_rate,
+        "orphaned_processes": orphaned_processes,
+        "leftover_worktrees": leftover_worktrees,
+        "passed": passed,
+        "receipts": [r.to_dict() for r in receipts],
+        "chain_sha256": chain_hash,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

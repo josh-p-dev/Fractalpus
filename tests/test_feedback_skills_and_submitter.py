@@ -73,13 +73,13 @@ def test_fractalpus_feedback_skill_contract() -> None:
     fm = _parse_frontmatter(content)
     assert fm.get("name") == "fractalpus-feedback"
     assert isinstance(fm.get("description"), str) and fm["description"].strip()
-    assert fm.get("disable-slash-command") is not True
+    assert fm.get("disable-slash-command") is True
 
     assert "ask_question" in content
     assert "downstream-feedback" in content
     assert ".ops/feedback/" in content
     assert "redaction audit receipt" in content.lower()
-    assert "/submit-feedback" in content
+    assert "[feedback](slashCommand;feedback)" in content
 
 
 def test_submit_feedback_skill_contract() -> None:
@@ -90,8 +90,9 @@ def test_submit_feedback_skill_contract() -> None:
     fm = _parse_frontmatter(content)
     assert fm.get("name") == "submit-feedback"
     assert isinstance(fm.get("description"), str) and fm["description"].strip()
-    assert fm.get("disable-slash-command") is not True
+    assert fm.get("disable-slash-command") is True
 
+    assert "[feedback](slashCommand;feedback)" in content
     assert "verify_redacted" in content
     assert "josh-p-dev/Fractalpus" in content
     assert REQUIRED_CONSENT_PHRASE in content

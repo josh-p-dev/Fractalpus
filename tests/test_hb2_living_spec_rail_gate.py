@@ -69,17 +69,25 @@ def test_missing_behavioral_ac_section_fails_closed() -> None:
 
 
 def test_immutable_rail_exact_prefix_and_glob_fail_closed() -> None:
+    exact_target = "hooks/guard_universal_safety.py"
+    prefix_target = ".github/workflows/custom_gate.yml"
+    glob_target = "config/app_secret.json"
+    targets = (exact_target, prefix_target, glob_target)
     body = _VALID_SPEC.replace(
         "- `fractalpus/board_cells/living_spec_rail_gate.py`",
-        "- `hooks/guard_universal_safety.py`\n- `.github/workflows/ci.yml`\n- `config/app_secret.json`",
+        "\n".join(f"- `{target}`" for target in targets),
     )
     receipt = evaluate_living_spec_rail_gate(body)
     assert receipt.approved is False
-    assert "IMMUTABLE_RAIL_VIOLATION" in receipt.violation_codes
-    joined = "\n".join(receipt.rail_violations)
-    assert "hooks/guard_universal_safety.py" in joined
-    assert ".github/workflows/ci.yml" in joined
-    assert "config/app_secret.json" in joined
+    assert receipt.violation_codes == ("IMMUTABLE_RAIL_VIOLATION",)
+    parsed = {
+        entry.split(" (", 1)[0]: entry.split(" (", 1)[1].rstrip(")")
+        for entry in receipt.rail_violations
+    }
+    assert set(targets).issubset(parsed)
+    assert parsed[exact_target].startswith("exact:")
+    assert parsed[prefix_target].startswith("prefix:")
+    assert parsed[glob_target].startswith("glob:")
 
 
 def test_explicit_owned_globs_param_is_checked_for_immutable_rails() -> None:

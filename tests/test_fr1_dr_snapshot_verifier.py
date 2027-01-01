@@ -64,7 +64,11 @@ def test_clean_multi_workspace_snapshot_and_restore(tmp_path: Path) -> None:
     )
     assert manifest.schema_version == SCHEMA_VERSION
     assert manifest.workspaces == ("alpha", "beta")
-    assert len(manifest.entries) == 3
+    assert {(e.workspace_id, e.relative_path) for e in manifest.entries} == {
+        ("alpha", "logs/run.log"),
+        ("alpha", "state/mission.json"),
+        ("beta", "notes.txt"),
+    }
     assert manifest_path.exists()
     assert not _has_utf8_bom(manifest_path)
 

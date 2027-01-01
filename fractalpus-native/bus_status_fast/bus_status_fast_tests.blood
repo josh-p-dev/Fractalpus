@@ -19,6 +19,29 @@ test "format_parse_cids_json_output" {
     assert(json == "{\"ok\":true,\"engine\":\"blood_s0\",\"cids\":[\"a\",\"b\"],\"count\":2}")
 }
 
+test "parse_cids_crlf_tabs_and_duplicates_only" {
+    let crlf_tabs = parse_cids("alpha\r\n\tbeta\r\nalpha\t\r\ngamma\r\n")
+    assert(crlf_tabs.len() == 3u64)
+    assert(crlf_tabs[0] == "alpha")
+    assert(crlf_tabs[1] == "beta")
+    assert(crlf_tabs[2] == "gamma")
+
+    let dup_only = parse_cids("dup,dup\tdup\r\ndup\ndup")
+    assert(dup_only.len() == 1u64)
+    assert(dup_only[0] == "dup")
+
+    let crlf_tab_ws = parse_cids("\r\n\t\r\n\t")
+    assert(crlf_tab_ws.len() == 0u64)
+}
+
+test "format_parse_cids_json_empty_input" {
+    let json_empty = format_parse_cids_json("")
+    assert(json_empty == "{\"ok\":true,\"engine\":\"blood_s0\",\"cids\":[],\"count\":0}")
+
+    let json_ws = format_parse_cids_json(" \r\n\t , ")
+    assert(json_ws == "{\"ok\":true,\"engine\":\"blood_s0\",\"cids\":[],\"count\":0}")
+}
+
 test "directory_missing_returns_exists_false" {
     provide { std.sys.Host } {
         let r = list_shift_json_entries("d:/Fractalpus/nonexistent_shifts_dir_xyz")
@@ -63,5 +86,25 @@ test "directory_excludes_staleness_sidecars_and_keeps_valid_shifts" {
             assert(r.entries[0] == "shift_a.json")
             assert(r.entries[1] == "shift_b.json")
         }
+    }
+}
+
+priv fn run_cli_captured(args: [str]) -> u8 needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        run_cli(args)
+    }
+}
+
+test "cli_error_exit_codes" {
+    provide { std.sys.Host } {
+        assert(run_cli_captured([]) == 1u8)
+        assert(run_cli_captured(["directory"]) == 1u8)
+        assert(run_cli_captured(["unknown-cmd"]) == 1u8)
+    }
+}
+
+test "cli_parse_cids_exit_zero" {
+    provide { std.sys.Host } {
+        assert(run_cli_captured(["parse-cids", "x,y,x"]) == 0u8)
     }
 }

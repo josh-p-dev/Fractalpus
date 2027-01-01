@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
+import logging
 import os
 import pathlib
 import re
 import sys
+import time
 from collections.abc import Callable
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
+from fractalpus.depot.ssdepot_library_importer import format_depot_uri_hints
 from fractalpus.slash_command_format import parse_leading_slash_command
 
 _EPHEMERAL_SMARTSCRIPT_NAMES = frozenset({
@@ -29,6 +33,7 @@ _EPHEMERAL_SMARTSCRIPT_SUBSTRINGS = (
 )
 _EPHEMERAL_SMARTSCRIPT_SUFFIXES = (".pin", ".smartscript", ".portal")
 _EPHEMERAL_HEX_SUFFIX_RE = re.compile(r"-[0-9a-f]{8,}$")
+_LOG = logging.getLogger(__name__)
 
 
 def is_ephemeral_smartscript_name(name: str) -> bool:
@@ -209,17 +214,260 @@ def _build_smartscripts_cheat_card(
 
         if not items:
             return "", []
+        depot_hints = format_depot_uri_hints()
         return (
             f"3-Gear SmartScripts (S0 Blood + S1 Jev + S2 DeepSeek): {' | '.join(items)} | "
-            "depot: depot://library/ci-failure-triage, "
-            "depot://hunter/three_gear_review_seal, "
-            "depot://hunter/three_gear_shift_pulse, "
-            "depot://meta/smartscript-composer, "
-            "depot://org/blind-council, "
-            "depot://meta/do"
+            f"{depot_hints}"
         ), skill_ids
     except (OSError, ValueError, TypeError, KeyError):
         return "", []
+
+
+def _parse_issue_number(raw_issue: int | str | None) -> int | None:
+    if raw_issue is None or isinstance(raw_issue, bool):
+        return None
+    if isinstance(raw_issue, int):
+        return raw_issue if raw_issue > 0 else None
+    text = str(raw_issue).strip().lstrip("#")
+    if text.isdigit():
+        num = int(text)
+        return num if num > 0 else None
+    return None
+
+
+def _resolve_primary_repo_root(resolved_cwd: pathlib.Path | None) -> pathlib.Path | None:
+    """Resolve primary repo root even when *resolved_cwd* is inside ``.worktrees/<name>``."""
+    if resolved_cwd is None:
+        return None
+    cur = pathlib.Path(resolved_cwd)
+    for parent in (cur, *cur.parents):
+        if parent.name == ".worktrees" and parent.parent.exists():
+            return parent.parent
+    return cur
+
+
+def _glob_token_match(text: str, owned_globs: list[str]) -> bool:
+    if not owned_globs:
+        return False
+    low = text.lower()
+    for glob_pat in owned_globs:
+        cleaned = str(glob_pat or "").strip().replace("\\", "/").lower()
+        if not cleaned:
+            continue
+        stem = cleaned.rstrip("/*").split("/")[-1]
+        if cleaned in low or (stem and len(stem) >= 3 and stem in low):
+            return True
+    return False
+
+
+def _role_projection_bucket(role: str, level: str) -> str:
+    r = str(role or "").strip().lower()
+    lvl = str(level or "").strip().lower()
+    if r in {"verifier", "skeptic", "mutation_verifier", "taste_critic", "auditor"}:
+        return "verifier"
+    if r in {"chief_of_staff", "ops"}:
+        return "chief_of_staff"
+    if r in {"coordinator", "architect"} or lvl in {"l0", "l1", "l2"}:
+        return "coordinator"
+    return "builder"
+
+
+def _filter_intersecting_items(
+    items: Any,
+    owned_globs: list[str],
+    *,
+    max_items: int = 3,
+) -> list[str]:
+    if not isinstance(items, list) or not owned_globs:
+        return []
+    out: list[str] = []
+    for item in items:
+        if len(out) >= max_items:
+            break
+        if isinstance(item, dict):
+            blob = json.dumps(item, ensure_ascii=False)
+            is_dep = bool(item.get("depends_on") or item.get("blocks"))
+            if is_dep or _glob_token_match(blob, owned_globs):
+                summary = str(item.get("title") or item.get("summary") or item.get("body") or "").strip()
+                if summary:
+                    out.append(summary[:140])
+        elif isinstance(item, str) and _glob_token_match(item, owned_globs):
+            out.append(item.strip()[:140])
+    return out
+
+
+def _render_inline_living_issue_card(
+    data: dict[str, Any],
+    *,
+    issue_num: int,
+    role: str,
+    level: str,
+    owned_globs: list[str],
+    pointer_rel: str,
+    max_chars: int = 1600,
+) -> str:
+    """Render a surgical, role-tailored progressive-disclosure living issue card."""
+    bucket = _role_projection_bucket(role, level)
+    title = str(data.get("title") or f"Issue #{issue_num}").strip()
+    lines: list[str] = [f"[LIVING ISSUE CONTEXT] #{issue_num} {title} (lens={bucket})"]
+
+    def _add(label: str, value: Any) -> None:
+        if value is None:
+            return
+        if isinstance(value, list):
+            items = [str(v).strip() for v in value if str(v).strip()]
+            if items:
+                lines.append(f"- {label}: {'; '.join(items[:4])}")
+        else:
+            text = str(value).strip()
+            if text:
+                lines.append(f"- {label}: {text[:280]}")
+
+    if bucket == "builder":
+        _add("User Story", data.get("user_story") or data.get("summary"))
+        _add("Architectural Invariants", data.get("architectural_invariants") or data.get("invariants"))
+        _add("Rejected Alternatives", data.get("rejected_alternatives"))
+        if owned_globs:
+            _add("Owned Globs", ", ".join(owned_globs[:6]))
+        _add("Behavioral Acceptance", data.get("acceptance_criteria") or data.get("behavioral_acceptance"))
+    elif bucket == "verifier":
+        _add("Behavioral Acceptance", data.get("acceptance_criteria") or data.get("behavioral_acceptance"))
+        _add("Adversarial Falsification", data.get("adversarial_cases") or data.get("falsification_cases"))
+        _add("Honesty Ladder Target", data.get("honesty_ladder_target") or data.get("target_tier"))
+    elif bucket == "chief_of_staff":
+        _add("Acceptance Proof", data.get("acceptance_proof") or data.get("proof_status"))
+        _add("Maturity Stage", data.get("maturity_stage") or data.get("status"))
+        _add("Drift Check", data.get("drift_check") or data.get("drift_alarm"))
+        _add("Linked Issues", data.get("linked_issues") or data.get("depends_on"))
+    else:
+        _add("North Star", data.get("north_star") or data.get("goal"))
+        _add("Active Risks/Drift Alarms", data.get("active_risks") or data.get("drift_alarms"))
+        _add("Decision Log", data.get("decision_log") or data.get("decisions"))
+        _add("Cross-Issue Dependencies", data.get("dependencies") or data.get("depends_on"))
+
+    sibs = _filter_intersecting_items(data.get("siblings"), owned_globs)
+    if sibs:
+        _add("Intersecting Siblings", sibs)
+    comments = _filter_intersecting_items(data.get("comments"), owned_globs)
+    if comments:
+        _add("Intersecting Comments", comments)
+
+    pointer_line = f"- Full history pointer: {pointer_rel}"
+    body = "\n".join(lines)
+    budget = max(200, max_chars - len(pointer_line) - 1)
+    if len(body) > budget:
+        body = body[: budget - 3].rstrip() + "..."
+    return f"{body}\n{pointer_line}"
+
+
+def _build_living_issue_context(
+    *,
+    epic_issue: int | str | None,
+    ticket_issue: int | str | None,
+    role: str,
+    level: str,
+    owned_globs: list[str],
+    resolved_cwd: pathlib.Path | None,
+    ops_dir: pathlib.Path | None,
+) -> dict[str, Any] | None:
+    """Fail-open living issue context packer (delegates to BV-1 when present, else stdlib)."""
+    issue_num = _parse_issue_number(ticket_issue) or _parse_issue_number(epic_issue)
+    if issue_num is None:
+        return None
+
+    primary_root = _resolve_primary_repo_root(resolved_cwd)
+    pointer_rel = f".ops/github_living_cache/issues/{issue_num}.json"
+    candidates: list[pathlib.Path] = []
+    if primary_root is not None:
+        candidates.append(primary_root / pointer_rel)
+    if resolved_cwd is not None and resolved_cwd != primary_root:
+        candidates.append(pathlib.Path(resolved_cwd) / pointer_rel)
+    if ops_dir is not None:
+        candidates.append(pathlib.Path(ops_dir) / "github_living_cache" / "issues" / f"{issue_num}.json")
+
+    cache_path = next((p for p in candidates if p.is_file()), None)
+    cache_age_s: float | None = None
+    if cache_path is not None:
+        try:
+            cache_age_s = round(max(0.0, time.time() - cache_path.stat().st_mtime), 3)
+        except OSError:
+            cache_age_s = None
+
+    # BV-1 parallel compatibility: delegate if scripts.living_issue_cache is merged
+    try:
+        bv1_mod = importlib.import_module("scripts.living_issue_cache")
+        pack_fn = getattr(bv1_mod, "pack_living_issue_context", None)
+        if callable(pack_fn):
+            bv1_kwargs: dict[str, Any] = {
+                "issue_number": issue_num,
+                "role": role,
+                "level": level,
+                "owned_globs": owned_globs,
+            }
+            if primary_root is not None:
+                bv1_kwargs["repo_root"] = primary_root
+            if ops_dir is not None:
+                bv1_kwargs["ops_dir"] = ops_dir
+            packed = pack_fn(**bv1_kwargs)
+            if isinstance(packed, dict):
+                card_text = str(packed.get("card") or packed.get("text") or "").strip()
+                if card_text:
+                    if "[LIVING ISSUE CONTEXT]" not in card_text:
+                        card_text = f"[LIVING ISSUE CONTEXT]\n{card_text}"
+                    if pointer_rel not in card_text:
+                        card_text = f"{card_text}\n- Full history pointer: {pointer_rel}"
+                    digest = str(
+                        packed.get("digest_sha256")
+                        or hashlib.sha256(card_text.encode("utf-8")).hexdigest()
+                    )
+                    return {
+                        "block": card_text,
+                        "sha256": digest,
+                        "cache_age_s": packed.get("cache_age_s", cache_age_s),
+                        "source": "bv1_pack_living_issue_context",
+                        "issue_number": issue_num,
+                    }
+            elif isinstance(packed, str) and packed.strip():
+                card_text = packed.strip()
+                if "[LIVING ISSUE CONTEXT]" not in card_text:
+                    card_text = f"[LIVING ISSUE CONTEXT]\n{card_text}"
+                if pointer_rel not in card_text:
+                    card_text = f"{card_text}\n- Full history pointer: {pointer_rel}"
+                return {
+                    "block": card_text,
+                    "sha256": hashlib.sha256(card_text.encode("utf-8")).hexdigest(),
+                    "cache_age_s": cache_age_s,
+                    "source": "bv1_pack_living_issue_context",
+                    "issue_number": issue_num,
+                }
+    except Exception as exc:  # noqa: BLE001 - clean fallback to inline stdlib reader
+        _LOG.debug("BV-1 pack_living_issue_context unavailable, using inline reader: %s", exc)
+
+    if cache_path is None:
+        return None
+    try:
+        raw_data = json.loads(cache_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(raw_data, dict):
+        return None
+
+    card = _render_inline_living_issue_card(
+        raw_data,
+        issue_num=issue_num,
+        role=role,
+        level=level,
+        owned_globs=owned_globs,
+        pointer_rel=pointer_rel,
+    )
+    digest = hashlib.sha256(card.encode("utf-8")).hexdigest()
+    return {
+        "block": card,
+        "sha256": digest,
+        "cache_age_s": cache_age_s,
+        "source": "inline_living_issue_cache",
+        "issue_number": issue_num,
+    }
 
 
 def _bind_pre_dispatch_context(
@@ -245,6 +493,8 @@ def _bind_pre_dispatch_context(
     squad_id: str = "",
     hat_ids: list[str] | tuple[str, ...] = (),
     specialist_id: str = "",
+    epic_issue: int | str | None = None,
+    ticket_issue: int | str | None = None,
 ) -> tuple[str, dict[str, Any], Any, str]:
     """Bind specialist overlay, AST cones, ShiftCapsuleV1, memory cone digest & bridge BEFORE RPC send.
 
@@ -321,6 +571,20 @@ def _bind_pre_dispatch_context(
         return _build_smartscripts_cheat_card(resolved_cwd, ops_dir)
 
     parallel_stages["smartscripts_cheat_card"] = _stage_smartscripts_cheat_card
+
+    if epic_issue is not None or ticket_issue is not None:
+        def _stage_living_issue_context() -> dict[str, Any] | None:
+            return _build_living_issue_context(
+                epic_issue=epic_issue,
+                ticket_issue=ticket_issue,
+                role=role,
+                level=level,
+                owned_globs=owned_globs,
+                resolved_cwd=resolved_cwd,
+                ops_dir=ops_dir,
+            )
+
+        parallel_stages["living_issue_context"] = _stage_living_issue_context
 
     stage_results, _stage_tel = _lf()._run_pre_dispatch_stages_parallel(parallel_stages)
 
@@ -505,6 +769,23 @@ def _bind_pre_dispatch_context(
             if isinstance(sm_skill_ids, list):
                 meta["smartscripts_cheat_card_count"] = len(sm_skill_ids)
                 meta["smartscripts_cheat_card_skills"] = sm_skill_ids
+
+    # 7c. Living issue context (progressive disclosure, Role x Level projection, digest dedup)
+    li_res = stage_results.get("living_issue_context")
+    if isinstance(li_res, dict):
+        li_block = str(li_res.get("block") or "").strip()
+        li_sha = str(li_res.get("sha256") or "").strip()
+        li_age = li_res.get("cache_age_s")
+        if li_sha:
+            meta["living_issue_ctx_sha256"] = li_sha
+        if li_age is not None:
+            meta["living_issue_cache_age_s"] = li_age
+        if li_res.get("source"):
+            meta["living_issue_ctx_source"] = str(li_res["source"])
+        if li_block and li_sha and li_sha in prompt_text:
+            meta["living_issue_ctx_deduped"] = True
+        elif li_block:
+            sections.append(f"{li_block}\n(living_issue_ctx_sha256={li_sha})")
 
     bound_prompt = prompt_text
     if sections:

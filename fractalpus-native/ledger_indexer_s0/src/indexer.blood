@@ -1,0 +1,641 @@
+namespace ledger_indexer_s0
+
+@derive(std.Json)
+pub struct HealthReceipt {
+    pub ok: bool
+    pub package: str
+    pub engine: str
+    pub unsafe_used: bool
+    pub crypto_std_used: bool
+    pub secure_map_enforced: bool
+}
+
+@derive(std.Json)
+pub struct FilterConfig {
+    pub overlay_id: str
+    pub verified_mode: i64
+    pub skill_id: str
+}
+
+@derive(std.Json)
+pub struct IndexSummary {
+    pub ok: bool
+    pub engine: str
+    pub path: str
+    pub mode: str
+    pub bytes_scanned: u64
+    pub total_rows: u64
+    pub valid_rows: u64
+    pub malformed_rows: u64
+    pub matched_rows: u64
+    pub overlay_id_non_empty: u64
+    pub verified_true: u64
+    pub tail_requested: u64
+    pub tail_lines: Vec<str>
+}
+
+pub fn health_receipt() -> HealthReceipt {
+    HealthReceipt {
+        ok: true
+        package: "ledger_indexer_s0"
+        engine: "blood_s0"
+        unsafe_used: false
+        crypto_std_used: false
+        secure_map_enforced: true
+    }
+}
+
+priv fn default_filter() -> FilterConfig {
+    FilterConfig {
+        overlay_id: ""
+        verified_mode: -1
+        skill_id: ""
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn trim_bounds(data: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while (s < e && is_ascii_ws(data[s])) {
+        s += 1u64
+    }
+    while (e > s && is_ascii_ws(data[e - 1u64])) {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+priv fn is_key_overlay_id(data: [u8], start: u64, end: u64) -> bool {
+    if (end - start != 10u64) { return false }
+    data[start] == 111u8 && data[start + 1u64] == 118u8 && data[start + 2u64] == 101u8 &&
+    data[start + 3u64] == 114u8 && data[start + 4u64] == 108u8 && data[start + 5u64] == 97u8 &&
+    data[start + 6u64] == 121u8 && data[start + 7u64] == 95u8 && data[start + 8u64] == 105u8 &&
+    data[start + 9u64] == 100u8
+}
+
+priv fn is_key_verified(data: [u8], start: u64, end: u64) -> bool {
+    if (end - start != 8u64) { return false }
+    data[start] == 118u8 && data[start + 1u64] == 101u8 && data[start + 2u64] == 114u8 &&
+    data[start + 3u64] == 105u8 && data[start + 4u64] == 102u8 && data[start + 5u64] == 105u8 &&
+    data[start + 6u64] == 101u8 && data[start + 7u64] == 100u8
+}
+
+priv fn is_key_skill_id(data: [u8], start: u64, end: u64) -> bool {
+    if (end - start != 8u64) { return false }
+    data[start] == 115u8 && data[start + 1u64] == 107u8 && data[start + 2u64] == 105u8 &&
+    data[start + 3u64] == 108u8 && data[start + 4u64] == 108u8 && data[start + 5u64] == 95u8 &&
+    data[start + 6u64] == 105u8 && data[start + 7u64] == 100u8
+}
+
+priv fn is_lit_true(data: [u8], i: u64, e: u64) -> bool {
+    if (i + 4u64 > e) { return false }
+    data[i] == 116u8 && data[i + 1u64] == 114u8 && data[i + 2u64] == 117u8 && data[i + 3u64] == 101u8
+}
+
+priv fn is_lit_false(data: [u8], i: u64, e: u64) -> bool {
+    if (i + 5u64 > e) { return false }
+    data[i] == 102u8 && data[i + 1u64] == 97u8 && data[i + 2u64] == 108u8 &&
+    data[i + 3u64] == 115u8 && data[i + 4u64] == 101u8
+}
+
+priv fn slice_contains(data: [u8], start: u64, end: u64, needle: [u8]) -> bool {
+    let nlen = needle.len()
+    if (nlen == 0u64) {
+        return true
+    }
+    let hlen = end - start
+    if (nlen > hlen) {
+        return false
+    }
+    let limit = start + (hlen - nlen)
+    let i = start
+    while (i <= limit) {
+        let ok = true
+        let j: u64 = 0u64
+        while (j < nlen) {
+            if (data[i + j] != needle[j]) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if (ok) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bytes_to_str_lossy(data: [u8], start: u64, end: u64) -> Option<str> {
+    let buf = std.bytes.Bytes.new()
+    let i = start
+    while (i < end) {
+        buf.push_byte(data[i])
+        i += 1u64
+    }
+    let s = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
+}
+
+@derive(Copy)
+struct LineClass {
+    pub valid: bool
+    pub empty: bool
+    pub matched: bool
+    pub overlay_non_empty: bool
+    pub verified_true: bool
+}
+
+priv fn classify_line(
+    data: [u8],
+    raw_start: u64,
+    raw_end: u64,
+    overlay_needle: [u8],
+    skill_needle: [u8],
+    verified_mode: i64
+) -> LineClass {
+    let (s, e) = trim_bounds(data, raw_start, raw_end)
+    if (s >= e) {
+        return LineClass {
+            valid: false
+            empty: true
+            matched: false
+            overlay_non_empty: false
+            verified_true: false
+        }
+    }
+    // Must start with '{' (123) and end with '}' (125)
+    if (data[s] != 123u8 || data[e - 1u64] != 125u8) {
+        return LineClass {
+            valid: false
+            empty: false
+            matched: false
+            overlay_non_empty: false
+            verified_true: false
+        }
+    }
+
+    let depth: i64 = 0
+    let in_str = false
+    let expect_key = false
+    let after_colon = false
+    let cur_key_id: i64 = 0
+
+    let overlay_non_empty = false
+    let overlay_matched = overlay_needle.len() == 0u64
+    let verified_val: i64 = -1
+    let skill_matched = skill_needle.len() == 0u64
+
+    let i = s
+    while (i < e) {
+        let b = data[i]
+        if (b == 34u8) {
+            let str_start = i + 1u64
+            i = str_start
+            while (i < e) {
+                let sb = data[i]
+                if (sb == 34u8) {
+                    break
+                }
+                if (sb == 92u8) {
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+            }
+            if (i >= e) {
+                in_str = true
+                break
+            }
+            if (depth == 1) {
+                if (expect_key) {
+                    let klen = i - str_start
+                    if (klen == 10u64 && is_key_overlay_id(data, str_start, i)) {
+                        cur_key_id = 1
+                    } else if (klen == 8u64) {
+                        if (is_key_verified(data, str_start, i)) {
+                            cur_key_id = 2
+                        } else if (is_key_skill_id(data, str_start, i)) {
+                            cur_key_id = 3
+                        } else {
+                            cur_key_id = 0
+                        }
+                    } else {
+                        cur_key_id = 0
+                    }
+                    expect_key = false
+                } else if (after_colon) {
+                    if (cur_key_id == 1) {
+                        if (i > str_start) {
+                            overlay_non_empty = true
+                        }
+                        if (overlay_needle.len() > 0u64 && slice_contains(data, str_start, i, overlay_needle)) {
+                            overlay_matched = true
+                        }
+                    } else if (cur_key_id == 3) {
+                        if (skill_needle.len() > 0u64 && slice_contains(data, str_start, i, skill_needle)) {
+                            skill_matched = true
+                        }
+                    }
+                    cur_key_id = 0
+                    after_colon = false
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if (b == 123u8) {
+            depth += 1
+            if (depth == 1) {
+                expect_key = true
+                after_colon = false
+                cur_key_id = 0
+            } else if (depth == 2 && after_colon) {
+                cur_key_id = 0
+                after_colon = false
+            }
+            i += 1u64
+            continue
+        }
+        if (b == 125u8) {
+            depth -= 1
+            if (depth < 0) {
+                return LineClass {
+                    valid: false
+                    empty: false
+                    matched: false
+                    overlay_non_empty: false
+                    verified_true: false
+                }
+            }
+            if (depth == 0 && i != e - 1u64) {
+                return LineClass {
+                    valid: false
+                    empty: false
+                    matched: false
+                    overlay_non_empty: false
+                    verified_true: false
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if (b == 91u8) {
+            depth += 1
+            if (depth == 2 && after_colon) {
+                cur_key_id = 0
+                after_colon = false
+            }
+            i += 1u64
+            continue
+        }
+        if (b == 93u8) {
+            depth -= 1
+            if (depth < 1) {
+                return LineClass {
+                    valid: false
+                    empty: false
+                    matched: false
+                    overlay_non_empty: false
+                    verified_true: false
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if (depth == 1) {
+            if (b == 58u8) {
+                after_colon = true
+                i += 1u64
+                continue
+            }
+            if (b == 44u8) {
+                expect_key = true
+                after_colon = false
+                cur_key_id = 0
+                i += 1u64
+                continue
+            }
+            if (after_colon && !is_ascii_ws(b)) {
+                if (cur_key_id == 2) {
+                    if (is_lit_true(data, i, e)) {
+                        verified_val = 1
+                        i += 4u64
+                        cur_key_id = 0
+                        after_colon = false
+                        continue
+                    } else if (is_lit_false(data, i, e)) {
+                        verified_val = 0
+                        i += 5u64
+                        cur_key_id = 0
+                        after_colon = false
+                        continue
+                    }
+                }
+                cur_key_id = 0
+                after_colon = false
+            }
+        }
+        i += 1u64
+    }
+
+    if (in_str || depth != 0) {
+        return LineClass {
+            valid: false
+            empty: false
+            matched: false
+            overlay_non_empty: false
+            verified_true: false
+        }
+    }
+
+    let verified_ok = verified_mode == -1 || verified_val == verified_mode
+    let is_match = overlay_matched && verified_ok && skill_matched
+    LineClass {
+        valid: true
+        empty: false
+        matched: is_match
+        overlay_non_empty: overlay_non_empty
+        verified_true: verified_val == 1
+    }
+}
+
+priv fn new_summary(path: str, mode: str, tail_requested: u64) -> IndexSummary {
+    IndexSummary {
+        ok: true
+        engine: "blood_s0"
+        path: path.clone()
+        mode: mode.clone()
+        bytes_scanned: 0u64
+        total_rows: 0u64
+        valid_rows: 0u64
+        malformed_rows: 0u64
+        matched_rows: 0u64
+        overlay_id_non_empty: 0u64
+        verified_true: 0u64
+        tail_requested: tail_requested
+        tail_lines: Vec.new()
+    }
+}
+
+priv fn apply_line(
+    mut summary: IndexSummary,
+    data: [u8],
+    raw_start: u64,
+    raw_end: u64,
+    overlay_needle: [u8],
+    skill_needle: [u8],
+    verified_mode: i64,
+    collect_tail: bool
+) {
+    let cls = classify_line(data, raw_start, raw_end, overlay_needle, skill_needle, verified_mode)
+    if (cls.empty) {
+        return
+    }
+    summary.total_rows += 1u64
+    if (!cls.valid) {
+        summary.malformed_rows += 1u64
+        return
+    }
+    summary.valid_rows += 1u64
+    if (cls.matched) {
+        summary.matched_rows += 1u64
+        if (cls.overlay_non_empty) {
+            summary.overlay_id_non_empty += 1u64
+        }
+        if (cls.verified_true) {
+            summary.verified_true += 1u64
+        }
+        if (collect_tail) {
+            let (s, e) = trim_bounds(data, raw_start, raw_end)
+            let line_opt = bytes_to_str_lossy(data, s, e)
+            if (line_opt is .Some(line_str)) {
+                summary.tail_lines.push(line_str)
+            }
+        }
+    }
+}
+
+priv fn scan_bytes(data: [u8], filter: FilterConfig, path: str) -> IndexSummary {
+    let summary = new_summary(path, "scan", 0u64)
+    summary.bytes_scanned = data.len()
+    let overlay_needle = std.bytes.of_str(filter.overlay_id)
+    let skill_needle = std.bytes.of_str(filter.skill_id)
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while (i < data.len()) {
+        if (data[i] == 10u8) {
+            apply_line(mut summary, data, line_start, i, overlay_needle.view_of(), skill_needle.view_of(), filter.verified_mode, false)
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if (line_start < data.len()) {
+        apply_line(mut summary, data, line_start, data.len(), overlay_needle.view_of(), skill_needle.view_of(), filter.verified_mode, false)
+    }
+    summary
+}
+
+priv fn tail_bytes(data: [u8], n: u64, filter: FilterConfig, path: str) -> IndexSummary {
+    let summary = new_summary(path, "tail", n)
+    summary.bytes_scanned = data.len()
+    if (n == 0u64 || data.len() == 0u64) {
+        return summary
+    }
+    let overlay_needle = std.bytes.of_str(filter.overlay_id)
+    let skill_needle = std.bytes.of_str(filter.skill_id)
+
+    let starts: Vec<u64> = Vec.new()
+    let ends: Vec<u64> = Vec.new()
+    let pos: u64 = data.len()
+    while (pos > 0u64 && starts.len() < n) {
+        let end = pos
+        let start = pos
+        while (start > 0u64 && data[start - 1u64] != 10u8) {
+            start -= 1u64
+        }
+        let (ts, te) = trim_bounds(data, start, end)
+        if (ts < te) {
+            starts.push(ts)
+            ends.push(te)
+        }
+        if (start == 0u64) {
+            pos = 0u64
+        } else {
+            pos = start - 1u64
+        }
+    }
+
+    let idx = starts.len()
+    while (idx > 0u64) {
+        idx -= 1u64
+        apply_line(mut summary, data, starts[idx], ends[idx], overlay_needle.view_of(), skill_needle.view_of(), filter.verified_mode, true)
+    }
+    summary
+}
+
+pub fn scan_fd(fd: std.os.Fd, file_len: u64, filter: FilterConfig, path: str) -> IndexSummary needs { std.sys.Fs } fails { std.sys.IoError } {
+    let summary = new_summary(path, "scan", 0u64)
+    summary.bytes_scanned = file_len
+    let overlay_needle = std.bytes.of_str(filter.overlay_id)
+    let skill_needle = std.bytes.of_str(filter.skill_id)
+    let chunk_size: u64 = 4194304u64
+    let carry: Vec<u8> = Vec.new()
+    let offset: u64 = 0u64
+
+    while (offset < file_len) {
+        let remaining = file_len - offset
+        let to_read = if (remaining < chunk_size) { remaining } else { chunk_size }
+        let chunk = std.sys.Fs.read_exact_at(fd, offset, to_read)?
+        let chunk_view = chunk.view_of()
+        let line_start: u64 = 0u64
+        let i: u64 = 0u64
+        while (i < chunk_view.len()) {
+            if (chunk_view[i] == 10u8) {
+                if (carry.len() > 0u64) {
+                    let j = line_start
+                    while (j < i) {
+                        carry.push(chunk_view[j])
+                        j += 1u64
+                    }
+                    apply_line(mut summary, carry.view_of(), 0u64, carry.len(), overlay_needle.view_of(), skill_needle.view_of(), filter.verified_mode, false)
+                    carry.clear()
+                } else {
+                    apply_line(mut summary, chunk_view, line_start, i, overlay_needle.view_of(), skill_needle.view_of(), filter.verified_mode, false)
+                }
+                line_start = i + 1u64
+            }
+            i += 1u64
+        }
+        if (line_start < chunk_view.len()) {
+            let j = line_start
+            while (j < chunk_view.len()) {
+                carry.push(chunk_view[j])
+                j += 1u64
+            }
+        }
+        offset += to_read
+    }
+
+    if (carry.len() > 0u64) {
+        apply_line(mut summary, carry.view_of(), 0u64, carry.len(), overlay_needle.view_of(), skill_needle.view_of(), filter.verified_mode, false)
+    }
+    summary
+}
+
+pub fn tail_fd(fd: std.os.Fd, file_len: u64, n: u64, filter: FilterConfig, path: str) -> IndexSummary needs { std.sys.Fs } fails { std.sys.IoError } {
+    let summary = new_summary(path, "tail", n)
+    if (n == 0u64 || file_len == 0u64) {
+        return summary
+    }
+    let overlay_needle = std.bytes.of_str(filter.overlay_id)
+    let skill_needle = std.bytes.of_str(filter.skill_id)
+    let chunk_size: u64 = 65536u64
+
+    let rev_lines: Vec<Vec<u8>> = Vec.new()
+    let carry_suffix: Vec<u8> = Vec.new()
+    let pos: u64 = file_len
+    let scanned: u64 = 0u64
+
+    while (pos > 0u64 && rev_lines.len() < n) {
+        let to_read = if (pos < chunk_size) { pos } else { chunk_size }
+        let read_start = pos - to_read
+        let chunk = std.sys.Fs.read_exact_at(fd, read_start, to_read)?
+        let view = chunk.view_of()
+        scanned += to_read
+
+        let end = view.len()
+        let i = view.len()
+        while (i > 0u64 && rev_lines.len() < n) {
+            i -= 1u64
+            if (view[i] == 10u8) {
+                let seg_start = i + 1u64
+                let line_buf: Vec<u8> = Vec.new()
+                let k = seg_start
+                while (k < end) {
+                    line_buf.push(view[k])
+                    k += 1u64
+                }
+                if (carry_suffix.len() > 0u64) {
+                    let c: u64 = 0u64
+                    while (c < carry_suffix.len()) {
+                        line_buf.push(carry_suffix[c])
+                        c += 1u64
+                    }
+                    carry_suffix.clear()
+                }
+                let (ts, te) = trim_bounds(line_buf.view_of(), 0u64, line_buf.len())
+                if (ts < te) {
+                    rev_lines.push(line_buf)
+                }
+                end = i
+            }
+        }
+
+        if (end > 0u64 && rev_lines.len() < n) {
+            let new_carry: Vec<u8> = Vec.new()
+            let k: u64 = 0u64
+            while (k < end) {
+                new_carry.push(view[k])
+                k += 1u64
+            }
+            let c: u64 = 0u64
+            while (c < carry_suffix.len()) {
+                new_carry.push(carry_suffix[c])
+                c += 1u64
+            }
+            carry_suffix = new_carry
+        }
+        pos = read_start
+    }
+
+    if (pos == 0u64 && carry_suffix.len() > 0u64 && rev_lines.len() < n) {
+        let (ts, te) = trim_bounds(carry_suffix.view_of(), 0u64, carry_suffix.len())
+        if (ts < te) {
+            rev_lines.push(carry_suffix)
+        }
+    }
+
+    summary.bytes_scanned = scanned
+    let idx = rev_lines.len()
+    while (idx > 0u64) {
+        idx -= 1u64
+        let line_v = rev_lines[idx].view_of()
+        apply_line(mut summary, line_v, 0u64, line_v.len(), overlay_needle.view_of(), skill_needle.view_of(), filter.verified_mode, true)
+    }
+    summary
+}
+
+pub fn scan_path(path: str, filter: FilterConfig, tail_n: u64, is_tail: bool) -> IndexSummary needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        e => {
+            std.sys.Fs.close(move fd)?
+            return fail(e)
+        }
+    }
+    let summary = if (is_tail) {
+        tail_fd(fd, st.len, tail_n, filter, path) catch {
+            e => {
+                std.sys.Fs.close(move fd)?
+                return fail(e)
+            }
+        }
+    } else {
+        scan_fd(fd, st.len, filter, path) catch {
+            e => {
+                std.sys.Fs.close(move fd)?
+                return fail(e)
+            }
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    summary
+}

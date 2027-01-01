@@ -1,0 +1,77 @@
+namespace ledger_indexer_s0
+
+test "test_health_receipt" {
+    let h = health_receipt()
+    assert(h.ok)
+    assert(h.package == "ledger_indexer_s0")
+    assert(h.engine == "blood_s0")
+    assert(!h.unsafe_used)
+    assert(!h.crypto_std_used)
+    assert(h.secure_map_enforced)
+}
+
+test "scan_bytes_mixed_and_empty" {
+    let sample = "{\"overlay_id\":\"ov-1\",\"verified\":true,\"skill_id\":\"sk-a\"}\n\n{bad json\n{\"overlay_id\":\"\",\"verified\":false,\"skill_id\":\"sk-b\"}\n   \r\n{\"truncated\":\n"
+    let bs = std.bytes.of_str(sample)
+    let summary = scan_bytes(bs.view_of(), default_filter(), "mem.jsonl")
+    assert(summary.ok)
+    assert(summary.mode == "scan")
+    assert(summary.total_rows == 4u64)
+    assert(summary.valid_rows == 2u64)
+    assert(summary.malformed_rows == 2u64)
+    assert(summary.matched_rows == 2u64)
+    assert(summary.overlay_id_non_empty == 1u64)
+    assert(summary.verified_true == 1u64)
+}
+
+test "scan_bytes_filters_and_combined" {
+    let sample = "{\"overlay_id\":\"alpha-1\",\"verified\":true,\"skill_id\":\"route\"}\n{\"overlay_id\":\"alpha-2\",\"verified\":false,\"skill_id\":\"route\"}\n{\"overlay_id\":\"beta-1\",\"verified\":true,\"skill_id\":\"lint\"}\n"
+    let bs = std.bytes.of_str(sample)
+
+    let f_ov = FilterConfig { overlay_id: "alpha", verified_mode: -1, skill_id: "" }
+    let r_ov = scan_bytes(bs.view_of(), f_ov, "mem.jsonl")
+    assert(r_ov.matched_rows == 2u64)
+
+    let f_ver = FilterConfig { overlay_id: "", verified_mode: 1, skill_id: "" }
+    let r_ver = scan_bytes(bs.view_of(), f_ver, "mem.jsonl")
+    assert(r_ver.matched_rows == 2u64)
+
+    let f_sk = FilterConfig { overlay_id: "", verified_mode: -1, skill_id: "lint" }
+    let r_sk = scan_bytes(bs.view_of(), f_sk, "mem.jsonl")
+    assert(r_sk.matched_rows == 1u64)
+
+    let f_comb = FilterConfig { overlay_id: "alpha", verified_mode: 1, skill_id: "route" }
+    let r_comb = scan_bytes(bs.view_of(), f_comb, "mem.jsonl")
+    assert(r_comb.matched_rows == 1u64)
+    assert(r_comb.overlay_id_non_empty == 1u64)
+    assert(r_comb.verified_true == 1u64)
+}
+
+test "tail_bytes_ordering_and_no_trailing_newline" {
+    let sample = "{\"overlay_id\":\"r1\",\"verified\":true}\n{\"overlay_id\":\"r2\",\"verified\":false}\n{\"overlay_id\":\"r3\",\"verified\":true}"
+    let bs = std.bytes.of_str(sample)
+    let t = tail_bytes(bs.view_of(), 2u64, default_filter(), "mem.jsonl")
+    assert(t.ok)
+    assert(t.mode == "tail")
+    assert(t.tail_requested == 2u64)
+    assert(t.tail_lines.len() == 2u64)
+    assert(t.tail_lines[0] == "{\"overlay_id\":\"r2\",\"verified\":false}")
+    assert(t.tail_lines[1] == "{\"overlay_id\":\"r3\",\"verified\":true}")
+
+    let t_more = tail_bytes(bs.view_of(), 10u64, default_filter(), "mem.jsonl")
+    assert(t_more.tail_lines.len() == 3u64)
+}
+
+test "cli_health_and_unknown_command" {
+    let out = provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let args_ok: Vec<str> = ["health"]
+            let code_ok = run_cli_args(args_ok.view_of())
+            let args_bad: Vec<str> = ["bogus"]
+            let code_bad = run_cli_args(args_bad.view_of())
+            (code_ok, code_bad)
+        }
+    }
+    assert(out.0 == 0u8)
+    assert(out.1 == 1u8)
+}

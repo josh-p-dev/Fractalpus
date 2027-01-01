@@ -28,6 +28,7 @@ pub struct FanoutState {
 }
 
 /// Result of polling a single reader cursor.
+@derive(Copy)
 pub struct PollResult {
     pub ok: bool,
     pub reader_found: bool,
@@ -55,6 +56,7 @@ pub struct FanoutSnapshot {
 }
 
 /// Lag and wrap-around calculation result for a cursor relative to the producer.
+@derive(Copy)
 pub struct LagInfo {
     pub lagged: bool,
     pub wrapped: bool,

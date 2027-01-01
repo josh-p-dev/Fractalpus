@@ -23,6 +23,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.autopilot.os_backpressure_wave_governor import (
+    _utc_now_iso,
+)
 from fractalpus.autopilot.phase4_semantic_gate import (
     AST_MERGE_DRIVERS,
     normalize_ast_merge_driver,
@@ -307,10 +310,6 @@ def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> 
         except OSError:
             pass
         raise
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _is_valid_head_sha(sha: str) -> bool:

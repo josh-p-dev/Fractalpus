@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import sys
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -59,10 +61,15 @@ def test_stop_hub_terminates_tracked_native_blood_pid(tmp_path: Path) -> None:
     def _fake_alive(pid: int) -> bool:
         return pid == 424242 and alive_state["alive"]
 
-    def _fake_terminate(pid: int, _data: Any) -> bool:
-        terminated.append(pid)
-        alive_state["alive"] = False
-        return True
+    class _FakeProcess:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def terminate(self) -> None:
+            terminated.append(self.pid)
+            alive_state["alive"] = False
+
+    fake_psutil = types.SimpleNamespace(Process=_FakeProcess)
 
     with (
         patch.object(multi_repo_hub, "inspect_pid_lock", return_value=inactive_lock),
@@ -76,7 +83,8 @@ def test_stop_hub_terminates_tracked_native_blood_pid(tmp_path: Path) -> None:
             },
         ),
         patch.object(multi_repo_hub, "is_pid_alive", side_effect=_fake_alive),
-        patch.object(multi_repo_hub, "_terminate_hub_pid", side_effect=_fake_terminate),
+        patch.object(multi_repo_hub, "verify_process_ownership", return_value=(True, "verified")),
+        patch.dict(sys.modules, {"psutil": fake_psutil}),
     ):
         res = multi_repo_hub.stop_hub(timeout=0.5, hub_dir=hub_dir)
 

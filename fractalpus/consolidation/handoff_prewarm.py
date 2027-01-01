@@ -197,13 +197,17 @@ def run_prewarm_sync(
         )
 
         result = synthesize_lossless_shift_handoff(
-            conversation_id=clean_cid,
-            workspace_root=ws,
+            outgoing_cid=clean_cid,
             output_dir=cache_dir,
+            repo_root=ws,
         )
         if isinstance(result, dict):
-            handoff_payload = result
-            if md_path.is_file():
+            payload = result.get("handoff_payload")
+            handoff_payload = payload if isinstance(payload, dict) else result
+            raw_md = result.get("handoff_markdown")
+            if isinstance(raw_md, str) and raw_md:
+                md_text = raw_md
+            elif md_path.is_file():
                 md_text = md_path.read_text(encoding="utf-8", errors="replace")
     except Exception as exc:  # noqa: BLE001
         source = "prewarm_fallback"

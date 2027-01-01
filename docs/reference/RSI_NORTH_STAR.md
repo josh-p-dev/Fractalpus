@@ -111,6 +111,28 @@ gates with exact offending `seq` or effect counts.
 - Zero external runtime dependencies are required (Python standard library only).
 - No OS-level input injection is performed.
 
+## Live 6-Tuple Epistemic Capability Chain Runtime (`trace-v1`)
+
+The live runtime enforcement module lives at `fractalpus/epistemic/capability_chain_trace.py`
+and uses schema version `trace-v1` with SHA-256 parent-link chaining
+(`prev_hash -> entry_hash`, canonical sorted-key JSON, genesis `"0" * 64`).
+
+The 6 immutable `@dataclass(frozen=True)` runtime stages in canonical order are:
+
+1. `EvidenceSnapshot`
+2. `Hypothesis`
+3. `ActionPlan`
+4. `ExecutionReceipt`
+5. `DiffVerdict`
+6. `IndependentWitness`
+
+Verification CLI and test commands:
+
+```bash
+python -B -m fractalpus.epistemic.capability_chain_trace --validate <trace.ndjson>
+pytest -q tests/test_dc2_epistemic_trace_v1.py
+```
+
 ## Rollback Condition
 
 `W11-RSI-1` is strictly additive. Reverting `scripts/north_star_cul_demo.py`,

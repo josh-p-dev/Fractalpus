@@ -4,4 +4,4 @@
 - **4D Factory, Blood-First & 4-Gate Credit:** Prefer Blood-first kernel, SmartScripts/MCP before shell, and bind consumers (`DecisionContractV1`/`DecisionEffectV1`; staged deps -> `.ops/integration_backlog.json`). Ban `INTENT_META_SUBSTITUTION` & cement tests; expand Box A+Z unlocks; `invoked==0` = `UNREALIZED_POTENTIAL`.
 - **Zero Invented Caps:** Ban `HARD_CAP_*`, `MAX_TABS`, `MAX_WORKERS`, `clamp_*_concurrency`, `min(requested, HARD_CAP)`; govern concurrency via RAM/CPU, 429/`Retry-After` (separate RFC/WS/OS limits).
 - **Boundaries & Topology:** Fail-closed; `max_pcp_chars`/`max_current_chars`; `fractalpus bus` `L0->L1->L2->L3` (no L0/L1/L2 native workers; DRY `--level <L1|L2|L3> --role architect`).
-- **Reason+Expiry:** Anti-Pendulum; preserve hedges. Falsifiable acceptance & rollback.
+- **Reason+Expiry:** Anti-Pendulum; preserve hedges. Falsifiable acceptance & rollback. Record rejected options in decision log.

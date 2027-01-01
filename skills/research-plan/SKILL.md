@@ -99,7 +99,7 @@ fractalpus plan-council status
    ```
    Plans proposing discrete-event simulation or synthetic proxy substitution fail closed (exit `2`) unless backed by a tamper-evident `FeasibilityProbeReceiptV1` with `real_target_feasible=false`, non-empty `blocking_reasons`, and non-empty `probe_commands`.
 5. **Honesty & Effectiveness Contract:** Plan targets real 5-state effectiveness (`attempted -> executed -> delivered -> consumed -> outcome_verified`) and distinguishes `unit_verified != live_verified`.
-6. **Board & Bucket-A Rails:** Every L2/L3 maps to `--epic <N> --issue <M>` via `fractalpus board`; zero credential/secret leaks, zero forbidden paths, zero banned models.
+6. **Board & Bucket-A Rails:** Every L2/L3 maps to `--epic <N> --issue <M>` via `fractalpus board`; zero credential/secret leaks, zero forbidden paths, zero banned models. Follow `.github/ISSUE_TEMPLATE/` living forms and the 4 `living-issue-*` SmartScripts (`living-issue-author`, `living-issue-auditor`, `living-issue-memory-sync`, `living-issue-context-packer`) — no duplicated YAML templates or rubric prose in plans.
 
 ## 4. Phase 2 — Disjoint Build, Dual-Engine & Adversarial Verify
 1. Launch L2 -> Mode A L3 against frozen `plan.md`; optionally pair isolated disjoint worktrees via `fractalpus astra-pool run --manifest <astra_manifest.json>` (1-pass-per-PR cap for cross-family audits; see `[peer-reviewer](slashCommand;peer-reviewer)` and `[astra-sniper](slashCommand;astra-sniper)`). Rotate shifts via `fractalpus bus rebind --manifest <m> --parent-cid <cid>`.

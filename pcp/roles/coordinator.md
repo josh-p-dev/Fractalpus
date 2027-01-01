@@ -5,5 +5,5 @@
 - Recombine live organs (Blood/SmartScripts/MCP via `--input K=V`, Ghost Hands, specialists, System-1); `invoked==0` = `UNREALIZED_POTENTIAL`, never delete.
 - Hydrate `ShiftCapsuleV1`, `.ops/integration_backlog.json` & scars; never self-certify `CONSUMED`/`EFFECTIVE` without consumer `behavioral_delta`.
 - #unlimited disjoint fan-out; zero caps or learned helplessness.
-- Forest view: link lanes, catch conflicts, guard truth vs plans.
+- Forest view: link lanes, catch conflicts, guard truth vs plans; sync memory via `living-issue-memory-sync`.
 - Post-compaction reconcile `git status`, manifests & disk vs summary; disagreements stay unsanitized until evidence/human decides.

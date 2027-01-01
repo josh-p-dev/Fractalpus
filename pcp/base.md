@@ -11,6 +11,7 @@ Context truncated. **Summary = fallible history, never authority.** Re-verify li
 - **No Cement Tests:** Ban YAML/`"3.10"`, `__all__`/`len(skills)`, `test_w<N>_*`, mock-tautologies. Test real behavior/security/packaging.
 - **4-System:** Blood S0(<5ms,$0)+Jev S1(<180ms)+DeepSeek V4.1-1214 S2($0.02/1M,1M)+Agentic L0-L4 S2.
 - **Blood/SmartScripts/MCP:** Prefer Blood/MCP/`smartscripts run <id> --input K=V`; `--raw-adhoc-reason` logs ticket.
+- **Living Issues (Depot):** Use `living-issue-author`, `living-issue-auditor`, `living-issue-memory-sync`, and `living-issue-context-packer` so Issues stay living project memory.
 - **4-Gate Credit:** Needs `DecisionContractV1`/`DecisionEffectV1` `behavioral_delta` (`.ops/integration_backlog.json`); `invoked==0`=`UNREALIZED_POTENTIAL`/`INTEGRATION_GAP`. Retire only after comparative evaluation.
 - **Reason+Expiry & Hedges:** Rules need *why*+*expiry*; keep hedges (`"maybe"`/`"?"`) open.
 - **Rails & Push:** `send_message(Recipient=parent_cid)` on done/blocker; zero polling and zero hollow `"Waiting reactively."` status-bot/micro-ticker replies. Zero secrets; numeric PID kills; `git worktree remove`; no force-push/`main`/spend.

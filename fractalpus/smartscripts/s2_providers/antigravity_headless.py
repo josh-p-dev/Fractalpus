@@ -363,7 +363,11 @@ class AntigravityHeadlessProvider(MultimodalS2Provider):
             ):
                 response_result = spawn_result
             else:
-                response_result = ""
+                raise S2ProviderUnavailableError(
+                    f"Provider '{self.provider_id}' cannot return a response because no "
+                    "response collector (response_fn) or inline response payload "
+                    "('raw_text', 'text', 'response', 'output') was provided."
+                )
 
             raw_text = redact_egress_text(_extract_text(response_result))
             payload = _extract_json_payload(raw_text)

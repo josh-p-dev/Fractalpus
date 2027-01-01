@@ -29,6 +29,10 @@ from fractalpus.autopilot.journal_compactor import (
     compact_jsonl_journal,
     summarize_lock_contention,
 )
+from fractalpus.autopilot.lease_aware_worktree_sweeper import (
+    LeaseAwareSweepReceipt,
+    sweep_stale_and_locked_worktrees,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
@@ -1036,6 +1040,21 @@ class DiskWorktreeWatchdog:
                     ).strip()
                     errors.append(f"worktree prune failed: {detail}")
 
+        # Delegate expired-lease locked & stale pool/* / sniper/* reclamation.
+        try:
+            lease_receipt = self.sweep_lease_aware(
+                base_ref=base_ref,
+                dry_run=dry_run,
+            )
+            for wt_path in lease_receipt.removed_worktrees:
+                if wt_path not in removed:
+                    removed.append(wt_path)
+            if lease_receipt.pruned_metadata:
+                pruned_metadata = True
+            errors.extend(lease_receipt.errors)
+        except Exception as exc:  # noqa: BLE001 - fail-open on lease-aware pass
+            logging.getLogger(__name__).debug("sweep_lease_aware skipped: %s", exc)
+
         return WatchdogSweepReceipt(
             disk=disk,
             total_worktrees=len(records),
@@ -1311,6 +1330,40 @@ class DiskWorktreeWatchdog:
     def get_lock_contention_summary(self) -> dict[str, Any]:
         """Return cross-OS lock contention telemetry for ``worktree_claim_lock``."""
         return get_lock_contention_summary()
+
+    def sweep_lease_aware(
+        self,
+        *,
+        base_ref: str = "HEAD",
+        dry_run: bool = True,
+        bus_dirs: Iterable[str | Path] = (),
+        unlock_unleased_locked: bool = False,
+        receipt_path: str | Path | None = None,
+    ) -> LeaseAwareSweepReceipt:
+        """Invoke the lease-aware sweeper for stale/locked ``pool/*`` and ``sniper/*`` worktrees."""
+        effective_bus_dirs = list(bus_dirs)
+        if self.shifts_dir is not None:
+            effective_bus_dirs.append(self.shifts_dir)
+        if dry_run:
+            return sweep_stale_and_locked_worktrees(
+                self.repo_root,
+                base_ref=base_ref,
+                dry_run=True,
+                bus_dirs=effective_bus_dirs,
+                protected_branches=self.protected_branches,
+                unlock_unleased_locked=unlock_unleased_locked,
+                receipt_path=receipt_path,
+            )
+        with worktree_claim_lock(self.repo_root):
+            return sweep_stale_and_locked_worktrees(
+                self.repo_root,
+                base_ref=base_ref,
+                dry_run=False,
+                bus_dirs=effective_bus_dirs,
+                protected_branches=self.protected_branches,
+                unlock_unleased_locked=unlock_unleased_locked,
+                receipt_path=receipt_path,
+            )
 
     def reap_via_safe_reaper(
         self,

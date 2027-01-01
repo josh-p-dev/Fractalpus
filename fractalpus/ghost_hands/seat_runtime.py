@@ -1240,9 +1240,15 @@ class SeatRuntimeManager:
             if ttl_seconds is not None
             else None
         )
-        seat = self.create_seat(surface_kind, **kwargs)
+        cls = _SURFACE_REGISTRY.get(surface_kind)
+        if cls is None:
+            raise ValueError(
+                f"Unknown surface_kind '{surface_kind}'. Supported: {sorted(_SURFACE_REGISTRY)}."
+            )
+        seat = cls(**kwargs)
         now_ns = time.time_ns()
         with self._lock:
+            self._seats[seat.seat_id] = seat
             self._leases[seat.seat_id] = SeatLease(
                 seat_id=seat.seat_id,
                 owner_id=owner_id,

@@ -622,23 +622,25 @@ class BrowserFarm:
         action_type: str | None = None,
         detail: Any = None,
     ) -> None:
-        self.violation_audit_log.append(
-            {
-                "timestamp_utc": _utc_now_iso(),
-                "lease_id": lease_id,
-                "action_type": action_type,
-                "reason": reason,
-                "detail": detail,
-            }
-        )
+        with self._lock:
+            self.violation_audit_log.append(
+                {
+                    "timestamp_utc": _utc_now_iso(),
+                    "lease_id": lease_id,
+                    "action_type": action_type,
+                    "reason": reason,
+                    "detail": detail,
+                }
+            )
 
     def _require_active_lease(self, lease_id: str) -> BrowserProfileLease:
-        lease = self._leases.get(lease_id)
-        if lease is None:
-            raise BrowserFarmError(f"Unknown browser profile lease: {lease_id}")
-        if not lease.active:
-            raise BrowserFarmError(f"Browser profile lease is inactive: {lease_id}")
-        return lease
+        with self._lock:
+            lease = self._leases.get(lease_id)
+            if lease is None:
+                raise BrowserFarmError(f"Unknown browser profile lease: {lease_id}")
+            if not lease.active:
+                raise BrowserFarmError(f"Browser profile lease is inactive: {lease_id}")
+            return lease
 
     def provision_profile(
         self,
@@ -678,10 +680,14 @@ class BrowserFarm:
         )
 
         marker_path = user_data_dir / "ghost_hands_lease.json"
-        marker_path.write_text(
-            json.dumps(lease.to_dict(), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        try:
+            marker_path.write_text(
+                json.dumps(lease.to_dict(), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        except Exception:
+            shutil.rmtree(user_data_dir, ignore_errors=True)
+            raise
 
         with self._lock:
             self._leases[lease_id] = lease
@@ -791,8 +797,9 @@ class BrowserFarm:
         hardware_driver: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Register an isolated tab group and optionally drive navigation via hardware input."""
-        self._require_active_lease(lease_id)
-        self._tab_groups.setdefault(lease_id, []).append(spec)
+        with self._lock:
+            self._require_active_lease(lease_id)
+            self._tab_groups.setdefault(lease_id, []).append(spec)
 
         receipts: list[dict[str, Any]] = []
         if hardware_driver is not None:

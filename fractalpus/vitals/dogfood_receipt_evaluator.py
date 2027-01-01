@@ -14,6 +14,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from fractalpus.epistemic.honesty_ladder_auditor import (
+    HONESTY_LADDER_ERROR_CODE,
+    HonestyAuditResult,
+    HonestyLadderViolationError,
+    audit_honesty_ladder,
+)
+
 SCHEMA_VERSION = "1.0"
 
 EvidenceClass = Literal[
@@ -170,11 +177,43 @@ def summarize_stage_receipt(receipt: EngineStageReceipt) -> dict[str, Any]:
     }
 
 
+def audit_stage_honesty_ladder(
+    receipt: EngineStageReceipt,
+    *,
+    raise_on_violation: bool = False,
+) -> HonestyAuditResult:
+    """Audit a stage receipt using the strict Honesty Ladder provenance auditor."""
+    claimed_level = "live_verified" if receipt.live_verified else (
+        "unit_verified" if receipt.unit_verified else "mock_only"
+    )
+    sha_artifacts = receipt.metrics.get("artifact_hashes")
+    if isinstance(sha_artifacts, Sequence) and not isinstance(sha_artifacts, (str, bytes)):
+        artifacts: Sequence[Any] = sha_artifacts
+    else:
+        artifacts = list(receipt.artifacts)
+    evidence: dict[str, Any] = {
+        "evidence_class": receipt.evidence_class,
+        "command": receipt.metrics.get("command"),
+        "exit_code": receipt.metrics.get("exit_code"),
+        "unit_verified": receipt.unit_verified,
+        "is_live": receipt.live_verified and receipt.evidence_class not in NON_LIVE_EVIDENCE_CLASSES,
+        "synthetic_smoke": receipt.evidence_class == "synthetic_smoke",
+        "mocked": receipt.evidence_class == "mock_only",
+        "artifacts": artifacts,
+    }
+    return audit_honesty_ladder(
+        claimed_level,
+        evidence,
+        raise_on_violation=raise_on_violation,
+    )
+
+
 def evaluate_dogfood_receipts(
     stages: Sequence[EngineStageReceipt],
     *,
     live_mode: bool = True,
     require_artifacts: bool = False,
+    require_sha384_provenance: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a sequence of stage receipts with fail-closed honesty semantics.
 
@@ -195,6 +234,8 @@ def evaluate_dogfood_receipts(
 
     for stage in stages:
         validate_stage_honesty(stage)
+        if require_sha384_provenance and stage.live_verified:
+            audit_stage_honesty_ladder(stage, raise_on_violation=True)
 
     missing_artifacts: list[dict[str, str]] = []
     if require_artifacts:
@@ -364,6 +405,7 @@ def evaluate_onboarding_payload(
 
 __all__ = [
     "EVIDENCE_CLASSES",
+    "HONESTY_LADDER_ERROR_CODE",
     "NON_LIVE_EVIDENCE_CLASSES",
     "ONBOARD_CONCURRENCY_KEYS",
     "ONBOARD_GHOST_HANDS_KEYS",
@@ -373,7 +415,10 @@ __all__ = [
     "DogfoodCycleReport",
     "EngineStageReceipt",
     "EvidenceClass",
+    "HonestyAuditResult",
+    "HonestyLadderViolationError",
     "SyntheticTheaterViolationError",
+    "audit_stage_honesty_ladder",
     "build_dogfood_cycle_report",
     "evaluate_dogfood_receipts",
     "evaluate_onboarding_payload",

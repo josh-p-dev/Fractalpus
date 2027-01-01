@@ -185,14 +185,14 @@ Key nested v3 surfaces:
 | `fractalpus board` | `bootstrap`, `create`, `link`, `transition`, `comment`, `close`, `board`, `audit`, `apply-plan` | Jira-grade GitHub Epics, native Sub-Issues, status transitions, self-healing drift audit, and wave plan application |
 | `fractalpus consent-onboarding` | `[options]` | Universal consent-first onboarding discovery CLI |
 | `fractalpus do` | `"<intent>" [--path P ...] [--dry-run] [--no-auto-compose] [--escape-reason R] [--json]` \| `stage --status\|--promote\|--demote` | Thin cellular S0/S1/S2 intent router with HMAC-signed `do.receipt.v1` receipts, circuit-breaker pin rollback, and `<100ms` stage demotion |
-| `fractalpus depot` | `status\|catalog\|probe\|run [--json]` | Zero-shelfware Smartscript-Depot v0.2.x dynamic capability bridge CLI |
+| `fractalpus depot` | `status\|catalog\|probe\|run [--json]` | Backward-compatible alias for `fractalpus smartscripts depot` (Smartscript-Depot v0.2.x dynamic capability bridge) |
 | `fractalpus frontier-belief-swarm` | `status\|verify\|transfer [--json]` | Bayesian Belief DAG, Swarm Thermodynamics, and privacy-airlocked cross-project transfer CLI |
 | `fractalpus projects` | `discover\|bootstrap\|launch\|transfer [--json]` | First-class multi-project Antigravity L0 orchestrator CLI |
 | `fractalpus rsi-cockpit` | `render\|status [--no-network] [--json]` | Live wave-over-wave RSI behavioral delta cockpit renderer (`HTML`/`Markdown`/`JSONL`) |
 | `fractalpus frontier-visual-ux` | `status\|verify\|crucible [--json]` | Pillar F4 spatial UI memory, modality-true UX judge & Bloodshot UX crucible CLI |
 | `fractalpus speculative` | `status\|race [--json]` | Cellular speculative execution race & telemetry CLI organ |
 | `fractalpus gh-portal` | `plan`, `screen`, `file-issue`, `mint-epic` | Composable 3-gear GitHub Issues & Mega-Epics organ (Blood S0 scrubber/validator + Jev S1 dedup/atomicity + DeepSeek S2 planner) |
-| `fractalpus hunt-smartscripts` | `scan\|synthesize\|tune-jev\|reflex-check` | Autonomic repo-specific SmartScript hunter, gravity-well composition reflex, and Jev 1.16.0 empirical tuner |
+| `fractalpus hunt-smartscripts` | `scan\|synthesize\|tune-jev\|reflex-check` | Backward-compatible alias for `fractalpus smartscripts hunt` (repo-specific SmartScript hunter and Jev 1.16.0 tuner) |
 | `fractalpus intervention-credit` | `[options]` | SS-31 intervention-aware credit attribution CLI |
 | `fractalpus intel` | `status\|ask\|json\|auth\|probe` | Embedded OpenRouter DeepSeek V4.1-1214 System-2 organ with redaction, cache, and budget tracking |
 | `fractalpus jev-craft` | `lint\|permute\|design\|patterns\|cost` | Jev 1.16.0 LTSafe craft advisor: lint packs, permute Choice options, recommend patterns, design starter packs, and estimate costs |
@@ -201,7 +201,7 @@ Key nested v3 surfaces:
 | `fractalpus catalog` | `[options]` | Browse and inspect bundled skills, SmartScripts, and capabilities |
 | `fractalpus demo` | `[options]` | Interactive guided demo and showcase of Fractalpus capabilities |
 | `fractalpus btw` | `[options]` | Quick side-question / background context query without derailing the active mission |
-| `fractalpus script-hunt` | `[options]` | Hunt and propose reusable SmartScript candidates from recent repo workflows |
+| `fractalpus script-hunt` | `[options]` | Backward-compatible alias for `fractalpus smartscripts hunt` (hunt and propose reusable SmartScript candidates) |
 | `fractalpus start` | `[options]` | Guided quick-start entry point to launch Fractalpus in a repository |
 | `fractalpus commute` | `[options]` | Two-way commute voice copilot and hands-free mission briefings |
 | `fractalpus connect` | `[options]` | Connect and configure external harnesses, IDEs, or remote swarm endpoints |
@@ -228,14 +228,14 @@ Key nested v3 surfaces:
 | `fractalpus jit` | `[--trials <n>] [--json]` | Run Trace JIT stack-descent ablation and guard checks |
 | `fractalpus metrics` | `[--ops-dir <dir>] [--json \| --markdown] [--out <path>]` | Aggregate empirical cross-wave RSI & depth telemetry (Swarm RSI reporting) |
 | `fractalpus models` | `set`, `show` | View merged effective model config/overrides or atomically update tier slugs and bans |
-| `fractalpus nozzle` | `run\|list\|verify` | Cellular SmartScript nozzle runner (`board-batch`, `blind-council`, `verify/slice`) |
+| `fractalpus nozzle` | `run\|list\|verify` | Backward-compatible alias for `fractalpus smartscripts nozzle` (cellular SmartScript nozzle runner) |
 | `fractalpus octopus-census` | `[args...]` | Live 110-organ activation census & capability ledger report |
 | `fractalpus onboard` | `[--repo <dir>] [options]` | Guided `<30s` cold onboarding and repository readiness workflow |
 | `fractalpus oss-shield` | `[--repo <dir>] [--json] [options]` | Run OSS hygiene and zero-leakage shield checks |
 | `fractalpus peer-review` | `enable\|disable\|status\|run [--harness claude-code\|codex] [--pr <num>] [--json]` | Run unified cross-harness PR peer reviews (`scripts/peer_reviewer.py`) |
 | `fractalpus preset` | `[--list] <balanced\|frontier-heavy\|budget-fast> [--repo <dir>]` | List or apply curated model and shift-budget presets |
 | `fractalpus profile` | `[--ledger <path>] [--json]` | Inspect cognitive trace profiler ledger and spend summaries |
-| `fractalpus script` | `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` | Record, compile, run, list, inspect, heal, rollback, and stat SmartScripts |
+| `fractalpus script` | `record`, `compile`, `run`, `list`, `inspect`, `heal`, `rollback`, `stats` | Backward-compatible alias for `fractalpus smartscripts` (deprecated; prefer `fractalpus smartscripts`) |
 | `fractalpus skills-mesh` | `list`, `route`, `graph`, `verify`, `doctor` | Unified autonomic Skills Reflex Mesh: discover skills, route queries/hooks, render capability dependency graphs (`json\|mermaid\|text`), verify metadata/cycles (`--strict`), and diagnose index/module status (`--repo-root`, `--index-path`, `--json`) |
 | `fractalpus status` | `[--repo <dir>]` | Inspect plugin version, install mode/target, repo schema, overrides, and legacy conflicts |
 | `fractalpus team` | `join`, `lease`, `renew`, `release`, `status`, `branch` | Multi-human co-swarm coordination with GitHub-native TTL leases, fencing tokens, and `swarm/<handle>/<slug>` branches ([`docs/W23E_MULTI_HUMAN_COSWARM.md`](archive/research/W23E_MULTI_HUMAN_COSWARM.md)) |
@@ -268,7 +268,7 @@ Key nested v3 surfaces:
 | `fractalpus route` | `[recommend\|ledger\|budget]` | Cross-harness routing economy |
 | `fractalpus rsi` | `[args...]` | Autonomous RSI cycle and diagnostics |
 | `fractalpus scar` | `[triage\|draft-repro]` | Scar triage and repro drafting |
-| `fractalpus smartscripts` | `[args...]` | SmartScript catalog and lifecycle |
+| `fractalpus smartscripts` | `[args...]` | **Canonical entrypoint** for SmartScript catalog, hunting, compilation, benchmarking, healing, nozzle/depot bridges, and lifecycle (legacy aliases: `script`, `hunt-smartscripts`, `script-hunt`, `nozzle`, `depot`, `smartscript-compile`, `smartscript-bench`, `smartscript-compound`, `smartscript-heal`, `smartscript-native`) |
 | `fractalpus specialization` | `[select\|propose\|eval\|scorecard]` | Agent specialization selection & scorecards |
 | `fractalpus stack-profile` | `[--repo <dir>] [--max-depth <n>] [--json] [--summary] [--pre-pr-plan]` | `<3s` Universal Stack-Aware Repository Auto-Profiler (alias for `fractalpus init stack-profile`) |
 | `fractalpus stigmergy` | `[args...]` | Stigmergic coordination compiler |
@@ -352,12 +352,12 @@ Key nested v3 surfaces:
 | `fractalpus work-market` | `post\|claim\|settle\|train` | Flat event-sourced `#1396` work-market and HEAD-SHA merge-train portal |
 | `fractalpus autopilot-verify` | `rpc-health\|workspace-parity\|verify` | Sovereign autopilot RPC/CLI health bridge and workspace parity verifier |
 | `fractalpus daemon-watchdog` | `launch\|watchdog\|reap` | Native breakaway daemon launcher, 60s hook watchdog, and disk-pressure reaper |
-| `fractalpus smartscript-compile` | `compile\|verify\|stats` | Trace-to-hybrid-smartscript compiler for deterministic+S1 workflow graduation |
+| `fractalpus smartscript-compile` | `compile\|verify\|stats` | Backward-compatible alias for `fractalpus smartscripts compile` (trace-to-hybrid-smartscript compiler) |
 | `fractalpus wire-mesh` | `route\|budget\|status` | Native Blood `#1396` market router and modality budget portal |
 | `fractalpus crucible-gen4-live` | `run\|verify\|report` | Live-LLM 2-stage `#368-v2` `Gen_4` FOOM runner and active `<=4KB` slim-membrane bus pipeline |
 | `fractalpus crystallize` | `run\|verify\|status` | 4-rung Taste-the-Sauce autonomic crystallizer and Jev `1.16` semantic boundary portal compiler |
 | `fractalpus prompt-audit` | `scan\|report\|retire` | Pillar-4-safe autophagy and prompt-retirement auditor |
-| `fractalpus smartscript-bench` | `run\|mutant\|parity` | `SCAR_CONTRACT` mutant checker and native-vs-Python SmartScript parity benchmark |
+| `fractalpus smartscript-bench` | `run\|mutant\|parity` | Backward-compatible alias for `fractalpus smartscripts bench` (`SCAR_CONTRACT` mutant checker and native-vs-Python parity benchmark) |
 | `fractalpus genius-capsule` | `pack\|verify\|inspect` | Pack, verify, and inspect signed executable `GeniusCapsuleV1` artifacts |
 | `fractalpus hardware-probe` | `[--json] [--device-preference <dev>] [--fast]` | Probe cross-OS hardware and multi-Python GPU/accelerator capabilities |
 | `fractalpus lifecycle-audit` | `scan\|cli-only\|run-post-wave` | Audit organ lifecycle consumption and run post-wave consolidation autowiring |

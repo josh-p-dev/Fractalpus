@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from . import exec_receipt_guard as exec_receipt_guard
+
 _SUBMODULES: frozenset[str] = frozenset(
     {
         "agentic_engine",

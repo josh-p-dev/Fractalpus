@@ -141,7 +141,25 @@ def record_degraded_organ(
         except OSError:
             jsonl_path = None
 
-    if jsonl_path is not None:
+    target_ops_dir: pathlib.Path | None = (
+        jsonl_path.parent
+        if jsonl_path is not None
+        else (pathlib.Path(ops_dir) if ops_dir is not None else None)
+    )
+    suppressed_during_upgrade = False
+    if err_type == "ModuleNotFoundError" and target_ops_dir is not None:
+        try:
+            from fractalpus.upgrade_cells.upgrade_sentinel_lock import (
+                is_upgrade_in_progress,
+            )
+
+            if is_upgrade_in_progress(target_ops_dir):
+                suppressed_during_upgrade = True
+                row["suppressed_during_upgrade"] = True
+        except Exception:  # noqa: S110
+            pass
+
+    if jsonl_path is not None and not suppressed_during_upgrade:
         try:
             line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
             with jsonl_path.open("a", encoding="utf-8") as fh:

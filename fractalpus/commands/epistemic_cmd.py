@@ -30,6 +30,7 @@ subcommands:
   tournament    Run or inspect speculative policy replay and blind decomposition.
   extinction    Evaluate belief records with the BeliefExtinctionTracker.
   scar-to-gate  Cluster recurring scars and synthesize ROI-ranked CI gate proposals.
+  trace-validate  Validate a trace-v1 6-tuple epistemic capability chain NDJSON log.
 
 Run `fractalpus epistemic <subcommand> --help` for subcommand options.
 """
@@ -541,6 +542,31 @@ def _cmd_scar_to_gate(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_trace_validate(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="fractalpus epistemic trace-validate",
+        description="Validate a trace-v1 6-tuple epistemic capability chain NDJSON log.",
+    )
+    parser.add_argument(
+        "path",
+        type=_repo_path,
+        help="Repository path to the trace-v1 NDJSON file to validate.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    from fractalpus.epistemic import capability_chain_trace
+
+    result = capability_chain_trace.validate_trace_chain(Path(args.path))
+    summary = (
+        f"OK: {result.records_validated} records validated"
+        if result.ok
+        else f"FAIL: {result.error or 'trace validation failed'}"
+    )
+    _emit(result, as_json=args.json, summary=summary)
+    return 0 if result.ok else 1
+
+
 _SUBCOMMAND_HANDLERS = {
     "tablets": _cmd_tablets,
     "null-work": _cmd_null_work,
@@ -551,6 +577,7 @@ _SUBCOMMAND_HANDLERS = {
     "tournament": _cmd_tournament,
     "extinction": _cmd_extinction,
     "scar-to-gate": _cmd_scar_to_gate,
+    "trace-validate": _cmd_trace_validate,
 }
 
 

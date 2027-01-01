@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.69] - 2027-01-01
+
+**Pure-Blood `merkle_proof_s0`, 500-Worktree Shard Manager, 10K-Ticket Chaos Crucible & Wave-15 Release** (**26/26 consecutive published green micro-releases!**) shipping **17 merged commits** since `v5.21.68`, completing **`FL #8965` (Pure-Blood `merkle_proof_s0`)**, **`FK #8958` (3/3)**, **`FM` (3/3)**, **`FN #8980` (3/3)**, **`FD #8913` (`FD-3`)**, **`ET-1`**, **`FO-1/2`**, and **`FQ-1/2`**!
+
+### Added — Pure-Blood `merkle_proof_s0` & Native Parity (`FL #8965` 3/3)
+- **`FL-1` Pure-Blood `merkle_proof_s0` (`#8966`, `#9005`):** Native Blood SHA-384 Merkle inclusion-proof verifier crate wired into `fractalpus-native` CLI.
+- **`FL-2` & `FL-3` Native Parity & Provenance Auditor (`#8967` `#8982`, `#8968` `#8990`):** Cross-OS native CLI subcommand parity suite and binary build-provenance & SHA-384 manifest auditor.
+
+### Added & Refactored — Crucibles (`FM`), PQC/Air-Gap (`FN`), Routing/Strangler-Fig (`FK`), Scale/Security (`ET-1`, `FD-3`), Board/Memory (`FO`) & Desktop/HUD (`FQ`)
+- **`FM` Consent Auditor, 10K-Ticket Chaos & `<200ms` Rollback Crucible (`#8970` `#8989`, `#8971` `#8979`, `#8972` `#8991`):** Multi-repo consent receipt auditor, 10K-ticket board-sync chaos crucible, and cross-OS upgrade & atomic N-1 rollback recovery crucible (`<200ms`).
+- **`FN` PQC Deprecation Auditor, Air-Gap Mirror Reconciler & Retention Compactor (`#8983` `#8997`, `#8985` `#9002`, `#8987` `#9006`):** Cross-repo PQC algorithm deprecation auditor, multi-workspace air-gap mirror receipt reconciler, and autopilot artifact/log retention compactor (**Epic `FN #8980` 3/3**).
+- **`FK-1` & `FK-3` (`#8960` `#8977`, `#8964` `#8992`):** Cold-start prior calibrator and pure-helper extraction from `hands_cmd` & `proof_carrying_capsules` (**Epic `FK #8958` 3/3**).
+- **`FD-3` & `ET-1` (`#8916` `#8942`, `#8842` `#8870`):** Enterprise secrets-boundary & Bucket-A redaction fuzz verifier and 500-worktree & git object-pool shard manager.
+- **`FO-1/2` & `FQ-1/2` (`#8996`, `#8999`, `#9009`, `#9011`):** Portfolio rollup certifier, cross-shift selective context relevance scorer, cross-OS Canon Law 1 compliance auditor, and multi-wave bandit regret & cost-efficiency leaderboard.
+
 ## [5.21.68] - 2027-01-01
 
 **Quarter-Century Streak (`25/25`!) — Multi-Python Parity, GitHub Quota Allocator, Zero-Trust Air-Gap Replay & Wave-13/14 Release** shipping **15 merged commits** since `v5.21.67`, completing **6 full Epics**: **`FF #8922`**, **`FG #8923`**, **`FE #8917`**, **`FH #8943`**, **`FI #8944`**, and **`FJ #8957`**, plus **`FD-1 #8933`** & **`FD-2 #8940`**!

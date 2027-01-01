@@ -1,0 +1,259 @@
+namespace train_queue_s0
+
+@derive(std.Json)
+pub struct BatchPackPrInput {
+    pub pr_number: i64
+    pub priority: i64
+    pub created_at: str
+    pub files: Vec<str>
+    pub depends_on: Vec<i64>
+    pub lane_affinity: str
+}
+
+@derive(std.Json)
+pub struct TrainLaneInput {
+    pub lane_id: str
+    pub kind: str
+    pub capacity: i64
+}
+
+@derive(std.Json)
+pub struct BatchPackRequest {
+    pub lanes: Vec<TrainLaneInput>
+    pub prs: Vec<BatchPackPrInput>
+}
+
+@derive(std.Json)
+pub struct LaneBatchAssignment {
+    pub lane_id: str
+    pub pr_numbers: Vec<i64>
+}
+
+@derive(std.Json)
+pub struct PackedBatch {
+    pub batch_index: u64
+    pub assignments: Vec<LaneBatchAssignment>
+}
+
+@derive(std.Json)
+pub struct BatchPackResponse {
+    pub ok: bool
+    pub backend: str
+    pub batches: Vec<PackedBatch>
+    pub unscheduled: Vec<i64>
+    pub total_prs: u64
+    pub scheduled_prs: u64
+    pub error: str
+    pub error_code: str
+}
+
+priv fn pack_pr_comes_before(a: BatchPackPrInput, b: BatchPackPrInput) -> bool {
+    if (a.priority != b.priority) {
+        return a.priority > b.priority
+    }
+    if (a.created_at != b.created_at) {
+        return a.created_at < b.created_at
+    }
+    a.pr_number < b.pr_number
+}
+
+priv fn files_overlap_list(a_files: Vec<str>, b_files: Vec<str>) -> bool {
+    for af in a_files {
+        for bf in b_files {
+            if (globs_overlap(af, bf)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn find_pr_index(prs: Vec<BatchPackPrInput>, pr_number: i64) -> i64 {
+    let i: u64 = 0
+    while (i < prs.len()) {
+        if (prs[i].pr_number == pr_number) {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn deps_satisfied(
+    pr: BatchPackPrInput,
+    prs: Vec<BatchPackPrInput>,
+    scheduled_in_batch: Vec<i64>,
+    current_batch: i64
+) -> bool {
+    for dep in pr.depends_on {
+        let dep_idx = find_pr_index(prs, dep)
+        if (dep_idx >= 0) {
+            let b = scheduled_in_batch[dep_idx.to_u64()]
+            if (b < 0 || b >= current_batch) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn choose_lane(
+    affinity: str,
+    lanes: Vec<TrainLaneInput>,
+    lane_counts: Vec<u64>
+) -> i64 {
+    let best: i64 = -1
+    let best_count: u64 = 0
+    let i: u64 = 0
+    while (i < lanes.len()) {
+        let lane = lanes[i]
+        let affinity_ok = affinity.is_empty() || lane.lane_id == affinity
+        let cap_ok = lane.capacity <= 0 || lane_counts[i].to_i64() < lane.capacity
+        if (affinity_ok && cap_ok) {
+            if (best < 0 || lane_counts[i] < best_count) {
+                best = i.to_i64()
+                best_count = lane_counts[i]
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+pub fn pack_train_batches(req: BatchPackRequest) -> BatchPackResponse {
+    let n = req.prs.len()
+    let num_lanes = req.lanes.len()
+
+    if (n == 0) {
+        return BatchPackResponse {
+            ok: true
+            backend: "blood_s0"
+            batches: []
+            unscheduled: []
+            total_prs: 0
+            scheduled_prs: 0
+            error: ""
+            error_code: ""
+        }
+    }
+
+    if (num_lanes == 0) {
+        return BatchPackResponse {
+            ok: false
+            backend: "blood_s0"
+            batches: []
+            unscheduled: []
+            total_prs: n
+            scheduled_prs: 0
+            error: "no train lanes provided"
+            error_code: "NO_LANES"
+        }
+    }
+
+    let sorted_idx: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        sorted_idx.push(i)
+    }
+
+    // Insertion sort indices by (-priority, created_at asc, pr_number asc)
+    let i: u64 = 1
+    while (i < n) {
+        let key_idx = sorted_idx[i]
+        let j = i
+        while (j > 0 && pack_pr_comes_before(req.prs[key_idx], req.prs[sorted_idx[j - 1]])) {
+            sorted_idx[j] = sorted_idx[j - 1]
+            j -= 1
+        }
+        sorted_idx[j] = key_idx
+        i += 1
+    }
+
+    let scheduled_in_batch: Vec<i64> = Vec.filled(n, -1)
+    let batches: Vec<PackedBatch> = []
+    let scheduled_count: u64 = 0
+    let batch_index: u64 = 0
+
+    loop {
+        let batch_files: Vec<str> = []
+        let lane_prs: Vec<Vec<i64>> = Vec.with_capacity(num_lanes)
+        let lane_counts: Vec<u64> = Vec.filled(num_lanes, 0)
+        let l: u64 = 0
+        while (l < num_lanes) {
+            lane_prs.push([])
+            l += 1
+        }
+
+        let newly_scheduled: Vec<u64> = []
+        let placed_any = false
+
+        for idx in sorted_idx {
+            if (scheduled_in_batch[idx] >= 0) {
+                continue
+            }
+            let pr = req.prs[idx]
+            if (!deps_satisfied(pr, req.prs, scheduled_in_batch, batch_index.to_i64())) {
+                continue
+            }
+            if (files_overlap_list(pr.files, batch_files)) {
+                continue
+            }
+            let chosen = choose_lane(pr.lane_affinity, req.lanes, lane_counts)
+            if (chosen < 0) {
+                continue
+            }
+            let cl = chosen.to_u64()
+            lane_prs[cl].push(pr.pr_number)
+            lane_counts[cl] = lane_counts[cl] + 1
+            for f in pr.files {
+                batch_files.push(f.clone())
+            }
+            newly_scheduled.push(idx)
+            placed_any = true
+        }
+
+        if (!placed_any) {
+            break
+        }
+
+        for idx in newly_scheduled {
+            scheduled_in_batch[idx] = batch_index.to_i64()
+            scheduled_count += 1
+        }
+
+        let assignments: Vec<LaneBatchAssignment> = []
+        let k: u64 = 0
+        while (k < num_lanes) {
+            if (lane_prs[k].len() > 0) {
+                assignments.push(LaneBatchAssignment {
+                    lane_id: req.lanes[k].lane_id.clone()
+                    pr_numbers: lane_prs[k]
+                })
+            }
+            k += 1
+        }
+
+        batches.push(PackedBatch {
+            batch_index: batch_index
+            assignments: assignments
+        })
+        batch_index += 1
+    }
+
+    let unscheduled: Vec<i64> = []
+    for idx in sorted_idx {
+        if (scheduled_in_batch[idx] < 0) {
+            unscheduled.push(req.prs[idx].pr_number)
+        }
+    }
+
+    BatchPackResponse {
+        ok: true
+        backend: "blood_s0"
+        batches: batches
+        unscheduled: unscheduled
+        total_prs: n
+        scheduled_prs: scheduled_count
+        error: ""
+        error_code: ""
+    }
+}

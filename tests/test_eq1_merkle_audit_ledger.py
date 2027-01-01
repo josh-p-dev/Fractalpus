@@ -106,7 +106,7 @@ def test_bulk_1000_events_and_log_proof_lengths(tmp_path: Path) -> None:
     for evt in events:
         ledger.append_event(evt, timestamp_utc="2027-01-01T00:00:00+00:00", persist=False)
 
-    assert len(ledger) == 1000
+    assert len(ledger) == len(events)
     assert not ledger_path.exists()
 
     saved_path = ledger.save()
@@ -120,7 +120,7 @@ def test_bulk_1000_events_and_log_proof_lengths(tmp_path: Path) -> None:
     for idx in (0, 1, 255, 511, 512, 777, 999):
         proof = ledger.generate_inclusion_proof(idx)
         assert len(proof.siblings) <= 10
-        assert proof.tree_size == 1000
+        assert proof.tree_size == len(events)
         assert proof.index == idx
         assert verify_inclusion_proof(events[idx], proof, root) is True
         assert verify_inclusion_proof(events[idx], proof.to_dict(), root) is True

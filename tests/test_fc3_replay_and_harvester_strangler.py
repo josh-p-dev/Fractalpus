@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -211,7 +212,7 @@ def test_harvester_time_and_hash_helpers(tmp_path: Path) -> None:
     assert helpers.parse_iso_utc("") is None
     assert helpers.parse_iso_utc("not-a-date") is None
 
-    assert len(helpers.sha256_text("hello")) == 64
+    assert helpers.sha256_text("hello") == hashlib.sha256(b"hello").hexdigest()
     sample = tmp_path / "sample.bin"
     sample.write_bytes(b"hello")
     assert helpers.sha256_file_hex(sample) == helpers.sha256_text("hello")

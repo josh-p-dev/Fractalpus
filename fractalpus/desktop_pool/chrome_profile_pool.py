@@ -745,6 +745,67 @@ class ChromeProfilePool:
             "active_lease_count": len(self._leases),
         }
 
+    def check_profile_health(
+        self,
+        profile_dir_or_lease_id: str | Path,
+        *,
+        stale_lock_age_seconds: float = 300.0,
+    ) -> dict[str, Any]:
+        """Run a deterministic session-health & lock probe on a lease or profile dir."""
+        from fractalpus.desktop_pool.chrome_session_health import probe_profile_health
+
+        with self._lock:
+            lease = self._leases.get(str(profile_dir_or_lease_id))
+            profile_dir = Path(lease.profile_dir) if lease is not None else Path(profile_dir_or_lease_id)
+            owner_pid = lease.owner_pid if lease is not None else None
+        report = probe_profile_health(
+            profile_dir,
+            owner_pid=owner_pid,
+            pid_alive_fn=self._pid_alive_fn,
+            clock=self._clock,
+            stale_lock_age_seconds=stale_lock_age_seconds,
+        )
+        return report.to_dict()
+
+    def sweep_profile_health(
+        self,
+        *,
+        stale_lock_age_seconds: float = 300.0,
+    ) -> dict[str, Any]:
+        """Batch-probe the session health of all currently active profile leases."""
+        from fractalpus.desktop_pool.chrome_session_health import sweep_pool_health
+
+        with self._lock:
+            leases = list(self._leases.values())
+        return sweep_pool_health(
+            leases,
+            pid_alive_fn=self._pid_alive_fn,
+            clock=self._clock,
+            stale_lock_age_seconds=stale_lock_age_seconds,
+        )
+
+    def remediate_stale_profile_locks(
+        self,
+        profile_dir_or_lease_id: str | Path,
+        *,
+        stale_lock_age_seconds: float = 300.0,
+    ) -> dict[str, Any]:
+        """Safely remove stale Chrome lockfiles for a lease or profile directory."""
+        from fractalpus.desktop_pool.chrome_session_health import remediate_stale_locks
+
+        with self._lock:
+            lease = self._leases.get(str(profile_dir_or_lease_id))
+            profile_dir = Path(lease.profile_dir) if lease is not None else Path(profile_dir_or_lease_id)
+            owner_pid = lease.owner_pid if lease is not None else None
+        report = remediate_stale_locks(
+            profile_dir,
+            owner_pid=owner_pid,
+            pid_alive_fn=self._pid_alive_fn,
+            clock=self._clock,
+            stale_lock_age_seconds=stale_lock_age_seconds,
+        )
+        return report.to_dict()
+
     def snapshot(self) -> dict[str, Any]:
         """Return a point-in-time snapshot of all active profile leases."""
         with self._lock:

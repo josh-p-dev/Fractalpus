@@ -1,0 +1,126 @@
+namespace focus_guard_s0
+
+@derive(std.Json)
+pub struct FocusEpochInput {
+    pub seat_id: str
+    pub desktop_id: str
+    pub human_desktop_id: str
+    pub lease_owner: str
+    pub lease_desktop_id: str
+    pub lease_expires_at_ms: i64
+    pub expected_epoch: i64
+    pub observed_epoch: i64
+    pub last_human_input_ms: i64
+    pub requested_at_ms: i64
+    pub cooldown_ms: i64
+    pub requires_focus: bool
+}
+
+@derive(std.Json)
+pub struct FocusEpochVerdict {
+    pub ok: bool
+    pub backend: str
+    pub decision: str
+    pub reason_code: str
+    pub allow: bool
+    pub next_epoch: i64
+    pub cooldown_remaining_ms: i64
+    pub reason_codes: Vec<str>
+}
+
+pub fn evaluate_focus_epoch(inp: FocusEpochInput) -> FocusEpochVerdict {
+    let reasons: Vec<str> = Vec.new()
+    let decision = "allow"
+    let cooldown = if inp.cooldown_ms > 0i64 { inp.cooldown_ms } else { 2000i64 }
+    let remaining = 0i64
+
+    if inp.requested_at_ms < 0i64 || inp.last_human_input_ms < -1i64 {
+        decision = "block_invalid_input"
+        reasons.push("INVALID_TIMESTAMP")
+    } else if inp.expected_epoch < 0i64 || inp.observed_epoch < 0i64 {
+        decision = "block_invalid_input"
+        reasons.push("INVALID_EPOCH")
+    } else {
+        if inp.expected_epoch < inp.observed_epoch {
+            decision = "block_stale_epoch"
+            reasons.push("STALE_FOCUS_EPOCH")
+        } else if inp.expected_epoch > inp.observed_epoch {
+            decision = "block_epoch_regression"
+            reasons.push("EPOCH_REGRESSION")
+        }
+
+        if decision == "allow" && inp.last_human_input_ms >= 0i64 {
+            if inp.last_human_input_ms > inp.requested_at_ms {
+                decision = "block_invalid_input"
+                reasons.push("FUTURE_HUMAN_INPUT")
+            } else {
+                let age_ms = inp.requested_at_ms - inp.last_human_input_ms
+                if age_ms < cooldown {
+                    decision = "yield_human"
+                    remaining = cooldown - age_ms
+                    reasons.push("RECENT_HUMAN_INPUT")
+                }
+            }
+        }
+
+        if decision == "allow" && !inp.lease_owner.is_empty() {
+            if inp.lease_expires_at_ms > 0i64 && inp.requested_at_ms >= inp.lease_expires_at_ms {
+                decision = "block_expired_lease"
+                reasons.push("LEASE_EXPIRED")
+            } else if inp.lease_owner != inp.seat_id {
+                decision = "block_lease_conflict"
+                reasons.push("LEASE_OWNER_MISMATCH")
+            }
+        }
+
+        if decision == "allow" && !inp.lease_desktop_id.is_empty() && !inp.desktop_id.is_empty() && inp.lease_desktop_id != inp.desktop_id {
+            decision = "block_lease_conflict"
+            reasons.push("DESKTOP_ISOLATION_MISMATCH")
+        }
+
+        if decision == "allow" && inp.requires_focus && !inp.human_desktop_id.is_empty() && inp.desktop_id == inp.human_desktop_id {
+            decision = "block_focus_steal"
+            reasons.push("FOCUS_ON_HUMAN_DESKTOP")
+        }
+    }
+
+    if reasons.is_empty() {
+        reasons.push("CLEAR")
+    }
+
+    let primary = reasons[0].clone()
+    let is_allow = decision == "allow"
+    let next_ep = if is_allow {
+        inp.observed_epoch + 1i64
+    } else if inp.observed_epoch >= 0i64 {
+        inp.observed_epoch
+    } else {
+        0i64
+    }
+
+    FocusEpochVerdict {
+        ok: true,
+        backend: "native_blood_s0",
+        decision: decision,
+        reason_code: primary,
+        allow: is_allow,
+        next_epoch: next_ep,
+        cooldown_remaining_ms: remaining,
+        reason_codes: reasons,
+    }
+}
+
+pub fn fail_safe_epoch_json(code: str) -> str {
+    let reasons: Vec<str> = Vec.new()
+    reasons.push(code.clone())
+    std.json.encode(FocusEpochVerdict {
+        ok: false,
+        backend: "native_blood_s0",
+        decision: "block_invalid_input",
+        reason_code: code.clone(),
+        allow: false,
+        next_epoch: 0i64,
+        cooldown_remaining_ms: 0i64,
+        reason_codes: reasons,
+    })
+}

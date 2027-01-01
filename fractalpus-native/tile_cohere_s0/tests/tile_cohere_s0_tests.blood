@@ -213,3 +213,43 @@ test "tile_cohere_s0 distinct keys and digests" {
 test "tile_cohere_s0 boundary inputs" {
     test_tile_cohere_s0_boundary_inputs()
 }
+
+pub fn test_tile_cohere_s0_cli_unknown_cmd_and_json_roundtrip() -> u8 {
+    let bad_args = Vec<str>.new()
+    bad_args.push("bogus-subcommand")
+    provide { std.sys.Stdio.Capture } {
+        let code = tile_cohere_s0.run_cli_args(bad_args.view_of())
+        assert(code == 1u8)
+    }
+    let tiles = Vec<tile_cohere_s0.TileEntry>.new()
+    tiles.push(tile_cohere_s0.TileEntry {
+        tile_key: "0,0",
+        tile_epoch: 9i64,
+        digest: "abc123",
+    })
+    let resp = tile_cohere_s0.check_coherence(tile_cohere_s0.CohereRequest {
+        current_epoch: 9i64,
+        previous_epoch: 10i64,
+        tiles: tiles,
+    })
+    let encoded = std.json.encode(resp)
+    let decoded = std.json.decode<tile_cohere_s0.CohereResponse>(encoded) catch {
+        std.json.Bad { .. } => {
+            assert(false)
+            return 1u8
+        }
+    }
+    assert(decoded.ok)
+    assert(decoded.backend == "blood_s0")
+    assert(decoded.engine == "tile_cohere_s0")
+    assert(!decoded.epoch_monotonic)
+    assert(!decoded.coherent)
+    assert(decoded.verdict == "epoch_regression")
+    assert(decoded.coherent_count == 1u64)
+    assert(decoded.invalid_count == 0u64)
+    0u8
+}
+
+test "tile_cohere_s0 cli unknown cmd and json roundtrip" {
+    assert(test_tile_cohere_s0_cli_unknown_cmd_and_json_roundtrip() == 0u8)
+}

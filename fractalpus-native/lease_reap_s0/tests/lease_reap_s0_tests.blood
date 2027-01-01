@@ -218,3 +218,72 @@ test "lease_reap_s0 empty lease list" {
 test "lease_reap_s0 zero invented caps 1000 leases" {
     test_lease_reap_s0_zero_invented_caps_1000()
 }
+
+pub fn test_lease_reap_s0_cli_unknown_cmd_and_version() -> u8 {
+    let ver_args = Vec<str>.new()
+    ver_args.push("--version")
+    provide { std.sys.Stdio.Capture } {
+        let code = lease_reap_s0.run_cli_args(ver_args.view_of())
+        assert(code == 0u8)
+    }
+    let st_args = Vec<str>.new()
+    st_args.push("self-test")
+    provide { std.sys.Stdio.Capture } {
+        let code = lease_reap_s0.run_cli_args(st_args.view_of())
+        assert(code == 0u8)
+    }
+    let bad_args = Vec<str>.new()
+    bad_args.push("bogus-subcommand")
+    provide { std.sys.Stdio.Capture } {
+        let code = lease_reap_s0.run_cli_args(bad_args.view_of())
+        assert(code == 1u8)
+    }
+    0u8
+}
+
+pub fn test_lease_reap_s0_json_roundtrip_and_negative_now() -> u8 {
+    let leases = Vec<lease_reap_s0.LeaseEntry>.new()
+    leases.push(lease_reap_s0.LeaseEntry {
+        lease_id: "l-neg-active",
+        holder_cid: "cid-neg",
+        pid: 42u64,
+        expires_at_ms: 0i64,
+        status: "active",
+        pid_alive: true,
+    })
+    leases.push(lease_reap_s0.LeaseEntry {
+        lease_id: "l-neg-exp",
+        holder_cid: "cid-neg",
+        pid: 43u64,
+        expires_at_ms: -10i64,
+        status: "active",
+        pid_alive: true,
+    })
+    let resp = lease_reap_s0.partition_leases(lease_reap_s0.ReapRequest {
+        now_ms: -10i64,
+        leases: leases,
+    })
+    let encoded = std.json.encode(resp)
+    let decoded = std.json.decode<lease_reap_s0.ReapResponse>(encoded) catch {
+        std.json.Bad { .. } => {
+            assert(false)
+            return 1u8
+        }
+    }
+    assert(decoded.ok)
+    assert(decoded.backend == "blood_s0")
+    assert(decoded.engine == "lease_reap_s0")
+    assert(decoded.keep_count == 1u64)
+    assert(decoded.reap_count == 1u64)
+    assert(decoded.keep[0].lease_id == "l-neg-active")
+    assert(decoded.reap[0].reason == "ttl_expired")
+    0u8
+}
+
+test "lease_reap_s0 cli unknown cmd and version" {
+    assert(test_lease_reap_s0_cli_unknown_cmd_and_version() == 0u8)
+}
+
+test "lease_reap_s0 json roundtrip and negative now" {
+    assert(test_lease_reap_s0_json_roundtrip_and_negative_now() == 0u8)
+}

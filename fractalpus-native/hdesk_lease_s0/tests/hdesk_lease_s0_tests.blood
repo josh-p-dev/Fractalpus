@@ -227,3 +227,87 @@ test "hdesk_lease_s0 expired-lease reclaim" {
 test "hdesk_lease_s0 zero-focus-steal isolation flags" {
     test_hdesk_lease_s0_zero_focus_steal_isolation_flags()
 }
+
+pub fn test_hdesk_lease_s0_empty_and_exact_expiry_boundary() -> u8 {
+    let empty_resp = hdesk_lease_s0.validate_hdesk_leases(hdesk_lease_s0.ValidateRequest {
+        now_ms: 1000i64,
+        leases: Vec<hdesk_lease_s0.HdeskLeaseEntry>.new(),
+    })
+    assert(empty_resp.ok)
+    assert(empty_resp.accepted_count == 0u64)
+    assert(empty_resp.rejected_count == 0u64)
+    assert(empty_resp.reclaimed_expired_count == 0u64)
+
+    let leases = Vec<hdesk_lease_s0.HdeskLeaseEntry>.new()
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-exact-exp",
+        holder_cid: "cid-a",
+        desktop_name: "fp_desk_exact",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 1000i64,
+    })
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-one-ms-after",
+        holder_cid: "cid-b",
+        desktop_name: "fp_desk_after",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 1001i64,
+    })
+    leases.push(hdesk_lease_s0.HdeskLeaseEntry {
+        lease_id: "h-empty-name",
+        holder_cid: "cid-c",
+        desktop_name: "",
+        window_station: "WinSta0",
+        isolated: true,
+        expires_at_ms: 5000i64,
+    })
+    let resp = hdesk_lease_s0.validate_hdesk_leases(hdesk_lease_s0.ValidateRequest {
+        now_ms: 1000i64,
+        leases: leases,
+    })
+    assert(resp.ok)
+    assert(resp.accepted_count == 1u64)
+    assert(resp.rejected_count == 2u64)
+    assert(resp.reclaimed_expired_count == 1u64)
+    assert(resp.accepted[0].lease_id == "h-one-ms-after")
+    assert(resp.rejected[0].reason == "ttl_expired")
+    assert(resp.rejected[1].reason == "non_isolated_default_desktop")
+    0u8
+}
+
+pub fn test_hdesk_lease_s0_cli_unknown_cmd_and_json_roundtrip() -> u8 {
+    let bad_args = Vec<str>.new()
+    bad_args.push("bogus-subcommand")
+    provide { std.sys.Stdio.Capture } {
+        let code = hdesk_lease_s0.run_cli_args(bad_args.view_of())
+        assert(code == 1u8)
+    }
+
+    let req = hdesk_lease_s0.ValidateRequest {
+        now_ms: 500i64,
+        leases: Vec<hdesk_lease_s0.HdeskLeaseEntry>.new(),
+    }
+    let resp = hdesk_lease_s0.validate_hdesk_leases(req)
+    let encoded = std.json.encode(resp)
+    let decoded = std.json.decode<hdesk_lease_s0.ValidateResponse>(encoded) catch {
+        std.json.Bad { .. } => {
+            assert(false)
+            return 1u8
+        }
+    }
+    assert(decoded.ok)
+    assert(decoded.backend == "blood_s0")
+    assert(decoded.engine == "hdesk_lease_s0")
+    assert(decoded.now_ms == 500i64)
+    0u8
+}
+
+test "hdesk_lease_s0 empty and exact expiry boundary" {
+    assert(test_hdesk_lease_s0_empty_and_exact_expiry_boundary() == 0u8)
+}
+
+test "hdesk_lease_s0 cli unknown cmd and json roundtrip" {
+    assert(test_hdesk_lease_s0_cli_unknown_cmd_and_json_roundtrip() == 0u8)
+}

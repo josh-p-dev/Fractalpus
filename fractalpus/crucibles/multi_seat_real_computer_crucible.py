@@ -307,3 +307,38 @@ def run_multi_seat_canary() -> dict[str, Any]:
         "detail": receipt.detail,
         "receipt": receipt.to_dict(),
     }
+
+
+def run_multi_seat_hardware_soak_crucible(
+    seats: Sequence[SeatLease],
+    actions: Sequence[Any],
+    *,
+    before_snapshots: Sequence[Any] = (),
+    after_snapshots: Sequence[Any] = (),
+    backpressure_signals: Sequence[Any] = (),
+    action_executor: Any = None,
+    p95_budget_ms: float = 250.0,
+    handle_tolerance: int = 0,
+    process_tolerance: int = 0,
+    simulated: bool = True,
+    live_hardware_verified: bool = False,
+) -> Any:
+    """Delegate to the multi-seat hardware soak harness without circular imports."""
+    from fractalpus.crucibles.multi_seat_hardware_soak import (
+        run_multi_seat_hardware_soak,
+    )
+
+    return run_multi_seat_hardware_soak(
+        seats,
+        actions,
+        before_snapshots=before_snapshots,
+        after_snapshots=after_snapshots,
+        backpressure_signals=backpressure_signals,
+        action_executor=action_executor,
+        p95_budget_ms=p95_budget_ms,
+        handle_tolerance=handle_tolerance,
+        process_tolerance=process_tolerance,
+        simulated=simulated,
+        live_hardware_verified=live_hardware_verified,
+    )
+

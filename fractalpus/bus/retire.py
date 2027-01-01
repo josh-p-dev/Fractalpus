@@ -272,6 +272,8 @@ def _record_closed_loop_retire_outcomes(
         card.get("requested_model"),
         selection_receipt.get("model"),
         dispatch_policy.get("selected_model"),
+        routing_econ_tel.get("model"),
+        routing_econ_tel.get("selected_model"),
         done_data.get("model"),
     ):
         cand_s = str(cand or "").strip()
@@ -345,6 +347,47 @@ def _record_closed_loop_retire_outcomes(
         resolved_wave_id=eff_wave_id or eff_slot,
     )
 
+    pr_number: int | str | None = None
+    for cand in (
+        ctx.get("pr_number"),
+        done_data.get("pr_number"),
+        card.get("pr_number"),
+        selection_receipt.get("pr_number"),
+    ):
+        if cand is not None and str(cand).strip():
+            pr_number = cand
+            break
+
+    candidate_sha = ""
+    for cand in (
+        ctx.get("candidate_sha"),
+        ctx.get("head_sha"),
+        done_data.get("candidate_sha"),
+        done_data.get("head_sha"),
+        card.get("candidate_sha"),
+    ):
+        cand_s = str(cand or "").strip()
+        if cand_s:
+            candidate_sha = cand_s
+            break
+
+    verifier_verdict = ""
+    for cand in (
+        ctx.get("verifier_verdict"),
+        done_data.get("verifier_verdict"),
+        card.get("verifier_verdict"),
+    ):
+        cand_s = str(cand or "").strip()
+        if cand_s:
+            verifier_verdict = cand_s
+            break
+
+    verified_non_pr_outcome = bool(
+        ctx.get("verified_non_pr_outcome") or done_data.get("verified_non_pr_outcome")
+    )
+    has_pr_receipt = bool(pr_number is not None and str(pr_number).strip() and candidate_sha)
+    outcome_verified = bool(has_pr_receipt or (verified_non_pr_outcome and verifier_verdict))
+
     summary: dict[str, Any] = {}
 
     try:
@@ -361,6 +404,11 @@ def _record_closed_loop_retire_outcomes(
             conversation_id=cid,
             wave_id=eff_wave_id,
             ops_dir=target_ops,
+            pr_number=pr_number,
+            candidate_sha=candidate_sha,
+            outcome_verified=outcome_verified,
+            verified_non_pr_outcome=verified_non_pr_outcome,
+            verifier_verdict=verifier_verdict,
         )
     except Exception as exc:  # noqa: BLE001
         summary["routing_ledger"] = {"recorded": False, "error": f"{type(exc).__name__}: {exc}"}

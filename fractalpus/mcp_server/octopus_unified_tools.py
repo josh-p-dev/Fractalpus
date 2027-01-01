@@ -30,6 +30,7 @@ from fractalpus.mcp_server.tools import (
     _json_safe,
     validate_safe_repo_path,
 )
+from fractalpus.smartscripts.s2_providers.claude_code import ClaudeCodeProvider
 
 MCP_AUTO_REGISTER = True
 
@@ -380,11 +381,17 @@ def _handle_astra_sniper(args: dict[str, Any], repo_root: Path) -> dict[str, Any
     if action not in {"status", "dry_run", "audit"}:
         raise MCPToolError("Field 'action' must be one of: status, dry_run, audit.")
 
+    provider = str(args.get("provider", "auto") or "auto").strip().lower()
+    if provider not in {"auto", "claude-code", "codex"}:
+        raise MCPToolError("Field 'provider' must be one of: auto, claude-code, codex.")
+
     flags = _load_peer_sniper_flags(repo_root)
     enabled = bool(flags["peer_sniper_enabled"] or flags["codex_enabled"])
 
     portable = None
     codex_exe: str | None = None
+    claude_portable = None
+    claude_exe: str | None = None
     try:
         from fractalpus._paths import load_plugin_script
 
@@ -394,10 +401,51 @@ def _handle_astra_sniper(args: dict[str, Any], repo_root: Path) -> dict[str, Any
                 codex_exe = str(portable.discover_codex_exe())
             except FileNotFoundError:
                 codex_exe = None
+        try:
+            claude_portable = load_plugin_script("invoke_claude_portable")
+            if claude_portable is not None:
+                discover_claude = getattr(claude_portable, "discover_claude_exe", None)
+                if callable(discover_claude):
+                    try:
+                        claude_exe = str(discover_claude())
+                    except FileNotFoundError:
+                        claude_exe = None
+        except (ImportError, OSError, AttributeError, RuntimeError):
+            claude_portable = None
     except Exception:
         portable = None
 
+    if claude_exe is None:
+        import shutil
+
+        claude_exe = shutil.which("claude")
+
+    selected_provider = provider
+    if selected_provider == "auto":
+        if codex_exe or not claude_exe:
+            selected_provider = "codex"
+        else:
+            selected_provider = "claude-code"
+
     if action == "status":
+        if selected_provider == "claude-code":
+            return _safe_dict(
+                {
+                    "ok": True,
+                    "action": "status",
+                    "provider": "claude-code",
+                    "available": bool(claude_portable is not None or claude_exe),
+                    "codex_available": bool(codex_exe),
+                    "codex_exe": codex_exe,
+                    "claude_available": bool(claude_exe),
+                    "claude_exe": claude_exe,
+                    "claude_s2_provider": ClaudeCodeProvider.provider_id,
+                    "peer_sniper_enabled": flags["peer_sniper_enabled"],
+                    "codex_enabled": flags["codex_enabled"],
+                    "effective": 0 if not (enabled and claude_exe) else 1,
+                    "repo_root": str(repo_root),
+                }
+            )
         return _safe_dict(
             {
                 "ok": True,
@@ -405,6 +453,7 @@ def _handle_astra_sniper(args: dict[str, Any], repo_root: Path) -> dict[str, Any
                 "available": portable is not None,
                 "codex_available": bool(codex_exe),
                 "codex_exe": codex_exe,
+                "claude_s2_provider": ClaudeCodeProvider.provider_id,
                 "peer_sniper_enabled": flags["peer_sniper_enabled"],
                 "codex_enabled": flags["codex_enabled"],
                 "effective": 0 if not (enabled and codex_exe) else 1,
@@ -414,7 +463,7 @@ def _handle_astra_sniper(args: dict[str, Any], repo_root: Path) -> dict[str, Any
 
     prompt = str(args.get("prompt") or "").strip()
     if action == "dry_run":
-        if portable is not None and prompt:
+        if selected_provider == "codex" and portable is not None and prompt:
             try:
                 portable.validate_forbidden(
                     prompt,
@@ -423,6 +472,23 @@ def _handle_astra_sniper(args: dict[str, Any], repo_root: Path) -> dict[str, Any
                 )
             except ValueError as exc:
                 raise MCPToolError(str(exc)) from exc
+        if selected_provider == "claude-code":
+            return _safe_dict(
+                {
+                    "ok": True,
+                    "action": "dry_run",
+                    "provider": "claude-code",
+                    "dry_run": True,
+                    "skipped": True,
+                    "effective": 0,
+                    "codex_available": bool(codex_exe),
+                    "claude_available": bool(claude_exe),
+                    "peer_sniper_enabled": flags["peer_sniper_enabled"],
+                    "codex_enabled": flags["codex_enabled"],
+                    "prompt_len": len(prompt),
+                    "repo_root": str(repo_root),
+                }
+            )
         return _safe_dict(
             {
                 "ok": True,
@@ -453,6 +519,39 @@ def _handle_astra_sniper(args: dict[str, Any], repo_root: Path) -> dict[str, Any
                 "repo_root": str(repo_root),
             }
         )
+    if selected_provider == "claude-code":
+        if not claude_exe and claude_portable is None:
+            return _safe_dict(
+                {
+                    "ok": False,
+                    "action": "audit",
+                    "provider": "claude-code",
+                    "available": False,
+                    "skipped": True,
+                    "effective": 0,
+                    "reason": "claude_cli_unavailable",
+                    "repo_root": str(repo_root),
+                }
+            )
+        if not prompt:
+            raise MCPToolError("Field 'prompt' is required for astra_sniper action='audit'.")
+        from fractalpus.claude_pool import ClaudeMissionSpec, run_claude_pool
+
+        effort = str(args.get("effort") or "medium").strip().lower()
+        spec = ClaudeMissionSpec(
+            slot=str(args.get("slot") or "mcp-audit"),
+            mode="audit",
+            cwd=".",
+            prompt=prompt,
+            effort=effort,
+        )
+        report = run_claude_pool([spec], repo_root=repo_root, dry_run=False)
+        out = _safe_dict(report)
+        out.setdefault("provider", "claude-code")
+        if not out.get("ok"):
+            out["effective"] = 0
+        return out
+
     if not codex_exe or portable is None:
         return _safe_dict(
             {
@@ -902,6 +1001,11 @@ OCTOPUS_UNIFIED_TOOL_SPECS: tuple[MCPToolSpec, ...] = (
                 "prompt": {"type": "string"},
                 "effort": {"type": "string", "default": "medium"},
                 "slot": {"type": "string", "default": "mcp-audit"},
+                "provider": {
+                    "type": "string",
+                    "enum": ["auto", "claude-code", "codex"],
+                    "default": "auto",
+                },
             },
             "additionalProperties": False,
         },

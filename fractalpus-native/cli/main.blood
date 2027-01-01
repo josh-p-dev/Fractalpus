@@ -683,7 +683,7 @@ priv fn run_board_cmd(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Dns, std
     let tail = slice_tail_vec(args, 1u64)
     match sub {
         "--version" | "-V" | "version" => {
-            std.sys.Stdio.write_out("fractalpus-native board 0.1.0 (lease, disjoint, browser-mcp, transition)\n")?
+            std.sys.Stdio.write_out("fractalpus-native board (lease, disjoint, browser-mcp, transition)\n")?
             0u8
         }
         "health" => {

@@ -132,3 +132,75 @@ test "ci_green false pr still joins wave 0 when disjoint" {
     assert(resp.selected[1] == 10)
     assert(resp.deferred.len() == 0)
 }
+
+pub fn test_globs_overlap_edge_cases() -> u8 {
+    if (!globs_overlap("", "")) {
+        return 1u8
+    }
+    if (!globs_overlap("*", "anything/path.py")) {
+        return 2u8
+    }
+    if (globs_overlap("?", "")) {
+        return 3u8
+    }
+    if (!globs_overlap("src\\a\\?.blood", "src/a/x.blood")) {
+        return 4u8
+    }
+    if (globs_overlap("a/b.py", "a/c.py")) {
+        return 5u8
+    }
+    if (!globs_overlap("docs/*.md", "docs/README.md")) {
+        return 6u8
+    }
+    0u8
+}
+
+pub fn test_rank_pr_queue_tie_break_and_empty_files() -> u8 {
+    let req = RankRequest {
+        prs: [
+            RankPrInput { pr_number: 30, priority: 5, age_seconds: 100, ci_green: true, risk_score: 2, files: [] }
+            RankPrInput { pr_number: 10, priority: 5, age_seconds: 100, ci_green: true, risk_score: 2, files: [] }
+            RankPrInput { pr_number: 20, priority: 5, age_seconds: 100, ci_green: true, risk_score: 2, files: [] }
+        ]
+    }
+    let resp = rank_pr_queue(req)
+    if (!resp.ok || resp.backend != "blood_s0") {
+        return 1u8
+    }
+    if (resp.ranked_order.len() != 3 || resp.selected.len() != 3 || resp.waves.len() != 1) {
+        return 2u8
+    }
+    if (resp.ranked_order[0] != 10 || resp.ranked_order[1] != 20 || resp.ranked_order[2] != 30) {
+        return 3u8
+    }
+    if (resp.deferred.len() != 0 || resp.error_code != "") {
+        return 4u8
+    }
+    0u8
+}
+
+pub fn test_rank_pr_queue_dedups_repeated_overlaps() -> u8 {
+    let req = RankRequest {
+        prs: [
+            RankPrInput { pr_number: 1, priority: 10, age_seconds: 10, ci_green: true, risk_score: 0, files: ["x.py", "y.py"] }
+            RankPrInput { pr_number: 2, priority: 5, age_seconds: 10, ci_green: true, risk_score: 0, files: ["y.py", "y.py", "x.py"] }
+        ]
+    }
+    let resp = rank_pr_queue(req)
+    if (!resp.ok || resp.waves.len() != 2 || resp.deferred.len() != 1) {
+        return 1u8
+    }
+    if (resp.deferred[0].pr_number != 2 || resp.deferred[0].overlap.len() != 2) {
+        return 2u8
+    }
+    if (resp.deferred[0].overlap[0] != "x.py" || resp.deferred[0].overlap[1] != "y.py") {
+        return 3u8
+    }
+    0u8
+}
+
+test "pr_queue_rank_s0_wk1_hardening_invariants" {
+    assert(test_globs_overlap_edge_cases() == 0u8)
+    assert(test_rank_pr_queue_tie_break_and_empty_files() == 0u8)
+    assert(test_rank_pr_queue_dedups_repeated_overlaps() == 0u8)
+}

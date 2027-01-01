@@ -1,0 +1,338 @@
+namespace worktree_diff_s0
+
+@derive(Eq, Show, std.Json)
+pub struct DiffFingerprintReceipt {
+    pub ok: bool,
+    pub fingerprint: str,
+    pub file_count: u64,
+    pub collision: bool,
+    pub colliding_paths: Vec<str>,
+    pub reason_codes: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CollisionReceipt {
+    pub ok: bool,
+    pub fingerprint: str,
+    pub file_count: u64,
+    pub collision: bool,
+    pub colliding_paths: Vec<str>,
+    pub colliding_pairs: Vec<str>,
+    pub reason_codes: Vec<str>,
+}
+
+priv fn fnv1a_64_step(hash: u64, byte: u8) -> u64 {
+    let x = hash ^ byte.to_u64()
+    std.u64.wrapping_mul(x, 1099511628211u64)
+}
+
+priv fn u64_to_hex16(val: u64) -> str {
+    let digits = "0123456789abcdef"
+    let bs = std.bytes.of_str(digits)
+    let out_bytes: Vec<u8> = []
+    let shift: u64 = 60u64
+    let done = false
+    while !done {
+        let nibble = (val >> shift) & 15u64
+        out_bytes.push(bs[nibble])
+        if shift == 0u64 {
+            done = true
+        } else {
+            shift -= 4u64
+        }
+    }
+    try {
+        std.text.from_utf8_slice(out_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => "0000000000000000",
+    }
+}
+
+pub fn normalize_single_path(raw: str) -> str {
+    let p = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\\", "/").trim()
+    while p.starts_with("./") {
+        let bs = std.bytes.of_str(p)
+        if bs.len() <= 2u64 {
+            p = ""
+            break
+        }
+        let tail = bs.view_of()[2u64..bs.len()]
+        p = try {
+            std.text.from_utf8_slice(tail)?
+        } catch {
+            std.Malformed { .. } => {
+                let _fallback = p
+                break
+            },
+        }
+    }
+    p.trim()
+}
+
+priv fn str_vec_contains(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_lt(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+        i += 1u64
+    }
+    ab.len() < bb.len()
+}
+
+priv fn sort_str_vec(mut items: Vec<str>) -> Vec<str> {
+    let n = items.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = i + 1u64
+        while j < n {
+            if str_lt(items[j], items[i]) {
+                let tmp = items[i].clone()
+                let rhs = items[j].clone()
+                items[i] = rhs
+                items[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    items.clone()
+}
+
+pub fn normalize_paths(raw_paths: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in raw_paths {
+        let norm = normalize_single_path(raw)
+        if norm.len() == 0u64 {
+            continue
+        }
+        if !str_vec_contains(out.view_of(), norm) {
+            out.push(norm)
+        }
+    }
+    sort_str_vec(mut out)
+}
+
+pub fn compute_fingerprint(normalized_sorted_paths: [str]) -> str {
+    let hash: u64 = 14695981039346656037u64
+    for path in normalized_sorted_paths {
+        let bs = std.bytes.of_str(path)
+        let i: u64 = 0u64
+        while i < bs.len() {
+            hash = fnv1a_64_step(hash, bs[i])
+            i += 1u64
+        }
+        hash = fnv1a_64_step(hash, 10u8)
+    }
+    u64_to_hex16(hash)
+}
+
+priv fn extract_str_array(val: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match val {
+        std.json.Value.List { items } => {
+            for item in items.view_of() {
+                match item.as_str() {
+                    Some(s) => out.push(s),
+                    None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn get_str_or_default(obj: std.json.Value, key: str, default_val: str) -> str {
+    try {
+        obj.get(key)?.as_str() ?? default_val
+    } catch {
+        std.NotFound { .. } => default_val,
+    }
+}
+
+priv fn malformed_fingerprint_receipt() -> DiffFingerprintReceipt {
+    DiffFingerprintReceipt {
+        ok: false,
+        fingerprint: "",
+        file_count: 0u64,
+        collision: false,
+        colliding_paths: [],
+        reason_codes: ["malformed_json"],
+    }
+}
+
+pub fn fingerprint_diff_json(raw: str) -> DiffFingerprintReceipt {
+    try {
+        let val = std.json.Value.parse(raw)?
+        let raw_paths: Vec<str> = match val {
+            std.json.Value.List { .. } => extract_str_array(val),
+            _ => {
+                try {
+                    extract_str_array(val.get("paths")?)
+                } catch {
+                    std.NotFound { .. } => {
+                        return DiffFingerprintReceipt {
+                            ok: false,
+                            fingerprint: "",
+                            file_count: 0u64,
+                            collision: false,
+                            colliding_paths: [],
+                            reason_codes: ["missing_paths"],
+                        }
+                    },
+                }
+            },
+        }
+        let norm = normalize_paths(raw_paths.view_of())
+        let fp = compute_fingerprint(norm.view_of())
+        let reasons: Vec<str> = []
+        if norm.len() == 0u64 {
+            reasons.push("empty_diff")
+        }
+        DiffFingerprintReceipt {
+            ok: true,
+            fingerprint: fp,
+            file_count: norm.len(),
+            collision: false,
+            colliding_paths: [],
+            reason_codes: reasons,
+        }
+    } catch {
+        std.json.Bad { .. } => malformed_fingerprint_receipt(),
+    }
+}
+
+priv fn malformed_collision_receipt() -> CollisionReceipt {
+    CollisionReceipt {
+        ok: false,
+        fingerprint: "",
+        file_count: 0u64,
+        collision: false,
+        colliding_paths: [],
+        colliding_pairs: [],
+        reason_codes: ["malformed_json"],
+    }
+}
+
+pub fn detect_collision_json(raw: str) -> CollisionReceipt {
+    try {
+        let val = std.json.Value.parse(raw)?
+        let lane_names: Vec<str> = []
+        let lane_paths: Vec<Vec<str>> = []
+
+        let has_lanes = true
+        let lanes_val = try {
+            val.get("lanes")?
+        } catch {
+            std.NotFound { .. } => {
+                has_lanes = false
+                val
+            },
+        }
+
+        if has_lanes {
+            match lanes_val {
+                std.json.Value.List { items } => {
+                    let idx: u64 = 0u64
+                    for item in items.view_of() {
+                        let name = get_str_or_default(item, "lane", "")
+                        if name.len() == 0u64 {
+                            name = get_str_or_default(item, "name", "lane_$idx")
+                        }
+                        let raw_p = try {
+                            extract_str_array(item.get("paths")?)
+                        } catch {
+                            std.NotFound { .. } => [],
+                        }
+                        lane_names.push(name)
+                        lane_paths.push(normalize_paths(raw_p.view_of()))
+                        idx += 1u64
+                    }
+                },
+                _ => return malformed_collision_receipt(),
+            }
+        } else {
+            let a_paths = try {
+                extract_str_array(val.get("a")?)
+            } catch {
+                std.NotFound { .. } => [],
+            }
+            let b_paths = try {
+                extract_str_array(val.get("b")?)
+            } catch {
+                std.NotFound { .. } => [],
+            }
+            lane_names.push("a")
+            lane_paths.push(normalize_paths(a_paths.view_of()))
+            lane_names.push("b")
+            lane_paths.push(normalize_paths(b_paths.view_of()))
+        }
+
+        let union_paths: Vec<str> = []
+        let colliding_paths: Vec<str> = []
+        let colliding_pairs: Vec<str> = []
+
+        let li: u64 = 0u64
+        while li < lane_paths.len() {
+            for p in lane_paths[li].view_of() {
+                if !str_vec_contains(union_paths.view_of(), p) {
+                    union_paths.push(p.clone())
+                }
+            }
+            let lj: u64 = li + 1u64
+            while lj < lane_paths.len() {
+                let pair_label = "${lane_names[li]}<->${lane_names[lj]}"
+                let pair_hit = false
+                for p in lane_paths[li].view_of() {
+                    if str_vec_contains(lane_paths[lj].view_of(), p) {
+                        pair_hit = true
+                        if !str_vec_contains(colliding_paths.view_of(), p) {
+                            colliding_paths.push(p.clone())
+                        }
+                    }
+                }
+                if pair_hit && !str_vec_contains(colliding_pairs.view_of(), pair_label) {
+                    colliding_pairs.push(pair_label)
+                }
+                lj += 1u64
+            }
+            li += 1u64
+        }
+
+        let sorted_union = sort_str_vec(mut union_paths)
+        let sorted_collisions = sort_str_vec(mut colliding_paths)
+        let sorted_pairs = sort_str_vec(mut colliding_pairs)
+        let has_collision = sorted_collisions.len() > 0u64
+        let reasons: Vec<str> = []
+        if has_collision {
+            reasons.push("path_collision")
+        } else {
+            reasons.push("disjoint")
+        }
+
+        CollisionReceipt {
+            ok: true,
+            fingerprint: compute_fingerprint(sorted_union.view_of()),
+            file_count: sorted_union.len(),
+            collision: has_collision,
+            colliding_paths: sorted_collisions,
+            colliding_pairs: sorted_pairs,
+            reason_codes: reasons,
+        }
+    } catch {
+        std.json.Bad { .. } => malformed_collision_receipt(),
+    }
+}

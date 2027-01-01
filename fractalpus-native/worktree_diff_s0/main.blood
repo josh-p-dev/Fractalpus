@@ -392,6 +392,20 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio } {
         return 0u8
     }
 
+    if cmd == "fingerprint-diff" {
+        let input = read_stdin_text()
+        let receipt = fingerprint_diff_json(input)
+        write_stdout_line(std.json.encode(receipt))
+        return if receipt.ok { 0u8 } else { 1u8 }
+    }
+
+    if cmd == "detect-collision" {
+        let input = read_stdin_text()
+        let receipt = detect_collision_json(input)
+        write_stdout_line(std.json.encode(receipt))
+        return if receipt.ok { 0u8 } else { 1u8 }
+    }
+
     write_stdout_line("{\"ok\":false,\"crate\":\"worktree_diff_s0\",\"error\":\"unknown_subcommand\"}")
     1u8
 }

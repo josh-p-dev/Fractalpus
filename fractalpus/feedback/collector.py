@@ -420,71 +420,112 @@ def _collect_scars_from_json(path: Path, summaries: list[str]) -> int:
 
 
 def _read_capability_ledger_summary(ops_dir: Path) -> dict[str, Any]:
-    """Safely read token-savings accounting from ``.ops/capability_ledger.json(l)``."""
+    """Safely read token-savings accounting from ``.ops/(telemetry/)capability_ledger.json(l)``."""
     summary: dict[str, Any] = {
         "present": False,
         "entries_count": 0,
         "tokens_saved": 0,
         "estimated_usd_saved": 0.0,
+        "invoked": 0,
+        "effective": 0,
+        "time_saved_ms": 0,
     }
-    json_path = ops_dir / "capability_ledger.json"
-    if json_path.is_file() and not _is_forbidden_path(json_path):
-        data = _read_json_safe(json_path)
-        if data is not None:
-            summary["present"] = True
-            entries = data.get("entries") or data.get("events") or data.get("items")
-            if isinstance(entries, list):
-                summary["entries_count"] = len(entries)
-            elif isinstance(data.get("entries_count"), int):
-                summary["entries_count"] = data["entries_count"]
-            elif isinstance(data.get("invoked"), int):
-                summary["entries_count"] = data["invoked"]
-            for key in ("tokens_saved", "total_tokens_saved", "est_tokens_saved"):
-                val = data.get(key)
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
-                    summary["tokens_saved"] = int(val)
-                    break
-            for key in ("estimated_usd_saved", "usd_saved", "total_usd_saved"):
-                val = data.get(key)
-                if isinstance(val, (int, float)) and not isinstance(val, bool):
-                    summary["estimated_usd_saved"] = round(float(val), 6)
-                    break
-            return summary
+    json_candidates = (
+        ops_dir / "capability_ledger.json",
+        ops_dir / "telemetry" / "capability_ledger.json",
+    )
+    for json_path in json_candidates:
+        if json_path.is_file() and not _is_forbidden_path(json_path):
+            data = _read_json_safe(json_path)
+            if data is not None:
+                summary["present"] = True
+                entries = data.get("entries") or data.get("events") or data.get("items")
+                if isinstance(entries, list):
+                    summary["entries_count"] = len(entries)
+                elif isinstance(data.get("entries_count"), int) and not isinstance(data.get("entries_count"), bool):
+                    summary["entries_count"] = data["entries_count"]
+                elif isinstance(data.get("invoked"), int) and not isinstance(data.get("invoked"), bool):
+                    summary["entries_count"] = data["invoked"]
+                for key in ("invoked", "total_invoked"):
+                    val = data.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool):
+                        summary["invoked"] = val
+                        break
+                for key in ("effective", "total_effective"):
+                    val = data.get(key)
+                    if isinstance(val, int) and not isinstance(val, bool):
+                        summary["effective"] = val
+                        break
+                for key in ("time_saved_ms", "total_time_saved_ms"):
+                    val = data.get(key)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        summary["time_saved_ms"] = int(val)
+                        break
+                for key in ("tokens_saved", "total_tokens_saved", "est_tokens_saved"):
+                    val = data.get(key)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        summary["tokens_saved"] = int(val)
+                        break
+                for key in ("estimated_usd_saved", "usd_saved", "total_usd_saved"):
+                    val = data.get(key)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        summary["estimated_usd_saved"] = round(float(val), 6)
+                        break
+                return summary
 
-    jsonl_path = ops_dir / "capability_ledger.jsonl"
-    if jsonl_path.is_file() and not _is_forbidden_path(jsonl_path):
-        count = 0
-        tokens = 0
-        usd = 0.0
-        try:
-            with jsonl_path.open(encoding="utf-8", errors="ignore") as fh:
-                for line in fh:
-                    stripped = line.strip()
-                    if not stripped:
-                        continue
-                    try:
-                        obj = json.loads(stripped)
-                    except (json.JSONDecodeError, ValueError):
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    count += 1
-                    for key in ("tokens_saved", "est_tokens_saved"):
-                        val = obj.get(key)
-                        if isinstance(val, (int, float)) and not isinstance(val, bool):
-                            tokens += int(val)
-                            break
-                    for key in ("estimated_usd_saved", "usd_saved"):
-                        val = obj.get(key)
-                        if isinstance(val, (int, float)) and not isinstance(val, bool):
-                            usd += float(val)
-                            break
-            summary["present"] = True
-            summary["entries_count"] = count
-            summary["tokens_saved"] = tokens
-            summary["estimated_usd_saved"] = round(usd, 6)
-        except OSError:
-            pass
+    jsonl_candidates = (
+        ops_dir / "capability_ledger.jsonl",
+        ops_dir / "telemetry" / "capability_ledger.jsonl",
+    )
+    for jsonl_path in jsonl_candidates:
+        if jsonl_path.is_file() and not _is_forbidden_path(jsonl_path):
+            count = 0
+            tokens = 0
+            usd = 0.0
+            invoked = 0
+            effective = 0
+            time_saved_ms = 0
+            try:
+                with jsonl_path.open(encoding="utf-8", errors="ignore") as fh:
+                    for line in fh:
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            obj = json.loads(stripped)
+                        except (json.JSONDecodeError, ValueError):
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        count += 1
+                        if isinstance(obj.get("invoked"), int) and not isinstance(obj.get("invoked"), bool):
+                            invoked += obj["invoked"]
+                        if isinstance(obj.get("effective"), int) and not isinstance(obj.get("effective"), bool):
+                            effective += obj["effective"]
+                        if isinstance(obj.get("time_saved_ms"), (int, float)) and not isinstance(
+                            obj.get("time_saved_ms"), bool
+                        ):
+                            time_saved_ms += int(obj["time_saved_ms"])
+                        for key in ("tokens_saved", "est_tokens_saved"):
+                            val = obj.get(key)
+                            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                                tokens += int(val)
+                                break
+                        for key in ("estimated_usd_saved", "usd_saved"):
+                            val = obj.get(key)
+                            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                                usd += float(val)
+                                break
+                summary["present"] = True
+                summary["entries_count"] = count
+                summary["tokens_saved"] = tokens
+                summary["estimated_usd_saved"] = round(usd, 6)
+                summary["invoked"] = invoked
+                summary["effective"] = effective
+                summary["time_saved_ms"] = time_saved_ms
+                return summary
+            except OSError:
+                pass
     return summary
 
 
@@ -746,6 +787,9 @@ def build_feedback_draft(
     repo_identifiers: list[str] | None = None,
     depth: str = "standard",
     title: str | None = None,
+    gearing: str | None = None,
+    focus_areas: list[str] | None = None,
+    notes: str | None = None,
 ) -> dict[str, Any]:
     """Build a redacted Markdown feedback draft with audit and verification receipts."""
     root = Path(repo_root)
@@ -756,11 +800,15 @@ def build_feedback_draft(
     heading = f"# {title.strip()}" if title and title.strip() else "# Fractalpus Feedback Draft"
     lines: list[str] = [
         heading,
+        f"<!-- redaction_tier: {redaction_tier} -->",
         "",
         "## Runtime Metadata",
     ]
     for key, value in runtime_meta.items():
         lines.append(f"- **{key}**: {value}")
+    lines.append(f"- **redaction_tier**: {redaction_tier}")
+    if gearing and str(gearing).strip():
+        lines.append(f"- **gearing**: {str(gearing).strip()}")
 
     lines.extend(["", "## System Specs"])
     if system_specs.get("included"):
@@ -772,9 +820,34 @@ def build_feedback_draft(
         lines.append("- Not included (`consent_level=none`).")
 
     lines.extend(["", "## Feedback & Friction"])
-    for key, value in answers.items():
-        lines.append(f"### {key}")
-        lines.append(str(value).strip() if value is not None else "")
+    narrative_answers = {
+        k: v
+        for k, v in answers.items()
+        if k not in {"depth"} and v is not None and str(v).strip()
+    }
+    clean_focus = [str(item).strip() for item in (focus_areas or []) if str(item).strip()]
+    clean_notes = notes.strip() if isinstance(notes, str) and notes.strip() else None
+
+    if clean_notes:
+        lines.append("### notes")
+        lines.append(clean_notes)
+        lines.append("")
+    if clean_focus and "focus_areas" not in narrative_answers:
+        lines.append("### focus_areas")
+        lines.append(", ".join(clean_focus))
+        lines.append("")
+    if narrative_answers:
+        for key, value in narrative_answers.items():
+            if key == "notes" and clean_notes:
+                continue
+            lines.append(f"### {key}")
+            lines.append(str(value).strip())
+            lines.append("")
+    elif not clean_notes and not clean_focus:
+        meta_parts = [f"depth={depth}"]
+        if gearing and str(gearing).strip():
+            meta_parts.append(f"gearing={str(gearing).strip()}")
+        lines.append(f"- No qualitative narrative answers supplied ({', '.join(meta_parts)}).")
         lines.append("")
 
     if focus_notes:
@@ -792,6 +865,17 @@ def build_feedback_draft(
     lines.append(f"- **smartscripts_count**: {ops_signals['smartscripts_count']}")
     lines.append(f"- **shifts_count**: {ops_signals['shifts_count']}")
     lines.append(f"- **shift_handoffs_count**: {ops_signals['shift_handoffs_count']}")
+    cap_ledger = ops_signals.get("capability_ledger")
+    if isinstance(cap_ledger, dict):
+        lines.append(
+            f"- **capability_ledger**: present={cap_ledger.get('present', False)}, "
+            f"entries={cap_ledger.get('entries_count', 0)}, "
+            f"invoked={cap_ledger.get('invoked', 0)}, "
+            f"effective={cap_ledger.get('effective', 0)}, "
+            f"tokens_saved={cap_ledger.get('tokens_saved', 0)}, "
+            f"time_saved_ms={cap_ledger.get('time_saved_ms', 0)}, "
+            f"estimated_usd_saved={cap_ledger.get('estimated_usd_saved', 0.0)}"
+        )
     if ops_signals["scar_summaries"]:
         lines.append("- **scar_summaries**:")
         for summary in ops_signals["scar_summaries"]:
@@ -828,6 +912,12 @@ def build_feedback_draft(
         "ops_signals": ops_signals,
         "redaction_tier": redaction_tier,
     }
+    if gearing and str(gearing).strip():
+        raw_metadata["gearing"] = str(gearing).strip()
+    if clean_focus:
+        raw_metadata["focus_areas"] = clean_focus
+    if clean_notes:
+        raw_metadata["notes"] = clean_notes
     return {
         "markdown": redacted.redacted_text,
         "raw_metadata": raw_metadata,

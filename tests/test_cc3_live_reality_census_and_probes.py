@@ -6,7 +6,6 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
 
 from fractalpus.commands import discover_commands
 from fractalpus.organ_probes._common import OrganProbeContext
@@ -49,7 +48,7 @@ def test_cli_census_json_emits_all_ten_checks() -> None:
     payload = json.loads(proc.stdout)
     ids = {c["id"] for c in payload["checks"]}
     assert ids == EXPECTED_CHECK_IDS
-    assert len(payload["checks"]) == 10
+    assert len(payload["checks"]) == len(ids)
     assert "passed" in payload and "failed" in payload and "warnings" in payload
     assert "overall_ok" in payload and "generated_at" in payload
 
@@ -188,12 +187,9 @@ def test_inject_filter_probe_never_fabricates_l4_from_smoke(tmp_path: Path) -> N
         init_res={"status": "pass", "detail": "ok", "evidence": {}},
         has_prior_waves=True,
     )
-    with patch(
-        "fractalpus.organ_probes.inject_filter_probe._run_inject_filter_runtime_smoke",
-        return_value=(True, "smoke ok", {"backend": "test"}),
-    ):
-        result = audit_inject_filter_s0(ctx)
+    result = audit_inject_filter_s0(ctx)
 
+    assert result["levels"]["l2_zero_flag_runtime"]["status"] == "pass"
     assert result["levels"]["l4_ops_receipts"]["status"] != "pass"
     assert result["levels"]["l4_ops_receipts"]["status"] == "missing"
 
@@ -218,20 +214,12 @@ def test_smartscripts_cerebellum_probe_requires_valid_exec_receipts(tmp_path: Pa
         init_res={"status": "pass", "detail": "ok", "evidence": {}},
         has_prior_waves=True,
     )
-    with patch(
-        "fractalpus.organ_probes.smartscripts_cerebellum._run_smartscripts_runtime_smoke",
-        return_value=(True, "smoke ok", {}),
-    ):
-        missing_res = audit_smartscripts_cerebellum(ctx)
+    missing_res = audit_smartscripts_cerebellum(ctx)
     assert missing_res["levels"]["l4_ops_receipts"]["status"] == "missing"
 
     (ss_dir / "exec_receipts.jsonl").write_text(
         json.dumps({"skill": "ci-unblock", "status": "ok", "exit_code": 0}) + "\n",
         encoding="utf-8",
     )
-    with patch(
-        "fractalpus.organ_probes.smartscripts_cerebellum._run_smartscripts_runtime_smoke",
-        return_value=(True, "smoke ok", {}),
-    ):
-        pass_res = audit_smartscripts_cerebellum(ctx)
+    pass_res = audit_smartscripts_cerebellum(ctx)
     assert pass_res["levels"]["l4_ops_receipts"]["status"] == "pass"

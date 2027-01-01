@@ -198,7 +198,13 @@ class TestExclusiveActiveLeaseInvariants:
         assert result.ok is True
         assert result.error_code == ""
         assert result.violations == []
-        assert len(result.verified_entries) == 2
+        assert [
+            (e["role_key"], e["lease_cid"], e["rotation_seq"], e["status"])
+            for e in result.verified_entries
+        ] == [
+            ("l1/ops", "cid-old", 1, inactive_status),
+            ("l1/ops", "cid-new", 2, "active"),
+        ]
 
 
 class TestFieldValidationInvariants:

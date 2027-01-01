@@ -885,13 +885,13 @@ priv linear enum SgLockResult {
     Failed,
 }
 
-priv fn sg_try_lock_with_retry(lock_path: str) -> SgLockResult needs { std.sys.Fs } {
+priv fn sg_try_lock_with_retry(target_path: str) -> SgLockResult needs { std.sys.Fs } {
     loop (attempt: u64 = 0) {
         if attempt >= 16 { break .Busy }
         let unsupported = false
         let fatal = false
         let acquired: Option<std.sys.Fs.Lock> = try {
-            std.sys.Fs.try_lock_path(lock_path, .Exclusive)?
+            std.sys.Fs.try_lock_path(target_path, .Exclusive)?
         } catch {
             std.sys.IoError { kind, .. } => {
                 match kind {
@@ -1127,9 +1127,10 @@ priv fn sg_sync_mirror_state(
     level: str,
 ) -> SgMirrorSyncResult needs { std.sys.Fs, std.sys.Random } {
     let state_path = join_path(fallback_dir, "$fallback_stem.json")
-    let lock_path = join_path(fallback_dir, "$fallback_stem.lock")
+    // Pass target path directly: try_lock_path computes <dir>/.<fallback_stem>.lock.
+    let lock_target = join_path(fallback_dir, fallback_stem)
     if !fs_make_dir_all(fallback_dir) { return .Failed }
-    let held: Option<std.sys.Fs.Lock> = match sg_try_lock_with_retry(lock_path) {
+    let held: Option<std.sys.Fs.Lock> = match sg_try_lock_with_retry(lock_target) {
         .Acquired(h) => move h
         .Busy => { return .LockBusy }
         .Failed => { return .Failed }
@@ -1402,7 +1403,8 @@ priv fn sg_eval_at_with_state(
     mirror_seed: SgPersistedState,
 ) -> (SgEvalResult, SgPersistedState) needs { std.sys.Fs, std.sys.Random } {
     let state_path = join_path(state_dir, "$stem.json")
-    let lock_path = if stem == ".fractalpus_shift_state" { "$state_path.lock" } else { join_path(state_dir, "$stem.lock") }
+    // Pass target path directly: try_lock_path computes <dir>/.<leaf>.lock.
+    let lock_target = if stem == ".fractalpus_shift_state" { state_path } else { join_path(state_dir, stem) }
     let fallback_state = sg_clone_persisted(mirror_seed)
     sg_inspect_transcript(tr_path, mut fallback_state)
     fallback_state.max_steps = sg_max_u64(steps, fallback_state.max_steps)
@@ -1430,7 +1432,7 @@ priv fn sg_eval_at_with_state(
         )
     }
 
-    match sg_try_lock_with_retry(lock_path) {
+    match sg_try_lock_with_retry(lock_target) {
         .Acquired(ml) => {
             let res = sg_update_state_body_full(state_path, cid_key, steps, tr_path, th, eff_level, post_compact, mirror_seed)
             release_inbox_lock(move ml)

@@ -808,7 +808,9 @@ test "staleness: mirror lock contention does not brick green session and genuine
         let cid = "sniper_55383344"
         let safe = sg_sanitize_cid(cid)
         let stem = "$safe.staleness"
-        let lock_path = join_path(fb_dir, "$stem.lock")
+        let lock_target = join_path(fb_dir, stem)
+        let sentinel_path = join_path(fb_dir, ".$stem.lock")
+        let double_lock_path = join_path(fb_dir, ".$stem.lock.lock")
         let state_path = join_path(fb_dir, "$stem.json")
         let th = sg_default_thresholds()
         let healthy = SgEvalResult { zone: "green", reasons: [], level: "L1" }
@@ -817,13 +819,16 @@ test "staleness: mirror lock contention does not brick green session and genuine
         persisted.zone = "green"
 
         // Hold the mirror sentinel lock exclusively to simulate parallel hook contention.
-        let held = std.sys.Fs.try_lock_path(lock_path, .Exclusive)?
+        let held = std.sys.Fs.try_lock_path(lock_target, .Exclusive)?
         let .Some(lock) = move held else {
             assert false
             return
         }
+        assert fs_exists(sentinel_path)
+        assert !fs_exists(double_lock_path)
         let busy_res = sg_sync_mirror_state(fb_dir, stem, safe, persisted, th, "L1")
         assert busy_res is .LockBusy
+        assert !fs_exists(double_lock_path)
 
         let kept_green = sg_finish_with_mirror(fb_dir, stem, safe, healthy, persisted, th)
         assert kept_green.zone == "green"
@@ -839,6 +844,8 @@ test "staleness: mirror lock contention does not brick green session and genuine
         std.sys.Fs.Lock.release(move lock)
         let ok_res = sg_sync_mirror_state(fb_dir, stem, safe, persisted, th, "L1")
         assert ok_res is .Synced(_)
+        assert fs_exists(sentinel_path)
+        assert !fs_exists(double_lock_path)
         assert (fs_read_text(state_path) ?? "").contains("\"max_steps\":34")
 
         // Corrupt mirror state MUST still fail closed as RED with mirror write failed.
@@ -964,7 +971,7 @@ test "staleness: invalid mirror entry and non-transient fatal mirror read remain
         assert eval_bad.reasons[0] == "shift state mirror write failed"
 
         // Non-transient lock error (missing parent directory) returns .Failed from sg_try_lock_with_retry.
-        let bad_lock = join_path(fb_dir, "missing_dir_3616/test.lock")
+        let bad_lock = join_path(fb_dir, "missing_dir_3616/test")
         match sg_try_lock_with_retry(bad_lock) {
             .Failed => {}
             .Busy => { assert false }

@@ -1397,7 +1397,6 @@ priv fn jw_append_wal_locked(
         .Absent => {}
     }
 
-    let lock_path = "$wal_path.lock"
     let lock_unsupported = false
     let contended = false
 
@@ -1407,7 +1406,8 @@ priv fn jw_append_wal_locked(
             break
         }
         let lock_attempt: Option<Option<std.sys.Fs.Lock>> = try {
-            let ml = std.sys.Fs.try_lock_path(lock_path, .Exclusive)?
+            // Pass wal_path directly: try_lock_path computes <dir>/.<leaf>.lock.
+            let ml = std.sys.Fs.try_lock_path(wal_path, .Exclusive)?
             .Some(ml)
         } catch {
             std.sys.IoError { kind, .. } => {

@@ -21,7 +21,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from scripts.config_loader import MODEL_SLUG_JEV_1_16_0
+
 DEFAULT_CHARS_PER_TOKEN: float = 4.0
+S0_GEAR_NAME: str = "deterministic_s0"
+S1_GEAR_NAME: str = "jev_s1_gate"
+S2_GEAR_NAME: str = "deepseek_s2_heal"
+DEFAULT_S2_MODEL_LABEL: str = "deepseek-v4.1-flash-1214:floor"
 
 _SEVERITY_RANK: dict[str, int] = {
     "critical": 4,
@@ -786,15 +792,117 @@ def compact_memory_cone(
     )
 
 
+@dataclass(frozen=True)
+class ThreeGearSaliencePlan:
+    """Composable 3-Gear salience scoring plan (S0 + S1 Jev + S2 DeepSeek).
+
+    S0 produces deterministic structural scores; S1 identifies ambiguous
+    mid-band entries for calibrated ``jev-1.16.0`` gating; S2 flags
+    over-budget or high-uncertainty non-critical clusters for reasoning/healing.
+    """
+
+    gears: tuple[str, str, str]
+    s1_model: str
+    s2_model: str
+    s0_scores: tuple[float, ...]
+    s1_candidate_indices: tuple[int, ...]
+    s2_candidate_indices: tuple[int, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "gears": list(self.gears),
+            "s1_model": self.s1_model,
+            "s2_model": self.s2_model,
+            "s0_scores": list(self.s0_scores),
+            "s1_candidate_indices": list(self.s1_candidate_indices),
+            "s2_candidate_indices": list(self.s2_candidate_indices),
+        }
+
+
+def score_entry_salience_s0(
+    entry: Mapping[str, Any],
+    *,
+    now_utc: datetime | float | str | None = None,
+) -> float:
+    """Compute a deterministic S0 structural salience score in ``[0.0, 1.0]``."""
+    if is_critical_entry(entry):
+        return 1.0
+    sev_norm = min(1.0, _extract_severity_rank(entry) / 4.0)
+    raw_score = _extract_entry_score(entry)
+    score_norm = max(0.0, min(1.0, raw_score))
+    ts = _extract_entry_timestamp(entry)
+    now_ts = _resolve_now_ts(now_utc)
+    if ts > 0.0 and now_ts >= ts:
+        age_hours = (now_ts - ts) / 3600.0
+        recency_norm = math.exp(-age_hours / 72.0)
+    elif ts > now_ts:
+        recency_norm = 1.0
+    else:
+        recency_norm = 0.5
+    return round(min(1.0, (0.45 * sev_norm) + (0.35 * score_norm) + (0.20 * recency_norm)), 6)
+
+
+def build_three_gear_salience_plan(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    now_utc: datetime | float | str | None = None,
+    max_tokens: int | None = None,
+    max_chars: int | None = None,
+    chars_per_token: float = DEFAULT_CHARS_PER_TOKEN,
+    s1_low: float = 0.25,
+    s1_high: float = 0.75,
+) -> ThreeGearSaliencePlan:
+    """Build a composable S0 + S1 (Jev 1.16.0) + S2 (DeepSeek) salience plan.
+
+    Never flattens scoring to S0-only: ambiguous mid-band entries route to S1
+    calibrated gating, and over-budget non-critical entries route to S2 healing.
+    """
+    s0_scores: list[float] = []
+    s1_candidates: list[int] = []
+    s2_candidates: list[int] = []
+    char_budget = _effective_char_budget(
+        max_tokens=max_tokens,
+        max_chars=max_chars,
+        chars_per_token=chars_per_token,
+    )
+    running_chars = 0
+    for idx, entry in enumerate(entries):
+        score = score_entry_salience_s0(entry, now_utc=now_utc)
+        s0_scores.append(score)
+        critical = is_critical_entry(entry)
+        if not critical and s1_low <= score <= s1_high:
+            s1_candidates.append(idx)
+        line = _render_entry_line(entry)
+        addition = len(line) + (1 if running_chars > 0 else 0)
+        running_chars += addition
+        if not critical and char_budget is not None and running_chars > char_budget:
+            s2_candidates.append(idx)
+    return ThreeGearSaliencePlan(
+        gears=(S0_GEAR_NAME, S1_GEAR_NAME, S2_GEAR_NAME),
+        s1_model=MODEL_SLUG_JEV_1_16_0,
+        s2_model=DEFAULT_S2_MODEL_LABEL,
+        s0_scores=tuple(s0_scores),
+        s1_candidate_indices=tuple(s1_candidates),
+        s2_candidate_indices=tuple(s2_candidates),
+    )
+
+
 __all__ = [
     "DEFAULT_CHARS_PER_TOKEN",
+    "DEFAULT_S2_MODEL_LABEL",
+    "S0_GEAR_NAME",
+    "S1_GEAR_NAME",
+    "S2_GEAR_NAME",
     "CompactionReceipt",
     "CompactionResult",
     "ConeRecordsCompaction",
+    "ThreeGearSaliencePlan",
+    "build_three_gear_salience_plan",
     "compact_cone_records",
     "compact_memory_cone",
     "estimate_tokens",
     "is_critical_entry",
     "is_entry_expired",
     "parse_utc_timestamp",
+    "score_entry_salience_s0",
 ]

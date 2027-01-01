@@ -53,7 +53,19 @@ _PROVENANCE_FIELDS: tuple[str, ...] = ("source", "shift_id", "author", "provenan
 _FNV1A_64_OFFSET = 14695981039346656037
 _FNV1A_64_PRIME = 1099511628211
 _FNV1A_64_MASK = 0xFFFFFFFFFFFFFFFF
+_FNV1A_HEX_RE = re.compile(r"^[0-9a-f]{16}$")
 _SHA256_CHUNK_SIZE = 65536
+_RECEIPT_INT_FIELDS: tuple[str, ...] = (
+    "input_entries",
+    "output_entries",
+    "expired_pruned",
+    "deduped",
+    "estimated_tokens_saved",
+    "critical_retained",
+    "budget_trimmed",
+    "input_chars",
+    "output_chars",
+)
 
 
 def _is_existing_file(path: Path) -> bool:
@@ -533,12 +545,24 @@ def _validate_native_payload(data: Any) -> str | None:
         return "native_elapsed_ms_invalid"
     if not isinstance(data.get("block"), str):
         return "block_not_str"
-    if not isinstance(data.get("memory_cone_digest"), str):
+    digest = data.get("memory_cone_digest")
+    if not isinstance(digest, str):
         return "memory_cone_digest_not_str"
+    if not _FNV1A_HEX_RE.match(digest):
+        return "memory_cone_digest_invalid_hex"
     if not isinstance(data.get("ranked_scars"), list):
         return "ranked_scars_not_list"
     if not isinstance(data.get("ranked_pheromones"), list):
         return "ranked_pheromones_not_list"
+    receipt = data.get("compaction_receipt")
+    if receipt is not None:
+        if not isinstance(receipt, dict):
+            return "compaction_receipt_not_dict"
+        for field in _RECEIPT_INT_FIELDS:
+            if field in receipt:
+                val = receipt[field]
+                if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                    return f"compaction_receipt_invalid_{field}"
     return None
 
 

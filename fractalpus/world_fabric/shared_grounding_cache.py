@@ -602,3 +602,25 @@ class SharedGroundingCache:
                 scaling=scaling,
                 invalidation_counts=self._ledger.snapshot_invalidation_counts(),
             )
+
+
+def create_jev_grounding_fanout_cache(
+    cache: SharedGroundingCache | None = None,
+    *,
+    ledger: ReadShareLedger | None = None,
+    cold_baseline_cost_usd: float = 0.002,
+    cold_baseline_latency_ms: float = 250.0,
+    clock: Callable[[], float] = time.monotonic,
+) -> Any:
+    """Create a ``JevGroundingFanoutCache`` backed by ``cache`` or a new instance."""
+    from fractalpus.world_fabric.jev_grounding_fanout_cache import (
+        JevGroundingFanoutCache,
+    )
+
+    return JevGroundingFanoutCache(
+        cache=cache,
+        ledger=ledger,
+        cold_baseline_cost_usd=cold_baseline_cost_usd,
+        cold_baseline_latency_ms=cold_baseline_latency_ms,
+        clock=clock,
+    )

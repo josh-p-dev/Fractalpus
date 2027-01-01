@@ -206,7 +206,6 @@ def test_transition_issue_invalidates_and_respects_dry_run(
     files = _seed_cache(cache_dir, ["issue_1234.json", "issue_5678.json", "issue_12345.json"])
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("FRACTALPUS_OPS_DIR", raising=False)
-    monkeypatch.setattr(lifecycle, "_load_org_config", dict)
 
     def fake_runner(cmd: list[str]) -> str:
         if cmd[:2] == ["issue", "view"]:
@@ -228,18 +227,27 @@ def test_cmd_close_invalidates_only_target_issue(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from fractalpus.board_cells import subissues
+
     cache_dir = tmp_path / ".ops" / "github_living_cache"
     files = _seed_cache(cache_dir, ["issue_1234.json", "issue_5678.json", "issue_12345.json"])
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("FRACTALPUS_OPS_DIR", raising=False)
 
+    def fake_run_gh(cmd: list[str], **_kw: Any) -> str:
+        if cmd[:2] == ["issue", "view"]:
+            return json.dumps({
+                "id": "NODE_1234",
+                "number": 1234,
+                "title": "Sample issue",
+                "labels": [{"name": "status:in-review"}],
+                "url": "https://github.com/org/repo/issues/1234",
+            })
+        return ""
+
     monkeypatch.setattr(lifecycle, "resolve_repo", lambda _r="": "org/repo")
-    monkeypatch.setattr(
-        lifecycle,
-        "_get_issue_node",
-        lambda _repo, _num: {"id": "NODE_1234", "labels": [{"name": "status:in-review"}], "body": ""},
-    )
-    monkeypatch.setattr(lifecycle, "run_gh", lambda *_a, **_kw: "")
+    monkeypatch.setattr(lifecycle, "run_gh", fake_run_gh)
+    monkeypatch.setattr(subissues, "run_gh", fake_run_gh)
 
     args = argparse.Namespace(
         repo="org/repo",

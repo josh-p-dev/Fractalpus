@@ -8,7 +8,11 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from fractalpus.security.policy_pack import OrgPolicyPackV1, sign_policy_pack
+from fractalpus.security.policy_pack import (
+    OrgPolicyPackV1,
+    sign_policy_pack,
+    verify_policy_pack_cnsa20,
+)
 from fractalpus.security.policy_pack_pqc_verifier import (
     CNSA2_DIGEST_ALG,
     ERR_DEPRECATED_SIG_ALG,
@@ -225,3 +229,23 @@ def test_expired_and_invalid_reason_expiry_rejected() -> None:
     assert r_ttl.ok is False
     assert ERR_MISSING_REASON in r_ttl.violation_codes
     assert ERR_TTL_EXCEEDED in r_ttl.violation_codes
+
+
+def test_policy_pack_verify_cnsa20_live_entrypoint() -> None:
+    kp = _slh_keypair()
+    signed = sign_policy_pack(_base_pack_dict(), kp, deterministic=True)
+    expected_sha384 = compute_policy_payload_sha384(signed)
+
+    receipt = verify_policy_pack_cnsa20(
+        signed,
+        trusted_public_keys={kp.key_id: kp.public_key},
+        declared_digest_alg="sha384",
+        expected_payload_sha384=expected_sha384,
+        reason="Live entrypoint wiring check",
+        require_reason=True,
+        now_utc=FIXED_NOW,
+    )
+    assert receipt.ok is True
+    assert receipt.payload_sha384 == expected_sha384
+    assert receipt.digest_alg == CNSA2_DIGEST_ALG
+

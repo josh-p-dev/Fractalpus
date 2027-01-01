@@ -488,3 +488,39 @@ test "pass-1 astra fixes: missing counts, contradictory PASS+P1, nested rejectio
         assert tv.contains("\"disqualified\":true")
     }
 }
+
+test "evaluate_firewall allows empty diff and benign comment-only edit" {
+    provide { std.sys.Random.Fixed } {
+        let v_empty = evaluate_firewall("", "", "", "")
+        assert v_empty.verdict == "ALLOW"
+        assert v_empty.exit_code == 0
+        assert v_empty.blocked_classes.is_empty()
+        assert v_empty.findings.is_empty()
+
+        let v_comment = evaluate_firewall(
+            "fn add(a: i64, b: i64) -> i64 { a + b }\n",
+            "fn add(a: i64, b: i64) -> i64 { a + b }\n",
+            "+// clarify helper\n",
+            "src/math.blood",
+        )
+        assert v_comment.verdict == "ALLOW"
+        assert v_comment.exit_code == 0
+        assert v_comment.blocked_classes.is_empty()
+    }
+}
+
+test "evaluate_audit_receipt_integrity rejects non-object JSON and missing p1_count" {
+    provide { std.sys.Random.Fixed } {
+        let r_arr = evaluate_audit_receipt_integrity("[1, 2, 3]")
+        assert r_arr.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !r_arr.p0_fix_confirmed
+
+        let r_str = evaluate_audit_receipt_integrity("\"PASS\"")
+        assert r_str.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !r_str.p0_fix_confirmed
+
+        let r_missing_p1 = evaluate_audit_receipt_integrity("{\"verdict\":\"PASS\",\"p0_count\":0,\"exit_code\":0,\"output_tokens\":100}")
+        assert r_missing_p1.verdict == "INCONCLUSIVE_TIMEOUT"
+        assert !r_missing_p1.p0_fix_confirmed
+    }
+}

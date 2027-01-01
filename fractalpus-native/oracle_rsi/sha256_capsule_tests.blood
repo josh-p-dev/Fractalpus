@@ -154,3 +154,26 @@ test "capsule rejects entropy failures at decode and nested canonicalization" {
         assert(result.is_none())
     }
 }
+
+test "canonical json empty containers and invalid input" {
+    let empty_obj = provide { std.sys.Random.Live } { canonical_json(" { } ")? }
+    assert_str_eq(empty_obj, "{}")
+    let empty_arr = provide { std.sys.Random.Live } { canonical_json(" [ ] ")? }
+    assert_str_eq(empty_arr, "[]")
+    let nested = provide { std.sys.Random.Live } { canonical_json("{\"b\":[{\"y\":2,\"x\":1}],\"a\":null}")? }
+    assert_str_eq(nested, "{\"a\":null,\"b\":[{\"x\":1,\"y\":2}]}")
+    let bad: Option<str> = provide { std.sys.Random.Live } { try canonical_json("{unterminated") }
+    assert(bad.is_none())
+}
+
+test "verify capsule rejects empty payload and missing capsule_id" {
+    let res_empty = provide { std.sys.Random.Live } { verify_capsule_json("") }
+    assert(res_empty.contains("\"ok\":false"))
+    assert(res_empty.contains("\"status\":\"REJECTED\""))
+
+    let res_no_id = provide { std.sys.Random.Live } {
+        verify_capsule_json("{\"publisher_id\":\"oracle-lab\",\"schema_version\":\"1.0\",\"payload\":{\"a\":1}}")
+    }
+    assert(res_no_id.contains("\"ok\":false"))
+    assert(res_no_id.contains("\"status\":\"REJECTED\""))
+}

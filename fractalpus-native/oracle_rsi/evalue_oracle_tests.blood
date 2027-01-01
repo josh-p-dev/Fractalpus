@@ -410,3 +410,48 @@ test "evaluate_oracle_json invalid config fails closed to REJECT" {
         }
     }
 }
+
+test "PairedBettingMartingale equal values and zero-delta invariance" {
+    let p = PairedBettingMartingale.new()
+    loop (i: u64 = 0u64) {
+        if i >= 10u64 {
+            break
+        }
+        let d = p.update_pair(42.5, 42.5)
+        assert approx_eq(d, 0.0, 1e-12)
+        continue(i + 1u64)
+    }
+    assert p.n == 10u64
+    assert approx_eq(p.mean_delta(), 0.0, 1e-12)
+    assert approx_eq(p.e_promote(), 1.0, 1e-12)
+    assert approx_eq(p.e_regress(), 1.0, 1e-12)
+}
+
+test "evaluate_oracle_json custom high threshold turns PROMOTE into HOLD" {
+    provide { std.sys.Random.Fixed } {
+        let item = "{\"latency_baseline_ms\":100.0,\"latency_candidate_ms\":50.0,\"rss_baseline_mb\":200.0,\"rss_candidate_mb\":100.0,\"correctness_baseline\":true,\"correctness_candidate\":true,\"parity_match\":true}"
+        let payload = "{\"receipts\":" + repeat_receipt_json(15u64, item) + ",\"config\":{\"evalue_promote_threshold\":50.0}}"
+        let out = evaluate_oracle_json(payload)
+        assert out.contains("\"decision\":\"HOLD\"")
+        assert out.contains("\"samples\":15")
+        assert out.contains("\"parity_failures\":0")
+        assert out.contains("\"correctness_regressions\":0")
+    }
+}
+
+test "evaluate_oracle require_strict_pareto false allows non-Pareto above threshold" {
+    let receipts = make_repeated_receipts(15u64, 100.0, 50.0, 200.0, 200.0, true, true, true)
+    let cfg = OracleConfig {
+        evalue_promote_threshold: 20.0,
+        alpha: 0.05,
+        min_samples: 5u64,
+        require_strict_pareto: false,
+        require_zero_regression: true,
+    }
+    let v = evaluate_oracle(receipts, cfg)
+    assert v.decision == OracleDecision.Promote
+    assert v.samples == 15u64
+    assert v.parity_failures == 0u64
+    assert v.correctness_regressions == 0u64
+    assert approx_eq(v.e_value_latency, 22.2258696332579, 1e-6)
+}

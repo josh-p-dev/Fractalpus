@@ -314,6 +314,38 @@ def _cmd_compress_brief(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_desktop_fabric_smoke(args: argparse.Namespace) -> int:
+    json_out = bool(getattr(args, "json_out", False))
+    try:
+        from fractalpus.crucibles.live_desktop_fabric_smoke import (
+            run_desktop_fabric_smoke,
+        )
+
+        synthetic = bool(getattr(args, "synthetic", False))
+        prefer_live = bool(getattr(args, "live", False)) and not synthetic
+        output_path = getattr(args, "output", None)
+        result = run_desktop_fabric_smoke(
+            prefer_live=prefer_live,
+            synthetic=synthetic,
+            output_path=output_path,
+        )
+    except Exception as exc:
+        return _emit_error("desktop-fabric-smoke", exc, json_out=json_out)
+
+    safe_result = _sanitize_output(result)
+    if json_out:
+        _emit_json(safe_result)
+    else:
+        print(
+            f"crucible-gen4-live desktop-fabric-smoke ok={safe_result.get('ok')} "
+            f"tier={safe_result.get('verification_tier')} "
+            f"provenance={safe_result.get('provenance')} "
+            f"stages={len(safe_result.get('stages', []))} "
+            f"elapsed_ms={safe_result.get('elapsed_ms')}"
+        )
+    return 0 if bool(result.get("ok")) else 1
+
+
 def cmd_crucible_gen4_live(args: argparse.Namespace) -> int:
     sub = getattr(args, "crucible_gen4_live_subcommand", None) or "status"
     if sub == "status":
@@ -324,6 +356,8 @@ def cmd_crucible_gen4_live(args: argparse.Namespace) -> int:
         return _cmd_run_holdout(args)
     if sub == "compress-brief":
         return _cmd_compress_brief(args)
+    if sub == "desktop-fabric-smoke":
+        return _cmd_desktop_fabric_smoke(args)
     print(f"crucible-gen4-live error: unknown subcommand {sub!r}", file=sys.stderr)
     return 2
 
@@ -383,6 +417,16 @@ def register_parser(
     p_compress.add_argument("--awake-readers", type=int, default=4, help="Number of awake board readers for DALA.")
     p_compress.add_argument("--json", dest="json_out", action="store_true", help="Emit structured JSON.")
     p_compress.set_defaults(func=cmd_crucible_gen4_live)
+
+    p_smoke = sub.add_parser(
+        "desktop-fabric-smoke",
+        help="Run a read-only desktop frame through the merged world-fabric stages.",
+    )
+    p_smoke.add_argument("--synthetic", action="store_true", help="Force deterministic synthetic frame.")
+    p_smoke.add_argument("--live", action="store_true", help="Attempt read-only live OS desktop capture.")
+    p_smoke.add_argument("--output", default=None, help="Optional path to write smoke JSON receipt.")
+    p_smoke.add_argument("--json", dest="json_out", action="store_true", help="Emit structured JSON.")
+    p_smoke.set_defaults(func=cmd_crucible_gen4_live)
 
     p.set_defaults(func=cmd_crucible_gen4_live)
     return p

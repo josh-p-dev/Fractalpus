@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import inspect
 import os
+import sys
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import MagicMock
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -80,27 +80,24 @@ def test_ssdepot_bridge_omits_max_tokens_when_unset_and_honors_override(
                 slice=SimpleNamespace(signals=()),
             )
 
-    fake_modules = {
-        "smartscript_depot": SimpleNamespace(__version__="0.9.9"),
-        "smartscript_depot.context.descend": SimpleNamespace(
-            ContextDescendEngine=_FakeEngine
-        ),
-        "smartscript_depot.context.contracts": SimpleNamespace(
-            ContextBudget=_FakeBudget,
-            ContextNeed=lambda **kw: kw,
-            ContextGrant=lambda **kw: kw,
-        ),
-        "smartscript_depot.context.obsidian_store": None,
-    }
-    monkeypatch.setattr(
-        ssdepot_v021_bridge,
-        "_safe_import",
-        lambda name: fake_modules.get(name),
+    root_mod = ModuleType("smartscript_depot")
+    root_mod.__version__ = "0.9.9"  # type: ignore[attr-defined]
+    context_pkg = ModuleType("smartscript_depot.context")
+    descend_mod = ModuleType("smartscript_depot.context.descend")
+    descend_mod.ContextDescendEngine = _FakeEngine  # type: ignore[attr-defined]
+    contracts_mod = ModuleType("smartscript_depot.context.contracts")
+    contracts_mod.ContextBudget = _FakeBudget  # type: ignore[attr-defined]
+    contracts_mod.ContextNeed = lambda **kw: kw  # type: ignore[attr-defined]
+    contracts_mod.ContextGrant = lambda **kw: kw  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "smartscript_depot", root_mod)
+    monkeypatch.setitem(sys.modules, "smartscript_depot.context", context_pkg)
+    monkeypatch.setitem(sys.modules, "smartscript_depot.context.descend", descend_mod)
+    monkeypatch.setitem(
+        sys.modules, "smartscript_depot.context.contracts", contracts_mod
     )
-    monkeypatch.setattr(
-        ssdepot_v021_bridge,
-        "_adapter_get_depot_version",
-        MagicMock(return_value="0.9.9"),
+    monkeypatch.setitem(
+        sys.modules, "smartscript_depot.context.obsidian_store", None
     )
 
     res_default = ssdepot_v021_bridge.descend_context(query="test default")

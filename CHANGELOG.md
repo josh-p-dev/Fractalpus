@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.43] - 2027-01-01
+
+Major Gen-2 micro-release shipping **35 merged commits** since `v5.21.42`, including **7 full epics** (`ZE`, `ZD`, `YK`, `ZI`, `ZJ`, `ZO`, `ZN`), SmartScript self-healing (`ZM`), Test Hygiene (`ZL`), Pure-Blood `YI` modules, P0 shadow binary eviction (`ZR-4`), and Wave-5/6 foundation modules (`ZP-1/2`, `ZQ-2`, `ZR-1/2`).
+
+### Added — World-State Fabric, HUD, Self-Healing SmartScripts & Studio Provenance
+- **Gen-2 World-State Fabric & Endurance (`ZJ`, `ZN`, `ZP`, `ZQ`):** Added `shared_grounding_receipts.py` (`#7845`), Canon Law 1 `studio_hardware_verifier.py` (`#7831`), `production_endurance_crucible.py` (`#7830`), `cross_seat_grounding_router.py` (`#7867`), `speculative_tile_prefetcher.py` (`#7862`), deterministic `world_state_replay_debugger.py` (`#7868`), low-contention directory & shift-card snapshot cache (`#7886`), prewarm-to-rotation lossless hydration verifier (`#7885`), and `<16ms` human-input-yield & hardware motion verifier (`#7870`).
+- **Zero-Jargon Mission Control HUD & Narrator (`ZI`, `ZR`):** Added Sidebar Tentacle HUD projection (`#7807`), plain-English multi-train mission control narrator (`#7888`), and atomic multi-repo convergence receipt ledger (`#7874`).
+- **SmartScript Self-Healing & Hot-Swap (`ZM`):** Added drift detector wired into canary (`#7861`), shadow-verified self-healing recompiler (`#7846`), and rollback-safe SHA-256 sealed hot-swap cutover receipts (`#7864`).
+- **Canon Law 1 Studio Provenance & Privacy (`ZO`):** Added generic audio/visual render provenance verifier (`#7865`), virtual-desktop focus-isolation telemetry (`#7860`), and local media privacy rail auditor (`#7866`).
+- **Pure-Blood S0, Federation, Economics & Disjointness (`YK`, `YI`, `ZK-3`):** Added `seal_expiry_check` (`#7810`), `route_scorer.blood` (`#7839`), zero-copy bus envelope hygiene linter (`#7863`), nonzero token-savings attribution in `capability_savings_ledger` (`#7808`), fail-closed pre-launch disjointness verifier (`#7837`), intent drift receipt emitter (`#7835`), and cross-repo tenant isolation & redaction guard (`#7833`).
+
+### Fixed — Shadow Binary Eviction, Fail-Closed Hardening & Test Hygiene
+- **P0 Native Shadow Binary Eviction (`ZR-4 #7859`, `#7871`):** Detect and evict disguised native shadow binaries at `~/.local/bin/fractalpus(.exe)` that shadow the Python CLI shim.
+- **Fail-Closed Hardening (`TN-2`, Federation, RSI):** Hardened `proof_receipt` and `scar_compiler` (`#7843`), federation airlock/consent boundaries (`#7842`), compounding and wave scorecards (`#7834`), and Merkle boolean seq exception + 500-entry root chain (`#7841`).
+- **Test Hygiene, Worktrees & Onboarding (`ZL`, `polyglot_onboard`):** Restored `.ops/smartscripts` discovery (`#7832`), isolated `skills_count` discovery in feedback collector tests (`#7869`), reconciled disable-slash-command contract (`#7836`), added `resolve_canonical_db` kwarg (`#7840`), and skipped `.worktrees`/`worktrees` in `polyglot_onboard` (`#7844`).
+
 ## [5.21.42] - 2027-01-01
 
 Quick-Strike & Gen-2 micro-release shipping **19 merged commits** since `v5.21.41`, completing ALL 3 Quick-Strike epics (**`ZF #7760`**, **`ZG #7764`**, **`ZH #7768`** — 9/9 PRs), **`Epic ZE #7746`**, **`Epic YL #7606`**, **`ZK-1 #7777`**, **`ZK-2 #7778`**, **`ZD-1 #7742`**, and **`YK-1 #7607`**.

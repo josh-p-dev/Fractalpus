@@ -593,6 +593,7 @@ def _fleet_merge_squash_and_pull(
         dry_res: dict[str, Any] = {
             "exit_code": 0,
             "merged_sha": "dry-run-sha",
+            "merge_commit_sha": "dry-run-sha",
             "pr_number": pr_number,
             "dry_run": True,
             "planned_actions": planned,
@@ -763,6 +764,7 @@ def _fleet_merge_squash_and_pull(
         result_payload: dict[str, Any] = {
             "exit_code": 0,
             "merged_sha": merged_sha,
+            "merge_commit_sha": merged_sha,
             "pr_number": pr_number,
             "already_merged": already_merged,
             "dry_run": False,
@@ -792,6 +794,7 @@ def _fleet_merge_squash_and_pull(
     result_payload: dict[str, Any] = {
         "exit_code": 0,
         "merged_sha": merged_sha,
+        "merge_commit_sha": merged_sha,
         "pr_number": pr_number,
         "already_merged": already_merged,
         "dry_run": False,

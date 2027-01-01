@@ -1,0 +1,61 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "audit-bundle-verify",
+  "skill_id": "audit-bundle-verify",
+  "workflow_name": "Audit Bundle Verify",
+  "description": "3-Gear (S0+S1+S2) SmartScript to verify SHA-256 digests and receipts in an audit bundle, score integrity anomalies via jev-1.16.0, and perform hostile anti-monkey-paw review via deepseek/deepseek-v4.1-flash-1214:floor.",
+  "category": "ops",
+  "mutating": false,
+  "mutates_when_apply": false,
+  "uses_jev": true,
+  "default_dry_run": true,
+  "triad_meta": {
+    "is_triad_meta_pack": true,
+    "cascade_order": ["S0", "S1", "S2"],
+    "early_exit_enabled": true,
+    "s1_model": "jev-1.16.0",
+    "s2_model": "deepseek/deepseek-v4.1-flash-1214:floor"
+  },
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "bundle_path", "param_type": "str", "required": false, "default": ""},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": true}
+  ],
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_id": "s0_bundle_sha_airlock",
+      "tier": "S0",
+      "step_kind": "deterministic_probe",
+      "modality": "cli",
+      "description": "Validate bundle JSON schema, file presence, and SHA-256 receipt digests ($0)."
+    },
+    {
+      "step_index": 1,
+      "step_id": "s1_jev_integrity_gate",
+      "tier": "S1",
+      "step_kind": "jev_s1_gate",
+      "modality": "jev_s1",
+      "model": "jev-1.16.0",
+      "outcomes": ["verified", "suspect", "escalate"],
+      "description": "Score evidence completeness and detect hollow/theater receipts via jev-1.16.0."
+    },
+    {
+      "step_index": 2,
+      "step_id": "s2_deepseek_hostile_audit",
+      "tier": "S2",
+      "step_kind": "s2_deepseek_floor",
+      "modality": "llm_s2",
+      "model": "deepseek/deepseek-v4.1-flash-1214:floor",
+      "provider_sort": "price",
+      "armor_anti_flattening": true,
+      "description": "Run hostile anti-monkey-paw audit on suspect or failing bundle evidence."
+    }
+  ],
+  "postconditions": [
+    {"name": "exit_zero", "field_path": "outputs.exit_code", "operator": "equals", "expected": 0}
+  ]
+}

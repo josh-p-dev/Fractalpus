@@ -131,6 +131,7 @@ def validate_manifest_snapshot_candidates(
         snap_active_existing + snap_candidates,
         allow_overlap=allow_overlap,
     )
+    snap_manifest["wave_cone_preflight"] = cone_receipt.to_dict()
     if not cone_receipt.ok and not allow_overlap:
         init_flag = bool(cone_receipt.init_py_contentions)
         raise ob.BusUserError(

@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -152,6 +153,72 @@ def _resolve_gh_target_tag(
     return "latest"
 
 
+def _stage_ghost_hands_cli_binary(
+    *,
+    repo_root: Path | None = None,
+    home_dir: Path | None = None,
+    args: argparse.Namespace | None = None,
+) -> dict[str, Any]:
+    """Best-effort stage built ``ghost-hands-cli(.exe)`` into ``~/.local/bin/``.
+
+    Strictly respects ``--skip-native`` and ``--skip-gh-binaries`` and never
+    raises or aborts an upgrade when Rust/cargo/binary is absent.
+    """
+    if args is not None and (
+        getattr(args, "skip_native", False) or getattr(args, "skip_gh_binaries", False)
+    ):
+        return {"gh_cli_staged": False, "status": "skipped_flag"}
+
+    root = Path(repo_root).expanduser().resolve() if repo_root is not None else Path.cwd().resolve()
+    names = (
+        ("ghost-hands-cli.exe", "ghost-hands-cli")
+        if (sys.platform == "win32" or os.name == "nt")
+        else ("ghost-hands-cli", "ghost-hands-cli.exe")
+    )
+    src: Path | None = None
+    for profile in ("release", "debug"):
+        profile_dir = root / "crates" / "fractalpus-ghost-hands" / "target" / profile
+        for name in names:
+            cand = profile_dir / name
+            if cand.is_file():
+                src = cand
+                break
+        if src is not None:
+            break
+
+    if src is None:
+        return {"gh_cli_staged": False, "status": "skipped_not_built"}
+
+    home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home()
+    dest_dir = home / ".local" / "bin"
+    dest = dest_dir / src.name
+    tmp_dest = dest_dir / f".{src.name}.tmp.{os.getpid()}"
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, tmp_dest)
+        if os.name != "nt":
+            mode = tmp_dest.stat().st_mode
+            tmp_dest.chmod(mode | 0o111)
+        os.replace(tmp_dest, dest)
+    except OSError as exc:
+        try:
+            tmp_dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {
+            "gh_cli_staged": False,
+            "status": "warn_stage_failed",
+            "warning": str(exc),
+        }
+
+    return {
+        "gh_cli_staged": True,
+        "status": "staged",
+        "source": str(src),
+        "target": str(dest),
+    }
+
+
 def _refresh_gh_binaries(
     *,
     args: argparse.Namespace,
@@ -162,12 +229,26 @@ def _refresh_gh_binaries(
 
     Never raises or aborts a completed wheel/plugin upgrade.
     """
-    if getattr(args, "skip_gh_binaries", False):
+    if getattr(args, "skip_gh_binaries", False) or getattr(args, "skip_native", False):
         return {"gh_binaries_refresh": "skipped_flag"}
+
+    staged = _stage_ghost_hands_cli_binary(
+        repo_root=_resolve_repo_root(args),
+        home_dir=_resolve_home_dir(args),
+        args=args,
+    )
+    if staged.get("gh_cli_staged"):
+        return {
+            "gh_binaries_refresh": "staged_local",
+            "gh_cli_staged": True,
+            "gh_cli_target": staged["target"],
+        }
 
     return {
         "gh_binaries_refresh": "skipped_legacy_installer_retired",
         "gh_binaries_reason": "binary_installer consolidated/retired in ghost_hands 8-module core reset",
+        "gh_cli_staged": False,
+        "gh_cli_status": staged.get("status", "skipped_not_built"),
     }
 
 

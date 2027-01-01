@@ -13,9 +13,10 @@ import datetime as _dt
 import importlib.util
 import json
 import os
-from pathlib import Path
+import shutil
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 from fractalpus.commands import CommandSpec, register_command
@@ -237,7 +238,40 @@ def _gh_load_context(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _gh_binary_names() -> tuple[str, ...]:
+    if sys.platform == "win32" or os.name == "nt":
+        return ("ghost-hands-cli.exe", "ghost-hands-cli")
+    return ("ghost-hands-cli", "ghost-hands-cli.exe")
+
+
 def _gh_resolve_binary(repo_root: Path) -> Path | None:
+    """Discover ``ghost-hands-cli(.exe)`` in cross-OS priority order."""
+    for env_key in ("FRACTALPUS_GHOST_HANDS_CLI_BIN", "FRACTALPUS_GHOST_HANDS_BIN"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            cand = Path(raw).expanduser()
+            if cand.is_file():
+                return cand
+
+    names = _gh_binary_names()
+    search_dirs: list[Path] = [
+        Path(repo_root) / "crates" / "fractalpus-ghost-hands" / "target" / "release",
+        Path(repo_root) / "crates" / "fractalpus-ghost-hands" / "target" / "debug",
+        Path.home() / ".local" / "bin",
+        Path.home() / ".config" / "fractalpus" / "bin",
+    ]
+    for directory in search_dirs:
+        for name in names:
+            cand = directory / name
+            if cand.is_file():
+                return cand
+
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            cand = Path(found)
+            if cand.is_file():
+                return cand
     return None
 
 

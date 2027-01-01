@@ -902,3 +902,30 @@ def build_demo_economic_dataset() -> tuple[dict[str, list[EconomicTaskRecord]], 
         "single-agent-baseline": baseline_records,
     }
     return systems, baseline_records
+
+
+def score_economic_with_four_gear(
+    records: Sequence[EconomicTaskRecord],
+    four_gear_events: Sequence[Any],
+    *,
+    baseline_records: Sequence[EconomicTaskRecord] | None = None,
+    system_id: str | None = None,
+    concurrent_makespan_ms: float | None = None,
+) -> dict[str, Any]:
+    """Return a combined SWE-Lancer economic and multi-seat 4-gear ROI summary."""
+    from fractalpus.feature_bench.four_gear_roi_scorer import score_multi_seat_four_gear
+
+    economic_report = score_economic_records(
+        records,
+        baseline_records=baseline_records,
+        system_id=system_id,
+    )
+    four_gear_report = score_multi_seat_four_gear(
+        four_gear_events,
+        concurrent_makespan_ms=concurrent_makespan_ms,
+    )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "economic": economic_report.to_dict(),
+        "four_gear": four_gear_report.to_dict(),
+    }

@@ -510,7 +510,7 @@ def analyze_board_drift(
         body = str(issue.get("body") or "")
         labels = _label_names(issue)
         s0_res = evaluate_spec_quality_s0(title, body, labels=labels)
-        if s0_res.get("is_hollow") or not s0_res.get("ok", True):
+        if s0_res.get("is_hollow") or not s0_res.get("passed", s0_res.get("ok", True)):
             reasons = list(s0_res.get("reasons") or ["hollow specification"])
             findings.append({
                 "severity": "P1",
@@ -529,20 +529,41 @@ def analyze_board_drift(
             })
 
     if semantic and semantic_candidates:
-        jev_results = evaluate_spec_quality_jev(semantic_candidates)
-        if jev_results:
-            gear_used = f"{gear_used}+S1_jev"
-            for cand, jres in zip(semantic_candidates, jev_results, strict=False):
-                if isinstance(jres, Mapping) and (jres.get("is_hollow") or not jres.get("ok", True)):
-                    reasons = list(jres.get("reasons") or ["S1 Jev flagged hollow spec"])
-                    findings.append({
-                        "severity": "P1",
-                        "kind": "issue_hollow_spec",
-                        "issue_number": cand["number"],
-                        "title": cand["title"],
-                        "reason": f"Open issue spec flagged by S1 Jev: {'; '.join(str(r) for r in reasons)}.",
-                        "remediation": f"fractalpus board enrich{repo_flag} --issue {cand['number']}",
-                    })
+        if _HAS_BT1_SPEC_QUALITY:
+            for cand in semantic_candidates:
+                jres = evaluate_spec_quality_jev(
+                    cand["title"],
+                    cand["body"],
+                    labels=cand["labels"],
+                )
+                if isinstance(jres, Mapping) and jres.get("s1_status") == "evaluated":
+                    if "S1_jev" not in gear_used:
+                        gear_used = f"{gear_used}+S1_jev"
+                    if not jres.get("passed", jres.get("ok", True)) or jres.get("is_hollow"):
+                        reasons = list(jres.get("reasons") or ["S1 Jev flagged hollow spec"])
+                        findings.append({
+                            "severity": "P1",
+                            "kind": "issue_hollow_spec",
+                            "issue_number": cand["number"],
+                            "title": cand["title"],
+                            "reason": f"Open issue spec flagged by S1 Jev: {'; '.join(str(r) for r in reasons)}.",
+                            "remediation": f"fractalpus board enrich{repo_flag} --issue {cand['number']}",
+                        })
+        else:
+            jev_results = evaluate_spec_quality_jev(semantic_candidates)
+            if jev_results:
+                gear_used = f"{gear_used}+S1_jev"
+                for cand, jres in zip(semantic_candidates, jev_results, strict=False):
+                    if isinstance(jres, Mapping) and (jres.get("is_hollow") or not jres.get("ok", True)):
+                        reasons = list(jres.get("reasons") or ["S1 Jev flagged hollow spec"])
+                        findings.append({
+                            "severity": "P1",
+                            "kind": "issue_hollow_spec",
+                            "issue_number": cand["number"],
+                            "title": cand["title"],
+                            "reason": f"Open issue spec flagged by S1 Jev: {'; '.join(str(r) for r in reasons)}.",
+                            "remediation": f"fractalpus board enrich{repo_flag} --issue {cand['number']}",
+                        })
 
     closed_to_check: list[dict[str, Any]] = []
     seen_closed: set[int] = set()
@@ -571,9 +592,17 @@ def analyze_board_drift(
             comment_items = list(raw_comments)
         else:
             comment_items = []
-        lm_res = evaluate_living_memory_s0(comment_items)
-        if not lm_res.get("ok", True):
-            missing = list(lm_res.get("missing") or ["## Living Memory Update"])
+        comment_texts = [
+            str(c.get("body") or "") if isinstance(c, dict) else str(c or "")
+            for c in comment_items
+        ]
+        lm_res = evaluate_living_memory_s0(comment_texts)
+        if not lm_res.get("passed", lm_res.get("ok", True)):
+            missing = list(
+                lm_res.get("missing_fields")
+                or lm_res.get("missing")
+                or ["## Living Memory Update"]
+            )
             findings.append({
                 "severity": "P1",
                 "kind": "living_memory_missing",

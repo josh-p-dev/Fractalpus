@@ -419,28 +419,35 @@ def cmd_enrich(args: argparse.Namespace) -> int:
         for lb in (issue_data.get("labels") or [])
     ]
 
-    enriched = enrich_issue_spec_s2(
-        title,
-        body,
-        labels=labels,
-        issue_number=issue_num,
-    )
-    enriched_body = str(enriched.get("enriched_body") or enriched.get("body") or "")
-    gear_used = str(enriched.get("gear_used") or ("S2" if _HAS_BT1_ENRICHER else "S2_fallback"))
-
     try:
+        enriched = enrich_issue_spec_s2(
+            title,
+            body,
+            labels=labels,
+        )
+        enriched_body = str(enriched.get("enriched_body") or enriched.get("body") or "")
+        gear_used = str(enriched.get("gear_used") or ("S2" if _HAS_BT1_ENRICHER else "S2_fallback"))
+
         check_github_egress_airlock(
-            title=title,
-            body=enriched_body,
-            action="board-enrich",
-            block_on_violation=True,
+            enriched_body,
+            field_name="body",
+            repo_visibility="unknown",
+            fail_closed=True,
         )
     except AirlockBlockedError as exc:
+        receipt = getattr(exc, "receipt", None)
+        violations = list(getattr(exc, "violations", None) or [])
+        if not violations and isinstance(receipt, dict):
+            violations = [
+                f"{h.get('category', 'unknown')}:{h.get('rule_id', 'unknown')}"
+                for h in (receipt.get("hits") or [])
+                if isinstance(h, dict)
+            ]
         print(json.dumps({
             "ok": False,
             "blocked_by": "github_airlock",
             "issue": issue_num,
-            "violations": list(getattr(exc, "violations", [])),
+            "violations": violations,
             "error": str(exc),
         }, indent=2, sort_keys=True))
         return 2

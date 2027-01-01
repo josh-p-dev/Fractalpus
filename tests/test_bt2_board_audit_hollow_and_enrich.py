@@ -64,7 +64,7 @@ def test_audit_flags_closed_issue_without_living_memory() -> None:
                 "body": (
                     "## Living Memory Update\n"
                     "- **Decisions Made:** Kept S0 fallback independent.\n"
-                    "- **Surprises / Scars:** None.\n"
+                    "- **Surprises and Scars:** None.\n"
                     "- **Behavioral Verification:** pytest passed.\n"
                     "- **Drift Check:** Clean.\n"
                 )
@@ -110,7 +110,7 @@ def test_board_enrich_dry_run_and_airlock(
     assert payload["ok"] is True
     assert payload["dry_run"] is True
     assert payload["applied"] is False
-    assert "## Context & Problem Statement" in payload["enriched_body"]
+    assert "### Grounded Context" in payload["enriched_body"]
     assert all("edit" not in call for call in gh_calls)
 
     # Now inject a synthetic secret token via string concatenation and verify airlock blocks.

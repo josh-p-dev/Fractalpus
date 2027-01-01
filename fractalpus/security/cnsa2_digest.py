@@ -412,3 +412,25 @@ def verify_cnsa2_algorithm_agility_matrix(
         deprecated_algorithms=deprecated_algorithms,
         probe_payload=probe_payload,
     )
+
+
+def verify_cnsa2_dual_envelope_chain(
+    links: Iterable[Any],
+    payloads: Iterable[bytes],
+    *,
+    slh_public_key: bytes,
+    ml_dsa_public_key: bytes,
+    ml_dsa_87_backend: Any = None,
+) -> Any:
+    """Verify a CNSA 2.0 dual-envelope chain via lazy import."""
+    from fractalpus.security.pqc_dual_envelope_attestation import (
+        verify_dual_envelope_chain,
+    )
+
+    return verify_dual_envelope_chain(
+        list(links),
+        list(payloads),
+        slh_public_key=slh_public_key,
+        ml_dsa_public_key=ml_dsa_public_key,
+        ml_dsa_87_backend=ml_dsa_87_backend,
+    )

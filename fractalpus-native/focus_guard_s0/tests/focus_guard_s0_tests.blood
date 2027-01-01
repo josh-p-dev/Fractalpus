@@ -148,3 +148,83 @@ pub fn test_fail_closed_invalid_timestamp_and_json() {
     assert(decoded.decision == "block_expired_input")
     assert(decoded.reason_code == "MALFORMED_INPUT")
 }
+
+pub fn test_default_cooldown_when_zero_or_negative() -> u8 {
+    let inp = make_clear_focus_input()
+    inp.cooldown_ms = 0i64
+    inp.last_human_input_ms = 3500i64
+    inp.requested_at_ms = 5000i64
+    let v_yield = evaluate_focus_guard(inp)
+    assert(!v_yield.allow)
+    assert(v_yield.decision == "yield_human")
+    assert(v_yield.reason_code == "RECENT_HUMAN_INPUT")
+
+    let inp_allow = make_clear_focus_input()
+    inp_allow.cooldown_ms = -500i64
+    inp_allow.last_human_input_ms = 3000i64
+    inp_allow.requested_at_ms = 5000i64
+    let v_allow = evaluate_focus_guard(inp_allow)
+    assert(v_allow.allow)
+    assert(v_allow.decision == "allow")
+    assert(v_allow.reason_code == "CLEAR")
+    0u8
+}
+
+pub fn test_negative_or_future_human_input_does_not_yield() -> u8 {
+    let inp_neg = make_clear_focus_input()
+    inp_neg.last_human_input_ms = -1i64
+    let v_neg = evaluate_focus_guard(inp_neg)
+    assert(v_neg.allow)
+    assert(v_neg.reason_code == "CLEAR")
+
+    let inp_future = make_clear_focus_input()
+    inp_future.last_human_input_ms = 9999i64
+    inp_future.requested_at_ms = 5000i64
+    let v_future = evaluate_focus_guard(inp_future)
+    assert(v_future.allow)
+    assert(v_future.reason_code == "CLEAR")
+    0u8
+}
+
+pub fn test_empty_lease_owner_and_non_expiring_lease() -> u8 {
+    let inp_empty_owner = make_clear_focus_input()
+    inp_empty_owner.lease_owner = ""
+    inp_empty_owner.lease_expires_at_ms = 100i64
+    let v_empty = evaluate_focus_guard(inp_empty_owner)
+    assert(v_empty.allow)
+    assert(v_empty.decision == "allow")
+
+    let inp_no_exp = make_clear_focus_input()
+    inp_no_exp.lease_expires_at_ms = 0i64
+    inp_no_exp.requested_at_ms = 999999i64
+    let v_no_exp = evaluate_focus_guard(inp_no_exp)
+    assert(v_no_exp.allow)
+    assert(v_no_exp.decision == "allow")
+    0u8
+}
+
+pub fn test_requires_focus_false_allows_foreground_and_human_desktop() -> u8 {
+    let inp = make_clear_focus_input()
+    inp.requires_focus = false
+    inp.target_hwnd = inp.foreground_hwnd
+    inp.desktop_id = inp.human_desktop_id
+    inp.lease_desktop_id = inp.human_desktop_id
+    let v = evaluate_focus_guard(inp)
+    assert(v.ok)
+    assert(v.allow)
+    assert(v.decision == "allow")
+    assert(v.reason_code == "CLEAR")
+    0u8
+}
+
+pub fn test_cli_empty_health_and_unknown_exit_codes() -> u8 {
+    provide { std.sys.Stdio.Capture } {
+        let empty_args: Vec<str> = Vec.new()
+        assert(run_cli_args(empty_args.view_of()) == 0u8)
+        assert(run_cli_args(["health"]) == 0u8)
+        assert(run_cli_args(["-V"]) == 0u8)
+        assert(run_cli_args(["version"]) == 0u8)
+        assert(run_cli_args(["__unknown_cmd__"]) == 2u8)
+        0u8
+    }
+}

@@ -332,3 +332,149 @@ test "aggregate clamps negative values and handles empty events" {
     assert(neg.total_latency_ms == 0.0)
     assert(!neg.burn_rate_anomaly)
 }
+
+pub fn test_aggregate_zero_window_and_baseline_boundaries() -> u8 {
+    let req = AggregateRequest {
+        events: [
+            CostEventInput {
+                provider: "local"
+                model: "blood_s0"
+                tier: "s0_blood"
+                scope_key: "s0"
+                input_tokens: 10
+                output_tokens: 20
+                cached_tokens: 5
+                cost_usd: 1.5
+                cache_savings_usd: 0.25
+                latency_ms: 10.0
+                timestamp: 10.0
+                cache_hit: true
+            }
+        ]
+        now_ts: 0.0
+        burn_rate_window_seconds: 0.0
+        burn_rate_alert_usd_per_hour: 1.5
+        burn_rate_spike_multiplier: 2.0
+        baseline_usd_per_hour: 0.0
+    }
+    let r = aggregate_events(req)
+    assert(r.ok)
+    assert(r.s0_blood_cost_usd == 1.5)
+    assert(r.window_events == 1)
+    assert(r.window_cost_usd == 1.5)
+    assert(r.burn_rate_usd_per_hour == 1.5)
+    assert(r.spike_ratio == 0.0)
+    assert(r.threshold_exceeded)
+    assert(!r.spike_exceeded)
+    assert(r.burn_rate_anomaly)
+    assert(r.anomaly_reason == "threshold_exceeded")
+    0u8
+}
+
+pub fn test_roi_observed_with_zero_calls_returns_unobserved() -> u8 {
+    let req = RoiRequest {
+        observed: true
+        tiers: [
+            RoiTierInput {
+                tier_key: "s0_blood"
+                calls: 0
+                realized_spend_usd: 0.0
+                cache_savings_usd: 0.0
+                input_tokens: 0
+                output_tokens: 0
+                cached_tokens: 0
+                latency_total_ms: 0.0
+                latency_count: 0
+                observed: true
+                cost_metered: true
+                baseline_usd_per_call: 0.5
+                baseline_tokens_per_call: 100.0
+                baseline_latency_ms_per_call: 50.0
+            }
+        ]
+    }
+    let r = compute_roi(req)
+    assert(r.ok)
+    assert(!r.observed)
+    assert(r.total_calls == 0)
+    assert(r.baseline_usd == 0.0)
+    assert(r.unmetered_tiers.len() == 0)
+    0u8
+}
+
+pub fn test_roi_clamps_negative_savings_and_zero_baseline() -> u8 {
+    let req = RoiRequest {
+        observed: true
+        tiers: [
+            RoiTierInput {
+                tier_key: "s2a_openrouter"
+                calls: 2
+                realized_spend_usd: 5.0
+                cache_savings_usd: -1.0
+                input_tokens: 1000
+                output_tokens: 500
+                cached_tokens: 0
+                latency_total_ms: 300.0
+                latency_count: 0
+                observed: true
+                cost_metered: true
+                baseline_usd_per_call: 1.0
+                baseline_tokens_per_call: 100.0
+                baseline_latency_ms_per_call: 50.0
+            }
+        ]
+    }
+    let r = compute_roi(req)
+    assert(r.ok)
+    assert(r.observed)
+    assert(r.cache_savings_usd == 0.0)
+    assert(r.avg_latency_ms == 0.0)
+    assert(r.baseline_usd == 2.0)
+    assert(r.usd_saved == 0.0)
+    assert(r.savings_pct == 0.0)
+    assert(r.tokens_saved_est == 0)
+    assert(r.latency_ms_saved_est == 0.0)
+    assert(r.cascade_cost_multiplier == 0.4)
+    0u8
+}
+
+pub fn test_roi_zero_spend_and_zero_baseline_multiplier() -> u8 {
+    let req = RoiRequest {
+        observed: true
+        tiers: [
+            RoiTierInput {
+                tier_key: "s0_blood"
+                calls: 4
+                realized_spend_usd: 0.0
+                cache_savings_usd: 0.0
+                input_tokens: 0
+                output_tokens: 0
+                cached_tokens: 0
+                latency_total_ms: 8.0
+                latency_count: 4
+                observed: true
+                cost_metered: true
+                baseline_usd_per_call: 0.0
+                baseline_tokens_per_call: 0.0
+                baseline_latency_ms_per_call: 0.0
+            }
+        ]
+    }
+    let r = compute_roi(req)
+    assert(r.ok)
+    assert(r.observed)
+    assert(r.avg_latency_ms == 2.0)
+    assert(r.savings_pct == 0.0)
+    assert(r.cascade_cost_multiplier == 0.0)
+    0u8
+}
+
+pub fn test_budget_ledger_cli_health_and_unknown_cmd() -> u8 {
+    provide { std.sys.Stdio.Capture } {
+        let empty_args: Vec<str> = Vec.new()
+        assert(run_cli_args(empty_args.view_of()) == 0u8)
+        assert(run_cli_args(["health"]) == 0u8)
+        assert(run_cli_args(["__unknown__"]) == 1u8)
+        0u8
+    }
+}

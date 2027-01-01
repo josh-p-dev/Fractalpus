@@ -13,6 +13,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, TypeVar
 
+from fractalpus.bus.wal_compactor import (
+    AdaptiveWalCompactor,
+    WalCompactionReceipt,
+    WalCompactorConfig,
+)
+
 _T = TypeVar("_T")
 
 SCHEMA_VERSION = 1
@@ -113,20 +119,26 @@ class BusStateStore:
         ops_dir: Path | str | None = None,
         busy_timeout_ms: int = 5000,
         max_retries: int = 12,
+        wal_compactor: AdaptiveWalCompactor | None = None,
+        wal_compactor_config: WalCompactorConfig | None = None,
     ) -> None:
         self.db_path = Path(db_path) if db_path is not None else default_state_db_path(ops_dir)
         self.ops_dir = Path(ops_dir) if ops_dir is not None else self.db_path.parent
         self.busy_timeout_ms = int(busy_timeout_ms)
         self.max_retries = max(1, int(max_retries))
         self._initialized = False
+        self.wal_compactor = wal_compactor or AdaptiveWalCompactor(
+            self.db_path,
+            config=wal_compactor_config,
+        )
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         timeout_s = max(0.1, self.busy_timeout_ms / 1000.0)
         conn = sqlite3.connect(str(self.db_path), timeout=timeout_s)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms};")
+        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
@@ -134,16 +146,23 @@ class BusStateStore:
     def _run_with_retry(self, fn: Callable[[sqlite3.Connection], _T], *, write: bool = False) -> _T:
         last_exc: sqlite3.OperationalError | None = None
         for attempt in range(self.max_retries):
-            conn = self._connect()
+            conn: sqlite3.Connection | None = None
+            committed = False
             try:
+                conn = self._connect()
                 if write:
                     conn.execute("BEGIN IMMEDIATE;")
                 result = fn(conn)
                 if write:
                     conn.commit()
+                    committed = True
+                    try:
+                        self.wal_compactor.note_write(conn=conn, db_path=self.db_path)
+                    except (sqlite3.Error, OSError, ValueError):
+                        pass
                 return result
             except sqlite3.OperationalError as exc:
-                if write:
+                if write and conn is not None and not committed:
                     try:
                         conn.rollback()
                     except sqlite3.Error:
@@ -156,10 +175,35 @@ class BusStateStore:
                     continue
                 raise
             finally:
-                conn.close()
+                if conn is not None:
+                    conn.close()
         if last_exc is not None:
             raise last_exc
         raise RuntimeError("unreachable retry state")
+
+    def compact_wal(
+        self,
+        *,
+        mode: str | None = None,
+        force: bool = False,
+        allow_truncate: bool = True,
+    ) -> WalCompactionReceipt:
+        """Run a WAL checkpoint via the attached :class:`AdaptiveWalCompactor`."""
+        self._ensure_initialized()
+        return self._run_with_retry(
+            lambda conn: self.wal_compactor.compact(
+                conn=conn,
+                db_path=self.db_path,
+                mode=mode,
+                force=force,
+                allow_truncate=allow_truncate,
+            ),
+            write=False,
+        )
+
+    def wal_compaction_stats(self) -> dict[str, Any]:
+        """Return cumulative WAL compaction metrics and latest receipt."""
+        return self.wal_compactor.stats()
 
     def _ensure_initialized(self) -> None:
         if not self._initialized:
@@ -632,6 +676,8 @@ def get_state_store(
     ops_dir: Path | str | None = None,
     busy_timeout_ms: int = 5000,
     max_retries: int = 12,
+    wal_compactor: AdaptiveWalCompactor | None = None,
+    wal_compactor_config: WalCompactorConfig | None = None,
 ) -> BusStateStore:
     """Create and initialize a :class:`BusStateStore` instance."""
     store = BusStateStore(
@@ -639,6 +685,8 @@ def get_state_store(
         ops_dir=ops_dir,
         busy_timeout_ms=busy_timeout_ms,
         max_retries=max_retries,
+        wal_compactor=wal_compactor,
+        wal_compactor_config=wal_compactor_config,
     )
     store.initialize()
     return store

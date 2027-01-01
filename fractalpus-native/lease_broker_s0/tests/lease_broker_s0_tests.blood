@@ -651,7 +651,7 @@ pub fn test_wm3_lease_determinism() -> u8 needs { std.sys.Random } {
             ])
             case_insensitive: .Some(false)
         }
-        let r1 = arbitrate_leases(req.clone())
+        let r1 = arbitrate_leases(req)
         let r2 = arbitrate_leases(req)
         if (r1.ok != r2.ok || r1.conflict_count != r2.conflict_count || r1.granted_count != r2.granted_count) { return 1u8 }
         if (r1.conflicts[0].witness_path != r2.conflicts[0].witness_path) { return 2u8 }

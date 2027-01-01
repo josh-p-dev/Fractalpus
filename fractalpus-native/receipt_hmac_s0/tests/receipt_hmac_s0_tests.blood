@@ -254,3 +254,27 @@ test "unicode payloads and single-bit tamper detection" {
     assert(hash_node_hex("abc", base) is .None)
     assert(hash_node_hex(base, "zz") is .None)
 }
+
+test "tamper_check authentic, empty key, malformed hmac, and mismatch" {
+    assert(test_tamper_check_authentic() == 0u8)
+    assert(test_tamper_check_empty_key() == 0u8)
+    assert(test_tamper_check_malformed_hmac() == 0u8)
+    assert(test_tamper_check_mismatch() == 0u8)
+
+    let key = "direct-call-key"
+    let payload = "event:ok"
+    let mac = hmac_sha256_hex(key, payload)
+    let ok_resp = check_receipt_tamper(key, payload, mac)
+    assert(ok_resp.authentic)
+    assert(ok_resp.valid)
+    assert(!ok_resp.tamper_detected)
+    assert(ok_resp.error_code == "")
+    assert(ok_resp.reason == "authentic")
+
+    let bad_resp = check_receipt_tamper(key, "event:tampered", mac)
+    assert(!bad_resp.authentic)
+    assert(!bad_resp.valid)
+    assert(bad_resp.tamper_detected)
+    assert(bad_resp.error_code == "HMAC_MISMATCH")
+    assert(bad_resp.reason == "hmac_mismatch")
+}

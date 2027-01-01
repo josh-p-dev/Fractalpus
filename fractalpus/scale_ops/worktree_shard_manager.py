@@ -440,3 +440,68 @@ class WorktreeShardManager:
     ) -> GitCommandPlan:
         """Return a validated ``git worktree prune`` plan for *repo_root*."""
         return build_worktree_prune_plan(repo_root, dry_run=dry_run)
+
+    def plan_disk_floor_gc(
+        self,
+        repo_root: str | Path,
+        candidates: Any,
+        *,
+        disk_floor_bytes: int,
+        monitor_path: str | Path | None = None,
+        disk_usage_fn: Callable[..., Any] | None = None,
+        protected_branches: Sequence[str] = (),
+        force_remove: bool = False,
+    ) -> Any:
+        """Delegate disk-floor GC planning to ``worktree_disk_floor_gc``."""
+        from fractalpus.scale_ops.worktree_disk_floor_gc import (
+            plan_disk_floor_gc as _plan_disk_floor_gc,
+        )
+
+        return _plan_disk_floor_gc(
+            repo_root,
+            candidates,
+            disk_floor_bytes=disk_floor_bytes,
+            monitor_path=monitor_path,
+            disk_usage_fn=disk_usage_fn,
+            protected_branches=protected_branches,
+            force_remove=force_remove,
+        )
+
+    def verify_zero_orphans(self, repo_root: str | Path) -> Any:
+        """Delegate zero-orphan worktree verification to ``worktree_disk_floor_gc``."""
+        from fractalpus.scale_ops.worktree_disk_floor_gc import (
+            verify_zero_orphan_worktrees as _verify_zero_orphan_worktrees,
+        )
+
+        return _verify_zero_orphan_worktrees(repo_root)
+
+    def run_disk_floor_gc(
+        self,
+        repo_root: str | Path,
+        candidates: Any,
+        *,
+        disk_floor_bytes: int,
+        monitor_path: str | Path | None = None,
+        disk_usage_fn: Callable[..., Any] | None = None,
+        run_cmd: Callable[..., Any] | None = None,
+        protected_branches: Sequence[str] = (),
+        force_remove: bool = False,
+        fail_closed_on_insufficient: bool = True,
+    ) -> Any:
+        """Delegate disk-floor GC execution to ``worktree_disk_floor_gc``."""
+        from fractalpus.scale_ops.worktree_disk_floor_gc import (
+            execute_disk_floor_gc as _execute_disk_floor_gc,
+        )
+
+        return _execute_disk_floor_gc(
+            repo_root,
+            candidates,
+            disk_floor_bytes=disk_floor_bytes,
+            monitor_path=monitor_path,
+            disk_usage_fn=disk_usage_fn,
+            run_cmd=run_cmd,
+            shard_manager=self,
+            protected_branches=protected_branches,
+            force_remove=force_remove,
+            fail_closed_on_insufficient=fail_closed_on_insufficient,
+        )

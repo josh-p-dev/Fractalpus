@@ -2535,31 +2535,30 @@ def _has_real_downstream_consumption(mod_id: str, py_graph: dict[str, Any]) -> b
                         or bool(csyms & req_syms)
                     ):
                         return True
-            else:
+            if precomputed is None or consumer in bindings_by_consumer:
                 tree = trees.get(consumer)
-                if tree is None:
-                    continue
-                cons_bindings = bindings_by_consumer.get(consumer, {})
-                if req_syms is None:
-                    if _consumer_uses_target(tree, target, cons_bindings):
-                        return True
-                else:
-                    ln, ac = _collect_binding_refs(tree)
-                    cons_aliases = _extract_import_alias_map(
-                        tree,
-                        package=_module_package(rel_paths.get(consumer, ""), consumer),
-                        known_modules=set(rel_paths.keys()),
-                    )
-                    if _consumed_symbols_for_target(
-                        tree,
-                        target,
-                        cons_bindings,
-                        ln,
-                        ac,
-                        required_symbols=req_syms,
-                        import_alias_map=cons_aliases,
-                    ):
-                        return True
+                if tree is not None:
+                    cons_bindings = bindings_by_consumer.get(consumer, {})
+                    if req_syms is None:
+                        if _consumer_uses_target(tree, target, cons_bindings):
+                            return True
+                    else:
+                        ln, ac = _collect_binding_refs(tree)
+                        cons_aliases = _extract_import_alias_map(
+                            tree,
+                            package=_module_package(rel_paths.get(consumer, ""), consumer),
+                            known_modules=set(rel_paths.keys()),
+                        )
+                        if _consumed_symbols_for_target(
+                            tree,
+                            target,
+                            cons_bindings,
+                            ln,
+                            ac,
+                            required_symbols=req_syms,
+                            import_alias_map=cons_aliases,
+                        ):
+                            return True
             # Multi-hop re-export facade bridge (strictly scoped to re-exported symbols).
             # Package ``__init__.py`` preserves package-level re-export bridging.
             reexp = reexports_by_consumer.get(consumer, {}).get(target)

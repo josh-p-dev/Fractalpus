@@ -493,9 +493,32 @@ def select_relevant_context(
     )
 
 
+def evaluate_context_economy(
+    scenarios: Sequence[Any] | None = None,
+    *,
+    min_savings_ratio: float = 0.2,
+    min_precision: float = 0.6,
+    min_recall: float = 0.5,
+    now_ts: float | None = None,
+) -> Any:
+    """Delegate to the context economy regression crucible without circular imports."""
+    from fractalpus.memory_cells.context_economy_regression_crucible import (
+        run_context_economy_crucible,
+    )
+
+    return run_context_economy_crucible(
+        scenarios,
+        min_savings_ratio=min_savings_ratio,
+        min_precision=min_precision,
+        min_recall=min_recall,
+        now_ts=now_ts,
+    )
+
+
 __all__ = [
     "ContextCandidate",
     "ScoredContextItem",
     "ScoredContextSelection",
+    "evaluate_context_economy",
     "select_relevant_context",
 ]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import pathlib
 import re
@@ -67,11 +68,14 @@ def _make_base_crucible_receipt(
 
 def test_wal_failover_verifier_passes_under_concurrent_burst(tmp_path: pathlib.Path) -> None:
     db_path = tmp_path / "hp2_burst.db"
+    writer_threads = 6
+    writes_per_thread = 8
+    expected_rows = writer_threads * writes_per_thread
     receipt = run_wal_contention_failover_verifier(
         db_path=db_path,
-        writer_threads=6,
+        writer_threads=writer_threads,
         reader_threads=3,
-        writes_per_thread=8,
+        writes_per_thread=writes_per_thread,
         busy_timeout_ms=5000,
         retry_backoff_ms=5.0,
         retry_attempts=20,
@@ -81,16 +85,16 @@ def test_wal_failover_verifier_passes_under_concurrent_burst(tmp_path: pathlib.P
     assert receipt.passed is True
     assert receipt.retry_converged is True
     assert receipt.journal_mode.lower() == "wal"
-    assert receipt.expected_rows == 48
-    assert receipt.committed_rows == 48
+    assert receipt.expected_rows == expected_rows
+    assert receipt.committed_rows == expected_rows
     assert receipt.silent_busy_drops == 0
     assert receipt.lock_timeouts == 0
     assert receipt.starved_writer_ids == ()
     assert receipt.writer_fairness_ratio == 1.0
     assert receipt.error_codes == ()
-    assert len(receipt.per_writer_committed) == 6
-    assert all(count == 8 for count in receipt.per_writer_committed.values())
-    assert len(receipt.receipt_sha384) == 96
+    assert len(receipt.per_writer_committed) == writer_threads
+    assert all(count == writes_per_thread for count in receipt.per_writer_committed.values())
+    assert len(receipt.receipt_sha384) == hashlib.sha384().digest_size * 2
     assert verify_wal_failover_receipt(receipt) is True
 
     # Verify JSON round-trip preserves SHA-384 digest validity.

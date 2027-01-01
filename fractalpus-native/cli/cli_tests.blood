@@ -693,17 +693,18 @@ pub fn test_ya1_board_delegate_route() -> u8 {
         "future-subcmd-xyz",
     ]
     for sub in subs {
-        let r_text = route_args(["board", sub])
+        let sub_owned = sub.clone()
+        let r_text = route_args(["board", sub_owned.clone()])
         assert(r_text.exit_code == 0)
         assert(r_text.stderr.is_empty())
-        assert(std.text.contains(r_text.stdout, "delegating '$sub'"))
+        assert(std.text.contains(r_text.stdout, "delegating '$sub_owned'"))
         assert(!std.text.contains(r_text.stderr, "unknown subcommand"))
 
-        let r_json = route_args(["board", sub, "--json"])
+        let r_json = route_args(["board", sub_owned.clone(), "--json"])
         assert(r_json.exit_code == 0)
         assert(r_json.stderr.is_empty())
         assert(std.text.contains(r_json.stdout, "\"command\":\"board.delegate\""))
-        assert(std.text.contains(r_json.stdout, "\"subcommand\":\"$sub\""))
+        assert(std.text.contains(r_json.stdout, "\"subcommand\":\"$sub_owned\""))
         assert(std.text.contains(r_json.stdout, "\"delegated\":true"))
     }
     0u8

@@ -683,7 +683,7 @@ priv fn run_status_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.s
 }
 
 priv fn run_board_delegate_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let py = match std.sys.Env.get("FRACTALPUS_PYTHON") {
+    let py = match std.sys.Env.var("FRACTALPUS_PYTHON") {
         .Some(v) => if v.is_empty() { "python" } else { v },
         .None => "python",
     }

@@ -122,6 +122,10 @@ MEGA_EPIC_FINDING_KINDS: tuple[str, ...] = (
     "mega_epic_relation_cycle",
     "mega_epic_close_readiness",
 )
+QUALITY_FINDING_KINDS: tuple[str, ...] = (
+    "issue_hollow_spec",
+    "living_memory_missing",
+)
 ALL_FINDING_KINDS: tuple[str, ...] = FINDING_KINDS + MEGA_EPIC_FINDING_KINDS
 CAPABILITY_MATURITY_STAGES: tuple[str, ...] = (
     "PROPOSED",

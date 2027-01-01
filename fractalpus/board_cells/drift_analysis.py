@@ -17,6 +17,7 @@ from fractalpus.board_cells.drift_helpers import (
     _MEGA_EPIC_OBJECTIVE_RE,
     _MEGA_EPIC_OUTCOME_RE,
     ALL_FINDING_KINDS,
+    QUALITY_FINDING_KINDS,
     SEVERITY_ORDER,
     _collect_issue_relations,
     _find_relation_cycles,
@@ -41,18 +42,108 @@ except ImportError:  # pragma: no cover - defensive fallback
     def windows_silent_subprocess_kwargs() -> dict[str, Any]:
         return {}
 
+try:
+    from fractalpus.board_cells.spec_quality_guard import (
+        evaluate_living_memory_s0,
+        evaluate_spec_quality_jev,
+        evaluate_spec_quality_s0,
+    )
+    _HAS_BT1_SPEC_QUALITY = True
+except ImportError:  # pragma: no cover - parallel BT-1 compatibility fallback
+    _HAS_BT1_SPEC_QUALITY = False
+
+    def evaluate_spec_quality_s0(
+        title: str,
+        body: str,
+        labels: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Lightweight S0 hollow-spec fallback when BT-1 spec_quality_guard is absent."""
+        text = str(body or "").strip()
+        lower_text = text.lower()
+        lower_labels = {str(lb).lower() for lb in (labels or ())}
+        reasons: list[str] = []
+        if "needs:post-incident-enrichment" in lower_labels:
+            reasons.append("labeled needs:post-incident-enrichment")
+        has_heading = any(
+            line.lstrip().startswith("##")
+            for line in text.splitlines()
+        )
+        has_context = any(
+            kw in lower_text
+            for kw in ("context", "why", "problem", "objective", "background", "goal")
+        )
+        has_acceptance = any(
+            kw in lower_text
+            for kw in ("acceptance", "criteria", "verification", "done when", "test plan")
+        )
+        non_empty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        is_thin_stub = (
+            len(text) < 120
+            or (not has_heading and len(non_empty_lines) <= 6)
+            or (not has_context and not has_acceptance)
+        )
+        if is_thin_stub and not reasons:
+            reasons.append("thin stub missing structured sections/context/acceptance criteria")
+        is_hollow = bool(reasons)
+        return {
+            "ok": not is_hollow,
+            "is_hollow": is_hollow,
+            "reasons": reasons,
+            "gear_used": "S0_fallback",
+        }
+
+    def evaluate_spec_quality_jev(
+        items: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]] | None:
+        """No-op S1 Jev fallback when BT-1 spec_quality_guard is absent."""
+        return None
+
+    def evaluate_living_memory_s0(
+        comments: Sequence[Any],
+    ) -> dict[str, Any]:
+        """Lightweight S0 living-memory fallback checking closed issue comments."""
+        combined_parts: list[str] = []
+        for entry in comments or ():
+            if isinstance(entry, dict):
+                combined_parts.append(str(entry.get("body") or ""))
+            elif isinstance(entry, str):
+                combined_parts.append(entry)
+        combined = "\n".join(combined_parts)
+        lower_combined = combined.lower()
+        missing: list[str] = []
+        if "## living memory update" not in lower_combined:
+            missing.append("## Living Memory Update header")
+        else:
+            for marker, label in (
+                ("decision", "decisions"),
+                ("surprise", "surprises/scars"),
+                ("verification", "behavioral verification"),
+                ("drift", "drift check"),
+            ):
+                if marker not in lower_combined:
+                    if marker == "surprise" and "scar" in lower_combined:
+                        continue
+                    missing.append(label)
+        return {
+            "ok": len(missing) == 0,
+            "missing": missing,
+            "gear_used": "S0_fallback",
+        }
+
 
 def analyze_board_drift(
     issues: list[dict[str, Any]],
     *,
     open_prs: list[dict[str, Any]] | None = None,
     merged_prs: list[dict[str, Any]] | None = None,
+    closed_issues: list[dict[str, Any]] | None = None,
     shift_cards: list[dict[str, Any]] | None = None,
     ops_dir_provided: bool = False,
     stale_hours: float = 24.0,
     now: _dt.datetime | None = None,
     repo: str = "",
     strict: bool = False,
+    semantic: bool = False,
 ) -> dict[str, Any]:
     """Pure offline drift analysis across open issues, PRs, and optional ops shift cards."""
     if stale_hours < 0:
@@ -403,10 +494,131 @@ def analyze_board_drift(
             "remediation": f"Remove cyclic relation marker/link on #{anchor} ({cycle_str}).",
         })
 
+    # 10. Quality findings (issue_hollow_spec, living_memory_missing).
+    gear_used = "S0" if _HAS_BT1_SPEC_QUALITY else "S0_fallback"
+    semantic_candidates: list[dict[str, Any]] = []
+    for issue in issues:
+        if not isinstance(issue, dict):
+            continue
+        state = str(issue.get("state") or "OPEN").strip().upper()
+        if state != "OPEN":
+            continue
+        num = _parse_positive_int(issue.get("number"))
+        if num is None:
+            continue
+        title = str(issue.get("title") or "").strip()
+        body = str(issue.get("body") or "")
+        labels = _label_names(issue)
+        s0_res = evaluate_spec_quality_s0(title, body, labels=labels)
+        if s0_res.get("is_hollow") or not s0_res.get("passed", s0_res.get("ok", True)):
+            reasons = list(s0_res.get("reasons") or ["hollow specification"])
+            findings.append({
+                "severity": "P1",
+                "kind": "issue_hollow_spec",
+                "issue_number": num,
+                "title": title,
+                "reason": f"Open issue spec is hollow: {'; '.join(str(r) for r in reasons)}.",
+                "remediation": f"fractalpus board enrich{repo_flag} --issue {num}",
+            })
+        elif semantic:
+            semantic_candidates.append({
+                "number": num,
+                "title": title,
+                "body": body,
+                "labels": labels,
+            })
+
+    if semantic and semantic_candidates:
+        if _HAS_BT1_SPEC_QUALITY:
+            for cand in semantic_candidates:
+                jres = evaluate_spec_quality_jev(
+                    cand["title"],
+                    cand["body"],
+                    labels=cand["labels"],
+                )
+                if isinstance(jres, Mapping) and jres.get("s1_status") == "evaluated":
+                    if "S1_jev" not in gear_used:
+                        gear_used = f"{gear_used}+S1_jev"
+                    if not jres.get("passed", jres.get("ok", True)) or jres.get("is_hollow"):
+                        reasons = list(jres.get("reasons") or ["S1 Jev flagged hollow spec"])
+                        findings.append({
+                            "severity": "P1",
+                            "kind": "issue_hollow_spec",
+                            "issue_number": cand["number"],
+                            "title": cand["title"],
+                            "reason": f"Open issue spec flagged by S1 Jev: {'; '.join(str(r) for r in reasons)}.",
+                            "remediation": f"fractalpus board enrich{repo_flag} --issue {cand['number']}",
+                        })
+        else:
+            jev_results = evaluate_spec_quality_jev(semantic_candidates)
+            if jev_results:
+                gear_used = f"{gear_used}+S1_jev"
+                for cand, jres in zip(semantic_candidates, jev_results, strict=False):
+                    if isinstance(jres, Mapping) and (jres.get("is_hollow") or not jres.get("ok", True)):
+                        reasons = list(jres.get("reasons") or ["S1 Jev flagged hollow spec"])
+                        findings.append({
+                            "severity": "P1",
+                            "kind": "issue_hollow_spec",
+                            "issue_number": cand["number"],
+                            "title": cand["title"],
+                            "reason": f"Open issue spec flagged by S1 Jev: {'; '.join(str(r) for r in reasons)}.",
+                            "remediation": f"fractalpus board enrich{repo_flag} --issue {cand['number']}",
+                        })
+
+    closed_to_check: list[dict[str, Any]] = []
+    seen_closed: set[int] = set()
+    for src_list in (closed_issues or [], issues):
+        for issue in src_list:
+            if not isinstance(issue, dict):
+                continue
+            state = str(issue.get("state") or "OPEN").strip().upper()
+            if state != "CLOSED":
+                continue
+            num = _parse_positive_int(issue.get("number"))
+            if num is None or num in seen_closed:
+                continue
+            seen_closed.add(num)
+            closed_to_check.append(issue)
+
+    for issue in closed_to_check:
+        num = _parse_positive_int(issue.get("number"))
+        if num is None:
+            continue
+        title = str(issue.get("title") or "").strip()
+        raw_comments = issue.get("comments")
+        if isinstance(raw_comments, dict):
+            comment_items = list(raw_comments.get("nodes") or [])
+        elif isinstance(raw_comments, list):
+            comment_items = list(raw_comments)
+        else:
+            comment_items = []
+        comment_texts = [
+            str(c.get("body") or "") if isinstance(c, dict) else str(c or "")
+            for c in comment_items
+        ]
+        lm_res = evaluate_living_memory_s0(comment_texts)
+        if not lm_res.get("passed", lm_res.get("ok", True)):
+            missing = list(
+                lm_res.get("missing_fields")
+                or lm_res.get("missing")
+                or ["## Living Memory Update"]
+            )
+            findings.append({
+                "severity": "P1",
+                "kind": "living_memory_missing",
+                "issue_number": num,
+                "title": title,
+                "reason": (
+                    "Closed issue is missing structured living memory update "
+                    f"({', '.join(str(m) for m in missing)})."
+                ),
+                "remediation": f"fractalpus board enrich{repo_flag} --issue {num}",
+            })
+
     findings.sort(key=lambda f: (SEVERITY_ORDER.get(f["severity"], 99), f["kind"], f["issue_number"]))
 
     by_severity = {"P0": 0, "P1": 0, "P2": 0}
-    by_kind = {kind: 0 for kind in ALL_FINDING_KINDS}
+    by_kind = {kind: 0 for kind in (*ALL_FINDING_KINDS, *QUALITY_FINDING_KINDS)}
     for f in findings:
         sev = f["severity"]
         by_severity[sev] = by_severity.get(sev, 0) + 1
@@ -418,8 +630,10 @@ def analyze_board_drift(
         "checked_utc": ref_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "stale_hours": float(stale_hours),
         "ops_dir_provided": bool(ops_dir_provided),
+        "gear_used": gear_used,
         "summary": {
             "open_issues_checked": open_issues_checked,
+            "closed_issues_checked": len(closed_to_check),
             "open_prs_checked": len(open_pr_list),
             "merged_prs_checked": len(merged_pr_list),
             "shift_cards_checked": len(card_list),

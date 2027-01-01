@@ -14,6 +14,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from fractalpus.desktop_pool.multi_seat_lease_arbitrator import (
+    LeaseDecision,
+    LeaseRequest,
+    MultiSeatLeaseArbitrator,
+)
+
 PRESSURE_LEVEL_NOMINAL = "nominal"
 PRESSURE_LEVEL_ELEVATED = "elevated"
 PRESSURE_LEVEL_BACKPRESSURE = "backpressure"
@@ -220,6 +226,7 @@ class MultiSeatPressureBalancer:
     latency_reference_ms: float = 250.0
     wasapi_glitch_saturation: int = 10
     wasapi_stale_saturation: int = 5
+    lease_arbitrator: MultiSeatLeaseArbitrator | None = field(default=None, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _evaluation_count: int = field(default=0, init=False, repr=False)
     _last_decision: PressureBalanceDecision | None = field(default=None, init=False, repr=False)
@@ -423,8 +430,36 @@ class MultiSeatPressureBalancer:
         with self._lock:
             self._evaluation_count += 1
             self._last_decision = decision
+            arbitrator = self.lease_arbitrator
+
+        if arbitrator is not None:
+            arbitrator.apply_pressure_decision(decision)
 
         return decision
+
+    def evaluate_with_arbitration(
+        self,
+        signals: ResourcePressureSignals,
+        seats: Iterable[SeatPressureInput] = (),
+        lease_requests: Iterable[LeaseRequest] = (),
+        *,
+        arbitrator: MultiSeatLeaseArbitrator | None = None,
+        timestamp: float | None = None,
+        top_k_candidates: int | None = None,
+    ) -> tuple[PressureBalanceDecision, list[LeaseDecision]]:
+        """Evaluate live pressure and arbitrate hardware-input lease requests."""
+        decision = self.evaluate(
+            signals,
+            seats,
+            timestamp=timestamp,
+            top_k_candidates=top_k_candidates,
+        )
+        active_arbitrator = arbitrator if arbitrator is not None else self.lease_arbitrator
+        if active_arbitrator is None:
+            active_arbitrator = MultiSeatLeaseArbitrator()
+        active_arbitrator.apply_pressure_decision(decision)
+        lease_decisions = active_arbitrator.arbitrate(lease_requests, now=decision.timestamp)
+        return decision, lease_decisions
 
     @property
     def evaluation_count(self) -> int:

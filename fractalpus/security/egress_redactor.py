@@ -299,9 +299,36 @@ def enforce_egress_host_policy(
     return active.evaluate_egress_host(host, now_utc=now_utc)
 
 
+def build_redacted_support_bundle(
+    sources: Any,
+    output_dir: Any,
+    *,
+    base_dir: Any | None = None,
+    metadata: Any | None = None,
+    redactor: Any | None = None,
+    create_zip: bool = False,
+    archive_path: Any | None = None,
+) -> Any:
+    """Delegate support-bundle building to the redacted support bundle module."""
+    from fractalpus.telemetry_cells.redacted_support_bundle import (
+        build_redacted_support_bundle as _build_redacted_support_bundle,
+    )
+
+    return _build_redacted_support_bundle(
+        sources,
+        output_dir,
+        base_dir=base_dir,
+        metadata=metadata,
+        redactor=redactor,
+        create_zip=create_zip,
+        archive_path=archive_path,
+    )
+
+
 __all__ = [
     "EgressRedactionHit",
     "EgressRedactionResult",
+    "build_redacted_support_bundle",
     "enforce_airgap_telemetry_egress",
     "enforce_egress_host_policy",
     "redact_egress_mapping",

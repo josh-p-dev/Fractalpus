@@ -161,11 +161,19 @@ def _emit_glob_overlap_receipt(
     )
 
 
+def verify_wave_plan_graph(plan: Any) -> dict[str, Any]:
+    """Verify wave-plan DAG acyclicity, parent/dependency refs, and owned-glob disjointness."""
+    from .wave_plan_disjoint_verifier import verify_wave_plan_disjointness
+
+    return verify_wave_plan_disjointness(plan)
+
+
 def validate_wave_plan(
     plan: Any,
     check_disjoint: bool = False,
     dry_run: bool = False,
     ops_dir: str | pathlib.Path | None = None,
+    verify_graph: bool = False,
 ) -> list[str]:
     """Validate declarative wave plan structure before executing any GitHub mutations."""
     valid_statuses = _facade_attr("VALID_STATUSES", _DEFAULT_VALID_STATUSES)
@@ -291,6 +299,16 @@ def validate_wave_plan(
         if overlaps:
             fmt_err = _facade_attr("_format_epic_glob_overlap_error", _default_format_epic_glob_overlap_error)
             errs.append(fmt_err(overlaps))
+
+    if verify_graph:
+        from .wave_plan_disjoint_verifier import (
+            format_disjointness_verdict,
+            verify_wave_plan_disjointness,
+        )
+
+        verdict = verify_wave_plan_disjointness(plan)
+        if not verdict["ok"]:
+            errs.append(format_disjointness_verdict(verdict))
 
     return errs
 

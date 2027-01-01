@@ -940,6 +940,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     return decision.exit_code
 
 
+def evaluate_pr_origin_pqc_provenance(
+    provenance: Any,
+    *,
+    repo_dir: Path | str | None = None,
+    approval_receipt: Mapping[str, Any] | None = None,
+    now_utc: datetime | None = None,
+) -> Any:
+    """Delegate PR-origin provenance verification to the SHA-384 PQC verifier."""
+    from fractalpus.security.pr_origin_pqc_verifier import verify_pr_origin_provenance
+
+    return verify_pr_origin_provenance(
+        provenance,
+        repo_dir=str(repo_dir) if repo_dir is not None else None,
+        approval_receipt=approval_receipt,
+        now_utc=now_utc,
+    )
+
+
 __all__ = [
     "BLOCKED_ACTIONS",
     "DEFAULT_BASE_REPO_FULL_NAME",
@@ -959,6 +977,7 @@ __all__ = [
     "PROriginGateError",
     "TrustedBaseRailDecision",
     "evaluate_pr_origin_gate",
+    "evaluate_pr_origin_pqc_provenance",
     "evaluate_trusted_base_immutable_rails",
     "load_founder_pr_approval_receipt",
     "load_trusted_rail_manifest_from_base",

@@ -31,6 +31,61 @@ except ImportError:
     discussion_closeout_hook = None  # type: ignore[assignment]
 
 
+class GitHubSecondaryRateLimitError(RuntimeError):
+    """Raised when ``gh issue create`` returns empty output or an HTTP 403 rate-limit response."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 403,
+        retry_after_seconds: int = 60,
+        raw_output: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
+        self.raw_output = raw_output
+
+
+_SECONDARY_RATE_LIMIT_RE = re.compile(
+    r"(?:http\s*403|403\s+forbidden|secondary\s+rate\s+limit|abuse\s+detection|exceeded\s+a\s+secondary|api\s+rate\s+limit\s+exceeded)",
+    re.IGNORECASE,
+)
+
+
+def _parse_created_issue_number(raw_output: Any, *, repo: str = "") -> int:
+    """Parse the created issue number from ``gh issue create`` stdout or raise structured HTTP 403 guidance."""
+    text = str(raw_output if raw_output is not None else "").strip()
+    repo_label = f" for {repo}" if repo else ""
+    if not text:
+        raise GitHubSecondaryRateLimitError(
+            f"gh issue create returned empty stdout{repo_label} (likely GitHub HTTP 403 secondary "
+            "content-creation rate limit). Back off for at least 60s with exponential retry before retrying.",
+            status_code=403,
+            retry_after_seconds=60,
+            raw_output="",
+        )
+    if _SECONDARY_RATE_LIMIT_RE.search(text):
+        raise GitHubSecondaryRateLimitError(
+            f"gh issue create hit GitHub HTTP 403 secondary rate limit{repo_label}: {text[:240]}. "
+            "Back off for at least 60s (honoring Retry-After if present) before retrying.",
+            status_code=403,
+            retry_after_seconds=60,
+            raw_output=text,
+        )
+    tail = text.rstrip("/").split("/")[-1]
+    if not tail.isdigit():
+        raise GitHubSecondaryRateLimitError(
+            f"gh issue create returned non-URL output without an issue number{repo_label}: {text[:240]}. "
+            "Check for GitHub HTTP 403 secondary rate limiting and back off before retrying.",
+            status_code=403,
+            retry_after_seconds=60,
+            raw_output=text,
+        )
+    return int(tail)
+
+
 def is_container_issue(labels: Any) -> bool:
     """Return True if labels (iterable of str or GitHub label dicts) mark a container issue."""
     if not labels:
@@ -225,7 +280,7 @@ def cmd_create(args: argparse.Namespace) -> int:
     for label in labels:
         cmd.extend(["--label", label])
     url = _run_gh(cmd, stdin_text=body)
-    num = int(url.rstrip("/").split("/")[-1])
+    num = _parse_created_issue_number(url, repo=repo)
     info = _get_node(repo, num)
     if args.epic:
         parent = _get_node(repo, args.epic)

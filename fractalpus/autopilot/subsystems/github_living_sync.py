@@ -35,10 +35,29 @@ MAX_BACKOFF_SEC = 3600.0
 _SINGLE_FLIGHT_LOCK = threading.Lock()
 
 
+def _resolve_living_issue_cache_path(repo_root: Path) -> Path:
+    """Resolve ``living_issue_cache.py`` from the installed package/plugin root first."""
+    candidates: list[Path] = []
+    try:
+        from fractalpus._paths import get_plugin_root
+
+        plugin_root = Path(get_plugin_root())
+        candidates.append(plugin_root / "scripts" / "living_issue_cache.py")
+    except (ImportError, OSError, RuntimeError, ValueError):
+        candidates = []
+    pkg_parent = Path(__file__).resolve().parents[3]
+    candidates.append(pkg_parent / "scripts" / "living_issue_cache.py")
+    candidates.append(Path(repo_root) / "scripts" / "living_issue_cache.py")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        f"living_issue_cache.py not found in installed package/plugin root or {repo_root}"
+    )
+
+
 def _load_cache_module(repo_root: Path) -> Any:
-    script_path = repo_root / "scripts" / "living_issue_cache.py"
-    if not script_path.is_file():
-        script_path = Path(__file__).resolve().parents[3] / "scripts" / "living_issue_cache.py"
+    script_path = _resolve_living_issue_cache_path(repo_root)
     mod_name = "_fractalpus_living_issue_cache"
     cached = sys.modules.get(mod_name)
     if cached is not None:

@@ -28,8 +28,15 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+from fractalpus.memory_cells.context_relevance_scorer import (
+    ContextCandidate,
+    ScoredContextSelection,
+    select_relevant_context,
+)
 
 DEFAULT_CHARS_PER_TOKEN: float = 4.0
 
@@ -587,9 +594,43 @@ def compress_context_for_role(
     )
 
 
+def select_and_compress_context(
+    candidates: Iterable[ContextCandidate],
+    *,
+    role: str = "L3",
+    query: str = "",
+    level: str | None = None,
+    budget_tokens: int = 200,
+    domain_terms: Sequence[str] = (),
+    chars_per_token: float = DEFAULT_CHARS_PER_TOKEN,
+    now_ts: float | None = None,
+) -> tuple[ScoredContextSelection, CompressedContext]:
+    """Score/select relevant candidates then compress within ``budget_tokens``."""
+    selection = select_relevant_context(
+        candidates,
+        role=role,
+        query=query,
+        level=level,
+        budget_tokens=budget_tokens,
+        domain_terms=domain_terms,
+        chars_per_token=chars_per_token,
+        now_ts=now_ts,
+    )
+    compressed = compress_context_for_role(
+        selection.rendered_text,
+        role=role,
+        budget_tokens=budget_tokens,
+        chars_per_token=chars_per_token,
+    )
+    return selection, compressed
+
+
 __all__ = [
     "DEFAULT_CHARS_PER_TOKEN",
     "CompressedContext",
+    "ContextCandidate",
+    "ScoredContextSelection",
     "compress_context_for_role",
     "estimate_tokens",
+    "select_and_compress_context",
 ]

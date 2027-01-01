@@ -12,7 +12,7 @@ import importlib.util
 import json
 import re
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -718,6 +718,24 @@ def run_universal_pack(
     return receipt
 
 
+def run_hardware_studio_workflow(
+    phases: Sequence[Any],
+    *,
+    live_execution: bool = False,
+    stage_b_paused: bool = True,
+) -> Any:
+    """Delegate execution to the Canon-Law-1 hardware studio workflow orchestrator."""
+    from fractalpus.creative_packs.hardware_studio_workflow import (
+        execute_hardware_studio_workflow,
+    )
+
+    return execute_hardware_studio_workflow(
+        phases,
+        live_execution=live_execution,
+        stage_b_paused=stage_b_paused,
+    )
+
+
 __all__ = [
     "CANON_LAW_1_MODE",
     "ORGAN_ID",
@@ -726,6 +744,7 @@ __all__ = [
     "compute_pack_canonical_sha256",
     "discover_universal_packs",
     "dry_run_universal_pack",
+    "run_hardware_studio_workflow",
     "run_universal_pack",
     "validate_universal_pack",
 ]

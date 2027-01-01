@@ -50,9 +50,10 @@ import sys
 import threading
 import uuid
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -165,7 +166,7 @@ def register_command(
             tier=tier,
         )
         _register_into_active(spec)
-        setattr(fn, "__command_spec__", spec)
+        fn.__command_spec__ = spec
         return fn
 
     return _decorator
@@ -292,7 +293,7 @@ def discover_commands(
                     else:
                         mod = importlib.import_module(full_name)
                     staged_loaded.add(full_name)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     _record_error(full_name, py_file, exc, strict=strict, sink=staged_errors)
                     continue
             else:
@@ -309,7 +310,7 @@ def discover_commands(
                     finally:
                         if sys.modules.get(temp_mod_name) is mod:
                             sys.modules.pop(temp_mod_name, None)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     _record_error(temp_mod_name, py_file, exc, strict=strict, sink=staged_errors)
                     continue
 
@@ -320,7 +321,7 @@ def discover_commands(
                 try:
                     coerced = _coerce_spec(raw_spec)
                     _store_spec(coerced, staged_registry, staged_aliases)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     _record_error(getattr(mod, "__name__", stem), py_file, exc, strict=strict, sink=staged_errors)
     finally:
         _SCAN_STATE.target_registry = prev_reg
@@ -362,57 +363,79 @@ def get_command_registry() -> dict[str, CommandSpec]:
     return discover_commands()
 
 
+def _load_single_command_stem(stem: str, scan_dir: Path, name: str) -> CommandSpec | None:
+    """Import a single command cell module by stem and register its specs."""
+    py_file = scan_dir / f"{stem}.py"
+    if not py_file.is_file():
+        return None
+    full_name = f"{__name__}.{stem}"
+    try:
+        if stem in _BUILTIN_COMMAND_LOADERS:
+            mod = _BUILTIN_COMMAND_LOADERS[stem]()
+        else:
+            mod = importlib.import_module(full_name)
+    except Exception as exc:  # noqa: BLE001
+        _record_error(full_name, py_file, exc, strict=False)
+        return None
+
+    with _REGISTRY_LOCK:
+        _LOADED_MODULES.add(full_name)
+
+    staged_reg: dict[str, CommandSpec] = {}
+    staged_aliases: dict[str, str] = {}
+    _collect_decorated_specs(mod, staged_reg, staged_aliases)
+    raw_spec = getattr(mod, "COMMAND_SPEC", None)
+    if raw_spec is not None:
+        try:
+            coerced = _coerce_spec(raw_spec)
+            _store_spec(coerced, staged_reg, staged_aliases)
+        except Exception as exc:  # noqa: BLE001
+            _record_error(getattr(mod, "__name__", stem), py_file, exc, strict=False)
+
+    with _REGISTRY_LOCK:
+        _REGISTRY.update(staged_reg)
+        _ALIAS_MAP.update(staged_aliases)
+        if name in _REGISTRY:
+            return _REGISTRY[name]
+        target = _ALIAS_MAP.get(name)
+        if target is not None:
+            return _REGISTRY.get(target)
+    return None
+
+
 def _try_load_single_command_module(name: str) -> CommandSpec | None:
-    """Lazily load a single command cell by name without full package discovery."""
+    """Lazily load a single command cell by name or alias without full package discovery."""
     with _REGISTRY_LOCK:
         if _DISCOVERED_DEFAULT:
             return None
-    name_norm = name.strip().replace("-", "_")
-    if not name_norm or not name_norm.isidentifier() or name_norm.startswith("_"):
+    name_clean = name.strip()
+    if not name_clean or name_clean.startswith("_"):
         return None
 
     scan_dir = Path(__file__).resolve().parent
-    for stem in (f"{name_norm}_cmd", name_norm):
-        py_file = scan_dir / f"{stem}.py"
-        if not py_file.is_file():
-            continue
-        full_name = f"{__name__}.{stem}"
-        try:
-            if stem in _BUILTIN_COMMAND_LOADERS:
-                mod = _BUILTIN_COMMAND_LOADERS[stem]()
-            else:
-                mod = importlib.import_module(full_name)
-        except Exception as exc:
-            _record_error(full_name, py_file, exc, strict=False)
-            continue
+    tried_stems: set[str] = set()
 
-        with _REGISTRY_LOCK:
-            _LOADED_MODULES.add(full_name)
+    # Fast filename candidates first (avoids scanning when filename matches verb).
+    name_norm = name_clean.replace("-", "_")
+    if name_norm.isidentifier() and not name_norm.startswith("_"):
+        for stem in (f"{name_norm}_cmd", f"{name_norm}_cell", name_norm):
+            tried_stems.add(stem)
+            spec = _load_single_command_stem(stem, scan_dir, name_clean)
+            if spec is not None:
+                return spec
 
-        staged_reg: dict[str, CommandSpec] = {}
-        staged_aliases: dict[str, str] = {}
-        _collect_decorated_specs(mod, staged_reg, staged_aliases)
-        raw_spec = getattr(mod, "COMMAND_SPEC", None)
-        if raw_spec is not None:
-            try:
-                coerced = _coerce_spec(raw_spec)
-                _store_spec(coerced, staged_reg, staged_aliases)
-            except Exception as exc:
-                _record_error(getattr(mod, "__name__", stem), py_file, exc, strict=False)
-
-        with _REGISTRY_LOCK:
-            _REGISTRY.update(staged_reg)
-            _ALIAS_MAP.update(staged_aliases)
-            if name in _REGISTRY:
-                return _REGISTRY[name]
-            target = _ALIAS_MAP.get(name)
-            if target is not None:
-                return _REGISTRY.get(target)
+    # Zero-import static AST manifest lookup for aliases & non-matching stems (e.g. *_cell.py).
+    manifest = scan_command_manifest(scan_dir)
+    manifest_stem = manifest.get(name_clean)
+    if manifest_stem and manifest_stem not in tried_stems:
+        spec = _load_single_command_stem(manifest_stem, scan_dir, name_clean)
+        if spec is not None:
+            return spec
     return None
 
 
 def get_command_spec(name: str) -> CommandSpec | None:
-    """Look up a command spec by canonical name or alias."""
+    """Look up a command spec by canonical name or alias without triggering full discovery."""
     with _REGISTRY_LOCK:
         if name in _REGISTRY:
             return _REGISTRY[name]
@@ -422,16 +445,7 @@ def get_command_spec(name: str) -> CommandSpec | None:
         discovered = _DISCOVERED_DEFAULT
 
     if not discovered:
-        spec = _try_load_single_command_module(name)
-        if spec is not None:
-            return spec
-        discover_commands()
-        with _REGISTRY_LOCK:
-            if name in _REGISTRY:
-                return _REGISTRY[name]
-            target = _ALIAS_MAP.get(name)
-            if target is not None:
-                return _REGISTRY.get(target)
+        return _try_load_single_command_module(name)
     return None
 
 
@@ -516,6 +530,7 @@ def _extract_spec_from_call(call: ast.Call, *, default_name: str = "") -> Comman
 
 
 _METADATA_CACHE: dict[str, tuple[int, dict[str, CommandSpec]]] = {}
+_MANIFEST_CACHE: dict[str, tuple[int, dict[str, str]]] = {}
 
 
 def _extract_balanced_call_snippet(source: str, open_paren_idx: int) -> str | None:
@@ -666,15 +681,14 @@ def _scan_file_metadata_fast(source: str, py_file: Path) -> list[CommandSpec]:
     return found
 
 
-def scan_command_metadata(
-    package_dir: str | Path | None = None,
+def _scan_dir_metadata_and_manifest(
+    scan_dir: Path,
     *,
     reload: bool = False,
-) -> dict[str, CommandSpec]:
-    """Scan CLI command cells via targeted snippet/AST parsing without importing any module."""
-    scan_dir = Path(__file__).resolve().parent if package_dir is None else Path(package_dir).resolve()
+) -> tuple[dict[str, CommandSpec], dict[str, str]]:
+    """Scan ``scan_dir`` via zero-import snippet/AST parsing, caching both specs and verb->stem manifest."""
     if not scan_dir.is_dir():
-        return {}
+        return {}, {}
     cache_key = str(scan_dir)
     try:
         dir_mtime_ns = scan_dir.stat().st_mtime_ns
@@ -683,11 +697,18 @@ def scan_command_metadata(
 
     if not reload and dir_mtime_ns >= 0:
         with _REGISTRY_LOCK:
-            cached = _METADATA_CACHE.get(cache_key)
-            if cached is not None and cached[0] == dir_mtime_ns:
-                return dict(cached[1])
+            cached_meta = _METADATA_CACHE.get(cache_key)
+            cached_manifest = _MANIFEST_CACHE.get(cache_key)
+            if (
+                cached_meta is not None
+                and cached_manifest is not None
+                and cached_meta[0] == dir_mtime_ns
+                and cached_manifest[0] == dir_mtime_ns
+            ):
+                return dict(cached_meta[1]), dict(cached_manifest[1])
 
     specs: dict[str, CommandSpec] = {}
+    manifest: dict[str, str] = {}
     for py_file in sorted(scan_dir.iterdir()):
         if not py_file.is_file() or py_file.suffix != ".py" or py_file.name.startswith("_"):
             continue
@@ -697,18 +718,47 @@ def scan_command_metadata(
             continue
         if "COMMAND_SPEC" not in source and "register_command" not in source:
             continue
+        stem = py_file.stem
         for spec in _scan_file_metadata_fast(source, py_file):
             specs.setdefault(spec.name, spec)
+            manifest.setdefault(spec.name, stem)
+            for alias in spec.aliases:
+                manifest.setdefault(alias, stem)
 
     if dir_mtime_ns >= 0:
         with _REGISTRY_LOCK:
             _METADATA_CACHE[cache_key] = (dir_mtime_ns, dict(specs))
+            _MANIFEST_CACHE[cache_key] = (dir_mtime_ns, dict(manifest))
+    return specs, manifest
+
+
+def scan_command_metadata(
+    package_dir: str | Path | None = None,
+    *,
+    reload: bool = False,
+) -> dict[str, CommandSpec]:
+    """Scan CLI command cells via targeted snippet/AST parsing without importing any module."""
+    scan_dir = Path(__file__).resolve().parent if package_dir is None else Path(package_dir).resolve()
+    specs, _ = _scan_dir_metadata_and_manifest(scan_dir, reload=reload)
     return specs
+
+
+def scan_command_manifest(
+    package_dir: str | Path | None = None,
+    *,
+    reload: bool = False,
+) -> dict[str, str]:
+    """Return a zero-import ``{verb_or_alias: module_stem}`` manifest cached by directory mtime."""
+    scan_dir = Path(__file__).resolve().parent if package_dir is None else Path(package_dir).resolve()
+    _, manifest = _scan_dir_metadata_and_manifest(scan_dir, reload=reload)
+    return manifest
 
 
 def get_primary_cli_domains() -> list[dict[str, Any]]:
     """Return structured metadata for the primary top-level CLI domain verbs."""
-    from fractalpus.commands.domain_router import get_primary_cli_domains as _get_primary
+    from fractalpus.commands.domain_router import (
+        get_primary_cli_domains as _get_primary,
+    )
 
     return _get_primary()
 
@@ -739,5 +789,6 @@ __all__ = [
     "get_primary_cli_domains",
     "register_all_commands",
     "register_command",
+    "scan_command_manifest",
     "scan_command_metadata",
 ]

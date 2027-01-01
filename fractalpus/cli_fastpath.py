@@ -2595,6 +2595,22 @@ def dispatch_lazy_cli(effective_argv: list[str], *, get_cli_mod: Any) -> int:
             print(f"{cap.capsule_id} {cap.name} {cap.sha256[:12]}")
         return 0
 
+    if head and not head.startswith("-"):
+        from fractalpus.commands import dispatch_passthrough, scan_command_manifest
+
+        matched_stem = scan_command_manifest().get(head)
+        if matched_stem is not None:
+            fast_cell_rc = _dispatch_command_cell_fast(
+                f"fractalpus.commands.{matched_stem}",
+                effective_argv,
+                enrich_domain_subparsers,
+            )
+            if fast_cell_rc is not None:
+                return int(fast_cell_rc)
+            passthrough_rc = dispatch_passthrough(head, effective_argv[1:])
+            if passthrough_rc is not None:
+                return int(passthrough_rc)
+
     cli_mod = get_cli_mod()
     if domain_resolved:
         try:

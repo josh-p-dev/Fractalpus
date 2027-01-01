@@ -1534,3 +1534,58 @@ def check_registry_worktree_hygiene(
         },
     )
     return result
+
+
+def check_media_privacy_rail(
+    repo_root: Path | str | None = None,
+    *,
+    outbound_payloads: Sequence[str] | Mapping[str, Any] | None = None,
+    fast_local_only: bool = False,
+) -> dict[str, Any]:
+    """Check repository git state and outbound payloads against local media privacy rails."""
+    from fractalpus.vitals.media_privacy_rail_auditor import audit_media_privacy_rail
+
+    root = Path(repo_root).expanduser() if repo_root is not None else Path.cwd()
+    report = audit_media_privacy_rail(
+        root,
+        outbound_payloads=outbound_payloads,
+        fast_local_only=fast_local_only,
+    )
+    ok = bool(report["ok"])
+    violations = list(report["violations"])
+    alarms = (
+        [
+            {
+                "code": str(item.get("code") or "MEDIA_PRIVACY_RAIL"),
+                "severity": str(item.get("severity") or "alarm"),
+                "detail": str(item.get("detail") or ""),
+            }
+            for item in violations
+        ]
+        if not ok
+        else []
+    )
+    status = "ok" if ok else "alarm"
+    _emit_hygiene_telemetry(
+        ops_dir=root / ".ops",
+        check_name="check_media_privacy_rail",
+        effective=True,
+        behavioral_delta=(
+            f"status={status};violations={len(violations)};"
+            f"ignored_local={int(report['ignored_local_count'])}"
+        ),
+        detail={
+            "status": status,
+            "violation_count": len(violations),
+            "ignored_local_count": int(report["ignored_local_count"]),
+            "fast_local_only": fast_local_only,
+        },
+    )
+    return {
+        "status": status,
+        "ok": ok,
+        "alarms": alarms,
+        "violations": violations,
+        "ignored_local_count": int(report["ignored_local_count"]),
+        "report": report,
+    }

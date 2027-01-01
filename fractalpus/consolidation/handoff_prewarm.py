@@ -453,7 +453,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--context-pct", type=float, default=None, help="Current context percentage.")
     parser.add_argument("--step-index", type=int, default=None, help="Current step index.")
     parser.add_argument("--force", action="store_true", help="Ignore existing milestone lock.")
+    parser.add_argument(
+        "--yellow-trigger",
+        action="store_true",
+        help="Run the idempotent 75%% Yellow detached trigger instead of synchronous pre-warm.",
+    )
     args = parser.parse_args(argv)
+    if args.yellow_trigger:
+        from fractalpus.consolidation.yellow_prewarm_trigger import maybe_trigger_yellow_prewarm
+
+        trigger_res = maybe_trigger_yellow_prewarm(
+            args.cid,
+            step_index=args.step_index if args.step_index is not None else 0,
+            context_pct=args.context_pct if args.context_pct is not None else 0.0,
+            repo_root=Path(args.repo_root),
+        )
+        print(json.dumps(trigger_res.to_dict(), indent=2, sort_keys=True))
+        return 0 if not trigger_res.reason.startswith("spawn_error:") else 1
     result = run_prewarm_sync(
         Path(args.repo_root),
         args.cid,

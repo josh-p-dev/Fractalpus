@@ -41,46 +41,50 @@ def test_ast_gate_accepts_guarded_os_kill(tmp_path: Path) -> None:
 
 
 def test_reap_orphans_skips_os_kill_on_windows() -> None:
+    from fractalpus.autopilot import cross_os_proc
     from fractalpus.bus import reap_orphans
 
     with (
         patch.object(os, "name", "nt"),
         patch.object(os, "kill", side_effect=AssertionError("os.kill called on Windows")),
-        patch("fractalpus.autopilot.cross_os_proc.is_pid_alive", return_value=True),
+        patch.object(cross_os_proc, "is_pid_alive", return_value=True),
     ):
         assert reap_orphans._is_pid_alive_safe(12345) is True
 
 
 def test_restart_recovery_skips_os_kill_on_windows() -> None:
+    from fractalpus.autopilot import cross_os_proc
     from fractalpus.bus import restart_recovery
 
     with (
         patch.object(os, "name", "nt"),
         patch.object(os, "kill", side_effect=AssertionError("os.kill called on Windows")),
-        patch("fractalpus.autopilot.cross_os_proc.is_pid_alive", return_value=False),
+        patch.object(cross_os_proc, "is_pid_alive", return_value=False),
     ):
         assert restart_recovery._is_pid_alive(12345) is False
 
 
 def test_intervention_bridge_skips_os_kill_on_windows() -> None:
+    from fractalpus.autopilot import cross_os_proc
     from fractalpus.metacognition import intervention_bridge
 
     with (
         patch.object(os, "name", "nt"),
         patch.object(os, "kill", side_effect=AssertionError("os.kill called on Windows")),
-        patch("fractalpus.autopilot.cross_os_proc.is_pid_alive", return_value=True),
+        patch.object(cross_os_proc, "is_pid_alive", return_value=True),
     ):
         assert intervention_bridge._is_pid_alive(12345) is True
 
 
 def test_release_train_skips_os_kill_on_windows() -> None:
+    from fractalpus.autopilot import cross_os_proc, daemon_supervisor
     from fractalpus.autopilot.subsystems import release_train
 
     with (
         patch.object(os, "name", "nt"),
         patch.object(os, "kill", side_effect=AssertionError("os.kill called on Windows")),
-        patch("fractalpus.autopilot.daemon_supervisor.is_pid_alive", side_effect=RuntimeError("boom")),
-        patch("fractalpus.autopilot.cross_os_proc.is_pid_alive", return_value=True),
+        patch.object(daemon_supervisor, "is_pid_alive", side_effect=RuntimeError("boom")),
+        patch.object(cross_os_proc, "is_pid_alive", return_value=True),
     ):
         assert release_train._pid_is_alive(12345) is True
 

@@ -35,6 +35,28 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def parse_utc_timestamp(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a timezone-aware UTC datetime."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _atomic_write_json(path: Path, payload: Any) -> None:
     """Atomically write JSON payload to ``path`` using temp + fsync + replace."""
     parent = path.parent
@@ -85,6 +107,75 @@ class RollbackJournal:
         entries = self.history()
         return entries[-1] if entries else None
 
+    def committed_windows(
+        self,
+    ) -> list[tuple[datetime, datetime, dict[str, Any]]]:
+        """Return ``(start_utc, end_utc, meta)`` tuples for committed upgrade cycles.
+
+        Only complete ``STAGING -> ... -> COMMITTED`` cycles are included.
+        In-flight (``STAGING``, ``CANARY``) and ``ROLLED_BACK`` cycles are excluded.
+        """
+        windows: list[tuple[datetime, datetime, dict[str, Any]]] = []
+        active_start: datetime | None = None
+        active_entry: dict[str, Any] | None = None
+
+        for entry in self.history():
+            state = entry.get("state")
+            ts = parse_utc_timestamp(entry.get("timestamp"))
+            if state == STAGING:
+                if ts is not None:
+                    active_start = ts
+                    active_entry = entry
+                else:
+                    active_start = None
+                    active_entry = None
+            elif state == ROLLED_BACK:
+                active_start = None
+                active_entry = None
+            elif state == COMMITTED:
+                if active_start is not None and ts is not None and ts >= active_start:
+                    meta: dict[str, Any] = {
+                        "from_version": entry.get("from_version")
+                        if entry.get("from_version") is not None
+                        else (active_entry.get("from_version") if active_entry else None),
+                        "to_version": entry.get("to_version")
+                        if entry.get("to_version") is not None
+                        else (active_entry.get("to_version") if active_entry else None),
+                        "start_timestamp": active_entry.get("timestamp")
+                        if active_entry
+                        else active_start.isoformat(),
+                        "end_timestamp": entry.get("timestamp") or ts.isoformat(),
+                        "reason": entry.get("reason", ""),
+                        "elapsed_ms": entry.get("elapsed_ms", 0.0),
+                        "pid": entry.get("pid"),
+                    }
+                    windows.append((active_start, ts, meta))
+                active_start = None
+                active_entry = None
+
+        return windows
+
+    def heal_degraded_organs(
+        self,
+        ops_dir: Path | str,
+        *,
+        grace_seconds: float = 0.0,
+        degraded_path: Path | str | None = None,
+        healed_path: Path | str | None = None,
+    ) -> Any:
+        """Verify and archive mid-upgrade ``ModuleNotFoundError`` rows."""
+        from fractalpus.upgrade_cells.mid_upgrade_degraded_heal_verifier import (
+            heal_mid_upgrade_degraded_organs,
+        )
+
+        return heal_mid_upgrade_degraded_organs(
+            ops_dir=ops_dir,
+            journal=self,
+            degraded_path=degraded_path,
+            healed_path=healed_path,
+            grace_seconds=grace_seconds,
+        )
+
     def record_transition(
         self,
         from_version: str | None,
@@ -92,8 +183,16 @@ class RollbackJournal:
         state: str,
         reason: str = "",
         elapsed_ms: float = 0.0,
+        *,
+        ops_dir: Path | str | None = None,
+        grace_seconds: float = 0.0,
     ) -> dict[str, Any]:
-        """Validate and atomically append a state transition entry."""
+        """Validate and atomically append a state transition entry.
+
+        When ``state == COMMITTED`` and ``ops_dir`` is provided, triggers
+        mid-upgrade ``degraded_organs.jsonl`` verification against committed
+        windows recorded in this journal.
+        """
         if state not in VALID_STATES:
             raise ValueError(
                 f"Invalid state {state!r}; expected one of {sorted(VALID_STATES)}"
@@ -119,4 +218,6 @@ class RollbackJournal:
         }
         entries.append(entry)
         _atomic_write_json(self.path, entries)
+        if state == COMMITTED and ops_dir is not None:
+            self.heal_degraded_organs(ops_dir, grace_seconds=grace_seconds)
         return entry

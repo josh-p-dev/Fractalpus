@@ -50,6 +50,7 @@ __all__ = [
     "InboundRefreshConfig",
     "InboundRefreshResult",
     "fetch_readonly_url",
+    "refresh_federated_cross_org",
     "refresh_inbound_depot",
 ]
 
@@ -483,3 +484,14 @@ def refresh_inbound_depot(
         reason="ok",
         checked_at=checked_at,
     )
+
+
+def refresh_federated_cross_org(
+    config: Any,
+    *,
+    fetcher: Callable[..., tuple[int, dict[str, str], bytes]] | None = None,
+) -> Any:
+    """Delegate cross-org federated discovery sync through the read-only inbound refresh surface."""
+    from fractalpus.depot.cross_org_discovery_sync import sync_cross_org_catalogs
+
+    return sync_cross_org_catalogs(config, fetcher=fetcher or fetch_readonly_url)

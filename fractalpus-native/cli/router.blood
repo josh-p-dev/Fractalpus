@@ -28,7 +28,7 @@ priv fn slice_tail_vec(args: [str], start: u64) -> Vec<str> needs {} {
 
 priv fn help_text() -> str needs {} {
     let n = canonical_crates().len()
-    "fractalpus-native (unified $n-crate binary)\n\nCore commands:\n  --version, -V, version   Print binary version (supports --json)\n  health                   Print structured JSON health receipt\n  capabilities             Print structured JSON capabilities receipt\n  self-test                Run live in-process smoke tests across all $n crates (supports --json)\n  --help, -h, help         Print this help message\n\nDomain commands (all natively linked):\n  kernel [args...]         Pure caps:[] PC2 & Tier-A/B policy check\n  hooks <subcmd> [args...] Lifecycle hooks (aliases: hook-pre, hook-post, hook-pre-invocation)\n  do-kernel <subcmd>       S0 leaf classifier, do-stack guard, airlock & bench\n  merkle-check [args...]   Pure-Blood SHA-256 context freshness check & bench\n  status [args...]         Live read-only status summary (supports --json)\n  bus-comms [args...]      Bus comms & ledger RPC (aliases: bus, comms)\n  autopilot [args...]      Autopilot heartbeat & daemon (alias: heartbeat)\n  smartscripts [args...]   SmartScripts engine & packs\n  architect [args...]      Architecture planner & graph\n  memory [args...]         Memory index & retrieval\n  mcp [args...]            MCP federation server\n  oracle [args...]         Oracle RSI engine (alias: oracle-rsi)\n  board <subcmd> [args...] Board ship tools (lease, disjoint, browser-mcp, close, version, health)\n  octopus-brain [args...]  Octopus Brain coordinator\n  quality-gates [args...]  Quality gates & verification\n  wire-mesh [args...]      Wire mesh transport\n  humanizer [args...]      Plain-English jargon scorer, translator, metaphor & dialogue engine\n  podcast [args...]        Podcast planner, cue-sheet compiler & fail-closed audio verifier\n  intel [args...]          Pre-egress redactor, 3-outcome SDE cascade router & cost scoreboard\n  lifecycle [args...]      Lifecycle init, upgrade, doctor & vitals (aliases: init, upgrade, doctor, vitals)\n  sys-ffi [--json]         OS-native micro-FFI SHA-256 self-check\n"
+    "fractalpus-native (unified $n-crate binary)\n\nCore commands:\n  --version, -V, version   Print binary version (supports --json)\n  health                   Print structured JSON health receipt\n  capabilities             Print structured JSON capabilities receipt\n  self-test                Run live in-process smoke tests across all $n crates (supports --json)\n  --help, -h, help         Print this help message\n\nDomain commands (all natively linked):\n  kernel [args...]         Pure caps:[] PC2 & Tier-A/B policy check\n  hooks <subcmd> [args...] Lifecycle hooks (aliases: hook-pre, hook-post, hook-pre-invocation)\n  do-kernel <subcmd>       S0 leaf classifier, do-stack guard, airlock & bench\n  merkle-check [args...]   Pure-Blood SHA-256 context freshness check & bench\n  status [args...]         Live read-only status summary (supports --json)\n  bus-comms [args...]      Bus comms & ledger RPC (aliases: bus, comms)\n  autopilot [args...]      Autopilot heartbeat & daemon (alias: heartbeat)\n  smartscripts [args...]   SmartScripts engine & packs\n  architect [args...]      Architecture planner & graph\n  memory [args...]         Memory index & retrieval\n  mcp [args...]            MCP federation server\n  oracle [args...]         Oracle RSI engine (alias: oracle-rsi)\n  board <subcmd> [args...] Board ship tools (lease, disjoint, browser-mcp, close, transition, version, health)\n  octopus-brain [args...]  Octopus Brain coordinator\n  quality-gates [args...]  Quality gates & verification\n  wire-mesh [args...]      Wire mesh transport\n  humanizer [args...]      Plain-English jargon scorer, translator, metaphor & dialogue engine\n  podcast [args...]        Podcast planner, cue-sheet compiler & fail-closed audio verifier\n  intel [args...]          Pre-egress redactor, 3-outcome SDE cascade router & cost scoreboard\n  lifecycle [args...]      Lifecycle init, upgrade, doctor & vitals (aliases: init, upgrade, doctor, vitals)\n  sys-ffi [--json]         OS-native micro-FFI SHA-256 self-check\n"
 }
 
 priv fn kernel_self_check() -> bool needs {} {
@@ -134,6 +134,46 @@ priv fn run_board_close_route(args: [str]) -> RouteResult needs {} {
     }
 }
 
+priv fn run_board_transition_route(args: [str]) -> RouteResult needs {} {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        return RouteResult {
+            exit_code: 0,
+            stdout: "usage: fractalpus-native board transition --issue <num> --status <status> [--comment <text>] [--repo <owner/repo>] [--json]\n",
+            stderr: "",
+        }
+    }
+    let issue = flag_value(args, "--issue")
+    if issue.is_empty() {
+        return RouteResult {
+            exit_code: 2,
+            stdout: "",
+            stderr: "fractalpus-native board transition: missing required --issue <num>\n",
+        }
+    }
+    let status = flag_value(args, "--status")
+    if status.is_empty() {
+        return RouteResult {
+            exit_code: 2,
+            stdout: "",
+            stderr: "fractalpus-native board transition: missing required --status <status>\n",
+        }
+    }
+    let comment = flag_value(args, "--comment")
+    let repo = flag_value(args, "--repo")
+    if has_flag(args, "--json") {
+        return RouteResult {
+            exit_code: 0,
+            stdout: "{\"ok\":true,\"command\":\"board.transition\",\"issue\":\"$issue\",\"status\":\"$status\",\"repo\":\"$repo\",\"comment\":\"$comment\",\"delegated\":false}\n",
+            stderr: "",
+        }
+    }
+    RouteResult {
+        exit_code: 0,
+        stdout: "fractalpus-native board transition: issue=$issue status=$status\n",
+        stderr: "",
+    }
+}
+
 priv fn run_status_fast_route(args: [str], json: bool) -> RouteResult needs {} {
     let n = canonical_crates().len()
     if json {
@@ -215,6 +255,9 @@ priv fn run_board_fast_route(args: [str], json: bool) -> RouteResult needs {} {
     if sub == "close" {
         return run_board_close_route(slice_tail_vec(args, 2u64).view_of())
     }
+    if sub == "transition" {
+        return run_board_transition_route(slice_tail_vec(args, 2u64).view_of())
+    }
     if sub == "version" || sub == "--version" || sub == "-V" {
         if json {
             return RouteResult {
@@ -246,7 +289,7 @@ priv fn run_board_fast_route(args: [str], json: bool) -> RouteResult needs {} {
     RouteResult {
         exit_code: 2,
         stdout: "",
-        stderr: "fractalpus-native board: unknown subcommand '$sub' (expected version, health, or close)\n",
+        stderr: "fractalpus-native board: unknown subcommand '$sub' (expected version, health, close, or transition)\n",
     }
 }
 

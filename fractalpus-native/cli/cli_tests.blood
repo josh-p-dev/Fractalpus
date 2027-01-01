@@ -641,3 +641,35 @@ test "route board version health and mcp" {
     assert(r_mv.exit_code == 0)
     assert(std.text.contains(r_mv.stdout, "\"command\":\"mcp.version\""))
 }
+
+pub fn test_xn4_board_transition_route() -> u8 {
+    let r_help = route_args(["board", "transition", "--help"])
+    assert(r_help.exit_code == 0)
+    assert(std.text.contains(r_help.stdout, "usage: fractalpus-native board transition"))
+
+    let r_missing_issue = route_args(["board", "transition", "--status", "in-review"])
+    assert(r_missing_issue.exit_code == 2)
+    assert(std.text.contains(r_missing_issue.stderr, "missing required --issue"))
+
+    let r_missing_status = route_args(["board", "transition", "--issue", "7461"])
+    assert(r_missing_status.exit_code == 2)
+    assert(std.text.contains(r_missing_status.stderr, "missing required --status"))
+
+    let r_ok = route_args(["board", "transition", "--issue", "7461", "--status", "in-review", "--comment", "PR #1"])
+    assert(r_ok.exit_code == 0)
+    assert(r_ok.stderr.is_empty())
+    assert(std.text.contains(r_ok.stdout, "issue=7461 status=in-review"))
+
+    let r_json = route_args(["board", "transition", "--issue", "7461", "--status", "in-review", "--repo", "josh-p-dev/Fractalpus", "--json"])
+    assert(r_json.exit_code == 0)
+    assert(r_json.stderr.is_empty())
+    assert(std.text.contains(r_json.stdout, "\"command\":\"board.transition\""))
+    assert(std.text.contains(r_json.stdout, "\"issue\":\"7461\""))
+    assert(std.text.contains(r_json.stdout, "\"status\":\"in-review\""))
+    assert(std.text.contains(r_json.stdout, "\"repo\":\"josh-p-dev/Fractalpus\""))
+
+    let r_root_help = route_args(["--help"])
+    assert(r_root_help.exit_code == 0)
+    assert(std.text.contains(r_root_help.stdout, "transition"))
+    0u8
+}

@@ -676,25 +676,26 @@ priv fn run_status_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.s
 
 priv fn run_board_cmd(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     if args.is_empty() {
-        std.sys.Stdio.write_out("usage: fractalpus-native board <lease|disjoint|browser-mcp|version|health> [args...]\n")?
+        std.sys.Stdio.write_out("usage: fractalpus-native board <lease|disjoint|browser-mcp|transition|version|health> [args...]\n")?
         return 0u8
     }
     let sub = args[0]
     let tail = slice_tail_vec(args, 1u64)
     match sub {
         "--version" | "-V" | "version" => {
-            std.sys.Stdio.write_out("fractalpus-native board 0.1.0 (lease, disjoint, browser-mcp)\n")?
+            std.sys.Stdio.write_out("fractalpus-native board (lease, disjoint, browser-mcp, transition)\n")?
             0u8
         }
         "health" => {
-            std.sys.Stdio.write_out("{\"ok\":true,\"crate\":\"board_ship\",\"subcommands\":[\"lease\",\"disjoint\",\"browser-mcp\"]}\n")?
+            std.sys.Stdio.write_out("{\"ok\":true,\"crate\":\"board_ship\",\"subcommands\":[\"lease\",\"disjoint\",\"browser-mcp\",\"transition\"]}\n")?
             0u8
         }
         "lease" => board_ship_lease.run_cli_args(tail.view_of()),
         "disjoint" => board_ship_disjoint.run_cli_args(tail.view_of()),
         "browser-mcp" => board_ship_browser_mcp.run_cli_args(tail.view_of()),
+        "transition" => write_route_result(run_board_transition_route(tail.view_of()))?,
         _ => {
-            std.sys.Stdio.eprintln("fractalpus-native board: unknown subcommand '$sub' (expected lease|disjoint|browser-mcp|version|health)")
+            std.sys.Stdio.eprintln("fractalpus-native board: unknown subcommand '$sub' (expected lease|disjoint|browser-mcp|transition|version|health)")
             2u8
         }
     }

@@ -133,10 +133,10 @@ priv fn step_down_throttle(prev_factor: f64, target_factor: f64) -> f64 {
 
 priv fn state_rank(state: BackpressureState) -> u8 {
     match state {
-        .Steady => 0u8,
-        .Throttle => 1u8,
-        .Backoff => 2u8,
-        .Pause => 3u8,
+        BackpressureState.Steady => 0u8,
+        BackpressureState.Throttle => 1u8,
+        BackpressureState.Backoff => 2u8,
+        BackpressureState.Pause => 3u8,
     }
 }
 
@@ -147,7 +147,7 @@ priv fn state_rank(state: BackpressureState) -> u8 {
 /// Initial healthy ring backpressure state.
 pub fn initial_state() -> RingBackpressureState {
     RingBackpressureState {
-        state: .Steady,
+        state: BackpressureState.Steady,
         throttle_factor: 1.0,
         healthy_streak: 0u64,
         pressure_streak: 0u64,
@@ -176,7 +176,7 @@ pub fn evaluate_backpressure(
             prev.last_retry_after_ms
         }
         return RingBackpressureState {
-            state: .Pause,
+            state: BackpressureState.Pause,
             throttle_factor: 0.0,
             healthy_streak: 0u64,
             pressure_streak: prev.pressure_streak + 1u64,
@@ -187,7 +187,7 @@ pub fn evaluate_backpressure(
     if severity_is_backoff(signal, high) {
         let factor = step_down_throttle(prev.throttle_factor, 0.25)
         return RingBackpressureState {
-            state: .Backoff,
+            state: BackpressureState.Backoff,
             throttle_factor: factor,
             healthy_streak: 0u64,
             pressure_streak: prev.pressure_streak + 1u64,
@@ -220,9 +220,9 @@ pub fn evaluate_backpressure(
     // No active pressure; check hysteresis for recovery.
     if is_healthy_for_recovery(signal, low) {
         let next_healthy = prev.healthy_streak + 1u64
-        if prev.state == .Steady {
+        if prev.state == BackpressureState.Steady {
             return RingBackpressureState {
-                state: .Steady,
+                state: BackpressureState.Steady,
                 throttle_factor: 1.0,
                 healthy_streak: next_healthy,
                 pressure_streak: 0u64,
@@ -232,16 +232,16 @@ pub fn evaluate_backpressure(
         let ramped = step_up_throttle(prev.throttle_factor, needed_ticks)
         if next_healthy >= needed_ticks {
             let next_state = match prev.state {
-                .Pause => .Backoff,
-                .Backoff => .Throttle,
-                .Throttle => .Steady,
-                .Steady => .Steady,
+                BackpressureState.Pause => BackpressureState.Backoff,
+                BackpressureState.Backoff => BackpressureState.Throttle,
+                BackpressureState.Throttle => BackpressureState.Steady,
+                BackpressureState.Steady => BackpressureState.Steady,
             }
             let next_factor = match next_state {
-                .Steady => 1.0,
-                .Throttle => if ramped < 0.5 { 0.5 } else { ramped },
-                .Backoff => if ramped < 0.25 { 0.25 } else { ramped },
-                .Pause => 0.0,
+                BackpressureState.Steady => 1.0,
+                BackpressureState.Throttle => if ramped < 0.5 { 0.5 } else { ramped },
+                BackpressureState.Backoff => if ramped < 0.25 { 0.25 } else { ramped },
+                BackpressureState.Pause => 0.0,
             }
             return RingBackpressureState {
                 state: next_state,
@@ -273,10 +273,10 @@ pub fn evaluate_backpressure(
 /// Whether new work should be admitted into the ring right now.
 pub fn should_admit(state: RingBackpressureState) -> bool {
     match state.state {
-        .Pause => false,
-        .Backoff => state.throttle_factor > 0.0,
-        .Throttle => state.throttle_factor > 0.0,
-        .Steady => true,
+        BackpressureState.Pause => false,
+        BackpressureState.Backoff => state.throttle_factor > 0.0,
+        BackpressureState.Throttle => state.throttle_factor > 0.0,
+        BackpressureState.Steady => true,
     }
 }
 
@@ -298,10 +298,10 @@ pub fn recommended_delay_ms(state: RingBackpressureState, signal: PressureSignal
         0.0
     }
     match state.state {
-        .Steady => 0u64,
-        .Throttle => excess_ms.to_u64(),
-        .Backoff => (excess_ms * 2.0).to_u64(),
-        .Pause => if excess_ms > 0.0 { (excess_ms * 2.0).to_u64() } else { 1000u64 },
+        BackpressureState.Steady => 0u64,
+        BackpressureState.Throttle => excess_ms.to_u64(),
+        BackpressureState.Backoff => (excess_ms * 2.0).to_u64(),
+        BackpressureState.Pause => if excess_ms > 0.0 { (excess_ms * 2.0).to_u64() } else { 1000u64 },
     }
 }
 
@@ -311,7 +311,7 @@ pub fn recommended_delay_ms(state: RingBackpressureState, signal: PressureSignal
 
 pub fn test_initial_state_is_steady() -> u8 {
     let s = initial_state()
-    if s.state != .Steady { return 1u8 }
+    if s.state != BackpressureState.Steady { return 1u8 }
     if s.throttle_factor != 1.0 { return 2u8 }
     if s.healthy_streak != 0u64 { return 3u8 }
     if s.pressure_streak != 0u64 { return 4u8 }
@@ -329,7 +329,7 @@ pub fn test_retry_after_triggers_pause() -> u8 {
         rate_limited: true,
     }
     let next = evaluate_backpressure(prev, sig, 0.85, 0.60, 3u64)
-    if next.state != .Pause { return 1u8 }
+    if next.state != BackpressureState.Pause { return 1u8 }
     if next.throttle_factor != 0.0 { return 2u8 }
     if should_admit(next) { return 3u8 }
     if recommended_delay_ms(next, sig) != 2500u64 { return 4u8 }
@@ -346,7 +346,7 @@ pub fn test_memory_high_triggers_backoff() -> u8 {
         rate_limited: false,
     }
     let next = evaluate_backpressure(prev, sig, 0.85, 0.60, 2u64)
-    if next.state != .Backoff { return 1u8 }
+    if next.state != BackpressureState.Backoff { return 1u8 }
     if next.throttle_factor > 0.25 { return 2u8 }
     if !should_admit(next) { return 3u8 }
     0u8
@@ -362,7 +362,7 @@ pub fn test_latency_spike_triggers_throttle() -> u8 {
         rate_limited: false,
     }
     let next = evaluate_backpressure(prev, sig, 0.85, 0.60, 2u64)
-    if next.state != .Throttle { return 1u8 }
+    if next.state != BackpressureState.Throttle { return 1u8 }
     if next.throttle_factor >= 1.0 { return 2u8 }
     if recommended_delay_ms(next, sig) != 30u64 { return 3u8 }
     0u8
@@ -384,21 +384,21 @@ pub fn test_hysteresis_smooth_recovery() -> u8 {
         rate_limited: false,
     }
     let s1 = evaluate_backpressure(initial_state(), sig_pressure, 0.85, 0.60, 2u64)
-    if s1.state != .Backoff { return 1u8 }
+    if s1.state != BackpressureState.Backoff { return 1u8 }
 
     // First healthy tick ramps throttle up but stays in Backoff.
     let s2 = evaluate_backpressure(s1, sig_healthy, 0.85, 0.60, 2u64)
-    if s2.state != .Backoff { return 2u8 }
+    if s2.state != BackpressureState.Backoff { return 2u8 }
     if s2.healthy_streak != 1u64 { return 3u8 }
 
     // Second healthy tick transitions Backoff -> Throttle.
     let s3 = evaluate_backpressure(s2, sig_healthy, 0.85, 0.60, 2u64)
-    if s3.state != .Throttle { return 4u8 }
+    if s3.state != BackpressureState.Throttle { return 4u8 }
 
     // Two more healthy ticks transition Throttle -> Steady.
     let s4 = evaluate_backpressure(s3, sig_healthy, 0.85, 0.60, 2u64)
     let s5 = evaluate_backpressure(s4, sig_healthy, 0.85, 0.60, 2u64)
-    if s5.state != .Steady { return 5u8 }
+    if s5.state != BackpressureState.Steady { return 5u8 }
     if s5.throttle_factor != 1.0 { return 6u8 }
     0u8
 }

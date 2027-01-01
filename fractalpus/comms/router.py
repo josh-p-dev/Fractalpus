@@ -18,16 +18,15 @@ Pure Python 3.10+ stdlib only, LF line endings, zero import-time side effects.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import errno
-import json
 import math
 import os
-from pathlib import Path
 import re
 import time
-from typing import Any
 import urllib.error
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 from fractalpus.comms.coalescer import DEFAULT_MILESTONE_BATCH_SIZE, DigestCoalescer
 from fractalpus.comms.directory import (
@@ -43,6 +42,10 @@ from fractalpus.comms.envelope import (
     EnvelopePriority,
     make_envelope,
     redact_payload,
+)
+from fractalpus.comms.pheromone_digest_cache import (
+    compute_digest_sha256,
+    get_default_cache,
 )
 from fractalpus.infra.resilience import ErrorClass, classify_error
 
@@ -151,12 +154,7 @@ def _dead_endpoints_path(ops_dir: str | Path | None = None) -> Path:
 
 
 def _load_dead_endpoints(path: Path) -> dict[str, dict[str, Any]]:
-    if not path.exists():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return {}
+    raw = get_default_cache().load_json_cached(path, default=None)
     if not isinstance(raw, dict):
         return {}
     raw_entries = raw.get("endpoints")
@@ -170,21 +168,11 @@ def _load_dead_endpoints(path: Path) -> dict[str, dict[str, Any]]:
 
 
 def _save_dead_endpoints(path: Path, entries: dict[str, dict[str, Any]]) -> None:
-    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp"
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"schema_version": "1.0", "endpoints": entries}
-        tmp_path.write_text(
-            json.dumps(payload, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
-        os.replace(tmp_path, path)
+        get_default_cache().persist_json(path, payload, indent=2, sort_keys=True)
     except (OSError, ValueError, TypeError):
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
+        pass
 
 
 def _prune_expired_dead_endpoints(
@@ -1181,6 +1169,21 @@ def route_envelope(
             milestone_batch_size=milestone_batch_size,
         )
         append_res = coalescer.append(env, wave_complete=wave_complete)
+        try:
+            digest_payload = {
+                "envelope_id": env.envelope_id,
+                "kind": env.kind.value,
+                "to": env.to or "@l0",
+                "should_flush": bool(append_res.get("should_flush")),
+                "pending_count": append_res.get("pending_count"),
+            }
+            get_default_cache().record_pheromone_digest(
+                f"digest:{resolved_ops_dir}:{env.to or '@l0'}",
+                digest_payload,
+                digest_sha256=compute_digest_sha256(digest_payload),
+            )
+        except (OSError, ValueError, TypeError):
+            pass
         if not append_res["should_flush"]:
             return _finish(
                 {

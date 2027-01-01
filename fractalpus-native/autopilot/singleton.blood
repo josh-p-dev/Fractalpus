@@ -72,7 +72,7 @@ pub fn derive_hub_pid_path(state_path: str) -> str {
         return ""
     }
     if state_path.ends_with(".json") && state_path.len() > 5u64 {
-        let stem = state_path.slice(0u64, state_path.len() - 5u64)
+        let stem = state_path[0u64..(state_path.len() - 5u64)]
         return "${stem}.pid"
     }
     "${state_path}.pid"
@@ -115,7 +115,7 @@ pub fn remove_hub_pid_file(pid_path: str) needs { std.sys.Fs } {
     if pid_path.is_empty() {
         return
     }
-    std.sys.Fs.remove_file(pid_path) catch {
+    std.sys.Fs.remove(pid_path) catch {
         std.sys.IoError { .. } => (),
     }
 }

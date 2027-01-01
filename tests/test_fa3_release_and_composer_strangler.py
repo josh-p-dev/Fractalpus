@@ -118,7 +118,13 @@ def test_compute_readiness_and_blockers_and_summary_parity() -> None:
     assert blocked == rc_helpers.compute_readiness_and_blockers(**blocked_kwargs)
     assert blocked["ready"] is False
     assert blocked["verdict"] == "blocked"
-    assert len(blocked["blockers"]) == 5
+    assert blocked["blockers"] == [
+        "Working tree has uncommitted changes.",
+        "Version mismatch: pyproject.toml is 1.2.4 but latest tag is v1.2.3.",
+        "Current ref is ahead of latest tag by 2 commit(s).",
+        "Current ref is behind latest tag by 1 commit(s).",
+        "Unreleased fix commit present: abc (fix: bug).",
+    ]
 
     report = {
         "repo_root": "/repo",

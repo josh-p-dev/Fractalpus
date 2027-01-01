@@ -17,6 +17,7 @@ from enum import Enum
 from fractalpus.security.tenant_quota_guardrails import (
     TenantQuotaExceededError,
     TenantQuotaGuardrails,
+    validate_tenant_id,
 )
 
 __all__ = [
@@ -162,13 +163,16 @@ class RBACTokenRegistry:
                 .isoformat()
                 .replace("+00:00", "Z")
             )
+        clean_tenant = str(tenant_id or "").strip()
+        if clean_tenant:
+            clean_tenant = validate_tenant_id(clean_tenant)
         entry = ScopedToken(
             token=clean_token,
             role=resolved_role,
             capabilities=resolved_caps,
             expires_utc=resolved_expires,
             label=label,
-            tenant_id=str(tenant_id or "").strip(),
+            tenant_id=clean_tenant,
         )
         self._tokens.append(entry)
         return entry

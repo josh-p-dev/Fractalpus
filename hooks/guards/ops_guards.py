@@ -169,11 +169,58 @@ def reset_l1_execution_guard_state(session_id: str | None = None) -> None:
         _L1_EXEC_STATE.pop(str(session_id), None)
 
 
+_RECEIPT_DONE_JSON_PATH_RE = re.compile(
+    r"(?:^|[\s\"'(=\\/])"
+    r"(?:\.ops|artifacts?|bus|shifts|receipts|\.gemini[\\/]antigravity[\\/]brain)"
+    r"(?:[\\/][^\s\"'<>|;]*)*[\\/]DONE\.json(?:$|[\s\"')])",
+    re.IGNORECASE,
+)
+_DONE_JSON_WRITE_VERB_RE = re.compile(
+    r"^\s*(?:set-content|add-content|out-file|new-item|echo|printf|cat|"
+    r"\[(?:system\.)?io\.file\]::writealltext)\b",
+    re.IGNORECASE,
+)
+_DONE_JSON_PY_WRITE_RE = re.compile(
+    r"^\s*(?:python3?|py)\s+(?:-[BI]\s+)*-c\s+",
+    re.IGNORECASE,
+)
+_DONE_JSON_PY_UNSAFE_RE = re.compile(
+    r"\b(?:subprocess|os\.system|os\.popen|shutil\.rmtree)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_l1_done_receipt_write_cmd(cmd_text: str) -> bool:
+    """Return True if ``cmd_text`` is a pure write of an L1 ``DONE.json`` receipt.
+
+    Narrowly scoped so product source edits, arbitrary ``.json`` files, and
+    chained execution commands (e.g. ``pytest; ... DONE.json``) stay blocked.
+    """
+    if not cmd_text or not cmd_text.strip():
+        return False
+    stripped = cmd_text.strip()
+    if not _RECEIPT_DONE_JSON_PATH_RE.search(stripped):
+        return False
+    if _DONE_JSON_WRITE_VERB_RE.search(stripped):
+        # Allow single-command write or piped write directly into DONE.json.
+        unquoted = _READONLY_QUOTED_STR_RE.sub('""', stripped)
+        # Reject chained shell commands; heredoc bodies contain newlines after <<.
+        if re.search(r"[;\r\n]|&&|\|\|", unquoted) and "<<" not in unquoted:
+            return False
+        return True
+    return bool(
+        _DONE_JSON_PY_WRITE_RE.search(stripped)
+        and not _DONE_JSON_PY_UNSAFE_RE.search(stripped)
+    )
+
+
 def _match_l1_execution_surface(cmd_text: str) -> str:
     """Return matched direct-execution command label at L1, or empty string if allowed/exempt."""
     if not cmd_text or not cmd_text.strip():
         return ""
     if _is_exempt_bus_control_cmd(cmd_text) or _is_exempt_readonly_meta_cmd(cmd_text):
+        return ""
+    if _is_l1_done_receipt_write_cmd(cmd_text):
         return ""
     scrubbed = _strip_quoted_msg_args(cmd_text)
     for label, pat in _L1_EXECUTION_PATTERNS:

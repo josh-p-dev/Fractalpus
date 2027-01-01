@@ -139,6 +139,7 @@ class CapabilityLedgerEventV2:
     latency_ms: float = 0.0
     utc: str = field(default_factory=_utc_now_iso)
     verified: bool = False
+    effective: bool | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     schema_version: str = SCHEMA_VERSION_V2
 
@@ -146,13 +147,25 @@ class CapabilityLedgerEventV2:
         cap = _require_nonblank_str(self.capability_id, "capability_id")
         stg = _require_nonblank_str(self.stage, "stage")
         utc_val = _require_nonblank_str(self.utc, "utc")
+        is_ok = bool(self.ok)
+        stg_lower = stg.lower()
+        if not is_ok:
+            verified_val = False
+            effective_val = False
+        else:
+            verified_val = bool(self.verified) or stg_lower == "verified"
+            if self.effective is not None:
+                effective_val = bool(self.effective) or verified_val or stg_lower == "effective"
+            else:
+                effective_val = verified_val or stg_lower in {"effective", "verified"}
         object.__setattr__(self, "capability_id", cap)
         object.__setattr__(self, "stage", stg)
         object.__setattr__(self, "utc", utc_val)
-        object.__setattr__(self, "ok", bool(self.ok))
+        object.__setattr__(self, "ok", is_ok)
         object.__setattr__(self, "tokens_saved_est", int(self.tokens_saved_est))
         object.__setattr__(self, "latency_ms", float(self.latency_ms))
-        object.__setattr__(self, "verified", bool(self.verified))
+        object.__setattr__(self, "verified", verified_val)
+        object.__setattr__(self, "effective", effective_val)
         if not isinstance(self.metadata, dict):
             object.__setattr__(self, "metadata", {"raw": self.metadata})
 
@@ -166,6 +179,7 @@ class CapabilityLedgerEventV2:
             "latency_ms": self.latency_ms,
             "utc": self.utc,
             "verified": self.verified,
+            "effective": bool(self.effective),
             "metadata": dict(self.metadata),
         }
 
@@ -181,6 +195,7 @@ class CapabilityLedgerEventV2:
             latency_ms=data.get("latency_ms", 0.0),
             utc=data.get("utc") or _utc_now_iso(),
             verified=data.get("verified", False),
+            effective=data.get("effective"),
             metadata=data.get("metadata") if isinstance(data.get("metadata"), dict) else {},
             schema_version=str(data.get("schema_version") or SCHEMA_VERSION_V2),
         )
@@ -197,6 +212,7 @@ def append_capability_event(
     latency_ms: float = 0.0,
     utc: str | None = None,
     verified: bool = False,
+    effective: bool | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> CapabilityLedgerEventV2:
     """Validate and atomically append a ``CapabilityLedgerEventV2`` line.
@@ -217,6 +233,7 @@ def append_capability_event(
             latency_ms=latency_ms,
             utc=utc if utc is not None else _utc_now_iso(),
             verified=verified,
+            effective=effective,
             metadata=dict(metadata) if metadata is not None else {},
         )
     else:
@@ -311,11 +328,22 @@ def normalize_legacy_row(row: dict[str, Any]) -> CapabilityLedgerEventV2:
     )
     utc = raw_utc.strip() if isinstance(raw_utc, str) and raw_utc.strip() else _utc_now_iso()
 
-    # Resolve verified flag
+    # Resolve verified & effective flags honestly (never True when not ok)
     verified = bool(
-        row.get("verified")
-        or row.get("live_verified")
-        or (isinstance(row.get("detail"), dict) and row["detail"].get("verified"))
+        ok
+        and (
+            row.get("verified")
+            or row.get("live_verified")
+            or (isinstance(row.get("detail"), dict) and row["detail"].get("verified"))
+        )
+    )
+    effective = bool(
+        ok
+        and (
+            stage.lower() in ("effective", "verified")
+            or bool(row.get("effective"))
+            or verified
+        )
     )
 
     # Preserve extra fields in metadata without duplicating canonical keys
@@ -328,6 +356,7 @@ def normalize_legacy_row(row: dict[str, Any]) -> CapabilityLedgerEventV2:
         "latency_ms",
         "utc",
         "verified",
+        "effective",
         "metadata",
     }
     metadata: dict[str, Any] = {}
@@ -347,5 +376,6 @@ def normalize_legacy_row(row: dict[str, Any]) -> CapabilityLedgerEventV2:
         latency_ms=latency_ms,
         utc=utc,
         verified=verified,
+        effective=effective,
         metadata=metadata,
     )

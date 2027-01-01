@@ -76,9 +76,10 @@ class BloatGcReceipt:
     candidates: list[dict[str, Any]] = field(default_factory=list)
     skipped: list[dict[str, Any]] = field(default_factory=list)
     receipt_path: str | None = None
+    bom_and_jsonl_compaction: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "ok": self.ok,
             "dry_run": self.dry_run,
             "ops_dir": self.ops_dir,
@@ -93,6 +94,9 @@ class BloatGcReceipt:
             "skipped": self.skipped,
             "receipt_path": self.receipt_path,
         }
+        if self.bom_and_jsonl_compaction is not None:
+            payload["bom_and_jsonl_compaction"] = self.bom_and_jsonl_compaction
+        return payload
 
 
 def _utc_timestamp() -> str:
@@ -363,6 +367,14 @@ def run_ops_bloat_gc(
     if not effective_dry_run:
         for root in prune_roots:
             _prune_empty_dirs(root, resolved_ops)
+
+    from fractalpus.vitals.bom_and_jsonl_compactor import run_bom_and_jsonl_compaction
+
+    repo_root = cfg.repo_root if cfg.repo_root is not None else resolved_ops.parent
+    receipt.bom_and_jsonl_compaction = run_bom_and_jsonl_compaction(
+        repo_root,
+        dry_run=effective_dry_run,
+    )
 
     if receipt_path is not None:
         atomic_write_json(receipt_path, receipt.to_dict())

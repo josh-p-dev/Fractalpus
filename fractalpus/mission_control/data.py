@@ -2045,23 +2045,32 @@ def collect_live_feed_delta(
     return active_feed.poll_delta(since_seq=since_seq)
 
 
-_READ_SHARE_CANDIDATES = (
-    "read_share_metrics.json",
-    "read_share_stats.json",
-    "read_share.json",
-    "read_share_cache.json",
-    "metrics/read_share.json",
-    "metrics/read_share_metrics.json",
-    "cache/read_share_stats.json",
-)
+def _discover_read_share_candidates(ops_dir: Path) -> list[tuple[str, Path]]:
+    """Discover read-share telemetry JSON files dynamically under ``ops_dir``."""
+    found: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for subdir in ("", "metrics", "cache"):
+        base = ops_dir / subdir if subdir else ops_dir
+        if not base.is_dir():
+            continue
+        try:
+            matches = sorted(base.glob("*read_share*.json"))
+        except OSError:
+            continue
+        for path in matches:
+            if not path.is_file() or path in seen:
+                continue
+            seen.add(path)
+            rel = f"{subdir}/{path.name}" if subdir else path.name
+            found.append((rel, path))
+    return found
 
 
 def collect_read_share_metrics(repo_root: Path | str | None = None) -> dict[str, Any]:
     """Collect read-share cache hit/miss metrics from ``.ops/`` without fabricating hits."""
     root = _resolve_repo_root(repo_root)
     ops_dir = _prefer_local_ops_dir(root)
-    for rel in _READ_SHARE_CANDIDATES:
-        candidate = ops_dir / rel
+    for rel, candidate in _discover_read_share_candidates(ops_dir):
         data = _read_json_safe(candidate)
         if not isinstance(data, dict):
             continue

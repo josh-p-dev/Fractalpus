@@ -10,16 +10,17 @@ Strictly ``python -I -S -B`` safe:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 STATE_FILENAME = "auto_upgrade_state.json"
 ACK_FILENAME = "auto_upgrade_ack.json"
@@ -84,6 +85,13 @@ def _apply_cfg_overlay(cfg: dict[str, Any], raw: dict[str, Any]) -> None:
             pass
 
 
+def _default_xdg_config_path() -> Path:
+    xdg_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_home:
+        return Path(xdg_home) / "fractalpus" / "config.json"
+    return Path.home() / ".config" / "fractalpus" / "config.json"
+
+
 def _load_auto_upgrade_cfg(
     repo_root: Path | None,
     *,
@@ -95,10 +103,15 @@ def _load_auto_upgrade_cfg(
         "allow_major": False,
         "notify_on_upgrade": True,
     }
-    u_path = user_config_path or (Path.home() / ".fractalpus" / "config.json")
-    u_data = _read_json_dict(u_path)
-    if isinstance(u_data.get("auto_upgrade"), dict):
-        _apply_cfg_overlay(cfg, u_data["auto_upgrade"])
+    if user_config_path is not None:
+        u_data = _read_json_dict(user_config_path)
+        if isinstance(u_data.get("auto_upgrade"), dict):
+            _apply_cfg_overlay(cfg, u_data["auto_upgrade"])
+    else:
+        for u_path in (Path.home() / ".fractalpus" / "config.json", _default_xdg_config_path()):
+            u_data = _read_json_dict(u_path)
+            if isinstance(u_data.get("auto_upgrade"), dict):
+                _apply_cfg_overlay(cfg, u_data["auto_upgrade"])
     if repo_root is not None:
         r_data = _read_json_dict(repo_root / ".ops" / "fractalpus.json")
         if isinstance(r_data.get("auto_upgrade"), dict):
@@ -111,9 +124,7 @@ def _is_self_repo_fast(repo_root: Path | None) -> bool:
         return False
     if not (repo_root / "fractalpus" / "local_self_upgrade.py").is_file():
         return False
-    if not (repo_root / "plugin.json").is_file():
-        return False
-    return True
+    return (repo_root / "plugin.json").is_file()
 
 
 def _is_lock_active(lock_path: Path, *, stale_after_sec: float = 600.0) -> bool:
@@ -143,9 +154,7 @@ def _has_cached_eligible_upgrade(state: dict[str, Any], *, allow_major: bool) ->
     latest = _core_tuple(state.get("latest_version"))
     if inst is None or latest is None or latest <= inst:
         return False
-    if latest[0] > inst[0] and not allow_major:
-        return False
-    return True
+    return not (latest[0] > inst[0] and not allow_major)
 
 
 def _spawn_background_upgrade(repo_root: Path | None) -> None:

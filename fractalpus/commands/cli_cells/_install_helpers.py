@@ -165,8 +165,8 @@ def _is_managed_install_target(path: Path) -> bool:
 
 
 def _is_win_sharing_error(exc: BaseException) -> bool:
-    """Return True if *exc* represents a Windows file-lock/sharing/permission error."""
-    if getattr(exc, "winerror", None) in (5, 32, 33):
+    """Return True if *exc* represents a Windows file-lock/sharing/permission/non-empty-dir error."""
+    if getattr(exc, "winerror", None) in (5, 32, 33, 145):
         return True
     return isinstance(exc, PermissionError)
 
@@ -731,15 +731,25 @@ def _install_plugin_target(
         _sweep_stale_tilde_best_effort(dst_abs)
         _fsync_dir_best_effort(dst_abs.parent)
 
-        # Swap succeeded; clean up backup directory (warn if Windows still holds a handle).
+        # Swap succeeded; clean up backup directory (rename aside on WinError 5/32/33/145).
         try:
             _rmtree_safe(backup_dir)
         except OSError as rm_exc:
             if _is_win_sharing_error(rm_exc):
-                print(
-                    f"warn: replaced {dst_abs} but could not remove old backup {backup_dir} ({rm_exc})",
-                    file=sys.stderr,
+                deferred = backup_dir.with_name(
+                    f"{backup_dir.name}.old.{os.getpid()}.{os.urandom(4).hex()}"
                 )
+                try:
+                    _rename_with_win_retry(backup_dir, deferred)
+                    print(
+                        f"warn: replaced {dst_abs}; renamed locked backup to {deferred} for deferred GC ({rm_exc})",
+                        file=sys.stderr,
+                    )
+                except OSError:
+                    print(
+                        f"warn: replaced {dst_abs} but could not remove old backup {backup_dir} ({rm_exc})",
+                        file=sys.stderr,
+                    )
             else:
                 raise
         finally:

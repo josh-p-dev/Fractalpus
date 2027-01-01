@@ -11,7 +11,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -799,4 +799,241 @@ def is_shadow_eviction_converged(
         "converged": len(remaining) == 0,
         "remaining": remaining,
         "retry_queue_exists": queue_path.exists(),
+    }
+
+
+DISGUISED_NATIVE_MAX_SCRIPT_BYTES: int = 1024 * 1024
+_DISGUISED_WRAPPER_NAMES: tuple[str, ...] = ("fractalpus.exe", "fractalpus")
+_NATIVE_BINARY_NAMES: tuple[str, ...] = ("fractalpus-native.exe", "fractalpus-native")
+
+
+def _default_probe_version(candidate: Path) -> str:
+    """Safely probe ``<candidate> --version`` and return combined stdout+stderr."""
+    try:
+        proc = subprocess.run(
+            [str(candidate), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            shell=False,
+            check=False,
+            **windows_silent_subprocess_kwargs(),
+        )
+        return f"{proc.stdout or ''}{proc.stderr or ''}".strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _iter_deduped_dirs(search_dirs: Sequence[Path | str] | None) -> list[Path]:
+    raw_dirs: Sequence[Path | str] = (
+        [Path.home() / ".local" / "bin"] if search_dirs is None else search_dirs
+    )
+    result: list[Path] = []
+    seen: set[str] = set()
+    for raw in raw_dirs:
+        if not raw:
+            continue
+        p = Path(raw)
+        key = _normalize_path_for_match(str(p))
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(p)
+    return result
+
+
+def detect_disguised_native_binaries(
+    search_dirs: Sequence[Path | str] | None = None,
+    *,
+    size_threshold_bytes: int = DISGUISED_NATIVE_MAX_SCRIPT_BYTES,
+    probe_version: bool = True,
+    version_runner: Callable[[Path], str] | None = None,
+) -> list[dict[str, Any]]:
+    """Detect disguised native binaries sitting under wrapper names ``fractalpus(.exe)``.
+
+    Never flags legitimate ``fractalpus-native`` or ``fractalpus-native.exe`` binaries.
+    """
+    runner = version_runner if version_runner is not None else _default_probe_version
+    detected: list[dict[str, Any]] = []
+    for directory in _iter_deduped_dirs(search_dirs):
+        if not directory.is_dir():
+            continue
+        for name in _DISGUISED_WRAPPER_NAMES:
+            candidate = directory / name
+            if not candidate.is_file():
+                continue
+            try:
+                size_bytes = candidate.stat().st_size
+            except OSError:
+                continue
+            reasons: list[str] = []
+            if size_bytes > size_threshold_bytes:
+                reasons.append("size_exceeds_threshold")
+            version_output = ""
+            if probe_version:
+                try:
+                    version_output = str(runner(candidate) or "")
+                except (OSError, subprocess.TimeoutExpired):
+                    version_output = ""
+                if "fractalpus-native" in version_output.lower():
+                    reasons.append("reports_fractalpus_native")
+            if not reasons:
+                continue
+            detected.append(
+                {
+                    "path": str(candidate),
+                    "name": name,
+                    "dir": str(directory),
+                    "size_bytes": size_bytes,
+                    "reasons": reasons,
+                    "reason": ",".join(reasons),
+                    "version_output": version_output,
+                }
+            )
+    return detected
+
+
+def evict_disguised_native_binaries(
+    search_dirs: Sequence[Path | str] | None = None,
+    *,
+    quarantine_dir: Path | None = None,
+    dry_run: bool = False,
+    size_threshold_bytes: int = DISGUISED_NATIVE_MAX_SCRIPT_BYTES,
+    probe_version: bool = True,
+    version_runner: Callable[[Path], str] | None = None,
+    move_fn: Callable[[Path, Path], Any] | None = None,
+    max_attempts: int = 3,
+    retry_delay_s: float = 0.05,
+) -> dict[str, Any]:
+    """Quarantine disguised native binaries found under wrapper names ``fractalpus(.exe)``.
+
+    Preserves legitimate ``fractalpus-native(.exe)`` binaries and genuine Python
+    ``fractalpus(.exe)`` console scripts.
+    """
+    attempts, delay_s = _validate_retry_params(max_attempts, retry_delay_s)
+    dirs = _iter_deduped_dirs(search_dirs)
+    qdir = (
+        Path(quarantine_dir)
+        if quarantine_dir is not None
+        else (plugin_backups_dir().parent / "quarantine" / "native-shadow")
+    )
+    detected = detect_disguised_native_binaries(
+        dirs,
+        size_threshold_bytes=size_threshold_bytes,
+        probe_version=probe_version,
+        version_runner=version_runner,
+    )
+    detected_keys = {_normalize_path_for_match(item["path"]) for item in detected}
+    preserved: list[dict[str, Any]] = []
+    for directory in dirs:
+        if not directory.is_dir():
+            continue
+        for name in (*_NATIVE_BINARY_NAMES, *_DISGUISED_WRAPPER_NAMES):
+            candidate = directory / name
+            if not candidate.is_file():
+                continue
+            if _normalize_path_for_match(str(candidate)) in detected_keys:
+                continue
+            try:
+                size_bytes = candidate.stat().st_size
+            except OSError:
+                continue
+            preserved.append(
+                {
+                    "path": str(candidate),
+                    "name": name,
+                    "dir": str(directory),
+                    "size_bytes": size_bytes,
+                }
+            )
+
+    mover = move_fn if move_fn is not None else _default_move
+    evicted: list[dict[str, Any]] = []
+    planned: list[dict[str, Any]] = []
+    skipped_missing: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+
+    for item in detected:
+        src = Path(item["path"])
+        dest = _unique_quarantine_dest(qdir, src.name)
+        if dry_run:
+            planned.append(
+                {
+                    "name": src.name,
+                    "source": str(src),
+                    "destination": str(dest),
+                    "reason": item["reason"],
+                    "reasons": list(item["reasons"]),
+                    "size_bytes": item["size_bytes"],
+                }
+            )
+            continue
+
+        qdir.mkdir(parents=True, exist_ok=True)
+        last_exc: BaseException | None = None
+        moved = False
+        already_missing = False
+        for attempt in range(1, attempts + 1):
+            try:
+                mover(src, dest)
+                moved = True
+                break
+            except Exception as exc:
+                if is_missing_path_error(exc):
+                    already_missing = True
+                    break
+                if not is_transient_lock_error(exc):
+                    raise
+                last_exc = exc
+                if attempt < attempts and delay_s > 0:
+                    time.sleep(delay_s)
+
+        if already_missing:
+            skipped_missing.append(
+                {
+                    "name": src.name,
+                    "source": str(src),
+                    "destination": str(dest),
+                    "reason": item["reason"],
+                    "already_missing": True,
+                }
+            )
+        elif moved:
+            evicted.append(
+                {
+                    "name": src.name,
+                    "source": str(src),
+                    "destination": str(dest),
+                    "reason": item["reason"],
+                    "reasons": list(item["reasons"]),
+                    "size_bytes": item["size_bytes"],
+                }
+            )
+        else:
+            assert last_exc is not None
+            deferred.append(
+                {
+                    "name": src.name,
+                    "source": str(src),
+                    "destination": str(dest),
+                    "reason": item["reason"],
+                    "reasons": list(item["reasons"]),
+                    "error": str(last_exc) or type(last_exc).__name__,
+                    "winerror": getattr(last_exc, "winerror", None),
+                    "attempts": attempts,
+                    "queued_utc": _utc_now_iso(),
+                }
+            )
+
+    return {
+        "ok": len(deferred) == 0,
+        "degraded": bool(deferred),
+        "dry_run": bool(dry_run),
+        "detected": detected,
+        "evicted": evicted,
+        "planned": planned,
+        "skipped_missing": skipped_missing,
+        "deferred": deferred,
+        "preserved": preserved,
+        "quarantine_dir": str(qdir),
     }

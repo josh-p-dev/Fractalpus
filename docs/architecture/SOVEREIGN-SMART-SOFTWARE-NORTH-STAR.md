@@ -103,6 +103,16 @@ All exported Mojo kernels follow the exact `fractalpus-native/sys_ffi` Blood `[T
 - Return `0` on success, non-zero negative error codes on invalid pointer/length, writing OS/kernel detail to `out_err[0]`.
 - Blood callers consume the compiled shared library (`libfp_mojo_kernel.so` / `.dylib`) behind a quarantined `extern service RawMojoKernel` effect layer, keeping all domain Blood crates 100% `std.Unsafe`-free.
 
+### Read-Only Benchmark Harness (`sovereign_kernel_abi_bench`)
+Invoke the read-only benchmark harness with:
+
+```bash
+python -m fractalpus.benchmarks.sovereign_kernel_abi_bench
+```
+
+- **Receipt Schema Fields:** Emits a JSON receipt containing `abi_mode`, per-mode timings for `flat_struct`, `ctypes_struct`, and `json_ipc` (each reporting `ns_per_op`, `p50_ns`, `p95_ns`, and `p99_ns`), relative `speedups`, and a `SHA-256` digest (`sha256`).
+- **Honest Fallback Semantics:** When no compiled shared library (`.so`/`.dll`/`.dylib`) is present or loadable, the harness reports `abi_mode="python_reference"` (never fabricating `"native_cdll"`).
+
 ---
 
 ## 6. Verification & Safety Invariants

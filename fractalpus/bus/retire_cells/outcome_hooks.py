@@ -56,17 +56,62 @@ def _record_active_bai_and_specialist_memory_on_retire(
     eff_reward = float(evidence.get("reward_scalar") or (1.0 if five_state == "VERIFIED_PASS" else 0.0))
     fallback_arm = f"{specialist_id}|{','.join(overlay_ids) or 'base'}|{gear_val or 'active'}"
 
-    # 1. BAI racer pruned (fractalpus.specialization removed in v5.5.0)
-    _ = (eff_reward, fallback_arm, position_slot, is_placebo, persona_pair_id, observation_id, target_ops, cid)
-    # 2. Persistent specialist_memory pruned (fractalpus.specialization removed in v5.5.0)
-
-    # 3. Live personality_chemistry trait evolution -> <ops_dir>/specialization/personas.jsonl (state='ACTIVE')
-    # Gate strictly on decisive verified outcomes (VERIFIED_PASS / VERIFIED_FAIL / ROLLED_BACK);
-    # defer UNVERIFIED_RETIREMENT_ONLY and CONTESTED_OR_INCONCLUSIVE without mutating persona history.
-    out["persona_evolved"] = False
+    # 1. Closed-loop RoleOutcomeV1 + bandit posterior + capability ledger attribution
+    out["role_outcome_recorded"] = False
+    out["role_outcome_effective"] = False
     _decisive_verified = five_state in {"VERIFIED_PASS", "VERIFIED_FAIL", "ROLLED_BACK"} and (
         evidence.get("outcome_verified") is True or five_state == "ROLLED_BACK"
     )
+    if _decisive_verified:
+        try:
+            from fractalpus.roles.outcomes import RoleOutcomeV1, record_role_outcome
+
+            _role_id = str(role_val or specialist_id or "builder").strip()
+            _overlay_id = ",".join(overlay_ids) if overlay_ids else ""
+            _scar_count = int(evidence.get("scar_count") or 0)
+            _tokens_used = int(evidence.get("tokens_used") or 0)
+            _tokens_saved = int(evidence.get("tokens_saved") or 0)
+            _first_pass_ci = bool(evidence.get("first_pass_ci", five_state == "VERIFIED_PASS"))
+            _verified_pass = five_state == "VERIFIED_PASS"
+            _effective = bool(evidence.get("effective", _verified_pass and _scar_count == 0))
+            _rec = RoleOutcomeV1(
+                role_id=_role_id,
+                version=str(evidence.get("role_version") or "1"),
+                overlay_id=_overlay_id,
+                shift_id=str(evidence.get("shift_id") or observation_id or ""),
+                cid=str(cid or ""),
+                verified_pass=_verified_pass,
+                first_pass_ci=_first_pass_ci,
+                scar_count=_scar_count,
+                tokens_used=_tokens_used,
+                tokens_saved=_tokens_saved,
+                effective=_effective,
+                metadata={
+                    "five_state": five_state,
+                    "task_family": task_family,
+                    "gear": gear_val,
+                    "squad_id": squad_id,
+                    "specialist_id": specialist_id,
+                    "reward_scalar": eff_reward,
+                    "fallback_arm": fallback_arm,
+                    "position_slot": position_slot,
+                    "is_placebo": bool(is_placebo),
+                    "persona_pair_id": persona_pair_id,
+                },
+            )
+            _ro_res = record_role_outcome(target_ops.parent, _rec)
+            out["role_outcome_recorded"] = bool(_ro_res.get("recorded"))
+            out["role_outcome_effective"] = bool(_ro_res.get("effective"))
+            out["role_outcome_bandit_entry"] = _ro_res.get("bandit_entry")
+            out["bai_racer_updated"] = bool(_ro_res.get("recorded"))
+            out["specialist_memory_recorded"] = bool(_ro_res.get("recorded"))
+        except (OSError, ValueError, TypeError, ImportError) as exc:
+            _log_degraded_hook("roles.outcomes.record_role_outcome", exc, ops_dir=target_ops)
+
+    # 2. Live personality_chemistry trait evolution -> <ops_dir>/specialization/personas.jsonl (state='ACTIVE')
+    # Gate strictly on decisive verified outcomes (VERIFIED_PASS / VERIFIED_FAIL / ROLLED_BACK);
+    # defer UNVERIFIED_RETIREMENT_ONLY and CONTESTED_OR_INCONCLUSIVE without mutating persona history.
+    out["persona_evolved"] = False
     if not _decisive_verified:
         out["persona_evolution_deferred_reason"] = f"non_decisive_outcome:{five_state}"
         return out

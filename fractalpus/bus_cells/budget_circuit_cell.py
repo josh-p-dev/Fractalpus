@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from ._shared import (
+    _MINIMAL_MANIFEST_HINT,
     Any,
     BudgetLedger,
     BusUserError,
     CircuitConfig,
     CircuitRegistry,
     InsufficientBudgetError,
-    _MINIMAL_MANIFEST_HINT,
     _find_org_config,
     config_loader,
     get_org_bus,
@@ -21,6 +21,9 @@ from ._shared import (
     pathlib,
     record_degraded_organ,
     urllib,
+)
+from .quorum_backpressure_breaker_verifier import (
+    verify_quorum_backpressure_breaker,
 )
 
 
@@ -815,3 +818,28 @@ def _parse_retry_after_header(exc: urllib.error.HTTPError) -> float | None:
     if not math.isfinite(val) or val < 0.0:
         return None
     return val
+
+
+def run_quorum_backpressure_breaker_check(
+    *,
+    circuit_name: str = _CS_CIRCUIT_NAME,
+    failure_threshold: int = 3,
+    timeout_s: float = 30.0,
+    half_open_max_calls: int = 2,
+    success_threshold: int = 2,
+    retry_after_s: float = 12.0,
+    seed: int = 42,
+    verified_at_utc: str | None = None,
+) -> dict[str, Any]:
+    """Run the quorum backpressure breaker verifier and return its JSON-safe report dict."""
+    report = verify_quorum_backpressure_breaker(
+        circuit_name=circuit_name,
+        failure_threshold=failure_threshold,
+        timeout_s=timeout_s,
+        half_open_max_calls=half_open_max_calls,
+        success_threshold=success_threshold,
+        retry_after_s=retry_after_s,
+        seed=seed,
+        verified_at_utc=verified_at_utc,
+    )
+    return report.to_dict()

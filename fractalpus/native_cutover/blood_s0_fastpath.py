@@ -19,6 +19,7 @@ from typing import Any
 
 from fractalpus.infra.subprocess_util import run_hidden
 from fractalpus.native_cutover.blood_path import locate_blood, locate_fractalpus_native
+from fractalpus.native_cutover.fastpath_fallback_guard import validate_native_output
 
 # Canonical skip-dir set aligned 1:1 with `fractalpus-native/architect/skip_dirs.blood`.
 CANONICAL_SKIP_DIRS: frozenset[str] = frozenset(
@@ -214,19 +215,14 @@ def _try_native_filter_paths(
     except Exception:
         _record_subcmd_status(key, False, "native_exec_error")
         return None
-    if proc.returncode != 0 or not proc.stdout.strip():
+    if proc.returncode != 0:
         _record_subcmd_status(key, False, "native_nonzero_or_empty")
         return None
-    try:
-        parsed = json.loads(proc.stdout)
-    except Exception:
-        _record_subcmd_status(key, False, "native_invalid_json")
+    parsed, reason = validate_native_output(proc.stdout)
+    if parsed is None:
+        _record_subcmd_status(key, False, reason or "native_invalid_json")
         return None
-    if (
-        isinstance(parsed, dict)
-        and isinstance(parsed.get("kept"), list)
-        and isinstance(parsed.get("skipped_count"), int)
-    ):
+    if isinstance(parsed.get("kept"), list) and isinstance(parsed.get("skipped_count"), int):
         _record_subcmd_status(key, True)
         return {
             "kept": [str(p) for p in parsed["kept"]],
@@ -349,15 +345,14 @@ def _try_native_hygiene_fast(
     except Exception:
         _record_subcmd_status(key, False, "native_exec_error")
         return None
-    if proc.returncode != 0 or not proc.stdout.strip():
+    if proc.returncode != 0:
         _record_subcmd_status(key, False, "native_nonzero_or_empty")
         return None
-    try:
-        parsed = json.loads(proc.stdout)
-    except Exception:
-        _record_subcmd_status(key, False, "native_invalid_json")
+    parsed, reason = validate_native_output(proc.stdout)
+    if parsed is None:
+        _record_subcmd_status(key, False, reason or "native_invalid_json")
         return None
-    if isinstance(parsed, dict) and isinstance(parsed.get("ok"), bool) and isinstance(parsed.get("findings"), list):
+    if isinstance(parsed.get("ok"), bool) and isinstance(parsed.get("findings"), list):
         _record_subcmd_status(key, True)
         parsed["backend"] = "native"
         return parsed

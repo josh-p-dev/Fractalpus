@@ -2,25 +2,32 @@
 from __future__ import annotations
 
 import copy
-from datetime import datetime, timezone
 import math
 import pathlib
 import re
 import sys
 import time
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from typing import Any
 
 from fractalpus.slash_command_format import parse_leading_slash_command
 
 from ._shared import (
-    CHEAP_WORKER_ROLES,
     _PCP_ENGINE_ROLE_FALLBACKS,
+    CHEAP_WORKER_ROLES,
     _resolve_tier_model_safe,
     config_loader,
     get_org_bus,
     normalize_bus_level,
     pcp_engine,
     record_degraded_organ,
+)
+from .directory_lease_verifier import (
+    LEASE_FENCE_CONFLICT,  # noqa: F401
+    LeaseVerificationResult,
+    verify_bus_directory_entries,
+    verify_bus_directory_file,
 )
 
 # Optional gear-shifting / economy / bandit symbols (resolved via org_bus when available for monkeypatching).
@@ -1124,3 +1131,20 @@ def validate_sniper_scope(
     if not normalized:
         raise ValueError("Sniper mode requires at least 1 target file via `--sniper-file`.")
     return normalized
+
+
+def verify_role_directory_leases(
+    entries_or_path: str | pathlib.Path | Sequence[Mapping[str, Any]] | Mapping[str, Any],
+    *,
+    baseline_rotation_seq: Mapping[str, int] | None = None,
+) -> LeaseVerificationResult:
+    """Verify bus directory lease fencing invariants from a file path or in-memory payload."""
+    if isinstance(entries_or_path, (str, pathlib.Path)):
+        return verify_bus_directory_file(
+            entries_or_path,
+            baseline_rotation_seq=baseline_rotation_seq,
+        )
+    return verify_bus_directory_entries(
+        entries_or_path,
+        baseline_rotation_seq=baseline_rotation_seq,
+    )

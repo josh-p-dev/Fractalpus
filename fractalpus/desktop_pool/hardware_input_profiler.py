@@ -24,9 +24,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.desktop_pool.canon_law1_compliance_auditor import (
+    CanonLaw1AuditReceipt,
+    audit_hardware_input_events,
+)
 from fractalpus.fs_atomic import atomic_write_json
 
 __all__ = [
+    "CanonLaw1AuditReceipt",
     "FocusStealReceipt",
     "HardwareInputEvent",
     "HardwareInputProfile",
@@ -163,9 +168,10 @@ class HardwareInputProfile:
     focus_steal_count: int
     clean_focus: bool
     focus_steals: tuple[FocusStealReceipt, ...]
+    compliance_receipt: CanonLaw1AuditReceipt | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "generated_at_utc": self.generated_at_utc,
             "seat_id": self.seat_id,
             "sample_count": self.sample_count,
@@ -181,6 +187,9 @@ class HardwareInputProfile:
             "clean_focus": self.clean_focus,
             "focus_steals": [receipt.to_dict() for receipt in self.focus_steals],
         }
+        if self.compliance_receipt is not None:
+            payload["compliance_receipt"] = self.compliance_receipt.to_dict()
+        return payload
 
     def to_json(self, *, indent: int | None = 2) -> str:
         return json.dumps(self.to_dict(), indent=indent)
@@ -190,6 +199,7 @@ def profile_hardware_input_events(
     events: Sequence[HardwareInputEvent],
     *,
     seat_id: str = "",
+    os_platform: str | None = None,
 ) -> HardwareInputProfile:
     """Build a ``HardwareInputProfile`` from a non-empty sequence of ``HardwareInputEvent``s."""
     if not isinstance(events, Sequence) or isinstance(events, (str, bytes)):
@@ -229,6 +239,12 @@ def profile_hardware_input_events(
     min_ms = min(latencies_ns) / _NS_PER_MS
     max_ms = max(latencies_ns) / _NS_PER_MS
 
+    compliance_receipt = (
+        audit_hardware_input_events(events, os_platform=os_platform)
+        if os_platform is not None
+        else None
+    )
+
     return HardwareInputProfile(
         generated_at_utc=datetime.now(timezone.utc).isoformat(),
         seat_id=resolved_seat,
@@ -244,6 +260,7 @@ def profile_hardware_input_events(
         focus_steal_count=len(focus_steals),
         clean_focus=len(focus_steals) == 0,
         focus_steals=tuple(focus_steals),
+        compliance_receipt=compliance_receipt,
     )
 
 
@@ -291,12 +308,22 @@ class HardwareInputProfiler:
         self._events.append(event)
         return event
 
-    def build_profile(self, *, seat_id: str = "") -> HardwareInputProfile:
+    def build_profile(
+        self,
+        *,
+        seat_id: str = "",
+        os_platform: str | None = None,
+    ) -> HardwareInputProfile:
         """Build a ``HardwareInputProfile`` from all recorded events."""
         return profile_hardware_input_events(
             self._events,
             seat_id=seat_id or self._default_seat_id,
+            os_platform=os_platform,
         )
+
+    def audit_compliance(self, *, os_platform: str = "windows") -> CanonLaw1AuditReceipt:
+        """Audit recorded events for Canon Law 1 hardware-input compliance."""
+        return audit_hardware_input_events(self._events, os_platform=os_platform)
 
 
 def write_hardware_input_profile(

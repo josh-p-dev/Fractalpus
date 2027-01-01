@@ -8,18 +8,18 @@ Reads stdin once and runs active PostToolUse hooks in deterministic order:
 """
 from __future__ import annotations
 
-from contextlib import redirect_stdout
-from datetime import datetime, timezone
 import importlib
 import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import tempfile
 import types
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -167,6 +167,74 @@ _JIT_DISTILLER_TOOLS: frozenset[str] = frozenset({
     "terminal",
 })
 _OPT_OUT_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_SPOOL_FAST_THRESHOLD_BYTES: int = 4096
+_COMPOSITION_FAST_RE = re.compile(
+    r"(?:&&|\|\||;|\|)|"
+    r"(?i:\b(?:git\s+(?:push|pull|merge|rebase|worktree|tag|cherry-pick)|"
+    r"gh\s+(?:pr|issue|release)|fractalpus\s+(?:board|train|bus\s+retire))\b)"
+)
+
+
+def _payload_has_token_ci(payload: dict[str, Any], token: str) -> bool:
+    """Cheap recursive string scan for a lowercase token without full JSON serialization."""
+    stack: list[Any] = [payload]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if token in cur.lower():
+                return True
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _payload_output_byte_estimate(payload: dict[str, Any]) -> int:
+    """Cheap byte-length estimate of tool output fields to skip spool filter on small outputs."""
+    total = 0
+    for key in ("toolResult", "tool_result", "tool_output", "tool_response", "output", "result"):
+        val = payload.get(key)
+        if isinstance(val, str):
+            total += len(val)
+        elif isinstance(val, dict):
+            for skey in ("stdout", "stderr", "output", "text", "content"):
+                sval = val.get(skey)
+                if isinstance(sval, str):
+                    total += len(sval)
+    return total
+
+
+def _payload_needs_post_tool_use(payload: dict[str, Any]) -> bool:
+    """Return True if payload may trigger DONE.json, spool filter, or reread_spool telemetry."""
+    if _payload_has_token_ci(payload, "done.json"):
+        return True
+    if _payload_has_token_ci(payload, "tool_spools"):
+        return True
+    if _payload_has_token_ci(payload, ".system_generated"):
+        return True
+    if _payload_output_byte_estimate(payload) >= _SPOOL_FAST_THRESHOLD_BYTES:
+        return True
+    return False
+
+
+def _payload_needs_stop_push(payload: dict[str, Any], event: Any, env: Any) -> bool:
+    """Return True only when auto-push may actually fire (Stop event or DONE.json reference)."""
+    ev_type = getattr(event, "event_type", None)
+    ev_val = getattr(ev_type, "value", ev_type)
+    if str(ev_val or "").strip().lower() == "stop":
+        return True
+    return _payload_has_token_ci(payload, "done.json")
+
+
+def _command_needs_composition_reflex(payload: dict[str, Any], event: Any) -> bool:
+    """Return True only for chained or ops shell commands where composition reflex applies."""
+    if os.environ.get("FRACTALPUS_FORCE_COMPOSITION_REFLEX", "").strip().lower() in _OPT_OUT_TRUTHY:
+        return True
+    raw_cmd = _extract_wal_command(payload, event)
+    if not raw_cmd:
+        return False
+    return _COMPOSITION_FAST_RE.search(raw_cmd) is not None
 
 
 def _load_hook_accelerators() -> Any | None:
@@ -1133,7 +1201,7 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
         _record_canonical_wal(payload, event, env)
 
     # 1. post_tool_use (preserves Python-only reread telemetry, DONE audit & output spooling)
-    if tool_lower in _POST_TOOL_USE_TOOLS:
+    if tool_lower in _POST_TOOL_USE_TOOLS and _payload_needs_post_tool_use(payload):
         try:
             ptu_mod = _load_sibling_module("post_tool_use")
             buf = io.StringIO()
@@ -1221,7 +1289,7 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
 
     # 4. Optional _stop_push_hook / stop_push_hook (single-owner DONE delivery: skip if native already handled DONE)
     stop_mod = None
-    if not native_handled_done:
+    if not native_handled_done and _payload_needs_stop_push(payload, event, env):
         try:
             stop_mod = _load_sibling_module("_stop_push_hook")
         except (FileNotFoundError, ImportError):
@@ -1271,7 +1339,7 @@ def dispatch_post_tool_use(payload: dict[str, Any], *, allow_native: bool = True
             additional_contexts.append(urgent_inbox_ctx)
 
     # 6. In-the-moment Composition Reflex hook (shell tools only; <5ms S0, fail-open)
-    if tool_lower in _JIT_DISTILLER_TOOLS:
+    if tool_lower in _JIT_DISTILLER_TOOLS and _command_needs_composition_reflex(payload, event):
         try:
             comp_mod = _load_sibling_module("composition_reflex_hook")
             comp_handler = getattr(comp_mod, "handle_event", None)

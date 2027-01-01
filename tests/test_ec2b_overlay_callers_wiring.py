@@ -14,6 +14,7 @@ from fractalpus.bus_cells import (
     specialist_capsule_cell,
 )
 from fractalpus.vitals.live_reality_census import run_live_reality_census
+from scripts.config_loader import MODEL_SLUG_GEMINI_HELIUM_MEDIUM
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -43,7 +44,7 @@ def test_emit_launch_routing_receipt_writes_overlay_id_from_kwarg_and_policy(
         slot="ec2b-kwarg",
         level="l3",
         role="builder",
-        model="gemini-helium-medium",
+        model=MODEL_SLUG_GEMINI_HELIUM_MEDIUM,
         overlay_id="squad:alpha",
     )
     r_bind = routing_telemetry_cell._emit_launch_routing_receipt(
@@ -52,7 +53,7 @@ def test_emit_launch_routing_receipt_writes_overlay_id_from_kwarg_and_policy(
         slot="ec2b-bind",
         level="l3",
         role="builder",
-        model="gemini-helium-medium",
+        model=MODEL_SLUG_GEMINI_HELIUM_MEDIUM,
         dispatch_policy={
             "pre_dispatch_binding": {"overlay_id": "role:builder"},
             "selection_receipt": {"overlay_id": ""},
@@ -64,7 +65,7 @@ def test_emit_launch_routing_receipt_writes_overlay_id_from_kwarg_and_policy(
         slot="ec2b-sr",
         level="l3",
         role="verifier",
-        model="gemini-helium-medium",
+        model=MODEL_SLUG_GEMINI_HELIUM_MEDIUM,
         dispatch_policy={
             "selection_receipt": {"overlay_id": "cartridge:py-clean"},
         },
@@ -101,7 +102,7 @@ def test_emit_launch_routing_receipt_does_not_invent_overlay_id_when_absent(
         slot="ec2b-none",
         level="l3",
         role="builder",
-        model="gemini-helium-medium",
+        model=MODEL_SLUG_GEMINI_HELIUM_MEDIUM,
         dispatch_policy={"selection_receipt": {"overlay_id": ""}},
     )
     assert rec is not None
@@ -124,7 +125,7 @@ def test_role_routing_selection_receipt_inherits_overlay_id_without_inventing(
         role_routing_cell.route_model_for_role(
             level="l3",
             role="builder",
-            explicit="gemini-helium-medium",
+            explicit=MODEL_SLUG_GEMINI_HELIUM_MEDIUM,
             cwd=tmp_path,
             emit_ledger=False,
             task_context={
@@ -140,7 +141,7 @@ def test_role_routing_selection_receipt_inherits_overlay_id_without_inventing(
         role_routing_cell.route_model_for_role(
             level="l3",
             role="builder",
-            explicit="gemini-helium-medium",
+            explicit=MODEL_SLUG_GEMINI_HELIUM_MEDIUM,
             cwd=tmp_path,
             emit_ledger=False,
             task_context={},
@@ -159,7 +160,7 @@ def test_specialist_capsule_build_and_stamp_propagate_overlay_id_only_when_prese
     card_data: dict[str, Any] = {
         "level": "l3",
         "role": "builder",
-        "model": "gemini-helium-medium",
+        "model": MODEL_SLUG_GEMINI_HELIUM_MEDIUM,
         "pre_dispatch_binding": {"overlay_id": "role:builder"},
         "dispatch_policy": {"selection_receipt": {"overlay_id": ""}},
     }
@@ -184,7 +185,7 @@ def test_specialist_capsule_build_and_stamp_propagate_overlay_id_only_when_prese
     empty_card_data: dict[str, Any] = {
         "level": "l3",
         "role": "builder",
-        "model": "gemini-helium-medium",
+        "model": MODEL_SLUG_GEMINI_HELIUM_MEDIUM,
     }
     empty_card_path.write_text(json.dumps(empty_card_data), encoding="utf-8")
     empty_built = specialist_capsule_cell.build_selection_receipt(

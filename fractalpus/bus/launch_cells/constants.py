@@ -58,22 +58,38 @@ def _is_coordinator_lane(level: str, role: str) -> bool:
 
 
 def _discover_dynamic_roles(repo_root: pathlib.Path | None = None) -> frozenset[str]:
-    """Derive allowed roles dynamically from ``pcp/roles/*.md`` (zero hardcoded allowlists)."""
+    """Derive allowed roles dynamically from repo-local and plugin role directories."""
+    roles: set[str] = set()
+    plugin_root = pathlib.Path(__file__).resolve().parents[2]
+    try:
+        from fractalpus.roles.registry import discover_roles
+
+        discovered = discover_roles(repo_root=repo_root, plugin_root=plugin_root)
+        for rid in discovered:
+            clean = str(rid or "").strip().lower()
+            if clean and clean.replace("_", "").replace("-", "").isalnum():
+                roles.add(clean)
+    except (ImportError, OSError, ValueError):
+        # Best-effort fallback to direct directory scan below.
+        roles.update()
     search_roots: list[pathlib.Path] = []
     if repo_root is not None:
         search_roots.append(pathlib.Path(repo_root))
-    search_roots.append(pathlib.Path(__file__).resolve().parents[2])
-    roles: set[str] = set()
+    search_roots.append(plugin_root)
     for root in search_roots:
-        roles_dir = root / "pcp" / "roles"
-        if not roles_dir.is_dir():
-            continue
-        for md_path in sorted(roles_dir.glob("*.md")):
-            stem = md_path.stem.strip().lower()
-            if stem and stem.replace("_", "").isalnum():
-                roles.add(stem)
-        if roles:
-            break
+        for rel in (
+            pathlib.Path(".ops") / "roles",
+            pathlib.Path(".fractalpus") / "roles",
+            pathlib.Path(".ops") / "pcp" / "roles",
+            pathlib.Path("pcp") / "roles",
+        ):
+            roles_dir = root / rel
+            if not roles_dir.is_dir():
+                continue
+            for md_path in sorted(roles_dir.glob("*.md")):
+                stem = md_path.stem.strip().lower()
+                if stem and stem.replace("_", "").replace("-", "").isalnum():
+                    roles.add(stem)
     return frozenset(roles)
 
 

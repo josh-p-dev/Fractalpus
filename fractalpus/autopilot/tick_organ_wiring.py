@@ -28,6 +28,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.autopilot.shift_staleness_watchdog import (
+    DEFAULT_DEBOUNCE_SECONDS as DEFAULT_STALENESS_DEBOUNCE_SECONDS,
+)
+from fractalpus.autopilot.shift_staleness_watchdog import run_shift_staleness_watchdog
 from fractalpus.ci.autonomous_ci_healer import run_ci_self_heal_tick
 from fractalpus.federation_v2.cross_repo_compounding_hub import CrossRepoCompoundingHub
 from fractalpus.routing.s2_floor_arbitrage import (
@@ -401,6 +405,11 @@ class AutopilotTickOrganWiring:
         federation_hub_dir: Path | str | None = None,
         federation_signing_key: str | None = None,
         release_ms: float | None = None,
+        staleness_shifts: Sequence[Mapping[str, Any]] | None = None,
+        staleness_directory_path: Path | str | None = None,
+        staleness_inbox_enqueuer: Callable[[str, dict[str, Any]], Any] | None = None,
+        staleness_state_path: Path | str | None = None,
+        staleness_debounce_seconds: float = DEFAULT_STALENESS_DEBOUNCE_SECONDS,
     ) -> dict[str, Any]:
         """Run all 3 wired organ phases, persist receipts atomically, and return the receipt."""
         now = _utc_now(now_utc)
@@ -573,6 +582,32 @@ class AutopilotTickOrganWiring:
             dry_run=dry_run,
         )
 
+        # Phase 7: Non-blocking L0/L1 shift-staleness watchdog (fail-open)
+        p7_start = time.perf_counter()
+        try:
+            staleness_phase = run_shift_staleness_watchdog(
+                self.repo_root,
+                shifts=staleness_shifts,
+                directory_path=staleness_directory_path,
+                inbox_enqueuer=staleness_inbox_enqueuer,
+                state_path=staleness_state_path,
+                now_utc=now,
+                debounce_seconds=staleness_debounce_seconds,
+            )
+        except Exception as exc:  # noqa: BLE001 — fail-open organ phase
+            staleness_phase = {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "scanned_count": 0,
+                "eligible_l0_l1_count": 0,
+                "stale_count": 0,
+                "alerted_count": 0,
+                "escalated_count": 0,
+                "suppressed_debounce_count": 0,
+                "alerts": [],
+            }
+        staleness_phase["latency_ms"] = round((time.perf_counter() - p7_start) * 1000.0, 3)
+
         total_latency_ms = round((time.perf_counter() - tick_start) * 1000.0, 3)
         hud_ms = float(hud_latency_ms or 0.0)
         smartscript_ms = float(heal_latency_ms or 0.0)
@@ -595,6 +630,7 @@ class AutopilotTickOrganWiring:
             "s2_ms": float(s2_latency_ms or 0.0),
             "rsi_flywheel_ms": float(rsi_phase.get("latency_ms") or 0.0),
             "cross_repo_sync_ms": float(cross_repo_sync_phase.get("latency_ms") or 0.0),
+            "shift_staleness_watchdog_ms": float(staleness_phase.get("latency_ms") or 0.0),
             "total_ms": float(total_latency_ms or 0.0),
         }
 
@@ -619,6 +655,7 @@ class AutopilotTickOrganWiring:
             "ci_self_heal_crystallization": ci_phase,
             "rsi_flywheel": rsi_phase,
             "cross_repo_smartscript_sync": cross_repo_sync_phase,
+            "shift_staleness_watchdog": staleness_phase,
             "phases": {
                 "hud_refresh": hud_phase,
                 "smartscript_auto_heal": heal_phase,
@@ -626,6 +663,7 @@ class AutopilotTickOrganWiring:
                 "ci_self_heal_crystallization": ci_phase,
                 "rsi_flywheel": rsi_phase,
                 "cross_repo_smartscript_sync": cross_repo_sync_phase,
+                "shift_staleness_watchdog": staleness_phase,
             },
         }
 
@@ -651,6 +689,8 @@ class AutopilotTickOrganWiring:
             "rsi_phase": rsi_phase.get("phase"),
             "rsi_generation": rsi_phase.get("generation"),
             "cross_repo_imported_count": int(cross_repo_sync_phase.get("imported_count", 0) or 0),
+            "shift_staleness_stale_count": int(staleness_phase.get("stale_count", 0) or 0),
+            "shift_staleness_alerted_count": int(staleness_phase.get("alerted_count", 0) or 0),
         }
         _append_history_line(self.history_path, history_summary)
         return receipt

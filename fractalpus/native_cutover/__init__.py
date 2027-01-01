@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+import os
+
+from fractalpus.native_cutover.binary_selftest import (
+    BinarySelftestResult,
+    compute_file_sha384,
+    is_executable_file,
+    run_native_binary_selftest,
+)
 from fractalpus.native_cutover.circuit_breaker import (
     CircuitState,
     NativeCircuitBreaker,
@@ -77,6 +85,10 @@ from fractalpus.native_cutover.policy import (
 )
 
 NATIVE_CUTOVER_SURFACE_EVENTS: dict[str, dict[str, str]] = {
+    "binary_selftest": {
+        "surface": "session_start",
+        "event": "native_cutover.binary_selftest.verified",
+    },
     "circuit_breaker": {
         "surface": "bus_pre_dispatch",
         "event": "native_cutover.circuit_breaker.state_transition",
@@ -103,6 +115,19 @@ NATIVE_CUTOVER_SURFACE_EVENTS: dict[str, dict[str, str]] = {
     },
 }
 
+def selftest_native_binary(
+    binary_path: str | os.PathLike[str],
+    expected_sha384: str | None = None,
+    expected_version: str | None = None,
+) -> BinarySelftestResult:
+    """Run the native binary self-test and CNSA 2.0 SHA-384 verification."""
+    return run_native_binary_selftest(
+        binary_path,
+        expected_sha384=expected_sha384,
+        expected_version=expected_version,
+    )
+
+
 __all__ = (
     "ALL_NATIVE_TARGETS",
     "DEFAULT_E_VALUE_THRESHOLD",
@@ -124,6 +149,7 @@ __all__ = (
     "UNIFIED_CRATE_DOMAINS",
     "UNIFIED_MANIFEST_FILENAME",
     "AbiPreflightResult",
+    "BinarySelftestResult",
     "BinaryVerificationResult",
     "CircuitState",
     "CutoverGateSummary",
@@ -147,16 +173,20 @@ __all__ = (
     "check_host_abi_preflight",
     "classify_native_dispatch_effect",
     "classify_native_process_outcome",
+    "compute_file_sha384",
     "default_canonical_mcp_entry",
     "detect_harness_drift",
     "detect_hooks_mode",
     "evaluate_native_dispatch_gate",
     "heal_harness_drift",
+    "is_executable_file",
     "is_native_blood_disabled",
     "is_native_first_enabled",
     "is_unified_native_binary",
     "record_native_invocation",
     "rewrite_hooks_json",
+    "run_native_binary_selftest",
+    "selftest_native_binary",
     "summarize_native_ledger",
     "validate_oracle_target_report",
     "verify_manifest_directory",

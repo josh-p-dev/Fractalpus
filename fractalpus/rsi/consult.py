@@ -620,7 +620,7 @@ def _safe_load_json(path: Path) -> Any:
         if not path.is_file():
             return None
         return json.loads(
-            path.read_text(encoding="utf-8", errors="replace"),
+            path.read_text(encoding="utf-8-sig", errors="replace"),
             parse_constant=_reject_non_finite_constant,
         )
     except (OSError, ValueError, TypeError) as exc:

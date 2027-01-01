@@ -5,17 +5,33 @@ Pure Python 3.10+ standard library implementation with zero external dependencie
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import errno
 import json
 import os
 import random
 import secrets
+import socket
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
+try:
+    import msvcrt  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - non-Windows
+    msvcrt = None  # type: ignore[assignment]
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
 __all__ = [
+    "acquire_file_lock",
+    "atomic_file_lock",
     "atomic_replace_with_retry",
     "atomic_write_bytes",
     "atomic_write_json",
@@ -24,8 +40,10 @@ __all__ = [
     "normalize_lock_path",
 ]
 
-_TRANSIENT_WINERRORS: frozenset[int] = frozenset({5, 32})
-_TRANSIENT_POSIX_ERRNOS: frozenset[int] = frozenset({errno.EACCES, errno.EBUSY})
+_TRANSIENT_WINERRORS: frozenset[int] = frozenset({5, 32, 33})
+_TRANSIENT_POSIX_ERRNOS: frozenset[int] = frozenset(
+    {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EBUSY}
+)
 _TMP_CREATE_MAX_ATTEMPTS = 8
 
 
@@ -56,25 +74,164 @@ def atomic_replace_with_retry(
     *,
     max_attempts: int = 10,
     base_delay_s: float = 0.005,
+    max_delay_s: float = 0.25,
+    timeout_s: float | None = None,
 ) -> None:
     """Replace ``dst`` with ``src`` via ``os.replace``, retrying transient FS errors.
 
     Uses exponential backoff with random jitter on Windows ``PermissionError`` /
-    ``OSError`` with ``winerror in (5, 32)`` and POSIX ``errno in (EACCES, EBUSY)``.
+    ``OSError`` with ``winerror in (5, 32, 33)`` and POSIX
+    ``errno in (EACCES, EAGAIN, EWOULDBLOCK, EBUSY)``.
     """
     src_str = os.fspath(src)
     dst_str = os.fspath(dst)
     attempts = max(1, int(max_attempts))
-    for attempt in range(attempts):
+    start = time.monotonic()
+    deadline = (start + max(0.0, float(timeout_s))) if timeout_s is not None else None
+    attempt = 0
+    while True:
         try:
             os.replace(src_str, dst_str)
             return
         except OSError as exc:
-            if not is_transient_fs_error(exc) or attempt >= attempts - 1:
+            if not is_transient_fs_error(exc):
                 raise
-            exp_delay = float(base_delay_s) * (2 ** min(attempt, 6))
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise
+            elif attempt >= attempts - 1:
+                raise
+            exp_delay = min(float(max_delay_s), float(base_delay_s) * (2 ** min(attempt, 8)))
             jitter = random.uniform(0.0, exp_delay * 0.5)
-            time.sleep(exp_delay + jitter)
+            delay = exp_delay + jitter
+            if deadline is not None:
+                delay = min(delay, max(0.0, deadline - time.monotonic()))
+            time.sleep(delay)
+            attempt += 1
+
+
+def _holder_meta_path(lock_path: Path) -> Path:
+    return lock_path.with_name(f"{lock_path.name}.holder")
+
+
+def _write_holder_meta(holder_path: Path) -> None:
+    payload = {
+        "pid": os.getpid(),
+        "acquired_at_utc": datetime.now(timezone.utc).isoformat(),
+        "hostname": socket.gethostname(),
+    }
+    try:
+        holder_path.write_text(
+            json.dumps(payload, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _read_holder_meta(holder_path: Path) -> dict[str, Any] | None:
+    try:
+        if not holder_path.is_file():
+            return None
+        data = json.loads(holder_path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _cleanup_holder_meta(holder_path: Path) -> None:
+    try:
+        meta = _read_holder_meta(holder_path)
+        if meta is not None and meta.get("pid") != os.getpid():
+            return
+        holder_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _try_lock_fd(fd: int) -> None:
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    elif fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_fd(fd: int) -> None:
+    try:
+        if msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        elif fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+@contextmanager
+def atomic_file_lock(
+    path: Path | str,
+    *,
+    timeout_s: float = 10.0,
+    base_delay_s: float = 0.005,
+    max_delay_s: float = 0.25,
+) -> Iterator[Path]:
+    """Acquire an exclusive non-blocking OS file lock with bounded jittered backoff.
+
+    Writes lightweight holder metadata (``pid``, ``acquired_at_utc``, ``hostname``)
+    to a ``<lock>.holder`` sidecar so it never interferes with Windows byte-0
+    ``msvcrt.locking``. Raises ``TimeoutError`` with ``holder_pid``, lock path,
+    ``waited_s``, and ``last_error`` when ``timeout_s`` is exhausted.
+    """
+    lock_path = normalize_lock_path(path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    holder_path = _holder_meta_path(lock_path)
+    start = time.monotonic()
+    deadline = start + max(0.0, float(timeout_s))
+    last_err: BaseException | None = None
+    fh = open(lock_path, "a+b")
+    locked = False
+    try:
+        fd = fh.fileno()
+        attempt = 0
+        while True:
+            try:
+                _try_lock_fd(fd)
+                locked = True
+                break
+            except OSError as exc:
+                last_err = exc
+                if not is_transient_fs_error(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    waited_s = time.monotonic() - start
+                    meta = _read_holder_meta(holder_path)
+                    holder_pid = meta.get("pid") if isinstance(meta, dict) else "unknown"
+                    raise TimeoutError(
+                        f"Failed to acquire lock {lock_path} "
+                        f"(holder_pid={holder_pid}, waited_s={waited_s:.3f}, "
+                        f"last_error={last_err!r})"
+                    ) from exc
+                exp_delay = min(
+                    float(max_delay_s),
+                    float(base_delay_s) * (2 ** min(attempt, 8)),
+                )
+                jitter = random.uniform(0.0, exp_delay * 0.5)
+                delay = min(exp_delay + jitter, max(0.0, remaining))
+                time.sleep(delay)
+                attempt += 1
+        _write_holder_meta(holder_path)
+        yield lock_path
+    finally:
+        if locked:
+            _cleanup_holder_meta(holder_path)
+            _unlock_fd(fh.fileno())
+        fh.close()
+
+
+acquire_file_lock = atomic_file_lock
 
 
 def _create_unique_tmp_file(target: Path) -> tuple[int, Path]:

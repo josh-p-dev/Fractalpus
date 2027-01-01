@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from fractalpus import doctor as doctor_mod
 from fractalpus.doctor_cells import locks as doctor_locks
 from fractalpus.rsi._io import file_lock
 from fractalpus.upgrade_cells.dirty_install_healer import reconcile_ops_lockfile
@@ -56,7 +57,9 @@ def test_doctor_evicts_stale_double_lock_files(tmp_path: Path, monkeypatch: pyte
     binary_corrupt = ops_dir / "c.lock.lock"
     binary_corrupt.write_bytes(b"\x00\x01\x02")
 
-    monkeypatch.setattr(doctor_locks, "_site_packages_dirs", lambda _p: [])
+    monkeypatch.setattr(doctor_mod, "_site_packages_dirs", lambda _p=None: [])
+    monkeypatch.setattr(doctor_mod, "_is_pid_alive", lambda _pid: False)
+    monkeypatch.setattr(doctor_locks, "_site_packages_dirs", lambda _p=None: [])
     monkeypatch.setattr(doctor_locks, "_is_pid_alive", lambda _pid: False)
 
     scan = doctor_locks._check_lock_pip_debris(tmp_path, {"apply_fix": False})
@@ -82,7 +85,10 @@ def test_doctor_skips_live_pid_double_lock_file(tmp_path: Path, monkeypatch: pyt
     stale_lock = ops_dir / "stale.lock.lock"
     stale_lock.write_text("99999999:0\n", encoding="utf-8")
 
-    monkeypatch.setattr(doctor_locks, "_site_packages_dirs", lambda _p: [])
+    monkeypatch.setattr(doctor_mod, "_site_packages_dirs", lambda _p=None: [])
+    monkeypatch.setattr(doctor_mod, "_is_pid_alive", lambda pid: pid == live_pid)
+    monkeypatch.setattr(doctor_locks, "_site_packages_dirs", lambda _p=None: [])
+    monkeypatch.setattr(doctor_locks, "_is_pid_alive", lambda pid: pid == live_pid)
 
     fix = doctor_locks._check_lock_pip_debris(tmp_path, {"apply_fix": True})
     assert fix["status"] == "warn"

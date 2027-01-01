@@ -5,6 +5,7 @@ ZERO external CDNs, fonts, stylesheets, or scripts. All CSS and JS are inline.
 
 from __future__ import annotations
 
+import html
 import json
 from typing import Any
 
@@ -23,11 +24,15 @@ def render_dashboard_html(
     """Render the self-contained dark-mode Mission Control HTML5 document."""
     token_json = _safe_json_for_script(session_token)
     snapshot_json = _safe_json_for_script(initial_snapshot)
+    initial_updated_at = html.escape(str((initial_snapshot or {}).get("generated_utc") or "--"))
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, max-age=0">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
 <title>Fractalpus Mission Control</title>
 <style>
   :root {{
@@ -240,7 +245,7 @@ def render_dashboard_html(
   <h1>Fractalpus Mission Control <span class="badge ok">loopback-only</span></h1>
   <div class="header-meta">
     <span id="conn-badge" class="badge info">live</span>
-    <span id="updated-at">--</span>
+    <span id="updated-at">{initial_updated_at}</span>
     <button id="refresh-btn" type="button">Refresh</button>
     <button id="pause-btn" type="button">Pause</button>
   </div>
@@ -285,6 +290,17 @@ def render_dashboard_html(
   <section class="card" id="card-worktrees">
     <h2>Worktree Status <span class="badge" id="wt-count">0</span></h2>
     <div class="list" id="wt-list"></div>
+  </section>
+
+  <section class="card" id="card-computer-runs">
+    <h2>Concurrent Real-Computer Runs <span class="badge" id="cr-count">0</span></h2>
+    <div id="cr-meta"></div>
+    <div class="list" id="cr-list"></div>
+  </section>
+
+  <section class="card" id="card-smartscript-provenance">
+    <h2>3-Gear SmartScript Provenance <span class="badge" id="ssp-count">0</span></h2>
+    <div class="list" id="ssp-list"></div>
   </section>
 </main>
 <script>
@@ -583,6 +599,81 @@ def render_dashboard_html(
     }});
   }}
 
+  function renderComputerRuns(snap) {{
+    const count = document.getElementById("cr-count");
+    const meta = document.getElementById("cr-meta");
+    const list = document.getElementById("cr-list");
+    clear(meta);
+    clear(list);
+    const s = snap || {{}};
+    const cr = s.computer_runs || (s.ghost_hands && s.ghost_hands.computer_runs);
+    const runs = Array.isArray(cr) ? cr : ((cr && Array.isArray(cr.runs)) ? cr.runs : []);
+    count.textContent = String(runs.length);
+
+    const hitRate = s.read_share_hit_rate !== undefined
+      ? s.read_share_hit_rate
+      : ((s.read_share && s.read_share.hit_rate !== undefined)
+        ? s.read_share.hit_rate
+        : (cr && !Array.isArray(cr) ? cr.read_share_hit_rate : undefined));
+    const hubStatus = s.hub_status !== undefined
+      ? s.hub_status
+      : ((s.hub && s.hub.status !== undefined)
+        ? s.hub.status
+        : (cr && !Array.isArray(cr) ? cr.hub_status : undefined));
+
+    if (hitRate !== undefined && hitRate !== null && hitRate !== "") {{
+      meta.appendChild(el("span", "badge info", "read_share_hit_rate: " + String(hitRate)));
+    }}
+    if (hubStatus !== undefined && hubStatus !== null && hubStatus !== "") {{
+      const hubText = String(hubStatus);
+      const hubCls = hubText === "ok" || hubText === "healthy" || hubText === "online" || hubText === "live" ? "ok" : "warn";
+      meta.appendChild(el("span", "badge " + hubCls, "hub: " + hubText));
+    }}
+
+    if (!runs.length) {{
+      list.appendChild(el("div", "empty", "No concurrent real-computer runs recorded."));
+      return;
+    }}
+    runs.forEach((r) => {{
+      const item = r || {{}};
+      const runId = item.run_id || item.seat_id || item.lease_id || item.id || "run";
+      const desktop = item.desktop || item.hdesk_name || item.hdesk || "";
+      const status = item.status || item.state || "unknown";
+      const lane = item.lane || item.active_lane || item.surface || "";
+      const cls = status === "active" || status === "running" || status === "ok" ? "ok" : (status === "error" || status === "failed" || status === "blocked" ? "err" : "info");
+      const parts = [];
+      if (desktop) parts.push("desktop: " + desktop);
+      if (lane) parts.push("lane: " + lane);
+      list.appendChild(makeItem(String(runId), String(status), cls, parts.join(" | ")));
+    }});
+  }}
+
+  function renderSmartScriptProvenance(snap) {{
+    const count = document.getElementById("ssp-count");
+    const list = document.getElementById("ssp-list");
+    clear(list);
+    const s = snap || {{}};
+    const raw = s.smartscript_provenance
+      || (s.smartscripts && (s.smartscripts.provenance || s.smartscripts.recent_runs));
+    const entries = Array.isArray(raw)
+      ? raw
+      : ((raw && Array.isArray(raw.entries)) ? raw.entries : ((raw && Array.isArray(raw.runs)) ? raw.runs : []));
+    count.textContent = String(entries.length);
+
+    if (!entries.length) {{
+      list.appendChild(el("div", "empty", "No SmartScript provenance entries recorded."));
+      return;
+    }}
+    entries.forEach((entry) => {{
+      const item = entry || {{}};
+      const gear = String(item.gear || item.tier || "S0");
+      const scriptName = item.script || item.script_name || item.id || item.name || "script";
+      const result = item.status || item.last_result || item.result || "";
+      const gearCls = gear === "S0" ? "ok" : (gear === "S1" ? "info" : (gear === "S2" ? "warn" : ""));
+      list.appendChild(makeItem(String(scriptName), gear, gearCls, result ? String(result) : ""));
+    }});
+  }}
+
   function renderSnapshot(snap) {{
     if (!snap) return;
     document.getElementById("updated-at").textContent = snap.generated_utc || "";
@@ -594,6 +685,8 @@ def render_dashboard_html(
     renderSmartScripts(snap.smartscripts);
     renderGhostHands(snap.ghost_hands);
     renderWorktrees(snap.worktrees);
+    renderComputerRuns(snap);
+    renderSmartScriptProvenance(snap);
   }}
 
   async function poll() {{

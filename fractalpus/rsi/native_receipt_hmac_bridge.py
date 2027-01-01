@@ -29,6 +29,9 @@ _ENV_DISABLE_VAR = "FRACTALPUS_RECEIPT_HMAC_S0_DISABLE"
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _DEFAULT_SUBPROCESS_TIMEOUT_S = 30.0
 _GENESIS_HASH = "0" * 64
+_NON_FAILURE_FALLBACK_REASONS: frozenset[str] = frozenset(
+    {"force_python", "disabled_by_env", "native_binary_not_found"}
+)
 
 
 def _env_disabled() -> bool:
@@ -89,6 +92,8 @@ def _fail_chain_python(
         "used_native": False,
         "fallback_reason": fallback_reason,
         "elapsed_ms": _elapsed_ms(t0_ns),
+        "parity_ok": None,
+        "parity_mismatch": None,
     }
 
 
@@ -268,6 +273,8 @@ def _verify_chain_python(
         "used_native": False,
         "fallback_reason": fallback_reason,
         "elapsed_ms": _elapsed_ms(t0_ns),
+        "parity_ok": None,
+        "parity_mismatch": None,
     }
 
 
@@ -380,11 +387,43 @@ def _try_native_or_reason(
     return _invoke_native(binary, payload)
 
 
+def _should_fail_closed(fallback_reason: str | None, *, fail_closed: bool) -> bool:
+    return (
+        fail_closed
+        and fallback_reason is not None
+        and fallback_reason not in _NON_FAILURE_FALLBACK_REASONS
+    )
+
+
+def _fail_closed_response(
+    fallback_reason: str,
+    *,
+    t0_ns: int,
+    include_valid: bool = False,
+) -> dict[str, Any]:
+    res: dict[str, Any] = {
+        "ok": False,
+        "error_code": "NATIVE_FAILURE",
+        "engine": "receipt_hmac_s0",
+        "backend": "native_blood_s0_failed",
+        "used_native": False,
+        "fallback_reason": fallback_reason,
+        "elapsed_ms": _elapsed_ms(t0_ns),
+        "parity_ok": False,
+        "parity_mismatch": None,
+    }
+    if include_valid:
+        res["valid"] = False
+    return res
+
+
 def digest_text(
     text: str,
     *,
     binary_path: str | Path | None = None,
     force_python: bool = False,
+    verify_parity: bool = False,
+    fail_closed: bool = False,
 ) -> dict[str, Any]:
     """Compute SHA-256 hex digest using Blood S0 when available."""
     t0_ns = time.perf_counter_ns()
@@ -394,18 +433,45 @@ def digest_text(
         force_python=force_python,
     )
     if native_res is not None and isinstance(native_res.get("sha256"), str):
+        native_digest = native_res["sha256"]
+        parity_ok: bool | None = None
+        if verify_parity:
+            py_digest = _sha256_hex_python(text)
+            if native_digest != py_digest:
+                return {
+                    "ok": False,
+                    "error_code": "PARITY_MISMATCH",
+                    "sha256": native_digest,
+                    "engine": "receipt_hmac_s0",
+                    "backend": "native_blood_s0",
+                    "used_native": True,
+                    "fallback_reason": "parity_mismatch",
+                    "elapsed_ms": _elapsed_ms(t0_ns),
+                    "parity_ok": False,
+                    "parity_mismatch": {
+                        "field": "sha256",
+                        "native": native_digest,
+                        "python": py_digest,
+                    },
+                }
+            parity_ok = True
         return {
             "ok": True,
-            "sha256": native_res["sha256"],
+            "sha256": native_digest,
             "engine": "receipt_hmac_s0",
             "backend": "native_blood_s0",
             "used_native": True,
             "fallback_reason": None,
             "elapsed_ms": _elapsed_ms(t0_ns),
+            "parity_ok": parity_ok,
+            "parity_mismatch": None,
         }
 
     if native_res is not None:
         fallback_reason = "native_missing_required_fields"
+
+    if _should_fail_closed(fallback_reason, fail_closed=fail_closed):
+        return _fail_closed_response(str(fallback_reason), t0_ns=t0_ns)
 
     return {
         "ok": True,
@@ -415,6 +481,8 @@ def digest_text(
         "used_native": False,
         "fallback_reason": fallback_reason,
         "elapsed_ms": _elapsed_ms(t0_ns),
+        "parity_ok": None,
+        "parity_mismatch": None,
     }
 
 
@@ -424,6 +492,8 @@ def hmac_sha256_text(
     *,
     binary_path: str | Path | None = None,
     force_python: bool = False,
+    verify_parity: bool = False,
+    fail_closed: bool = False,
 ) -> dict[str, Any]:
     """Compute HMAC-SHA256 hex digest using Blood S0 when available."""
     t0_ns = time.perf_counter_ns()
@@ -433,18 +503,45 @@ def hmac_sha256_text(
         force_python=force_python,
     )
     if native_res is not None and isinstance(native_res.get("hmac_sha256"), str):
+        native_hmac = native_res["hmac_sha256"]
+        parity_ok: bool | None = None
+        if verify_parity:
+            py_hmac = _hmac_sha256_hex_python(key, message)
+            if native_hmac != py_hmac:
+                return {
+                    "ok": False,
+                    "error_code": "PARITY_MISMATCH",
+                    "hmac_sha256": native_hmac,
+                    "engine": "receipt_hmac_s0",
+                    "backend": "native_blood_s0",
+                    "used_native": True,
+                    "fallback_reason": "parity_mismatch",
+                    "elapsed_ms": _elapsed_ms(t0_ns),
+                    "parity_ok": False,
+                    "parity_mismatch": {
+                        "field": "hmac_sha256",
+                        "native": native_hmac,
+                        "python": py_hmac,
+                    },
+                }
+            parity_ok = True
         return {
             "ok": True,
-            "hmac_sha256": native_res["hmac_sha256"],
+            "hmac_sha256": native_hmac,
             "engine": "receipt_hmac_s0",
             "backend": "native_blood_s0",
             "used_native": True,
             "fallback_reason": None,
             "elapsed_ms": _elapsed_ms(t0_ns),
+            "parity_ok": parity_ok,
+            "parity_mismatch": None,
         }
 
     if native_res is not None:
         fallback_reason = "native_missing_required_fields"
+
+    if _should_fail_closed(fallback_reason, fail_closed=fail_closed):
+        return _fail_closed_response(str(fallback_reason), t0_ns=t0_ns)
 
     return {
         "ok": True,
@@ -454,6 +551,8 @@ def hmac_sha256_text(
         "used_native": False,
         "fallback_reason": fallback_reason,
         "elapsed_ms": _elapsed_ms(t0_ns),
+        "parity_ok": None,
+        "parity_mismatch": None,
     }
 
 
@@ -463,6 +562,8 @@ def verify_receipt_chain(
     key: str = "",
     binary_path: str | Path | None = None,
     force_python: bool = False,
+    verify_parity: bool = False,
+    fail_closed: bool = False,
 ) -> dict[str, Any]:
     """Verify a JSONL receipt hash chain (and optional keyed HMAC-SHA256)."""
     t0_ns = time.perf_counter_ns()
@@ -472,23 +573,78 @@ def verify_receipt_chain(
         force_python=force_python,
     )
     if native_res is not None and isinstance(native_res.get("valid"), bool):
-        return {
-            "ok": True,
+        native_fields = {
             "valid": bool(native_res["valid"]),
             "entry_count": int(native_res.get("entry_count", 0)),
             "last_entry_hash": str(native_res.get("last_entry_hash", _GENESIS_HASH)),
             "failure_seq": int(native_res.get("failure_seq", -1)),
             "error_code": str(native_res.get("error_code", "")),
+        }
+        parity_ok: bool | None = None
+        if verify_parity:
+            py_res = _verify_chain_python(
+                jsonl,
+                key=key,
+                fallback_reason=None,
+                t0_ns=t0_ns,
+            )
+            diffs: dict[str, dict[str, Any]] = {}
+            for field in (
+                "valid",
+                "entry_count",
+                "last_entry_hash",
+                "failure_seq",
+                "error_code",
+            ):
+                if native_fields[field] != py_res[field]:
+                    diffs[field] = {
+                        "native": native_fields[field],
+                        "python": py_res[field],
+                    }
+            if diffs:
+                return {
+                    "ok": False,
+                    "valid": False,
+                    "entry_count": native_fields["entry_count"],
+                    "last_entry_hash": native_fields["last_entry_hash"],
+                    "failure_seq": native_fields["failure_seq"],
+                    "error_code": "PARITY_MISMATCH",
+                    "reason": str(native_res.get("reason", "")),
+                    "engine": "receipt_hmac_s0",
+                    "backend": "native_blood_s0",
+                    "used_native": True,
+                    "fallback_reason": "parity_mismatch",
+                    "elapsed_ms": _elapsed_ms(t0_ns),
+                    "parity_ok": False,
+                    "parity_mismatch": diffs,
+                }
+            parity_ok = True
+        return {
+            "ok": True,
+            "valid": native_fields["valid"],
+            "entry_count": native_fields["entry_count"],
+            "last_entry_hash": native_fields["last_entry_hash"],
+            "failure_seq": native_fields["failure_seq"],
+            "error_code": native_fields["error_code"],
             "reason": str(native_res.get("reason", "")),
             "engine": "receipt_hmac_s0",
             "backend": "native_blood_s0",
             "used_native": True,
             "fallback_reason": None,
             "elapsed_ms": _elapsed_ms(t0_ns),
+            "parity_ok": parity_ok,
+            "parity_mismatch": None,
         }
 
     if native_res is not None:
         fallback_reason = "native_missing_required_fields"
+
+    if _should_fail_closed(fallback_reason, fail_closed=fail_closed):
+        return _fail_closed_response(
+            str(fallback_reason),
+            t0_ns=t0_ns,
+            include_valid=True,
+        )
 
     return _verify_chain_python(
         jsonl,

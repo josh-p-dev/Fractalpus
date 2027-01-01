@@ -1401,9 +1401,11 @@ def run_podcast_compile(
     result["delegated_to"] = "fractalpus.podcast.pipeline.compile_cues"
 
     if output_path is not None:
+        from fractalpus.fs_atomic import atomic_write_text
+
         out_p = Path(output_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
+        atomic_write_text(out_p, json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
         result["output_path"] = str(out_p)
 
     return result

@@ -11,6 +11,27 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from fractalpus.upgrade_cells.slot_store_integrity_verifier import (
+    MANIFEST_FILENAME,
+    REASON_SLOT_CORRUPTED,
+    GarbageCollectResult,
+    MultiSlotVerificationReport,
+    SlotVerificationResult,
+    write_slot_manifest,
+)
+from fractalpus.upgrade_cells.slot_store_integrity_verifier import (
+    gc_superseded_slots as _gc_superseded_slots,
+)
+from fractalpus.upgrade_cells.slot_store_integrity_verifier import (
+    quarantine_slot as _quarantine_slot,
+)
+from fractalpus.upgrade_cells.slot_store_integrity_verifier import (
+    verify_all_slots as _verify_all_slots,
+)
+from fractalpus.upgrade_cells.slot_store_integrity_verifier import (
+    verify_slot as _verify_slot,
+)
+
 STAGING = "STAGING"
 CANARY = "CANARY"
 COMMITTED = "COMMITTED"
@@ -233,6 +254,7 @@ class SlotStore:
         )
         try:
             shutil.copytree(src, tmp_dir, dirs_exist_ok=True)
+            write_slot_manifest(tmp_dir, version=validated)
             os.replace(tmp_dir, dest)
         except BaseException:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -245,6 +267,7 @@ class SlotStore:
         canary_check: Callable[[Path], bool] | None = None,
         *,
         journal: Any = None,
+        verify_integrity: bool = False,
     ) -> Path:
         """Activate a staged release with optional canary check and automatic rollback."""
         validated = _validate_version(version)
@@ -254,6 +277,21 @@ class SlotStore:
 
         start = time.monotonic()
         prior = self.current_release()
+        prev = self.previous_release()
+
+        if verify_integrity or (slot / MANIFEST_FILENAME).exists():
+            integrity = _verify_slot(slot, version=validated, require_manifest=verify_integrity)
+            if not integrity.ok:
+                if validated not in {prior, prev}:
+                    _quarantine_slot(
+                        self.base_dir,
+                        validated,
+                        reason=REASON_SLOT_CORRUPTED,
+                        active_version=prior,
+                        rollback_version=prev,
+                        detail=integrity.detail,
+                    )
+                raise RuntimeError(f"{REASON_SLOT_CORRUPTED}: {integrity.detail}")
 
         _record(journal, prior, validated, STAGING, reason="staging_activation", elapsed_ms=0.0)
         _record(
@@ -342,3 +380,64 @@ class SlotStore:
         elapsed_ms = (time.monotonic() - start) * 1000.0
         _record(journal, active, prev, ROLLED_BACK, reason=reason, elapsed_ms=elapsed_ms)
         return prev_slot
+
+    def verify_slot(
+        self,
+        version: str,
+        *,
+        require_manifest: bool = True,
+    ) -> SlotVerificationResult:
+        """Verify a single staged release slot against its SHA-384 manifest."""
+        validated = _validate_version(version)
+        return _verify_slot(
+            self.base_dir / validated,
+            version=validated,
+            require_manifest=require_manifest,
+        )
+
+    def verify_all_slots(
+        self,
+        *,
+        quarantine_corrupted: bool = False,
+        require_manifest: bool = True,
+    ) -> MultiSlotVerificationReport:
+        """Verify all release slots under ``base_dir``."""
+        return _verify_all_slots(
+            self.base_dir,
+            active_version=self.current_release(),
+            rollback_version=self.previous_release(),
+            quarantine_corrupted=quarantine_corrupted,
+            require_manifest=require_manifest,
+        )
+
+    def quarantine_slot(
+        self,
+        version: str,
+        *,
+        reason: str = REASON_SLOT_CORRUPTED,
+        detail: str = "",
+    ) -> Path | None:
+        """Quarantine a non-protected release slot into ``.quarantine/``."""
+        return _quarantine_slot(
+            self.base_dir,
+            version,
+            reason=reason,
+            active_version=self.current_release(),
+            rollback_version=self.previous_release(),
+            detail=detail,
+        )
+
+    def gc_superseded_slots(
+        self,
+        *,
+        keep_rollback: int = 1,
+        dry_run: bool = False,
+    ) -> GarbageCollectResult:
+        """Prune superseded release slots while protecting active and N-1 rollback."""
+        return _gc_superseded_slots(
+            self.base_dir,
+            active_version=self.current_release(),
+            rollback_version=self.previous_release(),
+            keep_rollback=keep_rollback,
+            dry_run=dry_run,
+        )

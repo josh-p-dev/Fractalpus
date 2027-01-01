@@ -21,6 +21,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.crucibles.shift_rotation_continuity_crucible import (
+    ShiftRotationContinuityReceipt,
+    build_default_handoff_state,
+    run_shift_rotation_continuity_crucible,
+)
+
 UTF8_BOM = b"\xef\xbb\xbf"
 OS_PROFILES: tuple[str, ...] = ("win32", "darwin", "linux")
 FAULT_MODES: tuple[str, ...] = (
@@ -87,6 +93,7 @@ class UpgradeRollbackReceipt:
     exit_code: int = 1
     completed_utc: str = ""
     schema_version: str = "1.0"
+    shift_continuity_receipt: ShiftRotationContinuityReceipt | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -101,6 +108,11 @@ class UpgradeRollbackReceipt:
             "exit_code": self.exit_code,
             "completed_utc": self.completed_utc,
             "scenarios": [s.to_dict() for s in self.scenarios],
+            "shift_continuity_receipt": (
+                self.shift_continuity_receipt.to_dict()
+                if self.shift_continuity_receipt is not None
+                else None
+            ),
         }
 
 
@@ -318,6 +330,9 @@ def run_upgrade_rollback_crucible(
     *,
     fault_injector: FaultInjector | None = None,
     post_rollback_hook: PostRollbackHook | None = None,
+    include_shift_continuity: bool = True,
+    pre_rotation_state: dict[str, Any] | None = None,
+    post_rotation_state: dict[str, Any] | None = None,
 ) -> UpgradeRollbackReceipt:
     """Run all 4 fault modes across all 3 OS profiles (12 scenarios total)."""
     sandbox = Path(tmp_path).resolve()
@@ -345,12 +360,32 @@ def run_upgrade_rollback_crucible(
     max_rollback_ms = max((s.rollback_ms for s in scenarios), default=0.0)
     journal_bom_free = _verify_journal_bom_free(journal_path)
 
+    shift_continuity_receipt: ShiftRotationContinuityReceipt | None = None
+    shift_continuity_ok = True
+    if include_shift_continuity:
+        pre_state = (
+            pre_rotation_state
+            if pre_rotation_state is not None
+            else build_default_handoff_state()
+        )
+        post_state = (
+            post_rotation_state
+            if post_rotation_state is not None
+            else build_default_handoff_state()
+        )
+        shift_continuity_receipt = run_shift_rotation_continuity_crucible(
+            pre_state,
+            post_state,
+        )
+        shift_continuity_ok = shift_continuity_receipt.continuity_ok
+
     all_recovered = (
         total_scenarios == len(OS_PROFILES) * len(FAULT_MODES)
         and recovered_scenarios == total_scenarios
         and corrupted_active_slots == 0
         and max_rollback_ms < ROLLBACK_BUDGET_MS
         and journal_bom_free
+        and shift_continuity_ok
     )
 
     return UpgradeRollbackReceipt(
@@ -364,6 +399,7 @@ def run_upgrade_rollback_crucible(
         all_recovered=all_recovered,
         exit_code=0 if all_recovered else 1,
         completed_utc=datetime.now(timezone.utc).isoformat(),
+        shift_continuity_receipt=shift_continuity_receipt,
     )
 
 

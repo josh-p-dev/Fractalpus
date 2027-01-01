@@ -18,6 +18,69 @@ from ._common import (
 )
 
 
+def inspect_live_pcp_cards(
+    repo_root: Path | None = None,
+    *,
+    card_paths: list[Path] | tuple[Path, ...] | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Inspect recent ``pcp_card.json`` files for real overlay injection & firewall rejections."""
+    import json
+
+    candidates: list[Path] = []
+    if card_paths is not None:
+        candidates = [Path(p) for p in card_paths if Path(p).is_file()]
+    elif repo_root is not None:
+        shifts_dir = Path(repo_root) / ".ops" / "shifts"
+        if shifts_dir.is_dir():
+            found = sorted(
+                shifts_dir.rglob("pcp_card.json"),
+                key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                reverse=True,
+            )
+            candidates = found[: max(1, int(limit))]
+
+    total = len(candidates)
+    injected = 0
+    rejected = 0
+    parse_errors = 0
+    for cp in candidates:
+        try:
+            data = json.loads(cp.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            parse_errors += 1
+            continue
+        if not isinstance(data, dict):
+            parse_errors += 1
+            continue
+        sr = data.get("selection_receipt") if isinstance(data.get("selection_receipt"), dict) else {}
+        oid = str(sr.get("overlay_id") or data.get("auto_overlay_id") or data.get("overlay_id") or "").strip()
+        if oid:
+            injected += 1
+        if data.get("overlay_firewall_rejected") or sr.get("overlay_firewall_rejected"):
+            rejected += 1
+
+    if total == 0:
+        status = "no_cards"
+        healthy = True
+    elif injected == 0:
+        status = "degraded"
+        healthy = False
+    else:
+        status = "healthy"
+        healthy = True
+
+    return {
+        "cards_inspected": total,
+        "overlay_injected": injected,
+        "overlay_firewall_rejected": rejected,
+        "parse_errors": parse_errors,
+        "injection_rate": round(injected / total, 4) if total > 0 else None,
+        "status": status,
+        "healthy": healthy,
+    }
+
+
 def _run_specialization_runtime_smoke() -> tuple[bool, str, dict[str, Any]]:
     """Execute a real zero-flag specialization_selector runtime smoke check."""
     t0 = time.perf_counter()
@@ -245,10 +308,33 @@ def audit_specialization_overlays(ctx: OrganProbeContext) -> dict[str, Any]:
 
     l3 = _l3_level_from_shared(init_res)
     spec_hits = _has_nonempty_match(repo_root / ".ops" / "specialization", "*.jsonl")
-    if spec_hits:
-        l4 = _make_level("pass", f"Found specialization receipt(s): {', '.join(spec_hits)}.", {"files": spec_hits})
+    live_stats = inspect_live_pcp_cards(repo_root)
+    if live_stats["cards_inspected"] > 0 and not live_stats["healthy"]:
+        l4 = _make_level(
+            "fail",
+            f"0/{live_stats['cards_inspected']} live pcp_card.json had overlay_id injected "
+            f"(firewall_rejected={live_stats['overlay_firewall_rejected']}); degraded.",
+            {"files": spec_hits, "live_pcp_cards": live_stats},
+        )
+    elif live_stats["cards_inspected"] > 0 and live_stats["healthy"]:
+        l4 = _make_level(
+            "pass",
+            f"Live overlay injection healthy: {live_stats['overlay_injected']}/{live_stats['cards_inspected']} "
+            f"pcp_card.json (firewall_rejected={live_stats['overlay_firewall_rejected']}).",
+            {"files": spec_hits, "live_pcp_cards": live_stats},
+        )
+    elif spec_hits:
+        l4 = _make_level(
+            "pass",
+            f"Found specialization receipt(s): {', '.join(spec_hits)}.",
+            {"files": spec_hits, "live_pcp_cards": live_stats},
+        )
     else:
-        l4 = _make_level("missing", "No non-empty .ops/specialization/*.jsonl receipts.", {"files": []})
+        l4 = _make_level(
+            "missing",
+            "No non-empty .ops/specialization/*.jsonl receipts or pcp_card.json files.",
+            {"files": [], "live_pcp_cards": live_stats},
+        )
 
     return _rollup_organ(
         spec,

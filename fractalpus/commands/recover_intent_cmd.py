@@ -12,9 +12,15 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
+import os
 import subprocess
 import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +49,338 @@ from fractalpus.recover_intent.session_trigger import (
     maybe_trigger_recover_intent_on_session_start,
 )
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+DEFAULT_EXCLUDED_DIRS: frozenset[str] = frozenset(
+    {
+        ".archive",
+        "archive",
+        "archives",
+        ".git",
+        ".worktrees",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        "dist",
+        "build",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ScopeConfig:
+    """Repository-scoped traversal configuration for audit commands."""
+
+    paths: tuple[str, ...] = ()
+    subdirs: tuple[str, ...] = ()
+    since: str | None = None
+    changed: bool = False
+    timeout_sec: float | None = None
+    include_archives: bool = False
+
+    def has_active_scope(self) -> bool:
+        return bool(
+            self.paths
+            or self.subdirs
+            or self.since
+            or self.changed
+            or self.include_archives
+            or (self.timeout_sec is not None and self.timeout_sec > 0)
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "paths": list(self.paths),
+            "subdirs": list(self.subdirs),
+            "since": self.since,
+            "changed": self.changed,
+            "timeout_sec": self.timeout_sec,
+            "include_archives": self.include_archives,
+        }
+
+
+def add_scope_flags(parser: argparse.ArgumentParser) -> None:
+    """Attach standard repo-scoping and timeout flags to an argparse parser."""
+    parser.add_argument(
+        "--path",
+        dest="scope_paths",
+        action="append",
+        default=[],
+        help="Limit scan to specific file or directory path (repeatable, repo-relative).",
+    )
+    parser.add_argument(
+        "--subdir",
+        dest="scope_subdirs",
+        action="append",
+        default=[],
+        help="Limit scan to specific subdirectory (repeatable, repo-relative).",
+    )
+    parser.add_argument(
+        "--since",
+        dest="scope_since",
+        default=None,
+        help="Limit scan to files changed since git ref/commit/date (or mtime fallback).",
+    )
+    parser.add_argument(
+        "--changed",
+        "--diff-only",
+        dest="scope_changed",
+        action="store_true",
+        help="Limit scan to git-modified, staged, and untracked files.",
+    )
+    parser.add_argument(
+        "--timeout-sec",
+        dest="scope_timeout_sec",
+        type=float,
+        default=None,
+        help="Optional wall-clock traversal budget in seconds (<= 0 or omitted means unbounded).",
+    )
+    parser.add_argument(
+        "--include-archives",
+        dest="scope_include_archives",
+        action="store_true",
+        help="Include archive/noise directories excluded by default.",
+    )
+
+
+def scope_from_args(args: argparse.Namespace) -> ScopeConfig:
+    """Build a ScopeConfig from parsed CLI arguments."""
+    raw_timeout = getattr(args, "scope_timeout_sec", None)
+    timeout_val = float(raw_timeout) if raw_timeout is not None else None
+    since_val = getattr(args, "scope_since", None)
+    since_str = str(since_val).strip() if since_val is not None and str(since_val).strip() else None
+    return ScopeConfig(
+        paths=tuple(str(p).replace("\\", "/").strip("/") for p in (getattr(args, "scope_paths", None) or ()) if str(p).strip()),
+        subdirs=tuple(str(s).replace("\\", "/").strip("/") for s in (getattr(args, "scope_subdirs", None) or ()) if str(s).strip()),
+        since=since_str,
+        changed=bool(getattr(args, "scope_changed", False)),
+        timeout_sec=timeout_val,
+        include_archives=bool(getattr(args, "scope_include_archives", False)),
+    )
+
+
+def _is_excluded_path(rel_posix: str, *, include_archives: bool) -> bool:
+    if include_archives:
+        return False
+    parts = Path(rel_posix).parts
+    for part in parts:
+        if part in DEFAULT_EXCLUDED_DIRS:
+            return True
+    for idx in range(len(parts) - 1):
+        if parts[idx] == ".ops" and parts[idx + 1] == "archive":
+            return True
+    return False
+
+
+def _load_gitignore_patterns(repo_root: Path) -> list[str]:
+    gi = repo_root / ".gitignore"
+    if not gi.is_file():
+        return []
+    patterns: list[str] = []
+    try:
+        for line in gi.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            patterns.append(stripped)
+    except OSError:
+        return []
+    return patterns
+
+
+def _matches_gitignore(rel_posix: str, patterns: list[str]) -> bool:
+    name = rel_posix.rsplit("/", 1)[-1]
+    ignored = False
+    for raw in patterns:
+        neg = raw.startswith("!")
+        pat = raw[1:] if neg else raw
+        dir_only = pat.endswith("/")
+        pat = pat.strip("/")
+        if not pat:
+            continue
+        matched = False
+        if dir_only:
+            parts = rel_posix.split("/")[:-1]
+            matched = any(fnmatch.fnmatch(part, pat) for part in parts) or rel_posix.startswith(pat + "/")
+        elif "/" in pat:
+            matched = fnmatch.fnmatch(rel_posix, pat) or rel_posix.startswith(pat + "/")
+        else:
+            matched = fnmatch.fnmatch(name, pat) or any(fnmatch.fnmatch(seg, pat) for seg in rel_posix.split("/"))
+        if matched:
+            ignored = not neg
+    return ignored
+
+
+def _parse_since_epoch(since: str) -> float | None:
+    text = since.strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _run_git_lines(repo_root: Path, git_args: list[str]) -> tuple[int, list[str]]:
+    proc = subprocess.run(
+        ["git", *git_args],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        **windows_silent_subprocess_kwargs(),
+    )
+    if proc.returncode != 0:
+        return proc.returncode, []
+    lines = [ln.strip().replace("\\", "/") for ln in proc.stdout.splitlines() if ln.strip()]
+    return 0, lines
+
+
+def _matches_path_filters(rel_posix: str, scope: ScopeConfig) -> bool:
+    if not scope.paths and not scope.subdirs:
+        return True
+    norm = rel_posix.replace("\\", "/").removeprefix("./")
+    for p in scope.paths:
+        target = p.replace("\\", "/").removeprefix("./").rstrip("/")
+        if norm == target or norm.startswith(target + "/"):
+            return True
+    for s in scope.subdirs:
+        target = s.replace("\\", "/").removeprefix("./").rstrip("/")
+        if norm.startswith(target + "/") or norm == target:
+            return True
+    return False
+
+
+def _git_discover_candidates(repo_root: Path, scope: ScopeConfig) -> tuple[str | None, list[str]]:
+    if not (repo_root / ".git").exists():
+        return None, []
+    if scope.changed:
+        found: set[str] = set()
+        rc_d, diff_lines = _run_git_lines(repo_root, ["diff", "--name-only"])
+        if rc_d == 0:
+            found.update(diff_lines)
+        rc_c, cached_lines = _run_git_lines(repo_root, ["diff", "--cached", "--name-only"])
+        if rc_c == 0:
+            found.update(cached_lines)
+        rc_u, untracked = _run_git_lines(repo_root, ["ls-files", "--others", "--exclude-standard"])
+        if rc_u == 0:
+            found.update(untracked)
+        if rc_d == 0 or rc_c == 0 or rc_u == 0:
+            return "git_changed", sorted(found)
+    if scope.since:
+        rc_diff, diff_lines = _run_git_lines(repo_root, ["diff", "--name-only", scope.since])
+        if rc_diff == 0:
+            return "git_since_diff", sorted(set(diff_lines))
+        rc_log, log_lines = _run_git_lines(repo_root, ["log", f"--since={scope.since}", "--name-only", "--pretty=format:"])
+        if rc_log == 0:
+            return "git_since_log", sorted(set(log_lines))
+    rc_ls, ls_lines = _run_git_lines(repo_root, ["ls-files", "--cached", "--others", "--exclude-standard"])
+    if rc_ls == 0:
+        return "git_ls_files", sorted(set(ls_lines))
+    return None, []
+
+
+def collect_scoped_files(
+    repo_root: Path,
+    scope: ScopeConfig,
+    *,
+    heartbeat_every: int = 50,
+    on_heartbeat: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Deterministically collect repo-scoped files honoring .gitignore, archives, and timeout."""
+    root = repo_root.resolve()
+    t0 = time.monotonic()
+    budget = scope.timeout_sec if (scope.timeout_sec is not None and scope.timeout_sec > 0) else None
+    is_git = (root / ".git").exists()
+    discovery_mode, candidates = _git_discover_candidates(root, scope)
+    used_git_ignore = discovery_mode in ("git_ls_files", "git_changed")
+    gi_patterns: list[str] = [] if used_git_ignore else _load_gitignore_patterns(root)
+
+    if discovery_mode is None:
+        discovery_mode = "fs_walk"
+        walked: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            rel_dir = Path(dirpath).relative_to(root).as_posix()
+            if not scope.include_archives:
+                dirnames[:] = sorted(
+                    d
+                    for d in dirnames
+                    if d not in DEFAULT_EXCLUDED_DIRS and not (rel_dir == ".ops" and d == "archive")
+                )
+            else:
+                dirnames.sort()
+            for fname in sorted(filenames):
+                full_rel = fname if rel_dir == "." else f"{rel_dir}/{fname}"
+                walked.append(full_rel)
+        candidates = walked
+
+    since_epoch = _parse_since_epoch(scope.since) if (scope.since and not is_git) else None
+    kept: list[str] = []
+    files_scanned = 0
+    files_skipped = 0
+    heartbeats: list[dict[str, Any]] = []
+    timed_out = False
+
+    def _emit_hb(status: str) -> None:
+        hb = {
+            "status": status,
+            "elapsed_sec": round(time.monotonic() - t0, 6),
+            "files_scanned": files_scanned,
+            "files_skipped": files_skipped,
+        }
+        heartbeats.append(hb)
+        if on_heartbeat is not None:
+            on_heartbeat(hb)
+
+    for rel_posix in candidates:
+        if budget is not None and (time.monotonic() - t0) >= budget:
+            timed_out = True
+            _emit_hb("timed_out")
+            break
+        norm = rel_posix.replace("\\", "/").removeprefix("./")
+        if (
+            _is_excluded_path(norm, include_archives=scope.include_archives)
+            or (gi_patterns and _matches_gitignore(norm, gi_patterns))
+            or not _matches_path_filters(norm, scope)
+        ):
+            files_skipped += 1
+        else:
+            full_path = root / norm
+            if not full_path.is_file() or (since_epoch is not None and full_path.stat().st_mtime < since_epoch):
+                files_skipped += 1
+            else:
+                kept.append(norm)
+                files_scanned += 1
+        processed = files_scanned + files_skipped
+        if heartbeat_every > 0 and processed > 0 and processed % heartbeat_every == 0:
+            _emit_hb("progress")
+
+    if not timed_out:
+        _emit_hb("complete")
+
+    return {
+        "files": kept,
+        "files_scanned": files_scanned,
+        "files_skipped": files_skipped,
+        "partial": timed_out,
+        "timed_out": timed_out,
+        "elapsed_sec": round(time.monotonic() - t0, 6),
+        "heartbeats": heartbeats,
+        "scope": scope.to_dict(),
+        "discovery_mode": discovery_mode,
+    }
 
 
 def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
@@ -86,6 +424,32 @@ def _build_extra_roots(args: argparse.Namespace) -> dict[str, str]:
     if getattr(args, "codex_root", None):
         roots["codex_cli"] = str(args.codex_root)
     return roots
+
+
+def _run_scan(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    repo_root = Path(str(getattr(args, "repo_root", ".") or ".")).resolve()
+    scope = scope_from_args(args)
+    receipt = collect_scoped_files(repo_root, scope)
+    payload: dict[str, Any] = {
+        "ok": True,
+        "subcommand": "scan",
+        **receipt,
+    }
+    return 0, payload
+
+
+def _attach_scope_receipt(repo_root: Path, args: argparse.Namespace, payload: dict[str, Any]) -> None:
+    scope = scope_from_args(args)
+    if scope.has_active_scope():
+        receipt = collect_scoped_files(repo_root, scope)
+        payload["scope"] = receipt
+        if receipt.get("timed_out"):
+            payload["partial"] = True
+            payload["timed_out"] = True
+            payload["elapsed_sec"] = receipt["elapsed_sec"]
+            payload["files_scanned"] = receipt["files_scanned"]
+            payload["files_skipped"] = receipt["files_skipped"]
+            payload["heartbeats"] = receipt["heartbeats"]
 
 
 def _run_detect(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -133,6 +497,7 @@ def _run_harvest(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "airgap_lock": lock_receipt.to_dict(),
         **result.to_summary_dict(),
     }
+    _attach_scope_receipt(repo_root, args, payload)
     return 0, payload
 
 
@@ -149,6 +514,7 @@ def _run_audit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         audit_json_path=audit_json,
     )
     payload = {"subcommand": "audit", **result}
+    _attach_scope_receipt(repo_root, args, payload)
     if (
         mode.strip().lower() == "auto"
         and audit_json is None
@@ -377,6 +743,7 @@ def _run_orchestrated(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "mint_issues": mint_receipt,
         "execution": execution_receipt,
     }
+    _attach_scope_receipt(repo_root, args, payload)
     return (0 if ok else 1), payload
 
 
@@ -459,7 +826,9 @@ def cmd_recover_intent(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     subcmd = str(getattr(args, "recover_intent_cmd", "") or "").strip().lower()
     try:
-        if subcmd == "detect":
+        if subcmd in ("scan", "scope"):
+            rc, payload = _run_scan(args)
+        elif subcmd == "detect":
             rc, payload = _run_detect(args)
         elif subcmd == "harvest":
             rc, payload = _run_harvest(args)
@@ -478,7 +847,7 @@ def cmd_recover_intent(args: argparse.Namespace) -> int:
                 "ok": False,
                 "subcommand": subcmd or None,
                 "error": "MISSING_SUBCOMMAND",
-                "supported": ["detect", "harvest", "audit", "plan", "run", "status", "trigger"],
+                "supported": ["scan", "detect", "harvest", "audit", "plan", "run", "status", "trigger"],
             }
             _emit(payload, as_json=as_json)
             return 2
@@ -555,12 +924,22 @@ def register_parser(
     )
     p_detect.set_defaults(func=cmd_recover_intent)
 
+    p_scan = ri_sub.add_parser(
+        "scan",
+        aliases=["scope"],
+        help="Deterministic repo-scoped file scan honoring .gitignore, archive exclusions, and --timeout-sec.",
+    )
+    _add_common_repo_flags(p_scan)
+    add_scope_flags(p_scan)
+    p_scan.set_defaults(func=cmd_recover_intent)
+
     p_harvest = ri_sub.add_parser(
         "harvest",
         help="Harvest repo-scoped human prompts across Antigravity, Claude Code & Codex CLI with fail-closed airgap.",
     )
     _add_common_repo_flags(p_harvest)
     _add_harvest_flags(p_harvest)
+    add_scope_flags(p_harvest)
     p_harvest.set_defaults(func=cmd_recover_intent)
 
     p_audit = ri_sub.add_parser(
@@ -569,6 +948,7 @@ def register_parser(
         help="Generate a_1 -> a_2 (E+ A- C+ N- O+) dyad manifest or run uncapped S2 :floor audit + INTENT_GAP_REPORT.md.",
     )
     _add_common_repo_flags(p_audit)
+    add_scope_flags(p_audit)
     p_audit.add_argument("--mode", choices=("auto", "dyad", "s2"), default="auto", help="Audit execution mode.")
     p_audit.add_argument("--parent-cid", default="", help="Optional parent conversation ID for bus dyad manifest.")
     p_audit.add_argument("--audit-json", default=None, help="Optional verified audit JSON to validate and render.")
@@ -592,6 +972,7 @@ def register_parser(
     )
     _add_common_repo_flags(p_run)
     _add_harvest_flags(p_run)
+    add_scope_flags(p_run)
     p_run.add_argument("--mode", choices=("auto", "dyad", "s2"), default="auto", help="Audit execution mode.")
     p_run.add_argument("--audit-json", default=None, help="Optional pre-verified audit JSON.")
     p_run.add_argument("--parent-cid", default="", help="Optional parent conversation ID.")

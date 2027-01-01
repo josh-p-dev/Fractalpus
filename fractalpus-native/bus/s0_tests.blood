@@ -1,48 +1,192 @@
 /// Unit tests for `bus_s0` standalone S0 native bus kernel.
 namespace bus_s0
 
-test "state_transitions" {
-    assert(validate_transition("pending", "claimed"))
-    assert(validate_transition("claimed", "in_progress"))
-    assert(validate_transition("in_progress", "in_review"))
-    assert(validate_transition("in_review", "completed"))
-    assert(validate_transition("in_progress", "failed"))
-    assert(validate_transition("pending", "retired"))
+test "state_transitions_valid_and_invalid" {
+    // Valid transitions from pending
+    assert(is_valid_state("pending"))
+    assert(is_valid_state("claimed"))
+    assert(is_valid_state("in_progress"))
+    assert(is_valid_state("in_review"))
+    assert(is_valid_state("completed"))
+    assert(is_valid_state("failed"))
+    assert(is_valid_state("retired"))
+    assert(!is_valid_state(""))
+    assert(!is_valid_state("unknown"))
+    assert(!is_valid_state("PENDING"))
 
+    assert(validate_transition("pending", "claimed"))
+    assert(validate_transition("pending", "retired"))
+    assert(!validate_transition("pending", "pending"))
+    assert(!validate_transition("pending", "in_progress"))
+    assert(!validate_transition("pending", "in_review"))
     assert(!validate_transition("pending", "completed"))
+    assert(!validate_transition("pending", "failed"))
+
+    // Valid transitions from claimed
+    assert(validate_transition("claimed", "in_progress"))
+    assert(validate_transition("claimed", "pending"))
+    assert(validate_transition("claimed", "retired"))
+    assert(!validate_transition("claimed", "claimed"))
+    assert(!validate_transition("claimed", "in_review"))
+    assert(!validate_transition("claimed", "completed"))
+    assert(!validate_transition("claimed", "failed"))
+
+    // Valid transitions from in_progress
+    assert(validate_transition("in_progress", "in_review"))
+    assert(validate_transition("in_progress", "failed"))
+    assert(validate_transition("in_progress", "retired"))
+    assert(!validate_transition("in_progress", "pending"))
+    assert(!validate_transition("in_progress", "claimed"))
+    assert(!validate_transition("in_progress", "in_progress"))
+    assert(!validate_transition("in_progress", "completed"))
+
+    // Valid transitions from in_review
+    assert(validate_transition("in_review", "completed"))
+    assert(validate_transition("in_review", "in_progress"))
+    assert(validate_transition("in_review", "failed"))
+    assert(validate_transition("in_review", "retired"))
+    assert(!validate_transition("in_review", "pending"))
+    assert(!validate_transition("in_review", "claimed"))
+    assert(!validate_transition("in_review", "in_review"))
+
+    // Terminal states cannot exit to any state (including themselves)
     assert(!validate_transition("completed", "pending"))
+    assert(!validate_transition("completed", "claimed"))
+    assert(!validate_transition("completed", "in_progress"))
+    assert(!validate_transition("completed", "in_review"))
+    assert(!validate_transition("completed", "completed"))
+    assert(!validate_transition("completed", "failed"))
+    assert(!validate_transition("completed", "retired"))
+
+    assert(!validate_transition("failed", "pending"))
+    assert(!validate_transition("failed", "claimed"))
+    assert(!validate_transition("failed", "in_progress"))
+    assert(!validate_transition("failed", "in_review"))
+    assert(!validate_transition("failed", "completed"))
+    assert(!validate_transition("failed", "failed"))
+    assert(!validate_transition("failed", "retired"))
+
+    assert(!validate_transition("retired", "pending"))
     assert(!validate_transition("retired", "claimed"))
+    assert(!validate_transition("retired", "in_progress"))
+    assert(!validate_transition("retired", "in_review"))
+    assert(!validate_transition("retired", "completed"))
+    assert(!validate_transition("retired", "failed"))
+    assert(!validate_transition("retired", "retired"))
+
+    // Empty and unknown states
+    assert(!validate_transition("", "pending"))
+    assert(!validate_transition("pending", ""))
     assert(!validate_transition("unknown", "claimed"))
+    assert(!validate_transition("claimed", "unknown"))
+    assert(!validate_transition("", ""))
 }
 
-test "lease_fence_monotonicity" {
+test "lease_fence_monotonicity_and_boundaries" {
     assert(validate_lease_acquire("", 0u64, 1u64))
     assert(validate_lease_acquire("", 5u64, 6u64))
+    assert(validate_lease_acquire("", 0u64, 0xffffffffffffffffu64))
+    assert(!validate_lease_acquire("", 0xffffffffffffffffu64, 0xffffffffffffffffu64))
     assert(!validate_lease_acquire("worker-a", 5u64, 6u64))
+    assert(!validate_lease_acquire("worker-a", 0u64, 100u64))
     assert(!validate_lease_acquire("", 5u64, 5u64))
     assert(!validate_lease_acquire("", 5u64, 4u64))
+    assert(!validate_lease_acquire("", 0u64, 0u64))
 
     assert(validate_lease_release("worker-a", "worker-a", 6u64, 6u64))
+    assert(validate_lease_release("worker-a", "worker-a", 0xffffffffffffffffu64, 0xffffffffffffffffu64))
     assert(!validate_lease_release("worker-a", "worker-b", 6u64, 6u64))
+    assert(!validate_lease_release("worker-a", "", 6u64, 6u64))
     assert(!validate_lease_release("worker-a", "worker-a", 6u64, 5u64))
+    assert(!validate_lease_release("worker-a", "worker-a", 6u64, 7u64))
     assert(!validate_lease_release("", "worker-a", 6u64, 6u64))
+    assert(!validate_lease_release("", "", 0u64, 0u64))
 }
 
-test "sha256_fips_vector_abc" {
-    let digest = sha256_hex("abc")
-    assert(digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+test "sha256_fips_vectors_and_padding_boundaries" {
+    // Empty string
+    assert(sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    // "abc"
+    assert(sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    // 55 bytes (fits in single 64-byte block with 1 byte 0x80 + 8 bytes length)
+    let m55 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert(m55.len() == 55u64)
+    assert(sha256_hex(m55) == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318")
+    // 56 bytes (spills into two 64-byte blocks)
+    let m56 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert(m56.len() == 56u64)
+    assert(sha256_hex(m56) == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a")
+    // 64 bytes (exact block size, still needs padding block)
+    let m64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert(m64.len() == 64u64)
+    assert(sha256_hex(m64) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+    // Multi-block NIST vector (56 bytes: abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq)
+    assert(sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
 }
 
-test "merkle_chain_verify_and_tamper" {
-    let leaves: Vec<str> = ["tx1", "tx2", "tx3"]
-    let root = merkle_root_hex(leaves)
-    assert(verify_merkle_chain(leaves, root))
+test "merkle_chain_edge_cases_and_tamper" {
+    // Empty leaves -> sha256("")
+    let empty: Vec<str> = []
+    let empty_root = merkle_root_hex(empty)
+    assert(empty_root == sha256_hex(""))
+    assert(verify_merkle_chain(empty, empty_root))
+    assert(verify_merkle_chain(empty, "  $empty_root  "))
 
+    // Single leaf
+    let single: Vec<str> = ["only"]
+    let single_root = merkle_root_hex(single)
+    assert(single_root == sha256_hex("only"))
+    assert(verify_merkle_chain(single, single_root))
+
+    // Even leaves (2)
+    let two: Vec<str> = ["tx1", "tx2"]
+    let two_root = merkle_root_hex(two)
+    assert(verify_merkle_chain(two, two_root))
+    let h1 = sha256_hex("tx1")
+    let h2 = sha256_hex("tx2")
+    assert(two_root == sha256_hex("$h1|$h2"))
+
+    // Odd leaves (3) - last leaf duplicated
+    let three: Vec<str> = ["tx1", "tx2", "tx3"]
+    let three_root = merkle_root_hex(three)
+    assert(verify_merkle_chain(three, three_root))
+    assert(verify_merkle_chain(three, "\t$three_root\n"))
+
+    let h3 = sha256_hex("tx3")
+    let left_pair = sha256_hex("$h1|$h2")
+    let right_pair = sha256_hex("$h3|$h3")
+    assert(three_root == sha256_hex("$left_pair|$right_pair"))
+
+    // Tamper detection
     let tampered: Vec<str> = ["tx1", "tx2-evil", "tx3"]
-    assert(!verify_merkle_chain(tampered, root))
+    assert(!verify_merkle_chain(tampered, three_root))
+    assert(!verify_merkle_chain(two, three_root))
 }
 
-test "disjoint_wave_shattering" {
-    let clusters = shatter_graph_clusters("a:b,b:c,d:e,f")
-    assert(clusters.len() == 3u64)
+test "disjoint_wave_shattering_edge_cases" {
+    // Empty and whitespace-only
+    assert(shatter_graph_clusters("").len() == 0u64)
+    assert(shatter_graph_clusters("   , ,  ").len() == 0u64)
+
+    // Disconnected singletons and trailing commas
+    let singles = shatter_graph_clusters("a, b, c,")
+    assert(singles.len() == 3u64)
+
+    // Self-loop
+    let self_loop = shatter_graph_clusters("a:a")
+    assert(self_loop.len() == 1u64)
+    assert(self_loop[0u64].len() == 1u64)
+
+    // Transitive chain
+    let chain = shatter_graph_clusters("a:b,b:c,c:d")
+    assert(chain.len() == 1u64)
+    assert(chain[0u64].len() == 4u64)
+
+    // Cycle + disconnected component + singleton
+    let mixed = shatter_graph_clusters("a:b,b:c,c:a,d:e,f")
+    assert(mixed.len() == 3u64)
+
+    // Malformed colon entry (more than 1 colon) treated as single node
+    let malformed = shatter_graph_clusters("a:b:c,d:e")
+    assert(malformed.len() == 2u64)
 }

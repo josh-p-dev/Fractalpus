@@ -122,7 +122,11 @@ def test_cli_execution_emits_receipts(tmp_path: Path) -> None:
 def test_command_cell_bench_holdout_24_invokes_runner(tmp_path: Path) -> None:
     import argparse
 
-    from fractalpus.commands.bench_holdout_24_cmd import COMMAND_SPEC
+    from fractalpus import commands
+
+    commands.discover_commands()
+    spec = commands.get_command_spec("bench-holdout-24")
+    assert spec is not None and spec.handler is not None
 
     input_path = tmp_path / "clusters_cmd.json"
     out_dir = tmp_path / "out_cmd"
@@ -134,7 +138,7 @@ def test_command_cell_bench_holdout_24_invokes_runner(tmp_path: Path) -> None:
 
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
-    COMMAND_SPEC.register_parser(subparsers)
+    spec.register_parser(subparsers)
     args = parser.parse_args(
         [
             "bench-holdout-24",
@@ -148,8 +152,8 @@ def test_command_cell_bench_holdout_24_invokes_runner(tmp_path: Path) -> None:
             "fedcba9876543210",
         ]
     )
-    assert args.func is COMMAND_SPEC.handler
-    exit_code = args.func(args)
+    assert args.func is spec.handler
+    exit_code = spec.handler(args)
     assert exit_code == 0
     receipt_data = json.loads((out_dir / "holdout_receipt.json").read_text(encoding="utf-8"))
     assert receipt_data["verdict"] == "CONFIRMED"

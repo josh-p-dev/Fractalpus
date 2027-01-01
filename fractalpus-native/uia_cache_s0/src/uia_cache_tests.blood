@@ -254,10 +254,10 @@ test "uia_cache_cli_empty_unknown_and_health" {
 }
 
 test "uia_cache_high_fanout_invalidation_sweep" {
-    let mut hits = 0i64
-    let mut stales = 0i64
-    let mut misses = 0i64
-    let mut i = 0i64
+    let hits = 0i64
+    let stales = 0i64
+    let misses = 0i64
+    let i = 0i64
     while i < 200i64 {
         let win = "hwnd-$i"
         let h = "tree-$i"
@@ -297,10 +297,10 @@ test "uia_cache_high_fanout_invalidation_sweep" {
 }
 
 test "uia_cache_ttl_epoch_expiration_stress" {
-    let mut fresh_count = 0i64
-    let mut expired_count = 0i64
-    let mut neg_count = 0i64
-    let mut step = -5i64
+    let fresh_count = 0i64
+    let expired_count = 0i64
+    let neg_count = 0i64
+    let step = -5i64
     while step < 120i64 {
         let ttl = if step % 3i64 == 0i64 { 0i64 } else { 50i64 }
         let effective_ttl = if ttl > 0i64 { ttl } else { 5000i64 }
@@ -342,7 +342,7 @@ test "uia_cache_ttl_epoch_expiration_stress" {
 }
 
 test "uia_cache_collision_and_churn_stress" {
-    let mut i = 0i64
+    let i = 0i64
     while i < 100i64 {
         let win_a = "  win-a-$i  "
         let win_b = "win-b-$i"

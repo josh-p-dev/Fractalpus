@@ -29,6 +29,7 @@ from fractalpus.ghost_hands import (
     browser_farm,
     closed_loop_agent,
     mosaic_recorder,
+    multi_seat_spine,
     perception,
     safety_walls,
     seat_runtime,
@@ -213,7 +214,12 @@ def compute_headroom_budget(
 class GhostHandsOrchestrator:
     """Coordinates isolated seats, browser profiles, perception, world state, and safety walls."""
 
-    def __init__(self, config: OrchestratorConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: OrchestratorConfig | None = None,
+        *,
+        spine: multi_seat_spine.MultiSeatSpine | None = None,
+    ) -> None:
         self.config = config or OrchestratorConfig()
         self.repo_root = Path(self.config.repo_root)
         self.safety_gate = safety_walls.SafetyWallGate(
@@ -231,6 +237,7 @@ class GhostHandsOrchestrator:
             repo_root=self.repo_root,
         )
         self.mosaic_config = mosaic_recorder.MosaicConfig()
+        self.spine = spine if spine is not None else multi_seat_spine.MultiSeatSpine()
 
     def status(self) -> dict[str, Any]:
         """Return live orchestrator health, module wiring, and headroom budget."""
@@ -250,6 +257,7 @@ class GhostHandsOrchestrator:
                 "browser_farm",
                 "mosaic_recorder",
                 "safety_walls",
+                "multi_seat_spine",
             ],
             "active_seats": self.seat_manager.list_seats(),
             "headroom_budget": budget,
@@ -283,6 +291,20 @@ class GhostHandsOrchestrator:
     def abort_seat(self, seat_id: str, *, reason: str = "aborted") -> safety_walls.SeatPauseState:
         """Abort a single seat without affecting sibling seats."""
         return self.safety_gate.abort_seat(seat_id, reason=reason)
+
+    def run_multi_seat_spine(
+        self,
+        specs: Sequence[multi_seat_spine.SpineTaskSpec],
+        *,
+        observe_factory: multi_seat_spine.ObserveFactory,
+        dispatch_factory: multi_seat_spine.DispatchFactory,
+    ) -> multi_seat_spine.MultiSeatSpineReport:
+        """Run a batch of seats through the unified Gen-2 ``MultiSeatSpine``."""
+        return self.spine.run_batch(
+            specs,
+            observe_factory=observe_factory,
+            dispatch_factory=dispatch_factory,
+        )
 
     def _run_seat_tasks(
         self,
@@ -639,6 +661,25 @@ def dispatch_orchestrator(action: str, **kwargs: Any) -> dict[str, Any]:
             output_path=kwargs.get("output_path"),
         )
         return report.to_dict()
+    if normalized in {"multi-seat-spine", "multi_seat_spine", "spine"}:
+        specs = kwargs.get("specs") or ()
+        observe_factory = kwargs.get("observe_factory")
+        dispatch_factory = kwargs.get("dispatch_factory")
+        if observe_factory is None or dispatch_factory is None:
+            return {
+                "ok": False,
+                "error": "multi-seat-spine requires observe_factory and dispatch_factory callables",
+            }
+        orch = GhostHandsOrchestrator(
+            config=OrchestratorConfig(repo_root=repo_root),
+            spine=kwargs.get("spine"),
+        )
+        spine_report = orch.run_multi_seat_spine(
+            specs,
+            observe_factory=observe_factory,
+            dispatch_factory=dispatch_factory,
+        )
+        return spine_report.to_dict()
     return {
         "ok": False,
         "error": f"Unknown orchestrator action: {action!r}",

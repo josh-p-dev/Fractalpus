@@ -1,0 +1,349 @@
+namespace disjoint_glob_s0
+
+@derive(std.Json)
+pub struct ProveLaneInput {
+    pub slot: str
+    pub patterns: Option<Vec<str>>
+    pub files: Option<Vec<str>>
+    pub owned_globs: Option<Vec<str>>
+}
+
+@derive(std.Json)
+pub struct ProveDisjointRequest {
+    pub op: str
+    pub lanes: Vec<ProveLaneInput>
+}
+
+@derive(std.Json)
+pub struct PatternConflict {
+    pub pattern_a: str
+    pub pattern_b: str
+    pub kind: str
+}
+
+@derive(std.Json)
+pub struct ConflictingLanePair {
+    pub lane_a: str
+    pub lane_b: str
+    pub conflicts: Vec<PatternConflict>
+}
+
+@derive(std.Json)
+pub struct DisjointCertificate {
+    pub ok: bool
+    pub backend: str
+    pub op: str
+    pub lane_count: u64
+    pub checked_pair_count: u64
+    pub disjoint: bool
+    pub conflict_pair_count: u64
+    pub conflicting_pairs: Vec<ConflictingLanePair>
+}
+
+priv struct NormPattern {
+    pattern: str
+    is_glob: bool
+    is_dir_hint: bool
+    segments: Vec<str>
+}
+
+priv struct CompiledLane {
+    slot: str
+    patterns: Vec<NormPattern>
+}
+
+priv fn str_cmp(a: str, b: str) -> i32 {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let na = ab.len()
+    let nb = bb.len()
+    let n = if (na < nb) { na } else { nb }
+    for i in 0..n {
+        let ca = ab[i]
+        let cb = bb[i]
+        if (ca < cb) {
+            return -1i32
+        }
+        if (ca > cb) {
+            return 1i32
+        }
+    }
+    if (na < nb) {
+        -1i32
+    } else if (na > nb) {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn is_strict_prefix_segs(prefix: [str], full: [str]) -> bool {
+    let np = prefix.len()
+    let nf = full.len()
+    if (np == 0 || np >= nf) {
+        return false
+    }
+    for i in 0..np {
+        if (prefix[i] != full[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn compile_lane(lane: ProveLaneInput) -> CompiledLane needs { std.sys.Random } {
+    let slot = lane.slot.trim()
+    let compiled: Vec<NormPattern> = []
+    let raw_list: Vec<str> = []
+
+    if (lane.patterns is .Some(ps)) {
+        for p in ps {
+            raw_list.push(p.clone())
+        }
+    }
+    if (lane.files is .Some(fs)) {
+        for f in fs {
+            raw_list.push(f.clone())
+        }
+    }
+    if (lane.owned_globs is .Some(gs)) {
+        for g in gs {
+            raw_list.push(g.clone())
+        }
+    }
+
+    let seen_idx: std.SecureMap<str, u64> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => return CompiledLane {
+            slot: slot
+            patterns: compiled
+        }
+    }
+
+    for raw_p in raw_list {
+        let np = normalize_path(raw_p)
+        if (np.path.is_empty()) {
+            continue
+        }
+        let existing_res = try seen_idx.get(np.path)
+        if (existing_res is .Ok(idx)) {
+            let cur = compiled[idx]
+            if (np.is_dir_hint && !cur.is_dir_hint) {
+                let updated_segs = cur.segments.clone()
+                updated_segs.push("**")
+                compiled[idx] = NormPattern {
+                    pattern: cur.pattern.clone()
+                    is_glob: true
+                    is_dir_hint: true
+                    segments: updated_segs
+                }
+            }
+            continue
+        }
+
+        let segs = split_segments(np.path)
+        let treat_as_glob = np.is_glob
+        if (np.is_dir_hint) {
+            segs.push("**")
+            treat_as_glob = true
+        }
+        let next_idx = compiled.len()
+        seen_idx.insert(np.path.clone(), next_idx)
+        compiled.push(NormPattern {
+            pattern: np.path
+            is_glob: treat_as_glob
+            is_dir_hint: np.is_dir_hint
+            segments: segs
+        })
+    }
+
+    // Deterministic ordering of patterns within each lane
+    let plen = compiled.len()
+    for i in 0..plen {
+        for j in (i + 1)..plen {
+            if (str_cmp(compiled[j].pattern, compiled[i].pattern) < 0i32) {
+                let tmp = compiled[i].clone()
+                compiled[i] = compiled[j].clone()
+                compiled[j] = tmp
+            }
+        }
+    }
+
+    CompiledLane {
+        slot: slot
+        patterns: compiled
+    }
+}
+
+priv fn patterns_conflict_kind(pa: NormPattern, pb: NormPattern) -> str {
+    if (!pa.is_glob && !pb.is_glob) {
+        if (pa.pattern == pb.pattern) {
+            return "exact_path"
+        }
+        if (is_strict_prefix_segs(pa.segments.view_of(), pb.segments.view_of())) {
+            return "dir_prefix"
+        }
+        if (is_strict_prefix_segs(pb.segments.view_of(), pa.segments.view_of())) {
+            return "dir_prefix"
+        }
+        return ""
+    }
+    if (pa.is_glob && !pb.is_glob) {
+        if (glob_matches_segments(pa.segments.view_of(), pb.segments.view_of())) {
+            return "glob_match"
+        }
+        if (is_strict_prefix_segs(pb.segments.view_of(), pa.segments.view_of())) {
+            return "dir_prefix"
+        }
+        return ""
+    }
+    if (!pa.is_glob && pb.is_glob) {
+        if (glob_matches_segments(pb.segments.view_of(), pa.segments.view_of())) {
+            return "glob_match"
+        }
+        if (is_strict_prefix_segs(pa.segments.view_of(), pb.segments.view_of())) {
+            return "dir_prefix"
+        }
+        return ""
+    }
+    if (globs_overlap_segments(pa.segments.view_of(), pb.segments.view_of())) {
+        return "glob_overlap"
+    }
+    ""
+}
+
+priv fn conflict_cmp(a: PatternConflict, b: PatternConflict) -> i32 {
+    let kc = str_cmp(a.kind, b.kind)
+    if (kc != 0i32) {
+        return kc
+    }
+    let pa = str_cmp(a.pattern_a, b.pattern_a)
+    if (pa != 0i32) {
+        return pa
+    }
+    str_cmp(a.pattern_b, b.pattern_b)
+}
+
+priv fn pair_cmp(a: ConflictingLanePair, b: ConflictingLanePair) -> i32 {
+    let la = str_cmp(a.lane_a, b.lane_a)
+    if (la != 0i32) {
+        return la
+    }
+    str_cmp(a.lane_b, b.lane_b)
+}
+
+priv fn sort_conflicts(mut list: Vec<PatternConflict>) {
+    let n = list.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if (conflict_cmp(list[j], list[i]) < 0i32) {
+                let tmp = list[i].clone()
+                list[i] = list[j].clone()
+                list[j] = tmp
+            }
+        }
+    }
+}
+
+priv fn sort_pairs(mut list: Vec<ConflictingLanePair>) {
+    let n = list.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if (pair_cmp(list[j], list[i]) < 0i32) {
+                let tmp = list[i].clone()
+                list[i] = list[j].clone()
+                list[j] = tmp
+            }
+        }
+    }
+}
+
+priv fn empty_prove_err(lane_count: u64) -> DisjointCertificate {
+    DisjointCertificate {
+        ok: false
+        backend: "blood_s0"
+        op: "prove_disjoint"
+        lane_count: lane_count
+        checked_pair_count: 0
+        disjoint: false
+        conflict_pair_count: 0
+        conflicting_pairs: []
+    }
+}
+
+pub fn prove_disjoint_lanes(req: ProveDisjointRequest) -> DisjointCertificate needs { std.sys.Random } {
+    let lane_count = req.lanes.len()
+    let compiled: Vec<CompiledLane> = Vec.with_capacity(lane_count)
+    for lane in req.lanes {
+        compiled.push(compile_lane(lane))
+    }
+
+    let conflicting_pairs: Vec<ConflictingLanePair> = []
+    let checked_pairs: u64 = 0
+
+    for i in 0..lane_count {
+        for j in (i + 1)..lane_count {
+            checked_pairs += 1
+            let swap = str_cmp(compiled[i].slot, compiled[j].slot) > 0i32
+            let lane_a = if (swap) { compiled[j].slot.clone() } else { compiled[i].slot.clone() }
+            let lane_b = if (swap) { compiled[i].slot.clone() } else { compiled[j].slot.clone() }
+            let pats_a = if (swap) { compiled[j].patterns.view_of() } else { compiled[i].patterns.view_of() }
+            let pats_b = if (swap) { compiled[i].patterns.view_of() } else { compiled[j].patterns.view_of() }
+
+            let conflicts: Vec<PatternConflict> = []
+            let seen_c: std.SecureMap<str, bool> = std.SecureMap.new() catch {
+                std.sys.IoError { .. } => return empty_prove_err(lane_count)
+            }
+
+            if (!lane_a.is_empty() && lane_a == lane_b) {
+                let dup_key = "duplicate_slot|${lane_a}|${lane_b}"
+                seen_c.insert(dup_key, true)
+                conflicts.push(PatternConflict {
+                    pattern_a: lane_a.clone()
+                    pattern_b: lane_b.clone()
+                    kind: "duplicate_slot"
+                })
+            }
+
+            for pa in pats_a {
+                for pb in pats_b {
+                    let kind = patterns_conflict_kind(pa, pb)
+                    if (!kind.is_empty()) {
+                        let key = "${kind}|${pa.pattern}|${pb.pattern}"
+                        if (!seen_c.contains(key)) {
+                            seen_c.insert(key, true)
+                            conflicts.push(PatternConflict {
+                                pattern_a: pa.pattern.clone()
+                                pattern_b: pb.pattern.clone()
+                                kind: kind
+                            })
+                        }
+                    }
+                }
+            }
+
+            if (conflicts.len() > 0) {
+                sort_conflicts(mut conflicts)
+                conflicting_pairs.push(ConflictingLanePair {
+                    lane_a: lane_a
+                    lane_b: lane_b
+                    conflicts: conflicts
+                })
+            }
+        }
+    }
+
+    sort_pairs(mut conflicting_pairs)
+    let conflict_pair_count = conflicting_pairs.len()
+    let disjoint = conflict_pair_count == 0
+
+    DisjointCertificate {
+        ok: true
+        backend: "blood_s0"
+        op: "prove_disjoint"
+        lane_count: lane_count
+        checked_pair_count: checked_pairs
+        disjoint: disjoint
+        conflict_pair_count: conflict_pair_count
+        conflicting_pairs: conflicting_pairs
+    }
+}

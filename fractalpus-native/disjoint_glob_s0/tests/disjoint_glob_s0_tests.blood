@@ -590,3 +590,148 @@ pub fn test_determinism_repeat_and_reverse() -> u8 needs { std.sys.Random } {
         }
         0u8
 }
+
+pub fn test_overlap_prover_disjoint_certificate() -> u8 needs { std.sys.Random } {
+    let lanes: Vec<ProveLaneInput> = [
+        ProveLaneInput {
+            slot: "l1"
+            patterns: .Some(["src/alpha/**/*.py", "src\\alpha\\core.py"])
+            files: .None
+            owned_globs: .None
+        }
+        ProveLaneInput {
+            slot: "l2"
+            patterns: .Some(["src/beta/*.py"])
+            files: .Some(["docs/beta.md"])
+            owned_globs: .None
+        }
+        ProveLaneInput {
+            slot: "l3"
+            patterns: .None
+            files: .Some(["README.md", "src/alpha2/mod.py"])
+            owned_globs: .Some(["tests/l3/**/test_?.py"])
+        }
+    ]
+    let cert = prove_disjoint_lanes(ProveDisjointRequest {
+        op: "prove_disjoint"
+        lanes: lanes
+    })
+    if (!cert.ok || cert.backend != "blood_s0" || cert.op != "prove_disjoint") {
+        return 1u8
+    }
+    if (cert.lane_count != 3 || cert.checked_pair_count != 3) {
+        return 2u8
+    }
+    if (!cert.disjoint || cert.conflict_pair_count != 0 || cert.conflicting_pairs.len() != 0) {
+        return 3u8
+    }
+    0u8
+}
+
+pub fn test_overlap_prover_detects_conflicts_and_normalizes() -> u8 needs { std.sys.Random } {
+    let lanes: Vec<ProveLaneInput> = [
+        ProveLaneInput {
+            slot: "lane-b"
+            patterns: .Some(["  .\\src\\\\core\\app.py  ", "tests/unit/test_1.py"])
+            files: .None
+            owned_globs: .None
+        }
+        ProveLaneInput {
+            slot: "lane-a"
+            patterns: .Some(["/./src///core/app.py", "tests/**/test_?.py", "tests/unit/test_1.py"])
+            files: .None
+            owned_globs: .None
+        }
+    ]
+    let cert = prove_disjoint_lanes(ProveDisjointRequest {
+        op: "prove_disjoint"
+        lanes: lanes
+    })
+    if (!cert.ok || cert.disjoint || cert.checked_pair_count != 1) {
+        return 1u8
+    }
+    if (cert.conflict_pair_count != 1 || cert.conflicting_pairs.len() != 1) {
+        return 2u8
+    }
+    let pair = cert.conflicting_pairs[0]
+    if (pair.lane_a != "lane-a" || pair.lane_b != "lane-b") {
+        return 3u8
+    }
+    if (pair.conflicts.len() < 2) {
+        return 4u8
+    }
+    0u8
+}
+
+pub fn test_overlap_prover_dir_prefix_and_glob_overlap() -> u8 needs { std.sys.Random } {
+    let lanes: Vec<ProveLaneInput> = [
+        ProveLaneInput {
+            slot: "dir-owner"
+            patterns: .Some(["src/pkg/"])
+            files: .None
+            owned_globs: .None
+        }
+        ProveLaneInput {
+            slot: "glob-owner"
+            patterns: .Some(["src/*/mod.py"])
+            files: .None
+            owned_globs: .None
+        }
+        ProveLaneInput {
+            slot: "sibling-owner"
+            patterns: .Some(["src/pkg2/mod.py"])
+            files: .None
+            owned_globs: .None
+        }
+    ]
+    let cert = prove_disjoint_lanes(ProveDisjointRequest {
+        op: "prove_disjoint"
+        lanes: lanes
+    })
+    if (!cert.ok || cert.disjoint || cert.checked_pair_count != 3) {
+        return 1u8
+    }
+    if (cert.conflict_pair_count != 1) {
+        return 2u8
+    }
+    let pair = cert.conflicting_pairs[0]
+    if (pair.lane_a != "dir-owner" || pair.lane_b != "glob-owner") {
+        return 3u8
+    }
+    0u8
+}
+
+pub fn test_overlap_prover_duplicate_slot_and_empty() -> u8 needs { std.sys.Random } {
+    let empty_cert = prove_disjoint_lanes(ProveDisjointRequest {
+        op: "prove_disjoint"
+        lanes: []
+    })
+    if (!empty_cert.ok || !empty_cert.disjoint || empty_cert.lane_count != 0 || empty_cert.checked_pair_count != 0) {
+        return 1u8
+    }
+
+    let dup_cert = prove_disjoint_lanes(ProveDisjointRequest {
+        op: "prove_disjoint"
+        lanes: [
+            ProveLaneInput {
+                slot: "same"
+                patterns: .Some(["src/a.py"])
+                files: .None
+                owned_globs: .None
+            }
+            ProveLaneInput {
+                slot: "same"
+                patterns: .Some(["src/b.py"])
+                files: .None
+                owned_globs: .None
+            }
+        ]
+    })
+    if (!dup_cert.ok || dup_cert.disjoint || dup_cert.conflict_pair_count != 1) {
+        return 2u8
+    }
+    if (dup_cert.conflicting_pairs[0].conflicts[0].kind != "duplicate_slot") {
+        return 3u8
+    }
+    0u8
+}

@@ -36,6 +36,7 @@ __all__ = [
     "register_lease_broker_subcommand",
     "release_leases",
     "resolve_lease_broker_s0_binary",
+    "score_lease_expiry",
     "self_test_lease_broker",
 ]
 
@@ -784,6 +785,279 @@ def release_leases(
             return result
 
     result = _release_python(norm_active, eff_holder)
+    result["used_native"] = False
+    result["fallback_reason"] = fallback_reason
+    result["elapsed_ms"] = round((time.perf_counter_ns() - t0) / 1_000_000.0, 3)
+    return result
+
+
+_I64_MAX = (1 << 63) - 1
+
+
+def _validate_expiry_entries(raw_leases: Any) -> list[dict[str, Any]]:
+    if raw_leases is None:
+        return []
+    if not isinstance(raw_leases, Sequence) or isinstance(raw_leases, (str, bytes)):
+        raise TypeError("leases must be a list of lease objects")
+    out: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_leases):
+        if not isinstance(entry, Mapping):
+            raise TypeError(f"leases[{idx}] must be a JSON object")
+        holder = entry.get("holder_cid")
+        if not isinstance(holder, str) or not holder.strip():
+            raise ValueError(f"leases[{idx}].holder_cid must be a non-empty string")
+        acquired = entry.get("acquired_at_ms")
+        if not isinstance(acquired, int) or isinstance(acquired, bool) or acquired < 0:
+            raise ValueError(f"leases[{idx}].acquired_at_ms must be a non-negative int")
+        ttl = entry.get("ttl_ms")
+        if not isinstance(ttl, int) or isinstance(ttl, bool) or ttl < 0:
+            raise ValueError(f"leases[{idx}].ttl_ms must be a non-negative int")
+        lease_id = entry.get("lease_id")
+        if lease_id is not None and not isinstance(lease_id, str):
+            raise ValueError(f"leases[{idx}].lease_id must be a string or null")
+        priority = entry.get("priority", 0)
+        if priority is None:
+            priority = 0
+        if not isinstance(priority, int) or isinstance(priority, bool):
+            raise TypeError(f"leases[{idx}].priority must be an int")
+        contenders = entry.get("contender_count", 0)
+        if contenders is None:
+            contenders = 0
+        if not isinstance(contenders, int) or isinstance(contenders, bool) or contenders < 0:
+            raise ValueError(f"leases[{idx}].contender_count must be a non-negative int")
+        rec: dict[str, Any] = {
+            "holder_cid": holder.strip(),
+            "acquired_at_ms": acquired,
+            "ttl_ms": ttl,
+            "priority": priority,
+            "contender_count": contenders,
+        }
+        if lease_id is not None:
+            rec["lease_id"] = lease_id
+        out.append(rec)
+    return out
+
+
+def _score_lease_expiry_python(
+    now_ms: int,
+    leases: list[dict[str, Any]],
+    *,
+    warn_window_ms: int = 0,
+) -> dict[str, Any]:
+    scores: list[dict[str, Any]] = []
+    expired_count = 0
+    expiring_soon_count = 0
+    max_contention_score = 0
+
+    for entry in leases:
+        holder = entry["holder_cid"]
+        acquired_at_ms = entry["acquired_at_ms"]
+        ttl_ms = entry["ttl_ms"]
+        priority = entry.get("priority", 0)
+        contenders = entry.get("contender_count", 0)
+        lease_id = entry.get("lease_id", "")
+
+        is_expired = (
+            now_ms >= acquired_at_ms + ttl_ms
+            if acquired_at_ms <= _I64_MAX - ttl_ms
+            else False
+        )
+        if is_expired:
+            remaining_ms = 0
+        elif acquired_at_ms <= _I64_MAX - ttl_ms:
+            remaining_ms = (acquired_at_ms + ttl_ms) - now_ms
+        else:
+            remaining_ms = _I64_MAX - now_ms
+
+        elapsed_ms = (now_ms - acquired_at_ms) if now_ms > acquired_at_ms else 0
+        if is_expired or ttl_ms == 0 or elapsed_ms >= ttl_ms:
+            expiry_ratio_bp = 10000
+        elif elapsed_ms <= _I64_MAX // 10000:
+            expiry_ratio_bp = (elapsed_ms * 10000) // ttl_ms
+        else:
+            denom = ttl_ms // 10000
+            expiry_ratio_bp = min(10000, elapsed_ms // denom) if denom > 0 else 10000
+
+        if is_expired:
+            expired_count += 1
+            status = "expired"
+        elif warn_window_ms > 0 and remaining_ms <= warn_window_ms:
+            expiring_soon_count += 1
+            status = "expiring_soon"
+        else:
+            status = "healthy"
+
+        expired_bonus = 100 if is_expired else 0
+        contention_score = contenders * 250 + (expiry_ratio_bp // 20) + expired_bonus
+        max_contention_score = max(max_contention_score, contention_score)
+
+        scores.append(
+            {
+                "holder_cid": holder,
+                "lease_id": lease_id,
+                "expired": is_expired,
+                "remaining_ms": remaining_ms,
+                "expiry_ratio_bp": expiry_ratio_bp,
+                "contention_score": contention_score,
+                "status": status,
+                "priority": priority,
+                "contender_count": contenders,
+            }
+        )
+
+    return {
+        "ok": True,
+        "backend": "python_fallback",
+        "engine": ENGINE_NAME,
+        "now_ms": now_ms,
+        "total_count": len(scores),
+        "expired_count": expired_count,
+        "expiring_soon_count": expiring_soon_count,
+        "max_contention_score": max_contention_score,
+        "scores": scores,
+        "error": None,
+    }
+
+
+def _validate_native_expiry_score_shape(data: dict[str, Any]) -> str:
+    required = (
+        "ok",
+        "now_ms",
+        "total_count",
+        "expired_count",
+        "expiring_soon_count",
+        "max_contention_score",
+        "scores",
+    )
+    missing = [key for key in required if key not in data]
+    if missing:
+        return f"native_missing_fields:{','.join(missing)}"
+    if not isinstance(data["ok"], bool) or not isinstance(data["scores"], list):
+        return "native_invalid_field_types"
+    return ""
+
+
+def _expiry_fail_closed_response(
+    *,
+    error: str,
+    now_ms: int,
+    backend: str,
+    used_native: bool,
+    fallback_reason: str,
+    elapsed_ms: float,
+) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "backend": backend,
+        "engine": ENGINE_NAME,
+        "used_native": used_native,
+        "fallback_reason": fallback_reason,
+        "elapsed_ms": elapsed_ms,
+        "now_ms": now_ms,
+        "total_count": 0,
+        "expired_count": 0,
+        "expiring_soon_count": 0,
+        "max_contention_score": 0,
+        "scores": [],
+        "error": error,
+    }
+
+
+def score_lease_expiry(
+    payload: Mapping[str, Any] | None = None,
+    *,
+    now_ms: int | None = None,
+    leases: Sequence[Mapping[str, Any]] | None = None,
+    warn_window_ms: int = 0,
+    binary_path: str | Path | None = None,
+    repo_root: str | Path | None = None,
+    use_native: bool = True,
+    timeout_s: float = _DEFAULT_SUBPROCESS_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Score lease expiry and contention deterministically via Pure-Blood S0."""
+    t0 = time.perf_counter_ns()
+    eff_now = 0
+    try:
+        if payload is not None:
+            if not isinstance(payload, Mapping):
+                raise ValueError("payload must be a JSON object")
+            raw_now = payload.get("now_ms", now_ms)
+            raw_leases = payload.get("leases", [])
+            raw_warn = payload.get("warn_window_ms", warn_window_ms)
+        else:
+            raw_now = now_ms
+            raw_leases = leases if leases is not None else []
+            raw_warn = warn_window_ms
+
+        if not isinstance(raw_now, int) or isinstance(raw_now, bool) or raw_now < 0:
+            raise ValueError("now_ms must be a non-negative int")
+        eff_now = raw_now
+        if raw_warn is None:
+            raw_warn = 0
+        if not isinstance(raw_warn, int) or isinstance(raw_warn, bool) or raw_warn < 0:
+            raise ValueError("warn_window_ms must be a non-negative int")
+        norm_leases = _validate_expiry_entries(raw_leases)
+    except (TypeError, ValueError) as exc:
+        elapsed_ms = round((time.perf_counter_ns() - t0) / 1_000_000.0, 3)
+        return _expiry_fail_closed_response(
+            error=f"invalid_payload:{exc}",
+            now_ms=eff_now,
+            backend="python_fallback",
+            used_native=False,
+            fallback_reason="invalid_payload",
+            elapsed_ms=elapsed_ms,
+        )
+
+    fallback_reason = "native_disabled"
+    if use_native and not _native_disabled():
+        binary = resolve_lease_broker_s0_binary(binary_path=binary_path, repo_root=repo_root)
+        if binary is None:
+            fallback_reason = "native_binary_not_found"
+        else:
+            req_body = {
+                "now_ms": eff_now,
+                "leases": norm_leases,
+                "warn_window_ms": raw_warn,
+            }
+            native_res, err = _invoke_native(
+                binary,
+                "expiry_score",
+                req_body,
+                timeout_s=timeout_s,
+            )
+            elapsed_ms = round((time.perf_counter_ns() - t0) / 1_000_000.0, 3)
+            if native_res is None:
+                return _expiry_fail_closed_response(
+                    error=err,
+                    now_ms=eff_now,
+                    backend="blood_s0",
+                    used_native=True,
+                    fallback_reason="",
+                    elapsed_ms=elapsed_ms,
+                )
+            shape_err = _validate_native_expiry_score_shape(native_res)
+            if shape_err:
+                return _expiry_fail_closed_response(
+                    error=shape_err,
+                    now_ms=eff_now,
+                    backend="blood_s0",
+                    used_native=True,
+                    fallback_reason="",
+                    elapsed_ms=elapsed_ms,
+                )
+            result = dict(native_res)
+            result["backend"] = "blood_s0"
+            result["engine"] = ENGINE_NAME
+            result["used_native"] = True
+            result["fallback_reason"] = ""
+            result["elapsed_ms"] = elapsed_ms
+            return result
+
+    result = _score_lease_expiry_python(
+        eff_now,
+        norm_leases,
+        warn_window_ms=raw_warn,
+    )
     result["used_native"] = False
     result["fallback_reason"] = fallback_reason
     result["elapsed_ms"] = round((time.perf_counter_ns() - t0) / 1_000_000.0, 3)

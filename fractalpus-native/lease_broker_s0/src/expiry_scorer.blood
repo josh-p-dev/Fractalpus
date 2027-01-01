@@ -1,0 +1,171 @@
+namespace lease_broker_s0
+
+@derive(std.Json)
+pub struct ExpiryLeaseEntry {
+    pub holder_cid: str
+    pub lease_id: Option<str>
+    pub acquired_at_ms: i64
+    pub ttl_ms: i64
+    pub priority: Option<i64>
+    pub contender_count: Option<u64>
+}
+
+@derive(std.Json)
+pub struct ExpiryScoreRequest {
+    pub op: Option<str>
+    pub now_ms: i64
+    pub leases: Option<Vec<ExpiryLeaseEntry>>
+    pub warn_window_ms: Option<i64>
+}
+
+@derive(std.Json)
+pub struct ExpiryLeaseScore {
+    pub holder_cid: str
+    pub lease_id: str
+    pub expired: bool
+    pub remaining_ms: i64
+    pub expiry_ratio_bp: i64
+    pub contention_score: i64
+    pub status: str
+    pub priority: i64
+    pub contender_count: u64
+}
+
+@derive(std.Json)
+pub struct ExpiryScoreResponse {
+    pub ok: bool
+    pub backend: str
+    pub engine: str
+    pub now_ms: i64
+    pub total_count: u64
+    pub expired_count: u64
+    pub expiring_soon_count: u64
+    pub max_contention_score: i64
+    pub scores: Vec<ExpiryLeaseScore>
+    pub error: Option<str>
+}
+
+priv fn es_err_response(now_ms: i64, err_msg: str) -> ExpiryScoreResponse {
+    ExpiryScoreResponse {
+        ok: false
+        backend: "blood_s0"
+        engine: "lease_broker_s0"
+        now_ms: now_ms
+        total_count: 0u64
+        expired_count: 0u64
+        expiring_soon_count: 0u64
+        max_contention_score: 0i64
+        scores: []
+        error: .Some(err_msg.clone())
+    }
+}
+
+pub fn score_lease_expiry(req: ExpiryScoreRequest) -> ExpiryScoreResponse {
+    if (req.now_ms < 0i64) {
+        return es_err_response(req.now_ms, "NEGATIVE_NOW_MS")
+    }
+    let warn_window_ms = if (req.warn_window_ms is .Some(w)) { w } else { 0i64 }
+    if (warn_window_ms < 0i64) {
+        return es_err_response(req.now_ms, "NEGATIVE_WARN_WINDOW_MS")
+    }
+
+    let leases: Vec<ExpiryLeaseEntry> = if (req.leases is .Some(ls)) { ls } else { [] }
+    let i64_max: i64 = 9223372036854775807i64
+    let scores: Vec<ExpiryLeaseScore> = []
+    let expired_count: u64 = 0u64
+    let expiring_soon_count: u64 = 0u64
+    let max_contention_score: i64 = 0i64
+
+    for entry in leases {
+        let holder = entry.holder_cid.trim()
+        if (holder.is_empty()) {
+            return es_err_response(req.now_ms, "EMPTY_HOLDER_CID")
+        }
+        if (entry.acquired_at_ms < 0i64) {
+            return es_err_response(req.now_ms, "NEGATIVE_ACQUIRED_AT_MS")
+        }
+        if (entry.ttl_ms < 0i64) {
+            return es_err_response(req.now_ms, "NEGATIVE_TTL_MS")
+        }
+
+        let is_expired = if (entry.acquired_at_ms <= i64_max - entry.ttl_ms) {
+            req.now_ms >= entry.acquired_at_ms + entry.ttl_ms
+        } else {
+            false
+        }
+
+        let remaining_ms: i64 = if (is_expired) {
+            0i64
+        } else if (entry.acquired_at_ms <= i64_max - entry.ttl_ms) {
+            (entry.acquired_at_ms + entry.ttl_ms) - req.now_ms
+        } else {
+            i64_max - req.now_ms
+        }
+
+        let elapsed_ms: i64 = if (req.now_ms > entry.acquired_at_ms) {
+            req.now_ms - entry.acquired_at_ms
+        } else {
+            0i64
+        }
+
+        let expiry_ratio_bp: i64 = if (is_expired || entry.ttl_ms == 0i64 || elapsed_ms >= entry.ttl_ms) {
+            10000i64
+        } else if (elapsed_ms <= i64_max / 10000i64) {
+            (elapsed_ms * 10000i64) / entry.ttl_ms
+        } else {
+            let denom = entry.ttl_ms / 10000i64
+            if (denom > 0i64) {
+                let r = elapsed_ms / denom
+                if (r > 10000i64) { 10000i64 } else { r }
+            } else {
+                10000i64
+            }
+        }
+
+        let status = if (is_expired) {
+            expired_count += 1u64
+            "expired"
+        } else if (warn_window_ms > 0i64 && remaining_ms <= warn_window_ms) {
+            expiring_soon_count += 1u64
+            "expiring_soon"
+        } else {
+            "healthy"
+        }
+
+        let contenders: u64 = if (entry.contender_count is .Some(c)) { c } else { 0u64 }
+        let expired_bonus: i64 = if (is_expired) { 100i64 } else { 0i64 }
+        let contention_score: i64 = contenders.to_i64() * 250i64 + (expiry_ratio_bp / 20i64) + expired_bonus
+        if (contention_score > max_contention_score) {
+            max_contention_score = contention_score
+        }
+
+        let lease_id = if (entry.lease_id is .Some(lid)) { lid.clone() } else { "" }
+        let priority: i64 = if (entry.priority is .Some(p)) { p } else { 0i64 }
+
+        scores.push(ExpiryLeaseScore {
+            holder_cid: holder
+            lease_id: lease_id
+            expired: is_expired
+            remaining_ms: remaining_ms
+            expiry_ratio_bp: expiry_ratio_bp
+            contention_score: contention_score
+            status: status
+            priority: priority
+            contender_count: contenders
+        })
+    }
+
+    let total_count = scores.len()
+    ExpiryScoreResponse {
+        ok: true
+        backend: "blood_s0"
+        engine: "lease_broker_s0"
+        now_ms: req.now_ms
+        total_count: total_count
+        expired_count: expired_count
+        expiring_soon_count: expiring_soon_count
+        max_contention_score: max_contention_score
+        scores: scores
+        error: .None
+    }
+}

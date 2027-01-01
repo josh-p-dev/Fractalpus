@@ -10,8 +10,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fractalpus.octopus_ledger.ledger_schema_v2 import locked_append_jsonl_line
-
 DEFAULT_STDERR_TAIL_CHARS = 500
 
 
@@ -72,6 +70,8 @@ def write_exec_receipt(
         record["stderr_tail"] = _bound_stderr_tail(stderr, max_chars=stderr_max_chars)
     if metadata:
         record["metadata"] = dict(metadata)
+
+    from fractalpus.octopus_ledger.ledger_schema_v2 import locked_append_jsonl_line
 
     locked_append_jsonl_line(receipt_path, record)
     return record

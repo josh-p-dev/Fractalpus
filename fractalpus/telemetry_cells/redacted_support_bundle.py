@@ -463,7 +463,8 @@ def verify_support_bundle_manifest(
         errors.append("manifest_entries_not_list")
         return False, errors
 
-    expected_files: set[str] = {safe_manifest_name}
+    manifest_tracked_paths: set[str] = set()
+    manifest_tracked_paths.add(safe_manifest_name)
     for index, raw_entry in enumerate(raw_entries):
         if not isinstance(raw_entry, dict):
             errors.append(f"entry_not_object:{index}")
@@ -495,7 +496,7 @@ def verify_support_bundle_manifest(
             errors.append(f"entry_sha384_invalid:{safe_name}")
             continue
 
-        expected_files.add(safe_name)
+        manifest_tracked_paths.add(safe_name)
         entry_path = (resolved_root / safe_name).resolve()
         try:
             entry_path.relative_to(resolved_root)
@@ -518,7 +519,7 @@ def verify_support_bundle_manifest(
         if not file_path.is_file():
             continue
         rel = file_path.relative_to(resolved_root).as_posix()
-        if rel not in expected_files:
+        if rel not in manifest_tracked_paths:
             errors.append(f"unexpected_extra_file:{rel}")
 
     return (len(errors) == 0), errors

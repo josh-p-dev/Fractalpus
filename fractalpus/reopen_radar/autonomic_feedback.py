@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import subprocess
 from collections import defaultdict
@@ -76,6 +77,9 @@ _KV_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 
+_INACTIVE_GRAVEYARD_STATUSES: frozenset[str] = frozenset(
+    {"resolved", "closed", "superseded", "inactive", "archived_resolved", "fixed"}
+)
 _GIT_REVERT_FIX_RE = re.compile(
     r"\b(revert|fix|hotfix|regression|rollback)\b", re.IGNORECASE
 )
@@ -248,7 +252,10 @@ class FrictionReceipt:
                 self.latency_ms, (int, float)
             ):
                 raise TypeError("FrictionReceipt.latency_ms must be a float or None.")
-            object.__setattr__(self, "latency_ms", float(self.latency_ms))
+            lat_f = float(self.latency_ms)
+            if not math.isfinite(lat_f) or lat_f < 0.0:
+                raise ValueError("FrictionReceipt.latency_ms must be a finite float >= 0.")
+            object.__setattr__(self, "latency_ms", lat_f)
         if self.tokens_used is not None and (
             isinstance(self.tokens_used, bool) or not isinstance(self.tokens_used, int)
         ):
@@ -1299,6 +1306,9 @@ class AutonomicFeedbackLoop:
                 )
 
         for g_rec in pre_graveyard_records:
+            g_status = str(g_rec.get("status") or "").strip().lower()
+            if g_status in _INACTIVE_GRAVEYARD_STATUSES:
+                continue
             g_sid = str(g_rec.get("scar_id") or g_rec.get("id") or "").strip()
             g_fp = str(g_rec.get("fingerprint") or "").strip()
             if (g_sid and g_sid in emitted_scar_ids) or (g_fp and g_fp in emitted_scar_fps):

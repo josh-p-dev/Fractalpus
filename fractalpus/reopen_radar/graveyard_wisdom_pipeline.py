@@ -925,11 +925,39 @@ class GraveyardWisdomPipeline:
         effects: Iterable[DecisionEffectV1],
     ) -> None:
         self.receipts_path.parent.mkdir(parents=True, exist_ok=True)
-        lines = [
-            json.dumps(c.to_dict(), sort_keys=True, ensure_ascii=False) for c in contracts
-        ] + [
-            json.dumps(e.to_dict(), sort_keys=True, ensure_ascii=False) for e in effects
-        ]
+        existing_ids: set[str] = set()
+        if self.receipts_path.is_file():
+            try:
+                for raw_line in self.receipts_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        obj = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, Mapping):
+                        cid = str(obj.get("contract_id") or "").strip()
+                        eid = str(obj.get("effect_id") or "").strip()
+                        if eid:
+                            existing_ids.add(f"e:{eid}")
+                        elif cid:
+                            existing_ids.add(f"c:{cid}")
+            except OSError:
+                pass
+        lines: list[str] = []
+        for c in contracts:
+            key = f"c:{c.contract_id}"
+            if key in existing_ids:
+                continue
+            existing_ids.add(key)
+            lines.append(json.dumps(c.to_dict(), sort_keys=True, ensure_ascii=False))
+        for e in effects:
+            key = f"e:{e.effect_id}"
+            if key in existing_ids:
+                continue
+            existing_ids.add(key)
+            lines.append(json.dumps(e.to_dict(), sort_keys=True, ensure_ascii=False))
         if not lines:
             return
         with self.receipts_path.open("a", encoding="utf-8", newline="\n") as fh:
@@ -1295,6 +1323,9 @@ def synthesize_wisdom_cards(
 
     for rec in records:
         if not isinstance(rec, Mapping):
+            continue
+        rec_status = str(rec.get("status") or "").strip().lower()
+        if rec_status in _INACTIVE_STATUSES:
             continue
 
         title = str(

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import pathlib
 from collections.abc import Mapping, Sequence
@@ -64,9 +65,14 @@ def _is_event_stale(
     if ts_dt is None:
         return True, "malformed_timestamp"
     if max_age_seconds is not None:
-        if max_age_seconds <= 0:
+        if (
+            isinstance(max_age_seconds, bool)
+            or not isinstance(max_age_seconds, (int, float))
+            or not math.isfinite(float(max_age_seconds))
+            or float(max_age_seconds) <= 0
+        ):
             return True, "invalid_decay_window"
-        if (now_dt - ts_dt).total_seconds() > max_age_seconds:
+        if (now_dt - ts_dt).total_seconds() > float(max_age_seconds):
             return True, "stale_timestamp"
     return False, ""
 
@@ -121,7 +127,13 @@ def _append_jsonl_safe(path: pathlib.Path, record: Mapping[str, Any]) -> bool:
             flags |= os.O_BINARY
         fd = os.open(str(path), flags, 0o644)
         try:
-            os.write(fd, line)
+            view = memoryview(line)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    return False
+                written += n
             try:
                 os.fsync(fd)
             except OSError:

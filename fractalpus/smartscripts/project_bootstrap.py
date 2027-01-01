@@ -42,6 +42,9 @@ from fractalpus.smartscripts.capability_index import (
 __all__ = [
     "BOOTSTRAP_MARKER_FILENAME",
     "BOOTSTRAP_SCHEMA_VERSION",
+    "DOWNSTREAM_EVOLUTION_CONFIG_FILENAME",
+    "READ_ONLY_CONSTITUTION_REFS",
+    "build_downstream_evolution_config",
     "build_smartscripts_consent_notice",
     "detect_project_stacks",
     "ensure_project_smartscripts",
@@ -53,6 +56,25 @@ __all__ = [
 BOOTSTRAP_SCHEMA_VERSION = "fractalpus.smartscripts.bootstrap.v1"
 BOOTSTRAP_MARKER_FILENAME = ".bootstrap_marker.json"
 CAPABILITY_INDEX_FILENAME = "capability_index.json"
+DOWNSTREAM_EVOLUTION_CONFIG_FILENAME = "constitution_evolution.json"
+READ_ONLY_CONSTITUTION_REFS: tuple[str, ...] = (
+    "depot://constitution/constitution-review",
+    "depot://constitution/constitution-drift",
+    "depot://constitution/constitution-amend",
+    "depot://constitution/constitution-evolve",
+)
+
+
+def build_downstream_evolution_config() -> dict[str, Any]:
+    """Return starter downstream read-only constitution evolution config (kept strictly in ``.ops/``)."""
+    return {
+        "schema_version": "fractalpus.downstream.constitution_evolution.v1",
+        "read_only": True,
+        "scope": "local_ops_only",
+        "domain_ip_public_leakage_allowed": False,
+        "constitution_refs": list(READ_ONLY_CONSTITUTION_REFS),
+        "immutable_safety_kernel_protected": True,
+    }
 
 # Top-level marker files hashed for <1ms repeat-run fingerprint checks.
 _FAST_MARKER_FILES: tuple[str, ...] = (
@@ -626,6 +648,11 @@ def ensure_project_smartscripts(
 
     cap_index.save()
 
+    evolution_cfg_path = root / ".ops" / DOWNSTREAM_EVOLUTION_CONFIG_FILENAME
+    evolution_cfg = build_downstream_evolution_config()
+    if not evolution_cfg_path.is_file() or force:
+        _atomic_write_json(evolution_cfg_path, evolution_cfg)
+
     calls_ssdepot, depot_version, proof_certificates, depot_discovered_packs = (
         _verify_and_register_with_depot(store_dir, packs)
     )
@@ -636,6 +663,8 @@ def ensure_project_smartscripts(
         "fingerprint": fingerprint,
         "stacks": stack_ids,
         "seeded_packs": seeded_ids,
+        "constitution_refs": list(READ_ONLY_CONSTITUTION_REFS),
+        "evolution_config_path": str(evolution_cfg_path),
         "calls_ssdepot": calls_ssdepot,
         "depot_version": depot_version,
         "proof_certificates": proof_certificates,
@@ -653,6 +682,8 @@ def ensure_project_smartscripts(
         "stacks": stack_ids,
         "seeded_packs": seeded_ids,
         "capability_index_path": str(index_path),
+        "constitution_refs": list(READ_ONLY_CONSTITUTION_REFS),
+        "evolution_config_path": str(evolution_cfg_path),
         "auto_activate": auto_activate,
         "consent_notice": consent_notice,
         "calls_ssdepot": calls_ssdepot,

@@ -13,6 +13,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from fractalpus.bus.fast_spawn import _resolve_fast_spawn_project_id
 from fractalpus.bus.launch_cells import launch_facade as _lf
 
 
@@ -246,12 +247,27 @@ def run_batch_lane_rpc(
     lf = _lf()
     entry = lane["entry"]
     try:
+        lane_parent_cid = str(
+            entry.get("parent_conversation_id")
+            or entry.get("parent_cid")
+            or cli_parent_cid
+            or lane["manifest_parent_cid"]
+            or ""
+        )
+        lane_proj_id = _resolve_fast_spawn_project_id(
+            str(entry.get("project_id") or entry.get("projectId") or proj_id or ""),
+            ob=ob,
+            repo_root=effective_repo_root,
+            parent_cid=lane_parent_cid,
+            shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+        )
+        lane["proj_id"] = lane_proj_id
         lane_is_coord = lf._is_coordinator_lane(lane["norm_bus_lvl"], lane.get("pcp_role", ""))
         lane_use_jev = _resolve_lane_use_jev(entry, args)
         bridge_result: Any = None
         bridge = ob._make_stigmergic_bridge(
             budget_ops_dir,
-            repo_id=proj_id or "fractalpus",
+            repo_id=lane_proj_id or "fractalpus",
             use_jev=(not lane_is_coord) and lane_use_jev,
         )
         if bridge is not None:
@@ -372,26 +388,23 @@ def run_batch_lane_rpc(
                     "is no longer active; aborting dispatch."
                 ),
             )
+        cold_start_card: dict[str, Any] = {
+            "level": lane["pcp_level"],
+            "role": lane["pcp_role"],
+            "slot": str(entry["slot"]),
+            "title": str(entry["title"]),
+            "parent_conversation_id": lane_parent_cid,
+            "workspace_root": resolved_cwd,
+            "shifts_dir": str(getattr(args, "shifts_dir", "") or ""),
+            "no_central_index": bool(getattr(args, "no_central_index", False)),
+        }
+        if lane_proj_id:
+            cold_start_card["project_id"] = lane_proj_id
         conv, used_model = lf._dispatch_lane(
             ob,
             lane["pool_plan"],
-            cold_start_card={
-                "level": lane["pcp_level"],
-                "role": lane["pcp_role"],
-                "slot": str(entry["slot"]),
-                "title": str(entry["title"]),
-                "parent_conversation_id": str(
-                    entry.get("parent_conversation_id")
-                    or entry.get("parent_cid")
-                    or cli_parent_cid
-                    or lane["manifest_parent_cid"]
-                    or ""
-                ),
-                "workspace_root": resolved_cwd,
-                "shifts_dir": str(getattr(args, "shifts_dir", "") or ""),
-                "no_central_index": bool(getattr(args, "no_central_index", False)),
-            },
-            project_id=proj_id,
+            cold_start_card=cold_start_card,
+            project_id=lane_proj_id,
             title=entry["title"],
             model=lane["resolved_model"],
             tags=lane["tags"],
@@ -580,6 +593,9 @@ def execute_batch_rpcs(
                     entry["ticket_issue"] = lane["ticket_val"]
                 if pcp_parent:
                     entry["parent_conversation_id"] = pcp_parent
+                lane_eff_proj_id = str(lane.get("proj_id") or proj_id or "").strip()
+                if lane_eff_proj_id:
+                    entry["project_id"] = lane_eff_proj_id
                 if lane["parent_issue_val"]:
                     entry["parent_issue"] = lane["parent_issue_val"]
                 if lane["no_gh"]:

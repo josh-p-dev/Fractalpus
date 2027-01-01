@@ -247,6 +247,8 @@ def _enrich_shift_card_telemetry(payload: dict[str, Any]) -> dict[str, Any]:
             "recorded_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "fast_spawn": True,
         }
+        if payload.get("project_id"):
+            card["project_id"] = str(payload["project_id"])
         tmp_path = out_path.with_suffix(".json.tmp")
         tmp_path.write_text(json.dumps(card, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp_path, out_path)
@@ -549,18 +551,26 @@ def fast_spawn(
     s0_latency_us = float(arb.get("elapsed_us", 0.0) or 0.0)
     s0_dispatch_target = str(arb.get("dispatch_target", ""))
 
+    eff_project_id = _resolve_fast_spawn_project_id(
+        project_id,
+        repo_root=resolved_root,
+    )
+
     if use_daemon and daemon_alive:
         try:
             from fractalpus.bus.daemon import send_daemon_request
 
+            daemon_payload: dict[str, Any] = {
+                "slot": slot,
+                "title": title,
+                "prompt": prompt,
+                "branch_name": branch_name,
+            }
+            if eff_project_id:
+                daemon_payload["project_id"] = eff_project_id
             resp = send_daemon_request(
                 "fast_spawn",
-                {
-                    "slot": slot,
-                    "title": title,
-                    "prompt": prompt,
-                    "branch_name": branch_name,
-                },
+                daemon_payload,
                 state_path=state_path,
                 repo_root=resolved_root,
                 timeout_s=timeout_s,
@@ -665,7 +675,7 @@ def fast_spawn(
                     repo_root=resolved_root,
                     rpc_url=rpc_url,
                     csrf_token=csrf_token,
-                    project_id=project_id,
+                    project_id=eff_project_id,
                     model=model,
                     tags=tags,
                     timeout_s=timeout_s,
@@ -679,7 +689,7 @@ def fast_spawn(
                 repo_root=resolved_root,
                 rpc_url=rpc_url,
                 csrf_token=csrf_token,
-                project_id=project_id,
+                project_id=eff_project_id,
                 model=model,
                 tags=tags,
                 timeout_s=timeout_s,
@@ -700,6 +710,7 @@ def fast_spawn(
         "worktree_path": worktree_path,
         "repo_root": str(resolved_root),
         "branch_name": branch_name or "",
+        "project_id": eff_project_id,
     }
     async_enrichment_queued = eq.enqueue(enrichment_payload, callbacks=callbacks)
     total_wall_ms = round((time.perf_counter() - t_total0) * 1000.0, 3)
@@ -721,6 +732,126 @@ def fast_spawn(
         s0_latency_us=s0_latency_us,
         s0_dispatch_target=s0_dispatch_target,
     )
+
+
+def _extract_project_id_from_parent_card(
+    parent_cid: str,
+    *,
+    repo_root: Path | None = None,
+    ob: Any = None,
+    shifts_dir: str = "",
+) -> str:
+    """Resolve ``project_id`` from a parent conversation shift card if present."""
+    cid = str(parent_cid or "").strip()
+    if not cid or cid.lower() == "human":
+        return ""
+    search_dirs: list[Path] = []
+    if shifts_dir:
+        search_dirs.append(Path(shifts_dir))
+    if ob is not None and hasattr(ob, "pcp_engine") and hasattr(ob.pcp_engine, "resolve_shifts_dir"):
+        try:
+            resolved = ob.pcp_engine.resolve_shifts_dir(
+                ws_root=repo_root,
+                explicit_shifts_dir=shifts_dir or None,
+            )
+            if resolved:
+                search_dirs.append(Path(resolved))
+        except Exception:  # noqa: BLE001, S110
+            pass
+    if repo_root is not None:
+        search_dirs.append(repo_root / ".ops" / "shifts")
+
+    from fractalpus.bus.self_cleaning_lease import (
+        active_shift_card_path,
+        archive_shift_card_path,
+    )
+
+    seen_dirs: set[Path] = set()
+    for sdir in search_dirs:
+        norm_dir = sdir.resolve() if sdir.exists() else sdir
+        if norm_dir in seen_dirs:
+            continue
+        seen_dirs.add(norm_dir)
+        for card_path in (
+            active_shift_card_path(sdir, cid),
+            archive_shift_card_path(sdir, cid),
+        ):
+            if not card_path.is_file():
+                continue
+            try:
+                data = json.loads(card_path.read_text(encoding="utf-8-sig"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(data, dict):
+                for key in ("project_id", "projectId", "antigravity_project_id"):
+                    val = str(data.get(key) or "").strip()
+                    if val:
+                        return val
+    return ""
+
+
+def _resolve_fast_spawn_project_id(
+    explicit: str = "",
+    *,
+    ob: Any = None,
+    repo_root: Path | None = None,
+    parent_cid: str = "",
+    manifest: Mapping[str, Any] | None = None,
+    shifts_dir: str = "",
+) -> str:
+    """Resolve ``project_id`` from explicit arg, manifest, parent card, env, or repo config."""
+    cand = str(explicit or "").strip()
+    if cand:
+        return cand
+    if isinstance(manifest, Mapping):
+        for key in ("project_id", "projectId", "antigravity_project_id"):
+            val = str(manifest.get(key) or "").strip()
+            if val:
+                return val
+    eff_parent = str(parent_cid or "").strip()
+    if not eff_parent and ob is not None and hasattr(ob, "_resolve_env_parent_cid"):
+        try:
+            eff_parent = str(ob._resolve_env_parent_cid() or "").strip()
+        except Exception:  # noqa: BLE001
+            eff_parent = ""
+    if eff_parent:
+        parent_pid = _extract_project_id_from_parent_card(
+            eff_parent,
+            repo_root=repo_root,
+            ob=ob,
+            shifts_dir=shifts_dir,
+        )
+        if parent_pid:
+            return parent_pid
+    if ob is not None and hasattr(ob, "resolve_project_id"):
+        try:
+            resolved = str(
+                ob.resolve_project_id(
+                    "",
+                    manifest=dict(manifest) if isinstance(manifest, Mapping) else None,
+                    cwd=repo_root,
+                )
+                or ""
+            ).strip()
+            if resolved:
+                return resolved
+        except Exception:  # noqa: BLE001, S110
+            pass
+    env_pid = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+    if env_pid:
+        return env_pid
+    try:
+        from scripts.config_loader import load_config
+
+        cfg = load_config(repo_root)
+        if isinstance(cfg, Mapping):
+            for key in ("antigravity_project_id", "project_id"):
+                val = str(cfg.get(key) or "").strip()
+                if val:
+                    return val
+    except Exception:  # noqa: BLE001, S110
+        pass
+    return ""
 
 
 def _resolve_fast_spawn_default_model(
@@ -835,7 +966,19 @@ def handle_launch_one_fast_spawn(args: Any, *, ob: Any = None) -> int:
         pcp_role=pcp_role,
         repo_root=repo_root,
     )
-    project_id = str(getattr(args, "project_id", "") or "").strip()
+    parent_cid = str(
+        getattr(args, "parent_cid", "")
+        or getattr(args, "parent_conversation_id", "")
+        or ""
+    ).strip()
+    shifts_dir = str(getattr(args, "shifts_dir", "") or "").strip()
+    project_id = _resolve_fast_spawn_project_id(
+        str(getattr(args, "project_id", "") or ""),
+        ob=ob,
+        repo_root=repo_root,
+        parent_cid=parent_cid,
+        shifts_dir=shifts_dir,
+    )
     allow_synthetic = bool(getattr(args, "allow_synthetic", False))
     dry_run = bool(getattr(args, "dry_run", False))
     try:

@@ -9,6 +9,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.bus.fast_spawn import _resolve_fast_spawn_project_id
 from fractalpus.bus.launch_cells import launch_facade as _lf
 
 
@@ -44,6 +45,13 @@ def dispatch_launch_one_lane(
     l0_goal_meta = ctx["l0_goal_meta"]
     raw_goal_arg = ctx["raw_goal_arg"]
     pcp_parent = ctx["pcp_parent"]
+    proj_id = _resolve_fast_spawn_project_id(
+        str(proj_id or getattr(args, "project_id", "") or ""),
+        ob=ob,
+        repo_root=effective_repo_root_one,
+        parent_cid=str(pcp_parent or ""),
+        shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+    )
     resolved_cwd = ctx["resolved_cwd"]
     lane_pool_plan = ctx["lane_pool_plan"]
     worktree_pool_meta = ctx["worktree_pool_meta"]
@@ -202,6 +210,8 @@ def dispatch_launch_one_lane(
                 cold_start_card["sniper_files"] = list(sniper_files) if sniper_files else []
             if owned_globs:
                 cold_start_card["owned_globs"] = list(owned_globs)
+            if proj_id:
+                cold_start_card["project_id"] = proj_id
             if isinstance(sniper_worktree, dict) and sniper_worktree.get("worktree_path"):
                 cold_start_card["worktree_path"] = str(sniper_worktree["worktree_path"])
                 if sniper_worktree.get("branch"):
@@ -306,6 +316,8 @@ def dispatch_launch_one_lane(
         rec["budget_reservation_id"] = budget_receipt["reservation_id"]
     if pcp_parent:
         rec["parent_conversation_id"] = pcp_parent
+    if proj_id:
+        rec["project_id"] = proj_id
     if owned_globs:
         rec["owned_globs"] = owned_globs
     if raw_issue:

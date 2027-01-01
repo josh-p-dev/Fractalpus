@@ -26,7 +26,7 @@ import tempfile
 import time
 from typing import Any, Literal
 
-TabletVerdict = Literal["CONFIRMED", "FALSIFIED", "BLOCKED_P0"]
+TabletVerdict = Literal["CONFIRMED", "FALSIFIED", "BLOCKED_P0", "NO_TABLETS_YET"]
 
 _DEFAULT_EXPIRY_DAYS = 90
 _DEFAULT_EXPIRY_UTC = (
@@ -382,10 +382,14 @@ def _file_probe(tablet_id: str) -> Callable[[_Scanner], _Probe]:
                     path = root / target
                     if targets is not None:
                         path = path.resolve(strict=True)
+                    elif not path.exists():
+                        continue
                     rel = path.relative_to(root)
                     if _eligible(tablet_id, rel):
                         sources.append((rel, _read_source(path)))
                 if not sources:
+                    if targets is None:
+                        return "NO_TABLETS_YET", ["No eligible source files yet"]
                     return "BLOCKED_P0", ["No eligible source files"]
                 verdict, evidence = cached(tuple(sources))
                 return verdict, list(evidence)
@@ -469,6 +473,8 @@ def _aggregate_verdict(diffs: Sequence[FalsificationDiff]) -> TabletVerdict:
         return "BLOCKED_P0"
     if any(d.verdict == "FALSIFIED" for d in diffs):
         return "FALSIFIED"
+    if all(d.verdict == "NO_TABLETS_YET" for d in diffs):
+        return "NO_TABLETS_YET"
     return "CONFIRMED"
 
 
@@ -1440,7 +1446,8 @@ def run_arrival_tablets(
                 is_expired = now >= expiry_dt
                 if not is_expired:
                     verdict, evidence = tablet.probe(root, norm_targets)
-                    firing += 1
+                    if verdict != "NO_TABLETS_YET":
+                        firing += 1
                 else:
                     verdict, evidence = "BLOCKED_P0", [f"Tablet expired at {tablet.expiry_utc}"]
                     expired_count += 1
@@ -1498,7 +1505,7 @@ def run_arrival_tablets(
         action="run_arrival_tablets",
         consumer_id="arrival_tablets_gate",
         activation_mechanism="direct_call",
-        effective=(report.checked > 0),
+        effective=(report.checked > 0 and report.verdict != "NO_TABLETS_YET"),
         provenance="live_execution",
         before=f"targets={len(norm_targets) if norm_targets is not None else 'hot_paths'}:tablets={len(active_tablets)}",
         after=f"{report.verdict}:checked={report.checked}:confirmed={report.confirmed}:blocked={report.blocked_p0}:falsified={report.falsified}",

@@ -44,6 +44,7 @@ __all__ = [
     "verify_bus_directory_entries",
     "verify_bus_directory_file",
     "verify_directory_lease_failover",
+    "verify_directory_session_pool_failover",
     "verify_quorum_lease_failover",
     "verify_stale_leader_write",
 ]
@@ -478,4 +479,32 @@ def verify_directory_lease_failover(
         digest_sha384=digest,
         verified_at_utc=verified_at,
         violations=[*failover.violations, *dir_result.violations],
+    )
+
+
+def verify_directory_session_pool_failover(
+    snapshots: Sequence[Sequence[Mapping[str, Any]]],
+    *,
+    pool_id: str = "default-pool",
+    messages: Sequence[str] | None = None,
+    quorum_required: int | None = None,
+    baseline_rotation_seq: Mapping[str, int] | None = None,
+    verified_at_utc: str | None = None,
+) -> Any:
+    """Delegate to ``directory_pool_failover_verifier.verify_session_pool_failover``.
+
+    Uses a deferred import to avoid circular import errors regardless of module
+    import order.
+    """
+    from fractalpus.bus_cells.directory_pool_failover_verifier import (
+        verify_session_pool_failover,
+    )
+
+    return verify_session_pool_failover(
+        snapshots,
+        pool_id=pool_id,
+        messages=messages,
+        quorum_required=quorum_required,
+        baseline_rotation_seq=baseline_rotation_seq,
+        verified_at_utc=verified_at_utc,
     )

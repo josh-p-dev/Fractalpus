@@ -176,3 +176,29 @@ def test_invalid_pool_input_fails_closed(bad_snapshots: object) -> None:
     result = verify_session_pool_failover(bad_snapshots, verified_at_utc=TS)  # type: ignore[arg-type]
     assert result.ok is False
     assert result.error_code == INVALID_POOL_INPUT
+
+
+def test_live_entrypoint_wiring_via_directory_lease_verifier() -> None:
+    import fractalpus.bus as bus_pkg
+    from fractalpus.bus_cells.directory_lease_verifier import (
+        verify_directory_session_pool_failover,
+    )
+
+    assert hasattr(bus_pkg, "__name__")
+    snap = [
+        _ep("pool-live-a", "cid-live-1", 1, status="active"),
+        _ep("pool-live-b", "cid-live-2", 1, status="dead"),
+    ]
+    res = verify_directory_session_pool_failover(
+        [snap],
+        pool_id="live-wiring-pool",
+        messages=["ping-1", "ping-2"],
+        quorum_required=1,
+        verified_at_utc=TS,
+    )
+    assert res.ok is True
+    assert res.delivered_messages == 2
+    assert res.dropped_messages == 0
+    assert res.routed_to_quarantined == 0
+    assert len(res.quarantined_endpoints) == 1
+    assert res.quarantined_endpoints[0].endpoint_id == "pool-live-b:cid-live-2"

@@ -290,6 +290,128 @@ def select_hub_daemon_engine(
     }
 
 
+def _normalize_cmd_tokens(cmdline: Any) -> list[str]:
+    if isinstance(cmdline, (list, tuple)):
+        return [str(tok).strip().lower() for tok in cmdline if str(tok).strip()]
+    if isinstance(cmdline, str):
+        return [tok.strip().lower() for tok in cmdline.split() if tok.strip()]
+    return []
+
+
+def _is_native_hub_exe_token(token: str) -> bool:
+    stem = Path(token.strip().strip('"').strip("'")).name.lower()
+    return stem in {
+        "fractalpus-native",
+        "fractalpus-native.exe",
+        "fractalpus-nativew",
+        "fractalpus-nativew.exe",
+    }
+
+
+def _is_matching_native_hub_lock(inspection: Any) -> bool:
+    """Return True when a live Pure-Blood Hub PID mismatches only due to short lock cmdline."""
+    if not getattr(inspection, "alive", False) or getattr(inspection, "pid", None) is None:
+        return False
+    data = getattr(inspection, "data", None)
+    if not isinstance(data, Mapping):
+        return False
+    if str(data.get("engine") or "").strip().lower() != NATIVE_DAEMON_ENGINE:
+        return False
+    live_identity = getattr(inspection, "live_identity", None)
+    live_tokens = _normalize_cmd_tokens(getattr(live_identity, "cmdline", None))
+    if not live_tokens:
+        return False
+    has_exe = any(_is_native_hub_exe_token(tok) for tok in live_tokens)
+    has_autopilot = "autopilot" in live_tokens
+    has_hub_run = "hub-run" in live_tokens
+    if not (has_exe and has_autopilot and has_hub_run):
+        return False
+    lock_tokens = _normalize_cmd_tokens(data.get("cmdline"))
+    if not lock_tokens:
+        return True
+    return all(
+        _is_native_hub_exe_token(tok) or tok in live_tokens
+        for tok in lock_tokens
+    )
+
+
+def inspect_hub_pid_lock(
+    pid_path: Path | str,
+    *,
+    pid_alive_fn: Any | None = None,
+    identity_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Inspect a hub PID lockfile while recognizing live Pure-Blood Hub short cmdline markers."""
+    from fractalpus.autopilot.cross_os_proc import inspect_pid_lock
+
+    inspection = inspect_pid_lock(
+        pid_path,
+        pid_alive_fn=pid_alive_fn,
+        identity_fn=identity_fn,
+    )
+    data = dict(inspection.data) if isinstance(inspection.data, Mapping) else {}
+    if inspection.is_active:
+        return {
+            "active": True,
+            "pid": int(inspection.pid) if inspection.pid is not None else None,
+            "engine": str(data.get("engine") or "") or None,
+            "status": "active",
+            "reason": str(inspection.reason or "none"),
+            "data": data,
+            "live_identity": inspection.live_identity,
+        }
+    if inspection.status == "pid_reused_cmdline_mismatch" and _is_matching_native_hub_lock(
+        inspection
+    ):
+        return {
+            "active": True,
+            "pid": int(inspection.pid) if inspection.pid is not None else None,
+            "engine": NATIVE_DAEMON_ENGINE,
+            "status": "active",
+            "reason": "native_blood_marker_match",
+            "data": data,
+            "live_identity": inspection.live_identity,
+        }
+    return {
+        "active": False,
+        "pid": None,
+        "engine": None,
+        "status": str(inspection.status),
+        "reason": str(inspection.reason),
+        "data": data,
+        "live_identity": inspection.live_identity,
+    }
+
+
+def reclaim_stale_hub_pid_lock(
+    pid_path: Path | str,
+    *,
+    pid_alive_fn: Any | None = None,
+    identity_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Reclaim a hub PID lockfile only when truly stale, preserving live Pure-Blood Hub PIDs."""
+    from fractalpus.autopilot.cross_os_proc import reclaim_stale_lockfile
+
+    inspected = inspect_hub_pid_lock(
+        pid_path,
+        pid_alive_fn=pid_alive_fn,
+        identity_fn=identity_fn,
+    )
+    if inspected["active"] and inspected["pid"] is not None:
+        return {
+            "reclaimed": False,
+            "active_pid": int(inspected["pid"]),
+            "reason": "active",
+            "status": "active",
+            "inspection": inspected,
+        }
+    return reclaim_stale_lockfile(
+        pid_path,
+        pid_alive_fn=pid_alive_fn,
+        identity_fn=identity_fn,
+    )
+
+
 def start_preferred_hub_daemon(
     *,
     state_path: Path | str | None = None,
@@ -308,10 +430,6 @@ def start_preferred_hub_daemon(
         repo_root=repo_root,
     )
     if selection["used_native"] and selection["binary_path"]:
-        from fractalpus.autopilot.cross_os_proc import (
-            inspect_pid_lock,
-            reclaim_stale_lockfile,
-        )
         from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
             spawn_detached_autopilot,
         )
@@ -319,7 +437,7 @@ def start_preferred_hub_daemon(
 
         paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
         paths["dir"].mkdir(parents=True, exist_ok=True)
-        pid_check = reclaim_stale_lockfile(paths["pid"])
+        pid_check = reclaim_stale_hub_pid_lock(paths["pid"])
         if pid_check.get("active_pid") is not None:
             existing_data = (pid_check.get("inspection") or {}).get("data") or {}
             return {
@@ -362,9 +480,9 @@ def start_preferred_hub_daemon(
         deadline = time.monotonic() + max(0.05, float(wait_timeout))
         winning_pid: int | None = None
         while time.monotonic() < deadline:
-            check = inspect_pid_lock(paths["pid"])
-            if check.is_active and check.pid is not None:
-                winning_pid = int(check.pid)
+            check = inspect_hub_pid_lock(paths["pid"])
+            if check["active"] and check["pid"] is not None:
+                winning_pid = int(check["pid"])
                 break
             if proc.poll() is not None:
                 break
@@ -1154,8 +1272,10 @@ __all__ = [
     "benchmark_daemon_resources",
     "collect_machine_telemetry",
     "evaluate_pressure_leases",
+    "inspect_hub_pid_lock",
     "is_python_hub_opt_out",
     "probe_native_hub_run_support",
+    "reclaim_stale_hub_pid_lock",
     "resolve_autopilot_hub_bin",
     "resolve_native_daemon_bin",
     "run_hub_tick",

@@ -292,6 +292,13 @@ _BOARD_HELP_TEXT: str = (
 # ---------------------------------------------------------------------------
 
 
+def _strangler_helpers() -> Any:
+    """Lazy-load ``cli_and_fastpath_helpers`` to preserve zero-heavy-import cold start."""
+    from fractalpus.strangler_cells import cli_and_fastpath_helpers
+
+    return cli_and_fastpath_helpers
+
+
 def _has_plugin_markers(path: str) -> bool:
     return os.path.isfile(os.path.join(path, "fractalpus.config.json")) or os.path.isdir(
         os.path.join(path, "pcp")
@@ -302,31 +309,6 @@ def _has_full_plugin_markers(path: str) -> bool:
     return os.path.isfile(os.path.join(path, "fractalpus.config.json")) and os.path.isdir(
         os.path.join(path, "scripts")
     )
-
-
-def resolve_plugin_root_fast() -> str:
-    """Resolve active plugin root using pure ``os.path`` (avoids ``pathlib`` / URL parser imports)."""
-    for env_key in ("FRACTALPUS_ROOT", "PLUGIN_ROOT"):
-        env_root = os.environ.get(env_key, "").strip()
-        if env_root:
-            cand = os.path.expanduser(env_root)
-            if _has_plugin_markers(cand):
-                return os.path.realpath(cand)
-
-    pkg_dir = os.path.dirname(os.path.realpath(__file__))
-    bundled = os.path.join(pkg_dir, "_plugin_root")
-    if _has_full_plugin_markers(bundled):
-        return bundled
-
-    checkout = os.path.dirname(pkg_dir)
-    if _has_full_plugin_markers(checkout):
-        return checkout
-
-    legacy_share = os.path.join(sys.prefix, "share", "fractalpus")
-    if _has_plugin_markers(legacy_share):
-        return os.path.realpath(legacy_share)
-
-    return checkout
 
 
 def _read_version_from_plugin_json_fast(plugin_root: str) -> str | None:
@@ -373,18 +355,6 @@ def _read_version_from_pyproject_fast(plugin_root: str) -> str | None:
     return None
 
 
-def resolve_version_fast(plugin_root: str | None = None) -> str:
-    """Resolve Fractalpus version without importing ``pathlib``, ``re``, or ``importlib.metadata``."""
-    root = plugin_root if plugin_root is not None else resolve_plugin_root_fast()
-    ver = _read_version_from_plugin_json_fast(root)
-    if ver:
-        return ver
-    ver = _read_version_from_pyproject_fast(root)
-    if ver:
-        return ver
-    return "0.0.0"
-
-
 def _write_stdout_safe(text: str) -> int:
     try:
         sys.stdout.write(text)
@@ -403,6 +373,59 @@ def is_root_help_fast(argv: list[str]) -> tuple[bool, bool]:
             return (False, False)
     has_help = any(tok in ("-h", "--help") for tok in argv)
     return (has_help, "--all" in argv) if has_help else (False, False)
+
+
+def _fast_deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    return _strangler_helpers().fast_deep_merge(base, override)
+
+
+def _fast_read_json_dict(path: Path) -> dict[str, Any] | None:
+    return _strangler_helpers().fast_read_json_dict(path)
+
+
+def _normalize_fast_exit_code(code: Any) -> int:
+    return int(_strangler_helpers().normalize_fast_exit_code(code))
+
+
+def _to_jsonable(obj: Any) -> Any:
+    return _strangler_helpers().to_jsonable(obj)
+
+
+def resolve_plugin_root_fast() -> str:
+    """Resolve active plugin root using pure ``os.path`` (avoids ``pathlib`` / URL parser imports)."""
+    for env_key in ("FRACTALPUS_ROOT", "PLUGIN_ROOT"):
+        env_root = os.environ.get(env_key, "").strip()
+        if env_root:
+            cand = os.path.expanduser(env_root)
+            if _has_plugin_markers(cand):
+                return os.path.realpath(cand)
+
+    pkg_dir = os.path.dirname(os.path.realpath(__file__))
+    bundled = os.path.join(pkg_dir, "_plugin_root")
+    if _has_full_plugin_markers(bundled):
+        return bundled
+
+    checkout = os.path.dirname(pkg_dir)
+    if _has_full_plugin_markers(checkout):
+        return checkout
+
+    legacy_share = os.path.join(sys.prefix, "share", "fractalpus")
+    if _has_plugin_markers(legacy_share):
+        return os.path.realpath(legacy_share)
+
+    return checkout
+
+
+def resolve_version_fast(plugin_root: str | None = None) -> str:
+    """Resolve Fractalpus version without importing ``pathlib``, ``re``, or ``importlib.metadata``."""
+    root = plugin_root if plugin_root is not None else resolve_plugin_root_fast()
+    ver = _read_version_from_plugin_json_fast(root)
+    if ver:
+        return ver
+    ver = _read_version_from_pyproject_fast(root)
+    if ver:
+        return ver
+    return "0.0.0"
 
 
 def format_root_help_fast() -> str:
@@ -632,26 +655,6 @@ def _parse_status_fast_args(rest: list[str]) -> tuple[str | None, str | None, bo
         else:
             return None
     return (repo_arg, plugins_dir_arg, as_json)
-
-
-def _fast_deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
-    out = dict(base)
-    for k, v in override.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = _fast_deep_merge(out[k], v)
-        else:
-            out[k] = v
-    return out
-
-
-def _fast_read_json_dict(path: Path) -> dict[str, Any] | None:
-    import json
-
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
 
 
 def _fast_is_junction(path: Path) -> bool:
@@ -1037,16 +1040,6 @@ def _handle_status_fast(
     else:
         print("Role overrides: (none)")
     return 0
-
-
-def _normalize_fast_exit_code(code: Any) -> int:
-    if code is None:
-        return 0
-    if isinstance(code, bool):
-        return 0 if code else 1
-    if isinstance(code, int):
-        return code
-    return 1
 
 
 def _dispatch_vitals_fast(forwarded: list[str]) -> int | None:
@@ -2010,25 +2003,6 @@ def _handle_hands(args: argparse.Namespace, *, get_cli_mod: Any = None) -> int:
 
         print(_fmt(subcmd, payload))
     return _hands_exit_code(subcmd, payload)
-
-
-def _to_jsonable(obj: Any) -> Any:
-    from dataclasses import asdict, is_dataclass
-    from pathlib import Path
-
-    if obj is None or isinstance(obj, (bool, int, float, str)):
-        return obj
-    if isinstance(obj, Path):
-        return str(obj)
-    if is_dataclass(obj) and not isinstance(obj, type):
-        return _to_jsonable(asdict(obj))
-    if hasattr(obj, "to_dict") and callable(obj.to_dict):
-        return _to_jsonable(obj.to_dict())
-    if isinstance(obj, dict):
-        return {str(k): _to_jsonable(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple, set, frozenset)):
-        return [_to_jsonable(v) for v in obj]
-    return str(obj)
 
 
 def _emit_json(payload: dict[str, Any]) -> None:

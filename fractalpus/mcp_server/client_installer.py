@@ -29,6 +29,9 @@ SUPPORTED_CLIENTS: tuple[str, ...] = (
     "windsurf",
     "zed",
     "antigravity",
+    "claude-code",
+    "codex",
+    "gemini-cli",
 )
 
 
@@ -39,6 +42,7 @@ class ClientSpec:
     name: str
     server_key: str
     config_path: Path
+    config_format: str = "json"
 
 
 def _xdg_config_home(home: Path, env: Mapping[str, str]) -> Path:
@@ -116,6 +120,22 @@ def detect_client_paths(
             name="antigravity",
             server_key="mcpServers",
             config_path=resolved_home / ".gemini" / "antigravity" / "mcp_config.json",
+        ),
+        "claude-code": ClientSpec(
+            name="claude-code",
+            server_key="mcpServers",
+            config_path=resolved_home / ".claude.json",
+        ),
+        "codex": ClientSpec(
+            name="codex",
+            server_key="mcp_servers",
+            config_path=resolved_home / ".codex" / "config.toml",
+            config_format="toml",
+        ),
+        "gemini-cli": ClientSpec(
+            name="gemini-cli",
+            server_key="mcpServers",
+            config_path=resolved_home / ".gemini" / "settings.json",
         ),
     }
 
@@ -198,10 +218,9 @@ def _create_backup(config_path: Path) -> Path:
     return backup_path
 
 
-def _atomic_write_json(config_path: Path, payload: Mapping[str, Any]) -> None:
-    """Atomically write JSON to ``config_path`` via a temp file in the same dir."""
+def _atomic_write_text(config_path: Path, rendered: str) -> None:
+    """Atomically write UTF-8 text to ``config_path`` via a temp file in the same dir."""
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    rendered = json.dumps(payload, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(
         dir=str(config_path.parent),
         prefix=f".{config_path.name}.",
@@ -219,6 +238,119 @@ def _atomic_write_json(config_path: Path, payload: Mapping[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_write_json(config_path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write JSON to ``config_path`` via a temp file in the same dir."""
+    _atomic_write_text(config_path, json.dumps(payload, indent=2) + "\n")
+
+
+def _toml_format_value(value: Any) -> str:
+    """Format a Python scalar or list of strings as a TOML literal."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_format_value(item) for item in value) + "]"
+    raise TypeError(f"Unsupported TOML value type: {type(value).__name__}")
+
+
+def _toml_section_bounds(
+    lines: list[str],
+    section_header: str,
+) -> tuple[int, int] | None:
+    """Locate ``[section_header]`` start (inclusive) and end (exclusive) line indices."""
+    target = f"[{section_header}]"
+    start: int | None = None
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        code = stripped.split("#", 1)[0].strip()
+        if start is None:
+            if code == target:
+                start = idx
+        elif code.startswith("[") and code.endswith("]"):
+            return start, idx
+    if start is not None:
+        return start, len(lines)
+    return None
+
+
+def _render_toml_section(section_header: str, entry: Mapping[str, Any]) -> list[str]:
+    out = [f"[{section_header}]"]
+    for key, value in entry.items():
+        out.append(f"{key} = {_toml_format_value(value)}")
+    return out
+
+
+def _toml_section_matches(raw_text: str, server_key: str, server_name: str, entry: Mapping[str, Any]) -> bool:
+    """Return True if ``raw_text`` already defines the exact server entry."""
+    try:
+        import tomllib
+
+        parsed = tomllib.loads(raw_text)
+    except (ImportError, ValueError):
+        return False
+    table = parsed.get(server_key)
+    if not isinstance(table, dict):
+        return False
+    return table.get(server_name) == dict(entry)
+
+
+def _upsert_toml_mcp_server(
+    raw_text: str,
+    server_key: str,
+    server_name: str,
+    entry: Mapping[str, Any],
+) -> tuple[str, bool]:
+    """Merge ``[server_key.server_name]`` into TOML text, preserving comments and other tables."""
+    section_header = f"{server_key}.{server_name}"
+    if raw_text and _toml_section_matches(raw_text, server_key, server_name, entry):
+        return raw_text, False
+
+    new_section = _render_toml_section(section_header, entry)
+    lines = raw_text.splitlines() if raw_text else []
+    bounds = _toml_section_bounds(lines, section_header)
+
+    if bounds is not None:
+        start, end = bounds
+        # Preserve trailing blank lines before the next section.
+        trail_start = end
+        while trail_start > start + 1 and not lines[trail_start - 1].strip():
+            trail_start -= 1
+        updated_lines = lines[:start] + new_section + lines[trail_start:]
+    else:
+        updated_lines = list(lines)
+        if updated_lines and updated_lines[-1].strip():
+            updated_lines.append("")
+        updated_lines.extend(new_section)
+
+    return "\n".join(updated_lines) + "\n", True
+
+
+def _remove_toml_mcp_server(
+    raw_text: str,
+    server_key: str,
+    server_name: str,
+) -> tuple[str, bool]:
+    """Remove ``[server_key.server_name]`` from TOML text, preserving comments and other tables."""
+    if not raw_text:
+        return raw_text, False
+    section_header = f"{server_key}.{server_name}"
+    lines = raw_text.splitlines()
+    bounds = _toml_section_bounds(lines, section_header)
+    if bounds is None:
+        return raw_text, False
+    start, end = bounds
+    updated_lines = lines[:start] + lines[end:]
+    while updated_lines and not updated_lines[-1].strip():
+        updated_lines.pop()
+    rendered = "\n".join(updated_lines) + ("\n" if updated_lines else "")
+    return rendered, True
 
 
 def _load_existing_config(config_path: Path) -> dict[str, Any]:
@@ -268,6 +400,56 @@ def _apply_client_change(
         "changed": False,
         "entry": entry,
     }
+
+    if spec.config_format == "toml":
+        try:
+            raw_text = (
+                config_path.read_text(encoding="utf-8")
+                if config_path.exists()
+                else ""
+            )
+            import tomllib
+
+            if raw_text.strip():
+                tomllib.loads(raw_text)
+        except (OSError, ValueError) as exc:
+            result["status"] = f"error: {exc}"
+            return result
+
+        if uninstall:
+            rendered, changed = _remove_toml_mcp_server(raw_text, server_key, SERVER_NAME)
+            if not changed:
+                result["status"] = "not_present"
+                return result
+            result["changed"] = True
+            if dry_run:
+                result["status"] = "would_uninstall"
+                return result
+            if config_path.exists():
+                backup = _create_backup(config_path)
+                result["backup_path"] = str(backup)
+            _atomic_write_text(config_path, rendered)
+            result["status"] = "uninstalled"
+            return result
+
+        assert entry is not None
+        rendered, changed = _upsert_toml_mcp_server(raw_text, server_key, SERVER_NAME, entry)
+        if not changed:
+            result["status"] = "unchanged"
+            return result
+        result["changed"] = True
+        if dry_run:
+            result["status"] = "would_install" if config_path.exists() else "would_create"
+            return result
+        if config_path.exists():
+            backup = _create_backup(config_path)
+            result["backup_path"] = str(backup)
+            status = "updated"
+        else:
+            status = "created"
+        _atomic_write_text(config_path, rendered)
+        result["status"] = status
+        return result
 
     try:
         config = _load_existing_config(config_path)
@@ -368,6 +550,7 @@ def install_mcp_client(
                 name=spec.name,
                 server_key=spec.server_key,
                 config_path=Path(config_path),
+                config_format=spec.config_format,
             )
         targets = [spec]
 

@@ -16,9 +16,13 @@ Key invariants:
 from __future__ import annotations
 
 import fnmatch
+import json
+import os
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fractalpus.memory.scar_eviction_policy import (
@@ -27,6 +31,7 @@ from fractalpus.memory.scar_eviction_policy import (
 )
 
 DEFAULT_MAX_CHARS: int = 600
+RECEIPT_SCHEMA_VERSION: str = "crucible.selective_memory.v1"
 _WILDCARD_ROLES: frozenset[str] = frozenset({"*", "all", "any"})
 
 
@@ -179,6 +184,77 @@ def _render_section(section: Mapping[str, Any] | str, idx: int) -> tuple[str, st
     return title, f"### {title}"
 
 
+def build_telemetry_receipt(
+    result: RoleTaskContextResult,
+    *,
+    role_id: str = "",
+    task_family: str = "",
+    max_chars: int = DEFAULT_MAX_CHARS,
+    now_utc: datetime | float | str | None = None,
+) -> dict[str, Any]:
+    """Build a structured telemetry receipt for a routed living-memory slice."""
+    if isinstance(now_utc, datetime):
+        timestamp = now_utc.isoformat()
+    elif now_utc is not None:
+        timestamp = str(now_utc)
+    else:
+        timestamp = datetime.now(timezone.utc).isoformat()
+    return {
+        "schema_version": RECEIPT_SCHEMA_VERSION,
+        "generated_at_utc": timestamp,
+        "role_id": role_id.strip().lower(),
+        "task_family": task_family.strip().lower(),
+        "char_count": result.char_count,
+        "max_chars": int(max_chars),
+        "within_budget": result.char_count <= int(max_chars),
+        "kept_sections": list(result.kept_sections),
+        "kept_scars": list(result.kept_scars),
+        "excluded_role_count": result.excluded_role_count,
+        "evicted_count": result.evicted_count,
+        "evicted_reason_codes": list(result.evicted_reason_codes),
+    }
+
+
+def _write_receipt_atomic(path: Path | str, receipt: Mapping[str, Any]) -> Path:
+    resolved = Path(path).expanduser()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{resolved.name}.",
+        suffix=".tmp",
+        dir=str(resolved.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, resolved)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return resolved
+
+
+def run_live_budget_crucible(
+    *,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    output_path: Path | str | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Run the 5-tier selective living-memory crucible via its dedicated organ."""
+    from fractalpus.crucibles.selective_memory_live_crucible import (
+        run_selective_memory_crucible,
+    )
+
+    return run_selective_memory_crucible(
+        max_chars=max_chars,
+        output_path=output_path,
+        now_utc=now_utc,
+    )
+
+
 def route_role_task_context(
     living_issue_sections: Sequence[Mapping[str, Any] | str] = (),
     scars: Sequence[Mapping[str, Any]] = (),
@@ -188,6 +264,8 @@ def route_role_task_context(
     owned_globs: Sequence[str] = (),
     max_chars: int = DEFAULT_MAX_CHARS,
     now_utc: datetime | float | str | None = None,
+    receipt_path: Path | str | None = None,
+    emit_receipt: bool = False,
 ) -> RoleTaskContextResult:
     """Filter, score, and compact living-issue sections and scars for a caller.
 
@@ -269,7 +347,7 @@ def route_role_task_context(
                 kept_scars.append(item_id)
 
     rendered = sep.join(selected_blocks)
-    return RoleTaskContextResult(
+    result = RoleTaskContextResult(
         text=rendered,
         char_count=len(rendered),
         kept_sections=tuple(kept_sections),
@@ -278,10 +356,24 @@ def route_role_task_context(
         evicted_count=eviction_report.evicted_count,
         evicted_reason_codes=tuple(evicted_reasons),
     )
+    if emit_receipt or receipt_path is not None:
+        receipt = build_telemetry_receipt(
+            result,
+            role_id=caller_role,
+            task_family=caller_family,
+            max_chars=budget,
+            now_utc=now_utc,
+        )
+        if receipt_path is not None:
+            _write_receipt_atomic(receipt_path, receipt)
+    return result
 
 
 __all__ = [
     "DEFAULT_MAX_CHARS",
+    "RECEIPT_SCHEMA_VERSION",
     "RoleTaskContextResult",
+    "build_telemetry_receipt",
     "route_role_task_context",
+    "run_live_budget_crucible",
 ]

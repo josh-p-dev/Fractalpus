@@ -38,6 +38,7 @@ priv fn run_cli_args_with_clock(args: [str]) -> u8 needs { std.sys.Stdio, std.sy
     }
     if subcmd == "merkle-check" { return run_merkle_check_cli(eff_args[1..]) }
     if subcmd == "merkle-fresh" { return run_merkle_fresh_cli(eff_args[1..]) }
+    if subcmd == "ipc-daemon" || subcmd == "ipc_daemon" { return dispatch_ipc_request("status") }
     let _ok = write_json_line("{\"ok\":false,\"error\":\"unknown hook verb\"}")
     2
 }

@@ -3,13 +3,15 @@
 Pure Python 3.10+ stdlib only, zero eager top-level ``fractalpus.*`` imports,
 zero PYTHONPATH required, LF line endings.
 
-Protocol:
-- TCP loopback only (``127.0.0.1``, ``::1``, ``localhost``) on an ephemeral
-  port (``port=0`` default) with ``TCP_NODELAY`` on both client and server.
-- JSON-line framing (one compact UTF-8 JSON object per line ending in ``\\n``).
-- Constant-time shared token verification via ``hmac.compare_digest``.
-- Atomic endpoint discovery file at ``<repo_root>/.ops/hook_daemon.json``.
-- Warm in-memory sibling hook modules loaded once at daemon startup/first use.
+- Protocol:
+  - TCP loopback only (``127.0.0.1``, ``::1``, ``localhost``) on an ephemeral
+    port (``port=0`` default) with ``TCP_NODELAY`` on both client and server.
+  - Dual framing: 4-byte big-endian uint32 length-prefixed UTF-8 JSON framing
+    AND JSON-line framing (one compact UTF-8 JSON object per line ending in ``\\n``).
+  - Constant-time shared token verification via ``hmac.compare_digest``.
+  - Atomic endpoint discovery file at ``<repo_root>/.ops/hook_daemon.json``.
+  - Warm in-memory sibling hook modules loaded once at daemon startup/first use.
+  - Optional idle-timeout self-exit (``--idle-timeout``).
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ import secrets
 import signal
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
@@ -49,6 +52,7 @@ _WARM_MODULES: tuple[str, ...] = (
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 _WIN32_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 _MAX_LINE_BYTES = 16 * 1024 * 1024
+_HEADER_STRUCT = struct.Struct("!I")
 
 _EVENT_ALIASES: dict[str, str] = {
     "preinvocation": "PreInvocation",
@@ -409,11 +413,14 @@ class _HookDaemonServer(socketserver.ThreadingTCPServer):
         server_address: tuple[str, int],
         token: str,
         loaded_modules: list[str],
+        idle_timeout_s: float | None = None,
     ) -> None:
         self.token = token
         self.loaded_modules = loaded_modules
         self.started_utc = _utc_now_iso()
         self.shutdown_event = threading.Event()
+        self.idle_timeout_s = float(idle_timeout_s) if idle_timeout_s and idle_timeout_s > 0 else None
+        self.last_activity = time.monotonic()
         super().__init__(server_address, _HookDaemonHandler)
 
     def server_bind(self) -> None:
@@ -423,13 +430,46 @@ class _HookDaemonServer(socketserver.ThreadingTCPServer):
 
 
 class _HookDaemonHandler(socketserver.StreamRequestHandler):
+    _framed: bool = False
+
+    def _read_request_bytes(self) -> bytes | None:
+        """Read either a JSON-line request (starts with ``{``) or a 4-byte BE length-prefixed frame."""
+        first = self.rfile.read(1)
+        if not first:
+            return None
+        if first == b"{":
+            self._framed = False
+            rest = self.rfile.readline(_MAX_LINE_BYTES)
+            raw = first + rest
+            if len(raw) > _MAX_LINE_BYTES:
+                raise ValueError("request_too_large")
+            return raw
+        self._framed = True
+        header_rest = self.rfile.read(_HEADER_STRUCT.size - 1)
+        if len(header_rest) != _HEADER_STRUCT.size - 1:
+            return None
+        (length,) = _HEADER_STRUCT.unpack(first + header_rest)
+        if length == 0 or length > _MAX_LINE_BYTES:
+            raise ValueError("request_too_large")
+        buf = bytearray()
+        while len(buf) < length:
+            chunk = self.rfile.read(length - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
     def handle(self) -> None:
         _set_nodelay(self.connection)
         server = self.server
         assert isinstance(server, _HookDaemonServer)
+        server.last_activity = time.monotonic()
 
         try:
-            raw_line = self.rfile.readline(_MAX_LINE_BYTES + 1)
+            raw_line = self._read_request_bytes()
+        except ValueError as exc:
+            self._send({"ok": False, "error": str(exc)})
+            return
         except OSError:
             return
         if not raw_line:
@@ -492,7 +532,8 @@ class _HookDaemonHandler(socketserver.StreamRequestHandler):
         self._send({"ok": False, "error": "unknown_op"})
 
     def _send(self, obj: dict[str, Any]) -> None:
-        encoded = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+        body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        encoded = (_HEADER_STRUCT.pack(len(body)) + body) if self._framed else (body + b"\n")
         try:
             self.wfile.write(encoded)
             self.wfile.flush()
@@ -549,14 +590,20 @@ def serve(
     state_path: str | Path | None = None,
     host: str = "127.0.0.1",
     port: int = 0,
+    idle_timeout_s: float | None = None,
 ) -> int:
-    """Run the warm hook daemon in the foreground until shutdown."""
+    """Run the warm hook daemon in the foreground until shutdown or idle timeout."""
     bound_host = _ensure_loopback_host(host)
     ep_path = resolve_state_path(repo_root=repo_root, state_path=state_path)
     loaded_modules = _warm_load_modules()
     token = secrets.token_hex(32)
 
-    server = _HookDaemonServer((bound_host, int(port)), token=token, loaded_modules=loaded_modules)
+    server = _HookDaemonServer(
+        (bound_host, int(port)),
+        token=token,
+        loaded_modules=loaded_modules,
+        idle_timeout_s=idle_timeout_s,
+    )
     actual_host, actual_port = server.server_address[0], int(server.server_address[1])
     endpoint = {
         "schema_version": SCHEMA_VERSION,
@@ -581,9 +628,21 @@ def serve(
             except (OSError, ValueError):
                 pass
 
+    if server.idle_timeout_s is not None:
+        def _idle_watchdog() -> None:
+            while not server.shutdown_event.is_set():
+                if (time.monotonic() - server.last_activity) >= server.idle_timeout_s:
+                    server.shutdown_event.set()
+                    threading.Thread(target=server.shutdown, daemon=True).start()
+                    return
+                server.shutdown_event.wait(timeout=min(1.0, max(0.05, server.idle_timeout_s / 4.0)))
+
+        threading.Thread(target=_idle_watchdog, daemon=True).start()
+
     try:
         server.serve_forever(poll_interval=0.1)
     finally:
+        server.shutdown_event.set()
         server.server_close()
         current = load_endpoint(ep_path)
         if current is not None and current.get("token") == token:
@@ -768,19 +827,30 @@ def dispatch_via_daemon(
     auto_start: bool = False,
     timeout_s: float = 1.0,
     connect_timeout_s: float = 0.05,
+    fallback_in_process: bool = False,
 ) -> tuple[dict[str, Any], float]:
-    """Dispatch a hook event through the warm daemon and return ``(response, rtt_ms)``."""
+    """Dispatch a hook event through the warm daemon and return ``(response, rtt_ms)``.
+
+    When ``fallback_in_process=True``, unreachable/dead daemon errors fall back to
+    in-process dispatch so safety blocks are never dropped.
+    """
     event_name = _normalize_event_name(event_type)
     if not event_name:
         raise ValueError(f"Unsupported hook event type: {event_type!r}")
     ep_path = resolve_state_path(repo_root=repo_root, state_path=state_path)
     endpoint = load_endpoint(ep_path)
     if endpoint is None:
+        if fallback_in_process and not auto_start:
+            t0 = time.perf_counter()
+            return _dispatch_event_in_process(event_name, payload), (time.perf_counter() - t0) * 1000.0
         if not auto_start:
             raise RuntimeError(f"hook_daemon endpoint not found: {ep_path}")
         ensure_daemon_running(repo_root=repo_root, state_path=ep_path)
         endpoint = load_endpoint(ep_path)
         if endpoint is None:
+            if fallback_in_process:
+                t0 = time.perf_counter()
+                return _dispatch_event_in_process(event_name, payload), (time.perf_counter() - t0) * 1000.0
             raise RuntimeError(f"hook_daemon endpoint unavailable after auto-start: {ep_path}")
     try:
         reply, rtt_ms = _rpc_call(
@@ -791,17 +861,26 @@ def dispatch_via_daemon(
         )
     except OSError:
         if not auto_start:
+            if fallback_in_process:
+                t0 = time.perf_counter()
+                return _dispatch_event_in_process(event_name, payload), (time.perf_counter() - t0) * 1000.0
             raise
-        ensure_daemon_running(repo_root=repo_root, state_path=ep_path)
-        endpoint = load_endpoint(ep_path)
-        if endpoint is None:
-            raise RuntimeError(f"hook_daemon endpoint unavailable after restart: {ep_path}")
-        reply, rtt_ms = _rpc_call(
-            endpoint,
-            {"op": "dispatch", "event": event_name, "payload": payload},
-            timeout_s=timeout_s,
-            connect_timeout_s=connect_timeout_s,
-        )
+        try:
+            ensure_daemon_running(repo_root=repo_root, state_path=ep_path)
+            endpoint = load_endpoint(ep_path)
+            if endpoint is None:
+                raise RuntimeError(f"hook_daemon endpoint unavailable after restart: {ep_path}")
+            reply, rtt_ms = _rpc_call(
+                endpoint,
+                {"op": "dispatch", "event": event_name, "payload": payload},
+                timeout_s=timeout_s,
+                connect_timeout_s=connect_timeout_s,
+            )
+        except (OSError, RuntimeError):
+            if fallback_in_process:
+                t0 = time.perf_counter()
+                return _dispatch_event_in_process(event_name, payload), (time.perf_counter() - t0) * 1000.0
+            raise
     if not reply.get("ok"):
         raise RuntimeError(f"hook_daemon dispatch error: {reply.get('error', 'unknown')}")
     response = reply.get("response")
@@ -833,6 +912,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--state-path", default=None)
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=0)
+    p_serve.add_argument("--idle-timeout", type=float, default=None)
 
     p_start = sub.add_parser("start", help="Start hook daemon in background")
     p_start.add_argument("--repo-root", default=None)
@@ -878,6 +958,7 @@ def main(argv: list[str] | None = None) -> int:
             state_path=args.state_path,
             host=args.host,
             port=args.port,
+            idle_timeout_s=args.idle_timeout,
         )
 
     if args.command == "start":

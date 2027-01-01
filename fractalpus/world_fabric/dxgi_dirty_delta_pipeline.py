@@ -25,6 +25,9 @@ from fractalpus.world_fabric.dirty_tile_index import (
 from fractalpus.world_fabric.speculative_tile_prefetcher import (
     SpeculativeTilePrefetcher,
 )
+from fractalpus.world_fabric.tile_diff_stream_broker import (
+    TileDiffStreamBroker,
+)
 
 
 @dataclass(frozen=True)
@@ -90,6 +93,7 @@ class DxgiDirtyDeltaPipeline:
         tile_size: int = 64,
         channels: int = 4,
         tile_prefetcher: SpeculativeTilePrefetcher | None = None,
+        stream_broker: TileDiffStreamBroker | None = None,
     ) -> None:
         self._tile_size = (
             tile_index.tile_size
@@ -106,6 +110,11 @@ class DxgiDirtyDeltaPipeline:
             tile_prefetcher
             if tile_prefetcher is not None
             else SpeculativeTilePrefetcher()
+        )
+        self.stream_broker = (
+            stream_broker
+            if stream_broker is not None
+            else TileDiffStreamBroker()
         )
         self._lock = threading.RLock()
 
@@ -295,6 +304,24 @@ class DxgiDirtyDeltaPipeline:
                 exc,
             )
 
+        try:
+            self.stream_broker.publish_frame_delta(
+                seat_id,
+                frame_id=resolved_frame_id,
+                frame_version=next_version,
+                width=width,
+                height=height,
+                tile_size=self._tile_size,
+                dirty_tiles=dirty_list,
+                observations=observations,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-open around optional stream broker
+            logging.getLogger(__name__).debug(
+                "tile diff stream broker skipped for seat=%s: %s",
+                seat_id,
+                exc,
+            )
+
         return result
 
     def get_tile_bytes(self, digest: str) -> bytes | None:
@@ -332,4 +359,5 @@ class DxgiDirtyDeltaPipeline:
                 "dirty_tiles_total": self._dirty_tiles_total,
                 "clean_tiles_preserved": self._clean_tiles_preserved,
                 "prefetcher": self.tile_prefetcher.snapshot_metrics(),
+                "stream_broker": self.stream_broker.snapshot_metrics(),
             }

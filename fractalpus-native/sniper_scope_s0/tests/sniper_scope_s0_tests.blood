@@ -278,10 +278,10 @@ pub fn test_sensitive_files_fail_closed() -> u8 {
     let sshkey = "${s_a}${s_b}"
 
     let paths: Vec<str> = [
-        dotenv,
+        dotenv.clone(),
         "${dotenv}.local",
         "sub/${dotenv}",
-        git_cfg,
+        git_cfg.clone(),
         "certs/${pem_file}",
         "keys/${key_file}",
         "ssh/${sshkey}"

@@ -992,6 +992,19 @@ class StigmergicBoard:
             except ValueError:
                 thermo_summary = None
 
+        claim_contention: dict[str, Any] | None = None
+        if hits and grouped["claim"]:
+            from fractalpus.stigmergic_board.contention_breaker import (
+                resolve_claim_contention as _resolve_claims,
+            )
+
+            claim_contention = _resolve_claims(
+                hits,
+                now=ts,
+                use_jev=use_jev,
+                ops_dir=self._infer_ops_dir(),
+            ).to_dict()
+
         base_digest: dict[str, Any] = {
             "prefix": norm_prefix,
             "count": len(hits),
@@ -1002,6 +1015,7 @@ class StigmergicBoard:
             "grouped": grouped,
             "replay_summary": replay_summary,
             "thermodynamics": thermo_summary,
+            "claim_contention": claim_contention,
             "scope_arbitration": s0_score["scope_arbitration"],
             "s0_engine": s0_score["engine"],
         }
@@ -1058,6 +1072,48 @@ class StigmergicBoard:
             ops_dir=self._infer_ops_dir(),
         )
         return base_digest
+
+    def resolve_claim_contention(
+        self,
+        prefix: str = "",
+        *,
+        min_strength: float = 0.05,
+        now: float | None = None,
+        decay_lambda: float = DEFAULT_DECAY_LAMBDA,
+        reinforce_alpha: float = DEFAULT_REINFORCE_ALPHA,
+        use_jev: bool = False,
+        suppress_losers: bool = False,
+    ) -> dict[str, Any]:
+        """Evaluate and optionally suppress competing claim pheromones under ``prefix``."""
+        from fractalpus.stigmergic_board.contention_breaker import (
+            resolve_claim_contention as _resolve_claims,
+        )
+
+        ts = time.time() if now is None else float(now)
+        claims = self.recall(
+            prefix=prefix,
+            kind="claim",
+            min_strength=0.0,
+            now=ts,
+            decay_lambda=decay_lambda,
+            reinforce_alpha=reinforce_alpha,
+        )
+        receipt = _resolve_claims(
+            claims,
+            now=ts,
+            min_strength=min_strength,
+            decay_lambda=decay_lambda,
+            reinforce_alpha=reinforce_alpha,
+            use_jev=use_jev,
+            ops_dir=self._infer_ops_dir(),
+        )
+        if suppress_losers:
+            for dec in receipt.decisions:
+                if dec.winner is None:
+                    continue
+                for loser_id in dec.suppressed_ids:
+                    self.supersede(loser_id, dec.winner.pheromone_id)
+        return receipt.to_dict()
 
     def build_clue_header(
         self,

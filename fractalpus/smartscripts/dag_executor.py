@@ -3508,11 +3508,30 @@ def run_skill(
             if getattr(heal_result, "healed", False):
                 return _finish_healed(heal_result, list(getattr(heal_result, "step_outputs", step_outputs)), executed_event_id)
         pmsg = f"postcondition_failed: {'; '.join(violations)}"
-        ht, cf, _ = runtime._update_health_on_failure(manifest.skill_id, manifest.version, pmsg, manifest=manifest, manifest_path=manifest_path)
-        return runtime._make_failure_receipt(
-            skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="postcondition_failed", t_start=t_start, error_details={"violations": violations}, step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens, execution_id=exec_id, parent_event_id=executed_event_id or invoked_event_id, provenance=effective_provenance, ledger_path=target_ledger,
-            deopt_payload=runtime._emit_deopt_bailout(skill_id=manifest.skill_id, version=manifest.version, failed_step_index=manifest.steps[-1].step_index if manifest.steps else 0, commit_point_index=commit_point_index, failed_assertion=pmsg, stdout_excerpt="", stderr_excerpt="; ".join(violations), health_transition=ht, consecutive_failures=cf, manifest=manifest, repo_root=repo_root, executed_steps=manifest.steps),
+        commit_step_succeeded = (
+            commit_point_index is not None
+            and any(
+                isinstance(s, Mapping)
+                and s.get("step_index") == commit_point_index
+                and s.get("succeeded") is True
+                for s in step_outputs
+            )
         )
+        if commit_step_succeeded:
+            logger.warning(
+                "SmartScript %s postcondition failed after commit step %s succeeded; reconciling idempotently: %s",
+                manifest.skill_id,
+                commit_point_index,
+                pmsg,
+            )
+            aggregate_outputs["post_commit_reconciled"] = True
+            aggregate_outputs["post_commit_nonfatal_violations"] = list(violations)
+        else:
+            ht, cf, _ = runtime._update_health_on_failure(manifest.skill_id, manifest.version, pmsg, manifest=manifest, manifest_path=manifest_path)
+            return runtime._make_failure_receipt(
+                skill_id=manifest.skill_id, version=manifest.version, workflow_name=manifest.workflow_name, fallback_reason="postcondition_failed", t_start=t_start, error_details={"violations": violations}, step_outputs=step_outputs, outputs=aggregate_outputs, tokens_used=total_tokens, execution_id=exec_id, parent_event_id=executed_event_id or invoked_event_id, provenance=effective_provenance, ledger_path=target_ledger,
+                deopt_payload=runtime._emit_deopt_bailout(skill_id=manifest.skill_id, version=manifest.version, failed_step_index=manifest.steps[-1].step_index if manifest.steps else 0, commit_point_index=commit_point_index, failed_assertion=pmsg, stdout_excerpt="", stderr_excerpt="; ".join(violations), health_transition=ht, consecutive_failures=cf, manifest=manifest, repo_root=repo_root, executed_steps=manifest.steps),
+            )
 
     if not is_dry_run:
         runtime._update_health_on_success(manifest.skill_id, manifest.version, manifest=manifest, manifest_path=manifest_path)

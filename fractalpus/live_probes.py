@@ -29,6 +29,9 @@ except ImportError:
     live_contract_canaries = None  # type: ignore[assignment]
     win32_popup_canary = None  # type: ignore[assignment]
 
+from urllib.parse import urlsplit
+
+from fractalpus.budget.ledger import HOSTED_JEV_ENDPOINT
 from fractalpus.strangler_cells.live_probes_helpers import (
     _PKG_ROOT,
     DEFAULT_GLOBAL_BUDGET_MS,
@@ -968,7 +971,9 @@ def _probe_network_jev_api(repo_root: Path, temp_dir: Path, env: dict[str, str],
     api_key = env.get("JEV_API_KEY", "").strip() or env.get("TYPESAFE_API_KEY", "").strip()
     if not api_key:
         return "UNAVAILABLE", "JEV_API_KEY_MISSING", "Set JEV_API_KEY to enable live Jev API reachability probe."
-    base_url = env.get("JEV_API_BASE_URL", "https://api.typesafe.ai").rstrip("/")
+    _u = urlsplit(HOSTED_JEV_ENDPOINT)
+    default_jev_base = f"{_u.scheme}://{_u.netloc}"
+    base_url = env.get("JEV_API_BASE_URL", default_jev_base).rstrip("/")
     req = urllib.request.Request(
         base_url,
         method="HEAD",
@@ -1246,7 +1251,7 @@ def _execute_single_probe(
                     env,
                     max(0.05, remaining_s),
                 )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — probe runner boundary converts any failure to FAILED result
         status = "FAILED"
         fail_code = spec.failure_code
         remediation = f"{spec.remediation} ({type(exc).__name__}: {exc})"
@@ -1325,7 +1330,7 @@ def run_live_probes(
                 skip_live=skip_live,
                 deadline_mono=dline,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — thread boundary converts any failure to FAILED result
             res = _make_result(
                 spec,
                 "FAILED",

@@ -187,7 +187,7 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
         pass
     try:
         proc.wait(timeout=0.15)
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         pass
     if proc.poll() is None and os.name == "nt" and isinstance(pid, int) and pid > 0:
         try:
@@ -199,11 +199,11 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
                 check=False,
                 creationflags=_SUBPROCESS_CREATIONFLAGS,
             )
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             pass
         try:
             proc.wait(timeout=0.25)
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
             pass
 
 
@@ -414,7 +414,7 @@ class _WarmHookWorker:
                 assert proc.stdout is not None
                 for line in proc.stdout:
                     out_q.put(line)
-            except Exception:
+            except (OSError, ValueError):
                 pass
             finally:
                 out_q.put(None)
@@ -425,7 +425,7 @@ class _WarmHookWorker:
                 for line in proc.stderr:
                     if len(self._stderr_tail) < 20:
                         self._stderr_tail.append(line.rstrip())
-            except Exception:
+            except (OSError, ValueError):
                 pass
 
         threading.Thread(target=_pump_stdout, daemon=True).start()
@@ -451,9 +451,8 @@ class _WarmHookWorker:
         If ``protocol_ok`` is False, caller may fall back to ``run_subprocess_with_timeout``.
         """
         with self._lock:
-            if self._proc is None or self._proc.poll() is not None:
-                if not self._start():
-                    return False, False, None, "", "failed to start warm hook worker"
+            if (self._proc is None or self._proc.poll() is not None) and not self._start():
+                return False, False, None, "", "failed to start warm hook worker"
             assert self._proc is not None and self._stdout_q is not None
             req = json.dumps(
                 {
@@ -510,11 +509,11 @@ class _WarmHookWorker:
                 try:
                     proc.stdin.write('{"cmd":"exit"}\n')
                     proc.stdin.flush()
-                except Exception:
+                except (OSError, ValueError):
                     pass
                 try:
                     proc.wait(timeout=0.08)
-                except Exception:
+                except (OSError, subprocess.SubprocessError):
                     pass
             if proc.poll() is None:
                 _kill_process_tree(proc)

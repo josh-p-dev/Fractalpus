@@ -114,3 +114,55 @@ def test_no_utc_import_in_owned_files() -> None:
     for path in owned:
         text = path.read_text(encoding="utf-8")
         assert forbidden not in text, f"UTC import found in {path}"
+
+
+def test_live_probes_helpers_live_entrypoints(tmp_path: Path) -> None:
+    import sys
+
+    timed_out, rc, stdout, _stderr = live_probes_helpers.run_subprocess_with_timeout(
+        [sys.executable, "-c", "print('hc3_ok')"],
+        timeout_s=15.0,
+    )
+    assert timed_out is False
+    assert rc == 0
+    assert "hc3_ok" in stdout
+
+    spec = live_probes_helpers.ProbeSpec(
+        id="core.bus_contract",
+        expected_level="UNIT_VERIFIED",
+        budget_ms=20,
+        failure_code="BUS_CONTRACT_FAILED",
+        remediation="Check bus contract.",
+        target="fractalpus/bus_contract.py",
+    )
+    assert live_probes.effective_budget_ms(spec, is_windows=False) == 20
+    worker = live_probes_helpers._WarmHookWorker(live_probes_helpers.build_scrubbed_env(tmp_path))
+    worker.close()
+    assert worker.broken is False
+
+
+def test_mcp_ghost_hands_helpers_live_entrypoints(tmp_path: Path) -> None:
+    from fractalpus.mcp_server import tools as mcp_tools
+
+    registered = ghost_hands_tools.register_ghost_hands_tools()
+    assert isinstance(registered, list)
+    tool_names = [t["name"] for t in mcp_tools.list_tools()]
+    assert "ghost_hands_watch" in tool_names
+
+    parsed_path = mcp_ghost_hands_helpers._parse_uri_or_path(str(tmp_path))
+    assert parsed_path == tmp_path
+
+    parsed_json = mcp_ghost_hands_helpers._parse_cli_json_stdout('log line\n{"ok": true, "n": 3}\n')
+    assert parsed_json == {"ok": True, "n": 3}
+
+    assert mcp_ghost_hands_helpers._validate_loopback_host({"host": "127.0.0.1"}, "host", "127.0.0.1") == "127.0.0.1"
+    redacted = mcp_ghost_hands_helpers._redact_secrets("Bearer abcdefghijklmnop")
+    assert "<redacted>" in redacted
+    sanitized = mcp_ghost_hands_helpers._sanitize_payload({"gh_cli_path": "bin", "token": "sk-1234567890123456"})
+    assert "native_cli_path" in sanitized
+    assert sanitized["token"] == "<redacted_key>"
+
+    saved = mcp_ghost_hands_helpers._save_handoff_store(tmp_path, [{"handoff_id": "h1", "status": "pending"}])
+    assert saved.is_file()
+    loaded = mcp_ghost_hands_helpers._load_handoff_store(tmp_path)
+    assert loaded == [{"handoff_id": "h1", "status": "pending"}]

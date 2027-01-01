@@ -284,7 +284,9 @@ def prune_stale_skill_dirs(
     ok = True
 
     for entry in dest_skills_dir.iterdir():
-        if entry.is_symlink():
+        is_junction_fn = getattr(entry, "is_junction", None)
+        is_junction = bool(callable(is_junction_fn) and is_junction_fn())
+        if entry.is_symlink() or is_junction:
             if entry.name in canonical_names:
                 kept_skill_dirs.append(entry.name)
                 continue
@@ -292,7 +294,10 @@ def prune_stale_skill_dirs(
                 pruned_skill_dirs.append(entry.name)
             else:
                 try:
-                    entry.unlink(missing_ok=True)
+                    if is_junction:
+                        entry.rmdir()
+                    else:
+                        entry.unlink(missing_ok=True)
                     pruned_skill_dirs.append(entry.name)
                 except OSError as exc:
                     ok = False
@@ -357,12 +362,12 @@ def sync_plugin_tree_incremental(
     if not dry_run:
         dst_root.mkdir(parents=True, exist_ok=True)
 
-    for dirpath, dirnames, filenames in os.walk(src_root, topdown=True):
+    for dirpath, dirnames, filenames in os.walk(src_root, topdown=True, followlinks=False):
         dir_p = Path(dirpath)
         rel_dir = dir_p.relative_to(src_root)
         kept_dirs: list[str] = []
         for dname in dirnames:
-            if dname in excluded_dirs:
+            if dname in excluded_dirs or dname.startswith("~"):
                 excluded_rel = (rel_dir / dname).as_posix() if str(rel_dir) != "." else dname
                 excluded_dirs_skipped.append(excluded_rel)
                 continue
@@ -370,6 +375,8 @@ def sync_plugin_tree_incremental(
         dirnames[:] = kept_dirs
 
         for fname in filenames:
+            if fname.startswith("~"):
+                continue
             src_file = dir_p / fname
             rel_file = src_file.relative_to(src_root)
             if is_excluded_plugin_relpath(rel_file, excluded_dirs=excluded_dirs):
@@ -416,11 +423,18 @@ def sync_plugin_tree_incremental(
     pruned_count += len(skill_prune["pruned_skill_dirs"])
 
     if dst_root.is_dir():
-        for dirpath, dirnames, filenames in os.walk(dst_root, topdown=False):
+        dirs_to_check: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(dst_root, topdown=True, followlinks=False):
+            dirnames[:] = [
+                d for d in dirnames if d not in excluded_dirs and not d.startswith("~")
+            ]
             dir_p = Path(dirpath)
             rel_dir = dir_p.relative_to(dst_root)
             if is_excluded_plugin_relpath(rel_dir, excluded_dirs=excluded_dirs):
+                dirnames[:] = []
                 continue
+            if dir_p != dst_root:
+                dirs_to_check.append(dir_p)
             for fname in filenames:
                 if fname == PLUGIN_RECEIPT_NAME and str(rel_dir) == ".":
                     continue
@@ -433,14 +447,17 @@ def sync_plugin_tree_incremental(
                             dst_file.unlink(missing_ok=True)
                         except OSError:
                             pass
-            if dir_p != dst_root:
-                try:
-                    if not any(dir_p.iterdir()):
-                        pruned_count += 1
-                        if not dry_run:
-                            dir_p.rmdir()
-                except OSError:
-                    pass
+        for dir_p in sorted(dirs_to_check, key=lambda p: len(p.parts), reverse=True):
+            try:
+                is_junc_fn = getattr(dir_p, "is_junction", None)
+                if dir_p.is_symlink() or (callable(is_junc_fn) and is_junc_fn()):
+                    continue
+                if not any(dir_p.iterdir()):
+                    pruned_count += 1
+                    if not dry_run:
+                        dir_p.rmdir()
+            except OSError:
+                pass
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
     return {
@@ -1254,10 +1271,16 @@ def run_local_main_with_full_sync(
         shadow_eviction["degraded"] = True
 
     # Step 3: Resolve target version, HEAD commit SHA, and dirty status.
+    def _run_git_bounded(*git_args: str, timeout: float = 30.0) -> Any:
+        try:
+            return _run_git(root, *git_args, timeout=timeout)
+        except TypeError:
+            return _run_git(root, *git_args)
+
     target_version = _read_repo_version(root)
     target_sha = ""
     try:
-        sha_proc = _run_git(root, "rev-parse", "HEAD")
+        sha_proc = _run_git_bounded("rev-parse", "HEAD", timeout=30.0)
         if sha_proc.returncode == 0:
             target_sha = (sha_proc.stdout or "").strip()
     except (OSError, subprocess.TimeoutExpired):
@@ -1266,7 +1289,7 @@ def run_local_main_with_full_sync(
     repo_dirty = False
     if target_sha and is_source_checkout:
         try:
-            status_proc = _run_git(root, "status", "--porcelain")
+            status_proc = _run_git_bounded("status", "--porcelain", timeout=30.0)
             if status_proc.returncode == 0 and bool((status_proc.stdout or "").strip()):
                 repo_dirty = True
         except (OSError, subprocess.TimeoutExpired):

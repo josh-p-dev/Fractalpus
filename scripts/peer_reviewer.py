@@ -376,7 +376,14 @@ def _can_discover_codex() -> bool:
 
 
 def _can_discover_claude() -> bool:
-    """Check if claude CLI is discoverable via env var or PATH."""
+    """Check if claude CLI is discoverable via invoke_claude_portable or fallback."""
+    claude_mod = _get_claude_portable()
+    if claude_mod is not None and hasattr(claude_mod, "discover_claude_cli"):
+        try:
+            if claude_mod.discover_claude_cli():
+                return True
+        except Exception:
+            pass
     env_p = os.environ.get("CLAUDE_CLI_PATH", "").strip()
     if env_p and Path(env_p).is_file():
         return True
@@ -956,8 +963,12 @@ def run_peer_review(
     token_telemetry: dict[str, Any] = {
         "input_tokens": None,
         "cached_input_tokens": None,
+        "cache_read_input_tokens": None,
         "output_tokens": None,
         "reasoning_tokens": None,
+        "total_cost_usd": None,
+        "session_id": None,
+        "duration_ms": None,
         "token_source": None,
     }
 
@@ -979,9 +990,11 @@ def run_peer_review(
                 prompt=eff_prompt,
                 cwd=eff_cwd,
                 model=eff_model,
-                effort=eff_effort if eff_effort != "auto" else None,
+                effort=eff_effort,
+                mode="review",
                 timeout=timeout,
                 dry_run=False,
+                policy_root=eff_cwd,
             )
             exit_code = receipt.exit_code
             output_text = receipt.result_text
@@ -991,6 +1004,21 @@ def run_peer_review(
                 dispatcher_skipped = True
                 dispatcher_status = str(getattr(receipt, "status", None) or "skipped")
                 dispatcher_reason = getattr(receipt, "reason", None)
+            if getattr(receipt, "input_tokens", None) is not None:
+                token_telemetry["input_tokens"] = receipt.input_tokens
+                token_telemetry["token_source"] = "claude_json"
+            if getattr(receipt, "cache_read_input_tokens", None) is not None:
+                token_telemetry["cache_read_input_tokens"] = receipt.cache_read_input_tokens
+                token_telemetry["cached_input_tokens"] = receipt.cache_read_input_tokens
+            if getattr(receipt, "output_tokens", None) is not None:
+                token_telemetry["output_tokens"] = receipt.output_tokens
+                token_telemetry["token_source"] = "claude_json"
+            if getattr(receipt, "total_cost_usd", None) is not None:
+                token_telemetry["total_cost_usd"] = receipt.total_cost_usd
+            if getattr(receipt, "session_id", None) is not None:
+                token_telemetry["session_id"] = receipt.session_id
+            if getattr(receipt, "duration_ms", None) is not None:
+                token_telemetry["duration_ms"] = receipt.duration_ms
         except Exception as exc:
             exit_code = 1
             error_msg = f"Failed to dispatch Claude review: {exc}"
@@ -1127,8 +1155,12 @@ def run_peer_review(
             "elapsed_s": elapsed_s,
             "input_tokens": token_telemetry.get("input_tokens"),
             "cached_input_tokens": token_telemetry.get("cached_input_tokens"),
+            "cache_read_input_tokens": token_telemetry.get("cache_read_input_tokens"),
             "output_tokens": token_telemetry.get("output_tokens"),
             "reasoning_tokens": token_telemetry.get("reasoning_tokens"),
+            "total_cost_usd": token_telemetry.get("total_cost_usd"),
+            "session_id": token_telemetry.get("session_id"),
+            "duration_ms": token_telemetry.get("duration_ms"),
             "token_source": token_telemetry.get("token_source"),
         }
         if astra_scars and (
@@ -1159,8 +1191,12 @@ def run_peer_review(
         "dry_run": False,
         "input_tokens": token_telemetry.get("input_tokens"),
         "cached_input_tokens": token_telemetry.get("cached_input_tokens"),
+        "cache_read_input_tokens": token_telemetry.get("cache_read_input_tokens"),
         "output_tokens": token_telemetry.get("output_tokens"),
         "reasoning_tokens": token_telemetry.get("reasoning_tokens"),
+        "total_cost_usd": token_telemetry.get("total_cost_usd"),
+        "session_id": token_telemetry.get("session_id"),
+        "duration_ms": token_telemetry.get("duration_ms"),
         "token_source": token_telemetry.get("token_source"),
     }
     if astra_scars is not None:

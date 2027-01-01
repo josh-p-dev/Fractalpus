@@ -23,9 +23,14 @@ from fractalpus.hud.executive_swarm_digest import (
     build_executive_swarm_digest,
     export_executive_swarm_digest,
 )
+from fractalpus.humanizer.briefing_receipt_grounder import (
+    BriefingGroundingReport,
+    verify_briefing_receipt_grounding,
+)
 from fractalpus.humanizer.mission_control_narrator import redact_mission_text
 
 __all__ = [
+    "BriefingGroundingReport",
     "ExecutiveSwarmDigestV1",
     "FounderExecutiveBriefingV1",
     "export_founder_briefing_digest",
@@ -221,6 +226,7 @@ class FounderExecutiveBriefingV1:
     receipt_refs: list[str] = field(default_factory=list)
     redaction_counts: dict[str, int] = field(default_factory=dict)
     swarm_digest: ExecutiveSwarmDigestV1 | None = None
+    grounding_report: BriefingGroundingReport | None = None
     schema_version: str = "FounderExecutiveBriefingV1"
     timestamp_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
@@ -278,6 +284,15 @@ class FounderExecutiveBriefingV1:
         else:
             lines.append("No receipt links recorded yet.")
 
+        if self.grounding_report is not None and not self.grounding_report.ok:
+            lines.extend(["", "## Grounding Verification Warning"])
+            lines.append(
+                f"Ungrounded claims detected ({len(self.grounding_report.ungrounded_claims)}); "
+                f"grounding ratio: {self.grounding_report.grounding_ratio:.2f}."
+            )
+            for claim in self.grounding_report.ungrounded_claims:
+                lines.append(f"- UNVERIFIED: {claim}")
+
         if self.swarm_digest is not None:
             lines.extend(["", self.swarm_digest.render_markdown()])
 
@@ -296,6 +311,8 @@ class FounderExecutiveBriefingV1:
             "redaction_counts": dict(self.redaction_counts),
             "timestamp_utc": self.timestamp_utc,
         }
+        if self.grounding_report is not None:
+            payload["grounding_report"] = self.grounding_report.to_dict()
         if self.swarm_digest is not None:
             payload["swarm_digest"] = self.swarm_digest.to_dict()
         return payload
@@ -312,6 +329,7 @@ def generate_founder_briefing(
     releases: Sequence[Mapping[str, Any]] = (),
     known_usernames: Sequence[str] = (),
     title: str = "Founder Executive Briefing",
+    receipts: Sequence[Any] | None = None,
 ) -> FounderExecutiveBriefingV1:
     """Generate a Bucket-A redacted plain-English founder executive briefing."""
     redaction_counts: dict[str, int] = {
@@ -424,7 +442,7 @@ def generate_founder_briefing(
         )
         _merge_redactions(redaction_counts, swarm_digest.redaction_counts)
 
-    return FounderExecutiveBriefingV1(
+    briefing = FounderExecutiveBriefingV1(
         headline=headline,
         merged_epics=clean_epics,
         velocity_summary=velocity_summary,
@@ -435,6 +453,12 @@ def generate_founder_briefing(
         redaction_counts=redaction_counts,
         swarm_digest=swarm_digest,
     )
+    ledger = receipt_refs if receipts is None else receipts
+    briefing.grounding_report = verify_briefing_receipt_grounding(
+        briefing.render_markdown(),
+        ledger,
+    )
+    return briefing
 
 
 def export_founder_briefing_digest(

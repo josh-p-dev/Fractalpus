@@ -28,9 +28,15 @@ __all__ = [
     "DISABLE_DISK_GUARD_ENV",
     "PROTECTED_WAVE_NAMES",
     "DEFAULT_MIN_AGE_HOURS",
+    "DEFAULT_MAX_TOOL_SPOOLS",
+    "DEFAULT_MAX_ARCHIVED_SHIFTS",
+    "DEFAULT_PODCASTS_TTL_HOURS",
+    "DEFAULT_PODCASTS_MAX_MB",
     "check_disk_space",
     "resolve_shared_cargo_target_dir",
     "get_shared_cargo_target_dir",
+    "consolidate_ops_cache",
+    "reap_ops_bloat",
     "audit_and_reap_ops",
     "main",
 ]
@@ -42,6 +48,17 @@ DEFAULT_CODE_GRAPH_MAX_MB = 128.0
 DISABLE_DISK_GUARD_ENV = "FRACTALPUS_DISABLE_DISK_GUARD"
 PROTECTED_WAVE_NAMES = frozenset({"v3_foom"})
 DEFAULT_MIN_AGE_HOURS = 24.0
+DEFAULT_MAX_TOOL_SPOOLS = 200
+DEFAULT_MAX_ARCHIVED_SHIFTS = 200
+DEFAULT_PODCASTS_TTL_HOURS = 168.0
+DEFAULT_PODCASTS_MAX_MB = 256.0
+
+_PROTECTED_TELEMETRY_NAMES = frozenset(
+    {"degraded_organs.jsonl", "octopus_ledger", "telemetry"}
+)
+_PROTECTED_CONSENT_NAMES = frozenset(
+    {"consent", ".consent", "consent.json", "consent_state.json"}
+)
 
 _WARN_GB_ENV = "FRACTALPUS_DISK_WARN_GB"
 _BLOCK_GB_ENV = "FRACTALPUS_DISK_BLOCK_GB"
@@ -1037,6 +1054,537 @@ def _audit_and_reap_code_graph(
             deleted.append(entry)
 
 
+def _is_protected_ops_bloat_path(path: Path, ops_path: Path) -> str | None:
+    """Return a protection reason string if *path* must never be pruned by ops bloat GC."""
+    name_lower = path.name.lower()
+    if name_lower in _PROTECTED_TELEMETRY_NAMES:
+        return f"protected_telemetry:{name_lower}"
+    if name_lower in _PROTECTED_CONSENT_NAMES:
+        return f"protected_consent:{name_lower}"
+    try:
+        rel_parts = tuple(part.lower() for part in path.relative_to(ops_path).parts)
+    except ValueError:
+        rel_parts = ()
+    for part in rel_parts:
+        if part in _PROTECTED_TELEMETRY_NAMES:
+            return f"protected_telemetry:{part}"
+        if part in _PROTECTED_CONSENT_NAMES:
+            return f"protected_consent:{part}"
+    if rel_parts and rel_parts[0] == "shifts":
+        if len(rel_parts) == 2 and rel_parts[1] not in {"archive", "archived"}:
+            return "protected_active_shift_card"
+        if len(rel_parts) >= 2 and rel_parts[1] == "active":
+            return "protected_active_shift_card"
+    return None
+
+
+def _delete_ops_entry(path: Path) -> None:
+    """Delete a file or directory without following symlinks or reparse points."""
+    if _is_link_or_reparse(path):
+        raise OSError("refusing to delete symlink or reparse point")
+    st = os.lstat(path)
+    if stat.S_ISDIR(st.st_mode):
+        _safe_rmtree(path)
+    else:
+        path.unlink()
+
+
+def consolidate_ops_cache(
+    ops_root: str | Path,
+    *,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Consolidate legacy ``<ops_root>/.cache`` into ``<ops_root>/cache``.
+
+    Refuses to traverse or delete symlinks/reparse points and never overwrites
+    newer destination files.
+    """
+    ops_path = Path(ops_root)
+    src_root = ops_path / ".cache"
+    dst_root = ops_path / "cache"
+    moved: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    removed_empty_dir = False
+
+    if not src_root.exists() and not _is_link_or_reparse(src_root):
+        return {
+            "ok": True,
+            "moved": moved,
+            "removed_empty_dir": removed_empty_dir,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    if _is_link_or_reparse(src_root):
+        msg = "Source .cache is a symlink or reparse point; refusing to consolidate."
+        skipped.append({"path": str(src_root), "reason": "reparse_or_symlink"})
+        errors.append({"path": str(src_root), "kind": "ops_cache_consolidation", "error": msg})
+        return {
+            "ok": False,
+            "moved": moved,
+            "removed_empty_dir": removed_empty_dir,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    if not src_root.is_dir():
+        msg = "Source .cache is not a directory; refusing to consolidate."
+        skipped.append({"path": str(src_root), "reason": "not_a_directory"})
+        errors.append({"path": str(src_root), "kind": "ops_cache_consolidation", "error": msg})
+        return {
+            "ok": False,
+            "moved": moved,
+            "removed_empty_dir": removed_empty_dir,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    if _is_link_or_reparse(dst_root):
+        msg = "Destination cache is a symlink or reparse point; refusing to consolidate."
+        skipped.append({"path": str(dst_root), "reason": "reparse_or_symlink"})
+        errors.append({"path": str(dst_root), "kind": "ops_cache_consolidation", "error": msg})
+        return {
+            "ok": False,
+            "moved": moved,
+            "removed_empty_dir": removed_empty_dir,
+            "skipped": skipped,
+            "errors": errors,
+        }
+
+    for current_root, dirnames, filenames in os.walk(src_root, topdown=True, followlinks=False):
+        current_path = Path(current_root)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            dpath = current_path / dname
+            if _is_link_or_reparse(dpath):
+                skipped.append({"path": str(dpath), "reason": "reparse_or_symlink"})
+                errors.append(
+                    {
+                        "path": str(dpath),
+                        "kind": "ops_cache_consolidation",
+                        "error": "Refusing to descend into symlink or reparse directory.",
+                    }
+                )
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            src_file = current_path / fname
+            if _is_link_or_reparse(src_file):
+                skipped.append({"path": str(src_file), "reason": "reparse_or_symlink"})
+                continue
+            rel = src_file.relative_to(src_root)
+            dst_file = dst_root / rel
+            if _is_link_or_reparse(dst_file):
+                skipped.append({"path": str(src_file), "reason": "dest_reparse_or_symlink"})
+                errors.append(
+                    {
+                        "path": str(dst_file),
+                        "kind": "ops_cache_consolidation",
+                        "error": "Destination is a symlink or reparse point.",
+                    }
+                )
+                continue
+            try:
+                src_st = os.lstat(src_file)
+            except OSError as exc:
+                errors.append(
+                    {
+                        "path": str(src_file),
+                        "kind": "ops_cache_consolidation",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                continue
+
+            if dst_file.exists():
+                try:
+                    dst_st = os.lstat(dst_file)
+                except OSError as exc:
+                    errors.append(
+                        {
+                            "path": str(dst_file),
+                            "kind": "ops_cache_consolidation",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+                    continue
+                if dst_st.st_mtime >= src_st.st_mtime:
+                    skip_entry: dict[str, Any] = {
+                        "src": str(src_file),
+                        "dst": str(dst_file),
+                        "reason": "dest_newer_or_equal",
+                        "removed_stale_source": False,
+                    }
+                    if apply:
+                        try:
+                            src_file.unlink()
+                            skip_entry["removed_stale_source"] = True
+                        except OSError as exc:
+                            errors.append(
+                                {
+                                    "path": str(src_file),
+                                    "kind": "ops_cache_consolidation",
+                                    "error": f"{type(exc).__name__}: {exc}",
+                                }
+                            )
+                    skipped.append(skip_entry)
+                    continue
+
+            move_entry = {
+                "src": str(src_file),
+                "dst": str(dst_file),
+                "size_bytes": int(src_st.st_size),
+            }
+            if apply:
+                try:
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(src_file), str(dst_file))
+                except OSError as exc:
+                    errors.append(
+                        {
+                            "path": str(src_file),
+                            "kind": "ops_cache_consolidation",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+                    continue
+            moved.append(move_entry)
+
+    if apply:
+        for current_root, _, _ in os.walk(src_root, topdown=False, followlinks=False):
+            current_path = Path(current_root)
+            try:
+                if not any(os.scandir(current_path)):
+                    current_path.rmdir()
+                    if current_path == src_root:
+                        removed_empty_dir = True
+            except OSError:
+                continue
+
+    return {
+        "ok": len(errors) == 0,
+        "moved": moved,
+        "removed_empty_dir": removed_empty_dir,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
+def reap_ops_bloat(
+    ops_root: str | Path,
+    *,
+    apply: bool = False,
+    max_tool_spools: int = DEFAULT_MAX_TOOL_SPOOLS,
+    max_archived_shifts: int = DEFAULT_MAX_ARCHIVED_SHIFTS,
+    podcasts_ttl_hours: float = DEFAULT_PODCASTS_TTL_HOURS,
+    podcasts_max_mb: float = DEFAULT_PODCASTS_MAX_MB,
+    active_session_start_epoch: float | None = None,
+    min_stale_binary_age_seconds: float = 0.0,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Prune bounded operational bloat under *ops_root*.
+
+    Dry-run by default (``apply=False`` performs zero deletions).
+    """
+    ops_path = Path(ops_root)
+    now_ts = time.time() if now_epoch is None else float(now_epoch)
+    candidates: list[dict[str, Any]] = []
+    protected: list[dict[str, Any]] = []
+    deleted: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    spools_trimmed: list[dict[str, Any]] = []
+    archived_shifts_trimmed: list[dict[str, Any]] = []
+    podcasts_trimmed: list[dict[str, Any]] = []
+    stale_binaries_removed: list[dict[str, Any]] = []
+
+    cache_consolidation = consolidate_ops_cache(ops_path, apply=apply)
+    errors.extend(cache_consolidation["errors"])
+
+    def _record_candidate(
+        entry_path: Path,
+        kind: str,
+        reason_code: str,
+        size_bytes: int,
+        mtime: float,
+        bucket: list[dict[str, Any]],
+    ) -> None:
+        item: dict[str, Any] = {
+            "path": str(entry_path),
+            "kind": kind,
+            "reason_code": reason_code,
+            "size_bytes": size_bytes,
+            "age_hours": round(max(0.0, now_ts - mtime) / 3600.0, 2),
+        }
+        candidates.append(item)
+        bucket.append(item)
+        if apply:
+            try:
+                _delete_ops_entry(entry_path)
+            except OSError as exc:
+                errors.append(
+                    {
+                        "path": str(entry_path),
+                        "kind": kind,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+            else:
+                deleted.append(item)
+
+    def _trim_bounded_dir(
+        target_dir: Path,
+        keep_count: int,
+        kind: str,
+        reason_code: str,
+        bucket: list[dict[str, Any]],
+    ) -> None:
+        if not target_dir.exists() and not _is_link_or_reparse(target_dir):
+            return
+        if _is_link_or_reparse(target_dir):
+            protected.append(
+                {
+                    "path": str(target_dir),
+                    "kind": kind,
+                    "reason_code": "reparse_or_symlink",
+                    "reason": "Directory is a symlink or reparse point.",
+                    "size_bytes": 0,
+                }
+            )
+            return
+        if not target_dir.is_dir():
+            return
+        items: list[tuple[Path, int, float]] = []
+        try:
+            with os.scandir(target_dir) as it:
+                for entry in it:
+                    ep = Path(entry.path)
+                    if _is_link_or_reparse(ep):
+                        protected.append(
+                            {
+                                "path": str(ep),
+                                "kind": kind,
+                                "reason_code": "reparse_or_symlink",
+                                "reason": "Entry is a symlink or reparse point.",
+                                "size_bytes": 0,
+                            }
+                        )
+                        continue
+                    protect_reason = _is_protected_ops_bloat_path(ep, ops_path)
+                    if protect_reason is not None:
+                        protected.append(
+                            {
+                                "path": str(ep),
+                                "kind": kind,
+                                "reason_code": protect_reason,
+                                "reason": f"Protected ops path ({protect_reason}).",
+                                "size_bytes": 0,
+                            }
+                        )
+                        continue
+                    size_bytes, newest_mtime = _inspect_tree(ep)
+                    items.append((ep, size_bytes, newest_mtime))
+        except OSError as exc:
+            errors.append(
+                {
+                    "path": str(target_dir),
+                    "kind": kind,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            return
+        items.sort(key=lambda t: (-t[2], t[0].name))
+        limit = max(0, int(keep_count))
+        for ep, size_bytes, newest_mtime in items[limit:]:
+            _record_candidate(ep, kind, reason_code, size_bytes, newest_mtime, bucket)
+
+    # 1. Bounded retention on <ops_root>/tool_spools.
+    _trim_bounded_dir(
+        ops_path / "tool_spools",
+        max_tool_spools,
+        "tool_spool",
+        "tool_spools_retention",
+        spools_trimmed,
+    )
+
+    # 2. Bounded retention on <ops_root>/shifts/archive and shifts/archived.
+    for archive_name in ("archive", "archived"):
+        _trim_bounded_dir(
+            ops_path / "shifts" / archive_name,
+            max_archived_shifts,
+            "archived_shift",
+            "archived_shifts_retention",
+            archived_shifts_trimmed,
+        )
+
+    # 3. TTL and size-cap retention on <ops_root>/podcasts.
+    podcasts_dir = ops_path / "podcasts"
+    if podcasts_dir.exists() or _is_link_or_reparse(podcasts_dir):
+        if _is_link_or_reparse(podcasts_dir):
+            protected.append(
+                {
+                    "path": str(podcasts_dir),
+                    "kind": "podcast",
+                    "reason_code": "reparse_or_symlink",
+                    "reason": "Podcasts directory is a symlink or reparse point.",
+                    "size_bytes": 0,
+                }
+            )
+        elif podcasts_dir.is_dir():
+            podcast_items: list[tuple[Path, int, float]] = []
+            try:
+                with os.scandir(podcasts_dir) as it:
+                    for entry in it:
+                        ep = Path(entry.path)
+                        if _is_link_or_reparse(ep):
+                            protected.append(
+                                {
+                                    "path": str(ep),
+                                    "kind": "podcast",
+                                    "reason_code": "reparse_or_symlink",
+                                    "reason": "Entry is a symlink or reparse point.",
+                                    "size_bytes": 0,
+                                }
+                            )
+                            continue
+                        protect_reason = _is_protected_ops_bloat_path(ep, ops_path)
+                        if protect_reason is not None:
+                            protected.append(
+                                {
+                                    "path": str(ep),
+                                    "kind": "podcast",
+                                    "reason_code": protect_reason,
+                                    "reason": f"Protected ops path ({protect_reason}).",
+                                    "size_bytes": 0,
+                                }
+                            )
+                            continue
+                        size_bytes, newest_mtime = _inspect_tree(ep)
+                        podcast_items.append((ep, size_bytes, newest_mtime))
+            except OSError as exc:
+                errors.append(
+                    {
+                        "path": str(podcasts_dir),
+                        "kind": "podcast",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+            else:
+                ttl_seconds = max(0.0, float(podcasts_ttl_hours)) * 3600.0
+                max_bytes = max(0.0, float(podcasts_max_mb)) * _BYTES_PER_MB
+                survivors: list[tuple[Path, int, float]] = []
+                for ep, size_bytes, newest_mtime in sorted(
+                    podcast_items, key=lambda t: (-t[2], t[0].name)
+                ):
+                    if (now_ts - newest_mtime) > ttl_seconds:
+                        _record_candidate(
+                            ep,
+                            "podcast",
+                            "podcast_ttl_expired",
+                            size_bytes,
+                            newest_mtime,
+                            podcasts_trimmed,
+                        )
+                    else:
+                        survivors.append((ep, size_bytes, newest_mtime))
+                running_bytes = 0
+                for ep, size_bytes, newest_mtime in survivors:
+                    if running_bytes + size_bytes > max_bytes:
+                        _record_candidate(
+                            ep,
+                            "podcast",
+                            "podcast_size_exceeded",
+                            size_bytes,
+                            newest_mtime,
+                            podcasts_trimmed,
+                        )
+                    else:
+                        running_bytes += size_bytes
+
+    # 4. Remove stale `.stale.*` files under <ops_root>.
+    if ops_path.exists() and not _is_link_or_reparse(ops_path) and ops_path.is_dir():
+        min_stale_age = max(0.0, float(min_stale_binary_age_seconds))
+        for current_root, dirnames, filenames in os.walk(ops_path, topdown=True, followlinks=False):
+            current_path = Path(current_root)
+            dirnames[:] = [
+                d for d in sorted(dirnames) if not _is_link_or_reparse(current_path / d)
+            ]
+            for fname in sorted(filenames):
+                if ".stale." not in fname.lower():
+                    continue
+                fpath = current_path / fname
+                if _is_link_or_reparse(fpath):
+                    protected.append(
+                        {
+                            "path": str(fpath),
+                            "kind": "stale_binary",
+                            "reason_code": "reparse_or_symlink",
+                            "reason": "File is a symlink or reparse point.",
+                            "size_bytes": 0,
+                        }
+                    )
+                    continue
+                protect_reason = _is_protected_ops_bloat_path(fpath, ops_path)
+                if protect_reason is not None:
+                    protected.append(
+                        {
+                            "path": str(fpath),
+                            "kind": "stale_binary",
+                            "reason_code": protect_reason,
+                            "reason": f"Protected ops path ({protect_reason}).",
+                            "size_bytes": 0,
+                        }
+                    )
+                    continue
+                try:
+                    st = os.lstat(fpath)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                mtime = float(st.st_mtime)
+                is_stale = (
+                    mtime < float(active_session_start_epoch)
+                    if active_session_start_epoch is not None
+                    else (now_ts - mtime) > min_stale_age
+                )
+                if not is_stale:
+                    protected.append(
+                        {
+                            "path": str(fpath),
+                            "kind": "stale_binary",
+                            "reason_code": "newer_than_session_start",
+                            "reason": "File is not older than the stale binary cutoff.",
+                            "size_bytes": int(st.st_size),
+                        }
+                    )
+                    continue
+                _record_candidate(
+                    fpath,
+                    "stale_binary",
+                    "stale_binary_cleanup",
+                    int(st.st_size),
+                    mtime,
+                    stale_binaries_removed,
+                )
+
+    return {
+        "ok": len(errors) == 0,
+        "dry_run": not apply,
+        "cache_consolidation": cache_consolidation,
+        "spools_trimmed": spools_trimmed,
+        "archived_shifts_trimmed": archived_shifts_trimmed,
+        "podcasts_trimmed": podcasts_trimmed,
+        "stale_binaries_removed": stale_binaries_removed,
+        "candidates": candidates,
+        "protected": protected,
+        "deleted": deleted,
+        "errors": errors,
+    }
+
+
 def audit_and_reap_ops(
     ops_root: str | Path,
     *,
@@ -1051,6 +1599,12 @@ def audit_and_reap_ops(
     now_epoch: float | None = None,
     code_graph_max_mb: float | None = None,
     env: Mapping[str, str] | None = None,
+    max_tool_spools: int = DEFAULT_MAX_TOOL_SPOOLS,
+    max_archived_shifts: int = DEFAULT_MAX_ARCHIVED_SHIFTS,
+    podcasts_ttl_hours: float = DEFAULT_PODCASTS_TTL_HOURS,
+    podcasts_max_mb: float = DEFAULT_PODCASTS_MAX_MB,
+    active_session_start_epoch: float | None = None,
+    min_stale_binary_age_seconds: float = 0.0,
 ) -> dict[str, Any]:
     """Audit (and optionally reap) stale operational artifacts under *ops_root*.
 
@@ -1289,6 +1843,18 @@ def audit_and_reap_ops(
         errors=errors,
     )
 
+    ops_bloat = reap_ops_bloat(
+        ops_path,
+        apply=apply,
+        max_tool_spools=max_tool_spools,
+        max_archived_shifts=max_archived_shifts,
+        podcasts_ttl_hours=podcasts_ttl_hours,
+        podcasts_max_mb=podcasts_max_mb,
+        active_session_start_epoch=active_session_start_epoch,
+        min_stale_binary_age_seconds=min_stale_binary_age_seconds,
+        now_epoch=now_ts,
+    )
+
     candidates.sort(key=lambda item: item["path"])
     protected.sort(key=lambda item: item["path"])
     deleted.sort(key=lambda item: item["path"])
@@ -1299,7 +1865,7 @@ def audit_and_reap_ops(
 
     return {
         "schema_version": SCHEMA_VERSION,
-        "ok": len(errors) == 0,
+        "ok": len(errors) == 0 and bool(ops_bloat["ok"]),
         "dry_run": not apply,
         "ops_root": str(ops_path),
         "min_age_hours": min_age,
@@ -1307,6 +1873,7 @@ def audit_and_reap_ops(
         "protected": protected,
         "deleted": deleted,
         "errors": errors,
+        "ops_bloat": ops_bloat,
         "reclaimable_bytes": reclaimable_bytes,
         "reclaimable_gb": round(reclaimable_bytes / _BYTES_PER_GB, 4),
         "reclaimed_bytes": reclaimed_bytes,

@@ -1,0 +1,64 @@
+{
+  "schema_version": "smartscript.v2.1",
+  "id": "role-evolver",
+  "plan_id": "role-evolver",
+  "uri": "depot://library/role-evolver",
+  "extends": "depot://bases/3gear-core",
+  "effect_row": [
+    "read_only"
+  ],
+  "metadata": {
+    "category": "roles",
+    "extends": "depot://bases/3gear-core",
+    "description": "Bundled offline fallback pack for reviewing role outcomes and drafting evidence-backed role evolution proposals.",
+    "provenance": "s0_deterministic",
+    "offline_fallback": true,
+    "unkeyed_status": "UNVERIFIED_OFFLINE",
+    "no_artificial_caps": true,
+    "uri": "depot://library/role-evolver"
+  },
+  "nodes": [
+    {
+      "id": "s0_scan_role_outcomes",
+      "kind": "det",
+      "depends_on": [],
+      "spec": {
+        "effect_class": "pure",
+        "idempotent": true,
+        "provenance": "s0_deterministic",
+        "description": "Scan recorded role outcome telemetry and execution receipts deterministically to surface recurring failure patterns and coverage gaps."
+      }
+    },
+    {
+      "id": "s1_jev_role_critique",
+      "kind": "jev_s1",
+      "depends_on": [
+        "s0_scan_role_outcomes"
+      ],
+      "spec": {
+        "wire_type": "noul",
+        "fallback_kind": "det",
+        "offline_status": "UNVERIFIED_OFFLINE",
+        "description": "Optional hosted Jev System-1 critique for role boundary drift, ambiguous ownership, or missing verification checks. Reports UNVERIFIED_OFFLINE when unkeyed.",
+        "questions": [
+          "has_role_boundary_drift",
+          "has_missing_verification_checks",
+          "has_ungrounded_evolution_claims"
+        ]
+      }
+    },
+    {
+      "id": "s2_emit_role_evolution_draft",
+      "kind": "embedded_s2",
+      "depends_on": [
+        "s1_jev_role_critique"
+      ],
+      "spec": {
+        "fallback_kind": "det",
+        "output_schema": "json_object",
+        "provenance": "s0_deterministic",
+        "description": "Emit a structured role evolution draft referencing S0 deterministic findings; never promotes or verifies changes when S1/S2 are unkeyed."
+      }
+    }
+  ]
+}

@@ -460,6 +460,188 @@ def ack_serving_process_generation(
     return existing
 
 
+def _normalize_tool_names(tools: Any) -> list[str]:
+    """Return sorted, deduplicated tool names derived dynamically from a registry."""
+    if tools is None:
+        return []
+    raw_items: list[Any]
+    if isinstance(tools, dict):
+        raw_items = list(tools.keys())
+    elif isinstance(tools, (str, bytes)):
+        raw_items = [tools]
+    else:
+        try:
+            raw_items = list(tools)
+        except TypeError:
+            return []
+    names: set[str] = set()
+    for item in raw_items:
+        candidate = ""
+        if isinstance(item, str):
+            candidate = item.strip()
+        elif isinstance(item, dict):
+            candidate = str(item.get("name") or "").strip()
+        else:
+            attr = getattr(item, "name", None)
+            if isinstance(attr, str):
+                candidate = attr.strip()
+        if candidate:
+            names.add(candidate)
+    return sorted(names)
+
+
+def _compute_reload_required(root: Path, observed_epoch: Any) -> bool:
+    """Return True when ``.ops/upgrade_epoch.json`` has advanced past ``observed_epoch``."""
+    epoch_data = read_upgrade_epoch(root)
+    current_epoch = _extract_epoch_int(epoch_data)
+    if current_epoch is None:
+        return False
+    obs_int: int | None = None
+    if isinstance(observed_epoch, int) and not isinstance(observed_epoch, bool) and observed_epoch >= 0:
+        obs_int = observed_epoch
+    elif isinstance(observed_epoch, str) and observed_epoch.strip().isdigit():
+        obs_int = int(observed_epoch.strip())
+    if obs_int is None:
+        return True
+    return current_epoch > obs_int
+
+
+def register_mcp_server_live(
+    repo_root: Path | str,
+    *,
+    tools: Any,
+    version: str = "",
+    observed_upgrade_epoch: int | str | None = None,
+    observed_upgrade_epoch_sha256: str = "",
+    serving_pid: int | None = None,
+    server_name: str = "fractalpus",
+    commit_sha: str = "",
+) -> dict[str, Any]:
+    """Atomically register an active MCP server with dynamic ``tool_count`` and version."""
+    root = Path(repo_root).expanduser().resolve()
+    manifest_path = root / ".ops" / MCP_LIVE_MANIFEST_NAME
+    existing = _read_json_dict(manifest_path) or {}
+    tool_list = _normalize_tool_names(tools)
+    resolved_version = str(version or "").strip() or _resolve_package_version(root)
+    pid_val = int(serving_pid) if serving_pid is not None else os.getpid()
+
+    epoch_data = read_upgrade_epoch(root) or {}
+    effective_epoch: int | str | None = observed_upgrade_epoch
+    if effective_epoch is None:
+        effective_epoch = _extract_epoch_int(epoch_data)
+    effective_digest = str(observed_upgrade_epoch_sha256 or "").strip().lower()
+    if not effective_digest and epoch_data:
+        effective_digest = str(epoch_data.get("upgrade_epoch_sha256") or "").strip().lower()
+
+    reload_required = _compute_reload_required(root, effective_epoch)
+    now_iso = _utc_now_iso()
+    existing_receipts = existing.get("effective_receipts")
+    if not isinstance(existing_receipts, dict):
+        existing_receipts = {}
+
+    payload: dict[str, Any] = {
+        **existing,
+        "schema_version": "1.0",
+        "server_name": str(server_name or "fractalpus").strip() or "fractalpus",
+        "pid": pid_val,
+        "serving_pid": pid_val,
+        "repo_root": str(root),
+        "version": resolved_version,
+        "tools": tool_list,
+        "tool_count": len(tool_list),
+        "observed_upgrade_epoch": effective_epoch,
+        "observed_upgrade_epoch_sha256": effective_digest or None,
+        "loaded_generation": effective_epoch,
+        "upgrade_epoch": effective_epoch,
+        "reload_required": reload_required,
+        "generation_state": "pending" if reload_required else "active",
+        "effective_invocations": int(existing.get("effective_invocations") or 0),
+        "effective_receipts": existing_receipts,
+        "updated_utc": now_iso,
+    }
+    if commit_sha:
+        payload["commit_sha"] = str(commit_sha).strip()
+    _atomic_write_json(manifest_path, payload)
+    return payload
+
+
+def record_mcp_tool_invocation(
+    repo_root: Path | str,
+    *,
+    tool_name: str,
+    status: str = "effective",
+    tools: Any = None,
+    version: str = "",
+    serving_pid: int | None = None,
+) -> dict[str, Any]:
+    """Atomically increment ``effective_invocations`` and record an ``mcp:<tool_name>`` receipt."""
+    clean_tool = str(tool_name or "").strip()
+    if not clean_tool:
+        raise ValueError("tool_name must be a non-empty string")
+    root = Path(repo_root).expanduser().resolve()
+    manifest_path = root / ".ops" / MCP_LIVE_MANIFEST_NAME
+    existing = _read_json_dict(manifest_path) or {
+        "schema_version": "1.0",
+        "server_name": "fractalpus",
+        "pid": int(serving_pid) if serving_pid is not None else os.getpid(),
+        "repo_root": str(root),
+        "tool_count": 0,
+        "tools": [],
+    }
+    if tools is not None:
+        tool_list = _normalize_tool_names(tools)
+        existing["tools"] = tool_list
+        existing["tool_count"] = len(tool_list)
+
+    resolved_version = (
+        str(version or "").strip()
+        or str(existing.get("version") or "").strip()
+        or _resolve_package_version(root)
+    )
+    if resolved_version:
+        existing["version"] = resolved_version
+    if serving_pid is not None:
+        pid_val = int(serving_pid)
+        existing["pid"] = pid_val
+        existing["serving_pid"] = pid_val
+
+    observed_ref = existing.get("observed_upgrade_epoch")
+    if observed_ref is None:
+        observed_ref = existing.get("loaded_generation")
+    existing["reload_required"] = _compute_reload_required(root, observed_ref)
+
+    next_count = int(existing.get("effective_invocations") or 0) + 1
+    now_iso = _utc_now_iso()
+    norm_status = str(status or "effective").strip().lower() or "effective"
+    receipt_key = f"mcp:{clean_tool}"
+    receipt: dict[str, Any] = {
+        "receipt_key": receipt_key,
+        "tool_name": clean_tool,
+        "status": norm_status,
+        "timestamp_utc": now_iso,
+        "invocation_seq": next_count,
+    }
+    existing_receipts = existing.get("effective_receipts")
+    if not isinstance(existing_receipts, dict):
+        existing_receipts = {}
+    prev_entry = existing_receipts.get(receipt_key)
+    prev_tool_count = int(prev_entry.get("count") or 0) if isinstance(prev_entry, dict) else 0
+    existing_receipts[receipt_key] = {
+        "receipt_key": receipt_key,
+        "tool_name": clean_tool,
+        "status": norm_status,
+        "count": prev_tool_count + 1,
+        "last_timestamp_utc": now_iso,
+    }
+    existing["effective_invocations"] = next_count
+    existing["last_effective_receipt"] = receipt
+    existing["effective_receipts"] = existing_receipts
+    existing["updated_utc"] = now_iso
+
+    _atomic_write_json(manifest_path, existing)
+    return existing
+
+
 __all__ = [
     "MCP_LIVE_MANIFEST_NAME",
     "UPGRADE_EPOCH_NAME",
@@ -468,6 +650,8 @@ __all__ = [
     "compute_sha256_file",
     "read_mcp_server_live",
     "read_upgrade_epoch",
+    "record_mcp_tool_invocation",
+    "register_mcp_server_live",
     "resolve_head_commit_sha",
     "stamp_mcp_server_live_epoch",
     "stamp_upgrade_epoch",

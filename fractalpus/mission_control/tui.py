@@ -8,6 +8,10 @@ import time
 from pathlib import Path
 from typing import Any
 
+from fractalpus.humanizer.mission_control_narrator import (
+    format_goose_mode_cards,
+    strip_ansi_escapes,
+)
 from fractalpus.mission_control.data import (
     collect_plain_english_summary,
     collect_snapshot,
@@ -51,6 +55,35 @@ def render_tui(snapshot: dict[str, Any], *, use_color: bool = True) -> str:
     lines.append(f"{title}  {_paint(header_meta, _DIM, use_color=use_color)}")
     lines.append(_paint(f"repo: {root}", _DIM, use_color=use_color))
     lines.append(_paint("=" * 72, _CYAN, use_color=use_color))
+
+    # 0. Goose Mode Plain-English Summary (shared narrator with Web HTML)
+    goose_cards = format_goose_mode_cards(snapshot)
+    lines.append(_paint("[Goose Mode Summary]", f"{_BOLD}{_CYAN}", use_color=use_color))
+    for gcard in goose_cards:
+        g_col = _GREEN if gcard.status == "ok" else (_RED if gcard.status == "err" else _YELLOW)
+        lines.append(
+            f"  {_paint(gcard.title, _BOLD, use_color=use_color)} "
+            f"[{_paint(gcard.status, g_col, use_color=use_color)}]: {gcard.summary}"
+        )
+        lines.append(
+            _paint(
+                f"    X-Ray: sha={gcard.xray.get('sha', 'unrecorded')}  "
+                f"exit_code={gcard.xray.get('exit_code', 'unrecorded')}  "
+                f"receipt_path={gcard.xray.get('receipt_path', 'unrecorded')}",
+                _DIM,
+                use_color=use_color,
+            )
+        )
+    lines.append(
+        _paint(
+            "  Actions: [a] Approve (/api/actions/approve)  "
+            "[p] Pause Wave (/api/actions/pause)  "
+            "[r] Rollback Slot (/api/actions/rollback)",
+            _DIM,
+            use_color=use_color,
+        )
+    )
+    lines.append("")
 
     # 1. Swarm / Fleet Hierarchy
     swarm = snapshot.get("swarm") or {}
@@ -152,7 +185,10 @@ def render_tui(snapshot: dict[str, Any], *, use_color: bool = True) -> str:
         for pr in prs[:8]:
             st = str(pr.get("ci_status") or "none")
             st_col = _GREEN if st == "passing" else (_RED if st == "failing" else _YELLOW)
-            lines.append(f"  #{pr.get('number')} [{_paint(st, st_col, use_color=use_color)}] {str(pr.get('title') or '')[:52]}")
+            lines.append(
+                f"  #{pr.get('number')} [{_paint(st, st_col, use_color=use_color)}] "
+                f"{strip_ansi_escapes(str(pr.get('title') or ''))[:52]}"
+            )
 
     # 4. Decisions & Handoffs
     decisions = snapshot.get("decisions") or {}

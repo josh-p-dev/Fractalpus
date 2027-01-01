@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 from collections.abc import Callable, Sequence
@@ -26,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from fractalpus.fs_atomic import atomic_replace_with_retry
 from fractalpus.fs_atomic import atomic_write_bytes as _fs_atomic_write_bytes
@@ -2794,23 +2795,45 @@ def _is_lock_holder_stale(holder: dict[str, Any] | None) -> bool:
     return False
 
 
-@contextmanager
-def _self_upgrade_single_flight_lock(
-    live_plugin: Path,
-    *,
-    stale_after_sec: float = 1800.0,
-):
-    """Cross-platform single-flight coalescing mutex for local self-upgrade.
+_SINGLE_FLIGHT_THREAD_LOCK = threading.Lock()
+_SINGLE_FLIGHT_IN_FLIGHT: dict[str, dict[str, Any]] = {}
 
-    Uses atomic ``os.open(..., O_CREAT | O_EXCL | O_WRONLY)`` with PID,
-    process birth time, creation timestamp, and a random ownership token.
-    Stale locks (dead PID, PID-reuse birth mismatch, or older than
-    ``stale_after_sec``) are unlinked and reclaimed automatically.
-    Yields ``(acquired, holder)``.
+
+def _normalize_lock_key(lock_path: Path) -> str:
+    return os.path.normcase(str(lock_path.resolve()))
+
+
+def _release_single_flight_upgrade_mutex(lock_path: Path, token: str) -> None:
+    """Release the single-flight upgrade mutex if owned by ``token``."""
+    lock_key = _normalize_lock_key(lock_path)
+    with _SINGLE_FLIGHT_THREAD_LOCK:
+        entry = _SINGLE_FLIGHT_IN_FLIGHT.get(lock_key)
+        if isinstance(entry, dict) and entry.get("token") == token:
+            _SINGLE_FLIGHT_IN_FLIGHT.pop(lock_key, None)
+    current = _read_lock_holder(lock_path)
+    if isinstance(current, dict) and current.get("token") == token:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def acquire_single_flight_upgrade_mutex(
+    lock_path: Path,
+    *,
+    metadata: dict[str, Any] | None = None,
+    stale_after_sec: float = 1800.0,
+) -> tuple[bool, dict[str, Any]]:
+    """Acquire a PID-liveness- and thread-safe single-flight upgrade mutex.
+
+    Returns ``(acquired, holder_metadata)``. When another live thread in the same
+    process or another live OS process holds ``lock_path``, returns
+    ``(False, holder_metadata)``. Stale lock files (dead PID, PID-reuse birth
+    mismatch, unreadable/empty, or older than ``stale_after_sec``) are unlinked
+    and reclaimed atomically.
     """
-    state_dir = plugin_state_dir(live_plugin.parent)
-    state_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = state_dir / f"{live_plugin.name}.self_upgrade.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_key = _normalize_lock_key(lock_path)
     token = os.urandom(8).hex()
     my_pid = os.getpid()
     my_birth = _process_birth_time(my_pid)
@@ -2819,62 +2842,118 @@ def _self_upgrade_single_flight_lock(
         "birth_time": my_birth,
         "created_ts": time.time(),
         "acquired_utc": _utc_now_iso(),
+        "started_monotonic_ns": time.monotonic_ns(),
         "token": token,
     }
+    if metadata:
+        for k, v in metadata.items():
+            if k not in payload:
+                payload[k] = v
     encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
 
+    # 1. In-process thread-safe coalescing (handles concurrent threads sharing the same PID).
+    with _SINGLE_FLIGHT_THREAD_LOCK:
+        existing = _SINGLE_FLIGHT_IN_FLIGHT.get(lock_key)
+        if isinstance(existing, dict):
+            return (False, dict(existing))
+        _SINGLE_FLIGHT_IN_FLIGHT[lock_key] = dict(payload)
+
+    # 2. Cross-process atomic lock acquisition via O_CREAT | O_EXCL | O_WRONLY.
     acquired = False
-    holder: dict[str, Any] | None = None
-    for _attempt in range(3):
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            holder = _read_lock_holder(lock_path)
-            is_stale = _is_lock_holder_stale(holder)
-            if not is_stale:
-                now_ts = time.time()
-                created_ts = holder.get("created_ts") if isinstance(holder, dict) else None
-                if isinstance(created_ts, (int, float)) and not isinstance(created_ts, bool):
-                    if now_ts - float(created_ts) > stale_after_sec:
-                        is_stale = True
-                else:
-                    try:
-                        if now_ts - lock_path.stat().st_mtime > stale_after_sec:
+    holder: dict[str, Any] = {}
+    try:
+        for _attempt in range(3):
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                raw_holder = _read_lock_holder(lock_path)
+                is_stale = _is_lock_holder_stale(raw_holder)
+                if not is_stale:
+                    now_ts = time.time()
+                    created_ts = raw_holder.get("created_ts") if isinstance(raw_holder, dict) else None
+                    if isinstance(created_ts, (int, float)) and not isinstance(created_ts, bool):
+                        if now_ts - float(created_ts) > stale_after_sec:
                             is_stale = True
+                    else:
+                        try:
+                            if now_ts - lock_path.stat().st_mtime > stale_after_sec:
+                                is_stale = True
+                        except OSError:
+                            is_stale = True
+                if is_stale:
+                    try:
+                        lock_path.unlink(missing_ok=True)
                     except OSError:
-                        is_stale = True
-            if is_stale:
+                        pass
+                    continue
+                holder = dict(raw_holder) if isinstance(raw_holder, dict) else {}
+                break
+            try:
+                os.write(fd, encoded)
+            except OSError:
+                os.close(fd)
                 try:
                     lock_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-                continue
+                raise
+            else:
+                os.close(fd)
+            acquired = True
+            holder = dict(payload)
             break
-        try:
-            os.write(fd, encoded)
-        except OSError:
-            os.close(fd)
-            try:
-                lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        else:
-            os.close(fd)
-        acquired = True
-        holder = payload
-        break
+    finally:
+        if not acquired:
+            with _SINGLE_FLIGHT_THREAD_LOCK:
+                entry = _SINGLE_FLIGHT_IN_FLIGHT.get(lock_key)
+                if isinstance(entry, dict) and entry.get("token") == token:
+                    _SINGLE_FLIGHT_IN_FLIGHT.pop(lock_key, None)
 
+    return (acquired, holder)
+
+
+@contextmanager
+def single_flight_upgrade_mutex(
+    lock_path: Path,
+    *,
+    metadata: dict[str, Any] | None = None,
+    stale_after_sec: float = 1800.0,
+):
+    """Context manager wrapping :func:`acquire_single_flight_upgrade_mutex`."""
+    acquired, holder = acquire_single_flight_upgrade_mutex(
+        lock_path,
+        metadata=metadata,
+        stale_after_sec=stale_after_sec,
+    )
+    token = str(holder.get("token") or "") if acquired and isinstance(holder, dict) else ""
     try:
         yield (acquired, holder)
     finally:
-        if acquired:
-            current = _read_lock_holder(lock_path)
-            if isinstance(current, dict) and current.get("token") == token:
-                try:
-                    lock_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        if acquired and token:
+            _release_single_flight_upgrade_mutex(lock_path, token)
+
+
+@contextmanager
+def _self_upgrade_single_flight_lock(
+    live_plugin: Path,
+    *,
+    metadata: dict[str, Any] | None = None,
+    stale_after_sec: float = 1800.0,
+):
+    """Cross-platform single-flight coalescing mutex for local self-upgrade.
+
+    Uses atomic ``os.open(..., O_CREAT | O_EXCL | O_WRONLY)`` plus an in-process
+    thread registry keyed by normalized ``lock_path``. Yields ``(acquired, holder)``.
+    """
+    state_dir = plugin_state_dir(live_plugin.parent)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / f"{live_plugin.name}.self_upgrade.lock"
+    with single_flight_upgrade_mutex(
+        lock_path,
+        metadata=metadata,
+        stale_after_sec=stale_after_sec,
+    ) as (acquired, holder):
+        yield (acquired, holder)
 
 
 @contextmanager
@@ -3487,30 +3566,21 @@ def run_local_self_upgrade(
         )
         return receipt
 
-    with _self_upgrade_single_flight_lock(live_plugin) as (sf_acquired, sf_holder):
+    with _self_upgrade_single_flight_lock(
+        live_plugin,
+        metadata={"version": version, "merge_commit_sha": merge_sha},
+    ) as (sf_acquired, sf_holder):
         if not sf_acquired:
             return {
                 "schema_version": _SCHEMA_VERSION,
                 "ok": True,
-                "skipped": True,
-                "status": "skipped_already_running",
-                "reason": "already_running",
-                "skipped_reason": "already_running",
-                "lock_holder_pid": sf_holder.get("pid") if isinstance(sf_holder, dict) else None,
-                "merge_commit_sha": merge_sha,
+                "status": "coalesced_in_flight",
+                "coalesced": True,
+                "holder_pid": sf_holder.get("pid") if isinstance(sf_holder, dict) else None,
+                "holder": dict(sf_holder) if isinstance(sf_holder, dict) else None,
                 "version": version,
-                "dirty_checkout": bool(meta.get("dirty")),
-                "live_swap_utc": _utc_now_iso(),
+                "merge_commit_sha": merge_sha,
                 "elapsed_s": round(time.perf_counter() - t0, 3),
-                "interpreters_verified": [],
-                "interpreters_skipped": [],
-                "native_rebuilt": False,
-                "native_sha256": None,
-                "canary_5of5_ok": False,
-                "native_deny_parity_ok": False,
-                "rolled_back": False,
-                "mcp_recycled_pids": [],
-                "error": None,
             }
 
         wheel_info: dict[str, Any] | None = None
@@ -3982,6 +4052,238 @@ def run_local_self_upgrade(
             _append_receipt(final_receipt_path, receipt)
 
         return receipt
+
+
+class SlotStoreProtocol(Protocol):
+    """Duck-typed slot-store interface for Strangler-Fig delegation (CJ-2 #8400)."""
+
+    def stage_release(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+
+    def activate_release(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+
+    def rollback(self, *args: Any, **kwargs: Any) -> dict[str, Any]: ...
+
+
+class RollbackJournalProtocol(Protocol):
+    """Duck-typed rollback journal interface for Strangler-Fig delegation (CJ-2 #8400)."""
+
+    def record(self, event: str, payload: dict[str, Any]) -> Any: ...
+
+
+def _load_default_slot_store(state_dir: Path) -> SlotStoreProtocol:
+    """Lazily import ``fractalpus.upgrade_cells.slot_store.SlotStore``."""
+    from fractalpus.upgrade_cells.slot_store import SlotStore
+
+    return SlotStore(state_dir)
+
+
+def _load_default_rollback_journal(state_dir: Path) -> RollbackJournalProtocol:
+    """Lazily import ``fractalpus.upgrade_cells.rollback_journal.RollbackJournal``."""
+    from fractalpus.upgrade_cells.rollback_journal import RollbackJournal
+
+    return RollbackJournal(state_dir)
+
+
+def _resolve_slot_lock_and_state(
+    *,
+    lock_path: Path | None,
+    state_dir: Path | None,
+) -> tuple[Path, Path]:
+    base_state = (
+        Path(state_dir)
+        if state_dir is not None
+        else plugin_state_dir(_default_plugins_dir())
+    )
+    eff_lock = (
+        Path(lock_path)
+        if lock_path is not None
+        else base_state / "fractalpus.self_upgrade.lock"
+    )
+    return eff_lock, base_state
+
+
+def activate_release_slot(
+    release_id: str,
+    *,
+    lock_path: Path | None = None,
+    state_dir: Path | None = None,
+    source_path: Path | None = None,
+    metadata: dict[str, Any] | None = None,
+    canary_fn: Callable[[str, dict[str, Any]], bool] | None = None,
+    slot_store: SlotStoreProtocol | None = None,
+    rollback_journal: RollbackJournalProtocol | None = None,
+    stale_after_sec: float = 1800.0,
+) -> dict[str, Any]:
+    """Stage, activate, and canary-verify a release slot under the single-flight mutex.
+
+    Delegates slot operations to ``SlotStore`` and ``RollbackJournal`` via lazy import
+    or injected test doubles. When another live thread or process already holds the
+    single-flight mutex, returns ``{"ok": True, "status": "coalesced", "coalesced": True, ...}``.
+    """
+    t0 = time.perf_counter()
+    eff_lock, eff_state = _resolve_slot_lock_and_state(
+        lock_path=lock_path,
+        state_dir=state_dir,
+    )
+    with single_flight_upgrade_mutex(
+        eff_lock,
+        metadata={"release_id": release_id, "op": "activate_release_slot"},
+        stale_after_sec=stale_after_sec,
+    ) as (acquired, holder):
+        if not acquired:
+            return {
+                "schema_version": _SCHEMA_VERSION,
+                "ok": True,
+                "status": "coalesced",
+                "coalesced": True,
+                "release_id": release_id,
+                "holder_pid": holder.get("pid") if isinstance(holder, dict) else None,
+                "holder": dict(holder) if isinstance(holder, dict) else None,
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+            }
+
+        store = slot_store if slot_store is not None else _load_default_slot_store(eff_state)
+        journal = (
+            rollback_journal
+            if rollback_journal is not None
+            else _load_default_rollback_journal(eff_state)
+        )
+        meta = dict(metadata) if metadata is not None else {}
+
+        stage_res = store.stage_release(
+            release_id=release_id,
+            source_path=source_path,
+            metadata=meta,
+        )
+        journal.record(
+            "stage_release",
+            {"release_id": release_id, "stage": stage_res, "ts_utc": _utc_now_iso()},
+        )
+
+        activate_res = store.activate_release(
+            release_id=release_id,
+            metadata=meta,
+        )
+        journal.record(
+            "activate_release",
+            {"release_id": release_id, "activation": activate_res, "ts_utc": _utc_now_iso()},
+        )
+
+        canary_ok = True
+        canary_error: str | None = None
+        if canary_fn is not None:
+            try:
+                canary_ok = bool(canary_fn(release_id, activate_res))
+            except Exception as exc:  # noqa: BLE001
+                canary_ok = False
+                canary_error = f"{type(exc).__name__}: {exc}"
+
+        if not canary_ok:
+            rollback_res = store.rollback(
+                to_release_id=None,
+                reason=canary_error or "canary_failed",
+            )
+            journal.record(
+                "rollback",
+                {
+                    "release_id": release_id,
+                    "reason": canary_error or "canary_failed",
+                    "rollback": rollback_res,
+                    "ts_utc": _utc_now_iso(),
+                },
+            )
+            return {
+                "schema_version": _SCHEMA_VERSION,
+                "ok": False,
+                "status": "rolled_back",
+                "coalesced": False,
+                "rolled_back": True,
+                "canary_ok": False,
+                "canary_error": canary_error,
+                "release_id": release_id,
+                "stage": stage_res,
+                "activation": activate_res,
+                "rollback": rollback_res,
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+            }
+
+        return {
+            "schema_version": _SCHEMA_VERSION,
+            "ok": True,
+            "status": "activated",
+            "coalesced": False,
+            "rolled_back": False,
+            "canary_ok": True,
+            "release_id": release_id,
+            "stage": stage_res,
+            "activation": activate_res,
+            "elapsed_s": round(time.perf_counter() - t0, 3),
+        }
+
+
+def rollback_release_slot(
+    *,
+    to_release_id: str | None = None,
+    reason: str = "manual_rollback",
+    lock_path: Path | None = None,
+    state_dir: Path | None = None,
+    slot_store: SlotStoreProtocol | None = None,
+    rollback_journal: RollbackJournalProtocol | None = None,
+    stale_after_sec: float = 1800.0,
+) -> dict[str, Any]:
+    """Roll back the active release slot under the single-flight upgrade mutex."""
+    t0 = time.perf_counter()
+    eff_lock, eff_state = _resolve_slot_lock_and_state(
+        lock_path=lock_path,
+        state_dir=state_dir,
+    )
+    with single_flight_upgrade_mutex(
+        eff_lock,
+        metadata={"to_release_id": to_release_id, "op": "rollback_release_slot"},
+        stale_after_sec=stale_after_sec,
+    ) as (acquired, holder):
+        if not acquired:
+            return {
+                "schema_version": _SCHEMA_VERSION,
+                "ok": True,
+                "status": "coalesced",
+                "coalesced": True,
+                "to_release_id": to_release_id,
+                "holder_pid": holder.get("pid") if isinstance(holder, dict) else None,
+                "holder": dict(holder) if isinstance(holder, dict) else None,
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+            }
+
+        store = slot_store if slot_store is not None else _load_default_slot_store(eff_state)
+        journal = (
+            rollback_journal
+            if rollback_journal is not None
+            else _load_default_rollback_journal(eff_state)
+        )
+        rollback_res = store.rollback(
+            to_release_id=to_release_id,
+            reason=reason,
+        )
+        journal.record(
+            "rollback",
+            {
+                "to_release_id": to_release_id,
+                "reason": reason,
+                "rollback": rollback_res,
+                "ts_utc": _utc_now_iso(),
+            },
+        )
+        return {
+            "schema_version": _SCHEMA_VERSION,
+            "ok": True,
+            "status": "rolled_back",
+            "coalesced": False,
+            "rolled_back": True,
+            "to_release_id": to_release_id,
+            "reason": reason,
+            "rollback": rollback_res,
+            "elapsed_s": round(time.perf_counter() - t0, 3),
+        }
 
 
 def run_local_self_upgrade_cli(args: argparse.Namespace) -> int:

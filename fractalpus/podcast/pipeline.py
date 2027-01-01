@@ -19,6 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.podcast.kokoro_driver import discover_kokoro_runtime
+from fractalpus.podcast.post_render_integrity import (
+    verify_podcast_render_integrity,
+)
 from fractalpus.quality.deliverable_qa_gate import (
     compute_source_sha256,
     load_and_validate_deliverable_qa_receipt,
@@ -2096,22 +2099,57 @@ def render_episode(
 
     podcast_wav = out / "podcast.wav"
     podcast_mp3 = out / "podcast.mp3"
-    mastering = master_audio_ebu_r128(
-        chapter_wavs,
-        concat_list,
-        podcast_wav,
-        podcast_mp3,
-        output_format=output_format,
-        python_exe=python_exe,
-        strict_ffmpeg=strict_ffmpeg,
+    chapter_specs = [
+        {
+            "segment_id": str(ch.get("id") or f"ch_{idx + 1:02d}"),
+            "filename": str(ch["wav_path"]) if ch.get("wav_path") else None,
+        }
+        for idx, ch in enumerate(manifest.get("chapters", []))
+        if isinstance(ch, Mapping)
+    ]
+    post_render_integrity_report = verify_podcast_render_integrity(
+        chapter_specs,
+        out,
     )
-    mastering_ok = bool(mastering["ok"])
-    mastering_engine = str(mastering["mastering_engine"])
-    mastering_fallback_used = bool(mastering["mastering_fallback_used"])
-    mastering_warnings = list(mastering["mastering_warnings"])
-    final_audio = Path(mastering["final_audio"])
-    audio_exists = bool(mastering["audio_exists"])
-    measured_duration = float(mastering["measured_duration_seconds"])
+    if post_render_integrity_report.ok:
+        mastering = master_audio_ebu_r128(
+            chapter_wavs,
+            concat_list,
+            podcast_wav,
+            podcast_mp3,
+            output_format=output_format,
+            python_exe=python_exe,
+            strict_ffmpeg=strict_ffmpeg,
+        )
+        mastering_ok = bool(mastering["ok"])
+        mastering_engine = str(mastering["mastering_engine"])
+        mastering_fallback_used = bool(mastering["mastering_fallback_used"])
+        mastering_warnings = list(mastering["mastering_warnings"])
+        final_audio = Path(mastering["final_audio"])
+        audio_exists = bool(mastering["audio_exists"])
+        measured_duration = float(mastering["measured_duration_seconds"])
+    else:
+        mastering = {
+            "ok": False,
+            "mastering_engine": "skipped_post_render_integrity",
+            "mastering_fallback_used": False,
+            "mastering_warnings": list(post_render_integrity_report.reason_codes),
+            "final_audio": str(podcast_wav),
+            "audio_exists": False,
+            "measured_duration_seconds": 0.0,
+            "ebu_r128_applied": False,
+            "loudnorm_filter": "",
+            "target_i_lufs": 0.0,
+            "target_tp_dbtp": 0.0,
+            "target_lra_lu": 0.0,
+        }
+        mastering_ok = False
+        mastering_engine = "skipped_post_render_integrity"
+        mastering_fallback_used = False
+        mastering_warnings = list(post_render_integrity_report.reason_codes)
+        final_audio = podcast_wav
+        audio_exists = False
+        measured_duration = 0.0
     manifest["actual_duration_seconds"] = round(measured_duration, 3)
 
     verification = verify_manifest(
@@ -2125,6 +2163,14 @@ def render_episode(
         reasons = list(verification.get("reasons") or [])
         if "missing_audio_artifact" not in reasons:
             reasons.append("missing_audio_artifact")
+        verification["reasons"] = reasons
+        verification["ok"] = False
+
+    if not post_render_integrity_report.ok:
+        reasons = list(verification.get("reasons") or [])
+        for code in post_render_integrity_report.reason_codes:
+            if code not in reasons:
+                reasons.append(code)
         verification["reasons"] = reasons
         verification["ok"] = False
 
@@ -2251,6 +2297,7 @@ def render_episode(
         "target_tp_dbtp": float(mastering["target_tp_dbtp"]),
         "target_lra_lu": float(mastering["target_lra_lu"]),
         "measured_duration_seconds": round(measured_duration, 3),
+        "post_render_integrity": post_render_integrity_report.to_dict(),
         "manifest": manifest,
         "verification": verification,
     }

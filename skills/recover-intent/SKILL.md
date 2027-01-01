@@ -1,9 +1,6 @@
 ---
 name: recover-intent
-description: >-
-  Harvest repo-scoped prompt history and compare it against live code to
-  recover original project goals, gaps, and repeated friction points — tailored
-  via emergent_interview and ask_question.
+description: Harvest repo-scoped prompt history and compare it against live code to recover. Original project goals, gaps, and repeated friction points — tailored via emergent_interview and ask_question. (Fractalpus)
 autonomic_hooks: ["session_start", "brownfield_detect", "pre_dispatch"]
 triggers: ["recover-intent", "brownfield", "prompt-archaeology", "intent-audit"]
 cli_verb: "fractalpus recover-intent"

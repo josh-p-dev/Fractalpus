@@ -148,6 +148,8 @@ def _normalize_provenance(value: Any) -> str:
         return PROVENANCE_LIVE
     if text in VALID_PROVENANCES:
         return text
+    if text.lower() == "synthetic" or text.lower().startswith("synthetic"):
+        return PROVENANCE_SYNTHETIC
     return PROVENANCE_LIVE
 
 
@@ -361,10 +363,72 @@ def record_seed_lifecycle_events(
     }
 
 
+def _is_receipt_verified(
+    rec: Mapping[str, Any],
+    *,
+    execution_mode: str,
+    provenance: str,
+    is_effective: bool,
+) -> bool:
+    """Return True only when a real, effective receipt has verification evidence."""
+    if (
+        not is_effective
+        or execution_mode == "dry_run"
+        or provenance == PROVENANCE_SYNTHETIC
+    ):
+        return False
+
+    bool_keys = (
+        "verified",
+        "post_condition_passed",
+        "post_conditions_passed",
+        "verification_passed",
+        "shadow_verified",
+    )
+    status = str(rec.get("verification_status") or "").strip().lower()
+    if any(rec.get(key) is False for key in bool_keys) or status in {
+        "failed",
+        "error",
+        "rejected",
+        "unverified",
+    }:
+        return False
+
+    if any(rec.get(key) is True for key in bool_keys) or status in {
+        "passed",
+        "verified",
+        "ok",
+        "aligned",
+    }:
+        return True
+
+    steps = rec.get("step_outputs")
+    if isinstance(steps, list) and steps and all(isinstance(s, Mapping) for s in steps):
+        has_zero_exit = False
+        for step in steps:
+            if step.get("skipped"):
+                continue
+            exit_code = step.get("exit_code")
+            if exit_code is None:
+                continue
+            if exit_code == 0:
+                has_zero_exit = True
+            else:
+                return False
+        if has_zero_exit:
+            return True
+
+    return False
+
+
 def _receipt_states(rec: Mapping[str, Any]) -> list[str]:
     """Distinguish a rejected invocation from a failed execution."""
     states = ["invoked"]
-    if _normalize_provenance(rec.get("provenance")) == PROVENANCE_SYNTHETIC:
+    provenance = _normalize_provenance(rec.get("provenance"))
+    if provenance == PROVENANCE_SYNTHETIC:
+        return states
+    execution_mode = str(rec.get("execution_mode") or "live").strip().lower()
+    if execution_mode == "dry_run":
         return states
     # A compact success receipt may omit step details. If the runtime
     # supplied a trace, at least one step must actually have run.
@@ -378,6 +442,13 @@ def _receipt_states(rec: Mapping[str, Any]) -> list[str]:
         states.append("executed")
         if success:
             states.append("effective")
+            if _is_receipt_verified(
+                rec,
+                execution_mode=execution_mode,
+                provenance=provenance,
+                is_effective=True,
+            ):
+                states.append("verified")
     return states
 
 
@@ -438,7 +509,7 @@ def record_execution_outcome(
     existing_by_receipt: dict[tuple[str, str], str] = {}
     for entry in _read_jsonl_records(target_ledger):
         state = str(entry.get("state") or "").strip()
-        if state not in {"invoked", "executed", "effective"}:
+        if state not in {"invoked", "executed", "effective", "verified"}:
             continue
         ev_id = str(entry.get("event_id") or "").strip()
         ex_id = str(entry.get("execution_id") or "").strip()
@@ -535,17 +606,29 @@ def sync_receipts_to_ledger(
 
     effective_exec_ids: set[str] = set()
     effective_receipt_ids: set[str] = set()
+    verified_exec_ids: set[str] = set()
+    verified_receipt_ids: set[str] = set()
     for entry in _read_jsonl_records(target_ledger):
-        if str(entry.get("state") or "").strip() != "effective":
+        st = str(entry.get("state") or "").strip()
+        if st not in {"effective", "verified"}:
             continue
         ex_id = str(entry.get("execution_id") or "").strip()
-        if ex_id:
-            effective_exec_ids.add(ex_id)
         det = entry.get("detail")
-        if isinstance(det, Mapping):
-            rc_id = str(det.get("receipt_id") or "").strip()
+        rc_id = (
+            str(det.get("receipt_id") or "").strip()
+            if isinstance(det, Mapping)
+            else ""
+        )
+        if st == "effective":
+            if ex_id:
+                effective_exec_ids.add(ex_id)
             if rc_id:
                 effective_receipt_ids.add(rc_id)
+        elif st == "verified":
+            if ex_id:
+                verified_exec_ids.add(ex_id)
+            if rc_id:
+                verified_receipt_ids.add(rc_id)
 
     bridged = 0
     skipped_existing = 0
@@ -553,15 +636,21 @@ def sync_receipts_to_ledger(
 
     for rec in _read_jsonl_records(target_receipts):
         execution_mode = str(rec.get("execution_mode") or "live").strip().lower()
-        if execution_mode == "dry_run" or "effective" not in _receipt_states(rec):
+        target_states = _receipt_states(rec)
+        if execution_mode == "dry_run" or "effective" not in target_states:
             skipped_ineligible += 1
             continue
 
+        needs_verified = "verified" in target_states
         rcpt_id = str(rec.get("receipt_id") or "").strip()
         exec_id = str(rec.get("execution_id") or "").strip()
-        if (rcpt_id and rcpt_id in effective_receipt_ids) or (
+        has_effective = (rcpt_id and rcpt_id in effective_receipt_ids) or (
             exec_id and exec_id in effective_exec_ids
-        ):
+        )
+        has_verified = (rcpt_id and rcpt_id in verified_receipt_ids) or (
+            exec_id and exec_id in verified_exec_ids
+        )
+        if has_effective and (not needs_verified or has_verified):
             skipped_existing += 1
             continue
 
@@ -569,8 +658,12 @@ def sync_receipts_to_ledger(
         bridged += 1
         if rcpt_id:
             effective_receipt_ids.add(rcpt_id)
+            if needs_verified:
+                verified_receipt_ids.add(rcpt_id)
         if exec_id:
             effective_exec_ids.add(exec_id)
+            if needs_verified:
+                verified_exec_ids.add(exec_id)
 
     return {
         "bridged": bridged,
@@ -838,11 +931,13 @@ def summarize_capability_ledger(
         "invoked": set(),
         "executed": set(),
         "effective": set(),
+        "verified": set(),
     }
     seen_receipt_ids: dict[str, set[tuple[str, str]]] = {
         "invoked": set(),
         "executed": set(),
         "effective": set(),
+        "verified": set(),
     }
 
     total_tokens_saved = 0
@@ -901,16 +996,22 @@ def summarize_capability_ledger(
                 anon_enabled += 1
             continue
 
-        if state in {"discovered", "selected", "verified"}:
+        if state in {"discovered", "selected"}:
             counts[state] += 1
             if cap_id:
                 _ensure_skill(cap_id)[state] += 1
             continue
 
-        # state in {"invoked", "executed", "effective"}
-        if state in {"executed", "effective"} and provenance == PROVENANCE_SYNTHETIC:
+        # state in {"invoked", "executed", "effective", "verified"}
+        if state in {"executed", "effective", "verified"} and provenance == PROVENANCE_SYNTHETIC:
             continue
-        if state == "effective" and "success" in detail and detail.get("success") is False:
+        if (
+            state in {"effective", "verified"}
+            and "success" in detail
+            and detail.get("success") is False
+        ):
+            continue
+        if state == "verified" and detail.get("verified") is False:
             continue
 
         if not cap_id:

@@ -986,13 +986,12 @@ priv fn rollback_staged_apply(
         }
         fail AutopilotError.RollbackFailed { msg: "rollback staging failed: ${stage_err}${clean_err}" }
     }
-    let staged_valid = try {
+    try {
         let count_ok = staged_files.len() == backup_count && validate_backup_tree(staging_dir, "")? == backup_count
         if !count_ok {
             fail AutopilotError.RollbackFailed { msg: "backup changed while staging" }
         }
         validate_required_install_contents(staging_dir)?
-        true
     } catch {
         e => {
             let clean_err = ""
@@ -1006,7 +1005,6 @@ priv fn rollback_staged_apply(
             fail AutopilotError.RollbackFailed { msg: "${e}${clean_err}" }
         },
     }
-    let _ = staged_valid
 
     try {
         activate_watchdog_tree(staging_dir, live_dir, old_dir, live_exists)?

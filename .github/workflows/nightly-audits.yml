@@ -115,3 +115,35 @@ jobs:
 
       - name: Run downstream transferability gate
         run: python -B -m fractalpus.downstream_transfer_gate --json
+
+  nightly-3os-chaos-gauntlet:
+    name: Nightly 3-OS Chaos Gauntlet (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package and test dependencies
+        run: python -B -m pip install -e ".[dev]"
+
+      - name: Run 3-OS chaos gauntlet suite
+        run: python -B -m fractalpus.chaos.gauntlet_runner --suite 3os-chaos --json-out chaos-gauntlet-${{ matrix.os }}.json
+
+      - name: Upload chaos gauntlet receipt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-gauntlet-${{ matrix.os }}
+          path: chaos-gauntlet-${{ matrix.os }}.json

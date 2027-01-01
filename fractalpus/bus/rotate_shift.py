@@ -8,10 +8,6 @@ import pathlib
 import tempfile
 from typing import Any
 
-from fractalpus.bus.directory import (
-    FORWARDING_ALIASES_FILENAME,
-    register_forwarding_alias,
-)
 from fractalpus.consolidation.rotation_hydration_verifier import (
     RotationHydrationError,
     verify_rotation_hydration,
@@ -19,6 +15,18 @@ from fractalpus.consolidation.rotation_hydration_verifier import (
 
 TERMINAL_CHILD_STATUSES = frozenset({"archived", "retired", "closed"})
 _PROTECTED_NEW_CARD_KEYS = frozenset({"conversation_id", "rotated_from"})
+FORWARDING_ALIASES_FILENAME = "forwarding_aliases.json"
+
+
+def register_forwarding_alias(
+    shifts_dir: pathlib.Path | str,
+    old_cid: str,
+    new_cid: str,
+) -> dict[str, Any]:
+    """Delegate to ``fractalpus.bus.directory.register_forwarding_alias`` lazily."""
+    from fractalpus.bus.directory import register_forwarding_alias as _impl
+
+    return _impl(shifts_dir, old_cid, new_cid)
 
 
 def _validate_cid(value: str, label: str) -> str:

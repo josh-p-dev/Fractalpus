@@ -583,6 +583,10 @@ def harvest_repo_prompts(
 
 
 DETECT_CACHE_FILENAME = "detect_cache.json"
+DIR_INDEX_FILENAME = "intent_archaeology_dir_index.json"
+DIR_INDEX_SCHEMA_VERSION = "IntentArchaeologyDirIndexV1"
+NEGATIVE_CACHE_TTL_S = 30.0
+CODEX_BUDGET_RESERVE_FRACTION = 0.25
 _JSON_PATH_FIELD_RE = re.compile(
     r'"(?:cwd|projectPath|project_path|workspace|workspace_root|repo_root|working_directory)"\s*:\s*"((?:\\.|[^"\\])+)"'
 )
@@ -710,25 +714,27 @@ def _read_detect_cache(
         unmined_sessions = int(data.get("unmined_sessions_detected"))
     except (TypeError, ValueError):
         return None
-    if unmined_sessions <= 0 or not bool(data.get("should_trigger")):
-        # Never trust cached negative results (new sessions can arrive without changing mining markers).
-        return None
+    should_trigger = bool(data.get("should_trigger")) and unmined_sessions > 0
+    was_exhausted = bool(data.get("budget_exhausted"))
+    effective_ttl_s = (
+        float(cache_ttl_s)
+        if (should_trigger and not was_exhausted)
+        else min(float(cache_ttl_s), NEGATIVE_CACHE_TTL_S)
+    )
     age_s = time.time() - cached_at
-    if age_s < 0.0 or age_s > float(cache_ttl_s):
+    if age_s < 0.0 or age_s > effective_ttl_s:
         return None
     if abs(cached_mined_mtime - last_mined_mtime) > 1e-6:
-        return None
-    if bool(data.get("budget_exhausted")):
         return None
     raw_harnesses = data.get("harnesses_detected")
     if not isinstance(raw_harnesses, list) or not all(isinstance(h, str) and h for h in raw_harnesses):
         return None
     harnesses = tuple(raw_harnesses)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    budget_exhausted = elapsed_ms >= float(time_budget_ms)
+    budget_exhausted = was_exhausted or (elapsed_ms >= float(time_budget_ms))
     return UnminedIntentTriggerV1(
         repo_root=str(data.get("repo_root") or canon_root),
-        should_trigger=True,
+        should_trigger=should_trigger,
         already_mined=bool(data.get("already_mined")),
         last_mined_utc=str(data["last_mined_utc"]) if isinstance(data.get("last_mined_utc"), str) and data.get("last_mined_utc") else None,
         harnesses_detected=harnesses,
@@ -736,11 +742,54 @@ def _read_detect_cache(
         elapsed_ms=elapsed_ms,
         time_budget_ms=float(time_budget_ms),
         budget_exhausted=budget_exhausted,
-        recommended_action=str(data.get("recommended_action") or "run_recover_intent"),
+        recommended_action=str(data.get("recommended_action") or ("run_recover_intent" if should_trigger else "no_history_detected")),
         recommended_command=str(data.get("recommended_command") or "fractalpus recover-intent run --repo-root . --json"),
         session_start_hint=str(data.get("session_start_hint") or ""),
         cache_hit=True,
     )
+
+
+def _load_dir_index(index_path: Path) -> dict[str, dict[str, Any]]:
+    if not index_path.is_file():
+        return {}
+    try:
+        data = json.loads(index_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("schema_version") != DIR_INDEX_SCHEMA_VERSION:
+        return {}
+    roots = data.get("roots")
+    if not isinstance(roots, dict):
+        return {}
+    clean: dict[str, dict[str, Any]] = {}
+    for k, v in roots.items():
+        if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("dirs"), list):
+            clean[k] = v
+    return clean
+
+
+def _save_dir_index(index_path: Path, roots: Mapping[str, Mapping[str, Any]]) -> None:
+    payload = {
+        "schema_version": DIR_INDEX_SCHEMA_VERSION,
+        "updated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "roots": dict(roots),
+    }
+    tmp_path: Path | None = None
+    try:
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".dir_index.", suffix=".tmp", dir=str(index_path.parent))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, separators=(",", ":"), ensure_ascii=False)
+            fh.write("\n")
+        os.replace(str(tmp_path), str(index_path))
+        tmp_path = None
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _write_detect_cache(
@@ -891,7 +940,6 @@ def detect_unmined_repo_intent(
     budget_s = max(0.001, float(time_budget_ms) / 1000.0)
     abs_deadline = t0 + budget_s
     budget_exhausted = False
-    scan_incomplete = False
 
     resolved_root = Path(repo_root).resolve()
     canon_root = canonicalize_repo_path(resolved_root)
@@ -902,6 +950,8 @@ def detect_unmined_repo_intent(
     corpus_file = airgap_dir / CORPUS_FILENAME
     audit_file = airgap_dir / "audit_report.json"
     cache_file = airgap_dir / DETECT_CACHE_FILENAME
+    dir_index_file = resolved_root / ".ops" / DIR_INDEX_FILENAME
+    codex_reserve_s = budget_s * CODEX_BUDGET_RESERVE_FRACTION
     last_mined_mtime = 0.0
     for marker in (corpus_file, audit_file):
         try:
@@ -1055,42 +1105,74 @@ def detect_unmined_repo_intent(
                 break
         return ("codex_cli", hits, local_incomplete, local_exhausted)
 
-    def _run_antigravity_probe() -> tuple[str, int, bool, bool]:
+    def _run_antigravity_probe(ag_deadline: float) -> tuple[str, int, bool, bool]:
         local_incomplete = False
         local_exhausted = False
         hits = 0
+        dir_index = _load_dir_index(dir_index_file) if use_cache or write_cache else {}
+        dir_index_dirty = False
         for aroot in ag_roots:
-            if time.perf_counter() >= abs_deadline:
+            if time.perf_counter() >= ag_deadline:
                 local_exhausted = True
                 local_incomplete = True
                 break
             if not aroot.is_dir():
                 continue
             try:
-                with os.scandir(aroot) as it:
-                    dirs: list[tuple[float, str]] = []
-                    for idx, e in enumerate(it):
-                        if (idx & 255) == 0 and time.perf_counter() >= abs_deadline:
-                            local_exhausted = True
-                            local_incomplete = True
-                            break
-                        if e.is_dir(follow_symlinks=False):
-                            try:
-                                dirs.append((e.stat(follow_symlinks=False).st_mtime, e.path))
-                            except OSError:
-                                continue
-                dirs.sort(key=lambda item: item[0], reverse=True)
+                root_mtime = float(aroot.stat().st_mtime)
             except OSError:
                 continue
-            for _mtime, dpath in dirs:
-                if time.perf_counter() >= abs_deadline:
+            root_key = canonicalize_repo_path(aroot)
+            cached_root = dir_index.get(root_key)
+            dirs: list[tuple[float, str]] | None = None
+            if (
+                use_cache
+                and cached_root is not None
+                and isinstance(cached_root.get("root_mtime"), (int, float))
+                and abs(float(cached_root["root_mtime"]) - root_mtime) <= 1e-6
+            ):
+                dirs = [
+                    (float(item[0]), str(item[1]))
+                    for item in cached_root["dirs"]
+                    if isinstance(item, (list, tuple)) and len(item) == 2
+                ]
+            if dirs is None:
+                try:
+                    with os.scandir(aroot) as it:
+                        dirs = []
+                        root_scan_exhausted = False
+                        for idx, e in enumerate(it):
+                            if (idx & 255) == 0 and time.perf_counter() >= ag_deadline:
+                                local_exhausted = True
+                                local_incomplete = True
+                                root_scan_exhausted = True
+                                break
+                            if e.is_dir(follow_symlinks=False):
+                                logs_dir = Path(e.path) / ".system_generated" / "logs"
+                                tfile = logs_dir / "transcript_full.jsonl"
+                                if not tfile.is_file():
+                                    tfile = logs_dir / "transcript.jsonl"
+                                if not tfile.is_file():
+                                    continue
+                                try:
+                                    dirs.append((tfile.stat().st_mtime, str(tfile)))
+                                except OSError:
+                                    continue
+                    dirs.sort(key=lambda item: item[0], reverse=True)
+                    if write_cache and not root_scan_exhausted:
+                        dir_index[root_key] = {
+                            "root_mtime": root_mtime,
+                            "dirs": [[m, p] for m, p in dirs],
+                        }
+                        dir_index_dirty = True
+                except OSError:
+                    continue
+            for _mtime, tpath in dirs:
+                if time.perf_counter() >= ag_deadline:
                     local_exhausted = True
                     local_incomplete = True
                     break
-                logs_dir = Path(dpath) / ".system_generated" / "logs"
-                tfile = logs_dir / "transcript_full.jsonl"
-                if not tfile.is_file():
-                    tfile = logs_dir / "transcript.jsonl"
+                tfile = Path(tpath)
                 if not tfile.is_file():
                     continue
                 try:
@@ -1104,25 +1186,24 @@ def detect_unmined_repo_intent(
                     break
             if hits > 0:
                 break
+        if write_cache and dir_index_dirty:
+            _save_dir_index(dir_index_file, dir_index)
         return ("antigravity", hits, local_incomplete, local_exhausted)
 
     # Run sequentially to avoid Windows NTFS contention and hanging thread joins:
     # 1. Claude Code (O(1) slug lookup, ~5-10ms)
-    # 2. Antigravity (newest-first head sniff; gets up to remaining budget minus Codex reserve)
-    # 3. Codex CLI (history tail + newest-first session head sniff)
-    # Each probe gets fair headroom so no single slow store can starve the others.
-    probe_results = [
-        _run_claude_probe(),
-        _run_antigravity_probe(),
-        _run_codex_probe(),
-    ]
+    # 2. Antigravity (warm O(1) dir-mtime index + newest-first head sniff; reserves 25% for Codex)
+    # 3. Codex CLI (history tail + newest-first session head sniff within its reserved 25% slice)
+    claude_res = _run_claude_probe()
+    ag_deadline = max(time.perf_counter(), abs_deadline - codex_reserve_s)
+    ag_res = _run_antigravity_probe(ag_deadline)
+    codex_res = _run_codex_probe()
+    probe_results = [claude_res, ag_res, codex_res]
 
-    for harness_name, hits, local_inc, local_exh in probe_results:
+    for harness_name, hits, _local_inc, local_exh in probe_results:
         if hits > 0:
             harnesses_detected.append(harness_name)
             unmined_sessions += hits
-        if local_inc:
-            scan_incomplete = True
         if local_exh:
             budget_exhausted = True
 
@@ -1160,9 +1241,9 @@ def detect_unmined_repo_intent(
         session_start_hint=hint,
         cache_hit=False,
     )
-    # Only cache positive triggers from complete scans — never persist incomplete or negative results
-    # (new sessions can arrive without updating mining markers).
-    if write_cache and should_trigger and not budget_exhausted and not scan_incomplete:
+    # Cache positive complete triggers for cache_ttl_s and partial/negative scans
+    # for the shorter NEGATIVE_CACHE_TTL_S so warm SessionStart hooks stay O(1).
+    if write_cache:
         _write_detect_cache(
             cache_file,
             trigger,

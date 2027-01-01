@@ -21,9 +21,15 @@ from typing import Any
 
 from fractalpus.smartscripts.healer import sync_health_record_fields
 
-__all__ = ["is_noise_skill_id", "repair_manifest_integrity", "run_store_gc"]
+__all__ = [
+    "is_noise_skill_id",
+    "prune_old_script_versions",
+    "repair_manifest_integrity",
+    "run_store_gc",
+]
 
 _VERSION_MANIFEST_RE = re.compile(r"^v(\d+)\.manifest\.json$")
+_VERSION_SCRIPT_RE = re.compile(r"^v(\d+)(?:_script)?\.py$")
 
 _NOISE_ID_FRAGMENTS: tuple[str, ...] = (
     "set-location",
@@ -152,7 +158,7 @@ def _read_json_dict_checked(path: Path) -> tuple[dict[str, Any] | None, str | No
     if not path.is_file():
         return None, None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, TypeError) as exc:
         return None, f"unreadable or corrupt JSON in {path.name}: {exc}"
     if not isinstance(data, dict):
@@ -860,6 +866,199 @@ def _is_ephemeral_unverified(
     return bool(verified_runs == 0 and provenance in _EPHEMERAL_PROVENANCES)
 
 
+def _parse_active_version(active_data: Mapping[str, Any] | None) -> int | None:
+    """Parse ``active_version`` from ``active.json`` as a positive/non-negative int."""
+    if not isinstance(active_data, Mapping):
+        return None
+    raw = active_data.get("active_version")
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip().lower().removeprefix("v")
+        if text.isdigit():
+            return int(text)
+    return None
+
+
+def _collect_version_files(skill_dir: Path) -> dict[int, list[Path]]:
+    """Collect versioned ``vN.manifest.json``, ``vN.py``, and ``vN_script.py`` files."""
+    version_files: dict[int, list[Path]] = {}
+    try:
+        children = list(skill_dir.iterdir())
+    except OSError:
+        return {}
+    for child in children:
+        if child.is_symlink() or not child.is_file():
+            continue
+        match = _VERSION_MANIFEST_RE.match(child.name) or _VERSION_SCRIPT_RE.match(child.name)
+        if match:
+            ver = int(match.group(1))
+            version_files.setdefault(ver, []).append(child)
+    return version_files
+
+
+def _prune_skill_dir_versions(
+    skill_dir: Path,
+    active_data: Mapping[str, Any] | None,
+    *,
+    keep_latest: int = 3,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Prune old ``vN`` manifest/script pairs inside a single skill directory."""
+    version_files = _collect_version_files(skill_dir)
+    if not version_files:
+        return {
+            "pruned_files": [],
+            "bytes_reclaimed": 0,
+            "kept_versions": [],
+            "removed_versions": [],
+        }
+
+    all_versions = sorted(version_files)
+    keep_n = max(1, int(keep_latest))
+    keep: set[int] = set(all_versions[-keep_n:])
+
+    active_ver = _parse_active_version(active_data)
+    if active_ver is not None and active_ver in version_files:
+        keep.add(active_ver)
+        active_manifest = _safe_read_json_dict(skill_dir / f"v{active_ver}.manifest.json")
+        if isinstance(active_manifest, Mapping):
+            parent_ver = active_manifest.get("parent_version")
+            if type(parent_ver) is int and parent_ver in version_files:
+                keep.add(parent_ver)
+
+    pruned_files: list[str] = []
+    bytes_reclaimed = 0
+    removed_versions: list[int] = []
+    for ver in all_versions:
+        if ver in keep:
+            continue
+        removed_any = False
+        for path in sorted(version_files[ver], key=lambda p: p.name):
+            try:
+                fsize = path.stat().st_size
+            except OSError:
+                fsize = 0
+            if not dry_run:
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+            pruned_files.append(str(path))
+            bytes_reclaimed += fsize
+            removed_any = True
+        if removed_any:
+            removed_versions.append(ver)
+
+    if removed_versions and not dry_run and isinstance(active_data, Mapping):
+        active_path = skill_dir / "active.json"
+        if active_path.is_file():
+            updated = dict(active_data)
+            existing_versions = updated.get("versions")
+            if isinstance(existing_versions, list):
+                removed_set = set(removed_versions)
+                updated["versions"] = sorted(
+                    {
+                        int(v)
+                        for v in existing_versions
+                        if type(v) is int and int(v) not in removed_set
+                    }
+                )
+            _atomic_write_text(
+                active_path, json.dumps(updated, indent=2, sort_keys=True) + "\n"
+            )
+
+    return {
+        "pruned_files": pruned_files,
+        "bytes_reclaimed": bytes_reclaimed,
+        "kept_versions": sorted(keep),
+        "removed_versions": removed_versions,
+    }
+
+
+def prune_old_script_versions(
+    store_dir: str | Path,
+    keep_latest: int = 3,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Prune old SmartScript ``vN.py`` / ``vN_script.py`` + ``vN.manifest.json`` pairs.
+
+    Accepts either a single skill directory (containing versioned files directly)
+    or a store root directory (containing skill subdirectories). Always preserves
+    the currently active version (even when older than the latest ``keep_latest``
+    versions), its ``parent_version`` when recorded, and the latest ``keep_latest``
+    version pairs.
+
+    Returns ``{pruned_files, bytes_reclaimed, kept_versions, removed_versions}``.
+    """
+    if isinstance(keep_latest, bool) or not isinstance(keep_latest, int):
+        raise TypeError(f"keep_latest must be an int, got {type(keep_latest).__name__}")
+    if keep_latest < 1:
+        raise ValueError(f"keep_latest must be >= 1, got {keep_latest!r}")
+
+    target_dir = _validate_store_path(store_dir, "store_dir")
+    if not target_dir.is_dir() or target_dir.is_symlink():
+        return {
+            "pruned_files": [],
+            "bytes_reclaimed": 0,
+            "kept_versions": [],
+            "removed_versions": [],
+        }
+
+    # Single skill directory mode when versioned files live directly under store_dir.
+    if _collect_version_files(target_dir):
+        active_data, _ = _read_json_dict_checked(target_dir / "active.json")
+        return _prune_skill_dir_versions(
+            target_dir,
+            active_data,
+            keep_latest=keep_latest,
+            dry_run=dry_run,
+        )
+
+    all_pruned_files: list[str] = []
+    total_bytes_reclaimed = 0
+    kept_by_skill: dict[str, list[int]] = {}
+    removed_by_skill: dict[str, list[int]] = {}
+    try:
+        entries = sorted(target_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {
+            "pruned_files": [],
+            "bytes_reclaimed": 0,
+            "kept_versions": {},
+            "removed_versions": {},
+        }
+
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if entry.name in _SKIP_DIR_NAMES or entry.name.startswith("."):
+            continue
+        active_data, _ = _read_json_dict_checked(entry / "active.json")
+        report = _prune_skill_dir_versions(
+            entry,
+            active_data,
+            keep_latest=keep_latest,
+            dry_run=dry_run,
+        )
+        all_pruned_files.extend(report["pruned_files"])
+        total_bytes_reclaimed += report["bytes_reclaimed"]
+        if report["kept_versions"]:
+            kept_by_skill[entry.name] = report["kept_versions"]
+        if report["removed_versions"]:
+            removed_by_skill[entry.name] = report["removed_versions"]
+
+    return {
+        "pruned_files": all_pruned_files,
+        "bytes_reclaimed": total_bytes_reclaimed,
+        "kept_versions": kept_by_skill,
+        "removed_versions": removed_by_skill,
+    }
+
+
 def _prune_superseded_versions(
     skill_dir: Path,
     active_data: Mapping[str, Any] | None,
@@ -872,62 +1071,13 @@ def _prune_superseded_versions(
     Always preserves the active version, its ``parent_version`` (if known), and
     the most recent ``retain_versions`` versions.
     """
-    version_files: dict[int, list[Path]] = {}
-    try:
-        children = list(skill_dir.iterdir())
-    except OSError:
-        return []
-    for child in children:
-        if child.is_symlink() or not child.is_file():
-            continue
-        match = _VERSION_MANIFEST_RE.match(child.name)
-        if match:
-            ver = int(match.group(1))
-            version_files.setdefault(ver, []).append(child)
-            script_candidate = skill_dir / f"v{ver}_script.py"
-            if script_candidate.is_file() and not script_candidate.is_symlink():
-                version_files[ver].append(script_candidate)
-
-    if len(version_files) <= max(1, retain_versions):
-        return []
-
-    all_versions = sorted(version_files)
-    keep: set[int] = set(all_versions[-max(1, retain_versions) :])
-    raw_active_ver = (active_data or {}).get("active_version")
-    if type(raw_active_ver) is int and raw_active_ver in version_files:
-        keep.add(raw_active_ver)
-        active_manifest = _safe_read_json_dict(skill_dir / f"v{raw_active_ver}.manifest.json")
-        if isinstance(active_manifest, Mapping):
-            parent_ver = active_manifest.get("parent_version")
-            if type(parent_ver) is int and parent_ver in version_files:
-                keep.add(parent_ver)
-
-    removed_versions: list[int] = []
-    for ver in all_versions:
-        if ver in keep:
-            continue
-        if not dry_run:
-            for path in version_files[ver]:
-                try:
-                    path.unlink()
-                except OSError:
-                    continue
-        removed_versions.append(ver)
-
-    if removed_versions and not dry_run and isinstance(active_data, Mapping):
-        active_path = skill_dir / "active.json"
-        if active_path.is_file():
-            updated = dict(active_data)
-            existing_versions = updated.get("versions")
-            if isinstance(existing_versions, list):
-                removed_set = set(removed_versions)
-                updated["versions"] = sorted(
-                    {int(v) for v in existing_versions if type(v) is int and int(v) not in removed_set}
-                )
-            _atomic_write_text(
-                active_path, json.dumps(updated, indent=2, sort_keys=True) + "\n"
-            )
-    return removed_versions
+    report = _prune_skill_dir_versions(
+        skill_dir,
+        active_data,
+        keep_latest=retain_versions,
+        dry_run=dry_run,
+    )
+    return list(report["removed_versions"])
 
 
 def _reconcile_active_health(
@@ -1051,6 +1201,9 @@ def run_store_gc(
     ttl_removed: list[dict[str, Any]] = []
     hashes_repaired: list[dict[str, Any]] = []
     versions_pruned: list[dict[str, Any]] = []
+    pruned_files: list[str] = []
+    bytes_reclaimed = 0
+    kept_versions: dict[str, list[int]] = {}
     health_reconciled: list[str] = []
     tampered: list[dict[str, Any]] = []
     skipped_non_skill: list[str] = []
@@ -1217,9 +1370,14 @@ def run_store_gc(
             tampered.extend(repair_report["tampered"])
             errors.extend(repair_report["errors"])
 
-        pruned = _prune_superseded_versions(
-            entry, active_data, retain_versions=retain_versions, dry_run=dry_run
+        gc_report = prune_old_script_versions(
+            entry, keep_latest=retain_versions, dry_run=dry_run
         )
+        pruned_files.extend(gc_report["pruned_files"])
+        bytes_reclaimed += gc_report["bytes_reclaimed"]
+        if gc_report["kept_versions"]:
+            kept_versions[entry.name] = list(gc_report["kept_versions"])
+        pruned = list(gc_report["removed_versions"])
         if pruned:
             versions_pruned.append({"skill_id": entry.name, "removed_versions": pruned})
             if not dry_run:
@@ -1267,6 +1425,9 @@ def run_store_gc(
         "ttl_removed": ttl_removed,
         "hashes_repaired": hashes_repaired,
         "versions_pruned": versions_pruned,
+        "pruned_files": pruned_files,
+        "bytes_reclaimed": bytes_reclaimed,
+        "kept_versions": kept_versions,
         "health_reconciled": health_reconciled,
         "notices_compacted": notices_compacted,
         "tampered": tampered,

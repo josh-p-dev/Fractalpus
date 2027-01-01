@@ -1,6 +1,6 @@
 ---
 name: jev
-description: Build, lint, and optimize Jev 1.16.0 LTSafe System-One packs (noul, choice, score, box) with calibrated probabilities, multimodal images, and anti-jaggedness craft.
+description: Build, lint, and optimize Jev 1.16.0 LTSafe System-One packs (noul, choice. Score, box) with calibrated probabilities, multimodal images, and anti-jaggedness craft. (Fractalpus)
 autonomic_hooks: ["pre_dispatch", "decision_gate", "post_tool_use"]
 produces: ["TruthCheckReceiptV1"]
 consumes: ["IntentGapBundleV1", "TrialBriefV1"]
@@ -14,7 +14,7 @@ disable-slash-command: true
 ## Delegate-By-Level (Fractalpus-Native)
 - **When invoked at `L0`:** Ask any needed user questions first, then delegate multi-step execution, healing, auditing, or editing to `@cos-*` / `L1` (`fractalpus bus launch-one --level L1 --role <role>`) or invoke **ONE** `$0` SmartScript (`fractalpus smartscripts run <name>`). Never run manual doctor, branch, scan, or source-edit commands directly at `L0`.
 
-> **Model:** `jev-1.16.0` (LTSafe through `2028-12-16`) · **Hosted API:** `https://api.typesafe.ai/v1/systemone` (paid hosted HTTPS service — **never** local, in-process, or `$0` execution)
+> **Model:** `jev-1.16.0` (LTSafe through `2028-12-16`) · **Hosted API:** `<JEV_API_BASE>/v1/systemone` (`JEV_API_BASE` from `fractalpus.config.json`; paid hosted HTTPS service — **never** local, in-process, or `$0` execution)
 > **Pricing:** **`$0.021 / 1M` input tokens** (50% promo through **`2026-12-31 UTC`**), **`$0.042 / 1M` input tokens** standard from `2027-01-01 UTC`, **`$0` free output tokens**.
 > **Context:** `64k` / `32k` default; `262k` long-context via `TypeSafe-Danger-Zone-Long-Context: true`.
 > **Primitives:** `noul` · `choice` · `score` · `box` · **Modalities:** Text + Images (`280–1568 px`/side, `<= 16 MiB/file`, `<= 32 MiB` total, `TypeSafe-Danger-Zone-Images: true`).

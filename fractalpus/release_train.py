@@ -3056,7 +3056,13 @@ def _verify_dist_cli(args: argparse.Namespace) -> int:
 
 def build_dry_run_plan(config: ReleaseTrainConfig) -> dict[str, Any]:
     """Build a deterministic, non-mutating release train plan for the given config."""
-    return ReleaseTrainController(config).dry_run_plan()
+    try:
+        from fractalpus.release_train.reconcile_facade import (
+            build_dry_run_reconcile_plan,
+        )
+    except ImportError:
+        return ReleaseTrainController(config).dry_run_plan()
+    return build_dry_run_reconcile_plan(config)
 
 
 def build_parser() -> argparse.ArgumentParser:

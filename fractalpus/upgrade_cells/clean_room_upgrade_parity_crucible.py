@@ -24,6 +24,11 @@ from pathlib import Path
 from typing import Any
 
 import fractalpus
+from fractalpus.release_train.cross_os_cleanroom_release import (
+    build_public_reliability_scorecard,
+    verify_cleanroom_venv_wheel_install,
+    verify_upgrade_with_rollback,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 CRUCIBLE_SCHEMA_VERSION = "1.0"
@@ -262,13 +267,80 @@ def run_clean_room_upgrade_parity_crucible(
     }
 
 
+def verify_clean_room_wheel_parity(
+    wheel_path: Path | str,
+    *,
+    package_name: str | None = None,
+    required_assets: tuple[str, ...] = (),
+    required_skills: tuple[str, ...] = (),
+    required_pcp_templates: tuple[str, ...] = (),
+    required_smartscripts: tuple[str, ...] = (),
+    timeout_seconds: int = 30,
+) -> dict[str, Any]:
+    """Delegate clean-room venv wheel install parity check to cross_os_cleanroom_release."""
+    return verify_cleanroom_venv_wheel_install(
+        wheel_path,
+        package_name=package_name,
+        required_assets=required_assets,
+        required_skills=required_skills,
+        required_pcp_templates=required_pcp_templates,
+        required_smartscripts=required_smartscripts,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def verify_upgrade_rollback_parity(
+    wheel_n_minus_1: Path | str,
+    wheel_candidate: Path | str,
+    *,
+    package_name: str | None = None,
+    required_assets: tuple[str, ...] = (),
+    required_skills: tuple[str, ...] = (),
+    required_pcp_templates: tuple[str, ...] = (),
+    required_smartscripts: tuple[str, ...] = (),
+    timeout_seconds: int = 30,
+) -> dict[str, Any]:
+    """Delegate upgrade-with-rollback safety check to cross_os_cleanroom_release."""
+    return verify_upgrade_with_rollback(
+        wheel_n_minus_1,
+        wheel_candidate,
+        package_name=package_name,
+        required_assets=required_assets,
+        required_skills=required_skills,
+        required_pcp_templates=required_pcp_templates,
+        required_smartscripts=required_smartscripts,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def build_parity_scorecard(
+    *,
+    package_name: str,
+    package_version: str,
+    cleanroom_venv: dict[str, Any],
+    os_profiles: dict[str, Any] | None = None,
+    upgrade_rollback: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Delegate Bucket-A public reliability scorecard build to cross_os_cleanroom_release."""
+    return build_public_reliability_scorecard(
+        package_name=package_name,
+        package_version=package_version,
+        cleanroom_venv=cleanroom_venv,
+        os_profiles=os_profiles,
+        upgrade_rollback=upgrade_rollback,
+    )
+
+
 __all__ = [
     "CRUCIBLE_SCHEMA_VERSION",
     "LOCKFILE_RELPATH",
     "SHADOW_BIN_NAMES",
+    "build_parity_scorecard",
     "check_lockfile_version_sync",
     "check_shadow_free_cli",
     "run_clean_room_upgrade_parity_crucible",
     "run_doctor_parity_probe",
     "sync_lockfile_version",
+    "verify_clean_room_wheel_parity",
+    "verify_upgrade_rollback_parity",
 ]

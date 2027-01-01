@@ -217,6 +217,13 @@ _CACHE_LOCK = threading.Lock()
 _DISCOVERY_CACHE: dict[tuple[str, str], tuple[tuple[Any, ...], dict[str, Any]]] = {}
 
 
+def _log_guard_exc(context: str, exc: BaseException) -> None:
+    """Emit a structured diagnostic line to stderr without masking fatal exits."""
+    sys.stderr.write(
+        f"[autonomic_organ_bypass_guard] {context}: {type(exc).__name__}: {exc}\n"
+    )
+
+
 def _get_ghost_hands_browser_guard() -> Any:
     """Lazily load ``ghost_hands_browser_guard.py`` under package or standalone execution."""
     global _GHOST_HANDS_BROWSER_GUARD_MOD
@@ -228,8 +235,8 @@ def _get_ghost_hands_browser_guard() -> Any:
 
             _GHOST_HANDS_BROWSER_GUARD_MOD = gh_mod
             return gh_mod
-        except Exception:
-            pass
+        except ImportError as exc:
+            _log_guard_exc("relative_import_ghost_hands_browser_guard", exc)
     existing = sys.modules.get("ghost_hands_browser_guard")
     if existing is not None:
         _GHOST_HANDS_BROWSER_GUARD_MOD = existing
@@ -260,8 +267,8 @@ def _get_hook_envelope() -> Any:
 
             _HOOK_ENVELOPE_MOD = env_mod
             return env_mod
-        except Exception:
-            pass
+        except ImportError as exc:
+            _log_guard_exc("relative_import_hook_envelope", exc)
     existing = sys.modules.get("_hook_envelope")
     if existing is not None:
         _HOOK_ENVELOPE_MOD = existing
@@ -336,8 +343,8 @@ def _extract_tool_and_harness(
                 or ""
             )
             return (name or "", args if isinstance(args, dict) else {}, harness_str, cid)
-        except Exception:
-            pass
+        except (ImportError, AttributeError, TypeError, ValueError) as exc:
+            _log_guard_exc("extract_tool_info_fallback", exc)
 
     env = _get_hook_envelope()
     ev = event if event is not None else env.parse_hook_event(payload)
@@ -501,7 +508,8 @@ def _read_json_safe(path: Path) -> Any:
     try:
         raw = path.read_text(encoding="utf-8-sig")
         return json.loads(raw)
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        _log_guard_exc(f"read_json_safe:{path}", exc)
         return None
 
 
@@ -1347,8 +1355,8 @@ def _append_capability_gap_log(
             with open(log_path, "ab") as fh:
                 fh.write(line)
                 fh.flush()
-        except Exception:
-            pass
+        except (OSError, TypeError, ValueError) as exc:
+            _log_guard_exc(f"append_capability_gap_log_fallback:{log_path}", exc)
 
 
 def _build_organ_deny_reason(
@@ -1780,5 +1788,6 @@ def evaluate_pre_tool_use(
             harness_str=harness_str,
             conversation_id=conversation_id,
         )
-    except Exception:
+    except Exception as exc:
+        _log_guard_exc("evaluate_pre_tool_use", exc)
         return None

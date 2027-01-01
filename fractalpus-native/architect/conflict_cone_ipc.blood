@@ -1,0 +1,564 @@
+namespace architect
+
+// ============================================================================
+// Pure-Blood IPC AST Conflict-Cone & Disjoint Wave Shatter (Issue #8341)
+//
+// Features:
+// - Incremental per-file edge cache keyed by path with (mtime_ns, size_bytes,
+//   sha256_hex) validation (uses std.SecureMap for HashDoS resistance).
+// - Deterministic Union-Find disjoint wave shatter returning sorted lane
+//   partitions identical to the Python reference engine.
+// - Transitive reverse-dependency conflict-cone overlap detector producing
+//   deterministic overlap blocks whenever two candidate lanes share a direct
+//   or transitive import edge.
+// - Zero std.Unsafe, zero invented concurrency caps.
+// ============================================================================
+
+pub const CONE_IPC_SCHEMA_VERSION: str = "1.0"
+
+/// Cached import-edge list for a single source file validated by mtime + size + SHA-256.
+pub struct ConeEdgeCacheEntry {
+    pub rel_path: str,
+    pub mtime_ns: i64,
+    pub size_bytes: u64,
+    pub sha256_hex: str,
+    pub imports: Vec<str>,
+}
+
+/// Incremental edge cache backed by HashDoS-safe std.SecureMap.
+pub struct ConeEdgeCache {
+    pub entries: std.SecureMap<str, ConeEdgeCacheEntry>,
+    pub hit_count: u64,
+    pub miss_count: u64,
+}
+
+/// Directed import edge (source_file imports target_file).
+pub struct ConeIpcEdge {
+    pub source_file: str,
+    pub target_file: str,
+    pub edge_type: str,
+}
+
+/// Candidate parallel lane definition for overlap checking.
+pub struct ConeIpcLane {
+    pub lane_id: str,
+    pub files: Vec<str>,
+}
+
+/// Deterministic overlap block emitted when two candidate lanes collide.
+pub struct ConeIpcOverlapBlock {
+    pub from_lane: str,
+    pub to_lane: str,
+    pub source_file: str,
+    pub target_file: str,
+    pub depth: u64,
+    pub edge_type: str,
+}
+
+/// Single disjoint wave partition produced by Union-Find shatter.
+pub struct ConeIpcWavePartition {
+    pub wave_id: str,
+    pub files: Vec<str>,
+}
+
+/// Result of deterministic disjoint wave shattering.
+pub struct ConeIpcShatterResult {
+    pub schema_version: str,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub file_count: u64,
+    pub partition_count: u64,
+    pub disjoint_verified: bool,
+    pub partitions: Vec<ConeIpcWavePartition>,
+}
+
+// ============================================================================
+// Incremental mtime + size + SHA-256 Edge Cache
+// ============================================================================
+
+pub fn edge_cache_new() -> ConeEdgeCache needs { std.sys.Random } fails { std.sys.IoError } {
+    ConeEdgeCache {
+        entries: std.SecureMap.new<str, ConeEdgeCacheEntry>()?,
+        hit_count: 0u64,
+        miss_count: 0u64,
+    }
+}
+
+/// Returns true if the cached entry matches mtime_ns, size_bytes, and sha256_hex.
+pub fn edge_cache_entry_fresh(
+    entry: view ConeEdgeCacheEntry,
+    mtime_ns: i64,
+    size_bytes: u64,
+    sha256_hex: str,
+) -> bool {
+    entry.mtime_ns == mtime_ns && entry.size_bytes == size_bytes && entry.sha256_hex == sha256_hex
+}
+
+/// Lookup cached imports when mtime_ns, size_bytes, and sha256_hex all match.
+/// Updates cache hit/miss counters on the cache.
+pub fn edge_cache_lookup(
+    mut cache: ConeEdgeCache,
+    rel_path: str,
+    mtime_ns: i64,
+    size_bytes: u64,
+    sha256_hex: str,
+) -> Option<Vec<str>> {
+    match cache.entries.get_view(rel_path) {
+        .Some(entry) => {
+            if edge_cache_entry_fresh(entry, mtime_ns, size_bytes, sha256_hex) {
+                cache.hit_count = cache.hit_count + 1u64
+                let cloned: Vec<str> = []
+                for i in 0u64..entry.imports.len() {
+                    cloned.push(entry.imports[i].clone())
+                }
+                .Some(move cloned)
+            } else {
+                cache.miss_count = cache.miss_count + 1u64
+                .None
+            }
+        },
+        .None => {
+            cache.miss_count = cache.miss_count + 1u64
+            .None
+        },
+    }
+}
+
+/// Insert or replace a file's cached import edge list with its mtime + size + SHA-256 stamp.
+pub fn edge_cache_upsert(
+    mut cache: ConeEdgeCache,
+    rel_path: str,
+    mtime_ns: i64,
+    size_bytes: u64,
+    sha256_hex: str,
+    imports: Vec<str>,
+) {
+    let stored_imports: Vec<str> = []
+    for i in 0u64..imports.len() {
+        stored_imports.push(imports[i].clone())
+    }
+    let entry = ConeEdgeCacheEntry {
+        rel_path: rel_path.clone(),
+        mtime_ns: mtime_ns,
+        size_bytes: size_bytes,
+        sha256_hex: sha256_hex.clone(),
+        imports: move stored_imports,
+    }
+    cache.entries.insert(rel_path.clone(), move entry)
+}
+
+/// Returns true when the file has no fresh cache entry and requires reparsing.
+pub fn edge_cache_needs_reparse(
+    cache: view ConeEdgeCache,
+    rel_path: str,
+    mtime_ns: i64,
+    size_bytes: u64,
+    sha256_hex: str,
+) -> bool {
+    match cache.entries.get_view(rel_path) {
+        .Some(entry) => !edge_cache_entry_fresh(entry, mtime_ns, size_bytes, sha256_hex),
+        .None => true,
+    }
+}
+
+// ============================================================================
+// Internal Helpers: Sorting, Dedup, Union-Find, JSON Escaping
+// ============================================================================
+
+priv fn cone_ipc_cmp_str(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len: u64 = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0u64..min_len {
+        if ab[i] < bb[i] {
+            return .Less
+        }
+        if ab[i] > bb[i] {
+            return .Greater
+        }
+    }
+    if ab.len() < bb.len() {
+        .Less
+    } else if ab.len() > bb.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cone_ipc_sort_unique(items: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = []
+    for i in 0u64..items.len() {
+        sorted.push(items[i].clone())
+    }
+    let n: u64 = sorted.len()
+    // Deterministic insertion sort avoids closure trait overhead on small/medium slices.
+    for i in 1u64..n {
+        let key = sorted[i].clone()
+        let j: u64 = i
+        while j > 0u64 && (cone_ipc_cmp_str(sorted[j - 1u64], key) is .Greater) {
+            sorted[j] = sorted[j - 1u64].clone()
+            j = j - 1u64
+        }
+        sorted[j] = move key
+    }
+    let unique: Vec<str> = []
+    for i in 0u64..sorted.len() {
+        if unique.is_empty() || unique[unique.len() - 1u64] != sorted[i] {
+            unique.push(sorted[i].clone())
+        }
+    }
+    move unique
+}
+
+priv fn cone_ipc_uf_find(parent: Vec<u64>, x: u64) -> u64 {
+    let cur: u64 = x
+    while parent[cur] != cur {
+        cur = parent[cur]
+    }
+    cur
+}
+
+priv fn cone_ipc_uf_union(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra: u64 = cone_ipc_uf_find(parent, a)
+    let rb: u64 = cone_ipc_uf_find(parent, b)
+    if ra == rb {
+        return
+    }
+    if ra < rb {
+        parent[rb] = ra
+    } else {
+        parent[ra] = rb
+    }
+}
+
+priv fn cone_ipc_escape_json(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let ch: u8 = b[i]
+        if ch == 34u8 {
+            out.push_str("\\\"")
+        } else if ch == 92u8 {
+            out.push_str("\\\\")
+        } else if ch == 10u8 {
+            out.push_str("\\n")
+        } else if ch == 13u8 {
+            out.push_str("\\r")
+        } else if ch == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    match try out.to_str() {
+        .Ok(res) => move res,
+        .Err(_) => s.clone(),
+    }
+}
+
+// ============================================================================
+// Deterministic Disjoint Wave Shatter (Union-Find over import edges)
+// ============================================================================
+
+/// Partition candidate files into provably disjoint connected-component waves.
+/// Files linked by any edge (directly or transitively) land in the same wave;
+/// separate waves share zero files and zero edges.
+pub fn cone_ipc_shatter_waves(
+    files: Vec<str>,
+    edges: Vec<ConeIpcEdge>,
+    cache_hits: u64,
+    cache_misses: u64,
+) -> ConeIpcShatterResult needs { std.sys.Random } fails { std.sys.IoError } {
+    let sorted_files = cone_ipc_sort_unique(files)
+    let n: u64 = sorted_files.len()
+
+    let idx_map = std.SecureMap.new<str, u64>()?
+    let parent: Vec<u64> = []
+    for i in 0u64..n {
+        idx_map.insert(sorted_files[i].clone(), i)
+        parent.push(i)
+    }
+
+    for ei in 0u64..edges.len() {
+        let e: view ConeIpcEdge = edges[ei]
+        match idx_map.get_view(e.source_file) {
+            .Some(src_idx) => {
+                match idx_map.get_view(e.target_file) {
+                    .Some(dst_idx) => {
+                        cone_ipc_uf_union(mut parent, src_idx, dst_idx)
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+
+    // Group files by canonical root (ordered by first occurrence in sorted_files).
+    let root_to_group = std.SecureMap.new<u64, u64>()?
+    let groups: Vec<Vec<str>> = []
+    for i in 0u64..n {
+        let r: u64 = cone_ipc_uf_find(parent, i)
+        match root_to_group.get_view(r) {
+            .Some(g_idx) => {
+                groups[g_idx].push(sorted_files[i].clone())
+            },
+            .None => {
+                let g_idx: u64 = groups.len()
+                let g: Vec<str> = []
+                g.push(sorted_files[i].clone())
+                groups.push(move g)
+                root_to_group.insert(r, g_idx)
+            },
+        }
+    }
+
+    let partitions: Vec<ConeIpcWavePartition> = []
+    for gi in 0u64..groups.len() {
+        let wid: str = "wave-${gi}"
+        let pfiles: Vec<str> = []
+        for fi in 0u64..groups[gi].len() {
+            pfiles.push(groups[gi][fi].clone())
+        }
+        partitions.push(ConeIpcWavePartition {
+            wave_id: move wid,
+            files: move pfiles,
+        })
+    }
+
+    // Self-verify disjointness across all produced partitions.
+    let seen = std.SecureMap.new<str, bool>()?
+    let disjoint: bool = true
+    for pi in 0u64..partitions.len() {
+        for fi in 0u64..partitions[pi].files.len() {
+            let f: str = partitions[pi].files[fi].clone()
+            if seen.contains(f) {
+                disjoint = false
+            } else {
+                seen.insert(f, true)
+            }
+        }
+    }
+
+    ConeIpcShatterResult {
+        schema_version: CONE_IPC_SCHEMA_VERSION,
+        cache_hits: cache_hits,
+        cache_misses: cache_misses,
+        file_count: n,
+        partition_count: partitions.len(),
+        disjoint_verified: disjoint,
+        partitions: move partitions,
+    }
+}
+
+// ============================================================================
+// Transitive Conflict-Cone Overlap Detector (BFS reverse dependency)
+// ============================================================================
+
+/// Detect direct and transitive cross-lane import-edge overlaps up to max_depth.
+/// Mirrors the Python reference BFS in fractalpus/architect/ast_conflict_cones.py.
+pub fn cone_ipc_find_transitive_overlaps(
+    lanes: Vec<ConeIpcLane>,
+    edges: Vec<ConeIpcEdge>,
+    max_depth: u64,
+) -> Vec<ConeIpcOverlapBlock> needs { std.sys.Random } fails { std.sys.IoError } {
+    let file_to_lanes = std.SecureMap.new<str, Vec<str>>()?
+    for li in 0u64..lanes.len() {
+        let lane: view ConeIpcLane = lanes[li]
+        for fi in 0u64..lane.files.len() {
+            let f: str = lane.files[fi].clone()
+            match file_to_lanes.get_view(f) {
+                .Some(existing) => {
+                    let next_list: Vec<str> = []
+                    for k in 0u64..existing.len() {
+                        next_list.push(existing[k].clone())
+                    }
+                    next_list.push(lane.lane_id.clone())
+                    file_to_lanes.insert(f.clone(), move next_list)
+                },
+                .None => {
+                    let single: Vec<str> = []
+                    single.push(lane.lane_id.clone())
+                    file_to_lanes.insert(f.clone(), move single)
+                },
+            }
+        }
+    }
+
+    // Build reverse adjacency: target_file -> list of ConeIpcEdge (source imports target).
+    let rev_adj = std.SecureMap.new<str, Vec<u64>>()?
+    for ei in 0u64..edges.len() {
+        let tgt: str = edges[ei].target_file.clone()
+        match rev_adj.get_view(tgt) {
+            .Some(existing) => {
+                let next_idx: Vec<u64> = []
+                for k in 0u64..existing.len() {
+                    next_idx.push(existing[k])
+                }
+                next_idx.push(ei)
+                rev_adj.insert(tgt.clone(), move next_idx)
+            },
+            .None => {
+                let single: Vec<u64> = []
+                single.push(ei)
+                rev_adj.insert(tgt.clone(), move single)
+            },
+        }
+    }
+
+    let overlaps: Vec<ConeIpcOverlapBlock> = []
+    let seen_keys = std.SecureMap.new<str, bool>()?
+
+    for li in 0u64..lanes.len() {
+        let lane: view ConeIpcLane = lanes[li]
+        let owned = std.SecureMap.new<str, bool>()?
+        for fi in 0u64..lane.files.len() {
+            owned.insert(lane.files[fi].clone(), true)
+        }
+
+        let visited_depth = std.SecureMap.new<str, u64>()?
+        let q_curr: Vec<str> = []
+        let q_depth: Vec<u64> = []
+        let q_origin: Vec<str> = []
+        let q_etype: Vec<str> = []
+
+        let sorted_owned = cone_ipc_sort_unique(lane.files)
+        for fi in 0u64..sorted_owned.len() {
+            let origin: str = sorted_owned[fi].clone()
+            match rev_adj.get_view(origin) {
+                .Some(rev_indices) => {
+                    for ri in 0u64..rev_indices.len() {
+                        let e: view ConeIpcEdge = edges[rev_indices[ri]]
+                        if owned.contains(e.source_file) {
+                            continue
+                        }
+                        if !visited_depth.contains(e.source_file) {
+                            visited_depth.insert(e.source_file.clone(), 1u64)
+                            q_curr.push(e.source_file.clone())
+                            q_depth.push(1u64)
+                            q_origin.push(origin.clone())
+                            q_etype.push(e.edge_type.clone())
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+
+        let head: u64 = 0u64
+        while head < q_curr.len() {
+            let curr = q_curr[head].clone()
+            let depth: u64 = q_depth[head]
+            let origin = q_origin[head].clone()
+            let etype = q_etype[head].clone()
+            head = head + 1u64
+
+            match file_to_lanes.get_view(curr) {
+                .Some(owners) => {
+                    for oi in 0u64..owners.len() {
+                        let other_lane: str = owners[oi].clone()
+                        if other_lane == lane.lane_id {
+                            continue
+                        }
+                        let key: str = "${lane.lane_id}|${other_lane}|${curr}|${origin}|${depth}"
+                        if !seen_keys.contains(key) {
+                            seen_keys.insert(key, true)
+                            let block_etype: str = if depth == 1u64 {
+                                etype.clone()
+                            } else {
+                                "transitive_${etype}"
+                            }
+                            overlaps.push(ConeIpcOverlapBlock {
+                                from_lane: lane.lane_id.clone(),
+                                to_lane: other_lane.clone(),
+                                source_file: curr.clone(),
+                                target_file: origin.clone(),
+                                depth: depth,
+                                edge_type: move block_etype,
+                            })
+                        }
+                    }
+                },
+                .None => (),
+            }
+
+            if depth < max_depth {
+                match rev_adj.get_view(curr) {
+                    .Some(rev_indices) => {
+                        for ri in 0u64..rev_indices.len() {
+                            let e: view ConeIpcEdge = edges[rev_indices[ri]]
+                            if owned.contains(e.source_file) {
+                                continue
+                            }
+                            if !visited_depth.contains(e.source_file) {
+                                let nd: u64 = depth + 1u64
+                                visited_depth.insert(e.source_file.clone(), nd)
+                                q_curr.push(e.source_file.clone())
+                                q_depth.push(nd)
+                                q_origin.push(origin.clone())
+                                q_etype.push(etype.clone())
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+    }
+
+    move overlaps
+}
+
+// ============================================================================
+// Canonical JSON Serialization for IPC Wire Protocol
+// ============================================================================
+
+pub fn cone_ipc_shatter_to_json(res: ConeIpcShatterResult) -> str {
+    let out: str = "{\"schema_version\":\"${res.schema_version}\",\"cache_hits\":${res.cache_hits},\"cache_misses\":${res.cache_misses},\"file_count\":${res.file_count},\"partition_count\":${res.partition_count},\"disjoint_verified\":${res.disjoint_verified},\"partitions\":["
+    for pi in 0u64..res.partitions.len() {
+        if pi > 0u64 {
+            out.push(",")
+        }
+        let p: view ConeIpcWavePartition = res.partitions[pi]
+        out.push("{\"wave_id\":\"")
+        out.push(cone_ipc_escape_json(p.wave_id))
+        out.push("\",\"files\":[")
+        for fi in 0u64..p.files.len() {
+            if fi > 0u64 {
+                out.push(",")
+            }
+            out.push("\"")
+            out.push(cone_ipc_escape_json(p.files[fi]))
+            out.push("\"")
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    move out
+}
+
+pub fn cone_ipc_overlaps_to_json(overlaps: Vec<ConeIpcOverlapBlock>) -> str {
+    let out: str = "["
+    for i in 0u64..overlaps.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let b: view ConeIpcOverlapBlock = overlaps[i]
+        out.push("{\"from_lane\":\"")
+        out.push(cone_ipc_escape_json(b.from_lane))
+        out.push("\",\"to_lane\":\"")
+        out.push(cone_ipc_escape_json(b.to_lane))
+        out.push("\",\"source_file\":\"")
+        out.push(cone_ipc_escape_json(b.source_file))
+        out.push("\",\"target_file\":\"")
+        out.push(cone_ipc_escape_json(b.target_file))
+        out.push("\",\"depth\":")
+        out.push(std.text.show(b.depth))
+        out.push(",\"edge_type\":\"")
+        out.push(cone_ipc_escape_json(b.edge_type))
+        out.push("\"}")
+    }
+    out.push("]")
+    move out
+}

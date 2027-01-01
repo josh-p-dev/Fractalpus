@@ -1,8 +1,6 @@
 ---
 name: upgrade
-description: >-
-  Check your installed Fractalpus version, upgrade cleanly to the latest
-  release, fix broken multi-Python or stale MCP installs, and verify doctor passes.
+description: Check your installed Fractalpus version, upgrade cleanly to the latest release. Fix broken multi-Python or stale MCP installs, and verify doctor passes. (Fractalpus)
 disable-slash-command: true
 ---
 

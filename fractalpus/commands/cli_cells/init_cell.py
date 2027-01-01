@@ -337,6 +337,77 @@ def _print_stack_auto_profiler_summary(stack_report: Any) -> None:
         print(f"  exorcise: {exo['hint']}")
 
 
+def _seed_starter_roles(
+    repo_dir: Path,
+    stack_report: Any | None,
+) -> tuple[list[str], list[str]]:
+    """Non-clobbering starter RoleSpecV1 markdown seeding in ``.ops/roles/``."""
+    roles_dir = repo_dir / ".ops" / "roles"
+    roles_dir.mkdir(parents=True, exist_ok=True)
+
+    templates: dict[str, str] = {
+        "builder_specialist": (
+            "---\n"
+            "role_id: builder_specialist\n"
+            "version: \"1.0\"\n"
+            "state: active\n"
+            "max_chars: 800\n"
+            "persona_vector: {E: 0.3, A: -0.2, C: 0.8, N: -0.6, O: 0.4}\n"
+            "---\n"
+            "# Builder Specialist\n"
+            "- Implement minimal, scoped changes matching the active brief and owned globs.\n"
+            "- Keep code typed, clean, and verified with targeted tests before handoff.\n"
+        ),
+        "verifier_specialist": (
+            "---\n"
+            "role_id: verifier_specialist\n"
+            "version: \"1.0\"\n"
+            "state: active\n"
+            "max_chars: 800\n"
+            "persona_vector: {E: 0.1, A: -0.5, C: 0.9, N: -0.7, O: 0.2}\n"
+            "---\n"
+            "# Verifier Specialist\n"
+            "- Independently validate claims with real commands, tests, and diffs.\n"
+            "- Report concrete pass/fail evidence and flag any untested assumptions.\n"
+        ),
+    }
+
+    raw_stacks = getattr(stack_report, "stacks", None) if stack_report is not None else None
+    if isinstance(raw_stacks, (list, tuple)):
+        for stack in raw_stacks:
+            sid = str(getattr(stack, "stack_id", "") or "").strip().lower()
+            sname = str(getattr(stack, "display_name", sid) or sid).strip()
+            safe_id = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in sid).strip("_")
+            if not safe_id:
+                continue
+            role_key = f"{safe_id}_specialist"
+            if role_key in templates:
+                continue
+            templates[role_key] = (
+                "---\n"
+                f"role_id: {role_key}\n"
+                "version: \"1.0\"\n"
+                "state: active\n"
+                "max_chars: 800\n"
+                "persona_vector: {E: 0.2, A: -0.2, C: 0.8, N: -0.6, O: 0.5}\n"
+                "---\n"
+                f"# {sname} Specialist\n"
+                f"- Follow repository conventions and tooling for {sname}.\n"
+                "- Prefer minimal diffs and verify changes with the project's test/lint suite.\n"
+            )
+
+    wrote: list[str] = []
+    kept: list[str] = []
+    for role_key, content in templates.items():
+        target = roles_dir / f"{role_key}.md"
+        if target.exists():
+            kept.append(target.name)
+            continue
+        _atomic_write_text(target, content)
+        wrote.append(target.name)
+    return wrote, kept
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     plugin_root = _cli_attr("find_plugin_root", find_plugin_root)()
     templates_dir = plugin_root / "templates"
@@ -795,6 +866,13 @@ def cmd_init(args: argparse.Namespace) -> int:
         print(f"wrote {pcp_project_path}")
     else:
         print(f"kept  {pcp_project_path} (use --force to overwrite)")
+
+    # 2b-ii. Non-clobbering starter roles in .ops/roles/
+    roles_wrote, roles_kept = _seed_starter_roles(repo_dir, stack_report)
+    if roles_wrote:
+        print(f"wrote .ops/roles/: {', '.join(roles_wrote)}")
+    if roles_kept:
+        print(f"kept  .ops/roles/: {', '.join(roles_kept)}")
 
     # 2c. Non-clobbering Living GitHub Memory issue templates (.github/ISSUE_TEMPLATE/)
     try:

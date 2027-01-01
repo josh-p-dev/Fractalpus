@@ -272,6 +272,8 @@ def _record_closed_loop_retire_outcomes(
         card.get("requested_model"),
         selection_receipt.get("model"),
         dispatch_policy.get("selected_model"),
+        routing_econ_tel.get("model"),
+        routing_econ_tel.get("selected_model"),
         done_data.get("model"),
     ):
         cand_s = str(cand or "").strip()
@@ -345,6 +347,47 @@ def _record_closed_loop_retire_outcomes(
         resolved_wave_id=eff_wave_id or eff_slot,
     )
 
+    pr_number: int | str | None = None
+    for cand in (
+        ctx.get("pr_number"),
+        done_data.get("pr_number"),
+        card.get("pr_number"),
+        selection_receipt.get("pr_number"),
+    ):
+        if cand is not None and str(cand).strip():
+            pr_number = cand
+            break
+
+    candidate_sha = ""
+    for cand in (
+        ctx.get("candidate_sha"),
+        ctx.get("head_sha"),
+        done_data.get("candidate_sha"),
+        done_data.get("head_sha"),
+        card.get("candidate_sha"),
+    ):
+        cand_s = str(cand or "").strip()
+        if cand_s:
+            candidate_sha = cand_s
+            break
+
+    verifier_verdict = ""
+    for cand in (
+        ctx.get("verifier_verdict"),
+        done_data.get("verifier_verdict"),
+        card.get("verifier_verdict"),
+    ):
+        cand_s = str(cand or "").strip()
+        if cand_s:
+            verifier_verdict = cand_s
+            break
+
+    verified_non_pr_outcome = bool(
+        ctx.get("verified_non_pr_outcome") or done_data.get("verified_non_pr_outcome")
+    )
+    has_pr_receipt = bool(pr_number is not None and str(pr_number).strip() and candidate_sha)
+    outcome_verified = bool(has_pr_receipt or (verified_non_pr_outcome and verifier_verdict))
+
     summary: dict[str, Any] = {}
 
     try:
@@ -361,6 +404,11 @@ def _record_closed_loop_retire_outcomes(
             conversation_id=cid,
             wave_id=eff_wave_id,
             ops_dir=target_ops,
+            pr_number=pr_number,
+            candidate_sha=candidate_sha,
+            outcome_verified=outcome_verified,
+            verified_non_pr_outcome=verified_non_pr_outcome,
+            verifier_verdict=verifier_verdict,
         )
     except Exception as exc:  # noqa: BLE001
         summary["routing_ledger"] = {"recorded": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -719,6 +767,29 @@ def apply_daemon_preservation_policy(args: argparse.Namespace | Any) -> dict[str
     return policy
 
 
+def _record_bus_state_event_safe(
+    event_type: str,
+    *,
+    conversation_id: str = "",
+    slot: str = "",
+    payload: dict[str, Any] | None = None,
+    ops_dir: pathlib.Path | str | None = None,
+) -> int | None:
+    """Best-effort event-sourced WAL state store recording (never raises)."""
+    try:
+        from fractalpus.bus.state_store import record_bus_event_safe
+
+        return record_bus_event_safe(
+            event_type,
+            conversation_id=conversation_id,
+            slot=slot,
+            payload=payload or {},
+            ops_dir=ops_dir,
+        )
+    except Exception:  # noqa: BLE001 — fail-safe telemetry wiring
+        return None
+
+
 def cmd_retire(args: argparse.Namespace) -> int:
     """Forward to CLI retire modes with dynamic ``resolve_org_bus`` lookup."""
     policy = apply_daemon_preservation_policy(args)
@@ -745,9 +816,23 @@ def cmd_retire(args: argparse.Namespace) -> int:
             resolve_org_bus_fn=resolve_org_bus,
             run_post_retire_hooks_fn=_run_post_retire_hooks,
         )
+        event_id = _record_bus_state_event_safe(
+            "retire",
+            conversation_id=str(getattr(args, "conversation_id", "") or "").strip(),
+            slot=str(getattr(args, "slot", "") or "").strip(),
+            payload={
+                "rc": int(rc),
+                "dry_run": bool(getattr(args, "dry_run", False)),
+                "archive": bool(getattr(args, "archive", True)),
+            },
+            ops_dir=raw_ops,
+        )
         if getattr(args, "json", False):
+            meta: dict[str, Any] = {"daemon_preservation": policy}
+            if event_id is not None:
+                meta["state_store_event_id"] = event_id
             print(
-                json.dumps({"daemon_preservation": policy}, sort_keys=True),
+                json.dumps(meta, sort_keys=True),
                 file=sys.stderr,
                 flush=True,
             )

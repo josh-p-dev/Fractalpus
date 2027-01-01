@@ -299,6 +299,8 @@ jobs:
           python -B scripts/wheel_smoke_gate.py --json
           python -B scripts/check_public_hygiene.py
           python -B scripts/borax_stub_audit.py --strict --json
+          # 776 pre-existing P1 tdd_slop_guard findings (HARDCODED_COUNT_PROSE_SLOP: 260,
+          # MOCK_TO_BEHAVIOR_SLOP: 511, CEMENT_TEST_SLOP: 5) block full-repo --include-tests until triaged.
           PYTHONPATH="" python -B scripts/anti_theater_guard.py --strict --format json
           python -B scripts/check_release_parity.py --dry-run
           python -B scripts/org_bus.py --self-test

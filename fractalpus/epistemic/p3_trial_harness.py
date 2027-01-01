@@ -13,6 +13,7 @@ import json
 import math
 import os
 import random
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,18 @@ from typing import Any
 from fractalpus.epistemic.reopen_triggers import utc_now_iso
 
 ORGAN_ID = "fractalpus.epistemic.p3_trial_harness"
+DEFAULT_LEAGUE_LEDGER_RELPATH = Path(".ops/benchmarks/league_ledger.jsonl")
+_ARENA_CANONICAL_MAP: dict[str, str] = {
+    "oss": "OSS",
+    "oss_arena": "OSS",
+    "hidden-physics": "Hidden-Physics",
+    "hidden_physics": "Hidden-Physics",
+    "hidden_physics_arena": "Hidden-Physics",
+    "ghost-studio": "Ghost-Studio",
+    "ghost_studio": "Ghost-Studio",
+    "ghost_studio_ui": "Ghost-Studio",
+}
+ALLOWED_LEAGUE_ARENAS: frozenset[str] = frozenset(_ARENA_CANONICAL_MAP.values())
 
 
 def _emit_epistemic_decision_effect(
@@ -743,3 +756,121 @@ def run_null_work_falsification_probe(store_dir: Path) -> dict[str, Any]:
         "effective_count": effective_count,
         "cases": cases,
     }
+
+
+def _normalize_league_arena(arena: str) -> str:
+    raw = str(arena).strip()
+    if not raw:
+        raise ValueError("arena must be non-empty")
+    canonical = _ARENA_CANONICAL_MAP.get(raw.lower())
+    if canonical is None:
+        allowed = ", ".join(sorted(ALLOWED_LEAGUE_ARENAS))
+        raise ValueError(f"Unknown arena {arena!r}; expected one of {allowed} or known aliases")
+    return canonical
+
+
+def append_league_ledger_entry(
+    ledger_path: Path | str,
+    *,
+    arena: str,
+    score: float,
+    commit_sha: str,
+    timestamp_utc: str | None = None,
+    disqualified: bool = False,
+    reason: str | None = None,
+    provenance: str = "live_execution",
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate and append a single cross-arena benchmark entry to JSONL ledger."""
+    raw_arena = str(arena).strip()
+    canonical_arena = _normalize_league_arena(raw_arena)
+
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        raise TypeError(f"score must be a finite number, got {type(score).__name__}")
+    score_val = float(score)
+    if not math.isfinite(score_val):
+        raise ValueError(f"score must be finite, got {score_val!r}")
+    if disqualified and score_val != 0.0:
+        raise ValueError(f"disqualified entry must have score 0.0, got {score_val!r}")
+
+    clean_sha = str(commit_sha).strip()
+    if not clean_sha:
+        raise ValueError("commit_sha must be non-empty")
+
+    clean_ts = str(timestamp_utc if timestamp_utc is not None else utc_now_iso()).strip()
+    if not clean_ts:
+        raise ValueError("timestamp_utc must be non-empty")
+
+    clean_provenance = str(provenance).strip()
+    if not clean_provenance:
+        raise ValueError("provenance must be non-empty")
+
+    entry: dict[str, Any] = {
+        "arena": canonical_arena,
+        "arena_input": raw_arena,
+        "commit_sha": clean_sha,
+        "disqualified": bool(disqualified),
+        "metadata": dict(metadata) if metadata is not None else {},
+        "provenance": clean_provenance,
+        "reason": str(reason) if reason is not None else None,
+        "score": score_val,
+        "timestamp_utc": clean_ts,
+    }
+
+    target = Path(ledger_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, sort_keys=True) + "\n")
+    return entry
+
+
+def aggregate_cross_arena_ledger(
+    ledger_path: Path | str,
+    results: Sequence[Mapping[str, Any]],
+    *,
+    commit_sha: str = "",
+    timestamp_utc: str | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate OSS, Hidden-Physics, and Ghost-Studio results into the league ledger."""
+    appended: list[dict[str, Any]] = []
+    for item in results:
+        arena = str(item.get("arena") or item.get("arena_id") or "")
+        disqualified = bool(item.get("disqualified", False))
+        raw_score = item.get("score", item.get("mean_score", 0.0))
+        item_sha = str(item.get("commit_sha") or commit_sha).strip()
+        item_ts = item.get("timestamp_utc")
+        eff_ts = str(item_ts) if item_ts is not None else timestamp_utc
+        reason = item.get("reason")
+        provenance = str(item.get("provenance") or "live_execution")
+        raw_meta = item.get("metadata")
+        meta = raw_meta if isinstance(raw_meta, Mapping) else None
+        entry = append_league_ledger_entry(
+            ledger_path,
+            arena=arena,
+            score=float(raw_score),
+            commit_sha=item_sha,
+            timestamp_utc=eff_ts,
+            disqualified=disqualified,
+            reason=str(reason) if reason is not None else None,
+            provenance=provenance,
+            metadata=meta,
+        )
+        appended.append(entry)
+    return appended
+
+
+def read_league_ledger(ledger_path: Path | str) -> list[dict[str, Any]]:
+    """Read and parse all JSONL entries from a cross-arena league ledger."""
+    target = Path(ledger_path)
+    if not target.is_file():
+        return []
+    entries: list[dict[str, Any]] = []
+    with target.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                entries.append(parsed)
+    return entries

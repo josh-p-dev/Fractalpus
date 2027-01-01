@@ -190,15 +190,28 @@ def resolve_auto_upgrade_config(
     return _normalize_config(merged)
 
 
+def _is_ephemeral_temp_fp_dir(raw_path: Path | str | None) -> bool:
+    """Return True if *raw_path* points to an ephemeral ``<tempdir>/fp_*`` directory."""
+    if not raw_path:
+        return False
+    try:
+        candidate = Path(raw_path).resolve()
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        rel = candidate.relative_to(temp_root)
+    except (OSError, ValueError):
+        return False
+    return bool(rel.parts) and rel.parts[0].startswith("fp_")
+
+
 def prune_stale_repos_registry(
     repos_path: Path | str | None = None,
     *,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Atomically prune dead/non-existent entries from ``~/.config/fractalpus/repos.json``.
+    """Atomically prune dead/non-existent or ephemeral ``Temp/fp_*`` entries from ``repos.json``.
 
     Missing or malformed registry files are handled safely without raising or
-    mutating disk state. Live entries are preserved untouched.
+    mutating disk state. Live non-ephemeral entries are preserved untouched.
     """
     target = Path(repos_path) if repos_path is not None else default_repos_registry_path()
     if not target.is_file():
@@ -238,7 +251,12 @@ def prune_stale_repos_registry(
     removed_paths: list[str] = []
     for entry in data["repos"]:
         raw_path = entry.get("path") if isinstance(entry, dict) else None
-        if isinstance(raw_path, str) and raw_path.strip() and Path(raw_path).exists():
+        if (
+            isinstance(raw_path, str)
+            and raw_path.strip()
+            and not _is_ephemeral_temp_fp_dir(raw_path)
+            and Path(raw_path).exists()
+        ):
             kept.append(entry)
         else:
             removed_paths.append(str(raw_path or ""))
@@ -1424,6 +1442,19 @@ def run_downstream_auto_upgrade(
         receipt["status"] = "skipped"
         receipt["skipped_reason"] = "self_repo"
         return receipt
+
+    if root is not None and _is_ephemeral_temp_fp_dir(root):
+        receipt["status"] = "skipped"
+        receipt["skipped_reason"] = "ephemeral_temp_dir"
+        return receipt
+
+    if not dry_run:
+        try:
+            prune_res = prune_stale_repos_registry()
+            if prune_res.get("pruned"):
+                receipt["repos_registry_pruned"] = prune_res["pruned"]
+        except OSError:
+            pass
 
     if not force and cfg.get("defer_on_active_shifts") is True:
         active_count, active_ids = count_active_shifts(

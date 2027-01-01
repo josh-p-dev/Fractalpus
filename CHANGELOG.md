@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.57] - 2027-01-01
+
+**63-Commit Sovereign Swarm Mega-Release** (**16/16 consecutive green micro-releases**) shipping **63 merged commits** since `v5.21.56` across **Pure-Blood AST IPC**, **Rust Ghost Hands Privacy Shield**, **Ed25519 Crypto-Agility**, **4-Way Native Binary Parity**, **Unified Capability Ledger**, and **12+ completed Epics** (`BQ`, `BR`, `BP`, `CF`, `CI`, `CK`, `CL`, `CO`, `CP`, `CR`, `CS`, `DE`).
+
+### Added — Pure-Blood AST IPC, Ghost Hands Privacy Shield & Crypto-Agility (`CN`, `CY`, `CU`, `CO`, `DC`)
+- **`CN-1` Pure-Blood AST Conflict-Cone IPC (`#8341`, `#8510`):** Strangler-Fig decomposition of `ast_conflict_cones.py` into modular extractors plus Pure-Blood `conflict_cone_ipc.blood`.
+- **`CY-1` & `CY-2` Ghost Hands Privacy Shield & Tier-B Safety Walls (`#8439` `#8547`, `#8446` `#8552`):** Added Rust pixel-level privacy capture shield (`privacy_shield.rs`) and extracted cellular Tier-B safety wall policy evaluators.
+- **`CU-1` RFC 8032 Ed25519 Verifier (`#8424`, `#8529`):** Zero-dependency crypto-agile Ed25519 signature verifier.
+- **`CO` Native Hooks, Latency Report & SovereignKernelABI (`#8340` `#8411`, `#8346` `#8406`, `#8348` `#8482`):** Direct native `hooks.json` cutover, `<5ms` latency report generator, and `SovereignKernelABI` read-only C-ABI benchmark harness.
+- **`DC-3` Blind Witness & `DE` Ouroboros Gauntlet (`#8467` `#8521`, `#8473` `#8519`, `#8475` `#8525`, `#8485` `#8528`):** Independent blind witness evaluator for `bus retire`, paired P0 vs P1 polyglot gauntlet, confirmatory `e>=20` receipt generator, and Ghost Studio Canon Law 1 league ledger.
+
+### Fixed & Hardened — Parity, Ledgers, Bus Store, Backpressure & Packaging (`CE`, `CH`, `CI`, `CK`, `CP`, `CR`, `CS`, `DH`)
+- **`CH-2` & `CH-3` 4-Way Native Binary Parity & Config Hygiene (`#8388` `#8459`, `#8390` `#8514`):** Added 4-way native binary parity, manifest version/size/SHA256 verification, Python skew checks, bin pruning, and obsolete config cleanup.
+- **`CE-2` & `CE-3` Capability Ledger & `SKILL.md` Hygiene (`#8354` `#8511`, `#8355` `#8428`):** Unified `capability_ledger` schema with locked writes and `exec_receipt` `skill_id` guard; isolated pytest from prod `degraded_organs.jsonl` and fixed 63 `SKILL.md` lint violations.
+- **`CI` Thin Bootstrappers (`#8395` `#8512`, `#8397` `#8488`):** Shrunk `install.sh` and `install.ps1` to thin native bootstrappers.
+- **`CP` & `CR` SQLite WAL Bus Store & Resource Leases (`#8365` `#8419`, `#8368` `#8421`, `#8373` `#8470`, `#8374` `#8413`):** Pure-stdlib SQLite WAL bus state store, comms dead-endpoint circuit breaker, single-flight upgrade mutex, shared 429/OS headroom backpressure bus, and hardware/build resource leases.
+- **`DH-3`, `CK`, `CS`, `CF`, `BQ`, `BR`, `BP`, `CZ-2`, `CJ-3`, `DD-3`:** Exorcised silent `except` blocks with AST ratchet gate (`#8533`), federated `depot://` resolver & `depot.lock.json` (`#8530`), unified `DepotProtocolV1Client` (`#8532`), Tier-0 glob cone compactor (`#8481`), yellow `handoff_prewarm` trigger (`#8415`), `staleness_guard.blood` `2/600/800` SSOT sync (`#8420`), Goose Mode Web/TUI cockpit (`#8520`, `#8531`), polyglot 8-stack profiler adapters (`#8527`), and clean-room cross-OS release upgrade crucible (`#8534`).
+
+## [5.21.56] - 2027-01-01
+
+**Wheel Packaging Parity, Dead-Switch Purge & Downstream Auto-Upgrade Cure** (**15/15 consecutive green micro-releases**) shipping **10+ merged commits** since `v5.21.55`, completing **Epic `CD #8314` (3/3)**, **Epic `CB #8303` (3/3)**, **Epic `BZ #8301` (3/3)**, **`CC-1 #8322` & `CC-2 #8325`**, and **`BY-1 #8290`**.
+
+### Fixed — Wheel Packaging Parity, Dead-Switch Purge & Downstream Auto-Upgrade (`CC`, `BY`)
+- **`BY-1` Autopilot Hub & Downstream Auto-Upgrade Cure (`#8290`, `#8324`):** Unstarved the autopilot hub and fixed live downstream auto-upgrade triggers.
+- **`CC-1` 11 Dropped PEP-420 Wheel Subpackages (`#8322`, `#8330`):** Packaged 11 previously dropped PEP-420 subpackages in the wheel (`benchmarks`, `board`, `oracle_cells`, `pilots`, `quality`, etc.) and added `scripts/check_wheel_packaging.py` parity gate.
+- **`CC-2` Dead-Switch Purge & `hooks.json` Guard (`#8325`, `#8331`):** Removed 4 `FRACTALPUS_ENABLE_*` dead-switches, enforced `hooks.json` empty-`{}` rejection, and purged `skills_mesh` stubs.
+
+### Added & Fixed — Bloat GC, Wiring Gates, Role Integration & Discussion Auto-Reply (`CD`, `CB`, `BZ`)
+- **`CD-1` SmartScript vN GC & `bus status` Cure (`#8315`, `#8335`):** Added SmartScript vN GC, `bus status` discovery/BOM/error handling, and JSONL quarantine.
+- **`CD-2` `hands seats/spine` CLI & Reachability Gate (`#8316`, `#8332`):** Wired `seat_scheduler` & `multi_seat_spine` into `hands` CLI and added `scripts/check_organ_wiring.py` reachability gate.
+- **`CD-3` Wave-2 Role Integration & `board close --sha` (`#8318`, `#8336`):** Wired Wave-2 self-evolving role integration, `board close --sha`, and `spec_quality_guard` cure.
+- **`CB-1` Verified Routing Outcomes & Bandit Hydration (`#8305`, `#8310`):** Emitted complete verified routing outcomes and hydrated the specialization bandit on boot (completing **Epic `CB #8303` 3/3**).
+- **`BZ-1` & `BZ-2` Discussion Auto-Reply Loop (`#8302` `#8311`, `#8304` `#8312`):** Added idempotent airlocked discussion reply guard & intake subsystem (completing **Epic `BZ #8301` 3/3**).
+
+## [5.21.55] - 2027-01-01
+
+**Self-Evolving Specialist Roles & Verified Ledger Micro-Release** (**14/14 consecutive green micro-releases**) shipping **6 merged commits** since `v5.21.54`, completing **P0 Epic `CA #8297` (3/3)** plus **`CB-2 #8307`**, **`CB-3 #8308`**, and **`BZ-3 #8306`**.
+
+### Added — Self-Evolving Specialist Roles, Personas & Overlays (`CA`)
+- **`CA-1` Repo-Local `RoleSpecV1` Registry & Overlay Cure (`#8298`, `#8327`):** Added repo-local `RoleSpecV1` registry/selector, 1200-char overlay cure, and live organ probe.
+- **`CA-2` Role Outcome Attribution, Evolver & Autophagy (`#8299`, `#8313`):** Added closed-loop outcome attribution, shadow-verify evolver, and autophagy TTL GC.
+- **`CA-3` `fractalpus roles` CLI & Bundled Pack (`#8300`, `#8323`):** Added auto-discovered `fractalpus roles` CLI cell and bundled `role-evolver` SmartScript pack.
+
+### Added & Fixed — Constitution Evolution, Verified Ledger & Discussion Reply (`CB`, `BZ`)
+- **`CB-2` Bounded Notices & Verified Ledger Receipts (`#8307`, `#8320`):** Bounded pending notices `<256KB`, advanced cursor monotonically, and recorded verified ledger receipts.
+- **`CB-3` Constitution Kernel & Downstream Bootstrap (`#8308`, `#8319`):** Fixed `constitution_kernel` `PORTAL_URIS`, baseline manifest, immutable guard, and downstream bootstrap.
+- **`BZ-3` `reply-discussion` CLI with Airlock Guard (`#8306`, `#8317`):** Added auto-discovered `reply-discussion` CLI with airlock guard and idempotency checks.
+
+## [5.21.54] - 2027-01-01
+
+**Living GitHub Memory Mega-Release** (**13/13 consecutive green micro-releases**) shipping **10 merged commits** since `v5.21.53`, completing **Epic `BV #8254` (3/3)**, **Epic `BT #8259` (3/3)**, **Epic `BU #8250`**, **Epic `BN #8188` (3/3 Pure-Blood S0)**, and **`BX-2 #8275`**.
+
+### Added — Living GitHub Memory, Hollow-Spec Auditing & Zero-Subprocess Hooks (`BV`, `BT`, `BU`)
+- **`BV-1` Shared Atomic Living Issue Mirror Cache (`#8256`, `#8281`):** Shared atomic living issue mirror cache & ETag/304 autopilot sync.
+- **`BV-2` Zero-Subprocess SessionStart & Compaction Re-Hydration (`#8260`, `#8284`):** Zero-subprocess `SessionStart`, compaction re-hydration, `shifts/active/` fix & diff-only drift nudge.
+- **`BV-3` 4-Tier Depot Auto-Import & Launch Hydration (`#8266`, `#8295`):** 4-tier depot auto-import & living issue launch hydration.
+- **`BT-2` & `BT-3` Hollow-Spec Detector & Rich Living Plans (`#8265` `#8280`, `#8269` `#8287`):** Added `QUALITY_FINDING_KINDS` hollow-spec audit detector + `board enrich` CLI, and P0 `gh-portal` rich living plans & anti-stub fallback.
+- **`BU` Living Memory Launch Gate & Closeout (`#8253` `#8279`, `#8257` `#8293`):** Added multi-level launch open-state & living-spec gate plus structured living memory closeout & `--auto-enrich-closeout`.
+
+### Added — Pure-Blood S0 & Baseline-Relative Doctor Budgets (`BN`, `BX-2`)
+- **Pure-Blood S0 (`BN-2/3`):** Added fast-tick pressure digest (`#8274`) and `freshness_decay_s0` half-life evaluator (`#8271`).
+- **`BX-2` Doctor Timeout Cure (`#8275`, `#8296`):** Baseline-relative `powershell_profile` budget and atomic mtime-cached `compiled_code_guards`.
+
 ## [5.21.53] - 2027-01-01
 
 Pure-Blood S0, Routing Arbitrage & Living Memory micro-release (**12/12 consecutive green micro-releases**) shipping **10 merged commits** since `v5.21.52`, completing **Epic `BF #8159` (3/3 Pure-Blood S0)**, **Epic `BG #8164` (4/4)**, **Epic `BO #8190` (4/4)**, **`BN-1/2`**, **`BW-1 #8278`**, and **`BT-1 #8282`**.

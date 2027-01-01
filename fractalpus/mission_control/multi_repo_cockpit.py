@@ -12,7 +12,8 @@ import json
 import math
 import os
 import re
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from fractalpus.mission_control.data import (
 )
 
 MULTI_REPO_COCKPIT_SCHEMA_VERSION = "mission_control.multi_repo_cockpit.v1"
+MULTI_REPO_SSE_SCHEMA_VERSION = "mission_control.multi_repo_sse.v1"
 
 _ACTIVE_STATUSES: frozenset[str] = frozenset({"active", "running", "in_progress"})
 _DEGRADED_STATUSES: frozenset[str] = frozenset(
@@ -800,3 +802,208 @@ def render_multi_repo_cockpit_plain(
                 lines.append(f"  ! {organ}: {summary}")
 
     return "\n".join(lines) + "\n"
+
+
+_SLUG_NON_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _repo_slug(repo_root: Path, hub_meta: Mapping[str, Any] | None = None) -> str:
+    """Return a stable, sanitized slug for a repository."""
+    if isinstance(hub_meta, Mapping):
+        for key in ("repo_slug", "slug"):
+            raw = str(hub_meta.get(key) or "").strip()
+            if raw:
+                cleaned = _SLUG_NON_SAFE_RE.sub("-", raw).strip("-._")
+                if cleaned:
+                    return cleaned
+    fallback = str(repo_root.name or repo_root).strip()
+    cleaned = _SLUG_NON_SAFE_RE.sub("-", fallback).strip("-._")
+    return cleaned or "workspace"
+
+
+def poll_multi_repo_events(
+    workspace_roots: Sequence[Path | str] | None = None,
+    *,
+    hub_state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+    include_prs: bool = False,
+    since_seq: int = 0,
+) -> dict[str, Any]:
+    """Poll each discovered workspace independently and emit isolated SSE event dicts."""
+    discovered, source = discover_cockpit_workspaces(
+        workspace_roots,
+        hub_state_path=hub_state_path,
+        hub_dir=hub_dir,
+    )
+    start_seq = max(0, int(since_seq or 0))
+    seq = start_seq
+    events: list[dict[str, Any]] = []
+
+    for repo_root, hub_meta in discovered:
+        seq += 1
+        slug = _repo_slug(repo_root, hub_meta)
+        ts = _utc_now_iso()
+        try:
+            ws = _collect_workspace_status(repo_root, hub_meta, include_prs=include_prs)
+        except Exception as exc:  # noqa: BLE001 - isolate failing repo from healthy repos
+            err_msg = f"{exc.__class__.__name__}: {exc}"
+            events.append(
+                {
+                    "repo_slug": slug,
+                    "seq": seq,
+                    "event": "repo_degraded",
+                    "category": "repo_degraded",
+                    "timestamp_utc": ts,
+                    "status": "degraded",
+                    "error": err_msg,
+                    "degraded_organ_alerts": [
+                        _make_alert("workspace", err_msg, severity="critical", detail=err_msg)
+                    ],
+                }
+            )
+            continue
+
+        status = str(ws.get("status") or "degraded")
+        if status != "healthy":
+            alerts = list(ws.get("degraded_organ_alerts") or [])
+            err_msg = (
+                str(alerts[0].get("summary") or "workspace degraded")
+                if alerts and isinstance(alerts[0], Mapping)
+                else f"workspace status is {status}"
+            )
+            events.append(
+                {
+                    "repo_slug": slug,
+                    "seq": seq,
+                    "event": "repo_degraded",
+                    "category": "repo_degraded",
+                    "timestamp_utc": ts,
+                    "status": status,
+                    "error": err_msg,
+                    "degraded_organ_alerts": alerts,
+                    "active_waves": int(ws.get("active_waves") or 0),
+                    "active_shifts": int(ws.get("active_shifts") or 0),
+                    "open_prs": int(ws.get("open_prs") or 0),
+                    "queued_prs": int(ws.get("queued_prs") or 0),
+                }
+            )
+        else:
+            events.append(
+                {
+                    "repo_slug": slug,
+                    "seq": seq,
+                    "event": "repo_update",
+                    "category": "repo_update",
+                    "timestamp_utc": ts,
+                    "status": "healthy",
+                    "active_waves": int(ws.get("active_waves") or 0),
+                    "active_shifts": int(ws.get("active_shifts") or 0),
+                    "open_prs": int(ws.get("open_prs") or 0),
+                    "queued_prs": int(ws.get("queued_prs") or 0),
+                }
+            )
+
+    return {
+        "schema_version": MULTI_REPO_SSE_SCHEMA_VERSION,
+        "generated_utc": _utc_now_iso(),
+        "discovery_source": source,
+        "since_seq": start_seq,
+        "latest_seq": seq,
+        "events": events,
+    }
+
+
+class MultiRepoSSEMultiplexer:
+    """Per-repo isolated SSE event multiplexer."""
+
+    def __init__(
+        self,
+        workspace_roots: Sequence[Path | str] | None = None,
+        *,
+        hub_state_path: Path | str | None = None,
+        hub_dir: Path | str | None = None,
+        include_prs: bool = False,
+    ) -> None:
+        self.workspace_roots = list(workspace_roots) if workspace_roots is not None else None
+        self.hub_state_path = hub_state_path
+        self.hub_dir = hub_dir
+        self.include_prs = include_prs
+        self._seq = 0
+
+    def poll(self, *, since_seq: int | None = None) -> dict[str, Any]:
+        cursor = self._seq if since_seq is None else max(0, int(since_seq))
+        batch = poll_multi_repo_events(
+            self.workspace_roots,
+            hub_state_path=self.hub_state_path,
+            hub_dir=self.hub_dir,
+            include_prs=self.include_prs,
+            since_seq=cursor,
+        )
+        self._seq = max(self._seq, int(batch.get("latest_seq") or cursor))
+        return batch
+
+    @staticmethod
+    def format_sse_frame(event_id: int | str, event_name: str, payload: Any) -> bytes:
+        safe_event = str(event_name or "message").replace("\r", "").replace("\n", "")
+        safe_id = str(event_id).replace("\r", "").replace("\n", "")
+        data_json = json.dumps(payload, separators=(",", ":"), default=str)
+        frame = f"id: {safe_id}\nevent: {safe_event}\ndata: {data_json}\n\n"
+        return frame.encode("utf-8")
+
+    def iter_sse_frames(
+        self,
+        *,
+        since_seq: int = 0,
+        once: bool = False,
+        max_events: int | None = None,
+        poll_interval_ms: int = 100,
+    ) -> Iterator[bytes]:
+        cursor = max(0, int(since_seq or 0))
+        emitted = 0
+        interval_s = max(10, int(poll_interval_ms)) / 1000.0
+        while True:
+            batch = self.poll(since_seq=cursor)
+            events = batch.get("events") or []
+            latest_seq = int(batch.get("latest_seq") or cursor)
+            for ev in events:
+                if not isinstance(ev, dict):
+                    continue
+                ev_seq = int(ev.get("seq") or latest_seq)
+                ev_name = str(ev.get("event") or ev.get("category") or "message")
+                yield self.format_sse_frame(ev_seq, ev_name, ev)
+                emitted += 1
+                cursor = max(cursor, ev_seq)
+                if max_events is not None and emitted >= max_events:
+                    return
+            cursor = max(cursor, latest_seq)
+            if once:
+                return
+            if max_events is not None and emitted >= max_events:
+                return
+            time.sleep(interval_s)
+
+
+def iter_multi_repo_sse_frames(
+    workspace_roots: Sequence[Path | str] | None = None,
+    *,
+    hub_state_path: Path | str | None = None,
+    hub_dir: Path | str | None = None,
+    include_prs: bool = False,
+    since_seq: int = 0,
+    once: bool = False,
+    max_events: int | None = None,
+    poll_interval_ms: int = 100,
+) -> Iterator[bytes]:
+    """Convenience wrapper around :class:`MultiRepoSSEMultiplexer.iter_sse_frames`."""
+    mux = MultiRepoSSEMultiplexer(
+        workspace_roots=workspace_roots,
+        hub_state_path=hub_state_path,
+        hub_dir=hub_dir,
+        include_prs=include_prs,
+    )
+    yield from mux.iter_sse_frames(
+        since_seq=since_seq,
+        once=once,
+        max_events=max_events,
+        poll_interval_ms=poll_interval_ms,
+    )

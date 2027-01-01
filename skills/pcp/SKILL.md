@@ -1,6 +1,6 @@
 ---
 name: pcp
-description: Human-facing /pcp Post-Compaction Prompt armer & drawer (inline text, @prompt:<Name> anchors, bare /pcp manage drawer with compactions_survived) plus the DRY Role + LevelN PCP engine (pcp/levels/*.md x pcp/roles/*.md) auto-injected on CHECKPOINT compactions.
+description: Human-facing /pcp Post-Compaction Prompt armer & drawer (inline text. @prompt:<Name> anchors, bare /pcp manage drawer with compactions_survived) plus the DRY Role + LevelN PCP engine (pcp/levels/*.md x pcp/roles/*.md) auto-injected on CHECKPOINT compactions. (Fractalpus)
 disable-slash-command: true
 ---
 

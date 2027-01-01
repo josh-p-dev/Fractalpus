@@ -20,6 +20,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.rsi.wave_roi_regression_breaker import (
+    evaluate_wave_roi_regression,
+    write_wave_roi_receipt,
+)
+
 SCHEMA_VERSION = "1.0"
 DEFAULT_TAIL_BYTES = 262_144
 _DEGRADED_TTL_HOURS = 24.0
@@ -779,6 +784,8 @@ def compute_compounding_scorecard(
     *,
     now_utc: datetime | None = None,
     tail_bytes: int = DEFAULT_TAIL_BYTES,
+    wave_history: Sequence[Mapping[str, Any]] | None = None,
+    roi_receipt_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Compute the live 4-System Compounding Scorecard & RSI Velocity metrics."""
     t0 = time.perf_counter()
@@ -817,6 +824,12 @@ def compute_compounding_scorecard(
         },
     }
 
+    wave_roi_report = evaluate_wave_roi_regression(
+        wave_history if wave_history is not None else []
+    )
+    if roi_receipt_path is not None:
+        write_wave_roi_receipt(wave_roi_report, roi_receipt_path)
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
     return {
@@ -831,6 +844,7 @@ def compute_compounding_scorecard(
         "routing_ledger_samples": routing_ledger_samples,
         "zero_bounce_roi": zero_bounce_roi,
         "longitudinal_rsi": longitudinal_summary,
+        "wave_roi_regression_breaker": wave_roi_report.to_dict(),
     }
 
 

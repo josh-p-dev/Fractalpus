@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import venv
 import zipfile
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -47,6 +48,13 @@ _WINDOWS_USER_PATH_RE = re.compile(r"""(?i)(?:^|[\s"'(=])[a-z]:[\\/]users[\\/][^
 _MACOS_USER_PATH_RE = re.compile(r"""(?:^|[\s"'(=])/Users/[A-Za-z0-9._-]+/""")
 _LINUX_USER_PATH_RE = re.compile(r"""(?:^|[\s"'(=])/home/[A-Za-z0-9._-]+/""")
 _WINDOWS_RESERVED_NAME_CHARS = frozenset('<>:"/\\|?*')
+_SCRUB_WINDOWS_PATH_RE = re.compile(r"""(?i)[a-z]:[\\/]users[\\/][^\s"'\\/]+(?:[\\/][^\s"']+)*""")
+_SCRUB_MACOS_PATH_RE = re.compile(r"""/Users/[A-Za-z0-9._-]+(?:/[^\s"']+)*""")
+_SCRUB_LINUX_PATH_RE = re.compile(r"""/home/[A-Za-z0-9._-]+(?:/[^\s"']+)*""")
+_SCRUB_SECRET_RE = re.compile(
+    r"""(?i)\b(?:ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|"""
+    r"""sk-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._\-]{12,})"""
+)
 
 
 @dataclass(frozen=True)
@@ -1296,3 +1304,486 @@ def run_cross_os_cleanroom_crucible(
         **payload_without_digest,
         sha256_digest=digest,
     )
+
+
+def check_tracked_asset_completeness(
+    target_path: Path | str,
+    *,
+    required_assets: Sequence[str] = (),
+    required_skills: Sequence[str] = (),
+    required_pcp_templates: Sequence[str] = (),
+    required_smartscripts: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Verify required tracked assets exist inside a wheel (.whl) or package directory."""
+    path = Path(target_path)
+    required_list = sorted(
+        {
+            _normalize_zip_member(item)
+            for item in (
+                *required_assets,
+                *required_skills,
+                *required_pcp_templates,
+                *required_smartscripts,
+            )
+            if str(item).strip()
+        }
+    )
+
+    if not path.exists():
+        return {
+            "ok": False,
+            "missing_assets": required_list,
+            "required_count": len(required_list),
+            "present_count": 0,
+            "errors": [f"Target path not found: {path}"],
+        }
+
+    present: set[str] = set()
+    errors: list[str] = []
+    if path.is_file():
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                present = {
+                    _normalize_zip_member(info.filename)
+                    for info in zf.infolist()
+                    if not info.is_dir()
+                }
+        except (zipfile.BadZipFile, OSError) as exc:
+            errors.append(f"Unreadable archive {path}: {exc}")
+            return {
+                "ok": False,
+                "missing_assets": required_list,
+                "required_count": len(required_list),
+                "present_count": 0,
+                "errors": errors,
+            }
+    elif path.is_dir():
+        for item in path.rglob("*"):
+            if item.is_file() and "__pycache__" not in item.parts:
+                present.add(item.relative_to(path).as_posix())
+    else:
+        return {
+            "ok": False,
+            "missing_assets": required_list,
+            "required_count": len(required_list),
+            "present_count": 0,
+            "errors": [f"Unsupported target path: {path}"],
+        }
+
+    missing = sorted(asset for asset in required_list if asset not in present)
+    if missing:
+        errors.append(f"Missing required tracked assets: {', '.join(missing)}")
+
+    return {
+        "ok": len(missing) == 0 and len(errors) == 0,
+        "missing_assets": missing,
+        "required_count": len(required_list),
+        "present_count": len(present),
+        "errors": errors,
+    }
+
+
+def _find_venv_paths(venv_dir: Path) -> tuple[Path, Path]:
+    if os.name == "nt":
+        return venv_dir / "Scripts" / "python.exe", venv_dir / "Lib" / "site-packages"
+    python_exe = venv_dir / "bin" / "python"
+    lib_dir = venv_dir / "lib"
+    site_candidates = sorted(lib_dir.glob("python*/site-packages")) if lib_dir.is_dir() else []
+    site_packages = site_candidates[0] if site_candidates else lib_dir / "site-packages"
+    return python_exe, site_packages
+
+
+def _build_venv_probe_env() -> dict[str, str]:
+    env: dict[str, str] = {}
+    passthrough_keys = (
+        ("SYSTEMROOT", "COMSPEC", "WINDIR", "PATHEXT", "TEMP", "TMP")
+        if os.name == "nt"
+        else ("PATH", "LANG", "LC_ALL", "TMPDIR")
+    )
+    for key in passthrough_keys:
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    env["PYTHONPATH"] = ""
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _run_venv_cli_probe(
+    venv_python: Path,
+    module_name: str,
+    args: Sequence[str],
+    cwd_dir: Path,
+    timeout_seconds: int,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(venv_python), "-m", module_name, *args],
+        cwd=str(cwd_dir),
+        env=_build_venv_probe_env(),
+        capture_output=True,
+        text=True,
+        timeout=timeout_seconds,
+        check=False,
+        **windows_silent_subprocess_kwargs(),
+    )
+
+
+def _resolve_wheel_module_name(
+    wheel_info: dict[str, Any],
+    site_packages: Path,
+    package_name: str | None,
+) -> str:
+    raw = package_name or str(wheel_info.get("package_name", "")).strip()
+    if raw:
+        return raw.replace("-", "_")
+    discovered = _discover_top_level_modules(site_packages)
+    return discovered[0] if discovered else ""
+
+
+def _parse_doctor_json(stdout: str, returncode: int) -> tuple[bool, dict[str, Any]]:
+    text = (stdout or "").strip()
+    if not text:
+        return returncode == 0, {}
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return False, {}
+    if isinstance(parsed, dict):
+        if "ok" in parsed:
+            return returncode == 0 and bool(parsed.get("ok")), parsed
+        return returncode == 0, parsed
+    return False, {}
+
+
+def verify_cleanroom_venv_wheel_install(
+    wheel_path: Path | str,
+    *,
+    package_name: str | None = None,
+    required_assets: Sequence[str] = (),
+    required_skills: Sequence[str] = (),
+    required_pcp_templates: Sequence[str] = (),
+    required_smartscripts: Sequence[str] = (),
+    timeout_seconds: int = 30,
+) -> dict[str, Any]:
+    """Install a wheel into an isolated temp venv (--no-deps) and probe CLI health."""
+    whl = Path(wheel_path)
+    errors: list[str] = []
+
+    if timeout_seconds <= 0:
+        return {
+            "ok": False,
+            "package_name": package_name or "",
+            "package_version": "",
+            "module_name": "",
+            "no_deps": True,
+            "doctor_ok": False,
+            "missing_assets": [],
+            "version_returncode": -1,
+            "version_stdout": "",
+            "doctor_returncode": -1,
+            "doctor_payload": {},
+            "errors": [f"timeout_seconds must be positive (got {timeout_seconds})"],
+        }
+
+    inspection = inspect_wheel(whl, strict_integrity=True)
+    pkg_name = package_name or str(inspection.get("package_name", ""))
+    pkg_version = str(inspection.get("package_version", ""))
+    if not inspection.get("ok"):
+        errors.extend(str(e) for e in inspection.get("errors", []))
+
+    asset_check = check_tracked_asset_completeness(
+        whl,
+        required_assets=required_assets,
+        required_skills=required_skills,
+        required_pcp_templates=required_pcp_templates,
+        required_smartscripts=required_smartscripts,
+    )
+    missing_assets = list(asset_check.get("missing_assets", []))
+    if not asset_check.get("ok"):
+        errors.extend(str(e) for e in asset_check.get("errors", []))
+
+    if not inspection.get("ok"):
+        return {
+            "ok": False,
+            "package_name": pkg_name,
+            "package_version": pkg_version,
+            "module_name": pkg_name.replace("-", "_") if pkg_name else "",
+            "no_deps": True,
+            "doctor_ok": False,
+            "missing_assets": missing_assets,
+            "version_returncode": -1,
+            "version_stdout": "",
+            "doctor_returncode": -1,
+            "doctor_payload": {},
+            "errors": errors,
+        }
+
+    version_rc = -1
+    version_stdout = ""
+    doctor_rc = -1
+    doctor_payload: dict[str, Any] = {}
+    doctor_ok = False
+    module_name = ""
+
+    with (
+        tempfile.TemporaryDirectory(prefix="cleanroom_venv_") as venv_tmp,
+        tempfile.TemporaryDirectory(prefix="cleanroom_cwd_") as cwd_tmp,
+    ):
+        venv_dir = Path(venv_tmp) / "venv"
+        cwd_dir = Path(cwd_tmp)
+        try:
+            venv.create(venv_dir, with_pip=False, clear=True)
+            venv_python, site_packages = _find_venv_paths(venv_dir)
+            site_packages.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(whl, "r") as zf:
+                zf.extractall(site_packages)
+            module_name = _resolve_wheel_module_name(inspection, site_packages, package_name)
+            if not module_name:
+                errors.append("Unable to determine importable module name from wheel")
+            else:
+                ver_proc = _run_venv_cli_probe(
+                    venv_python, module_name, ("--version",), cwd_dir, timeout_seconds
+                )
+                version_rc = ver_proc.returncode
+                version_stdout = ver_proc.stdout.strip()
+                if version_rc != 0:
+                    errors.append(
+                        f"CLI --version failed (rc={version_rc}): {ver_proc.stderr.strip()}"
+                    )
+
+                doc_proc = _run_venv_cli_probe(
+                    venv_python, module_name, ("doctor", "--json"), cwd_dir, timeout_seconds
+                )
+                doctor_rc = doc_proc.returncode
+                doctor_ok, doctor_payload = _parse_doctor_json(doc_proc.stdout, doctor_rc)
+                if not doctor_ok:
+                    errors.append(
+                        f"CLI doctor --json failed (rc={doctor_rc}): {doc_proc.stderr.strip()}"
+                    )
+        except (OSError, zipfile.BadZipFile, subprocess.TimeoutExpired) as exc:
+            errors.append(f"Clean-room venv wheel install probe failed: {exc}")
+
+    ok = (
+        len(errors) == 0
+        and doctor_ok
+        and len(missing_assets) == 0
+        and version_rc == 0
+        and doctor_rc == 0
+    )
+    return {
+        "ok": ok,
+        "package_name": pkg_name,
+        "package_version": pkg_version,
+        "module_name": module_name,
+        "no_deps": True,
+        "doctor_ok": doctor_ok,
+        "missing_assets": missing_assets,
+        "version_returncode": version_rc,
+        "version_stdout": version_stdout,
+        "doctor_returncode": doctor_rc,
+        "doctor_payload": doctor_payload,
+        "errors": errors,
+    }
+
+
+def _backup_directory(src: Path, dst: Path) -> None:
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst)
+
+
+def _restore_directory(backup: Path, dst: Path) -> None:
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(backup, dst)
+
+
+def verify_upgrade_with_rollback(
+    wheel_n_minus_1: Path | str,
+    wheel_candidate: Path | str,
+    *,
+    package_name: str | None = None,
+    required_assets: Sequence[str] = (),
+    required_skills: Sequence[str] = (),
+    required_pcp_templates: Sequence[str] = (),
+    required_smartscripts: Sequence[str] = (),
+    timeout_seconds: int = 30,
+) -> dict[str, Any]:
+    """Upgrade N-1 wheel to candidate inside a temp venv and auto-rollback on any failure."""
+    whl_old = Path(wheel_n_minus_1)
+    whl_new = Path(wheel_candidate)
+    errors: list[str] = []
+
+    old_info = inspect_wheel(whl_old, strict_integrity=True)
+    from_version = str(old_info.get("package_version", ""))
+    if not old_info.get("ok"):
+        return {
+            "ok": False,
+            "rolled_back": False,
+            "from_version": from_version,
+            "candidate_version": "",
+            "active_version": "",
+            "rollback_reason": None,
+            "post_rollback_version_rc": -1,
+            "post_rollback_doctor_rc": -1,
+            "errors": [f"Baseline N-1 wheel invalid: {e}" for e in old_info.get("errors", [])],
+        }
+
+    cand_info = inspect_wheel(whl_new, strict_integrity=True)
+    candidate_version = str(cand_info.get("package_version", ""))
+    cand_assets = check_tracked_asset_completeness(
+        whl_new,
+        required_assets=required_assets,
+        required_skills=required_skills,
+        required_pcp_templates=required_pcp_templates,
+        required_smartscripts=required_smartscripts,
+    )
+
+    rollback_reason: str | None = None
+    if not cand_info.get("ok"):
+        rollback_reason = f"candidate_integrity_failed: {'; '.join(cand_info.get('errors', []))}"
+    elif not cand_assets.get("ok"):
+        rollback_reason = f"candidate_missing_assets: {', '.join(cand_assets.get('missing_assets', []))}"
+
+    with (
+        tempfile.TemporaryDirectory(prefix="cleanroom_rollback_") as root_tmp,
+        tempfile.TemporaryDirectory(prefix="cleanroom_cwd_") as cwd_tmp,
+    ):
+        root = Path(root_tmp)
+        venv_dir = root / "venv"
+        backup_dir = root / "site_backup"
+        cwd_dir = Path(cwd_tmp)
+
+        venv.create(venv_dir, with_pip=False, clear=True)
+        venv_python, site_packages = _find_venv_paths(venv_dir)
+        site_packages.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(whl_old, "r") as zf_old:
+            zf_old.extractall(site_packages)
+        module_name = _resolve_wheel_module_name(old_info, site_packages, package_name)
+        _backup_directory(site_packages, backup_dir)
+
+        rolled_back = False
+        active_version = from_version
+        post_version_rc = -1
+        post_doctor_rc = -1
+
+        if rollback_reason is None:
+            try:
+                _uninstall_wheel_from_site(site_packages, whl_old)
+                with zipfile.ZipFile(whl_new, "r") as zf_new:
+                    zf_new.extractall(site_packages)
+                ver_proc = _run_venv_cli_probe(
+                    venv_python, module_name, ("--version",), cwd_dir, timeout_seconds
+                )
+                doc_proc = _run_venv_cli_probe(
+                    venv_python, module_name, ("doctor", "--json"), cwd_dir, timeout_seconds
+                )
+                doc_ok, _ = _parse_doctor_json(doc_proc.stdout, doc_proc.returncode)
+                if ver_proc.returncode != 0 or not doc_ok:
+                    rollback_reason = (
+                        f"post_upgrade_probe_failed: version_rc={ver_proc.returncode}, "
+                        f"doctor_rc={doc_proc.returncode}"
+                    )
+                else:
+                    active_version = candidate_version
+                    post_version_rc = ver_proc.returncode
+                    post_doctor_rc = doc_proc.returncode
+            except (OSError, zipfile.BadZipFile, subprocess.TimeoutExpired) as exc:
+                rollback_reason = f"upgrade_exception: {exc}"
+
+        if rollback_reason is not None:
+            rolled_back = True
+            errors.append(rollback_reason)
+            _restore_directory(backup_dir, site_packages)
+            ver_proc = _run_venv_cli_probe(
+                venv_python, module_name, ("--version",), cwd_dir, timeout_seconds
+            )
+            doc_proc = _run_venv_cli_probe(
+                venv_python, module_name, ("doctor", "--json"), cwd_dir, timeout_seconds
+            )
+            post_version_rc = ver_proc.returncode
+            post_doctor_rc = doc_proc.returncode
+            active_version = from_version
+            ok = False
+        else:
+            ok = True
+
+    return {
+        "ok": ok,
+        "rolled_back": rolled_back,
+        "from_version": from_version,
+        "candidate_version": candidate_version,
+        "active_version": active_version,
+        "rollback_reason": rollback_reason,
+        "post_rollback_version_rc": post_version_rc,
+        "post_rollback_doctor_rc": post_doctor_rc,
+        "errors": errors,
+    }
+
+
+def _scrub_string(value: str) -> str:
+    scrubbed = _SCRUB_WINDOWS_PATH_RE.sub("<REDACTED_USER_PATH>", value)
+    scrubbed = _SCRUB_MACOS_PATH_RE.sub("<REDACTED_USER_PATH>", scrubbed)
+    scrubbed = _SCRUB_LINUX_PATH_RE.sub("<REDACTED_USER_PATH>", scrubbed)
+    scrubbed = _SCRUB_SECRET_RE.sub("<REDACTED_TOKEN>", scrubbed)
+    return scrubbed
+
+
+def scrub_bucket_a_scorecard(payload: Any) -> Any:
+    """Recursively redact machine-local user paths and secret tokens for Bucket-A output."""
+    if isinstance(payload, str):
+        return _scrub_string(payload)
+    if isinstance(payload, list):
+        return [scrub_bucket_a_scorecard(item) for item in payload]
+    if isinstance(payload, tuple):
+        return [scrub_bucket_a_scorecard(item) for item in payload]
+    if isinstance(payload, dict):
+        return {str(k): scrub_bucket_a_scorecard(v) for k, v in payload.items()}
+    return payload
+
+
+def build_public_reliability_scorecard(
+    *,
+    package_name: str,
+    package_version: str,
+    cleanroom_venv: dict[str, Any],
+    os_profiles: dict[str, Any] | None = None,
+    upgrade_rollback: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a deterministic Bucket-A-scrubbed public reliability scorecard with SHA-256."""
+    venv_summary = {
+        "doctor_ok": bool(cleanroom_venv.get("doctor_ok")),
+        "missing_assets": list(cleanroom_venv.get("missing_assets", [])),
+        "no_deps": bool(cleanroom_venv.get("no_deps", False)),
+    }
+    profiles_ok = (
+        all(bool(v.get("ok")) for v in os_profiles.values())
+        if isinstance(os_profiles, dict) and os_profiles
+        else True
+    )
+    rollback_ok = (
+        bool(upgrade_rollback.get("ok"))
+        if isinstance(upgrade_rollback, dict)
+        else True
+    )
+    ok = (
+        bool(cleanroom_venv.get("ok", venv_summary["doctor_ok"]))
+        and venv_summary["doctor_ok"]
+        and len(venv_summary["missing_assets"]) == 0
+        and profiles_ok
+        and rollback_ok
+    )
+    raw_payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "ok": ok,
+        "package_name": package_name,
+        "package_version": package_version,
+        "cleanroom_venv": venv_summary,
+        "os_profiles": os_profiles if os_profiles is not None else {},
+        "upgrade_rollback": upgrade_rollback,
+    }
+    scrubbed = scrub_bucket_a_scorecard(raw_payload)
+    digest = _compute_receipt_digest(scrubbed)
+    scrubbed["sha256_digest"] = digest
+    return scrubbed

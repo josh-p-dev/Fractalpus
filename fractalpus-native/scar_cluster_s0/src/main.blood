@@ -361,6 +361,15 @@ priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio 
             std.sys.Stdio.write_out(out)?
             std.sys.Stdio.write_out("\n")?
             0
+        } else if (req.op == "eval_preflight") {
+            let table = match (try std.json.decode<PreflightRuleTable>(req.text)) {
+                .Ok(t) => t
+                .Err(_) => return write_err("INVALID_PREFLIGHT_TABLE", "failed to decode PreflightRuleTable JSON")?
+            }
+            let out = std.json.encode(evaluate_command(table, "", ""))
+            std.sys.Stdio.write_out(out)?
+            std.sys.Stdio.write_out("\n")?
+            0
         } else {
             write_err("UNKNOWN_OP", "unknown op: ${req.op}")?
         }

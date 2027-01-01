@@ -188,37 +188,157 @@ def record_routing_ledger_outcome(
     metadata: Mapping[str, Any] | None = None,
     ops_dir: Path | str | None = None,
     ledger_path: Path | str | None = None,
+    pr_number: int | str | None = None,
+    candidate_sha: str = "",
+    outcome_verified: bool | None = None,
+    verified_non_pr_outcome: bool = False,
+    verifier_verdict: str = "",
 ) -> dict[str, Any]:
     """Append a routing outcome record to ``routing_ledger.jsonl`` and return its dict."""
     ok = bool(passed)
     cost = _require_non_negative_finite_float(token_cost_usd, "token_cost_usd")
+    clean_model = _clean_str(model)
+    clean_sha = _clean_str(candidate_sha)
+    clean_verdict = _clean_str(verifier_verdict)
+    clean_pr: int | None = None
+    if pr_number is not None and str(pr_number).strip():
+        try:
+            parsed_pr = int(str(pr_number).strip().lstrip("#"))
+            if parsed_pr > 0:
+                clean_pr = parsed_pr
+        except ValueError:
+            clean_pr = None
+    non_pr_ok = bool(verified_non_pr_outcome)
+    if outcome_verified is None:
+        eff_verified = bool((clean_pr is not None and clean_sha) or (non_pr_ok and clean_verdict))
+    else:
+        eff_verified = bool(outcome_verified)
+    now_iso = _utc_now_iso()
+    eff_role = _clean_str(role) or "builder"
+    eff_tier = _clean_str(model_tier) or "worker"
+    eff_family = _clean_str(task_family) or "*"
     payload: dict[str, Any] = {
         "schema_version": "1.0",
         "event": "routing_outcome",
         "source": _clean_str(source),
-        "role": _clean_str(role) or "builder",
-        "model_tier": _clean_str(model_tier) or "worker",
-        "model": _clean_str(model),
-        "task_family": _clean_str(task_family) or "*",
+        "role": eff_role,
+        "model_tier": eff_tier,
+        "model": clean_model,
+        "task_family": eff_family,
         "status": "passed" if ok else "failed",
         "outcome": "pass" if ok else "fail",
         "passed": ok,
-        "verified_pass": ok,
-        "ci_passed": ok,
-        "first_pass_merge": ok,
-        "independent_verifier_passed": ok,
-        "utilized_behavior_verified": True,
+        "verified_pass": ok if eff_verified else False,
+        "ci_passed": ok if (clean_pr is not None and clean_sha) else False,
+        "first_pass_merge": ok if (clean_pr is not None and clean_sha) else False,
+        "independent_verifier_passed": ok if (non_pr_ok and clean_verdict) else False,
+        "utilized_behavior_verified": eff_verified,
+        "outcome_verified": eff_verified,
+        "verified_non_pr_outcome": non_pr_ok,
+        "verifier_verdict": clean_verdict,
+        "pr_number": clean_pr,
+        "candidate_sha": clean_sha,
         "reward": 1.0 if ok else 0.0,
         "token_cost_usd": cost,
         "conversation_id": _resolve_conversation_id(conversation_id, metadata),
         "wave_id": _clean_str(wave_id),
         "branches": [str(b) for b in branches],
-        "timestamp_utc": _utc_now_iso(),
+        "timestamp_utc": now_iso,
         "metadata": _copy_metadata(metadata),
     }
     target = resolve_routing_ledger_path(ops_dir, ledger_path=ledger_path)
     _append_record(target, payload)
+    if eff_verified:
+        _persist_verified_tier_outcome(
+            target.parent,
+            payload=payload,
+            ok=ok,
+            role=eff_role,
+            tier=eff_tier,
+            model=clean_model,
+            task_family=eff_family,
+            cost=cost,
+            now_iso=now_iso,
+        )
     return payload
+
+
+def _persist_verified_tier_outcome(
+    ops_root: Path,
+    *,
+    payload: Mapping[str, Any],
+    ok: bool,
+    role: str,
+    tier: str,
+    model: str,
+    task_family: str,
+    cost: float,
+    now_iso: str,
+) -> None:
+    """Dual-write verified outcomes to tier_outcomes.jsonl and routing/thompson_state.json."""
+    from fractalpus.fs_atomic import (
+        atomic_file_lock,
+        atomic_write_json,
+        atomic_write_text,
+    )
+
+    tier_outcomes_path = ops_root / "tier_outcomes.jsonl"
+    thompson_path = ops_root / "routing" / "thompson_state.json"
+    tier_row = {
+        "schema_version": "1.0",
+        "source": payload.get("source", ""),
+        "role": role,
+        "model_tier": tier,
+        "model": model,
+        "task_family": task_family,
+        "passed": ok,
+        "outcome_verified": True,
+        "pr_number": payload.get("pr_number"),
+        "candidate_sha": payload.get("candidate_sha", ""),
+        "verified_non_pr_outcome": bool(payload.get("verified_non_pr_outcome")),
+        "verifier_verdict": payload.get("verifier_verdict", ""),
+        "token_cost_usd": cost,
+        "timestamp_utc": now_iso,
+    }
+    tier_line = json.dumps(tier_row, sort_keys=True, ensure_ascii=False) + "\n"
+    ops_root.mkdir(parents=True, exist_ok=True)
+    with atomic_file_lock(tier_outcomes_path):
+        existing = (
+            tier_outcomes_path.read_text(encoding="utf-8", errors="replace")
+            if tier_outcomes_path.is_file()
+            else ""
+        )
+        atomic_write_text(tier_outcomes_path, existing + tier_line)
+
+    thompson_path.parent.mkdir(parents=True, exist_ok=True)
+    with atomic_file_lock(thompson_path):
+        state: dict[str, Any] = {}
+        if thompson_path.is_file():
+            try:
+                loaded = json.loads(thompson_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    state = loaded
+            except (OSError, ValueError):
+                state = {}
+        arms = state.get("arms")
+        if not isinstance(arms, dict):
+            arms = {}
+        arm_key = f"{role}|{tier}|{task_family}"
+        arm = arms.get(arm_key)
+        if not isinstance(arm, dict):
+            arm = {"alpha": 1.0, "beta": 1.0, "n_observations": 0, "model": model}
+        arm["alpha"] = round(float(arm.get("alpha", 1.0)) + (1.0 if ok else 0.0), 6)
+        arm["beta"] = round(float(arm.get("beta", 1.0)) + (0.0 if ok else 1.0), 6)
+        arm["n_observations"] = int(arm.get("n_observations", 0)) + 1
+        if model:
+            arm["model"] = model
+        arm["updated_utc"] = now_iso
+        arms[arm_key] = arm
+        state["schema_version"] = "1.0"
+        state["arms"] = arms
+        state["total_verified_samples"] = int(state.get("total_verified_samples", 0)) + 1
+        state["updated_utc"] = now_iso
+        atomic_write_json(thompson_path, state)
 
 
 def compute_behavioral_delta_score(

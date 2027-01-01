@@ -865,3 +865,206 @@ def _detect_cloudflare_workers(snapshot: RepoSnapshot) -> StackDetection | None:
         smartscripts=["wrangler-dry-run", "workers-smoke"],
         recommended_specialists=["edge-workers-builder", "wrangler-verifier"],
     )
+
+
+@register_stack_adapter("java", display_name="Java / Kotlin", priority=32)
+def _detect_java_kotlin(snapshot: RepoSnapshot) -> StackDetection | None:
+    poms = snapshot.find_files_named("pom.xml")
+    gradles = (
+        snapshot.find_files_named("build.gradle")
+        + snapshot.find_files_named("build.gradle.kts")
+        + snapshot.find_files_named("settings.gradle")
+        + snapshot.find_files_named("settings.gradle.kts")
+    )
+    jvm_count = (
+        snapshot.ext_counts.get(".java", 0)
+        + snapshot.ext_counts.get(".kt", 0)
+        + snapshot.ext_counts.get(".scala", 0)
+    )
+    if not poms and not gradles and jvm_count == 0:
+        return None
+
+    evidence = list(dict.fromkeys((poms + gradles)[:5]))
+    if not evidence:
+        evidence = (
+            snapshot.files_matching_ext(".java")
+            + snapshot.files_matching_ext(".kt")
+            + snapshot.files_matching_ext(".scala")
+        )[:3]
+
+    if poms and not gradles:
+        build_cmds = ["mvn test-compile"]
+        test_cmds = ["mvn test"]
+        lint_cmds = ["mvn checkstyle:check"]
+        verify_cmds = ["mvn test", "mvn checkstyle:check"]
+    else:
+        build_cmds = ["./gradlew assemble"]
+        test_cmds = ["./gradlew test"]
+        lint_cmds = ["./gradlew check"]
+        verify_cmds = ["./gradlew check"]
+
+    confidence = 0.96 if (poms or gradles) else (0.72 if jvm_count >= 2 else 0.6)
+    return StackDetection(
+        stack_id="java",
+        display_name="Java / Kotlin",
+        confidence=confidence,
+        evidence_files=evidence,
+        build_commands=build_cmds,
+        test_commands=test_cmds,
+        verify_commands=verify_cmds,
+        lint_commands=lint_cmds,
+        risk_globs=[
+            "pom.xml",
+            "**/pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "**/build.gradle*",
+            "settings.gradle*",
+        ],
+        owned_globs=["src/**/*.java", "src/**/*.kt", "src/**/*.scala", "tests/**/*.java"],
+        domain_cartridges=["jvm-backend", "java-kotlin"],
+        smartscripts=["jvm-test-verify"],
+        recommended_specialists=["java-kotlin-builder", "jvm-verifier"],
+    )
+
+
+@register_stack_adapter("csharp", display_name="C# / .NET", priority=34)
+def _detect_csharp(snapshot: RepoSnapshot) -> StackDetection | None:
+    csprojs = snapshot.files_matching_ext(".csproj")
+    slns = snapshot.files_matching_ext(".sln")
+    cs_count = snapshot.ext_counts.get(".cs", 0)
+    if not csprojs and not slns and cs_count == 0:
+        return None
+
+    evidence = list(dict.fromkeys((slns + csprojs)[:5])) or snapshot.files_matching_ext(".cs")[:3]
+    confidence = 0.97 if (csprojs or slns) else (0.72 if cs_count >= 2 else 0.6)
+    return StackDetection(
+        stack_id="csharp",
+        display_name="C# / .NET",
+        confidence=confidence,
+        evidence_files=evidence,
+        build_commands=["dotnet build"],
+        test_commands=["dotnet test"],
+        verify_commands=["dotnet build", "dotnet test"],
+        lint_commands=["dotnet format --verify-no-changes"],
+        risk_globs=["**/*.csproj", "**/*.sln", "Directory.Build.props", "nuget.config"],
+        owned_globs=["**/*.cs", "src/**/*.cs", "tests/**/*.cs"],
+        domain_cartridges=["csharp-dotnet"],
+        smartscripts=["dotnet-test-verify"],
+        recommended_specialists=["dotnet-builder", "csharp-test-verifier"],
+    )
+
+
+@register_stack_adapter("ruby", display_name="Ruby", priority=36)
+def _detect_ruby(snapshot: RepoSnapshot) -> StackDetection | None:
+    gemfiles = snapshot.find_files_named("Gemfile")
+    rb_count = snapshot.ext_counts.get(".rb", 0)
+    if not gemfiles and rb_count == 0:
+        return None
+
+    evidence = list(dict.fromkeys(gemfiles[:5])) or snapshot.files_matching_ext(".rb")[:3]
+    confidence = 0.95 if gemfiles else (0.72 if rb_count >= 2 else 0.6)
+    return StackDetection(
+        stack_id="ruby",
+        display_name="Ruby",
+        confidence=confidence,
+        evidence_files=evidence,
+        build_commands=["bundle install"],
+        test_commands=["bundle exec rspec"],
+        verify_commands=["bundle exec rspec", "bundle exec rubocop"],
+        lint_commands=["bundle exec rubocop"],
+        risk_globs=["Gemfile", "Gemfile.lock", "**/Gemfile", "*.gemspec"],
+        owned_globs=["lib/**/*.rb", "app/**/*.rb", "spec/**/*.rb"],
+        domain_cartridges=["ruby-app"],
+        smartscripts=["ruby-rspec-verify"],
+        recommended_specialists=["ruby-builder", "rspec-verifier"],
+    )
+
+
+@register_stack_adapter("swift", display_name="Swift", priority=37)
+def _detect_swift(snapshot: RepoSnapshot) -> StackDetection | None:
+    pkg_swifts = snapshot.find_files_named("Package.swift")
+    swift_count = snapshot.ext_counts.get(".swift", 0)
+    if not pkg_swifts and swift_count == 0:
+        return None
+
+    evidence = list(dict.fromkeys(pkg_swifts[:5])) or snapshot.files_matching_ext(".swift")[:3]
+    confidence = 0.96 if pkg_swifts else (0.72 if swift_count >= 2 else 0.6)
+    return StackDetection(
+        stack_id="swift",
+        display_name="Swift",
+        confidence=confidence,
+        evidence_files=evidence,
+        build_commands=["swift build"],
+        test_commands=["swift test"],
+        verify_commands=["swift build", "swift test"],
+        lint_commands=["swiftlint"],
+        risk_globs=["Package.swift", "Package.resolved", "**/Package.swift"],
+        owned_globs=["Sources/**/*.swift", "Tests/**/*.swift"],
+        domain_cartridges=["swift-package"],
+        smartscripts=["swift-test-verify"],
+        recommended_specialists=["swift-builder", "swift-verifier"],
+    )
+
+
+@register_stack_adapter("php", display_name="PHP", priority=38)
+def _detect_php(snapshot: RepoSnapshot) -> StackDetection | None:
+    composers = snapshot.find_files_named("composer.json")
+    php_count = snapshot.ext_counts.get(".php", 0)
+    if not composers and php_count == 0:
+        return None
+
+    evidence = list(dict.fromkeys(composers[:5])) or snapshot.files_matching_ext(".php")[:3]
+    confidence = 0.95 if composers else (0.72 if php_count >= 2 else 0.6)
+    return StackDetection(
+        stack_id="php",
+        display_name="PHP",
+        confidence=confidence,
+        evidence_files=evidence,
+        build_commands=["composer install"],
+        test_commands=["vendor/bin/phpunit"],
+        verify_commands=["vendor/bin/phpunit"],
+        lint_commands=["vendor/bin/phpcs"],
+        risk_globs=["composer.json", "composer.lock", "**/composer.json"],
+        owned_globs=["src/**/*.php", "app/**/*.php", "tests/**/*.php"],
+        domain_cartridges=["php-app"],
+        smartscripts=["phpunit-verify"],
+        recommended_specialists=["php-builder", "phpunit-verifier"],
+    )
+
+
+@register_stack_adapter("dart", display_name="Dart / Flutter", priority=39)
+def _detect_dart(snapshot: RepoSnapshot) -> StackDetection | None:
+    pubspecs = snapshot.find_files_named("pubspec.yaml")
+    dart_count = snapshot.ext_counts.get(".dart", 0)
+    if not pubspecs and dart_count == 0:
+        return None
+
+    evidence = list(dict.fromkeys(pubspecs[:5])) or snapshot.files_matching_ext(".dart")[:3]
+    pubspec_text = snapshot.read_manifest(pubspecs[0]) if pubspecs else ""
+    is_flutter = "flutter:" in pubspec_text or "sdk: flutter" in pubspec_text
+    if is_flutter:
+        build_cmds = ["flutter pub get"]
+        test_cmds = ["flutter test"]
+        lint_cmds = ["flutter analyze"]
+    else:
+        build_cmds = ["dart pub get"]
+        test_cmds = ["dart test"]
+        lint_cmds = ["dart analyze"]
+
+    confidence = 0.96 if pubspecs else (0.72 if dart_count >= 2 else 0.6)
+    return StackDetection(
+        stack_id="dart",
+        display_name="Flutter" if is_flutter else "Dart",
+        confidence=confidence,
+        evidence_files=evidence,
+        build_commands=build_cmds,
+        test_commands=test_cmds,
+        verify_commands=test_cmds + lint_cmds,
+        lint_commands=lint_cmds,
+        risk_globs=["pubspec.yaml", "pubspec.lock", "**/pubspec.yaml"],
+        owned_globs=["lib/**/*.dart", "test/**/*.dart"],
+        domain_cartridges=["flutter-dart" if is_flutter else "dart-app"],
+        smartscripts=["dart-test-verify"],
+        recommended_specialists=["dart-flutter-builder", "dart-verifier"],
+    )

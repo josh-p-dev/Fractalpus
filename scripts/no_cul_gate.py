@@ -18,6 +18,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+try:
+    from scripts import _quality_gate_cli
+except ImportError:
+    import _quality_gate_cli  # type: ignore[no-redef]
+
 SCAN_DIRS: tuple[str, ...] = (
     "fractalpus",
     "crates/fractalpus-ghost-hands",
@@ -262,18 +267,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="CI anti-drift gate banning legacy CUL naming regressions.",
     )
-    parser.add_argument(
-        "--repo-root",
-        type=Path,
-        default=Path(__file__).resolve().parent.parent,
-        help="Repository root directory to scan (defaults to parent of scripts/).",
-    )
-    parser.add_argument(
-        "--changed-files",
-        nargs="+",
-        action="append",
-        default=None,
-        help="Scan only the given file paths (space- or comma-separated; repeatable).",
+    _quality_gate_cli.add_common_gate_args(
+        parser,
+        default_repo_root=Path(__file__).resolve().parent.parent,
+        repo_root_type=Path,
+        json_dest="json",
+        changed_files_action="append",
     )
     parser.add_argument(
         "--git-diff",
@@ -284,11 +283,6 @@ def main(argv: list[str] | None = None) -> int:
         "--base",
         default="origin/main",
         help="Git base ref for --git-diff (defaults to origin/main, falling back to HEAD).",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit structured JSON report to stdout.",
     )
     args = parser.parse_args(argv)
 

@@ -686,6 +686,21 @@ def shatter_wave(
     }
     metadata["merkle_root"] = s0_merkle_root
     metadata["s0_engine"] = str(s0_graph.get("engine") or "python_s0")
+    from fractalpus.architect._conflict_cone_native_ipc import (
+        shatter_disjoint_waves_ipc,
+    )
+
+    ipc_shatter = shatter_disjoint_waves_ipc(s0_files, [], repo_root=root, verify_parity=True)
+    report["conflict_cone_ipc"] = {
+        "engine": ipc_shatter["engine"],
+        "used_native": bool(ipc_shatter["used_native"]),
+        "verdict_verified_parity": bool(ipc_shatter["verdict_verified_parity"]),
+        "fallback_reason": ipc_shatter["fallback_reason"],
+        "partition_count": int(ipc_shatter["partition_count"]),
+        "disjoint_verified": bool(ipc_shatter["disjoint_verified"]),
+        "elapsed_ms": float(ipc_shatter["elapsed_ms"]),
+    }
+    metadata["conflict_cone_ipc_engine"] = str(ipc_shatter["engine"])
     arbiter_lanes = manifest_lanes if isinstance(manifest_lanes, list) else []
     disjoint_arbiter_s0 = arbitrate_lanes_disjoint_s0(arbiter_lanes, repo_root=root)
     report["disjoint_arbiter_s0"] = disjoint_arbiter_s0
@@ -1950,11 +1965,24 @@ def shatter_wave_fast_s0(
     ops_dir: str | Path | None = None,
     append_merkle: bool = False,
 ) -> dict[str, Any]:
-    """Run the fast Stage-0 Union-Find wave shatter graph with optional Merkle chain append."""
+    """Run the fast Stage-0 Union-Find wave shatter graph with IPC parity check and optional Merkle chain."""
+    from fractalpus.architect._conflict_cone_native_ipc import (
+        shatter_disjoint_waves_ipc,
+    )
+
     root = Path(repo_root).resolve()
     resolved_wave_id = _resolve_wave_id(root, wave_id)
     result = shatter_graph_s0(files, edges=edges, repo_root=root)
     result["wave_id"] = resolved_wave_id
+    ipc_result = shatter_disjoint_waves_ipc(
+        files,
+        list(edges or ()),
+        repo_root=root,
+        verify_parity=True,
+    )
+    result["ipc_shatter"] = ipc_result
+    result["ipc_engine"] = ipc_result["engine"]
+    result["ipc_parity_verified"] = bool(ipc_result["verdict_verified_parity"])
     if append_merkle:
         target_ops = Path(ops_dir) if ops_dir is not None else root / ".ops"
         chain = MerkleProvenanceChain(target_ops / "shatter_s0.merkle.jsonl")

@@ -6,12 +6,17 @@ import copy
 import json
 import os
 import re
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.fs_atomic import atomic_write_json as _fs_atomic_write_json
+from fractalpus.fs_atomic import atomic_write_text as _fs_atomic_write_text
 from fractalpus.skill_prefs.nl_parser import _invoke_skill_route_s0
+from fractalpus.skill_prefs.schema_migration_guard import (
+    SchemaMigrationReceipt,
+    migrate_skill_prefs_safely,
+)
 from fractalpus.skill_prefs.schemas import (
     SKILL_SCHEMAS,
     SUPPORTED_SKILLS,
@@ -126,34 +131,13 @@ def _resolve_git_dir(repo_root: Path) -> Path | None:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    """Atomically write UTF-8 LF text to path using a same-directory temp file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
-            dir=path.parent,
-            prefix=f".{path.name}.tmp.",
-            delete=False,
-        ) as fh:
-            fh.write(text)
-            tmp_path = Path(fh.name)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        raise
+    """Atomically write UTF-8 LF text to path using ``fractalpus.fs_atomic``."""
+    _fs_atomic_write_text(path, text.replace("\r\n", "\n"), encoding="utf-8")
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Atomically write pretty-printed UTF-8 LF JSON."""
-    serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    _atomic_write_text(path, serialized)
+    """Atomically write pretty-printed UTF-8 LF JSON via ``fractalpus.fs_atomic``."""
+    _fs_atomic_write_json(path, payload, indent=2, sort_keys=True)
 
 
 def ensure_ops_git_exclude(repo_root: str | Path | None) -> bool:
@@ -254,7 +238,20 @@ def save_skill_config(
         "updated_utc": updated_utc,
         "config": merged_config,
     }
-    _atomic_write_json(target_path, doc)
+    target_version = int(SCHEMA_VERSION.split(".", 1)[0])
+    receipt: SchemaMigrationReceipt = migrate_skill_prefs_safely(
+        target_path,
+        doc,
+        target_version=target_version,
+    )
+    if not receipt.migrated:
+        if receipt.blocked_secret_keys:
+            joined = ", ".join(receipt.blocked_secret_keys)
+            raise SecretValueError(
+                f"Refusing to persist secret-like values at [{joined}]. "
+                "Use /setup-keys or environment variables instead."
+            )
+        raise ValueError(f"Refusing to overwrite corrupt skill preferences at '{target_path}'.")
 
     return {
         "skill": skill_key,

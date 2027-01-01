@@ -52,6 +52,13 @@
       "description": "Target GitHub repository in owner/repo format."
     },
     {
+      "name": "discussion_number",
+      "type": "integer",
+      "required": false,
+      "default": null,
+      "description": "Optional originating GitHub Discussion number used to stamp Origin-Discussion metadata and post an idempotent intake reply."
+    },
+    {
       "name": "dry_run",
       "type": "boolean",
       "required": false,
@@ -67,12 +74,14 @@
       "sub_issue_titles",
       "labels",
       "repo",
+      "discussion_number",
       "dry_run"
     ],
     "outputs": [
       "s0_airlock",
       "s0_seed_epic",
       "s0_issue_link",
+      "s0_reply_discussion",
       "s1",
       "s2"
     ]
@@ -121,6 +130,8 @@
         "sub_issue_titles": "{{inputs.sub_issue_titles}}",
         "labels": "{{inputs.labels}}",
         "sanitized_feedback": "{{s0_airlock.sanitized_payload}}",
+        "discussion_number": "{{inputs.discussion_number}}",
+        "origin_discussion": "Origin-Discussion: #{{inputs.discussion_number}}",
         "dry_run": "{{inputs.dry_run}}"
       },
       "output_namespace": "s0_seed_epic",
@@ -140,6 +151,8 @@
         "epic_ref": "{{s0_seed_epic.epic_ref}}",
         "sub_issue_refs": "{{s0_seed_epic.sub_issue_refs}}",
         "labels": "{{inputs.labels}}",
+        "discussion_number": "{{inputs.discussion_number}}",
+        "origin_discussion": "Origin-Discussion: #{{inputs.discussion_number}}",
         "dry_run": "{{inputs.dry_run}}"
       },
       "output_namespace": "s0_issue_link",
@@ -148,6 +161,30 @@
     },
     {
       "step_index": 3,
+      "step_id": "s0_reply_discussion",
+      "tier": "S0",
+      "step_kind": "cli_command",
+      "modality": "cli",
+      "command": "fractalpus reply-discussion --discussion {{inputs.discussion_number}} --kind intake",
+      "guard_module": "fractalpus.feedback.discussion_reply_guard",
+      "marker_format": "<!-- fractalpus-auto-comment:v1 key=<num>:<kind> content_sha256=<sha> -->",
+      "input_bindings": {
+        "repo_root": "{{inputs.repo_root}}",
+        "repo": "{{inputs.repo}}",
+        "discussion_number": "{{inputs.discussion_number}}",
+        "kind": "intake",
+        "epic_ref": "{{s0_seed_epic.epic_ref}}",
+        "sub_issue_refs": "{{s0_seed_epic.sub_issue_refs}}",
+        "origin_discussion": "Origin-Discussion: #{{inputs.discussion_number}}",
+        "dry_run": "{{inputs.dry_run}}"
+      },
+      "output_namespace": "s0_reply_discussion",
+      "run_when": "s0_airlock.verdict == 'pass' and inputs.discussion_number != null",
+      "early_exit_on": null,
+      "description": "Posts an idempotent, airlocked intake reply on the originating GitHub Discussion via discussion_reply_guard and fractalpus reply-discussion."
+    },
+    {
+      "step_index": 4,
       "step_id": "s1_jev_gate",
       "tier": "S1",
       "step_kind": "jev_s1_gate",
@@ -167,7 +204,7 @@
       "description": "Deduplication, atomicity, and public-hygiene tri-state gate: act = clean disjoint epic ready, hold = Bucket-A violation or duplicate, escalate = ambiguous coupling needing S2 decomposition."
     },
     {
-      "step_index": 4,
+      "step_index": 5,
       "step_id": "s2_deepseek_decompose",
       "tier": "S2",
       "step_kind": "s2_deepseek_floor",

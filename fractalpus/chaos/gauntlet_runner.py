@@ -2,18 +2,30 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import datetime as dt
 import hashlib
 import hmac
 import json
-from pathlib import Path
+import sys
 import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from . import _record_decision
-from .redteam_probes import ChaosProbe, ProbeResult, discover_redteam_probes
+if not __package__:
+    _REPO_ROOT = str(Path(__file__).resolve().parents[2])
+    if _REPO_ROOT not in sys.path:
+        sys.path.insert(0, _REPO_ROOT)
+    from fractalpus.chaos import _record_decision
+    from fractalpus.chaos.redteam_probes import (
+        ChaosProbe,
+        ProbeResult,
+        discover_redteam_probes,
+    )
+else:
+    from . import _record_decision
+    from .redteam_probes import ChaosProbe, ProbeResult, discover_redteam_probes
 
 GAUNTLET_SCHEMA_VERSION = "1.0"
 
@@ -171,7 +183,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run only the named probe(s). May be specified multiple times.",
     )
     parser.add_argument(
+        "--suite",
+        choices=["redteam", "3os-chaos"],
+        default="redteam",
+        help="Chaos suite to execute (default: redteam).",
+    )
+    parser.add_argument(
         "--output",
+        type=str,
+        default=None,
+        help="Write the canonical JSON Chaos Audit Receipt to the given file path.",
+    )
+    parser.add_argument(
+        "--json-out",
         type=str,
         default=None,
         help="Write the canonical JSON Chaos Audit Receipt to the given file path.",
@@ -182,14 +206,53 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.suite == "3os-chaos":
+        from fractalpus.chaos.live_bus_fault_suite import run_3os_chaos_suite
+
+        payload = run_3os_chaos_suite()
+        serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        for target in (args.json_out, args.output):
+            if target:
+                out_path = Path(target)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(serialized, encoding="utf-8")
+
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            status = "PASS" if payload.get("passed") else "FAIL"
+            print(
+                f"3-OS Chaos Gauntlet: {status} "
+                f"(recovery_rate={payload.get('recovery_rate')}, "
+                f"orphaned_processes={payload.get('orphaned_processes')}, "
+                f"leftover_worktrees={payload.get('leftover_worktrees')}, "
+                f"platform={payload.get('platform')})"
+            )
+            for item in payload.get("receipts", []):
+                mark = "PASS" if item.get("recovered") else "FAIL"
+                print(
+                    f"  - {item.get('scenario_id')}: {mark} "
+                    f"({item.get('recovery_ms')}ms)"
+                )
+
+        if (
+            payload.get("recovery_rate") == 1.0
+            and payload.get("orphaned_processes") == 0
+            and payload.get("leftover_worktrees") == 0
+        ):
+            return 0
+        return 1
+
     probe_names = args.probes if args.probes else None
     report = run_chaos_gauntlet(probe_names=probe_names)
     payload = report.to_dict()
 
-    if args.output:
-        out_path = Path(args.output)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    for target in (args.json_out, args.output):
+        if target:
+            out_path = Path(target)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))

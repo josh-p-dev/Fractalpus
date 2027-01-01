@@ -2267,6 +2267,73 @@ def _strip_readonly_search_pattern_args(text: str) -> str:
     return "; ".join(rebuilt)
 
 
+_SAFE_PROSE_CMDS = frozenset({"gh", "git", "fractalpus"})
+_SAFE_PROSE_FLAGS = frozenset({"--notes", "--comment", "--body", "--title", "--summary", "-m"})
+_SAFE_PROSE_EQ_FLAGS = frozenset({"--notes", "--comment", "--body", "--title", "--summary"})
+
+
+def _is_safe_quoted_prose_literal(token: str) -> bool:
+    """Return True only for a standalone quoted literal with no substitution/file-ref."""
+    if len(token) < 2:
+        return False
+    quote = token[0]
+    if quote not in ("'", '"') or token[-1] != quote:
+        return False
+    inner = token[1:-1]
+    if "$(" in inner or "`" in inner or "@(" in inner:
+        return False
+    if inner.lstrip().startswith("@"):
+        return False
+    return True
+
+
+def _strip_safe_prose_flag_values(text: str) -> str:
+    """Strip standalone quoted literal prose values from safe metadata CLI flags.
+
+    Fail-closed: operates per tokenized shell segment, only on allowlisted
+    metadata CLIs (gh/git/fractalpus), leaving unparseable segments, unquoted
+    values, and values containing substitutions intact for scanning.
+    """
+    segments = _shell_split.split_shell_segments(text)
+    if not segments:
+        return text
+    rebuilt: list[str] = []
+    for seg in segments:
+        tokens, ok = _shell_split.tokenize_shell_segment(seg)
+        if not ok or not tokens:
+            rebuilt.append(seg)
+            continue
+        rem = _skip_leading_env_assignments(tokens)
+        if not rem:
+            rebuilt.append(seg)
+            continue
+        cmd_idx = len(tokens) - len(rem)
+        head = _cmd_basename(tokens[cmd_idx])
+        if head not in _SAFE_PROSE_CMDS:
+            rebuilt.append(seg)
+            continue
+        out = list(tokens)
+        i = cmd_idx + 1
+        n = len(out)
+        while i < n:
+            tok = out[i]
+            tok_clean = _strip_outer_quotes(tok)
+            if tok_clean == "--":
+                break
+            if tok_clean in _SAFE_PROSE_FLAGS and i + 1 < n:
+                if _is_safe_quoted_prose_literal(out[i + 1]):
+                    out[i + 1] = ""
+                i += 2
+                continue
+            if "=" in tok:
+                flag_part, val_part = tok.split("=", 1)
+                if _strip_outer_quotes(flag_part) in _SAFE_PROSE_EQ_FLAGS and _is_safe_quoted_prose_literal(val_part):
+                    out[i] = f"{flag_part}="
+            i += 1
+        rebuilt.append(" ".join(t for t in out if t))
+    return "; ".join(rebuilt)
+
+
 def _evaluate_single_command(
     text: str,
     cwd: str | None,
@@ -2274,7 +2341,7 @@ def _evaluate_single_command(
     rails: dict[str, Any],
     forbidden_patterns: list[re.Pattern[str]],
 ) -> dict[str, str] | None:
-    pattern_text = _strip_readonly_search_pattern_args(text)
+    pattern_text = _strip_safe_prose_flag_values(_strip_readonly_search_pattern_args(text))
     for pat in forbidden_patterns:
         if pat.search(pattern_text):
             return {
@@ -2384,7 +2451,7 @@ def evaluate_command(cmd: str, cwd: str | None = None) -> dict[str, str]:
     forbidden_patterns = _load_project_forbidden_patterns(cwd)
 
     # Check pattern-stripped text against forbidden path patterns before normalization.
-    pattern_text = _strip_readonly_search_pattern_args(raw_text)
+    pattern_text = _strip_safe_prose_flag_values(_strip_readonly_search_pattern_args(raw_text))
     for pat in forbidden_patterns:
         if pat.search(pattern_text):
             return {

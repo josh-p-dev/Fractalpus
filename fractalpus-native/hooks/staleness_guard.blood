@@ -16,6 +16,7 @@ priv struct SgThresholds {
     yellow_context_pct: f64,
     red_context_pct: f64,
     context_window_tokens: f64,
+    context_first_when_tokens_present: bool,
 }
 
 priv struct SgEvalResult {
@@ -48,13 +49,14 @@ priv fn sg_default_thresholds() -> SgThresholds {
         red_steps: 1050,
         yellow_transcript_mb: 4.0,
         red_transcript_mb: 8.0,
-        yellow_compactions: 1,
-        red_compactions: 1,
-        yellow_turns: 150,
-        red_turns: 175,
+        yellow_compactions: 2,
+        red_compactions: 3,
+        yellow_turns: 600,
+        red_turns: 800,
         yellow_context_pct: 0.75,
         red_context_pct: 0.85,
         context_window_tokens: 1000000.0,
+        context_first_when_tokens_present: true,
     }
 }
 
@@ -210,6 +212,12 @@ priv fn sg_apply_budget_object(mut th: SgThresholds, obj: std.json.Value) {
             }
         }
     }
+    if obj.get_view("context_first_when_tokens_present") is .Some(v) {
+        match v {
+            .Bool(b) => { th.context_first_when_tokens_present = b },
+            _ => {},
+        }
+    }
 }
 
 priv fn sg_resolve_primary_repo_from_worktree(cwd: str) -> str needs { std.sys.Fs } {
@@ -235,29 +243,17 @@ priv fn sg_resolve_primary_repo_from_worktree(cwd: str) -> str needs { std.sys.F
     ""
 }
 
-priv fn sg_load_thresholds(cwd: str, level: str) -> SgThresholds needs { std.sys.Fs, std.sys.Random } {
-    let th = sg_default_thresholds()
-    if cwd.is_empty() {
-        return th
-    }
-    let cfg_path = join_path(cwd, ".ops/fractalpus.json")
+priv fn sg_load_budget_file(mut th: SgThresholds, cfg_path: str, want_lvl: str) needs { std.sys.Fs, std.sys.Random } {
     if !fs_exists(cfg_path) {
-        let primary_repo = sg_resolve_primary_repo_from_worktree(cwd)
-        if !primary_repo.is_empty() {
-            cfg_path = join_path(primary_repo, ".ops/fractalpus.json")
-        }
+        return
     }
-    if !fs_exists(cfg_path) {
-        return th
-    }
-    let .Some(raw) = fs_read_text(cfg_path) else { return th }
-    let .Some(cfg_root) = parse_json_opt(raw) else { return th }
-    let .Some(sb) = cfg_root.get_view_str("shift_budgets") else { return th }
+    let .Some(raw) = fs_read_text(cfg_path) else { return }
+    let .Some(cfg_root) = parse_json_opt(raw) else { return }
+    let .Some(sb) = cfg_root.get_view_str("shift_budgets") else { return }
     if !sb.is_object() {
-        return th
+        return
     }
     sg_apply_budget_object(mut th, sb)
-    let want_lvl = ascii_upper(level.trim())
     if !want_lvl.is_empty() {
         if sb.get_view("by_level") is .Some(by_lvl) {
             match by_lvl {
@@ -280,6 +276,30 @@ priv fn sg_load_thresholds(cwd: str, level: str) -> SgThresholds needs { std.sys
             }
         }
     }
+}
+
+priv fn sg_load_thresholds(cwd: str, level: str) -> SgThresholds needs { std.sys.Fs, std.sys.Random } {
+    let th = sg_default_thresholds()
+    if cwd.is_empty() {
+        return th
+    }
+    let want_lvl = ascii_upper(level.trim())
+    let base_cfg = join_path(cwd, "fractalpus.config.json")
+    if !fs_exists(base_cfg) {
+        let primary_repo = sg_resolve_primary_repo_from_worktree(cwd)
+        if !primary_repo.is_empty() {
+            base_cfg = join_path(primary_repo, "fractalpus.config.json")
+        }
+    }
+    sg_load_budget_file(mut th, base_cfg, want_lvl)
+    let cfg_path = join_path(cwd, ".ops/fractalpus.json")
+    if !fs_exists(cfg_path) {
+        let primary_repo = sg_resolve_primary_repo_from_worktree(cwd)
+        if !primary_repo.is_empty() {
+            cfg_path = join_path(primary_repo, ".ops/fractalpus.json")
+        }
+    }
+    sg_load_budget_file(mut th, cfg_path, want_lvl)
     th
 }
 

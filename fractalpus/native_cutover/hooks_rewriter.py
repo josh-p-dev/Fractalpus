@@ -1031,6 +1031,12 @@ def _candidate_release_matches_expected(candidate: Path, exp_norm: str) -> bool:
     return False
 
 
+def _is_native_hooks_disabled() -> bool:
+    """Return True when ``FRACTALPUS_DISABLE_NATIVE_HOOKS`` disables native hooks."""
+    val = os.environ.get("FRACTALPUS_DISABLE_NATIVE_HOOKS", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
 def maybe_auto_cutover_hooks_json(
     hooks_json_path: Path | str,
     *,
@@ -1055,6 +1061,13 @@ def maybe_auto_cutover_hooks_json(
             hooks_json_path=str(target),
             commands_rewritten=0,
             reason="hooks_json_missing",
+        )
+
+    if _is_native_hooks_disabled():
+        return stamp_hooks_json_python_exe(
+            target,
+            python_exe=python_exe,
+            create_backup=create_backup,
         )
 
     candidate = _resolve_candidate_native_exe(native_hooks_exe, platform=platform)

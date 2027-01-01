@@ -61,6 +61,12 @@ from fractalpus.autopilot.subsystems.constitution_evolve import (
 )
 from fractalpus.autopilot.subsystems.doctrine_capture import run_doctrine_capture_tick
 from fractalpus.autopilot.subsystems.rsi_living import run_rsi_living_tick
+from fractalpus.autopilot.supervisor_reconciler import (
+    DesiredDaemonSpec,
+    SupervisorReconciler,
+    safe_exact_pid_kill,
+    validate_exact_numeric_pid,
+)
 from fractalpus.autopilot.tick_organ_wiring import run_autopilot_tick_wiring
 from fractalpus.autopilot.ticks import run_autopilot_ticks
 from fractalpus.autopilot.ticks.speculative_tick import run_speculative_tick
@@ -1042,6 +1048,11 @@ class AutopilotDaemonSupervisor:
             clock=self._clock,
             pid_alive_fn=self._pid_alive,
         )
+        self._reconciler = SupervisorReconciler(
+            pid_alive_fn=self._pid_alive,
+            identity_fn=self._get_identity_fn(),
+            clock=self._clock,
+        )
         atexit.register(self._terminate_all_in_flight_processes)
 
     def check_and_heal_plugin_hooks(
@@ -1307,6 +1318,24 @@ class AutopilotDaemonSupervisor:
             launcher,
             expected_markers=expected_markers,
         )
+
+    def reconcile_desired_state(
+        self,
+        *,
+        spawn_fn: Callable[[], Any] | None = None,
+        expected_markers: Sequence[str] | None = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Delegate desired-vs-actual PID reconciliation and stale-lock healing to ``SupervisorReconciler``."""
+        launcher = spawn_fn if spawn_fn is not None else (lambda: self.start(background=True))
+        spec = DesiredDaemonSpec(
+            name="autopilot",
+            pid_path=self.pid_path,
+            expected_repo_dir=self.repo_dir,
+            expected_markers=expected_markers,
+        )
+        action = self._reconciler.reconcile_one(spec, spawn_fn=launcher, now_ts=now_ts)
+        return action.to_dict()
 
     # ------------------------------------------------------------------
     # Dynamic RAM / CPU / 429 Backpressure (ZERO static caps)
@@ -2258,6 +2287,39 @@ class AutopilotDaemonSupervisor:
                         }
                     )
 
+        friction_proposal_status = "none"
+        friction_episodes_path = self.repo_dir / ".ops" / "eval" / "faculty_friction_episodes.jsonl"
+        friction_registry_path = self.repo_dir / ".ops" / "eval" / "faculty_friction_registry.json"
+        if friction_episodes_path.is_file():
+            try:
+                from fractalpus.faculty_formation import (
+                    FrictionEpisode,
+                    evaluate_and_persist_faculty,
+                )
+
+                friction_episodes: list[FrictionEpisode] = []
+                for raw in friction_episodes_path.read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines():
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(item, dict) and item.get("episode_id") and item.get("signature"):
+                        friction_episodes.append(FrictionEpisode.from_dict(item))
+                if friction_episodes:
+                    gate_decision = evaluate_and_persist_faculty(
+                        friction_episodes,
+                        None,
+                        friction_registry_path,
+                    )
+                    friction_proposal_status = gate_decision.status
+            except Exception as exc:  # noqa: BLE001 - isolate friction faculty errors
+                friction_proposal_status = f"error:{type(exc).__name__}"
+
         return {
             "dry_run": False,
             "status": "ok" if chain.get("ok") else "degraded",
@@ -2269,6 +2331,7 @@ class AutopilotDaemonSupervisor:
             "active_families": active_families,
             "formed_count": len(formed),
             "formed": formed,
+            "friction_proposal_status": friction_proposal_status,
         }
 
     def _run_immortality(self, *, dry_run: bool) -> dict[str, Any]:
@@ -3881,11 +3944,15 @@ __all__ = [
     "WIN32_DETACHED_PROCESS",
     "AutopilotDaemonSupervisor",
     "DaemonTickResult",
+    "DesiredDaemonSpec",
     "PIDLockInfo",
     "SubsystemReceipt",
+    "SupervisorReconciler",
     "discover_autopilot_subsystems",
     "install_daemon_silent_subprocess_guard",
     "is_pid_alive",
     "resolve_preset_subsystems",
+    "safe_exact_pid_kill",
     "uninstall_daemon_silent_subprocess_guard",
+    "validate_exact_numeric_pid",
 ]

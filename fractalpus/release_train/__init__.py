@@ -55,6 +55,10 @@ from .receipts import (
     write_latest_notification,
     write_receipt,
 )
+from .reconcile_facade import (
+    build_dry_run_reconcile_plan,
+    reconcile_release_train,
+)
 from .runner import (
     REASON_BEHAVIORAL_DELTA_FAILED,
     REASON_BELOW_MIN_COMMITS,
@@ -92,6 +96,7 @@ __all__ = [
     "ReleaseTrainPolicy",
     "Semver",
     "StatusProvider",
+    "build_dry_run_reconcile_plan",
     "build_structured_changelog",
     "check_ci_status",
     "compute_next_version",
@@ -106,6 +111,7 @@ __all__ = [
     "load_policy",
     "parse_conventional_commit",
     "plan_release",
+    "reconcile_release_train",
     "record_clean_micro_release",
     "render_markdown_changelog",
     "render_verified_live_delta_markdown",

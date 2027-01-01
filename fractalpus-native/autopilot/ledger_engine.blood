@@ -135,7 +135,7 @@ pub fn ledger_open(
         empty_params
     )?
     db.exec_params(
-        "CREATE TABLE IF NOT EXISTS budget_reservations (reservation_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, scope_key TEXT NOT NULL, amount INTEGER NOT NULL, actual_amount INTEGER NOT NULL, state TEXT NOT NULL, expires_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS budget_reservations (reservation_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, scope_key TEXT NOT NULL, amount INTEGER NOT NULL, actual_amount INTEGER NOT NULL, state TEXT NOT NULL, expires_at INTEGER NOT NULL, rollback_reason TEXT NOT NULL DEFAULT '')",
         empty_params
     )?
     BudgetLedgerEngine {
@@ -393,7 +393,6 @@ pub fn ledger_rollback(
     reservation_id: str,
     reason: str,
 ) -> LedgerOpResult needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = reason
     engine.db.transaction { mut db =>
         let r_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(reservation_id)]
         let r_rows = db.query_params(
@@ -430,9 +429,12 @@ pub fn ledger_rollback(
         }
 
         let new_reserved = reserved - amount
-        let ur_params: [bsqlite.OwnedVal] = [bsqlite.OwnedVal.text(reservation_id)]
+        let ur_params: [bsqlite.OwnedVal] = [
+            bsqlite.OwnedVal.text(reason),
+            bsqlite.OwnedVal.text(reservation_id),
+        ]
         db.exec_params(
-            "UPDATE budget_reservations SET state = 'ROLLED_BACK' WHERE reservation_id = ?1",
+            "UPDATE budget_reservations SET state = 'ROLLED_BACK', rollback_reason = ?1 WHERE reservation_id = ?2",
             ur_params
         )?
         let us_params: [bsqlite.OwnedVal] = [

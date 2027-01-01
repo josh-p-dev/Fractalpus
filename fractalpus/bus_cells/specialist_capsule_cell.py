@@ -40,7 +40,119 @@ except Exception as _exc:
 
 _evolve_and_select_squad = None  # type: ignore[assignment]
 
-_DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS = 9600
+_DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS = 1200
+
+
+def _compact_on_section_boundaries(text: str, max_chars: int = _DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS) -> str:
+    """Compact overlay text on section/line/word boundaries without mid-word slicing."""
+    limit = min(max(1, int(max_chars)), _DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS)
+    cleaned = str(text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    # 1. Prefer keeping whole sections separated by blank lines.
+    sections = [s.strip() for s in cleaned.split("\n\n") if s.strip()]
+    if len(sections) > 1:
+        kept: list[str] = []
+        total = 0
+        for sec in sections:
+            added = len(sec) if not kept else (2 + len(sec))
+            if total + added <= limit:
+                kept.append(sec)
+                total += added
+            else:
+                break
+        if kept:
+            return "\n\n".join(kept)
+    # 2. Next prefer keeping whole lines.
+    lines = [ln.rstrip() for ln in cleaned.splitlines() if ln.strip()]
+    if len(lines) > 1:
+        kept_lines: list[str] = []
+        total = 0
+        for ln in lines:
+            added = len(ln) if not kept_lines else (1 + len(ln))
+            if total + added <= limit:
+                kept_lines.append(ln)
+                total += added
+            else:
+                break
+        if kept_lines:
+            return "\n".join(kept_lines)
+    # 3. Last resort: cut cleanly at the last whitespace boundary before limit.
+    if limit <= 3:
+        return cleaned[:limit]
+    window = cleaned[: limit - 3]
+    cut = window.rfind(" ")
+    if cut > 0:
+        return window[:cut].rstrip() + "..."
+    return window.rstrip() + "..."
+
+
+def _quarantine_and_compact_overlays_jsonl(
+    overlays_path: pathlib.Path,
+    *,
+    max_chars: int = _DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS,
+) -> dict[str, int]:
+    """Atomically quarantine corrupt (0-char or >max_chars) rows in ``overlays.jsonl``."""
+    stats = {"kept": 0, "quarantined": 0, "repaired": 0}
+    if not overlays_path.is_file():
+        return stats
+    try:
+        raw_lines = overlays_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return stats
+
+    kept_lines: list[str] = []
+    quarantine_lines: list[str] = []
+    for raw_line in raw_lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            quarantine_lines.append(json.dumps({"reason": "invalid_json", "raw": line}, ensure_ascii=False))
+            stats["quarantined"] += 1
+            continue
+        if not isinstance(rec, dict):
+            quarantine_lines.append(json.dumps({"reason": "non_object", "raw": line}, ensure_ascii=False))
+            stats["quarantined"] += 1
+            continue
+        inst = rec.get("instructions")
+        if not isinstance(inst, str) or not inst.strip():
+            quarantine_lines.append(json.dumps({"reason": "empty_instructions", "record": rec}, ensure_ascii=False))
+            stats["quarantined"] += 1
+            continue
+        if len(inst) > max_chars:
+            quarantine_lines.append(
+                json.dumps(
+                    {
+                        "reason": "exceeds_max_chars",
+                        "original_len": len(inst),
+                        "max_chars": max_chars,
+                        "record": rec,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            stats["quarantined"] += 1
+            continue
+        kept_lines.append(json.dumps(rec, ensure_ascii=False))
+        stats["kept"] += 1
+
+    if stats["quarantined"] > 0:
+        from fractalpus.fs_atomic import atomic_write_text
+
+        q_path = overlays_path.with_name("overlays.quarantine.jsonl")
+        existing_q = ""
+        if q_path.is_file():
+            try:
+                existing_q = q_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                existing_q = ""
+        new_q = existing_q + ("\n" if existing_q and not existing_q.endswith("\n") else "") + "\n".join(quarantine_lines) + "\n"
+        atomic_write_text(q_path, new_q)
+        atomic_write_text(overlays_path, ("\n".join(kept_lines) + "\n") if kept_lines else "")
+    return stats
 
 
 def _norm_role(role: str) -> str:
@@ -267,9 +379,7 @@ def _resolve_cartridge_and_squad_overlays(
         result["federated_tablets_overlay"] = tablet_res["federated_tablets_overlay"]
 
     if parts:
-        combined = "\n\n".join(parts)
-        if len(combined) > max_chars:
-            combined = combined[: max_chars - 3].rstrip() + "..."
+        combined = _compact_on_section_boundaries("\n\n".join(parts), max_chars)
         result["instructions"] = combined
         result["overlay_id"] = "+".join(oid_parts)
     return result
@@ -310,6 +420,7 @@ def _resolve_auto_specialist_overlay(
             if ops_dir is not None:
                 overlays_path = pathlib.Path(ops_dir) / "specialization" / "overlays.jsonl"
                 if overlays_path.is_file():
+                    _quarantine_and_compact_overlays_jsonl(overlays_path, max_chars=_DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS)
                     with overlays_path.open("r", encoding="utf-8", errors="replace") as fh:
                         for idx, raw_line in enumerate(fh):
                             line = raw_line.strip()
@@ -396,6 +507,37 @@ def _resolve_auto_specialist_overlay(
                             if converted is not None:
                                 base_overlay, base_oid = converted
 
+        # Auto-discover repo-local specialist roles via fractalpus.roles.selector (fail-open).
+        if base_overlay is None:
+            try:
+                from fractalpus.roles.selector import select_role as _select_repo_role
+
+                eff_rr = pathlib.Path(repo_root) if repo_root is not None else (
+                    pathlib.Path(ops_dir).parent if ops_dir is not None else None
+                )
+                sel = _select_repo_role(
+                    repo_root=eff_rr,
+                    task_title=task_title,
+                    owned_globs=owned_globs,
+                    explicit_role="",
+                )
+                if sel.selected is not None and sel.selected.origin != "plugin":
+                    compacted = _compact_on_section_boundaries(
+                        sel.selected.instructions,
+                        min(sel.selected.max_chars, _DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS),
+                    )
+                    base_overlay = {
+                        "role": _map_role_pcp(sel.selected.base_role or role),
+                        "instructions": compacted,
+                        "version": sel.selected.version,
+                        "tags": list(sel.selected.stack_signals),
+                        "max_chars": _DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS,
+                        "overlay_id": f"role:{sel.selected.role_id}",
+                    }
+                    base_oid = f"role:{sel.selected.role_id}"
+            except Exception:
+                pass
+
         # Auto-discover verified Domain Cartridges and evolved Squads alongside overlays.jsonl.
         cs_res = _resolve_cartridge_and_squad_overlays(
             ops_dir=ops_dir,
@@ -413,12 +555,16 @@ def _resolve_auto_specialist_overlay(
 
         if base_overlay is not None:
             merged_overlay = dict(base_overlay)
+            max_c = min(
+                int(merged_overlay.get("max_chars") or _DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS),
+                _DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS,
+            )
             if cs_inst:
-                max_c = int(merged_overlay.get("max_chars") or _DEFAULT_CARTRIDGE_SQUAD_MAX_CHARS)
                 combined_inst = f"{merged_overlay['instructions']}\n\n{cs_inst}"
-                if len(combined_inst) > max_c:
-                    combined_inst = combined_inst[: max_c - 3].rstrip() + "..."
-                merged_overlay["instructions"] = combined_inst
+                merged_overlay["instructions"] = _compact_on_section_boundaries(combined_inst, max_c)
+            else:
+                merged_overlay["instructions"] = _compact_on_section_boundaries(merged_overlay["instructions"], max_c)
+            merged_overlay["max_chars"] = max_c
             if cart_meta is not None:
                 merged_overlay["cartridge_overlay"] = cart_meta
             if squad_meta is not None:

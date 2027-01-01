@@ -20,6 +20,10 @@ from fractalpus.world_fabric.native_read_share_metrics_bridge import (
     score_ledger_summary as _score_read_share_metrics,
 )
 from fractalpus.world_fabric.native_share_hit_bridge import score_ledger_summary
+from fractalpus.world_fabric.perceptual_dedup_broker import (
+    BrokerSavingsSnapshot,
+    PerceptualDedupBroker,
+)
 
 _WITNESS_SCHEMA_VERSION = "1.0"
 
@@ -547,4 +551,34 @@ def emit_scaling_tier_receipts(
         "all_tiers_coherent": all_tiers_coherent,
     }
     payload["witness_sha256"] = _compute_witness_sha256(payload)
+    return payload
+
+
+def summarize_dedup_savings(
+    broker: PerceptualDedupBroker,
+    *,
+    ledger: ReadShareLedger | None = None,
+    verification_level: str = "unit_verified",
+) -> dict[str, Any]:
+    """Combine perceptual dedup savings with optional read-share ledger telemetry."""
+    if not isinstance(broker, PerceptualDedupBroker):
+        raise TypeError(
+            f"broker must be a PerceptualDedupBroker, got {type(broker).__name__}"
+        )
+    if ledger is not None and not isinstance(ledger, ReadShareLedger):
+        raise TypeError(
+            f"ledger must be a ReadShareLedger or None, got {type(ledger).__name__}"
+        )
+    snapshot: BrokerSavingsSnapshot = broker.snapshot()
+    payload: dict[str, Any] = {
+        "schema_version": _WITNESS_SCHEMA_VERSION,
+        "verification_level": verification_level,
+        "jev_model": snapshot.jev_model,
+        "avoided_hosted_jev_calls": snapshot.avoided_hosted_jev_calls,
+        "dedup": snapshot.to_dict(),
+    }
+    if ledger is not None:
+        payload["read_share"] = ledger.summarize_scaling(
+            verification_level=verification_level
+        ).to_dict()
     return payload

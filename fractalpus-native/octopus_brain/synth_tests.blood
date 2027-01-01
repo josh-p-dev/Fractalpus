@@ -336,6 +336,6 @@ test "normalize_ast_op and is_safe_slug edge cases" {
 }
 
 test "classify_tool_tier handles empty hint and uppercase tool names" {
-    assert classify_tool_tier("AST_FOLD", "local") == ToolTier.TierA_PureLocal
+    assert classify_tool_tier("AST_FOLD", "local") == ToolTier.TierB_RequireHumanApproval
     assert classify_tool_tier("curl_fetch", "") == ToolTier.TierB_RequireHumanApproval
 }

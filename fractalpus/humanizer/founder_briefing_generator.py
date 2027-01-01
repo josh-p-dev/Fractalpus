@@ -15,12 +15,20 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
+from fractalpus.hud.executive_swarm_digest import (
+    ExecutiveSwarmDigestV1,
+    build_executive_swarm_digest,
+    export_executive_swarm_digest,
+)
 from fractalpus.humanizer.mission_control_narrator import redact_mission_text
 
 __all__ = [
+    "ExecutiveSwarmDigestV1",
     "FounderExecutiveBriefingV1",
+    "export_founder_briefing_digest",
     "generate_founder_briefing",
 ]
 
@@ -212,6 +220,7 @@ class FounderExecutiveBriefingV1:
     next_priorities: list[dict[str, Any]] = field(default_factory=list)
     receipt_refs: list[str] = field(default_factory=list)
     redaction_counts: dict[str, int] = field(default_factory=dict)
+    swarm_digest: ExecutiveSwarmDigestV1 | None = None
     schema_version: str = "FounderExecutiveBriefingV1"
     timestamp_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
@@ -269,10 +278,13 @@ class FounderExecutiveBriefingV1:
         else:
             lines.append("No receipt links recorded yet.")
 
+        if self.swarm_digest is not None:
+            lines.extend(["", self.swarm_digest.render_markdown()])
+
         return "\n".join(lines)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "headline": self.headline,
             "merged_epics": [dict(item) for item in self.merged_epics],
@@ -284,6 +296,9 @@ class FounderExecutiveBriefingV1:
             "redaction_counts": dict(self.redaction_counts),
             "timestamp_utc": self.timestamp_utc,
         }
+        if self.swarm_digest is not None:
+            payload["swarm_digest"] = self.swarm_digest.to_dict()
+        return payload
 
 
 def generate_founder_briefing(
@@ -293,6 +308,8 @@ def generate_founder_briefing(
     release_info: Mapping[str, Any] | None = None,
     doctor_info: Mapping[str, Any] | None = None,
     next_priorities: Sequence[Mapping[str, Any]] = (),
+    trains: Sequence[Mapping[str, Any]] = (),
+    releases: Sequence[Mapping[str, Any]] = (),
     known_usernames: Sequence[str] = (),
     title: str = "Founder Executive Briefing",
 ) -> FounderExecutiveBriefingV1:
@@ -396,6 +413,17 @@ def generate_founder_briefing(
     else:
         headline = f"{clean_title}: no merged epics recorded yet"
 
+    swarm_digest: ExecutiveSwarmDigestV1 | None = None
+    if trains or releases:
+        swarm_digest = build_executive_swarm_digest(
+            trains=trains,
+            closed_epics=merged_epics,
+            releases=releases,
+            known_usernames=known_usernames,
+            title=f"{clean_title} Swarm Digest",
+        )
+        _merge_redactions(redaction_counts, swarm_digest.redaction_counts)
+
     return FounderExecutiveBriefingV1(
         headline=headline,
         merged_epics=clean_epics,
@@ -405,4 +433,19 @@ def generate_founder_briefing(
         next_priorities=clean_priorities,
         receipt_refs=receipt_refs,
         redaction_counts=redaction_counts,
+        swarm_digest=swarm_digest,
+    )
+
+
+def export_founder_briefing_digest(
+    digest: ExecutiveSwarmDigestV1,
+    *,
+    json_path: Path | str | None = None,
+    markdown_path: Path | str | None = None,
+) -> dict[str, str]:
+    """Export an ``ExecutiveSwarmDigestV1`` atomically to JSON and/or Markdown."""
+    return export_executive_swarm_digest(
+        digest,
+        json_path=json_path,
+        markdown_path=markdown_path,
     )

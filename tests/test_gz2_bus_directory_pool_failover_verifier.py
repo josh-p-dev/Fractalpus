@@ -78,8 +78,8 @@ def test_dynamic_pool_size_without_invented_cap() -> None:
         verified_at_utc=TS,
     )
     assert result.ok is True
-    assert len(result.healthy_endpoints) == 150
-    assert result.delivered_messages == 300
+    assert len(result.healthy_endpoints) == len(large_pool)
+    assert result.delivered_messages == len(messages)
     assert result.dropped_messages == 0
 
     src = inspect.getsource(mod)

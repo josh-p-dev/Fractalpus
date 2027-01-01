@@ -637,3 +637,12 @@ def gc_superseded_slots(
         active_version=active_version,
         rollback_version=rollback_version,
     )
+
+
+def run_slot_cutover_crucible(work_dir: Path | None = None) -> Any:
+    """Run the zero-downtime A/B slot cutover and healing crucible."""
+    from fractalpus.upgrade_cells.zero_downtime_slot_cutover_crucible import (
+        run_zero_downtime_slot_cutover_crucible,
+    )
+
+    return run_zero_downtime_slot_cutover_crucible(work_dir)

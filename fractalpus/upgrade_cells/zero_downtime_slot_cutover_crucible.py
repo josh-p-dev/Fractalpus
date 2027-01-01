@@ -538,20 +538,20 @@ def run_zero_downtime_slot_cutover_crucible(
     root.mkdir(parents=True, exist_ok=True)
     scenarios: list[CrucibleScenarioResult] = []
 
-    # Scenario 1: Clean atomic A/B cutover (v1 -> v2)
+    # Scenario 1: Clean atomic A/B cutover (alpha -> beta)
     s1 = root / "s1_clean_ab"
-    v1_digest = _create_verified_slot(s1, "v1.0.0", {"app.py": b"VERSION = '1.0.0'\n"})
-    v2_digest = _create_verified_slot(s1, "v2.0.0", {"app.py": b"VERSION = '2.0.0'\n"})
-    r1_init = atomic_cutover_slot(s1, "v1.0.0")
-    r1_swap = atomic_cutover_slot(s1, "v2.0.0")
+    v1_digest = _create_verified_slot(s1, "slot-alpha", {"app.py": b"SLOT = 'alpha'\n"})
+    v2_digest = _create_verified_slot(s1, "slot-beta", {"app.py": b"SLOT = 'beta'\n"})
+    r1_init = atomic_cutover_slot(s1, "slot-alpha")
+    r1_swap = atomic_cutover_slot(s1, "slot-beta")
     s1_ok = (
         r1_init.ok
         and r1_swap.ok
-        and r1_swap.from_version == "v1.0.0"
-        and r1_swap.to_version == "v2.0.0"
+        and r1_swap.from_version == "slot-alpha"
+        and r1_swap.to_version == "slot-beta"
         and r1_swap.slot_digest == v2_digest
-        and read_pointer(s1, CURRENT_POINTER_FILENAME) == "v2.0.0"
-        and read_pointer(s1, PREVIOUS_POINTER_FILENAME) == "v1.0.0"
+        and read_pointer(s1, CURRENT_POINTER_FILENAME) == "slot-beta"
+        and read_pointer(s1, PREVIOUS_POINTER_FILENAME) == "slot-alpha"
     )
     scenarios.append(
         CrucibleScenarioResult(
@@ -569,17 +569,17 @@ def run_zero_downtime_slot_cutover_crucible(
 
     # Scenario 2: Mid-staging incomplete slot crash
     s2 = root / "s2_mid_staging"
-    _create_verified_slot(s2, "v1.0.0", {"app.py": b"VERSION = '1.0.0'\n"})
-    atomic_cutover_slot(s2, "v1.0.0")
-    partial = s2 / "v2.0.0"
+    _create_verified_slot(s2, "slot-alpha", {"app.py": b"SLOT = 'alpha'\n"})
+    atomic_cutover_slot(s2, "slot-alpha")
+    partial = s2 / "slot-beta"
     partial.mkdir(parents=True, exist_ok=True)
     (partial / "partial.bin").write_bytes(b"half-written")
     h2 = heal_slot_store(s2, quarantine_incomplete=True)
     s2_ok = (
         h2.ok
-        and h2.active_version == "v1.0.0"
-        and "v2.0.0" in h2.quarantined_slots
-        and read_pointer(s2, CURRENT_POINTER_FILENAME) == "v1.0.0"
+        and h2.active_version == "slot-alpha"
+        and "slot-beta" in h2.quarantined_slots
+        and read_pointer(s2, CURRENT_POINTER_FILENAME) == "slot-alpha"
     )
     scenarios.append(
         CrucibleScenarioResult(
@@ -593,14 +593,14 @@ def run_zero_downtime_slot_cutover_crucible(
 
     # Scenario 3: Leftover .tmp pointer files
     s3 = root / "s3_leftover_tmp"
-    _create_verified_slot(s3, "v1.0.0", {"app.py": b"VERSION = '1.0.0'\n"})
-    atomic_cutover_slot(s3, "v1.0.0")
+    _create_verified_slot(s3, "slot-alpha", {"app.py": b"SLOT = 'alpha'\n"})
+    atomic_cutover_slot(s3, "slot-alpha")
     leftover = s3 / f".{CURRENT_POINTER_FILENAME}.crash.tmp"
-    leftover.write_text("v9.9.9\n", encoding="utf-8")
+    leftover.write_text("slot-stale\n", encoding="utf-8")
     h3 = heal_slot_store(s3)
     s3_ok = (
         h3.ok
-        and h3.active_version == "v1.0.0"
+        and h3.active_version == "slot-alpha"
         and leftover.name in h3.removed_tmp_files
         and not leftover.exists()
     )
@@ -616,16 +616,16 @@ def run_zero_downtime_slot_cutover_crucible(
 
     # Scenario 4: Corrupt/missing current.ptr with intact previous.ptr
     s4 = root / "s4_corrupt_current_ptr"
-    _create_verified_slot(s4, "v1.0.0", {"app.py": b"VERSION = '1.0.0'\n"})
-    _create_verified_slot(s4, "v2.0.0", {"app.py": b"VERSION = '2.0.0'\n"})
-    atomic_cutover_slot(s4, "v1.0.0")
-    atomic_cutover_slot(s4, "v2.0.0")
+    _create_verified_slot(s4, "slot-alpha", {"app.py": b"SLOT = 'alpha'\n"})
+    _create_verified_slot(s4, "slot-beta", {"app.py": b"SLOT = 'beta'\n"})
+    atomic_cutover_slot(s4, "slot-alpha")
+    atomic_cutover_slot(s4, "slot-beta")
     (s4 / CURRENT_POINTER_FILENAME).write_text("../escape\n", encoding="utf-8")
     h4 = heal_slot_store(s4)
     s4_ok = (
         h4.ok
-        and h4.active_version == "v1.0.0"
-        and read_pointer(s4, CURRENT_POINTER_FILENAME) == "v1.0.0"
+        and h4.active_version == "slot-alpha"
+        and read_pointer(s4, CURRENT_POINTER_FILENAME) == "slot-alpha"
     )
     scenarios.append(
         CrucibleScenarioResult(
@@ -639,11 +639,11 @@ def run_zero_downtime_slot_cutover_crucible(
 
     # Scenario 5: Half-written cutover journal
     s5 = root / "s5_corrupt_journal"
-    _create_verified_slot(s5, "v1.0.0", {"app.py": b"VERSION = '1.0.0'\n"})
-    atomic_cutover_slot(s5, "v1.0.0")
+    _create_verified_slot(s5, "slot-alpha", {"app.py": b"SLOT = 'alpha'\n"})
+    atomic_cutover_slot(s5, "slot-alpha")
     (s5 / CUTOVER_JOURNAL_FILENAME).write_text('{"schema": "half-wr', encoding="utf-8")
     h5 = heal_slot_store(s5)
-    s5_ok = h5.ok and h5.journal_recovered and h5.active_version == "v1.0.0"
+    s5_ok = h5.ok and h5.journal_recovered and h5.active_version == "slot-alpha"
     scenarios.append(
         CrucibleScenarioResult(
             name="heal_corrupt_journal",
@@ -656,19 +656,19 @@ def run_zero_downtime_slot_cutover_crucible(
 
     # Scenario 6: Tampered staging slot rejection (1-bit flip)
     s6 = root / "s6_tamper_bitflip"
-    _create_verified_slot(s6, "v1.0.0", {"app.py": b"VERSION = '1.0.0'\n"})
-    atomic_cutover_slot(s6, "v1.0.0")
-    _create_verified_slot(s6, "v2.0.0", {"app.py": b"VERSION = '2.0.0'\n"})
-    payload_file = s6 / "v2.0.0" / "app.py"
+    _create_verified_slot(s6, "slot-alpha", {"app.py": b"SLOT = 'alpha'\n"})
+    atomic_cutover_slot(s6, "slot-alpha")
+    _create_verified_slot(s6, "slot-beta", {"app.py": b"SLOT = 'beta'\n"})
+    payload_file = s6 / "slot-beta" / "app.py"
     raw = bytearray(payload_file.read_bytes())
     raw[0] ^= 0x01
     payload_file.write_bytes(bytes(raw))
-    r6 = atomic_cutover_slot(s6, "v2.0.0", quarantine_invalid=True)
+    r6 = atomic_cutover_slot(s6, "slot-beta", quarantine_invalid=True)
     s6_ok = (
         not r6.ok
         and r6.reason_code == REASON_SLOT_CORRUPTED
         and r6.quarantined_to is not None
-        and read_pointer(s6, CURRENT_POINTER_FILENAME) == "v1.0.0"
+        and read_pointer(s6, CURRENT_POINTER_FILENAME) == "slot-alpha"
     )
     scenarios.append(
         CrucibleScenarioResult(
@@ -682,15 +682,15 @@ def run_zero_downtime_slot_cutover_crucible(
 
     # Scenario 7: Missing manifest rejection
     s7 = root / "s7_missing_manifest"
-    _create_verified_slot(s7, "v1.0.0", {"app.py": b"VERSION = '1.0.0'\n"})
-    atomic_cutover_slot(s7, "v1.0.0")
-    _create_verified_slot(s7, "v2.0.0", {"app.py": b"VERSION = '2.0.0'\n"})
-    (s7 / "v2.0.0" / MANIFEST_FILENAME).unlink()
-    r7 = atomic_cutover_slot(s7, "v2.0.0", quarantine_invalid=True)
+    _create_verified_slot(s7, "slot-alpha", {"app.py": b"SLOT = 'alpha'\n"})
+    atomic_cutover_slot(s7, "slot-alpha")
+    _create_verified_slot(s7, "slot-beta", {"app.py": b"SLOT = 'beta'\n"})
+    (s7 / "slot-beta" / MANIFEST_FILENAME).unlink()
+    r7 = atomic_cutover_slot(s7, "slot-beta", quarantine_invalid=True)
     s7_ok = (
         not r7.ok
         and r7.reason_code == REASON_SLOT_CORRUPTED
-        and read_pointer(s7, CURRENT_POINTER_FILENAME) == "v1.0.0"
+        and read_pointer(s7, CURRENT_POINTER_FILENAME) == "slot-alpha"
     )
     scenarios.append(
         CrucibleScenarioResult(
@@ -704,15 +704,15 @@ def run_zero_downtime_slot_cutover_crucible(
 
     # Scenario 8: Unexpected file rejection
     s8 = root / "s8_unexpected_file"
-    _create_verified_slot(s8, "v1.0.0", {"app.py": b"VERSION = '1.0.0'\n"})
-    atomic_cutover_slot(s8, "v1.0.0")
-    _create_verified_slot(s8, "v2.0.0", {"app.py": b"VERSION = '2.0.0'\n"})
-    (s8 / "v2.0.0" / "injected.bin").write_bytes(b"rogue")
-    r8 = atomic_cutover_slot(s8, "v2.0.0", quarantine_invalid=True)
+    _create_verified_slot(s8, "slot-alpha", {"app.py": b"SLOT = 'alpha'\n"})
+    atomic_cutover_slot(s8, "slot-alpha")
+    _create_verified_slot(s8, "slot-beta", {"app.py": b"SLOT = 'beta'\n"})
+    (s8 / "slot-beta" / "injected.bin").write_bytes(b"rogue")
+    r8 = atomic_cutover_slot(s8, "slot-beta", quarantine_invalid=True)
     s8_ok = (
         not r8.ok
         and r8.reason_code == REASON_SLOT_CORRUPTED
-        and read_pointer(s8, CURRENT_POINTER_FILENAME) == "v1.0.0"
+        and read_pointer(s8, CURRENT_POINTER_FILENAME) == "slot-alpha"
     )
     scenarios.append(
         CrucibleScenarioResult(

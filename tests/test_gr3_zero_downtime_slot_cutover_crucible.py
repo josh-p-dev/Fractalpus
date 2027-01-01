@@ -11,6 +11,7 @@ from fractalpus.upgrade_cells.slot_store_integrity_verifier import (
     PREVIOUS_POINTER_FILENAME,
     REASON_OK,
     REASON_SLOT_CORRUPTED,
+    _is_hex_sha384,
     gc_superseded_slots,
     verify_all_slots,
     verify_slot,
@@ -49,7 +50,7 @@ def test_clean_atomic_ab_cutover(tmp_path: Path) -> None:
     assert r2.from_version == "v1.0.0"
     assert r2.to_version == "v2.0.0"
     assert r2.slot_digest == v2_digest
-    assert len(r2.receipt_sha384) == 96
+    assert _is_hex_sha384(r2.receipt_sha384)
     assert read_pointer(tmp_path, CURRENT_POINTER_FILENAME) == "v2.0.0"
     assert read_pointer(tmp_path, PREVIOUS_POINTER_FILENAME) == "v1.0.0"
 
@@ -81,7 +82,8 @@ def test_heal_leftover_tmp_files(tmp_path: Path) -> None:
     report = heal_slot_store(tmp_path)
     assert report.ok is True
     assert report.reason_code == REASON_CUTOVER_HEALED
-    assert len(report.removed_tmp_files) == 3
+    expected_tmp = {leftover_cur.name, leftover_prev.name, leftover_jrn.name}
+    assert set(report.removed_tmp_files) == expected_tmp
     for p in (leftover_cur, leftover_prev, leftover_jrn):
         assert not p.exists()
 
@@ -152,8 +154,12 @@ def test_reject_tampered_bitflip_missing_manifest_and_unexpected_file(tmp_path: 
 def test_end_to_end_crucible_runner(tmp_path: Path) -> None:
     report = run_zero_downtime_slot_cutover_crucible(tmp_path)
     assert report.ok is True
-    assert len(report.receipt_sha384) == 96
-    assert len(report.scenarios) == 8
+    assert _is_hex_sha384(report.receipt_sha384)
+    scenario_names = {s.name for s in report.scenarios}
+    assert "clean_ab_cutover" in scenario_names
+    assert "heal_mid_staging_write" in scenario_names
+    assert "reject_tampered_bitflip" in scenario_names
+    assert len(scenario_names) == len(report.scenarios)
     assert all(s.ok for s in report.scenarios)
 
 

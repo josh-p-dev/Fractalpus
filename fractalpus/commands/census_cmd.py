@@ -20,9 +20,14 @@ def _build_parser(name: str, subparsers: Any) -> argparse.ArgumentParser:
     )
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON report")
     parser.add_argument(
+        "--no-fail",
+        action="store_true",
+        help="Exit 0 even when census checks fail",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
-        help="Exit non-zero when any census check fails",
+        help="Deprecated alias; failing census now exits non-zero by default",
     )
     parser.add_argument(
         "--repo-root",
@@ -55,6 +60,6 @@ def cmd_census(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2))
     else:
         print(format_census_report(report))
-    if args.strict and not report["overall_ok"]:
+    if not report.get("overall_ok") and not getattr(args, "no_fail", False):
         return 1
     return 0

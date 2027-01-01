@@ -1184,8 +1184,9 @@ def sync_upgrade_state_and_lockfile(
     previous_version: str | None = None,
     ref: str | None = None,
     state_path: Path | None = None,
+    canary_ok: bool | None = None,
 ) -> dict[str, Any]:
-    """Atomically update both legacy ``~/.fractalpus/auto_upgrade_state.json`` and ``.ops/fractalpus.lock.json``."""
+    """Atomically update both legacy ``~/.fractalpus/auto_upgrade_state.json`` and ``.ops/fractalpus.lock.json`` (plus repo ``.ops/auto_upgrade_state.json`` when present)."""
     ver = str(installed_version or "").strip().lstrip("vV")
     norm_prev = str(previous_version or "").strip().lstrip("vV") if previous_version else ""
     resolved_ref = str(ref).strip() if ref else (f"v{ver}" if ver else "")
@@ -1212,10 +1213,35 @@ def sync_upgrade_state_and_lockfile(
             "updated_utc": _format_utc(_utc_now()),
         }
     )
+    if canary_ok is not None:
+        updated_state["canary_ok"] = bool(canary_ok)
     write_state(target_state, updated_state)
+    repo_state_path: str | None = None
+    repo_ops_dir = Path(repo_root) / ".ops"
+    if repo_ops_dir.is_dir():
+        repo_state = repo_ops_dir / STATE_FILENAME
+        if repo_state.resolve() != target_state.resolve():
+            repo_existing = _read_json_dict(repo_state)
+            repo_updated = dict(repo_existing)
+            repo_updated.update(
+                {
+                    "installed_version": ver,
+                    "version": ver,
+                    "previous_version": norm_prev or lock_res.get("previous_version") or "",
+                    "ref": resolved_ref,
+                    "updated_utc": updated_state["updated_utc"],
+                }
+            )
+            if canary_ok is not None:
+                repo_updated["canary_ok"] = bool(canary_ok)
+            write_state(repo_state, repo_updated)
+            repo_state_path = str(repo_state)
+        else:
+            repo_state_path = str(repo_state)
     return {
         "ok": bool(lock_res.get("ok")),
         "state_path": str(target_state),
+        "repo_state_path": repo_state_path,
         "lockfile_sync": lock_res,
         "state": updated_state,
     }
@@ -1462,6 +1488,7 @@ def run_downstream_auto_upgrade(
     quiet: bool = False,
     user_config_path: Path | None = None,
     state_dir: Path | None = None,
+    user_state_path: Path | None = None,
     shifts_dirs: Sequence[Path | str] | None = None,
     github_repo: str = DEFAULT_GITHUB_REPO,
     installed_version: str | None = None,
@@ -1539,6 +1566,23 @@ def run_downstream_auto_upgrade(
             receipt["forced_while_active"] = True
             receipt["active_shifts"] = active_count
             receipt["active_shift_ids"] = active_ids
+
+    def _write_dual_state(rec: dict[str, Any]) -> None:
+        write_state(state_path, rec)
+        dual_target = (
+            Path(user_state_path)
+            if user_state_path is not None
+            else (default_user_state_dir() / STATE_FILENAME if state_dir is None else None)
+        )
+        if dual_target is not None and dual_target.resolve() != state_path.resolve():
+            write_state(dual_target, rec)
+
+    def _ensure_canary_if_needed(rec: dict[str, Any]) -> None:
+        if cfg.get("verify_canary", True) and rec.get("canary_ok") is not True:
+            health = verify_live_install_health()
+            rec["canary_ok"] = bool(health.get("ok"))
+            if not rec["canary_ok"] and health.get("error"):
+                rec["canary_error"] = str(health["error"])
 
     with acquire_lock(lock_path) as acquired:
         if not acquired:
@@ -1685,7 +1729,8 @@ def run_downstream_auto_upgrade(
                         }
                     except Exception as exc:  # noqa: BLE001
                         receipt["capability_migration"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-                    write_state(state_path, receipt)
+                    _ensure_canary_if_needed(receipt)
+                    _write_dual_state(receipt)
                     return receipt
             receipt["status"] = "skipped"
             receipt["skipped_reason"] = reason
@@ -1901,7 +1946,11 @@ def run_downstream_auto_upgrade(
             receipt["status"] = "failed"
             receipt["error"] = str(up_res.get("error") or "upgrade_failed")
 
-        write_state(state_path, receipt)
+        if receipt.get("status") in ("upgraded", "metadata_sync_only"):
+            _ensure_canary_if_needed(receipt)
+            _write_dual_state(receipt)
+        else:
+            write_state(state_path, receipt)
         return receipt
 
 

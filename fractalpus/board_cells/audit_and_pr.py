@@ -22,6 +22,10 @@ from .lifecycle import (
     _invalidate_living_cache_after_mutation,
     invalidate_living_cache_for_issue,  # noqa: F401 - re-exported for callers/tests
 )
+from .portfolio_rollup_certifier import (
+    certify_mega_epic_rollup,
+    rollup_epic_status,
+)
 from .wave_disjointness_verifier import (
     DisjointnessAuditReport,
     WaveGlobClaim,
@@ -337,6 +341,54 @@ def audit_wave_disjointness(
     )
 
 
+def _compute_portfolio_rollup_summary(
+    issues: Sequence[Mapping[str, Any]],
+    *,
+    disjointness_report: Any = None,
+) -> dict[str, Any]:
+    """Group linked issues by parent epic and certify the portfolio rollup."""
+    epic_meta: dict[str, dict[str, Any]] = {}
+    grouped_subs: dict[str, list[dict[str, Any]]] = {}
+
+    for raw_issue in issues:
+        if not isinstance(raw_issue, Mapping):
+            continue
+        parent_val = (
+            raw_issue.get("parent_issue")
+            or raw_issue.get("parent")
+            or raw_issue.get("epic")
+        )
+        parent_num = _parse_positive_int(
+            parent_val.get("number") if isinstance(parent_val, Mapping) else parent_val
+        )
+        issue_num = _parse_positive_int(raw_issue.get("number"))
+        if issue_num is not None:
+            epic_meta.setdefault(str(issue_num), dict(raw_issue))
+        if parent_num is not None:
+            grouped_subs.setdefault(str(parent_num), []).append(dict(raw_issue))
+
+    rolled_epics = []
+    for epic_id in sorted(grouped_subs, key=lambda key: (int(key) if key.isdigit() else 0, key)):
+        meta = epic_meta.get(epic_id, {})
+        rolled_epics.append(
+            rollup_epic_status(
+                {
+                    "epic_id": epic_id,
+                    "title": str(meta.get("title") or ""),
+                    "state": str(meta.get("state") or "open"),
+                    "sub_issues": grouped_subs[epic_id],
+                }
+            )
+        )
+
+    receipt = certify_mega_epic_rollup(
+        "portfolio",
+        rolled_epics,
+        disjointness_report=disjointness_report,
+    )
+    return receipt.to_dict()
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     from .drift_analysis import analyze_board_drift
     from .drift_helpers import load_ops_shift_cards, render_board_audit_markdown
@@ -374,11 +426,16 @@ def cmd_audit(args: argparse.Namespace) -> int:
         strict=bool(args.strict),
         semantic=bool(getattr(args, "semantic", False)),
     )
+    disjoint_report: DisjointnessAuditReport | None = None
     if getattr(args, "check_disjoint", False):
         disjoint_report = audit_wave_disjointness(issues)
         report["wave_disjointness"] = disjoint_report.to_dict()
         if not disjoint_report.disjoint and bool(args.strict):
             report["strict_failed"] = True
+    report["portfolio_rollup"] = _compute_portfolio_rollup_summary(
+        issues,
+        disjointness_report=disjoint_report,
+    )
     summary_data = report.get("summary") or {}
     by_sev_data = summary_data.get("by_severity") or {}
     total_findings = int(summary_data.get("total_findings", 0) or 0)

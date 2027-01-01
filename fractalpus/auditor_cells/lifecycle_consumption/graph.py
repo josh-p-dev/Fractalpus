@@ -240,6 +240,47 @@ def _iter_live_ast_nodes(
     return result
 
 
+def _resolve_ref_path(
+    expr: ast.expr,
+    rel_path: str,
+    symbol_aliases: dict[str, str],
+    module_aliases: dict[str, str],
+    module_to_path: dict[str, str],
+) -> str | None:
+    """Resolve a Name or Attribute reference to an invoked module path."""
+    if isinstance(expr, ast.Name):
+        mod_name = symbol_aliases.get(expr.id)
+        if mod_name:
+            target_path = module_to_path.get(mod_name)
+            if target_path and target_path != rel_path:
+                return target_path
+        return None
+    if not isinstance(expr, ast.Attribute):
+        return None
+    dotted = _dotted_name(expr)
+    if not dotted:
+        return None
+    parts = dotted.split(".")
+    first = parts[0]
+    resolved_mod: str | None = None
+    if len(parts) > 1 and first in module_aliases:
+        expanded = ".".join([module_aliases[first], *parts[1:-1]])
+        resolved_mod = _longest_known_module(expanded, module_to_path)
+        if resolved_mod is None and module_aliases[first] in module_to_path:
+            resolved_mod = module_aliases[first]
+    if resolved_mod is None and first in symbol_aliases:
+        sym_mod = symbol_aliases[first]
+        if sym_mod in module_to_path:
+            resolved_mod = sym_mod
+    if resolved_mod is None and len(parts) > 1:
+        resolved_mod = _longest_known_module(".".join(parts[:-1]), module_to_path)
+    if resolved_mod:
+        target_path = module_to_path.get(resolved_mod)
+        if target_path and target_path != rel_path:
+            return target_path
+    return None
+
+
 def _extract_edges(
     parsed: _ParsedModule,
     module_to_path: dict[str, str],
@@ -319,8 +360,21 @@ def _extract_edges(
             if dyn_target:
                 module_aliases[node.target.id] = dyn_target
 
-    # Pass 3: dynamic imports and invocation sites.
+    # Pass 3: dynamic imports, decorators, callbacks, and call sites.
     for node in live_nodes:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                if isinstance(dec, (ast.Name, ast.Attribute)):
+                    dec_path = _resolve_ref_path(
+                        dec,
+                        parsed.rel_path,
+                        symbol_aliases,
+                        module_aliases,
+                        module_to_path,
+                    )
+                    if dec_path:
+                        invoked_paths.add(dec_path)
+            continue
         if not isinstance(node, ast.Call):
             continue
         dyn_target = _dynamic_import_target(
@@ -350,28 +404,39 @@ def _extract_edges(
                 target_path = module_to_path.get(mod_name)
                 if target_path and target_path != parsed.rel_path:
                     invoked_paths.add(target_path)
-            continue
-        dotted = _dotted_name(node.func)
-        if not dotted:
-            continue
-        parts = dotted.split(".")
-        first = parts[0]
-        resolved_mod: str | None = None
-        if len(parts) > 1 and first in module_aliases:
-            expanded = ".".join([module_aliases[first], *parts[1:-1]])
-            resolved_mod = _longest_known_module(expanded, module_to_path)
-            if resolved_mod is None and module_aliases[first] in module_to_path:
-                resolved_mod = module_aliases[first]
-        if resolved_mod is None and first in symbol_aliases:
-            sym_mod = symbol_aliases[first]
-            if sym_mod in module_to_path:
-                resolved_mod = sym_mod
-        if resolved_mod is None and len(parts) > 1:
-            resolved_mod = _longest_known_module(".".join(parts[:-1]), module_to_path)
-        if resolved_mod:
-            target_path = module_to_path.get(resolved_mod)
-            if target_path and target_path != parsed.rel_path:
-                invoked_paths.add(target_path)
+        else:
+            ref_path = _resolve_ref_path(
+                node.func,
+                parsed.rel_path,
+                symbol_aliases,
+                module_aliases,
+                module_to_path,
+            )
+            if ref_path:
+                invoked_paths.add(ref_path)
+
+        for arg in node.args:
+            if isinstance(arg, (ast.Name, ast.Attribute)):
+                cb_path = _resolve_ref_path(
+                    arg,
+                    parsed.rel_path,
+                    symbol_aliases,
+                    module_aliases,
+                    module_to_path,
+                )
+                if cb_path:
+                    invoked_paths.add(cb_path)
+        for kw in node.keywords:
+            if isinstance(kw.value, (ast.Name, ast.Attribute)):
+                cb_path = _resolve_ref_path(
+                    kw.value,
+                    parsed.rel_path,
+                    symbol_aliases,
+                    module_aliases,
+                    module_to_path,
+                )
+                if cb_path:
+                    invoked_paths.add(cb_path)
 
     return imported_paths, invoked_paths
 

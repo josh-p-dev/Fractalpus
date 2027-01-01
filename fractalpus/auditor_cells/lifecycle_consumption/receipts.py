@@ -191,6 +191,7 @@ def _compute_graph_digest(records: Sequence[OrganConsumptionRecord]) -> str:
             rec.classification,
             list(rec.imported_by),
             list(rec.invoked_by),
+            list(rec.import_only_callers),
         ]
         for rec in sorted(records, key=lambda r: r.organ_id)
     ]

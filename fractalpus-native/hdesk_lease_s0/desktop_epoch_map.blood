@@ -127,13 +127,13 @@ pub fn advance_generation(
 ) -> MapUpdateResult needs {} {
     let res = lookup(map, desktop_id)
     if (res.found == 0u8) {
-        return MapUpdateResult { map: map, verdict: VERDICT_MISSING_DESKTOP }
+        return MapUpdateResult { map: map.clone(), verdict: VERDICT_MISSING_DESKTOP }
     }
     if (res.entry.active == 0u8) {
-        return MapUpdateResult { map: map, verdict: VERDICT_REVOKED }
+        return MapUpdateResult { map: map.clone(), verdict: VERDICT_REVOKED }
     }
     if (new_generation <= res.entry.generation) {
-        return MapUpdateResult { map: map, verdict: VERDICT_REGRESSION_REJECTED }
+        return MapUpdateResult { map: map.clone(), verdict: VERDICT_REGRESSION_REJECTED }
     }
     let updated = DesktopEpochEntry {
         desktop_id: res.entry.desktop_id,
@@ -152,13 +152,13 @@ pub fn bump_lease_epoch(
 ) -> MapUpdateResult needs {} {
     let res = lookup(map, desktop_id)
     if (res.found == 0u8) {
-        return MapUpdateResult { map: map, verdict: VERDICT_MISSING_DESKTOP }
+        return MapUpdateResult { map: map.clone(), verdict: VERDICT_MISSING_DESKTOP }
     }
     if (res.entry.active == 0u8) {
-        return MapUpdateResult { map: map, verdict: VERDICT_REVOKED }
+        return MapUpdateResult { map: map.clone(), verdict: VERDICT_REVOKED }
     }
     if (new_lease_epoch <= res.entry.lease_epoch) {
-        return MapUpdateResult { map: map, verdict: VERDICT_REGRESSION_REJECTED }
+        return MapUpdateResult { map: map.clone(), verdict: VERDICT_REGRESSION_REJECTED }
     }
     let updated = DesktopEpochEntry {
         desktop_id: res.entry.desktop_id,
@@ -202,7 +202,7 @@ pub fn validate_lease(
 pub fn revoke(map: DesktopEpochMap, desktop_id: u64) -> MapUpdateResult needs {} {
     let res = lookup(map, desktop_id)
     if (res.found == 0u8) {
-        return MapUpdateResult { map: map, verdict: VERDICT_MISSING_DESKTOP }
+        return MapUpdateResult { map: map.clone(), verdict: VERDICT_MISSING_DESKTOP }
     }
     let revoked = DesktopEpochEntry {
         desktop_id: res.entry.desktop_id,

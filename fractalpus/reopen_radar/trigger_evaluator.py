@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.reopen_radar.blast_radius_scorer import rank_unlock_receipts
 from fractalpus.reopen_radar.models import (
     DEFAULT_STORE_REL,
     EvaluationReport,
@@ -471,6 +472,7 @@ class WaveTelemetryEvaluation:
     dedup_suppressed_count: int = 0
     stale_suppressed: bool = False
     suppression_reason: str = ""
+    blast_radius_scores: tuple[dict[str, Any], ...] = ()
 
     @property
     def reopened_count(self) -> int:
@@ -495,6 +497,7 @@ class WaveTelemetryEvaluation:
                 "dedup_suppressed_count": self.dedup_suppressed_count,
                 "stale_suppressed": self.stale_suppressed,
                 "suppression_reason": self.suppression_reason,
+                "blast_radius_scores": list(self.blast_radius_scores),
             }
         )
         return payload
@@ -610,6 +613,10 @@ class TriggerEvaluator:
                 )
             )
 
+        ranked_scores = tuple(
+            s.to_dict()
+            for s in rank_unlock_receipts(unlock_receipts, now_utc=evaluated_at)
+        )
         return WaveTelemetryEvaluation(
             report=report,
             unlock_receipts=tuple(unlock_receipts),
@@ -617,6 +624,7 @@ class TriggerEvaluator:
             telemetry_sources=all_sources,
             wave_id=wave_id,
             dedup_suppressed_count=dedup_suppressed,
+            blast_radius_scores=ranked_scores,
         )
 
 

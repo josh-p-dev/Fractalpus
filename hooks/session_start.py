@@ -48,9 +48,10 @@ _day0_cell = _cells_pkg.load_cell("day0_exclude_cell")
 _parity_cell = _cells_pkg.load_cell("parity_alert_cell")
 _inbox_cell = _cells_pkg.load_cell("inbox_drain_cell")
 _pcp_cell = _cells_pkg.load_cell("pcp_hydration_cell")
+_living_memory_cell = _cells_pkg.load_cell("living_memory_cell")
 
 # Re-export all cell symbols for 100% backward compatibility with existing tests/callers.
-for _cell in (_day0_cell, _parity_cell, _pcp_cell, _inbox_cell):
+for _cell in (_day0_cell, _parity_cell, _pcp_cell, _inbox_cell, _living_memory_cell):
     for _name, _val in vars(_cell).items():
         if _name.startswith("__") and _name.endswith("__"):
             continue
@@ -690,13 +691,98 @@ def resolve_caller_level(
         try:
             safe_id = _hook_envelope.safe_cid(cid)
             if safe_id:
-                lvl = _read_json_level(Path(ws_root) / ".ops" / "shifts" / f"{safe_id}.json")
-                if lvl:
-                    return lvl
+                for rel in (
+                    Path(".ops") / "shifts" / "active" / f"{safe_id}.json",
+                    Path(".ops") / "shifts" / f"{safe_id}.json",
+                ):
+                    lvl = _read_json_level(Path(ws_root) / rel)
+                    if lvl:
+                        return lvl
         except (TypeError, ValueError, OSError):
             pass
 
     return "L0"
+
+
+def _norm_issue_int(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    text = str(raw).strip().lstrip("#")
+    if not text.isdigit():
+        return None
+    val = int(text)
+    return val if val > 0 else None
+
+
+def resolve_caller_issue_binding(
+    payload: dict[str, Any],
+    *,
+    ws_root: Path | None = None,
+    cid: str = "",
+    artifact_dir: Any = None,
+) -> dict[str, Any]:
+    """Resolve ``(epic_issue, ticket_issue, role, owned_globs)`` from payload/cards (pure stdlib)."""
+    epic_issue: int | None = None
+    ticket_issue: int | None = None
+    role = ""
+    owned_globs: list[str] = []
+
+    def _absorb(src: dict[str, Any]) -> None:
+        nonlocal epic_issue, ticket_issue, role, owned_globs
+        if epic_issue is None:
+            epic_issue = _norm_issue_int(src.get("epic_issue"))
+        if ticket_issue is None:
+            ticket_issue = _norm_issue_int(src.get("ticket_issue"))
+        if not role:
+            r = str(src.get("role") or "").strip()
+            if r:
+                role = r
+        if not owned_globs:
+            raw_globs = src.get("owned_globs")
+            if isinstance(raw_globs, list):
+                owned_globs = [str(g).strip() for g in raw_globs if str(g).strip()]
+
+    if isinstance(payload, dict):
+        _absorb(payload)
+        sc = payload.get("shift_card")
+        if isinstance(sc, dict):
+            _absorb(sc)
+
+    card_paths: list[Path] = []
+    if artifact_dir:
+        try:
+            card_paths.append(Path(artifact_dir) / "pcp_card.json")
+        except (TypeError, ValueError, OSError):
+            pass
+    if ws_root is not None and cid:
+        try:
+            safe_id = _hook_envelope.safe_cid(cid)
+            if safe_id:
+                card_paths.append(Path(ws_root) / ".ops" / "shifts" / "active" / f"{safe_id}.json")
+                card_paths.append(Path(ws_root) / ".ops" / "shifts" / f"{safe_id}.json")
+        except (TypeError, ValueError, OSError):
+            pass
+
+    for cp in card_paths:
+        if epic_issue is not None and ticket_issue is not None and role and owned_globs:
+            break
+        if not cp.is_file():
+            continue
+        try:
+            data = json.loads(cp.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            _absorb(data)
+
+    return {
+        "epic_issue": epic_issue,
+        "ticket_issue": ticket_issue,
+        "role": role,
+        "owned_globs": owned_globs,
+    }
 
 
 def _read_untriaged_founder_discussions_banner(ws_root: Path, ops_dir: Path) -> str:
@@ -809,6 +895,28 @@ def _build_session_injection_with_pending(
     caller_level = resolve_caller_level(payload, ws_root=ws_root, cid=cid, artifact_dir=artifact_dir)
     is_coordinator = caller_level in {"L0", "L1"}
     header_bits = [f"[{org_name} LIVE MISSION BRIEF | level={caller_level} | workspace={ws_root} | plugin={plugin_root}]"]
+    if _budget_has_room(deadline, min_ms=10.0):
+        try:
+            _binding = resolve_caller_issue_binding(
+                payload,
+                ws_root=ws_root,
+                cid=cid,
+                artifact_dir=artifact_dir,
+            )
+            _living_banner = _living_memory_cell.format_living_memory_banner(
+                ws_root,
+                level=caller_level,
+                epic_issue=_binding["epic_issue"],
+                ticket_issue=_binding["ticket_issue"],
+                role=_binding["role"] or None,
+                owned_globs=_binding["owned_globs"] or None,
+            )
+            if _living_banner:
+                header_bits.append(_living_banner)
+        except Exception as exc:  # noqa: BLE001
+            _record_degraded_organ("living_memory_cell", exc, context="session_start", ops_dir=ops_dir)
+    else:
+        skipped_optional.append("living_memory_cell")
     update_banner = read_cached_update_banner(ws_root, plugin_root=Path(plugin_root))
     if update_banner:
         header_bits.append(update_banner)

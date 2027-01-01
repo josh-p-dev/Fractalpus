@@ -2365,6 +2365,66 @@ def format_rotation_health_pointer(ws_root: Path | None, *, max_chars: int = 260
     return _trim_with_ellipsis(line, max_chars) if len(line) > max_chars else line
 
 
+def _load_living_memory_cell() -> Any | None:
+    """Lazy-load pure-stdlib ``hooks/session_start_cells/living_memory_cell.py``."""
+    mod_name = "hooks.session_start_cells.living_memory_cell"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    cell_path = _HOOKS_DIR / "session_start_cells" / "living_memory_cell.py"
+    if not cell_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(mod_name, str(cell_path))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    except (OSError, ImportError, SyntaxError, ValueError, RuntimeError):
+        sys.modules.pop(mod_name, None)
+        return None
+
+
+def build_living_issue_context_anchor(
+    ws_root: Path | None,
+    card: Any,
+    *,
+    max_chars: int = 900,
+) -> str:
+    """Build offline bounded ``[LIVING ISSUE CONTEXT]`` anchor for compaction recovery."""
+    if ws_root is None or not isinstance(card, dict):
+        return ""
+    epic = card.get("epic_issue")
+    ticket = card.get("ticket_issue")
+    if not epic and not ticket:
+        return ""
+    cell = _load_living_memory_cell()
+    if cell is None:
+        return ""
+    fmt_fn = getattr(cell, "format_living_memory_banner", None)
+    if not callable(fmt_fn):
+        return ""
+    raw_globs = card.get("owned_globs")
+    owned_globs = [str(g).strip() for g in raw_globs if str(g).strip()] if isinstance(raw_globs, list) else None
+    try:
+        return str(
+            fmt_fn(
+                ws_root,
+                level=str(card.get("level") or "L2"),
+                epic_issue=epic,
+                ticket_issue=ticket,
+                role=str(card.get("role") or "").strip() or None,
+                owned_globs=owned_globs,
+                max_chars=max_chars,
+            )
+            or ""
+        ).strip()
+    except (TypeError, ValueError, OSError, RuntimeError):
+        return ""
+
+
 def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
     transcript_path = _extract_transcript_path(payload)
     if not transcript_path:
@@ -2490,17 +2550,30 @@ def _handle_pre_invocation_pcp(payload: dict[str, Any]) -> dict[str, Any]:
             artifact_dir=art_path,
         )
         task_ctx = str(card.get("slot") or card.get("role") or conv_id) if isinstance(card, dict) else conv_id
+        living_issue_anchor = build_living_issue_context_anchor(ws_root, card)
         trail = format_compaction_trail(state, max_chars=_MAX_COMPACTION_TRAIL_CHARS)
         if rendered["rotation_triggered"]:
             rotation_pointer = format_rotation_health_pointer(ws_root)
             anchor_block = "\n\n".join(
-                part for part in (human_pcp_block, rotation_pointer, portfolio_anchor, ghost_hands_hint, trail) if part
+                part
+                for part in (human_pcp_block, rotation_pointer, living_issue_anchor, portfolio_anchor, ghost_hands_hint, trail)
+                if part
             )
         else:
             portal_reflex_hint = build_portal_skill_reflex_hint(ws_root, task_context=task_ctx)
             cap_hints = _build_and_record_capability_hints(ws_root, conv_id, newest_id, task_ctx, state)
             anchor_block = "\n\n".join(
-                part for part in (human_pcp_block, portfolio_anchor, ghost_hands_hint, portal_reflex_hint, cap_hints, trail) if part
+                part
+                for part in (
+                    human_pcp_block,
+                    living_issue_anchor,
+                    portfolio_anchor,
+                    ghost_hands_hint,
+                    portal_reflex_hint,
+                    cap_hints,
+                    trail,
+                )
+                if part
             )
         final_text = _append_compaction_trail(rendered["text"], anchor_block, max_pcp_chars)
 

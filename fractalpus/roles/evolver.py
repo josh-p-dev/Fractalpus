@@ -761,6 +761,43 @@ def reap_expired_roles(
     return result.to_dict()
 
 
+def run_specialist_promotion_crucible(
+    role_id: str,
+    challenger_outcomes: Sequence[Any],
+    *,
+    incumbent_outcomes: Sequence[Any] | None = None,
+    current_state: str = "SHADOW",
+    min_observations: int = 5,
+    promote_win_prob_threshold: float = 0.85,
+    quarantine_mean_threshold: float = 0.40,
+    quarantine_loss_prob_threshold: float = 0.85,
+    num_draws: int = 2000,
+    seed: int = 42,
+    receipt_path: pathlib.Path | str | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Evaluate a specialist role via Thompson-bandit posteriors and persist a receipt."""
+    from fractalpus.evolution_cells.specialist_promotion_crucible import (
+        evaluate_promotion_candidate,
+    )
+
+    decision = evaluate_promotion_candidate(
+        role_id=role_id,
+        challenger_outcomes=challenger_outcomes,
+        incumbent_outcomes=incumbent_outcomes,
+        current_state=current_state,
+        min_observations=min_observations,
+        promote_win_prob_threshold=promote_win_prob_threshold,
+        quarantine_mean_threshold=quarantine_mean_threshold,
+        quarantine_loss_prob_threshold=quarantine_loss_prob_threshold,
+        num_draws=num_draws,
+        seed=seed,
+        receipt_path=receipt_path,
+        now_utc=now_utc,
+    )
+    return decision.to_dict()
+
+
 __all__ = [
     "DEFAULT_EXPIRY_DAYS",
     "DEFAULT_UNUSED_PRUNE_DAYS",
@@ -780,4 +817,5 @@ __all__ = [
     "mint_role",
     "promote_role_via_shadow",
     "reap_expired_roles",
+    "run_specialist_promotion_crucible",
 ]

@@ -23,6 +23,10 @@ import time
 from typing import Any
 
 from fractalpus.epistemic.arrival_tablets import FalsificationDiff, TabletVerdict
+from fractalpus.epistemic.phantom_completion_detector import (
+    PhantomCompletionFinding,
+    detect_phantom_completions,
+)
 from fractalpus.smartscripts._primitives import SkillCondition
 from fractalpus.smartscripts.compiler import SmartScriptManifest, SmartScriptStep
 from fractalpus.smartscripts.recorder import (
@@ -470,6 +474,15 @@ def probe_custom_runtime(
         },
     )
     return diff
+
+
+def check_phantom_completions(
+    done_receipt: dict[str, Any],
+    diff_stats: dict[str, Any],
+    test_receipt: dict[str, Any],
+) -> list[PhantomCompletionFinding]:
+    """Audit a completion claim via the BR-1 phantom completion detector."""
+    return detect_phantom_completions(done_receipt, diff_stats, test_receipt)
 
 
 def run_null_work_probe(work_dir: Path | str | None = None) -> FalsificationDiff:

@@ -110,7 +110,7 @@ priv fn cd_err_response(msg: str) -> DriftResponse needs {} {
         invalid_pids: Vec<u64>.new(),
         max_drift_ms: 0i64,
         isolation_ok: false,
-        error: msg,
+        error: msg.clone(),
     }
 }
 

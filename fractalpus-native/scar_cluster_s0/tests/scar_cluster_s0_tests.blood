@@ -67,8 +67,9 @@ test "scar_cluster_s0_severity_stratification_and_determinism" {
     assert(resp1.clusters[0].cluster_id == resp2.clusters[0].cluster_id)
     assert(resp1.clusters[0].signature == resp2.clusters[0].signature)
     assert(resp1.clusters[1].count == 1u64)
+    assert(resp1.clusters[1].ids[0] == "c4")
     assert(resp1.clusters[2].count == 1u64)
-    assert(resp1.clusters[2].ids[0] == "c4")
+    assert(resp1.clusters[2].ids[0] == "c2")
 }
 
 test "scar_cluster_s0_empty_and_edge_inputs" {
@@ -147,4 +148,78 @@ test "scar_cluster_s0_cli_aliases_and_fail_closed" {
             assert(run_cli_args(missing.view_of()) == 1u8)
         }
     }
+}
+
+test "scar_cluster_s0_signature_dedup_self" {
+    assert(test_signature_dedup_self() == 0u8)
+}
+
+test "scar_cluster_s0_collapse_duplicate_ids_and_order" {
+    let raw_ids: Vec<str> = [" a ", "", "b", "a", "   ", "c", "b"]
+    let unique_ids = collapse_duplicate_ids(raw_ids)
+    assert(unique_ids.len() == 3u64)
+    assert(unique_ids[0] == "a")
+    assert(unique_ids[1] == "b")
+    assert(unique_ids[2] == "c")
+
+    let items: Vec<ScarInput> = [
+        ScarInput { id: " dup1 ", text: "Error line 1 at 0x10: timeout", file: "", error_signature: "" },
+        ScarInput { id: "dup1", text: "Error line 2 at 0x20: timeout", file: "", error_signature: "" },
+        ScarInput { id: "dup2", text: "Error line 3 at 0x30: timeout", file: "", error_signature: "" },
+        ScarInput { id: "   ", text: "Error line 4 at 0x40: timeout", file: "", error_signature: "" },
+    ]
+    let resp = cluster_scars(items)
+    assert(resp.ok)
+    assert(resp.total_input == 4u64)
+    assert(resp.noise_filtered == 0u64)
+    assert(resp.cluster_count == 1u64)
+    assert(resp.total_unique_ids == 2u64)
+    assert(resp.collapsed_duplicate_count == 1u64)
+    assert(resp.clusters[0].ids.len() == 2u64)
+    assert(resp.clusters[0].ids[0] == "dup1")
+    assert(resp.clusters[0].ids[1] == "dup2")
+
+    let c1 = ScarCluster {
+        cluster_id: "sc-2"
+        signature: "zeta"
+        count: 2u64
+        representative: "zeta"
+        ids: ["id1", "id2"]
+    }
+    let c2 = ScarCluster {
+        cluster_id: "sc-3"
+        signature: "alpha"
+        count: 2u64
+        representative: "alpha"
+        ids: ["id3"]
+    }
+    let c3 = ScarCluster {
+        cluster_id: "sc-1"
+        signature: "gamma"
+        count: 5u64
+        representative: "gamma"
+        ids: ["id4", "id5", "id6"]
+    }
+    let c4 = ScarCluster {
+        cluster_id: "sc-1"
+        signature: "alpha"
+        count: 2u64
+        representative: "alpha"
+        ids: []
+    }
+    let sorted = sort_clusters_deterministic([c1, c2, c3, c4])
+    assert(sorted.len() == 4u64)
+    assert(sorted[0].signature == "gamma")
+    assert(sorted[1].signature == "alpha")
+    assert(sorted[1].cluster_id == "sc-1")
+    assert(sorted[2].signature == "alpha")
+    assert(sorted[2].cluster_id == "sc-3")
+    assert(sorted[3].signature == "zeta")
+}
+
+test "scar_cluster_s0_cluster_id_for_signature_deterministic" {
+    let cid1 = cluster_id_for_signature("timeout error")
+    let cid2 = cluster_id_for_signature("timeout error")
+    assert(cid1 == cid2)
+    assert(cid1.starts_with("sc-"))
 }

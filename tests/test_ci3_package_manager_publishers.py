@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
-
-import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "publish_package_managers.py"
@@ -88,16 +87,17 @@ def test_generates_deterministic_manifests_for_all_channels(tmp_path: Path) -> N
     assert installer_manifest_path.is_file()
     assert locale_manifest_path.is_file()
 
-    version_manifest = yaml.safe_load(version_manifest_path.read_text(encoding="utf-8"))
-    installer_manifest = yaml.safe_load(installer_manifest_path.read_text(encoding="utf-8"))
-    locale_manifest = yaml.safe_load(locale_manifest_path.read_text(encoding="utf-8"))
-    assert version_manifest["PackageVersion"] == version
-    assert locale_manifest["PackageVersion"] == version
-    installers = installer_manifest["Installers"]
-    assert len(installers) >= 1
+    version_manifest = version_manifest_path.read_text(encoding="utf-8")
+    installer_manifest = installer_manifest_path.read_text(encoding="utf-8")
+    locale_manifest = locale_manifest_path.read_text(encoding="utf-8")
+    assert f"PackageVersion: {version}" in version_manifest
+    assert f"PackageVersion: {version}" in locale_manifest
     win_name = "fractalpus-native-windows-x86_64.exe"
-    assert installers[0]["InstallerSha256"] == digests[win_name].upper()
-    assert f"/releases/download/v{version}/{win_name}" in installers[0]["InstallerUrl"]
+    assert f"InstallerSha256: {digests[win_name].upper()}" in installer_manifest
+    assert re.search(
+        rf"InstallerUrl:\s*\S*/releases/download/v{re.escape(version)}/{re.escape(win_name)}",
+        installer_manifest,
+    )
 
     # Scoop manifest
     scoop_path = out_dir / "scoop" / "fractalpus.json"
@@ -155,21 +155,27 @@ def test_fails_closed_on_duplicate_filename(tmp_path: Path) -> None:
     assert result.stderr.strip() != ""
 
 
+def _extract_job_block(workflow_text: str, job_name: str) -> str:
+    match = re.search(
+        rf"^  {re.escape(job_name)}:\s*\n(.*?)(?=^  [a-zA-Z0-9_-]+:\s*\n|\Z)",
+        workflow_text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match is not None, f"Missing job block: {job_name}"
+    return match.group(1)
+
+
 def test_release_workflow_configures_oidc_and_package_managers() -> None:
     workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
     assert "PYPI_API_TOKEN" not in workflow_text
     assert "scripts/publish_package_managers.py" in workflow_text
 
-    workflow = yaml.safe_load(workflow_text)
-    jobs = workflow["jobs"]
-    assert "release" in jobs
+    assert re.search(r"^  release:\s*$", workflow_text, re.MULTILINE) is not None
 
-    pypi_job = jobs["publish-pypi"]
-    pypi_needs = pypi_job["needs"]
-    assert "release" in ([pypi_needs] if isinstance(pypi_needs, str) else pypi_needs)
-    assert pypi_job["permissions"]["id-token"] == "write"
+    pypi_block = _extract_job_block(workflow_text, "publish-pypi")
+    assert re.search(r"^\s+needs:\s*\[?\s*release\b", pypi_block, re.MULTILINE) is not None
+    assert re.search(r"^\s+id-token:\s*write\b", pypi_block, re.MULTILINE) is not None
 
     for job_name in ("publish-homebrew", "publish-winget", "publish-scoop"):
-        job = jobs[job_name]
-        needs = job["needs"]
-        assert "release" in ([needs] if isinstance(needs, str) else needs)
+        job_block = _extract_job_block(workflow_text, job_name)
+        assert re.search(r"^\s+needs:\s*\[?\s*release\b", job_block, re.MULTILINE) is not None

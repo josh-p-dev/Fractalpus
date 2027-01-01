@@ -432,3 +432,19 @@ def fetch_paginated_issues(
             "end_cursor": end_cursor,
         }
     return results
+
+
+def verify_fetch_backpressure(
+    events: list[dict[str, Any]],
+    *,
+    policy: dict[str, Any] | None = None,
+    jitter_tolerance: float = 0.05,
+) -> dict[str, Any]:
+    """Read-only helper delegating GraphQL retry/backpressure checks to the verifier."""
+    from .graphql_fetch_backpressure_verifier import verify_graphql_fetch_backpressure
+
+    return verify_graphql_fetch_backpressure(
+        events,
+        policy=policy,
+        jitter_tolerance=jitter_tolerance,
+    )

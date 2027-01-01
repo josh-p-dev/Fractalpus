@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.45] - 2027-01-01
+
+Multi-seat lease, bounded upgrade & parity micro-release shipping **13 merged commits** since `v5.21.44`, completing **Epic `AB #7937` (3/3)**, **Epic `ZZ #7915` (3/3)**, **Epic `ZY #7912` (3/3)**, **`AA-2 #7935`**, **`AA-3 #7938`**, **`AA-1 #7933`** bounded top-down `os.walk` cure, and **`AC-1 #7946`** dual-blade AST auditor.
+
+### Fixed — Upgrade Walk, Legacy Schema & Test Hygiene
+- **`AA-1` Bounded Top-Down `os.walk` & Legacy Schema Keys (`#7933`, `#7966`):** Bounded top-down `os.walk` in upgrade/schema paths and declared legacy schema keys to eliminate post-lockfile `upgrade --local-main` hangs.
+- **`ZZ-3` PCP Safety-Net Test Parity (`#7919`, `#7936`):** Aligned PCP safety-net test with push-first v2 contract.
+
+### Added — Multi-Seat Lease Broker, Fleet Canaries, Packaging & Auditors
+- **Multi-Seat Lease, Telemetry & Provenance (`AB #7937`):** Added deadlock-free `MultiSeatActionLeaseBroker` wired into `SeatPoolScheduler` (`#7971`), live frame-delta compression & cache-invalidation telemetry (`#7974`), and Canon Law 1 hardware input provenance auditor (`#7973`).
+- **Consumer Convergence, Native CLI & Packaging Gates (`ZZ`, `ZY`, `AA`):** Added Pure-Blood native CLI board delegation hint & flag parity tests (`#7930`), clean-room wheel import parity & scripts leakage gate (`#7944`), enrolled-fleet dry-run convergence canary (`#7942`), consumer live convergence & dry-run diff gate (`#7965`), live read-only desktop fabric smoke runner (`#7943`), and `self-heal-and-verify` ops SmartScript pack (`#7934`).
+- **Attribution & Anti-Monkey-Paw Auditing (`AA-3`, `AC-1`):** Added `exec_receipts` `skill_id` and savings attribution gate (`#7972`) and dual-blade anti-monkey-paw AST auditor (`#7976`).
+
 ## [5.21.44] - 2027-01-01
 
 Self-Ops Cure & Live E2E Proof micro-release shipping **15 merged commits** since `v5.21.43`, completing **Epic `ZV #7891` (3/3 P0 Self-Ops Cure)**, **Epic `ZT #7876` (3/3)**, **Epic `ZS #7872` (3/3)**, **Epic `ZQ #7850` (3/3)**, **Epic `YI #7588` (3/3)**, **Epic `ZU #7880`**, and **`ZX-1 #7906`**.

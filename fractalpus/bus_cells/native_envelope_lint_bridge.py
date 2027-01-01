@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,16 @@ _VALID_KINDS: frozenset[str] = frozenset(
 )
 _VALID_PRIORITIES: frozenset[str] = frozenset({"low", "normal", "high", "urgent", "critical"})
 _VALID_LEVELS: frozenset[str] = frozenset({"L0", "L1", "L2", "L3"})
+
+
+_ENGINE_NAME = "bus_envelope_lint_s0"
+_BACKEND_NATIVE = "native_blood_s0"
+_BACKEND_NATIVE_FAILED = "native_blood_s0_failed"
+_BACKEND_PYTHON = "python_fallback"
+
+
+def _elapsed_ms(t0_ns: int) -> float:
+    return round((time.perf_counter_ns() - t0_ns) / 1_000_000.0, 3)
 
 
 def _env_disabled() -> bool:
@@ -106,7 +117,7 @@ def resolve_bus_envelope_lint_s0_binary(
     return None
 
 
-def _invoke_native(binary: Path, payload: dict[str, Any]) -> dict[str, Any] | None:
+def _invoke_native(binary: Path, payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
     request_json = json.dumps(payload, ensure_ascii=False)
     try:
         proc = subprocess.run(
@@ -120,15 +131,21 @@ def _invoke_native(binary: Path, payload: dict[str, Any]) -> dict[str, Any] | No
             **windows_silent_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
-        return None
+        return None, "native_exec_error"
+    if proc.returncode != 0:
+        return None, "native_nonzero_exit"
     raw_out = (proc.stdout or "").strip()
-    if proc.returncode != 0 or not raw_out:
-        return None
+    if not raw_out:
+        return None, "native_empty_stdout"
     try:
         parsed = json.loads(raw_out)
     except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) and parsed.get("ok") is True else None
+        return None, "native_invalid_json"
+    if not isinstance(parsed, dict):
+        return None, "native_non_object_json"
+    if parsed.get("ok") is not True:
+        return None, "native_failed"
+    return parsed, None
 
 
 def _lint_envelope_python(envelope: dict[str, Any]) -> dict[str, Any]:
@@ -202,21 +219,128 @@ def _lint_card_python(card: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _native_failure_result(
+    reason: str,
+    t0_ns: int,
+    *,
+    include_valid: bool,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": False,
+        "error_code": "NATIVE_FAILURE",
+        "engine": _ENGINE_NAME,
+        "backend": _BACKEND_NATIVE_FAILED,
+        "used_native": False,
+        "fallback_reason": reason,
+        "elapsed_ms": _elapsed_ms(t0_ns),
+        "parity_ok": False,
+        "parity_mismatch": None,
+    }
+    if include_valid:
+        out["valid"] = False
+    return out
+
+
+def _parity_mismatch_result(
+    mismatch: dict[str, Any],
+    t0_ns: int,
+) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "valid": False,
+        "error_code": "PARITY_MISMATCH",
+        "engine": _ENGINE_NAME,
+        "backend": _BACKEND_NATIVE,
+        "used_native": True,
+        "fallback_reason": "parity_mismatch",
+        "elapsed_ms": _elapsed_ms(t0_ns),
+        "parity_ok": False,
+        "parity_mismatch": mismatch,
+    }
+
+
+def _enrich_native_result(
+    res: dict[str, Any],
+    t0_ns: int,
+    *,
+    parity_ok: bool | None,
+) -> dict[str, Any]:
+    out = dict(res)
+    out["engine"] = _ENGINE_NAME
+    out["backend"] = _BACKEND_NATIVE
+    out["used_native"] = True
+    out["fallback_reason"] = None
+    out["elapsed_ms"] = _elapsed_ms(t0_ns)
+    out["parity_ok"] = parity_ok
+    out["parity_mismatch"] = None
+    return out
+
+
+def _enrich_python_result(
+    res: dict[str, Any],
+    t0_ns: int,
+    *,
+    fallback_reason: str | None,
+) -> dict[str, Any]:
+    out = dict(res)
+    out["engine"] = _ENGINE_NAME
+    out["backend"] = _BACKEND_PYTHON
+    out["used_native"] = False
+    out["fallback_reason"] = fallback_reason
+    out["elapsed_ms"] = _elapsed_ms(t0_ns)
+    out["parity_ok"] = None
+    out["parity_mismatch"] = None
+    return out
+
+
 def lint_envelope(
     envelope: dict[str, Any],
     *,
     binary_path: str | Path | None = None,
     repo_root: str | Path | None = None,
     prefer_native: bool = True,
+    verify_parity: bool = False,
+    fail_closed: bool = False,
 ) -> dict[str, Any]:
     """Validate a bus message envelope using native S0 when available."""
-    if prefer_native and not _env_disabled():
+    t0_ns = time.perf_counter_ns()
+    fallback_reason: str | None = None
+    if not prefer_native:
+        fallback_reason = "prefer_native_false"
+    elif _env_disabled():
+        fallback_reason = "native_disabled"
+    else:
         binary = resolve_bus_envelope_lint_s0_binary(binary_path=binary_path, repo_root=repo_root)
-        if binary is not None:
-            res = _invoke_native(binary, {"op": "lint_envelope", "envelope": envelope})
-            if res is not None:
-                return res
-    return _lint_envelope_python(envelope)
+        if binary is None:
+            fallback_reason = "binary_not_found"
+        else:
+            res, err = _invoke_native(binary, {"op": "lint_envelope", "envelope": envelope})
+            if res is None:
+                reason = err or "native_failed"
+                if fail_closed:
+                    return _native_failure_result(reason, t0_ns, include_valid=True)
+                fallback_reason = reason
+            else:
+                parity_ok: bool | None = None
+                if verify_parity:
+                    py_res = _lint_envelope_python(envelope)
+                    native_valid = res.get("valid")
+                    native_errors = res.get("errors")
+                    py_valid = py_res["valid"]
+                    py_errors = py_res["errors"]
+                    if native_valid != py_valid or native_errors != py_errors:
+                        return _parity_mismatch_result(
+                            {
+                                "native_valid": native_valid,
+                                "python_valid": py_valid,
+                                "native_errors": native_errors,
+                                "python_errors": py_errors,
+                            },
+                            t0_ns,
+                        )
+                    parity_ok = True
+                return _enrich_native_result(res, t0_ns, parity_ok=parity_ok)
+    return _enrich_python_result(_lint_envelope_python(envelope), t0_ns, fallback_reason=fallback_reason)
 
 
 def lint_directory_card(
@@ -225,15 +349,48 @@ def lint_directory_card(
     binary_path: str | Path | None = None,
     repo_root: str | Path | None = None,
     prefer_native: bool = True,
+    verify_parity: bool = False,
+    fail_closed: bool = False,
 ) -> dict[str, Any]:
     """Validate a bus directory card using native S0 when available."""
-    if prefer_native and not _env_disabled():
+    t0_ns = time.perf_counter_ns()
+    fallback_reason: str | None = None
+    if not prefer_native:
+        fallback_reason = "prefer_native_false"
+    elif _env_disabled():
+        fallback_reason = "native_disabled"
+    else:
         binary = resolve_bus_envelope_lint_s0_binary(binary_path=binary_path, repo_root=repo_root)
-        if binary is not None:
-            res = _invoke_native(binary, {"op": "lint_card", "card": card})
-            if res is not None:
-                return res
-    return _lint_card_python(card)
+        if binary is None:
+            fallback_reason = "binary_not_found"
+        else:
+            res, err = _invoke_native(binary, {"op": "lint_card", "card": card})
+            if res is None:
+                reason = err or "native_failed"
+                if fail_closed:
+                    return _native_failure_result(reason, t0_ns, include_valid=True)
+                fallback_reason = reason
+            else:
+                parity_ok: bool | None = None
+                if verify_parity:
+                    py_res = _lint_card_python(card)
+                    native_valid = res.get("valid")
+                    native_errors = res.get("errors")
+                    py_valid = py_res["valid"]
+                    py_errors = py_res["errors"]
+                    if native_valid != py_valid or native_errors != py_errors:
+                        return _parity_mismatch_result(
+                            {
+                                "native_valid": native_valid,
+                                "python_valid": py_valid,
+                                "native_errors": native_errors,
+                                "python_errors": py_errors,
+                            },
+                            t0_ns,
+                        )
+                    parity_ok = True
+                return _enrich_native_result(res, t0_ns, parity_ok=parity_ok)
+    return _enrich_python_result(_lint_card_python(card), t0_ns, fallback_reason=fallback_reason)
 
 
 def self_test(
@@ -241,17 +398,37 @@ def self_test(
     binary_path: str | Path | None = None,
     repo_root: str | Path | None = None,
     prefer_native: bool = True,
+    verify_parity: bool = False,
+    fail_closed: bool = False,
 ) -> dict[str, Any]:
     """Return engine metadata from native S0 or honest Python fallback."""
-    if prefer_native and not _env_disabled():
+    t0_ns = time.perf_counter_ns()
+    fallback_reason: str | None = None
+    if not prefer_native:
+        fallback_reason = "prefer_native_false"
+    elif _env_disabled():
+        fallback_reason = "native_disabled"
+    else:
         binary = resolve_bus_envelope_lint_s0_binary(binary_path=binary_path, repo_root=repo_root)
-        if binary is not None:
-            res = _invoke_native(binary, {"op": "self_test"})
-            if res is not None:
-                return res
-    return {
-        "ok": True,
-        "backend": "python_fallback",
-        "engine": "bus_envelope_lint_s0",
-        "version": "0.1.0",
-    }
+        if binary is None:
+            fallback_reason = "binary_not_found"
+        else:
+            res, err = _invoke_native(binary, {"op": "self_test"})
+            if res is None:
+                reason = err or "native_failed"
+                if fail_closed:
+                    return _native_failure_result(reason, t0_ns, include_valid=False)
+                fallback_reason = reason
+            else:
+                parity_ok: bool | None = True if verify_parity else None
+                return _enrich_native_result(res, t0_ns, parity_ok=parity_ok)
+    return _enrich_python_result(
+        {
+            "ok": True,
+            "backend": _BACKEND_PYTHON,
+            "engine": _ENGINE_NAME,
+            "version": "0.1.0",
+        },
+        t0_ns,
+        fallback_reason=fallback_reason,
+    )

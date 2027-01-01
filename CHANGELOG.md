@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [5.21.37] - 2027-01-01
+## [5.21.38] - 2027-01-01
+
+> Supersedes unpublished `v5.21.37` tag (skipped after protected tag pointed at wrong pre-merge commit).
 
 Landmark release shipping **61 merged commits** since `v5.21.36`, including all 3 P0 `XB #7351` live-host Blood fixes (`#7399`, `#7404`, `#7400`), all 6 SmartScripts 4-Tier & Exorcism Epics (`WP`, `WW`, `WX`, `WY`, `WZ`, `XA`), plus `WH`, `WM`, `WN`, `WO`, `WQ`, `WR`, `WS`, `WV`, `XC`, `XD`, `XE`, and `XF`.
 

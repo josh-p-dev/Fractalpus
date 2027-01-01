@@ -14,6 +14,7 @@ from fractalpus.ghost_hands.readiness_probe import (
     evaluate_creative_seat_readiness,
     probe_windows_readiness,
     validate_readiness_snapshot,
+    verify_readiness_integrity,
 )
 from fractalpus.ghost_hands.readiness_probe_integrity_verifier import (
     SCHEMA_VERSION,
@@ -247,3 +248,34 @@ def test_recovery_plan_integrity_detects_tampering() -> None:
     codes = {f.code for f in findings}
     assert "recovery_plan_all_live_mismatch" in codes
     assert "recovery_queue_seat_mismatch" in codes
+
+
+def test_live_entrypoint_verify_readiness_integrity_end_to_end() -> None:
+    snap = _healthy_snapshot()
+    seat = evaluate_creative_seat_readiness(
+        "seat-entrypoint", snap, window_alive=True, lease_active=True
+    )
+    plan = build_readiness_recovery_plan([seat])
+    receipt_dict = verify_readiness_integrity(
+        snap,
+        seats=[seat],
+        recovery_plan=plan,
+        window_alive=True,
+        lease_active=True,
+        claimed_state="live_verified",
+        verification_mode="live_entrypoint",
+    )
+    assert receipt_dict["ok"] is True
+    assert receipt_dict["status"] == "pass"
+    assert receipt_dict["schema_version"] == SCHEMA_VERSION
+    assert receipt_dict["verification_mode"] == "live_entrypoint"
+    assert receipt_dict["honesty_state"] == "live_verified"
+    assert receipt_dict["summary"]["seats_checked"] == 1
+    assert receipt_dict["summary"]["recovery_plan_checked"] is True
+    assert json.loads(json.dumps(receipt_dict))["ok"] is True
+
+    bad_snap = _healthy_snapshot(cpu_load_1m=0.0, cpu_load_source="fallback.unavailable")
+    bad_dict = verify_readiness_integrity(bad_snap, claimed_state="live_verified")
+    assert bad_dict["ok"] is False
+    assert bad_dict["status"] == "fail"
+    assert any(f["code"] == "fake_live_verified_claim" for f in bad_dict["findings"])

@@ -28,6 +28,7 @@ __all__ = [
     "probe_cpu_load",
     "probe_windows_readiness",
     "validate_readiness_snapshot",
+    "verify_readiness_integrity",
 ]
 
 HONESTY_LADDER_STATES: tuple[str, ...] = (
@@ -534,3 +535,34 @@ def evaluate_cc0_staging_readiness(
         browser_available=browser_available,
         hardware_input_ready=hardware_input_ready,
     )
+
+
+def verify_readiness_integrity(
+    snapshot: WindowsReadinessSnapshot | Mapping[str, Any] | None,
+    *,
+    seats: Sequence[CreativeSeatReadiness] = (),
+    recovery_plan: Mapping[str, Any] | None = None,
+    window_alive: bool | None = None,
+    lease_active: bool | None = None,
+    now_ns: int | None = None,
+    max_age_ns: int | None = None,
+    claimed_state: str | None = None,
+    verification_mode: str = "deterministic",
+) -> dict[str, Any]:
+    """Run readiness-probe hardware-capability integrity verification and return a receipt dict."""
+    from fractalpus.ghost_hands.readiness_probe_integrity_verifier import (
+        verify_readiness_probe_integrity,
+    )
+
+    receipt = verify_readiness_probe_integrity(
+        snapshot,
+        seats=seats,
+        recovery_plan=recovery_plan,
+        window_alive=window_alive,
+        lease_active=lease_active,
+        now_ns=now_ns,
+        max_age_ns=max_age_ns,
+        claimed_state=claimed_state,
+        verification_mode=verification_mode,
+    )
+    return receipt.to_dict()

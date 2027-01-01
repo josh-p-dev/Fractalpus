@@ -26,6 +26,10 @@ from typing import Any
 from fractalpus.fs_atomic import atomic_write_json, atomic_write_text
 from fractalpus.hud.executive_swarm_digest import build_executive_swarm_digest
 from fractalpus.hud.sidebar_tentacle_hud import load_sidebar_tentacle_hud
+from fractalpus.hud.velocity_headroom_cockpit import (
+    compute_velocity_headroom_snapshot,
+    render_velocity_headroom_panel,
+)
 from fractalpus.humanizer.mission_control_narrator import redact_mission_text
 
 __all__ = [
@@ -389,6 +393,7 @@ class LiveOperatorStatusV1:
     tentacles: dict[str, Any] = field(default_factory=dict)
     degraded_organs: dict[str, Any] = field(default_factory=dict)
     releases: dict[str, Any] = field(default_factory=dict)
+    velocity_headroom: dict[str, Any] = field(default_factory=dict)
     redaction_counts: dict[str, int] = field(default_factory=dict)
     schema_version: str = "LiveOperatorStatusV1"
     timestamp_utc: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -403,6 +408,7 @@ class LiveOperatorStatusV1:
             "tentacles": dict(self.tentacles),
             "degraded_organs": dict(self.degraded_organs),
             "releases": dict(self.releases),
+            "velocity_headroom": dict(self.velocity_headroom),
             "redaction_counts": dict(self.redaction_counts),
         }
 
@@ -455,12 +461,26 @@ def build_live_operator_status(
         headline = "Operator status: idle (no active trains or pinned tentacles recorded)."
 
     headline = _sanitize(headline, redaction_counts, known_usernames=known_usernames)
+    velocity_snapshot = compute_velocity_headroom_snapshot(
+        trains=throughput.get("trains") if isinstance(throughput.get("trains"), Sequence) else (),
+        now=ref_now,
+        known_usernames=known_usernames,
+    )
+    _merge_redactions(redaction_counts, velocity_snapshot.redaction_counts)
+    velocity_headroom = velocity_snapshot.to_dict()
+    velocity_headroom["panel"] = render_velocity_headroom_panel(
+        velocity_snapshot,
+        use_ansi=False,
+        known_usernames=known_usernames,
+    )
+
     return LiveOperatorStatusV1(
         headline=headline,
         throughput=throughput,
         tentacles=tentacles,
         degraded_organs=degraded,
         releases=releases_section,
+        velocity_headroom=velocity_headroom,
         redaction_counts=redaction_counts,
         timestamp_utc=ref_now.isoformat(),
     )
@@ -481,6 +501,18 @@ def format_live_operator_status_lines(status: LiveOperatorStatusV1 | Mapping[str
         f"  Health: {degraded.get('summary') or 'No degraded organs recorded.'}",
         f"  Releases: {releases.get('summary') or 'No recent releases recorded.'}",
     ]
+    vh = data.get("velocity_headroom") if isinstance(data.get("velocity_headroom"), Mapping) else {}
+    if vh:
+        vh_status = vh.get("headroom_status") or "unavailable"
+        vh_rate = (
+            f"{vh.get('prs_per_hour')}/hr"
+            if vh.get("prs_per_hour") is not None
+            else "rate unavailable"
+        )
+        vh_cpu = vh.get("cpu_count") if vh.get("cpu_count") is not None else "unavailable"
+        lines.append(
+            f"  Headroom: {vh_status} | CPU={vh_cpu} | velocity={vh_rate}"
+        )
     return lines
 
 

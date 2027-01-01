@@ -363,6 +363,12 @@ def prepare_launch_one_context(
         resolved_model, launch_dispatch_policy = route_future.result()
     finally:
         route_exec.shutdown(wait=False, cancel_futures=True)
+    if not str(resolved_model or "").strip():
+        from scripts.config_loader import load_config, resolve_model
+
+        cfg = load_config(resolved_cwd)
+        tier_key = norm_bus_lvl if norm_bus_lvl in ("l0", "l1", "l2", "l3") else "worker"
+        resolved_model = str(resolve_model(tier_key, cfg=cfg) or "").strip()
 
     l0_goal_meta: dict[str, Any] | None = None
     if norm_bus_lvl == "l0":

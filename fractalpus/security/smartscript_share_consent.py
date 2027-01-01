@@ -27,6 +27,7 @@ __all__ = [
     "FORBIDDEN_BYPASS_ENV_VARS",
     "FORBIDDEN_BYPASS_FLAGS",
     "SmartScriptShareConsentError",
+    "audit_consent_redaction_resilience",
     "build_required_consent_phrase",
     "detect_bucket_a_leaks",
     "require_verbatim_smartscript_share_consent",
@@ -260,3 +261,16 @@ def require_verbatim_smartscript_share_consent(
         raise SmartScriptShareConsentError(
             f"SmartScript sharing blocked by canonical consent gate (reason={reason})."
         )
+
+
+def audit_consent_redaction_resilience(
+    *,
+    seed: int = 8184,
+    output_path: Any = None,
+) -> Any:
+    """Run the deterministic adversarial consent & Bucket-A redaction fuzz audit."""
+    from fractalpus.security.consent_redaction_fuzzer import (
+        run_consent_redaction_fuzz_audit,
+    )
+
+    return run_consent_redaction_fuzz_audit(seed=seed, output_path=output_path)

@@ -85,7 +85,7 @@ def test_file_fingerprint_detects_same_size_same_mtime_content_change(tmp_path: 
 
 
 def test_action_index_warm_hit_is_sub_10ms_and_skips_content_reread(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
 ) -> None:
     repo = _make_repo(tmp_path)
     cd._CAPABILITY_INDEX_CACHE.clear()
@@ -98,22 +98,23 @@ def test_action_index_warm_hit_is_sub_10ms_and_skips_content_reread(
     )
     assert any(s["skill_id"] == "alpha-pack" for s in cold["smartscripts"])
     assert any(r["capability_id"] == "alpha-skill" for r in cold["ranked_capabilities"])
+    cold_stats = cd._CAPABILITY_INDEX_CACHE.stats()
+    assert cold_stats["misses"] == 1
+    assert cold_stats["hits"] == 0
+    assert cold_stats["entries"] >= 1
+    json_misses_after_cold = cd._JSON_CACHE.misses
+    head_misses_after_cold = cd._HEAD_TEXT_CACHE.misses
 
-    # Spy on the uncached builder to prove warm hit performs zero rescanning.
-    rebuild_calls = {"n": 0}
-    orig_uncached = cd._build_action_time_capability_index_uncached
-
-    def _spy_uncached(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        rebuild_calls["n"] += 1
-        return orig_uncached(*args, **kwargs)
-
-    monkeypatch.setattr(cd, "_build_action_time_capability_index_uncached", _spy_uncached)
-
+    # Warm hit uses the cached index directly with zero content rereads/rebuilds.
     t0 = time.perf_counter()
     warm = cd.build_action_time_capability_index(repo, task_context="alpha workflow")
     warm_ms = (time.perf_counter() - t0) * 1000.0
 
-    assert rebuild_calls["n"] == 0
+    warm_stats = cd._CAPABILITY_INDEX_CACHE.stats()
+    assert warm_stats["hits"] == 1
+    assert warm_stats["misses"] == cold_stats["misses"]
+    assert cd._JSON_CACHE.misses == json_misses_after_cold
+    assert cd._HEAD_TEXT_CACHE.misses == head_misses_after_cold
     assert warm_ms < 10.0, f"expected <10ms warm hit, got {warm_ms:.2f}ms"
     assert warm["smartscripts"] == cold["smartscripts"]
     assert warm["capabilities"] == cold["capabilities"]

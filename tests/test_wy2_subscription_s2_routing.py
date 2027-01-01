@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from fractalpus._paths import load_plugin_script
 from fractalpus.cascade import s2_floor_router
 from fractalpus.smartscripts.s2_providers import registry as s2_registry
 from fractalpus.smartscripts.s2_providers.antigravity_headless import (
@@ -22,6 +23,8 @@ from fractalpus.smartscripts.s2_providers.base import (
 from fractalpus.smartscripts.s2_providers.openrouter_floor import (
     OpenRouterFloorProvider,
 )
+
+_TEST_MODEL_SLUG = str(load_plugin_script("config_loader").MODEL_SLUG_GEMINI_HELIUM_MEDIUM)
 
 
 class _FakeMarginalSubscriptionProvider(MultimodalS2Provider):
@@ -61,7 +64,7 @@ class _FakeMarginalSubscriptionProvider(MultimodalS2Provider):
             payload={"answer": self._response_text} if self._status == "ok" else None,
             raw_text=self._response_text,
             provider_id=self.provider_id,
-            model=request.model or "gemini-helium-medium",
+            model=request.model or _TEST_MODEL_SLUG,
             latency_ms=1.0,
             cost_usd=0.0,
             marginal_subscription=True,
@@ -90,7 +93,7 @@ def test_antigravity_headless_raises_without_response_fn_or_inline_payload(
     )
     req = MultimodalS2Request(
         prompt="Summarize status",
-        model="gemini-helium-medium",
+        model=_TEST_MODEL_SLUG,
         repo_root=tmp_path,
     )
 
@@ -128,7 +131,7 @@ def test_antigravity_headless_with_response_fn_collects_response_and_archives(
     )
     req = MultimodalS2Request(
         prompt="Collect this",
-        model="gemini-helium-medium",
+        model=_TEST_MODEL_SLUG,
         repo_root=tmp_path,
     )
 
@@ -164,7 +167,7 @@ def test_antigravity_headless_with_inline_spawn_response_extracts_and_archives(
     )
     req = MultimodalS2Request(
         prompt="Inline test",
-        model="gemini-helium-medium",
+        model=_TEST_MODEL_SLUG,
         repo_root=tmp_path,
     )
 
@@ -261,7 +264,7 @@ def test_route_s2_floor_falls_back_to_openrouter_when_subscription_fails(
             payload={"answer": "from-openrouter-fallback"},
             raw_text="from-openrouter-fallback",
             provider_id=self.provider_id,
-            model=request.model or "gemini-helium-medium",
+            model=request.model or _TEST_MODEL_SLUG,
             latency_ms=2.0,
             cost_usd=0.001,
             marginal_subscription=False,

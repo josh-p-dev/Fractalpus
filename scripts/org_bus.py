@@ -65,6 +65,19 @@ def _load_pkg_init(pkg_name: str, init_path: pathlib.Path) -> Any:
     return mod
 
 
+def format_import_error(exc: BaseException) -> str:
+    """Format an ImportError/ModuleNotFoundError without masking its real cause."""
+    exc_type = type(exc).__name__
+    missing_mod = getattr(exc, "name", None)
+    msg = str(exc).strip()
+    parts = [exc_type]
+    if missing_mod:
+        parts.append(f"module={missing_mod}")
+    if msg:
+        parts.append(msg)
+    return ": ".join(parts)
+
+
 def _bootstrap_org_bus_cells() -> tuple[Any, Any]:
     """Bootstrap ``fractalpus.bus`` and ``fractalpus.bus_cells`` with active facade binding."""
     self_mod = sys.modules.get(__name__)
@@ -94,17 +107,29 @@ def _bootstrap_org_bus_cells() -> tuple[Any, Any]:
             sys.modules.setdefault("fractalpus", importlib.util.module_from_spec(spec))
 
     bus_init = _THIS_DIR.parent / "fractalpus" / "bus" / "__init__.py"
-    if bus_init.is_file():
-        bus_mod = _load_pkg_init("fractalpus.bus", bus_init)
-    else:
-        import fractalpus.bus as bus_mod  # type: ignore[no-redef]
+    try:
+        if bus_init.is_file():
+            bus_mod = _load_pkg_init("fractalpus.bus", bus_init)
+        else:
+            import fractalpus.bus as bus_mod  # type: ignore[no-redef]
+    except ImportError as exc:
+        raise ImportError(
+            f"Failed to import fractalpus.bus ({format_import_error(exc)})",
+            name=getattr(exc, "name", None),
+        ) from exc
     bus_mod.set_org_bus_module(canonical_mod)
 
     cells_init = _THIS_DIR.parent / "fractalpus" / "bus_cells" / "__init__.py"
-    if cells_init.is_file():
-        cells_mod = _load_pkg_init("fractalpus.bus_cells", cells_init)
-    else:
-        import fractalpus.bus_cells as cells_mod  # type: ignore[no-redef]
+    try:
+        if cells_init.is_file():
+            cells_mod = _load_pkg_init("fractalpus.bus_cells", cells_init)
+        else:
+            import fractalpus.bus_cells as cells_mod  # type: ignore[no-redef]
+    except ImportError as exc:
+        raise ImportError(
+            f"Failed to import fractalpus.bus_cells ({format_import_error(exc)})",
+            name=getattr(exc, "name", None),
+        ) from exc
     cells_mod.set_org_bus_module(canonical_mod)
     return bus_mod, cells_mod
 
@@ -253,6 +278,19 @@ def main() -> int:
         return 2
     try:
         return args.func(args)
+    except ImportError as exc:
+        print(
+            json.dumps({
+                "ok": False,
+                "error": format_import_error(exc),
+                "error_type": type(exc).__name__,
+                "missing_module": getattr(exc, "name", None),
+                "hint": "Check installed fractalpus wheel/plugin parity or run fractalpus upgrade.",
+            }),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
     except BusUserError as exc:
         print(
             json.dumps({

@@ -20,7 +20,7 @@
       <p>Paste the <strong>Step 1</strong> install prompt below to get started in 30 seconds. Once installed, type <strong><code>/fractalpus</code></strong> in any Antigravity chat.</p>
       <p>
         <a href="#license"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/license-MITNC--1.0-6d28d9?style=flat-square&amp;labelColor=0f172a" /></a>
-        <img alt="Version: 5.21.74" src="https://img.shields.io/badge/version-5.21.74-7e22ce?style=flat-square&amp;labelColor=0f172a" />
+        <img alt="Version: 5.21.75" src="https://img.shields.io/badge/version-5.21.75-7e22ce?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-0e7490?style=flat-square&amp;labelColor=0f172a" />
         <img alt="Zero Dependencies" src="https://img.shields.io/badge/dependencies-zero-047857?style=flat-square&amp;labelColor=0f172a" />
       </p>
@@ -163,7 +163,7 @@ vision.
 
 ```bash
 pip install \
-  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.74/fractalpus-5.21.74-py3-none-any.whl
+  https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.75/fractalpus-5.21.75-py3-none-any.whl
 fractalpus install --mode copy
 fractalpus init --interactive       # pick autonomy: careful | balanced | high | ultra-aggro
 fractalpus doctor                   # verify hooks, rules, and environment health
@@ -319,12 +319,12 @@ Fractalpus upstream (`josh-p-dev/Fractalpus`).
 <!-- FRACTALPUS:AUTOGEN:README_LIVE_METRICS:START -->
 | Metric | Live Value | Source |
 | :--- | :--- | :--- |
-| **Version** | `v5.21.74` | `pyproject.toml` |
+| **Version** | `v5.21.75` | `pyproject.toml` |
 | **Top-Level CLI Commands** | `226` | AST (`fractalpus_cli.py` + `fractalpus/commands/`) |
-| **Bundled Skills** | `47` (`15` human `/` commands) | `skills/*/SKILL.md` |
+| **Bundled Skills** | `48` (`16` human `/` commands) | `skills/*/SKILL.md` |
 | **Roles & Levels** | `5` levels × `16` core roles | `pcp/levels/` × `pcp/roles/` |
-| **Live Scripts** | `92` | `scripts/*.py` |
-| **Core Python Modules** | `2172` | `fractalpus/**/*.py` |
+| **Live Scripts** | `93` | `scripts/*.py` |
+| **Core Python Modules** | `2201` | `fractalpus/**/*.py` |
 | **Native Blood Crates** | `104` | `fractalpus-native/*/package.blood` |
 | **Registered Organ Probes** | `12` (`LIVE_VERIFIED` via `fractalpus capabilities --verify-live`) | `fractalpus/organ_probes/` |
 | **Model Defaults (`fractalpus.config.json`)** | L0 `gemini-4-neon-high` · L1 `gemini-helium-medium` · L2 `gemini-helium-low` · L3 `gemini-helium-low` · Worker `gemini-helium-low` | `fractalpus.config.json` (`models`) |
@@ -333,7 +333,7 @@ Fractalpus upstream (`josh-p-dev/Fractalpus`).
 | **Topology & Sniper Fast Path** | `#unlimited` (`null` caps) · coupling-based 1-hop sniper | `fractalpus.config.json` (`topology`) |
 
 <details>
-<summary>Compact Inventory (16 PCP roles · 47 skills · 104 Blood crates)</summary>
+<summary>Compact Inventory (16 PCP roles · 48 skills · 104 Blood crates)</summary>
 
 - **Native Blood Crates (104):** `airlock_hash_s0` · `architect` · `audio_route_s0` · `autopilot` · `autopilot_fast_ticks` · `autopilot_ipc` · `backoff_window_s0` · `budget_ledger_s0` · `budget_rollup_s0` · `bus`
   `bus_comms` · `bus_compact_s0` · `bus_dispatch` · `bus_envelope_lint_s0` · `bus_router_s0` · `bus_status_fast` · `census_scanner_s0` · `cli` · `cli_doctor_fast` · `conflict_cone_s0` · `contract_verify_s0`
@@ -347,10 +347,10 @@ Fractalpus upstream (`josh-p-dev/Fractalpus`).
   `world_ring_shm` · `world_state_delta_s0` · `yield_gate_s0`
 - **PCP Roles (16):** `architect` · `blood_worker` · `bounty_hunter` · `builder` · `chief_of_staff` · `coordinator` · `formal_prover` · `ghost_hands_operator` · `integrator` · `mutation_verifier` · `oss_diplomat`
   `researcher` · `showrunner` · `skeptic` · `taste_critic` · `verifier`
-- **Skills (47):** `/ambitionmaxx` · `/anti-monkey-paw` · `/astra-sniper` · `/blood` · `/borax-party` · `/brainstorm` · `/chief-of-staff` · `/depot-contribute` · `/exorcise` · `/feedback` · `/fractalpus`
-  `/fractalpus-feedback` · `/gh-board` · `/gh-portal` · `/ghost-hands` · `/guide` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3` · `/mega-plan` · `/megaswarm` · `/model-gearing` · `/ops-delegate`
-  `/pcp` · `/peer-reviewer` · `/plan` · `/podcast` · `/pp` · `/prompts` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/ship` · `/smartscripts`
-  `/status` · `/submit-feedback` · `/swarm-status` · `/update` · `/upgrade`
+- **Skills (48):** `/ambitionmaxx` · `/anti-monkey-paw` · `/astra-sniper` · `/blood` · `/borax-party` · `/brainstorm` · `/chief-of-staff` · `/claude-sniper` · `/depot-contribute` · `/exorcise` · `/feedback`
+  `/fractalpus` · `/fractalpus-feedback` · `/gh-board` · `/gh-portal` · `/ghost-hands` · `/guide` · `/humanizer` · `/init-org` · `/jev` · `/l0` · `/l1` · `/l2` · `/l3` · `/mega-plan` · `/megaswarm` · `/model-gearing`
+  `/ops-delegate` · `/pcp` · `/peer-reviewer` · `/plan` · `/podcast` · `/pp` · `/prompts` · `/recover-intent` · `/research-plan` · `/rsi-loop` · `/setup` · `/setup-keys` · `/shatter` · `/shift-handoff` · `/ship`
+  `/smartscripts` · `/status` · `/submit-feedback` · `/swarm-status` · `/update` · `/upgrade`
 
 </details>
 

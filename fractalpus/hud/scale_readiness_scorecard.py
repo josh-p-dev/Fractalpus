@@ -163,6 +163,7 @@ class ScaleReadinessScorecardV1:
     evaluated_at: str
     pillars: tuple[dict[str, Any], ...]
     unverified_pillars: tuple[str, ...]
+    bandit_leaderboard: Any = None
 
     def render_markdown(self) -> str:
         """Return the scrubbed plain-English markdown scorecard."""
@@ -198,6 +199,10 @@ class ScaleReadinessScorecardV1:
             else:
                 lines.append(f"- **{label}** (`{name}`, {status_plain}): {detail}")
 
+        if self.bandit_leaderboard is not None:
+            lines.append("")
+            lines.append(self.bandit_leaderboard.render_markdown())
+
         return "\n".join(
             _sanitize(line) if line.strip() else ""
             for line in lines
@@ -218,6 +223,8 @@ class ScaleReadinessScorecardV1:
             "unverified_pillars": list(self.unverified_pillars),
             "scorecard_markdown": self.render_markdown(),
         }
+        if self.bandit_leaderboard is not None:
+            raw["bandit_leaderboard"] = self.bandit_leaderboard.to_dict()
         return _scrub_value(raw)
 
 
@@ -313,6 +320,8 @@ def build_scale_readiness_scorecard(
     max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
     future_skew_seconds: float = DEFAULT_FUTURE_SKEW_SECONDS,
     known_usernames: Sequence[str] = (),
+    routing_outcomes: Sequence[Mapping[str, Any]] | None = None,
+    bandit_leaderboard: Any = None,
 ) -> ScaleReadinessScorecardV1:
     """Validate pillar receipts and build a fail-closed scale readiness scorecard."""
     if not isinstance(pillar_receipts, Mapping):
@@ -371,6 +380,18 @@ def build_scale_readiness_scorecard(
         )
     summary = _sanitize(summary, known_usernames=known_usernames)
 
+    resolved_leaderboard = bandit_leaderboard
+    if resolved_leaderboard is None and routing_outcomes is not None:
+        from fractalpus.hud.bandit_efficiency_leaderboard import (
+            synthesize_bandit_efficiency_leaderboard,
+        )
+
+        resolved_leaderboard = synthesize_bandit_efficiency_leaderboard(
+            routing_outcomes,
+            now=now_utc,
+            known_usernames=known_usernames,
+        )
+
     return ScaleReadinessScorecardV1(
         schema_version=SCHEMA_VERSION,
         ready=ready,
@@ -382,4 +403,5 @@ def build_scale_readiness_scorecard(
         evaluated_at=evaluated_at,
         pillars=tuple(pillars),
         unverified_pillars=tuple(unverified_pillars),
+        bandit_leaderboard=resolved_leaderboard,
     )

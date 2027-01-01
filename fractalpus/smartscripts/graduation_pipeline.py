@@ -20,13 +20,12 @@ import math
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,6 +39,7 @@ from fractalpus.smartscripts.compiler import (
     SmartScriptStep,
     validate_step_safety,
 )
+from fractalpus.smartscripts.cutover_receipts import execute_atomic_cutover
 from fractalpus.smartscripts.ledger_bridge import (
     record_execution_outcome,
     record_seed_lifecycle_events,
@@ -638,6 +638,8 @@ def mine_and_graduate(
     min_sessions: int = DEFAULT_PROMOTION_MIN_SESSIONS,
     shadow_cwd: Path | str | None = None,
     timeout_sec: float = 30.0,
+    post_swap_check: Callable[[Path], bool | tuple[bool, str]] | None = None,
+    cutover_receipts_path: Path | str | None = None,
 ) -> GraduationPipelineReport:
     """Mine Bucket-A motifs from ``wal_path``, compile, shadow-verify, and graduate."""
     if not _is_finite_number(timeout_sec) or float(timeout_sec) <= 0.0:
@@ -649,6 +651,11 @@ def mine_and_graduate(
     verify_cwd = Path(shadow_cwd) if shadow_cwd is not None else repo_p
     target_ledger = (
         Path(ledger_path) if ledger_path is not None else repo_p / ".ops" / "capability_ledger.jsonl"
+    )
+    cutover_log = (
+        Path(cutover_receipts_path)
+        if cutover_receipts_path is not None
+        else store_root / "cutover_receipts.jsonl"
     )
 
     mine_result = mine_wal_motifs(
@@ -920,11 +927,41 @@ def mine_and_graduate(
                 )
                 continue
 
-            # Promote staged skill directory atomically into store_root / skill_id.
+            # Promote staged skill directory atomically with SHA-256 cutover receipt & rollback.
             target_skill_dir = store_root / skill_id
-            if target_skill_dir.exists():
-                shutil.rmtree(target_skill_dir, ignore_errors=True)
-            shutil.move(str(staging_skill_dir), str(target_skill_dir))
+            cutover = execute_atomic_cutover(
+                skill_id,
+                staging_dir=staging_skill_dir,
+                target_dir=target_skill_dir,
+                receipt_path=cutover_log,
+                post_swap_check=post_swap_check,
+                metadata={
+                    "pipeline": "mine_and_graduate",
+                    "motif_sha256": motif_sha,
+                    "script_sha256": script_sha,
+                    "version": 1,
+                },
+            )
+            if cutover.rolled_back:
+                sv.rolled_back = True
+                skills_rolled_back += 1
+                receipts.append(
+                    GraduatedSkillReceipt(
+                        skill_id=skill_id,
+                        motif_sha256=motif_sha,
+                        version=1,
+                        script_sha256=script_sha,
+                        manifest_path="",
+                        script_path="",
+                        status="rolled_back",
+                        occurrences=motif_occurrences,
+                        distinct_sessions=distinct_sessions,
+                        shadow_verify=sv,
+                        ledger_recorded=False,
+                        reason=cutover.reason,
+                    )
+                )
+                continue
 
             _atomic_write_text(
                 target_skill_dir / "health.json",
@@ -1465,6 +1502,8 @@ def crystallize_live_trajectories(
     shadow_cwd: Path | str | None = None,
     timeout_sec: float = 30.0,
     shadow_verifier: Any = None,
+    post_swap_check: Callable[[Path], bool | tuple[bool, str]] | None = None,
+    cutover_receipts_path: Path | str | None = None,
 ) -> CrystallizationReport:
     """Autonomously crystallize recurring verified trajectories into ``smartscripts.v2`` skills."""
     if not _is_finite_number(timeout_sec) or float(timeout_sec) <= 0.0:
@@ -1475,6 +1514,11 @@ def crystallize_live_trajectories(
     verify_cwd = Path(shadow_cwd) if shadow_cwd is not None else repo_p
     target_ledger = (
         Path(ledger_path) if ledger_path is not None else repo_p / ".ops" / "capability_ledger.jsonl"
+    )
+    cutover_log = (
+        Path(cutover_receipts_path)
+        if cutover_receipts_path is not None
+        else store_root / "cutover_receipts.jsonl"
     )
     req_occurrences = max(1, int(min_occurrences))
     req_steps = max(1, int(min_steps))
@@ -1813,9 +1857,41 @@ def crystallize_live_trajectories(
                 continue
 
             target_skill_dir = store_root / skill_id
-            if target_skill_dir.exists():
-                shutil.rmtree(target_skill_dir, ignore_errors=True)
-            shutil.move(str(staging_skill_dir), str(target_skill_dir))
+            cutover = execute_atomic_cutover(
+                skill_id,
+                staging_dir=staging_skill_dir,
+                target_dir=target_skill_dir,
+                receipt_path=cutover_log,
+                post_swap_check=post_swap_check,
+                metadata={
+                    "pipeline": "crystallize_live_trajectories",
+                    "trajectory_sha256": traj_sha,
+                    "pack_sha256": pack_sha,
+                    "script_sha256": script_sha,
+                    "version": 1,
+                },
+            )
+            if cutover.rolled_back:
+                sv1.rolled_back = True
+                rejected_count += 1
+                receipts.append(
+                    CrystallizationReceipt(
+                        skill_id=skill_id,
+                        trajectory_sha256=traj_sha,
+                        pack_sha256=pack_sha,
+                        script_sha256=script_sha,
+                        version=1,
+                        status="rolled_back",
+                        occurrences=occurrences,
+                        distinct_sessions=distinct_sessions,
+                        shadow_verify=sv1,
+                        shadow_passed=False,
+                        determinism_verified=determinism_verified,
+                        scrub_report=scrub_report,
+                        reason=cutover.reason,
+                    )
+                )
+                continue
 
             _atomic_write_text(
                 target_skill_dir / "health.json",

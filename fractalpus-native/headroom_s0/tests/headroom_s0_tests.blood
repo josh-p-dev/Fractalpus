@@ -184,3 +184,125 @@ pub fn test_headroom_s0_retry_after_positive_triggers_defer() -> u8 {
     assert(ra.recommended_delay_ms >= 2500u64)
     0u8
 }
+
+pub fn test_governor_hysteresis_hold_and_recovery() -> u8 {
+    let hold_defer = headroom_s0.evaluate_governor(headroom_s0.GovernorSignalInput {
+        ram_used_pct: 89.0,
+        cpu_used_pct: 20.0,
+        latency_ms: 50.0,
+        rate_limit_429: false,
+        retry_after_s: 0.0,
+        previous_mode: "defer",
+        consecutive_pressure_samples: 1u64,
+        consecutive_recovery_samples: 0u64,
+        base_delay_ms: 500u64,
+    })
+    assert(hold_defer.ok)
+    assert(hold_defer.decision == "defer")
+    assert(hold_defer.hysteresis_transition == "hold_defer")
+    assert(hold_defer.next_consecutive_pressure_samples == 2u64)
+
+    let recover_throttle = headroom_s0.evaluate_governor(headroom_s0.GovernorSignalInput {
+        ram_used_pct: 85.0,
+        cpu_used_pct: 20.0,
+        latency_ms: 50.0,
+        rate_limit_429: false,
+        retry_after_s: 0.0,
+        previous_mode: "defer",
+        consecutive_pressure_samples: 2u64,
+        consecutive_recovery_samples: 0u64,
+        base_delay_ms: 500u64,
+    })
+    assert(recover_throttle.ok)
+    assert(recover_throttle.decision == "throttle")
+    assert(recover_throttle.hysteresis_transition == "recover_throttle")
+
+    let hold_throttle = headroom_s0.evaluate_governor(headroom_s0.GovernorSignalInput {
+        ram_used_pct: 75.0,
+        cpu_used_pct: 20.0,
+        latency_ms: 50.0,
+        rate_limit_429: false,
+        retry_after_s: 0.0,
+        previous_mode: "throttle",
+        consecutive_pressure_samples: 1u64,
+        consecutive_recovery_samples: 0u64,
+        base_delay_ms: 500u64,
+    })
+    assert(hold_throttle.ok)
+    assert(hold_throttle.decision == "throttle")
+    assert(hold_throttle.hysteresis_transition == "hold_throttle")
+
+    let recover_allow = headroom_s0.evaluate_governor(headroom_s0.GovernorSignalInput {
+        ram_used_pct: 70.0,
+        cpu_used_pct: 20.0,
+        latency_ms: 50.0,
+        rate_limit_429: false,
+        retry_after_s: 0.0,
+        previous_mode: "throttle",
+        consecutive_pressure_samples: 1u64,
+        consecutive_recovery_samples: 0u64,
+        base_delay_ms: 500u64,
+    })
+    assert(recover_allow.ok)
+    assert(recover_allow.decision == "allow")
+    assert(recover_allow.hysteresis_transition == "recover_allow")
+    assert(recover_allow.recommended_delay_ms == 0u64)
+    0u8
+}
+
+pub fn test_governor_rate_limit_backoff_and_fail_closed() -> u8 {
+    let rl_exp = headroom_s0.evaluate_governor(headroom_s0.GovernorSignalInput {
+        ram_used_pct: 10.0,
+        cpu_used_pct: 10.0,
+        latency_ms: 10.0,
+        rate_limit_429: true,
+        retry_after_s: 0.0,
+        previous_mode: "allow",
+        consecutive_pressure_samples: 2u64,
+        consecutive_recovery_samples: 0u64,
+        base_delay_ms: 500u64,
+    })
+    assert(rl_exp.ok)
+    assert(rl_exp.decision == "defer")
+    assert(rl_exp.hysteresis_transition == "enter_defer")
+    assert(rl_exp.recommended_delay_ms == 2000u64)
+
+    let rl_ra = headroom_s0.evaluate_governor(headroom_s0.GovernorSignalInput {
+        ram_used_pct: 10.0,
+        cpu_used_pct: 10.0,
+        latency_ms: 10.0,
+        rate_limit_429: true,
+        retry_after_s: 4.5,
+        previous_mode: "defer",
+        consecutive_pressure_samples: 1u64,
+        consecutive_recovery_samples: 0u64,
+        base_delay_ms: 500u64,
+    })
+    assert(rl_ra.ok)
+    assert(rl_ra.recommended_delay_ms == 4500u64)
+
+    let bad_mode = headroom_s0.evaluate_governor(headroom_s0.GovernorSignalInput {
+        ram_used_pct: 10.0,
+        cpu_used_pct: 10.0,
+        latency_ms: 10.0,
+        rate_limit_429: false,
+        retry_after_s: 0.0,
+        previous_mode: "bogus",
+        consecutive_pressure_samples: 0u64,
+        consecutive_recovery_samples: 0u64,
+        base_delay_ms: 500u64,
+    })
+    assert(!bad_mode.ok)
+    assert(bad_mode.error == "invalid_previous_mode")
+
+    let bad_json = headroom_s0.evaluate_governor_json("{not json")
+    assert(!bad_json.ok)
+    assert(bad_json.error == "malformed_json")
+
+    let payload = "{\"ram_used_pct\":40.0,\"cpu_used_pct\":20.0,\"latency_ms\":50.0,\"rate_limit_429\":false,\"retry_after_s\":0.0,\"previous_mode\":\"allow\",\"consecutive_pressure_samples\":0,\"consecutive_recovery_samples\":0,\"base_delay_ms\":500}"
+    let code = provide { std.sys.Stdio.Capture } {
+        headroom_s0.run_cli_args(["govern", payload])
+    }
+    assert(code == 0u8)
+    0u8
+}

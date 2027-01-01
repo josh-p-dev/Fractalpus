@@ -76,6 +76,8 @@ except Exception:
             _disk_guard = None  # type: ignore[assignment]
 
 SCHEMA_VERSION = "1.0"
+CANONICAL_WORKTREE_ROOT = ".ops/worktrees"
+LEGACY_WORKTREE_ROOTS = ("worktrees", ".worktrees")
 DEFAULT_STALE_HOURS = 24.0
 DEFAULT_COOLDOWN_MINUTES = 60
 DEFAULT_PROTECT_GLOBS = ("release-*", "*race*")
@@ -458,6 +460,32 @@ def _is_strictly_under(candidate: str | Path, root: str | Path) -> bool:
     cand_norm = _norm_path(candidate)
     root_norm = _norm_path(root)
     return cand_norm != root_norm and _is_under_root(cand_norm, root_norm)
+
+
+def resolve_canonical_worktree_root(repo_root: str | Path) -> Path:
+    """Return the canonical worktree root directory under ``repo_root``."""
+    return Path(repo_root).resolve() / ".ops" / "worktrees"
+
+
+def resolve_worktree_path(repo_root: str | Path, name: str) -> Path:
+    """Resolve a named worktree path under the canonical worktree root."""
+    return resolve_canonical_worktree_root(repo_root) / name
+
+
+def classify_worktree_root_kind(path: str | Path, repo_root: str | Path) -> str:
+    """Classify a worktree path as ``canonical``, ``legacy``, or ``external``."""
+    repo_base = Path(repo_root).resolve()
+    if _is_strictly_under(path, resolve_canonical_worktree_root(repo_base)):
+        return "canonical"
+    for legacy_root in LEGACY_WORKTREE_ROOTS:
+        if _is_strictly_under(path, repo_base / legacy_root):
+            return "legacy"
+    return "external"
+
+
+def is_managed_worktree_path(path: str | Path, repo_root: str | Path) -> bool:
+    """Return True when ``path`` is under the canonical or a legacy worktree root."""
+    return classify_worktree_root_kind(path, repo_root) in {"canonical", "legacy"}
 
 
 def _is_disposable_cache_path(rel_path: str) -> bool:
@@ -1205,9 +1233,13 @@ def _execute_git_worktree_remove(
 
 
 def _make_skipped_entry(
-    rec: dict[str, Any], reason_code: str, reason: str
+    rec: dict[str, Any],
+    reason_code: str,
+    reason: str,
+    *,
+    root_kind: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    entry: dict[str, Any] = {
         "path": str(rec.get("path", "")),
         "branch": rec.get("branch"),
         "head": str(rec.get("head") or ""),
@@ -1215,6 +1247,9 @@ def _make_skipped_entry(
         "reason_code": reason_code,
         "reason": reason,
     }
+    if root_kind is not None:
+        entry["root_kind"] = root_kind
+    return entry
 
 
 def remove_worktree_safe(
@@ -1375,6 +1410,8 @@ def gc_worktrees(
         "schema_version": SCHEMA_VERSION,
         "ok": False,
         "repo": os.fspath(repo_path),
+        "canonical_worktree_root": os.fspath(resolve_canonical_worktree_root(repo_path)),
+        "legacy_worktree_roots": list(LEGACY_WORKTREE_ROOTS),
         "base_ref": effective_base_ref,
         "dry_run": effective_dry_run,
         "kill_switch_active": ks_active,
@@ -1470,6 +1507,7 @@ def gc_worktrees(
             if wt_root_path is not None and not _is_under_root(wt_path, wt_root_path):
                 continue
             receipt["scanned_count"] += 1
+            root_kind = classify_worktree_root_kind(wt_raw, repo_path)
 
             reason_code, reason = _evaluate_worktree_safety(
                 rec,
@@ -1484,7 +1522,9 @@ def gc_worktrees(
                 cwd_path=cwd_path,
             )
             if reason_code is not None:
-                receipt["skipped"].append(_make_skipped_entry(rec, reason_code, reason or reason_code))
+                receipt["skipped"].append(
+                    _make_skipped_entry(rec, reason_code, reason or reason_code, root_kind=root_kind)
+                )
                 continue
 
             if stale_hours > 0:
@@ -1495,7 +1535,9 @@ def gc_worktrees(
                         if age_hours is None
                         else f"age {age_hours:.2f}h < stale_hours {stale_hours:.2f}h"
                     )
-                    receipt["skipped"].append(_make_skipped_entry(rec, "not_stale", detail))
+                    receipt["skipped"].append(
+                        _make_skipped_entry(rec, "not_stale", detail, root_kind=root_kind)
+                    )
                     continue
 
             if effective_dry_run:
@@ -1505,6 +1547,7 @@ def gc_worktrees(
                         "branch": rec.get("branch"),
                         "head": str(rec.get("head") or ""),
                         "detached": bool(rec.get("detached")),
+                        "root_kind": root_kind,
                     }
                 )
                 continue
@@ -1512,7 +1555,10 @@ def gc_worktrees(
             if max_remove is not None and len(receipt["removed"]) >= max_remove:
                 receipt["skipped"].append(
                     _make_skipped_entry(
-                        rec, "max_remove_cap", f"max_remove cap ({max_remove}) reached"
+                        rec,
+                        "max_remove_cap",
+                        f"max_remove cap ({max_remove}) reached",
+                        root_kind=root_kind,
                     )
                 )
                 continue
@@ -1528,7 +1574,12 @@ def gc_worktrees(
             else:
                 receipt["errors"].append(f"failed to remove {wt_raw}: {err}")
                 receipt["skipped"].append(
-                    _make_skipped_entry(rec, "git_worktree_remove_failed", err or "remove failed")
+                    _make_skipped_entry(
+                        rec,
+                        "git_worktree_remove_failed",
+                        err or "remove failed",
+                        root_kind=root_kind,
+                    )
                 )
 
         if prune and not effective_dry_run:
@@ -1690,6 +1741,8 @@ def assess_worktree_disk_pressure(
         "schema_version": SCHEMA_VERSION,
         "ok": ok,
         "repo": os.fspath(repo_path),
+        "canonical_worktree_root": os.fspath(resolve_canonical_worktree_root(repo_path)),
+        "legacy_worktree_roots": list(LEGACY_WORKTREE_ROOTS),
         "disk_status": disk_status,
         "recommended_cargo_target_dir": recommended_cargo_target_dir,
         "cargo_targets": cargo_targets,
@@ -1704,12 +1757,18 @@ worktree_gc = gc_worktrees
 
 
 __all__ = [
+    "CANONICAL_WORKTREE_ROOT",
+    "LEGACY_WORKTREE_ROOTS",
     "SCHEMA_VERSION",
     "assess_worktree_disk_pressure",
+    "classify_worktree_root_kind",
     "format_summary",
     "gc_worktrees",
+    "is_managed_worktree_path",
     "main",
     "remove_worktree_safe",
+    "resolve_canonical_worktree_root",
+    "resolve_worktree_path",
     "worktree_gc",
 ]
 

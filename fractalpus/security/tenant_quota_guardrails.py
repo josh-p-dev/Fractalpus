@@ -410,3 +410,28 @@ class TenantQuotaGuardrails:
         return self._record_unlocked(
             tenant_id, usd_delta, approved=approved, now=now
         )
+
+    def verify_pqc_isolation(
+        self,
+        *,
+        noisy_tenant_id: str,
+        sibling_tenant_ids: Iterable[str],
+        probe_noisy_usd: float,
+        probe_sibling_usd: float,
+        approved: bool = False,
+        now: datetime | None = None,
+    ) -> Any:
+        """Delegate cross-tenant isolation verification to the CNSA 2.0 SHA-384 verifier."""
+        from fractalpus.security.tenant_quota_pqc_verifier import (
+            verify_tenant_isolation,
+        )
+
+        return verify_tenant_isolation(
+            self,
+            noisy_tenant_id=noisy_tenant_id,
+            sibling_tenant_ids=sibling_tenant_ids,
+            probe_noisy_usd=probe_noisy_usd,
+            probe_sibling_usd=probe_sibling_usd,
+            approved=approved,
+            now=now,
+        )

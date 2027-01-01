@@ -325,6 +325,26 @@ def build_redacted_support_bundle(
     )
 
 
+def verify_egress_redaction_completeness(
+    payload: Any,
+    *,
+    already_redacted: bool = False,
+    custom_scrubber: Any | None = None,
+    attested_at_utc: str | None = None,
+) -> Any:
+    """Delegate Bucket-A redaction completeness verification and SHA-384 attestation."""
+    from fractalpus.security.egress_pqc_redaction_verifier import (
+        verify_egress_redaction_completeness as _verify_egress_redaction_completeness,
+    )
+
+    return _verify_egress_redaction_completeness(
+        payload,
+        already_redacted=already_redacted,
+        custom_scrubber=custom_scrubber,
+        attested_at_utc=attested_at_utc,
+    )
+
+
 __all__ = [
     "EgressRedactionHit",
     "EgressRedactionResult",
@@ -334,4 +354,5 @@ __all__ = [
     "redact_egress_mapping",
     "redact_egress_text",
     "verify_egress_clean",
+    "verify_egress_redaction_completeness",
 ]

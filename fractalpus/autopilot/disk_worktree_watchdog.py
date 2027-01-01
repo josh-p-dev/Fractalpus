@@ -23,6 +23,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.autopilot.journal_compactor import (
+    CompactionReceipt,
+    LockContentionSample,
+    compact_jsonl_journal,
+    summarize_lock_contention,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
@@ -47,6 +53,38 @@ _SAFE_EPHEMERAL_DIRS: frozenset[str] = frozenset(
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
 _THREAD_LOCK_STATE = threading.local()
+_LOCK_CONTENTION_GUARD = threading.Lock()
+_LOCK_CONTENTION_SAMPLES: list[LockContentionSample] = []
+
+
+def _record_lock_contention_sample(
+    lock_name: str,
+    *,
+    wait_ms: float,
+    acquired: bool,
+    timed_out: bool,
+) -> None:
+    sample = LockContentionSample(
+        lock_name=lock_name,
+        wait_ms=wait_ms,
+        acquired=acquired,
+        timed_out=timed_out,
+    )
+    with _LOCK_CONTENTION_GUARD:
+        _LOCK_CONTENTION_SAMPLES.append(sample)
+
+
+def get_lock_contention_summary() -> dict[str, Any]:
+    """Return aggregated cross-OS contention telemetry for ``worktree_claim_lock``."""
+    with _LOCK_CONTENTION_GUARD:
+        snapshot = list(_LOCK_CONTENTION_SAMPLES)
+    return summarize_lock_contention(snapshot)
+
+
+def reset_lock_contention_samples() -> None:
+    """Clear recorded ``worktree_claim_lock`` contention samples."""
+    with _LOCK_CONTENTION_GUARD:
+        _LOCK_CONTENTION_SAMPLES.clear()
 
 
 def _require_non_negative_finite(value: Any, name: str) -> float:
@@ -142,7 +180,8 @@ def worktree_claim_lock(
             fh = None
 
         if fh is not None:
-            deadline = time.monotonic() + timeout
+            wait_start = time.monotonic()
+            deadline = wait_start + timeout
             try:
                 fh.seek(0, os.SEEK_END)
                 if fh.tell() == 0:
@@ -156,9 +195,21 @@ def worktree_claim_lock(
                         try:
                             msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
                             locked_os = True
+                            _record_lock_contention_sample(
+                                str(lock_path),
+                                wait_ms=(time.monotonic() - wait_start) * 1000.0,
+                                acquired=True,
+                                timed_out=False,
+                            )
                             break
                         except OSError:
                             if time.monotonic() >= deadline:
+                                _record_lock_contention_sample(
+                                    str(lock_path),
+                                    wait_ms=(time.monotonic() - wait_start) * 1000.0,
+                                    acquired=False,
+                                    timed_out=True,
+                                )
                                 raise TimeoutError(
                                     f"Timed out acquiring worktree claim lock: {lock_path}"
                                 )
@@ -170,9 +221,21 @@ def worktree_claim_lock(
                         try:
                             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                             locked_os = True
+                            _record_lock_contention_sample(
+                                str(lock_path),
+                                wait_ms=(time.monotonic() - wait_start) * 1000.0,
+                                acquired=True,
+                                timed_out=False,
+                            )
                             break
                         except OSError:
                             if time.monotonic() >= deadline:
+                                _record_lock_contention_sample(
+                                    str(lock_path),
+                                    wait_ms=(time.monotonic() - wait_start) * 1000.0,
+                                    acquired=False,
+                                    timed_out=True,
+                                )
                                 raise TimeoutError(
                                     f"Timed out acquiring worktree claim lock: {lock_path}"
                                 )
@@ -1227,6 +1290,28 @@ class DiskWorktreeWatchdog:
             errors=errors,
         )
 
+    def compact_journal(
+        self,
+        journal_path: str | Path,
+        *,
+        entity_key: str | None = None,
+        tail_window: int | None = None,
+        quarantine_path: str | Path | None = None,
+        dry_run: bool = False,
+    ) -> CompactionReceipt:
+        """Atomically compact a JSONL journal via ``journal_compactor``."""
+        return compact_jsonl_journal(
+            journal_path,
+            entity_key=entity_key,
+            tail_window=tail_window,
+            quarantine_path=quarantine_path,
+            dry_run=dry_run,
+        )
+
+    def get_lock_contention_summary(self) -> dict[str, Any]:
+        """Return cross-OS lock contention telemetry for ``worktree_claim_lock``."""
+        return get_lock_contention_summary()
+
     def reap_via_safe_reaper(
         self,
         *,
@@ -1253,5 +1338,7 @@ __all__ = [
     "WatchdogSweepReceipt",
     "WorktreeRecord",
     "collect_active_shift_worktree_info",
+    "get_lock_contention_summary",
+    "reset_lock_contention_samples",
     "worktree_claim_lock",
 ]

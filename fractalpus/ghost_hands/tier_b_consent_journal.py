@@ -616,6 +616,18 @@ class TierBConsentJournal:
                 expected_prev = entry.entry_hash
             return True
 
+    def verify_pause_resume_proof(
+        self,
+        *,
+        approver: str = "human_operator",
+    ) -> dict[str, Any]:
+        """Run the per-seat Tier-B pause/resume proof verifier and return its report dict."""
+        from fractalpus.ghost_hands.tier_b_pause_resume_proof import (
+            run_tier_b_pause_resume_proof,
+        )
+
+        return run_tier_b_pause_resume_proof(approver=approver).to_dict()
+
 
 __all__ = [
     "GENESIS_PREV_HASH",

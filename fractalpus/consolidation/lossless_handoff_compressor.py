@@ -25,6 +25,9 @@ import re
 import time
 from typing import Any, Mapping, Sequence
 
+from fractalpus.consolidation.memory_cone_fidelity import (
+    verify_memory_cone_fidelity,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 SCHEMA_VERSION = "CompressedHandoffCapsuleV1"
@@ -1816,6 +1819,20 @@ def compress_handoff(
 
     # Final verification & metric convergence
     verif = _verify_anchors_against_capsule(anchors, anchor_digest, capsule, strict=strict)
+    fidelity_report = verify_memory_cone_fidelity(
+        anchors,
+        capsule,
+        capsule_text=capsule.distilled_summary,
+        strict=False,
+        label="compress_handoff",
+    )
+    if strict and not fidelity_report.passed:
+        raise LosslessAnchorDroppedError(
+            "Memory-cone compression fidelity failed: "
+            + "; ".join(fidelity_report.failure_reasons),
+            missing_anchors=fidelity_report.missing_by_category,
+            result=verif,
+        )
     capsule.verification = verif.to_dict()
     capsule.elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     final_bytes = _converge_capsule_metrics(capsule)
@@ -1867,6 +1884,7 @@ def compress_handoff(
         "fallback_reason": fallback_reason,
         "tool_calls_count": tool_calls_count,
         "context_files_count": context_files_count,
+        "memory_cone_fidelity_passed": fidelity_report.passed,
     }
     if session_harvest_summary is not None:
         capsule.three_gear_receipt["session_harvest_s0"] = session_harvest_summary

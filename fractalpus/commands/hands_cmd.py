@@ -1577,7 +1577,18 @@ def _positive_int(raw: str) -> int:
 def _hands_exit_code(subcmd: str, payload: dict[str, Any]) -> int:
     if subcmd in ("status", "policy", "attach"):
         return 0
-    if payload.get("ok"):
+    if (
+        payload.get("error")
+        or payload.get("ok") is False
+        or payload.get("captured") is False
+        or payload.get("task_success") is False
+    ):
+        return 2 if _hands_is_policy_paused_or_blocked(payload) else 1
+    if (
+        payload.get("ok") is True
+        or payload.get("captured") is True
+        or payload.get("task_success") is True
+    ):
         return 0
     if _hands_is_policy_paused_or_blocked(payload):
         return 2

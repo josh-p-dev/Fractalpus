@@ -11,6 +11,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -18,6 +19,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.ghost_hands.mosaic_capture_integrity_verifier import (
+    MosaicFrameEntry,
+    MosaicIntegrityReceipt,
+    compute_frame_sha384,
+    verify_mosaic_capture_integrity,
+)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 try:
@@ -715,6 +722,7 @@ class MosaicRecorder:
         self._config = config or MosaicConfig()
         self._repo_root = Path(repo_root).expanduser().resolve() if repo_root is not None else None
         self._frames: list[bytes] = []
+        self._frame_entries: list[MosaicFrameEntry] = []
         self._last_width: int = 0
         self._last_height: int = 0
         self._last_cols: int = 0
@@ -729,6 +737,14 @@ class MosaicRecorder:
         )
         frame_index = len(self._frames)
         self._frames.append(png_bytes)
+        self._frame_entries.append(
+            MosaicFrameEntry(
+                frame_index=frame_index,
+                timestamp_value=time.monotonic_ns(),
+                expected_sha384=compute_frame_sha384(png_bytes),
+                byte_length=len(png_bytes),
+            )
+        )
         self._last_width = out_w
         self._last_height = out_h
         self._last_cols = cols
@@ -743,6 +759,31 @@ class MosaicRecorder:
             "height": out_h,
             "png_bytes_len": len(png_bytes),
         }
+
+    def verify_capture_integrity(
+        self,
+        *,
+        expected_manifest_sha384: str | None = None,
+        require_non_empty: bool = True,
+        strict_increasing: bool = False,
+    ) -> MosaicIntegrityReceipt:
+        """Verify monotonic frame continuity and SHA-384 integrity across recorded frames."""
+        entries_with_bytes = [
+            MosaicFrameEntry(
+                frame_index=entry.frame_index,
+                timestamp_value=entry.timestamp_value,
+                expected_sha384=entry.expected_sha384,
+                frame_bytes=self._frames[idx] if idx < len(self._frames) else None,
+                byte_length=entry.byte_length,
+            )
+            for idx, entry in enumerate(self._frame_entries)
+        ]
+        return verify_mosaic_capture_integrity(
+            entries_with_bytes,
+            expected_manifest_sha384=expected_manifest_sha384,
+            require_non_empty=require_non_empty,
+            strict_increasing=strict_increasing,
+        )
 
     def record_cycles_workflow_frame(
         self,
@@ -954,6 +995,14 @@ def dispatch_mosaic_recorder(
         coerced = [_coerce_seat_frame(item) for item in raw_frames]
         meta = active.record_frame(coerced)
         return {"ok": True, "action": "record_frame", **meta}
+
+    if act == "verify_integrity":
+        receipt = active.verify_capture_integrity(
+            expected_manifest_sha384=data.get("expected_manifest_sha384"),
+            require_non_empty=bool(data.get("require_non_empty", True)),
+            strict_increasing=bool(data.get("strict_increasing", False)),
+        )
+        return {"ok": receipt.integrity_ok, "action": "verify_integrity", "receipt": receipt.to_dict()}
 
     if act == "finalize_mp4":
         output_path = data.get("output_path", data.get("path", ""))

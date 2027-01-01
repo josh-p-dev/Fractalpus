@@ -7,11 +7,11 @@ import copy
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 from ._common import _load_disk_cache, _make_check, _read_json, _save_disk_cache
@@ -238,8 +238,7 @@ def _resolve_reachable_hook_scripts(
     for sub in sorted(hooks_dir.iterdir()):
         if not sub.is_dir() or sub.name.startswith("_"):
             continue
-        for py_file in sorted(sub.glob("*.py")):
-            queue.append(py_file)
+        queue.extend(sorted(sub.glob("*.py")))
 
     # Include native shim script if referenced directly by hooks_rewriter.py.
     rewriter_path = repo_root / "fractalpus" / "native_cutover" / "hooks_rewriter.py"
@@ -279,19 +278,25 @@ def _apply_timeout_floor(manifest_data: dict[str, Any], floor_seconds: float) ->
             for item in items:
                 if not isinstance(item, dict):
                     continue
-                if isinstance(item.get("timeout"), (int, float)) and not isinstance(item.get("timeout"), bool):
-                    if float(item["timeout"]) < floor_seconds:
-                        item["timeout"] = floor_seconds
-                        changed = True
+                if (
+                    isinstance(item.get("timeout"), (int, float))
+                    and not isinstance(item.get("timeout"), bool)
+                    and float(item["timeout"]) < floor_seconds
+                ):
+                    item["timeout"] = floor_seconds
+                    changed = True
                 nested = item.get("hooks")
                 if isinstance(nested, list):
                     for sub in nested:
                         if not isinstance(sub, dict):
                             continue
-                        if isinstance(sub.get("timeout"), (int, float)) and not isinstance(sub.get("timeout"), bool):
-                            if float(sub["timeout"]) < floor_seconds:
-                                sub["timeout"] = floor_seconds
-                                changed = True
+                        if (
+                            isinstance(sub.get("timeout"), (int, float))
+                            and not isinstance(sub.get("timeout"), bool)
+                            and float(sub["timeout"]) < floor_seconds
+                        ):
+                            sub["timeout"] = floor_seconds
+                            changed = True
     return updated, changed
 
 
@@ -313,7 +318,7 @@ def _collect_hook_commands(hooks_json: dict[str, Any]) -> list[tuple[str, bool, 
         if not isinstance(entry, dict):
             continue
         enabled = bool(entry.get("enabled", True))
-        for _event, items in entry.items():
+        for items in entry.values():
             if not isinstance(items, list):
                 continue
             for item in items:

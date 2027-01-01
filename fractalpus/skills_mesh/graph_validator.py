@@ -554,3 +554,21 @@ def validate_visible_skill_mesh(
         "violations": violations,
         "graph_report": report.to_dict(),
     }
+
+
+def validate_real_computer_route_mesh(
+    workflows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Validate real-computer 4-gear workflow routes via ``real_computer_route_validator``."""
+    from fractalpus.skills_mesh.real_computer_route_validator import (
+        validate_real_computer_routes,
+    )
+
+    reports = validate_real_computer_routes(workflows)
+    invalid_ids = [report.workflow_id for report in reports if not report.valid]
+    return {
+        "ok": len(invalid_ids) == 0,
+        "workflow_count": len(reports),
+        "invalid_workflow_ids": invalid_ids,
+        "reports": [report.to_dict() for report in reports],
+    }

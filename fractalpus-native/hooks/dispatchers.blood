@@ -967,8 +967,11 @@ priv fn run_stop() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.s
             return emit_json_line("{}")
         }
         let event = extract_hook_event(root)
-        let out = evaluate_stop_consolidate(root, event)
-        return emit_json_line(out)
+        let _summary = evaluate_stop_consolidate(root, event)
+        // Antigravity protojson Stop hook response only accepts
+        // systemMessage, decision, and reason. Consolidation summary is
+        // persisted to .ops/capability_ledger.jsonl and octopus_stop_rollup.json.
+        return emit_json_line("{\"decision\":\"allow\"}")
     }
     emit_json_line("{}")
 }

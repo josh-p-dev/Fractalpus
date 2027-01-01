@@ -88,16 +88,27 @@ from fractalpus.vitals.scoreboard_publisher import (
     publish_scoreboard,
     render_scoreboard_markdown,
 )
-from fractalpus.vitals.wave_verifier_live_dispatch import (
-    SCHEMA_VERSION as WAVE_VERIFIER_DISPATCH_SCHEMA_VERSION,
-)
-from fractalpus.vitals.wave_verifier_live_dispatch import (
-    VerifierReceipt,
-    VerifierSpec,
-    WaveVerifierBatchReceipt,
-    build_default_wave_verifier_registry,
-    dispatch_wave_verifiers,
-)
+
+_WAVE_VERIFIER_LAZY_EXPORTS: dict[str, str] = {
+    "WAVE_VERIFIER_DISPATCH_SCHEMA_VERSION": "SCHEMA_VERSION",
+    "VerifierReceipt": "VerifierReceipt",
+    "VerifierSpec": "VerifierSpec",
+    "WaveVerifierBatchReceipt": "WaveVerifierBatchReceipt",
+    "build_default_wave_verifier_registry": "build_default_wave_verifier_registry",
+    "dispatch_wave_verifiers": "dispatch_wave_verifiers",
+}
+
+
+def __getattr__(name: str) -> object:
+    target_name = _WAVE_VERIFIER_LAZY_EXPORTS.get(name)
+    if target_name is not None:
+        from fractalpus.vitals import wave_verifier_live_dispatch
+
+        value = getattr(wave_verifier_live_dispatch, target_name)
+        globals()[name] = value
+        return value
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
 
 __all__ = [
     "ALARM_REMEDIATION_HINTS",

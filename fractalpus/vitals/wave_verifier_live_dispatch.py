@@ -17,20 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fractalpus.autopilot.artifact_retention_compactor import (
-    ArtifactRetentionPolicy,
-    run_retention_and_dr_verification,
-)
-from fractalpus.board_cells.portfolio_rollup_certifier import (
-    certify_mega_epic_rollup,
-)
 from fractalpus.fs_atomic import atomic_write_json
-from fractalpus.ghost_hands.canon_law1_bypass_audit import (
-    audit_studio_workflow,
-)
-from fractalpus.memory_cells.spec_code_drift_detector import (
-    verify_spec_and_memory_sync,
-)
 
 SCHEMA_VERSION: str = "gm3.wave_verifier_live_dispatch.v1"
 
@@ -115,6 +102,10 @@ def _to_json_safe(value: Any) -> Any:
 
 
 def _run_spec_code_drift(ctx: Mapping[str, Any]) -> dict[str, Any]:
+    from fractalpus.memory_cells.spec_code_drift_detector import (
+        verify_spec_and_memory_sync,
+    )
+
     issues = ctx.get("issues", ())
     sync_records = ctx.get("sync_records", ())
     repo_root_or_paths = ctx.get("repo_root_or_paths", ())
@@ -131,6 +122,11 @@ def _run_spec_code_drift(ctx: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _run_artifact_retention_dr(ctx: Mapping[str, Any]) -> dict[str, Any]:
+    from fractalpus.autopilot.artifact_retention_compactor import (
+        ArtifactRetentionPolicy,
+        run_retention_and_dr_verification,
+    )
+
     root_path = ctx.get("retention_root")
     if root_path is None:
         raise ValueError("retention_root is required for artifact_retention_dr")
@@ -151,6 +147,10 @@ def _run_artifact_retention_dr(ctx: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _run_canon_law1_bypass_and_latency(ctx: Mapping[str, Any]) -> dict[str, Any]:
+    from fractalpus.ghost_hands.canon_law1_bypass_audit import (
+        audit_studio_workflow,
+    )
+
     actions = ctx.get("actions", ())
     report = audit_studio_workflow(
         actions,
@@ -164,6 +164,10 @@ def _run_canon_law1_bypass_and_latency(ctx: Mapping[str, Any]) -> dict[str, Any]
 
 
 def _run_portfolio_rollup_certifier(ctx: Mapping[str, Any]) -> dict[str, Any]:
+    from fractalpus.board_cells.portfolio_rollup_certifier import (
+        certify_mega_epic_rollup,
+    )
+
     mega_epic_id = str(ctx.get("mega_epic_id", "unknown"))
     epics = ctx.get("epics", ())
     receipt = certify_mega_epic_rollup(

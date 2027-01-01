@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from fractalpus.budget.ledger import (
@@ -116,6 +117,11 @@ from fractalpus.routing.bandit_cells.receipts import (
 )
 from fractalpus.routing.bandit_cells.thompson_core import (
     ContextualThompsonBandit as _ContextualThompsonBanditCore,
+)
+from fractalpus.routing.thompson_reward_calibrator import (
+    CalibratedArmPosterior,
+    MergeOutcomeTelemetry,
+    ThompsonRewardCalibrator,
 )
 from fractalpus.specialization.bai_racing import NormalMixtureBAIRacer
 
@@ -289,7 +295,13 @@ class ParetoPosteriorSnapshot:
 class ContextualThompsonBandit(_ContextualThompsonBanditCore):
     """Contextual Thompson Sampling bandit facade preserving module identity."""
 
-    def __init__(self, *args: Any, seed: int | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        seed: int | None = None,
+        reward_calibrator: ThompsonRewardCalibrator | None = None,
+        **kwargs: Any,
+    ) -> None:
         self._default_seed: int | None = _validate_optional_seed(seed)
         if "prior_alpha" in kwargs:
             kwargs["prior_alpha"] = _validate_finite_float(
@@ -311,6 +323,14 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
                     kwargs[non_neg_key], non_neg_key, allow_zero=True
                 )
         super().__init__(*args, **kwargs)
+        self._reward_calibrator: ThompsonRewardCalibrator = (
+            reward_calibrator
+            if reward_calibrator is not None
+            else ThompsonRewardCalibrator(
+                prior_alpha=self.prior_alpha,
+                prior_beta=self.prior_beta,
+            )
+        )
         self._ingested_receipt_keys: set[str] = set()
         self._empirical_receipts: dict[str, EmpiricalOutcomeReceipt] = {}
         self._quality_stats: dict[tuple[BanditContextKey, str], list[float]] = {}
@@ -320,12 +340,38 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
             tuple[int, tuple[ParetoPosteriorSnapshot, ...]],
         ] = {}
 
+    @property
+    def calibrator(self) -> ThompsonRewardCalibrator:
+        return self._reward_calibrator
+
+    def calibrated_pareto_frontier(
+        self, arms: Sequence[str] | None = None
+    ) -> tuple[CalibratedArmPosterior, ...]:
+        return self._reward_calibrator.pareto_frontier(arms=arms)
+
+    def save_calibrator_state(self, path: Path | str) -> Path:
+        return self._reward_calibrator.save(path)
+
+    def load_calibrator_state(self, path: Path | str) -> ThompsonRewardCalibrator:
+        self._reward_calibrator = ThompsonRewardCalibrator.load(path)
+        self._state_version += 1
+        return self._reward_calibrator
+
     def observe(self, obs: BanditObservation) -> None:
         if obs.cost_usd is not None:
             _validate_finite_float(obs.cost_usd, "obs.cost_usd", allow_zero=True)
         if obs.latency_s is not None:
             _validate_finite_float(obs.latency_s, "obs.latency_s", allow_zero=True)
         super().observe(obs)
+        self._reward_calibrator.record(
+            MergeOutcomeTelemetry(
+                arm=str(obs.gear or "unknown").strip().lower(),
+                passed=bool(obs.pass_at_1),
+                latency_s=float(obs.latency_s) if obs.latency_s is not None else 0.0,
+                cost_usd=float(obs.cost_usd) if obs.cost_usd is not None else 0.0,
+                merged=bool(obs.pass_at_1),
+            )
+        )
         self._state_version += 1
 
     def select(self, *args: Any, **kwargs: Any) -> BanditSelection:
@@ -345,6 +391,8 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
             _validate_finite_float(
                 kwargs["epistemic_uncertainty"], "epistemic_uncertainty", allow_zero=True
             )
+        if self._reward_calibrator.total_observations > 0:
+            self._reward_calibrator.pareto_frontier()
         return super().select(*args, **kwargs)
 
     def ingest_empirical_receipt(
@@ -567,17 +615,20 @@ __all__ = [
     "BanditContextKey",
     "BanditObservation",
     "BanditSelection",
+    "CalibratedArmPosterior",
     "ContextualThompsonBandit",
     "DiscountedLinUCB",
     "EmpiricalOutcomeReceipt",
     "GearPosterior",
     "HarnessKind",
     "LagrangianBudgetDual",
+    "MergeOutcomeTelemetry",
     "NormalMixtureBAIRacer",
     "ParetoPosteriorSnapshot",
     "RoutingDecision",
     "RoutingDecisionReceiptV1",
     "RoutingEconomy",
+    "ThompsonRewardCalibrator",
     "TierOutcomeLedgerEntryV1",
     "_clamp_unit_float",
     "_count_diff_lines",

@@ -178,7 +178,7 @@ def _make_ctx(tmp_path: pathlib.Path, *, issue: str = "7630") -> dict[str, Any]:
         "is_no_gh": False,
         "pcp_parent": "parent-cid-1",
         "parent_issue_val": "7627",
-        "resolved_model": "gemini-helium-medium",
+        "resolved_model": "test-model",
         "launch_dispatch_policy": {},
         "l0_goal_meta": None,
         "raw_goal_arg": False,
@@ -201,7 +201,7 @@ def _make_fake_lf(*, dispatch_side_effect: Any = None) -> SimpleNamespace:
     def _dispatch_lane(*_args: Any, **_kwargs: Any) -> tuple[dict[str, Any], str]:
         if dispatch_side_effect is not None:
             raise dispatch_side_effect
-        return {"id": "conv-fresh-1"}, "gemini-helium-medium"
+        return {"id": "conv-fresh-1"}, "test-model"
 
     return SimpleNamespace(
         _record_launch_capability_events=lambda *_a, **_k: None,
@@ -247,7 +247,7 @@ def test_dispatch_short_circuits_existing_created_record(tmp_path: pathlib.Path)
                         "slot": "yn2-slot",
                         "ticket_issue": "7630",
                         "conversation_id": "conv-existing-7630",
-                        "model": "gemini-helium-medium",
+                        "model": "test-model",
                         "launch_utc": "2026-12-31T00:00:00Z",
                     }
                 ],

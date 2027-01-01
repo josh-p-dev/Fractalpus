@@ -420,3 +420,81 @@ pub fn test_fail_closed_invariants() -> u8 needs { std.sys.Random } {
         if (!bad.ok || bad.valid) { return 4u8 }
         0u8
 }
+
+pub fn test_change_mask_identical_and_empty() -> u8 needs { std.sys.Random } {
+        let empty: Vec<TileHashInput> = []
+        let e = build_change_mask(empty.view_of(), empty.view_of())
+        if (!e.ok || e.op != "change_mask" || e.backend != "blood_s0") { return 1u8 }
+        if (e.total_regions != 0u64 || e.changed_count != 0u64 || e.unchanged_count != 0u64 || e.removed_count != 0u64) { return 2u8 }
+        if (!e.broadcast_suppressed || e.reduction_bps != 10000u64) { return 3u8 }
+        if (e.mask_hex != "") { return 4u8 }
+        if (e.delta_digest != fnv1a_64_hex("changed:|removed:")) { return 5u8 }
+
+        let frame: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "r0", hash: "h0" }
+            TileHashInput { tile_id: "r1", hash: "h1" }
+            TileHashInput { tile_id: "r2", hash: "h2" }
+        ]
+        let same = build_change_mask(frame.view_of(), frame.view_of())
+        if (!same.ok || !same.broadcast_suppressed || same.reduction_bps != 10000u64) { return 6u8 }
+        if (same.total_regions != 3u64 || same.unchanged_count != 3u64) { return 7u8 }
+        if (same.changed_count != 0u64 || same.removed_count != 0u64) { return 8u8 }
+        if (same.mask_hex != "00") { return 9u8 }
+        if (same.delta_digest != fnv1a_64_hex("changed:|removed:")) { return 10u8 }
+        0u8
+}
+
+pub fn test_change_mask_partial_dirty_removed_and_digest() -> u8 needs { std.sys.Random } {
+        let prev: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "r0", hash: "h0" }
+            TileHashInput { tile_id: "r1", hash: "h1" }
+            TileHashInput { tile_id: "r2", hash: "h2" }
+        ]
+        let curr: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "r0", hash: "h0" }
+            TileHashInput { tile_id: "r1", hash: "h1_mod" }
+            TileHashInput { tile_id: "r3", hash: "h3" }
+        ]
+        // Sorted union: [r0 (unchanged=0), r1 (changed=1), r2 (removed=1), r3 (changed=1)]
+        // LSB-first bits: 0b1110 = 0x0e -> "0e"
+        let r = build_change_mask(prev.view_of(), curr.view_of())
+        if (!r.ok || r.broadcast_suppressed) { return 1u8 }
+        if (r.total_regions != 4u64 || r.unchanged_count != 1u64 || r.changed_count != 2u64 || r.removed_count != 1u64) { return 2u8 }
+        if (r.reduction_bps != 2500u64) { return 3u8 }
+        if (r.mask_hex != "0e") { return 4u8 }
+        if (r.changed_ids.len() != 2u64 || r.changed_ids[0u64] != "r1" || r.changed_ids[1u64] != "r3") { return 5u8 }
+        if (r.removed_ids.len() != 1u64 || r.removed_ids[0u64] != "r2") { return 6u8 }
+        if (r.delta_digest != fnv1a_64_hex("changed:r1=h1_mod,r3=h3|removed:r2")) { return 7u8 }
+        0u8
+}
+
+pub fn test_change_mask_reordered_determinism() -> u8 needs { std.sys.Random } {
+        let prev_a: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "r0", hash: "h0" }
+            TileHashInput { tile_id: "r1", hash: "h1" }
+            TileHashInput { tile_id: "r2", hash: "h2" }
+        ]
+        let prev_b: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "r2", hash: "h2" }
+            TileHashInput { tile_id: "r0", hash: "h0" }
+            TileHashInput { tile_id: "r1", hash: "h1" }
+        ]
+        let curr_a: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "r0", hash: "h0" }
+            TileHashInput { tile_id: "r1", hash: "h1_new" }
+            TileHashInput { tile_id: "r3", hash: "h3" }
+        ]
+        let curr_b: Vec<TileHashInput> = [
+            TileHashInput { tile_id: "r3", hash: "h3" }
+            TileHashInput { tile_id: "r1", hash: "h1_new" }
+            TileHashInput { tile_id: "r0", hash: "h0" }
+        ]
+        let a = build_change_mask(prev_a.view_of(), curr_a.view_of())
+        let b = build_change_mask(prev_b.view_of(), curr_b.view_of())
+        if (!a.ok || !b.ok) { return 1u8 }
+        if (a.mask_hex != b.mask_hex) { return 2u8 }
+        if (a.delta_digest != b.delta_digest) { return 3u8 }
+        if (a.reduction_bps != b.reduction_bps) { return 4u8 }
+        if (a.broadcast_suppressed != b.broadcast_suppressed) { return 5u8 }
+        0u8
+}

@@ -1,0 +1,204 @@
+/// Pure-Blood S0 Compact World-State Delta Digest & Change-Mask Generator.
+/// Collapses unchanged regions before cross-seat broadcast using deterministic
+/// sorted union bitmasks and canonical 64-bit FNV-1a hex digests.
+namespace world_state_delta_s0
+
+@derive(std.Json)
+pub struct ChangeMaskRequest {
+    pub op: str
+    pub prev_tiles: Vec<TileHashInput>
+    pub curr_tiles: Vec<TileHashInput>
+}
+
+@derive(std.Json)
+pub struct ChangeMaskResponse {
+    pub ok: bool
+    pub op: str
+    pub backend: str
+    pub total_regions: u64
+    pub changed_count: u64
+    pub unchanged_count: u64
+    pub removed_count: u64
+    pub changed_ids: Vec<str>
+    pub removed_ids: Vec<str>
+    pub mask_hex: str
+    pub delta_digest: str
+    pub broadcast_suppressed: bool
+    pub reduction_bps: u64
+}
+
+priv fn cm_sort_strs(mut items: Vec<str>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while (i < n) {
+        let key = items[i].clone()
+        let j = i
+        while (j > 0u64 && key < items[j - 1u64]) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+        i += 1u64
+    }
+}
+
+priv fn bytes_to_lower_hex(data: [u8]) -> str {
+    let hex_digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        let b = data[i].to_u64()
+        let hi = (b >> 4u64) & 0xfu64
+        let lo = b & 0xfu64
+        out.push_byte(hex_digits.byte(hi))
+        out.push_byte(hex_digits.byte(lo))
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn empty_error_change_mask() -> ChangeMaskResponse {
+    ChangeMaskResponse {
+        ok: false
+        op: "change_mask"
+        backend: "blood_s0"
+        total_regions: 0u64
+        changed_count: 0u64
+        unchanged_count: 0u64
+        removed_count: 0u64
+        changed_ids: []
+        removed_ids: []
+        mask_hex: ""
+        delta_digest: fnv1a_64_hex("changed:|removed:")
+        broadcast_suppressed: true
+        reduction_bps: 10000u64
+    }
+}
+
+/// Build a compact deterministic change mask and FNV-1a digest over the sorted
+/// union of `prev_tiles` and `curr_tiles` region IDs.
+pub fn build_change_mask(prev_tiles: [TileHashInput], curr_tiles: [TileHashInput]) -> ChangeMaskResponse needs { std.sys.Random } {
+    let prev_map: std.SecureMap<str, str> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => return empty_error_change_mask()
+    }
+    let curr_map: std.SecureMap<str, str> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => return empty_error_change_mask()
+    }
+    let seen: std.SecureMap<str, bool> = std.SecureMap.new() catch {
+        std.sys.IoError { .. } => return empty_error_change_mask()
+    }
+
+    let union_ids: Vec<str> = []
+    for i in 0u64..prev_tiles.len() {
+        let tid = prev_tiles[i].tile_id.clone()
+        if (!seen.contains(tid)) {
+            seen.insert(tid.clone(), true)
+            union_ids.push(tid.clone())
+        }
+        prev_map.insert(tid, prev_tiles[i].hash.clone())
+    }
+    for i in 0u64..curr_tiles.len() {
+        let tid = curr_tiles[i].tile_id.clone()
+        if (!seen.contains(tid)) {
+            seen.insert(tid.clone(), true)
+            union_ids.push(tid.clone())
+        }
+        curr_map.insert(tid, curr_tiles[i].hash.clone())
+    }
+
+    cm_sort_strs(mut union_ids)
+
+    let total_regions = union_ids.len()
+    let byte_len: u64 = if (total_regions == 0u64) {
+        0u64
+    } else {
+        (total_regions + 7u64) / 8u64
+    }
+    let mask_bytes: Vec<u8> = Vec.with_capacity(byte_len)
+    for _ in 0u64..byte_len {
+        mask_bytes.push(0u8)
+    }
+
+    let changed_ids: Vec<str> = []
+    let removed_ids: Vec<str> = []
+    let unchanged_count: u64 = 0u64
+
+    for i in 0u64..total_regions {
+        let tid = union_ids[i]
+        let prev_opt: Option<str> = try { .Some(prev_map.get(tid)?) } catch { NotFound { .. } => .None }
+        let curr_opt: Option<str> = try { .Some(curr_map.get(tid)?) } catch { NotFound { .. } => .None }
+
+        let is_dirty = false
+        if (prev_opt is .Some(ph)) {
+            if (curr_opt is .Some(ch)) {
+                if (ph == ch) {
+                    unchanged_count += 1u64
+                } else {
+                    changed_ids.push(tid.clone())
+                    is_dirty = true
+                }
+            } else {
+                removed_ids.push(tid.clone())
+                is_dirty = true
+            }
+        } else {
+            changed_ids.push(tid.clone())
+            is_dirty = true
+        }
+
+        if (is_dirty) {
+            let byte_idx = i / 8u64
+            let bit_idx = i % 8u64
+            let bit_val: u8 = (1u64 << bit_idx).to_u8()
+            mask_bytes[byte_idx] = mask_bytes[byte_idx] | bit_val
+        }
+    }
+
+    let changed_count = changed_ids.len()
+    let removed_count = removed_ids.len()
+    let broadcast_suppressed = changed_count == 0u64 && removed_count == 0u64
+    let reduction_bps: u64 = if (total_regions == 0u64 || broadcast_suppressed) {
+        10000u64
+    } else {
+        (unchanged_count * 10000u64) / total_regions
+    }
+
+    let changed_part = ""
+    for i in 0u64..changed_ids.len() {
+        let tid = changed_ids[i]
+        let h_opt: Option<str> = try { .Some(curr_map.get(tid)?) } catch { NotFound { .. } => .None }
+        let h: str = h_opt ?? ""
+        if (i > 0u64) {
+            changed_part = "${changed_part},${tid}=${h}"
+        } else {
+            changed_part = "${tid}=${h}"
+        }
+    }
+
+    let removed_part = ""
+    for i in 0u64..removed_ids.len() {
+        if (i > 0u64) {
+            removed_part = "${removed_part},${removed_ids[i]}"
+        } else {
+            removed_part = "${removed_ids[i]}"
+        }
+    }
+
+    let delta_payload = "changed:${changed_part}|removed:${removed_part}"
+    let delta_digest = fnv1a_64_hex(delta_payload)
+    let mask_hex = bytes_to_lower_hex(mask_bytes.view_of())
+
+    ChangeMaskResponse {
+        ok: true
+        op: "change_mask"
+        backend: "blood_s0"
+        total_regions: total_regions
+        changed_count: changed_count
+        unchanged_count: unchanged_count
+        removed_count: removed_count
+        changed_ids: changed_ids
+        removed_ids: removed_ids
+        mask_hex: mask_hex
+        delta_digest: delta_digest
+        broadcast_suppressed: broadcast_suppressed
+        reduction_bps: reduction_bps
+    }
+}

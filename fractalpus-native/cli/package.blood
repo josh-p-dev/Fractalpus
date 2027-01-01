@@ -82,6 +82,7 @@ Package {
         Dep { name: "freshness_decay_s0", source: .Path { path: "../freshness_decay_s0" }, caps: [.Env, .Stdio] }
         Dep { name: "world_delta_index_s0", source: .Path { path: "../world_delta_index_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
         Dep { name: "census_scanner_s0", source: .Path { path: "../census_scanner_s0" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "ledger_indexer_s0", source: .Path { path: "../ledger_indexer_s0" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "sys_ffi", source: .Path { path: "../sys_ffi" }, caps: [.Fs, .Process], allow_ffi: true }
     ]
 }

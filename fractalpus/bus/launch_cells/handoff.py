@@ -8,125 +8,10 @@ import os
 import pathlib
 import re
 import sys
-import tempfile
 import threading
-import time
 from typing import Any
 
 from fractalpus.bus.launch_cells import launch_facade as _lf
-
-_FAST_DEFAULT_HANDOFF_TIMEOUT_S = 1.9
-
-
-def _atomic_write_text(path: pathlib.Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(path.parent),
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = pathlib.Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-            fh.flush()
-        os.replace(tmp_path, path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
-
-def _try_fast_receipt_handoff(
-    cid: str,
-    target_dir: pathlib.Path,
-    md_path: pathlib.Path,
-    json_path: pathlib.Path,
-    *,
-    repo_root: pathlib.Path | None = None,
-    shifts_dir: str = "",
-) -> dict[str, Any] | None:
-    """Fast sub-2s deterministic receipt-based handoff using local cards/DONE receipts."""
-    receipt_candidates: list[pathlib.Path] = [target_dir / "DONE.json"]
-    if shifts_dir:
-        receipt_candidates.append(pathlib.Path(shifts_dir) / f"{cid}.json")
-    if repo_root is not None:
-        root = pathlib.Path(repo_root)
-        receipt_candidates.append(root / ".ops" / "shifts" / f"{cid}.json")
-
-    loaded_receipt: dict[str, Any] | None = None
-    source_path: pathlib.Path | None = None
-    for candidate in receipt_candidates:
-        if not candidate.is_file():
-            continue
-        try:
-            raw = json.loads(candidate.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            continue
-        if isinstance(raw, dict):
-            loaded_receipt = raw
-            source_path = candidate
-            break
-
-    if loaded_receipt is None:
-        return None
-
-    status = str(loaded_receipt.get("status") or "unknown")
-    role = str(loaded_receipt.get("role") or "unknown")
-    slot = (
-        str(loaded_receipt.get("slot") or "").strip()
-        or (source_path.parent.name if source_path is not None else "")
-        or f"cid-{cid[:8]}"
-    )
-    conversation_id = str(loaded_receipt.get("conversation_id") or "").strip() or cid
-    deliverable = (
-        str(loaded_receipt.get("deliverable_path") or "").strip()
-        or (str(source_path.with_name("deliverable.md")) if source_path is not None else "deliverable.md")
-    )
-    completed_utc = str(
-        loaded_receipt.get("completed_utc") or loaded_receipt.get("completed_at_utc") or ""
-    ).strip()
-
-    md_lines = [
-        f"# Shift Handoff Capsule (Deterministic Receipt — {cid})",
-        "",
-        f"- **Outgoing CID:** `{cid}`",
-        f"- **Source Receipt:** `{source_path}`",
-        f"- **Slot / Role:** `{slot or 'n/a'}` / `{role}`",
-        f"- **Status:** `{status}`",
-    ]
-    if completed_utc:
-        md_lines.append(f"- **Completed UTC:** `{completed_utc}`")
-    if deliverable:
-        md_lines.append(f"- **Deliverable:** `{deliverable}`")
-    md_lines.extend(["", "Resume from verified receipt state and `.ops/CURRENT.md`."])
-    markdown = "\n".join(md_lines) + "\n"
-
-    payload = {
-        "schema_version": "1.0",
-        "outgoing_cid": cid,
-        "conversation_id": conversation_id,
-        "source": "deterministic_receipt",
-        "receipt_path": str(source_path),
-        "status": status,
-        "role": role,
-        "slot": slot,
-        "deliverable_path": deliverable,
-        "completed_utc": completed_utc,
-        "generated_epoch": time.time(),
-    }
-    _atomic_write_text(md_path, markdown)
-    _atomic_write_text(json_path, json.dumps(payload, indent=2, default=str) + "\n")
-    return {
-        "ok": True,
-        "source": "deterministic_receipt",
-        "markdown": markdown,
-        "handoff_md_path": str(md_path),
-        "handoff_json_path": str(json_path),
-        "reason": "deterministic_receipt_found",
-    }
 
 
 def _synthesize_handoff_from_cid_inner(
@@ -249,6 +134,7 @@ def _synthesize_handoff_from_cid_inner(
     if transcript_path is None:
         return {
             "ok": False,
+            "degraded": True,
             "source": "fallback_missing_transcript",
             "markdown": "",
             "handoff_md_path": "",
@@ -256,18 +142,12 @@ def _synthesize_handoff_from_cid_inner(
             "reason": f"transcript_not_found_for_{cid}",
         }
 
-    # Fast bounded tail read for large transcripts (> 256 KB) + structured extraction
-    _MAX_TAIL_BYTES = 200_000
+    # Read full transcript losslessly (no 200 KB seek chop).
     try:
         file_size = transcript_path.stat().st_size
     except OSError:
         file_size = 0
-    if file_size > 262_144:
-        with open(transcript_path, "rb") as _tfh:
-            _tfh.seek(max(0, file_size - _MAX_TAIL_BYTES))
-            raw_text = _tfh.read().decode("utf-8", errors="replace")
-    else:
-        raw_text = transcript_path.read_text(encoding="utf-8", errors="replace")
+    raw_text = transcript_path.read_text(encoding="utf-8", errors="replace")
 
     issue_refs = sorted(set(re.findall(r"#\d{2,6}", raw_text)))[:40]
     pr_refs = sorted(set(re.findall(r"pull/\d{2,6}", raw_text)))[:20]
@@ -276,7 +156,7 @@ def _synthesize_handoff_from_cid_inner(
     compressed_md = ""
     compressor_meta: dict[str, Any] = {
         "transcript_bytes": file_size,
-        "tail_bounded": file_size > 262_144,
+        "tail_bounded": False,
         "issue_refs": issue_refs,
         "pr_refs": pr_refs,
         "branch_refs": branch_refs,
@@ -301,7 +181,7 @@ def _synthesize_handoff_from_cid_inner(
         else:
             compressed_md = str(comp_res or "")
     except Exception as exc:
-        compressor_meta = {"compressor_error": f"{type(exc).__name__}: {exc}"}
+        compressor_meta["compressor_error"] = f"{type(exc).__name__}: {exc}"
 
     if not compressed_md or len(compressed_md.splitlines()) < 6:
         sections = [
@@ -312,8 +192,8 @@ def _synthesize_handoff_from_cid_inner(
             f"- PRs referenced: {', '.join(pr_refs) if pr_refs else 'none'}",
             f"- Branches referenced: {', '.join(branch_refs) if branch_refs else 'none'}",
             "",
-            "## Recent Transcript Tail",
-            raw_text[-12000:],
+            "## Full Transcript",
+            raw_text,
         ]
         compressed_md = "\n".join(sections) + "\n"
 
@@ -322,6 +202,7 @@ def _synthesize_handoff_from_cid_inner(
         "schema_version": "1.0",
         "outgoing_cid": cid,
         "source": "lossless_handoff_compressor",
+        "degraded": True,
         "transcript_path": str(transcript_path),
         "raw_bytes": len(raw_text.encode("utf-8")),
         "markdown_bytes": len(compressed_md.encode("utf-8")),
@@ -330,6 +211,7 @@ def _synthesize_handoff_from_cid_inner(
     json_path.write_text(json.dumps(payload, indent=2, default=str) + "\n", encoding="utf-8")
     return {
         "ok": True,
+        "degraded": True,
         "source": "lossless_handoff_compressor",
         "markdown": compressed_md,
         "handoff_md_path": str(md_path),
@@ -367,6 +249,7 @@ def synthesize_and_attach_handoff_from_cid(
     if not cid:
         return {
             "ok": False,
+            "degraded": True,
             "source": "none",
             "markdown": "",
             "handoff_md_path": "",
@@ -374,22 +257,7 @@ def synthesize_and_attach_handoff_from_cid(
             "reason": "empty_outgoing_cid",
         }
 
-    if live_s2 is not True and live_s1 is not True:
-        fast_receipt = _try_fast_receipt_handoff(
-            cid,
-            target_dir,
-            md_path,
-            json_path,
-            repo_root=repo_root,
-            shifts_dir=shifts_dir,
-        )
-        if fast_receipt is not None:
-            return fast_receipt
-
-    if timeout_s is None and not str(os.environ.get("FRACTALPUS_HANDOFF_TIMEOUT_S", "") or "").strip():
-        eff_timeout_s = _FAST_DEFAULT_HANDOFF_TIMEOUT_S
-    else:
-        eff_timeout_s = _lf()._resolve_handoff_timeout_s(timeout_s)
+    eff_timeout_s = _lf()._resolve_handoff_timeout_s(timeout_s)
     result_box: dict[str, Any] = {}
 
     def _worker() -> None:
@@ -433,6 +301,7 @@ def synthesize_and_attach_handoff_from_cid(
             "schema_version": "1.0",
             "outgoing_cid": cid,
             "source": "timeout_fallback",
+            "degraded": True,
             "timed_out": True,
             "timeout_s": eff_timeout_s,
             "reason": f"timeout_after_{eff_timeout_s:.1f}s",
@@ -443,7 +312,8 @@ def synthesize_and_attach_handoff_from_cid(
         except OSError:
             pass
         return {
-            "ok": True,
+            "ok": False,
+            "degraded": True,
             "source": "timeout_fallback",
             "markdown": fallback_md,
             "handoff_md_path": str(md_path) if md_path.is_file() else "",
@@ -471,6 +341,7 @@ def synthesize_and_attach_handoff_from_cid(
             "schema_version": "1.0",
             "outgoing_cid": cid,
             "source": "error_fallback",
+            "degraded": True,
             "error": f"{type(err).__name__}: {err}",
             "reason": f"error:{type(err).__name__}",
         }
@@ -480,7 +351,8 @@ def synthesize_and_attach_handoff_from_cid(
         except OSError:
             pass
         return {
-            "ok": True,
+            "ok": False,
+            "degraded": True,
             "source": "error_fallback",
             "markdown": fallback_md,
             "handoff_md_path": str(md_path) if md_path.is_file() else "",

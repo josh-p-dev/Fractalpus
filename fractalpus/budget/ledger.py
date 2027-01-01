@@ -2683,3 +2683,30 @@ def settlement_rollup_to_dict(report: SettlementRollupReport) -> dict[str, Any]:
 def format_settlement_rollup_markdown(report: SettlementRollupReport) -> str:
     """Delegate Markdown summary formatting to ``ledger_cells.settlement_rollup``."""
     return _format_settlement_rollup_markdown(report)
+
+
+from fractalpus.budget.runaway_loop_breaker import (  # noqa: E402
+    BreakerDecision as BreakerDecision,
+    ShiftSpendEvent as ShiftSpendEvent,
+    evaluate_runaway_loop_breaker as _evaluate_runaway_loop_breaker,
+)
+
+
+def evaluate_runaway_loop_breaker(
+    events: Sequence[ShiftSpendEvent],
+    *,
+    repeat_streak_threshold: int = 3,
+    velocity_ratio_threshold: float = 3.0,
+    z_score_threshold: float = 3.0,
+    baseline_window_size: int | None = None,
+    evaluated_at_utc: str | None = None,
+) -> BreakerDecision:
+    """Delegate runaway-loop circuit-breaker evaluation to ``runaway_loop_breaker``."""
+    return _evaluate_runaway_loop_breaker(
+        events,
+        repeat_streak_threshold=repeat_streak_threshold,
+        velocity_ratio_threshold=velocity_ratio_threshold,
+        z_score_threshold=z_score_threshold,
+        baseline_window_size=baseline_window_size,
+        evaluated_at_utc=evaluated_at_utc,
+    )

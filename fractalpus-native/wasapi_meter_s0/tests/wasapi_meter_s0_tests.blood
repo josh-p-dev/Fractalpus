@@ -266,3 +266,63 @@ test "wasapi_meter_s0 fail-closed invalid ids and cmd" {
 test "wasapi_meter_s0 cli live entrypoint" {
     test_cli_live_entrypoint()
 }
+
+pub fn test_wasapi_meter_s0_empty_and_json_roundtrip() -> u8 {
+    let req = wasapi_meter_s0.MeterRequest {
+        now_ms: 1000i64,
+        stale_after_ms: 0i64,
+        noise_floor: 0.05,
+        target_pids: Vec<u64>.new(),
+        samples: Vec<wasapi_meter_s0.MeterSample>.new(),
+    }
+    let resp = wasapi_meter_s0.validate_meters(req)
+    let encoded = std.json.encode(resp)
+    let decoded = std.json.decode<wasapi_meter_s0.MeterResponse>(encoded) catch {
+        std.json.Bad { .. } => {
+            assert(false)
+            return 1u8
+        }
+    }
+    assert(decoded.ok)
+    assert(decoded.backend == "blood_s0")
+    assert(decoded.engine == "wasapi_meter_s0")
+    assert(decoded.active_session_count == 0u64)
+    assert(decoded.stale_count == 0u64)
+    assert(decoded.isolation_ok)
+    0u8
+}
+
+pub fn test_wasapi_meter_s0_negative_peak_and_stale_disabled() -> u8 {
+    let samples = Vec<wasapi_meter_s0.MeterSample>.new()
+    samples.push(wasapi_meter_s0.MeterSample {
+        pid: 701u64,
+        session_id: "neg-peak",
+        peak: -0.01,
+        muted: false,
+        channel: "seat-n",
+        timestamp_ms: 100i64,
+        state: "active",
+    })
+    let resp = wasapi_meter_s0.validate_meters(wasapi_meter_s0.MeterRequest {
+        now_ms: 1000i64,
+        stale_after_ms: 0i64,
+        noise_floor: 0.01,
+        target_pids: Vec<u64>.new(),
+        samples: samples,
+    })
+    assert(resp.ok)
+    assert(resp.active_session_count == 1u64)
+    assert(resp.invalid_pids.len() == 1u64)
+    assert(resp.invalid_pids[0] == 701u64)
+    assert(resp.stale_count == 0u64)
+    assert(!resp.isolation_ok)
+    0u8
+}
+
+test "wasapi_meter_s0 empty and json roundtrip" {
+    assert(test_wasapi_meter_s0_empty_and_json_roundtrip() == 0u8)
+}
+
+test "wasapi_meter_s0 negative peak and stale disabled" {
+    assert(test_wasapi_meter_s0_negative_peak_and_stale_disabled() == 0u8)
+}

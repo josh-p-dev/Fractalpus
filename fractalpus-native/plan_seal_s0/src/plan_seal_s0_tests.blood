@@ -169,3 +169,44 @@ pub fn test_fail_safe_verdict_json_rejects() -> u8 {
     assert(decoded.required_quorum == -1i64)
     0u8
 }
+
+pub fn test_force_reject_and_whitespace_inputs() -> u8 {
+    let inp = PlanSealInput {
+        work_id: "   ",
+        expected_hash: "  ",
+        computed_hash: "sha256:abc",
+        council_seat_count: -1i64,
+        required_quorum: 0i64,
+        has_independent_verifier: false,
+        skeptic_verdict: "REJECTED",
+        force_reject: true,
+    }
+    let v = evaluate_plan_seal(inp)
+    assert(v.ok)
+    assert(!v.sealed)
+    assert(v.action == "reject")
+    assert(v.reason_codes.len() == 6u64)
+    assert(v.reason_codes[0] == "FORCE_REJECT")
+    assert(v.reason_codes[1] == "EMPTY_WORK_ID")
+    assert(v.reason_codes[2] == "MISSING_HASH")
+    assert(v.reason_codes[3] == "INVALID_QUORUM")
+    assert(v.reason_codes[4] == "MISSING_INDEPENDENT_VERIFIER")
+    assert(v.reason_codes[5] == "SKEPTIC_VERDICT_INVALID")
+    0u8
+}
+
+pub fn test_cli_health_and_unknown_cmd() -> u8 {
+    let h_args: Vec<str> = Vec.new()
+    h_args.push("health")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(h_args.view_of())
+        assert(code == 0u8)
+    }
+    let u_args: Vec<str> = Vec.new()
+    u_args.push("nonexistent-cmd")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(u_args.view_of())
+        assert(code == 2u8)
+    }
+    0u8
+}

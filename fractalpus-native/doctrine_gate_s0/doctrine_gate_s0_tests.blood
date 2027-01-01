@@ -307,3 +307,77 @@ test "capture_validate fails closed on malformed candidate with no reason or arm
     assert(r.rejected_indices[0] == 42)
     assert(r.errors.len() >= 3)
 }
+
+pub fn test_doctrine_gate_s0_cli_health_and_unknown_cmd() -> u8 {
+    let h_args: Vec<str> = Vec.new()
+    h_args.push("health")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(h_args.view_of())
+        assert(code == 0u8)
+    }
+    let u_args: Vec<str> = Vec.new()
+    u_args.push("bogus-subcommand")
+    provide { std.sys.Stdio.Capture } {
+        let code = run_cli_args(u_args.view_of())
+        assert(code == 1u8)
+    }
+    0u8
+}
+
+pub fn test_doctrine_gate_s0_evaluate_json_roundtrip_and_inactive() -> u8 {
+    let req = EvaluateRequest {
+        now_epoch_s: 2000
+        rules: [
+            RuleInput {
+                doctrine_id: "archived-1"
+                slug: "archived-1"
+                title: "Archived rule"
+                status: "archived"
+                severity: "low"
+                reason: "Historical"
+                expires_epoch_s: 0
+                has_expiry: false
+                constituent_channel: "ci"
+                polarity: "require"
+                scope_key: "arch"
+            }
+            RuleInput {
+                doctrine_id: "missing-both"
+                slug: "missing-both"
+                title: "Missing reason and expiry"
+                status: "active"
+                severity: "high"
+                reason: "   "
+                expires_epoch_s: 0
+                has_expiry: false
+                constituent_channel: "ci"
+                polarity: "forbid"
+                scope_key: "m1"
+            }
+        ]
+    }
+    let receipt = evaluate_rules(req)
+    let encoded = std.json.encode(receipt)
+    let decoded = std.json.decode<EvaluateReceipt>(encoded) catch {
+        std.json.Bad { .. } => {
+            assert(false)
+            return 1u8
+        }
+    }
+    assert(decoded.ok)
+    assert(decoded.total_rules == 2)
+    assert(decoded.active_count == 0)
+    assert(decoded.inactive_ids.len() == 1)
+    assert(decoded.inactive_ids[0] == "archived-1")
+    assert(decoded.missing_reason_expiry_count == 1)
+    assert(decoded.missing_reason_expiry_ids[0] == "missing-both")
+    0u8
+}
+
+test "doctrine_gate_s0 cli health and unknown cmd" {
+    assert(test_doctrine_gate_s0_cli_health_and_unknown_cmd() == 0u8)
+}
+
+test "doctrine_gate_s0 evaluate json roundtrip and inactive" {
+    assert(test_doctrine_gate_s0_evaluate_json_roundtrip_and_inactive() == 0u8)
+}

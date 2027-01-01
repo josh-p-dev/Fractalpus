@@ -102,6 +102,12 @@ from fractalpus.smartscripts.native_portal_bridge import (
     PortalStepReceipt,
     execute_v2_s0_node,
 )
+from fractalpus.smartscripts.parallel_fanout_executor import (
+    FanoutExecutionReceipt,
+    HeadroomSample,
+    compute_dynamic_fanout_width,
+    execute_parallel_fanout_wave,
+)
 from fractalpus.smartscripts.trajectory_cerebellum import (
     CerebellumError,
     CompiledPlaybook,
@@ -239,6 +245,8 @@ __all__ = [
     "SMARTSCRIPT_DEPOT_VERSION",
     "BreakerTrippedError",
     "DagExecutionError",
+    "FanoutExecutionReceipt",
+    "HeadroomSample",
     "HybridDagExecutor",
     "NodeExecutionReceipt",
     "SmartScriptDagReceipt",
@@ -255,10 +263,12 @@ __all__ = [
     "bind_parameters",
     "compose_dag_smartscript",
     "compute_acyclic_depth",
+    "compute_dynamic_fanout_width",
     "compute_execution_waves",
     "detect_call_graph_cycles",
     "estimate_embedded_s2_cost_usd",
     "execute_depot_manifest",
+    "execute_parallel_fanout_wave",
     "execute_step",
     "execute_step_once",
     "get_skill_status",

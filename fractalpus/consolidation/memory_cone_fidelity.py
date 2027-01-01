@@ -21,7 +21,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.commute_copilot import IMMUTABLE_HARD_WALLS
 from fractalpus.fs_atomic import atomic_write_json
+from fractalpus.memory_cells.pcp_fidelity_auditor import (
+    DEFAULT_MAX_PCP_CHARS,
+    PcpFidelityAuditError,
+    PcpFidelityAuditReport,
+    audit_pcp_fidelity,
+)
 
 SCHEMA_VERSION = "MemoryConeFidelityReportV1"
 ORGAN_ID = "fractalpus.consolidation.memory_cone_fidelity"
@@ -280,12 +287,50 @@ def verify_memory_cone_fidelity(
     return report
 
 
+def verify_pcp_fidelity(
+    pcp_text: str,
+    *,
+    required_directives: Sequence[str] = (),
+    required_anchors: Sequence[str] = (),
+    required_hard_walls: Sequence[str] = IMMUTABLE_HARD_WALLS,
+    max_pcp_chars: int = DEFAULT_MAX_PCP_CHARS,
+    receipt_path: Path | str | None = None,
+    strict: bool = False,
+) -> PcpFidelityAuditReport:
+    """Verify PCP fidelity via ``audit_pcp_fidelity`` with optional atomic receipt."""
+    report = audit_pcp_fidelity(
+        pcp_text,
+        required_directives=required_directives,
+        required_anchors=required_anchors,
+        required_hard_walls=required_hard_walls,
+        max_pcp_chars=max_pcp_chars,
+        strict=False,
+    )
+
+    if receipt_path is not None:
+        target = Path(receipt_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(target, report.to_dict(), indent=2)
+
+    if strict and not report.passed:
+        raise PcpFidelityAuditError(
+            f"PCP fidelity audit failed: {'; '.join(report.failure_reasons) or 'unknown fidelity failure'}",
+            report=report,
+        )
+
+    return report
+
+
 __all__ = [
     "CRITICAL_CATEGORIES",
     "ORGAN_ID",
     "SCHEMA_VERSION",
     "MemoryConeFidelityError",
     "MemoryConeFidelityReport",
+    "PcpFidelityAuditError",
+    "PcpFidelityAuditReport",
+    "audit_pcp_fidelity",
     "verify_memory_cone_fidelity",
+    "verify_pcp_fidelity",
     "write_fidelity_receipt",
 ]

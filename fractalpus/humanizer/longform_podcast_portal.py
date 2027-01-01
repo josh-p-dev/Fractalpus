@@ -25,6 +25,7 @@ from typing import Any
 
 from fractalpus.humanizer.anti_slop_prose_gate import (
     ProseSlopAuditor,
+    _extract_source_anchors,
     audit_prose_slop,
     audit_source_grounding,
     repair_slop_deterministic,
@@ -54,6 +55,10 @@ __all__ = ["build_recent_changes_dossier", "produce_longform_podcast"]
 
 _DEFAULT_HOSTS: tuple[str, ...] = ("Maya", "Leo", "Nova", "Kai")
 _DEFAULT_VOICES: tuple[str, ...] = ("af_heart", "am_michael", "af_bella", "am_fenrir")
+_BASE_MIN_ANCHOR_RECALL = 0.50
+_MIN_SCALED_ANCHOR_RECALL = 0.15
+_FULL_LENGTH_GROUNDING_MINUTES = 15.0
+_SPOKEN_WORDS_PER_ANCHOR = 20.0
 _MAX_CONTINUATIONS = 3
 _MAX_REPAIR_PASSES = 3
 
@@ -986,6 +991,81 @@ _ANY_SPEAKER_TURN_RE = re.compile(
 )
 
 
+def _count_grounding_anchors(
+    source_text: str,
+    outline: Sequence[Mapping[str, Any]] | None = None,
+) -> int:
+    """Count source grounding anchors using the same basis as ``audit_source_grounding``."""
+    src = source_text or ""
+    if not src.strip():
+        return 0
+    source_outline = [
+        ch
+        for ch in (outline or [])
+        if isinstance(ch, Mapping) and str(ch.get("source_section") or "").strip()
+    ]
+    if source_outline:
+        total = 0
+        for idx, ch in enumerate(source_outline):
+            ch_title = str(ch.get("title") or f"Chapter {idx + 1}")
+            ch_source = str(ch.get("source_section") or "")
+            total += len(_extract_source_anchors(ch_source, ch_title))
+        return total
+    return len(_extract_source_anchors(src))
+
+
+def _calibrate_min_anchor_recall(
+    *,
+    min_minutes: int,
+    max_minutes: int | None,
+    target_total_words: int,
+    wpm: int,
+    anchor_count: int,
+    base_min_recall: float = _BASE_MIN_ANCHOR_RECALL,
+    min_floor_recall: float = _MIN_SCALED_ANCHOR_RECALL,
+    full_length_minutes: float = _FULL_LENGTH_GROUNDING_MINUTES,
+    spoken_words_per_anchor: float = _SPOKEN_WORDS_PER_ANCHOR,
+) -> tuple[float, dict[str, Any]]:
+    """Scale ``min_anchor_recall`` proportionally for short episodes against large dossiers.
+
+    Preserves full-length rigor (``base_min_recall``) for normal episodes and small
+    dossiers, and enforces a positive floor so ungrounded short episodes still fail closed.
+    """
+    eff_wpm = max(1, int(wpm))
+    if target_total_words > 0:
+        budget_words = int(target_total_words)
+    elif max_minutes is not None and int(max_minutes) > 0:
+        budget_words = int(max_minutes) * eff_wpm
+    else:
+        budget_words = max(1, int(min_minutes)) * eff_wpm
+    budget_minutes = float(budget_words) / float(eff_wpm)
+
+    if anchor_count <= 0 or budget_minutes >= float(full_length_minutes):
+        return float(base_min_recall), {
+            "mode": "full_rigor",
+            "anchor_count": max(0, int(anchor_count)),
+            "budget_words": budget_words,
+            "budget_minutes": round(budget_minutes, 2),
+            "base_min_anchor_recall": float(base_min_recall),
+            "calibrated_min_anchor_recall": float(base_min_recall),
+        }
+
+    feasible_anchors = float(budget_words) / max(1.0, float(spoken_words_per_anchor))
+    feasible_recall = feasible_anchors / float(anchor_count)
+    calibrated = min(
+        float(base_min_recall),
+        max(float(min_floor_recall), round(feasible_recall, 4)),
+    )
+    return calibrated, {
+        "mode": "short_budget_scaled" if calibrated < float(base_min_recall) else "full_rigor",
+        "anchor_count": int(anchor_count),
+        "budget_words": budget_words,
+        "budget_minutes": round(budget_minutes, 2),
+        "base_min_anchor_recall": float(base_min_recall),
+        "calibrated_min_anchor_recall": calibrated,
+    }
+
+
 def _evaluate_script_completeness(
     script: str,
     *,
@@ -1801,7 +1881,21 @@ def produce_longform_podcast(
     completeness_failed = completeness_gate.get("ok") is not True
 
     # Stage 4.5 — Fail-Closed Source Grounding Gate
-    source_grounding_gate = audit_source_grounding(script, source_text, outline=outline)
+    grounding_anchor_count = _count_grounding_anchors(source_text, outline=outline)
+    calibrated_min_recall, grounding_calibration = _calibrate_min_anchor_recall(
+        min_minutes=min_minutes,
+        max_minutes=plan.get("max_minutes"),
+        target_total_words=target_total_words,
+        wpm=wpm,
+        anchor_count=grounding_anchor_count,
+    )
+    source_grounding_gate = audit_source_grounding(
+        script,
+        source_text,
+        outline=outline,
+        min_anchor_recall=calibrated_min_recall,
+    )
+    source_grounding_gate["recall_calibration"] = grounding_calibration
 
     # Stage 5 — Hosted Jev 1.16.0 S1 Listenability + Grounding Check (fail-open on API errors)
     jev_listenability = _run_jev_listenability_check(

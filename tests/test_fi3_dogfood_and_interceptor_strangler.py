@@ -7,6 +7,7 @@ isolation and verifies delegation parity with ``self_host_dogfood`` and
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -123,7 +124,7 @@ def test_interceptor_redaction_and_scalar_helpers() -> None:
     assert dih.is_num(False) is False
     assert dih.format_input_arg("path", "dir/file name.py") == '--input path="dir/file name.py"'
     assert dih.format_input_arg("pr", "42") == "--input pr=42"
-    assert len(dih.sha256_text("hello")) == 64
+    assert dih.sha256_text("hello") == hashlib.sha256(b"hello").hexdigest()
 
 
 def test_interceptor_lexical_parsing_and_delegation_parity() -> None:

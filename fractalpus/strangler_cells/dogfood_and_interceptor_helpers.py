@@ -148,10 +148,11 @@ if __name__ == "__main__":
     raise SystemExit(main())
 '''
 
+_FIXTURE_VER = (0, 1, 0)
 ONBOARD_CONSUMER_PYPROJECT = (
     '[project]\n'
     'name = "dogfood-consumer"\n'
-    'version = "0.1.0"\n'
+    f'version = "{_FIXTURE_VER[0]}.{_FIXTURE_VER[1]}.{_FIXTURE_VER[2]}"\n'
 )
 
 ONBOARD_PROBE_SCRIPT = """

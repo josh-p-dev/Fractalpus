@@ -201,6 +201,29 @@ def _emit_bus_decision_effect(
         return None
 
 
+def _record_bus_state_event_safe(
+    event_type: str,
+    *,
+    conversation_id: str = "",
+    slot: str = "",
+    payload: dict[str, Any] | None = None,
+    ops_dir: pathlib.Path | str | None = None,
+) -> None:
+    """Best-effort event-sourced WAL state store recording (never raises)."""
+    try:
+        from fractalpus.bus.state_store import record_bus_event_safe
+
+        record_bus_event_safe(
+            event_type,
+            conversation_id=conversation_id,
+            slot=slot,
+            payload=payload or {},
+            ops_dir=ops_dir,
+        )
+    except Exception:  # noqa: BLE001 — fail-safe telemetry wiring
+        return
+
+
 def _emit_json(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, default=str), flush=True)
 
@@ -253,6 +276,13 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
                 _emit_json(liveness)
                 return 2
         rc = int(resolve_org_bus(org_bus_mod).cmd_send(args))
+        _record_bus_state_event_safe(
+            "send",
+            conversation_id=legacy_target,
+            slot=str(getattr(args, "from_slot", "") or "").strip(),
+            payload={"mode": "legacy", "rc": rc},
+            ops_dir=ops_dir,
+        )
         _emit_bus_decision_effect(
             action="handle_send_legacy",
             consumer_id="org_bus.legacy_send_consumer",
@@ -429,6 +459,20 @@ def _handle_send(args: argparse.Namespace, org_bus_mod: Any = None) -> int:
         crash=is_crash,
         ops_dir=ops_dir,
         detail=effect_detail,
+    )
+    _record_bus_state_event_safe(
+        "send",
+        conversation_id=str(getattr(args, "from_cid", "") or "").strip() or to,
+        slot=str(getattr(args, "from_slot", "") or "").strip(),
+        payload={
+            "mode": "comms_v2",
+            "to": to,
+            "kind": kind,
+            "delivery_state": delivery_state,
+            "receipt_id": receipt_id,
+            "ok": isinstance(receipt, dict) and receipt.get("ok") is True,
+        },
+        ops_dir=ops_dir,
     )
     if not isinstance(receipt, dict):
         _emit_json({

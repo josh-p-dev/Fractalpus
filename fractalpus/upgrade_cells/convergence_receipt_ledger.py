@@ -463,6 +463,18 @@ def check_convergence_receipt_health(
     }
 
 
+def verify_convergence_ledger_chain(
+    ledger_path: str | Path,
+    expected_entry_count: int | None = None,
+) -> dict[str, Any]:
+    """Verify the full append-only SHA-384 hash chain of *ledger_path*."""
+    from fractalpus.upgrade_cells.convergence_ledger_chain_verifier import (
+        verify_convergence_ledger_chain as _verify_chain,
+    )
+
+    return _verify_chain(ledger_path, expected_entry_count=expected_entry_count)
+
+
 __all__ = [
     "DEFAULT_LEDGER_RELPATH",
     "GENESIS_PREV_DIGEST_SHA384",
@@ -475,4 +487,5 @@ __all__ = [
     "detect_split_brain",
     "load_convergence_ledger",
     "normalize_version",
+    "verify_convergence_ledger_chain",
 ]

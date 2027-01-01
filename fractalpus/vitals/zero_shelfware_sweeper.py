@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=CLI-invoked vitals sweeper and delta reporter expiry=2027-06-30
 """Zero-Shelfware Activation Sweeper & Behavioral Delta Reporter.
 
 Discovers CLI command organs dynamically via ``scan_command_metadata``,

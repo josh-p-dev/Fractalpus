@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.21.60] - 2027-01-01
+
+**CNSA 2.0 PQC, SLSA L3 Attestation & 10/10 Live-Green Mega-Release** (**18/18 consecutive published green micro-releases**) shipping **37 merged commits** since `v5.21.59`, completing **P0 Epic `DW #8645` (3/3)**, **P0 Epic `DT #8660` (3/3)**, **Epic `DS #8656` (3/3)**, **Epic `DU` (3/3)**, **Epic `DV` (3/3)**, **Epic `DL #8572` (3/3)**, **P0 Epic `DN #8590` (3/3)**, **Epic `DM #8584` (3/3)**, **Epic `DP #8575` (3/3)**, and **Epic `CM #8337` (3/3)** plus **`PR #8653` (SLSA L3 `--repo` fix)**.
+
+### Fixed — All 6 Live-Verification Cures & SLSA L3 Release Workflow (`DW`, `release.yml`)
+- **`DW-1` Honest Exit Codes & BOM-Less `auto_upgrade_state` (`#8648`, `#8666`):** Honored `hands capture` / `census` exit codes and dual-wrote BOM-less UTF-8 `auto_upgrade_state.json`.
+- **`DW-2` `thompson_state.json` & `overlay_id` Stamping (`#8651`, `#8664`):** Materialized `thompson_state.json` and stamped `overlay_id` across live routing records.
+- **`DW-3` Verified/Effective Receipts & BOM/JSONL Compactor (`#8652`, `#8671`):** Wired verified/effective receipts and added `bom_and_jsonl_compactor.py` (**P0 Epic `DW #8645` 3/3**).
+- **SLSA L3 Release Workflow Fix (`#8653`):** Passed `--repo "$GITHUB_REPOSITORY"` to checkout-free `gh release download` / `upload` calls in `attest-and-sign`.
+
+### Added — CNSA 2.0 PQC End-to-End, Enterprise RBAC, Strangler-Fig Autopilot & Gen-4 Crucibles (`DS`, `DT`, `DU`, `DV`, `DB`, `DL`, `DI`, `DA`, `DP`, `DM`, `CM`)
+- **`DS` CNSA 2.0 PQC Migration (`#8657` `#8675`, `#8658` `#8674`, `#8659` `#8678`):** Upgraded `signed_bundle_v21` & `depot_verifier` to SLH-DSA + SHA-384, migrated cartridge signing and bus dir hash to SHA-384, and added CNSA 2.0 E2E proof crucible.
+- **`DT` Strangler-Fig Autopilot & 10K-Ticket Crucible (`#8661` `#8677`, `#8662` `#8676`, `#8663` `#8673`):** Decomposed `train_autopilot.py` and `merge_train_v2.py` into focused cells and added 100-agent / 10K-ticket SQLite-WAL scale crucible (**P0 Epic `DT #8660` 3/3**).
+- **`DU`, `DV` & `DB` Live Crucibles & Enterprise Security (`#8665`, `#8667`, `#8668`, `#8669`, `#8670`, `#8672`, `#8639`, `#8655`):** Added selective memory, downstream role propagation, org-learning CLI, federated depot PQC + KRL, Goose cockpit E2E, cockpit air-gap crucibles, Mission Control RBAC token scopes, and PQC-signed enterprise policy pack.
+- **`DL`, `DI-2`, `DA-3`, `DP-2/3`, `DM-3`, `CM-3`, `DN-1/3`, `DR-1/2`, `DK-3`, `DH-1`, `BY-2`:** SLH-DSA + SHA-384 release verifier, zero-network offline bundle installer, 3-OS SLO suite, `CBOM.json` scanner, CNSA 2.0 SOC2/ISO-27001 exporter, trusted-base diff guard, KRL gate, canary rollout, loopback multiplexer, `<10ms` P99 hook latency crucible, `commsPush` circuit breaker, `release_train.py` de-shadow, automated disk TTL GC, and cross-OS file-lock parity.
+
 ## [5.21.59] - 2027-01-01
 
 **P0 Live Self-Ops, Post-Quantum Crypto & Multi-Tenant Isolation Release** (**17/17 consecutive published green micro-releases**) shipping **17 merged commits** since `v5.21.58`, completing **P0 Epic `DJ #8558` (3/3)** plus **`DI-1` (FIPS 204/205)**, **`DA-1/2` (SLSA L3 + CycloneDX 1.5 + cosign)**, **`DK-1/2`**, **`DM-1`**, **`DP-1`**, **`DQ-1/2`**, **`DO-1/2`**, and **`DN-2`**.

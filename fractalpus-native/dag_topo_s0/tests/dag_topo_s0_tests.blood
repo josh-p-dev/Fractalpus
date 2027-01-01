@@ -1,0 +1,273 @@
+namespace dag_topo_s0
+
+test "empty DAG and single node" {
+    let empty_res = verify_dag(WaveDagInput { nodes: [] })
+    assert(empty_res.ok)
+    assert(empty_res.error_code.is_empty())
+    assert(empty_res.topo_order.is_empty())
+    assert(empty_res.conflicts.is_empty())
+
+    let single_res = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "solo", depends_on: [], owned_globs: ["src/solo.py"] },
+        ],
+    })
+    assert(single_res.ok)
+    assert(single_res.topo_order.len() == 1u64)
+    assert(single_res.topo_order[0] == "solo")
+    assert(single_res.conflicts.is_empty())
+}
+
+test "diamond acyclic DAG with deterministic lexicographic tie-break" {
+    let res = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "d", depends_on: ["c", "b", "b"], owned_globs: ["src/d/**"] },
+            WaveNode { id: "c", depends_on: ["a"], owned_globs: ["src/c.py"] },
+            WaveNode { id: "b", depends_on: ["a"], owned_globs: ["src/b.py"] },
+            WaveNode { id: "a", depends_on: [], owned_globs: ["src/a.py"] },
+            WaveNode { id: "alpha", depends_on: [], owned_globs: ["docs/*.md"] },
+        ],
+    })
+    assert(res.ok)
+    assert(res.error_code.is_empty())
+    assert(res.conflicts.is_empty())
+    assert(res.topo_order.len() == 5u64)
+    assert(res.topo_order[0] == "a")
+    assert(res.topo_order[1] == "alpha")
+    assert(res.topo_order[2] == "b")
+    assert(res.topo_order[3] == "c")
+    assert(res.topo_order[4] == "d")
+}
+
+test "invalid node id, duplicate node id, and unknown dependency" {
+    let empty_id = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "   ", depends_on: [], owned_globs: [] },
+        ],
+    })
+    assert(!empty_id.ok)
+    assert(empty_id.error_code == "INVALID_NODE_ID")
+    assert(empty_id.topo_order.is_empty())
+    assert(empty_id.conflicts.is_empty())
+
+    let dup_id = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "a", depends_on: [], owned_globs: [] },
+            WaveNode { id: " a ", depends_on: [], owned_globs: [] },
+        ],
+    })
+    assert(!dup_id.ok)
+    assert(dup_id.error_code == "DUPLICATE_NODE_ID")
+    assert(dup_id.topo_order.is_empty())
+
+    let unk_dep = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "a", depends_on: ["missing"], owned_globs: [] },
+        ],
+    })
+    assert(!unk_dep.ok)
+    assert(unk_dep.error_code == "UNKNOWN_DEPENDENCY")
+    assert(unk_dep.topo_order.is_empty())
+}
+
+test "self-loop, 2-cycle, 3-cycle, and disconnected component cycle" {
+    let self_loop = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "a", depends_on: ["a"], owned_globs: [] },
+        ],
+    })
+    assert(!self_loop.ok)
+    assert(self_loop.error_code == "CYCLE_DETECTED")
+    assert(self_loop.topo_order.is_empty())
+
+    let two_cycle = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "a", depends_on: ["b"], owned_globs: [] },
+            WaveNode { id: "b", depends_on: ["a"], owned_globs: [] },
+        ],
+    })
+    assert(!two_cycle.ok)
+    assert(two_cycle.error_code == "CYCLE_DETECTED")
+    assert(two_cycle.topo_order.is_empty())
+
+    let three_cycle = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "a", depends_on: ["c"], owned_globs: [] },
+            WaveNode { id: "b", depends_on: ["a"], owned_globs: [] },
+            WaveNode { id: "c", depends_on: ["b"], owned_globs: [] },
+        ],
+    })
+    assert(!three_cycle.ok)
+    assert(three_cycle.error_code == "CYCLE_DETECTED")
+    assert(three_cycle.topo_order.is_empty())
+
+    let disc_cycle = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "ok1", depends_on: [], owned_globs: ["a.py"] },
+            WaveNode { id: "ok2", depends_on: ["ok1"], owned_globs: ["b.py"] },
+            WaveNode { id: "c1", depends_on: ["c2"], owned_globs: ["c.py"] },
+            WaveNode { id: "c2", depends_on: ["c1"], owned_globs: ["d.py"] },
+        ],
+    })
+    assert(!disc_cycle.ok)
+    assert(disc_cycle.error_code == "CYCLE_DETECTED")
+    assert(disc_cycle.topo_order.is_empty())
+}
+
+test "exact path and directory prefix overlaps" {
+    let exact = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "n2", depends_on: [], owned_globs: ["./src\\a//foo.py"] },
+            WaveNode { id: "n1", depends_on: [], owned_globs: ["src/a/foo.py"] },
+        ],
+    })
+    assert(!exact.ok)
+    assert(exact.error_code == "GLOB_OVERLAP")
+    assert(exact.topo_order.is_empty())
+    assert(exact.conflicts.len() == 1u64)
+    assert(exact.conflicts[0].node_a == "n1")
+    assert(exact.conflicts[0].node_b == "n2")
+    assert(exact.conflicts[0].kind == "exact_path")
+
+    let dir_no_slash = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "a", depends_on: [], owned_globs: ["src/a"] },
+            WaveNode { id: "b", depends_on: [], owned_globs: ["src/a/foo.py"] },
+        ],
+    })
+    assert(!dir_no_slash.ok)
+    assert(dir_no_slash.error_code == "GLOB_OVERLAP")
+    assert(dir_no_slash.conflicts.len() == 1u64)
+    assert(dir_no_slash.conflicts[0].kind == "dir_prefix")
+
+    let dir_with_slash = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "a", depends_on: [], owned_globs: ["src/a/"] },
+            WaveNode { id: "b", depends_on: [], owned_globs: ["src/a/b.py"] },
+        ],
+    })
+    assert(!dir_with_slash.ok)
+    assert(dir_with_slash.error_code == "GLOB_OVERLAP")
+    assert(dir_with_slash.conflicts.len() == 1u64)
+    assert(dir_with_slash.conflicts[0].kind == "dir_prefix")
+
+    let dir_vs_glob = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "a", depends_on: [], owned_globs: ["src/a/"] },
+            WaveNode { id: "b", depends_on: [], owned_globs: ["src/a/sub/*.py"] },
+        ],
+    })
+    assert(!dir_vs_glob.ok)
+    assert(dir_vs_glob.error_code == "GLOB_OVERLAP")
+    assert(dir_vs_glob.conflicts.len() == 1u64)
+    assert(dir_vs_glob.conflicts[0].kind == "dir_prefix")
+}
+
+test "wildcard overlaps with star, double-star, and question mark" {
+    let star_overlap = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "a", depends_on: [], owned_globs: ["src/*.py"] },
+            WaveNode { id: "b", depends_on: [], owned_globs: ["src/a*.py"] },
+        ],
+    })
+    assert(!star_overlap.ok)
+    assert(star_overlap.error_code == "GLOB_OVERLAP")
+    assert(star_overlap.conflicts.len() == 1u64)
+    assert(star_overlap.conflicts[0].kind == "glob_overlap")
+
+    let dstar_lit = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "a", depends_on: [], owned_globs: ["src/**"] },
+            WaveNode { id: "b", depends_on: [], owned_globs: ["src/a/b.py"] },
+        ],
+    })
+    assert(!dstar_lit.ok)
+    assert(dstar_lit.error_code == "GLOB_OVERLAP")
+    assert(dstar_lit.conflicts.len() == 1u64)
+    assert(dstar_lit.conflicts[0].kind == "glob_match")
+
+    let dstar_dstar = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "a", depends_on: [], owned_globs: ["src/a/**"] },
+            WaveNode { id: "b", depends_on: [], owned_globs: ["src/a/b/**"] },
+        ],
+    })
+    assert(!dstar_dstar.ok)
+    assert(dstar_dstar.error_code == "GLOB_OVERLAP")
+    assert(dstar_dstar.conflicts.len() == 1u64)
+    assert(dstar_dstar.conflicts[0].kind == "glob_overlap")
+
+    let qmark_overlap = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "a", depends_on: [], owned_globs: ["src/file_?.py"] },
+            WaveNode { id: "b", depends_on: [], owned_globs: ["src/file_1.py"] },
+        ],
+    })
+    assert(!qmark_overlap.ok)
+    assert(qmark_overlap.error_code == "GLOB_OVERLAP")
+    assert(qmark_overlap.conflicts.len() == 1u64)
+    assert(qmark_overlap.conflicts[0].kind == "glob_match")
+
+    let qmark_star_overlap = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "a", depends_on: [], owned_globs: ["src/a?.py"] },
+            WaveNode { id: "b", depends_on: [], owned_globs: ["src/*b.py"] },
+        ],
+    })
+    assert(!qmark_star_overlap.ok)
+    assert(qmark_star_overlap.error_code == "GLOB_OVERLAP")
+    assert(qmark_star_overlap.conflicts.len() == 1u64)
+    assert(qmark_star_overlap.conflicts[0].kind == "glob_overlap")
+}
+
+test "disjoint globs and sibling directories" {
+    let res = verify_dag(WaveDagInput {
+        nodes: [
+            WaveNode { id: "py", depends_on: [], owned_globs: ["*.py"] },
+            WaveNode { id: "md", depends_on: [], owned_globs: ["*.md"] },
+            WaveNode { id: "dir_a", depends_on: [], owned_globs: ["src/a/**"] },
+            WaveNode { id: "dir_ab", depends_on: [], owned_globs: ["src/ab/**"] },
+            WaveNode { id: "q1", depends_on: [], owned_globs: ["tests/t_?.py"] },
+            WaveNode { id: "q2", depends_on: [], owned_globs: ["tests/t_??.py"] },
+        ],
+    })
+    assert(res.ok)
+    assert(res.error_code.is_empty())
+    assert(res.conflicts.is_empty())
+    assert(res.topo_order.len() == 6u64)
+}
+
+test "verify_dag_json malformed and valid" {
+    let empty_json = verify_dag_json("   ")
+    assert(!empty_json.ok)
+    assert(empty_json.error_code == "MALFORMED_INPUT")
+
+    let bad_json = verify_dag_json("{not valid json")
+    assert(!bad_json.ok)
+    assert(bad_json.error_code == "MALFORMED_INPUT")
+
+    let ok_json = verify_dag_json("{\"nodes\":[{\"id\":\"b\",\"depends_on\":[\"a\"],\"owned_globs\":[\"src/b.py\"]},{\"id\":\"a\",\"depends_on\":[],\"owned_globs\":[\"src/a.py\"]}]}")
+    assert(ok_json.ok)
+    assert(ok_json.topo_order.len() == 2u64)
+    assert(ok_json.topo_order[0] == "a")
+    assert(ok_json.topo_order[1] == "b")
+}
+
+priv fn test_dag_topo_s0_self_test() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_cli_args(["self-test"])
+}
+
+test "cli version and self-test" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli_args(["--version"])
+            assert(c1 == 0u8)
+            let c2 = test_dag_topo_s0_self_test()
+            assert(c2 == 0u8)
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert(std.text.contains(out, "dag_topo_s0 0.1.0"))
+            assert(std.text.contains(out, "\"ok\":true"))
+            assert(std.text.contains(out, "\"checks_passed\":3"))
+        }
+    }
+}

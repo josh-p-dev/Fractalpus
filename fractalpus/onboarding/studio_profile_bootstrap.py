@@ -73,8 +73,8 @@ DEFAULT_TIER_B_PAUSES: tuple[str, ...] = (
 
 REQUIRED_CAPTURE_GITIGNORE_PATTERNS: tuple[str, ...] = (
     "captures/",
-    "*.cul-capture.png",
-    "*.cul-capture.mp4",
+    "*.gh-capture.png",
+    "*.gh-capture.mp4",
     "*.gh-capture.*",
     ".env",
     "*.key",

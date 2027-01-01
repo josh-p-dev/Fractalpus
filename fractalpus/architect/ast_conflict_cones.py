@@ -178,31 +178,96 @@ def _is_test_file(filename: str) -> bool:
     return any(fnmatch.fnmatch(lower, pat) for pat in TEST_FILE_PATTERNS)
 
 
+def _walk_source_files_with_stats(
+    root: Path,
+    exclude_tests: bool,
+) -> tuple[list[tuple[str, Path, str]], dict[str, tuple[int, int]]]:
+    """Return sorted ``(posix_rel_path, abs_path, language)`` list and cached ``(mtime_ns, size)`` stats.
+
+    Uses ``os.scandir`` to avoid per-file NTFS ``Path.resolve()`` overhead on non-symlink
+    entries while preserving strict symlink containment via ``_path_within_root``.
+    """
+    results: list[tuple[str, Path, str]] = []
+    stats: dict[str, tuple[int, int]] = {}
+    root_str = str(root)
+    stack: list[tuple[str, str]] = [(root_str, "")]
+    skip_dirs = _EFFECTIVE_SKIP_DIRS
+    ext_map = _EFFECTIVE_EXT_TO_LANG
+    while stack:
+        dirpath, rel_dir = stack.pop()
+        try:
+            with os.scandir(dirpath) as it:
+                for entry in it:
+                    name = entry.name
+                    if entry.is_symlink():
+                        abs_p = Path(entry.path)
+                        if not _path_within_root(root, abs_p):
+                            continue
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=True)
+                        except OSError:
+                            continue
+                        if is_dir:
+                            if (
+                                name in skip_dirs
+                                or is_canonical_skip_dir(name)
+                                or (exclude_tests and name in TEST_DIRS)
+                            ):
+                                continue
+                            sub_rel = f"{rel_dir}/{name}" if rel_dir else name
+                            stack.append((entry.path, sub_rel))
+                        else:
+                            if exclude_tests and _is_test_file(name):
+                                continue
+                            dot = name.rfind(".")
+                            if dot < 0:
+                                continue
+                            lang = ext_map.get(name[dot:].lower())
+                            if lang is None:
+                                continue
+                            sub_rel = f"{rel_dir}/{name}" if rel_dir else name
+                            results.append((sub_rel, abs_p, lang))
+                            try:
+                                st = entry.stat(follow_symlinks=True)
+                                stats[sub_rel] = (st.st_mtime_ns, st.st_size)
+                            except OSError:
+                                stats[sub_rel] = (-1, -1)
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if (
+                            name in skip_dirs
+                            or is_canonical_skip_dir(name)
+                            or (exclude_tests and name in TEST_DIRS)
+                        ):
+                            continue
+                        sub_rel = f"{rel_dir}/{name}" if rel_dir else name
+                        stack.append((entry.path, sub_rel))
+                    elif entry.is_file(follow_symlinks=False):
+                        if exclude_tests and _is_test_file(name):
+                            continue
+                        dot = name.rfind(".")
+                        if dot < 0:
+                            continue
+                        lang = ext_map.get(name[dot:].lower())
+                        if lang is None:
+                            continue
+                        sub_rel = f"{rel_dir}/{name}" if rel_dir else name
+                        abs_p = Path(entry.path)
+                        results.append((sub_rel, abs_p, lang))
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                            stats[sub_rel] = (st.st_mtime_ns, st.st_size)
+                        except OSError:
+                            stats[sub_rel] = (-1, -1)
+        except OSError:
+            continue
+    results.sort(key=lambda item: item[0])
+    return results, stats
+
+
 def _walk_source_files(root: Path, exclude_tests: bool) -> list[tuple[str, Path, str]]:
     """Return sorted list of (posix_rel_path, abs_path, language)."""
-    results: list[tuple[str, Path, str]] = []
-    root_str = str(root)
-    for dirpath, dirnames, filenames in os.walk(root_str, topdown=True):
-        dirnames[:] = sorted(
-            d
-            for d in dirnames
-            if d not in _EFFECTIVE_SKIP_DIRS
-            and not is_canonical_skip_dir(d)
-            and (not exclude_tests or d not in TEST_DIRS)
-            and _path_within_root(root, Path(dirpath) / d)
-        )
-        for fname in sorted(filenames):
-            if exclude_tests and _is_test_file(fname):
-                continue
-            ext = os.path.splitext(fname)[1].lower()
-            lang = _EFFECTIVE_EXT_TO_LANG.get(ext)
-            if lang is None:
-                continue
-            abs_p = Path(dirpath) / fname
-            if not _path_within_root(root, abs_p):
-                continue
-            rel = os.path.relpath(str(abs_p), root_str).replace("\\", "/")
-            results.append((rel, abs_p, lang))
+    results, _ = _walk_source_files_with_stats(root, exclude_tests=exclude_tests)
     return results
 
 
@@ -1927,6 +1992,7 @@ def build_symbol_graph(
     focus_files: set[str] | None = None,
     max_depth: int = 3,
     _walked: list[tuple[str, Path, str]] | None = None,
+    _file_stats: dict[str, tuple[int, int]] | None = None,
     emit_ledger: bool = True,
 ) -> dict[str, Any]:
     """Extract polyglot symbol definitions and import/usage edges for a repo.
@@ -1939,20 +2005,28 @@ def build_symbol_graph(
     """
     t0 = time.perf_counter()
     root = Path(repo_path).resolve()
-    walked = (
-        _walked
-        if _walked is not None
-        else _walk_source_files(root, exclude_tests=exclude_tests)
-    )
+    if _walked is not None:
+        walked = _walked
+        file_stats = _file_stats
+    else:
+        walked, file_stats = _walk_source_files_with_stats(root, exclude_tests=exclude_tests)
+    if file_stats is None:
+        file_stats = {}
+        for rel, abs_p, _lang in walked:
+            try:
+                st = os.stat(abs_p)
+                file_stats[rel] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                file_stats[rel] = (-1, -1)
     focus_sig = ",".join(sorted(focus_files)) if focus_files is not None else "*"
     cache_key = f"{root}|{SCHEMA_VERSION}|{int(exclude_tests)}|{focus_sig}|{max_depth}"
     tree_hasher = hashlib.sha256()
-    for rel, abs_p, lang in walked:
-        try:
-            st = os.stat(abs_p)
-            tree_hasher.update(f"{rel}\0{lang}\0{st.st_mtime_ns}\0{st.st_size}\n".encode("utf-8", errors="replace"))
-        except OSError:
+    for rel, _abs_p, lang in walked:
+        mtime_ns, size = file_stats.get(rel, (-1, -1))
+        if mtime_ns < 0:
             tree_hasher.update(f"{rel}\0{lang}\0missing\n".encode("utf-8", errors="replace"))
+        else:
+            tree_hasher.update(f"{rel}\0{lang}\0{mtime_ns}\0{size}\n".encode("utf-8", errors="replace"))
     tree_sig = tree_hasher.hexdigest()[:24]
 
     with _GRAPH_CACHE_LOCK:
@@ -1979,14 +2053,6 @@ def build_symbol_graph(
     cached_file_entries: dict[str, dict[str, Any]] = {}
     if isinstance(disk_cache, dict) and isinstance(disk_cache.get("file_entries"), dict):
         cached_file_entries = disk_cache["file_entries"]
-
-    file_stats: dict[str, tuple[int, int]] = {}
-    for rel, abs_p, _lang in walked:
-        try:
-            st = os.stat(abs_p)
-            file_stats[rel] = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            file_stats[rel] = (-1, -1)
 
     file_set = {rel for rel, _, _ in walked}
     py_index = _build_python_module_index(file_set)
@@ -2396,7 +2462,7 @@ def analyze_conflict_cones(
     """Compute per-lane transitive AST conflict cones and cross-lane edges."""
     t0 = time.perf_counter()
     root = Path(repo_path).resolve()
-    walked = _walk_source_files(root, exclude_tests=exclude_tests)
+    walked, file_stats = _walk_source_files_with_stats(root, exclude_tests=exclude_tests)
     all_walked_files = [rel for rel, _, _ in walked]
 
     norm_lanes = _normalize_lanes(lanes)
@@ -2417,6 +2483,7 @@ def analyze_conflict_cones(
         focus_files=focus_files,
         max_depth=max_depth,
         _walked=walked,
+        _file_stats=file_stats,
         emit_ledger=False,
     )
     files_data: dict[str, dict[str, Any]] = graph["files"]

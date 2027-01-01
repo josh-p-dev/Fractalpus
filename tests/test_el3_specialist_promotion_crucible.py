@@ -137,9 +137,9 @@ def test_batch_evaluates_all_candidates_without_static_cap(tmp_path: pathlib.Pat
         for idx in range(25)
     ]
     decisions = evaluate_specialist_batch(candidates, receipts_dir=tmp_path, num_draws=600, seed=5)
-    assert len(decisions) == 25
+    assert len(decisions) == len(candidates)
     assert all(d.state == STATE_ACTIVE for d in decisions)
-    assert len(list(tmp_path.glob("*.promotion_receipt.v1.json"))) == 25
+    assert len(list(tmp_path.glob("*.promotion_receipt.v1.json"))) == len(candidates)
 
 
 def test_evolver_wiring_delegates_to_crucible(tmp_path: pathlib.Path) -> None:

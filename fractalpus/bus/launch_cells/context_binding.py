@@ -899,6 +899,7 @@ def propagate_overlay_id(
     *,
     pre_dispatch_binding: dict[str, Any] | None = None,
     pcp_card: dict[str, Any] | None = None,
+    pcp_card_path: str | pathlib.Path | None = None,
     selection_receipt: dict[str, Any] | None = None,
     routing_ledger_row: dict[str, Any] | None = None,
     routing_ledger_path: str | pathlib.Path | None = None,
@@ -918,6 +919,9 @@ def propagate_overlay_id(
     routing_arm_overlay = routing_arm.get("overlay_id") if isinstance(routing_arm, dict) else ""
     card_binding = card.get("pre_dispatch_binding")
     card_binding_overlay = card_binding.get("overlay_id") if isinstance(card_binding, dict) else ""
+    card_dp = card.get("dispatch_policy")
+    card_dp_sr = card_dp.get("selection_receipt") if isinstance(card_dp, dict) else None
+    card_dp_sr_overlay = card_dp_sr.get("overlay_id") if isinstance(card_dp_sr, dict) else ""
 
     norm_role = (
         re.sub(r"[^a-z0-9_.-]+", "_", str(role or "default").strip().lower()).strip("_")
@@ -930,17 +934,31 @@ def propagate_overlay_id(
         or _clean(routing_arm_overlay)
         or _clean(card_binding_overlay)
         or _clean(card.get("overlay_id"))
+        or _clean(card_dp_sr_overlay)
         or _clean(receipt.get("overlay_id"))
         or _clean(binding.get("role_id"))
         or fallback_overlay
     )
 
+    if isinstance(pre_dispatch_binding, dict):
+        pre_dispatch_binding["overlay_id"] = resolved_overlay_id
     if isinstance(selection_receipt, dict):
         selection_receipt["overlay_id"] = resolved_overlay_id
     if isinstance(pcp_card, dict):
         pcp_card["overlay_id"] = resolved_overlay_id
+        if isinstance(pcp_card.get("pre_dispatch_binding"), dict):
+            pcp_card["pre_dispatch_binding"]["overlay_id"] = resolved_overlay_id
         if isinstance(pcp_card.get("selection_receipt"), dict):
             pcp_card["selection_receipt"]["overlay_id"] = resolved_overlay_id
+        if isinstance(card_dp_sr, dict):
+            card_dp_sr["overlay_id"] = resolved_overlay_id
+        if pcp_card_path is not None:
+            card_path_obj = pathlib.Path(pcp_card_path)
+            card_path_obj.parent.mkdir(parents=True, exist_ok=True)
+            card_path_obj.write_text(
+                json.dumps(pcp_card, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
     if isinstance(routing_ledger_row, dict):
         routing_ledger_row["overlay_id"] = resolved_overlay_id
         if routing_ledger_path is not None:

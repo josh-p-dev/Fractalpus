@@ -24,6 +24,15 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.jev_receipts import ReceiptPrivacyError, validate_receipt_privacy
+from fractalpus.security.cnsa2_digest import (
+    DEFAULT_DIGEST_ALG,
+    empty_tree_root_for_alg,
+    genesis_hash_for_alg,
+    hash_raw_bytes,
+    infer_digest_alg_from_hex,
+    is_valid_digest_hex,
+    normalize_digest_alg,
+)
 
 APPEND_ENTRY_EVENT = "provenance.ledger.append_entry"
 
@@ -31,6 +40,8 @@ LEAF_DOMAIN_PREFIX: bytes = b"\x00"
 NODE_DOMAIN_PREFIX: bytes = b"\x01"
 GENESIS_HASH: str = "0" * 64
 EMPTY_TREE_ROOT: str = hashlib.sha256(b"").hexdigest()
+CNSA2_GENESIS_HASH: str = genesis_hash_for_alg("sha384")
+CNSA2_EMPTY_TREE_ROOT: str = empty_tree_root_for_alg("sha384")
 
 SCHEMA_VERSION: str = "1.0"
 SLSA_PREDICATE_TYPE: str = "https://fractalpus.dev/slsa-agent-provenance/v1"
@@ -210,29 +221,37 @@ def canonical_json_bytes(obj: Any) -> bytes:
     ).encode("utf-8")
 
 
-def hash_leaf_bytes(data: bytes) -> bytes:
-    """RFC 6962 §2.1 domain-separated leaf hash: SHA256(0x00 || data)."""
-    return hashlib.sha256(LEAF_DOMAIN_PREFIX + data).digest()
+def hash_leaf_bytes(data: bytes, digest_alg: str = DEFAULT_DIGEST_ALG) -> bytes:
+    """RFC 6962 §2.1 domain-separated leaf hash: H(0x00 || data)."""
+    return hash_raw_bytes(LEAF_DOMAIN_PREFIX + data, alg=digest_alg)
 
 
-def hash_node_bytes(left: bytes, right: bytes) -> bytes:
-    """RFC 6962 §2.1 domain-separated internal node hash: SHA256(0x01 || left || right)."""
-    return hashlib.sha256(NODE_DOMAIN_PREFIX + left + right).digest()
+def hash_node_bytes(
+    left: bytes, right: bytes, digest_alg: str = DEFAULT_DIGEST_ALG
+) -> bytes:
+    """RFC 6962 §2.1 domain-separated internal node hash: H(0x01 || left || right)."""
+    return hash_raw_bytes(NODE_DOMAIN_PREFIX + left + right, alg=digest_alg)
 
 
-def hash_leaf(entry_core: Mapping[str, Any]) -> str:
+def hash_leaf(entry_core: Mapping[str, Any], digest_alg: str = DEFAULT_DIGEST_ALG) -> str:
     """Return hex-encoded RFC 6962 leaf hash of canonical *entry_core*."""
-    return hash_leaf_bytes(canonical_json_bytes(entry_core)).hex()
+    return hash_leaf_bytes(canonical_json_bytes(entry_core), digest_alg=digest_alg).hex()
 
 
-def hash_node(left_hex: str, right_hex: str) -> str:
+def hash_node(
+    left_hex: str, right_hex: str, digest_alg: str = DEFAULT_DIGEST_ALG
+) -> str:
     """Return hex-encoded RFC 6962 internal node hash of two child hashes."""
-    return hash_node_bytes(bytes.fromhex(left_hex), bytes.fromhex(right_hex)).hex()
+    return hash_node_bytes(
+        bytes.fromhex(left_hex), bytes.fromhex(right_hex), digest_alg=digest_alg
+    ).hex()
 
 
-def compute_entry_hash(prev_entry_hash: str, leaf_hash: str) -> str:
+def compute_entry_hash(
+    prev_entry_hash: str, leaf_hash: str, digest_alg: str = DEFAULT_DIGEST_ALG
+) -> str:
     """Bind *prev_entry_hash* and *leaf_hash* into the append-only hash chain."""
-    return hash_node(prev_entry_hash, leaf_hash)
+    return hash_node(prev_entry_hash, leaf_hash, digest_alg=digest_alg)
 
 
 def largest_power_of_two_less_than(n: int) -> int:
@@ -242,17 +261,20 @@ def largest_power_of_two_less_than(n: int) -> int:
     return 1 << ((n - 1).bit_length() - 1)
 
 
-def compute_merkle_root(leaf_hashes: Sequence[str]) -> str:
+def compute_merkle_root(
+    leaf_hashes: Sequence[str], digest_alg: str = DEFAULT_DIGEST_ALG
+) -> str:
     """Compute the RFC 6962 Merkle Tree Hash (MTH) over *leaf_hashes*."""
+    alg = normalize_digest_alg(digest_alg)
     n = len(leaf_hashes)
     if n == 0:
-        return EMPTY_TREE_ROOT
+        return empty_tree_root_for_alg(alg)
     if n == 1:
         return leaf_hashes[0]
     k = largest_power_of_two_less_than(n)
-    left_root = compute_merkle_root(leaf_hashes[:k])
-    right_root = compute_merkle_root(leaf_hashes[k:])
-    return hash_node(left_root, right_root)
+    left_root = compute_merkle_root(leaf_hashes[:k], digest_alg=alg)
+    right_root = compute_merkle_root(leaf_hashes[k:], digest_alg=alg)
+    return hash_node(left_root, right_root, digest_alg=alg)
 
 
 class MerkleFrontier:
@@ -263,11 +285,16 @@ class MerkleFrontier:
     to ``compute_merkle_root(all_leaves)`` without retaining all leaves in RAM.
     """
 
-    __slots__ = ("_peaks", "_size")
+    __slots__ = ("_digest_alg", "_peaks", "_size")
 
-    def __init__(self) -> None:
+    def __init__(self, digest_alg: str = DEFAULT_DIGEST_ALG) -> None:
+        self._digest_alg: str = normalize_digest_alg(digest_alg)
         self._peaks: list[tuple[int, str]] = []
         self._size: int = 0
+
+    @property
+    def digest_alg(self) -> str:
+        return self._digest_alg
 
     @property
     def size(self) -> int:
@@ -279,7 +306,7 @@ class MerkleFrontier:
         current = leaf_hash
         while self._peaks and self._peaks[-1][0] == level:
             _, left_hash = self._peaks.pop()
-            current = hash_node(left_hash, current)
+            current = hash_node(left_hash, current, digest_alg=self._digest_alg)
             level += 1
         self._peaks.append((level, current))
         self._size += 1
@@ -288,10 +315,10 @@ class MerkleFrontier:
     def root(self) -> str:
         """Return the current RFC 6962 Merkle root in O(log N) time."""
         if not self._peaks:
-            return EMPTY_TREE_ROOT
+            return empty_tree_root_for_alg(self._digest_alg)
         acc = self._peaks[-1][1]
         for _, peak_hash in reversed(self._peaks[:-1]):
-            acc = hash_node(peak_hash, acc)
+            acc = hash_node(peak_hash, acc, digest_alg=self._digest_alg)
         return acc
 
 
@@ -388,16 +415,34 @@ def _require_nonneg_int(value: Any, field_name: str) -> int:
     return value
 
 
-def _require_sha256_hex(value: Any, field_name: str) -> str:
+def _require_digest_hex(
+    value: Any, field_name: str, digest_alg: str | None = None
+) -> str:
     if not isinstance(value, str):
         raise TypeError(f"{field_name} must be a string, got {type(value).__name__}")
-    if len(value) != 64:
-        raise ValueError(f"{field_name} must be 64 hex characters, got length {len(value)}")
-    try:
-        bytes.fromhex(value)
-    except ValueError as exc:
-        raise ValueError(f"{field_name} must be valid hexadecimal") from exc
+    if not is_valid_digest_hex(value, alg=digest_alg):
+        if digest_alg is not None:
+            raise ValueError(
+                f"{field_name} must be valid {digest_alg} hexadecimal, got length {len(value)}"
+            )
+        raise ValueError(
+            f"{field_name} must be a valid sha256/sha384/sha512 hex digest, got length {len(value)}"
+        )
     return value
+
+
+def _require_sha256_hex(value: Any, field_name: str) -> str:
+    return _require_digest_hex(value, field_name, digest_alg="sha256")
+
+
+def _infer_or_normalize_alg(data: Mapping[str, Any], hex_field: str) -> str:
+    raw_alg = data.get("digest_alg")
+    if raw_alg is not None:
+        return normalize_digest_alg(str(raw_alg))
+    raw_hex = data.get(hex_field)
+    if isinstance(raw_hex, str) and is_valid_digest_hex(raw_hex):
+        return infer_digest_alg_from_hex(raw_hex)
+    return "sha256"
 
 
 @dataclass(frozen=True)
@@ -413,6 +458,7 @@ class LedgerEntry:
     leaf_hash: str
     entry_hash: str
     merkle_root: str
+    digest_alg: str = DEFAULT_DIGEST_ALG
 
     def core_dict(self) -> dict[str, Any]:
         """Return the canonical pre-hash core fields bound by leaf_hash."""
@@ -435,16 +481,20 @@ class LedgerEntry:
         raw_payload = data["payload"]
         if not isinstance(raw_payload, Mapping):
             raise TypeError(f"payload must be a mapping, got {type(raw_payload).__name__}")
+        digest_alg = _infer_or_normalize_alg(data, "merkle_root")
         return cls(
             seq=_require_nonneg_int(data["seq"], "seq"),
             timestamp_utc=_require_str(data["timestamp_utc"], "timestamp_utc"),
             action_type=_require_str(data["action_type"], "action_type"),
             actor=_require_str(data["actor"], "actor"),
             payload=dict(raw_payload),
-            prev_entry_hash=_require_sha256_hex(data["prev_entry_hash"], "prev_entry_hash"),
-            leaf_hash=_require_sha256_hex(data["leaf_hash"], "leaf_hash"),
-            entry_hash=_require_sha256_hex(data["entry_hash"], "entry_hash"),
-            merkle_root=_require_sha256_hex(data["merkle_root"], "merkle_root"),
+            prev_entry_hash=_require_digest_hex(
+                data["prev_entry_hash"], "prev_entry_hash", digest_alg
+            ),
+            leaf_hash=_require_digest_hex(data["leaf_hash"], "leaf_hash", digest_alg),
+            entry_hash=_require_digest_hex(data["entry_hash"], "entry_hash", digest_alg),
+            merkle_root=_require_digest_hex(data["merkle_root"], "merkle_root", digest_alg),
+            digest_alg=digest_alg,
         )
 
 
@@ -457,6 +507,7 @@ class InclusionProof:
     leaf_hash: str
     merkle_root: str
     siblings: tuple[tuple[str, str], ...]
+    digest_alg: str = DEFAULT_DIGEST_ALG
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -465,12 +516,14 @@ class InclusionProof:
             "leaf_hash": self.leaf_hash,
             "merkle_root": self.merkle_root,
             "siblings": [[side, h] for side, h in self.siblings],
+            "digest_alg": self.digest_alg,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> InclusionProof:
         if not isinstance(data, Mapping):
             raise TypeError(f"Expected mapping for InclusionProof, got {type(data).__name__}")
+        digest_alg = _infer_or_normalize_alg(data, "merkle_root")
         raw_siblings = data.get("siblings", [])
         if not isinstance(raw_siblings, (list, tuple)):
             raise TypeError(
@@ -483,14 +536,15 @@ class InclusionProof:
             side = pair[0]
             if side not in ("left", "right"):
                 raise ValueError(f"siblings[{idx}][0] must be 'left' or 'right', got {side!r}")
-            digest = _require_sha256_hex(pair[1], f"siblings[{idx}][1]")
+            digest = _require_digest_hex(pair[1], f"siblings[{idx}][1]", digest_alg)
             siblings_list.append((side, digest))
         return cls(
             seq=_require_nonneg_int(data["seq"], "seq"),
             tree_size=_require_nonneg_int(data["tree_size"], "tree_size"),
-            leaf_hash=_require_sha256_hex(data["leaf_hash"], "leaf_hash"),
-            merkle_root=_require_sha256_hex(data["merkle_root"], "merkle_root"),
+            leaf_hash=_require_digest_hex(data["leaf_hash"], "leaf_hash", digest_alg),
+            merkle_root=_require_digest_hex(data["merkle_root"], "merkle_root", digest_alg),
             siblings=tuple(siblings_list),
+            digest_alg=digest_alg,
         )
 
 
@@ -503,6 +557,7 @@ class ConsistencyProof:
     old_root: str
     new_root: str
     proof_hashes: tuple[str, ...]
+    digest_alg: str = DEFAULT_DIGEST_ALG
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -511,26 +566,30 @@ class ConsistencyProof:
             "old_root": self.old_root,
             "new_root": self.new_root,
             "proof_hashes": list(self.proof_hashes),
+            "digest_alg": self.digest_alg,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ConsistencyProof:
         if not isinstance(data, Mapping):
             raise TypeError(f"Expected mapping for ConsistencyProof, got {type(data).__name__}")
+        digest_alg = _infer_or_normalize_alg(data, "new_root")
         raw_hashes = data.get("proof_hashes", [])
         if not isinstance(raw_hashes, (list, tuple)):
             raise TypeError(
                 f"proof_hashes must be a list or tuple, got {type(raw_hashes).__name__}"
             )
         proof_hashes = tuple(
-            _require_sha256_hex(h, f"proof_hashes[{idx}]") for idx, h in enumerate(raw_hashes)
+            _require_digest_hex(h, f"proof_hashes[{idx}]", digest_alg)
+            for idx, h in enumerate(raw_hashes)
         )
         return cls(
             old_size=_require_nonneg_int(data["old_size"], "old_size"),
             new_size=_require_nonneg_int(data["new_size"], "new_size"),
-            old_root=_require_sha256_hex(data["old_root"], "old_root"),
-            new_root=_require_sha256_hex(data["new_root"], "new_root"),
+            old_root=_require_digest_hex(data["old_root"], "old_root", digest_alg),
+            new_root=_require_digest_hex(data["new_root"], "new_root", digest_alg),
             proof_hashes=proof_hashes,
+            digest_alg=digest_alg,
         )
 
 
@@ -552,8 +611,8 @@ class ChainCheckpoint:
             raise TypeError(f"Expected mapping for ChainCheckpoint, got {type(data).__name__}")
         return cls(
             tree_size=_require_nonneg_int(data["tree_size"], "tree_size"),
-            merkle_root=_require_sha256_hex(data["merkle_root"], "merkle_root"),
-            last_entry_hash=_require_sha256_hex(data["last_entry_hash"], "last_entry_hash"),
+            merkle_root=_require_digest_hex(data["merkle_root"], "merkle_root"),
+            last_entry_hash=_require_digest_hex(data["last_entry_hash"], "last_entry_hash"),
             byte_offset=_require_nonneg_int(data["byte_offset"], "byte_offset"),
         )
 
@@ -584,6 +643,7 @@ class ReleaseMerkleBundle:
     inclusion_proofs: dict[str, InclusionProof]
     tree_size: int
     merkle_root: str
+    digest_alg: str = DEFAULT_DIGEST_ALG
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -596,12 +656,14 @@ class ReleaseMerkleBundle:
             },
             "tree_size": self.tree_size,
             "merkle_root": self.merkle_root,
+            "digest_alg": self.digest_alg,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ReleaseMerkleBundle:
         if not isinstance(data, Mapping):
             raise TypeError(f"Expected mapping for ReleaseMerkleBundle, got {type(data).__name__}")
+        digest_alg = _infer_or_normalize_alg(data, "merkle_root")
         raw_order = data.get("leaf_order")
         if not isinstance(raw_order, (list, tuple)):
             raise TypeError("leaf_order must be a list or tuple of strings")
@@ -645,16 +707,20 @@ class ReleaseMerkleBundle:
             inclusion_proofs=inclusion_proofs,
             tree_size=raw_tree_size,
             merkle_root=str(data["merkle_root"]),
+            digest_alg=digest_alg,
         )
 
 
 def build_release_merkle_tree(
     leaves: Mapping[str, Mapping[str, Any]],
+    *,
+    digest_alg: str = DEFAULT_DIGEST_ALG,
 ) -> ReleaseMerkleBundle:
     """Build an RFC 6962 release Merkle bundle over named leaf mappings.
 
     Fails closed on empty/non-mapping inputs and Hard Privacy Rail violations.
     """
+    alg = normalize_digest_alg(digest_alg)
     if not isinstance(leaves, Mapping) or not leaves:
         raise ValueError("leaves must be a non-empty mapping")
 
@@ -677,21 +743,22 @@ def build_release_merkle_tree(
     leaf_hashes: dict[str, str] = {}
     ordered_hashes: list[str] = []
     for name in leaf_order:
-        digest = hash_leaf({"name": name, "payload": clean_leaves[name]})
+        digest = hash_leaf({"name": name, "payload": clean_leaves[name]}, digest_alg=alg)
         leaf_hashes[name] = digest
         ordered_hashes.append(digest)
 
-    merkle_root = compute_merkle_root(ordered_hashes)
+    merkle_root = compute_merkle_root(ordered_hashes, digest_alg=alg)
     tree_size = len(leaf_order)
     inclusion_proofs: dict[str, InclusionProof] = {}
     for seq, name in enumerate(leaf_order):
-        siblings = tuple(_inclusion_siblings(seq, ordered_hashes))
+        siblings = tuple(_inclusion_siblings(seq, ordered_hashes, digest_alg=alg))
         inclusion_proofs[name] = InclusionProof(
             seq=seq,
             tree_size=tree_size,
             leaf_hash=ordered_hashes[seq],
             merkle_root=merkle_root,
             siblings=siblings,
+            digest_alg=alg,
         )
 
     return ReleaseMerkleBundle(
@@ -702,40 +769,47 @@ def build_release_merkle_tree(
         inclusion_proofs=inclusion_proofs,
         tree_size=tree_size,
         merkle_root=merkle_root,
+        digest_alg=alg,
     )
 
 
 def _inclusion_siblings(
-    seq: int, leaf_hashes: Sequence[str]
+    seq: int, leaf_hashes: Sequence[str], *, digest_alg: str = DEFAULT_DIGEST_ALG
 ) -> list[tuple[str, str]]:
     n = len(leaf_hashes)
     if n <= 1:
         return []
     k = largest_power_of_two_less_than(n)
     if seq < k:
-        path = _inclusion_siblings(seq, leaf_hashes[:k])
-        path.append(("right", compute_merkle_root(leaf_hashes[k:])))
+        path = _inclusion_siblings(seq, leaf_hashes[:k], digest_alg=digest_alg)
+        path.append(("right", compute_merkle_root(leaf_hashes[k:], digest_alg=digest_alg)))
         return path
-    path = _inclusion_siblings(seq - k, leaf_hashes[k:])
-    path.append(("left", compute_merkle_root(leaf_hashes[:k])))
+    path = _inclusion_siblings(seq - k, leaf_hashes[k:], digest_alg=digest_alg)
+    path.append(("left", compute_merkle_root(leaf_hashes[:k], digest_alg=digest_alg)))
     return path
 
 
 def _consistency_subproof(
-    m: int, leaf_hashes: Sequence[str], start_from_old_root: bool
+    m: int,
+    leaf_hashes: Sequence[str],
+    start_from_old_root: bool,
+    *,
+    digest_alg: str = DEFAULT_DIGEST_ALG,
 ) -> list[str]:
     n = len(leaf_hashes)
     if m == n:
         if start_from_old_root:
             return []
-        return [compute_merkle_root(leaf_hashes)]
+        return [compute_merkle_root(leaf_hashes, digest_alg=digest_alg)]
     k = largest_power_of_two_less_than(n)
     if m <= k:
-        proof = _consistency_subproof(m, leaf_hashes[:k], start_from_old_root)
-        proof.append(compute_merkle_root(leaf_hashes[k:]))
+        proof = _consistency_subproof(
+            m, leaf_hashes[:k], start_from_old_root, digest_alg=digest_alg
+        )
+        proof.append(compute_merkle_root(leaf_hashes[k:], digest_alg=digest_alg))
         return proof
-    proof = _consistency_subproof(m - k, leaf_hashes[k:], False)
-    proof.append(compute_merkle_root(leaf_hashes[:k]))
+    proof = _consistency_subproof(m - k, leaf_hashes[k:], False, digest_alg=digest_alg)
+    proof.append(compute_merkle_root(leaf_hashes[:k], digest_alg=digest_alg))
     return proof
 
 
@@ -876,9 +950,21 @@ def _idempotent_lock_path(path: Path | str) -> Path:
 class MerkleProvenanceLedger:
     """Append-only tamper-evident JSONL action-provenance Merkle ledger."""
 
-    def __init__(self, ledger_path: Path | str) -> None:
+    def __init__(
+        self, ledger_path: Path | str, digest_alg: str = DEFAULT_DIGEST_ALG
+    ) -> None:
         self.path = Path(ledger_path)
         self._lock_path = _idempotent_lock_path(self.path)
+        self._digest_alg: str = normalize_digest_alg(digest_alg)
+
+    def _resolve_digest_alg(self, existing: Sequence[LedgerEntry]) -> str:
+        if existing:
+            return existing[0].digest_alg
+        return self._digest_alg
+
+    @property
+    def digest_alg(self) -> str:
+        return self._digest_alg
 
     def read_entries(self) -> list[LedgerEntry]:
         """Read all entries currently stored in the JSONL ledger."""
@@ -902,9 +988,10 @@ class MerkleProvenanceLedger:
     def merkle_root(self) -> str:
         """Return the current Merkle root of the ledger."""
         entries = self.read_entries()
+        alg = self._resolve_digest_alg(entries)
         if not entries:
-            return EMPTY_TREE_ROOT
-        return compute_merkle_root([e.leaf_hash for e in entries])
+            return empty_tree_root_for_alg(alg)
+        return compute_merkle_root([e.leaf_hash for e in entries], digest_alg=alg)
 
     def record_action(
         self,
@@ -931,8 +1018,11 @@ class MerkleProvenanceLedger:
 
         with _cross_process_lock(self._lock_path):
             existing = self.read_entries()
+            alg = self._resolve_digest_alg(existing)
             seq = len(existing)
-            prev_entry_hash = existing[-1].entry_hash if existing else GENESIS_HASH
+            prev_entry_hash = (
+                existing[-1].entry_hash if existing else genesis_hash_for_alg(alg)
+            )
             entry_core = {
                 "seq": seq,
                 "timestamp_utc": ts,
@@ -941,11 +1031,11 @@ class MerkleProvenanceLedger:
                 "payload": payload_dict,
                 "prev_entry_hash": prev_entry_hash,
             }
-            leaf_hash = hash_leaf(entry_core)
-            entry_hash = compute_entry_hash(prev_entry_hash, leaf_hash)
+            leaf_hash = hash_leaf(entry_core, digest_alg=alg)
+            entry_hash = compute_entry_hash(prev_entry_hash, leaf_hash, digest_alg=alg)
             all_leaves = [e.leaf_hash for e in existing]
             all_leaves.append(leaf_hash)
-            root = compute_merkle_root(all_leaves)
+            root = compute_merkle_root(all_leaves, digest_alg=alg)
 
             entry = LedgerEntry(
                 seq=seq,
@@ -957,6 +1047,7 @@ class MerkleProvenanceLedger:
                 leaf_hash=leaf_hash,
                 entry_hash=entry_hash,
                 merkle_root=root,
+                digest_alg=alg,
             )
 
             _append_entry(self.path, entry, fsync=fsync)
@@ -1168,19 +1259,22 @@ class MerkleProvenanceLedger:
             if not self.path.exists():
                 return ChainCheckpoint(
                     tree_size=0,
-                    merkle_root=EMPTY_TREE_ROOT,
-                    last_entry_hash=GENESIS_HASH,
+                    merkle_root=empty_tree_root_for_alg(self._digest_alg),
+                    last_entry_hash=genesis_hash_for_alg(self._digest_alg),
                     byte_offset=0,
                 )
             byte_offset = self.path.stat().st_size
             entries = self.read_entries()
+            alg = self._resolve_digest_alg(entries)
             tree_size = len(entries)
             merkle_root = (
-                compute_merkle_root([e.leaf_hash for e in entries])
+                compute_merkle_root([e.leaf_hash for e in entries], digest_alg=alg)
                 if entries
-                else EMPTY_TREE_ROOT
+                else empty_tree_root_for_alg(alg)
             )
-            last_entry_hash = entries[-1].entry_hash if entries else GENESIS_HASH
+            last_entry_hash = (
+                entries[-1].entry_hash if entries else genesis_hash_for_alg(alg)
+            )
             return ChainCheckpoint(
                 tree_size=tree_size,
                 merkle_root=merkle_root,
@@ -1193,9 +1287,16 @@ class MerkleProvenanceLedger:
         if not isinstance(key_bytes, (bytes, bytearray)) or not key_bytes:
             raise ValueError("key_bytes must be non-empty bytes")
         entries = self.read_entries()
+        alg = self._resolve_digest_alg(entries)
         tree_size = len(entries)
-        root = compute_merkle_root([e.leaf_hash for e in entries]) if entries else EMPTY_TREE_ROOT
-        last_entry_hash = entries[-1].entry_hash if entries else GENESIS_HASH
+        root = (
+            compute_merkle_root([e.leaf_hash for e in entries], digest_alg=alg)
+            if entries
+            else empty_tree_root_for_alg(alg)
+        )
+        last_entry_hash = (
+            entries[-1].entry_hash if entries else genesis_hash_for_alg(alg)
+        )
         signed_at = _utc_now_iso()
         signing_payload = canonical_json_bytes(
             {
@@ -1218,18 +1319,20 @@ class MerkleProvenanceLedger:
     def generate_inclusion_proof(self, seq: int) -> InclusionProof:
         """Generate a compact O(log N) Merkle inclusion proof for entry *seq*."""
         entries = self.read_entries()
+        alg = self._resolve_digest_alg(entries)
         n = len(entries)
         if seq < 0 or seq >= n:
             raise IndexError(f"seq {seq} out of range for ledger of size {n}")
         leaf_hashes = [e.leaf_hash for e in entries]
-        root = compute_merkle_root(leaf_hashes)
-        siblings = tuple(_inclusion_siblings(seq, leaf_hashes))
+        root = compute_merkle_root(leaf_hashes, digest_alg=alg)
+        siblings = tuple(_inclusion_siblings(seq, leaf_hashes, digest_alg=alg))
         return InclusionProof(
             seq=seq,
             tree_size=n,
             leaf_hash=leaf_hashes[seq],
             merkle_root=root,
             siblings=siblings,
+            digest_alg=alg,
         )
 
     def generate_consistency_proof(
@@ -1237,6 +1340,7 @@ class MerkleProvenanceLedger:
     ) -> ConsistencyProof:
         """Generate an RFC 6962 consistency proof from *old_size* to *new_size*."""
         entries = self.read_entries()
+        alg = self._resolve_digest_alg(entries)
         total = len(entries)
         target_new = total if new_size is None else new_size
         if old_size < 0 or target_new < 0 or old_size > target_new or target_new > total:
@@ -1245,26 +1349,30 @@ class MerkleProvenanceLedger:
                 f"new_size={target_new}, ledger_size={total}"
             )
         leaf_hashes = [e.leaf_hash for e in entries[:target_new]]
-        old_root = compute_merkle_root(leaf_hashes[:old_size])
-        new_root = compute_merkle_root(leaf_hashes)
+        old_root = compute_merkle_root(leaf_hashes[:old_size], digest_alg=alg)
+        new_root = compute_merkle_root(leaf_hashes, digest_alg=alg)
         if old_size == 0 or old_size == target_new:
             proof_hashes: tuple[str, ...] = ()
         else:
-            proof_hashes = tuple(_consistency_subproof(old_size, leaf_hashes, True))
+            proof_hashes = tuple(
+                _consistency_subproof(old_size, leaf_hashes, True, digest_alg=alg)
+            )
         return ConsistencyProof(
             old_size=old_size,
             new_size=target_new,
             old_root=old_root,
             new_root=new_root,
             proof_hashes=proof_hashes,
+            digest_alg=alg,
         )
 
     def export_slsa_bundle(self, seq: int | None = None) -> dict[str, Any]:
         """Export a self-contained SLSA-for-Agents provenance attestation bundle."""
         entries = self.read_entries()
+        alg = self._resolve_digest_alg(entries)
         n = len(entries)
         leaf_hashes = [e.leaf_hash for e in entries]
-        root = compute_merkle_root(leaf_hashes)
+        root = compute_merkle_root(leaf_hashes, digest_alg=alg)
 
         if seq is not None:
             if seq < 0 or seq >= n:
@@ -1277,8 +1385,8 @@ class MerkleProvenanceLedger:
             {
                 "name": f"{e.action_type}:{e.seq}",
                 "digest": {
-                    "sha256_leaf": e.leaf_hash,
-                    "sha256_entry": e.entry_hash,
+                    f"{alg}_leaf": e.leaf_hash,
+                    f"{alg}_entry": e.entry_hash,
                 },
             }
             for e in selected
@@ -1289,7 +1397,8 @@ class MerkleProvenanceLedger:
                 tree_size=n,
                 leaf_hash=e.leaf_hash,
                 merkle_root=root,
-                siblings=tuple(_inclusion_siblings(e.seq, leaf_hashes)),
+                siblings=tuple(_inclusion_siblings(e.seq, leaf_hashes, digest_alg=alg)),
+                digest_alg=alg,
             ).to_dict()
             for e in selected
         ]
@@ -1298,6 +1407,7 @@ class MerkleProvenanceLedger:
             "schema_version": SCHEMA_VERSION,
             "predicate_type": SLSA_PREDICATE_TYPE,
             "generated_at_utc": _utc_now_iso(),
+            "digest_alg": alg,
             "tree_size": n,
             "merkle_root": root,
             "subjects": subjects,
@@ -1317,6 +1427,7 @@ def append_hook_provenance_receipt(
     utc: str | None = None,
     actor: str = "hook",
     fsync: bool = False,
+    digest_alg: str = DEFAULT_DIGEST_ALG,
 ) -> LedgerEntry:
     """Append a lightweight, secret-redacted, RFC 6962 hash-chained hook receipt.
 
@@ -1343,7 +1454,8 @@ def append_hook_provenance_receipt(
 
     with _cross_process_lock(lock_path):
         all_leaves: list[str] = []
-        prev_entry_hash = GENESIS_HASH
+        alg = normalize_digest_alg(digest_alg)
+        prev_entry_hash: str | None = None
         if path.exists():
             raw_text = path.read_text(encoding="utf-8")
             for line_no, line in enumerate(raw_text.splitlines(), start=1):
@@ -1356,8 +1468,13 @@ def append_hook_provenance_receipt(
                     raise ValueError(
                         f"Corrupt JSON on line {line_no} of {path.name}: {exc}"
                     ) from exc
+                if not all_leaves:
+                    alg = _infer_or_normalize_alg(obj, "merkle_root")
                 all_leaves.append(str(obj["leaf_hash"]))
                 prev_entry_hash = str(obj["entry_hash"])
+
+        if prev_entry_hash is None:
+            prev_entry_hash = genesis_hash_for_alg(alg)
 
         seq = len(all_leaves)
         entry_core = {
@@ -1368,10 +1485,10 @@ def append_hook_provenance_receipt(
             "payload": payload,
             "prev_entry_hash": prev_entry_hash,
         }
-        leaf_hash = hash_leaf(entry_core)
-        entry_hash = compute_entry_hash(prev_entry_hash, leaf_hash)
+        leaf_hash = hash_leaf(entry_core, digest_alg=alg)
+        entry_hash = compute_entry_hash(prev_entry_hash, leaf_hash, digest_alg=alg)
         all_leaves.append(leaf_hash)
-        root = compute_merkle_root(all_leaves)
+        root = compute_merkle_root(all_leaves, digest_alg=alg)
 
         entry = LedgerEntry(
             seq=seq,
@@ -1383,6 +1500,7 @@ def append_hook_provenance_receipt(
             leaf_hash=leaf_hash,
             entry_hash=entry_hash,
             merkle_root=root,
+            digest_alg=alg,
         )
 
         _append_entry(path, entry, fsync=fsync)

@@ -13,10 +13,16 @@ chunks within a caller-supplied budget ceiling:
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
+
+from fractalpus.memory_cells.anchor_priority_fidelity_verifier import (
+    AnchorFidelityVerdict,
+    ShiftPackingSnapshot,
+    verify_cross_shift_anchor_fidelity,
+)
 
 __all__ = [
     "SELECTIVE_BUDGET_PACKER_SCHEMA_VERSION",
@@ -24,6 +30,7 @@ __all__ = [
     "PackedContextReceipt",
     "format_packed_context",
     "pack_selective_context_budget",
+    "verify_shift_packing_chain",
 ]
 
 SELECTIVE_BUDGET_PACKER_SCHEMA_VERSION = "ge1.selective_budget_packer.v1"
@@ -346,3 +353,19 @@ def format_packed_context(
 ) -> str:
     """Join packed item contents in deterministic receipt order."""
     return separator.join(item.content for item in receipt.packed_items if item.content)
+
+
+def verify_shift_packing_chain(
+    receipts: Sequence[PackedContextReceipt],
+    *,
+    mandatory_anchor_ids: Iterable[str] | None = None,
+) -> AnchorFidelityVerdict:
+    """Verify cross-shift anchor survival and priority stability across receipts."""
+    snapshots = [
+        ShiftPackingSnapshot.from_receipt(shift_index, receipt)
+        for shift_index, receipt in enumerate(receipts)
+    ]
+    return verify_cross_shift_anchor_fidelity(
+        snapshots,
+        mandatory_anchor_ids=mandatory_anchor_ids,
+    )

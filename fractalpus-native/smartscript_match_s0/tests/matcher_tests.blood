@@ -338,3 +338,225 @@ test "match_command token overlap fallback ranks below exact motif" {
     assert(resp_overlap.capability_id == "cap.overlap")
     assert(resp_overlap.score == 20.0)
 }
+
+pub fn test_to_lower_ascii_and_contains_substr_boundaries() -> u8 {
+    assert(to_lower_ascii("ABCxyz019_-!@#") == "abcxyz019_-!@#")
+    assert(to_lower_ascii("") == "")
+    assert(to_lower_ascii("already_lower") == "already_lower")
+
+    assert(contains_substr("hello world", ""))
+    assert(contains_substr("", ""))
+    assert(!contains_substr("", "a"))
+    assert(!contains_substr("ab", "abc"))
+    assert(contains_substr("hello world", "hello"))
+    assert(contains_substr("hello world", "world"))
+    assert(contains_substr("hello world", "lo wo"))
+    assert(!contains_substr("hello world", "WORLD"))
+    0u8
+}
+
+pub fn test_tokenize_ascii_dedup_and_delimiters() -> u8 {
+    let empty_toks = tokenize_ascii("   ---///...   ")
+    assert(empty_toks.len() == 0u64)
+
+    let toks = tokenize_ascii("Ruff-Check, ruff_check! Python3.11 & python3")
+    assert(toks.len() == 4u64)
+    assert(toks[0u64] == "ruff")
+    assert(toks[1u64] == "check")
+    assert(toks[2u64] == "python3")
+    assert(toks[3u64] == "11")
+    0u8
+}
+
+pub fn test_is_allow_adhoc_bypass_case_insensitive_variants() -> u8 {
+    assert(is_allow_adhoc_bypass("cmd --ALLOW-ADHOC"))
+    assert(is_allow_adhoc_bypass("cmd # Allow-Adhoc"))
+    assert(is_allow_adhoc_bypass("cmd #ALLOW-ADHOC"))
+    assert(is_allow_adhoc_bypass("cmd # Fractalpus:Allow-Adhoc"))
+    assert(is_allow_adhoc_bypass("cmd #FRACTALPUS:ALLOW-ADHOC"))
+    assert(!is_allow_adhoc_bypass("cmd --allow-something-else"))
+    assert(!is_allow_adhoc_bypass("cmd # adhoc"))
+    assert(!is_allow_adhoc_bypass(""))
+    0u8
+}
+
+pub fn test_query_index_missing_required_tag_excluded() -> u8 {
+    let entries: Vec<IndexEntry> = [
+        IndexEntry {
+            capability_id: "cap.one"
+            name: "Lint"
+            intent: "python lint"
+            tags: ["python", "ci"]
+        }
+        IndexEntry {
+            capability_id: "cap.both"
+            name: "Lint Both"
+            intent: "python lint"
+            tags: ["python", "ci", "security"]
+        }
+    ]
+    let req: Vec<str> = ["CI", "Security"]
+    let resp = query_index("python lint", req.view_of(), entries.view_of())
+    assert(resp.ok)
+    assert(resp.matches.len() == 1u64)
+    assert(resp.matches[0u64].capability_id == "cap.both")
+    assert(resp.tokens_saved == 1200u64)
+
+    let missing_req: Vec<str> = ["nonexistent"]
+    let resp_none = query_index("python lint", missing_req.view_of(), entries.view_of())
+    assert(resp_none.ok)
+    assert(resp_none.matches.len() == 0u64)
+    assert(resp_none.tokens_saved == 0u64)
+    0u8
+}
+
+pub fn test_query_index_tag_only_and_partial_overlap_scoring() -> u8 {
+    let entries: Vec<IndexEntry> = [
+        IndexEntry {
+            capability_id: "cap.name_hit"
+            name: "Release Manager"
+            intent: "publish artifacts"
+            tags: ["ops"]
+        }
+        IndexEntry {
+            capability_id: "cap.intent_hit"
+            name: "Ship"
+            intent: "release manager workflow"
+            tags: ["ops"]
+        }
+    ]
+    let no_tags: Vec<str> = []
+    let resp = query_index("release manager", no_tags.view_of(), entries.view_of())
+    assert(resp.ok)
+    assert(resp.matches.len() == 2u64)
+    assert(resp.matches[0u64].capability_id == "cap.intent_hit")
+    assert(resp.matches[0u64].score == 20.0)
+    assert(resp.matches[1u64].capability_id == "cap.name_hit")
+    assert(resp.matches[1u64].score == 15.0)
+    0u8
+}
+
+pub fn test_match_command_rejects_low_overlap_and_empty_motif() -> u8 {
+    let entries: Vec<CommandEntry> = [
+        CommandEntry {
+            capability_id: "cap.empty_motif"
+            name: "Empty Motif"
+            intent: "alpha beta"
+            tags: ["gamma"]
+            motifs: [""]
+            replacement_command: "fractalpus empty"
+        }
+    ]
+    let r_single = match_command("alpha", entries.view_of())
+    assert(r_single.ok && !r_single.matched)
+    assert(r_single.score == 0.0)
+
+    let r_low_ratio = match_command("alpha one two three four", entries.view_of())
+    assert(r_low_ratio.ok && !r_low_ratio.matched)
+    assert(r_low_ratio.score == 0.0)
+
+    let r_low_ratio2 = match_command("alpha beta one two three", entries.view_of())
+    assert(r_low_ratio2.ok && !r_low_ratio2.matched)
+    assert(r_low_ratio2.score == 0.0)
+
+    let r_half = match_command("alpha beta one two", entries.view_of())
+    assert(r_half.ok && r_half.matched)
+    assert(r_half.capability_id == "cap.empty_motif")
+    assert(r_half.score == 15.0)
+    0u8
+}
+
+pub fn test_match_command_case_insensitive_motif_and_empty_cmd() -> u8 {
+    let entries: Vec<CommandEntry> = [
+        CommandEntry {
+            capability_id: "cap.lint"
+            name: "Lint"
+            intent: "run lint"
+            tags: ["lint"]
+            motifs: ["RUFF CHECK"]
+            replacement_command: "fractalpus lint"
+        }
+    ]
+    let r_upper = match_command("ruff check src/main.py", entries.view_of())
+    assert(r_upper.ok && r_upper.matched)
+    assert(r_upper.capability_id == "cap.lint")
+    assert(r_upper.score == 20.0)
+
+    let r_empty = match_command("", entries.view_of())
+    assert(r_empty.ok && !r_empty.matched && !r_empty.bypassed)
+    assert(r_empty.tokens_saved == 0u64)
+    0u8
+}
+
+pub fn test_query_index_empty_intent_all_matched_when_no_required_tags() -> u8 {
+    let entries: Vec<IndexEntry> = [
+        IndexEntry {
+            capability_id: "cap.c"
+            name: "C"
+            intent: "c"
+            tags: []
+        }
+        IndexEntry {
+            capability_id: "cap.a"
+            name: "A"
+            intent: "a"
+            tags: ["x"]
+        }
+        IndexEntry {
+            capability_id: "cap.b"
+            name: "B"
+            intent: "b"
+            tags: ["y"]
+        }
+    ]
+    let no_tags: Vec<str> = []
+    let resp = query_index("", no_tags.view_of(), entries.view_of())
+    assert(resp.ok)
+    assert(resp.matches.len() == 3u64)
+    assert(resp.matches[0u64].capability_id == "cap.a")
+    assert(resp.matches[1u64].capability_id == "cap.b")
+    assert(resp.matches[2u64].capability_id == "cap.c")
+    assert(resp.tokens_saved == 1200u64)
+    0u8
+}
+
+pub fn test_match_command_bypass_overrides_exact_motif() -> u8 {
+    let entries: Vec<CommandEntry> = [
+        CommandEntry {
+            capability_id: "cap.test"
+            name: "Test"
+            intent: "run tests"
+            tags: ["test"]
+            motifs: ["pytest -q"]
+            replacement_command: "fractalpus test"
+        }
+    ]
+    let resp = match_command("pytest -q tests/ --ALLOW-ADHOC", entries.view_of())
+    assert(resp.ok)
+    assert(!resp.matched)
+    assert(resp.bypassed)
+    assert(resp.bypass_reason == "explicit_allow_adhoc")
+    assert(resp.capability_id == "")
+    assert(resp.rule_id == "")
+    assert(resp.replacement_command == "")
+    assert(resp.tokens_saved == 0u64)
+    0u8
+}
+
+pub fn test_query_index_case_insensitive_capability_id_match() -> u8 {
+    let entries: Vec<IndexEntry> = [
+        IndexEntry {
+            capability_id: "CAP.BLOOD_TEST"
+            name: "Runner"
+            intent: "execute suite"
+            tags: ["verify"]
+        }
+    ]
+    let no_tags: Vec<str> = []
+    let resp = query_index("blood_test", no_tags.view_of(), entries.view_of())
+    assert(resp.ok)
+    assert(resp.matches.len() == 1u64)
+    assert(resp.matches[0u64].capability_id == "CAP.BLOOD_TEST")
+    assert(resp.matches[0u64].score == 15.0)
+    0u8
+}

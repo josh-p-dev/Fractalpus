@@ -142,3 +142,92 @@ pub fn test_idempotent_meld_sync_merging_and_precedence() -> u8 {
     assert(bad_rev.next_revision == 4i64)
     0u8
 }
+
+pub fn test_individual_negative_counts_mark_invalid() -> u8 {
+    let base = MeldSyncInput {
+        fast_accept: 0i64,
+        semantic_merge: 0i64,
+        quarantine_conflict: 0i64,
+        reject_regression: 0i64,
+        hold_needs_evidence: 0i64,
+        expected_revision: 1i64,
+        current_revision: 1i64,
+        consent_allowed: true,
+    }
+    let a = base
+    a.semantic_merge = -1i64
+    let va = evaluate_meld_sync(a)
+    assert(!va.valid && va.status == "invalid" && va.next_revision == 1i64)
+
+    let b = base
+    b.quarantine_conflict = -2i64
+    let vb = evaluate_meld_sync(b)
+    assert(!vb.valid && vb.status == "invalid")
+
+    let c = base
+    c.reject_regression = -1i64
+    let vc = evaluate_meld_sync(c)
+    assert(!vc.valid && vc.status == "invalid")
+
+    let d = base
+    d.hold_needs_evidence = -3i64
+    let vd = evaluate_meld_sync(d)
+    assert(!vd.valid && vd.status == "invalid")
+    0u8
+}
+
+pub fn test_negative_revisions_and_consent_precedence() -> u8 {
+    let neg_rev = evaluate_meld_sync(MeldSyncInput {
+        fast_accept: 1i64,
+        semantic_merge: 0i64,
+        quarantine_conflict: 0i64,
+        reject_regression: 0i64,
+        hold_needs_evidence: 0i64,
+        expected_revision: -1i64,
+        current_revision: -1i64,
+        consent_allowed: true,
+    })
+    assert(!neg_rev.valid)
+    assert(neg_rev.status == "invalid")
+    assert(neg_rev.reason_codes[0] == "INVALID_REVISION")
+
+    let blocked_over_q = evaluate_meld_sync(MeldSyncInput {
+        fast_accept: 1i64,
+        semantic_merge: 0i64,
+        quarantine_conflict: 2i64,
+        reject_regression: 1i64,
+        hold_needs_evidence: 1i64,
+        expected_revision: 5i64,
+        current_revision: 5i64,
+        consent_allowed: false,
+    })
+    assert(blocked_over_q.valid)
+    assert(blocked_over_q.status == "blocked")
+    assert(blocked_over_q.next_revision == 5i64)
+    assert(blocked_over_q.total_outcomes == 5i64)
+    0u8
+}
+
+pub fn test_fail_safe_verdict_json_roundtrip_and_cli_aliases() -> u8 {
+    let raw = fail_safe_verdict_json("MALFORMED_INPUT")
+    let decoded = std.json.decode<MeldSyncVerdict>(raw) catch {
+        _ => {
+            assert(false)
+            return 1u8
+        }
+    }
+    assert(!decoded.ok)
+    assert(!decoded.valid)
+    assert(decoded.status == "invalid")
+    assert(decoded.next_revision == -1i64)
+    assert(decoded.reason_codes[0] == "MALFORMED_INPUT")
+
+    provide { std.sys.Stdio.Capture } {
+        let empty_args: Vec<str> = Vec.new()
+        assert(run_cli_args(empty_args.view_of()) == 0u8)
+        assert(run_cli_args(["-V"]) == 0u8)
+        assert(run_cli_args(["version"]) == 0u8)
+        assert(run_cli_args(["--health"]) == 0u8)
+        0u8
+    }
+}

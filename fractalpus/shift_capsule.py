@@ -8,11 +8,11 @@ a 5-Gate SHA-256 Freshness Proof and granular dependency invalidation.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -48,16 +48,20 @@ _REQUIRED_FIELDS = (
 )
 
 __all__ = [
-    "SCHEMA_VERSION",
     "MAX_CAPSULE_CHARS",
+    "SCHEMA_VERSION",
     "ShiftCapsuleV1",
-    "_hash_file",
+    "ShiftHandoffSynthesisResult",
+    "ThreeGearVerificationResult",
     "_combined_digest",
+    "_hash_file",
     "build_shift_capsule",
-    "verify_shift_capsule",
-    "save_shift_capsule",
     "load_shift_capsule",
     "render_capsule_injection",
+    "save_shift_capsule",
+    "synthesize_handoff_capsule",
+    "verify_handoff_three_gear",
+    "verify_shift_capsule",
 ]
 
 
@@ -265,7 +269,7 @@ class ShiftCapsuleV1:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ShiftCapsuleV1:
         if not isinstance(data, dict):
-            raise ValueError("ShiftCapsuleV1 data must be a dict")
+            raise ValueError("ShiftCapsuleV1 data must be a dict")  # noqa: TRY004
         raw_status = data.get("freshness_status")
         status = (
             raw_status
@@ -381,8 +385,8 @@ def _tampered_capsule(raw: Any) -> ShiftCapsuleV1:
                 stale_files=stale_files,
                 freshness_status="tampered",
             )
-        except Exception:
-            pass
+        except (TypeError, ValueError, KeyError, AttributeError):
+            return ShiftCapsuleV1(freshness_status="tampered")
     return ShiftCapsuleV1(freshness_status="tampered")
 
 
@@ -754,3 +758,597 @@ def render_capsule_injection(
 
     rendered = "\n".join(out_lines)
     return _truncate(rendered, limit)
+
+
+# ---------------------------------------------------------------------------
+# Lazy model resolution (zero hardcoded model slug literals)
+# ---------------------------------------------------------------------------
+
+_VALID_S1_DECISIONS = frozenset({"act", "escalate", "hold"})
+
+
+def _resolve_s1_model() -> str | None:
+    """Resolve the hosted System-1 model id lazily from ``budget.ledger``."""
+    try:
+        from fractalpus.budget.ledger import HOSTED_JEV_MODEL_ID
+
+        return str(HOSTED_JEV_MODEL_ID) if HOSTED_JEV_MODEL_ID else None
+    except ImportError:
+        return None
+
+
+def _resolve_s2_model() -> str | None:
+    """Resolve the System-2 floor model id lazily from ``openrouter_floor``."""
+    try:
+        from fractalpus.smartscripts.s2_providers.openrouter_floor import (
+            DEFAULT_OPENROUTER_FLOOR_MODEL,
+        )
+
+        return (
+            str(DEFAULT_OPENROUTER_FLOOR_MODEL)
+            if DEFAULT_OPENROUTER_FLOOR_MODEL
+            else None
+        )
+    except ImportError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 3-Gear SmartScript verification & lossless shift handoff synthesis
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ThreeGearVerificationResult:
+    """Outcome of running S0 -> S1 -> S2 verification on a shift capsule."""
+
+    overall_status: str  # "verified" | "partial_stale" | "healed" | "approved" | "escalated" | "rejected"
+    s0_status: str  # "fresh" | "partial_stale" | "expired" | "tampered"
+    s0_stale_files: tuple[str, ...] = ()
+    s1_model: str | None = None
+    s1_decision: str = "unavailable"  # "act" | "escalate" | "hold" | "skipped_tampered" | "skipped_expired" | "unavailable"
+    s1_confidence: float | None = None
+    s1_rationale: str = ""
+    s2_model: str | None = None
+    s2_invoked: bool = False
+    s2_status: str = "not_needed"  # "not_needed" | "healed" | "approved" | "rejected" | "skipped_tampered" | "skipped_expired" | "unavailable"
+    s2_healing_actions: tuple[str, ...] = ()
+    gears_executed: tuple[str, ...] = ()
+    capsule: ShiftCapsuleV1 = field(default_factory=ShiftCapsuleV1)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "overall_status": self.overall_status,
+            "s0_status": self.s0_status,
+            "s0_stale_files": list(self.s0_stale_files),
+            "s1_model": self.s1_model,
+            "s1_decision": self.s1_decision,
+            "s1_confidence": self.s1_confidence,
+            "s1_rationale": self.s1_rationale,
+            "s2_model": self.s2_model,
+            "s2_invoked": self.s2_invoked,
+            "s2_status": self.s2_status,
+            "s2_healing_actions": list(self.s2_healing_actions),
+            "gears_executed": list(self.gears_executed),
+            "capsule": self.capsule.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class ShiftHandoffSynthesisResult:
+    """Outcome of lossless zero-compaction shift handoff synthesis."""
+
+    capsule: ShiftCapsuleV1
+    injection: str
+    handoff_digest: str
+    preserved_intent_count: int
+    preserved_invariant_count: int
+    preserved_receipt_count: int
+    preserved_pointer_count: int
+    carried_forward_count: int
+    quarantined_previous_status: str | None
+    overflow_pointer: str | None
+    lossless: bool
+    verification: ThreeGearVerificationResult | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "capsule": self.capsule.to_dict(),
+            "injection": self.injection,
+            "handoff_digest": self.handoff_digest,
+            "preserved_intent_count": self.preserved_intent_count,
+            "preserved_invariant_count": self.preserved_invariant_count,
+            "preserved_receipt_count": self.preserved_receipt_count,
+            "preserved_pointer_count": self.preserved_pointer_count,
+            "carried_forward_count": self.carried_forward_count,
+            "quarantined_previous_status": self.quarantined_previous_status,
+            "overflow_pointer": self.overflow_pointer,
+            "lossless": self.lossless,
+            "verification": (
+                self.verification.to_dict() if self.verification is not None else None
+            ),
+        }
+
+
+def _invoke_live_s1(
+    payload: dict[str, Any],
+    *,
+    model: str | None,
+) -> Mapping[str, Any] | None:
+    """Lazily call ``fractalpus.smartscripts.jev_s1_adapter.ask_s1_pack``."""
+    try:
+        from fractalpus.smartscripts.jev_s1_adapter import ask_s1_pack
+    except ImportError:
+        return None
+
+    questions = [
+        {
+            "id": "handoff_integrity",
+            "type": "noul",
+            "instructions": (
+                "Is this shift handoff capsule internally consistent and safe to "
+                "act on without System-2 escalation?"
+            ),
+        }
+    ]
+    call_kwargs: dict[str, Any] = {}
+    if model is not None:
+        call_kwargs["model"] = model
+    decision = ask_s1_pack(payload, questions, **call_kwargs)
+    return {
+        "decision": getattr(decision, "tri_state", "escalate"),
+        "confidence": getattr(decision, "confidence", None),
+        "rationale": str(
+            getattr(decision, "error", None)
+            or getattr(decision, "skipped_reason", None)
+            or ""
+        ),
+        "model": getattr(decision, "answered_model", None) or model,
+    }
+
+
+def _invoke_live_s2(
+    payload: dict[str, Any],
+    *,
+    model: str | None,
+    base_dir: str | Path | None,
+) -> Mapping[str, Any] | None:
+    """Lazily call ``OpenRouterFloorProvider`` for System-2 review/healing."""
+    try:
+        from fractalpus.smartscripts.s2_providers.base import MultimodalS2Request
+        from fractalpus.smartscripts.s2_providers.openrouter_floor import (
+            OpenRouterFloorProvider,
+        )
+    except ImportError:
+        return None
+
+    provider = OpenRouterFloorProvider(model=model)
+    if not provider.is_available(cwd=base_dir):
+        return None
+
+    request = MultimodalS2Request(
+        prompt=json.dumps(payload, sort_keys=True, default=str),
+        model=model,
+        repo_root=Path(base_dir) if base_dir is not None else None,
+        metadata={
+            "s0_status": payload.get("s0_status"),
+            "stale_files": list(payload.get("stale_files", ())),
+        },
+    )
+    response = provider.invoke(request)
+    if isinstance(response.payload, Mapping):
+        result = dict(response.payload)
+        result.setdefault("model", response.model or model)
+        return result
+    if response.status != "ok":
+        return {
+            "status": "rejected",
+            "healing_actions": [],
+            "model": response.model or model,
+        }
+    return {
+        "status": "approved",
+        "healing_actions": [],
+        "model": response.model or model,
+    }
+
+
+def verify_handoff_three_gear(
+    capsule: ShiftCapsuleV1 | dict[str, Any],
+    *,
+    base_dir: str | Path | None = None,
+    now: datetime | str | None = None,
+    s1_verifier: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+    s2_healer: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+    allow_live_s1: bool = False,
+    allow_live_s2: bool = False,
+) -> ThreeGearVerificationResult:
+    """Verify a shift handoff capsule through the S0 -> S1 -> S2 3-Gear pipeline.
+
+    - Gate S0 always runs the deterministic 5-Gate SHA-256 Freshness Proof.
+      ``tampered`` or ``expired`` capsules fail closed immediately.
+    - Gate S1 invokes ``s1_verifier`` (or lazily ``ask_s1_pack`` when
+      ``allow_live_s1=True``).
+    - Gate S2 runs when ``s0_status == "partial_stale"`` or S1 returns
+      ``escalate``, ``hold``, or ``unavailable``. A healed capsule returned by
+      S2 is re-verified through S0 before acceptance.
+    """
+    s0_capsule = verify_shift_capsule(capsule, base_dir=base_dir, now=now)
+    s0_status = s0_capsule.freshness_status
+    s0_stale_files = tuple(s0_capsule.stale_files)
+
+    if s0_status in ("tampered", "expired"):
+        skip_token = f"skipped_{s0_status}"
+        return ThreeGearVerificationResult(
+            overall_status="rejected",
+            s0_status=s0_status,
+            s0_stale_files=s0_stale_files,
+            s1_model=None,
+            s1_decision=skip_token,
+            s1_confidence=None,
+            s1_rationale="",
+            s2_model=None,
+            s2_invoked=False,
+            s2_status=skip_token,
+            s2_healing_actions=(),
+            gears_executed=("S0",),
+            capsule=s0_capsule,
+        )
+
+    gears_executed: list[str] = ["S0"]
+    s1_model = _resolve_s1_model()
+    s2_model = _resolve_s2_model()
+
+    # Gate S1
+    s1_payload: dict[str, Any] = {
+        "capsule_id": s0_capsule.capsule_id,
+        "scope_id": s0_capsule.scope_id,
+        "wave_id": s0_capsule.wave_id,
+        "s0_status": s0_status,
+        "stale_files": list(s0_stale_files),
+        "invariants": [
+            dict(inv, depends_on=list(inv.get("depends_on", ())))
+            for inv in s0_capsule.invariants
+        ],
+        "verified_receipts": [
+            dict(rec, depends_on=list(rec.get("depends_on", ())))
+            for rec in s0_capsule.verified_receipts
+        ],
+        "blackboard_pointers": list(s0_capsule.blackboard_pointers),
+        "model": s1_model,
+    }
+
+    s1_decision = "unavailable"
+    s1_confidence: float | None = None
+    s1_rationale = ""
+    raw_s1: Mapping[str, Any] | None = None
+
+    if s1_verifier is not None:
+        raw_s1 = s1_verifier(s1_payload)
+        gears_executed.append("S1")
+    elif allow_live_s1:
+        raw_s1 = _invoke_live_s1(s1_payload, model=s1_model)
+        if raw_s1 is not None:
+            gears_executed.append("S1")
+
+    if raw_s1 is not None:
+        raw_dec = str(raw_s1.get("decision", "")).strip().lower()
+        s1_decision = raw_dec if raw_dec in _VALID_S1_DECISIONS else "escalate"
+        raw_conf = raw_s1.get("confidence")
+        if isinstance(raw_conf, (int, float)) and not isinstance(raw_conf, bool):
+            s1_confidence = float(raw_conf)
+        s1_rationale = str(raw_s1.get("rationale", "") or "")
+        if raw_s1.get("model"):
+            s1_model = str(raw_s1["model"])
+
+    # Determine whether Gate S2 is needed
+    s2_needed = (s0_status == "partial_stale") or (
+        s1_decision in ("escalate", "hold", "unavailable")
+    )
+    if not s2_needed:
+        return ThreeGearVerificationResult(
+            overall_status="verified",
+            s0_status=s0_status,
+            s0_stale_files=s0_stale_files,
+            s1_model=s1_model,
+            s1_decision=s1_decision,
+            s1_confidence=s1_confidence,
+            s1_rationale=s1_rationale,
+            s2_model=s2_model,
+            s2_invoked=False,
+            s2_status="not_needed",
+            s2_healing_actions=(),
+            gears_executed=tuple(gears_executed),
+            capsule=s0_capsule,
+        )
+
+    # Gate S2
+    s2_payload: dict[str, Any] = {
+        "s0_status": s0_status,
+        "stale_files": list(s0_stale_files),
+        "s1_decision": s1_decision,
+        "s1_confidence": s1_confidence,
+        "s1_rationale": s1_rationale,
+        "capsule": s0_capsule.to_dict(),
+        "model": s2_model,
+    }
+
+    s2_invoked = False
+    raw_s2: Mapping[str, Any] | None = None
+    if s2_healer is not None:
+        raw_s2 = s2_healer(s2_payload)
+        s2_invoked = True
+        gears_executed.append("S2")
+    elif allow_live_s2:
+        raw_s2 = _invoke_live_s2(s2_payload, model=s2_model, base_dir=base_dir)
+        if raw_s2 is not None:
+            s2_invoked = True
+            gears_executed.append("S2")
+
+    if raw_s2 is None:
+        return ThreeGearVerificationResult(
+            overall_status="escalated",
+            s0_status=s0_status,
+            s0_stale_files=s0_stale_files,
+            s1_model=s1_model,
+            s1_decision=s1_decision,
+            s1_confidence=s1_confidence,
+            s1_rationale=s1_rationale,
+            s2_model=s2_model,
+            s2_invoked=False,
+            s2_status="unavailable",
+            s2_healing_actions=(),
+            gears_executed=tuple(gears_executed),
+            capsule=s0_capsule,
+        )
+
+    if raw_s2.get("model"):
+        s2_model = str(raw_s2["model"])
+    actions_raw = raw_s2.get("healing_actions", ())
+    s2_healing_actions = (
+        tuple(str(a) for a in actions_raw)
+        if isinstance(actions_raw, (list, tuple))
+        else ()
+    )
+    raw_s2_status = str(raw_s2.get("status", "")).strip().lower()
+
+    if raw_s2_status == "healed" and raw_s2.get("healed_capsule") is not None:
+        reverified = verify_shift_capsule(
+            raw_s2["healed_capsule"], base_dir=base_dir, now=now
+        )
+        if reverified.freshness_status in ("fresh", "partial_stale"):
+            s2_status = "healed"
+            overall_status = "healed"
+            final_capsule = reverified
+        else:
+            s2_status = "rejected"
+            overall_status = "rejected"
+            final_capsule = reverified
+    elif raw_s2_status == "approved":
+        s2_status = "approved"
+        overall_status = "partial_stale" if s0_status == "partial_stale" else "approved"
+        final_capsule = s0_capsule
+    else:
+        s2_status = "rejected"
+        overall_status = "rejected"
+        final_capsule = s0_capsule
+
+    return ThreeGearVerificationResult(
+        overall_status=overall_status,
+        s0_status=s0_status,
+        s0_stale_files=s0_stale_files,
+        s1_model=s1_model,
+        s1_decision=s1_decision,
+        s1_confidence=s1_confidence,
+        s1_rationale=s1_rationale,
+        s2_model=s2_model,
+        s2_invoked=s2_invoked,
+        s2_status=s2_status,
+        s2_healing_actions=s2_healing_actions,
+        gears_executed=tuple(gears_executed),
+        capsule=final_capsule,
+    )
+
+
+def _normalize_intent_item(
+    item: str | dict[str, Any],
+    base_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    if isinstance(item, str):
+        text = item
+        deps: list[str] = []
+    elif isinstance(item, Mapping):
+        text = str(item["text"])
+        deps = _normalize_depends_on(item.get("depends_on", ()), base_dir=base_dir)
+    else:
+        raise TypeError(f"Intent item must be str or mapping, got {type(item).__name__}")
+    if not text.startswith("[INTENT]"):
+        text = f"[INTENT] {text}"
+    return {"text": text, "depends_on": deps, "stale": False}
+
+
+def _is_render_truncated(capsule: ShiftCapsuleV1, injection: str) -> bool:
+    """Return True if any invariant, receipt, or pointer was omitted or truncated."""
+    rendered_lines = set(injection.splitlines())
+    for inv in capsule.invariants:
+        prefix = "- [STALE] " if inv.get("stale", False) else "- "
+        if f"{prefix}{inv['text']}" not in rendered_lines:
+            return True
+    for rec in capsule.verified_receipts:
+        prefix = (
+            f"- [STALE exit={rec['exit_code']}] "
+            if rec.get("stale", False)
+            else f"- [exit={rec['exit_code']}] "
+        )
+        if f"{prefix}{rec['cmd']}" not in rendered_lines:
+            return True
+    for ptr in capsule.blackboard_pointers:
+        if f"- {ptr}" not in rendered_lines:
+            return True
+    return False
+
+
+def synthesize_handoff_capsule(
+    *,
+    scope_id: str,
+    wave_id: str,
+    git_head_sha: str,
+    covered_files: Iterable[str | Path],
+    base_dir: str | Path | None = None,
+    intent_items: Iterable[str | dict[str, Any]] = (),
+    verified_receipts: Iterable[dict[str, Any]] = (),
+    invariants: Iterable[dict[str, Any]] = (),
+    blackboard_pointers: Iterable[str] = (),
+    previous_capsule: ShiftCapsuleV1 | dict[str, Any] | None = None,
+    archive_path: str | Path | None = None,
+    ttl_seconds: float = 86400.0,
+    max_chars: int = MAX_CAPSULE_CHARS,
+    now: datetime | str | None = None,
+    verify_three_gear: bool = False,
+    s1_verifier: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+    s2_healer: Callable[[dict[str, Any]], Mapping[str, Any]] | None = None,
+    allow_live_s1: bool = False,
+    allow_live_s2: bool = False,
+) -> ShiftHandoffSynthesisResult:
+    """Synthesize a lossless, zero-compaction ``ShiftCapsuleV1`` handoff artifact."""
+    norm_intents = [
+        _normalize_intent_item(item, base_dir=base_dir) for item in intent_items
+    ]
+    current_invariants = [
+        _normalize_invariant(inv, base_dir=base_dir, stale=False) for inv in invariants
+    ]
+    current_receipts = [
+        _normalize_receipt(rec, base_dir=base_dir, stale=False)
+        for rec in verified_receipts
+    ]
+    current_pointers = [str(ptr) for ptr in blackboard_pointers]
+
+    quarantined_previous_status: str | None = None
+    carried_invariants: list[dict[str, Any]] = []
+    carried_receipts: list[dict[str, Any]] = []
+    carried_pointers: list[str] = []
+    carried_forward_count = 0
+    quarantine_pointers: list[str] = []
+
+    if previous_capsule is not None:
+        prev_verified = verify_shift_capsule(
+            previous_capsule, base_dir=base_dir, now=now
+        )
+        if prev_verified.freshness_status in ("tampered", "expired"):
+            quarantined_previous_status = prev_verified.freshness_status
+            quarantine_pointers.append(
+                f"quarantined_previous:{prev_verified.freshness_status}:{prev_verified.capsule_id[:12]}"
+            )
+        else:
+            carried_invariants = [
+                _normalize_invariant(inv, base_dir=base_dir, stale=False)
+                for inv in prev_verified.invariants
+                if not inv.get("stale", False)
+            ]
+            carried_receipts = [
+                _normalize_receipt(rec, base_dir=base_dir, stale=False)
+                for rec in prev_verified.verified_receipts
+                if not rec.get("stale", False)
+            ]
+            carried_pointers = [str(ptr) for ptr in prev_verified.blackboard_pointers]
+            carried_forward_count = (
+                len(carried_invariants) + len(carried_receipts) + len(carried_pointers)
+            )
+
+    # Deduplicate preserving order (intents placed FIRST in invariants).
+    seen_invariants: set[tuple[str, tuple[str, ...]]] = set()
+    all_invariants: list[dict[str, Any]] = []
+    for inv in (*norm_intents, *current_invariants, *carried_invariants):
+        key = (inv["text"], tuple(inv["depends_on"]))
+        if key not in seen_invariants:
+            seen_invariants.add(key)
+            all_invariants.append(inv)
+
+    seen_receipts: set[tuple[str, int, tuple[str, ...]]] = set()
+    all_receipts: list[dict[str, Any]] = []
+    for rec in (*current_receipts, *carried_receipts):
+        key = (rec["cmd"], int(rec["exit_code"]), tuple(rec["depends_on"]))
+        if key not in seen_receipts:
+            seen_receipts.add(key)
+            all_receipts.append(rec)
+
+    seen_pointers: set[str] = set()
+    all_pointers: list[str] = []
+    for ptr in (*current_pointers, *carried_pointers, *quarantine_pointers):
+        if ptr not in seen_pointers:
+            seen_pointers.add(ptr)
+            all_pointers.append(ptr)
+
+    capsule = build_shift_capsule(
+        scope_id=scope_id,
+        wave_id=wave_id,
+        git_head_sha=git_head_sha,
+        covered_files=covered_files,
+        base_dir=base_dir,
+        verified_receipts=all_receipts,
+        invariants=all_invariants,
+        blackboard_pointers=all_pointers,
+        ttl_seconds=ttl_seconds,
+        max_chars=max_chars,
+        now=now,
+    )
+
+    handoff_digest = storage_io.sha256_canonical(
+        {
+            "capsule_id": capsule.capsule_id,
+            "scope_id": str(scope_id),
+            "wave_id": str(wave_id),
+            "git_head_sha": str(git_head_sha),
+            "intent_count": len(norm_intents),
+            "invariant_count": len(all_invariants),
+            "receipt_count": len(all_receipts),
+            "pointer_count": len(all_pointers),
+        }
+    )
+
+    effective_max_chars = max(0, min(int(max_chars), MAX_CAPSULE_CHARS))
+    injection = render_capsule_injection(capsule, max_chars=effective_max_chars)
+
+    if archive_path is not None:
+        save_shift_capsule(archive_path, capsule)
+
+    truncated = _is_render_truncated(capsule, injection)
+    if truncated:
+        if archive_path is not None:
+            overflow_pointer: str | None = (
+                f"archive:{archive_path}#sha256={capsule.capsule_id[:12]}"
+            )
+            lossless = True
+        else:
+            overflow_pointer = f"capsule:{capsule.capsule_id}"
+            lossless = False
+    else:
+        overflow_pointer = None
+        lossless = True
+
+    verification: ThreeGearVerificationResult | None = None
+    if verify_three_gear:
+        verification = verify_handoff_three_gear(
+            capsule,
+            base_dir=base_dir,
+            now=now,
+            s1_verifier=s1_verifier,
+            s2_healer=s2_healer,
+            allow_live_s1=allow_live_s1,
+            allow_live_s2=allow_live_s2,
+        )
+
+    return ShiftHandoffSynthesisResult(
+        capsule=capsule,
+        injection=injection,
+        handoff_digest=handoff_digest,
+        preserved_intent_count=len(norm_intents),
+        preserved_invariant_count=len(all_invariants),
+        preserved_receipt_count=len(all_receipts),
+        preserved_pointer_count=len(all_pointers),
+        carried_forward_count=carried_forward_count,
+        quarantined_previous_status=quarantined_previous_status,
+        overflow_pointer=overflow_pointer,
+        lossless=lossless,
+        verification=verification,
+    )

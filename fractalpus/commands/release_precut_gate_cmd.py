@@ -17,7 +17,7 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "action",
-        choices=("check", "verify"),
+        choices=("check", "verify", "postcut"),
         nargs="?",
         default="check",
         help="Gate action to execute (default: check).",
@@ -84,12 +84,57 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
         default=True,
         help="Exit non-zero when any pre-cut hard gate check fails (default: True).",
     )
+    parser.add_argument(
+        "--receipt",
+        default=None,
+        help="Optional path to atomically write a JSON receipt (postcut action).",
+    )
+    parser.add_argument(
+        "--latency-ms",
+        type=float,
+        default=None,
+        help="Measured fastpath upgrade latency in milliseconds (postcut action).",
+    )
+    parser.add_argument(
+        "--latency-budget-ms",
+        type=float,
+        default=None,
+        help="Optional fastpath upgrade latency budget in milliseconds (postcut action).",
+    )
+    parser.add_argument(
+        "--import-module",
+        default="fractalpus",
+        help="Module name to probe in a clean temp dir outside repo root (postcut action).",
+    )
     parser.set_defaults(func=cmd_release_precut_gate)
     return parser
 
 
 def cmd_release_precut_gate(args: argparse.Namespace) -> int:
-    """Execute the release train hard pre-cut gate."""
+    """Execute the release train hard pre-cut gate or post-cut canary."""
+    if getattr(args, "action", "check") == "postcut":
+        from fractalpus.upgrade_cells.release_postcut_canary import (
+            DEFAULT_IMPORT_MODULE,
+            format_postcut_canary_report,
+            run_release_postcut_canary,
+        )
+
+        report = run_release_postcut_canary(
+            getattr(args, "repo_root", "."),
+            wheel_path=getattr(args, "wheel", None),
+            import_module=str(getattr(args, "import_module", DEFAULT_IMPORT_MODULE)),
+            timeout_seconds=float(getattr(args, "timeout_seconds", 60.0)),
+            upgrade_latency_ms=getattr(args, "latency_ms", None),
+            latency_budget_ms=getattr(args, "latency_budget_ms", None),
+            scan_roots=getattr(args, "scan_roots", None),
+            receipt_path=getattr(args, "receipt", None),
+        )
+        if bool(getattr(args, "as_json", False)):
+            print(json.dumps(report, indent=2, sort_keys=True, default=str))
+        else:
+            print(format_postcut_canary_report(report))
+        return 0 if report.get("passed") else 1
+
     from fractalpus.release_train.precut_hard_gate import (
         format_precut_gate_report,
         run_precut_hard_gate,

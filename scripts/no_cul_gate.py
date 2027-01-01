@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
@@ -98,10 +99,120 @@ def _read_text_file(path: Path) -> str | None:
         return None
 
 
-def scan_repo(repo_root: Path) -> list[dict[str, Any]]:
-    """Scan ``repo_root`` for legacy CUL paths and content references."""
+def _flatten_changed_files(raw_groups: list[list[str]] | None) -> list[str]:
+    if not raw_groups:
+        return []
+    result: list[str] = []
+    for group in raw_groups:
+        for item in group:
+            for part in item.split(","):
+                stripped = part.strip()
+                if stripped:
+                    result.append(stripped)
+    return result
+
+
+def _git_diff_files(repo_root: Path, base: str) -> list[str]:
+    """Return changed file paths (relative to ``repo_root``) via ``git diff``."""
+    candidates = [base]
+    if base == "origin/main":
+        candidates.append("HEAD")
+    for ref in candidates:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "diff", "--name-only", "--diff-filter=ACMR", ref],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return []
+
+
+def _scan_file(root: Path, file_path: Path, violations: list[dict[str, Any]]) -> None:
+    rel_posix = file_path.relative_to(root).as_posix()
+
+    path_match = _find_match(file_path.name)
+    if path_match is not None:
+        violations.append(
+            {
+                "file": rel_posix,
+                "line": 0,
+                "rule": RULE_PATH,
+                "detail": f"matched legacy token {path_match!r} in file path",
+            }
+        )
+
+    content = _read_text_file(file_path)
+    if content is None:
+        return
+
+    for line_no, line in enumerate(content.splitlines(), start=1):
+        match_text = _find_match(line)
+        if match_text is not None:
+            violations.append(
+                {
+                    "file": rel_posix,
+                    "line": line_no,
+                    "rule": RULE_NAME,
+                    "detail": f"matched legacy token {match_text!r}",
+                }
+            )
+
+
+def scan_repo(repo_root: Path, changed_files: list[str] | None = None) -> list[dict[str, Any]]:
+    """Scan ``repo_root`` for legacy CUL paths and content references.
+
+    When ``changed_files`` is not ``None``, scan only those files (still
+    restricted to ``SCAN_DIRS`` and preserving all rules).
+    """
     root = repo_root.resolve()
     violations: list[dict[str, Any]] = []
+
+    if changed_files is not None:
+        scan_prefixes = tuple(f"{d}/" for d in SCAN_DIRS)
+        seen_files: set[Path] = set()
+        seen_dirs: set[Path] = set()
+        for raw in changed_files:
+            candidate = Path(raw)
+            if not candidate.is_absolute():
+                candidate = root / candidate
+            try:
+                file_path = candidate.resolve()
+                rel_posix = file_path.relative_to(root).as_posix()
+            except (OSError, ValueError):
+                continue
+            if any(part in SKIP_DIRS for part in Path(rel_posix).parts):
+                continue
+            matching_dir = next(
+                (d for d, prefix in zip(SCAN_DIRS, scan_prefixes, strict=False) if rel_posix.startswith(prefix)),
+                None,
+            )
+            if matching_dir is None or not file_path.is_file() or file_path in seen_files:
+                continue
+            seen_files.add(file_path)
+
+            base = (root / matching_dir).resolve()
+            parent = file_path.parent
+            while parent != base and parent != root:
+                if parent not in seen_dirs:
+                    seen_dirs.add(parent)
+                    dir_match = _find_match(parent.name)
+                    if dir_match is not None:
+                        violations.append(
+                            {
+                                "file": parent.relative_to(root).as_posix(),
+                                "line": 0,
+                                "rule": RULE_PATH,
+                                "detail": f"matched legacy token {dir_match!r} in directory path",
+                            }
+                        )
+                parent = parent.parent
+
+            _scan_file(root, file_path, violations)
+
+        violations.sort(key=lambda v: (v["file"], v["line"], v["rule"], v["detail"]))
+        return violations
 
     for rel_dir in SCAN_DIRS:
         base = root / rel_dir
@@ -127,35 +238,7 @@ def scan_repo(repo_root: Path) -> list[dict[str, Any]]:
                     )
 
             for filename in sorted(filenames):
-                file_path = current_dir / filename
-                rel_posix = file_path.relative_to(root).as_posix()
-
-                path_match = _find_match(filename)
-                if path_match is not None:
-                    violations.append(
-                        {
-                            "file": rel_posix,
-                            "line": 0,
-                            "rule": RULE_PATH,
-                            "detail": f"matched legacy token {path_match!r} in file path",
-                        }
-                    )
-
-                content = _read_text_file(file_path)
-                if content is None:
-                    continue
-
-                for line_no, line in enumerate(content.splitlines(), start=1):
-                    match_text = _find_match(line)
-                    if match_text is not None:
-                        violations.append(
-                            {
-                                "file": rel_posix,
-                                "line": line_no,
-                                "rule": RULE_NAME,
-                                "detail": f"matched legacy token {match_text!r}",
-                            }
-                        )
+                _scan_file(root, current_dir / filename, violations)
 
     violations.sort(key=lambda v: (v["file"], v["line"], v["rule"], v["detail"]))
     return violations
@@ -186,14 +269,37 @@ def main(argv: list[str] | None = None) -> int:
         help="Repository root directory to scan (defaults to parent of scripts/).",
     )
     parser.add_argument(
+        "--changed-files",
+        nargs="+",
+        action="append",
+        default=None,
+        help="Scan only the given file paths (space- or comma-separated; repeatable).",
+    )
+    parser.add_argument(
+        "--git-diff",
+        action="store_true",
+        help="Scan only files changed according to git diff against --base.",
+    )
+    parser.add_argument(
+        "--base",
+        default="origin/main",
+        help="Git base ref for --git-diff (defaults to origin/main, falling back to HEAD).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit structured JSON report to stdout.",
     )
     args = parser.parse_args(argv)
 
-    violations = scan_repo(args.repo_root)
-    report = build_report(args.repo_root, violations)
+    repo_root = args.repo_root.resolve()
+    changed_files: list[str] | None = None
+    if args.changed_files is not None or args.git_diff:
+        changed_files = _flatten_changed_files(args.changed_files)
+        if args.git_diff:
+            changed_files.extend(_git_diff_files(repo_root, args.base))
+    violations = scan_repo(repo_root, changed_files=changed_files)
+    report = build_report(repo_root, violations)
 
     if args.json:
         print(json.dumps(report, indent=2))

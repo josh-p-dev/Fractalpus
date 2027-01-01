@@ -42,6 +42,10 @@ from fractalpus.capsules.genius_capsule_v1 import (
 from fractalpus.capsules.genius_capsule_v1 import (
     verify_capsule as _verify_executable_capsule,
 )
+from fractalpus.capsules.handoff_integrity import (
+    HandoffIntegrityReport,
+    verify_shift_handoff_integrity,
+)
 
 __all__ = [
     "DEFAULT_KEYRING_ENV_VAR",
@@ -50,6 +54,7 @@ __all__ = [
     "CapsuleImportReceipt",
     "CapsuleVerificationError",
     "HandoffCapsuleV1",
+    "HandoffIntegrityReport",
     "ShiftHandoffState",
     "export_capsule",
     "export_shift_handoff_capsule",
@@ -62,6 +67,7 @@ __all__ = [
     "save_capsule",
     "verify_capsule",
     "verify_shift_handoff_capsule",
+    "verify_shift_handoff_integrity",
 ]
 
 DEFAULT_SIGNING_KEY_ENV_VAR = "FRACTALPUS_CAPSULE_SIGNING_KEY"
@@ -1284,6 +1290,12 @@ def verify_shift_handoff_capsule(
     else:
         try:
             ShiftHandoffState.from_dict(cap.shift_handoff)
+            integrity_report = verify_shift_handoff_integrity(
+                cap.to_dict(),
+                previous_timestamp_utc=cap.created_at_utc,
+            )
+            if not integrity_report.ok:
+                extra_reasons.extend(integrity_report.violations)
         except CapsuleValidationError as exc:
             extra_reasons.append(f"Invalid shift_handoff: {exc}")
 

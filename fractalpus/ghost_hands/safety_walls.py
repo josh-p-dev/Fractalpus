@@ -37,6 +37,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from fractalpus.ghost_hands.perception import decode_png, encode_png
+from fractalpus.ghost_hands.tier_b_consent_journal import TierBConsentJournal
 
 # ---------------------------------------------------------------------------
 # Constants: 5 Immutable Hard Safety Walls & Canon Law 1
@@ -1037,6 +1038,7 @@ class TierPolicy:
         repo_root: Path | str = ".",
         kill_switch_path: Path | str | None = None,
         consent_state_path: Path | str | None = None,
+        consent_journal_path: Path | str | None = None,
         allowlisted_origins: Iterable[str] = (),
         extra_local_hosts: Iterable[str] = (),
     ) -> None:
@@ -1052,6 +1054,13 @@ class TierPolicy:
         else:
             cs_path = Path(consent_state_path)
             self.consent_state_path = cs_path if cs_path.is_absolute() else self.repo_root / cs_path
+
+        if consent_journal_path is None:
+            self.consent_journal: TierBConsentJournal | None = None
+        else:
+            cj_path = Path(consent_journal_path)
+            resolved_cj = cj_path if cj_path.is_absolute() else self.repo_root / cj_path
+            self.consent_journal = TierBConsentJournal(resolved_cj)
 
         self._lock = threading.Lock()
         self._counts: dict[str, int] = {
@@ -1091,6 +1100,13 @@ class TierPolicy:
                 self._allowlisted_suffixes.add(raw[1:].rstrip("."))
             else:
                 self._allowlisted_hosts.add(raw.rstrip("."))
+
+    def open_consent_journal(self, journal_path: Path | str) -> TierBConsentJournal:
+        """Open (or reopen) a crash-safe Tier B consent journal at ``journal_path``."""
+        j_path = Path(journal_path)
+        resolved = j_path if j_path.is_absolute() else self.repo_root / j_path
+        self.consent_journal = TierBConsentJournal(resolved)
+        return self.consent_journal
 
     def is_kill_switch_engaged(self) -> bool:
         """Return True if the kill-switch sentinel file exists or stat fails."""
@@ -1798,6 +1814,7 @@ class SafetyWallGate:
         repo_root: Path | str = ".",
         kill_switch_path: Path | str | None = None,
         consent_state_path: Path | str | None = None,
+        consent_journal_path: Path | str | None = None,
         allowlisted_origins: Iterable[str] = (),
         extra_local_hosts: Iterable[str] = (),
     ) -> None:
@@ -1805,9 +1822,17 @@ class SafetyWallGate:
             repo_root=repo_root,
             kill_switch_path=kill_switch_path,
             consent_state_path=consent_state_path,
+            consent_journal_path=consent_journal_path,
             allowlisted_origins=allowlisted_origins,
             extra_local_hosts=extra_local_hosts,
         )
+        self.consent_journal: TierBConsentJournal | None = self.policy.consent_journal
+
+    def open_consent_journal(self, journal_path: Path | str) -> TierBConsentJournal:
+        """Open (or reopen) a crash-safe Tier B consent journal at ``journal_path``."""
+        journal = self.policy.open_consent_journal(journal_path)
+        self.consent_journal = journal
+        return journal
 
     def evaluate(
         self,

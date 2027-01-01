@@ -1,4 +1,3 @@
-# cli-only-intentional: reason=EU-3 standalone digest generator invoked by release workflows and HUD callers (#8849) expiry=2027-07-01
 """Goose Plain-English Executive Status & Release Digest Generator.
 
 EU-3 (#8849): Produces warm, plain-English, zero-jargon release digests from
@@ -207,6 +206,7 @@ def _validate_census(
     actual_pass = 0
     actual_fail = 0
     actual_warn = 0
+    actual_unobserved = 0
 
     for idx, entry in enumerate(census["checks"]):
         if not isinstance(entry, Mapping):
@@ -236,6 +236,8 @@ def _validate_census(
             actual_fail += 1
         elif status == "warn":
             actual_warn += 1
+        elif status == "unobserved":
+            actual_unobserved += 1
 
         validated_checks.append(
             {
@@ -254,9 +256,11 @@ def _validate_census(
         raise InvalidReceiptError(
             f"census.failed ({failed}) does not match count of 'fail' checks ({actual_fail})"
         )
-    if warnings != actual_warn:
+    valid_warnings = {actual_warn, actual_warn + actual_unobserved}
+    if warnings not in valid_warnings:
         raise InvalidReceiptError(
-            f"census.warnings ({warnings}) does not match count of 'warn' checks ({actual_warn})"
+            f"census.warnings ({warnings}) does not match count of 'warn' ({actual_warn}) "
+            f"or 'warn'+'unobserved' ({actual_warn + actual_unobserved}) checks"
         )
 
     return validated_checks, passed, failed, warnings, overall_ok, generated_at

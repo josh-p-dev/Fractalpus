@@ -194,3 +194,87 @@ def test_invalid_census_fails_closed(mutator: Any) -> None:
     mutator(census)
     with pytest.raises(InvalidReceiptError):
         build_goose_release_digest(_sample_release(), census)
+
+
+def test_real_census_unobserved_counted_in_warnings() -> None:
+    census = {
+        "checks": [
+            {
+                "id": "build_health",
+                "name": "Build health",
+                "status": "pass",
+                "detail": "Clean build",
+                "evidence": {},
+            },
+            {
+                "id": "optional_probe",
+                "name": "Optional probe",
+                "status": "unobserved",
+                "detail": "Not run in this environment",
+                "evidence": {},
+            },
+        ],
+        "passed": 1,
+        "failed": 0,
+        "warnings": 1,
+        "overall_ok": True,
+        "generated_at": "2027-01-01T12:00:00Z",
+    }
+    digest = build_goose_release_digest(_sample_release(), census)
+    data = digest.to_dict()
+    assert data["passed"] == 1
+    assert data["failed"] == 0
+    assert data["warnings"] == 1
+    assert "not checked yet" in digest.render_markdown().lower()
+
+
+def test_census_cmd_release_digest_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Any,
+) -> None:
+    import argparse
+
+    from fractalpus.commands import census_cmd
+    from fractalpus.vitals import live_reality_census
+
+    sample = {
+        "checks": [
+            {
+                "id": "build_health",
+                "name": "Build health",
+                "status": "pass",
+                "detail": "All good",
+                "evidence": {},
+            },
+            {
+                "id": "optional_probe",
+                "name": "Optional probe",
+                "status": "unobserved",
+                "detail": "Skipped",
+                "evidence": {},
+            },
+        ],
+        "passed": 1,
+        "failed": 0,
+        "warnings": 1,
+        "overall_ok": True,
+        "generated_at": "2027-01-01T12:00:00Z",
+        "repo_root": _synth_win_path(),
+    }
+    monkeypatch.setattr(live_reality_census, "run_live_reality_census", lambda _root: sample)
+    args = argparse.Namespace(
+        repo_root=tmp_path,
+        json=False,
+        no_fail=True,
+        strict=False,
+        release_digest_tag="v0.4.2",
+        release_digest_summary="Calm release check",
+    )
+    rc = census_cmd.cmd_census(args)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "v0.4.2" in out
+    assert _synth_win_path() not in out
+    assert _UUID_RE.findall(out) == []
+    assert _ETA_RE.findall(out) == []

@@ -14,6 +14,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from fractalpus.hud.sidebar_tentacle_hud import (
+    load_sidebar_tentacle_hud,
+    render_sidebar_tentacle_hud,
+)
 from fractalpus.slash_command_format import format_slash_command
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
@@ -1341,8 +1345,10 @@ __all__ = [
     "emit_control_room_jsonl",
     "format_control_room_jsonl",
     "format_seat_telemetry_events",
+    "load_sidebar_tentacle_hud",
     "render_control_room_plain_english",
     "render_control_room_view",
+    "render_sidebar_tentacle_hud",
     "sanitize_seat_telemetry",
     "stream_control_room_events",
 ]

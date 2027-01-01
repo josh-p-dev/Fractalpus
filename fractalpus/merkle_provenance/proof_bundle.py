@@ -25,6 +25,11 @@ from fractalpus.merkle_provenance.ledger import (
     largest_power_of_two_less_than,
     scan_hard_privacy_rail,
 )
+from fractalpus.merkle_provenance.pqc_attestation_verifier import (
+    AttestationBundle,
+    AttestationVerificationResult,
+    verify_offline_attestation_bundle,
+)
 from fractalpus.security.cnsa2_digest import (
     DEFAULT_DIGEST_ALG,
     empty_tree_root_for_alg,
@@ -39,11 +44,13 @@ PROOF_BUNDLE_SCHEMA_VERSION: str = SCHEMA_VERSION
 
 __all__ = [
     "PROOF_BUNDLE_SCHEMA_VERSION",
+    "ProofBundleAttestationResult",
     "ProofBundleVerificationResult",
     "SmartScriptProofBundle",
     "build_proof_bundle",
     "verify_proof_bundle",
     "verify_proof_bundle_integrity",
+    "verify_proof_bundle_with_attestation",
 ]
 
 
@@ -625,3 +632,63 @@ def verify_proof_bundle_integrity(
 ) -> bool:
     """Return True iff *bundle* passes full offline Merkle proof verification."""
     return verify_proof_bundle(bundle).valid
+
+
+@dataclass(frozen=True)
+class ProofBundleAttestationResult:
+    """Combined outcome of Merkle proof bundle and PQC attestation verification."""
+
+    valid: bool
+    proof_result: ProofBundleVerificationResult
+    attestation_result: AttestationVerificationResult
+    reason: str = "ok"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize combined verification result to a plain JSON-friendly dict."""
+        return {
+            "valid": self.valid,
+            "reason": self.reason,
+            "proof_result": self.proof_result.to_dict(),
+            "attestation_result": self.attestation_result.to_dict(),
+        }
+
+
+def verify_proof_bundle_with_attestation(
+    bundle: SmartScriptProofBundle | Mapping[str, Any],
+    attestation: AttestationBundle | Mapping[str, Any] | str | bytes,
+    *,
+    public_key: bytes | None = None,
+    subject_payloads: Mapping[str, bytes] | None = None,
+    component_payloads: Mapping[str, bytes] | None = None,
+    pqc_strict: bool = True,
+) -> ProofBundleAttestationResult:
+    """Verify both an offline Merkle proof bundle and its PQC attestation bundle."""
+    proof_result = verify_proof_bundle(bundle)
+    attestation_result = verify_offline_attestation_bundle(
+        attestation,
+        public_key=public_key,
+        subject_payloads=subject_payloads,
+        component_payloads=component_payloads,
+        pqc_strict=pqc_strict,
+    )
+    if not proof_result.valid:
+        return ProofBundleAttestationResult(
+            valid=False,
+            proof_result=proof_result,
+            attestation_result=attestation_result,
+            reason=f"proof bundle invalid: {proof_result.reason}",
+        )
+    if not attestation_result.valid:
+        joined = ", ".join(attestation_result.reason_codes) or "unknown"
+        return ProofBundleAttestationResult(
+            valid=False,
+            proof_result=proof_result,
+            attestation_result=attestation_result,
+            reason=f"attestation invalid: {joined}",
+        )
+    return ProofBundleAttestationResult(
+        valid=True,
+        proof_result=proof_result,
+        attestation_result=attestation_result,
+        reason="ok",
+    )

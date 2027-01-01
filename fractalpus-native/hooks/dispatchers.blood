@@ -381,16 +381,30 @@ priv fn resolve_caller_level(event: HookEvent, fallback_level: str) -> str needs
     fallback_level.clone()
 }
 
+priv fn strip_trailing_lock_suffix(path: str) -> str {
+    let cur = path.clone()
+    loop {
+        if cur.ends_with(".lock") {
+            let new_len = cur.len() - 5
+            let sliced: view str = cur[0..new_len]
+            cur = "$sliced"
+        } else {
+            break cur
+        }
+    }
+}
+
 priv fn path_lock_sentinel(path: str) -> str {
-    let n = path.len()
+    let base = strip_trailing_lock_suffix(path)
+    let n = base.len()
     let cut: u64 = loop (i: u64 = n) {
         if i == 0 { break 0 }
-        let b = path.byte(i - 1)
+        let b = base.byte(i - 1)
         if b == 47 || b == 92 { break i }
         continue(i - 1)
     }
-    let leaf: view str = path[cut..n]
-    let dir = parent_dir(path)
+    let leaf: view str = base[cut..n]
+    let dir = parent_dir(base)
     if dir.is_empty() {
         ".$leaf.lock"
     } else {
@@ -433,12 +447,13 @@ priv fn immediate_response(output: str) -> HookDelivery {
 // Outer None means busy or failed. Only MemFs's unsupported lock (.Invalid)
 // permits work without a handle. Keep retries bounded even without a Clock.
 priv fn try_inbox_lock(path: str) -> Option<Option<std.sys.Fs.Lock>> needs { std.sys.Fs } {
+    let lock_target = strip_trailing_lock_suffix(path)
     loop (attempt: u64 = 0) {
         if attempt >= 8 { break .None }
         let unsupported = false
         let fatal = false
         let acquired: Option<std.sys.Fs.Lock> = try {
-            std.sys.Fs.try_lock_path(path, .Exclusive)?
+            std.sys.Fs.try_lock_path(lock_target, .Exclusive)?
         } catch {
             std.sys.IoError { kind, .. } => {
                 match kind {
@@ -1268,8 +1283,7 @@ priv fn dedup_append_jsonl_event_locked(
     event: str,
     line: str,
 ) -> Option<bool> needs { std.sys.Fs, std.sys.Random } {
-    let lock_path = "$path.lock"
-    let attempt = try_inbox_lock(lock_path)
+    let attempt = try_inbox_lock(path)
     let .Some(held) = move attempt else { return .None }
     let existing: str = match fs_presence(path) {
         .Absent => "",

@@ -15,6 +15,7 @@ import time
 from typing import Any, Callable
 import uuid
 
+from fractalpus.bus.session_pool_reclaimer import SessionPoolReclaimer
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 
 _SAFE_SEGMENT_RE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -155,6 +156,13 @@ class SessionPool:
         self._active_shells: set[str] = set()
         self._replenishing = 0
         self._replenish_threads: list[threading.Thread] = []
+        self._reclaimer = SessionPoolReclaimer(
+            pool_root=self.pool_root,
+            min_free_ram_mb=self.min_free_ram_mb,
+            max_cpu_load_ratio=self.max_cpu_load_ratio,
+            free_ram_probe=_free_ram_mb,
+            cpu_load_probe=_cpu_load_ratio,
+        )
 
     def _has_backpressure_headroom(self) -> bool:
         """Return True when system RAM and CPU load allow background pre-warming."""
@@ -224,6 +232,7 @@ class SessionPool:
 
             if respect_backpressure and not self._has_backpressure_headroom():
                 skipped_bp += 1
+                self.reclaim_idle()
                 break
 
             if need_wt:
@@ -240,6 +249,7 @@ class SessionPool:
                             discard = True
                         else:
                             self._warm_worktrees.append(wt_path)
+                            self._reclaimer.record_heartbeat("worktree", wt_path)
                             warmed_wt += 1
                     if discard:
                         self._remove_worktree(wt_path)
@@ -258,6 +268,7 @@ class SessionPool:
                             discard_shell = True
                         else:
                             self._idle_shells.append(shell_id)
+                            self._reclaimer.record_heartbeat("shell", shell_id)
                             warmed_sh += 1
                     if discard_shell:
                         if self._shell_releaser is not None:
@@ -360,12 +371,14 @@ class SessionPool:
                     worktree_path = candidate
                     worktree_pool_hit = True
                     self._active_worktrees.add(worktree_path)
+                    self._reclaimer.forget("worktree", worktree_path)
                     break
                 stale_worktrees.append(candidate)
             if self._idle_shells:
                 conversation_id = self._idle_shells.popleft()
                 session_shell_hit = True
                 self._active_shells.add(conversation_id)
+                self._reclaimer.forget("shell", conversation_id)
 
         for stale_wt in stale_worktrees:
             self._remove_worktree(stale_wt)
@@ -431,6 +444,50 @@ class SessionPool:
 
         return ok
 
+    def reclaim_idle(
+        self,
+        *,
+        now: float | None = None,
+        free_ram_mb: float | None = None,
+        cpu_load_ratio: float | None = None,
+        heartbeat_ttl_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Reclaim zombie, expired, or pressure-evicted warm entries."""
+        with self._lock:
+            warm_snapshot = list(self._warm_worktrees)
+            shell_snapshot = list(self._idle_shells)
+
+        def _release_shell(shell_id: str) -> bool:
+            if self._shell_releaser is None:
+                return True
+            self._shell_releaser(shell_id)
+            return True
+
+        receipt = self._reclaimer.reclaim(
+            warm_worktrees=warm_snapshot,
+            idle_shells=shell_snapshot,
+            remove_worktree=self._remove_worktree,
+            release_shell=_release_shell,
+            now=now,
+            free_ram_mb=free_ram_mb,
+            cpu_load_ratio=cpu_load_ratio,
+            heartbeat_ttl_s=heartbeat_ttl_s,
+        )
+
+        reclaimed_wt = set(receipt.reclaimed_worktrees)
+        reclaimed_sh = set(receipt.reclaimed_shells)
+        if reclaimed_wt or reclaimed_sh:
+            with self._lock:
+                if reclaimed_wt:
+                    self._warm_worktrees = collections.deque(
+                        wt for wt in self._warm_worktrees if wt not in reclaimed_wt
+                    )
+                if reclaimed_sh:
+                    self._idle_shells = collections.deque(
+                        sh for sh in self._idle_shells if sh not in reclaimed_sh
+                    )
+        return receipt.to_dict()
+
     def status(self) -> dict[str, Any]:
         """Return current pool depth and activity counters."""
         with self._lock:
@@ -441,6 +498,7 @@ class SessionPool:
                 "replenishing": self._replenishing,
                 "target_warm_size": self.target_warm_size,
                 "pool_root": str(self.pool_root),
+                "reclaimer_receipt_path": str(self._reclaimer.receipt_path),
             }
 
     def shutdown(self) -> None:

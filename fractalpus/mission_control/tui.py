@@ -451,11 +451,11 @@ def render_plain_snapshot(summary: dict[str, Any], *, use_color: bool = False) -
     )
     low_health = health_raw.lower()
     if any(tok in low_health for tok in ("stuck", "error", "fail", "blocked", "degraded")):
-        verdict = "Attention needed — check the details below."
+        verdict = "Attention needed - check the details below."
     elif health_raw and "idle" not in low_health:
-        verdict = "Healthy — work is moving smoothly."
+        verdict = "Healthy - work is moving smoothly."
     else:
-        verdict = "Ready — no blockers detected."
+        verdict = "Ready - no blockers detected."
     lines.append(f"{_paint('Health Verdict', f'{_BOLD}{_CYAN}', use_color=use_color)}")
     lines.append(f"  {verdict}")
 

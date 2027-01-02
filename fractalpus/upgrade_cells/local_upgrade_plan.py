@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -77,13 +78,33 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
+def _parse_pid_value(raw: Any) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return 0
+
+
 def _read_lock_payload(lock_file: Path) -> dict[str, Any]:
-    """Best-effort JSON read of a lock file payload."""
+    """Best-effort read of a lock file payload (JSON dict or bare integer PID)."""
     try:
-        raw = json.loads(lock_file.read_text(encoding="utf-8-sig"))
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, json.JSONDecodeError, ValueError):
+        text = lock_file.read_text(encoding="utf-8-sig").strip()
+    except OSError:
         return {}
+    if not text:
+        return {}
+    if text.isdigit():
+        return {"pid": int(text)}
+    try:
+        raw = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return {"pid": raw}
+    return {}
 
 
 def _is_global_lock_stale(
@@ -94,12 +115,11 @@ def _is_global_lock_stale(
     now_epoch: float,
 ) -> bool:
     """Return True when the lock holder PID is dead or the lock TTL has expired."""
-    raw_pid = payload.get("pid")
-    holder_pid = 0
-    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
-        holder_pid = raw_pid
-    elif isinstance(raw_pid, str) and raw_pid.strip().isdigit():
-        holder_pid = int(raw_pid.strip())
+    holder_pid = (
+        _parse_pid_value(payload.get("pid"))
+        or _parse_pid_value(payload.get("owner_pid"))
+        or _parse_pid_value(payload.get("process_id"))
+    )
 
     if holder_pid > 0 and not _host()._is_pid_alive(holder_pid):
         return True
@@ -118,6 +138,30 @@ def _is_global_lock_stale(
         return True
 
     return holder_pid <= 0 and (now_epoch - started_epoch) >= 5.0
+
+
+def reap_stale_upgrade_lock(
+    lock_path: Path | str,
+    *,
+    stale_ttl_s: float = 600.0,
+) -> bool:
+    """Auto-reap ``lock_path`` if it exists and its holder PID is dead or TTL expired."""
+    target = Path(lock_path).expanduser()
+    if not target.exists():
+        return False
+    payload = _host()._read_lock_payload(target)
+    if _host()._is_global_lock_stale(
+        payload,
+        target,
+        stale_ttl_s=float(stale_ttl_s),
+        now_epoch=time.time(),
+    ):
+        try:
+            target.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+    return False
 
 
 @contextlib.contextmanager
@@ -302,35 +346,125 @@ def _sha256_file(path: Path) -> str:
     return hasher.hexdigest().lower()
 
 
-def _tree_has_nul_text_files(root: Path) -> list[str]:
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if ``path`` is a symlink, junction, or Windows reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junction_fn = getattr(path, "is_junction", None)
+    if callable(is_junction_fn):
+        try:
+            if is_junction_fn():
+                return True
+        except OSError:
+            return True
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+            if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _is_skipped_scan_dir(name: str, *, at_root: bool, excluded_dirs: frozenset[str]) -> bool:
+    """Return True when ``name`` should be pruned during recursive tree scans."""
+    if name in excluded_dirs:
+        return True
+    if at_root and name in _host().RUNTIME_STATE_DIRS:
+        return True
+    return bool(name.lower().startswith("staging-"))
+
+
+def _tree_has_nul_text_files(
+    root: Path,
+    *,
+    max_file_bytes: int = 8 * 1024 * 1024,
+    timeout_s: float = 30.0,
+) -> list[str]:
     """Return sorted relative paths of critical text files containing NUL bytes.
 
     Detects post-BSOD / power-loss NTFS unwritten extents (zero-filled files)
-    while skipping ``RUNTIME_STATE_DIRS`` (e.g. ``.ops``) and build/cache dirs.
+    while skipping ``RUNTIME_STATE_DIRS`` (e.g. ``.ops``), build/cache/binary
+    dirs, nested ``staging-*`` dirs, reparse/symlink cycles, and huge files.
+    Enforces a bounded wall-clock ``timeout_s`` to prevent post-staging CPU spin.
     """
     corrupted: list[str] = []
     if not root.is_dir():
         return corrupted
-    for dirpath, dirnames, filenames in os.walk(root):
-        rel_dir = Path(dirpath).relative_to(root)
-        if rel_dir == Path("."):
-            dirnames[:] = [
-                d for d in dirnames if d not in _host().RUNTIME_STATE_DIRS and d not in _host()._PLUGIN_COPY_EXCLUDES
-            ]
-        else:
-            dirnames[:] = [d for d in dirnames if d not in _host()._PLUGIN_COPY_EXCLUDES]
-        for fname in filenames:
-            if Path(fname).suffix.lower() not in _host()._NUL_CANARY_TEXT_SUFFIXES:
+    host = _host()
+    excluded_dirs: frozenset[str] = (
+        getattr(host, "PLUGIN_COPY_EXCLUDED_DIRS", frozenset()) | host._PLUGIN_COPY_EXCLUDES
+    )
+    text_suffixes = host._NUL_CANARY_TEXT_SUFFIXES
+    deadline = time.monotonic() + max(0.01, float(timeout_s)) if timeout_s > 0 else None
+    visited_dirs: set[tuple[int, int]] = set()
+    chunk_size = 262144
+
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError(
+                f"_tree_has_nul_text_files exceeded timeout_s={timeout_s} scanning {root}"
+            )
+        dir_p = Path(dirpath)
+        try:
+            dir_stat = os.lstat(dir_p)
+            if dir_stat.st_ino:
+                dir_key = (int(dir_stat.st_dev), int(dir_stat.st_ino))
+                if dir_key in visited_dirs:
+                    dirnames[:] = []
+                    continue
+                visited_dirs.add(dir_key)
+        except OSError:
+            dirnames[:] = []
+            continue
+
+        at_root = dir_p == root
+        kept_dirs: list[str] = []
+        for d in dirnames:
+            if _is_skipped_scan_dir(d, at_root=at_root, excluded_dirs=excluded_dirs):
                 continue
-            fpath = Path(dirpath) / fname
+            if _is_symlink_or_junction(dir_p / d):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"_tree_has_nul_text_files exceeded timeout_s={timeout_s} scanning {root}"
+                )
+            if Path(fname).suffix.lower() not in text_suffixes:
+                continue
+            fpath = dir_p / fname
+            if _is_symlink_or_junction(fpath):
+                continue
             try:
+                fstat = os.lstat(fpath)
+                if not stat.S_ISREG(fstat.st_mode):
+                    continue
+                if fstat.st_size == 0:
+                    continue
+                if max_file_bytes > 0 and fstat.st_size > max_file_bytes:
+                    continue
+                scanned = 0
                 with fpath.open("rb") as fh:
                     while True:
-                        chunk = fh.read(65536)
+                        if deadline is not None and time.monotonic() > deadline:
+                            raise TimeoutError(
+                                f"_tree_has_nul_text_files exceeded timeout_s={timeout_s} scanning {root}"
+                            )
+                        chunk = fh.read(chunk_size)
                         if not chunk:
                             break
                         if b"\x00" in chunk:
                             corrupted.append(fpath.relative_to(root).as_posix())
+                            break
+                        scanned += len(chunk)
+                        if max_file_bytes > 0 and scanned >= max_file_bytes:
                             break
             except OSError:
                 corrupted.append(fpath.relative_to(root).as_posix())
@@ -847,12 +981,31 @@ def _is_local_tree_newer_than_wheel(repo_root: Path, wheel_path: Path) -> bool:
     pkg_dir = repo_root / "fractalpus"
     if pkg_dir.is_dir():
         try:
-            for dirpath, dirnames, filenames in os.walk(pkg_dir):
-                dirnames[:] = [d for d in dirnames if d not in _host()._PLUGIN_COPY_EXCLUDES]
+            visited_pkg: set[tuple[int, int]] = set()
+            for dirpath, dirnames, filenames in os.walk(pkg_dir, topdown=True, followlinks=False):
+                dir_p = Path(dirpath)
+                try:
+                    dst = os.lstat(dir_p)
+                    if dst.st_ino:
+                        key = (int(dst.st_dev), int(dst.st_ino))
+                        if key in visited_pkg:
+                            dirnames[:] = []
+                            continue
+                        visited_pkg.add(key)
+                except OSError:
+                    dirnames[:] = []
+                    continue
+                dirnames[:] = [
+                    d
+                    for d in dirnames
+                    if d not in _host()._PLUGIN_COPY_EXCLUDES
+                    and not d.lower().startswith("staging-")
+                    and not _is_symlink_or_junction(dir_p / d)
+                ]
                 for fname in filenames:
                     if not fname.endswith(".py"):
                         continue
-                    fpath = Path(dirpath) / fname
+                    fpath = dir_p / fname
                     if fpath.stat().st_mtime_ns > wheel_mtime_ns:
                         return True
         except OSError:

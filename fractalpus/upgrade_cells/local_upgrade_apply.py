@@ -826,9 +826,15 @@ def _verify_plugin_slot(
     *,
     native_bin: str | Path | None = None,
     native_sha256: str | None = None,
+    nul_scan_timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     """Run NUL-byte canary, pure-stdlib AST audit, isolated 5/5 canary (all interpreters), and native deny-parity canary."""
-    nul_corrupted_files = _host()._tree_has_nul_text_files(plugin_root)
+    try:
+        nul_corrupted_files = _host()._tree_has_nul_text_files(
+            plugin_root, timeout_s=nul_scan_timeout_s
+        )
+    except TypeError:
+        nul_corrupted_files = _host()._tree_has_nul_text_files(plugin_root)
     nul_clean_ok = not nul_corrupted_files
     violations = _host().audit_hooks_pure_stdlib(plugin_root / "hooks")
     def _run_iso_canary(exe: str) -> dict[str, Any]:

@@ -194,6 +194,105 @@ class UserGlobalUpgradeLockError(RuntimeError):
     """Raised when the user-global upgrade lock cannot be acquired."""
 
 
+class UpgradeStageTimeoutError(TimeoutError):
+    """Raised when an upgrade stage exceeds its bounded wall-clock timeout."""
+
+    def __init__(self, stage: str, timeout_s: float) -> None:
+        self.stage = stage
+        self.timeout_s = float(timeout_s)
+        super().__init__(f"Upgrade stage '{stage}' timed out after {self.timeout_s:.3f}s")
+
+
+DEFAULT_STAGE_TIMEOUTS_S: dict[str, float] = {
+    "stage": 120.0,
+    "canary": 120.0,
+    "swap": 60.0,
+    "wheel_install": 180.0,
+    "native_sync": 180.0,
+}
+
+
+def _emit_progress(progress_cb: Callable[[str], None] | None, message: str) -> None:
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(message)
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+
+def _run_stage_with_timeout(
+    stage_name: str,
+    fn: Callable[[], Any],
+    *,
+    timeout_s: float,
+    stage_timings_ms: dict[str, float] | None = None,
+    timing_key: str | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+) -> Any:
+    """Execute ``fn`` on a daemon thread with a bounded wall-clock timeout."""
+    started = time.perf_counter()
+    _emit_progress(progress_cb, f"[local-upgrade] stage={stage_name} start")
+    outcome: dict[str, Any] = {}
+    error_box: list[BaseException] = []
+
+    def _runner() -> None:
+        try:
+            outcome["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001
+            error_box.append(exc)
+
+    eff_timeout = float(timeout_s)
+    if eff_timeout <= 0.0:
+        try:
+            value = fn()
+        except BaseException:
+            elapsed_ms = max(0.0, round((time.perf_counter() - started) * 1000.0, 2))
+            if stage_timings_ms is not None and timing_key:
+                stage_timings_ms[timing_key] = elapsed_ms
+            _emit_progress(
+                progress_cb,
+                f"[local-upgrade] stage={stage_name} failed elapsed_ms={elapsed_ms:.1f}",
+            )
+            raise
+        elapsed_ms = max(0.0, round((time.perf_counter() - started) * 1000.0, 2))
+        if stage_timings_ms is not None and timing_key:
+            stage_timings_ms[timing_key] = elapsed_ms
+        _emit_progress(
+            progress_cb,
+            f"[local-upgrade] stage={stage_name} ok elapsed_ms={elapsed_ms:.1f}",
+        )
+        return value
+
+    worker = threading.Thread(
+        target=_runner,
+        name=f"fractalpus-upgrade-{stage_name}",
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=eff_timeout)
+    elapsed_ms = max(0.0, round((time.perf_counter() - started) * 1000.0, 2))
+    if stage_timings_ms is not None and timing_key:
+        stage_timings_ms[timing_key] = elapsed_ms
+    if worker.is_alive():
+        _emit_progress(
+            progress_cb,
+            f"[local-upgrade] stage={stage_name} TIMEOUT after {eff_timeout:.3f}s elapsed_ms={elapsed_ms:.1f}",
+        )
+        raise UpgradeStageTimeoutError(stage_name, eff_timeout)
+    if error_box:
+        _emit_progress(
+            progress_cb,
+            f"[local-upgrade] stage={stage_name} failed elapsed_ms={elapsed_ms:.1f}",
+        )
+        raise error_box[0]
+    _emit_progress(
+        progress_cb,
+        f"[local-upgrade] stage={stage_name} ok elapsed_ms={elapsed_ms:.1f}",
+    )
+    return outcome.get("value")
+
+
 _NUL_CANARY_TEXT_SUFFIXES: frozenset[str] = frozenset({".py", ".json", ".toml", ".md", ".blood"})
 
 
@@ -328,9 +427,16 @@ def run_local_self_upgrade(
     exclude_cids: Sequence[str] = (),
     force: bool = False,
     defer_if_active: bool = False,
+    stage_timeouts: dict[str, float] | None = None,
+    progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Execute the full canary-shielded local self-upgrade transaction."""
     t0 = time.perf_counter()
+    eff_stage_timeouts: dict[str, float] = dict(DEFAULT_STAGE_TIMEOUTS_S)
+    if stage_timeouts:
+        for k, v in stage_timeouts.items():
+            if k in eff_stage_timeouts and v is not None:
+                eff_stage_timeouts[k] = float(v)
 
     def _ms_since(start: float) -> float:
         return max(0.0, round((time.perf_counter() - start) * 1000.0, 2))
@@ -491,6 +597,13 @@ def run_local_self_upgrade(
         )
         return receipt
 
+    # Auto-reap any stale dead-PID self-upgrade lock before entering single-flight mutex.
+    try:
+        sf_lock_path = plugin_state_dir(target_plugins_dir) / "fractalpus.self_upgrade.lock"
+        reap_stale_upgrade_lock(sf_lock_path)
+    except OSError:
+        pass
+
     with user_global_upgrade_lock(), _self_upgrade_single_flight_lock(
         live_plugin,
         metadata={"version": version, "merge_commit_sha": merge_sha},
@@ -573,11 +686,19 @@ def run_local_self_upgrade(
                     receipt["recovered_interrupted_staging"] = recovered_staging
                 if is_link(live_plugin):
                     # Do not destructively rename a linked dev slot; verify live target directly.
-                    verify_info = _verify_plugin_slot(
-                        live_plugin,
-                        interpreters,
-                        native_bin=active_native_bin,
-                        native_sha256=active_native_sha,
+                    verify_info = _run_stage_with_timeout(
+                        "canary",
+                        lambda: _verify_plugin_slot(
+                            live_plugin,
+                            interpreters,
+                            native_bin=active_native_bin,
+                            native_sha256=active_native_sha,
+                            nul_scan_timeout_s=eff_stage_timeouts["canary"],
+                        ),
+                        timeout_s=eff_stage_timeouts["canary"],
+                        stage_timings_ms=stage_timings_ms,
+                        timing_key="stage_and_canary_ms",
+                        progress_cb=progress_cb,
                     )
                     receipt["canary_5of5_ok"] = bool(verify_info["canary_5of5_ok"])
                     receipt["native_deny_parity_ok"] = bool(verify_info["native_deny_parity_ok"])
@@ -605,22 +726,39 @@ def run_local_self_upgrade(
                     had_live_before = live_plugin.exists()
                     staged.mkdir(parents=True, exist_ok=False)
                     staged_created = True
-                    _copy_plugin_tree(
-                        root,
-                        staged,
-                        commit_sha=merge_sha,
-                        version=version,
-                        python_exe=interpreters[0],
-                        create_dir=False,
-                    )
-                    if stage_mutator is not None:
-                        stage_mutator(staged)
 
-                    preflight = _verify_plugin_slot(
-                        staged,
-                        interpreters,
-                        native_bin=active_native_bin,
-                        native_sha256=active_native_sha,
+                    def _do_stage() -> None:
+                        _copy_plugin_tree(
+                            root,
+                            staged,
+                            commit_sha=merge_sha,
+                            version=version,
+                            python_exe=interpreters[0],
+                            create_dir=False,
+                        )
+                        if stage_mutator is not None:
+                            stage_mutator(staged)
+
+                    _run_stage_with_timeout(
+                        "stage",
+                        _do_stage,
+                        timeout_s=eff_stage_timeouts["stage"],
+                        progress_cb=progress_cb,
+                    )
+
+                    preflight = _run_stage_with_timeout(
+                        "canary",
+                        lambda: _verify_plugin_slot(
+                            staged,
+                            interpreters,
+                            native_bin=active_native_bin,
+                            native_sha256=active_native_sha,
+                            nul_scan_timeout_s=eff_stage_timeouts["canary"],
+                        ),
+                        timeout_s=eff_stage_timeouts["canary"],
+                        stage_timings_ms=stage_timings_ms,
+                        timing_key="stage_and_canary_ms",
+                        progress_cb=progress_cb,
                     )
                     receipt["canary_5of5_ok"] = bool(preflight["canary_5of5_ok"])
                     receipt["native_deny_parity_ok"] = bool(preflight["native_deny_parity_ok"])
@@ -660,6 +798,7 @@ def run_local_self_upgrade(
                             interpreters,
                             native_bin=active_native_bin,
                             native_sha256=active_native_sha,
+                            nul_scan_timeout_s=eff_stage_timeouts["swap"],
                         )
                         if not res["ok"]:
                             return False
@@ -673,7 +812,12 @@ def run_local_self_upgrade(
                         return True
 
                     try:
-                        activate_staged_plugin(staged, live_plugin, _verify_for_swap)
+                        _run_stage_with_timeout(
+                            "swap",
+                            lambda: activate_staged_plugin(staged, live_plugin, _verify_for_swap),
+                            timeout_s=eff_stage_timeouts["swap"],
+                            progress_cb=progress_cb,
+                        )
                         receipt["swap_strategy"] = "atomic_rename"
                     except OSError as swap_exc:
                         if (
@@ -712,33 +856,43 @@ def run_local_self_upgrade(
                 # 2. Reuse SHA-matched wheel or build once & install across all discovered interpreters in parallel.
                 if not skip_wheel:
                     try:
-                        cached_wheel = _read_cached_wheel_info(
-                            root,
-                            merge_commit_sha=merge_sha,
-                            version=version,
-                            dirty=bool(meta.get("dirty")),
-                        )
-                        if cached_wheel is not None:
-                            wheel_info = cached_wheel
-                            receipt["wheel_reused"] = True
-                            install_results = install_wheel_across_interpreters(
-                                wheel_info["wheel_path"],
-                                interpreters,
-                                expected_version=version,
-                                expected_commit_sha=merge_sha,
+                        def _do_wheel_install() -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+                            cached_wheel = _read_cached_wheel_info(
+                                root,
+                                merge_commit_sha=merge_sha,
+                                version=version,
+                                dirty=bool(meta.get("dirty")),
                             )
-                        else:
-                            receipt["wheel_reused"] = False
-                            with tempfile.TemporaryDirectory(prefix="fractalpus-local-whl-") as wheel_dir:
-                                wheel_info = build_wheel_once(root, wheel_dir, python_exe=interpreters[0])
-                                if not meta.get("dirty"):
-                                    _cache_built_wheel(root, wheel_info)
-                                install_results = install_wheel_across_interpreters(
-                                    wheel_info["wheel_path"],
+                            if cached_wheel is not None:
+                                w_info = cached_wheel
+                                w_inst = install_wheel_across_interpreters(
+                                    w_info["wheel_path"],
                                     interpreters,
                                     expected_version=version,
                                     expected_commit_sha=merge_sha,
                                 )
+                                return (w_info, w_inst, True)
+                            with tempfile.TemporaryDirectory(prefix="fractalpus-local-whl-") as wheel_dir:
+                                w_info = build_wheel_once(root, wheel_dir, python_exe=interpreters[0])
+                                if not meta.get("dirty"):
+                                    _cache_built_wheel(root, w_info)
+                                w_inst = install_wheel_across_interpreters(
+                                    w_info["wheel_path"],
+                                    interpreters,
+                                    expected_version=version,
+                                    expected_commit_sha=merge_sha,
+                                )
+                                return (w_info, w_inst, False)
+
+                        wheel_info, install_results, wheel_reused = _run_stage_with_timeout(
+                            "wheel_install",
+                            _do_wheel_install,
+                            timeout_s=eff_stage_timeouts["wheel_install"],
+                            stage_timings_ms=stage_timings_ms,
+                            timing_key="wheel_install_ms",
+                            progress_cb=progress_cb,
+                        )
+                        receipt["wheel_reused"] = wheel_reused
                         required_canonical: set[str] = {
                             os.path.normcase(os.path.realpath(sys.executable))
                         }
@@ -808,14 +962,25 @@ def run_local_self_upgrade(
                 # 3. Optional native Blood rebuild + atomic staging (after plugin & wheel verified).
                 if not skip_native:
                     try:
-                        native_info = build_and_stage_native_blood(
-                            root,
-                            stage_dirs=stage_dirs,
-                            blood_bin=blood_bin,
-                            force_rebuild=rebuild_native,
+                        def _do_native_sync() -> dict[str, Any]:
+                            n_info = build_and_stage_native_blood(
+                                root,
+                                stage_dirs=stage_dirs,
+                                blood_bin=blood_bin,
+                                force_rebuild=rebuild_native,
+                            )
+                            if not n_info.get("ok"):
+                                raise RuntimeError(str(n_info.get("error") or "native Blood build failed"))
+                            return n_info
+
+                        native_info = _run_stage_with_timeout(
+                            "native_sync",
+                            _do_native_sync,
+                            timeout_s=eff_stage_timeouts["native_sync"],
+                            stage_timings_ms=stage_timings_ms,
+                            timing_key="native_sync_ms",
+                            progress_cb=progress_cb,
                         )
-                        if not native_info.get("ok"):
-                            raise RuntimeError(str(native_info.get("error") or "native Blood build failed"))
                         receipt["native_rebuilt"] = bool(native_info.get("rebuilt"))
                         receipt["native_sha256"] = native_info.get("sha256")
                         if active_native_bin is None and native_info.get("binary_path"):
@@ -966,6 +1131,11 @@ def run_local_self_upgrade(
                         receipt["replan_event_path"] = evt["event_path"]
                     except Exception as evt_exc:  # noqa: BLE001
                         receipt["replan_event_error"] = f"{type(evt_exc).__name__}: {evt_exc}"
+        except UpgradeStageTimeoutError as exc:
+            receipt["ok"] = False
+            receipt["timed_out_stage"] = exc.stage
+            receipt["timeout_seconds"] = exc.timeout_s
+            receipt["error"] = f"{type(exc).__name__}: {exc}"
         except Exception as exc:  # noqa: BLE001
             receipt["ok"] = False
             receipt["error"] = f"{type(exc).__name__}: {exc}"
@@ -1224,6 +1394,9 @@ def run_local_self_upgrade_cli(args: argparse.Namespace) -> int:
     defer_if_active = bool(getattr(args, "defer_if_active", False))
     as_json = bool(getattr(args, "json", False))
 
+    progress_cb: Callable[[str], None] | None = (
+        None if as_json else (lambda line: print(line, flush=True))
+    )
     try:
         receipt = run_local_self_upgrade(
             repo_root,
@@ -1234,6 +1407,7 @@ def run_local_self_upgrade_cli(args: argparse.Namespace) -> int:
             dry_run=dry_run,
             force=force,
             defer_if_active=defer_if_active,
+            progress_cb=progress_cb,
         )
     except Exception as exc:  # noqa: BLE001
         err_payload = {
@@ -1333,6 +1507,7 @@ discover_local_blood_compiler = _plan_cell.discover_local_blood_compiler
 discover_local_python_interpreters = _plan_cell.discover_local_python_interpreters
 is_fractalpus_source_checkout = _plan_cell.is_fractalpus_source_checkout
 resolve_user_global_upgrade_lock_path = _plan_cell.resolve_user_global_upgrade_lock_path
+reap_stale_upgrade_lock = _plan_cell.reap_stale_upgrade_lock
 user_global_upgrade_lock = _plan_cell.user_global_upgrade_lock
 
 _activate_staged_in_place_fallback = _apply_cell._activate_staged_in_place_fallback

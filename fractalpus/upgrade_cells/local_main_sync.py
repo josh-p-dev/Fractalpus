@@ -347,6 +347,34 @@ def prune_stale_skill_dirs(
     }
 
 
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if ``path`` is a symlink, junction, or Windows reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junc_fn = getattr(path, "is_junction", None)
+    if callable(is_junc_fn):
+        try:
+            if is_junc_fn():
+                return True
+        except OSError:
+            return True
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+            if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _is_staging_or_excluded_dir(name: str, excluded_dirs: frozenset[str]) -> bool:
+    return name in excluded_dirs or name.startswith("~") or name.lower().startswith("staging-")
+
+
 def sync_plugin_tree_incremental(
     source_dir: Path | str,
     dest_dir: Path | str,
@@ -366,16 +394,28 @@ def sync_plugin_tree_incremental(
     pruned_count = 0
     excluded_dirs_skipped: list[str] = []
     seen_rel_files: set[str] = set()
+    visited_src_dirs: set[tuple[int, int]] = set()
 
     if not dry_run:
         dst_root.mkdir(parents=True, exist_ok=True)
 
     for dirpath, dirnames, filenames in os.walk(src_root, topdown=True, followlinks=False):
         dir_p = Path(dirpath)
+        try:
+            dir_stat = os.lstat(dir_p)
+            if dir_stat.st_ino:
+                dir_key = (int(dir_stat.st_dev), int(dir_stat.st_ino))
+                if dir_key in visited_src_dirs:
+                    dirnames[:] = []
+                    continue
+                visited_src_dirs.add(dir_key)
+        except OSError:
+            dirnames[:] = []
+            continue
         rel_dir = dir_p.relative_to(src_root)
         kept_dirs: list[str] = []
         for dname in dirnames:
-            if dname in excluded_dirs or dname.startswith("~"):
+            if _is_staging_or_excluded_dir(dname, excluded_dirs) or _is_symlink_or_junction(dir_p / dname):
                 excluded_rel = (rel_dir / dname).as_posix() if str(rel_dir) != "." else dname
                 excluded_dirs_skipped.append(excluded_rel)
                 continue
@@ -432,11 +472,26 @@ def sync_plugin_tree_incremental(
 
     if dst_root.is_dir():
         dirs_to_check: list[Path] = []
+        visited_dst_dirs: set[tuple[int, int]] = set()
         for dirpath, dirnames, filenames in os.walk(dst_root, topdown=True, followlinks=False):
-            dirnames[:] = [
-                d for d in dirnames if d not in excluded_dirs and not d.startswith("~")
-            ]
             dir_p = Path(dirpath)
+            try:
+                dir_stat = os.lstat(dir_p)
+                if dir_stat.st_ino:
+                    dir_key = (int(dir_stat.st_dev), int(dir_stat.st_ino))
+                    if dir_key in visited_dst_dirs:
+                        dirnames[:] = []
+                        continue
+                    visited_dst_dirs.add(dir_key)
+            except OSError:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if not _is_staging_or_excluded_dir(d, excluded_dirs)
+                and not _is_symlink_or_junction(dir_p / d)
+            ]
             rel_dir = dir_p.relative_to(dst_root)
             if is_excluded_plugin_relpath(rel_dir, excluded_dirs=excluded_dirs):
                 dirnames[:] = []

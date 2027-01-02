@@ -58,6 +58,34 @@
       "kind": "deterministic_redaction_gate",
       "entrypoint": "fractalpus.feedback.collector:redact_and_verify_feedback",
       "depends_on": ["stage_2_parallel_feedback_gather"],
+      "parameters": {
+        "text": {
+          "type": "string",
+          "description": "Optional raw feedback text to redact. When omitted, falls back to notes and/or serialized evidence."
+        },
+        "tier": {
+          "type": "string",
+          "description": "Redaction strictness level (standard, strict, paranoid)."
+        },
+        "redaction_tier": {
+          "type": "string",
+          "description": "Alias for tier when passed from stage 2 inputs."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional user notes to redact when text is omitted."
+        },
+        "custom_terms": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Additional custom terms to redact."
+        },
+        "repo_identifiers": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Repository identifiers to scrub under stricter tiers."
+        }
+      },
       "description": "Deterministic automatic redaction (standard|strict|paranoid plus custom terms) and fail-closed verify_redacted() leak check."
     },
     {

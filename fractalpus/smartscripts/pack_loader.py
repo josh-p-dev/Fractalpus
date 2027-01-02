@@ -40,6 +40,7 @@ __all__ = [
     "load_declarative_pack",
     "load_declarative_packs_in_category",
     "load_verified_declarative_pack",
+    "resolve_pack_path",
     "resolve_seal_s0_binary",
     "seal_pack_manifest",
     "validate_pack_manifest",
@@ -159,6 +160,95 @@ def get_packs_provenance() -> dict[str, Any]:
 def get_packs_dir() -> Path:
     """Return the first existing declarative ``smartscripts/packs`` directory."""
     return Path(get_packs_provenance()["packs_dir"])
+
+
+def resolve_pack_path(
+    pack_name: str,
+    *,
+    repo_root: Path | str | None = None,
+    ops_dir: Path | str | None = None,
+) -> Path:
+    """Resolve a SmartScript pack manifest path with ``.ops/smartscripts/`` -> ``smartscripts/packs/`` fallback.
+
+    Search order:
+    1. ``<ops_dir>`` (when provided) or ``<repo_root>/.ops/smartscripts`` (and its ``packs/`` subdir)
+    2. ``<repo_root>/smartscripts/packs`` (when ``repo_root`` is provided)
+    3. Candidate ``smartscripts/packs`` directories from ``_candidate_packs_dirs()``
+
+    Raises ``FileNotFoundError`` listing all searched locations when no match exists.
+    """
+    if not isinstance(pack_name, str) or not pack_name.strip():
+        raise ValueError("pack_name must be a non-empty string")
+    raw_name = pack_name.strip()
+    if "\x00" in raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
+        raise ValueError(f"Invalid pack_name containing forbidden path characters: {raw_name!r}")
+
+    stem = raw_name.removesuffix(PACK_MANIFEST_SUFFIX).removesuffix(".json")
+
+    search_dirs: list[Path] = []
+    if ops_dir is not None:
+        ops_base = Path(ops_dir)
+        search_dirs.extend([ops_base, ops_base / "packs"])
+    if repo_root is not None:
+        root_path = Path(repo_root)
+        if ops_dir is None:
+            search_dirs.extend(
+                [root_path / ".ops" / "smartscripts", root_path / ".ops" / "smartscripts" / "packs"]
+            )
+        search_dirs.append(root_path / "smartscripts" / "packs")
+    elif ops_dir is None:
+        cwd = Path.cwd()
+        search_dirs.extend(
+            [cwd / ".ops" / "smartscripts", cwd / ".ops" / "smartscripts" / "packs"]
+        )
+
+    search_dirs.extend(_candidate_packs_dirs())
+
+    deduped_dirs: list[Path] = []
+    seen_dirs: set[Path] = set()
+    for candidate_dir in search_dirs:
+        try:
+            key = candidate_dir.resolve()
+        except OSError:
+            key = candidate_dir
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        deduped_dirs.append(candidate_dir)
+
+    direct_names = (
+        raw_name,
+        f"{stem}{PACK_MANIFEST_SUFFIX}",
+        f"{stem}.json",
+    )
+    for base_dir in deduped_dirs:
+        if not base_dir.is_dir():
+            continue
+        base_resolved = base_dir.resolve()
+        for fname in direct_names:
+            candidate = base_dir / fname
+            if candidate.is_file() and _is_within_root(candidate, base_resolved):
+                return candidate
+        subdir_manifest = base_dir / stem / "manifest.json"
+        if subdir_manifest.is_file() and _is_within_root(subdir_manifest, base_resolved):
+            return subdir_manifest
+        for match in sorted(base_dir.rglob(f"{stem}{PACK_MANIFEST_SUFFIX}")):
+            if match.is_file() and _is_within_root(match, base_resolved):
+                return match
+        # Fall back to matching manifest id/skill_id field.
+        for manifest_file in sorted(base_dir.rglob(f"*{PACK_MANIFEST_SUFFIX}")):
+            if not manifest_file.is_file() or not _is_within_root(manifest_file, base_resolved):
+                continue
+            try:
+                if _manifest_id(manifest_file) == stem:
+                    return manifest_file
+            except (OSError, ValueError, TypeError):
+                continue
+
+    searched_text = ", ".join(str(p) for p in deduped_dirs)
+    raise FileNotFoundError(
+        f"SmartScript pack {raw_name!r} not found in any search path: {searched_text}"
+    )
 
 
 def _reject_json_constant(token: str) -> Any:

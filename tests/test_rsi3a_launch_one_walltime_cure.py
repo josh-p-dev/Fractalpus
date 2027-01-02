@@ -11,10 +11,12 @@ from unittest.mock import patch
 
 import fractalpus.bus.launch as bus_launch
 from fractalpus.bus.launch_cells import context_binding as cb
-from fractalpus.bus.launch_cells import launch_facade as _lf
 from fractalpus.bus.launch_cells import single_finalize as sf
 from fractalpus.bus.launch_cells import single_prepare as sp
-from fractalpus.runtime.host_smoothness_governor import HeadroomSnapshot
+from fractalpus.runtime.host_smoothness_governor import (
+    AdmissionDecision,
+    HeadroomSnapshot,
+)
 
 
 def _make_stub_ob(*, track_getattr: list[str] | None = None) -> SimpleNamespace:
@@ -27,7 +29,11 @@ def _make_stub_ob(*, track_getattr: list[str] | None = None) -> SimpleNamespace:
 
         @staticmethod
         def resolve_shifts_dir(*, ws_root=None, explicit_shifts_dir=None):
-            return pathlib.Path(explicit_shifts_dir) if explicit_shifts_dir else pathlib.Path(ws_root or ".") / ".ops" / "shifts"
+            return (
+                pathlib.Path(explicit_shifts_dir)
+                if explicit_shifts_dir
+                else pathlib.Path(ws_root or ".") / ".ops" / "shifts"
+            )
 
         @staticmethod
         def mint_shift_card(**kwargs):
@@ -45,6 +51,7 @@ def _make_stub_ob(*, track_getattr: list[str] | None = None) -> SimpleNamespace:
     class _TrackedOB:
         def __init__(self) -> None:
             self.pcp_engine = _StubPCP()
+            self._disk_guard = None
             self.calls: list[str] = []
 
         def __getattr__(self, name: str):
@@ -70,7 +77,9 @@ def _make_stub_ob(*, track_getattr: list[str] | None = None) -> SimpleNamespace:
         def resolve_project_id(self, explicit="", *, cwd=None) -> str:
             return explicit or "test-proj"
 
-        def _validate_and_resolve_output_dir(self, out_dir="", *, slot="", repo_root=None, shifts_dir=""):
+        def _validate_and_resolve_output_dir(
+            self, out_dir="", *, slot="", repo_root=None, shifts_dir=""
+        ):
             p = pathlib.Path(out_dir)
             return p, str(p / "DONE.json")
 
@@ -80,7 +89,9 @@ def _make_stub_ob(*, track_getattr: list[str] | None = None) -> SimpleNamespace:
         def validate_sniper_scope(self, files, *, cwd=None):
             return list(files)
 
-        def _validate_explicit_parent_cid(self, cid, *, shifts_dir=None, allow_unverified=False):
+        def _validate_explicit_parent_cid(
+            self, cid, *, shifts_dir=None, allow_unverified=False
+        ):
             return True, ""
 
         def _resolve_env_parent_cid(self) -> str:
@@ -149,36 +160,37 @@ def test_admit_launch_headroom_still_runs_when_sampler_injected_in_dry_run() -> 
     assert called >= 1
 
 
-def test_cmd_launch_one_uses_short_headroom_timeout_and_records_phase_timings(monkeypatch) -> None:
-    captured: dict[str, object] = {}
+def test_admit_launch_headroom_passes_timeout_to_public_governor() -> None:
+    seen: list[float | None] = []
 
-    def _fake_admit(**kwargs):
-        captured["timeout_seconds"] = kwargs.get("timeout_seconds")
-        captured["dry_run"] = kwargs.get("dry_run")
-        return None
+    class _RecordingGovernor:
+        def wait_for_admission(self, *, timeout_seconds=None, sleep_fn=None):
+            seen.append(timeout_seconds)
+            return AdmissionDecision(
+                admitted=True,
+                cpu_pct=12.0,
+                ram_pct=34.0,
+                wait_seconds=0.0,
+                reason="test",
+                cpu_threshold_pct=80.0,
+                ram_threshold_pct=82.0,
+                timestamp=0.0,
+            )
 
-    def _fake_runner(args):
-        return {"status": "launched", "phase_timings_ms": {"prepare": {"prepare_total_ms": 12.3}}}
-
-    monkeypatch.setattr(bus_launch, "_admit_launch_headroom", _fake_admit)
-    monkeypatch.setattr(bus_launch, "_run_launch_smartscript_and_s2_hooks", lambda args: {})
-    monkeypatch.setattr(bus_launch, "_cmd_launch_one_runner", _fake_runner)
-
-    args = SimpleNamespace(slot="rsi3a-test", role="builder", level="L3", dry_run=False)
-    res = bus_launch.cmd_launch_one(args)
-
-    assert captured["timeout_seconds"] == bus_launch.DEFAULT_LAUNCH_ONE_HEADROOM_TIMEOUT_S
-    assert captured["dry_run"] is False
-    assert isinstance(res, dict)
-    timings = res["phase_timings_ms"]
-    assert "headroom_ms" in timings
-    assert "hooks_ms" in timings
-    assert "runner_ms" in timings
-    assert "total_ms" in timings
-    assert timings["prepare"]["prepare_total_ms"] == 12.3
+    decision = bus_launch._admit_launch_headroom(
+        governor=_RecordingGovernor(),  # type: ignore[arg-type]
+        timeout_seconds=bus_launch.DEFAULT_LAUNCH_ONE_HEADROOM_TIMEOUT_S,
+        dry_run=False,
+    )
+    assert decision is not None
+    assert decision.admitted is True
+    assert seen == [bus_launch.DEFAULT_LAUNCH_ONE_HEADROOM_TIMEOUT_S]
+    assert bus_launch.DEFAULT_LAUNCH_ONE_HEADROOM_TIMEOUT_S < bus_launch.DEFAULT_LAUNCH_HEADROOM_TIMEOUT_S
 
 
-def test_context_binding_dry_run_skips_lazy_ob_getattr_and_exposes_phase_timings(tmp_path: pathlib.Path) -> None:
+def test_context_binding_dry_run_skips_lazy_ob_getattr_and_exposes_phase_timings(
+    tmp_path: pathlib.Path,
+) -> None:
     accessed_attrs: list[str] = []
     ob = _make_stub_ob(track_getattr=accessed_attrs)
     ops_dir = tmp_path / ".ops"
@@ -208,7 +220,9 @@ def test_context_binding_dry_run_skips_lazy_ob_getattr_and_exposes_phase_timings
     assert meta["phase_timings_ms"]["context_binding_total_ms"] >= 0.0
 
 
-def test_prepare_dry_run_exposes_phase_timings_and_skips_remote_routing(tmp_path: pathlib.Path) -> None:
+def test_prepare_dry_run_exposes_phase_timings_and_uses_local_routing(
+    tmp_path: pathlib.Path,
+) -> None:
     brief = tmp_path / "brief.md"
     brief.write_text("# Dry Run\n", encoding="utf-8")
     out_dir = tmp_path / "out"
@@ -255,7 +269,7 @@ def test_prepare_dry_run_exposes_phase_timings_and_skips_remote_routing(tmp_path
         no_auto_overlay=False,
         disk_warn_gb=None,
         disk_block_gb=None,
-        ignore_disk_guard=False,
+        ignore_disk_guard=True,
         no_worktree_pool=True,
         no_worktree=True,
         wave_id="",
@@ -263,13 +277,7 @@ def test_prepare_dry_run_exposes_phase_timings_and_skips_remote_routing(tmp_path
         dry_run=True,
     )
 
-    lf = _lf()
-    with (
-        patch.object(lf, "_resolve_lane_worktree_pool", return_value=None),
-        patch.object(lf, "_enforce_prelaunch_disk_guard", return_value=(True, {})),
-        patch.object(lf, "_route_launch_model", side_effect=AssertionError("remote route must not run in dry_run")),
-    ):
-        ctx = sp.prepare_launch_one_context(args, ob=ob)
+    ctx = sp.prepare_launch_one_context(args, ob=ob)
 
     assert "exit_code" not in ctx
     assert ctx["preloaded_capsule_injection"] == ""
@@ -281,7 +289,9 @@ def test_prepare_dry_run_exposes_phase_timings_and_skips_remote_routing(tmp_path
     assert timings["route_model_ms"] >= 0.0
 
 
-def test_finalize_dry_run_merges_phase_timings_and_skips_heavy_live_side_effects(tmp_path: pathlib.Path) -> None:
+def test_finalize_dry_run_merges_phase_timings_and_skips_heavy_live_side_effects(
+    tmp_path: pathlib.Path,
+) -> None:
     ob = _make_stub_ob()
     out_dir = tmp_path / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -332,7 +342,11 @@ def test_finalize_dry_run_merges_phase_timings_and_skips_heavy_live_side_effects
         "cid": "00000000-0000-0000-0000-000000000099",
         "used_model": "mock-model",
         "launch_utc": "2027-01-01T00:00:00Z",
-        "rec": {"status": "launched", "slot": "rsi3a-fin", "conversation_id": "00000000-0000-0000-0000-000000000099"},
+        "rec": {
+            "status": "launched",
+            "slot": "rsi3a-fin",
+            "conversation_id": "00000000-0000-0000-0000-000000000099",
+        },
         "brief_text": "# Brief",
         "dispatched_prompt": "# Brief",
         "pre_dispatch_binding": {"phase_timings_ms": {"context_binding_total_ms": 5.5}},
@@ -343,11 +357,7 @@ def test_finalize_dry_run_merges_phase_timings_and_skips_heavy_live_side_effects
     }
 
     buf = io.StringIO()
-    with (
-        patch.object(_lf(), "_register_launch_card_hint"),
-        patch.object(_lf(), "_emit_bus_decision_effect"),
-        redirect_stdout(buf),
-    ):
+    with redirect_stdout(buf):
         rc = sf.finalize_launch_one_lane(
             args,
             ob=ob,

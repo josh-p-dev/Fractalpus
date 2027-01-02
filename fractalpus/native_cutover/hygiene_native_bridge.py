@@ -116,6 +116,9 @@ def _build_hygiene_patterns() -> tuple[tuple[str, re.Pattern[str]], ...]:
 
 
 _HYGIENE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = _build_hygiene_patterns()
+_COMBINED_HYGIENE_RE: re.Pattern[str] = re.compile(
+    "|".join(f"(?:{pattern.pattern})" for _, pattern in _HYGIENE_PATTERNS)
+)
 
 
 def _iter_scan_files(target: Path) -> list[Path]:
@@ -164,6 +167,8 @@ def scan_public_hygiene_python(target: Path | str) -> tuple[int, list[dict[str, 
             if root.is_file()
             else str(fpath.relative_to(root)).replace("\\", "/")
         )
+        if not text or _COMBINED_HYGIENE_RE.search(text) is None:
+            continue
         for lineno, line in enumerate(text.splitlines(), start=1):
             for rule_id, pattern in _HYGIENE_PATTERNS:
                 match = pattern.search(line)

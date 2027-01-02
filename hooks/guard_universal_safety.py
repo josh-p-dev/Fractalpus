@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -2019,8 +2020,9 @@ def _check_pre_pr_receipt_guard(
         if explicit_repo_raw:
             target_repo = _normalize_gh_repo(explicit_repo_raw)
             checkout_repo = _resolve_checkout_gh_repo(resolved_cwd, active_cfg)
+            explicit_opt_out = _explicit_require_create_receipt(active_cfg) is False
             if not target_repo or (
-                not explicit_flag_repo_raw
+                (not explicit_flag_repo_raw or explicit_opt_out)
                 and (not checkout_repo or target_repo != checkout_repo)
             ):
                 require_create_receipt = True
@@ -2799,6 +2801,7 @@ def _run_self_test() -> int:
             )
             head_receipt = receipts_dir / f"{head_sha}.json"
             repo_cwd = str(repo)
+            now_utc = datetime.now(timezone.utc).isoformat()
 
             # 1. No receipt -> deny (reason includes head_sha[:8] and pre-pr-verify)
             res1 = evaluate_command('gh pr create --title "test"', cwd=repo_cwd)
@@ -2815,7 +2818,7 @@ def _run_self_test() -> int:
                 json.dumps(
                     {
                         "head_sha": wrong_sha,
-                        "timestamp_utc": "2026-12-25T07:00:00Z",
+                        "timestamp_utc": now_utc,
                         "all_passed": True,
                     }
                 ),
@@ -2831,7 +2834,7 @@ def _run_self_test() -> int:
                 json.dumps(
                     {
                         "head_sha": head_sha,
-                        "timestamp_utc": "2026-12-25T07:00:00Z",
+                        "timestamp_utc": now_utc,
                         "all_passed": False,
                     }
                 ),
@@ -2846,7 +2849,7 @@ def _run_self_test() -> int:
                 json.dumps(
                     {
                         "head_sha": wrong_sha,
-                        "timestamp_utc": "2026-12-25T07:00:00Z",
+                        "timestamp_utc": now_utc,
                         "all_passed": True,
                     }
                 ),
@@ -2914,8 +2917,9 @@ def _run_self_test() -> int:
                 json.dumps(
                     {
                         "head_sha": head_sha,
-                        "timestamp_utc": "2026-12-25T07:00:00Z",
+                        "timestamp_utc": now_utc,
                         "all_passed": True,
+                        "executed_checks": 1,
                     }
                 ),
                 encoding="utf-8",
@@ -2934,7 +2938,14 @@ def _run_self_test() -> int:
                 sha = fixture_git("commit-tree", fixture_git("write-tree"), "-p", "HEAD", "-m", name)
                 fixture_git("update-ref", "HEAD", sha)
                 (receipts_dir / f"{sha}.json").write_text(
-                    json.dumps({"head_sha": sha, "all_passed": True, "timestamp_utc": "2026-12-25T07:00:00Z"}),
+                    json.dumps(
+                        {
+                            "head_sha": sha,
+                            "all_passed": True,
+                            "executed_checks": 1,
+                            "timestamp_utc": now_utc,
+                        }
+                    ),
                     encoding="utf-8",
                 )
                 return sha
@@ -2946,7 +2957,7 @@ def _run_self_test() -> int:
             passing = {
                 "head_sha": code_sha, "base_sha": head_sha, "merge_base_sha": head_sha,
                 "verdict": "PASS", "p0_count": 0, "p1_count": 0,
-                "timestamp_utc": "2026-12-25T07:00:00Z",
+                "timestamp_utc": now_utc,
             }
             for overrides, detail in (
                 (None, "missing"),

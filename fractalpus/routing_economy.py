@@ -42,11 +42,13 @@ def record_routing_economy_outcome(
     arm_id: str = "",
     model: str = "",
     tier: str = "",
-    quality: float = 1.0,
+    quality: float | None = None,
+    verified: bool | None = None,
     actual_usd: float = 0.0,
     context: Mapping[str, Any] | None = None,
     state_path: Path | str | None = None,
     config: Mapping[str, Any] | None = None,
+    negative_ledger_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Record a routing outcome in ``RoutingEconomy`` and persist state."""
     if state_path is not None and str(state_path).strip():
@@ -130,25 +132,48 @@ def record_routing_economy_outcome(
     if not resolved_arm_id:
         resolved_arm_id = economy.arms[0].arm_id
 
+    neg_ingested = 0
+    if negative_ledger_path is not None and str(negative_ledger_path).strip():
+        neg_ingested = economy.ingest_negative_ledger(
+            negative_ledger_path,
+            default_arm_id=resolved_arm_id,
+        )
+
     outcome_ctx = dict(context) if isinstance(context, Mapping) else {}
     if outcome_ctx.get("role"):
         outcome_ctx["role"] = str(outcome_ctx["role"]).strip()
     if outcome_ctx.get("task_family"):
         outcome_ctx["task_family"] = str(outcome_ctx["task_family"]).strip()
 
-    economy.record_outcome(
+    rec_res = economy.record_outcome(
         outcome_ctx,
         resolved_arm_id,
-        quality=float(quality),
+        quality=quality,
+        verified=verified,
         actual_usd=float(actual_usd),
     )
-    economy.save(target_path)
-    return {
+    if rec_res.get("recorded") is not False or neg_ingested > 0:
+        economy.save(target_path)
+    if rec_res.get("recorded") is False:
+        out: dict[str, Any] = {
+            "recorded": False,
+            "skipped_reason": str(rec_res.get("skipped_reason") or "not_recorded"),
+            "arm_id": resolved_arm_id,
+            "n": int(economy._racer.arm_stats(resolved_arm_id)["n"]),
+            "state_path": str(target_path),
+        }
+        if negative_ledger_path is not None:
+            out["negative_ledger_ingested"] = neg_ingested
+        return out
+    out = {
         "recorded": True,
         "arm_id": resolved_arm_id,
         "n": int(economy._racer.arm_stats(resolved_arm_id)["n"]),
         "state_path": str(target_path),
     }
+    if negative_ledger_path is not None:
+        out["negative_ledger_ingested"] = neg_ingested
+    return out
 
 
 __all__ = [

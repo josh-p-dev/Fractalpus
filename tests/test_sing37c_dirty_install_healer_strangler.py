@@ -18,6 +18,7 @@ import ast
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -219,11 +220,8 @@ def test_heal_receipt_and_zero_touch_convergence_cycle(
             "errors": [],
         },
     )
-    monkeypatch.setattr(
-        dirty_install_healer,
-        "_healer_upgrade_lock",
-        lambda: __import__("contextlib").nullcontext((True, tmp_path / "u.lock", None)),
-    )
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("FRACTALPUS_UPGRADE_LOCK", str(tmp_path / "u.lock"))
 
     heal_res = dirty_install_healer.heal_dirty_install(
         repo_root=repo,
@@ -270,12 +268,38 @@ def test_facade_monkeypatch_parity_propagates_to_cells(
     assert dirty_install_healer._default_kill_pid(424242) is True
     assert recorded_cmds == [["taskkill", "/PID", "424242", "/F"]]
 
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    plugins_dir = tmp_path / "plugins"
+    plugins_dir.mkdir()
     discovered_sp = tmp_path / "custom-sp"
     discovered_sp.mkdir()
     monkeypatch.setattr(
         dirty_install_healer,
-        "_discover_site_packages_dirs",
-        lambda *_a, **_kw: [discovered_sp],
+        "probe_all_local_pythons",
+        lambda **_kw: {"/custom-py": {"ok": True, "version": "9.9.9"}},
     )
-    scan = dirty_install_healer.scan_site_packages_conflicts()
-    assert scan["site_packages_dirs"] == [str(discovered_sp)]
+    monkeypatch.setattr(
+        dirty_install_healer,
+        "heal_hollow_namespaces",
+        lambda **_kw: {
+            "ok": True,
+            "healed": False,
+            "dry_run": True,
+            "probed": [],
+            "hollow_detected": [],
+            "quarantined": [],
+            "skipped_real": [],
+            "errors": [],
+        },
+    )
+    heal = dirty_install_healer.heal_dirty_install(
+        repo_root=repo,
+        plugins_dir=plugins_dir,
+        site_packages_dirs=[discovered_sp],
+        dry_run=True,
+        process_lister=list,
+        run_doctor_check=False,
+    )
+    assert heal["split_brain"]["interpreter_versions"] == {"/custom-py": "9.9.9"}
+    assert heal["split_brain"]["site_packages_dirs"] == [str(discovered_sp)]

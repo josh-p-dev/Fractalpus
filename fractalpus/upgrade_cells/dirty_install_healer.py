@@ -259,9 +259,96 @@ _walk_and_repair_hooks_obj = _walk_and_repair_hooks_obj_cell
 repair_hooks_json = _repair_hooks_json_cell
 sweep_stale_tilde_temp_dirs = _sweep_stale_tilde_temp_dirs_cell
 
-heal_dirty_install = _heal_dirty_install_cell
-run_zero_touch_convergence_cycle = _run_zero_touch_convergence_cycle_cell
-verify_dirty_install_heal_parity = _verify_dirty_install_heal_parity_cell
+def heal_dirty_install(
+    *,
+    repo_root: Path | str | None = None,
+    plugins_dir: Path | str | None = None,
+    home_dir: Path | str | None = None,
+    dry_run: bool = False,
+    site_packages_dirs: list[Path | str] | None = None,
+    bin_dirs: list[Path | str] | None = None,
+    receipt_path: Path | str | None = None,
+    python_prober: Callable[[str | Path], dict[str, Any]] | None = None,
+    process_lister: Callable[[], list[dict[str, Any]]] | None = None,
+    process_killer: Callable[[int], bool] | None = None,
+    run_doctor_check: bool = True,
+    max_retries: int = 3,
+    retry_delay_s: float = 0.05,
+    auto_recycle_mcp_on_lock: bool = True,
+    hook_canary_runner: Callable[[Path], dict[str, Any]] | None = None,
+    remove_fn: Callable[[Path], Any] | None = None,
+    move_fn: Callable[[Path, Path], Any] | None = None,
+) -> dict[str, Any]:
+    """Run all self-healing steps for a dirty Fractalpus install."""
+    return _heal_dirty_install_cell(
+        repo_root=repo_root,
+        plugins_dir=plugins_dir,
+        home_dir=home_dir,
+        dry_run=dry_run,
+        site_packages_dirs=site_packages_dirs,
+        bin_dirs=bin_dirs,
+        receipt_path=receipt_path,
+        python_prober=python_prober,
+        process_lister=process_lister,
+        process_killer=process_killer,
+        run_doctor_check=run_doctor_check,
+        max_retries=max_retries,
+        retry_delay_s=retry_delay_s,
+        auto_recycle_mcp_on_lock=auto_recycle_mcp_on_lock,
+        hook_canary_runner=hook_canary_runner,
+        remove_fn=remove_fn,
+        move_fn=move_fn,
+    )
+
+
+def run_zero_touch_convergence_cycle(
+    repo_root: Path | str,
+    plugins_dir: Path | str,
+    *,
+    dry_run: bool = False,
+    max_retries: int = 3,
+    retry_delay_s: float = 0.05,
+    move_fn: Callable[[Path, Path], Any] | None = None,
+    remove_fn: Callable[[Path], Any] | None = None,
+) -> dict[str, Any]:
+    """Run a deterministic, idempotent zero-touch eviction & sweep convergence pass."""
+    return _run_zero_touch_convergence_cycle_cell(
+        repo_root,
+        plugins_dir,
+        dry_run=dry_run,
+        max_retries=max_retries,
+        retry_delay_s=retry_delay_s,
+        move_fn=move_fn,
+        remove_fn=remove_fn,
+    )
+
+
+def verify_dirty_install_heal_parity(
+    *,
+    repo_root: Path | str,
+    site_packages_dirs: list[Path | str],
+    plugins_dir: Path | str | None = None,
+    authoritative_version: str = "",
+    run_doctor_check: bool = False,
+    receipt_path: Path | str | None = None,
+    timestamp_utc: str | None = None,
+    process_lister: Callable[[], list[dict[str, Any]]] | None = None,
+    remove_fn: Callable[[Path], Any] | None = None,
+    move_fn: Callable[[Path, Path], Any] | None = None,
+) -> dict[str, Any]:
+    """Run ``heal_dirty_install`` and verify parity with a SHA-384 receipt."""
+    return _verify_dirty_install_heal_parity_cell(
+        repo_root=repo_root,
+        site_packages_dirs=site_packages_dirs,
+        plugins_dir=plugins_dir,
+        authoritative_version=authoritative_version,
+        run_doctor_check=run_doctor_check,
+        receipt_path=receipt_path,
+        timestamp_utc=timestamp_utc,
+        process_lister=process_lister,
+        remove_fn=remove_fn,
+        move_fn=move_fn,
+    )
 
 
 def _healer_upgrade_lock() -> AbstractContextManager[tuple[bool, Path, str | None]]:

@@ -27,6 +27,17 @@ _GUARD_CACHE_TTL_SECONDS = 60.0
 def _static_vital_cache_io() -> tuple[Callable[[str], dict[str, Any]], Callable[[str, dict[str, Any]], None]]:
     """Return disk-cache load/save functions without triggering doctor_cells package discovery."""
     common_mod = sys.modules.get("fractalpus.doctor_cells._common")
+    if common_mod is None:
+        common_path = (
+            Path(__file__).resolve().parent.parent / "fractalpus" / "doctor_cells" / "_common.py"
+        )
+        if not common_path.is_file():
+            try:
+                import importlib
+
+                common_mod = importlib.import_module("fractalpus.doctor_cells._common")
+            except ImportError:
+                common_mod = None
     if common_mod is not None:
         loader = getattr(common_mod, "_load_disk_cache", None)
         saver = getattr(common_mod, "_save_disk_cache", None)

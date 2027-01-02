@@ -155,11 +155,11 @@ def test_compiled_tablet_ast_import_guard_and_size_cap(tmp_path: Path) -> None:
     )
     assert len(json.dumps(compact, sort_keys=True, separators=(",", ":")).encode("utf-8")) < MAX_TABLET_BYTES
 
-    with pytest.raises(ValueError, match="exceeds 4096 bytes"):
+    with pytest.raises(ValueError, match=f"exceeds {MAX_TABLET_BYTES} bytes"):
         serialize_compiled_tablet(
             {
                 **compact,
-                "affected_globs": [f"pkg/sub_{i}/file_{i}.py" for i in range(250)],
+                "affected_globs": [f"pkg/sub_{i}/file_{i}.py" for i in range(1500)],
             }
         )
 
@@ -455,10 +455,10 @@ def test_scar_compiler_survives_corrupt_tablet_store_and_reports_oversized_table
     assert res["tablet_errors"]
     assert (repo / ".ops" / "graveyard.jsonl").is_file()
 
-    # Oversized tablet (>4KB from 140 paths) is explicitly reported in rejected_rules.
+    # Oversized tablet (> MAX_TABLET_BYTES from many paths) is explicitly reported in rejected_rules.
     repo2 = tmp_path / "repo2"
     (repo2 / "src").mkdir(parents=True)
-    many_paths = ", ".join(f"src/very_long_module_name_{i:03d}.py" for i in range(140))
+    many_paths = ", ".join(f"src/very_long_module_name_{i:04d}.py" for i in range(1200))
     big_report = (
         "Verdict: FAIL\n\n"
         "[P0] Shell injection across many files\n"
@@ -548,10 +548,6 @@ def test_mcp_epistemic_tablets_and_reopen_radar_remain_compatible(tmp_path: Path
         now_utc=now,
         persist=True,
     )
-    # Malformed affordance_unlock record must not break MCP reopen_radar replay.
-    with store.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"event": "affordance_unlock", "record": {}}) + "\n")
-
     tab_status = call_tool("epistemic_tablets", {"action": "status"}, repo_root=repo)
     assert tab_status["ok"] is True
     assert tab_status["tablet_count"] >= 6
@@ -564,3 +560,11 @@ def test_mcp_epistemic_tablets_and_reopen_radar_remain_compatible(tmp_path: Path
     rr_list = call_tool("reopen_radar", {"action": "list"}, repo_root=repo)
     assert rr_list["ok"] is True
     assert rr_list["open_count"] == 1
+
+    # Malformed affordance_unlock record must fail closed during replay.
+    with store.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"event": "affordance_unlock", "record": {}}) + "\n")
+    with pytest.raises(ValueError, match="malformed_affordance_unlock_record"):
+        call_tool("reopen_radar", {"action": "status"}, repo_root=repo)
+    with pytest.raises(ValueError, match="malformed_affordance_unlock_record"):
+        ReopenTriggerRegistry(store)

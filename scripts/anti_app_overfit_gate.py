@@ -408,21 +408,29 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--git-diff",
+        "--changed-only",
+        dest="git_diff",
         action="store_true",
-        help="Scan only files changed according to git diff against --base.",
+        help="Scan only files changed according to git diff against --base / --base-ref.",
     )
     parser.add_argument(
         "--base",
+        "--base-ref",
+        dest="base",
         default="origin/main",
-        help="Git base ref for --git-diff (defaults to origin/main, falling back to HEAD).",
+        help="Git base ref for --git-diff / --changed-only (defaults to origin/main, falling back to HEAD).",
     )
     args = parser.parse_args(argv)
 
     repo_root = args.repo_root.resolve()
     changed_files: list[str] | None = None
-    if args.changed_files is not None or args.git_diff:
+    base_explicitly_set = any(
+        arg in {"--base", "--base-ref"} or arg.startswith(("--base=", "--base-ref="))
+        for arg in (argv if argv is not None else sys.argv[1:])
+    )
+    if args.changed_files is not None or args.git_diff or base_explicitly_set:
         changed_files = _flatten_changed_files(args.changed_files)
-        if args.git_diff:
+        if args.git_diff or base_explicitly_set:
             changed_files.extend(_git_diff_files(repo_root, args.base))
     violations = scan_repo(repo_root, changed_files=changed_files)
 

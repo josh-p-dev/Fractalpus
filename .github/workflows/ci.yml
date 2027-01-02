@@ -130,10 +130,18 @@ jobs:
 
       - name: Run anti-drift gates (anti-app-overfit + no-cul)
         if: github.event_name != 'pull_request' || steps.scope.outputs.ci_path != 'docs_only'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          python -B scripts/anti_app_overfit_gate.py
-          python -B scripts/no_cul_gate.py
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "${BASE_REF:-}" ]; then
+            python -B scripts/anti_app_overfit_gate.py --changed-only --base-ref "origin/${BASE_REF}"
+            python -B scripts/no_cul_gate.py --changed-only --base-ref "origin/${BASE_REF}"
+          else
+            python -B scripts/anti_app_overfit_gate.py
+            python -B scripts/no_cul_gate.py
+          fi
 
       - name: Install Fractalpus (PR code gate)
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only'
@@ -179,47 +187,45 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: python -B scripts/check_public_hygiene.py --git-diff "origin/${BASE_REF}...HEAD" --only-violations
 
-      - name: Diff-scoped Anti-Theater Guard on Changed Tests/Py
-        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && (steps.scope.outputs.changed_py == 'true' || steps.scope.outputs.changed_tests == 'true')
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          set -euo pipefail
-          CHANGED_PY="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- '*.py' || true)"
-          if [ -z "$CHANGED_PY" ]; then
-            echo "No changed .py files; skipping anti-theater guard."
-            exit 0
-          fi
-          # shellcheck disable=SC2086
-          PYTHONPATH="" python -B scripts/anti_theater_guard.py --files $CHANGED_PY --diff-base "origin/${BASE_REF}" --include-tests --strict --format text
-
-      - name: Diff-scoped Per-File Wiring Gate (.py/.blood/.rs)
+      - name: Diff-scoped AST & Wiring Gates (consolidated)
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only'
         env:
           BASE_REF: ${{ github.base_ref }}
+          CHANGED_PY_FLAG: ${{ steps.scope.outputs.changed_py }}
+          CHANGED_TESTS_FLAG: ${{ steps.scope.outputs.changed_tests }}
+          SUBPKG_PY_CHANGED: ${{ steps.scope.outputs.subpkg_py_changed }}
         run: |
           set -euo pipefail
-          CHANGED_FILES="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- '*.py' '*.blood' '*.rs' || true)"
-          if [ -z "$CHANGED_FILES" ]; then
-            echo "No changed .py/.blood/.rs files; skipping per-file wiring gate."
-            exit 0
-          fi
-          # shellcheck disable=SC2086
-          PYTHONPATH="" python -B scripts/check_organ_wiring.py --changed-files $CHANGED_FILES --json
-
-      - name: Diff-scoped Organ Wiring Check (UNIT_ONLY_UNWIRED)
-        if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.subpkg_py_changed == 'true'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          set -euo pipefail
-          CHANGED_SUBPKG_PY="$(git diff --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- 'fractalpus/*/*.py' 'fractalpus/*/**/*.py' || true)"
-          if [ -z "$CHANGED_SUBPKG_PY" ]; then
-            echo "No changed fractalpus/*/*.py files; skipping diff-scoped organ wiring check."
-            exit 0
-          fi
-          # shellcheck disable=SC2086
-          python -B -m fractalpus.organ_activation_audit --changed-files $CHANGED_SUBPKG_PY --strict-wiring --json
+          BASE="origin/${BASE_REF}"
+          CHANGED_PY="$(git diff --name-only --diff-filter=ACMR "${BASE}...HEAD" -- '*.py' || true)"
+          CHANGED_WIRING="$(git diff --name-only --diff-filter=ACMR "${BASE}...HEAD" -- '*.py' '*.blood' '*.rs' || true)"
+          CHANGED_SUBPKG_PY="$(git diff --name-only --diff-filter=ACMR "${BASE}...HEAD" -- 'fractalpus/*/*.py' 'fractalpus/*/**/*.py' || true)"
+          export CHANGED_PY CHANGED_WIRING CHANGED_SUBPKG_PY
+          python -B -c '
+          import os, sys
+          sys.path.insert(0, os.getcwd())
+          base = sys.argv[1]
+          changed_py = [f for f in os.environ.get("CHANGED_PY", "").splitlines() if f.strip()]
+          changed_wiring = [f for f in os.environ.get("CHANGED_WIRING", "").splitlines() if f.strip()]
+          changed_subpkg = [f for f in os.environ.get("CHANGED_SUBPKG_PY", "").splitlines() if f.strip()]
+          rc = 0
+          if changed_py and (os.environ.get("CHANGED_PY_FLAG") == "true" or os.environ.get("CHANGED_TESTS_FLAG") == "true"):
+              from scripts import anti_theater_guard
+              r = anti_theater_guard.main(["--files", *changed_py, "--diff-base", base, "--include-tests", "--strict", "--format", "text"])
+              if r:
+                  rc = r
+          if changed_wiring:
+              from scripts import check_organ_wiring
+              r = check_organ_wiring.main(["--changed-files", *changed_wiring, "--json"])
+              if r:
+                  rc = r
+          if changed_subpkg and os.environ.get("SUBPKG_PY_CHANGED") == "true":
+              from fractalpus import organ_activation_audit
+              r = organ_activation_audit.main(["--changed-files", *changed_subpkg, "--strict-wiring", "--json"])
+              if r:
+                  rc = r
+          sys.exit(rc)
+          ' "$BASE"
 
       - name: Sterile fractalpus/commands/* Import Check
         if: github.event_name == 'pull_request' && steps.scope.outputs.ci_path != 'docs_only' && steps.scope.outputs.commands_changed == 'true'

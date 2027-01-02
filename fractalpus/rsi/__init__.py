@@ -12,6 +12,7 @@ _SUBMODULES: tuple[str, ...] = (
     "lineage",
     "consult",
     "harvest",
+    "harvest_evidence_verifier",
     "retire",
     "retire_safety_verifier",
     "adapter",
@@ -72,6 +73,22 @@ _SYMBOL_MAP: dict[str, tuple[str, str]] = {
     "enrich_launch_brief": (".consult", "enrich_launch_brief"),
     # harvest
     "harvest_wave": (".harvest", "harvest_wave"),
+    # harvest_evidence_verifier
+    "compute_record_digest": (".harvest_evidence_verifier", "compute_record_digest"),
+    "compute_stream_sha384": (".harvest_evidence_verifier", "compute_stream_sha384"),
+    "detect_duplicate_records": (
+        ".harvest_evidence_verifier",
+        "detect_duplicate_records",
+    ),
+    "detect_ordering_violations": (
+        ".harvest_evidence_verifier",
+        "detect_ordering_violations",
+    ),
+    "verify_harvest_evidence": (
+        ".harvest_evidence_verifier",
+        "verify_harvest_evidence",
+    ),
+    "verify_record_digest": (".harvest_evidence_verifier", "verify_record_digest"),
     # retire
     "audit_retirements": (".retire", "audit_retirements"),
     # retire_safety_verifier

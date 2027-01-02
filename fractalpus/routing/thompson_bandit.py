@@ -78,10 +78,8 @@ if TYPE_CHECKING:
     from fractalpus.routing.bandit_cells.cli_helpers import (
         format_summary_text,
         rank_specialization_triples,
-        recommend_tier,
         record_outcome,
         resolve_tier_model,
-        routing_bandit_main,
         summarize_ledger,
     )
     from fractalpus.routing.bandit_cells.diff_risk import (
@@ -97,7 +95,6 @@ if TYPE_CHECKING:
         _normalize_diff_path,
         _parse_unified_diff,
         _split_literal_newlines,
-        score_diff_risk,
     )
     from fractalpus.routing.bandit_cells.economy_core import (
         DiscountedLinUCB,
@@ -127,8 +124,6 @@ if TYPE_CHECKING:
     from fractalpus.routing.bandit_cells.receipts import (
         RoutingDecisionReceiptV1,
         TierOutcomeLedgerEntryV1,
-        emit_routing_decision_receipt,
-        emit_tier_outcome_entry,
     )
     from fractalpus.routing.bandit_cells.thompson_io import (
         rebuild_thompson_state_from_ledger,
@@ -419,6 +414,12 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
             bandit=self,
             calibrator=self._reward_calibrator,
         )
+
+    def build_routing_economy(self, **kwargs: Any) -> RoutingEconomy:
+        """Lazily construct a ``RoutingEconomy`` bound to the economy core cell."""
+        from fractalpus.routing.bandit_cells.economy_core import RoutingEconomy
+
+        return RoutingEconomy(**kwargs)
 
     def select(self, *args: Any, **kwargs: Any) -> BanditSelection:
         if "seed" in kwargs:
@@ -737,10 +738,8 @@ _LAZY_EXPORTS: dict[str, str] = {
     "estimate_hosted_jev_cost_usd": "fractalpus.budget.ledger",
     "format_summary_text": "fractalpus.routing.bandit_cells.cli_helpers",
     "rank_specialization_triples": "fractalpus.routing.bandit_cells.cli_helpers",
-    "recommend_tier": "fractalpus.routing.bandit_cells.cli_helpers",
     "record_outcome": "fractalpus.routing.bandit_cells.cli_helpers",
     "resolve_tier_model": "fractalpus.routing.bandit_cells.cli_helpers",
-    "routing_bandit_main": "fractalpus.routing.bandit_cells.cli_helpers",
     "summarize_ledger": "fractalpus.routing.bandit_cells.cli_helpers",
     "_CRITICAL_KEYWORD_TOKENS": "fractalpus.routing.bandit_cells.diff_risk",
     "_DIFF_TEXT_RISK_PATTERNS": "fractalpus.routing.bandit_cells.diff_risk",
@@ -754,7 +753,6 @@ _LAZY_EXPORTS: dict[str, str] = {
     "_normalize_diff_path": "fractalpus.routing.bandit_cells.diff_risk",
     "_parse_unified_diff": "fractalpus.routing.bandit_cells.diff_risk",
     "_split_literal_newlines": "fractalpus.routing.bandit_cells.diff_risk",
-    "score_diff_risk": "fractalpus.routing.bandit_cells.diff_risk",
     "DiscountedLinUCB": "fractalpus.routing.bandit_cells.economy_core",
     "LagrangianBudgetDual": "fractalpus.routing.bandit_cells.economy_core",
     "RoutingDecision": "fractalpus.routing.bandit_cells.economy_core",
@@ -776,11 +774,90 @@ _LAZY_EXPORTS: dict[str, str] = {
     "replay_routing_ledger_feedback": "fractalpus.routing.bandit_cells.ledger_feedback_cell",
     "RoutingDecisionReceiptV1": "fractalpus.routing.bandit_cells.receipts",
     "TierOutcomeLedgerEntryV1": "fractalpus.routing.bandit_cells.receipts",
-    "emit_routing_decision_receipt": "fractalpus.routing.bandit_cells.receipts",
-    "emit_tier_outcome_entry": "fractalpus.routing.bandit_cells.receipts",
     "rebuild_thompson_state_from_ledger": "fractalpus.routing.bandit_cells.thompson_io",
     "NormalMixtureBAIRacer": "fractalpus.specialization.bai_racing",
 }
+
+
+def recommend_tier(
+    ledger_path: str | Path | None,
+    task_features: Mapping[str, Any] | None = None,
+    *,
+    min_samples: int = 3,
+    default_tier: str = "worker",
+    shadow_mode: bool | None = None,
+    config: Mapping[str, Any] | None = None,
+    is_child: bool = True,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Lazily delegate tier recommendation to ``bandit_cells.cli_helpers``."""
+    from fractalpus.routing.bandit_cells.cli_helpers import (
+        recommend_tier as _recommend_tier,
+    )
+
+    return _recommend_tier(
+        ledger_path,
+        task_features,
+        min_samples=min_samples,
+        default_tier=default_tier,
+        shadow_mode=shadow_mode,
+        config=config,
+        is_child=is_child,
+        **kwargs,
+    )
+
+
+def routing_bandit_main(argv: Sequence[str] | None = None) -> int:
+    """Lazily delegate CLI entrypoint to ``bandit_cells.cli_helpers``."""
+    from fractalpus.routing.bandit_cells.cli_helpers import (
+        routing_bandit_main as _routing_bandit_main,
+    )
+
+    return _routing_bandit_main(argv)
+
+
+def score_diff_risk(
+    files: Iterable[str | Path],
+    *,
+    diff_text: str | None = None,
+    diff_lines: int | None = None,
+    use_jev: bool = False,
+) -> dict[str, Any]:
+    """Lazily delegate diff risk scoring to ``bandit_cells.diff_risk``."""
+    from fractalpus.routing.bandit_cells.diff_risk import (
+        score_diff_risk as _score_diff_risk,
+    )
+
+    return _score_diff_risk(
+        files,
+        diff_text=diff_text,
+        diff_lines=diff_lines,
+        use_jev=use_jev,
+    )
+
+
+def emit_routing_decision_receipt(
+    path: str | Path,
+    receipt: RoutingDecisionReceiptV1,
+) -> dict[str, Any]:
+    """Lazily delegate routing decision receipt emission to ``bandit_cells.receipts``."""
+    from fractalpus.routing.bandit_cells.receipts import (
+        emit_routing_decision_receipt as _emit_routing_decision_receipt,
+    )
+
+    return _emit_routing_decision_receipt(path, receipt)
+
+
+def emit_tier_outcome_entry(
+    path: str | Path,
+    entry: TierOutcomeLedgerEntryV1,
+) -> dict[str, Any]:
+    """Lazily delegate tier outcome emission to ``bandit_cells.receipts``."""
+    from fractalpus.routing.bandit_cells.receipts import (
+        emit_tier_outcome_entry as _emit_tier_outcome_entry,
+    )
+
+    return _emit_tier_outcome_entry(path, entry)
 
 
 def __getattr__(name: str) -> Any:

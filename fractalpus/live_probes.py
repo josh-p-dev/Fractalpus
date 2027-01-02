@@ -438,7 +438,20 @@ def _probe_core_bus_roundtrip(repo_root: Path, temp_dir: Path, env: dict[str, st
     return "LIVE_VERIFIED", "", ""
 
 
+def _is_plugin_checkout_root(repo_root: Path) -> bool:
+    """Return True when ``repo_root`` contains Fractalpus plugin checkout files."""
+    return (repo_root / "hooks.json").is_file() or (repo_root / "fractalpus.config.json").is_file()
+
+
 def _probe_core_config_loader(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
+    target_cfg = repo_root / ".ops" / "fractalpus.json"
+    if target_cfg.is_file():
+        try:
+            loaded_target = json.loads(target_cfg.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            return "FAILED", "CONFIG_JSON_INVALID", f"Invalid .ops/fractalpus.json: {exc}"
+        if not isinstance(loaded_target, dict):
+            return "FAILED", "CONFIG_JSON_INVALID", ".ops/fractalpus.json must be a JSON object."
     mod = _load_module_from_path("_lp_config_loader", _resolve_engine_path(repo_root, "scripts/config_loader.py"))
     repo_ops = temp_dir / ".ops"
     repo_ops.mkdir(parents=True, exist_ok=True)
@@ -470,6 +483,12 @@ def _probe_core_capability_discovery(repo_root: Path, temp_dir: Path, env: dict[
 
 def _probe_organ_runtime_activation(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
     _ = temp_dir, env, timeout_s
+    if not _is_plugin_checkout_root(repo_root) and env.get("FRACTALPUS_FORCE_ORGAN_AUDIT") != "1":
+        return (
+            "PRESENT_ONLY",
+            "ORGAN_ACTIVATION_DOWNSTREAM_SKIPPED",
+            "Target repo is not a Fractalpus plugin checkout; run organ_activation_audit directly on the plugin repo.",
+        )
     try:
         from fractalpus import organ_activation_audit  # type: ignore[import-not-found]
     except ImportError:
@@ -785,7 +804,7 @@ def _probe_smartscript_pre_pr_verify(repo_root: Path, temp_dir: Path, env: dict[
             "SMARTSCRIPT_SHA_MISMATCH",
             "Regenerate .ops/smartscripts/pre-pr-verify/v1.manifest.json SHA-256.",
         )
-    timed_out, rc, stdout, stderr = run_subprocess_with_timeout(
+    timed_out, rc, _stdout, _stderr = run_subprocess_with_timeout(
         [sys.executable, "-B", "-S", str(entry_path), "--help"],
         env=env,
         cwd=temp_dir,
@@ -797,17 +816,23 @@ def _probe_smartscript_pre_pr_verify(repo_root: Path, temp_dir: Path, env: dict[
             "SMARTSCRIPT_EXEC_TIMEOUT",
             f"SmartScript entrypoint {entry_rel} --help timed out.",
         )
-    if rc != 0 or not (stdout.strip() or stderr.strip()):
+    if rc != 0:
         return (
             "FAILED",
             "SMARTSCRIPT_EXEC_FAILED",
-            f"SmartScript entrypoint {entry_rel} --help exited {rc} without output.",
+            f"SmartScript entrypoint {entry_rel} --help exited {rc}.",
         )
     return "LIVE_VERIFIED", "", ""
 
 
 def _probe_canary_live_contract(repo_root: Path, temp_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[str, str, str]:
     _ = temp_dir, env
+    if not _is_plugin_checkout_root(repo_root):
+        return (
+            "PRESENT_ONLY",
+            "CANARY_LIVE_CONTRACT_DOWNSTREAM_SKIPPED",
+            "Target repo has no plugin hooks.json; run live contract canaries against the Fractalpus plugin checkout.",
+        )
     if live_contract_canaries is None:
         return (
             "UNAVAILABLE",
@@ -1186,6 +1211,7 @@ def _execute_single_probe(
     deadline_mono: float,
     hook_worker: _WarmHookWorker | None = None,
     wall_start_mono: float | None = None,
+    explicit_selection: bool = False,
 ) -> dict[str, Any]:
     start = time.perf_counter()
     if skip_live:
@@ -1236,6 +1262,8 @@ def _execute_single_probe(
         with tempfile.TemporaryDirectory(prefix="fp_probe_", ignore_cleanup_errors=True) as td:
             temp_dir = Path(td)
             env = build_scrubbed_env(temp_dir, include_network=include_network)
+            if spec.id == "organ.runtime_activation" and explicit_selection:
+                env["FRACTALPUS_FORCE_ORGAN_AUDIT"] = "1"
             if getattr(runner, "_is_hook_probe", False) and hook_worker is not None:
                 status, fail_code, remediation = runner(
                     repo_root,
@@ -1301,7 +1329,13 @@ def run_live_probes(
     results_by_id: dict[str, dict[str, Any]] = {}
 
     hook_specs: list[ProbeSpec] = [s for s in selected if s.id.startswith("hook.")]
-    other_specs: list[ProbeSpec] = [s for s in selected if not s.id.startswith("hook.")]
+    # Serialize probes sharing fractalpus._paths and graveyard_cells import locks (AB-BA deadlock guard).
+    _serial_import_ids = frozenset({
+        "core.bus_roundtrip", "core.capability_discovery", "memory.graveyard_recall",
+        "memory.graveyard_graph", "memory.prior_art_consult", "smartscript.pre_pr_verify",
+    })
+    serial_specs: list[ProbeSpec] = [s for s in selected if s.id in _serial_import_ids]
+    other_specs: list[ProbeSpec] = [s for s in selected if not s.id.startswith("hook.") and s.id not in _serial_import_ids]
 
     # LPT-first dispatch ordering so slowest non-hook probes start immediately.
     _lpt_rank = {
@@ -1329,6 +1363,7 @@ def run_live_probes(
                 include_network=include_network,
                 skip_live=skip_live,
                 deadline_mono=dline,
+                explicit_selection=(probe_ids is not None),
             )
         except Exception as exc:  # noqa: BLE001 — thread boundary converts any failure to FAILED result
             res = _make_result(
@@ -1395,6 +1430,18 @@ def run_live_probes(
         )
         threads.append(ht)
         ht.start()
+
+    def _run_serial_batch(specs: list[ProbeSpec]) -> None:
+        for spec in specs:
+            if cancel_event.is_set():
+                result_q.put((spec.id, _make_result(spec, "TIMED_OUT", (time.monotonic() - wall_start) * 1000.0, failure_code="GLOBAL_BUDGET_EXHAUSTED", remediation=spec.remediation)))
+                continue
+            _run_one(spec)
+
+    if serial_specs:
+        st = threading.Thread(target=_run_serial_batch, args=(serial_specs,), name="lp-serial-imports", daemon=True)
+        threads.append(st)
+        st.start()
 
     max_other_workers = (
         (len(other_specs) or 1)

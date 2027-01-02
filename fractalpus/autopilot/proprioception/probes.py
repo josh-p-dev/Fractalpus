@@ -922,50 +922,97 @@ def _probe_human_correction_escaped_detection(
 # Probe 7: proprioception_ci_latency_gate
 # ---------------------------------------------------------------------------
 _RE_WORKFLOW_ON_INLINE = re.compile(r"(?m)^on:\s*\[([^\]]*)\]")
-_RE_WORKFLOW_PR_KEY = re.compile(r"(?m)^\s{2}pull_request(?:_target)?\s*:")
+_RE_WORKFLOW_PR_KEY = re.compile(r"^(\s+)(pull_request(?:_target)?)\s*:(?:\s*(?:#.*)?$|\s+\{.*\}\s*$)")
 _RE_WORKFLOW_ON_SCALAR = re.compile(r"(?m)^on:\s*pull_request(?:_target)?\s*$")
+_RE_WORKFLOW_PR_LIST_ITEM = re.compile(r"^\s+-\s*pull_request(?:_target)?\s*(?:#.*)?$")
+_RE_WORKFLOW_PATHS_KEY = re.compile(r"^\s+paths\s*:")
 _RE_YAML_JOBS_HEADER = re.compile(r"(?m)^jobs:\s*(?:#.*)?$")
 _RE_YAML_JOB_KEY = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$")
 
 
-def _extract_pr_workflow_jobs(workflow_path: Path) -> list[str]:
-    """Return job names defined in a workflow file if it triggers on ``pull_request``."""
+def _classify_pr_trigger(text: str) -> tuple[bool, bool]:
+    """Return ``(triggers_pr, is_path_filtered)`` for workflow YAML text.
+
+    A workflow is considered ``is_path_filtered=True`` when every
+    ``pull_request`` / ``pull_request_target`` trigger in its ``on:`` block
+    declares a workflow-level ``paths:`` filter.
+    """
+    if _RE_WORKFLOW_ON_SCALAR.search(text):
+        return True, False
+
+    inline_match = _RE_WORKFLOW_ON_INLINE.search(text)
+    if inline_match:
+        items = [tok.strip().strip("'\"").lower() for tok in inline_match.group(1).split(",")]
+        if "pull_request" in items or "pull_request_target" in items:
+            return True, False
+        return False, False
+
+    on_match = re.search(r"(?m)^on:\s*(?:#.*)?$", text)
+    if not on_match:
+        return False, False
+
+    block_lines: list[str] = []
+    for line in text[on_match.end() :].splitlines():
+        if line and not line[0].isspace() and not line.startswith("#"):
+            break
+        block_lines.append(line)
+
+    saw_unconditional = False
+    saw_path_filtered = False
+    idx = 0
+    while idx < len(block_lines):
+        raw = block_lines[idx]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        if _RE_WORKFLOW_PR_LIST_ITEM.match(raw):
+            saw_unconditional = True
+            idx += 1
+            continue
+        pr_match = _RE_WORKFLOW_PR_KEY.match(raw)
+        if pr_match:
+            pr_indent = len(pr_match.group(1))
+            has_paths = False
+            idx += 1
+            while idx < len(block_lines):
+                sub = block_lines[idx]
+                sub_stripped = sub.strip()
+                if not sub_stripped or sub_stripped.startswith("#"):
+                    idx += 1
+                    continue
+                sub_indent = len(sub) - len(sub.lstrip())
+                if sub_indent <= pr_indent:
+                    break
+                if _RE_WORKFLOW_PATHS_KEY.match(sub):
+                    has_paths = True
+                idx += 1
+            if has_paths:
+                saw_path_filtered = True
+            else:
+                saw_unconditional = True
+            continue
+        idx += 1
+
+    triggers_pr = saw_unconditional or saw_path_filtered
+    is_path_filtered = saw_path_filtered and not saw_unconditional
+    return triggers_pr, is_path_filtered
+
+
+def _extract_pr_workflow_jobs_classified(workflow_path: Path) -> tuple[list[str], list[str]]:
+    """Return ``(unconditional_jobs, path_filtered_jobs)`` for a workflow file."""
     try:
         text = workflow_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return []
+        return [], []
 
-    triggers_pr = False
-    if _RE_WORKFLOW_ON_SCALAR.search(text):
-        triggers_pr = True
-    else:
-        inline_match = _RE_WORKFLOW_ON_INLINE.search(text)
-        if inline_match:
-            items = [tok.strip().strip("'\"").lower() for tok in inline_match.group(1).split(",")]
-            if "pull_request" in items or "pull_request_target" in items:
-                triggers_pr = True
-        elif re.search(r"(?m)^on:\s*(?:#.*)?$", text):
-            # Look inside the `on:` block up to the next top-level key.
-            on_match = re.search(r"(?m)^on:\s*(?:#.*)?$", text)
-            if on_match:
-                rest = text[on_match.end() :]
-                block_lines: list[str] = []
-                for line in rest.splitlines():
-                    if line and not line[0].isspace() and not line.startswith("#"):
-                        break
-                    block_lines.append(line)
-                block = "\n".join(block_lines)
-                if _RE_WORKFLOW_PR_KEY.search(block) or re.search(
-                    r"(?m)^\s{2}-\s*pull_request(?:_target)?\s*$", block
-                ):
-                    triggers_pr = True
-
+    triggers_pr, is_path_filtered = _classify_pr_trigger(text)
     if not triggers_pr:
-        return []
+        return [], []
 
     jobs_match = _RE_YAML_JOBS_HEADER.search(text)
     if jobs_match is None:
-        return []
+        return [], []
 
     job_names: list[str] = []
     for line in text[jobs_match.end() :].splitlines():
@@ -976,7 +1023,27 @@ def _extract_pr_workflow_jobs(workflow_path: Path) -> list[str]:
         jm = _RE_YAML_JOB_KEY.match(line)
         if jm:
             job_names.append(jm.group(1))
-    return job_names
+
+    if is_path_filtered:
+        return [], job_names
+    return job_names, []
+
+
+def _extract_pr_workflow_jobs(
+    workflow_path: Path,
+    *,
+    include_path_filtered: bool = False,
+) -> list[str]:
+    """Return job names for a workflow that triggers on ``pull_request``.
+
+    By default, workflows gated by a workflow-level ``paths:`` filter under
+    ``on: pull_request:`` are excluded so specialized/path-gated workflows do
+    not inflate unconditional PR job counts.
+    """
+    unconditional, path_filtered = _extract_pr_workflow_jobs_classified(workflow_path)
+    if include_path_filtered:
+        return unconditional + path_filtered
+    return unconditional
 
 
 def _read_ci_latency_cache(ops_dir: Path) -> tuple[float | None, float | None, str]:
@@ -1019,10 +1086,12 @@ def _read_ci_latency_cache(ops_dir: Path) -> tuple[float | None, float | None, s
 
 
 def _probe_ci_latency_gate(repo_root: Path, ops_dir: Path) -> ProbeSignal:
-    """Self-detector for PR CI fanout bloat (>2 PR jobs) or latency bloat (median >60s)."""
+    """Self-detector for PR CI fanout bloat (>2 unconditional PR jobs) or latency bloat (median >60s)."""
     wf_dir = repo_root / ".github" / "workflows"
     pr_workflow_count = 0
     pr_job_names: list[str] = []
+    path_filtered_workflow_count = 0
+    path_filtered_job_names: list[str] = []
     if wf_dir.is_dir():
         try:
             wf_files = sorted(
@@ -1031,13 +1100,18 @@ def _probe_ci_latency_gate(repo_root: Path, ops_dir: Path) -> ProbeSignal:
         except OSError:
             wf_files = []
         for wf in wf_files[:100]:
-            jobs = _extract_pr_workflow_jobs(wf)
-            if jobs:
+            unconditional_jobs, path_filtered_jobs = _extract_pr_workflow_jobs_classified(wf)
+            if unconditional_jobs:
                 pr_workflow_count += 1
-                for jname in jobs:
+                for jname in unconditional_jobs:
                     pr_job_names.append(f"{wf.stem}:{jname}")
+            if path_filtered_jobs:
+                path_filtered_workflow_count += 1
+                for jname in path_filtered_jobs:
+                    path_filtered_job_names.append(f"{wf.stem}:{jname}")
 
     pr_job_count = len(pr_job_names)
+    path_filtered_job_count = len(path_filtered_job_names)
     median_s, max_s, cache_source = _read_ci_latency_cache(ops_dir)
 
     breaches: list[str] = []
@@ -1057,6 +1131,11 @@ def _probe_ci_latency_gate(repo_root: Path, ops_dir: Path) -> ProbeSignal:
     ]
     if pr_job_names:
         evidence.append(f"jobs={', '.join(pr_job_names[:10])}")
+    if path_filtered_job_count:
+        evidence.append(
+            f"path_filtered_workflows={path_filtered_workflow_count}, "
+            f"path_filtered_jobs={path_filtered_job_count}"
+        )
     if median_s is not None:
         evidence.append(
             f"median_pr_gate_s={median_s}, max_pr_gate_s={max_s}, source={cache_source}"
@@ -1068,6 +1147,7 @@ def _probe_ci_latency_gate(repo_root: Path, ops_dir: Path) -> ProbeSignal:
         f"PR CI gate bloat detected ({'; '.join(breaches)})"
         if breaches
         else f"PR CI gate healthy (pr_jobs={pr_job_count}"
+        + (f", path_filtered_jobs={path_filtered_job_count}" if path_filtered_job_count else "")
         + (f", median={median_s}s" if median_s is not None else "")
         + ")"
     )
@@ -1079,6 +1159,9 @@ def _probe_ci_latency_gate(repo_root: Path, ops_dir: Path) -> ProbeSignal:
             "pr_workflow_count": pr_workflow_count,
             "pr_job_count": pr_job_count,
             "pr_job_names": pr_job_names[:20],
+            "path_filtered_workflow_count": path_filtered_workflow_count,
+            "path_filtered_job_count": path_filtered_job_count,
+            "path_filtered_job_names": path_filtered_job_names[:20],
             "median_pr_gate_s": median_s,
             "max_pr_gate_s": max_s,
             "cache_source": cache_source or None,

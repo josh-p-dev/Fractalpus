@@ -958,11 +958,25 @@ def _is_additive_capability_count_drift(item: dict[str, Any]) -> bool:
     return valid and increased
 
 
+def _is_advisory_doc_drift(item: dict[str, Any]) -> bool:
+    """Return True for stale living-doc autogen/count drift eligible for ``--advisory-docs``."""
+    label = str(item.get("label") or "")
+    if label == "living_doc.manifest_error":
+        return False
+    return (
+        label.startswith(
+            ("living_doc.autogen.", "living_doc.version_replacement.", "living_doc.llms.")
+        )
+        or label == "doc.drift.contradictory_cli_count"
+    )
+
+
 def check_release_parity(
     repo_root: Path,
     expected_version: str | None = None,
     strict_exit: bool = False,
     strict: bool | None = None,
+    advisory_docs: bool = False,
 ) -> dict[str, Any]:
     """Scan release files under *repo_root* and compare versions."""
     strict_mode = _resolve_strict_mode(strict)
@@ -1030,7 +1044,10 @@ def check_release_parity(
             file_val = str(item.get("file", "")).replace("\\", "/")
             if file_val:
                 manifest_scanned_files.add(file_val)
-            is_additive = not strict_mode and _is_additive_capability_count_drift(item)
+            is_additive = not strict_mode and (
+                _is_additive_capability_count_drift(item)
+                or (advisory_docs and _is_advisory_doc_drift(item))
+            )
             public_item = {k: v for k, v in item.items() if not str(k).startswith("_")}
             if is_additive:
                 public_item["code"] = ADVISORY_SYNC_PENDING
@@ -1048,7 +1065,13 @@ def check_release_parity(
         repo_root, freshness_doc_paths, strict_mode
     )
     matches.extend(dg_matches)
-    mismatches.extend(dg_mismatches)
+    for item in dg_mismatches:
+        if advisory_docs and not strict_mode and _is_advisory_doc_drift(item):
+            adv_item = dict(item)
+            adv_item["code"] = ADVISORY_SYNC_PENDING
+            advisories.append(adv_item)
+        else:
+            mismatches.append(item)
 
     if baseline is None or mismatches:
         status = "mismatch"
@@ -1274,6 +1297,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Append Markdown parity summary table to PATH (default: GITHUB_STEP_SUMMARY env var; clean no-op if unset/empty).",
     )
     parser.add_argument(
+        "--advisory-docs",
+        action="store_true",
+        default=False,
+        help="Downgrade stale living-doc counts/autogen drift to warnings (exit 0); ignored when --strict is set.",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
         default=None,
@@ -1303,6 +1332,7 @@ def main(argv: list[str] | None = None) -> int:
         expected_version=args.expected_version,
         strict_exit=args.strict_exit,
         strict=args.strict,
+        advisory_docs=args.advisory_docs,
     )
 
     if args.step_summary is not None:

@@ -16,18 +16,19 @@ from typing import Any
 
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.vitals.common import (
-    FRACTALPUS_PKG_DIR,
     _ADVISORY_SEVERITY,
     _GIT_TIMEOUT_SECONDS,
     _PYPROJECT_NAME_RE,
     _PYPROJECT_PROJECT_SECTION_RE,
     _PYPROJECT_VERSION_RE,
     _SEMVER_RE,
+    FRACTALPUS_PKG_DIR,
     _load_sibling_loader,
     _parse_numeric_ts,
     _read_json_object,
     _resolve_fractalpus_plugin_dir,
 )
+
 
 def _emit_hygiene_telemetry(
     *,
@@ -675,10 +676,13 @@ def check_parity_gate(
     if not wheel_versions:
         drift_reasons.append("wheels_missing")
         alarms.append({"code": "HOST_WHEELS_MISSING", "severity": _ADVISORY_SEVERITY, "detail": "No local Python interpreter reported a valid installed fractalpus wheel version.", "remediation": "Install fractalpus across local Python interpreters via fractalpus upgrade --local-main."})
-    elif plugin_sem is not None and any(_compare_semver(_parse_semver(v), plugin_sem) != 0 for v in wheel_versions if _parse_semver(v) is not None):
-        if "python_version_drift" not in drift_reasons:
-            drift_reasons.append("wheel_version_mismatch")
-            alarms.append({"code": "HOST_PYTHON_VERSION_DRIFT", "severity": _ADVISORY_SEVERITY, "detail": f"Installed wheel versions {sorted(set(wheel_versions))} mismatch plugin ({plugin_ver}).", "remediation": "Run fractalpus upgrade --local-main."})
+    elif (
+        plugin_sem is not None
+        and any(_compare_semver(_parse_semver(v), plugin_sem) != 0 for v in wheel_versions if _parse_semver(v) is not None)
+        and "python_version_drift" not in drift_reasons
+    ):
+        drift_reasons.append("wheel_version_mismatch")
+        alarms.append({"code": "HOST_PYTHON_VERSION_DRIFT", "severity": _ADVISORY_SEVERITY, "detail": f"Installed wheel versions {sorted(set(wheel_versions))} mismatch plugin ({plugin_ver}).", "remediation": "Run fractalpus upgrade --local-main."})
     native_info = _probe_native_blood_binary(native_binary_path)
     if not native_info["available"]:
         drift_reasons.append("native_blood_missing")
@@ -1230,7 +1234,7 @@ def _check_organ_activation(
             repo_root=root,
             include_downstream_init=False,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return (
             {
                 "status": "error",

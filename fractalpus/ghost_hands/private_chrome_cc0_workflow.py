@@ -21,7 +21,6 @@ from typing import Any
 from fractalpus.ghost_hands.browser_farm import (
     ALLOWED_HARDWARE_ACTIONS,
     FORBIDDEN_HOLLOWING_ACTIONS,
-    FORBIDDEN_LAUNCH_FLAGS,
     FORBIDDEN_PAYLOAD_MARKERS,
     BrowserFarm,
     BrowserFarmError,
@@ -29,6 +28,12 @@ from fractalpus.ghost_hands.browser_farm import (
     HardwareActionReceipt,
     TabGroupSpec,
     probe_browser_headroom,
+)
+from fractalpus.ghost_hands.private_chrome_canon_verifier import (
+    PrivateChromeAction,
+    verify_private_chrome_canon_compliance,
+    verify_private_chrome_launch_args,
+    verify_private_chrome_step,
 )
 from fractalpus.ghost_hands.readiness_probe import probe_cpu_load
 
@@ -254,6 +259,11 @@ def validate_cc0_hardware_step(
                     f"Forbidden hollowing token '{token}' detected in CC0 payload"
                 )
 
+    canon_receipt = verify_private_chrome_step(normalized, payload)
+    if not canon_receipt.compliant:
+        first = canon_receipt.violations[0]
+        raise CanonLawViolationError(f"{first.code}: {first.message}")
+
 
 def verify_cc0_license(
     license_label: str | None,
@@ -370,25 +380,24 @@ def run_private_cc0_workflow(
 ) -> CC0WorkflowResult:
     """Execute a single isolated private Chrome CC0 asset workflow."""
     # Pre-flight launch flag check (mirrors BrowserFarm's Canon Law invariants).
-    for arg in asset.extra_launch_args:
-        low_arg = str(arg).strip().lower()
-        for forbidden_flag in FORBIDDEN_LAUNCH_FLAGS:
-            if low_arg == forbidden_flag or low_arg.startswith(f"{forbidden_flag}="):
-                return CC0WorkflowResult(
-                    ok=False,
-                    asset_id=asset.asset_id,
-                    status="blocked_canon_law",
-                    lease_id=None,
-                    staged=False,
-                    paused=False,
-                    tier_b_pause_reason=None,
-                    license_verified=False,
-                    license_reason="blocked_before_license_check",
-                    hardware_receipts=(),
-                    canon_law_violations=(f"forbidden_launch_flag:{arg}",),
-                    timestamp_utc=_utc_now_iso(),
-                    error=f"Forbidden launch flag rejected: {arg}",
-                )
+    launch_violations = verify_private_chrome_launch_args(asset.extra_launch_args)
+    if launch_violations:
+        first = launch_violations[0]
+        return CC0WorkflowResult(
+            ok=False,
+            asset_id=asset.asset_id,
+            status="blocked_canon_law",
+            lease_id=None,
+            staged=False,
+            paused=False,
+            tier_b_pause_reason=None,
+            license_verified=False,
+            license_reason="blocked_before_license_check",
+            hardware_receipts=(),
+            canon_law_violations=tuple(v.message for v in launch_violations),
+            timestamp_utc=_utc_now_iso(),
+            error=first.message,
+        )
 
     # Pre-flight validate any caller-provided extra steps before provisioning.
     try:
@@ -457,8 +466,20 @@ def run_private_cc0_workflow(
             )
 
         # Execute hardware-only browsing, search, filter, and license-check steps.
+        canon_trace: list[PrivateChromeAction] = []
         for step in _build_default_cc0_steps(asset):
             validate_cc0_hardware_step(step.action_type, step.payload)
+            canon_trace.append(
+                PrivateChromeAction(
+                    action_index=len(canon_trace),
+                    action_kind=step.action_type,
+                    transport="os_hardware",
+                    stage=step.stage,
+                    target=lease.lease_id,
+                    payload=step.payload,
+                    read_only=False,
+                )
+            )
             receipt: HardwareActionReceipt = farm.send_hardware_action(
                 lease.lease_id,
                 step.action_type,
@@ -497,6 +518,38 @@ def run_private_cc0_workflow(
         if staging_dir is not None:
             download_payload["staging_dir"] = str(Path(staging_dir))
         validate_cc0_hardware_step("mouse_click", download_payload)
+        canon_trace.append(
+            PrivateChromeAction(
+                action_index=len(canon_trace),
+                action_kind="mouse_click",
+                transport="os_hardware",
+                stage="download",
+                target=lease.lease_id,
+                payload=download_payload,
+                read_only=False,
+            )
+        )
+        trace_receipt = verify_private_chrome_canon_compliance(
+            canon_trace,
+            launch_args=asset.extra_launch_args,
+            require_non_empty=True,
+        )
+        if not trace_receipt.compliant:
+            return CC0WorkflowResult(
+                ok=False,
+                asset_id=asset.asset_id,
+                status="blocked_canon_law",
+                lease_id=lease.lease_id,
+                staged=False,
+                paused=False,
+                tier_b_pause_reason=None,
+                license_verified=False,
+                license_reason="blocked_canon_law",
+                hardware_receipts=tuple(receipts),
+                canon_law_violations=tuple(v.message for v in trace_receipt.violations),
+                timestamp_utc=_utc_now_iso(),
+                error=trace_receipt.violations[0].message,
+            )
         dl_receipt = farm.send_hardware_action(
             lease.lease_id,
             "mouse_click",

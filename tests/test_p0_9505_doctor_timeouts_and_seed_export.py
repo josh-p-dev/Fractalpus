@@ -135,11 +135,13 @@ def test_doctor_cmd_runs_sequentially_on_two_core_host(
 ) -> None:
     import os
     import threading
+    import types
 
     order: list[tuple[str, int]] = []
     main_tid = threading.get_ident()
 
     from fractalpus import doctor as doctor_mod
+    from fractalpus.commands.cli_cells import _shared
 
     def fake_run_doctor(*args: object, **kwargs: object) -> dict[str, object]:
         order.append(("v3", threading.get_ident()))
@@ -149,10 +151,11 @@ def test_doctor_cmd_runs_sequentially_on_two_core_host(
         order.append(("leg", threading.get_ident()))
         return {"ok": True, "checks": [{"name": "git", "status": "PASS", "detail": "ok"}]}
 
+    fake_cli = types.ModuleType("fractalpus_cli_test")
+    fake_cli._run_doctor_checks = fake_legacy  # type: ignore[attr-defined]
+    prev_cli = _shared.get_cli_module()
     monkeypatch.setattr(os, "cpu_count", lambda: 2)
     monkeypatch.setattr(doctor_mod, "run_doctor", fake_run_doctor)
-    monkeypatch.setattr(doctor_cmd, "_get_loaded_cli_module", lambda: SimpleNamespace(_run_doctor_checks=fake_legacy))
-    monkeypatch.setattr(doctor_cmd, "_default_plugins_dir", lambda: tmp_path)
 
     ns = SimpleNamespace(
         repo=str(tmp_path),
@@ -169,6 +172,10 @@ def test_doctor_cmd_runs_sequentially_on_two_core_host(
         json=True,
         out=str(tmp_path / "out.json"),
     )
-    rc = doctor_cmd.cmd_doctor(ns)
+    _shared.set_cli_module(fake_cli)
+    try:
+        rc = doctor_cmd.cmd_doctor(ns)
+    finally:
+        _shared.set_cli_module(prev_cli)
     assert rc == 0
     assert order == [("v3", main_tid), ("leg", main_tid)]

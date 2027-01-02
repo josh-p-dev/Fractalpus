@@ -30,9 +30,9 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
         "run",
         help="Dispatch a JSON manifest",
         description=(
-            'Supply a JSON list or {"missions": [...]}. Each entry needs slot, mode, cwd and '
-            "prompt. Writable challenger missions also need owned_globs. Relative cwd and "
-            "output_path use the current directory."
+            'Supply a JSON list or {"missions": [...]}. Each entry needs slot (or alias id / '
+            'mission_id), mode, and prompt. cwd defaults to ".". Writable challenger missions also '
+            "need owned_globs. Relative cwd and output_path use the current directory."
         ),
     )
     run.add_argument("--manifest", type=Path, required=True)
@@ -58,6 +58,7 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
         claude_pool_status,
         run_claude_pool,
     )
+    from fractalpus.claude_pool.dispatcher import parse_mission_spec
 
     if args.action == "status":
         provider = ClaudeCodeProvider()
@@ -108,7 +109,7 @@ def _dispatch(args: argparse.Namespace) -> dict[str, Any]:
     if not isinstance(data, dict) or not isinstance(data.get("missions"), list):
         raise TypeError("Expected a JSON array of missions or an object with a missions array")
     return run_claude_pool(
-        [ClaudeMissionSpec(**m) for m in data["missions"]],
+        [parse_mission_spec(m, index=i) for i, m in enumerate(data["missions"])],
         repo_root=Path.cwd(),
         dry_run=args.dry_run,
         requested_concurrency=data.get("max_concurrency"),
@@ -120,7 +121,18 @@ def cmd_claude_pool(args: argparse.Namespace) -> int:
         report = _dispatch(args)
     except (OSError, ValueError, TypeError) as exc:
         report = {"ok": False, "error": str(exc)}
-    if args.json or "missions" not in report:
+    if args.action == "explain" and not args.json and report.get("ok"):
+        s2_info = report.get("s2_provider") or {}
+        cli_state = "available" if s2_info.get("available") else "not detected"
+        print(f"WHAT: {report.get('what', '')}")
+        print(f"HOW: {report.get('how', '')}")
+        print(f"WHY: {report.get('why', '')}")
+        print(f"CLAUDE CLI: {cli_state} ({s2_info.get('provider_id', 'claude_code')})")
+        print(
+            "USAGE: fractalpus claude-pool status | "
+            "fractalpus claude-pool run --manifest <path> --dry-run"
+        )
+    elif args.json or "missions" not in report:
         print(json.dumps(report, indent=None if args.json else 2))
     else:
         for item in report["missions"]:

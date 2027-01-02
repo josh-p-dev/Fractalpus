@@ -210,11 +210,20 @@ def load_crystallizer_cursor(cursor_path: Path) -> dict[str, Any]:
                 "inode": inode,
                 "updated_at_utc": str(entry.get("updated_at_utc", "")),
             }
-    return {
+    out: dict[str, Any] = {
         "version": int(raw.get("version", CURSOR_SCHEMA_VERSION)),
         "files": files,
         "updated_at_utc": str(raw.get("updated_at_utc", "")),
     }
+    raw_dc = raw.get("reflex_draft_cursor")
+    if isinstance(raw_dc, Mapping):
+        last_name = str(raw_dc.get("last_draft_name") or "").strip()
+        if last_name:
+            out["reflex_draft_cursor"] = {
+                "last_draft_name": last_name,
+                "updated_at_utc": str(raw_dc.get("updated_at_utc", "")),
+            }
+    return out
 
 
 def save_crystallizer_cursor(cursor_path: Path, state: Mapping[str, Any]) -> None:
@@ -230,6 +239,14 @@ def save_crystallizer_cursor(cursor_path: Path, state: Mapping[str, Any]) -> Non
         "updated_at_utc": _utc_iso(),
         "files": files,
     }
+    raw_dc = state.get("reflex_draft_cursor")
+    if isinstance(raw_dc, Mapping):
+        last_name = str(raw_dc.get("last_draft_name") or "").strip()
+        if last_name:
+            payload["reflex_draft_cursor"] = {
+                "last_draft_name": last_name,
+                "updated_at_utc": str(raw_dc.get("updated_at_utc") or _utc_iso()),
+            }
     _atomic_write_json(cursor_path, payload)
 
 
@@ -1161,6 +1178,7 @@ def _ingest_reflex_drafts(
         manifest_payload: dict[str, Any] = {
             "schema_version": "smartscript.v2",
             "skill_id": skill_id,
+            "version": 1,
             "workflow_name": str(raw_draft.get("workflow_name") or skill_id),
             "script_sha256": script_sha,
             "sha256": script_sha,
@@ -1176,6 +1194,7 @@ def _ingest_reflex_drafts(
             skill_dir.mkdir(parents=True, exist_ok=True)
             script_path.write_text(script_src, encoding="utf-8")
             _atomic_write_json(manifest_path, manifest_payload)
+            _atomic_write_json(skill_dir / "v1.manifest.json", manifest_payload)
             _atomic_write_json(
                 skill_dir / "health.json",
                 {

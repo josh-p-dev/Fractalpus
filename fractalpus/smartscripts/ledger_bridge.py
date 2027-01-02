@@ -204,6 +204,16 @@ def _infer_smartscript_gear(rec: Mapping[str, Any]) -> str:
                 norm = raw.strip().upper()
                 if norm in {"S0", "S1", "S2"}:
                     return norm
+    s2_ms_val = _safe_float(rec.get("s2_ms"), 0.0)
+    if s2_ms_val <= 0.0 and isinstance(detail, Mapping):
+        s2_ms_val = _safe_float(detail.get("s2_ms"), 0.0)
+    s2_exec_raw = rec.get("s2_executed")
+    if s2_exec_raw is None and isinstance(detail, Mapping):
+        s2_exec_raw = detail.get("s2_executed")
+    if s2_exec_raw is True or s2_ms_val > 0.0:
+        return "S2"
+    if s2_exec_raw is False:
+        return "S0"
     hint = " ".join(
         str(rec.get(k) or "")
         for k in ("execution_mode", "model", "s2_model", "s1_model")
@@ -499,7 +509,13 @@ def record_execution_outcome(
     execution_mode = str(rec.get("execution_mode") or "live").strip().lower()
     states = _receipt_states(rec)
     success = "effective" in states
-    latency_ms = max(0.0, _safe_float(rec.get("latency_ms"), 0.0))
+    s2_ms_raw = rec.get("s2_ms")
+    s2_ms_val = max(0.0, _safe_float(s2_ms_raw, 0.0)) if s2_ms_raw is not None else None
+    raw_latency = rec.get("latency_ms")
+    if raw_latency is None and s2_ms_val is not None:
+        latency_ms = s2_ms_val
+    else:
+        latency_ms = max(0.0, _safe_float(raw_latency, 0.0))
     provenance = _normalize_provenance(rec.get("provenance"))
     parent_event_id_raw = rec.get("parent_event_id")
     current_parent: str | None = (
@@ -569,6 +585,16 @@ def record_execution_outcome(
         detail["pareto_token_uplift"] = pareto_tok
     if pareto_usd is not None:
         detail["pareto_usd_uplift"] = pareto_usd
+    if s2_ms_val is not None:
+        detail["s2_ms"] = round(s2_ms_val, 3)
+    s2_exec_raw = rec.get("s2_executed")
+    if isinstance(s2_exec_raw, bool):
+        detail["s2_executed"] = s2_exec_raw and provenance != PROVENANCE_SYNTHETIC
+    elif gear == "S2" and s2_ms_val is not None and s2_ms_val > 0.0 and provenance != PROVENANCE_SYNTHETIC:
+        detail["s2_executed"] = True
+    s2_model_raw = rec.get("s2_model")
+    if isinstance(s2_model_raw, str) and s2_model_raw.strip():
+        detail["s2_model"] = s2_model_raw.strip()
 
     emitted_states: list[str] = []
     skipped_states: list[str] = []
@@ -990,6 +1016,9 @@ def summarize_capability_ledger(
     total_token_cost_usd = 0.0
     cost_samples = 0
     effective_runs = 0
+    s2_executed_count = 0
+    total_s2_ms = 0.0
+    seen_s2_exec_keys: set[tuple[str, str]] = set()
     legacy_stub_rows_skipped = 0
     noop_rows_suppressed = 0
     plumbing_rows_coalesced = 0
@@ -1092,6 +1121,40 @@ def summarize_capability_ledger(
         counts[state] += 1
         bucket[state] += 1
 
+        if state in {"executed", "effective"} and provenance != PROVENANCE_SYNTHETIC:
+            entry_gear = _infer_smartscript_gear(
+                {**entry, "detail": detail}
+            )
+            entry_s2_ms = max(
+                0.0,
+                _safe_float(
+                    detail.get("s2_ms")
+                    if detail.get("s2_ms") is not None
+                    else (matched_receipt.get("s2_ms") if matched_receipt else None),
+                    0.0,
+                ),
+            )
+            entry_s2_flag = (
+                detail.get("s2_executed") is True
+                or entry.get("s2_executed") is True
+                or (matched_receipt is not None and matched_receipt.get("s2_executed") is True)
+                or entry_s2_ms > 0.0
+                or entry_gear == "S2"
+            )
+            is_s2_explicitly_false = (
+                detail.get("s2_executed") is False
+                or entry.get("s2_executed") is False
+                or (matched_receipt is not None and matched_receipt.get("s2_executed") is False)
+            )
+            if entry_s2_flag and not is_s2_explicitly_false and cap_id != "fractalpus.comms.envelope":
+                s2_dedup_id = ex_id or rc_id or str(entry.get("event_id") or "")
+                s2_key = (cap_id, s2_dedup_id)
+                if not s2_dedup_id or s2_key not in seen_s2_exec_keys:
+                    if s2_dedup_id:
+                        seen_s2_exec_keys.add(s2_key)
+                    s2_executed_count += 1
+                    total_s2_ms += entry_s2_ms
+
         if state == "effective":
             eff_savings = _extract_effective_savings_from_ledger(
                 detail, matched_receipt
@@ -1185,6 +1248,23 @@ def summarize_capability_ledger(
             counts[state] += 1
             bucket[state] += 1
 
+            if state in {"executed", "effective"} and provenance != PROVENANCE_SYNTHETIC:
+                rec_gear = _infer_smartscript_gear(rec)
+                rec_s2_ms = max(0.0, _safe_float(rec.get("s2_ms"), 0.0))
+                rec_s2_flag = (
+                    rec.get("s2_executed") is True
+                    or rec_s2_ms > 0.0
+                    or rec_gear == "S2"
+                )
+                if rec_s2_flag and rec.get("s2_executed") is not False and skill_id != "fractalpus.comms.envelope":
+                    s2_dedup_id = ex_id or rc_id
+                    s2_key = (skill_id, s2_dedup_id)
+                    if not s2_dedup_id or s2_key not in seen_s2_exec_keys:
+                        if s2_dedup_id:
+                            seen_s2_exec_keys.add(s2_key)
+                        s2_executed_count += 1
+                        total_s2_ms += rec_s2_ms
+
             if state == "effective":
                 eff_savings = _compute_savings(
                     rec,
@@ -1261,6 +1341,8 @@ def summarize_capability_ledger(
             "mean_token_cost_usd": mean_token_cost_usd,
             "cost_samples": cost_samples,
             "effectiveness_rate": effectiveness_rate,
+            "s2_executed": s2_executed_count,
+            "s2_ms": round(total_s2_ms, 3),
         },
         "per_skill": per_skill,
         "legacy_stub_rows_skipped": legacy_stub_rows_skipped,

@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -37,8 +39,10 @@ __all__ = [
     "_fleet_worktree_and_bus_hygiene",
     "_fleet_worktree_forge",
     "_inspect_pr_ci_and_head",
+    "_is_transient_git_lock_error",
     "_remove_linked_worktrees_and_branch",
     "_run_cmd",
+    "_run_git_ref_cmd_with_lock_retry",
 ]
 
 
@@ -86,6 +90,61 @@ _ALREADY_MERGED_OR_WORKTREE_MARKERS: tuple[str, ...] = (
     "used by worktree",
     "checked out at",
 )
+
+_GIT_REF_LOCK_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"unable to create\s+['\"][^'\"]*\.lock['\"]", re.IGNORECASE),
+    re.compile(r"\.lock['\"]?\s*:\s*file exists", re.IGNORECASE),
+    re.compile(r"cannot lock ref", re.IGNORECASE),
+    re.compile(r"another git process seems to be running", re.IGNORECASE),
+    re.compile(r"index\.lock", re.IGNORECASE),
+)
+_GIT_LOCK_RETRY_DEFAULT_ATTEMPTS = 5
+_GIT_LOCK_RETRY_BASE_DELAY_S = 0.25
+_GIT_LOCK_RETRY_MAX_DELAY_S = 2.0
+
+
+def _is_transient_git_lock_error(stderr: str, stdout: str = "") -> bool:
+    """Return True when git output indicates transient ref-lock or index.lock contention."""
+    combined = f"{stderr or ''}\n{stdout or ''}"
+    return any(pattern.search(combined) for pattern in _GIT_REF_LOCK_PATTERNS)
+
+
+def _run_git_ref_cmd_with_lock_retry(
+    argv: list[str],
+    *,
+    cwd: Path,
+    run_cmd_fn: Callable[..., tuple[int, str, str]] | None = None,
+    max_retries: int = _GIT_LOCK_RETRY_DEFAULT_ATTEMPTS,
+    base_delay_s: float = _GIT_LOCK_RETRY_BASE_DELAY_S,
+    max_delay_s: float = _GIT_LOCK_RETRY_MAX_DELAY_S,
+    sleep_fn: Callable[[float], None] | None = None,
+    jitter_fn: Callable[[float, float], float] | None = None,
+) -> tuple[int, str, str, int]:
+    """Run a git ref-updating command with bounded exponential jittered retry on lock errors.
+
+    Returns ``(returncode, stdout, stderr, retries_used)``.
+    Genuine non-lock errors fail closed immediately on attempt 1 with ``retries_used == 0``.
+    """
+    _rcmd = run_cmd_fn or _run_cmd
+    _sleep = sleep_fn if sleep_fn is not None else time.sleep
+    _jitter = jitter_fn if jitter_fn is not None else random.uniform
+    allowed_retries = max(0, int(max_retries))
+    retries_used = 0
+
+    while True:
+        rc, out, err_txt = _rcmd(argv, cwd=cwd)
+        if rc == 0:
+            return rc, out, err_txt, retries_used
+        if not _is_transient_git_lock_error(err_txt, out):
+            return rc, out, err_txt, retries_used
+        if retries_used >= allowed_retries:
+            return rc, out, err_txt, retries_used
+
+        exp_delay = min(max_delay_s, base_delay_s * (2**retries_used))
+        delay = _jitter(0.5 * exp_delay, exp_delay)
+        if delay > 0:
+            _sleep(delay)
+        retries_used += 1
 
 
 def _inspect_pr_ci_and_head(
@@ -843,15 +902,28 @@ def _fleet_merge_squash_and_pull(
             result_payload["partial_cleanup_warning"] = "; ".join(cleanup_warnings)
         return result_payload
 
-    rc_co, out_co, err_co = _rcmd(["git", "checkout", base_branch], cwd=root)
-    if rc_co != 0:
-        return {"exit_code": rc_co, "error": err_co or out_co, "dry_run": False}
-
-    rc_pull, out_pull, err_pull = _rcmd(
-        ["git", "pull", "--ff-only", "origin", base_branch], cwd=root
+    rc_co, out_co, err_co, co_retries = _run_git_ref_cmd_with_lock_retry(
+        ["git", "checkout", base_branch], cwd=root, run_cmd_fn=_rcmd
     )
+    if rc_co != 0:
+        return {
+            "exit_code": rc_co,
+            "error": err_co or out_co,
+            "dry_run": False,
+            "git_lock_retries": co_retries,
+        }
+
+    rc_pull, out_pull, err_pull, pull_retries = _run_git_ref_cmd_with_lock_retry(
+        ["git", "pull", "--ff-only", "origin", base_branch], cwd=root, run_cmd_fn=_rcmd
+    )
+    total_lock_retries = co_retries + pull_retries
     if rc_pull != 0:
-        return {"exit_code": rc_pull, "error": err_pull or out_pull, "dry_run": False}
+        return {
+            "exit_code": rc_pull,
+            "error": err_pull or out_pull,
+            "dry_run": False,
+            "git_lock_retries": total_lock_retries,
+        }
 
     rc_sha, sha_out, err_sha = _rcmd(["git", "rev-parse", "HEAD"], cwd=root)
     if rc_sha != 0 or not sha_out.strip():
@@ -864,6 +936,7 @@ def _fleet_merge_squash_and_pull(
         "pr_number": pr_number,
         "already_merged": already_merged,
         "dry_run": False,
+        "git_lock_retries": total_lock_retries,
     }
     if cleaned_worktrees:
         result_payload["cleaned_worktrees"] = cleaned_worktrees

@@ -731,9 +731,36 @@ def allocate_github_quota(
     return [item for item in results if item is not None]
 
 
+def run_fairness_crucible(
+    *,
+    tenants: Sequence[Any] | None = None,
+    throttle_injections: Sequence[Any] | None = None,
+    total_ticks: int = 24,
+    tick_duration_s: float = 1.0,
+    budget_per_tick: int = 80,
+    limit_per_resource: int = 5000,
+    start_epoch: float = 1_700_000_000.0,
+    min_weighted_jain: float = 0.90,
+) -> Any:
+    """Delegate to the multi-tenant GitHub quota fairness & 429 crucible."""
+    from .github_quota_fairness_crucible import run_github_quota_fairness_crucible
+
+    return run_github_quota_fairness_crucible(
+        tenants=tenants,
+        throttle_injections=throttle_injections,
+        total_ticks=total_ticks,
+        tick_duration_s=tick_duration_s,
+        budget_per_tick=budget_per_tick,
+        limit_per_resource=limit_per_resource,
+        start_epoch=start_epoch,
+        min_weighted_jain=min_weighted_jain,
+    )
+
+
 __all__ = [
     "GitHubQuotaSnapshot",
     "QuotaAllocationDecision",
     "QuotaLane",
     "allocate_github_quota",
+    "run_fairness_crucible",
 ]

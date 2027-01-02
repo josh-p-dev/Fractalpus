@@ -446,6 +446,14 @@ priv fn route_args(args: [str]) -> RouteResult needs {} {
                 stderr: "",
             }
         }
+        "cards-index" | "retire-index" | "cards_index_s0" => {
+            let body = cards_index_s0.health_json()
+            RouteResult {
+                exit_code: 0,
+                stdout: "$body\n",
+                stderr: "",
+            }
+        }
         "--help" | "-h" | "help" => {
             RouteResult {
                 exit_code: 0,

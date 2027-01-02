@@ -1,0 +1,73 @@
+namespace cards_index_s0
+
+test "smoke_check handles bom and corrupt json" {
+    assert(smoke_check())
+}
+
+test "index_card_bytes parses valid card and strips bom" {
+    let buf: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+    let payload = std.bytes.of_str("{\"conversation_id\":\"cid-bom\",\"level\":\"L2\",\"status\":\"ACTIVE\",\"done_present\":false}")
+    let i: u64 = 0u64
+    while i < payload.len() {
+        buf.push(payload[i])
+        i += 1u64
+    }
+    let parsed = index_card_bytes("cid-bom.json", buf.view_of())
+    match parsed {
+        .None => assert(false),
+        .Some(e) => {
+            assert(e.conversation_id == "cid-bom")
+            assert(e.level == "L2")
+            assert(e.status == "active")
+            assert(!e.done_present)
+        }
+    }
+}
+
+test "index_card_bytes isolates corrupt json" {
+    let parsed = index_card_bytes("corrupt.json", std.bytes.of_str("{broken"))
+    match parsed {
+        .None => assert(true),
+        .Some(_) => assert(false),
+    }
+}
+
+test "health_json reports cards_index_s0" {
+    let h = health_json()
+    assert(std.text.contains(h, "\"ok\":true"))
+    assert(std.text.contains(h, "\"engine\":\"cards_index_s0\""))
+    assert(std.text.contains(h, "\"unsafe_free\":true"))
+}
+
+test "scan_shifts_dir and retire_index_dir with MemFs" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/shifts")?
+        std.sys.write_text("/shifts/c-active.json", "{\"conversation_id\":\"c-active\",\"level\":\"L1\",\"status\":\"active\"}")?
+        std.sys.write_text("/shifts/a-done.json", "{\"conversation_id\":\"a-done\",\"level\":\"L3\",\"status\":\"active\",\"done_present\":true}")?
+        std.sys.write_text("/shifts/b-stale.json", "{\"conversation_id\":\"b-stale\",\"level\":\"L2\",\"status\":\"stale\"}")?
+        std.sys.write_text("/shifts/d-retired.json", "{\"conversation_id\":\"d-retired\",\"level\":\"L3\",\"status\":\"retired\",\"done_present\":true}")?
+        std.sys.write_text("/shifts/e-corrupt.json", "{not-valid-json")?
+        std.sys.write_text("/shifts/notes.txt", "ignore me")?
+        std.sys.write_text("/shifts/index.json", "{\"ignore\":true}")?
+
+        let idx = scan_shifts_dir("/shifts")
+        assert(idx.ok)
+        assert(idx.summary.active == 1u64)
+        assert(idx.summary.done_unretired == 1u64)
+        assert(idx.summary.stale == 1u64)
+        assert(idx.summary.retired == 1u64)
+        assert(idx.summary.corrupt == 1u64)
+        assert(idx.total == 5u64)
+        assert(idx.entries.len() == 4u64)
+        assert(idx.entries[0u64].conversation_id == "a-done")
+        assert(idx.entries[1u64].conversation_id == "b-stale")
+        assert(idx.entries[2u64].conversation_id == "c-active")
+        assert(idx.entries[3u64].conversation_id == "d-retired")
+
+        let ret = retire_index_dir("/shifts")
+        assert(ret.ok)
+        assert(ret.count == 2u64)
+        assert(ret.candidates[0u64] == "a-done")
+        assert(ret.candidates[1u64] == "b-stale")
+    }
+}

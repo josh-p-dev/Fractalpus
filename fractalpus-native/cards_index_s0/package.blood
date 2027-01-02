@@ -1,0 +1,6 @@
+Package {
+    name: "cards_index_s0"
+    version: "0.1.0"
+    entry: "cards_index_s0.main"
+    caps: [.Env, .Fs, .Stdio]
+}

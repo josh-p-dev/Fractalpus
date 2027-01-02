@@ -1,0 +1,369 @@
+namespace cards_index_s0
+
+@derive(Eq, Show, std.Json)
+pub struct CardIndexEntry {
+    pub conversation_id: str,
+    pub level: str,
+    pub status: str,
+    pub done_present: bool,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CardsIndexSummary {
+    pub active: u64,
+    pub retired: u64,
+    pub stale: u64,
+    pub corrupt: u64,
+    pub done_unretired: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CardsIndexReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub total: u64,
+    pub summary: CardsIndexSummary,
+    pub entries: Vec<CardIndexEntry>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RetireIndexReceipt {
+    pub ok: bool,
+    pub engine: str,
+    pub count: u64,
+    pub candidates: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CardsIndexHealthReceipt {
+    pub ok: bool,
+    pub package: str,
+    pub version: str,
+    pub engine: str,
+    pub unsafe_free: bool,
+}
+
+pub fn has_utf8_bom(data: [u8]) -> bool {
+    data.len() >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8
+}
+
+priv fn strip_utf8_bom(data: [u8]) -> str {
+    let out: Vec<u8> = []
+    let start: u64 = if has_utf8_bom(data) { 3u64 } else { 0u64 }
+    let i = start
+    let n = data.len()
+    while i < n {
+        out.push(data[i])
+        i += 1u64
+    }
+    let res = try std.bytes.Bytes.from_vec(move out).to_str()
+    match res {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    let n = bytes.len()
+    while i < n {
+        out.push(ascii_lower_byte(bytes[i]))
+        i += 1u64
+    }
+    std.bytes.Bytes.from_vec(move out).to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn is_non_card_sidecar(name: str) -> bool {
+    if name.is_empty() {
+        return true
+    }
+    if name.starts_with(".") {
+        return true
+    }
+    let lower = to_ascii_lower(name)
+    if !lower.ends_with(".json") {
+        return true
+    }
+    if lower == "index.json" || lower == "summary.json" || lower == "cards_index.json" || lower == "retire_index.json" {
+        return true
+    }
+    false
+}
+
+priv fn strip_json_ext(name: str) -> str {
+    let n = name.len()
+    if n > 5u64 && to_ascii_lower(name).ends_with(".json") {
+        let bytes = std.bytes.of_str(name)
+        let out: Vec<u8> = []
+        let i: u64 = 0u64
+        let limit = n - 5u64
+        while i < limit {
+            out.push(bytes[i])
+            i += 1u64
+        }
+        std.bytes.Bytes.from_vec(move out).to_str() catch {
+            std.Malformed { .. } => name.clone()
+        }
+    } else {
+        name.clone()
+    }
+}
+
+priv fn is_retired_status(status_lower: str) -> bool {
+    status_lower == "retired" || status_lower == "archived" || status_lower == "closed"
+}
+
+priv fn is_stale_status(status_lower: str) -> bool {
+    status_lower == "stale" || status_lower == "orphaned" || status_lower == "dead" || status_lower == "expired"
+}
+
+priv fn is_done_status(status_lower: str) -> bool {
+    status_lower == "done" || status_lower == "completed" || status_lower == "finished" || status_lower == "merged"
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    if dir.is_empty() {
+        return name.clone()
+    }
+    if dir.ends_with("/") || dir.ends_with("\\") {
+        return "$dir$name"
+    }
+    "$dir/$name"
+}
+
+priv fn str_field(obj: std.json.Value, key: str) -> str {
+    let res = try obj.get(key)
+    match res {
+        .Ok(v) => v.as_str() ?? "",
+        .Err(_) => "",
+    }
+}
+
+priv fn bool_field(obj: std.json.Value, key: str) -> bool {
+    try {
+        obj.get(key)?.as_bool() ?? false
+    } catch {
+        std.NotFound { .. } => false
+    }
+}
+
+priv fn has_nonempty_str_field(obj: std.json.Value, key: str) -> bool {
+    let v = str_field(obj, key)
+    !v.trim().is_empty()
+}
+
+priv fn sort_entries(mut entries: Vec<CardIndexEntry>) {
+    let n = entries.len()
+    if n < 2u64 {
+        return
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && entries[j - 1u64].conversation_id > entries[j].conversation_id {
+            let left = entries[j - 1u64].clone()
+            let right = entries[j].clone()
+            entries[j - 1u64] = right
+            entries[j] = left
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn sort_strings(mut items: Vec<str>) {
+    let n = items.len()
+    if n < 2u64 {
+        return
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && items[j - 1u64] > items[j] {
+            let left = items[j - 1u64].clone()
+            let right = items[j].clone()
+            items[j - 1u64] = right
+            items[j] = left
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn contains_str(items: [str], target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn index_card_bytes(file_name: str, data: [u8]) -> Option<CardIndexEntry> {
+    let text = strip_utf8_bom(data)
+    let trimmed = text.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+        return .None
+    }
+    let parsed = try std.json.Value.parse(trimmed)
+    match parsed {
+        .Err(_) => .None,
+        .Ok(val) => {
+            let raw_cid = str_field(val, "conversation_id")
+            let fallback_cid = if raw_cid.is_empty() { str_field(val, "cid") } else { raw_cid }
+            let cid = if fallback_cid.is_empty() { strip_json_ext(file_name) } else { fallback_cid }
+            let level = str_field(val, "level")
+            let status_raw = str_field(val, "status")
+            let status = to_ascii_lower(status_raw.trim())
+            let done_present = bool_field(val, "done_present")
+                || bool_field(val, "done")
+                || has_nonempty_str_field(val, "done_json")
+                || has_nonempty_str_field(val, "done_path")
+                || is_done_status(status)
+            .Some(CardIndexEntry {
+                conversation_id: cid,
+                level,
+                status,
+                done_present,
+            })
+        }
+    }
+}
+
+pub fn scan_shifts_dir(dir: str) -> CardsIndexReceipt needs { std.sys.Fs } {
+    let summary = CardsIndexSummary {
+        active: 0u64,
+        retired: 0u64,
+        stale: 0u64,
+        corrupt: 0u64,
+        done_unretired: 0u64,
+    }
+    let entries: Vec<CardIndexEntry> = []
+    let names_res = try std.sys.Fs.list(dir)
+    match names_res {
+        .Err(_) => {
+            return CardsIndexReceipt {
+                ok: false,
+                engine: "cards_index_s0",
+                total: 0u64,
+                summary,
+                entries,
+            }
+        }
+        .Ok(names) => {
+            for i in 0u64..names.len() {
+                let name = names[i].name
+                if is_non_card_sidecar(name) {
+                    continue
+                }
+                let full_path = join_path(dir, name)
+                let read_res = try std.sys.Fs.read(full_path)
+                match read_res {
+                    .Err(_) => {
+                        // Ignore unreadable entries or subdirectories that share a .json name
+                        continue
+                    }
+                    .Ok(data) => {
+                        let parsed = index_card_bytes(name, data.view_of())
+                        match parsed {
+                            .None => {
+                                summary.corrupt += 1u64
+                            }
+                            .Some(entry) => {
+                                if is_retired_status(entry.status) {
+                                    summary.retired += 1u64
+                                } else if is_stale_status(entry.status) {
+                                    summary.stale += 1u64
+                                } else if entry.done_present {
+                                    summary.done_unretired += 1u64
+                                } else {
+                                    summary.active += 1u64
+                                }
+                                entries.push(entry)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sort_entries(mut entries)
+    let total = summary.active + summary.retired + summary.stale + summary.corrupt + summary.done_unretired
+    CardsIndexReceipt {
+        ok: true,
+        engine: "cards_index_s0",
+        total,
+        summary,
+        entries,
+    }
+}
+
+pub fn retire_index_dir(dir: str) -> RetireIndexReceipt needs { std.sys.Fs } {
+    let idx = scan_shifts_dir(dir)
+    let candidates: Vec<str> = []
+    if !idx.ok {
+        return RetireIndexReceipt {
+            ok: false,
+            engine: "cards_index_s0",
+            count: 0u64,
+            candidates,
+        }
+    }
+    for i in 0u64..idx.entries.len() {
+        let entry = idx.entries[i]
+        if is_retired_status(entry.status) {
+            continue
+        }
+        if is_stale_status(entry.status) || entry.done_present {
+            if !entry.conversation_id.is_empty() && !contains_str(candidates.view_of(), entry.conversation_id) {
+                candidates.push(entry.conversation_id.clone())
+            }
+        }
+    }
+    sort_strings(mut candidates)
+    let count = candidates.len()
+    RetireIndexReceipt {
+        ok: true,
+        engine: "cards_index_s0",
+        count,
+        candidates,
+    }
+}
+
+pub fn health_json() -> str needs {} {
+    std.json.encode(CardsIndexHealthReceipt {
+        ok: true,
+        package: "cards_index_s0",
+        version: "0.1.0",
+        engine: "cards_index_s0",
+        unsafe_free: true,
+    })
+}
+
+pub fn smoke_check() -> bool needs {} {
+    let bom_card: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+    let payload = std.bytes.of_str("{\"conversation_id\":\"cid-1\",\"level\":\"L3\",\"status\":\"active\",\"done_present\":true}")
+    let i: u64 = 0u64
+    while i < payload.len() {
+        bom_card.push(payload[i])
+        i += 1u64
+    }
+    let parsed = index_card_bytes("cid-1.json", bom_card.view_of())
+    let corrupt = index_card_bytes("bad.json", std.bytes.of_str("{not-json"))
+    match (parsed, corrupt) {
+        (.Some(e), .None) => e.conversation_id == "cid-1" && e.level == "L3" && e.done_present,
+        _ => false,
+    }
+}

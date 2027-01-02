@@ -15,7 +15,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from enum import Enum
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 # ---------------------------------------------------------------------------
@@ -509,3 +509,139 @@ def _signature_message_bytes(bundle: Any) -> bytes:
         "bundle_id": bundle.bundle_id,
         "unsigned_body": bundle.unsigned_body(),
     })
+
+
+# ---------------------------------------------------------------------------
+# Compiled Scar Guard Loading & Cone Merge Helpers (BH-8A #9486)
+# ---------------------------------------------------------------------------
+
+DEFAULT_COMPILED_SCAR_GUARDS_RELPATH: str = ".ops/rsi/compiled_scar_guards.json"
+_HEX96_RE = re.compile(r"^[0-9a-f]{96}$")
+
+
+def compute_sha384_hex(payload: Any) -> str:
+    """Return deterministic canonical JSON SHA-384 hex digest (96 lowercase hex chars)."""
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha384(encoded).hexdigest()
+
+
+def _normalize_sha384_or_compute(raw_digest: Any, payload: Any) -> str:
+    if isinstance(raw_digest, str):
+        cand = raw_digest.strip().lower()
+        if _HEX96_RE.match(cand):
+            return cand
+    return compute_sha384_hex(payload)
+
+
+def load_compiled_scar_guards(
+    repo_root_or_path: Path | str | None,
+    *,
+    include_inactive: bool = False,
+) -> list[dict[str, Any]]:
+    """Fail-open loader for ``.ops/rsi/compiled_scar_guards.json`` with SHA-384 provenance."""
+    if repo_root_or_path is None:
+        return []
+    raw_str = str(repo_root_or_path).strip()
+    if not raw_str:
+        return []
+    base = Path(raw_str)
+    try:
+        if base.is_dir():
+            target = base / DEFAULT_COMPILED_SCAR_GUARDS_RELPATH
+            source_label = DEFAULT_COMPILED_SCAR_GUARDS_RELPATH
+        else:
+            target = base
+            source_label = target.name or DEFAULT_COMPILED_SCAR_GUARDS_RELPATH
+        if not target.is_file():
+            return []
+        raw_text = target.read_text(encoding="utf-8-sig")
+        parsed = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        return []
+
+    if isinstance(parsed, Mapping):
+        raw_guards = parsed.get("guards")
+        if not isinstance(raw_guards, list):
+            return []
+    elif isinstance(parsed, list):
+        raw_guards = parsed
+    else:
+        return []
+
+    results: list[dict[str, Any]] = []
+    for entry in raw_guards:
+        if not isinstance(entry, Mapping):
+            continue
+        if not include_inactive and entry.get("active") is False:
+            continue
+        item = dict(entry)
+        sha384 = _normalize_sha384_or_compute(item.get("sha384"), item)
+        trust_tier = normalize_scar_trust_tier(
+            item.get("trust_tier") or ScarTrustTier.RECEIPT_VERIFIED.value
+        )
+        item["sha384"] = sha384
+        item["trust_tier"] = trust_tier
+        item["provenance"] = {
+            "source_kind": "compiled_scar_guard",
+            "source_path": source_label,
+            "sha384": sha384,
+            "trust_tier": trust_tier,
+        }
+        results.append(item)
+    return results
+
+
+def _canonical_cone_entry_id(entry: Mapping[str, Any]) -> str:
+    for key in ("guard_id", "issue_id", "decision_id", "id"):
+        val = entry.get(key)
+        if val is not None:
+            text = str(val).strip()
+            if text:
+                return text.lower()
+    return ""
+
+
+def merge_compiled_guards_and_decisions_for_cone(
+    guards: Sequence[Mapping[str, Any]],
+    living_decisions: Sequence[Mapping[str, Any]] = (),
+    *,
+    max_items: int | None = None,
+) -> list[dict[str, Any]]:
+    """Merge compiled scar guards and living decisions into deduplicated cone entries."""
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _append(raw: Mapping[str, Any], source_kind: str) -> None:
+        if not isinstance(raw, Mapping):
+            return
+        entry = dict(raw)
+        cid = _canonical_cone_entry_id(entry)
+        if cid:
+            if cid in seen_ids:
+                return
+            seen_ids.add(cid)
+        sha384 = _normalize_sha384_or_compute(entry.get("sha384"), entry)
+        entry["sha384"] = sha384
+        entry["provenance_sha384"] = sha384
+        entry["source_kind"] = str(entry.get("source_kind") or source_kind)
+        if not isinstance(entry.get("provenance"), Mapping):
+            entry["provenance"] = {
+                "source_kind": entry["source_kind"],
+                "sha384": sha384,
+            }
+        merged.append(entry)
+
+    for guard in guards:
+        _append(guard, "compiled_scar_guard")
+    for decision in living_decisions:
+        _append(decision, "living_decision")
+
+    if max_items is not None and max_items > 0:
+        return merged[:max_items]
+    return merged

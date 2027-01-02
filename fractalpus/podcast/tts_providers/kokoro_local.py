@@ -28,12 +28,13 @@ class KokoroLocalProvider:
     def probe(
         self,
         *,
-        deep_import: bool = False,
+        deep_import: bool = True,
         prefer_onnx_cuda: bool = False,
     ) -> dict[str, Any]:
         info = discover_kokoro_runtime(deep_import=deep_import)
         available = bool(info.get("available"))
-        gpu_available = bool(info.get("gpu_available"))
+        raw_gpu = info.get("gpu_available")
+        gpu_available = None if raw_gpu is None else bool(raw_gpu)
         backend = str(info.get("selected_backend") or info.get("backend") or "unavailable")
         result: dict[str, Any] = {
             "provider_id": self.provider_id,

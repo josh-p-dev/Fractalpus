@@ -189,6 +189,13 @@ def _lookup_native_sums_entry(binary_path: Path) -> tuple[str | None, str | None
 def _primary_pkg_sig() -> list[int] | None:
     """Return ``[st_mtime_ns, st_size]`` for the loaded ``fractalpus`` package init file."""
     pkg = sys.modules.get("fractalpus")
+    if pkg is None:
+        import importlib
+
+        try:
+            pkg = importlib.import_module("fractalpus")
+        except ImportError:
+            pkg = None
     pkg_file = getattr(pkg, "__file__", None) if pkg is not None else None
     if isinstance(pkg_file, str) and pkg_file:
         return _file_stat_sig(Path(pkg_file))

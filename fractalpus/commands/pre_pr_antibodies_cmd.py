@@ -12,6 +12,7 @@ from fractalpus.review_antibodies import (
     mine_hold_receipts,
     run_pre_pr_antibodies,
 )
+from fractalpus.rsi.ci_bounce_preflight import run_ci_bounce_preflight
 
 
 def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
@@ -44,7 +45,15 @@ def cmd_pre_pr_antibodies(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     do_mine = bool(getattr(args, "mine", False))
     do_check = bool(getattr(args, "check", False))
+    do_ci_bounce = bool(getattr(args, "ci_bounce", False))
     base_ref = getattr(args, "base", None)
+
+    if do_ci_bounce:
+        result = run_ci_bounce_preflight(repo_root, base_ref=base_ref)
+        payload = result.to_dict()
+        payload["mode"] = "ci-bounce"
+        _emit(payload, as_json=as_json)
+        return 0 if result.ok else 1
 
     if do_mine and not do_check:
         mined = mine_hold_receipts(repo_root)
@@ -86,6 +95,11 @@ def register_parser(
         "--check",
         action="store_true",
         help="Run the $0 pre-PR antibody gate (default action if neither flag is set).",
+    )
+    parser.add_argument(
+        "--ci-bounce",
+        action="store_true",
+        help="Run fast data-driven pre-push CI bounce preflight guards.",
     )
     parser.add_argument(
         "--base",

@@ -231,8 +231,9 @@ def test_ledger_bridge_backward_compat_telemetry_fields(tmp_path: Path) -> None:
             "execution_id": "ex-ok-1",
             "skill_id": "pulse",
             "success": True,
+            "verified": True,
             "execution_mode": "live",
-            "provenance": "live",
+            "provenance": "live_execution",
             "latency_ms": 120.0,
             "baseline_latency_ms": 1120.0,
             "tokens_saved": 2000,
@@ -240,7 +241,7 @@ def test_ledger_bridge_backward_compat_telemetry_fields(tmp_path: Path) -> None:
         },
         ledger_path=ledger,
     )
-    assert outcome["emitted_states"] == ["invoked", "executed", "effective"]
+    assert outcome["emitted_states"] == ["invoked", "executed", "effective", "verified"]
     assert outcome["savings"]["tokens_saved"] == 2000
     assert outcome["savings"]["ms_saved"] == 1000.0
     assert outcome["savings"]["usd_saved"] == 0.006

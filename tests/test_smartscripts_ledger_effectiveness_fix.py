@@ -137,6 +137,7 @@ def test_direct_noop_and_legacy_bus_retire_receipts_suppressed(
         "skill_id": "retire-and-prune",
         "execution_id": "rp-good-1",
         "success": True,
+        "verified": True,
         "execution_mode": "live",
         "provenance": "live_execution",
         "tokens_saved_est": 120,
@@ -167,7 +168,7 @@ def test_ledger_over_1mb_retains_old_effective_records_and_warm_cache_fast(
         "state": "effective",
         "execution_id": "exec-early-1",
         "provenance": "live_execution",
-        "detail": {"success": True, "execution_mode": "live"},
+        "detail": {"success": True, "verified": True, "execution_mode": "live"},
     }
     filler_entry = {
         "ts_utc": "2026-01-02T00:00:00Z",
@@ -203,7 +204,7 @@ def test_ledger_over_1mb_retains_old_effective_records_and_warm_cache_fast(
         "state": "effective",
         "execution_id": "exec-early-2",
         "provenance": "live_execution",
-        "detail": {"success": True, "execution_mode": "live"},
+        "detail": {"success": True, "verified": True, "execution_mode": "live"},
     }
     with ledger_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(new_entry) + "\n")

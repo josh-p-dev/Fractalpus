@@ -41,26 +41,33 @@ SHELL_LANGS = frozenset({"", "sh", "bash", "shell", "zsh", "powershell", "ps1", 
 GIT_CLONE_RE = re.compile(r"(?im)\bgit\s+clone\b")
 BARE_PIP_INSTALL_RE = re.compile(r"(?im)\bpip3?\s+install\s+fractalpus\b(?!\s*@)")
 
-ONBOARDING_SURFACES = (
-    "README.md",
-    "llms.txt",
-    "docs/guide/EMERGENT-ONBOARDING.md",
-    "docs/guide/FIRST-5-MINUTES.md",
-    "skills/fractalpus/SKILL.md",
-    "skills/init-org/SKILL.md",
-    "skills/setup/SKILL.md",
-    "skills/guide/SKILL.md",
-)
+def _onboarding_surfaces() -> tuple[str, ...]:
+    """Derive all guide and skill surfaces dynamically without hardcoded inventory tuples."""
+    surfaces = ["README.md", "llms.txt"]
+    for pattern in ("docs/guide/*.md", "skills/*/SKILL.md"):
+        surfaces.extend(
+            sorted(
+                p.relative_to(REPO_ROOT).as_posix()
+                for p in REPO_ROOT.glob(pattern)
+                if p.is_file()
+            )
+        )
+    return tuple(surfaces)
 
-STRICT_NO_PHASE_SURFACES = (
-    "llms.txt",
-    "docs/guide/EMERGENT-ONBOARDING.md",
-    "docs/guide/FIRST-5-MINUTES.md",
-    "skills/fractalpus/SKILL.md",
-    "skills/init-org/SKILL.md",
-    "skills/setup/SKILL.md",
-    "skills/guide/SKILL.md",
-)
+
+def _strict_onboarding_entry_surfaces() -> tuple[str, ...]:
+    """Derive onboarding-specific surfaces dynamically via their EMERGENT-ONBOARDING / adaptive link."""
+    selected: list[str] = ["llms.txt"]
+    for rel_path in _onboarding_surfaces():
+        if rel_path in ("README.md", "llms.txt"):
+            continue
+        if rel_path.endswith(("EMERGENT-ONBOARDING.md", "FIRST-5-MINUTES.md")):
+            selected.append(rel_path)
+            continue
+        text = _read_utf8(rel_path)
+        if "EMERGENT-ONBOARDING.md" in text or "adaptive onboarding instructions" in text.lower():
+            selected.append(rel_path)
+    return tuple(dict.fromkeys(selected))
 
 RETIRED_DOC_TOKEN = "AGENT-ONBOARDING-" + "INTERVIEW"
 
@@ -167,17 +174,30 @@ def test_all_raw_github_urls_resolve_to_tracked_files() -> None:
 def test_anti_script_and_anti_example_leakage_across_onboarding_surfaces() -> None:
     violations: list[str] = []
 
-    for rel_path in ONBOARDING_SURFACES:
+    # Non-phase anti-script patterns apply across every guide and skill surface.
+    core_rules = tuple(
+        item for item in ANTI_SCRIPT_PATTERNS if item[0] != "scripted_onboarding_phase"
+    )
+    for rel_path in _onboarding_surfaces():
         text = _read_utf8(rel_path)
-        for rule_name, pattern in ANTI_SCRIPT_PATTERNS:
+        for rule_name, pattern in core_rules:
             for match in pattern.finditer(text):
                 line_no = text.count("\n", 0, match.start()) + 1
                 snippet = text.splitlines()[line_no - 1].strip()
                 violations.append(f"{rel_path}:{line_no} [{rule_name}] {snippet}")
 
+    # Phase 0/1/2 scripted-stage checks apply to onboarding entry surfaces (excluding README workflow phases).
+    phase_rules = tuple(
+        item for item in ANTI_SCRIPT_PATTERNS if item[0] == "scripted_onboarding_phase"
+    )
     phase_re = re.compile(r"\bPhase\s+[012]\b")
-    for rel_path in STRICT_NO_PHASE_SURFACES:
+    for rel_path in _strict_onboarding_entry_surfaces():
         text = _read_utf8(rel_path)
+        for rule_name, pattern in phase_rules:
+            for match in pattern.finditer(text):
+                line_no = text.count("\n", 0, match.start()) + 1
+                snippet = text.splitlines()[line_no - 1].strip()
+                violations.append(f"{rel_path}:{line_no} [{rule_name}] {snippet}")
         for match in phase_re.finditer(text):
             line_no = text.count("\n", 0, match.start()) + 1
             snippet = text.splitlines()[line_no - 1].strip()
@@ -188,7 +208,7 @@ def test_anti_script_and_anti_example_leakage_across_onboarding_surfaces() -> No
 
 def test_onboarding_surfaces_use_lf_line_endings() -> None:
     bad: list[str] = []
-    for rel_path in ONBOARDING_SURFACES:
+    for rel_path in ("README.md", *_strict_onboarding_entry_surfaces()):
         raw = (REPO_ROOT / rel_path).read_bytes()
         if b"\r" in raw:
             bad.append(rel_path)

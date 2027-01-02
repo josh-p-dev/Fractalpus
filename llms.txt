@@ -1,37 +1,37 @@
 # Fractalpus (`5.21.84`)
 
-## Agent Onboarding Entry Point (Read-Only First — Consent Before Installing)
+## Adaptive Onboarding (Read-Only First — Consent Before Changing Anything)
 
-> **What Fractalpus is:** A **self-evolving, multi-tier autonomous engineering organism** (*Octopus fractalis agenticus*) that **builds itself continuously** (closed-loop RSI, living telemetry, automatic capability discovery) **AND can build any project you point it at** — from greenfield apps to mature multi-repo stacks. It runs natively as an **Antigravity plugin**, pairs cleanly with cross-family **peer reviewers (Codex / Claude Code)**, and adapts to any coding agent (**Cursor, Windsurf, Gemini CLI**, etc.).
+> **What Fractalpus is:** A self-evolving, multi-tier autonomous engineering organism (*Octopus fractalis agenticus*) that builds itself continuously and helps build projects you point it at — native **Antigravity** plugin, optional cross-family peer reviewers (**Codex / Claude Code**), adaptable to other coding agents (**Cursor, Windsurf, Gemini CLI**, etc.).
 >
-> **Follow these 3 phases in STRICT order — NEVER install or modify files before Phase 1 explicit user consent:**
-> 1. **Phase 0 — 100% Read-Only Discovery (zero installs, zero file writes):**
->    - Read `llms.txt` and [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md).
->    - Inspect the user's current repo, OS, shell, host agent harness, and whether `fractalpus` is already installed — without changing a single file:
->      - macOS / Linux: `command -v fractalpus || python3 -m fractalpus --version`
->      - Windows (PowerShell): `Get-Command fractalpus -ErrorAction SilentlyContinue; python -m fractalpus --version`
-> 2. **Phase 1 — Plain-English Orientation, Interactive Interview & Hard Explicit Consent Gate:**
->    - Explain in plain English what Fractalpus is (native **Antigravity** plugin, pairs with **Codex / Claude Code** peer reviewers, adapts to whatever agent the user is running) and specifically how it helps **THIS repo** based on Phase 0 inspection.
->    - Run a short interactive interview (goals, comfort/autonomy level, model gearing, optional peer reviewers or API keys — never required offline).
->    - Present the exact GitHub Release install plan from [`https://github.com/josh-p-dev/Fractalpus/releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) (**NEVER `git clone`** for end users and **NEVER attempt a bare PyPI install**; Python `>= 3.10`, zero third-party runtime dependencies) and **STOP & WAIT for explicit user consent** before installing anything or modifying any files on the user's PC.
-> 3. **Phase 2 — Consent-Gated Install & Guided Setup (ONLY AFTER explicit user consent):**
->    - Follow [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) to install the official GitHub Release `.whl`, wire the 6-harness adaptation matrix, run `fractalpus init` and `fractalpus doctor`, and walk through first steps.
-
+> **Deep onboarding principles (fetch progressively via raw URL when helpful):** [`EMERGENT-ONBOARDING.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/guide/EMERGENT-ONBOARDING.md)
+>
+> **Deterministic Operational Wall (hard invariants):**
+> - **Strictly read-only before explicit scoped approval:** zero installs, file edits, generated config, persistent onboarding state, dependency changes, external mutations, or autonomous execution. Audit any discovery command for side effects; never request secrets in chat.
+> - **Informed consent before changing anything:** concisely state purpose, scope, consequences, exact commands, release artifacts, affected files, integrations, and material cost implications — then stop and wait for explicit scoped approval.
+> - **Official GitHub Release wheels only:** install exclusively from [`https://github.com/josh-p-dev/Fractalpus/releases/latest`](https://github.com/josh-p-dev/Fractalpus/releases/latest) (Python `>= 3.10`, zero third-party runtime dependencies). Never `git clone` for end users; never attempt a bare PyPI install.
+>
+> **Core Behavioral Contract (distilled, unscripted):**
+> - **Provisional human & world understanding:** notice language, intent, constraints, curiosity, and reactions without stereotyping or forcing self-description. Discover legitimately accessible workspace context read-only beyond superficial stack detection; distinguish observations from interpretations; adapt to empty folders, no repo, remote/incomplete access, or existing installs without assuming a present repo is why the human is here.
+> - **Turn-by-turn judgment & attention:** default `<50 words` per ordinary turn (more only when depth helps), at most **one** meaningful question per ordinary turn, natural conversation over headings/bullets/menus unless structure materially helps. Never drag the human back to an onboarding agenda or ask decisions resolvable from evidence plus reversible defaults.
+> - **Progressive capability discovery & emergent config:** fetch only the raw docs relevant to what the human cares about; never dump capabilities upfront or sell them; admit where Fractalpus adds limited value. Let configuration emerge naturally from conversation and keep permissions independent (`autonomy != spend`, `expertise != complexity`, `brevity != inexperience`, `available integrations != permission to enable`).
+> - **Dissolve into real work:** no artificial wall between onboarding and actual use; preserve intent, discoveries, constraints, and preferences across install/init/handoff; zero ceremonial completion messages or generic next-steps lists.
+>
 > **Architecture summary:** **Pragmatic 3-Substrate** stack: pure Python 3.10+ stdlib control plane (`schema_version: "1.0"`) + dual-mode native Blood (`fractalpus-native/`, SHA-256 3-OS binaries with fail-closed Python fallback) + Rust Ghost Hands (`crates/fractalpus-ghost-hands/` for Win32/DXGI; experimental Mojo archived at tag `archive/experimental-mojo`). Strict 4-tier `L0 -> L1 -> L2 -> Mode A L3 -> Native /swarm` topology, `5x16` DRY PCP context recovery, 3-Layer Anti-Brick Shield, Living MCP Server, GitHub Epics/Sub-Issues memory, lossless shift handoffs, and living RSI telemetry. **Codex/Astra and Jev are strictly optional/opt-in and never block users without Codex installed.**
-> **Canonical docs:** [`docs/guide/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md) | [`docs/README.md`](docs/README.md) | [`README.md`](README.md) | [`CHANGELOG.md`](CHANGELOG.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
+> **Canonical raw docs (progressive retrieval):** [`EMERGENT-ONBOARDING.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/guide/EMERGENT-ONBOARDING.md) | [`FIRST-5-MINUTES.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/guide/FIRST-5-MINUTES.md) | [`docs/README.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/README.md) | [`README.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/README.md) | [`CHANGELOG.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/CHANGELOG.md) | [`docs/ARCHITECTURE.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/ARCHITECTURE.md) | [`docs/EXPERIMENTS.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/EXPERIMENTS.md)
 
-## Quickstart & Release Wheel (Phase 2 — ONLY After Explicit User Consent)
+## Quickstart & Release Wheel (Post-Consent Install)
 
 ```bash
-# Phase 0 (read-only): Check whether fractalpus is already installed FIRST
+# Read-only check: verify whether fractalpus is already installed
 command -v fractalpus || python3 -m fractalpus --version
 
-# Phase 2 (ONLY AFTER explicit user consent):
+# Post-consent only (after explicit scoped approval):
 # Install the latest GitHub Release wheel (NEVER git clone for end users; NOT on PyPI)
 # Latest release page: https://github.com/josh-p-dev/Fractalpus/releases/latest
 python3 -m pip install --upgrade https://github.com/josh-p-dev/Fractalpus/releases/download/v5.21.84/fractalpus-5.21.84-py3-none-any.whl
 
-# Sync plugin assets & initialize with the user's interview choices
+# Sync plugin assets & initialize with the user's approved choices
 fractalpus install --mode copy
 fractalpus init --auto                        # zero-config Python/TS/Rust/Go discovery + github.repo auto-detect
 fractalpus doctor --repo .                    # validate config, git, gh, hooks.json, scripts, .ops/
@@ -302,10 +302,10 @@ Deterministic 6-layer precedence (lowest to highest):
 
 ## Docs Index
 
-- **Onboarding & Ops:** [`README.md`](README.md), [`docs/README.md`](docs/README.md), [`CHANGELOG.md`](CHANGELOG.md), [`LICENSE`](LICENSE), [`docs/AGENT-ONBOARDING-INTERVIEW.md`](docs/guide/AGENT-ONBOARDING-INTERVIEW.md), [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md), [`docs/UPGRADING.md`](docs/reference/UPGRADING.md), [`docs/UPGRADE-AND-MIGRATION.md`](docs/reference/UPGRADE-AND-MIGRATION.md)
-- **Architecture & Philosophy:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/ORIGIN_AND_PHILOSOPHY.md`](docs/reference/ORIGIN_AND_PHILOSOPHY.md), [`docs/CAPABILITIES-AND-ROADMAP.md`](docs/CAPABILITIES-AND-ROADMAP.md), [`docs/FRONTIER-RESEARCH.md`](docs/reference/FRONTIER-RESEARCH.md), [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md)
-- **Gearing, Reviewers & Co-Swarm:** [`docs/GEAR_SHIFTING.md`](docs/guide/GEAR_SHIFTING.md), [`docs/MODEL_GEARING_CONFIG.md`](docs/reference/MODEL_GEARING_CONFIG.md), [`docs/PEER-REVIEWERS.md`](docs/reference/PEER-REVIEWERS.md), [`docs/W23E_MULTI_HUMAN_COSWARM.md`](docs/archive/research/W23E_MULTI_HUMAN_COSWARM.md), [`docs/wave11_cli.md`](docs/archive/research/wave11_cli.md)
-- **Vitals, Jev & Ghost Hands:** [`docs/META_RSI_VITALS.md`](docs/reference/META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](docs/reference/borax_anti_stub_enforcer.md), [`docs/JEV-SETUP.md`](docs/guide/JEV-SETUP.md), [`docs/JEV_HOT_LOOP.md`](docs/reference/JEV_HOT_LOOP.md), [`docs/JEV_LIVE_INTEGRATION.md`](docs/reference/JEV_LIVE_INTEGRATION.md), [`docs/ghost-hands/README.md`](docs/ghost-hands/README.md)
+- **Onboarding & Ops:** [`README.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/README.md), [`docs/README.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/README.md), [`CHANGELOG.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/CHANGELOG.md), [`LICENSE`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/LICENSE), [`docs/guide/EMERGENT-ONBOARDING.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/guide/EMERGENT-ONBOARDING.md), [`docs/guide/FIRST-5-MINUTES.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/guide/FIRST-5-MINUTES.md), [`docs/AGENT-SETUP.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/AGENT-SETUP.md), [`docs/UPGRADING.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/reference/UPGRADING.md), [`docs/UPGRADE-AND-MIGRATION.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/reference/UPGRADE-AND-MIGRATION.md)
+- **Architecture & Philosophy:** [`docs/ARCHITECTURE.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/ARCHITECTURE.md), [`docs/ORIGIN_AND_PHILOSOPHY.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/reference/ORIGIN_AND_PHILOSOPHY.md), [`docs/CAPABILITIES-AND-ROADMAP.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/CAPABILITIES-AND-ROADMAP.md), [`docs/FRONTIER-RESEARCH.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/reference/FRONTIER-RESEARCH.md), [`docs/EXPERIMENTS.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/EXPERIMENTS.md)
+- **Gearing, Reviewers & Co-Swarm:** [`docs/GEAR_SHIFTING.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/guide/GEAR_SHIFTING.md), [`docs/MODEL_GEARING_CONFIG.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/reference/MODEL_GEARING_CONFIG.md), [`docs/PEER-REVIEWERS.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/reference/PEER-REVIEWERS.md), [`docs/W23E_MULTI_HUMAN_COSWARM.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/archive/research/W23E_MULTI_HUMAN_COSWARM.md), [`docs/wave11_cli.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/archive/research/wave11_cli.md)
+- **Vitals, Jev & Ghost Hands:** [`docs/META_RSI_VITALS.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/reference/META_RSI_VITALS.md), [`docs/borax_anti_stub_enforcer.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/reference/borax_anti_stub_enforcer.md), [`docs/JEV-SETUP.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/guide/JEV-SETUP.md), [`docs/JEV_HOT_LOOP.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/reference/JEV_HOT_LOOP.md), [`docs/JEV_LIVE_INTEGRATION.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/reference/JEV_LIVE_INTEGRATION.md), [`docs/ghost-hands/README.md`](https://raw.githubusercontent.com/josh-p-dev/Fractalpus/main/docs/ghost-hands/README.md)
 
 <!-- FRACTALPUS:AUTOGEN:SKILL_MANIFEST:START -->
 Auto-discovered **48** bundled skills (`skills/*/SKILL.md`):

@@ -17,14 +17,24 @@ import pytest
 from fractalpus import do_router
 from fractalpus.do_cells import context_freshness, s0_precision_leaf, s1_router_cell
 
-HAS_SMARTSCRIPT_DEPOT_V021: bool = all(
-    importlib.util.find_spec(mod) is not None
+
+def _has_module(mod_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(mod_name) is not None
+    except ModuleNotFoundError:
+        return False
+
+
+HAS_SMARTSCRIPT_DEPOT_CORE: bool = all(
+    _has_module(mod)
     for mod in (
         "smartscript_depot.core.algebra",
         "smartscript_depot.core.factory",
         "smartscript_depot.meta.do_router",
-        "smartscript_depot.context.descend",
     )
+)
+HAS_SMARTSCRIPT_DEPOT_V021: bool = HAS_SMARTSCRIPT_DEPOT_CORE and _has_module(
+    "smartscript_depot.context.descend"
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -100,7 +110,7 @@ def _high_confidence_answers_missing_fence() -> dict[str, Any]:
 
 def _percentile(samples: list[float], pct: float) -> float:
     ordered = sorted(samples)
-    idx = min(len(ordered) - 1, max(0, int(round((pct / 100.0) * (len(ordered) - 1)))))
+    idx = min(len(ordered) - 1, max(0, round((pct / 100.0) * (len(ordered) - 1))))
     return ordered[idx]
 
 
@@ -266,7 +276,7 @@ def test_graceful_wheel_fallback_without_smartscript_depot(tmp_path: Path) -> No
 
 def test_s1_router_missing_authority_fence_fails_closed_when_depot_active() -> None:
     res = s1_router_cell.classify_s1_answers(_high_confidence_answers_missing_fence())
-    assert res["depot_backend_active"] is HAS_SMARTSCRIPT_DEPOT_V021
+    assert res["depot_backend_active"] is HAS_SMARTSCRIPT_DEPOT_CORE
     assert res["scores"]["authority_fence_clear"] == 0.0
     assert res["route"] == "HOLD"
     assert res["status"] == "hold"
@@ -282,7 +292,7 @@ def test_s0_precision_leaf_steady_state_p95_under_5ms() -> None:
     for _ in range(10):
         warm = s0_precision_leaf.try_s0_fast_path(req)
         assert warm is not None
-        assert warm["depot_backend_active"] is HAS_SMARTSCRIPT_DEPOT_V021
+        assert warm["depot_backend_active"] is HAS_SMARTSCRIPT_DEPOT_CORE
 
     latencies_ms: list[float] = []
     for _ in range(100):
@@ -342,7 +352,7 @@ def test_do_router_facade_and_nested_scope_dispatch(tmp_path: Path) -> None:
     )
     assert seen_scopes == [{"target_paths": ["fractalpus/do_router.py"]}]
     assert nested_receipt["route"] == "ROUTE_TO_EXISTING"
-    assert nested_receipt["depot_backend_active"] is HAS_SMARTSCRIPT_DEPOT_V021
+    assert nested_receipt["depot_backend_active"] is HAS_SMARTSCRIPT_DEPOT_CORE
     if kernel_mod is not None:
         assert kernel_mod.verify_receipt(nested_receipt, signing_key) is True
 

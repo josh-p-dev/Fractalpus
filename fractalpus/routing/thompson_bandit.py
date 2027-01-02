@@ -12,7 +12,7 @@ import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fractalpus.routing.bandit_cells.models import (  # isort: skip
     _COMPLEXITY_MAP,
@@ -27,44 +27,6 @@ from fractalpus.routing.bandit_cells.models import (  # isort: skip
     _norm_token,
     infer_repo_stack,
     normalize_complexity_bucket,
-)
-from fractalpus.budget.ledger import (
-    HOSTED_JEV_ENDPOINT,
-    HOSTED_JEV_MODEL_ID,
-    HOSTED_JEV_PRICING_BASIS,
-    TYPESAFE_STD_2027_INPUT_USD_PER_1M,
-    TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
-    estimate_hosted_jev_cost_usd,
-)
-from fractalpus.routing.bandit_cells.cli_helpers import (
-    format_summary_text,
-    rank_specialization_triples,
-    recommend_tier,
-    record_outcome,
-    resolve_tier_model,
-    routing_bandit_main,
-    summarize_ledger,
-)
-from fractalpus.routing.bandit_cells.diff_risk import (
-    _CRITICAL_KEYWORD_TOKENS,
-    _DIFF_TEXT_RISK_PATTERNS,
-    _HIGH_SEVERITY_DIFF_RULES,
-    _LITERAL_NEWLINE_RE,
-    _UNIFIED_DIFF_HEADER_RE,
-    _UNIFIED_HUNK_HEADER_RE,
-    _count_diff_lines,
-    _is_control_plane_path,
-    _is_doc_or_test_path,
-    _normalize_diff_path,
-    _parse_unified_diff,
-    _split_literal_newlines,
-    score_diff_risk,
-)
-from fractalpus.routing.bandit_cells.economy_core import (
-    DiscountedLinUCB,
-    LagrangianBudgetDual,
-    RoutingDecision,
-    RoutingEconomy,
 )
 from fractalpus.routing.bandit_cells.economy_models import (
     _TIER_COST_RANK,
@@ -94,44 +56,79 @@ from fractalpus.routing.bandit_cells.economy_models import (
     estimate_jev_hosted_cost_usd,
     filter_allowed_arms,
 )
-from fractalpus.routing.bandit_cells.ledger import (
-    _clamp_unit_float,
-    _event_key,
-    _has_nonempty_sha,
-    _has_valid_pr_number,
-    _has_verified_non_pr_receipt,
-    _is_verified_outcome_row,
-    _load_budget_actuals,
-    _parse_strict_outcome_bool,
-    _read_jsonl,
-    _resolve_verified_pass_at_1,
-    _safe_float,
-    measured_cost,
-    tier_outcome_rows,
-)
-from fractalpus.routing.bandit_cells.ledger_feedback_cell import (
-    calibrate_outcome_reward,
-    extract_verified_feedback_rows,
-    replay_routing_ledger_feedback,
-)
-from fractalpus.routing.bandit_cells.receipts import (
-    RoutingDecisionReceiptV1,
-    TierOutcomeLedgerEntryV1,
-    emit_routing_decision_receipt,
-    emit_tier_outcome_entry,
-)
+from fractalpus.routing.bandit_cells.ledger import _safe_float
 from fractalpus.routing.bandit_cells.thompson_core import (
     ContextualThompsonBandit as _ContextualThompsonBanditCore,
-)
-from fractalpus.routing.bandit_cells.thompson_io import (
-    rebuild_thompson_state_from_ledger,
 )
 from fractalpus.routing.thompson_reward_calibrator import (
     CalibratedArmPosterior,
     MergeOutcomeTelemetry,
     ThompsonRewardCalibrator,
 )
-from fractalpus.specialization.bai_racing import NormalMixtureBAIRacer
+
+if TYPE_CHECKING:
+    from fractalpus.budget.ledger import (
+        HOSTED_JEV_ENDPOINT,
+        HOSTED_JEV_MODEL_ID,
+        HOSTED_JEV_PRICING_BASIS,
+        TYPESAFE_STD_2027_INPUT_USD_PER_1M,
+        TYPESAFE_STD_2027_OUTPUT_USD_PER_1M,
+        estimate_hosted_jev_cost_usd,
+    )
+    from fractalpus.routing.bandit_cells.cli_helpers import (
+        format_summary_text,
+        rank_specialization_triples,
+        record_outcome,
+        resolve_tier_model,
+        summarize_ledger,
+    )
+    from fractalpus.routing.bandit_cells.diff_risk import (
+        _CRITICAL_KEYWORD_TOKENS,
+        _DIFF_TEXT_RISK_PATTERNS,
+        _HIGH_SEVERITY_DIFF_RULES,
+        _LITERAL_NEWLINE_RE,
+        _UNIFIED_DIFF_HEADER_RE,
+        _UNIFIED_HUNK_HEADER_RE,
+        _count_diff_lines,
+        _is_control_plane_path,
+        _is_doc_or_test_path,
+        _normalize_diff_path,
+        _parse_unified_diff,
+        _split_literal_newlines,
+    )
+    from fractalpus.routing.bandit_cells.economy_core import (
+        DiscountedLinUCB,
+        LagrangianBudgetDual,
+        RoutingDecision,
+        RoutingEconomy,
+    )
+    from fractalpus.routing.bandit_cells.ledger import (
+        _clamp_unit_float,
+        _event_key,
+        _has_nonempty_sha,
+        _has_valid_pr_number,
+        _has_verified_non_pr_receipt,
+        _is_verified_outcome_row,
+        _load_budget_actuals,
+        _parse_strict_outcome_bool,
+        _read_jsonl,
+        _resolve_verified_pass_at_1,
+        measured_cost,
+        tier_outcome_rows,
+    )
+    from fractalpus.routing.bandit_cells.ledger_feedback_cell import (
+        calibrate_outcome_reward,
+        extract_verified_feedback_rows,
+        replay_routing_ledger_feedback,
+    )
+    from fractalpus.routing.bandit_cells.receipts import (
+        RoutingDecisionReceiptV1,
+        TierOutcomeLedgerEntryV1,
+    )
+    from fractalpus.routing.bandit_cells.thompson_io import (
+        rebuild_thompson_state_from_ledger,
+    )
+    from fractalpus.specialization.bai_racing import NormalMixtureBAIRacer
 
 
 def _validate_finite_float(
@@ -408,11 +405,21 @@ class ContextualThompsonBandit(_ContextualThompsonBanditCore):
 
     def sync_feedback_from_routing_ledger(self, ledger_path: Path | str) -> dict[str, Any]:
         """Replay verified outcomes from ``routing_ledger.jsonl`` into this bandit and calibrator."""
+        from fractalpus.routing.bandit_cells.ledger_feedback_cell import (
+            replay_routing_ledger_feedback,
+        )
+
         return replay_routing_ledger_feedback(
             ledger_path,
             bandit=self,
             calibrator=self._reward_calibrator,
         )
+
+    def build_routing_economy(self, **kwargs: Any) -> RoutingEconomy:
+        """Lazily construct a ``RoutingEconomy`` bound to the economy core cell."""
+        from fractalpus.routing.bandit_cells.economy_core import RoutingEconomy
+
+        return RoutingEconomy(**kwargs)
 
     def select(self, *args: Any, **kwargs: Any) -> BanditSelection:
         if "seed" in kwargs:
@@ -721,3 +728,144 @@ __all__ = [
     "summarize_ledger",
     "tier_outcome_rows",
 ]
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "HOSTED_JEV_ENDPOINT": "fractalpus.budget.ledger",
+    "HOSTED_JEV_MODEL_ID": "fractalpus.budget.ledger",
+    "HOSTED_JEV_PRICING_BASIS": "fractalpus.budget.ledger",
+    "TYPESAFE_STD_2027_INPUT_USD_PER_1M": "fractalpus.budget.ledger",
+    "TYPESAFE_STD_2027_OUTPUT_USD_PER_1M": "fractalpus.budget.ledger",
+    "estimate_hosted_jev_cost_usd": "fractalpus.budget.ledger",
+    "format_summary_text": "fractalpus.routing.bandit_cells.cli_helpers",
+    "rank_specialization_triples": "fractalpus.routing.bandit_cells.cli_helpers",
+    "record_outcome": "fractalpus.routing.bandit_cells.cli_helpers",
+    "resolve_tier_model": "fractalpus.routing.bandit_cells.cli_helpers",
+    "summarize_ledger": "fractalpus.routing.bandit_cells.cli_helpers",
+    "_CRITICAL_KEYWORD_TOKENS": "fractalpus.routing.bandit_cells.diff_risk",
+    "_DIFF_TEXT_RISK_PATTERNS": "fractalpus.routing.bandit_cells.diff_risk",
+    "_HIGH_SEVERITY_DIFF_RULES": "fractalpus.routing.bandit_cells.diff_risk",
+    "_LITERAL_NEWLINE_RE": "fractalpus.routing.bandit_cells.diff_risk",
+    "_UNIFIED_DIFF_HEADER_RE": "fractalpus.routing.bandit_cells.diff_risk",
+    "_UNIFIED_HUNK_HEADER_RE": "fractalpus.routing.bandit_cells.diff_risk",
+    "_count_diff_lines": "fractalpus.routing.bandit_cells.diff_risk",
+    "_is_control_plane_path": "fractalpus.routing.bandit_cells.diff_risk",
+    "_is_doc_or_test_path": "fractalpus.routing.bandit_cells.diff_risk",
+    "_normalize_diff_path": "fractalpus.routing.bandit_cells.diff_risk",
+    "_parse_unified_diff": "fractalpus.routing.bandit_cells.diff_risk",
+    "_split_literal_newlines": "fractalpus.routing.bandit_cells.diff_risk",
+    "DiscountedLinUCB": "fractalpus.routing.bandit_cells.economy_core",
+    "LagrangianBudgetDual": "fractalpus.routing.bandit_cells.economy_core",
+    "RoutingDecision": "fractalpus.routing.bandit_cells.economy_core",
+    "RoutingEconomy": "fractalpus.routing.bandit_cells.economy_core",
+    "_clamp_unit_float": "fractalpus.routing.bandit_cells.ledger",
+    "_event_key": "fractalpus.routing.bandit_cells.ledger",
+    "_has_nonempty_sha": "fractalpus.routing.bandit_cells.ledger",
+    "_has_valid_pr_number": "fractalpus.routing.bandit_cells.ledger",
+    "_has_verified_non_pr_receipt": "fractalpus.routing.bandit_cells.ledger",
+    "_is_verified_outcome_row": "fractalpus.routing.bandit_cells.ledger",
+    "_load_budget_actuals": "fractalpus.routing.bandit_cells.ledger",
+    "_parse_strict_outcome_bool": "fractalpus.routing.bandit_cells.ledger",
+    "_read_jsonl": "fractalpus.routing.bandit_cells.ledger",
+    "_resolve_verified_pass_at_1": "fractalpus.routing.bandit_cells.ledger",
+    "measured_cost": "fractalpus.routing.bandit_cells.ledger",
+    "tier_outcome_rows": "fractalpus.routing.bandit_cells.ledger",
+    "calibrate_outcome_reward": "fractalpus.routing.bandit_cells.ledger_feedback_cell",
+    "extract_verified_feedback_rows": "fractalpus.routing.bandit_cells.ledger_feedback_cell",
+    "replay_routing_ledger_feedback": "fractalpus.routing.bandit_cells.ledger_feedback_cell",
+    "RoutingDecisionReceiptV1": "fractalpus.routing.bandit_cells.receipts",
+    "TierOutcomeLedgerEntryV1": "fractalpus.routing.bandit_cells.receipts",
+    "rebuild_thompson_state_from_ledger": "fractalpus.routing.bandit_cells.thompson_io",
+    "NormalMixtureBAIRacer": "fractalpus.specialization.bai_racing",
+}
+
+
+def recommend_tier(
+    ledger_path: str | Path | None,
+    task_features: Mapping[str, Any] | None = None,
+    *,
+    min_samples: int = 3,
+    default_tier: str = "worker",
+    shadow_mode: bool | None = None,
+    config: Mapping[str, Any] | None = None,
+    is_child: bool = True,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Lazily delegate tier recommendation to ``bandit_cells.cli_helpers``."""
+    from fractalpus.routing.bandit_cells.cli_helpers import (
+        recommend_tier as _recommend_tier,
+    )
+
+    return _recommend_tier(
+        ledger_path,
+        task_features,
+        min_samples=min_samples,
+        default_tier=default_tier,
+        shadow_mode=shadow_mode,
+        config=config,
+        is_child=is_child,
+        **kwargs,
+    )
+
+
+def routing_bandit_main(argv: Sequence[str] | None = None) -> int:
+    """Lazily delegate CLI entrypoint to ``bandit_cells.cli_helpers``."""
+    from fractalpus.routing.bandit_cells.cli_helpers import (
+        routing_bandit_main as _routing_bandit_main,
+    )
+
+    return _routing_bandit_main(argv)
+
+
+def score_diff_risk(
+    files: Iterable[str | Path],
+    *,
+    diff_text: str | None = None,
+    diff_lines: int | None = None,
+    use_jev: bool = False,
+) -> dict[str, Any]:
+    """Lazily delegate diff risk scoring to ``bandit_cells.diff_risk``."""
+    from fractalpus.routing.bandit_cells.diff_risk import (
+        score_diff_risk as _score_diff_risk,
+    )
+
+    return _score_diff_risk(
+        files,
+        diff_text=diff_text,
+        diff_lines=diff_lines,
+        use_jev=use_jev,
+    )
+
+
+def emit_routing_decision_receipt(
+    path: str | Path,
+    receipt: RoutingDecisionReceiptV1,
+) -> dict[str, Any]:
+    """Lazily delegate routing decision receipt emission to ``bandit_cells.receipts``."""
+    from fractalpus.routing.bandit_cells.receipts import (
+        emit_routing_decision_receipt as _emit_routing_decision_receipt,
+    )
+
+    return _emit_routing_decision_receipt(path, receipt)
+
+
+def emit_tier_outcome_entry(
+    path: str | Path,
+    entry: TierOutcomeLedgerEntryV1,
+) -> dict[str, Any]:
+    """Lazily delegate tier outcome emission to ``bandit_cells.receipts``."""
+    from fractalpus.routing.bandit_cells.receipts import (
+        emit_tier_outcome_entry as _emit_tier_outcome_entry,
+    )
+
+    return _emit_tier_outcome_entry(path, entry)
+
+
+def __getattr__(name: str) -> Any:
+    mod_path = _LAZY_EXPORTS.get(name)
+    if mod_path is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    value = getattr(importlib.import_module(mod_path), name)
+    globals()[name] = value
+    return value

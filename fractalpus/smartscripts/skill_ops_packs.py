@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,7 @@ SKILL_OPS_SMARTSCRIPT_IDS: tuple[str, ...] = (
     "feedback-collect",
 )
 SKILL_OPS_S2_MODEL = "deepseek-v4.1-flash-1214:floor"
+_OPENROUTER_S2_MODEL = "deepseek/deepseek-v4.1-flash-1214:floor"
 SKILL_OPS_SUBSCRIPTION_HARNESSES: tuple[str, ...] = ("codex_astra", "gemini_cli")
 SKILL_OPS_DEPOT_URIS: tuple[str, ...] = (
     "depot://meta/do",
@@ -71,11 +73,14 @@ _CLOUD_KEY_ENV_NAMES: tuple[str, ...] = (
 )
 
 _DEFAULT_TIMEOUT_S = 15.0
+_DOCTOR_TIMEOUT_S = 90.0
 _SECRET_LINE_RE = re.compile(
     r"(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{16,})"
 )
 
 RunnerFn = Callable[..., tuple[int, str, str]]
+S1ClientFn = Callable[[str, Mapping[str, Any]], Mapping[str, Any]]
+S2ClientFn = Callable[[str, Mapping[str, Any], Mapping[str, Any] | None], Mapping[str, Any]]
 
 
 def build_skill_ops_three_gear_envelope() -> dict[str, Any]:
@@ -280,10 +285,312 @@ def _call_runner(
     argv: Sequence[str],
     *,
     cwd: Path,
+    timeout_s: float = _DEFAULT_TIMEOUT_S,
 ) -> tuple[int, str, str]:
     if runner is None:
-        return _default_runner(argv, cwd=cwd)
+        return _default_runner(argv, cwd=cwd, timeout_s=timeout_s)
     return runner(list(argv), cwd=cwd)
+
+
+def _parse_doctor_json(raw_stdout: str) -> dict[str, Any] | None:
+    text = (raw_stdout or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _summarize_doctor_payload(
+    d_rc: int,
+    d_out: str,
+    d_err: str,
+) -> tuple[bool, str, bool, dict[str, Any]]:
+    """Return ``(ok, status, has_anomaly, doctor_dict)`` for a ``doctor`` invocation."""
+    parsed = _parse_doctor_json(d_out)
+    warnings: list[str] = []
+    if parsed is not None:
+        dual_cli = parsed.get("dual_cli")
+        if isinstance(dual_cli, Mapping):
+            for name, info in dual_cli.items():
+                if isinstance(info, Mapping) and str(info.get("status", "")).lower() not in {"ready", "ok", ""}:
+                    warnings.append(f"dual_cli.{name}:{info.get('status')}")
+        for key in ("failing_organs", "dormant_organs", "warnings", "errors"):
+            val = parsed.get(key)
+            if isinstance(val, list) and val:
+                warnings.append(f"{key}:{len(val)}")
+        raw_checks = parsed.get("checks")
+        if isinstance(raw_checks, list):
+            for chk in raw_checks:
+                if isinstance(chk, Mapping) and str(chk.get("status", "")).lower() in {"warn", "warning", "fail", "error"}:
+                    warnings.append(str(chk.get("id") or chk.get("name") or chk.get("status")))
+
+    if d_rc == 0:
+        status = "warn" if warnings else "ok"
+        ok = True
+    elif d_rc == 1 and parsed is not None:
+        # Doctor completed with a structured JSON report and non-fatal warnings/findings.
+        status = "warn"
+        ok = True
+    elif d_rc == 124:
+        status = "timeout"
+        ok = False
+    else:
+        status = "error"
+        ok = False
+
+    has_anomaly = (not ok) or bool(warnings) or d_rc != 0
+    doctor_dict: dict[str, Any] = {
+        "returncode": d_rc,
+        "status": status,
+        "warning_count": len(warnings),
+        "warnings": warnings[:10],
+        "stdout_tail": (d_out or "").splitlines()[-10:],
+        "stderr_tail": (d_err or "").splitlines()[-10:],
+    }
+    return ok, status, has_anomaly, doctor_dict
+
+
+def _default_s1_jev_triage(
+    skill_id: str,
+    context: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Live hosted ``jev-1.16.0`` S1 calibrated triage via ``fractalpus.jev_adapter.ask_pack``."""
+    from fractalpus import jev_adapter as _ja
+
+    questions = [
+        {
+            "id": "needs_s2_remediation",
+            "type": "noul",
+            "instructions": (
+                f"Based on the {skill_id} deterministic S0 scan summary, are there anomalies, "
+                "warnings, excessive worktrees, dirty files, or doctor findings that warrant "
+                "escalating to S2 remediation recommendations?"
+            ),
+        },
+        {
+            "id": "triage_status",
+            "type": "choice",
+            "instructions": f"Classify the {skill_id} health snapshot strictly into one outcome.",
+            "criteria": {
+                "healthy": "Clean state with no actionable anomalies or warnings.",
+                "warn": "Non-fatal warnings, drift, dirty files, or stale worktrees needing light cleanup.",
+                "escalate": "Doctor failure, timeout, or high-severity cruft requiring surgical remediation.",
+            },
+        },
+    ]
+    decision = _ja.ask_pack(
+        dict(context),
+        questions,
+        model=MODEL_SLUG_JEV_1_16_0,
+        caller_scope=f"fractalpus.smartscripts.skill_ops_packs.{skill_id}",
+        emit_receipt=True,
+    )
+    if getattr(decision, "status", None) != "ok":
+        detail = getattr(decision, "fallback_reason", None) or getattr(decision, "error_code", None)
+        suffix = f":{detail}" if detail else ""
+        raise RuntimeError(f"jev_s1_unavailable:{getattr(decision, 'status', 'unknown')}{suffix}")
+    answers = getattr(decision, "answer", None)
+    if not isinstance(answers, Mapping):
+        raise TypeError("jev_s1_unstructured_answer")
+    raw_flag = answers.get("needs_s2_remediation")
+    if isinstance(raw_flag, bool):
+        needs_s2 = raw_flag
+    else:
+        needs_s2 = str(raw_flag or "").strip().lower() in {"yes", "true", "1"}
+    triage_status = str(answers.get("triage_status") or ("warn" if needs_s2 else "healthy")).strip().lower()
+    if triage_status not in {"healthy", "warn", "escalate"}:
+        triage_status = "warn" if needs_s2 else "healthy"
+    return {
+        "triage_status": triage_status,
+        "needs_s2_remediation": needs_s2 or triage_status in {"warn", "escalate"},
+        "confidence": float(getattr(decision, "confidence", 0.0) or 0.0),
+        "model": str(getattr(decision, "answered_model", MODEL_SLUG_JEV_1_16_0) or MODEL_SLUG_JEV_1_16_0),
+    }
+
+
+def _default_s2_deepseek_remediation(
+    skill_id: str,
+    context: Mapping[str, Any],
+    s1_triage: Mapping[str, Any] | None,
+) -> Mapping[str, Any]:
+    """Live OpenRouter ``deepseek/deepseek-v4.1-flash-1214:floor`` S2 healing advisor."""
+    from fractalpus.intel.openrouter_client import OpenRouterClient
+
+    client = OpenRouterClient(
+        default_model=_OPENROUTER_S2_MODEL,
+        cache_enabled=True,
+        auto_provider_routing=True,
+        fail_open=False,
+        agent_id=f"smartscript_{skill_id}",
+    )
+    if not client.has_api_key():
+        raise RuntimeError("openrouter_api_key_missing")
+
+    system_prompt = (
+        f"You are Fractalpus's concise S2 remediation advisor for SmartScript '{skill_id}'. "
+        "Given the S0 deterministic scan and optional S1 Jev triage, return strict JSON with keys: "
+        "summary (string), severity (low|medium|high), remediation_steps (list of short strings), "
+        "safe_next_command (string)."
+    )
+    payload = {"skill_id": skill_id, "s0": dict(context), "s1_triage": dict(s1_triage) if s1_triage else None}
+    resp = client.ask_json(
+        json.dumps(payload, ensure_ascii=False, default=str),
+        system=system_prompt,
+        model=_OPENROUTER_S2_MODEL,
+    )
+    if not getattr(resp, "ok", False):
+        raise RuntimeError(f"openrouter_s2_failed:{getattr(resp, 'error', 'unknown')}")
+    parsed = getattr(resp, "parsed_json", None)
+    if not isinstance(parsed, Mapping):
+        raise TypeError("openrouter_s2_invalid_response")
+    raw_steps = parsed.get("remediation_steps")
+    steps = [str(s) for s in raw_steps[:5]] if isinstance(raw_steps, list) else []
+    return {
+        "summary": str(parsed.get("summary") or "").strip(),
+        "severity": str(parsed.get("severity") or "low").strip().lower(),
+        "remediation_steps": steps,
+        "safe_next_command": str(parsed.get("safe_next_command") or "").strip(),
+        "model": str(getattr(resp, "model", _OPENROUTER_S2_MODEL) or _OPENROUTER_S2_MODEL),
+    }
+
+
+def _emit_capability_telemetry(
+    root: Path,
+    *,
+    skill_id: str,
+    ok: bool,
+    tier_receipt: Mapping[str, Any],
+    timing_ms: Mapping[str, float],
+) -> None:
+    """Best-effort capability ledger emission recording real S0/S1/S2 gear telemetry."""
+    try:
+        from fractalpus.capability_discovery import record_capability_event
+    except (ImportError, OSError):
+        return
+    exec_id = f"{skill_id}_{uuid.uuid4().hex[:12]}"
+    meta = {
+        "skill_id": skill_id,
+        "s0_ms": timing_ms.get("s0_ms", 0.0),
+        "s1_ms": timing_ms.get("s1_ms", 0.0),
+        "s2_ms": timing_ms.get("s2_ms", 0.0),
+        "total_ms": timing_ms.get("total_ms", 0.0),
+        "tiers_executed": list(tier_receipt.get("tiers_executed", ["s0_deterministic"])),
+        "online": bool(tier_receipt.get("online", False)),
+        "mode": str(tier_receipt.get("mode") or "offline_fail_closed"),
+    }
+    try:
+        record_capability_event(
+            root,
+            stage="invoked",
+            capability_id=f"smartscript.{skill_id}",
+            execution_id=exec_id,
+            provenance="live_execution",
+            metadata=meta,
+            kind="smartscript",
+        )
+        if ok:
+            record_capability_event(
+                root,
+                stage="effective",
+                capability_id=f"smartscript.{skill_id}",
+                execution_id=exec_id,
+                provenance="live_execution",
+                metadata=meta,
+                kind="smartscript",
+            )
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return
+
+
+def _run_three_gear_cascade(
+    *,
+    skill_id: str,
+    root: Path,
+    s0_context: Mapping[str, Any],
+    s0_ms: float,
+    has_anomaly: bool,
+    env: Mapping[str, str] | None,
+    s1_client: S1ClientFn | None = None,
+    s2_client: S2ClientFn | None = None,
+    emit_telemetry: bool = True,
+    ok: bool = True,
+) -> tuple[dict[str, Any], dict[str, float]]:
+    """Run honest S0 -> S1 (Jev) -> S2 (DeepSeek) progression without fabricating tiers."""
+    source = os.environ if env is None else env
+    tier_receipt = resolve_skill_ops_tier_receipt(env=source)
+    tiers_executed: list[str] = ["s0_deterministic"]
+
+    s1_ms = 0.0
+    s2_ms = 0.0
+    s1_triage: dict[str, Any] | None = None
+    s2_remediation: dict[str, Any] | None = None
+
+    can_run_s1 = s1_client is not None or ("JEV_API_KEY" in tier_receipt["available_keys"])
+    if can_run_s1:
+        t_s1 = time.perf_counter()
+        try:
+            raw_s1 = (
+                s1_client(skill_id, s0_context)
+                if s1_client is not None
+                else _default_s1_jev_triage(skill_id, s0_context)
+            )
+            s1_ms = max(0.001, (time.perf_counter() - t_s1) * 1000.0)
+            s1_triage = dict(raw_s1)
+            tiers_executed.append("s1_jev")
+            tier_receipt["s1_triage"] = s1_triage
+        except Exception as exc:  # noqa: BLE001
+            s1_ms = max(0.0, (time.perf_counter() - t_s1) * 1000.0)
+            tier_receipt["s1_error"] = f"{type(exc).__name__}: {exc}"
+
+    should_escalate_s2 = has_anomaly or bool(
+        s1_triage and (
+            s1_triage.get("needs_s2_remediation")
+            or str(s1_triage.get("triage_status", "")).lower() in {"warn", "escalate"}
+        )
+    )
+    can_run_s2 = s2_client is not None or ("OPENROUTER_API_KEY" in tier_receipt["available_keys"])
+    if should_escalate_s2 and can_run_s2:
+        t_s2 = time.perf_counter()
+        try:
+            raw_s2 = (
+                s2_client(skill_id, s0_context, s1_triage)
+                if s2_client is not None
+                else _default_s2_deepseek_remediation(skill_id, s0_context, s1_triage)
+            )
+            s2_ms = max(0.001, (time.perf_counter() - t_s2) * 1000.0)
+            s2_remediation = dict(raw_s2)
+            tiers_executed.append("s2_deepseek")
+            tier_receipt["s2_remediation"] = s2_remediation
+        except Exception as exc:  # noqa: BLE001
+            s2_ms = max(0.0, (time.perf_counter() - t_s2) * 1000.0)
+            tier_receipt["s2_error"] = f"{type(exc).__name__}: {exc}"
+
+    tier_receipt["tiers_executed"] = tiers_executed
+    tier_receipt["escalated_to_s2"] = bool("s2_deepseek" in tiers_executed)
+    tier_receipt["anomalies_detected"] = bool(has_anomaly)
+    timing_ms = {
+        "s0_ms": round(max(0.0, s0_ms), 3),
+        "s1_ms": round(s1_ms, 3),
+        "s2_ms": round(s2_ms, 3),
+        "total_ms": round(max(0.0, s0_ms) + s1_ms + s2_ms, 3),
+    }
+    tier_receipt["s0_ms"] = timing_ms["s0_ms"]
+    tier_receipt["s1_ms"] = timing_ms["s1_ms"]
+    tier_receipt["s2_ms"] = timing_ms["s2_ms"]
+    tier_receipt["total_ms"] = timing_ms["total_ms"]
+
+    if emit_telemetry:
+        _emit_capability_telemetry(
+            root,
+            skill_id=skill_id,
+            ok=ok,
+            tier_receipt=tier_receipt,
+            timing_ms=timing_ms,
+        )
+    return tier_receipt, timing_ms
 
 
 def _installed_version() -> str:
@@ -329,21 +636,19 @@ def run_setup_and_heal(
     config_report = _validate_config_files(root)
     d_rc, d_out, d_err = _call_runner(
         runner,
-        [sys.executable, "-B", "-m", "fractalpus.cli", "doctor"],
+        [sys.executable, "-B", "-m", "fractalpus.cli", "doctor", "--check", "--json"],
         cwd=root,
+        timeout_s=_DOCTOR_TIMEOUT_S,
     )
-    ok = bool(config_report["ok"] and d_rc == 0)
+    d_ok, _d_status, _d_anomaly, doctor_dict = _summarize_doctor_payload(d_rc, d_out, d_err)
+    ok = bool(config_report["ok"] and d_ok)
     return {
         "skill_id": "setup-and-heal",
         "ok": ok,
         "mode": "dry_run" if effective_dry_run else "apply",
         "dry_run": effective_dry_run,
         "config": config_report,
-        "doctor": {
-            "returncode": d_rc,
-            "stdout_tail": (d_out or "").splitlines()[-10:],
-            "stderr_tail": (d_err or "").splitlines()[-10:],
-        },
+        "doctor": doctor_dict,
         "steps": ["validate_config", "run_doctor"],
         "three_gear_envelope": build_skill_ops_three_gear_envelope(),
         "tier_receipt": resolve_skill_ops_tier_receipt(env=env),
@@ -358,8 +663,11 @@ def run_update_and_verify(
     apply: bool = False,
     runner: RunnerFn | None = None,
     env: Mapping[str, str] | None = None,
+    s1_client: S1ClientFn | None = None,
+    s2_client: S2ClientFn | None = None,
+    emit_telemetry: bool = True,
 ) -> dict[str, Any]:
-    """Check installed version, git cleanliness, and ``fractalpus doctor`` status."""
+    """Check installed version, git cleanliness, and ``fractalpus doctor`` with 3-gear cascade."""
     t0 = time.monotonic()
     root = Path(repo_root) if repo_root is not None else Path.cwd()
     effective_dry_run = dry_run and not apply
@@ -376,27 +684,53 @@ def run_update_and_verify(
     )
     d_rc, d_out, d_err = _call_runner(
         runner,
-        [sys.executable, "-B", "-m", "fractalpus.cli", "doctor"],
+        [sys.executable, "-B", "-m", "fractalpus.cli", "doctor", "--check", "--json"],
         cwd=root,
+        timeout_s=_DOCTOR_TIMEOUT_S,
+    )
+    d_ok, _d_status, d_anomaly, doctor_dict = _summarize_doctor_payload(d_rc, d_out, d_err)
+    dirty_count = len([ln for ln in s_out.splitlines() if ln.strip()]) if s_rc == 0 else -1
+    git_summary = {
+        "branch": b_out.strip() if b_rc == 0 else "",
+        "dirty_count": dirty_count,
+    }
+    s0_ms = (time.monotonic() - t0) * 1000.0
+    has_anomaly = bool(d_anomaly or dirty_count != 0 or b_rc != 0)
+    s0_context = {
+        "installed_version": version,
+        "git": git_summary,
+        "doctor": {
+            "returncode": doctor_dict["returncode"],
+            "status": doctor_dict["status"],
+            "warning_count": doctor_dict["warning_count"],
+            "warnings": doctor_dict["warnings"],
+        },
+        "anomalies_detected": has_anomaly,
+    }
+    tier_receipt, timing_ms = _run_three_gear_cascade(
+        skill_id="update-and-verify",
+        root=root,
+        s0_context=s0_context,
+        s0_ms=s0_ms,
+        has_anomaly=has_anomaly,
+        env=env,
+        s1_client=s1_client,
+        s2_client=s2_client,
+        emit_telemetry=emit_telemetry,
+        ok=d_ok,
     )
     return {
         "skill_id": "update-and-verify",
-        "ok": d_rc == 0,
+        "ok": d_ok,
         "mode": "dry_run" if effective_dry_run else "apply",
         "dry_run": effective_dry_run,
         "installed_version": version,
-        "git": {
-            "branch": b_out.strip() if b_rc == 0 else "",
-            "dirty_count": len([ln for ln in s_out.splitlines() if ln.strip()]) if s_rc == 0 else -1,
-        },
-        "doctor": {
-            "returncode": d_rc,
-            "stdout_tail": (d_out or "").splitlines()[-10:],
-            "stderr_tail": (d_err or "").splitlines()[-10:],
-        },
+        "git": git_summary,
+        "doctor": doctor_dict,
         "steps": ["check_version", "check_git_branch", "verify_doctor"],
         "three_gear_envelope": build_skill_ops_three_gear_envelope(),
-        "tier_receipt": resolve_skill_ops_tier_receipt(env=env),
+        "tier_receipt": tier_receipt,
+        "timing_ms": timing_ms,
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
     }
 
@@ -408,8 +742,11 @@ def run_exorcise_fast(
     apply: bool = False,
     runner: RunnerFn | None = None,
     env: Mapping[str, str] | None = None,
+    s1_client: S1ClientFn | None = None,
+    s2_client: S2ClientFn | None = None,
+    emit_telemetry: bool = True,
 ) -> dict[str, Any]:
-    """Read-only cruft/orphan scan with safe summary (defaults to ``dry_run=True``)."""
+    """Read-only cruft/orphan scan with 3-gear S0->S1->S2 triage (defaults to ``dry_run=True``)."""
     t0 = time.monotonic()
     root = Path(repo_root) if repo_root is not None else Path.cwd()
     effective_dry_run = dry_run and not apply
@@ -441,9 +778,38 @@ def run_exorcise_fast(
             status = str(card.get("status") or "").lower()
             if status in {"completed", "done", "retired", "closed", "orphaned", "archived"}:
                 archivable += 1
+    ok = bool(wt_rc == 0 and st_rc == 0)
+    s0_ms = (time.monotonic() - t0) * 1000.0
+    has_anomaly = bool(
+        (not ok)
+        or len(dirty_lines) > 0
+        or archivable > 0
+        or worktree_count > 10
+        or worktree_count < 0
+    )
+    s0_context = {
+        "ok": ok,
+        "worktree_count": worktree_count,
+        "dirty_file_count": len(dirty_lines),
+        "shift_card_count": len(shift_cards),
+        "archivable_shift_cards": archivable,
+        "anomalies_detected": has_anomaly,
+    }
+    tier_receipt, timing_ms = _run_three_gear_cascade(
+        skill_id="exorcise-fast",
+        root=root,
+        s0_context=s0_context,
+        s0_ms=s0_ms,
+        has_anomaly=has_anomaly,
+        env=env,
+        s1_client=s1_client,
+        s2_client=s2_client,
+        emit_telemetry=emit_telemetry,
+        ok=ok,
+    )
     return {
         "skill_id": "exorcise-fast",
-        "ok": wt_rc == 0 and st_rc == 0,
+        "ok": ok,
         "mode": "dry_run" if effective_dry_run else "apply",
         "dry_run": effective_dry_run,
         "worktree_count": worktree_count,
@@ -452,7 +818,8 @@ def run_exorcise_fast(
         "archivable_shift_cards": archivable,
         "steps": ["scan_worktrees", "scan_git_status", "scan_shift_cards"],
         "three_gear_envelope": build_skill_ops_three_gear_envelope(),
-        "tier_receipt": resolve_skill_ops_tier_receipt(env=env),
+        "tier_receipt": tier_receipt,
+        "timing_ms": timing_ms,
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
     }
 

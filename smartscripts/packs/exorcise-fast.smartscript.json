@@ -1,0 +1,60 @@
+{
+  "schema_version": "smartscript.v2",
+  "id": "exorcise-fast",
+  "skill_id": "exorcise-fast",
+  "workflow_name": "Exorcise Fast (3-Gear Cruft & Orphan Scan)",
+  "description": "3-Gear (S0+S1+S2) read-only-by-default cruft, worktree, and shift-card orphan scan with calibrated S1 jev-1.16.0 triage and S2 deepseek/deepseek-v4.1-flash-1214:floor remediation recommendations.",
+  "category": "ops",
+  "cost_tier": "three_gear",
+  "mutating": false,
+  "mutates_when_apply": true,
+  "uses_jev": true,
+  "default_dry_run": true,
+  "entrypoint": "fractalpus.smartscripts.skill_ops_packs:run_exorcise_fast",
+  "triad_meta": {
+    "is_triad_meta_pack": true,
+    "cascade_order": ["S0", "S1", "S2"],
+    "early_exit_enabled": true,
+    "s1_model": "jev-1.16.0",
+    "s2_model": "deepseek/deepseek-v4.1-flash-1214:floor"
+  },
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": false},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": true},
+    {"name": "apply", "param_type": "bool", "required": false, "default": false}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_id": "s0_exorcise_fast_scan",
+      "tier": "S0",
+      "step_kind": "deterministic_probe",
+      "modality": "cli",
+      "description": "Scan git worktrees, dirty status, and archivable shift cards deterministically (read-only by default)."
+    },
+    {
+      "step_index": 1,
+      "step_id": "s1_jev_exorcise_triage",
+      "tier": "S1",
+      "step_kind": "jev_s1_gate",
+      "modality": "jev_s1",
+      "model": "jev-1.16.0",
+      "outcomes": ["healthy", "warn", "escalate"],
+      "description": "Score worktree/cruft/dirty-tree anomaly risk via calibrated jev-1.16.0 triage."
+    },
+    {
+      "step_index": 2,
+      "step_id": "s2_deepseek_exorcise_remediation",
+      "tier": "S2",
+      "step_kind": "s2_deepseek_floor",
+      "modality": "llm_s2",
+      "model": "deepseek/deepseek-v4.1-flash-1214:floor",
+      "provider_sort": "price",
+      "armor_anti_flattening": true,
+      "description": "Synthesize safe cleanup and pruning recommendations when anomalies or warnings trigger escalation."
+    }
+  ],
+  "postconditions": [
+    {"name": "ok_true", "field_path": "outputs.ok", "operator": "equals", "expected": true}
+  ]
+}

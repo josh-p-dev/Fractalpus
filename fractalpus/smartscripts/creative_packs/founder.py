@@ -7,6 +7,7 @@ Provides four composable founder-facing workflows:
 4. ``run_demo_magic_generator`` — grounded, timed interactive demo script derived from repo metadata and CLI entrypoints.
 """
 
+# cli-only-intentional: reason=On-demand user-invoked SmartScript pack dispatched via fractalpus smartscripts run / fractalpus.commands expiry=2027-07-01
 from __future__ import annotations
 
 import datetime as _dt

@@ -5,6 +5,7 @@ Zero third-party dependencies, zero network/LLM calls, and every output is
 derived strictly from real inputs, repository files, or upstream ports.
 """
 
+# cli-only-intentional: reason=On-demand user-invoked SmartScript pack dispatched via fractalpus smartscripts run / fractalpus.commands expiry=2027-07-01
 from __future__ import annotations
 
 import csv

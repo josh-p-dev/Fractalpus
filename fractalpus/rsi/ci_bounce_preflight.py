@@ -1,3 +1,4 @@
+# cli-only-intentional: reason=operator_and_agent_preflight_cli_invoked_before_push expiry=2027-06-30
 """Data-driven pre-push CI bounce preflight guards (RSI-6A #9692).
 
 Checks changed files against common CI bounce failure modes using pure

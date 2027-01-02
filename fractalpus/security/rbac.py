@@ -273,3 +273,26 @@ class RBACTokenRegistry:
             capability=required_capability,
             message="ok",
         )
+
+    def evaluate_policy_request(
+        self,
+        *,
+        provided_token: str,
+        required_capability: str,
+        claimed_role: str | RoleScope | None = None,
+        claimed_role_header: str | None = None,
+        now: datetime | None = None,
+    ) -> object:
+        """Delegate fail-closed PQC attestation evaluation to the HX-1 verifier."""
+        from fractalpus.security.rbac_pqc_escalation_verifier import (
+            evaluate_policy_request as _evaluate_policy_request,
+        )
+
+        return _evaluate_policy_request(
+            self,
+            provided_token=provided_token,
+            required_capability=required_capability,
+            claimed_role=claimed_role,
+            claimed_role_header=claimed_role_header,
+            now=now,
+        )

@@ -171,3 +171,27 @@ def test_receipt_tamper_detection_and_host_path_redaction() -> None:
 
     tampered = replace(receipt, allowed=True, verdict="allow")
     assert verify_receipt_integrity(tampered) is False
+
+
+def test_rbac_registry_delegates_to_pqc_escalation_verifier() -> None:
+    registry, tokens = _make_registry()
+    allowed_receipt = registry.evaluate_policy_request(
+        provided_token=tokens["viewer"],
+        required_capability="read",
+        now=FIXED_NOW,
+    )
+    assert allowed_receipt.allowed is True
+    assert allowed_receipt.status_code == 200
+    assert allowed_receipt.reason_code == "ok"
+    assert verify_receipt_integrity(allowed_receipt) is True
+
+    denied_receipt = registry.evaluate_policy_request(
+        provided_token=tokens["viewer"],
+        required_capability="admin:keys",
+        claimed_role_header="admin",
+        now=FIXED_NOW,
+    )
+    assert denied_receipt.allowed is False
+    assert denied_receipt.status_code == 403
+    assert denied_receipt.reason_code == "insufficient_scope"
+    assert verify_receipt_integrity(denied_receipt) is True

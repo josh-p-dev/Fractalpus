@@ -4,8 +4,8 @@
    wire-mesh selections across L1/L2/L3 succeed with engine="native".
 2. Adversarial -low model on non-eco L1 is rejected fail-closed with
    engine="python" and fallback_reason="native_model_below_tier_floor".
-3. Out-of-range non-L1 native selection (e.g. L3 high -> gemini-helium-high when
-   not in tier_range) reports native_model_outside_tier_range rather than
+3. Out-of-range non-L1 native selection (e.g. L3 high selecting a higher-tier
+   model outside tier_range) reports native_model_outside_tier_range rather than
    spurious native_model_below_tier_floor.
 4. Adding, modifying, or deleting a .py file after a warm reachability cache run
    invalidates the cache immediately and catches unimported orphans.
@@ -201,8 +201,11 @@ def test_l3_out_of_range_reports_outside_tier_range_not_below_floor(
     monkeypatch.setattr(config_loader, "load_config", lambda _cwd=None: shipped_cfg)
     monkeypatch.setattr(role_routing_cell.config_loader, "load_config", lambda _cwd=None: shipped_cfg)
 
-    l3_range = ["gemini-helium-low", "gemini-helium-medium", "gemini-4-neon-low"]
-    native_high = "gemini-helium-high"
+    l3_range = list(shipped_cfg["gears"]["overdrive"]["models"]["l3"])
+    l3_default = shipped_cfg["gears"]["cruise"]["models"]["l3"][0]
+    native_high = next(
+        m for m in shipped_cfg["gears"]["high"]["models"]["l1"] if m not in l3_range
+    )
 
     def _native_high(self, domain: str, argv: list[str], *, fallback_fn, parse_json: bool = True):
         return SimpleNamespace(
@@ -216,7 +219,7 @@ def test_l3_out_of_range_reports_outside_tier_range_not_below_floor(
         return {
             "selected_gear": "high",
             "gear": "high",
-            "selected_model": "gemini-helium-medium",
+            "selected_model": l3_default,
             "tier_range": l3_range,
             "routing_engine": "python",
         }
@@ -233,7 +236,7 @@ def test_l3_out_of_range_reports_outside_tier_range_not_below_floor(
         use_jev=False,
         emit_ledger=True,
     )
-    assert chosen == "gemini-helium-medium"
+    assert chosen == l3_default
     sr = role_routing_cell.get_last_dispatch_policy()["selection_receipt"]
     assert sr["engine"] == "python"
     assert sr["fallback_reason"] == "native_model_outside_tier_range"

@@ -278,8 +278,13 @@ def test_overdrive_honors_explicit_models_l2_and_l3_without_silent_clamping(
     ops_dir.mkdir(parents=True, exist_ok=True)
     shipped_cfg = json.loads((_REPO_ROOT / "fractalpus.config.json").read_text(encoding="utf-8"))
     cfg = json.loads(json.dumps(shipped_cfg))
-    cfg["models"]["l2"] = "gemini-helium-high"
-    cfg["models"]["l3"] = "gemini-helium-medium"
+    l2_cfg_model = str(shipped_cfg["models"]["l2"])
+    l3_cfg_model = str(shipped_cfg["models"]["l3"])
+    low_clamp_model = next(
+        m for m in shipped_cfg["gears"]["high"]["models"]["l3"] if str(m).lower().endswith("-low")
+    )
+    cfg["models"]["l2"] = l2_cfg_model
+    cfg["models"]["l3"] = l3_cfg_model
     cfg["gear_state"] = {
         **cfg.get("gear_state", {}),
         "active_gear": "overdrive",
@@ -288,18 +293,18 @@ def test_overdrive_honors_explicit_models_l2_and_l3_without_silent_clamping(
     }
     (ops_dir / "fractalpus.json").write_text(json.dumps(cfg), encoding="utf-8")
 
-    # Simulate auto_transmission attempting to clamp L2/L3 down to gemini-helium-low under overdrive.
+    # Simulate auto_transmission attempting to clamp L2/L3 down to the lowest tier model under overdrive.
     def _clamping_tx(**_kwargs):
         return {
             "selected_gear": "overdrive",
             "gear": "overdrive",
-            "selected_model": "gemini-helium-low",
-            "tier_range": ["gemini-helium-low", "gemini-helium-medium", "gemini-helium-high"],
+            "selected_model": low_clamp_model,
+            "tier_range": [low_clamp_model, l3_cfg_model, l2_cfg_model],
             "routing_engine": "python",
         }
 
     def _native_echo(self, domain: str, argv: list[str], *, fallback_fn, parse_json: bool = True):
-        hint = argv[argv.index("--model") + 1] if "--model" in argv else "gemini-helium-low"
+        hint = argv[argv.index("--model") + 1] if "--model" in argv else low_clamp_model
         return SimpleNamespace(
             used_native=True,
             value={"topology": "SingleAgent", "selected_model": hint, "tier": "L3", "gear": "overdrive"},
@@ -311,7 +316,7 @@ def test_overdrive_honors_explicit_models_l2_and_l3_without_silent_clamping(
     monkeypatch.setattr(org_bus, "select_transmission_gear_and_model", _clamping_tx, raising=False)
     monkeypatch.setattr(NativeHotPathDispatcher, "dispatch", _native_echo)
 
-    for level, expected_model in (("l2", "gemini-helium-high"), ("l3", "gemini-helium-medium")):
+    for level, expected_model in (("l2", l2_cfg_model), ("l3", l3_cfg_model)):
         role_routing_cell.reset_dispatch_policy_state()
         chosen = role_routing_cell.route_model_for_role(
             level,
@@ -322,9 +327,9 @@ def test_overdrive_honors_explicit_models_l2_and_l3_without_silent_clamping(
             emit_ledger=True,
         )
         assert chosen == expected_model
-        assert chosen != "gemini-helium-low"
+        assert chosen != low_clamp_model
         sr = role_routing_cell.get_last_dispatch_policy()["selection_receipt"]
         assert sr["engine"] == "native"
         assert sr["auto_tx_clamp_reason"] == "auto_tx_clamped_below_models_cfg"
-        assert sr["auto_tx_clamped_from"] == "gemini-helium-low"
+        assert sr["auto_tx_clamped_from"] == low_clamp_model
 

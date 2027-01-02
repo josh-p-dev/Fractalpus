@@ -108,29 +108,39 @@ _TIER_TO_WIRE_MESH: dict[str, str] = {
     "worker": "L4",
 }
 
-_MODEL_RANK_BY_ID: dict[str, int] = {
-    "gemini-helium-low": 10,
-    "gemini-helium-medium": 20,
-    "gemini-helium-high": 30,
-    "gemini-4-neon-low": 40,
-    "gemini-neon-low": 40,
-    "gemini-4-neon-medium": 50,
-    "gemini-neon-medium": 50,
-    "gemini-4-neon-high": 60,
-    "gemini-neon-high": 60,
-    "gemini-4-neon-xhigh": 70,
-    "gemini-neon-xhigh": 70,
+_EFFORT_RANK: dict[str, int] = {
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "xhigh": 4,
 }
 
 
 def _model_capability_rank(model: str | None) -> int | None:
-    """Return ordinal capability rank for a known Gemini tier model, or None if unknown."""
-    low = str(model or "").strip().lower()
+    """Derive ordinal capability rank dynamically from family and effort suffix tokens."""
+    low = str(model or "").strip().lower().replace("(", " ").replace(")", " ")
     if not low:
         return None
-    if low in _MODEL_RANK_BY_ID:
-        return _MODEL_RANK_BY_ID[low]
-    return None
+    tokens = [tok for tok in re.split(r"[\s_\-]+", low) if tok]
+    if not tokens:
+        return None
+    family_base = 0
+    if "neon" in tokens:
+        family_base = 40
+    elif "carbon" in tokens:
+        family_base = 30
+    elif "helium" in tokens:
+        family_base = 10
+    elif "flash" in tokens:
+        family_base = 5
+    else:
+        return None
+    effort_bonus = 0
+    for tok in reversed(tokens):
+        if tok in _EFFORT_RANK:
+            effort_bonus = _EFFORT_RANK[tok] * 10
+            break
+    return family_base + effort_bonus
 
 
 def _normalize_wire_mesh_gear(gear: str | None) -> str:

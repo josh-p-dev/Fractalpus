@@ -177,20 +177,20 @@ _FALLBACK_DEFAULTS: dict[str, Any] = {
         "allow_overrides": [],
     },
     "shift_budgets": {
-        "yellow_steps": 3500,
-        "red_steps": 4500,
-        "yellow_turns": 600,
-        "red_turns": 800,
-        "yellow_context_pct": 0.75,
-        "red_context_pct": 0.85,
+        "yellow_steps": 450,
+        "red_steps": 700,
+        "yellow_turns": 180,
+        "red_turns": 280,
+        "yellow_context_pct": 0.55,
+        "red_context_pct": 0.70,
         "context_window_tokens": 1_000_000,
-        "context_first_when_tokens_present": True,
-        "yellow_age_hours": 8.0,
-        "red_age_hours": 12.0,
-        "yellow_transcript_mb": 16.0,
-        "red_transcript_mb": 24.0,
-        "pcp_rotation_compactions": 2,
-        "red_compactions": 3,
+        "context_first_when_tokens_present": False,
+        "yellow_age_hours": 1.5,
+        "red_age_hours": 2.5,
+        "yellow_transcript_mb": 1.2,
+        "red_transcript_mb": 2.0,
+        "pcp_rotation_compactions": 1,
+        "red_compactions": 1,
         "max_pcp_chars": 32768,
         "max_single_pin_chars": 1600,
         "max_pins_block_chars": 6400,
@@ -1614,7 +1614,7 @@ def resolve_shift_budgets(
     loaded = cfg if cfg is not None else load_config(cwd)
     base = {k: float(v) for k, v in _FALLBACK_DEFAULTS["shift_budgets"].items() if not isinstance(v, bool)}
     base["context_first_when_tokens_present"] = (
-        1.0 if bool(_FALLBACK_DEFAULTS["shift_budgets"].get("context_first_when_tokens_present", True)) else 0.0
+        1.0 if bool(_FALLBACK_DEFAULTS["shift_budgets"].get("context_first_when_tokens_present", False)) else 0.0
     )
     ov = loaded.get("shift_budgets")
     if isinstance(ov, dict):
@@ -2791,12 +2791,13 @@ CANONICAL_DEFAULT_INVARIANTS: dict[str, Any] = {
     "shift_budgets.max_pins_block_chars": 3200,
     "shift_budgets.max_single_pin_chars": 800,
     "shift_budgets.pcp_rotation_compactions": 1,
-    "shift_budgets.red_steps": 1050,
-    "shift_budgets.red_transcript_mb": 2.5,
-    "shift_budgets.red_turns": 175,
-    "shift_budgets.yellow_steps": 900,
-    "shift_budgets.yellow_transcript_mb": 1.5,
-    "shift_budgets.yellow_turns": 150,
+    "shift_budgets.red_compactions": 1,
+    "shift_budgets.red_steps": 700,
+    "shift_budgets.red_transcript_mb": 2.0,
+    "shift_budgets.red_turns": 280,
+    "shift_budgets.yellow_steps": 450,
+    "shift_budgets.yellow_transcript_mb": 1.2,
+    "shift_budgets.yellow_turns": 180,
     "topology.l2_enforce_mode": "strict",
 }
 

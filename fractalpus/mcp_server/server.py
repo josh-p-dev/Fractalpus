@@ -24,6 +24,20 @@ from .resources_and_prompts import (
     list_resources,
     read_resource,
 )
+from .tool_dispatch_cells import (
+    JSONRPC_INTERNAL_ERROR,  # noqa: F401
+    JSONRPC_INVALID_PARAMS,  # noqa: F401
+    JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND,  # noqa: F401
+    JSONRPC_PARSE_ERROR,
+    dispatch_server_method,
+)
+from .tool_dispatch_cells import (
+    error_response as _error_response,
+)
+from .tool_dispatch_cells import (
+    result_response as _result_response,
+)
 from .tools import (
     MCPToolError,
     _is_plugin_install_dir,
@@ -49,12 +63,6 @@ MCP_LIVE_MANIFEST_NAME = "mcp_server_live.json"
 UPGRADE_EPOCH_NAME = "upgrade_epoch.json"
 _MAX_EPOCH_FILE_BYTES = 65536
 
-JSONRPC_PARSE_ERROR = -32700
-JSONRPC_INVALID_REQUEST = -32600
-JSONRPC_METHOD_NOT_FOUND = -32601
-JSONRPC_INVALID_PARAMS = -32602
-JSONRPC_INTERNAL_ERROR = -32603
-
 
 def _get_package_version() -> str:
     """Dynamically resolve Fractalpus version without hardcoding semver literals."""
@@ -64,22 +72,9 @@ def _get_package_version() -> str:
         ver = getattr(fractalpus, "__version__", None)
         if ver:
             return str(ver)
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     return "0.0.0"
-
-
-def _error_response(
-    req_id: Any, code: int, message: str, data: Any = None
-) -> dict[str, Any]:
-    err: dict[str, Any] = {"code": code, "message": message}
-    if data is not None:
-        err["data"] = data
-    return {"jsonrpc": "2.0", "id": req_id, "error": err}
-
-
-def _result_response(req_id: Any, result: Any) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
 class MCPServer:
@@ -419,192 +414,21 @@ class MCPServer:
             return None
 
         self.check_upgrade_epoch(emit_notification=True)
-        if method == "initialize":
-            init_roots = self._extract_initialize_roots(params)
-            if init_roots:
-                self._update_client_roots(init_roots)
-            requested_version = (
-                params.get("protocolVersion") if isinstance(params, dict) else None
-            )
-            negotiated_version = negotiate_protocol_version(requested_version)
-            self.protocol_version = negotiated_version
-            return _result_response(
-                req_id,
-                {
-                    "protocolVersion": negotiated_version,
-                    "capabilities": {
-                        "tools": {"listChanged": True},
-                        "resources": {"subscribe": False, "listChanged": False},
-                    },
-                    "serverInfo": {
-                        "name": self.server_name,
-                        "version": _get_package_version(),
-                    },
-                },
-            )
-
-        if method == "roots/list":
-            # Support both inspecting current resolved roots and clients pushing roots.
-            if isinstance(params, dict) and isinstance(params.get("roots"), list):
-                self._update_client_roots(params["roots"])
-            roots_out = self._client_roots or (
-                [self.repo_root] if self.repo_root else []
-            )
-            return _result_response(
-                req_id,
-                {"roots": [{"uri": p.as_uri(), "name": p.name} for p in roots_out]},
-            )
-
-        if method == "ping":
-            return _result_response(req_id, {})
-
-        if method == "tools/list":
-            tools_out = filter_tools_for_profile(
-                list_tools(repo_root=self.repo_root),
-                self.profile,
-            )
-            self.write_live_manifest(force=False)
-            return _result_response(req_id, {"tools": tools_out})
-
-        if method == "resources/list":
-            self.repo_root = self._current_workspace()
-            return _result_response(
-                req_id, {"resources": list_resources(repo_root=self.repo_root)}
-            )
-
-        if method == "resources/read":
-            if not isinstance(params, dict):
-                return _error_response(
-                    req_id,
-                    JSONRPC_INVALID_PARAMS,
-                    "resources/read requires object params.",
-                )
-            uri = params.get("uri")
-            if not isinstance(uri, str) or not uri.strip():
-                return _error_response(
-                    req_id,
-                    JSONRPC_INVALID_PARAMS,
-                    "resources/read requires string 'uri'.",
-                )
-            try:
-                self.repo_root = self._current_workspace()
-                return _result_response(
-                    req_id, read_resource(uri, repo_root=self.repo_root)
-                )
-            except MCPResourceError as exc:
-                return _error_response(req_id, JSONRPC_INVALID_PARAMS, str(exc))
-
-        if method == "prompts/list":
-            return _result_response(req_id, {"prompts": []})
-
-        if method == "prompts/get":
-            if not isinstance(params, dict):
-                return _error_response(
-                    req_id,
-                    JSONRPC_INVALID_PARAMS,
-                    "prompts/get requires object params.",
-                )
-            prompt_name = params.get("name")
-            if not isinstance(prompt_name, str) or not prompt_name.strip():
-                return _error_response(
-                    req_id,
-                    JSONRPC_INVALID_PARAMS,
-                    "prompts/get requires string 'name'.",
-                )
-            prompt_args = params.get("arguments")
-            if prompt_args is not None and not isinstance(prompt_args, dict):
-                return _error_response(
-                    req_id,
-                    JSONRPC_INVALID_PARAMS,
-                    "prompts/get 'arguments' must be an object.",
-                )
-            try:
-                self.repo_root = self._current_workspace()
-                return _result_response(
-                    req_id,
-                    get_prompt(
-                        prompt_name, arguments=prompt_args, repo_root=self.repo_root
-                    ),
-                )
-            except MCPPromptError as exc:
-                return _error_response(req_id, JSONRPC_INVALID_PARAMS, str(exc))
-
-        if method == "tools/call":
-            if not isinstance(params, dict):
-                return _error_response(
-                    req_id, JSONRPC_INVALID_PARAMS, "tools/call requires object params."
-                )
-            tool_name = params.get("name")
-            if not isinstance(tool_name, str) or not tool_name:
-                return _error_response(
-                    req_id, JSONRPC_INVALID_PARAMS, "tools/call requires string 'name'."
-                )
-            tool_args = params.get("arguments")
-            if tool_args is not None and not isinstance(tool_args, dict):
-                return _error_response(
-                    req_id,
-                    JSONRPC_INVALID_PARAMS,
-                    "tools/call 'arguments' must be an object.",
-                )
-            try:
-                if self._roots_failed:
-                    raise MCPToolError(
-                        "Workspace roots unavailable. Refresh client roots before retrying."
-                    )
-                if self._client_supports_roots and (
-                    not self.initialized
-                    or self._roots_dirty
-                    or self._pending_roots_req_id is not None
-                ):
-                    raise MCPToolError(
-                        "Workspace roots pending. Retry after roots/list completes."
-                    )
-                self.repo_root = self._current_workspace()
-                output = call_tool(
-                    tool_name,
-                    tool_args or {},
-                    repo_root=self._explicit_repo_root,
-                    client_roots=self._client_roots,
-                )
-                self.write_live_manifest(force=False)
-                return _result_response(
-                    req_id,
-                    {
-                        "content": [
-                            {"type": "text", "text": json.dumps(output, sort_keys=True)}
-                        ],
-                        "isError": isinstance(output, dict)
-                        and output.get("ok") is False,
-                    },
-                )
-            except MCPToolError as exc:
-                return _result_response(
-                    req_id,
-                    {
-                        "content": [
-                            {"type": "text", "text": json.dumps({"error": str(exc)})}
-                        ],
-                        "isError": True,
-                    },
-                )
-            except Exception as exc:
-                return _result_response(
-                    req_id,
-                    {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": json.dumps(
-                                    {"error": f"{type(exc).__name__}: {exc}"}
-                                ),
-                            }
-                        ],
-                        "isError": True,
-                    },
-                )
-
-        return _error_response(
-            req_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: '{method}'."
+        return dispatch_server_method(
+            self,
+            req_id,
+            method,
+            params,
+            negotiate_version_fn=negotiate_protocol_version,
+            get_package_version_fn=_get_package_version,
+            filter_tools_fn=filter_tools_for_profile,
+            list_tools_fn=list_tools,
+            call_tool_fn=call_tool,
+            list_resources_fn=list_resources,
+            read_resource_fn=read_resource,
+            get_prompt_fn=get_prompt,
+            resource_error_cls=MCPResourceError,
+            prompt_error_cls=MCPPromptError,
         )
 
     def _read_next_message(self, in_stream: BinaryIO) -> tuple[str | None, str | None]:

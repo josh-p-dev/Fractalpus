@@ -17,21 +17,32 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GATE_SCRIPT = REPO_ROOT / "scripts" / "reachability_gate.py"
 
-SING33D_LIVE_MODULES = (
-    "fractalpus/bus_cells/routing_telemetry_cell.py",
-    "fractalpus/bus_cells/blackboard_cell.py",
-    "fractalpus/bus_cells/topology_policy_cell.py",
-    "fractalpus/bus_cells/worktree_lifecycle_cell.py",
-    "fractalpus/commands/cli_cells/jev_tuner_cell.py",
-    "fractalpus/commands/cli_cells/downstream_crucible_cell.py",
-    "fractalpus/commands/cli_cells/onboarding_wizard_v2_cell.py",
-    "fractalpus/organ_probes/skill_lint_probe.py",
-    "fractalpus/mcp_server/gen3_organs/desktop_pool_fabric_sync_organ.py",
-    "fractalpus/mcp_server/gen3_organs/world_fabric_dirty_tile_organ.py",
-    "fractalpus/mcp_server/gen3_organs/desktop_pool_telemetry_guard_organ.py",
-    "fractalpus/mcp_server/gen3_organs/world_fabric_freshness_organ.py",
-    "fractalpus/bus/contracts_cmd.py",
-)
+
+def _discover_live_registry_cells(repo_root: Path) -> list[str]:
+    """Dynamically discover live self-registering cells from real contracts."""
+    discovered: list[str] = []
+    registry_rules = (
+        ("fractalpus/bus", ("BUS_COMMAND_SPEC", "BUS_COMMAND_SPECS", "@register_bus_command")),
+        ("fractalpus/commands/cli_cells", ("def register_parser(", "def passthrough_dispatch(", "BACKWARD_COMPAT_EXPORTS")),
+        ("fractalpus/organ_probes", ("@register_organ_probe", "ORGAN_PROBE_SPEC")),
+        ("fractalpus/bus_cells", ("def register_subparser(",)),
+    )
+    for rel_dir, markers in registry_rules:
+        for py_file in sorted((repo_root / rel_dir).glob("*.py")):
+            if py_file.name.startswith("_"):
+                continue
+            text = py_file.read_text(encoding="utf-8", errors="ignore")
+            if any(marker in text for marker in markers):
+                discovered.append(f"{rel_dir}/{py_file.name}")
+
+    for py_file in sorted((repo_root / "fractalpus" / "mcp_server" / "gen3_organs").glob("*.py")):
+        if py_file.name.startswith("_"):
+            continue
+        text = py_file.read_text(encoding="utf-8", errors="ignore")
+        if "ORGAN_META" in text and "def handle(" in text:
+            discovered.append(f"fractalpus/mcp_server/gen3_organs/{py_file.name}")
+
+    return discovered
 
 
 def _write(path: Path, content: str) -> None:
@@ -239,11 +250,21 @@ def test_diff_mode_rejects_unregistered_dead_module_in_registry_dirs(
     assert dead_rel in report["unwired_new_modules"]
 
 
-def test_live_repo_all_13_sing33d_cells_are_reachable() -> None:
+def test_live_repo_all_self_registering_cells_are_reachable() -> None:
     rc, report = _run_gate(REPO_ROOT, "--full-repo")
     assert rc == 0
     assert report["ok"] is True
     assert report["dynamic_registry_edges"] > 0
+    breakdown = report["dynamic_registry_breakdown"]
+    assert breakdown["bus_cmd_spec"] > 0
+    assert breakdown["cli_cell"] > 0
+    assert breakdown["organ_probe"] > 0
+    assert breakdown["gen3_organ"] > 0
+    assert breakdown["bus_cell_subparser"] > 0
+    assert breakdown["bus_cell_symbol_ref"] > 0
+
+    live_cells = _discover_live_registry_cells(REPO_ROOT)
+    assert len(live_cells) > 0
     unreach = set(report["unreachable_modules"])
-    still_flagged = [m for m in SING33D_LIVE_MODULES if m in unreach]
-    assert still_flagged == [], f"Expected all 13 live cells reachable, still flagged: {still_flagged}"
+    still_flagged = [m for m in live_cells if m in unreach]
+    assert still_flagged == [], f"Expected all live self-registering cells reachable, still flagged: {still_flagged}"

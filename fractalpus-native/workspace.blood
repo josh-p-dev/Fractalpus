@@ -117,6 +117,7 @@ Workspace {
     "budget_rollup_s0",
     "backpressure_s0",
     "quorum_fence_s0",
+    "slot_cutover_s0",
   ],
   toolchain: "0.0.23",
 }

@@ -1,0 +1,271 @@
+namespace slot_cutover_s0
+
+@derive(std.Json)
+priv struct SelfTestResponse {
+    pub ok: bool,
+    pub crate: str,
+    pub version: str,
+    pub checks_passed: u64,
+}
+
+@derive(std.Json)
+priv struct HealthResponse {
+    pub ok: bool,
+    pub package: str,
+    pub version: str,
+}
+
+priv fn run_self_test() -> u64 {
+    let passed: u64 = 0u64
+
+    // 1. Valid cutover accepted
+    let c_ok = eval_cutover("blue", 1u64, "green", 2u64, true)
+    if c_ok.ok && c_ok.accepted && c_ok.reason == "cutover_allowed" {
+        passed += 1u64
+    }
+
+    // 2. Same-slot cutover rejected
+    let c_same = eval_cutover("blue", 1u64, "blue", 2u64, true)
+    if c_same.ok && !c_same.accepted && c_same.reason == "same_slot" {
+        passed += 1u64
+    }
+
+    // 3. Unverified staging rejected
+    let c_unver = eval_cutover("blue", 1u64, "green", 2u64, false)
+    if c_unver.ok && !c_unver.accepted && c_unver.reason == "staging_unverified" {
+        passed += 1u64
+    }
+
+    // 4. Epoch downgrade rejected
+    let c_down = eval_cutover("blue", 3u64, "green", 2u64, true)
+    if c_down.ok && !c_down.accepted && c_down.reason == "epoch_downgrade" {
+        passed += 1u64
+    }
+
+    // 5. Safe rollback selected on unhealthy active slot
+    let r_sel = eval_rollback("green", 2u64, "blue", 1u64, RollbackFlags { previous_verified: true, health_ok: false })
+    if r_sel.ok && r_sel.rollback_needed && r_sel.selected_slot == "blue" && r_sel.selected_epoch == 1u64 && r_sel.reason == "rollback_selected" {
+        passed += 1u64
+    }
+
+    passed
+}
+
+priv fn read_stdin_bytes() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0u64 {}
+    buf
+}
+
+priv fn parse_str_flag(args: [str], flag: str, fallback: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag {
+            if i + 1u64 >= args.len() {
+                return .None
+            }
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .Some(fallback.clone())
+}
+
+priv fn parse_u64_flag(args: [str], flag: str, fallback: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag {
+            if i + 1u64 >= args.len() {
+                return .None
+            }
+            let parsed = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            return .Some(parsed)
+        }
+        i += 1u64
+    }
+    .Some(fallback)
+}
+
+priv fn parse_bool_flag(args: [str], flag: str, fallback: bool) -> Option<bool> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag {
+            if i + 1u64 >= args.len() {
+                return .None
+            }
+            let v = args[i + 1u64]
+            if v == "true" || v == "1" {
+                return .Some(true)
+            }
+            if v == "false" || v == "0" {
+                return .Some(false)
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(fallback)
+}
+
+priv fn run_cli_args_inner(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: slot_cutover_s0 <--version|health|self-test|eval-cutover-json|eval-cutover|eval-rollback>")
+        return 2u8
+    }
+
+    let cmd = args[0]
+    match cmd {
+        "--version" => {
+            std.sys.Stdio.write_out("slot_cutover_s0 0.1.0\n")?
+            0u8
+        },
+        "-V" => {
+            std.sys.Stdio.write_out("slot_cutover_s0 0.1.0\n")?
+            0u8
+        },
+        "version" => {
+            std.sys.Stdio.write_out("slot_cutover_s0 0.1.0\n")?
+            0u8
+        },
+        "health" => {
+            let out = std.json.encode(HealthResponse {
+                ok: true,
+                package: "slot_cutover_s0",
+                version: "0.1.0",
+            })
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        },
+        "self-test" => {
+            let checks = run_self_test()
+            let ok = checks == 5u64
+            let out = std.json.encode(SelfTestResponse {
+                ok,
+                crate: "slot_cutover_s0",
+                version: "0.1.0",
+                checks_passed: checks,
+            })
+            std.sys.Stdio.write_out("$out\n")?
+            if ok { 0u8 } else { 1u8 }
+        },
+        "eval-cutover-json" => {
+            let buf = read_stdin_bytes()?
+            let raw_opt: Option<str> = try {
+                let text = buf.to_str()?
+                .Some(text)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            match raw_opt {
+                .Some(raw_json) => {
+                    match eval_cutover_json(raw_json) {
+                        .Ok(decision) => {
+                            let out = encode_cutover_json(decision)
+                            std.sys.Stdio.write_out("$out\n")?
+                            0u8
+                        },
+                        .Err(msg) => {
+                            let out = encode_error_json("MALFORMED_INPUT", msg)
+                            std.sys.Stdio.write_out("$out\n")?
+                            1u8
+                        },
+                    }
+                },
+                .None => {
+                    let out = encode_error_json("MALFORMED_INPUT", "stdin is not valid UTF-8")
+                    std.sys.Stdio.write_out("$out\n")?
+                    1u8
+                },
+            }
+        },
+        "eval-cutover" => {
+            let .Some(active_slot) = parse_str_flag(args, "--active-slot", "") else {
+                let out = encode_error_json("INVALID_ARG", "invalid --active-slot")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let .Some(active_epoch) = parse_u64_flag(args, "--active-epoch", 0u64) else {
+                let out = encode_error_json("INVALID_ARG", "invalid --active-epoch")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let .Some(target_slot) = parse_str_flag(args, "--target-slot", "") else {
+                let out = encode_error_json("INVALID_ARG", "invalid --target-slot")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let .Some(target_epoch) = parse_u64_flag(args, "--target-epoch", 0u64) else {
+                let out = encode_error_json("INVALID_ARG", "invalid --target-epoch")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let .Some(staging_verified) = parse_bool_flag(args, "--staging-verified", false) else {
+                let out = encode_error_json("INVALID_ARG", "invalid --staging-verified")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let decision = eval_cutover(active_slot, active_epoch, target_slot, target_epoch, staging_verified)
+            let out = encode_cutover_json(decision)
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        },
+        "eval-rollback" => {
+            let .Some(active_slot) = parse_str_flag(args, "--active-slot", "") else {
+                let out = encode_error_json("INVALID_ARG", "invalid --active-slot")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let .Some(active_epoch) = parse_u64_flag(args, "--active-epoch", 0u64) else {
+                let out = encode_error_json("INVALID_ARG", "invalid --active-epoch")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let .Some(previous_slot) = parse_str_flag(args, "--previous-slot", "") else {
+                let out = encode_error_json("INVALID_ARG", "invalid --previous-slot")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let .Some(previous_epoch) = parse_u64_flag(args, "--previous-epoch", 0u64) else {
+                let out = encode_error_json("INVALID_ARG", "invalid --previous-epoch")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let .Some(previous_verified) = parse_bool_flag(args, "--previous-verified", false) else {
+                let out = encode_error_json("INVALID_ARG", "invalid --previous-verified")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let .Some(health_ok) = parse_bool_flag(args, "--health-ok", true) else {
+                let out = encode_error_json("INVALID_ARG", "invalid --health-ok")
+                std.sys.Stdio.write_out("$out\n")?
+                return 2u8
+            }
+            let decision = eval_rollback(active_slot, active_epoch, previous_slot, previous_epoch, RollbackFlags { previous_verified, health_ok })
+            let out = encode_rollback_json(decision)
+            std.sys.Stdio.write_out("$out\n")?
+            0u8
+        },
+        _ => {
+            std.sys.Stdio.eprintln("slot_cutover_s0: unknown command '$cmd'")
+            2u8
+        },
+    }
+}
+
+pub fn run_cli_args(args: [str]) -> u8 needs { std.sys.Stdio } {
+    try {
+        run_cli_args_inner(args)?
+    } catch {
+        std.sys.IoError { .. } => 1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli_args(args.view_of())
+    }
+}

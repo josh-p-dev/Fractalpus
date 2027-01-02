@@ -23,16 +23,18 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fractalpus._paths import load_plugin_script
 from fractalpus.smartscripts._primitives import TRACE_MAX_ABORTS, TraceAbortTracker
-from fractalpus.smartscripts.breaker_half_open_probe import (
-    HalfOpenProbeReceipt,
-    probe_breaker_half_open_recovery,
-)
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
 from fractalpus.train_state import is_pid_alive
+
+if TYPE_CHECKING:
+    from fractalpus.smartscripts.breaker_half_open_probe import (
+        HalfOpenProbeReceipt,
+        probe_breaker_half_open_recovery,
+    )
 
 try:  # Opportunistic reuse when plugin script is available.
     _repo_extract_cli_subcommands_ast = load_plugin_script(
@@ -1206,6 +1208,10 @@ class SmartScriptCircuitBreaker:
         max_cooldown_seconds: float = 3600.0,
         state_path: Path | str | None = None,
     ) -> HalfOpenProbeReceipt:
+        from fractalpus.smartscripts.breaker_half_open_probe import (
+            probe_breaker_half_open_recovery,
+        )
+
         return probe_breaker_half_open_recovery(
             self,
             probe_fn,
@@ -1530,6 +1536,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print(json.dumps({"ok": exit_code == 0, "checks": selected, "results": results}, indent=2, sort_keys=True))
     return exit_code
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy PEP 562 re-exports to break the ``breakers <-> breaker_half_open_probe`` cycle."""
+    if name in ("HalfOpenProbeReceipt", "probe_breaker_half_open_recovery"):
+        from fractalpus.smartscripts import breaker_half_open_probe as _probe_mod
+
+        return getattr(_probe_mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 if __name__ == "__main__":

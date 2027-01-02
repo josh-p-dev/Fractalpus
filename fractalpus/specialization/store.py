@@ -182,6 +182,28 @@ def compact_squads_jsonl(
         else:
             bytes_after = bytes_before
 
+    try:
+        detected_root = detect_repo_root_from_store_dir(target.parent)
+        if detected_root is not None:
+            from .hygiene_reconciler import reconcile_specialization_dir
+
+            reconcile_specialization_dir(
+                detected_root,
+                target.parent.parent if target.parent.name == "specialization" else None,
+            )
+    except (OSError, ValueError, ImportError):
+        return {
+            "ok": True,
+            "path": str(target),
+            "rows_total": rows_total,
+            "rows_compacted": rows_compacted,
+            "max_row_bytes_before": max_before,
+            "max_row_bytes_after": max_after,
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "invalid_lines": invalid_lines,
+        }
+
     return {
         "ok": True,
         "path": str(target),
@@ -381,7 +403,7 @@ class SpecializationStore:
             from .auto_evolver import maybe_auto_evolve_store
 
             maybe_auto_evolve_store(self)
-        except Exception:
+        except Exception:  # noqa: BLE001 - telemetry writes must never fail on auto-evolve
             # Telemetry writes must never fail due to auto-evolution errors.
             return
 
@@ -415,8 +437,25 @@ class SpecializationStore:
         _locked_rewrite_jsonl(self.overlays_path, [dict(r) for r in records])
         return self.overlays_path
 
+    def _reconcile_store_dir_fail_open(self) -> None:
+        """Run idempotent specialization hygiene reconciliation without failing reads."""
+        if self.repo_root is None or not self.store_dir.is_dir():
+            return
+        try:
+            from .hygiene_reconciler import reconcile_specialization_dir
+
+            ops_dir = (
+                self.store_dir.parent
+                if self.store_dir.name == "specialization"
+                else None
+            )
+            reconcile_specialization_dir(self.repo_root, ops_dir)
+        except (OSError, ValueError, ImportError):
+            return
+
     def load_squads_jsonl(self) -> list[SquadBlueprintV1]:
         """Load SquadBlueprintV1 entries from squads.jsonl (empty list if absent)."""
+        self._reconcile_store_dir_fail_open()
         rows = _locked_read_jsonl(self.squads_path)
         return [SquadBlueprintV1.from_dict(r) for r in rows]
 

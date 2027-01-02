@@ -34,6 +34,11 @@ from fractalpus.budget.ledger import (
     OPENROUTER_DEEPSEEK_V41_1214_MODEL,
     OPENROUTER_ENDPOINT,
 )
+from fractalpus.capsules.handoff import (
+    MAX_HANDOFF_JSON_BYTES,
+    MAX_HANDOFF_MD_BYTES,
+    reap_orphaned_staleness_locks,
+)
 from fractalpus.consolidation.handoff_ground_truth import collect_handoff_ground_truth
 from fractalpus.consolidation.handoff_s0_fast_fallback import (
     DEFAULT_S2_TIMEOUT_SECONDS,
@@ -62,17 +67,143 @@ __all__ = [
     "DEFAULT_S2_TIMEOUT_SECONDS",
     "FALLBACK_MODE_DETERMINISTIC_S0_LOSSLESS",
     "FALLBACK_MODE_S0_FAST_LOSSLESS",
+    "MAX_HANDOFF_JSON_BYTES",
+    "MAX_HANDOFF_MD_BYTES",
     "ORGAN_ID",
     "S1_GATE_SCOPE",
     "S2_ENRICHMENT_TIMEOUT_SECONDS",
     "SCHEMA_VERSION",
+    "cap_handoff_json_payload",
+    "cap_handoff_markdown",
     "discover_transcript_dir",
     "harvest_session_s0",
     "load_full_session_records",
     "main",
+    "reap_orphaned_staleness_locks",
     "run_shift_rotation_e2e_crucible",
     "synthesize_lossless_shift_handoff",
 ]
+
+
+def cap_handoff_markdown(
+    markdown: str,
+    *,
+    max_bytes: int = MAX_HANDOFF_MD_BYTES,
+) -> str:
+    """Cap rendered SHIFT_HANDOFF markdown cleanly to ``<= max_bytes`` UTF-8 bytes."""
+    raw = markdown.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return markdown
+    marker = (
+        "\n\n---\n"
+        f"_Truncated to stay within {max_bytes} byte handoff cap "
+        f"(original size: {len(raw)} bytes)._\n"
+    )
+    marker_bytes = marker.encode("utf-8")
+    budget = max(0, max_bytes - len(marker_bytes))
+    head = raw[:budget].decode("utf-8", errors="ignore")
+    last_nl = head.rfind("\n")
+    if last_nl > len(head) // 2:
+        head = head[:last_nl]
+    capped = head.rstrip() + marker
+    while len(capped.encode("utf-8")) > max_bytes and head:
+        head = head[:-64]
+        capped = head.rstrip() + marker
+    return capped
+
+
+def _json_byte_len(payload: Mapping[str, Any]) -> int:
+    return len((json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def cap_handoff_json_payload(
+    payload: dict[str, Any],
+    *,
+    max_bytes: int = MAX_HANDOFF_JSON_BYTES,
+) -> dict[str, Any]:
+    """Cap SHIFT_HANDOFF JSON payload cleanly to ``<= max_bytes`` UTF-8 bytes."""
+    if _json_byte_len(payload) <= max_bytes:
+        return payload
+
+    original_bytes = _json_byte_len(payload)
+    trimmed = dict(payload)
+    trimmed["truncated_for_size_cap"] = True
+    trimmed["original_json_bytes"] = original_bytes
+    trimmed["size_cap_bytes"] = max_bytes
+
+    if isinstance(trimmed.get("s0"), dict):
+        s0_copy = dict(trimmed["s0"])
+        for list_key in ("step_index_map", "planner_actions", "tool_errors", "hook_denials", "escaped_detections"):
+            val = s0_copy.get(list_key)
+            if isinstance(val, list) and val:
+                s0_copy[f"{list_key}_original_count"] = len(val)
+                s0_copy[list_key] = val[-20:] if list_key != "step_index_map" else val[-25:]
+        if isinstance(s0_copy.get("extra_context"), dict) and len(json.dumps(s0_copy["extra_context"], ensure_ascii=False).encode("utf-8")) > 4096:
+            s0_copy["extra_context"] = {"truncated": True, "keys": sorted(s0_copy["extra_context"].keys())[:32]}
+        trimmed["s0"] = s0_copy
+
+    if _json_byte_len(trimmed) <= max_bytes:
+        return trimmed
+
+    # Trim verbose text inside verbatim_user_turns & remaining bulk arrays if still oversized.
+    if isinstance(trimmed.get("s0"), dict):
+        s0_copy = dict(trimmed["s0"])
+        for list_key in ("step_index_map", "planner_actions", "tool_errors", "hook_denials", "escaped_detections"):
+            if isinstance(s0_copy.get(list_key), list):
+                s0_copy[list_key] = []
+        turns = s0_copy.get("verbatim_user_turns")
+        if isinstance(turns, list):
+            s0_copy["verbatim_user_turns_original_count"] = len(turns)
+            compact_turns: list[dict[str, Any]] = []
+            for turn in turns[-12:]:
+                if isinstance(turn, Mapping):
+                    ct = dict(turn)
+                    txt = str(ct.get("text") or "")
+                    if len(txt) > 512:
+                        ct["text"] = txt[:512] + "..."
+                    compact_turns.append(ct)
+            s0_copy["verbatim_user_turns"] = compact_turns
+        s0_copy.pop("anchors", None)
+        trimmed["s0"] = s0_copy
+
+    if _json_byte_len(trimmed) > max_bytes and isinstance(trimmed.get("s2"), dict):
+        s2_copy = dict(trimmed["s2"])
+        for k in ("behavioral_post_mortem", "architectural_decisions", "rejected_dead_ends", "live_state_and_checklist"):
+            v = s2_copy.get(k)
+            if isinstance(v, list) and len(v) > 8:
+                s2_copy[k] = v[:8]
+        es = str(s2_copy.get("executive_summary") or "")
+        if len(es) > 1024:
+            s2_copy["executive_summary"] = es[:1024] + "..."
+        trimmed["s2"] = s2_copy
+
+    if _json_byte_len(trimmed) > max_bytes:
+        trimmed["s0"] = {
+            "transcript_dir": (trimmed.get("s0") or {}).get("transcript_dir") if isinstance(trimmed.get("s0"), Mapping) else None,
+            "total_records_harvested": (trimmed.get("s0") or {}).get("total_records_harvested", 0) if isinstance(trimmed.get("s0"), Mapping) else 0,
+            "anchor_digest": (trimmed.get("s0") or {}).get("anchor_digest", "") if isinstance(trimmed.get("s0"), Mapping) else "",
+            "truncated": True,
+        }
+    if _json_byte_len(trimmed) > max_bytes and isinstance(trimmed.get("s2"), dict):
+        s2_min = dict(trimmed["s2"])
+        if isinstance(s2_min.get("preserved_directives"), list):
+            s2_min["preserved_directives_original_count"] = len(s2_min["preserved_directives"])
+            s2_min["preserved_directives"] = s2_min["preserved_directives"][-8:]
+        for k in list(s2_min.keys()):
+            if _json_byte_len({**trimmed, "s2": s2_min}) <= max_bytes:
+                break
+            if isinstance(s2_min.get(k), list) and len(s2_min[k]) > 4:
+                s2_min[k] = s2_min[k][-4:]
+        if _json_byte_len({**trimmed, "s2": s2_min}) > max_bytes:
+            s2_min = {
+                "executive_summary": str(s2_min.get("executive_summary") or "")[:512],
+                "fallback_mode": s2_min.get("fallback_mode"),
+                "fallback_reason": str(s2_min.get("fallback_reason") or "")[:200],
+                "truncated": True,
+            }
+        trimmed["s2"] = s2_min
+
+    return trimmed
 
 # ---------------------------------------------------------------------------
 # Compiled patterns
@@ -1804,9 +1935,14 @@ def synthesize_lossless_shift_handoff(
         "receipt": receipt,
     }
 
+    if repo_root is not None:
+        reap_orphaned_staleness_locks(Path(repo_root) / ".ops")
+
     md_path = out_path / "SHIFT_HANDOFF.md"
     json_path = out_path / "SHIFT_HANDOFF.json"
     index_path = out_path / "SHIFT_HANDOFF_INDEX.json"
+    handoff_markdown = cap_handoff_markdown(handoff_markdown, max_bytes=MAX_HANDOFF_MD_BYTES)
+    handoff_payload = cap_handoff_json_payload(handoff_payload, max_bytes=MAX_HANDOFF_JSON_BYTES)
     md_path.write_text(handoff_markdown, encoding="utf-8")
     json_path.write_text(
         json.dumps(handoff_payload, indent=2, ensure_ascii=False) + "\n",

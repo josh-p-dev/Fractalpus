@@ -657,7 +657,7 @@ pub fn execute_manifest(manifest: SmartScriptManifest, inputs: std.SecureMap<str
                     exit_code = if step_out.exit_code == 0 { 1 } else { step_out.exit_code }
                 }
             } else {
-                let mut payload_fail_opt: Option<str> = .None
+                let payload_fail_opt: Option<str> = .None
                 if step.expected_exit_code == 0 {
                     payload_fail_opt = stdout_json_signals_failure(step_out.stdout)
                 }

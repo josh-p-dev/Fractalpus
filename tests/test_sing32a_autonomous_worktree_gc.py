@@ -244,7 +244,13 @@ def test_sweeper_handles_cherry_picked_squash_merged_branch(tmp_path: Path) -> N
     _git(wt, "add", "sq.txt")
     _git(wt, "commit", "-m", "squash candidate")
     sha = _git(wt, "rev-parse", "HEAD").stdout.strip()
-    _git(repo, "cherry-pick", sha)
+    # Advance main so the cherry-pick/squash is guaranteed to be a non-ancestor commit
+    # even when both commits happen within the same second.
+    (repo / "main_advance.txt").write_text("unrelated main commit\n", encoding="utf-8")
+    _git(repo, "add", "main_advance.txt")
+    _git(repo, "commit", "-m", "advance main")
+    _git(repo, "cherry-pick", "--no-commit", sha)
+    _git(repo, "commit", "-m", "squash merge sniper/squash-1")
 
     # Disable branch delete check for cherry-picked commit (git branch -d refuses non-ancestors).
     receipt = sweep_stale_and_locked_worktrees(

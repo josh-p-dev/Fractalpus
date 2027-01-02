@@ -216,10 +216,11 @@ def test_status_excludes_stale_and_timestampless_unknown_by_default_and_honors_f
         {"conversation_id": "cid-stale-old", "slot": "stale-old", "status": "RUNNING", "updated_utc": old_iso},
     )
     # 4. Timestamp-less historical UNKNOWN cards (must be hidden by default, shown with --all / --include-retired / --max-age-hours 0)
-    for i in range(50):
+    legacy_unk_cids = {f"cid-legacy-unk-{i:02d}" for i in range(50)}
+    for cid in sorted(legacy_unk_cids):
         _write_card(
-            shifts_dir / f"cid-legacy-unk-{i:02d}.json",
-            {"conversation_id": f"cid-legacy-unk-{i:02d}", "slot": f"legacy-unk-{i:02d}"},
+            shifts_dir / f"{cid}.json",
+            {"conversation_id": cid, "slot": cid.removeprefix("cid-")},
         )
     # 5. Retired card (must be hidden by default, shown with --all / --include-retired)
     _write_card(
@@ -227,30 +228,30 @@ def test_status_excludes_stale_and_timestampless_unknown_by_default_and_honors_f
         {"conversation_id": "cid-retired-01", "slot": "retired-01", "status": "RETIRED", "updated_utc": old_iso},
     )
 
+    expected_non_retired_cids = {"cid-recent-run", "cid-recent-unk", "cid-stale-old"} | legacy_unk_cids
+    expected_all_cids = expected_non_retired_cids | {"cid-retired-01"}
+
     # Default run: only the 2 recent cards; zero historical UNKNOWN bloat.
     rc, default_rows, _ = _run_status(_make_args(shifts_dir=str(shifts_dir)))
     assert rc == 0
     default_cids = {r["conversation_id"] for r in default_rows}
     assert default_cids == {"cid-recent-run", "cid-recent-unk"}
 
-    # --all: all 54 cards present (no invented row cap).
+    # --all: every card present (no invented row cap).
     rc_all, all_rows, _ = _run_status(_make_args(shifts_dir=str(shifts_dir), show_all=True))
     assert rc_all == 0
-    assert len(all_rows) == 54
+    assert {r["conversation_id"] for r in all_rows} == expected_all_cids
 
-    # --include-retired: all 54 cards present.
+    # --include-retired: every card present.
     rc_ret, ret_rows, _ = _run_status(_make_args(shifts_dir=str(shifts_dir), include_retired=True))
     assert rc_ret == 0
-    assert len(ret_rows) == 54
+    assert {r["conversation_id"] for r in ret_rows} == expected_all_cids
 
     # --max-age-hours 0: disables age filtering (includes stale & legacy UNKNOWN, still excludes retired).
     rc_noage, noage_rows, _ = _run_status(_make_args(shifts_dir=str(shifts_dir), max_age_hours=0.0))
     assert rc_noage == 0
     noage_cids = {r["conversation_id"] for r in noage_rows}
-    assert len(noage_rows) == 53
-    assert "cid-retired-01" not in noage_cids
-    assert "cid-stale-old" in noage_cids
-    assert "cid-legacy-unk-49" in noage_cids
+    assert noage_cids == expected_non_retired_cids
 
     # Manifest flat mode must also respect --max-age-hours and hide stale/legacy UNKNOWN.
     manifest_path = tmp_path / "manifest.json"

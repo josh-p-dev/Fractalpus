@@ -147,4 +147,45 @@ def detect_phantom_completions(
     return findings
 
 
-__all__ = ["PhantomCompletionFinding", "detect_phantom_completions"]
+def extract_receipt_components(
+    payload: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Normalize a receipt bundle into ``(done_receipt, diff_stats, test_receipt)``.
+
+    Accepts either an explicit wrapper mapping with ``done_receipt``,
+    ``diff_stats``, and ``test_receipt`` keys, or a flat completion receipt
+    mapping that optionally embeds ``diff_stats`` and ``test_receipt``.
+    """
+    raw_done = payload.get("done_receipt")
+    if isinstance(raw_done, Mapping):
+        done_receipt: dict[str, Any] = dict(raw_done)
+    else:
+        done_receipt = {
+            k: v
+            for k, v in payload.items()
+            if k not in {"diff_stats", "test_receipt", "receipt", "receipts"}
+        }
+
+    raw_diff = payload.get("diff_stats")
+    diff_stats: dict[str, Any] = dict(raw_diff) if isinstance(raw_diff, Mapping) else {}
+
+    raw_test = payload.get("test_receipt")
+    test_receipt: dict[str, Any] = dict(raw_test) if isinstance(raw_test, Mapping) else {}
+
+    return done_receipt, diff_stats, test_receipt
+
+
+def detect_phantom_completions_from_bundle(
+    payload: Mapping[str, Any],
+) -> list[PhantomCompletionFinding]:
+    """Audit a receipt bundle mapping via :func:`detect_phantom_completions`."""
+    done_receipt, diff_stats, test_receipt = extract_receipt_components(payload)
+    return detect_phantom_completions(done_receipt, diff_stats, test_receipt)
+
+
+__all__ = [
+    "PhantomCompletionFinding",
+    "detect_phantom_completions",
+    "detect_phantom_completions_from_bundle",
+    "extract_receipt_components",
+]

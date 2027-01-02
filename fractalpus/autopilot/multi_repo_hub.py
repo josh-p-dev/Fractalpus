@@ -859,123 +859,169 @@ def stop_hub(
     }
 
 
+def _append_hub_log(log_path: Path, message: str) -> None:
+    """Append a single timestamped line to ``autopilot_hub.log`` and flush immediately."""
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8", buffering=1) as fh:
+            fh.write(f"[{utc_iso()}] {message}\n")
+            fh.flush()
+    except OSError as exc:
+        LOGGER.debug("Failed to append hub log %s: %s", log_path, exc)
+
+
+def _resolve_positive_float_env(name: str) -> float | None:
+    raw = str(os.environ.get(name, "") or "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return val
+
+
 def start_hub_daemon(
     *,
     state_path: Path | str | None = None,
     hub_dir: Path | str | None = None,
     poll_interval: float = DEFAULT_BACKOFF_SCHEDULE[0],
-    wait_timeout: float = 0.5,
+    wait_timeout: float = 2.0,
 ) -> dict[str, Any]:
-    """Ensure the single detached multi-repo hub daemon process is running."""
+    """Ensure the single detached multi-repo hub daemon process is running.
+
+    Serializes concurrent cold-boot callers on a dedicated ``.start.lock`` so
+    exactly one detached hub process is spawned without deadlocking the child's
+    ``_acquire_lock()`` on ``paths["lock"]``, and auto-recovers stale dead-PID
+    lockfiles.
+    """
     poll_interval_val = _require_finite_float(poll_interval, "poll_interval")
     wait_timeout_val = _require_finite_float(wait_timeout, "wait_timeout")
     paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
     paths["dir"].mkdir(parents=True, exist_ok=True)
+    stem = paths["state"].stem or "autopilot_hub"
+    start_lock_path = paths["dir"] / f"{stem}.start.lock"
 
-    pid_check = reclaim_stale_lockfile(paths["pid"])
-    if pid_check.get("active_pid") is not None:
-        existing_data = (pid_check.get("inspection") or {}).get("data") or {}
+    with interprocess_file_lock(start_lock_path):
+        pid_check = reclaim_stale_lockfile(paths["pid"])
+        if pid_check.get("active_pid") is not None:
+            existing_data = (pid_check.get("inspection") or {}).get("data") or {}
+            return {
+                "ok": True,
+                "already_running": True,
+                "background": True,
+                "detached": True,
+                "hub_mode": True,
+                "hub_pid": int(pid_check["active_pid"]),
+                "pid": int(pid_check["active_pid"]),
+                "status": "running",
+                "started_utc": str(existing_data.get("started_utc") or ""),
+                "stale_pid_cleaned": bool(pid_check.get("reclaimed")),
+                "pid_path": str(paths["pid"]),
+                "state_path": str(paths["state"]),
+                "log_path": str(paths["log"]),
+            }
+
+        stale_cleaned = bool(pid_check.get("reclaimed"))
+        try:
+            paths["stop"].unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        cmd = [
+            windows_pythonw_executable(sys.executable),
+            "-B",
+            "-m",
+            "fractalpus.cli",
+            "autopilot",
+            "hub-run",
+            "--hub-state",
+            str(paths["state"]),
+            "--interval",
+            str(max(0.05, poll_interval_val)),
+        ]
+        pkg_root = Path(__file__).resolve().parents[2]
+        from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
+            spawn_detached_autopilot,
+        )
+
+        _append_hub_log(
+            paths["log"],
+            f"spawning detached hub daemon (stale_pid_cleaned={stale_cleaned}, state={paths['state']})",
+        )
+        proc, spawn_telemetry = spawn_detached_autopilot(
+            cmd, cwd=pkg_root, silent_no_window=True
+        )
+
+        deadline = time.monotonic() + max(0.05, wait_timeout_val)
+        winning_pid: int | None = None
+        while time.monotonic() < deadline:
+            check = inspect_pid_lock(paths["pid"])
+            if check.is_active and check.pid is not None:
+                winning_pid = int(check.pid)
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.025)
+
+        exit_code = proc.poll()
+        if winning_pid is not None:
+            return {
+                "ok": True,
+                "already_running": winning_pid != int(proc.pid),
+                "background": True,
+                "detached": True,
+                "hub_mode": True,
+                "hub_pid": winning_pid,
+                "pid": winning_pid,
+                "status": "running",
+                "stale_pid_cleaned": stale_cleaned,
+                "pid_path": str(paths["pid"]),
+                "state_path": str(paths["state"]),
+                "log_path": str(paths["log"]),
+                **spawn_telemetry,
+            }
+
+        if exit_code is not None and exit_code != 0:
+            _append_hub_log(
+                paths["log"],
+                f"detached hub daemon exited early with code={exit_code} pid={proc.pid}",
+            )
+            return {
+                "ok": False,
+                "already_running": False,
+                "background": True,
+                "detached": True,
+                "hub_mode": True,
+                "hub_pid": int(proc.pid),
+                "pid": int(proc.pid),
+                "status": "failed",
+                "exit_code": int(exit_code),
+                "error": f"hub_exited_with_code_{exit_code}",
+                "stale_pid_cleaned": stale_cleaned,
+                "pid_path": str(paths["pid"]),
+                "state_path": str(paths["state"]),
+                "log_path": str(paths["log"]),
+                **spawn_telemetry,
+            }
+
         return {
             "ok": True,
-            "already_running": True,
-            "background": True,
-            "detached": True,
-            "hub_mode": True,
-            "hub_pid": int(pid_check["active_pid"]),
-            "pid": int(pid_check["active_pid"]),
-            "status": "running",
-            "started_utc": str(existing_data.get("started_utc") or ""),
-            "pid_path": str(paths["pid"]),
-            "state_path": str(paths["state"]),
-            "log_path": str(paths["log"]),
-        }
-
-    try:
-        paths["stop"].unlink(missing_ok=True)
-    except OSError:
-        pass
-
-    cmd = [
-        windows_pythonw_executable(sys.executable),
-        "-B",
-        "-m",
-        "fractalpus.cli",
-        "autopilot",
-        "hub-run",
-        "--hub-state",
-        str(paths["state"]),
-        "--interval",
-        str(max(0.05, poll_interval_val)),
-    ]
-    pkg_root = Path(__file__).resolve().parents[2]
-    from fractalpus.autopilot.heartbeat_cells.watchdog_v2 import (
-        spawn_detached_autopilot,
-    )
-
-    proc, spawn_telemetry = spawn_detached_autopilot(
-        cmd, cwd=pkg_root, silent_no_window=True
-    )
-
-    deadline = time.monotonic() + max(0.05, wait_timeout_val)
-    winning_pid: int | None = None
-    while time.monotonic() < deadline:
-        check = inspect_pid_lock(paths["pid"])
-        if check.is_active and check.pid is not None:
-            winning_pid = int(check.pid)
-            break
-        if proc.poll() is not None:
-            break
-        time.sleep(0.05)
-
-    exit_code = proc.poll()
-    if winning_pid is not None:
-        return {
-            "ok": True,
-            "already_running": winning_pid != int(proc.pid),
-            "background": True,
-            "detached": True,
-            "hub_mode": True,
-            "hub_pid": winning_pid,
-            "pid": winning_pid,
-            "status": "running",
-            "pid_path": str(paths["pid"]),
-            "state_path": str(paths["state"]),
-            "log_path": str(paths["log"]),
-            **spawn_telemetry,
-        }
-
-    if exit_code is not None and exit_code != 0:
-        return {
-            "ok": False,
             "already_running": False,
             "background": True,
             "detached": True,
             "hub_mode": True,
             "hub_pid": int(proc.pid),
             "pid": int(proc.pid),
-            "status": "failed",
-            "exit_code": int(exit_code),
-            "error": f"hub_exited_with_code_{exit_code}",
+            "status": "running",
+            "stale_pid_cleaned": stale_cleaned,
             "pid_path": str(paths["pid"]),
             "state_path": str(paths["state"]),
             "log_path": str(paths["log"]),
             **spawn_telemetry,
         }
-
-    return {
-        "ok": True,
-        "already_running": False,
-        "background": True,
-        "detached": True,
-        "hub_mode": True,
-        "hub_pid": int(proc.pid),
-        "pid": int(proc.pid),
-        "status": "running",
-        "pid_path": str(paths["pid"]),
-        "state_path": str(paths["state"]),
-        "log_path": str(paths["log"]),
-        **spawn_telemetry,
-    }
 
 
 def write_hub_repo_heartbeat(
@@ -1042,6 +1088,8 @@ class MultiRepoAutopilotHub:
         quorum_epoch: int = 1,
         quorum_fencing_token: int = 1,
         enforce_heartbeat_quorum: bool = False,
+        max_rss_mb: float | None = None,
+        max_age_seconds: float | None = None,
     ) -> None:
         self.paths = resolve_hub_paths(state_path=state_path, hub_dir=hub_dir)
         self.poll_interval = max(0.05, _require_finite_float(poll_interval, "poll_interval"))
@@ -1085,6 +1133,17 @@ class MultiRepoAutopilotHub:
         self._supervisors: dict[str, Any] = {}
         self._hub_pid = os.getpid()
         self._started_utc = utc_iso()
+        self._started_monotonic = time.monotonic()
+        self.max_rss_mb: float | None = (
+            _require_finite_float(max_rss_mb, "max_rss_mb")
+            if max_rss_mb is not None
+            else _resolve_positive_float_env("FRACTALPUS_HUB_MAX_RSS_MB")
+        )
+        self.max_age_seconds: float | None = (
+            _require_finite_float(max_age_seconds, "max_age_seconds")
+            if max_age_seconds is not None
+            else _resolve_positive_float_env("FRACTALPUS_HUB_MAX_AGE_SECONDS")
+        )
         self._quorum_heartbeats_provider = quorum_heartbeats_provider
         self._quorum_size = quorum_size
         self._min_quorum_epoch = min_quorum_epoch
@@ -1746,6 +1805,40 @@ class MultiRepoAutopilotHub:
             self._scheduler.record_idle()
         return receipts
 
+    def should_recycle(
+        self,
+        *,
+        rss_mb: float | None = None,
+        age_seconds: float | None = None,
+    ) -> tuple[bool, str | None]:
+        """Return ``(True, reason)`` if RSS or age exceeds configured recycle threshold."""
+        if self.max_rss_mb is not None and self.max_rss_mb > 0:
+            measured_rss = rss_mb if rss_mb is not None else get_process_rss_mb(self._hub_pid)
+            if measured_rss is not None and measured_rss >= self.max_rss_mb:
+                return (True, f"rss_exceeded:{measured_rss:.1f}>={self.max_rss_mb:.1f}")
+        if self.max_age_seconds is not None and self.max_age_seconds > 0:
+            measured_age = (
+                age_seconds
+                if age_seconds is not None
+                else max(0.0, time.monotonic() - self._started_monotonic)
+            )
+            if measured_age >= self.max_age_seconds:
+                return (True, f"age_exceeded:{measured_age:.1f}>={self.max_age_seconds:.1f}")
+        return (False, None)
+
+    def _checkpoint_for_recycle(self, reason: str, *, cycles: int) -> None:
+        """Persist hub state cleanly on self-recycle without dropping active leases."""
+        try:
+            with interprocess_file_lock(self.paths["lock"]):
+                registry = _load_registry(self.paths["state"])
+                registry["last_recycle_utc"] = utc_iso()
+                registry["last_recycle_reason"] = str(reason)
+                registry["last_recycle_pid"] = self._hub_pid
+                registry["last_recycle_cycles"] = int(cycles)
+                _save_registry(self.paths["state"], registry)
+        except (OSError, ValueError, TypeError) as exc:
+            LOGGER.warning("Failed to checkpoint hub state for recycle: %s", exc)
+
     def run_forever(self, *, max_cycles: int | None = None) -> dict[str, Any]:
         """Acquire singleton hub PID lock and run the round-robin loop until stopped."""
         from fractalpus.autopilot.daemon_supervisor import (
@@ -1757,12 +1850,23 @@ class MultiRepoAutopilotHub:
         self.last_priority_status = apply_windows_background_priority()
 
         if not self._acquire_lock():
+            _append_hub_log(
+                self.paths["log"],
+                f"hub start skipped: already running (pid={self._hub_pid})",
+            )
             return {
                 "ok": True,
                 "already_running": True,
                 "status": "already_running",
                 "hub_pid": None,
             }
+
+        _append_hub_log(
+            self.paths["log"],
+            f"hub started (pid={self._hub_pid}, state={self.paths['state']}, "
+            f"poll_interval={self.poll_interval}, max_rss_mb={self.max_rss_mb}, "
+            f"max_age_seconds={self.max_age_seconds})",
+        )
 
         def _handle_stop(_signum: int, _frame: Any) -> None:
             self._stop_event.set()
@@ -1778,6 +1882,8 @@ class MultiRepoAutopilotHub:
                     pass
 
         cycles = 0
+        recycled = False
+        recycle_reason: str | None = None
         try:
             while not self._stop_event.is_set():
                 if self.paths["stop"].is_file():
@@ -1786,6 +1892,18 @@ class MultiRepoAutopilotHub:
                     break
                 self.run_once()
                 cycles += 1
+                should_rec, rec_reason = self.should_recycle()
+                if should_rec and rec_reason:
+                    recycled = True
+                    recycle_reason = rec_reason
+                    self._checkpoint_for_recycle(rec_reason, cycles=cycles)
+                    _append_hub_log(
+                        self.paths["log"],
+                        f"hub recycling cleanly (pid={self._hub_pid}, cycles={cycles}, reason={rec_reason})",
+                    )
+                    if self._scheduler is not None:
+                        self._scheduler.stop(reason=rec_reason)
+                    break
                 if max_cycles is not None and cycles >= max_cycles:
                     break
                 if self.use_adaptive_scheduler and self._scheduler is not None:
@@ -1796,10 +1914,16 @@ class MultiRepoAutopilotHub:
                     self._stop_event.wait(timeout=self.poll_interval)
         finally:
             self._release_lock()
+            _append_hub_log(
+                self.paths["log"],
+                f"hub stopped (pid={self._hub_pid}, cycles={cycles}, recycled={recycled})",
+            )
 
         result: dict[str, Any] = {
             "ok": True,
-            "status": "stopped",
+            "status": "recycled" if recycled else "stopped",
+            "recycled": recycled,
+            "recycle_reason": recycle_reason,
             "hub_pid": self._hub_pid,
             "cycles": cycles,
             "use_adaptive_scheduler": self.use_adaptive_scheduler,

@@ -1,0 +1,36 @@
+{
+  "skill_id": "release-verify-upgrade",
+  "workflow_name": "Fleet Release Verify Upgrade",
+  "description": "Verify published GitHub Release tag/assets, run upgrade --local-main -y --non-interactive --skip-native, and verify post-upgrade CLI version with zero RuntimeWarnings.",
+  "category": "release",
+  "mutating": true,
+  "input_schema": [
+    {"name": "repo_root", "param_type": "str", "required": true},
+    {"name": "tag", "param_type": "str", "required": false, "default": ""},
+    {"name": "repo", "param_type": "str", "required": false, "default": ""},
+    {"name": "run_upgrade", "param_type": "bool", "required": false, "default": true},
+    {"name": "dry_run", "param_type": "bool", "required": false, "default": false}
+  ],
+  "preconditions": [
+    {"name": "repo_root_non_empty", "field_path": "inputs.repo_root", "operator": "non_empty"}
+  ],
+  "steps": [
+    {
+      "step_index": 0,
+      "step_kind": "python_callable",
+      "modality": "cli",
+      "action": "fleet.release_verify_upgrade",
+      "params": {
+        "repo_root": "{{repo_root}}",
+        "tag": "{{tag}}",
+        "repo": "{{repo}}",
+        "run_upgrade": "{{run_upgrade}}",
+        "dry_run": "{{dry_run}}"
+      }
+    }
+  ],
+  "postconditions": [
+    {"name": "release_verify_ok", "field_path": "outputs.ok", "operator": "equals", "expected": true}
+  ],
+  "default_flag_hints": {"--no-upgrade": "--run-upgrade=false"}
+}

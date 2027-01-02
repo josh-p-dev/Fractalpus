@@ -319,6 +319,7 @@ def _fleet_pre_pr_checks(
     skip_pytest: bool = False,
     pytest_targets: list[Any] | None = None,
     base_ref: str = "origin/main",
+    changed_only: bool = True,
     dry_run: bool = False,
     run_cmd_fn: Callable[..., tuple[int, str, str]] | None = None,
     validate_repo_root_fn: Callable[..., tuple[Path | None, dict[str, Any] | None]] | None = None,
@@ -348,11 +349,18 @@ def _fleet_pre_pr_checks(
     explicit_pytest_targets = [str(t) for t in (pytest_targets or []) if str(t).strip()]
     skip_python_scans = bool(changed_files) and (not has_py_changes) and (not explicit_pytest_targets)
 
-    resolved_targets = (
-        []
-        if (skip_pytest or skip_python_scans)
-        else _resolve_pre_pr_pytest_targets(root, pytest_targets, base_ref=resolved_base)
-    )
+    if skip_pytest or skip_python_scans:
+        resolved_targets = []
+    elif changed_only and not explicit_pytest_targets:
+        resolved_targets = [
+            inv for inv in (*_PRE_PR_INVARIANT_TESTS, _PACKAGING_HYGIENE_TEST)
+            if (root / inv).is_file()
+        ]
+        for cf in changed_files:
+            if _is_changed_test_file(cf) and (root / cf).is_file() and cf not in resolved_targets:
+                resolved_targets.append(cf)
+    else:
+        resolved_targets = _resolve_pre_pr_pytest_targets(root, pytest_targets, base_ref=resolved_base)
 
     checks: list[tuple[str, list[str]] | tuple[str, list[str], Path | None]] = []
     if (root / "scripts" / "oss_shield_check.py").is_file():
@@ -397,23 +405,27 @@ def _fleet_pre_pr_checks(
                 [sys.executable, "-B", "scripts/borax_stub_audit.py", "--repo-root", str(root), "--strict", "--json"],
             )
         )
+    changed_py_files = [
+        f for f in changed_files if f.endswith(".py") and (root / f).is_file()
+    ]
+    ruff_bin = shutil.which("ruff")
+    if changed_only and not skip_python_scans and changed_py_files and ruff_bin:
+        checks.append(("ruff_check", [ruff_bin, "check", *changed_py_files]))
     if not skip_python_scans and (root / "scripts" / "anti_theater_guard.py").is_file():
-        checks.append(
-            (
-                "anti_theater_guard",
-                [
-                    sys.executable,
-                    "-I",
-                    "-B",
-                    "scripts/anti_theater_guard.py",
-                    "--repo-root",
-                    str(root),
-                    "--strict",
-                    "--format",
-                    "json",
-                ],
-            )
-        )
+        anti_theater_cmd = [
+            sys.executable,
+            "-I",
+            "-B",
+            "scripts/anti_theater_guard.py",
+            "--repo-root",
+            str(root),
+            "--strict",
+            "--format",
+            "json",
+        ]
+        if changed_only and is_git_repo:
+            anti_theater_cmd.append("--changed-only")
+        checks.append(("anti_theater_guard", anti_theater_cmd))
 
     checks.append(
         (
@@ -557,7 +569,9 @@ def _fleet_pre_pr_checks(
         "results": results,
         "timeout_s": dynamic_timeout_s,
         "changed_files": changed_files,
+        "changed_only": bool(changed_only),
         "skipped_python_scans": skip_python_scans,
+        "tier": "S0",
         "dry_run": False,
     }
     if passed_checks > 0:

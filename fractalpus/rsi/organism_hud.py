@@ -758,3 +758,21 @@ def render_organism_hud(snapshot: OrganismHudSnapshot) -> str:
         "-" * 72,
     ]
     return "\n".join(lines)
+
+
+def verify_hud_snapshot(
+    snapshot: OrganismHudSnapshot | Mapping[str, Any],
+    *,
+    now_utc: datetime | None = None,
+    max_age_seconds: float = 300.0,
+    rendered_text: str | None = None,
+) -> Any:
+    """Delegate HUD snapshot freshness & no-ETA verification to ``organism_hud_verifier``."""
+    from fractalpus.rsi.organism_hud_verifier import verify_organism_hud_snapshot
+
+    return verify_organism_hud_snapshot(
+        snapshot,
+        now_utc=now_utc,
+        max_age_seconds=max_age_seconds,
+        rendered_text=rendered_text,
+    )

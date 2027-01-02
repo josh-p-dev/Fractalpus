@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import pathlib
 
+from fractalpus import supervisor
 from fractalpus.strangler_cells import supervisor_cards_helpers as helpers
 from fractalpus.supervisor import cards
 
@@ -253,3 +254,117 @@ def test_linked_card_has_parent_detects_interrupted_rebind(tmp_path: pathlib.Pat
     index_card = json.loads(index_path.read_text(encoding="utf-8"))
     assert helpers._linked_card_has_parent(index_card, "cid-link", "old-parent", index_path)
     assert not helpers._linked_card_has_parent(index_card, "cid-link", "other-parent", index_path)
+
+
+def test_live_supervisor_entrypoint_stamps_and_prunes_shift_cards(tmp_path: pathlib.Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    shifts = repo / ".ops" / "shifts"
+    active_card = _write_json(
+        shifts / "active" / "cid-live.json",
+        {
+            "conversation_id": "cid-live",
+            "parent_conversation_id": "p-old",
+            "slot": "bh14c-live",
+            "status": "active",
+            "output_dir": str(repo / ".ops" / "runs" / "live"),
+        },
+    )
+    run_card = _write_json(
+        repo / ".ops" / "runs" / "live" / "pcp_card.json",
+        {
+            "conversation_id": "cid-live",
+            "parent_conversation_id": "p-old",
+            "status": "active",
+        },
+    )
+    manifest = _write_json(
+        shifts / "manifest.json",
+        {"conversations": [{"conversation_id": "cid-live", "pcp_card_path": str(active_card)}]},
+    )
+
+    stamped = supervisor._stamp_retired_shift_cards(
+        "cid-live",
+        archived=True,
+        shifts_dir=str(shifts),
+        repo_root=str(repo),
+        manifest_path=str(manifest),
+        now_utc="2027-01-01T03:00:00Z",
+        retire_reason="bh14c_test",
+    )
+    assert {pathlib.Path(p).resolve() for p in stamped} == {
+        active_card.resolve(),
+        run_card.resolve(),
+    }
+    for card_path in (active_card, run_card):
+        data = json.loads(card_path.read_text(encoding="utf-8"))
+        assert data["status"] == "retired"
+        assert data["retired"] is True
+        assert data["active"] is False
+        assert data["archived"] is True
+        assert data["retire_reason"] == "bh14c_test"
+
+    stale_archived = _write_json(
+        shifts / "cid-archived.json",
+        {"conversation_id": "cid-archived", "archived": True, "status": "active"},
+    )
+    prune_report = supervisor.prune_shift_cards(
+        shifts_dir=str(shifts),
+        repo_root=str(repo),
+        now_utc="2027-01-01T04:00:00Z",
+    )
+    assert prune_report["pruned_count"] == 1
+    assert pathlib.Path(prune_report["pruned"][0]).resolve() == stale_archived.resolve()
+    pruned_data = json.loads(stale_archived.read_text(encoding="utf-8"))
+    assert pruned_data["retired"] is True
+    assert pruned_data["active"] is False
+    assert pruned_data["status"] == "retired"
+
+
+def test_live_supervisor_rebind_children_reaches_cards_helpers(tmp_path: pathlib.Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    shifts = repo / ".ops" / "shifts"
+    child_card = _write_json(
+        shifts / "active" / "cid-child-rb.json",
+        {
+            "conversation_id": "cid-child-rb",
+            "parent_conversation_id": "p-old",
+            "slot": "lane-rb",
+            "pcp_level": "L2",
+            "status": "active",
+        },
+    )
+    manifest = _write_json(
+        shifts / "manifest.json",
+        {
+            "parent_conversation_id": "p-old",
+            "conversations": [
+                {
+                    "conversation_id": "cid-child-rb",
+                    "parent_conversation_id": "p-old",
+                    "slot": "lane-rb",
+                    "pcp_level": "L2",
+                    "pcp_card_path": str(child_card),
+                }
+            ],
+        },
+    )
+
+    report, rc = cards.rebind_children(
+        manifest_path=manifest,
+        new_parent_cid="p-new",
+        from_parent_cid="p-old",
+        shifts_dir=str(shifts),
+        repo_root=str(repo),
+        no_notify=True,
+    )
+    assert rc == 0
+    assert report["new_parent_cid"] == "p-new"
+    assert len(report["rebound"]) == 1
+    assert report["rebound"][0]["conversation_id"] == "cid-child-rb"
+
+    updated_card = json.loads(child_card.read_text(encoding="utf-8"))
+    assert updated_card["parent_conversation_id"] == "p-new"
+    updated_manifest = json.loads(manifest.read_text(encoding="utf-8"))
+    assert updated_manifest["conversations"][0]["parent_conversation_id"] == "p-new"

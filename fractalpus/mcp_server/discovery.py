@@ -5,9 +5,13 @@ Zero hardcoded module or organ registries. Pure Python 3.10+ stdlib only.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
+import json
 import logging
+import os
+import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, ClassVar
@@ -30,6 +34,188 @@ _ACTIVE_CATALOG: dict[str, Any] = {
     "organs": [],
     "refresh_count": 0,
 }
+
+_SCHEMA_CACHE_RELPATH = Path(".ops") / "mcp_tools_schema_cache.json"
+_SCHEMA_CACHE_VERSION = 1
+
+
+def _default_repo_root() -> Path:
+    """Resolve repository root relative to this module."""
+    return Path(__file__).resolve().parents[2]
+
+
+def default_schema_cache_path(repo_root: str | Path | None = None) -> Path:
+    """Return ``<repo_root>/.ops/mcp_tools_schema_cache.json``."""
+    root = Path(repo_root).resolve() if repo_root is not None else _default_repo_root()
+    return root / _SCHEMA_CACHE_RELPATH
+
+
+def compute_discovery_fingerprint(dirs: Iterable[Path]) -> dict[str, Any]:
+    """Compute a SHA-384 content fingerprint over all ``*.py`` files in ``dirs``.
+
+    Every scanned file contributes ``{rel_path, mtime_ns, size, sha384}`` and
+    an aggregate ``tree_sha384`` so same-mtime/same-size edits, additions, and
+    removals all invalidate cached schemas automatically.
+    """
+    files: list[dict[str, Any]] = []
+    tree_hasher = hashlib.sha384()
+    resolved_dirs: list[str] = []
+
+    for raw_dir in dirs:
+        try:
+            dir_path = Path(raw_dir).resolve()
+        except (TypeError, ValueError, OSError):
+            continue
+        resolved_dirs.append(str(dir_path))
+        if not dir_path.is_dir():
+            continue
+        try:
+            py_files = sorted(dir_path.glob("*.py"))
+        except OSError:
+            continue
+        for py_file in py_files:
+            try:
+                stat = py_file.stat()
+                data = py_file.read_bytes()
+            except OSError:
+                continue
+            file_sha384 = hashlib.sha384(data).hexdigest()
+            rel_path = f"{dir_path.name}/{py_file.name}"
+            files.append(
+                {
+                    "rel_path": rel_path,
+                    "mtime_ns": stat.st_mtime_ns,
+                    "size": stat.st_size,
+                    "sha384": file_sha384,
+                }
+            )
+            tree_hasher.update(
+                f"{dir_path}\0{rel_path}\0{stat.st_size}\0{file_sha384}\n".encode()
+            )
+
+    return {
+        "version": _SCHEMA_CACHE_VERSION,
+        "dirs": resolved_dirs,
+        "file_count": len(files),
+        "tree_sha384": tree_hasher.hexdigest(),
+        "files": files,
+    }
+
+
+def load_schema_cache(
+    cache_path: Path,
+    expected_fingerprint: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Load and validate a SHA-384-keyed discovery schema cache fail-open.
+
+    Returns the cached ``payload`` dict only when the file is valid BOM-free
+    UTF-8 JSON matching ``expected_fingerprint``; otherwise returns ``None``.
+    """
+    try:
+        raw = Path(cache_path).read_bytes()
+    except OSError:
+        return None
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("version") != _SCHEMA_CACHE_VERSION:
+        return None
+    cached_fp = data.get("fingerprint")
+    if not isinstance(cached_fp, dict):
+        return None
+    if cached_fp.get("tree_sha384") != expected_fingerprint.get("tree_sha384"):
+        return None
+    if cached_fp.get("file_count") != expected_fingerprint.get("file_count"):
+        return None
+    if cached_fp.get("dirs") != expected_fingerprint.get("dirs"):
+        return None
+    cached_files = cached_fp.get("files")
+    expected_files = expected_fingerprint.get("files")
+    if not isinstance(cached_files, list) or not isinstance(expected_files, list):
+        return None
+    if len(cached_files) != len(expected_files):
+        return None
+    for cf, ef in zip(cached_files, expected_files):
+        if not isinstance(cf, dict):
+            return None
+        if cf.get("rel_path") != ef.get("rel_path") or cf.get("sha384") != ef.get("sha384"):
+            return None
+    payload = data.get("payload")
+    return payload if isinstance(payload, dict) else None
+
+
+def save_schema_cache(
+    cache_path: Path,
+    fingerprint: dict[str, Any],
+    payload: dict[str, Any],
+) -> bool:
+    """Atomically write a BOM-free UTF-8 JSON discovery schema cache fail-open."""
+    target = Path(cache_path)
+    try:
+        envelope = {
+            "version": _SCHEMA_CACHE_VERSION,
+            "fingerprint": fingerprint,
+            "payload": payload,
+        }
+        encoded = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=str(target.parent),
+        )
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(encoded)
+                fh.flush()
+            os.replace(tmp_name, target)
+        except OSError:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except (OSError, TypeError, ValueError) as exc:
+        logger.debug("Failed to persist MCP schema cache %s: %s", target, exc)
+        return False
+    return True
+
+
+def get_cached_organ_names(
+    organs_dir: Path | None = None,
+    repo_root: str | Path | None = None,
+) -> list[str]:
+    """Return discovered Gen-3 organ names using the SHA-384 schema cache when valid."""
+    default_pkg_dir = Path(__file__).resolve().parent
+    default_organs_dir = default_pkg_dir / "gen3_organs"
+    target_organs_dir = Path(organs_dir).resolve() if organs_dir is not None else default_organs_dir
+    cache_path = default_schema_cache_path(repo_root)
+
+    if target_organs_dir == default_organs_dir:
+        combined_fp = compute_discovery_fingerprint((default_pkg_dir, default_organs_dir))
+        cached = load_schema_cache(cache_path, combined_fp)
+        if cached is not None:
+            names = cached.get("organ_names")
+            if isinstance(names, list) and all(isinstance(n, str) for n in names):
+                return list(names)
+
+    organs_fp = compute_discovery_fingerprint((target_organs_dir,))
+    cached_organs = load_schema_cache(cache_path, organs_fp)
+    if cached_organs is not None:
+        names = cached_organs.get("organ_names")
+        if isinstance(names, list) and all(isinstance(n, str) for n in names):
+            return list(names)
+
+    organ_names = [o["name"] for o in discover_gen3_organs(organs_dir=organs_dir)]
+    if target_organs_dir != default_organs_dir:
+        return organ_names
+    # Avoid clobbering a combined tools+organs cache when only organ names were requested.
+    return organ_names
 
 
 def last_discovery_errors() -> list[dict[str, str]]:
@@ -201,6 +387,14 @@ def discover_tool_modules(
     for py_file in py_files:
         stem = py_file.stem
         if stem.startswith("_") or stem in seen_stems:
+            continue
+        try:
+            source_text = py_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError as exc:
+            logger.warning("Failed to read MCP tool module %s: %s", stem, exc)
+            errors.append({"module": stem, "error": str(exc)})
+            continue
+        if "MCP_AUTO_REGISTER" not in source_text:
             continue
         try:
             mod = _load_module_from_path(
@@ -480,13 +674,18 @@ def stop_hot_reload_watcher(timeout: float = 2.0) -> None:
 
 __all__ = [
     "Gen3OrganCell",
+    "compute_discovery_fingerprint",
+    "default_schema_cache_path",
     "discover_gen3_organs",
     "discover_tool_modules",
     "get_active_catalog",
+    "get_cached_organ_names",
     "get_hot_reload_watcher",
     "last_discovery_errors",
+    "load_schema_cache",
     "refresh_discovery_catalog",
     "register_hot_reload_listener",
+    "save_schema_cache",
     "start_hot_reload_watcher",
     "stop_hot_reload_watcher",
     "unregister_hot_reload_listener",

@@ -1,10 +1,12 @@
 """BAI racer, specialist memory, critical resynthesis, and SS31 reopen hooks."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import pathlib
 import subprocess
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from fractalpus.bus.retire_cells.attribution import _has_utilization_veto
@@ -13,6 +15,29 @@ from fractalpus.bus.retire_cells.common import _log_degraded_hook, _utc_now_iso
 _FAIL_OR_BOUNCE_VERDICTS = frozenset(
     {"fail", "failed", "failure", "bounce", "bounced", "ci_bounce", "rejected", "error", "rolled_back"}
 )
+
+
+def _import_record_routing_economy_outcome() -> Callable[..., dict[str, Any]]:
+    """Import ``record_routing_economy_outcome`` cleanly, even if a stale install shadows it."""
+    try:
+        from fractalpus.routing_economy import record_routing_economy_outcome
+
+        return record_routing_economy_outcome
+    except ImportError:
+        sibling = pathlib.Path(__file__).resolve().parents[2] / "routing_economy.py"
+        if sibling.is_file():
+            mod_name = "_fractalpus_routing_economy_local"
+            mod = sys.modules.get(mod_name)
+            if mod is None or not callable(getattr(mod, "record_routing_economy_outcome", None)):
+                spec = importlib.util.spec_from_file_location(mod_name, sibling)
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[mod_name] = mod
+                    spec.loader.exec_module(mod)
+            fn = getattr(mod, "record_routing_economy_outcome", None) if mod is not None else None
+            if callable(fn):
+                return fn
+        raise
 
 
 def _read_git_head_sha(path: pathlib.Path | None) -> str:
@@ -197,8 +222,6 @@ def _record_active_bai_and_specialist_memory_on_retire(
             out["routing_ledger_recorded"] = True
 
         if meta["ci_bounced"]:
-            from fractalpus.routing_economy import record_routing_economy_outcome
-
             neg_row: dict[str, Any] = {
                 "timestamp_utc": _utc_now_iso(),
                 "conversation_id": cid,
@@ -213,6 +236,9 @@ def _record_active_bai_and_specialist_memory_on_retire(
             neg_ledger_path.parent.mkdir(parents=True, exist_ok=True)
             with neg_ledger_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(neg_row, sort_keys=True, ensure_ascii=False) + "\n")
+            out["negative_ledger_path"] = str(neg_ledger_path)
+
+            record_routing_economy_outcome = _import_record_routing_economy_outcome()
             econ_res = record_routing_economy_outcome(
                 ops_dir=target_ops,
                 model=meta["model"],
@@ -222,7 +248,6 @@ def _record_active_bai_and_specialist_memory_on_retire(
                 context={"role": role_val, "task_family": task_family, "ci_bounced": True},
                 negative_ledger_path=neg_ledger_path,
             )
-            out["negative_ledger_path"] = str(neg_ledger_path)
             out["negative_ledger_ingested"] = int(econ_res.get("negative_ledger_ingested") or 0)
     except (OSError, ValueError, TypeError, ImportError) as exc:
         _log_degraded_hook("routing_economy.retire_negative_ledger", exc, ops_dir=target_ops)

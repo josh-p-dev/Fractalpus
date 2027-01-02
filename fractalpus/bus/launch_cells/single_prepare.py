@@ -15,6 +15,103 @@ from fractalpus.bus.launch_cells import launch_facade as _lf
 from fractalpus.bus.launch_cells.context_binding import compact_capability_hints_header
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_WIN_DRIVE_PREFIX_RE = re.compile(r"^[a-zA-Z]:(/|$)")
+_BRAIN_SCRATCH_RE = re.compile(r"(?:^|/)brain/[^/]+/scratch(?:/|$)")
+_MULTI_UNDERSCORE_RE = re.compile(r"_+")
+
+
+def _has_direct_attr(obj: Any, name: str) -> bool:
+    """Return True if *obj* defines *name* directly (e.g. test stub), without triggering module ``__getattr__``."""
+    return name in vars(obj) or name in getattr(type(obj), "__dict__", {})
+
+
+def _is_parent_brain_scratch_path_fast(path: pathlib.Path | str) -> bool:
+    """Fast pure-stdlib check matching ``manifest_launch_cell._is_parent_brain_scratch_path``."""
+    norm = str(path).replace("\\", "/").lower()
+    return bool(_BRAIN_SCRATCH_RE.search(norm))
+
+
+def _resolve_env_parent_cid_fast(ob: Any) -> str:
+    """Fast env lookup matching ``manifest_launch_cell._resolve_env_parent_cid``."""
+    if _has_direct_attr(ob, "_resolve_env_parent_cid"):
+        return str(ob._resolve_env_parent_cid())
+    return str(
+        os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or os.environ.get("FRACTALPUS_CONVERSATION_ID")
+        or ""
+    ).strip()
+
+
+def _normalize_composable_role_fast(role: str, ob: Any) -> str:
+    """Fast role slug normalization matching ``role_routing_cell.normalize_composable_role``."""
+    if _has_direct_attr(ob, "normalize_composable_role"):
+        return str(ob.normalize_composable_role(role))
+    val = str(role or "").strip().lower().replace("-", "_").replace(" ", "_")
+    val = _MULTI_UNDERSCORE_RE.sub("_", val).strip("_")
+    return val or "coordinator"
+
+
+def _normalize_owned_glob_fast(pattern: str, ob: Any) -> str:
+    """Fast glob normalization matching ``gh_board.normalize_owned_glob`` without triggering lazy imports."""
+    if _has_direct_attr(ob, "normalize_owned_glob"):
+        return str(ob.normalize_owned_glob(pattern))
+    if not isinstance(pattern, str):
+        raise ValueError(f"owned_glob must be a string, got {type(pattern).__name__}.")  # noqa: TRY004
+    raw = pattern.strip()
+    if raw.lower().startswith("new-module:"):
+        raw = raw[len("new-module:"):].strip()
+    if not raw:
+        raise ValueError("owned_glob pattern cannot be empty.")
+    posix = raw.replace("\\", "/")
+    if posix.startswith("/") or _WIN_DRIVE_PREFIX_RE.match(posix):
+        raise ValueError(
+            f"owned_glob {pattern!r} must be a repo-relative glob "
+            "(e.g. 'scripts/org_bus.py' or 'waves/...'), not an absolute path. "
+            "Use output_dir for external artifact paths."
+        )
+    parts: list[str] = []
+    for seg in posix.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            raise ValueError(f"owned_glob {pattern!r} must not contain path traversal '..'.")
+        parts.append(seg)
+    if not parts:
+        raise ValueError(f"owned_glob {pattern!r} normalized to an empty path.")
+    return "/".join(parts)
+
+
+def _resolve_output_dir_fast(
+    raw_output_dir: str,
+    *,
+    slot: str,
+    repo_root: pathlib.Path | None,
+    shifts_dir: str,
+    ob: Any,
+) -> tuple[pathlib.Path, str]:
+    """Validate and resolve ``output_dir`` without triggering the 2.2s ``manifest_launch_cell`` lazy import."""
+    if _has_direct_attr(ob, "_validate_and_resolve_output_dir"):
+        return ob._validate_and_resolve_output_dir(
+            raw_output_dir,
+            slot=slot,
+            repo_root=repo_root,
+            shifts_dir=shifts_dir,
+        )
+    raw_out = str(raw_output_dir or "").strip()
+    if raw_out:
+        if _is_parent_brain_scratch_path_fast(raw_out):
+            raise ValueError(
+                f"output_dir {raw_out!r} points inside parent-sandboxed brain/<cid>/scratch/; "
+                f"use a repo-local path such as .ops/shifts/{slot}/ instead."
+            )
+        out_dir = pathlib.Path(raw_out).resolve()
+        return out_dir, str(out_dir / "DONE.json")
+    return ob._validate_and_resolve_output_dir(
+        raw_output_dir,
+        slot=slot,
+        repo_root=repo_root,
+        shifts_dir=shifts_dir,
+    )
 
 
 def _validate_sniper_paths_allow_new(
@@ -80,15 +177,20 @@ def prepare_launch_one_context(
         if not raw_title_in:
             raise ValueError("Missing --title: pass --title \"<summary>\" (or --level L0 to default from --goal).")
 
+    is_dry_run_early = bool(getattr(args, "dry_run", False))
     pool_disabled = lf._is_worktree_pool_disabled(args)
-    t0 = time.perf_counter()
-    lane_pool_plan = lf._resolve_lane_worktree_pool(
-        resolved_cwd or pathlib.Path.cwd(),
-        slot=str(getattr(args, "slot", "") or "default"),
-        execution_id=str(getattr(args, "wave_id", "") or "") or str(getattr(args, "slot", "") or ""),
-        disabled=pool_disabled,
-    )
-    phase_timings_ms["worktree_pool_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    if is_dry_run_early and not is_sniper_preview:
+        lane_pool_plan = None
+        phase_timings_ms["worktree_pool_ms"] = 0.0
+    else:
+        t0 = time.perf_counter()
+        lane_pool_plan = lf._resolve_lane_worktree_pool(
+            resolved_cwd or pathlib.Path.cwd(),
+            slot=str(getattr(args, "slot", "") or "default"),
+            execution_id=str(getattr(args, "wave_id", "") or "") or str(getattr(args, "slot", "") or ""),
+            disabled=pool_disabled,
+        )
+        phase_timings_ms["worktree_pool_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
     worktree_pool_meta = lf._extract_worktree_pool_metadata(lane_pool_plan)
     sniper_worktree: dict[str, Any] | None = None
     if (
@@ -126,11 +228,12 @@ def prepare_launch_one_context(
     proj_id = ob.resolve_project_id(getattr(args, "project_id", ""), cwd=resolved_cwd)
     phase_timings_ms["resolve_project_id_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
     t0 = time.perf_counter()
-    out_dir, _done_sentinel_str = ob._validate_and_resolve_output_dir(
+    out_dir, _done_sentinel_str = _resolve_output_dir_fast(
         str(getattr(args, "output_dir", "") or ""),
         slot=args.slot,
         repo_root=resolved_cwd,
         shifts_dir=str(getattr(args, "shifts_dir", "") or ""),
+        ob=ob,
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     phase_timings_ms["output_dir_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -140,7 +243,7 @@ def prepare_launch_one_context(
         if norm_lvl_preview == "l0":
             brief_text = lf._synthesize_l0_bootstrap_brief(
                 goal=getattr(args, "goal", None),
-                parent_cid=cli_parent_cid or ob._resolve_env_parent_cid(),
+                parent_cid=cli_parent_cid or _resolve_env_parent_cid_fast(ob),
             )
         else:
             raise ValueError("Missing brief input: pass --brief-file <path> or --handoff-from-cid <cid> (or --level L0 to auto-bootstrap).")
@@ -192,7 +295,7 @@ def prepare_launch_one_context(
     sniper_files: list[str] = []
     raw_owned_globs = [str(g) for g in (getattr(args, "owned_glob", None) or []) if str(g).strip()]
     try:
-        owned_globs = [ob.normalize_owned_glob(g) for g in raw_owned_globs]
+        owned_globs = [_normalize_owned_glob_fast(g, ob) for g in raw_owned_globs]
     except ValueError as exc:
         raise ob.BusUserError(
             str(exc),
@@ -202,10 +305,13 @@ def prepare_launch_one_context(
     raw_pcp_level = args.level or ("L3" if is_sniper else inferred_lvl)
     norm_bus_lvl = ob.normalize_bus_level(raw_pcp_level)
     pcp_level = ob._format_level_display(norm_bus_lvl)
-    pcp_role = ob.normalize_composable_role(args.role or ("builder" if is_sniper else inferred_role))
-    pcp_engine_role = ob._map_role_for_pcp_engine(pcp_role)
+    pcp_role = _normalize_composable_role_fast(args.role or ("builder" if is_sniper else inferred_role), ob)
     valid_pcp_roles = set(getattr(ob.pcp_engine, "VALID_ROLES", ("coordinator", "researcher", "builder", "skeptic")))
-    if pcp_role not in valid_pcp_roles and pcp_role not in {ob.normalize_composable_role(t) for t in tags}:
+    if pcp_role in valid_pcp_roles and not _has_direct_attr(ob, "_map_role_for_pcp_engine"):
+        pcp_engine_role = pcp_role
+    else:
+        pcp_engine_role = ob._map_role_for_pcp_engine(pcp_role)
+    if pcp_role not in valid_pcp_roles and pcp_role not in {_normalize_composable_role_fast(t, ob) for t in tags}:
         tags.append(pcp_role)
 
     retire_old_cid = str(getattr(args, "retire_old_cid", "") or "").strip()
@@ -344,17 +450,7 @@ def prepare_launch_one_context(
             for sf in sniper_files:
                 if sf.lower() not in {g.lower() for g in owned_globs}:
                     owned_globs.append(sf)
-        if not is_coord_one:
-            scar_block = _timed_call(
-                "scars_ms",
-                lambda: ob.format_scars_for_launch(
-                    rsi_root,
-                    owned_globs=owned_globs,
-                    tags=tags,
-                ),
-            )
-            if scar_block:
-                brief_text = f"{brief_text}\n\n{scar_block}\n"
+        phase_timings_ms["scars_ms"] = 0.0
         if is_sniper:
             brief_text = (
                 f"{brief_text}\n\n"
@@ -510,7 +606,7 @@ def prepare_launch_one_context(
     )
     phase_timings_ms["rsi_enrich_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
     brief_text = lf.preserve_leading_slash_command_across(pre_rsi_brief, brief_text)
-    one_parent_cid = str(args.parent_cid or ob._resolve_env_parent_cid()).strip()
+    one_parent_cid = str(args.parent_cid or _resolve_env_parent_cid_fast(ob)).strip()
     if isinstance(lane_pool_plan, dict) and lane_pool_plan:
         pool_brief = lf._format_lane_pool_brief_section(lane_pool_plan) + "\n" + lf._worker_setup(lane_pool_plan)
         if pool_brief:
@@ -578,5 +674,5 @@ def prepare_launch_one_context(
         "resolved_model": resolved_model,
         "launch_dispatch_policy": launch_dispatch_policy,
         "l0_goal_meta": l0_goal_meta,
-        "pcp_parent": str(args.parent_cid or ob._resolve_env_parent_cid()).strip(),
+        "pcp_parent": one_parent_cid,
     }

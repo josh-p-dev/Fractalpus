@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 import stat
@@ -17,6 +18,8 @@ from pathlib import Path
 from typing import Any
 
 from fractalpus.bus import register_bus_command
+
+_logger = logging.getLogger(__name__)
 from fractalpus.bus.speculative_worktree_prewarmer import (
     PREWARM_REGISTRY_FILENAME,
     claim_prewarmed_slot,
@@ -268,7 +271,8 @@ def _emit_capability_telemetry(
             parent_event_id=parent_id,
             provenance=provenance,
         )
-    except Exception:
+    except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        _logger.debug("worktree_pool capability telemetry emission failed: %s", exc)
         return
 
 
@@ -286,7 +290,8 @@ def _emit_bus_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        _logger.debug("worktree_pool decision effect emitter unavailable: %s", exc)
         return None
     organ_id = "fractalpus.bus.worktree_pool"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
@@ -322,7 +327,8 @@ def _emit_bus_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        _logger.debug("worktree_pool decision effect emission failed: %s", exc)
         return None
 
 

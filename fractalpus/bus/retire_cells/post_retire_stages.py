@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import pathlib
 import threading
 import time
@@ -53,6 +54,7 @@ from fractalpus.bus.retire_cells.telemetry import (
 
 _DEFERRED_LOCK = threading.Lock()
 _DEFERRED_THREADS: list[threading.Thread] = []
+_logger = logging.getLogger(__name__)
 
 
 def _defer_post_retire_task(fn: Callable[[], Any], *, name: str) -> threading.Thread:
@@ -61,8 +63,8 @@ def _defer_post_retire_task(fn: Callable[[], Any], *, name: str) -> threading.Th
     def _runner() -> None:
         try:
             fn()
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_degraded_hook(f"deferred_task:{name}", exc)
         finally:
             cur = threading.current_thread()
             with _DEFERRED_LOCK:
@@ -117,8 +119,8 @@ def _run_amortized_rsi_closeout(
                         rsi_stamp_path,
                         {"last_run_epoch": rsi_now, "last_run_utc": _utc_now_iso(), "retires_since_run": 0},
                     )
-                except Exception:
-                    pass
+                except (OSError, TypeError, ValueError) as stamp_exc:
+                    _logger.debug("Failed to persist RSI retire amortize stamp %s: %s", rsi_stamp_path, stamp_exc)
             except Exception as exc:
                 result["ok"] = False
                 result["rsi_error"] = f"{type(exc).__name__}: {exc}"
@@ -140,8 +142,8 @@ def _run_amortized_rsi_closeout(
                     "retires_since_run": rsi_pending,
                 },
             )
-        except Exception:
-            pass
+        except (OSError, TypeError, ValueError) as stamp_exc:
+            _logger.debug("Failed to update RSI retire amortize skip stamp %s: %s", rsi_stamp_path, stamp_exc)
 
 
 def _load_prior_costs(target_ops: pathlib.Path) -> dict[str, float]:

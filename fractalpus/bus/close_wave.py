@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import io
 import json
+import logging
 import math
 import os
 import pathlib
@@ -20,6 +21,8 @@ from fractalpus.rsi.retire_safety_verifier import (
     verify_retire_batch,
     verify_retire_candidate,
 )
+
+_logger = logging.getLogger(__name__)
 
 
 def _safe_slug(value: str) -> str:
@@ -48,7 +51,8 @@ def _emit_bus_decision_effect(
             decision_effect={"schema_version": "DecisionEffectV1", "producer_id": organ_id, "claimed_state": "EFFECTIVE" if effective else "INVOKED", "provenance": "live_execution", "crash_count": 0 if effective else 1, "behavioral_delta": {"changed": bool(effective), "before": str(before), "after": str(after), "receipt_id": str(receipt_id)}},
             detail={"action": action, **(detail or {})}, ops_dir=None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir,
         )
-    except Exception:
+    except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        _logger.debug("close_wave decision effect emission failed: %s", exc)
         return None
 
 
@@ -151,8 +155,8 @@ def run_post_wave_consolidation(
                         sleep_engine._atomic_write_json(rpath, upd)
                         sleep_engine._append_jsonl_line(rpath.parent / "post_wave_receipts.jsonl", {"schema_version": upd.get("schema_version", getattr(sleep_engine, "SCHEMA_VERSION", "1.0")), "wave_id": str(upd.get("wave_id", resolved_wave)), "evaluated_utc": upd.get("evaluated_utc"), "wall_clock_ms": upd.get("wall_clock_ms"), "budget_exhausted": bool(upd.get("budget_exhausted", False)), "all_stages_ok": upd.get("all_stages_ok"), "receipt_sha256": upd["receipt_sha256"], "supersedes_receipt_sha256": orig_sha, "receipt_path": str(rpath)})
                 result = upd
-            except Exception:
-                pass
+            except (ImportError, OSError, json.JSONDecodeError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+                _logger.warning("s2_trace_distill closeout failed for wave=%s: %s", resolved_wave, exc)
         is_eff = isinstance(result, dict) and not resolved_dry_run and not bool(result.get("dry_run")) and not bool(result.get("skipped")) and result.get("ok", True) is not False and result.get("status") == "ok" and result.get("all_stages_ok") is True
         after = f"wave:{resolved_wave or 'unknown'}:{'consolidated' if is_eff else (str(result.get('status') or result.get('reason') or 'noop') if isinstance(result, dict) else 'noop')}"
         _emit_cons(is_eff, after, resolved_ops, {"dry_run": resolved_dry_run, "budget_seconds": resolved_budget, **({"measured_benefit": {"consolidation_completed": 1}} if is_eff else {})})
@@ -229,8 +233,8 @@ def _run_wave_frontier_inquisition(
         try:
             from fractalpus.bus_cells._deps import record_degraded_organ
             record_degraded_organ("fractalpus.quality.wave_inquisition_runner", exc, context=f"close_wave:{wave}", ops_dir=ops, emit_stderr=True)
-        except Exception:
-            pass
+        except (ImportError, OSError, ValueError, TypeError, RuntimeError) as de_exc:
+            _logger.warning("record_degraded_organ failed for wave=%s: %s", wave, de_exc)
         return {"ok": False, "status": "error", "error": f"{type(exc).__name__}: {exc}", "wave_id": wave, "gate": "wave_closeout", "dry_run": is_dry}
 
 
@@ -334,8 +338,8 @@ def cmd_close_wave(args: argparse.Namespace) -> int:
         if isinstance(sleep_r, dict) and sleep_r.get("status") == "error" and not bool(getattr(args, "dry_run", False)):
             try:
                 _atomic_write_json(_resolve_repo_and_ops(args)[1] / "consolidation" / f"post_wave_{_safe_slug(str(getattr(args, 'wave', '') or ''))}_receipt.json", sleep_r)
-            except Exception:
-                pass
+            except (OSError, TypeError, ValueError, RuntimeError) as exc:
+                _logger.warning("Failed to persist post-wave error receipt: %s", exc)
 
     raw_wave, is_eff = str(getattr(args, "wave", "") or "").strip(), rc == 0
     _emit_bus_decision_effect(organ_id="fractalpus.bus.close_wave", action="close_wave", consumer_id="fractalpus.cli.bus.close_wave", activation_mechanism="cli_command", before=f"wave:{raw_wave or 'unknown'}:open", after=f"wave:{raw_wave or 'unknown'}:{'closed' if is_eff else f'rc={rc}'}", receipt_id=raw_wave or "wave-unknown", effective=is_eff, ops_dir=_safe_resolve_ops_for_telemetry(args), detail={"wave_id": raw_wave, "rc": rc, "dry_run": bool(getattr(args, "dry_run", False)), "sleep_skipped": bool(isinstance(sleep_r, dict) and sleep_r.get("skipped")), "scorecard_ok": bool(isinstance(sc_r, dict) and sc_r.get("ok")), "inquisition_ok": bool(isinstance(inq_r, dict) and inq_r.get("ok")), "elapsed_ms": max(0.01, round((time.perf_counter() - t0) * 1000.0, 3)), **({"measured_benefit": {"wave_closed": 1}} if is_eff else {})})

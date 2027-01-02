@@ -3,14 +3,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 import pathlib
+import sqlite3
 import sys
 from datetime import datetime, timezone
 from typing import Any
 
+from fractalpus.budget.ledger_cells.models import BudgetLedgerError
 from fractalpus.fs_atomic import atomic_write_json as _fs_atomic_write_json
+
+_logger = logging.getLogger(__name__)
 
 _SPECIATION_AMORTIZE_INTERVAL_S = 300.0
 _SPECIATION_AMORTIZE_EVERY_N = 5
@@ -42,10 +47,10 @@ def _log_degraded_hook(
                 try:
                     recorder(organ, detail)
                     return
-                except Exception:
-                    pass
-    except Exception:
-        pass
+                except (OSError, ValueError, TypeError, RuntimeError) as rec_exc:
+                    _logger.debug("record_degraded_organ(%s) failed: %s", organ, rec_exc)
+    except (ImportError, OSError, ValueError, TypeError, RuntimeError) as imp_exc:
+        _logger.debug("fractalpus.bus_cells._deps unavailable for %s: %s", organ, imp_exc)
     print(f"[retire-hook] degraded organ={organ}: {detail}", file=sys.stderr, flush=True)
 
 
@@ -59,7 +64,8 @@ def _read_json_dict_safe(path: pathlib.Path) -> dict[str, Any]:
             return {}
         parsed = json.loads(path.read_text(encoding="utf-8-sig"))
         return parsed if isinstance(parsed, dict) else {}
-    except Exception:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        _logger.debug("Failed reading JSON dict %s: %s", path, exc)
         return {}
 
 
@@ -142,7 +148,8 @@ def _get_reservation_state_safe(budget_ledger: Any, res_id: str) -> str | None:
             return None
         raw_state = row["state"] if isinstance(row, dict) or hasattr(row, "keys") else row[0]
         return str(raw_state or "").strip().upper() or None
-    except Exception:
+    except (BudgetLedgerError, OSError, sqlite3.Error, ValueError, TypeError, KeyError, IndexError, RuntimeError) as exc:
+        _logger.debug("Failed reading reservation state for %s: %s", res_id, exc)
         return None
 
 
@@ -168,7 +175,7 @@ def _finalize_budget_reservation_on_retire(
             reason="retired" if rollback_flag else "",
         )
         return True
-    except Exception as exc:
+    except (BudgetLedgerError, OSError, sqlite3.Error, ValueError, TypeError, KeyError, RuntimeError) as exc:
         if _is_expired_reservation_error(exc):
             return True
         _log_degraded_hook("budget_finalize_launch", exc, ops_dir=target_ops)

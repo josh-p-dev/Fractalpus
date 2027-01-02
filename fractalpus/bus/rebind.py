@@ -5,6 +5,7 @@ import argparse
 import errno
 import inspect
 import json
+import logging
 import os
 import pathlib
 import re
@@ -15,6 +16,8 @@ from typing import Any
 from fractalpus.bus import BusCommandSpec, resolve_org_bus
 from fractalpus.bus.rotate import cmd_atomic_rotate
 from fractalpus.bus_cells.inbox_autodrain_cell import drain_bus_inbox
+
+_logger = logging.getLogger(__name__)
 
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -36,7 +39,8 @@ def _emit_bus_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        _logger.debug("rebind decision effect emitter unavailable: %s", exc)
         return None
     organ_id = "fractalpus.bus.rebind"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
@@ -72,7 +76,8 @@ def _emit_bus_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        _logger.debug("rebind decision effect emission failed: %s", exc)
         return None
 
 
@@ -168,8 +173,8 @@ def _resolve_effective_shifts_dir(
         )
         if cand is not None:
             return pathlib.Path(cand)
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+        _logger.debug("_resolve_shifts_dir_for_manifest failed: %s", exc)
     if str(repo_root or "").strip():
         return pathlib.Path(repo_root) / ".ops" / "shifts"
     return None

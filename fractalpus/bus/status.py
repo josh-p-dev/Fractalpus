@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import logging
 import math
 import os
 import pathlib
@@ -13,6 +14,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fractalpus.bus import BusCommandSpec, resolve_org_bus
+
+_logger = logging.getLogger(__name__)
 
 
 def _emit_bus_decision_effect(
@@ -29,7 +32,8 @@ def _emit_bus_decision_effect(
 ) -> dict[str, Any] | None:
     try:
         from fractalpus.octopus_ledger.emitter import record_organ_activation
-    except Exception:  # noqa: BLE001
+    except (ImportError, OSError, ValueError, TypeError) as exc:
+        _logger.debug("status decision effect emitter unavailable: %s", exc)
         return None
     organ_id = "fractalpus.bus.status"
     eff_ops = None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir
@@ -65,7 +69,8 @@ def _emit_bus_decision_effect(
             detail={"action": action, **(detail or {})},
             ops_dir=eff_ops,
         )
-    except Exception:  # noqa: BLE001
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        _logger.debug("status decision effect emission failed: %s", exc)
         return None
 
 
@@ -194,7 +199,8 @@ def _load_status_cfg_once() -> dict[str, Any]:
 
         loaded = config_loader.load_config()
         return loaded if isinstance(loaded, dict) else {}
-    except Exception:  # noqa: BLE001
+    except (ImportError, OSError, json.JSONDecodeError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        _logger.debug("status config load failed; using defaults: %s", exc)
         return {}
 
 

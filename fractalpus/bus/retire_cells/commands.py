@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import pathlib
 import sys
 from typing import Any
@@ -13,6 +14,8 @@ from fractalpus.bus.retire_cells.common import (
     _should_skip_auto_reap,
 )
 from fractalpus.bus.retire_cells.decision_effect import _emit_bus_decision_effect
+
+_logger = logging.getLogger(__name__)
 
 
 def _get_org_bus(resolve_org_bus_fn: Any = None) -> Any:
@@ -194,8 +197,8 @@ def cmd_rotate_shift(args: argparse.Namespace, *, resolve_org_bus_fn: Any = None
                 },
                 base_dir=rollup_base,
             )
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            _logger.warning("emit_shift_memory_rollup failed for shift=%s: %s", shift_id, exc)
         _cap_ops_dir = (
             pathlib.Path(ops_dir_raw)
             if ops_dir_raw
@@ -229,8 +232,8 @@ def cmd_rotate_shift(args: argparse.Namespace, *, resolve_org_bus_fn: Any = None
                     ),
                     "depends_on": [],
                 })
-        except Exception:
-            pass
+        except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            _logger.debug("collect_board_and_autopilot_health failed during rotate_shift: %s", exc)
         ob._build_and_save_shift_capsule(
             ops_dir=_cap_ops_dir,
             repo_root=_cap_repo_root,
@@ -252,8 +255,8 @@ def cmd_rotate_shift(args: argparse.Namespace, *, resolve_org_bus_fn: Any = None
                         "trigger_level": str(getattr(args, "trigger_level", "yellow") or "yellow"),
                     },
                 )
-            except Exception:
-                pass
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+                _logger.warning("export_blind_excerpt_packet failed for shift=%s: %s", shift_id, exc)
     return rc
 
 

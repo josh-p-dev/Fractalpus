@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import json
+import logging
 import math
 import os
 import pathlib
@@ -18,6 +19,8 @@ from urllib.parse import unquote, urlparse
 from fractalpus.bus import register_bus_command, resolve_org_bus
 from fractalpus.bus.self_cleaning_lease import _atomic_write_json as _scl_atomic_write_json, _utc_now_iso
 from fractalpus.subprocess_utils import windows_silent_subprocess_kwargs
+
+_logger = logging.getLogger(__name__)
 
 _SKIP_PCP_SUBDIRS = frozenset({"archive", "archived", "active"})
 _TERMINAL_STATUSES = frozenset({"retired", "archived", "completed", "done"})
@@ -189,7 +192,8 @@ def _emit_bus_decision_effect(
             decision_effect={"schema_version": "DecisionEffectV1", "producer_id": organ_id, "claimed_state": "EFFECTIVE" if effective else "INVOKED", "provenance": "live_execution", "crash_count": 0 if effective else 1, "behavioral_delta": {"changed": bool(effective), "before": str(before), "after": str(after), "receipt_id": str(receipt_id)}},
             detail={"action": action, **(detail or {})}, ops_dir=None if os.environ.get("FRACTALPUS_OPS_DIR") else ops_dir,
         )
-    except Exception:
+    except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        _logger.debug("reap_orphans decision effect emission failed: %s", exc)
         return None
 
 
@@ -781,8 +785,8 @@ def _fetch_live_states(org_bus: Any, cids: list[str]) -> dict[str, _LiveState]:
         try:
             if out := {str(r.item): (r.value if getattr(r, "ok", False) and isinstance(getattr(r, "value", None), _LiveState) else _LiveState()) for r in pf(unique, lambda c: _query_live_snap(org_bus, c)) if getattr(r, "item", None)}:
                 return out
-        except Exception:
-            pass
+        except (OSError, RuntimeError, TypeError, ValueError, TimeoutError) as exc:
+            _logger.debug("parallel_fetch_status failed; falling back to sequential query: %s", exc)
     return {cid: _query_live_snap(org_bus, cid) for cid in unique}
 
 
@@ -794,8 +798,8 @@ def _stamp_card_archived_on_disk(cid: str, *, dirs: list[pathlib.Path], org_bus:
                 if (k := _cache_key(p_str)) not in seen:
                     seen.add(k)
                     stamped.append(str(p_str))
-        except Exception:
-            pass
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            _logger.debug("_stamp_retired_shift_cards failed for %s: %s", cid, exc)
     for e in _iter_scandir_cards(dirs, include_pcp_subdirs=True):
         if e.cid != cid:
             continue
@@ -817,7 +821,8 @@ def _resolve_shifts_dirs_list(org_bus: Any, *, shifts_dir: str = "", repo_root: 
     if callable(resolver := getattr(org_bus, "_resolve_shifts_dirs", None)):
         try:
             return [pathlib.Path(d) for d in (resolver(shifts_dir=shifts_dir, repo_root=repo_root) or [])]
-        except Exception:
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            _logger.debug("_resolve_shifts_dirs failed: %s", exc)
             return []
     return [pathlib.Path(shifts_dir)] if shifts_dir else ([pathlib.Path(repo_root) / ".ops" / "shifts"] if repo_root else [])
 
@@ -1009,8 +1014,8 @@ def sweep_orphans(
             resp = call_cs("ListConversations", {})
             raw = (resp.get("conversations") or resp.get("items") or []) if isinstance(resp, dict) else []
             conversations = {cid: c for c in raw if isinstance(c, dict) and (cid := str(c.get("conversationId") or c.get("conversation_id") or c.get("id") or "").strip())} if isinstance(raw, list) else {}
-        except Exception:
-            pass
+        except (OSError, RuntimeError, TypeError, ValueError, TimeoutError) as exc:
+            _logger.debug("ListConversations failed during sweep_orphans: %s", exc)
     summaries = {cid: _conv_state(conv) for cid, conv in conversations.items()}
     parents = {str(c.get("parent_conversation_id") or c.get("parent_cid") or "").strip() for c in cards if not c.get("archived")}
     snapshots = _fetch_live_states(org_bus, non_archived + list(parents & known_cids))

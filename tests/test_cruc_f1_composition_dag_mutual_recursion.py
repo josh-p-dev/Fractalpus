@@ -204,3 +204,129 @@ def test_vitality_probe_detects_external_legacy_edge_cycle_and_ignores_quarantin
     assert cleared["loops"]["smartscript_adoption"]["composition_cycles"] == []
     assert cleared["loops"]["smartscript_adoption"]["composition_remediation"]["required"] is False
     assert cleared["healthy"] is True
+
+
+def _seed_live_4_node_9_cycle_dir(comp_dir: Path) -> Path:
+    """Seed the exact K4 (4-node, 12-edge, 9-cycle) topology observed live on Windows."""
+    health_path = _write_json(comp_dir / "health.json", {"status": "ok"})
+    edges = [
+        ("meta-ci-unblock-to-merge-closeout-caf5f47a", ["ci-unblock", "merge-closeout"], 3),
+        ("meta-ci-unblock-to-retire-and-prune-e8d9b0e7", ["ci-unblock", "retire-and-prune"], 9),
+        ("meta-ci-unblock-to-worktree-forge-bb49b8e5", ["ci-unblock", "worktree-forge"], 2),
+        ("meta-merge-closeout-to-ci-unblock-852b6362", ["merge-closeout", "ci-unblock"], 4),
+        ("meta-merge-closeout-to-retire-and-prune-240c5e0e", ["merge-closeout", "retire-and-prune"], 34),
+        ("meta-merge-closeout-to-worktree-forge-c209f8ff", ["merge-closeout", "worktree-forge"], 8),
+        ("meta-retire-and-prune-to-ci-unblock-7ba29cfa", ["retire-and-prune", "ci-unblock"], 5),
+        ("meta-retire-and-prune-to-merge-closeout-73b473cd", ["retire-and-prune", "merge-closeout"], 32),
+        ("meta-retire-and-prune-to-worktree-forge-e848e54e", ["retire-and-prune", "worktree-forge"], 389),
+        ("meta-worktree-forge-to-ci-unblock-df45b3e8", ["worktree-forge", "ci-unblock"], 5),
+        ("meta-worktree-forge-to-merge-closeout-1e471837", ["worktree-forge", "merge-closeout"], 11),
+        ("meta-worktree-forge-to-retire-and-prune-908e2cab", ["worktree-forge", "retire-and-prune"], 385),
+        # Acyclic companion manifests that must be preserved intact.
+        ("meta-downstream-feedback-to-worktree-forge-65e6a30b", ["downstream-feedback", "worktree-forge"], 2),
+        ("meta-pre-pr-verify-to-worktree-forge-0477e60c", ["pre-pr-verify", "worktree-forge"], 2),
+    ]
+    for slug, chain, occ in edges:
+        _write_json(comp_dir / f"{slug}.smartscript.json", _meta_comp(slug, chain, occ))
+    return health_path
+
+
+def test_auto_composer_write_guard_and_reconcile_break_all_9_cycles(tmp_path: Path) -> None:
+    """Reproduce live 4-node / 9-cycle K4 topology and verify auto_composer wiring."""
+    from fractalpus.smartscripts import auto_composer
+
+    _seed_healthy_ops(tmp_path)
+    store_dir = tmp_path / ".ops" / "smartscripts"
+    comp_dir = store_dir / "compositions"
+    health_path = _seed_live_4_node_9_cycle_dir(comp_dir)
+
+    # Confirm exact live 9-cycle K4 failure before reconciliation.
+    before = evaluate_compounding_vitality(tmp_path, strict=True)
+    l1_before = before["loops"]["smartscript_adoption"]
+    assert l1_before["healthy"] is False
+    assert before["exit_code"] == 1
+    assert any(c.startswith("cycle:") for c in l1_before["composition_cycles"])
+    assert any(c.startswith("mutual_recursion:") for c in l1_before["composition_cycles"])
+    assert "mutual_recursion:retire-and-prune<->worktree-forge" in l1_before["composition_cycles"]
+
+    # Write a valid acyclic smartscript.v2 manifest via auto_composer.crystallize_composition.
+    valid_manifest = {
+        "schema_version": "smartscript.v2",
+        "id": "valid-alpha-beta",
+        "name": "valid-alpha-beta",
+        "chain": ["alpha", "beta"],
+        "steps": [
+            {"id": "s1", "pack_id": "alpha", "sub_smartscript": "alpha", "depends_on": []},
+            {"id": "s2", "pack_id": "beta", "sub_smartscript": "beta", "depends_on": ["s1"]},
+        ],
+    }
+    saved = auto_composer.crystallize_composition(valid_manifest, "valid-alpha-beta", store_dir=store_dir)
+    assert saved.is_file()
+
+    # Loading via auto_composer.load_crystallized_composition triggers wired auto-reconciliation.
+    loaded = auto_composer.load_crystallized_composition("valid-alpha-beta", store_dir=store_dir)
+    assert loaded["id"] == "valid-alpha-beta"
+
+    # Verify ALL cycles are broken deterministically down to 0, preserving health.json & acyclic files.
+    assert detect_composition_cycles(comp_dir) == []
+    assert health_path.is_file()
+    assert (comp_dir / "meta-downstream-feedback-to-worktree-forge-65e6a30b.smartscript.json").is_file()
+    assert (comp_dir / "meta-pre-pr-verify-to-worktree-forge-0477e60c.smartscript.json").is_file()
+    quarantined_files = sorted(p.name for p in (comp_dir / QUARANTINE_DIRNAME).glob("*.json"))
+    assert quarantined_files
+    assert all(not (comp_dir / name).exists() for name in quarantined_files)
+
+    after = evaluate_compounding_vitality(tmp_path, strict=True)
+    assert after["loops"]["smartscript_adoption"]["composition_cycles"] == []
+    assert after["healthy"] is True
+    assert after["exit_code"] == 0
+
+    # Strict DAG write guard on auto_composer.crystallize_composition rejects any new 2-node cycle.
+    cyclic_manifest = {
+        "schema_version": "smartscript.v2",
+        "id": "beta-alpha",
+        "name": "beta-alpha",
+        "chain": ["beta", "alpha"],
+        "steps": [
+            {"id": "s1", "pack_id": "beta", "sub_smartscript": "beta", "depends_on": []},
+            {"id": "s2", "pack_id": "alpha", "sub_smartscript": "alpha", "depends_on": ["s1"]},
+        ],
+    }
+    with pytest.raises(CompositionCycleError) as exc_info:
+        auto_composer.crystallize_composition(cyclic_manifest, "beta-alpha", store_dir=store_dir)
+    assert "mutual_recursion:alpha<->beta" in exc_info.value.cycles
+    assert not (comp_dir / "beta-alpha.smartscript.json").exists()
+
+
+def test_compounding_vitality_probe_cli_reconcile_breaks_all_9_cycles(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify compounding_vitality_probe --reconcile --strict breaks all 9 cycles to 0."""
+    from fractalpus.organ_probes.compounding_vitality_probe import main
+
+    _seed_healthy_ops(tmp_path)
+    comp_dir = tmp_path / ".ops" / "smartscripts" / "compositions"
+    _seed_live_4_node_9_cycle_dir(comp_dir)
+
+    # Without --reconcile, --strict remains read-only and fails with cycles.
+    rc_before = main(["--repo-root", str(tmp_path), "--strict", "--json"])
+    before_payload = json.loads(capsys.readouterr().out)
+    assert rc_before == 1
+    cycles_before = before_payload["loops"]["smartscript_adoption"]["composition_cycles"]
+    assert any(c.startswith("cycle:") for c in cycles_before)
+    assert any(c.startswith("mutual_recursion:") for c in cycles_before)
+
+    # With --reconcile, all cycles are deterministically quarantined and probe exits 0.
+    rc_after = main(["--repo-root", str(tmp_path), "--reconcile", "--strict", "--json"])
+    after_payload = json.loads(capsys.readouterr().out)
+    assert rc_after == 0
+    l1_after = after_payload["loops"]["smartscript_adoption"]
+    assert l1_after["composition_cycles"] == []
+    assert l1_after["healthy"] is True
+    recon = l1_after["composition_reconciliation"]
+    assert recon["ok"] is True
+    assert recon["cycles_before"] == len(cycles_before)
+    assert recon["cycles_after"] == 0
+    assert recon["quarantined"]
+    assert sorted(p.name for p in (comp_dir / QUARANTINE_DIRNAME).glob("*.json")) == sorted(recon["quarantined"])

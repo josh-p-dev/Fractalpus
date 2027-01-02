@@ -15,6 +15,11 @@ from fractalpus.commands.cli_cells._shared import (
     _load_script_module,
     find_plugin_root,
 )
+from fractalpus.peer_review_cells import (
+    SUPPORTED_PROVIDERS,
+    atomic_write_config,
+    read_json_dict,
+)
 
 PRIORITY = 100
 
@@ -330,15 +335,7 @@ def cmd_peer_review_enable(args: argparse.Namespace) -> int:
         result = mod.set_peer_reviewer_enabled(repo_dir, provider, True, model=args.model, effort=args.effort)
     elif provider == "claude-code":
         cfg_path = repo_dir / ".ops" / "fractalpus.json"
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_data: dict[str, Any] = {}
-        if cfg_path.is_file():
-            try:
-                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    cfg_data = loaded
-            except (OSError, ValueError):
-                cfg_data = {}
+        cfg_data = read_json_dict(cfg_path)
         pr_sec = cfg_data.setdefault("peer_reviewers", {})
         if not isinstance(pr_sec, dict):
             pr_sec = {}
@@ -354,7 +351,7 @@ def cmd_peer_review_enable(args: argparse.Namespace) -> int:
             cc_sec["default_model"] = args.model
         if getattr(args, "effort", None):
             cc_sec["effort"] = args.effort
-        cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
+        atomic_write_config(cfg_path, cfg_data)
         result = {"ok": True, "provider": provider, "enabled": True, "config_path": str(cfg_path)}
     else:
         return _peer_reviewer_unavailable(args)
@@ -415,15 +412,8 @@ def cmd_peer_review_status(args: argparse.Namespace) -> int:
 
     repo_dir = Path(args.repo).expanduser().resolve() if args.repo else Path.cwd().resolve()
     claude_path = discover_local_claude_cli()
-    repo_cfg: dict[str, Any] = {}
     cfg_path = repo_dir / ".ops" / "fractalpus.json"
-    if cfg_path.is_file():
-        try:
-            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                repo_cfg = loaded
-        except (OSError, ValueError):
-            repo_cfg = {}
+    repo_cfg = read_json_dict(cfg_path)
 
     cc_enabled = _is_claude_sniper_enabled(repo_cfg)
     mod = _cli_attr("_load_peer_reviewer_module", _load_peer_reviewer_module)()
@@ -523,16 +513,16 @@ def register_parser(subparsers: Any, skip_cmds: set[str] | frozenset[str] | None
         p_pr = subparsers.add_parser("peer-review", help="Configure and run external cross-family peer reviewers.")
         pr_sub = p_pr.add_subparsers(dest="peer_review_command", required=True)
         p_pr_en = pr_sub.add_parser("enable", help="Enable a peer reviewer provider in .ops/fractalpus.json.")
-        p_pr_en.add_argument("provider", nargs="?", default=None, choices=["claude-code", "codex"], help="Peer reviewer provider.")
-        p_pr_en.add_argument("--harness", dest="harness", default=None, choices=["claude-code", "codex"], help="Alias for provider.")
+        p_pr_en.add_argument("provider", nargs="?", default=None, choices=list(SUPPORTED_PROVIDERS), help="Peer reviewer provider.")
+        p_pr_en.add_argument("--harness", dest="harness", default=None, choices=list(SUPPORTED_PROVIDERS), help="Alias for provider.")
         p_pr_en.add_argument("--model", default=None, help="Optional default model override.")
         p_pr_en.add_argument("--effort", default=None, help="Optional default effort override.")
         p_pr_en.add_argument("--repo", default=None, help="Target repository directory (default: cwd).")
         p_pr_en.add_argument("--json", action="store_true", help="Emit JSON output.")
         p_pr_en.set_defaults(func=cmd_peer_review_enable)
         p_pr_dis = pr_sub.add_parser("disable", help="Disable a peer reviewer provider in .ops/fractalpus.json.")
-        p_pr_dis.add_argument("provider", nargs="?", default=None, choices=["claude-code", "codex"], help="Peer reviewer provider.")
-        p_pr_dis.add_argument("--harness", dest="harness", default=None, choices=["claude-code", "codex"], help="Alias for provider.")
+        p_pr_dis.add_argument("provider", nargs="?", default=None, choices=list(SUPPORTED_PROVIDERS), help="Peer reviewer provider.")
+        p_pr_dis.add_argument("--harness", dest="harness", default=None, choices=list(SUPPORTED_PROVIDERS), help="Alias for provider.")
         p_pr_dis.add_argument("--repo", default=None, help="Target repository directory (default: cwd).")
         p_pr_dis.add_argument("--json", action="store_true", help="Emit JSON output.")
         p_pr_dis.set_defaults(func=cmd_peer_review_disable)

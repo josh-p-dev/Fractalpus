@@ -1,12 +1,15 @@
 """Behavioral and structural verification for BH-12C Strangler-Fig decomposition of peer_reviewer.py."""
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 from fractalpus import peer_review_cells
+from fractalpus.commands.cli_cells import jev_ci_peer_cell
 from scripts import peer_reviewer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -30,10 +33,12 @@ def test_peer_reviewer_delegates_to_cells() -> None:
 
 
 def test_cli_help_and_status_json_parity(tmp_path: Path) -> None:
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
     help_res = subprocess.run(
         [sys.executable, str(PEER_REVIEWER_PATH), "--help"],
         capture_output=True,
         text=True,
+        env=env,
         check=False,
     )
     assert help_res.returncode == 0
@@ -44,6 +49,7 @@ def test_cli_help_and_status_json_parity(tmp_path: Path) -> None:
         [sys.executable, str(PEER_REVIEWER_PATH), "--status", "--json", "--cwd", str(tmp_path)],
         capture_output=True,
         text=True,
+        env=env,
         check=False,
     )
     assert status_res.returncode == 0
@@ -57,6 +63,7 @@ def test_cli_help_and_status_json_parity(tmp_path: Path) -> None:
 
 
 def test_cli_dry_run_json_parity(tmp_path: Path) -> None:
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
     res = subprocess.run(
         [
             sys.executable,
@@ -73,6 +80,7 @@ def test_cli_dry_run_json_parity(tmp_path: Path) -> None:
         ],
         capture_output=True,
         text=True,
+        env=env,
         check=False,
     )
     assert res.returncode == 0
@@ -82,3 +90,39 @@ def test_cli_dry_run_json_parity(tmp_path: Path) -> None:
     assert payload["dry_run"] is True
     assert payload["provider"] == "codex"
     assert "prompt" in payload
+
+
+def test_live_cli_cell_peer_review_status_and_enable(tmp_path: Path, capsys: object) -> None:
+    cfg_path = tmp_path / ".ops" / "fractalpus.json"
+    peer_review_cells.atomic_write_config(
+        cfg_path,
+        {"peer_reviewers": {"claude_code": {"enabled": True, "cli": "claude"}}},
+    )
+    loaded = peer_review_cells.read_json_dict(cfg_path)
+    assert loaded["peer_reviewers"]["claude_code"]["enabled"] is True
+
+    args = argparse.Namespace(repo=str(tmp_path), json=True)
+    rc = jev_ci_peer_cell.cmd_peer_review_status(args)
+    assert rc == 0
+    captured = capsys.readouterr()  # type: ignore[attr-defined]
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert payload["providers"]["claude_code"]["enabled"] is True
+    assert payload["providers"]["claude_code"]["consent_status"] == "granted"
+
+    en_args = argparse.Namespace(
+        provider="codex",
+        harness=None,
+        model=None,
+        effort=None,
+        repo=str(tmp_path),
+        json=True,
+    )
+    en_rc = jev_ci_peer_cell.cmd_peer_review_enable(en_args)
+    assert en_rc == 0
+    en_out = json.loads(capsys.readouterr().out)  # type: ignore[attr-defined]
+    assert en_out["ok"] is True
+    assert en_out["provider"] == "codex"
+    assert en_out["enabled"] is True
+    updated = peer_review_cells.read_json_dict(cfg_path)
+    assert updated["peer_reviewers"]["codex"]["enabled"] is True

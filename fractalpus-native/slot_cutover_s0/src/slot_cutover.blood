@@ -99,6 +99,7 @@ pub fn eval_cutover(
     }
 }
 
+@derive(Copy)
 pub struct RollbackFlags {
     pub previous_verified: bool,
     pub health_ok: bool,

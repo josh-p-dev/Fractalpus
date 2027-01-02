@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import stat
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,8 +23,13 @@ def _make_external_pytest_repo(tmp_path: Path) -> Path:
     (tmp_path / "pytest.ini").write_text("[pytest]\npythonpath = .\n", encoding="utf-8")
     scripts_dir = tmp_path / ".venv" / "Scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
-    fake_bin = scripts_dir / "pytest.cmd"
-    fake_bin.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+    fake_win_bin = scripts_dir / "pytest.cmd"
+    fake_win_bin.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+    bin_dir = tmp_path / ".venv" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    fake_posix_bin = bin_dir / "pytest"
+    fake_posix_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_posix_bin.chmod(fake_posix_bin.stat().st_mode | stat.S_IXUSR)
     return tmp_path
 
 
@@ -42,7 +49,7 @@ def test_windows_single_target_with_xdist_injects_n_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(manifest_ops, "os", SimpleNamespace(name="nt"))
-    monkeypatch.setattr(manifest_ops.sys, "platform", "win32")
+    monkeypatch.setattr(manifest_ops, "sys", SimpleNamespace(platform="win32", executable=sys.executable))
 
     cmd = manifest_ops._build_pytest_command(
         tmp_path,
@@ -60,7 +67,7 @@ def test_windows_multi_target_with_xdist_injects_n_zero_instead_of_auto(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(manifest_ops, "os", SimpleNamespace(name="nt"))
-    monkeypatch.setattr(manifest_ops.sys, "platform", "win32")
+    monkeypatch.setattr(manifest_ops, "sys", SimpleNamespace(platform="win32", executable=sys.executable))
 
     cmd = manifest_ops._build_pytest_command(
         tmp_path,
@@ -89,7 +96,7 @@ def test_windows_respects_explicit_xdist_override(
     caller_args: list[str],
 ) -> None:
     monkeypatch.setattr(manifest_ops, "os", SimpleNamespace(name="nt"))
-    monkeypatch.setattr(manifest_ops.sys, "platform", "win32")
+    monkeypatch.setattr(manifest_ops, "sys", SimpleNamespace(platform="win32", executable=sys.executable))
 
     cmd = manifest_ops._build_pytest_command(
         tmp_path,
@@ -109,7 +116,7 @@ def test_windows_without_xdist_omits_n_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(manifest_ops, "os", SimpleNamespace(name="nt"))
-    monkeypatch.setattr(manifest_ops.sys, "platform", "win32")
+    monkeypatch.setattr(manifest_ops, "sys", SimpleNamespace(platform="win32", executable=sys.executable))
 
     cmd = manifest_ops._build_pytest_command(
         tmp_path,
@@ -127,7 +134,7 @@ def test_windows_external_pytest_bin_with_xdist_injects_n_zero(
 ) -> None:
     repo = _make_external_pytest_repo(tmp_path)
     monkeypatch.setattr(manifest_ops, "os", SimpleNamespace(name="nt"))
-    monkeypatch.setattr(manifest_ops.sys, "platform", "win32")
+    monkeypatch.setattr(manifest_ops, "sys", SimpleNamespace(platform="win32", executable=sys.executable))
     _hide_installed_pytest(monkeypatch)
 
     cmd = manifest_ops._build_pytest_command(
@@ -145,7 +152,7 @@ def test_windows_external_pytest_bin_without_xdist_omits_n_zero(
 ) -> None:
     repo = _make_external_pytest_repo(tmp_path)
     monkeypatch.setattr(manifest_ops, "os", SimpleNamespace(name="nt"))
-    monkeypatch.setattr(manifest_ops.sys, "platform", "win32")
+    monkeypatch.setattr(manifest_ops, "sys", SimpleNamespace(platform="win32", executable=sys.executable))
     _hide_installed_pytest(monkeypatch)
 
     cmd = manifest_ops._build_pytest_command(
@@ -162,7 +169,7 @@ def test_posix_multi_target_keeps_auto_worksteal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(manifest_ops, "os", SimpleNamespace(name="posix"))
-    monkeypatch.setattr(manifest_ops.sys, "platform", "linux")
+    monkeypatch.setattr(manifest_ops, "sys", SimpleNamespace(platform="linux", executable=sys.executable))
 
     cmd = manifest_ops._build_pytest_command(
         tmp_path,
@@ -182,7 +189,7 @@ def test_posix_single_target_does_not_inject_n_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(manifest_ops, "os", SimpleNamespace(name="posix"))
-    monkeypatch.setattr(manifest_ops.sys, "platform", "linux")
+    monkeypatch.setattr(manifest_ops, "sys", SimpleNamespace(platform="linux", executable=sys.executable))
 
     cmd = manifest_ops._build_pytest_command(
         tmp_path,

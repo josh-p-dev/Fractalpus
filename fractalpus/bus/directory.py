@@ -127,34 +127,39 @@ def list_bus_directory(
             except (OSError, subprocess.SubprocessError, ValueError):
                 pass
 
-        exists = shifts_path.exists() and shifts_path.is_dir()
-        entries: list[str] = []
-        if exists:
-            try:
+        try:
+            with os.scandir(shifts_path) as it:
                 entries = sorted(
-                    p.name
-                    for p in shifts_path.iterdir()
-                    if p.is_file()
-                    and p.name.endswith(".json")
-                    and p.name != "DONE.json"
-                    and not p.name.startswith(".")
-                    and not p.name.lower().endswith((".staleness", ".staleness.json"))
+                    entry.name
+                    for entry in it
+                    if entry.is_file()
+                    and entry.name.endswith(".json")
+                    and entry.name != "DONE.json"
+                    and not entry.name.startswith(".")
+                    and not entry.name.lower().endswith((".staleness", ".staleness.json"))
                 )
-            except OSError as exc:
-                return {
-                    "ok": False,
-                    "engine": "python_fallback",
-                    "used_native": False,
-                    "exists": True,
-                    "entries": [],
-                    "count": 0,
-                    "error": str(exc),
-                }
+            exists = True
+        except FileNotFoundError:
+            exists = False
+            entries = []
+        except NotADirectoryError:
+            exists = False
+            entries = []
+        except OSError as exc:
+            return {
+                "ok": False,
+                "engine": "python_fallback",
+                "used_native": False,
+                "exists": True,
+                "entries": [],
+                "count": 0,
+                "error": str(exc),
+            }
         return {
             "ok": True,
             "engine": "python_fallback",
             "used_native": False,
-            "exists": shifts_path.exists(),
+            "exists": exists,
             "entries": entries,
             "count": len(entries),
         }
@@ -284,7 +289,13 @@ def resolve_forwarding_alias(
     return current
 
 
-from fractalpus.bus.rotate_shift import rotate_shift
+def __getattr__(name: str) -> Any:
+    if name == "rotate_shift":
+        from fractalpus.bus.rotate_shift import rotate_shift as _rotate_shift
+
+        globals()["rotate_shift"] = _rotate_shift
+        return _rotate_shift
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def rotate_shift_and_list(
@@ -297,7 +308,12 @@ def rotate_shift_and_list(
     new_card_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Rotate ``old_cid`` to ``new_cid`` and return the updated directory snapshot."""
-    rotation = rotate_shift(
+    _rotate_shift = globals().get("rotate_shift")
+    if _rotate_shift is None:
+        from fractalpus.bus.rotate_shift import rotate_shift as _rotate_shift
+
+        globals()["rotate_shift"] = _rotate_shift
+    rotation = _rotate_shift(
         shifts_dir,
         old_cid,
         new_cid,
@@ -323,6 +339,6 @@ __all__ = [
     "read_shift_card_cached",
     "register_forwarding_alias",
     "resolve_forwarding_alias",
-    "rotate_shift",
+    "rotate_shift",  # noqa: F822 — lazily re-exported via __getattr__
     "rotate_shift_and_list",
 ]

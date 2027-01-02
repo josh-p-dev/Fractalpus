@@ -45,6 +45,7 @@ VALID_VERIFICATION_TIERS: tuple[str, ...] = (
 )
 
 _HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX_SHA384_RE = re.compile(r"^[0-9a-f]{96}$")
 _SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
@@ -96,6 +97,31 @@ def _digests_match(actual_hex: str, expected_hex: str) -> bool:
     actual = _normalize_sha256(actual_hex)
     expected = _normalize_sha256(expected_hex)
     if not _HEX_SHA256_RE.match(actual) or not _HEX_SHA256_RE.match(expected):
+        return False
+    return hmac.compare_digest(actual, expected)
+
+
+def compute_sha384_lower(path: Path) -> str:
+    """Return lowercase hexadecimal CNSA 2.0 SHA-384 digest of *path*."""
+    hasher = hashlib.sha384()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def normalize_sha384(value: str | None) -> str:
+    """Normalize a candidate SHA-384 digest string to stripped lowercase."""
+    if value is None:
+        return ""
+    return str(value).strip().lower()
+
+
+def digests_match_sha384(actual_hex: str, expected_hex: str) -> bool:
+    """Constant-time compare two 96-character lowercase hex SHA-384 digests."""
+    actual = normalize_sha384(actual_hex)
+    expected = normalize_sha384(expected_hex)
+    if not _HEX_SHA384_RE.match(actual) or not _HEX_SHA384_RE.match(expected):
         return False
     return hmac.compare_digest(actual, expected)
 
@@ -581,5 +607,8 @@ __all__ = [
     "SIGSTORE_BUNDLE_MEDIA_PREFIX",
     "VALID_VERIFICATION_TIERS",
     "ProvenanceVerificationError",
+    "compute_sha384_lower",
+    "digests_match_sha384",
+    "normalize_sha384",
     "verify_release_bundle",
 ]

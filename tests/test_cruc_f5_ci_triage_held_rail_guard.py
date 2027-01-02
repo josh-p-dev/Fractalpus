@@ -313,3 +313,256 @@ def test_skips_when_immutable_rail_token_appears_in_check_output_summary(tmp_pat
     assert result["actions"][0]["action"] == "skip_held_immutable_rail"
     assert result["actions"][0]["spawn_sniper"] is False
     assert not any("launch-sniper" in cmd for cmd in recorded_cmds)
+
+
+def test_skips_fast_gate_when_immutable_rail_modified_only_in_failed_log(tmp_path: Path) -> None:
+    """Adversarial realistic test matching live PRs (#9761/#9770/#9550) on GitHub Actions."""
+    recorded_cmds: list[list[str]] = []
+    prs = [
+        {
+            "number": 9761,
+            "headRefName": "feat/held-policy-guard",
+            "headRefOid": "1111111111111111111111111111111111111111",
+            "url": "https://github.com/org/repo/pull/9761",
+            "title": "Held policy PR",
+            "isDraft": False,
+            "labels": [],
+            "files": [{"path": "hooks/guard_universal_safety.py"}],
+            "statusCheckRollup": [
+                {
+                    "name": "Fast gate (ubuntu-latest / Python 3.12)",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/org/repo/actions/runs/20001/job/30001",
+                }
+            ],
+        }
+    ]
+    real_job_log = (
+        "Fast gate (ubuntu-latest / Python 3.12)\tImmutable rails\t2027-01-02T05:00:00Z "
+        '{"ok": false, "violation_code": "NC-RAIL-01", "reason": "immutable_rail_modified", '
+        '"required_label": "policy-change-reviewed", "files": ["hooks/guard_universal_safety.py"]}\n'
+        "Fast gate (ubuntu-latest / Python 3.12)\tImmutable rails\t2027-01-02T05:00:01Z "
+        "##[error]Process completed with exit code 3.\n"
+    )
+    state_path = tmp_path / "state.json"
+    sniper = CITriageSniperV2(
+        repo_root=tmp_path,
+        state_path=state_path,
+        events_path=tmp_path / "events.jsonl",
+        use_jev=False,
+        subprocess_runner=_make_fake_runner(prs, failed_log=real_job_log, recorded_cmds=recorded_cmds),
+        comms_emitter=lambda *a, **kw: {"ok": True},
+    )
+
+    result = sniper.run_once()
+
+    assert result["ok"] is True
+    assert len(result["actions"]) == 1
+    action = result["actions"][0]
+    assert action["action"] == "skip_held_immutable_rail"
+    assert action["detection_source"] == "failed_log"
+    assert action["spawn_sniper"] is False
+    assert action["sniper_skipped"] is True
+    assert action["launch_accepted"] is False
+    assert action["required_label"] == "policy-change-reviewed"
+    assert action["check_name"] == "Fast gate (ubuntu-latest / Python 3.12)"
+    assert any(cmd[:3] == ["gh", "run", "view"] for cmd in recorded_cmds)
+    assert not any("launch-sniper" in cmd for cmd in recorded_cmds)
+    assert json.loads(state_path.read_text(encoding="utf-8"))["dispatched"] == {}
+
+
+def test_dispatches_fast_gate_when_log_has_both_immutable_rail_and_pytest_failure(
+    tmp_path: Path,
+) -> None:
+    recorded_cmds: list[list[str]] = []
+    prs = [
+        {
+            "number": 9771,
+            "headRefName": "fix/rail-plus-pytest",
+            "headRefOid": "2222222222222222222222222222222222222222",
+            "url": "https://github.com/org/repo/pull/9771",
+            "title": "Rail and pytest failure",
+            "isDraft": False,
+            "labels": [],
+            "files": [{"path": "hooks/guard_universal_safety.py"}],
+            "statusCheckRollup": [
+                {
+                    "name": "Fast gate (ubuntu-latest / Python 3.12)",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/org/repo/actions/runs/20002/job/30002",
+                }
+            ],
+        }
+    ]
+    mixed_log = (
+        "Fast gate (ubuntu-latest / Python 3.12)\tImmutable rails\t2027-01-02T05:00:00Z "
+        "Blocked: immutable_rail_modified awaiting policy-change-reviewed\n"
+        "Fast gate (ubuntu-latest / Python 3.12)\tpytest\t2027-01-02T05:00:10Z "
+        "FAILED tests/test_core.py::test_behavior - AssertionError: boom\n"
+        "Fast gate (ubuntu-latest / Python 3.12)\tpytest\t2027-01-02T05:00:11Z "
+        "1 failed, 12 passed in 0.42s\n"
+    )
+    sniper = CITriageSniperV2(
+        repo_root=tmp_path,
+        state_path=tmp_path / "state.json",
+        events_path=tmp_path / "events.jsonl",
+        use_jev=False,
+        subprocess_runner=_make_fake_runner(prs, failed_log=mixed_log, recorded_cmds=recorded_cmds),
+        comms_emitter=lambda *a, **kw: {"ok": True},
+    )
+
+    result = sniper.run_once()
+
+    assert len(result["actions"]) == 1
+    action = result["actions"][0]
+    assert action["action"] == "dispatch_ci_triage_sniper"
+    assert action["launch_accepted"] is True
+    assert any("launch-sniper" in cmd for cmd in recorded_cmds)
+
+
+def test_dispatches_fast_gate_when_log_has_both_immutable_rail_and_ruff_failure(
+    tmp_path: Path,
+) -> None:
+    recorded_cmds: list[list[str]] = []
+    prs = [
+        {
+            "number": 9772,
+            "headRefName": "fix/rail-plus-ruff",
+            "headRefOid": "3333333333333333333333333333333333333333",
+            "url": "https://github.com/org/repo/pull/9772",
+            "title": "Rail and ruff failure",
+            "isDraft": False,
+            "labels": [],
+            "files": [{"path": ".github/workflows/ci.yml"}],
+            "statusCheckRollup": [
+                {
+                    "name": "Fast gate (ubuntu-latest / Python 3.12)",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/org/repo/actions/runs/20003/job/30003",
+                }
+            ],
+        }
+    ]
+    mixed_log = (
+        "Fast gate (ubuntu-latest / Python 3.12)\tImmutable rails\t2027-01-02T05:00:00Z "
+        "Blocked: immutable_rail_modified awaiting policy-change-reviewed\n"
+        "Fast gate (ubuntu-latest / Python 3.12)\truff\t2027-01-02T05:00:05Z "
+        "fractalpus/app.py:12:1: F401 unused import\n"
+        "Fast gate (ubuntu-latest / Python 3.12)\truff\t2027-01-02T05:00:05Z "
+        "Found 1 error.\n"
+    )
+    sniper = CITriageSniperV2(
+        repo_root=tmp_path,
+        state_path=tmp_path / "state.json",
+        events_path=tmp_path / "events.jsonl",
+        use_jev=False,
+        subprocess_runner=_make_fake_runner(prs, failed_log=mixed_log, recorded_cmds=recorded_cmds),
+        comms_emitter=lambda *a, **kw: {"ok": True},
+    )
+
+    result = sniper.run_once()
+
+    assert len(result["actions"]) == 1
+    action = result["actions"][0]
+    assert action["action"] == "dispatch_ci_triage_sniper"
+    assert action["deterministic_category"] == "lint"
+    assert action["launch_accepted"] is True
+    assert any(cmd[:3] == ["fractalpus", "bus", "launch-sniper"] for cmd in recorded_cmds)
+
+
+def test_skips_fast_gate_via_changed_immutable_rail_prefix_without_unrelated_failure(
+    tmp_path: Path,
+) -> None:
+    recorded_cmds: list[list[str]] = []
+    prs = [
+        {
+            "number": 9550,
+            "headRefName": "chore/ci-workflow-update",
+            "headRefOid": "4444444444444444444444444444444444444444",
+            "url": "https://github.com/org/repo/pull/9550",
+            "title": "Update CI workflow",
+            "isDraft": False,
+            "labels": [],
+            "files": [{"path": ".github/workflows/ci.yml"}],
+            "statusCheckRollup": [
+                {
+                    "name": "Fast gate (ubuntu-latest / Python 3.12)",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/org/repo/actions/runs/20004/job/30004",
+                }
+            ],
+        }
+    ]
+    policy_block_log = (
+        "Fast gate (ubuntu-latest / Python 3.12)\tPolicy gate\t2027-01-02T05:00:00Z "
+        "NC-RAIL-01: protected workflow file modified; maintainer review required.\n"
+        "Fast gate (ubuntu-latest / Python 3.12)\tPolicy gate\t2027-01-02T05:00:01Z "
+        "##[error]Process completed with exit code 3.\n"
+    )
+    sniper = CITriageSniperV2(
+        repo_root=tmp_path,
+        state_path=tmp_path / "state.json",
+        events_path=tmp_path / "events.jsonl",
+        use_jev=False,
+        subprocess_runner=_make_fake_runner(
+            prs, failed_log=policy_block_log, recorded_cmds=recorded_cmds
+        ),
+        comms_emitter=lambda *a, **kw: {"ok": True},
+    )
+
+    result = sniper.run_once()
+
+    assert len(result["actions"]) == 1
+    action = result["actions"][0]
+    assert action["action"] == "skip_held_immutable_rail"
+    assert action["detection_source"] == "immutable_rail_changed_files"
+    assert action["spawn_sniper"] is False
+    assert not any(cmd[:3] == ["fractalpus", "bus", "launch-sniper"] for cmd in recorded_cmds)
+
+
+def test_dispatches_fast_gate_when_second_unrelated_check_also_fails(tmp_path: Path) -> None:
+    recorded_cmds: list[list[str]] = []
+    prs = [
+        {
+            "number": 9773,
+            "headRefName": "fix/two-failing-checks",
+            "headRefOid": "5555555555555555555555555555555555555555",
+            "url": "https://github.com/org/repo/pull/9773",
+            "title": "Two failing checks",
+            "isDraft": False,
+            "labels": [],
+            "files": [{"path": "hooks/guard_universal_safety.py"}],
+            "statusCheckRollup": [
+                {
+                    "name": "Fast gate (ubuntu-latest / Python 3.12)",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/org/repo/actions/runs/20005/job/30005",
+                },
+                {
+                    "name": "pytest",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/org/repo/actions/runs/20006/job/30006",
+                },
+            ],
+        }
+    ]
+    rail_only_log = (
+        "Fast gate (ubuntu-latest / Python 3.12)\tImmutable rails\t2027-01-02T05:00:00Z "
+        "Blocked: immutable_rail_modified awaiting policy-change-reviewed\n"
+    )
+    sniper = CITriageSniperV2(
+        repo_root=tmp_path,
+        state_path=tmp_path / "state.json",
+        events_path=tmp_path / "events.jsonl",
+        use_jev=False,
+        subprocess_runner=_make_fake_runner(
+            prs, failed_log=rail_only_log, recorded_cmds=recorded_cmds
+        ),
+        comms_emitter=lambda *a, **kw: {"ok": True},
+    )
+
+    result = sniper.run_once()
+
+    assert len(result["actions"]) == 1
+    assert result["actions"][0]["action"] == "dispatch_ci_triage_sniper"
+    assert any("launch-sniper" in cmd for cmd in recorded_cmds)

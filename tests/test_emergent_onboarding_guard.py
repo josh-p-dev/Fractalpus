@@ -215,6 +215,37 @@ def test_onboarding_surfaces_use_lf_line_endings() -> None:
     assert bad == [], f"CRLF/CR line endings detected in onboarding surfaces: {bad}"
 
 
+def test_emergent_onboarding_compactness_light_inspection_and_natural_register() -> None:
+    text = _read_utf8("docs/guide/EMERGENT-ONBOARDING.md")
+    lines = text.splitlines()
+    assert len(lines) <= 60, f"EMERGENT-ONBOARDING.md must stay compact (<= 60 lines), got {len(lines)}"
+
+    lower = text.lower()
+    # Light Turn-1 inspection rather than reading every file upfront.
+    assert "glance lightly" in lower or "top-level context" in lower
+    assert "rather than reading every file" in lower
+
+    # Natural brevity without defensive read-only self-narration.
+    assert "defensive self-narration" in lower
+    assert "not a disclaimer" in lower
+
+    # Balanced scale framing: solo/small-repo value alongside multi-tier fleets.
+    assert "isolated git worktrees" in lower
+    assert "pcp compaction recovery" in lower
+    assert "careful" in lower and "balanced" in lower
+
+
+def test_llms_txt_documents_solo_and_small_repo_value_alongside_multi_agent() -> None:
+    opening = _read_utf8("llms.txt")[:4500].lower()
+
+    assert "solo and small repos" in opening or "solo/small-repo" in opening
+    assert "isolated git worktrees" in opening
+    assert "pcp compaction recovery" in opening
+    assert "careful" in opening and "balanced" in opening
+    assert "multi-tier agent fleets" in opening
+    assert "defensive self-narration" in opening
+
+
 def test_release_wheel_packages_emergent_onboarding_and_excludes_retired_doc(
     tmp_path: Path,
 ) -> None:
